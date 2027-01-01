@@ -16,7 +16,7 @@
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, mkdirSync } from 'fs';
 import { createRequire } from 'module';
-import { join, resolve, sep } from 'path';
+import { dirname, join, resolve, sep } from 'path';
 import type * as Yaml from 'yaml';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
@@ -87,7 +87,24 @@ export function isSameFile(first: string, second: string): boolean {
 // ============================================================================
 
 /**
- * The .omc directory that holds the wiki of root. With OMC_MEMORY=1 it is the memory location, which refuses a home
+ * The global library: a wiki in its own directory (globalWikiDir in memory-index.ts), not in the .omc of a project. `project`
+ * is the project root the writes come from; it is not a wiki, only the project whose blacklist applies to those writes.
+ */
+export interface GlobalWiki {
+  readonly wikiDir: string;
+  readonly project: string;
+}
+
+/** Where a wiki is: the .omc of a project root, or the global library. */
+export type WikiRoot = string | GlobalWiki;
+
+/** The project whose rules apply to writes into a wiki: the root itself, or the project a global write comes from. */
+export function projectOfWiki(root: WikiRoot): string {
+  return typeof root === 'string' ? root : root.project;
+}
+
+/**
+ * The .omc directory of a project root that holds its wiki. With OMC_MEMORY=1 it is the memory location, which refuses a home
  * directory and a filesystem root by throwing; otherwise it is getOmcRoot.
  */
 function wikiOmcRoot(root: string): string {
@@ -97,9 +114,16 @@ function wikiOmcRoot(root: string): string {
   return location.omcRoot;
 }
 
+/** The .omc directory and the wiki directory of a wiki root. */
+function wikiLocationOf(root: WikiRoot): { omcRoot: string; wikiDir: string } {
+  if (typeof root !== 'string') return { omcRoot: dirname(root.wikiDir), wikiDir: root.wikiDir };
+  const omcRoot = wikiOmcRoot(root);
+  return { omcRoot, wikiDir: join(omcRoot, WIKI_DIR) };
+}
+
 /** Get the wiki directory path. */
-export function getWikiDir(root: string): string {
-  return join(wikiOmcRoot(root), WIKI_DIR);
+export function getWikiDir(root: WikiRoot): string {
+  return wikiLocationOf(root).wikiDir;
 }
 
 /** Make sure <omcRoot>/.gitignore ignores the wiki/ directory. Existing lines are kept; a second call adds nothing. */
@@ -116,9 +140,8 @@ export function ensureWikiGitignore(omcRoot: string): void {
 }
 
 /** Ensure wiki directory exists and is git-ignored. */
-export function ensureWikiDir(root: string): string {
-  const omcRoot = wikiOmcRoot(root);
-  const wikiDir = join(omcRoot, WIKI_DIR);
+export function ensureWikiDir(root: WikiRoot): string {
+  const { omcRoot, wikiDir } = wikiLocationOf(root);
   if (!existsSync(wikiDir)) {
     mkdirSync(wikiDir, { recursive: true });
   }
@@ -144,7 +167,7 @@ export interface WikiLockOptions {
  * Uses synchronous file lock (withFileLockSync) because wiki operations
  * are called from sync hook contexts (notepad pattern).
  */
-export function withWikiLock<T>(root: string, fn: () => T, options?: WikiLockOptions): T {
+export function withWikiLock<T>(root: WikiRoot, fn: () => T, options?: WikiLockOptions): T {
   const wikiDir = ensureWikiDir(root);
   const lockPath = lockPathFor(join(wikiDir, '.wiki-lock'));
   const remainingMs = options?.deadlineAt === undefined
@@ -536,7 +559,7 @@ function safeWikiPath(wikiDir: string, filename: string): string | null {
 // ============================================================================
 
 /** Read a single wiki page by filename. Returns null if not found or unparseable. */
-export function readPage(root: string, filename: string): WikiPage | null {
+export function readPage(root: WikiRoot, filename: string): WikiPage | null {
   return readPageInDir(getWikiDir(root), filename);
 }
 
@@ -563,7 +586,7 @@ function readPageInDir(wikiDir: string, filename: string): WikiPage | null {
 }
 
 /** True when a page file exists, even if its frontmatter does not parse (readPage returns null for that). */
-export function pageFileExists(root: string, filename: string): boolean {
+export function pageFileExists(root: WikiRoot, filename: string): boolean {
   const wikiDir = getWikiDir(root);
   if (isSchemaFile(wikiDir, filename)) return false;
   const filePath = safeWikiPath(wikiDir, filename);
@@ -571,7 +594,7 @@ export function pageFileExists(root: string, filename: string): boolean {
 }
 
 /** List all wiki page filenames (excluding index.md and log.md). */
-export function listPages(root: string): string[] {
+export function listPages(root: WikiRoot): string[] {
   const wikiDir = getWikiDir(root);
   if (!existsSync(wikiDir)) return [];
 
@@ -593,21 +616,21 @@ export function readPageFile(filePath: string, filename: string): WikiPage | nul
 }
 
 /** Read all wiki pages. */
-export function readAllPages(root: string): WikiPage[] {
+export function readAllPages(root: WikiRoot): WikiPage[] {
   return listPages(root)
     .map(f => readPage(root, f))
     .filter((p): p is WikiPage => p !== null);
 }
 
 /** Read index.md content. Returns null if not found. */
-export function readIndex(root: string): string | null {
+export function readIndex(root: WikiRoot): string | null {
   const indexPath = join(getWikiDir(root), INDEX_FILE);
   if (!existsSync(indexPath)) return null;
   return readFileSync(indexPath, 'utf-8');
 }
 
 /** Read log.md content. Returns null if not found. */
-export function readLog(root: string): string | null {
+export function readLog(root: WikiRoot): string | null {
   const logPath = join(getWikiDir(root), LOG_FILE);
   if (!existsSync(logPath)) return null;
   return readFileSync(logPath, 'utf-8');
@@ -627,7 +650,7 @@ export interface WikiWriteMeta {
  * Write a wiki page to disk. MUST be called inside withWikiLock.
  * With OMC_WIKI_HISTORY=1 the replaced version is kept and the page gets its next revision.
  */
-export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMeta = { op: 'write' }): void {
+export function writePageUnsafe(root: WikiRoot, page: WikiPage, meta: WikiWriteMeta = { op: 'write' }): void {
   const wikiDir = getWikiDir(root);
   if (RESERVED_FILES.has(page.filename) || isSchemaFile(wikiDir, page.filename)) {
     throw new Error(`Cannot write to reserved wiki file: ${page.filename}`);
@@ -637,7 +660,8 @@ export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMet
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
   if (historyEnabled()) recordRevisionUnsafe(wikiDir, page, filePath, meta);
   atomicWriteFileSync(filePath, serializePage(page));
-  enqueuePublish(root, [{
+  // The publish queue takes the pages of a project; the global library is not published.
+  if (typeof root === 'string') enqueuePublish(root, [{
     project: root,
     key: page.filename,
     kind: 'wiki',
@@ -677,7 +701,7 @@ function recordRevisionUnsafe(wikiDir: string, page: WikiPage, filePath: string,
 }
 
 /** Delete a wiki page and its history. MUST be called inside withWikiLock. */
-export function deletePageUnsafe(root: string, filename: string): boolean {
+export function deletePageUnsafe(root: WikiRoot, filename: string): boolean {
   // Case-insensitive: on Windows and macOS "LOG.md" opens log.md.
   if (RESERVED_FILES.has(filename.toLowerCase()) || !filename.endsWith('.md')) return false;
   const wikiDir = getWikiDir(root);
@@ -698,7 +722,7 @@ export function deletePageUnsafe(root: string, filename: string): boolean {
  * ## Category
  * - [Title](filename) — first line of content
  */
-export function updateIndexUnsafe(root: string): void {
+export function updateIndexUnsafe(root: WikiRoot): void {
   const wikiDir = ensureWikiDir(root);
   const active = readAllPages(root).filter(isActivePage);
   atomicWriteFileSync(join(wikiDir, INDEX_FILE), renderIndex(active, new Date().toISOString()));
@@ -747,7 +771,7 @@ export function renderIndex(pages: WikiPage[], generatedAt: string): string {
 }
 
 /** Append a log entry to log.md. MUST be called inside withWikiLock. */
-export function appendLogUnsafe(root: string, entry: WikiLogEntry): void {
+export function appendLogUnsafe(root: WikiRoot, entry: WikiLogEntry): void {
   const wikiDir = ensureWikiDir(root);
   const logPath = join(wikiDir, LOG_FILE);
 
@@ -772,7 +796,7 @@ export function appendLogUnsafe(root: string, entry: WikiLogEntry): void {
  * rejected by writePageUnsafe), so project-memory feeding gets a dedicated
  * write path — mirroring updateIndexUnsafe and appendLogUnsafe.
  */
-export function writeEnvironmentUnsafe(root: string, page: WikiPage): void {
+export function writeEnvironmentUnsafe(root: WikiRoot, page: WikiPage): void {
   const wikiDir = ensureWikiDir(root);
   atomicWriteFileSync(join(wikiDir, ENVIRONMENT_FILE), serializePage(page));
 }
@@ -782,7 +806,7 @@ export function writeEnvironmentUnsafe(root: string, page: WikiPage): void {
 // ============================================================================
 
 /** Write a page with automatic locking and index/log update. */
-export function writePage(root: string, page: WikiPage, meta?: WikiWriteMeta): void {
+export function writePage(root: WikiRoot, page: WikiPage, meta?: WikiWriteMeta): void {
   withWikiLock(root, () => {
     writePageUnsafe(root, page, meta);
     updateIndexUnsafe(root);
@@ -790,7 +814,7 @@ export function writePage(root: string, page: WikiPage, meta?: WikiWriteMeta): v
 }
 
 /** Delete a page with automatic locking and index update. */
-export function deletePage(root: string, filename: string): boolean {
+export function deletePage(root: WikiRoot, filename: string): boolean {
   return withWikiLock(root, () => {
     const result = deletePageUnsafe(root, filename);
     if (result) {
@@ -801,7 +825,7 @@ export function deletePage(root: string, filename: string): boolean {
 }
 
 /** Append a log entry with automatic locking. */
-export function appendLog(root: string, entry: WikiLogEntry): void {
+export function appendLog(root: WikiRoot, entry: WikiLogEntry): void {
   withWikiLock(root, () => {
     appendLogUnsafe(root, entry);
   });
@@ -901,7 +925,7 @@ function findPageFilename(title: string, getPage: PageLookup): string {
  * alone ("jwt.md"), and titles without ASCII letters or digits under a shorter
  * hash ("page-569e44af.md"). Such a page keeps its name as long as it has this title.
  */
-export function resolvePageFilename(root: string, title: string): string {
+export function resolvePageFilename(root: WikiRoot, title: string): string {
   return resolvePageFilenameInDir(getWikiDir(root), title);
 }
 
@@ -915,12 +939,12 @@ export function resolvePageFilenameInDir(wikiDir: string, title: string): string
  * filename when that page exists; otherwise it is a title. A historical read also takes the filename of a page that is
  * archived by a merge but has stored versions.
  */
-export function resolvePageReference(root: string, name: string, historical = false): string {
+export function resolvePageReference(root: WikiRoot, name: string, historical = false): string {
   if (name.endsWith('.md') && (readPage(root, name) || (historical && hasStoredVersions(root, name)))) return name;
   return resolvePageFilename(root, name);
 }
 
-function hasStoredVersions(root: string, filename: string): boolean {
+function hasStoredVersions(root: WikiRoot, filename: string): boolean {
   if (filename.includes('/') || filename.includes('\\') || filename.includes('..')) return false;
   return readHistoryRows(getWikiDir(root), filename).length > 0;
 }

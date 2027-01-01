@@ -20,12 +20,14 @@ import {
   getWikiDir,
   isSameFile,
   pageFileExists,
+  parseFrontmatter,
   readPage,
   serializePage,
   updateIndexUnsafe,
   withWikiLock,
   writePageUnsafe,
 } from '../../hooks/wiki/storage.js';
+import { type HistoryRow, historyDirFor, readHistoryRows, revisionAfterRows, sha256Hex, unsafePageFilename } from '../../hooks/wiki/history.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { checkoutIdentity } from '../../lib/memory-location.js';
@@ -39,7 +41,18 @@ import {
   openEvents,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
-import { type BundleElement, canonicalJson, corpusDigest, elementsOf, isConceptPath, rootIndexData, versionOf } from './bundle.js';
+import {
+  type BundleElement,
+  type BundleHistoryEntry,
+  canonicalJson,
+  corpusDigest,
+  elementsOf,
+  historyOf,
+  historyRowOf,
+  isConceptPath,
+  rootIndexData,
+  versionOf,
+} from './bundle.js';
 import {
   collectElements,
   directiveBundleId,
@@ -104,13 +117,19 @@ function fileOf(projectRoot: string, entry: { kind: string; id: string; location
 
 /**
  * Throws `BLACKLISTED:<id>` when a text the bundle would write matches an entry (OMC_MEMORY_GUARD=1). Called before the first write, so one
- * text refuses the whole bundle. Notes and directives are checked as the project memory holds them, wiki pages as their frontmatter and body.
+ * text refuses the whole bundle. Notes and directives are checked as the project memory holds them, wiki pages as their frontmatter, body and
+ * stored versions.
  */
 function assertBundleNotBlacklisted(projectRoot: string, elements: BundleElement[]): void {
   for (const element of elements) {
     if (element.kind === 'note') assertNoBlacklistedField(projectRoot, { category: element.meta.category, content: element.body });
     else if (element.kind === 'directive') assertNoBlacklistedField(projectRoot, { ...element.meta, directive: element.body });
-    else if (element.kind === 'wiki') assertNoBlacklistedField(projectRoot, { ...(element.meta.frontmatter as object), content: element.body });
+    else if (element.kind === 'wiki') {
+      assertNoBlacklistedField(projectRoot, { ...(element.meta.frontmatter as object), content: element.body });
+      for (const entry of historyOf(element) ?? []) {
+        if (entry.text !== undefined) assertNoBlacklistedField(projectRoot, { content: entry.text });
+      }
+    }
     else assertNotBlacklisted(projectRoot, [element.body, ...Object.values(element.meta).filter((value): value is string => typeof value === 'string')]);
   }
 }
@@ -137,6 +156,67 @@ function withLocalRecall(frontmatter: WikiPageFrontmatter, live: WikiPageFrontma
   if (live?.recall !== undefined) next.recall = live.recall;
   if (live?.recall_summary !== undefined) next.recall_summary = live.recall_summary;
   return next;
+}
+
+/** The file that holds the index of a page's stored versions, as hooks/wiki/history.ts writes it. */
+const HISTORY_INDEX = 'index.jsonl';
+
+/**
+ * The stored versions of a wiki page element, checked before the first write: each version's text has a readable frontmatter, and the page name
+ * is one its history can hold. Undefined when the element carries no history.
+ */
+function historyOfPage(element: BundleElement): BundleHistoryEntry[] | undefined {
+  const entries = historyOf(element);
+  if (entries === undefined) return undefined;
+  if (unsafePageFilename(`${element.id}.md`)) throw new Error(`wiki page ${element.id} has a name its history cannot hold`);
+  for (const entry of entries) {
+    if (entry.text !== undefined && parseFrontmatter(entry.text) === null) {
+      throw new Error(`wiki page ${element.id} version ${entry.revision} has no readable frontmatter`);
+    }
+  }
+  return entries;
+}
+
+/**
+ * A stored version as an import writes it. The recall approval belongs to this device, so a version takes none from the bundle; a version with
+ * no approval keeps its bytes.
+ */
+function versionTextOf(filename: string, text: string): string {
+  const parsed = parseFrontmatter(text);
+  if (parsed === null) throw new Error(`wiki page ${filename} has a stored version without a readable frontmatter`);
+  if (parsed.frontmatter.recall === undefined && parsed.frontmatter.recall_summary === undefined) return text;
+  return serializePage({ filename, frontmatter: withLocalRecall(parsed.frontmatter, null), content: parsed.content });
+}
+
+/**
+ * Adds the stored versions of a bundle page that this project does not hold: the versions older than its current one, or every version when the
+ * page is new here. A version the project holds stays as it is, and a marker row is taken only into an empty history, since its range would
+ * otherwise split a history the project already has. MUST be called inside withWikiLock.
+ */
+function restoreHistoryUnsafe(projectRoot: string, filename: string, entries: BundleHistoryEntry[]): void {
+  const wikiDir = getWikiDir(projectRoot);
+  const local = readHistoryRows(wikiDir, filename);
+  const page = readPage(projectRoot, filename);
+  // A newer version than the current one would take a number the next write stores the current version under, so it is not taken.
+  const current = page === null ? Number.POSITIVE_INFINITY : (page.frontmatter.revision ?? revisionAfterRows(local));
+  const held = new Set(local.map((row) => row.revision));
+  const fresh = local.length === 0;
+  const incoming = entries.filter((entry) => !held.has(entry.revision) && entry.revision < current && (entry.text !== undefined || fresh));
+  if (incoming.length === 0) return;
+  const dir = historyDirFor(wikiDir, filename);
+  mkdirSync(dir, { recursive: true });
+  const rows: HistoryRow[] = [...local];
+  for (const entry of incoming) {
+    const row: HistoryRow = historyRowOf(entry);
+    if (entry.text !== undefined) {
+      const text = versionTextOf(filename, entry.text);
+      atomicWriteFileSync(join(dir, `${entry.revision}.md`), text);
+      row.sha256 = sha256Hex(text);
+    }
+    rows.push(row);
+  }
+  rows.sort((a, b) => a.revision - b.revision);
+  atomicWriteFileSync(join(dir, HISTORY_INDEX), `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
 }
 
 /** What an import did to one element. */
@@ -382,10 +462,13 @@ function importWikiElements(
 ): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
   const toWrite: WikiPage[] = [];
+  // The stored versions each page takes in. They are written under the same lock as the pages; a page kept whole takes none.
+  const histories: Array<{ filename: string; entries: BundleHistoryEntry[] }> = [];
   for (const element of elements) {
     const key = keyOf(element);
     const frontmatter = element.meta.frontmatter as WikiPageFrontmatter;
     const filename = `${element.id}.md`;
+    const history = historyOfPage(element);
     const live = readPage(projectRoot, filename);
     // A page that exists but cannot be read is not replaced, and it is not journalled as created by this import.
     if (live === null && pageFileExists(projectRoot, filename)) {
@@ -395,6 +478,7 @@ function importWikiElements(
     if (live === null) {
       outcome.set(key, 'created');
       toWrite.push({ filename, frontmatter: withLocalRecall(frontmatter, null), content: element.body });
+      if (history !== undefined) histories.push({ filename, entries: history });
       continue;
     }
     // A page whose masked form is the bundle's stays as it is. A page with a secret or a private block that the bundle changes is kept whole.
@@ -403,6 +487,7 @@ function importWikiElements(
     const sameFrontmatter = comparableFrontmatter(filename, masked) === comparableFrontmatter(filename, withLiveState(masked, withLocalRecall(frontmatter, masked)));
     if (sameBody && sameFrontmatter) {
       outcome.set(key, 'unchanged');
+      if (history !== undefined) histories.push({ filename, entries: history });
       continue;
     }
     if (holdsPrivate(live.content) || holdsPrivate(live.frontmatter)) {
@@ -416,11 +501,14 @@ function importWikiElements(
       frontmatter: sameFrontmatter ? live.frontmatter : withLiveState(live.frontmatter, withLocalRecall(frontmatter, live.frontmatter)),
       content: element.body,
     });
+    if (history !== undefined) histories.push({ filename, entries: history });
   }
-  if (!dryRun && toWrite.length > 0) {
+  if (!dryRun && (toWrite.length > 0 || histories.length > 0)) {
     withWikiLock(projectRoot, () => {
+      // The history comes first: it is restored before the page is written, so the page's next version follows the restored ones.
+      for (const { filename, entries } of histories) restoreHistoryUnsafe(projectRoot, filename, entries);
       for (const page of toWrite) writePageUnsafe(projectRoot, page);
-      updateIndexUnsafe(projectRoot);
+      if (toWrite.length > 0) updateIndexUnsafe(projectRoot);
     });
   }
   return outcome;
@@ -671,6 +759,7 @@ export function unreadableReason(files: Map<string, string>): string | undefined
   try {
     const elements = elementsOf(files);
     for (const element of elements) if (element.kind === 'skill') skillSegmentsOf(element.meta.location);
+    for (const element of elements) if (element.kind === 'wiki') historyOfPage(element);
     const unframed = elements.find((element) => element.kind === 'wiki' && !element.meta.frontmatter);
     return unframed ? `wiki page ${unframed.id} has no frontmatter` : undefined;
   } catch (error) {

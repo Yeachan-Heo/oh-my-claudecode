@@ -22,6 +22,8 @@ import { pythonReplTool } from '../tools/python-repl/tool.js';
 import { stateTools } from '../tools/state-tools.js';
 import { notepadTools } from '../tools/notepad-tools.js';
 import { memoryTools } from '../tools/memory-tools.js';
+import { memoryEntryTool } from '../tools/memory-entry.js';
+import { memorySaveTool } from '../tools/memory-save.js';
 import { traceTools } from '../tools/trace-tools.js';
 import { sharedMemoryTools } from '../tools/shared-memory-tools.js';
 import { deepinitManifestTool } from '../tools/deepinit-manifest.js';
@@ -98,6 +100,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...tagCategory(stateTools as unknown as ToolDef[], TOOL_CATEGORIES.STATE),
     ...tagCategory(notepadTools as unknown as ToolDef[], TOOL_CATEGORIES.NOTEPAD),
     ...tagCategory(memoryTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY),
+    // Opt-in: memory_save and memory_entry are registered only when OMC_MEMORY=1 is set when the server starts.
+    ...(memorySwitch('memory', env)
+      ? tagCategory([memorySaveTool, memoryEntryTool] as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY)
+      : []),
     // Opt-in: the memory conflict tool is registered only when OMC_MEMORY_GUARD=1 is set when the server starts.
     ...(env.OMC_MEMORY_GUARD === '1'
       ? tagCategory(memoryGuardTools as unknown as ToolDef[], TOOL_CATEGORIES.MEMORY)

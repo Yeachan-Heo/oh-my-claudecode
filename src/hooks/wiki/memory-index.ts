@@ -1,7 +1,8 @@
 /**
  * Memory index: a derived SQLite FTS5 database per project over wiki
- * pages, project memory notes and directives, and the notepad. With
- * OMC_EMBED_URL set, it also keeps one vector per text. An off-record session (docs/JEV.md) uses keyword search only:
+ * pages, project memory notes and directives, the notepad and, under OMC_MEMORY=1, the Claude Code notes. A trigram table
+ * holds the same text for inflections and typos. Hits are admitted and ordered by memory-rank.ts; with OMC_EMBED_URL set,
+ * vectors only order them. An off-record session (docs/JEV.md) uses keyword search only:
  * it sends no text to the embedding provider.
  *
  * The index is read only when the index switch is on (memorySwitch('index'): OMC_MEMORY_INDEX=1, or OMC_MEMORY=1 with it unset).
@@ -18,6 +19,7 @@ import { basename, dirname, join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { legacyProjectMemoryPath, resolveMemoryLocation } from '../../lib/memory-location.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
 import { getLegacyOmcDir } from '../../utils/paths.js';
 import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../lib/fts-store.js';
 import {
@@ -31,14 +33,18 @@ import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { getNotepadPath } from '../notepad/index.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { getMemoryPath, loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
+import { listEntries } from '../../features/memory/entries.js';
+import { readNativeMemoryEntries } from '../../features/memory/native-source.js';
 import { historyEnabled } from './history.js';
+import { type MemoryRankCandidate, type MemoryRankKind, type MemoryRankReason, rankMemory } from './memory-rank.js';
+import { insertTrigrams, searchTrigrams, type TrigramDoc } from './memory-trigram.js';
 import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import type { WikiPage } from './types.js';
 
 /** Bump when the table layout or the search tokens change; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 9;
+export const MEMORY_INDEX_SCHEMA_VERSION = 10;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -47,11 +53,8 @@ export const MEMORY_INDEX_SCHEMA_VERSION = 9;
  */
 const BM25_WEIGHTS = '8.0, 6.0, 4.0, 1.0';
 
-/** Candidates read from FTS and vectors before tags, category and the final limit are applied. */
+/** Documents read from the word and trigram indexes before memory-rank.ts admits and orders them. */
 const CANDIDATE_MINIMUM = 50;
-
-/** Reciprocal-rank fusion constant between the BM25 and the vector rankings. */
-const RRF_K = 60;
 
 /** Texts per embedding request while the index is built. */
 const EMBED_BATCH = 32;
@@ -68,13 +71,6 @@ const PREVIEW_BEFORE = 200;
 /** Citation snippet length from the hit. */
 const SNIPPET_CHARS = 480;
 
-/**
- * Freshness halves every 90 days. The origin weights below and this half-life follow the
- * veracity and tier table in oh-my-pi docs/mnemosyne-memory-backend.md (MIT); values only.
- */
-const FRESHNESS_HALF_LIFE_DAYS = 90;
-const DAY_MS = 86_400_000;
-
 /** MMR trade-off: 1 is pure relevance, 0 is pure diversity. */
 const MMR_LAMBDA = 0.7;
 
@@ -87,7 +83,8 @@ const DEFAULT_ORIGIN_WEIGHTS: Record<MemoryOrigin, number> = {
   tool: 0.5,
 };
 
-export type MemoryKind = 'wiki' | 'note' | 'directive' | 'notepad';
+/** `native`: a note of the Claude Code memory, indexed only under OMC_MEMORY=1. */
+export type MemoryKind = 'wiki' | 'note' | 'directive' | 'notepad' | 'native';
 export type MemoryMatchMode = 'any' | 'all' | 'phrase';
 export type MemoryOrigin = 'stated' | 'unknown' | 'inferred' | 'imported' | 'tool';
 /** `project` is this repository's memory; `global` is the read-only library shared by all projects. */
@@ -138,7 +135,10 @@ export interface MemoryCitation {
 
 export interface MemoryWikiMatch {
   doc: MemoryDoc;
+  /** Order score: the memory-rank.ts score, with the origin weight and the utility factor. */
   score: number;
+  /** The query words and trigram fragments that admitted the document, from memory-rank.ts. */
+  reasons: MemoryRankReason;
   preview: MemoryPreview;
   citation: MemoryCitation;
 }
@@ -167,7 +167,7 @@ export interface MemoryWikiOptions {
    * no remote embedding endpoint is called; a literal loopback endpoint still is.
    */
   egress?: MemoryEgress;
-  /** The clock of the search, in epoch milliseconds: freshness and directive expiry are read at this time. Default: now. */
+  /** The clock of the search, in epoch milliseconds: the age of notes and the expiry of directives are read at this time. Default: now. */
   now?: number;
   limit: number;
   /**
@@ -536,7 +536,56 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
 export async function collectMemoryDocs(root: string): Promise<MemoryDoc[]> {
   const wikiDir = getWikiDir(root);
   const wiki = readAllPages(root).filter(isActivePage).map(page => wikiDoc(wikiDir, page, 'project'));
-  return [...wiki, ...globalWikiDocs(), ...(await projectMemoryDocs(root)), ...notepadDoc(root)];
+  return [...wiki, ...globalWikiDocs(), ...(await projectMemoryDocs(root)), ...notepadDoc(root), ...nativeMemoryDocs(root)];
+}
+
+/**
+ * The Claude Code notes of the project as index documents. None unless OMC_MEMORY=1. A note that an active entry replaced is left out
+ * while its text is the one the entry names, so a change to the note brings it back.
+ */
+export function nativeMemoryDocs(root: string): MemoryDoc[] {
+  if (!memorySwitch('memory', process.env)) return [];
+  const dir = nativeMemoryDir(root, process.env);
+  if (dir === null) return [];
+  const replaced = replacedNoteKeys(root);
+  return readNativeMemoryEntries(root).flatMap((note): MemoryDoc[] => {
+    const path = join(dir, note.id);
+    const sha256 = sha256Hex(note.body);
+    if (replaced.has(noteKey(path, sha256))) return [];
+    // The line numbers of a note count from its body: readNativeMemoryEntries does not return the frontmatter's lines.
+    const doc: MemoryDoc = {
+      key: `native:${note.id}`,
+      id: `native:${note.id}`,
+      kind: 'native',
+      scope: 'project',
+      title: note.title,
+      aliases: [],
+      tags: [],
+      content: note.body,
+      category: null,
+      confidence: null,
+      origin: 'inferred',
+      sha256,
+      path,
+      lineStart: 1,
+      lineEnd: null,
+      updatedAt: Date.parse(`${note.date}T00:00:00Z`),
+      expiresAt: null,
+    };
+    return [doc];
+  });
+}
+
+/** Keys of the Claude Code notes that an active entry replaced, as path and sha256 of the note text the entry names. */
+function replacedNoteKeys(root: string): Set<string> {
+  return new Set(listEntries(root).flatMap((entry) => {
+    const note = entry.replacedNote;
+    return entry.lifecycle === 'active' && note !== undefined ? [noteKey(note.path, note.sha256)] : [];
+  }));
+}
+
+function noteKey(path: string, sha256: string): string {
+  return `${path}\n${sha256}`;
 }
 
 /** The pages of the global library; none when the directory does not exist. */
@@ -582,13 +631,25 @@ function projectMemoryIsOwn(root: string): boolean {
   return readable === getMemoryPath(root) || readable === legacyProjectMemoryPath(root);
 }
 
-/** Files whose change makes the index stale: both wiki directories, the project memory and the notepad. */
+/** The Markdown files of the Claude Code memory folder of the project, which the index holds under OMC_MEMORY=1. */
+function nativeNoteFiles(root: string): string[] {
+  if (!memorySwitch('memory', process.env)) return [];
+  const dir = nativeMemoryDir(root, process.env);
+  if (dir === null || !existsSync(dir)) return [];
+  return readdirSync(dir).filter(name => name.endsWith('.md')).map(name => join(dir, name));
+}
+
+/**
+ * Files whose change makes the index stale: both wiki directories, the project memory, the notepad and, under OMC_MEMORY=1,
+ * the Claude Code notes.
+ */
 function sourceFiles(root: string): string[] {
   return [
     ...pageFilesIn(getWikiDir(root)),
     ...pageFilesIn(globalWikiDir()),
     ...(projectMemoryIsOwn(root) ? [readableMemoryPath(root)] : []),
     getNotepadPath(root),
+    ...nativeNoteFiles(root),
   ].filter(file => existsSync(file));
 }
 
@@ -619,12 +680,6 @@ export function originWeight(origin: MemoryOrigin): number {
   if (Number.isFinite(value) && value >= 0) return value;
   warnOnce(`weight:${origin}`, `[omc] ignoring OMC_MEMORY_WEIGHT_${origin.toUpperCase()}: not a number >= 0`);
   return DEFAULT_ORIGIN_WEIGHTS[origin];
-}
-
-/** Freshness in (0, 1]: 1 when updated now, 0.5 after one half-life. */
-export function freshness(updatedAt: number, now: number): number {
-  const ageDays = Math.max(0, now - updatedAt) / DAY_MS;
-  return 0.5 ** (ageDays / FRESHNESS_HALF_LIFE_DAYS);
 }
 
 /** Similarity of two token sets by the Jaccard index. */
@@ -972,10 +1027,12 @@ async function buildIndex(
     try {
       const db = store.db;
       db.exec(reusable
-        ? 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts;'
-        : 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors; DROP TABLE IF EXISTS rejected;');
+        ? 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS memory_trigram;'
+        : 'DROP TABLE IF EXISTS documents; DROP TABLE IF EXISTS memory_fts; DROP TABLE IF EXISTS memory_trigram; DROP TABLE IF EXISTS meta; DROP TABLE IF EXISTS vectors; DROP TABLE IF EXISTS rejected;');
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
+      // The trigram rows are appended, so they go in the one transaction that makes them; an engine without the tokenizer writes none.
+      db.transaction(() => insertTrigrams(db, docs.map(trigramDocOf)))();
       db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
       if (!localOnly) await fillVectors(db, egress, signal);
       setMeta(db, 'fingerprint', fingerprint);
@@ -1098,9 +1155,11 @@ function docFromRow(row: DocumentRow): MemoryDoc {
   };
 }
 
+/** A document that memory-rank.ts admitted: its order score from that module, its reasons and its vector. */
 interface RankCandidate {
   doc: MemoryDoc;
-  relevance: number;
+  rank: number;
+  reasons: MemoryRankReason;
   tokens: Set<string>;
   vector?: Float32Array;
 }
@@ -1112,7 +1171,7 @@ function pairSimilarity(a: RankCandidate, b: RankCandidate): number {
 }
 
 /**
- * Order candidates by relevance x freshness x origin weight. With MMR on, the
+ * Order the admitted candidates by rank x origin weight x utility factor. With MMR on, the
  * next pick maximises lambda x score - (1 - lambda) x the largest similarity
  * to the picks so far, so a near-copy of a picked page yields to a different one.
  */
@@ -1120,7 +1179,6 @@ export function rankMatches(
   candidates: RankCandidate[],
   options: {
     limit: number;
-    now: number;
     mmr: boolean;
     tokens: readonly string[];
     mask?: (text: string) => string;
@@ -1128,11 +1186,9 @@ export function rankMatches(
     factorOf?: (doc: MemoryDoc) => number;
   },
 ): MemoryWikiMatch[] {
-  const maxRelevance = candidates.reduce((max, c) => Math.max(max, c.relevance), 0);
   const scored = candidates.map(c => ({
     ...c,
-    score: (maxRelevance > 0 ? c.relevance / maxRelevance : 0)
-      * freshness(c.doc.updatedAt, options.now)
+    score: c.rank
       * originWeight(c.doc.origin)
       * (options.factorOf?.(c.doc) ?? 1),
   }));
@@ -1161,6 +1217,7 @@ export function rankMatches(
     return {
       doc: c.doc,
       score: Math.round(c.score * 1000) / 1000,
+      reasons: c.reasons,
       preview: previewOf(text, hit, c.doc.content.length),
       citation: citationOf(c.doc, text, hit),
     };
@@ -1311,6 +1368,74 @@ function vectorsFor(
   return result;
 }
 
+/** UTC day, YYYY-MM-DD, of an epoch time: the day memory-rank.ts compares. */
+function utcDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+/** The memory-rank.ts kind of each document kind. A Claude Code note is a `claude` entry there. */
+const RANK_KIND: Record<MemoryKind, MemoryRankKind> = {
+  wiki: 'wiki',
+  note: 'note',
+  directive: 'directive',
+  notepad: 'notepad',
+  native: 'claude',
+};
+
+/** The memory-rank.ts candidate of a document. Its project is this root; the global library has none. */
+function rankCandidateOf(doc: MemoryDoc, project: string, meaning: number | undefined): MemoryRankCandidate {
+  return {
+    id: doc.id,
+    project: doc.scope === 'global' ? null : project,
+    scope: doc.scope === 'global' ? 'global' : 'project',
+    kind: RANK_KIND[doc.kind],
+    title: doc.title,
+    aliases: doc.aliases,
+    tags: doc.tags,
+    body: doc.content,
+    created: utcDay(doc.updatedAt),
+    ...(meaning === undefined ? {} : { meaning }),
+  };
+}
+
+/** The text the trigram table holds for a document: its fields, one per line. */
+function trigramDocOf(doc: MemoryDoc): TrigramDoc {
+  return { key: doc.key, text: [doc.title, doc.aliases.join(' '), doc.tags.join(' '), doc.content].join('\n') };
+}
+
+/**
+ * The documents that may match a query, before memory-rank.ts admits them: the word index's hits and, in the any-word mode, the
+ * trigram table's hits for inflections and typos. Both take the filter. Without a trigram table only the word index answers.
+ */
+function poolOf(
+  db: FtsDatabase['db'],
+  query: { text: string; match: string | null; mode: MemoryMatchMode },
+  where: { sql: string; params: unknown[] },
+  limit: number,
+): DocumentRow[] {
+  const byKey = new Map<string, DocumentRow>();
+  if (query.match !== null) {
+    const rows = db.prepare(`
+      SELECT d.*, -bm25(memory_fts, ${BM25_WEIGHTS}) AS relevance
+      FROM memory_fts JOIN documents d ON d.key = memory_fts.doc_key
+      WHERE memory_fts MATCH ? AND ${where.sql}
+      ORDER BY relevance DESC
+      LIMIT ?
+    `).all(query.match, ...where.params, limit) as DocumentRow[];
+    for (const row of rows) byKey.set(row.key, row);
+  }
+  if (query.mode === 'any') {
+    const found = searchTrigrams(db, query.text, { match: 'any' }, limit);
+    const keys = found.supported ? found.hits.map(hit => hit.key).filter(key => !byKey.has(key)) : [];
+    if (keys.length > 0) {
+      const rows = db.prepare(`SELECT d.* FROM documents d WHERE d.key IN (${keys.map(() => '?').join(', ')}) AND ${where.sql}`)
+        .all(...keys, ...where.params) as DocumentRow[];
+      for (const row of rows) byKey.set(row.key, row);
+    }
+  }
+  return [...byKey.values()];
+}
+
 /** The result of a search over nothing: no index, or no memory location to index. */
 function emptySearch(): MemoryWikiSearch {
   return { matches: [], vectorPaused: false, searched: 0 };
@@ -1320,7 +1445,7 @@ function emptySearch(): MemoryWikiSearch {
  * Search wiki pages through the index. Returns null when the index cannot be
  * used (no SQLite engine with FTS5); the caller then keeps the
  * keyword search, and the one-line warning is printed once per process.
- * With OMC_EMBED_URL set, BM25 and cosine rankings are fused by reciprocal rank.
+ * The hits are the documents memory-rank.ts admits for the query; with OMC_EMBED_URL set, the cosine of the vectors orders them.
  */
 export async function searchMemoryWiki(
   root: string,
@@ -1364,47 +1489,24 @@ export async function searchMemoryWiki(
     const where = filterSql(filter);
     const searched = store.db.prepare(`SELECT COUNT(*) AS n FROM documents d WHERE ${where.sql}`)
       .get(...where.params) as { n: number };
-    const rows = match === null ? [] : store.db.prepare(`
-      SELECT d.*, -bm25(memory_fts, ${BM25_WEIGHTS}) AS relevance
-      FROM memory_fts JOIN documents d ON d.key = memory_fts.doc_key
-      WHERE memory_fts MATCH ? AND ${where.sql}
-      ORDER BY relevance DESC
-      LIMIT ?
-    `).all(match, ...where.params, poolSize) as Array<DocumentRow & { relevance: number }>;
-
+    const pool = poolOf(store.db, { text: queryText, match, mode: options.mode ?? 'any' }, where, poolSize);
     const vectors = query.vector && query.model
       ? vectorsFor(store.db, query.model, query.vector, filter)
       : null;
-    const relevanceByKey = new Map<string, { doc: MemoryDoc; relevance: number }>();
-    if (vectors === null) {
-      for (const row of rows) relevanceByKey.set(row.key, { doc: docFromRow(row), relevance: row.relevance });
-    } else {
-      const bm25Rank = new Map(rows.map((row, index) => [row.key, index + 1]));
-      const vectorRank = new Map(
-        [...vectors.entries()]
-          .sort((a, b) => b[1].cos - a[1].cos)
-          .slice(0, poolSize)
-          .map(([key], index) => [key, index + 1]),
-      );
-      const docs = new Map(rows.map(row => [row.key, docFromRow(row)]));
-      for (const key of new Set([...bm25Rank.keys(), ...vectorRank.keys()])) {
-        const relevance = (bm25Rank.has(key) ? 1 / (RRF_K + (bm25Rank.get(key) ?? 0)) : 0)
-          + (vectorRank.has(key) ? 1 / (RRF_K + (vectorRank.get(key) ?? 0)) : 0);
-        let doc = docs.get(key);
-        if (!doc) {
-          const row = store.db.prepare('SELECT * FROM documents WHERE key = ?').get(key) as DocumentRow | undefined;
-          if (!row) continue;
-          doc = docFromRow(row);
-        }
-        relevanceByKey.set(key, { doc, relevance });
-      }
-    }
-
+    const docs = pool.map(docFromRow);
+    const hits = rankMemory(
+      { text: queryText, project: root, today: utcDay(now) },
+      docs.map(doc => rankCandidateOf(doc, root, vectors?.get(doc.key)?.cos)),
+    );
+    const docById = new Map(docs.map(doc => [doc.id, doc]));
     const candidates: RankCandidate[] = [];
-    for (const { doc, relevance } of relevanceByKey.values()) {
+    for (const hit of hits) {
+      const doc = docById.get(hit.candidate.id);
+      if (!doc) continue;
       candidates.push({
         doc,
-        relevance,
+        rank: hit.score,
+        reasons: hit.reason,
         tokens: new Set(tokensOf(`${doc.title} ${doc.content}`)),
         vector: vectors?.get(doc.key)?.vector,
       });
@@ -1412,7 +1514,6 @@ export async function searchMemoryWiki(
     const effects = utilityEnabled() ? utilityEffects(resolveMemoryUtilityRoot(root)) : null;
     const matches = rankMatches(candidates, {
       limit: options.limit,
-      now,
       mmr: process.env.OMC_MEMORY_MMR !== '0',
       tokens: queryTokens,
       mask: options.mask,

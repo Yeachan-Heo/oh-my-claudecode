@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'module';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
+import { memorySwitch } from './lib/memory-switch.cjs';
 import { dispatchNotificationAndHandOver } from './lib/notify-background.mjs';
 import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
 import { downscaledReadInput, downscaledSourceStateName, isDownscaleCandidate, rememberDownscaledSource } from './lib/png-resize.mjs';
@@ -4804,6 +4805,11 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
 const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'generate_music', 'remote_task', 'github_publish', 'gitlab_write', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel']);
+// The memory write tools an off-record session refuses while OMC_MEMORY=1 (memorySwitch('memory')). These write on every call.
+// The list mirrors MEMORY_WRITE_TOOL_NAMES in src/tools/http-invoke.ts.
+const MEMORY_WRITE_TOOLS = new Set(['memory_feedback', 'project_memory_write', 'project_memory_add_directive', 'project_memory_remove_directive', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'wiki_ingest', 'wiki_add', 'wiki_delete', 'wiki_lifecycle']);
+// The tools that also read: a call writes when its action is one of the listed ones. Tools whose write depends on another argument are in isMemoryWriteCall.
+const MEMORY_WRITE_ACTIONS = new Map([['memory_entry', ['edit', 'withdraw', 'undo', 'link', 'unlink']], ['memory_conflicts', ['resolve']], ['memory_blacklist', ['add', 'remove']], ['wiki_claim', ['add', 'annotate', 'correct', 'withdraw']]]);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -4814,15 +4820,35 @@ function endsOrReadsVoiceCall(input) {
   if (input?.action === 'get_status') return true;
   return input?.action === 'end_call' && input.text === undefined && input.task === undefined && input.pane === undefined;
 }
-// The refusal of an egress tool call in an off-record session. The session is the one of the hook input (data.session_id), never
+// Whether a call to a memory tool writes. memory_save previews with preview: true; wiki_evidence writes on attach and on reconcile
+// with dryRun false (its default is a report); wiki_graph writes on export, wiki_merge on apply, wiki_relation_audit with verdicts and
+// wiki_lint with writeReports. Everything else reads.
+function isMemoryWriteCall(tool, toolInput) {
+  const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
+  if (MEMORY_WRITE_TOOLS.has(tool)) return true;
+  if (MEMORY_WRITE_ACTIONS.has(tool)) return MEMORY_WRITE_ACTIONS.get(tool).includes(input.action);
+  switch (tool) {
+    case 'memory_save': return input.preview !== true;
+    case 'wiki_evidence': return input.action === 'attach' || (input.action === 'reconcile' && input.dryRun === false);
+    case 'wiki_graph': return input.op === 'export';
+    case 'wiki_merge': return input.op === 'apply';
+    case 'wiki_relation_audit': return Array.isArray(input.verdicts);
+    case 'wiki_lint': return input.writeReports === true;
+    default: return false;
+  }
+}
+// The refusal of an egress tool call, or of a memory write, in an off-record session. The session is the one of the hook input (data.session_id), never
 // CLAUDE_CODE_SESSION_ID: an MCP server keeps the id it had at its start. Undefined when the call may go on.
 function offRecordEgressRefusal(data) {
   const tool = offRecordEgressToolName(data?.tool_name ?? data?.toolName);
-  if (!OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
-  if (tool === 'voice_call' && endsOrReadsVoiceCall(data?.tool_input ?? data?.toolInput)) return undefined;
+  const toolInput = data?.tool_input ?? data?.toolInput;
+  const memoryWrite = memorySwitch('memory') && isMemoryWriteCall(tool, toolInput);
+  if (!memoryWrite && !OFF_RECORD_EGRESS_TOOLS.has(tool) && !tool.startsWith('hindsight_')) return undefined;
+  if (tool === 'voice_call' && endsOrReadsVoiceCall(toolInput)) return undefined;
   const sessionId = typeof data?.session_id === 'string' ? data.session_id : typeof data?.sessionId === 'string' ? data.sessionId : '';
   // A marker that cannot be read counts as present, as in every other gate: the call is refused.
   if (!offRecordMarkedSync(sessionId)) return undefined;
+  if (memoryWrite) return `[OFF-RECORD] this session is off-record: ${tool} writes memory, so the call is refused. Send "omc: on-record" to write again.`;
   return `[OFF-RECORD] this session is off-record: ${tool} sends nothing out, so the call is refused.`;
 }
 // The PreToolUse output that refuses an egress call, or undefined when the call may go on.

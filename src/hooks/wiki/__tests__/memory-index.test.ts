@@ -26,6 +26,7 @@ import { collectMemoryDocs, foldText, memoryIndexPath, memoryVectorState, refres
 import { loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
+import { nativeMemoryDir } from '../../../../scripts/lib/native-memory-dir.mjs';
 
 const ENV_KEYS = [
   'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_STATE_DIR',
@@ -185,6 +186,143 @@ describe('memory index: FTS5 store, folding and switch', () => {
     } finally {
       db.close();
     }
+  });
+});
+
+describe('memory index: score and reasons, typos, empty answers, age and Claude Code notes', () => {
+  // A fixed clock for the searches, so that no result depends on the day the test runs.
+  const NOW = Date.parse('2026-12-31T12:00:00Z');
+  const NOTE_DAY = new Date('2026-12-01T12:00:00Z');
+  const OWN_KEYS = ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR'] as const;
+  const ownSaved: Record<string, string | undefined> = {};
+  let root: string;
+  let box: string;
+  let originalCwd: string;
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    for (const key of OWN_KEYS) ownSaved[key] = process.env[key];
+    box = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-index-e-')));
+    process.env.HOME = join(box, 'home');
+    process.env.USERPROFILE = join(box, 'home');
+    process.env.CLAUDE_CONFIG_DIR = join(box, 'claude');
+    process.env.OMC_HOME = join(box, 'omc-home');
+    process.env.OMC_MEMORY_INDEX = '1';
+    root = realpathSync.native(mkdtempSync(join(box, 'repo-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    for (const key of OWN_KEYS) {
+      if (ownSaved[key] === undefined) delete process.env[key];
+      else process.env[key] = ownSaved[key];
+    }
+    vi.restoreAllMocks();
+    rmSync(box, { recursive: true, force: true });
+  });
+
+  const page = (filename: string, title: string, text: string, day: string) => ({
+    filename,
+    frontmatter: {
+      title, tags: [], created: day, updated: day, sources: [], links: [],
+      category: 'reference' as const, confidence: 'medium' as const, schemaVersion: WIKI_SCHEMA_VERSION,
+    },
+    content: `\n# ${title}\n\n${text}\n`,
+  });
+
+  // A Claude Code note is written into its memory folder, dated in the past so that it is in force at NOW.
+  function writeNativeNote(name: string, text: string): void {
+    const dir = nativeMemoryDir(root) as string;
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, name);
+    writeFileSync(file, text);
+    utimesSync(file, NOTE_DAY, NOTE_DAY);
+  }
+
+  it('finds a page for a query with a typo, and reports the fragment that matched as its reason', async () => {
+    writePage(root, page('deploy-produkcja.md', 'Deploy produkcja', 'Krok wdrożenia na produkcję.', '2025-12-31'));
+
+    const match = (await searchMemoryWiki(root, 'deplyo', { kinds: ['wiki'], limit: 5, now: NOW }))?.matches[0];
+
+    expect(match?.doc.title).toBe('Deploy produkcja');
+    expect(match?.score).toBeGreaterThan(0);
+    expect(match?.reasons).toEqual({ words: [], fragments: ['deplyo'], meaning: null });
+  });
+
+  it('returns no match, and no page in the reply, for a query that no page shares a word or a fragment with', async () => {
+    writePage(root, page('deploy-produkcja.md', 'Deploy produkcja', 'Krok wdrożenia na produkcję.', '2025-12-31'));
+
+    const search = await searchMemoryWiki(root, 'zzqxw', { kinds: ['wiki'], limit: 5, now: NOW });
+    const reply = await wikiQueryIndexTool.handler({ query: 'zzqxw', workingDirectory: root });
+
+    expect(search).not.toBeNull();
+    expect(search?.matches).toEqual([]);
+    expect(reply.content[0].text).not.toMatch(/^### \d+\./m);
+  });
+
+  it('scores a decision the same a year later: a wiki page loses no score with age', async () => {
+    writePage(root, page('rollout-decision.md', 'Rollout decision', 'Rollout goes through the billing service on Fridays.', '2025-12-31'));
+    const scoreAt = async (now: number) =>
+      (await searchMemoryWiki(root, 'rollout', { kinds: ['wiki'], limit: 5, now }))?.matches[0]?.score;
+
+    const written = await scoreAt(Date.parse('2025-12-31T12:00:00Z'));
+    const year = await scoreAt(NOW);
+
+    expect(written).toBeGreaterThan(0);
+    expect(year).toBe(written);
+  });
+
+  it('lowers the score of a working note with age, so the same note scores less a year later', async () => {
+    await saveProjectMemory(root, {
+      version: '1.0.0',
+      lastScanned: NOW,
+      projectRoot: root,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [{ timestamp: Date.parse('2025-12-31T12:00:00Z'), source: 'manual', category: 'env', content: 'Rollout uses pnpm.' }],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+    const scoreAt = async (now: number) =>
+      (await searchMemoryWiki(root, 'rollout', { kinds: ['note'], limit: 5, now }))?.matches[0]?.score;
+
+    const written = await scoreAt(Date.parse('2025-12-31T12:00:00Z'));
+    const year = await scoreAt(NOW);
+
+    expect(written).toBeGreaterThan(0);
+    expect(year).toBeGreaterThan(0);
+    expect(year).toBeLessThan(written as number);
+  });
+
+  it('indexes a Claude Code note as the native kind only under OMC_MEMORY=1', async () => {
+    writeNativeNote('deploy-rule.md', '---\nname: "Deploy rule"\n---\n\nDeploy the API with blue green swaps.\n');
+    const native = async () => {
+      const search = await searchMemoryWiki(root, 'swaps', { kinds: ['native'], limit: 5, now: NOW });
+      expect(search).not.toBeNull();
+      return search?.matches.map((match) => ({ kind: match.doc.kind, title: match.doc.title })) ?? [];
+    };
+
+    expect(await native()).toEqual([]);
+
+    process.env.OMC_MEMORY = '1';
+
+    expect(await native()).toEqual([{ kind: 'native', title: 'Deploy rule' }]);
   });
 });
 

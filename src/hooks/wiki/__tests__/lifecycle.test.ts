@@ -1773,4 +1773,113 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'archive', 'southeast-university.md'))).toBe(true);
     });
   });
+
+  describe('edit', () => {
+    it('keeps the file name and the title, and stores the replaced text as a version', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+
+      const receipt = runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 1,
+        requestId: 'req-edit-1',
+        reason: 'typo in the TTL',
+      });
+
+      expect(listPages(tempDir)).toEqual(['decision.md']);
+      const page = readPage(tempDir, 'decision.md');
+      expect(page?.frontmatter).toMatchObject({ title: 'Cache TTL', revision: 2 });
+      expect(page?.frontmatter.lifecycle).toBeUndefined();
+      expect(page?.content).toContain('Use 60 seconds.');
+      expect(page?.content).not.toContain('Use 30 seconds.');
+      expect(receipt.effects).toEqual([
+        expect.objectContaining({ kind: 'write', filename: 'decision.md', revisionBefore: 1, revisionAfter: 2 }),
+      ]);
+      expect(readSnapshotBytes(path.join(tempDir, '.omc', 'wiki'), 'decision.md', 1)?.toString('utf-8')).toContain('Use 30 seconds.');
+    });
+
+    it('refuses an expected revision that is not the current one, and keeps the file', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      seed('decision.md', 'Cache TTL', 'Use 45 seconds.');
+      const before = sha256Hex(fs.readFileSync(wikiPath('decision.md')));
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 1,
+        requestId: 'req-edit-stale',
+        reason: 'typo in the TTL',
+      })).toThrow(/revision_mismatch/);
+
+      expect(sha256Hex(fs.readFileSync(wikiPath('decision.md')))).toBe(before);
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
+    });
+
+    it('undo writes back the text the edit replaced, under the same title', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 1,
+        requestId: 'req-edit-undo',
+        reason: 'typo in the TTL',
+      });
+
+      const receipt = runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-edit-undo',
+        requestId: 'req-undo-edit',
+        reason: 'wrong edit',
+      });
+
+      expect(receipt.action).toBe('undo');
+      const page = readPage(tempDir, 'decision.md');
+      expect(page?.content).toContain('Use 30 seconds.');
+      expect(page?.content).not.toContain('Use 60 seconds.');
+      expect(page?.frontmatter.title).toBe('Cache TTL');
+      expect(listPages(tempDir)).toEqual(['decision.md']);
+    });
+
+    it('repeats a request id with the same receipt and adds no version', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      const input = {
+        action: 'edit' as const,
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 1,
+        requestId: 'req-edit-repeat',
+        reason: 'typo in the TTL',
+      };
+
+      const first = runWikiLifecycle(tempDir, input);
+      const again = runWikiLifecycle(tempDir, input);
+
+      expect(again).toEqual(first);
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
+    });
+
+    it('refuses to edit a withdrawn page', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'withdraw',
+        page: 'decision.md',
+        expectedRevision: 1,
+        requestId: 'req-withdraw-before-edit',
+        reason: 'no longer true',
+      });
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 2,
+        requestId: 'req-edit-withdrawn',
+        reason: 'typo in the TTL',
+      })).toThrow(/not active/);
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
+    });
+  });
 });

@@ -1,0 +1,370 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { copyName } from '../../memory-bundle/import.js';
+import { sha256Hex } from '../../../hooks/wiki/history.js';
+import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
+import { type Claim, writeClaimUnsafe } from '../../../hooks/wiki/claims.js';
+import { withWikiLock } from '../../../hooks/wiki/storage.js';
+import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { approveEntry, isApproved } from '../approvals.js';
+import { createEntry, type EntryRecord, readEntry, replaceEntry, type ReplaceOptions } from '../entries.js';
+import { planPurge, PurgeError, purgeEntry } from '../purge.js';
+
+const ALPHA = 'ALPHA-MARK';
+const BETA = 'BETA-MARK';
+
+let base: string;
+let savedHome: string | undefined;
+let savedUserProfile: string | undefined;
+let savedOmcHome: string | undefined;
+let savedStateDir: string | undefined;
+let savedMemory: string | undefined;
+let savedHistory: string | undefined;
+let savedGuard: string | undefined;
+
+beforeEach(() => {
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'purge-')));
+  savedHome = process.env.HOME;
+  savedUserProfile = process.env.USERPROFILE;
+  savedOmcHome = process.env.OMC_HOME;
+  savedStateDir = process.env.OMC_STATE_DIR;
+  savedMemory = process.env.OMC_MEMORY;
+  savedHistory = process.env.OMC_WIKI_HISTORY;
+  savedGuard = process.env.OMC_MEMORY_GUARD;
+  process.env.HOME = join(base, 'home');
+  process.env.USERPROFILE = process.env.HOME;
+  process.env.OMC_HOME = join(base, 'omc-home');
+  mkdirSync(process.env.HOME, { recursive: true });
+  delete process.env.OMC_STATE_DIR;
+  // Memory entries run with the memory switch on, which also turns the wiki history on.
+  process.env.OMC_MEMORY = '1';
+  delete process.env.OMC_WIKI_HISTORY;
+  delete process.env.OMC_MEMORY_GUARD;
+  clearWorktreeCache();
+  // Only Date is faked: the tests name days in 2027 and do not depend on the real date.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(2027, 0, 15, 12));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  restoreEnv('HOME', savedHome);
+  restoreEnv('USERPROFILE', savedUserProfile);
+  restoreEnv('OMC_HOME', savedOmcHome);
+  restoreEnv('OMC_STATE_DIR', savedStateDir);
+  restoreEnv('OMC_MEMORY', savedMemory);
+  restoreEnv('OMC_WIKI_HISTORY', savedHistory);
+  restoreEnv('OMC_MEMORY_GUARD', savedGuard);
+  rmSync(base, { recursive: true, force: true });
+});
+
+function restoreEnv(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
+
+function project(name: string): string {
+  const dir = join(base, name);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function wikiOf(dir: string): string {
+  return join(dir, '.omc', 'wiki');
+}
+
+function stateOf(dir: string): string {
+  return join(dir, '.omc', 'state');
+}
+
+function writeText(path: string, text: string): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text);
+}
+
+function stem(id: string): string {
+  return id.slice(0, -'.md'.length);
+}
+
+function requireEntry(dir: string, id: string): EntryRecord {
+  const entry = readEntry(dir, id);
+  if (entry === null) throw new Error(`no entry ${id}`);
+  return entry;
+}
+
+/** What a replacement must still find: the revision and file bytes the entry had when it was read. */
+function optionsFor(entry: EntryRecord, requestId: string): ReplaceOptions {
+  return { expectedRevision: entry.revision, expectedSha256: entry.sha256, requestId };
+}
+
+/** Every file under a folder whose text holds the needle. */
+function filesContaining(dir: string, needle: string): string[] {
+  const found: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) found.push(...filesContaining(path, needle));
+    else if (entry.isFile() && readFileSync(path, 'utf8').includes(needle)) found.push(path);
+  }
+  return found;
+}
+
+function recallState(previews: Record<string, string>): string {
+  const injected = Object.fromEntries(
+    Object.entries(previews).map(([id, text]) => [id, { turn: 2, sha256: 'a'.repeat(64), preview: text }]),
+  );
+  return JSON.stringify({ turn: 2, injected, freeInjected: {}, pointed: {}, seen: {}, seenReady: false, judgeTimeouts: 0, judgeOffUntil: 0, hintTimes: [] });
+}
+
+/**
+ * An entry that was replaced by another: the old one keeps a version in the history, and both are in the log, the receipts
+ * and the conflict copies. The second entry holds ALPHA, the first holds BETA. The first entry is approved.
+ */
+function seed(name: string): { dir: string; first: string; second: string } {
+  const dir = project(name);
+  const created = createEntry(dir, { title: 'Cache TTL', body: `Cache TTL is 30 seconds. ${BETA}`, decidedOn: '2027-01-02' });
+  const replaced = replaceEntry(
+    dir,
+    created.id,
+    { title: 'Cache TTL v2', body: `Cache TTL is 60 seconds. ${ALPHA}`, decidedOn: '2027-01-03' },
+    optionsFor(requireEntry(dir, created.id), 'req-replace-ttl'),
+  );
+  const omc = join(dir, '.omc');
+  const conflicts = join(omc, 'state', 'memory-sync', 'conflicts');
+  const stamp = '2027-01-03T10-00-00-000Z';
+  writeText(join(conflicts, copyName(stamp, 'laptop', 'incoming', `wiki:${stem(created.id)}`)), `${BETA} conflict copy\n`);
+  writeText(join(conflicts, copyName(stamp, 'laptop', 'incoming', `wiki:${stem(replaced.id)}`)), `${ALPHA} conflict copy\n`);
+  writeText(
+    join(omc, 'state', 'sessions', 's1', 'memory-recall.json'),
+    recallState({ [`wiki:${stem(created.id)}`]: BETA, [`wiki:${stem(replaced.id)}`]: ALPHA }),
+  );
+  writeText(join(omc, 'state', 'memory-recall.json'), recallState({ [`wiki:${stem(replaced.id)}`]: ALPHA }));
+  const queue = join(omc, 'state', 'memory-publish', 'queue');
+  writeText(join(queue, '1700000000000-aaaaaaaaaaaa.json'), queuedEntry(dir, created.id, `Cache TTL is 30 seconds. ${BETA}`));
+  writeText(join(queue, '1700000000001-bbbbbbbbbbbb.json'), queuedEntry(dir, replaced.id, `Cache TTL is 60 seconds. ${ALPHA}`));
+  for (const suffix of ['', '-wal', '-shm']) writeText(join(omc, 'state', 'index', `memory.db${suffix}`), `${ALPHA} index\n`);
+  approveEntry(dir, created.id, sha256Hex(readFileSync(join(wikiOf(dir), created.id))));
+  return { dir, first: created.id, second: replaced.id };
+}
+
+/** A publish queue file: a page body waiting for a sink, as enqueuePublish writes it. */
+function queuedEntry(dir: string, key: string, body: string): string {
+  return JSON.stringify({ project: dir, key, kind: 'wiki', title: key, body, tags: [], sources: [], created: '2027-01-02T00:00:00.000Z', cwd: dir, sinks: ['gbrain'] });
+}
+
+function claimOf(id: string, subject: string, text: string): Claim {
+  return {
+    text,
+    frontmatter: {
+      format: 1,
+      id,
+      revision: 1,
+      lifecycle: 'active',
+      subject,
+      claim_kind: 'fact',
+      assertion_origin: 'source',
+      evidence: [],
+      recorded_at: '2027-01-02T00:00:00.000Z',
+      updated_at: '2027-01-02T00:00:00.000Z',
+    },
+  };
+}
+
+function writeClaim(dir: string, claim: Claim): void {
+  withWikiLock(dir, () => writeClaimUnsafe(dir, claim));
+}
+
+function writeReceipt(dir: string, requestId: string, request: Record<string, unknown>, claimIds: string[]): void {
+  writeText(
+    join(wikiOf(dir), '.receipts', `${requestId}.json`),
+    JSON.stringify({ requestId, action: 'add', request: { requestId, ...request }, recordedAt: '2027-01-02T00:00:00.000Z', claimIds }, null, 2),
+  );
+}
+
+describe('purge of a memory entry', () => {
+  it('plans every place that keeps the entry text, in the order the purge runs them', () => {
+    const { dir, first } = seed('plan');
+
+    expect(planPurge(dir, first).items.map(item => item.kind)).toEqual([
+      'receipt',
+      'recall',
+      'conflict',
+      'publish',
+      'log',
+      'page',
+      'history',
+      'index-db',
+      'index-db',
+      'index-db',
+      'approval',
+    ]);
+  });
+
+  it('removes the entry from every store, so no file under the memory keeps its text', () => {
+    const { dir, second } = seed('marker');
+    expect(filesContaining(base, ALPHA).length).toBeGreaterThan(0);
+
+    const result = purgeEntry(planPurge(dir, second));
+
+    expect(result.remaining).toEqual([]);
+    expect(filesContaining(base, ALPHA)).toEqual([]);
+    expect(existsSync(join(wikiOf(dir), second))).toBe(false);
+  });
+
+  it('leaves the other entries, their versions and their log lines in place', () => {
+    const { dir, first, second } = seed('others');
+    const other = createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' });
+    const secondPage = readFileSync(join(wikiOf(dir), second));
+
+    purgeEntry(planPurge(dir, first));
+
+    expect(readFileSync(join(wikiOf(dir), second))).toEqual(secondPage);
+    expect(requireEntry(dir, other.id).title).toBe('Session cache');
+    const index = readFileSync(join(wikiOf(dir), 'index.md'), 'utf8');
+    expect(index).toContain(`](${second})`);
+    expect(index).toContain(`](${other.id})`);
+    expect(index).not.toContain(`](${first})`);
+    const log = readFileSync(join(wikiOf(dir), 'log.md'), 'utf8');
+    expect(log).toContain(`**Pages:** ${second}`);
+    expect(log).toContain(`**Pages:** ${other.id}`);
+    expect(log).not.toContain(first);
+    expect(readdirSync(join(stateOf(dir), 'memory-sync', 'conflicts'))).toHaveLength(1);
+    expect(readdirSync(join(stateOf(dir), 'memory-publish', 'queue'))).toEqual(['1700000000001-bbbbbbbbbbbb.json']);
+    expect(readFileSync(join(stateOf(dir), 'sessions', 's1', 'memory-recall.json'), 'utf8')).toContain(`"wiki:${stem(second)}"`);
+  });
+
+  it('removes the archived copy and the versions of a merged entry, and keeps the entry it was merged into', () => {
+    const dir = project('archive');
+    const kept = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' });
+    const merged = createEntry(dir, { title: 'Cache TTL copy', body: 'Cache TTL is 30 seconds too.', decidedOn: '2027-01-02' });
+    runWikiLifecycle(dir, { action: 'merge', page: kept.id, other: merged.id, requestId: 'req-merge-copy', reason: 'duplicate' });
+    const archived = join(wikiOf(dir), 'archive', merged.id);
+    expect(existsSync(archived)).toBe(true);
+
+    const plan = planPurge(dir, merged.id);
+    expect(plan.items.map(item => item.kind)).toEqual(expect.arrayContaining(['receipt', 'archive', 'history']));
+    purgeEntry(plan);
+
+    expect(existsSync(archived)).toBe(false);
+    expect(existsSync(join(wikiOf(dir), '.history', stem(merged.id)))).toBe(false);
+    expect(requireEntry(dir, kept.id).title).toBe('Cache TTL');
+    expect(planPurge(dir, merged.id).items).toEqual([]);
+  });
+
+  it('removes the claims whose subject is the entry, with their receipts and their recall keys', () => {
+    const dir = project('claims');
+    const cache = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' });
+    const session = createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' });
+    writeClaim(dir, claimOf('claim-cache-a', cache.id, 'Cache TTL is 30 seconds.'));
+    writeClaim(dir, claimOf('claim-session-b', session.id, 'Session cache keeps 5 minutes.'));
+    writeReceipt(dir, 'req-claim-a', { action: 'add', subject: cache.id, text: 'Cache TTL is 30 seconds.' }, ['claim-cache-a']);
+    writeReceipt(dir, 'req-claim-b', { action: 'add', subject: session.id, text: 'Session cache keeps 5 minutes.' }, ['claim-session-b']);
+    const recall = join(stateOf(dir), 'sessions', 's1', 'memory-recall.json');
+    writeText(recall, recallState({ 'claim:claim-cache-a': 'Cache TTL is 30 seconds.' }));
+
+    const plan = planPurge(dir, cache.id);
+    expect(plan.items.map(item => item.kind)).toEqual(['receipt', 'recall', 'log', 'page', 'index', 'claim']);
+    purgeEntry(plan);
+
+    expect(existsSync(join(wikiOf(dir), 'claims', 'claim-cache-a.md'))).toBe(false);
+    expect(existsSync(join(wikiOf(dir), 'claims', 'claim-session-b.md'))).toBe(true);
+    expect(existsSync(join(wikiOf(dir), '.receipts', 'req-claim-a.json'))).toBe(false);
+    expect(existsSync(join(wikiOf(dir), '.receipts', 'req-claim-b.json'))).toBe(true);
+    expect(readFileSync(recall, 'utf8')).not.toContain('claim-cache-a');
+  });
+
+  it('finishes an interrupted purge on the next plan and leaves nothing behind', () => {
+    const { dir, first, second } = seed('interrupted');
+    const plan = planPurge(dir, first);
+
+    // The first three items are the receipt, the recall state and the conflict copy; the run stops after them.
+    const partial = purgeEntry({ ...plan, items: plan.items.slice(0, 3) });
+
+    expect(partial.done).toEqual(plan.items.slice(0, 3));
+    expect(partial.remaining).toEqual(plan.items.slice(3));
+    expect(existsSync(join(wikiOf(dir), first))).toBe(true);
+
+    const resumed = purgeEntry({ ...plan, items: partial.remaining });
+
+    expect(resumed.done).toEqual(partial.remaining);
+    expect(resumed.remaining).toEqual([]);
+    expect(existsSync(join(wikiOf(dir), first))).toBe(false);
+    expect(requireEntry(dir, second).title).toBe('Cache TTL v2');
+  });
+
+  it('refuses a link where the entry file should be, and removes nothing', () => {
+    const dir = project('link');
+    createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' });
+    const outside = join(base, 'outside.md');
+    writeText(outside, 'outside text\n');
+    symlinkSync(outside, join(wikiOf(dir), 'ghost.md'));
+
+    expect(() => planPurge(dir, 'ghost.md')).toThrow(PurgeError);
+    expect(readFileSync(outside, 'utf8')).toBe('outside text\n');
+    expect(lstatSync(join(wikiOf(dir), 'ghost.md')).isSymbolicLink()).toBe(true);
+  });
+
+  it('refuses a history folder that is reached through a link outside the memory, and removes nothing', () => {
+    const dir = project('history-link');
+    const created = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' });
+    replaceEntry(
+      dir,
+      created.id,
+      { title: 'Cache TTL v2', body: 'Cache TTL is 60 seconds.', decidedOn: '2027-01-03' },
+      optionsFor(requireEntry(dir, created.id), 'req-history-link'),
+    );
+    const history = join(wikiOf(dir), '.history');
+    const moved = join(base, 'moved-history');
+    renameSync(history, moved);
+    symlinkSync(moved, history);
+
+    expect(() => planPurge(dir, created.id)).toThrow(PurgeError);
+    expect(existsSync(join(moved, stem(created.id), '1.md'))).toBe(true);
+  });
+
+  it('refuses an id that is not the file name of an entry', () => {
+    const dir = project('ids');
+
+    for (const id of ['../outside.md', 'index.md', 'log.md', 'LOG.md', 'sub/page.md', 'notes.txt']) {
+      expect(() => planPurge(dir, id)).toThrow(PurgeError);
+    }
+  });
+
+  it('plans nothing for an entry that does not exist, and changes nothing', () => {
+    const dir = project('unknown');
+    createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' });
+    const before = filesContaining(base, 'Session cache keeps 5 minutes.');
+
+    const plan = planPurge(dir, 'missing.md');
+
+    expect(plan.items).toEqual([]);
+    expect(purgeEntry(plan)).toEqual({ done: [], remaining: [] });
+    expect(filesContaining(base, 'Session cache keeps 5 minutes.')).toEqual(before);
+  });
+
+  it('removes the approval of the entry and keeps the approval of another entry', () => {
+    const { dir, first, second } = seed('approvals');
+    const secondSha = sha256Hex(readFileSync(join(wikiOf(dir), second)));
+    approveEntry(dir, second, secondSha);
+    const firstSha = sha256Hex(readFileSync(join(wikiOf(dir), first)));
+    expect(isApproved(dir, first, firstSha)).toBe(true);
+
+    purgeEntry(planPurge(dir, first));
+
+    expect(isApproved(dir, first, firstSha)).toBe(false);
+    expect(isApproved(dir, second, secondSha)).toBe(true);
+  });
+});

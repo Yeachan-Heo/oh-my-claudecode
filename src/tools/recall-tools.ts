@@ -6,7 +6,7 @@
  * or runs late is named in scope_errors and the other scopes still answer.
  * Registered only when OMC_RECALL_SEARCH=1 is set when the server starts: in the standalone registry (tool-registry.ts), in the
  * in-process server (omc-tools-server.ts) and in the public aggregate `allCustomTools` (index.ts).
- * With OMC_MEMORY_INDEX=1 the notepad, project-memory and wiki scopes are answered by the memory index.
+ * With OMC_MEMORY_INDEX=1 the notepad, project-memory and wiki scopes are answered by the memory index, whose hits are not counted again.
  */
 
 import { z } from 'zod';
@@ -18,6 +18,7 @@ import { queryWiki } from '../hooks/wiki/query.js';
 import {
   foldText,
   memoryIndexEnabled,
+  nativeMemoryDocs,
   searchMemoryWiki,
   tokensOf,
   type MemoryKind,
@@ -70,12 +71,12 @@ export interface RecallHit {
   text: string;
   /** The whole text the query words are counted in, when `text` is only an excerpt of it. Defaults to `text`. */
   countText?: string;
-  /** Set by a reader whose store decided the match (output index, session history): the hit is kept, with this score. */
+  /** Set by a reader whose store decided the match (memory index, output index, session history): the hit is kept, with this score. */
   storeScore?: number;
 }
 
 export interface RankedRecallHit extends RecallHit {
-  /** Share of the query words the hit contains: at least 0.5 for a keyword hit; for a store-matched hit, the literal share. */
+  /** Share of the query words the hit contains, at least 0.5 for a keyword hit; for a store-matched hit, the store's score. */
   score: number;
 }
 
@@ -185,11 +186,12 @@ async function memoryIndexHits(ctx: RecallContext, kinds: MemoryKind[], scope: R
     egress: memoryEgress(ctx.workingDirectory || process.cwd(), root),
   });
   if (!search) return null;
+  // The index admitted each hit by a query word or fragment and ordered it, so the reply keeps the hit as it is.
   return search.matches.map((match) => ({
     scope,
     ref: match.doc.id,
     text: `${match.doc.title}. ${match.preview.text}`,
-    countText: `${match.doc.title}\n${match.doc.content}`,
+    storeScore: match.score,
   }));
 }
 
@@ -221,13 +223,20 @@ const MEMORY_SCOPES: ReadonlySet<RecallScope> = new Set(['notepad', 'project-mem
 
 async function projectMemoryReader(ctx: RecallContext): Promise<RecallHit[]> {
   if (memoryIndexEnabled()) {
-    const hits = await memoryIndexHits(ctx, ['note', 'directive'], 'project-memory', ctx.memoryRoot);
+    const hits = await memoryIndexHits(ctx, ['note', 'directive', 'native'], 'project-memory', ctx.memoryRoot);
     if (hits) return hits;
   }
   // Without OMC_MEMORY=1 the stored memory is read from the project memory root of the project root, as before.
   const memory = await loadProjectMemory(memorySwitch('memory', process.env) ? ctx.memoryRoot : resolveProjectMemoryRoot(ctx.root));
-  if (!memory) return [];
-  return leafStrings(memory).map((leaf) => ({ scope: 'project-memory' as const, ref: leaf.ref, text: leaf.text }));
+  const stored = memory ? leafStrings(memory).map((leaf) => ({ scope: 'project-memory' as const, ref: leaf.ref, text: leaf.text })) : [];
+  // The Claude Code notes are read here too, for when the index does not answer; they are none without OMC_MEMORY=1.
+  const notes = nativeMemoryDocs(ctx.memoryRoot).map((doc) => ({
+    scope: 'project-memory' as const,
+    ref: doc.id,
+    text: `${doc.title}. ${doc.content}`,
+    countText: `${doc.title}\n${doc.content}`,
+  }));
+  return [...stored, ...notes];
 }
 
 async function wikiReader(ctx: RecallContext): Promise<RecallHit[]> {

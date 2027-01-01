@@ -1,0 +1,182 @@
+/**
+ * Copies of one entry in the snapshots of the project: what is listed, what is changed, and what is left alone.
+ */
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseBackup } from '../../backup/index.js';
+import { runMemoryBackup, snapshotName } from '../../memory-bundle/backup.js';
+import { writePage } from '../../../hooks/wiki/storage.js';
+import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
+import { PurgeError } from '../purge.js';
+import { listCopies, purgeCopies } from '../purge-copies.js';
+
+const HOUR = 60 * 60 * 1000;
+const T0 = Date.UTC(2026, 11, 18, 12, 0, 0);
+const at = (hours: number) => new Date(T0 + hours * HOUR);
+
+function wikiPage(filename: string, content: string) {
+  return {
+    filename,
+    frontmatter: {
+      title: filename, tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-01T00:00:00.000Z',
+      sources: [], links: [], category: 'reference' as const, confidence: 'high' as const, schemaVersion: 1,
+    },
+    content,
+  };
+}
+
+describe('omc memory copies of one entry', () => {
+  let base: string;
+  let project: string;
+  let outside: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-purge-copies-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    vi.stubEnv('OMC_HOME', join(base, 'omc-home'));
+    clearWorktreeCache();
+    project = realpathSync.native(mkdtempSync(join(base, 'project-')));
+    execFileSync('git', ['init', '-q', project], { stdio: 'ignore' });
+    outside = join(base, 'outside.ndjson');
+    writeFileSync(outside, 'OUTSIDE\n');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  const snapshotDir = () => join(getOmcRoot(project), 'backups', 'memory');
+  const snapshotPath = (name: string) => join(snapshotDir(), `${name}.ndjson`);
+  const filesOf = (path: string) => parseBackup(readFileSync(path, 'utf8')).files;
+  const textsOf = (path: string) => filesOf(path).map((file) => file.data.toString('utf8')).join('\n');
+
+  /** Two pages: alpha with a stored version, and beta, which the entry does not touch. */
+  function writeAlphaAndBeta(): void {
+    writePage(project, wikiPage('beta.md', 'BETA-BODY\n'));
+    writePage(project, wikiPage('alpha.md', 'ALPHA-BODY-0\n'));
+    writePage(project, wikiPage('alpha.md', 'ALPHA-BODY-1\n'));
+  }
+
+  it('lists the snapshots that hold the entry as removable, and changes none of them while listing', () => {
+    writePage(project, wikiPage('beta.md', 'BETA-BODY\n'));
+    const before = runMemoryBackup({ projectRoot: project, now: at(0) });
+    writePage(project, wikiPage('alpha.md', 'ALPHA-BODY-0\n'));
+    writePage(project, wikiPage('alpha.md', 'ALPHA-BODY-1\n'));
+    const holding = runMemoryBackup({ projectRoot: project, now: at(1) });
+    const bytes = readFileSync(snapshotPath(holding.name), 'utf8');
+
+    const list = listCopies(project, 'alpha.md');
+
+    expect(list.removable).toEqual([expect.objectContaining({ path: snapshotPath(holding.name), id: 'alpha.md' })]);
+    expect(list.removable.map((copy) => copy.path)).not.toContain(snapshotPath(before.name));
+    expect(readFileSync(snapshotPath(holding.name), 'utf8')).toBe(bytes);
+  });
+
+  it('lists the places OMC does not reach as out of reach, with their kinds', () => {
+    const list = listCopies(project, 'alpha.md');
+
+    expect(list.outOfReach.map((copy) => copy.kind)).toEqual(['claude-note', 'conversation', 'remote', 'commit']);
+    expect(list.removable).toEqual([]);
+  });
+
+  it('lists nothing when the project has no snapshots', () => {
+    expect(listCopies(project, 'alpha.md').removable).toEqual([]);
+  });
+
+  it('removes the text of the entry from the snapshots, keeps the other entries, the header and a snapshot without the entry', () => {
+    writePage(project, wikiPage('beta.md', 'BETA-BODY\n'));
+    const without = runMemoryBackup({ projectRoot: project, now: at(0) });
+    const withoutBytes = readFileSync(snapshotPath(without.name), 'utf8');
+    writeAlphaAndBeta();
+    const holding = runMemoryBackup({ projectRoot: project, now: at(1) });
+    const header = parseBackup(readFileSync(snapshotPath(holding.name), 'utf8')).header;
+
+    const list = listCopies(project, 'alpha.md');
+    const result = purgeCopies(list);
+
+    expect(result).toEqual({ done: list.removable, remaining: [] });
+    const paths = filesOf(snapshotPath(holding.name)).map((file) => file.path);
+    expect(paths).not.toContain('wiki/alpha.md');
+    expect(paths.filter((path) => path.startsWith('wiki/.history/alpha/'))).toEqual([]);
+    expect(paths).toContain('wiki/beta.md');
+    expect(textsOf(snapshotPath(holding.name))).not.toContain('ALPHA-BODY');
+    expect(textsOf(snapshotPath(holding.name))).toContain('BETA-BODY');
+    expect(parseBackup(readFileSync(snapshotPath(holding.name), 'utf8')).header).toEqual(header);
+    expect(readFileSync(snapshotPath(without.name), 'utf8')).toBe(withoutBytes);
+  });
+
+  it('removes the entry from the index and the log of the snapshot, not only from its page', () => {
+    writeAlphaAndBeta();
+    const holding = runMemoryBackup({ projectRoot: project, now: at(1) });
+    expect(textsOf(snapshotPath(holding.name))).toContain('](alpha.md)');
+
+    purgeCopies(listCopies(project, 'alpha.md'));
+
+    expect(textsOf(snapshotPath(holding.name))).not.toContain('](alpha.md)');
+    expect(textsOf(snapshotPath(holding.name))).toContain('](beta.md)');
+  });
+
+  it('refuses an id that is not the file name of an entry', () => {
+    expect(() => listCopies(project, '../alpha.md')).toThrow(PurgeError);
+    expect(() => listCopies(project, 'index.md')).toThrow(PurgeError);
+    expect(() => listCopies(project, 'alpha')).toThrow(PurgeError);
+  });
+
+  it('keeps a damaged snapshot byte for byte, lists it out of reach, and still cleans the readable one beside it', () => {
+    writeAlphaAndBeta();
+    const holding = runMemoryBackup({ projectRoot: project, now: at(1) });
+    const damaged = snapshotName(at(3));
+    mkdirSync(snapshotDir(), { recursive: true });
+    writeFileSync(snapshotPath(damaged), 'not a backup\n');
+
+    const list = listCopies(project, 'alpha.md');
+    expect(list.removable.map((copy) => copy.path)).toEqual([snapshotPath(holding.name)]);
+    expect(list.outOfReach).toContainEqual(
+      expect.objectContaining({ kind: 'damaged-snapshot', path: snapshotPath(damaged), reason: expect.any(String) }),
+    );
+
+    expect(purgeCopies(list)).toEqual({ done: list.removable, remaining: [] });
+    expect(readFileSync(snapshotPath(damaged), 'utf8')).toBe('not a backup\n');
+    expect(existsSync(snapshotPath(damaged))).toBe(true);
+    expect(textsOf(snapshotPath(holding.name))).not.toContain('ALPHA-BODY');
+    expect(textsOf(snapshotPath(holding.name))).toContain('BETA-BODY');
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a snapshot that is a link, and reads and changes nothing behind it', () => {
+    writeAlphaAndBeta();
+    const holding = runMemoryBackup({ projectRoot: project, now: at(1) });
+    unlinkSync(snapshotPath(holding.name));
+    symlinkSync(outside, snapshotPath(holding.name));
+
+    expect(() => listCopies(project, 'alpha.md')).toThrow(PurgeError);
+    expect(readFileSync(outside, 'utf8')).toBe('OUTSIDE\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('stops a purge at a link and reports the copies it changed and the rest', () => {
+    writeAlphaAndBeta();
+    const older = runMemoryBackup({ projectRoot: project, now: at(1) });
+    writePage(project, wikiPage('alpha.md', 'ALPHA-BODY-2\n'));
+    const newer = runMemoryBackup({ projectRoot: project, now: at(2) });
+    const list = listCopies(project, 'alpha.md');
+    expect(list.removable.map((copy) => copy.path)).toEqual([snapshotPath(newer.name), snapshotPath(older.name)]);
+    unlinkSync(snapshotPath(older.name));
+    symlinkSync(outside, snapshotPath(older.name));
+
+    const result = purgeCopies(list);
+
+    expect(result.done).toEqual([list.removable[0]]);
+    expect(result.remaining).toEqual([list.removable[1]]);
+    expect(result.error).toContain('refusing to follow a link');
+    expect(textsOf(snapshotPath(newer.name))).not.toContain('ALPHA-BODY');
+    expect(readFileSync(outside, 'utf8')).toBe('OUTSIDE\n');
+    expect(readdirSync(snapshotDir()).filter((name) => !name.endsWith('.ndjson'))).toEqual([]);
+  });
+});

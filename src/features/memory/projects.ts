@@ -22,7 +22,8 @@
  * Other stores key their records by projectStorageKey, which comes from the anchor and never from the identifier.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, type Stats } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
@@ -515,4 +516,71 @@ export function removeProject(id: string): boolean {
     registry.projects = registry.projects.filter((project) => project.id !== id);
     return registry.projects.length !== before;
   });
+}
+
+/** The project memory writes from a client go to, and the real path it was resolved to. `source` says what chose it. */
+export interface ClientProject {
+  /** Real path of the project root: the git top-level, or the directory itself outside git. Shown in the write preview. */
+  readonly root: string;
+  readonly id: string;
+  readonly name: string;
+  readonly source: 'env' | 'cwd';
+}
+
+export type ClientProjectResult =
+  | { readonly ok: true; readonly project: ClientProject }
+  | { readonly ok: false; readonly reason: string };
+
+/**
+ * The project that memory writes from this client belong to. When OMC_MEMORY_PROJECT is set, it names the project and must be an
+ * absolute path to an existing directory; when it is unset, the working directory decides. A refusal carries its reason. Only the
+ * environment and the working directory are read here, never memory content, so an entry cannot change the project.
+ */
+export function resolveClientProject(
+  env: Readonly<Record<string, string | undefined>>,
+  cwd: string,
+): ClientProjectResult {
+  const requested = env.OMC_MEMORY_PROJECT;
+  if (requested === undefined) return clientProjectAt(cwd, 'cwd');
+  if (requested === '') return refused('OMC_MEMORY_PROJECT is set but empty');
+  return clientProjectAt(requested, 'env');
+}
+
+function refused(reason: string): ClientProjectResult {
+  return { ok: false, reason };
+}
+
+// The reason a real path may not be a project, or null. The home directory and the filesystem root hold many unrelated files.
+function unusableRoot(root: string): string | null {
+  if (root === realPathOf(homedir())) return `the home directory is not a project: ${root}`;
+  if (dirname(root) === root) return `the filesystem root is not a project: ${root}`;
+  return null;
+}
+
+function statOrNull(path: string): Stats | null {
+  try {
+    return statSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function clientProjectAt(directory: string, source: ClientProject['source']): ClientProjectResult {
+  if (!isAbsolute(directory)) return refused(`project path must be absolute: ${directory}`);
+  const stats = statOrNull(directory);
+  if (stats === null) return refused(`project directory does not exist or cannot be read: ${directory}`);
+  if (!stats.isDirectory()) return refused(`project path is not a directory: ${directory}`);
+  const real = realPathOf(directory);
+  const early = real === null ? null : unusableRoot(real);
+  if (early !== null) return refused(early);
+  let project: ProjectDirectory;
+  try {
+    project = projectDirectory(directory);
+  } catch (error) {
+    if (error instanceof ProjectRegistryError) return refused(error.message);
+    throw error;
+  }
+  const reason = unusableRoot(project.root);
+  if (reason !== null) return refused(reason);
+  return { ok: true, project: { root: project.root, id: project.id, name: project.name, source } };
 }

@@ -11,7 +11,7 @@ import { encodeBackup, parseBackup } from '../../backup/format.js';
 import { listMemoryBackups, memoryBackupStatus, restoreMemoryBackup, runMemoryBackup, runMemoryBackupIfDue, snapshotName } from '../backup.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
-import { getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
 import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
 import { memoryOmcRoot } from '../../../../scripts/lib/memory-root.mjs';
 import { eventsDbPath, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
@@ -681,6 +681,69 @@ describe('omc memory backup of a linked worktree without OMC_MEMORY', () => {
     expect(() => memoryBackupStatus(project, env, new Date(T0 + HOUR))).toThrow('git cannot read its repository');
     await expect(restoreMemoryBackup({ projectRoot: project, name: before.name, now: new Date(T0 + HOUR) })).rejects.toThrow('git cannot read its repository');
     expect(snapshots()).toEqual(listed);
+  });
+});
+
+describe('omc memory backup of the history of the wiki pages under OMC_MEMORY=1', () => {
+  let project: string;
+
+  beforeEach(() => {
+    const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-backup-history-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    clearWorktreeCache();
+    project = tempDir('omc-backup-history-project-');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  const historyDir = () => join(getOmcRoot(project), 'wiki', '.history', 'alpha');
+  const filesOf = (path: string) => parseBackup(readFileSync(path, 'utf8')).files;
+
+  it('keeps the stored versions of each page in the snapshot', () => {
+    writePage(project, wikiPage('alpha.md', 'alpha v1\n'));
+    writePage(project, wikiPage('alpha.md', 'alpha v2\n'));
+
+    const snap = runMemoryBackup({ projectRoot: project, now: new Date(T0) });
+
+    const historyPaths = filesOf(snap.path).map((file) => file.path).filter((path) => path.startsWith('wiki/.history/alpha/'));
+    expect(historyPaths).toContain('wiki/.history/alpha/index.jsonl');
+    expect(historyPaths.length).toBeGreaterThan(1);
+  });
+
+  it('restores the stored versions of a page with the page, and keeps the version of the snapshot', async () => {
+    writePage(project, wikiPage('alpha.md', 'alpha v1\n'));
+    writePage(project, wikiPage('alpha.md', 'alpha v2\n'));
+    const snap = runMemoryBackup({ projectRoot: project, now: new Date(T0) });
+    const versions = readdirSync(historyDir()).sort();
+    const index = readFileSync(join(historyDir(), 'index.jsonl'), 'utf8');
+    rmSync(historyDir(), { recursive: true, force: true });
+
+    await restoreMemoryBackup({ projectRoot: project, name: snap.name, now: new Date(T0 + HOUR) });
+
+    expect(readdirSync(historyDir()).sort()).toEqual(versions);
+    expect(readFileSync(join(historyDir(), 'index.jsonl'), 'utf8')).toBe(index);
+  });
+
+  it('removes the versions written after the snapshot when it restores the page', async () => {
+    writePage(project, wikiPage('alpha.md', 'alpha v1\n'));
+    writePage(project, wikiPage('alpha.md', 'alpha v2\n'));
+    const snap = runMemoryBackup({ projectRoot: project, now: new Date(T0) });
+    const versions = readdirSync(historyDir()).sort();
+    const index = readFileSync(join(historyDir(), 'index.jsonl'), 'utf8');
+    writePage(project, wikiPage('alpha.md', 'alpha v3\n'));
+    expect(readdirSync(historyDir()).sort()).not.toEqual(versions);
+
+    await restoreMemoryBackup({ projectRoot: project, name: snap.name, now: new Date(T0 + HOUR) });
+
+    expect(readdirSync(historyDir()).sort()).toEqual(versions);
+    expect(readFileSync(join(historyDir(), 'index.jsonl'), 'utf8')).toBe(index);
+    expect(readFileSync(join(getOmcRoot(project), 'wiki', 'alpha.md'), 'utf8')).toContain('alpha v2');
   });
 });
 

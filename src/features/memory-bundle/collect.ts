@@ -12,7 +12,8 @@ import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
-import { readAllPages } from '../../hooks/wiki/storage.js';
+import { readHistoryRows, readSnapshotBytes } from '../../hooks/wiki/history.js';
+import { getWikiDir, readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../hooks/wiki/types.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
@@ -28,7 +29,17 @@ import {
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
-import { type BundleElement, elementsOf, isConceptPath, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
+import {
+  type BundleElement,
+  type BundleHistoryEntry,
+  elementsOf,
+  historyRowOf,
+  isConceptPath,
+  KIND_DIR,
+  refreshBundleIndex,
+  renderConcept,
+  sha256,
+} from './bundle.js';
 
 // Loaded through provider-lib: a relative require from this file names the wrong folder in bridge/cli.cjs, where import.meta.url points.
 const { maskSpecific } = providerLib('redact.cjs') as {
@@ -47,6 +58,8 @@ export interface CollectOptions {
   skipped?: string[];
   /** Receives the locations of the skill files and folders and of the notepad that cannot be read, instead of failing the collection. */
   unreadable?: string[];
+  /** Carries the stored versions of each wiki page in its element (`meta.history`), masked with the rest. Default false. */
+  includeHistory?: boolean;
 }
 
 /** The ISO time of a stored time (epoch milliseconds or an ISO string); the epoch when it cannot be read. */
@@ -102,14 +115,35 @@ function directiveElement(directive: UserDirective): BundleElement {
   };
 }
 
-function wikiElement(page: WikiPage): BundleElement {
+function wikiElement(page: WikiPage, history: BundleHistoryEntry[] | undefined): BundleElement {
   return {
     kind: 'wiki',
     id: page.filename.replace(/\.md$/, ''),
     updated: isoOf(page.frontmatter.updated),
     body: page.content,
-    meta: { frontmatter: page.frontmatter },
+    meta: { frontmatter: page.frontmatter, ...(history !== undefined ? { history } : {}) },
   };
+}
+
+/**
+ * The stored versions of a wiki page, oldest first. A stored version carries its bytes; a marker row carries none. A version whose bytes are
+ * gone is left out and named in `skipped`.
+ */
+function historyEntriesOf(wikiDir: string, filename: string, skipped: string[]): BundleHistoryEntry[] {
+  const entries: BundleHistoryEntry[] = [];
+  for (const row of readHistoryRows(wikiDir, filename)) {
+    if (row.merged !== undefined) {
+      entries.push(historyRowOf(row));
+      continue;
+    }
+    const bytes = readSnapshotBytes(wikiDir, filename, row.revision);
+    if (bytes === null) {
+      skipped.push(`${filename} version ${row.revision}: stored text is missing, the version is not in the bundle`);
+      continue;
+    }
+    entries.push({ ...historyRowOf(row), text: bytes.toString('utf-8') });
+  }
+  return entries;
 }
 
 function fileTime(path: string): string {
@@ -350,10 +384,11 @@ export async function collectElements(projectRoot: string, options: CollectOptio
   const pages = await readAllPages(projectRoot);
   const skipped = options.skipped ?? [];
   const notepad = notepadElement(projectRoot, options.unreadable);
+  const wikiDir = options.includeHistory === true ? getWikiDir(projectRoot) : undefined;
   const elements: BundleElement[] = [
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),
-    ...pages.map(wikiElement),
+    ...pages.map((page) => wikiElement(page, wikiDir === undefined ? undefined : historyEntriesOf(wikiDir, page.filename, skipped))),
     ...skillElements(projectRoot, skipped, options.unreadable),
     ...(notepad ? [notepad] : []),
     ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
@@ -465,11 +500,13 @@ export async function buildMemoryBundle(options: {
   skipped?: string[];
   /** The bundle this one replaces in the same folder. Its skills under a skill folder that is now left out are carried over, not dropped. */
   previous?: Map<string, string>;
+  /** Carries the stored versions of each wiki page (see CollectOptions). Default false: the bundle has no `history` then. */
+  includeHistory?: boolean;
 }): Promise<Map<string, string>> {
   const at = (options.now ?? new Date()).toISOString();
   const files = new Map<string, string>();
   const skipped = options.skipped ?? [];
-  const collected = await collectElements(options.projectRoot, { skipped });
+  const collected = await collectElements(options.projectRoot, { skipped, includeHistory: options.includeHistory });
   const elements = [...collected, ...carriedSkillsOf(options.projectRoot, options.previous, skipped)];
   for (const element of elements) {
     const dir = KIND_DIR[element.kind];

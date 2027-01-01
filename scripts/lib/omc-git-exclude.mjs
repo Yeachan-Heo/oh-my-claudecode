@@ -5,7 +5,16 @@ import { spawnSync } from 'child_process';
 // The block scripts/setup-claude-md.sh writes for a local install, without its .omx/ line.
 // `!/.omc/` is anchored: an unanchored `!.omc/` would also re-include a nested `sub/.omc/`.
 const BEGIN = '# BEGIN OMC local artifacts';
-const BLOCK = [BEGIN, '!/.omc/', '.omc/*', '!.omc/skills/', '!.omc/skills/**', '# END OMC local artifacts'];
+const BLOCK = [
+  BEGIN,
+  '!/.omc/',
+  '.omc/*',
+  '!.omc/skills/',
+  '!.omc/skills/**',
+  '!.omc/wiki-shared/',
+  '!.omc/wiki-shared/**',
+  '# END OMC local artifacts',
+];
 // A path under .omc. Nothing is tracked there, so only ignore rules decide the answer.
 const PROBE = '.omc/omc-exclude-probe';
 const GIT_TIMEOUT_MS = 5000;

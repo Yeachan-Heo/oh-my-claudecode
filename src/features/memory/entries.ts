@@ -3,7 +3,8 @@
  *
  * An entry is a wiki page in the wiki directory of its project, placed by resolveMemoryLocation. Inside a git
  * repository that is the shared root of the repository, so a linked worktree writes to the main repository. Outside
- * git it is <project>/.omc, never a directory shared by every project.
+ * git it is <project>/.omc, never a directory shared by every project. The global library is a wiki of its own (GlobalWiki in
+ * storage.ts, from globalWikiOf in global.ts) and takes the same calls, under the same lock and with the same history.
  *
  * Every write holds the wiki lock, and a replacement is one lifecycle operation (runWikiLifecycle): both pages change
  * under that lock, each version stays in the history, and undo reverts both. Reads take the same lock, so they never
@@ -23,11 +24,13 @@ import {
   isPageFilename,
   pageFileExists,
   parseFrontmatter,
+  projectOfWiki,
   resolvePageFilename,
   titleToSlug,
   updateIndexUnsafe,
   withWikiLock,
   writePageUnsafe,
+  type WikiRoot,
 } from '../../hooks/wiki/storage.js';
 import {
   WIKI_SCHEMA_VERSION,
@@ -38,6 +41,24 @@ import {
 } from '../../hooks/wiki/types.js';
 
 const REPLACE_REASON = 'replaced by a newer decision';
+/** Source prefix of a note of the Claude Code memory that an entry replaced; the sources hold `claude-note:<path>#sha256:<hex>`. */
+export const NOTE_SOURCE_PREFIX = 'claude-note:';
+const NOTE_HASH_MARK = '#sha256:';
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/** A note of the Claude Code memory that an entry replaced: its file path and the sha256 of its text when it was replaced. */
+export interface ReplacedNote {
+  path: string;
+  sha256: string;
+}
+
+/** The entry changed since the caller read it, or another entry already replaced the note. Nothing was written. */
+export class EntryChangedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'EntryChangedError';
+  }
+}
 
 export interface EntryInput {
   title: string;
@@ -51,6 +72,8 @@ export interface EntryInput {
   about?: string[];
   /** Day the decision takes effect, YYYY-MM-DD; today (local time) when omitted */
   decidedOn?: string;
+  /** The note of the Claude Code memory this entry replaces; only createEntry takes it */
+  replacesNote?: ReplacedNote;
 }
 
 export interface EntryRef {
@@ -85,6 +108,8 @@ export interface EntryRecord {
   revision: number;
   /** sha256 of the page file as read: a replacement names it, so a change made by hand is not overwritten */
   sha256: string;
+  /** The note of the Claude Code memory this entry replaced, when it replaced one */
+  replacedNote: ReplacedNote | undefined;
 }
 
 /** What the entry must still look like when it is replaced: the revision and the file bytes the caller read. */
@@ -98,16 +123,18 @@ export interface ReplaceOptions {
  * Create an entry. Refuses when the project cannot be placed or when an entry with the same title exists under any
  * file name it has been saved under.
  */
-export function createEntry(project: string, input: EntryInput): EntryRef {
-  const root = projectRootOf(project);
+export function createEntry(project: WikiRoot, input: EntryInput): EntryRef {
+  const root = wikiRootOf(project);
   requireTitle(input.title);
-  assertNotBlacklisted(root, entryTexts(input));
+  assertNotBlacklisted(projectOfWiki(root), entryTexts(input));
   const decidedOn = decisionDay(input.decidedOn);
   return withWikiLock(root, () => {
     const now = nowIso();
+    const wikiDir = getWikiDir(root);
     const page = newPage(input, decidedOn, now, []);
     const taken = [resolvePageFilename(root, input.title), page.filename].find(name => pageFileExists(root, name));
     if (taken !== undefined) throw new Error(`an entry already exists: ${taken}`);
+    if (input.replacesNote) requireNoteUnreplaced(wikiDir, input.replacesNote);
     writePageUnsafe(root, page, { op: 'create' });
     updateIndexUnsafe(root);
     appendLogUnsafe(root, {
@@ -121,8 +148,8 @@ export function createEntry(project: string, input: EntryInput): EntryRef {
 }
 
 /** Read one entry. Null when there is no such entry or its frontmatter does not parse. */
-export function readEntry(project: string, id: string): EntryRecord | null {
-  const root = projectRootOf(project);
+export function readEntry(project: WikiRoot, id: string): EntryRecord | null {
+  const root = wikiRootOf(project);
   const wikiDir = getWikiDir(root);
   return readUnderLock(root, null, () => {
     const stored = readPageFile(wikiDir, id);
@@ -131,8 +158,8 @@ export function readEntry(project: string, id: string): EntryRecord | null {
 }
 
 /** Every readable wiki page of the project, sorted by id. Superseded entries are included; check lifecycle. */
-export function listEntries(project: string): EntryRecord[] {
-  const root = projectRootOf(project);
+export function listEntries(project: WikiRoot): EntryRecord[] {
+  const root = wikiRootOf(project);
   const wikiDir = getWikiDir(root);
   return readUnderLock<EntryRecord[]>(root, [], () => readdirSync(wikiDir)
     .filter(isEntryId)
@@ -148,33 +175,39 @@ export function listEntries(project: string): EntryRecord[] {
  * the new entry gets valid_from set to the decision day. The request must name the revision and file hash it read: an
  * entry changed since then is refused, and nothing is written. Repeating the same request id completes an interrupted
  * replacement; the decision day is part of the request, so a repeat on a later day names the same day. Needs the wiki
- * history (OMC_MEMORY=1 turns it on), so the replacement can be undone.
+ * history (OMC_MEMORY=1 turns it on), so the replacement can be undone. A revision or file hash that changed since the caller
+ * read it throws EntryChangedError under the lock, and nothing is written.
  */
 export function replaceEntry(
-  project: string,
+  project: WikiRoot,
   oldId: string,
   input: EntryInput & { decidedOn: string },
   options: ReplaceOptions,
 ): EntryRef {
-  const root = projectRootOf(project);
+  const root = wikiRootOf(project);
   requireTitle(input.title);
-  assertNotBlacklisted(root, entryTexts(input));
-  const receipt = runWikiLifecycle(root, {
-    action: 'correct',
-    page: oldId,
-    title: input.title,
-    content: input.body,
-    tags: input.tags ?? [],
-    category: input.category ?? 'decision',
-    origin: input.origin ?? null,
-    evidence: input.evidence ?? null,
-    about: (input.about ?? []).filter(item => item !== ''),
-    decidedAt: checkDecidedAt(input.decidedOn),
-    expectedRevision: options.expectedRevision,
-    expectedSha256: options.expectedSha256,
-    requestId: options.requestId,
-    reason: REPLACE_REASON,
-  });
+  assertNotBlacklisted(projectOfWiki(root), entryTexts(input));
+  let receipt: ReturnType<typeof runWikiLifecycle>;
+  try {
+    receipt = runWikiLifecycle(root, {
+      action: 'correct',
+      page: oldId,
+      title: input.title,
+      content: input.body,
+      tags: input.tags ?? [],
+      category: input.category ?? 'decision',
+      origin: input.origin ?? null,
+      evidence: input.evidence ?? null,
+      about: (input.about ?? []).filter(item => item !== ''),
+      decidedAt: checkDecidedAt(input.decidedOn),
+      expectedRevision: options.expectedRevision,
+      expectedSha256: options.expectedSha256,
+      requestId: options.requestId,
+      reason: REPLACE_REASON,
+    });
+  } catch (error) {
+    throw changedOrRethrow(error);
+  }
   const created = receipt.effects.find(effect => effect.kind === 'create');
   if (created?.kind !== 'create') throw new Error(`the replacement of ${oldId} wrote no entry`);
   return { id: created.filename, path: join(getWikiDir(root), created.filename) };
@@ -184,8 +217,12 @@ export function replaceEntry(
 // Placement and reads
 // ============================================================================
 
-/** The project root of a directory, where its entries are kept. Refuses a directory that cannot identify one project. */
-function projectRootOf(project: string): string {
+/**
+ * The wiki root of a directory, where its entries are kept: the project root of the directory. Refuses a directory that cannot
+ * identify one project. The global library is a wiki root already.
+ */
+function wikiRootOf(project: WikiRoot): WikiRoot {
+  if (typeof project !== 'string') return project;
   if (project.trim() === '') throw new Error('memory entries need a project directory, not an empty path');
   const location = resolveMemoryLocation(project, process.env);
   if (!location.ok) throw new Error(location.reason);
@@ -193,7 +230,7 @@ function projectRootOf(project: string): string {
 }
 
 /** Read under the wiki lock. A wiki directory that does not exist has no entries, so it is not created. */
-function readUnderLock<T>(root: string, empty: T, fn: () => T): T {
+function readUnderLock<T>(root: WikiRoot, empty: T, fn: () => T): T {
   if (!existsSync(getWikiDir(root))) return empty;
   return withWikiLock(root, fn);
 }
@@ -229,6 +266,42 @@ function requireTitle(title: string): void {
   if (title.trim() === '') throw new Error('an entry needs a title');
 }
 
+/** The sources line of an entry that replaced a note of the Claude Code memory. */
+function noteSource(note: ReplacedNote): string {
+  return `${NOTE_SOURCE_PREFIX}${note.path}${NOTE_HASH_MARK}${note.sha256}`;
+}
+
+/** The note an entry replaced, read from its sources; undefined when the entry replaced no note. */
+function replacedNoteOf(sources: string[]): ReplacedNote | undefined {
+  for (const source of sources) {
+    if (!source.startsWith(NOTE_SOURCE_PREFIX)) continue;
+    const mark = source.lastIndexOf(NOTE_HASH_MARK);
+    if (mark < NOTE_SOURCE_PREFIX.length) continue;
+    const path = source.slice(NOTE_SOURCE_PREFIX.length, mark);
+    const sha256 = source.slice(mark + NOTE_HASH_MARK.length);
+    if (path !== '' && SHA256_HEX.test(sha256)) return { path, sha256 };
+  }
+  return undefined;
+}
+
+/** Refuses when an active entry already replaced this note with this text: a second entry would replace it again. */
+function requireNoteUnreplaced(wikiDir: string, note: ReplacedNote): void {
+  const replaced = readdirSync(wikiDir).filter(isEntryId).some(id => {
+    const stored = readPageFile(wikiDir, id);
+    if (!stored) return false;
+    const record = toRecord(wikiDir, stored);
+    const replacedNote = record.replacedNote;
+    return record.lifecycle === 'active' && replacedNote !== undefined && replacedNote.path === note.path && replacedNote.sha256 === note.sha256;
+  });
+  if (replaced) throw new EntryChangedError(`note already replaced: ${note.path}`);
+}
+
+/** The error of a replacement that found the entry changed, as EntryChangedError; any other error is passed on. */
+function changedOrRethrow(error: unknown): unknown {
+  if (error instanceof Error && /^(revision|hash)_mismatch:/.test(error.message)) return new EntryChangedError(error.message);
+  return error;
+}
+
 function newPage(input: EntryInput, decidedOn: string, now: string, supersedes: string[]): WikiPage {
   const about = (input.about ?? []).filter(item => item !== '');
   return {
@@ -238,7 +311,7 @@ function newPage(input: EntryInput, decidedOn: string, now: string, supersedes: 
       tags: input.tags ?? [],
       created: now,
       updated: now,
-      sources: [],
+      sources: input.replacesNote ? [noteSource(input.replacesNote)] : [],
       links: [],
       category: input.category ?? 'decision',
       confidence: 'medium',
@@ -273,6 +346,7 @@ function toRecord(wikiDir: string, stored: StoredPage): EntryRecord {
     supersededBy: fm.superseded_by,
     revision: fm.revision ?? 1,
     sha256: stored.sha256,
+    replacedNote: replacedNoteOf(fm.sources),
   };
 }
 

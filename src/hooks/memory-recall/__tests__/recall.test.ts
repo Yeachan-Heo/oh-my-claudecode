@@ -21,8 +21,9 @@ import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlo
 import { externalAutoRecallOn, runRecall, preCompactText, postCompactClear, type RecallResult } from '../recall.js';
 import { deliverRecallAnswer, recallHandlePath, type RecallHandle, type RecallItem } from '../async.js';
 import { readShadowTail, shadowPath } from '../log.js';
-import { emptyState, readState, writeState, type RecallState } from '../state.js';
-import { loadApprovedCandidates } from '../candidates.js';
+import { DEDUPE_TURNS, emptyState, readState, writeState, type RecallState } from '../state.js';
+import { loadApprovedCandidates, sha256Of } from '../candidates.js';
+import { approveEntry } from '../../../features/memory/approvals.js';
 import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
 import { recallForPrompt } from '../bridge.js';
@@ -748,6 +749,144 @@ describe('approved items, reminders and the deadline', () => {
   });
 });
 
+describe('approved items under OMC_MEMORY=1', () => {
+  const MEMORY_ON = { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'on' };
+  const SCHEDULE_PROMPT = 'What is the deploy schedule on Thursday?';
+  const PAST_SCHEDULE_PROMPT = 'Do you remember the deploy schedule on Thursday?';
+  const SUMMARY = 'Deploy schedule: ship on Thursday after 14:00';
+  const CHANGED = 'Deploy schedule: ship on Friday after 16:00';
+  // The ranker does not count an item created after the query day, so these pages are dated well before any test run.
+  const OLD = '2000-01-01T00:00:00.000Z';
+  let savedMemory: string | undefined;
+
+  beforeEach(() => {
+    savedMemory = process.env.OMC_MEMORY;
+    // The approvals, the summary before a compaction and the memory location read the process environment.
+    process.env.OMC_MEMORY = '1';
+  });
+
+  afterEach(() => {
+    if (savedMemory === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = savedMemory;
+  });
+
+  function deploySchedulePage(summary: string): WikiPage {
+    return wikiPage('deploy.md', 'Deploy schedule', 'Schedule notes in full.', { recall: true, recall_summary: summary, created: OLD });
+  }
+
+  // The local gate searches the index that is already built, so the index is refreshed after each write.
+  async function writeSchedule(summary: string): Promise<void> {
+    writePage(root, deploySchedulePage(summary));
+    await refreshIndex(root);
+  }
+
+  function ask(prompt: string, sessionId = SESSION, env: NodeJS.ProcessEnv = MEMORY_ON): Promise<RecallResult> {
+    return runRecall({ root, cwd: root, utilityRoot: root, sessionId, prompt, env, now: Date.now() });
+  }
+
+  it('shows only the title of an unapproved page with recall: true, neither its summary nor its text', async () => {
+    await writeSchedule(SUMMARY);
+    const result = await ask(SCHEDULE_PROMPT);
+    expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+    expect(result.context ?? '').not.toContain('ship on Thursday');
+    expect(result.context ?? '').not.toContain('notes in full');
+  });
+
+  it('sends no page text to the judge and injects none on a gate that searches every prompt', async () => {
+    await writeSchedule(SUMMARY);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    try {
+      const result = await ask(PAST_SCHEDULE_PROMPT, SESSION, {
+        ...MEMORY_ON,
+        OMC_MEMORY_RECALL_GATE: 'escalate',
+        OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(result.context ?? '').not.toContain('ship on Thursday');
+      expect(result.context ?? '').not.toContain('notes in full');
+      expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  for (const origin of ['team', 'imported'] as const) {
+    for (const gate of ['local', 'escalate'] as const) {
+      it(`keeps the title of a ${origin} page out of the prompt on the ${gate} gate`, async () => {
+        await writeSchedule(SUMMARY);
+        writePage(root, wikiPage('team.md', 'Team schedule', 'Team notes in full.', { origin, created: OLD }));
+        const env = gate === 'local' ? MEMORY_ON : { ...MEMORY_ON, OMC_MEMORY_RECALL_GATE: 'escalate' };
+        const result = await ask(PAST_SCHEDULE_PROMPT, SESSION, env);
+        // The own page is shown as a title, so the pointer is present and the foreign title is the only thing left out.
+        expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+        expect(result.context ?? '').not.toContain('Team schedule');
+        expect(result.context ?? '').not.toContain('Team notes');
+      });
+    }
+  }
+
+  it('never shows a title or text of another project', async () => {
+    const other = realpathSync.native(await fsp.mkdtemp(path.join(home, 'other-project-')));
+    writePage(other, wikiPage('deploy.md', 'Other schedule', 'Other notes in full.', {
+      recall: true,
+      recall_summary: 'Other project ships on Friday',
+      created: OLD,
+    }));
+    await writeSchedule(SUMMARY);
+    const result = await ask(PAST_SCHEDULE_PROMPT);
+    expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+    expect(result.context ?? '').not.toContain('Other schedule');
+    expect(result.context ?? '').not.toContain('Friday');
+  });
+
+  it('injects the summary of an unapproved page without OMC_MEMORY, as before', async () => {
+    delete process.env.OMC_MEMORY;
+    await writeSchedule(SUMMARY);
+    const result = await ask(PAST_SCHEDULE_PROMPT, SESSION, { OMC_MEMORY_RECALL: 'on' });
+    expect(result.context).toContain(SUMMARY);
+  });
+
+  it('injects an approved summary once within the dedupe window', async () => {
+    await writeSchedule(SUMMARY);
+    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    let injected = 0;
+    for (let turn = 0; turn < DEDUPE_TURNS; turn += 1) {
+      const result = await ask(SCHEDULE_PROMPT);
+      if (result.context?.includes(SUMMARY)) injected += 1;
+    }
+    expect(injected).toBe(1);
+  });
+
+  it('stops injecting a summary that changed after approval, until the new text is approved', async () => {
+    await writeSchedule(SUMMARY);
+    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    expect((await ask(SCHEDULE_PROMPT)).context).toContain(SUMMARY);
+
+    await writeSchedule(CHANGED);
+    // The same session: the item it injected before is reported as no longer in memory, and the new text is not shown.
+    const changed = await ask(SCHEDULE_PROMPT);
+    expect(changed.context).toContain('- wiki:deploy');
+    expect(changed.context ?? '').not.toContain('Friday');
+    const fresh = await ask(SCHEDULE_PROMPT, `${SESSION}-fresh`);
+    expect(fresh.context ?? '').not.toContain('Friday');
+
+    approveEntry(root, 'deploy.md', sha256Of(CHANGED));
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-approved`)).context).toContain(CHANGED);
+  });
+
+  it('leaves a changed summary out of the summary before a compaction', async () => {
+    await writeSchedule(SUMMARY);
+    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    await ask(SCHEDULE_PROMPT);
+    expect(await preCompactText(root, SESSION)).toContain('wiki:deploy');
+
+    await writeSchedule(CHANGED);
+    const text = await preCompactText(root, SESSION);
+    expect(text).not.toContain('wiki:deploy');
+    expect(text).not.toContain('Thursday');
+  });
+});
+
 describe('memory utility effects on recall', () => {
   const UTILITY_ON = { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1' };
 
@@ -1382,6 +1521,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
   function writeLanguagePages(): void {
     for (const [lang, title, text] of LANGUAGES) {
       writePage(root, wikiPage(`${lang}.md`, title, `${title} notes in full.`, { recall: true, recall_summary: text, created: OLD }));
+      approveEntry(root, `${lang}.md`, sha256Of(text));
     }
   }
 
@@ -1513,6 +1653,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
 
   it('gives no recall for an omc: no-recall turn with OMC_MEMORY=1 alone, and an explicit OMC_OFF_RECORD=0 keeps the recall', async () => {
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    approveEntry(root, 'deploy.md', sha256Of('Deploy tylko w czwartek po 14:00'));
     const question = 'Kiedy robimy deploy na produkcji?';
     const muted = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-muted`, prompt: `omc: no-recall ${question}`, env: LOCAL, now: Date.now() });
     expect(muted.context).toBeNull();

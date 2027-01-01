@@ -6,9 +6,10 @@
  * reranker (see recall.ts).
  *
  * Trust: a project directive or note is taken as stored in the project memory. The directive detector writes each
- * explicit pattern hit of a user message as a directive, so a one-off instruction can be recalled later. A page or
- * claim counts as approved by its `recall` flag and `recall_summary` alone; whoever can write those fields decides
- * what is recalled. Changing this needs an owner decision, it is not a default change.
+ * explicit pattern hit of a user message as a directive, so a one-off instruction can be recalled later. A page counts
+ * as approved by its `recall` flag and `recall_summary` alone, except under OMC_MEMORY=1: then its summary also needs the
+ * approval of this computer (approvals.ts), so a write to those fields alone injects nothing. A claim counts as approved
+ * by its own flags alone. Changing either rule needs an owner decision, it is not a default change.
  */
 
 import { createHash } from 'crypto';
@@ -19,6 +20,8 @@ import { publicMemoryItemId } from '../wiki/memory-index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
 import type { MemoryRankCandidate, MemoryRankKind } from '../wiki/memory-rank.js';
+import { isApproved } from '../../features/memory/approvals.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 export interface Candidate {
   /** Public id: wiki:<slug>, claim:<id>, directive:<timestamp> or note:<timestamp>. */
@@ -66,9 +69,17 @@ function expired(until: string | undefined, now: number): boolean {
   return !Number.isNaN(end) && end <= now;
 }
 
-/** Every approved item of the project as it is now. A missing project memory file yields no directives or notes. */
-export async function loadApprovedCandidates(root: string, now: number): Promise<Candidate[]> {
+/**
+ * Every approved item of the project as it is now. A missing project memory file yields no directives or notes. Under
+ * OMC_MEMORY=1 a wiki page is approved only when the approval of this computer holds its current recall_summary.
+ */
+export async function loadApprovedCandidates(
+  root: string,
+  now: number,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<Candidate[]> {
   const out: Candidate[] = [];
+  const localApproval = memorySwitch('memory', env);
   const add = (id: string, kind: MemoryRankKind, writtenAt: number, title: string, text: string): void => {
     out.push({ id, kind, created: dayOf(writtenAt, now), title, text, sha256: sha256Of(text) });
   };
@@ -78,6 +89,8 @@ export async function loadApprovedCandidates(root: string, now: number): Promise
     const summary = fm.recall_summary?.trim() ?? '';
     if (fm.recall !== true || summary === '' || !hasActiveLifecycle(page) || fm.conflicted) continue;
     if (expired(fm.valid_until, now)) continue;
+    // The approval names this exact text, so a changed summary is not approved until it is approved again.
+    if (localApproval && !isApproved(root, page.filename, sha256Of(summary))) continue;
     add(`wiki:${page.filename.replace(/\.md$/, '')}`, 'wiki', Date.parse(fm.created), fm.title, summary);
   }
 

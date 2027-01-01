@@ -5,16 +5,16 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { z } from 'zod';
 import fsp from 'fs/promises';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, realpathSync } from 'fs';
 import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
-import { parseRelationSchema, readOntologyRelationTypes, readRelationSchema } from '../relations.js';
+import { activeRelationSchema, parseRelationSchema, readOntologyRelationTypes, readRelationSchema } from '../relations.js';
 import { buildAllTools, buildListToolsResponse } from '../../../mcp/tool-registry.js';
 import { parseFrontmatter, readPage, serializePage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter, type WikiRelation } from '../types.js';
 import { lintWiki } from '../lint.js';
-import { liveRelations, runWikiGraph } from '../graph.js';
+import { liveRelations, neighborsOf, runWikiGraph } from '../graph.js';
 import { deletePage, readLog } from '../storage.js';
 import { runWikiRelationAudit } from '../audit.js';
 import { runWikiMerge } from '../merge.js';
@@ -1688,5 +1688,91 @@ describe('wiki skill graph reference (sub-step h)', () => {
 
     expect(template).toContain('graph.md');
     expect(template).toMatch(/only when the user asks for (a )?graph/i);
+  });
+});
+
+describe('explicit relations: one-step neighbours and the relation vocabulary', () => {
+  let tempDir: string;
+  let saved: Record<string, string | undefined>;
+  const KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_WIKI_GRAPH', 'OMC_WIKI_HISTORY'] as const;
+
+  beforeEach(async () => {
+    saved = Object.fromEntries(KEYS.map(key => [key, process.env[key]]));
+    tempDir = realpathSync.native(await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-explicit-relations-')));
+    process.env.HOME = tempDir;
+    process.env.USERPROFILE = tempDir;
+    process.env.OMC_HOME = path.join(tempDir, 'omc-home');
+    // Explicit relations must work with the graph switch off.
+    delete process.env.OMC_WIKI_GRAPH;
+    delete process.env.OMC_WIKI_HISTORY;
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+    for (const key of KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  function writeLinked(filename: string, title: string, relations: WikiRelation[]): void {
+    writePage(tempDir, {
+      filename,
+      frontmatter: { ...FRONTMATTER_BASE, title, tags: ['decision'], relations },
+      content: `\n# ${title}\nevidence for ${filename}\n`,
+    });
+  }
+
+  it('neighborsOf returns the live relations one step from a page, in either direction', () => {
+    writeLinked('a.md', 'A', [{ rel: 'CAUSES', to: 'b.md', source: 'memory_entry', evidence: 'evidence for a.md' }]);
+    writeLinked('b.md', 'B', [{ rel: 'DEPENDS_ON', to: 'd.md', source: 'memory_entry', evidence: 'evidence for b.md' }]);
+    writeLinked('c.md', 'C', [{ rel: 'SUPPORTS', to: 'a.md', source: 'memory_entry', evidence: 'evidence for c.md' }]);
+    writeLinked('d.md', 'D', []);
+
+    const around = neighborsOf(tempDir, 'a.md').map(e => `${e.from} ${e.rel} ${e.to}`).sort();
+    expect(around).toEqual(['a.md CAUSES b.md', 'c.md SUPPORTS a.md']);
+    // b.md -> d.md is two steps from a.md, so it is not a neighbour of a.md.
+    expect(neighborsOf(tempDir, 'd.md').map(e => `${e.from} ${e.rel} ${e.to}`)).toEqual(['b.md DEPENDS_ON d.md']);
+  });
+
+  it('neighborsOf leaves out a relation to a deleted page, and keeps the others', () => {
+    writeLinked('a.md', 'A', [{ rel: 'CAUSES', to: 'b.md', source: 'memory_entry', evidence: 'evidence for a.md' }]);
+    writeLinked('b.md', 'B', []);
+    writeLinked('c.md', 'C', [{ rel: 'SUPPORTS', to: 'a.md', source: 'memory_entry', evidence: 'evidence for c.md' }]);
+    expect(neighborsOf(tempDir, 'a.md')).toHaveLength(2);
+
+    expect(deletePage(tempDir, 'b.md')).toBe(true);
+
+    expect(neighborsOf(tempDir, 'a.md').map(e => `${e.from} ${e.rel} ${e.to}`)).toEqual(['c.md SUPPORTS a.md']);
+    expect(neighborsOf(tempDir, 'b.md')).toEqual([]);
+  });
+
+  it('neighborsOf returns nothing for a page with no relations or no such page', () => {
+    writeLinked('a.md', 'A', []);
+
+    expect(neighborsOf(tempDir, 'a.md')).toEqual([]);
+    expect(neighborsOf(tempDir, 'missing.md')).toEqual([]);
+  });
+
+  it('uses the built-in relations when the wiki has no Relations table', () => {
+    expect(activeRelationSchema(tempDir).relations.map(r => r.rel)).toEqual(['CAUSES', 'SUPPORTS', 'CONTRADICTS', 'DEPENDS_ON']);
+  });
+
+  it('uses the wiki own Relations table instead of the built-in relations when it has a relation', async () => {
+    await fsp.mkdir(path.join(tempDir, '.omc', 'wiki'), { recursive: true });
+    await fsp.writeFile(path.join(tempDir, '.omc', 'wiki', 'SCHEMA.md'), [
+      '# Wiki Schema',
+      '',
+      '## Relations',
+      '',
+      '| Relation | From (tag) | To (tag) | Notes |',
+      '|---|---|---|---|',
+      '| CONTRIBUTED_TO | person | service | |',
+      '',
+    ].join('\n'));
+
+    expect(activeRelationSchema(tempDir)).toEqual({
+      relations: [{ rel: 'CONTRIBUTED_TO', from: 'person', to: 'service', notes: '' }],
+    });
   });
 });

@@ -6,7 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -14,6 +14,7 @@ import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
+import { nativeMemoryDir } from '../../scripts/lib/native-memory-dir.mjs';
 import { OUTPUT_INDEX_NAME } from '../../scripts/lib/tool-output-compress.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
@@ -24,7 +25,7 @@ import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 import { wikiAddTool } from '../tools/wiki-tools.js';
 
 const REPLY_MAX_BYTES = 3000;
-const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CONFIG_DIR'] as const;
+const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CONFIG_DIR'] as const;
 const FAKE_TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
 const ON = { OMC_RECALL_SEARCH: '1' };
 const QUERY = 'blue green deploy';
@@ -526,6 +527,116 @@ describe('recall_search: ranking, threshold and de-duplication', () => {
       },
     });
     expect(result.hits.map((hit) => hit.scope)).toEqual(['wiki', 'sessions']);
+  });
+});
+
+describe('recall_search: typos, empty answers and Claude Code notes', () => {
+  const NOTE_TEXT = 'Deploy the API with blue green swaps.';
+  const CHANGED_TEXT = 'Deploy the API with blue green swaps. Claude changed this line.';
+  const DECISION_TEXT = 'Deploy the API with blue green swaps, with no canary.';
+  const NOTE_DAY = new Date('2026-12-01T12:00:00Z');
+  const OWN_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME'] as const;
+  const own: Record<string, string | undefined> = {};
+
+  const noteFile = (body: string) => `---\nname: "Deploy rule"\n---\n\n${body}\n`;
+
+  beforeEach(() => {
+    for (const key of OWN_KEYS) own[key] = process.env[key];
+    const home = join(tempRoot, 'home');
+    mkdirSync(home, { recursive: true });
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+  });
+
+  afterEach(() => {
+    for (const key of OWN_KEYS) {
+      if (own[key] === undefined) delete process.env[key];
+      else process.env[key] = own[key];
+    }
+  });
+
+  // A Claude Code note in the memory folder of the project, dated in the past so that it is in force on every run.
+  function writeNote(text: string): void {
+    const dir = nativeMemoryDir(root) as string;
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'deploy-rule.md');
+    writeFileSync(file, noteFile(text));
+    utimesSync(file, NOTE_DAY, NOTE_DAY);
+  }
+
+  // The texts of the hits for a query, with the switches of `env` set on top of the cleared ones.
+  async function hitTexts(env: Record<string, string>, query: string): Promise<string> {
+    for (const [name, value] of Object.entries(env)) process.env[name] = value;
+    const { recallSearch } = await recall();
+    return (await recallSearch({ query, workingDirectory: root })).hits.map((hit) => hit.text).join('\n');
+  }
+
+  it('answers a query with a typo from the memory index, with the page that has the right word', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    await wikiAddTool.handler({ title: 'Deploy', content: 'Deploy with blue green rollout.', workingDirectory: root });
+
+    const handler = await recallHandler();
+    const reply = await handler({ query: 'deplyo', scopes: ['wiki'], workingDirectory: root }) as Reply;
+
+    expect(reply.isError).not.toBe(true);
+    expect(replyText(reply)).toContain('scope=wiki');
+    expect(replyText(reply)).toContain('Deploy with blue green rollout.');
+  });
+
+  it('answers with no hit, and no page, for a query no store shares a word or a fragment with', async () => {
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_INDEX = '1';
+    await wikiAddTool.handler({ title: 'Deploy', content: 'Deploy with blue green rollout.', workingDirectory: root });
+    writeNote(NOTE_TEXT);
+
+    const handler = await recallHandler();
+    const reply = await handler({ query: 'zzqxw', workingDirectory: root }) as Reply;
+
+    expect(reply.isError).not.toBe(true);
+    expect(replyText(reply)).toContain('no hit for "zzqxw"');
+    expect(replyText(reply)).not.toContain('scope=');
+  });
+
+  it.each([
+    ['through the memory index', { OMC_MEMORY: '1', OMC_MEMORY_INDEX: '1' }],
+    ['through keyword search, with no SQLite', { OMC_MEMORY: '1', OMC_MEMORY_INDEX: '1', OMC_TEST_SQLITE_NO_FTS5: '1' }],
+    ['through keyword search, with the index switched off', { OMC_MEMORY: '1', OMC_MEMORY_INDEX: '0' }],
+  ])('finds a Claude Code note under OMC_MEMORY=1, %s', async (_label, env) => {
+    writeNote(NOTE_TEXT);
+
+    expect(await hitTexts(env, 'blue green swaps')).toContain(NOTE_TEXT);
+  });
+
+  it.each([
+    ['with the memory index', { OMC_MEMORY_INDEX: '1' }],
+    ['with no switch set', {}],
+  ])('does not find a Claude Code note without OMC_MEMORY=1, %s', async (_label, env) => {
+    writeNote(NOTE_TEXT);
+
+    expect(await hitTexts(env, 'blue green swaps')).not.toContain(NOTE_TEXT);
+  });
+
+  it('hides a Claude Code note that a saved decision replaced, until the note text changes', async () => {
+    process.env.OMC_MEMORY = '1';
+    writeNote(NOTE_TEXT);
+    expect(await hitTexts({}, 'blue green swaps')).toContain(NOTE_TEXT);
+
+    const { findSimilar } = await import('../features/memory/similar.js');
+    const { memorySaveTool } = await import('../tools/memory-save.js');
+    const replaced = findSimilar(root, { title: 'Deploy rule', content: NOTE_TEXT }).find((entry) => entry.source === 'native');
+    expect(replaced).toBeDefined();
+
+    const saved = await memorySaveTool.handler({
+      title: 'Deploy rule', content: DECISION_TEXT, decided_at: '2026-12-31', replaces: replaced?.id, workingDirectory: root,
+    });
+
+    expect(JSON.stringify(saved)).toContain('"saved"');
+    expect(await hitTexts({}, 'blue green swaps')).toContain(DECISION_TEXT);
+    expect(await hitTexts({}, 'blue green swaps')).not.toContain(NOTE_TEXT);
+
+    writeNote(CHANGED_TEXT);
+    expect(await hitTexts({}, 'blue green swaps')).toContain(CHANGED_TEXT);
   });
 });
 

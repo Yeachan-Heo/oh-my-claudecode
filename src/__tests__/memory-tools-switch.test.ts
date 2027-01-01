@@ -8,6 +8,13 @@ function registryNames(env: Env): string[] {
   return buildAllTools(env).map((tool) => tool.name);
 }
 
+/** The tools that OMC_MEMORY=1 adds to both registries. */
+const MEMORY_TOOLS = ['memory_save', 'memory_entry'];
+
+function withoutMemoryTools(names: string[]): string[] {
+  return names.filter((name) => !MEMORY_TOOLS.includes(name));
+}
+
 /** The OMC_* variables of a process environment. */
 function omcVariables(): Env {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('OMC_')));
@@ -52,14 +59,22 @@ describe('memory switches in the MCP registry', () => {
   it('turns the index, history and recall search on together with OMC_MEMORY=1, as the three variables do', () => {
     const umbrella = registryNames({ OMC_MEMORY: '1' });
 
-    expect(umbrella).toEqual(registryNames({ OMC_MEMORY_INDEX: '1', OMC_WIKI_HISTORY: '1', OMC_RECALL_SEARCH: '1' }));
+    expect(withoutMemoryTools(umbrella)).toEqual(registryNames({ OMC_MEMORY_INDEX: '1', OMC_WIKI_HISTORY: '1', OMC_RECALL_SEARCH: '1' }));
     expect(umbrella).toContain('recall_search');
     expect(umbrella).not.toEqual(registryNames({}));
   });
 
+  it('registers memory_save and memory_entry only with OMC_MEMORY=1, not with the settings it implies', () => {
+    expect(registryNames({ OMC_MEMORY: '1' })).toEqual(expect.arrayContaining(MEMORY_TOOLS));
+    for (const env of [{}, { OMC_MEMORY: '0' }, { OMC_MEMORY_INDEX: '1', OMC_WIKI_HISTORY: '1', OMC_RECALL_SEARCH: '1' }]) {
+      expect(registryNames(env)).not.toContain('memory_save');
+      expect(registryNames(env)).not.toContain('memory_entry');
+    }
+  });
+
   it('lets a variable that is set decide its own switch over OMC_MEMORY=1', () => {
     expect(registryNames({ OMC_MEMORY: '1', OMC_RECALL_SEARCH: '0' })).not.toContain('recall_search');
-    expect(registryNames({ OMC_MEMORY: '1', OMC_WIKI_HISTORY: '0' })).toEqual(
+    expect(withoutMemoryTools(registryNames({ OMC_MEMORY: '1', OMC_WIKI_HISTORY: '0' }))).toEqual(
       registryNames({ OMC_MEMORY_INDEX: '1', OMC_RECALL_SEARCH: '1' }),
     );
   });
@@ -78,6 +93,8 @@ describe('memory switches in the public aggregate (src/tools)', () => {
     const none = await aggregateNames({});
 
     expect(none).not.toContain('recall_search');
+    expect(none).not.toContain('memory_save');
+    expect(none).not.toContain('memory_entry');
     expect(await aggregateNames({ OMC_MEMORY: '0' })).toEqual(none);
   }, 30_000);
 
@@ -85,7 +102,15 @@ describe('memory switches in the public aggregate (src/tools)', () => {
     const umbrella = await aggregateNames({ OMC_MEMORY: '1' });
 
     expect(umbrella).toContain('recall_search');
-    expect(umbrella).toEqual(await aggregateNames({ OMC_RECALL_SEARCH: '1' }));
+    expect(withoutMemoryTools(umbrella)).toEqual(await aggregateNames({ OMC_RECALL_SEARCH: '1' }));
+  }, 30_000);
+
+  it('lists memory_save and memory_entry with OMC_MEMORY=1 and not with OMC_RECALL_SEARCH=1 alone', async () => {
+    const recallOnly = await aggregateNames({ OMC_RECALL_SEARCH: '1' });
+
+    expect(recallOnly).not.toContain('memory_save');
+    expect(recallOnly).not.toContain('memory_entry');
+    expect(await aggregateNames({ OMC_MEMORY: '1' })).toEqual(expect.arrayContaining(MEMORY_TOOLS));
   }, 30_000);
 
   it('holds no memory tool that the MCP registry lacks with OMC_MEMORY=1', async () => {

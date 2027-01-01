@@ -6,7 +6,7 @@
  * taken in by identity (checkoutIdentity), never by path, so a moved or cloned project keeps its checkout.
  */
 import { randomUUID } from 'node:crypto';
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { type AtomicBatchWrite, atomicWriteBatchSync, atomicWriteFileSync } from '../../lib/atomic-write.js';
@@ -15,6 +15,7 @@ import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory
 import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
+import { HISTORY_DIR } from '../../hooks/wiki/history.js';
 import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { checkoutIdentity, resolveMemoryLocation } from '../../lib/memory-location.js';
@@ -225,6 +226,7 @@ export function collectMemorySet(directory: string): BackupFile[] {
   add('project-memory.json', getMemoryPath(projectMemoryRootOf(projectRoot)));
   add('notepad.md', getNotepadPath(projectRoot));
   for (const name of markdownNames(getWikiDir(projectRoot))) add(`wiki/${name}`, join(getWikiDir(projectRoot), name));
+  for (const name of historyNames(getWikiDir(projectRoot))) add(`wiki/${name}`, join(getWikiDir(projectRoot), name));
   for (const name of markdownNames(skillsDirOf(projectRoot))) add(`skills/${name}`, join(skillsDirOf(projectRoot), name));
 
   const db = eventsDbPath(omcRoot);
@@ -282,6 +284,21 @@ function markdownNames(dir: string): string[] {
   return readdirSync(dir).filter((name) => name.endsWith('.md') && statSync(join(dir, name)).isFile()).sort();
 }
 
+/** The history files of the wiki pages, as wiki-relative paths `.history/<slug>/<file>`. A link is not followed. */
+function historyNames(wikiDir: string): string[] {
+  const root = join(wikiDir, HISTORY_DIR);
+  if (!existsSync(root)) return [];
+  const names: string[] = [];
+  for (const slug of readdirSync(root).sort()) {
+    const dir = join(root, slug);
+    if (!lstatSync(dir).isDirectory()) continue;
+    for (const name of readdirSync(dir).sort()) {
+      if (lstatSync(join(dir, name)).isFile()) names.push(`${HISTORY_DIR}/${slug}/${name}`);
+    }
+  }
+  return names;
+}
+
 /**
  * Keeps the newest `retain` snapshots of each kind for each checkout that exists, so a checkout that takes snapshots often cannot remove the
  * only snapshot another checkout has. A checkout that is gone (a removed linked worktree) keeps only its newest snapshot. Removes the rest.
@@ -326,7 +343,7 @@ export interface RunBackupResult {
 }
 
 /** Snapshots of one project are taken one at a time: the lock lives beside the snapshots, not inside them. */
-function withSnapshotLock<T>(omcRoot: string, fn: () => T): T {
+export function withSnapshotLock<T>(omcRoot: string, fn: () => T): T {
   const lock = withStateFileLockAtPathSync(join(omcRoot, 'backups', 'memory.lock'), fn);
   if (!lock.acquired) throw new Error('the snapshot lock could not be taken; another memory backup is running');
   return lock.value as T;
@@ -397,6 +414,11 @@ function snapshotFault(snapshot: SnapshotFile): string | null {
   }
 }
 
+/** The .omc folder that holds the snapshots of a project, and the lock beside them. */
+export function snapshotRootOf(directory: string): string {
+  return memoryOmcRootOf(checkedProjectRootOf(directory));
+}
+
 /** Every snapshot of the project, newest first, with its checkout and whether its verification passes. */
 export function listMemoryBackups(directory: string): SnapshotStatus[] {
   const projectRoot = checkedProjectRootOf(directory);
@@ -444,6 +466,8 @@ function targetOf(projectRoot: string, stateRoot: string, path: string): string 
   if (path === EVENTS_DB_WAL) return `${eventsDbPath(stateRoot)}-wal`;
   const wiki = /^wiki\/([^/]+\.md)$/.exec(path);
   if (wiki) return join(getWikiDir(projectRoot), wiki[1]);
+  const history = /^wiki\/\.history\/([^/]+)\/([^/]+)$/.exec(path);
+  if (history && ![history[1], history[2]].some((part) => part === '.' || part === '..')) return join(getWikiDir(projectRoot), HISTORY_DIR, history[1], history[2]);
   const skill = /^skills\/([^/]+\.md)$/.exec(path);
   if (skill) return join(skillsDirOf(projectRoot), skill[1]);
   return null;
@@ -460,12 +484,15 @@ function isSkillPath(path: string): boolean {
 }
 
 /**
- * The files of the memory set on disk now, as restore targets. The shared memory (project memory, notepad, wiki pages) is always listed; the
- * events database and the skills only when `own` says the restore brings them back, so the others are left as they are.
+ * The files of the memory set on disk now, as restore targets. The shared memory (project memory, notepad, wiki pages) is always listed; the wiki
+ * history only when `own.history` says the snapshot holds it, and the events database and the skills only when `own` says the restore brings
+ * them back, so the others are left as they are.
  */
-function currentTargets(projectRoot: string, stateRoot: string, own: { events: boolean; skills: boolean }): string[] {
-  const wiki = markdownNames(getWikiDir(projectRoot)).map((name) => join(getWikiDir(projectRoot), name));
-  const shared = [getMemoryPath(projectMemoryRootOf(projectRoot)), getNotepadPath(projectRoot), ...wiki];
+function currentTargets(projectRoot: string, stateRoot: string, own: { events: boolean; skills: boolean; history: boolean }): string[] {
+  const wikiDir = getWikiDir(projectRoot);
+  const wiki = markdownNames(wikiDir).map((name) => join(wikiDir, name));
+  const history = own.history ? historyNames(wikiDir).map((name) => join(wikiDir, name)) : [];
+  const shared = [getMemoryPath(projectMemoryRootOf(projectRoot)), getNotepadPath(projectRoot), ...wiki, ...history];
   const events = own.events ? [eventsDbPath(stateRoot)] : [];
   const skills = own.skills ? markdownNames(skillsDirOf(projectRoot)).map((name) => join(skillsDirOf(projectRoot), name)) : [];
   return [...shared, ...events, ...skills].filter((file) => existsSync(file));
@@ -548,6 +575,8 @@ export async function restoreMemoryBackup(options: {
   const sameCheckout = (parsed.header.checkout ?? legacyCheckoutOf(checkout, env)) === checkout;
   const restoreSkills = options.wholeSet === true || sameCheckout;
   const restoreEvents = options.wholeSet === true || Boolean(env.OMC_STATE_DIR) || sameCheckout;
+  // A snapshot taken before the wiki history was kept has no history files: restoring it leaves the history on disk as it is.
+  const restoreHistory = parsed.files.some((file) => file.path.startsWith(`wiki/${HISTORY_DIR}/`));
   const restorable = parsed.files.filter((file) => {
     if (isEventsPath(file.path)) return restoreEvents;
     if (isSkillPath(file.path)) return restoreSkills;
@@ -576,7 +605,7 @@ export async function restoreMemoryBackup(options: {
     const preRestore = runMemoryBackup({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' });
     const keep = new Set(restorable.map((file) => targets.get(file.path) as string));
     let removed = 0;
-    for (const current of currentTargets(projectRoot, stateRoot, { events: restoreEvents, skills: restoreSkills })) {
+    for (const current of currentTargets(projectRoot, stateRoot, { events: restoreEvents, skills: restoreSkills, history: restoreHistory })) {
       if (keep.has(current)) continue;
       unlinkSync(current);
       for (const sidecar of ['-wal', '-shm']) rmSync(`${current}${sidecar}`, { force: true });

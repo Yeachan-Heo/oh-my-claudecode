@@ -213,6 +213,33 @@ describe('omc memory subcommands', () => {
     expect(text).toContain('vectors: off');
   });
 
+  it('status adds the switches, places, counts and missing pieces, names waiting entries, and ends with the vector line', async () => {
+    page('deploy-plan.md', []);
+    writePage(root, {
+      filename: 'use-pnpm.md',
+      frontmatter: {
+        title: 'use-pnpm', tags: [], created: '2026-01-02T00:00:00.000Z', updated: '2026-01-02T00:00:00.000Z',
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+        recall: true, recall_summary: 'Use pnpm here.',
+      },
+      content: '\nBody.\n',
+    });
+    process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+    const out = capture();
+
+    await memoryStatusCommand(root, out.logger);
+
+    const text = out.lines.join('\n');
+    expect(text).toContain('switches:');
+    expect(text).toContain('OMC_MEMORY_INDEX: off');
+    expect(text).toContain('wiki pages: 2');
+    expect(text).toContain('waiting for consent: 1');
+    expect(out.lines).toContain('    use-pnpm.md');
+    expect(text).toContain('missing:');
+    expect(text).toContain('  sqlite: ');
+    expect(out.lines[out.lines.length - 1]).toMatch(/^vectors: /);
+  });
+
   it('status names the security switch when a remote embedder is blocked by disableExternalLLM', async () => {
     mkdirSync(join(root, '.claude'), { recursive: true });
     writeFileSync(join(root, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));

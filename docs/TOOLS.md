@@ -18,6 +18,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Trace](#trace) — Agent flow trace analysis
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
 - [Wiki](#wiki) — Persistent project knowledge pages
+- [Memory Save and Entry](#memory-save-and-entry) — Saves, shows and changes wiki decisions (registered with `OMC_MEMORY=1`)
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
@@ -2641,6 +2642,64 @@ mem_get(ids=["3f9c0a1b2d"])
 ```
 
 The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
+
+---
+
+## Memory Save and Entry
+
+Registered only when `OMC_MEMORY=1` is set when the MCP server starts. Without it neither tool exists. Both tools work on the project's wiki in `.omc/wiki`. The variables they read are listed under [Memory switches](#memory-switches).
+
+Propose a save for a decision, for a change of a decision, or for a conclusion from a failure. A conclusion from a failure has four parts in `content`: the situation, the action, the result and the conclusion.
+
+#### `memory_save`
+
+Saves a decision or a conclusion as a wiki entry, or shows what a save would do. Takes:
+
+- `title`, `content`: the title and text of the entry.
+- `decided_at`: the date of the decision. It becomes the entry's `valid_from`; the save date is kept as `created`.
+- `about`: files, issue numbers or components the entry is about. Matched exactly.
+- `evidence`: a short quote or link the entry rests on.
+- `preview`: when `true`, nothing is written. The reply gives the project and the path the entry would be written to, its text, and up to three similar entries. Each similar entry has `id`, `source` (`wiki` or `native`), `title`, `revision`, `sha256` and `reason`.
+- `replaces`: the `id` of an entry this one replaces. A replaced wiki entry keeps its history and is marked superseded; searches return the new one. A Claude Code note is not changed or deleted. OMC keeps its path and hash, and hides it from results while its text stays the same.
+- `keep_both`: `true` saves the new entry next to a similar one; neither replaces the other.
+- `expected_revision`: the `revision` of the entry named in `replaces`, as the preview showed it. A change since the preview gives `stale_preview`.
+
+The reply has a `status`:
+
+- `saved`: the entry is written. Unless the user asked for it in this session (a remember request), it waits for the user's approval on this computer and is not offered in automatic hints until then.
+- `needs_choice`: a similar entry exists, so nothing is written. The reply lists the similar entries. Call again with `replaces` set to one of them, or with `keep_both: true`. When the choice is unclear, ask the user first.
+- `stale_preview`: the entry being replaced, or a similar entry, changed after the preview, so nothing is written. The reply gives a new preview; decide again from it.
+
+A save refuses when the project cannot be told apart: a home directory, a drive root, or a directory that cannot be read. While the session is off-record (`omc: off-record` on the first line of a prompt, with `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` with `OMC_OFF_RECORD` unset), saves are refused with a message that says how to return: `omc: on-record` on the first line of a prompt. `preview` still works.
+
+#### `memory_entry`
+
+Shows and changes one wiki entry. `action` is one of:
+
+- `show`: the entry with its state, dates and source. A withdrawn entry gives its state without its text.
+- `list`: the project's entries with their states.
+- `history`: the stored versions, newest first.
+- `edit`: writes a new version of the same entry with `content`. The title and `id` stay. `expected_revision` must match the current revision; otherwise nothing is written and the call is refused.
+- `withdraw`: marks the entry withdrawn. Its text stays in its history.
+- `undo`: puts back the content from before the last change, as a new version. The version it replaces stays in the history.
+
+There is no action that deletes an entry for good. `edit`, `withdraw` and `undo` are refused in an off-record session, as `memory_save` is; `show`, `list` and `history` still work.
+
+### Memory switches
+
+`OMC_MEMORY=1` turns on the variables below, unless each one is set. A set variable decides its own switch and wins over `OMC_MEMORY`: `OMC_WIKI_HISTORY=0` keeps history off even with `OMC_MEMORY=1`. A blank value counts as unset.
+
+| Variable | With `OMC_MEMORY=1` | Explicit value |
+|----------|---------------------|----------------|
+| `OMC_MEMORY` | registers `memory_save` and `memory_entry` | `1` on; other values off |
+| `OMC_MEMORY_INDEX` | `wiki_query` answers from the full-text index | `1` on; other values off |
+| `OMC_MEMORY_RECALL` | `on`: the prompt hook searches on this machine only (gate `local` by default) | `on`, `shadow` (recorded, not injected) or `off`; other values mean `off` |
+| `OMC_RECALL_SEARCH` | `recall_search` is registered | `1` on; other values off |
+| `OMC_WIKI_HISTORY` | a replaced page keeps its earlier versions | `1` on; other values off |
+| `OMC_OFF_RECORD` | `omc: off-record` works, and memory writes are refused while off-record | `1` on; other values off |
+| `OMC_MEMORY_CAPTURE` | not set by `OMC_MEMORY` | `1` on only |
+
+`OMC_MEMORY=1` does not set `OMC_WIKI_GRAPH`, `OMC_WIKI_CLAIMS`, `OMC_MEMORY_PALACE`, `OMC_MEMORY_GUARD`, `OMC_MEMORY_UTILITY`, `OMC_EMBED_URL` or `OMC_AUTO_MEMORY`. Each is set on its own.
 
 ---
 

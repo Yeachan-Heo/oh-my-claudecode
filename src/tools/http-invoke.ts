@@ -4,7 +4,7 @@
  *
  * Policy: a tool runs when it is read-only (annotations.readOnlyHint, outside the opt-in and desktop groups), when it is named in
  * the fixed read-only list, or when OMC_TOOLS_HTTP_ALLOW names it. The external memory read tools need the allow entry.
- * python_repl, external_memory_forget and the secrets group never run here, and tools that send data out do not run in an off-record session.
+ * python_repl, external_memory_forget and the secrets group never run here, and tools that send data out or write memory do not run in an off-record session.
  * A tool whose group is off in OMC_DISABLE_TOOLS answers 404, the same as a tool that is not registered.
  */
 
@@ -14,6 +14,7 @@ import { TOOL_CATEGORIES } from '../constants/index.js';
 import { DEFAULT_ON_GROUPS, OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getEnabledTools, type ToolDef } from '../mcp/tool-registry.js';
 import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
+import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 
 /** Read-only tools reachable by default; their handlers set no readOnlyHint. */
 export const READ_ONLY_TOOL_NAMES: readonly string[] = ['notepad_read'];
@@ -32,6 +33,21 @@ const OFF_RECORD_REFUSED_TOOL_NAMES: ReadonlySet<string> = new Set([
   'telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search',
   'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service',
   'generate_image', 'x_read', 'video_generate', 'music_generate', 'generate_music', 'remote_task', 'github_publish', 'gitlab_write', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel',
+]);
+/**
+ * Memory write tools, refused in an off-record session while OMC_MEMORY=1. The list mirrors MEMORY_WRITE_TOOLS in
+ * scripts/pre-tool-enforcer.mjs, and the actions below mirror MEMORY_WRITE_ACTIONS there.
+ */
+const MEMORY_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'memory_feedback', 'project_memory_write', 'project_memory_add_directive', 'project_memory_remove_directive',
+  'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune',
+  'wiki_ingest', 'wiki_add', 'wiki_delete', 'wiki_lifecycle',
+]);
+const MEMORY_WRITE_ACTIONS: ReadonlyMap<string, readonly unknown[]> = new Map<string, readonly unknown[]>([
+  ['memory_entry', ['edit', 'withdraw', 'undo', 'link', 'unlink']],
+  ['memory_conflicts', ['resolve']],
+  ['memory_blacklist', ['add', 'remove']],
+  ['wiki_claim', ['add', 'annotate', 'correct', 'withdraw']],
 ]);
 /**
  * Opt-in groups and the desktop group need an explicit OMC_TOOLS_HTTP_ALLOW entry, even for read-only tools. The desktop tools read
@@ -177,6 +193,29 @@ function parseRequest(body: unknown): { request: InvokeRequest } | { error: stri
   return { request: { tool, args, idempotencyKey } };
 }
 
+/** Whether a call to a memory tool writes. The arguments decide for the tools that also read, as in scripts/pre-tool-enforcer.mjs. */
+function isMemoryWriteCall(tool: string, args: Record<string, unknown>): boolean {
+  if (MEMORY_WRITE_TOOL_NAMES.has(tool)) return true;
+  const actions = MEMORY_WRITE_ACTIONS.get(tool);
+  if (actions !== undefined) return actions.includes(args.action);
+  switch (tool) {
+    case 'memory_save':
+      return args.preview !== true;
+    case 'wiki_evidence':
+      return args.action === 'attach' || (args.action === 'reconcile' && args.dryRun === false);
+    case 'wiki_graph':
+      return args.op === 'export';
+    case 'wiki_merge':
+      return args.op === 'apply';
+    case 'wiki_relation_audit':
+      return Array.isArray(args.verdicts);
+    case 'wiki_lint':
+      return args.writeReports === true;
+    default:
+      return false;
+  }
+}
+
 function isAllowed(tool: ToolDef, allow: ReadonlySet<string>): boolean {
   if (allow.has(tool.name) || READ_ONLY_TOOL_NAMES.includes(tool.name)) return true;
   const opted = tool.category !== undefined && OPT_IN_CATEGORIES.has(tool.category);
@@ -194,7 +233,8 @@ export async function invokeTool(body: unknown, policy: InvokePolicy): Promise<I
   if (HARD_DENY_TOOL_NAMES.has(tool.name) || (tool.category !== undefined && HARD_DENY_CATEGORIES.has(tool.category))) {
     return { status: 403, body: { ok: false, error: `tool is not reachable over HTTP: ${tool.name}` } };
   }
-  if ((OFF_RECORD_REFUSED_TOOL_NAMES.has(tool.name) || tool.name.startsWith('hindsight_')) && isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
+  const memoryWrite = memorySwitch('memory', process.env) && isMemoryWriteCall(tool.name, request.args);
+  if ((OFF_RECORD_REFUSED_TOOL_NAMES.has(tool.name) || tool.name.startsWith('hindsight_') || memoryWrite) && isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) {
     return { status: 403, body: { ok: false, error: `tool is refused in an off-record session: ${tool.name}` } };
   }
   const enabled = getEnabledTools(policy.disableEnv, [tool]).length > 0;

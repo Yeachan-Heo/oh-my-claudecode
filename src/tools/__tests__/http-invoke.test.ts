@@ -3,7 +3,7 @@
  * Origin and Host checks, failed-token limit) and the idempotency replay. Tests use a temporary working directory and
  * fake tools, so no real state or notepad is read or written.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { request as httpRequest, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -154,6 +154,121 @@ describe('invokeTool in an off-record session', () => {
     const outcome = await invokeTool({ tool: 'acp_run' }, offRecordPolicy());
     expect(outcome.status).toBe(200);
     expect(calls).toBe(1);
+  });
+});
+
+describe('invokeTool with OMC_MEMORY=1 in an off-record session', () => {
+  const SESSION = 'sess-http-invoke-memory-write';
+  // Memory calls that write, with the arguments that make them write.
+  const WRITES: Array<[string, Record<string, unknown>]> = [
+    ['memory_save', { title: 'Deploy', content: 'Blue green deploys', decided_at: '2026-12-01' }],
+    ['memory_entry', { action: 'edit', id: 'wiki:deploy', content: 'Canary first' }],
+    ['memory_entry', { action: 'withdraw', id: 'wiki:deploy' }],
+    ['memory_entry', { action: 'undo', id: 'wiki:deploy' }],
+    ['memory_entry', { action: 'link', id: 'wiki:deploy', relation: 'supports', to: 'release.md', evidence: 'Canary first' }],
+    ['memory_entry', { action: 'unlink', id: 'wiki:deploy', relation: 'supports', to: 'release.md' }],
+    ['memory_conflicts', { action: 'resolve', id: 'conflict:1', resolution: 'confirm' }],
+    ['memory_blacklist', { action: 'add', pattern: 'secret' }],
+    ['memory_feedback', { id: 'wiki:deploy', verdict: 'helpful' }],
+    ['project_memory_write', { memory: { notes: ['x'] } }],
+    ['notepad_write_working', { content: 'Working note' }],
+    ['notepad_prune', { daysOld: 7 }],
+    ['wiki_add', { title: 'Deploy', content: 'Blue green deploys' }],
+    ['wiki_lifecycle', { action: 'withdraw', page: 'deploy' }],
+    ['wiki_claim', { action: 'add', subject: 'deploy', text: 'Blue green' }],
+    ['wiki_evidence', { action: 'attach', kind: 'url', ref: 'https://example.com/deploy' }],
+    ['wiki_evidence', { action: 'reconcile', dryRun: false }],
+    ['wiki_graph', { op: 'export' }],
+    ['wiki_merge', { op: 'apply', approved: [{ a: 'deploy.md', b: 'release.md' }] }],
+    ['wiki_relation_audit', { verdicts: [{ id: 'rel:1', correct: true }] }],
+    ['wiki_lint', { writeReports: true }],
+  ];
+  // Memory calls that only read, including the preview of memory_save and the read actions of the tools that also write.
+  const READS: Array<[string, Record<string, unknown>]> = [
+    ['memory_save', { title: 'Deploy', content: 'Blue green deploys', preview: true }],
+    ['memory_entry', { action: 'show', id: 'wiki:deploy' }],
+    ['memory_entry', { action: 'list' }],
+    ['memory_entry', { action: 'history', id: 'wiki:deploy' }],
+    ['memory_conflicts', { action: 'list' }],
+    ['memory_blacklist', { action: 'list' }],
+    ['wiki_claim', { action: 'get', id: 'claim:1' }],
+    ['wiki_evidence', { action: 'reconcile' }],
+    ['wiki_graph', { op: 'neighbors', page: 'deploy' }],
+    ['wiki_merge', { op: 'propose' }],
+    ['wiki_relation_audit', {}],
+    ['wiki_lint', {}],
+    ['wiki_query', { query: 'deploy' }],
+  ];
+  const names = [...new Set([...WRITES, ...READS].map(([name]) => name))];
+  let home = '';
+
+  function fakeMemoryTool(name: string): ToolDef {
+    return {
+      name,
+      description: 'memory tool in an off-record session',
+      schema: {},
+      handler: async () => {
+        calls += 1;
+        return { content: [{ type: 'text', text: 'ran' }] };
+      },
+    };
+  }
+  const memoryPolicy = (extra: ToolDef[] = []) =>
+    policy({ tools: [...names.map(fakeMemoryTool), ...extra], allow: new Set([...names, ...extra.map((tool) => tool.name)]) });
+
+  beforeEach(() => {
+    home = realpathSync.native(dir);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('OMC_HOME', home);
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_JEV_LOG_DIR', join(home, 'jev'));
+    vi.stubEnv('CLAUDE_CODE_SESSION_ID', SESSION);
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true })).toBe(true);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it.each(WRITES)('refuses %s %j with 403 and runs nothing', async (name, args) => {
+    const outcome = await invokeTool({ tool: name, args }, memoryPolicy());
+    expect(outcome.status).toBe(403);
+    expect(calls).toBe(0);
+  });
+
+  it.each(READS)('runs %s %j because it only reads or previews', async (name, args) => {
+    const outcome = await invokeTool({ tool: name, args }, memoryPolicy());
+    expect(outcome.status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
+  it('refuses a memory write when the session marker cannot be read', async () => {
+    // A file where the marker directory belongs: the marker cannot be read, and an unreadable marker counts as present.
+    const broken = join(home, 'jev-unreadable');
+    mkdirSync(broken, { recursive: true });
+    writeFileSync(join(broken, 'off-record'), '');
+    vi.stubEnv('OMC_JEV_LOG_DIR', broken);
+    const outcome = await invokeTool({ tool: 'wiki_add', args: { title: 'Deploy' } }, memoryPolicy());
+    expect(outcome.status).toBe(403);
+    expect(calls).toBe(0);
+  });
+
+  it('lets a memory write run when the session has no marker', async () => {
+    vi.stubEnv('OMC_JEV_LOG_DIR', join(home, 'jev-without-markers'));
+    const outcome = await invokeTool({ tool: 'wiki_add', args: { title: 'Deploy' } }, memoryPolicy());
+    expect(outcome.status).toBe(200);
+    expect(calls).toBe(1);
+  });
+
+  it('keeps memory writes as they were without OMC_MEMORY, and keeps the egress refusal', async () => {
+    vi.stubEnv('OMC_MEMORY', '');
+    vi.stubEnv('OMC_OFF_RECORD', '1');
+    const egress = fakeMemoryTool('generate_image');
+    const write = await invokeTool({ tool: 'wiki_add', args: { title: 'Deploy' } }, memoryPolicy([egress]));
+    expect(write.status).toBe(200);
+    const refused = await invokeTool({ tool: 'generate_image' }, memoryPolicy([egress]));
+    expect(refused.status).toBe(403);
   });
 });
 

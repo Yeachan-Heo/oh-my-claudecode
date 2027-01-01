@@ -1,0 +1,575 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { isApproved } from '../../features/memory/approvals.js';
+import { recordUserRequest } from '../../features/memory/confirmation.js';
+import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
+import { globalWikiOf } from '../../features/memory/global.js';
+import { HISTORY_DIR, sha256Hex } from '../../hooks/wiki/history.js';
+import type { WikiRoot } from '../../hooks/wiki/storage.js';
+import { addBlacklistEntry } from '../../lib/memory-guard/blacklist.js';
+import { clearWorktreeCache } from '../../lib/worktree-paths.js';
+import { memorySaveTool } from '../memory-save.js';
+
+// Test doubles: the judgment of similar entries and the write refusal belong to other steps. The Claude Code note folder
+// is a test folder. Everything else (entries, lock, consent, approval) is the real code.
+const doubles = vi.hoisted(() => ({
+  refusal: null as string | null,
+  noteDir: '',
+  note: { file: 'payment-policy.md', title: 'Payment policy' },
+}));
+
+vi.mock('../../features/memory/write-gate.js', () => ({
+  memoryWriteRefusal: () => doubles.refusal,
+}));
+
+vi.mock('../../../scripts/lib/native-memory-dir.mjs', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  nativeMemoryDir: () => doubles.noteDir,
+}));
+
+vi.mock('../../features/memory/similar.js', async () => {
+  const entries = await import('../../features/memory/entries.js');
+  const fs = await import('fs');
+  const path = await import('path');
+  const { sha256Hex: hash } = await import('../../hooks/wiki/history.js');
+  // Similar means: the same first word of the title. Enough to drive the decisions of the tool.
+  const firstWord = (text: string): string => (text.trim().split(/\s+/)[0] ?? '').toLowerCase();
+  return {
+    findSimilar: (project: WikiRoot, draft: { title: string; content: string }) => {
+      const head = firstWord(draft.title);
+      const wiki = entries
+        .listEntries(project)
+        .filter(entry => entry.lifecycle === 'active' && firstWord(entry.title) === head)
+        .map(entry => ({
+          id: entry.id,
+          source: 'wiki' as const,
+          title: entry.title,
+          revision: entry.revision,
+          sha256: entry.sha256,
+          reason: ['same first word'],
+        }));
+      const file = path.join(doubles.noteDir, doubles.note.file);
+      const note = typeof project === 'string' && fs.existsSync(file) && firstWord(doubles.note.title) === head
+        ? [{
+            id: doubles.note.file,
+            source: 'native' as const,
+            title: doubles.note.title,
+            revision: null,
+            sha256: hash(fs.readFileSync(file, 'utf8').trim()),
+            reason: ['same first word'],
+          }]
+        : [];
+      return [...wiki, ...note].slice(0, 3);
+    },
+  };
+});
+
+type ToolArgs = Parameters<typeof memorySaveTool.handler>[0];
+
+interface SaveBody {
+  status: 'saved' | 'needs_choice' | 'stale_preview';
+  id?: string;
+  approved?: boolean;
+  replaces?: { source: string; id: string } | null;
+  preview?: {
+    place: string;
+    preview_token?: string;
+    similar: Array<{ id: string; source: string; revision: number | null; sha256: string }>;
+  };
+}
+
+interface Outcome {
+  isError: boolean;
+  text: string;
+  body: SaveBody | null;
+}
+
+const SESSION = 'memory-save-session-1';
+const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_STATE_DIR', 'OMC_WIKI_HISTORY', 'OMC_MEMORY_GUARD', 'CLAUDE_CODE_SESSION_ID'] as const;
+
+let base: string;
+let project: string;
+let noteDir: string;
+const savedEnv = new Map<string, string | undefined>();
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-save-')));
+  const home = join(base, 'home');
+  mkdirSync(home, { recursive: true });
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  process.env.OMC_HOME = join(base, 'omc-home');
+  process.env.OMC_MEMORY = '1';
+  delete process.env.OMC_STATE_DIR;
+  delete process.env.OMC_WIKI_HISTORY;
+  delete process.env.OMC_MEMORY_GUARD;
+  delete process.env.CLAUDE_CODE_SESSION_ID;
+  project = join(base, 'project');
+  mkdirSync(project, { recursive: true });
+  noteDir = join(base, 'claude-memory');
+  mkdirSync(noteDir, { recursive: true });
+  doubles.noteDir = noteDir;
+  doubles.refusal = null;
+  clearWorktreeCache();
+  // Only Date is faked: the tests name days in January 2027 and do not depend on the real date.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(2027, 0, 15, 12));
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  for (const [key, value] of savedEnv) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  savedEnv.clear();
+  doubles.refusal = null;
+  doubles.noteDir = '';
+  rmSync(base, { recursive: true, force: true });
+});
+
+async function call(args: Omit<ToolArgs, 'workingDirectory'>): Promise<Outcome> {
+  const reply = await memorySaveTool.handler({ workingDirectory: project, ...args });
+  const text = reply.content[0]?.text ?? '';
+  const isError = reply.isError === true;
+  return { isError, text, body: isError ? null : (JSON.parse(text) as SaveBody) };
+}
+
+/** The page files of the wiki of the project, sorted. A refused or stale call must leave this list as it was. */
+function wikiFiles(): string[] {
+  return readdirSync(join(project, '.omc', 'wiki')).filter(name => name.endsWith('.md')).sort();
+}
+
+function writeNote(text: string): void {
+  writeFileSync(join(noteDir, doubles.note.file), text);
+}
+
+describe('memory_save', () => {
+  it('a preview writes nothing and lists the similar entry with its revision and hash', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+
+    const outcome = await call({ title: 'Payment fees', content: '2 percent late fee', preview: true });
+
+    expect(outcome.isError).toBe(false);
+    expect(outcome.body?.status).toBe('needs_choice');
+    expect(outcome.body?.preview?.place).toBe(join(project, '.omc', 'wiki'));
+    expect(outcome.body?.preview?.similar).toEqual([
+      expect.objectContaining({ id: old.id, source: 'wiki', revision: 1, sha256: readEntry(project, old.id)?.sha256 }),
+    ]);
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('a preview works while memory writes are refused, and a save is refused with the reason and writes nothing', async () => {
+    createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+    doubles.refusal = 'Memory writes are off in this session. Turn them on to save again.';
+
+    const preview = await call({ title: 'Payment fees', content: '2 percent', preview: true });
+    expect(preview.isError).toBe(false);
+    expect(preview.body?.status).toBe('needs_choice');
+
+    const save = await call({ title: 'Payment fees', content: '2 percent', keep_both: true });
+    expect(save.isError).toBe(true);
+    expect(save.text).toBe(doubles.refusal);
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('a similar entry stops a save that names neither replaces nor keep_both', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+
+    const outcome = await call({ title: 'Payment fees', content: '2 percent late fee' });
+
+    expect(outcome.body?.status).toBe('needs_choice');
+    expect(outcome.body?.preview?.similar.map(entry => entry.id)).toEqual([old.id]);
+    expect(wikiFiles()).toEqual(before);
+    expect(readEntry(project, old.id)?.lifecycle).toBe('active');
+  });
+
+  it('keep_both saves the new entry next to the similar one, and neither is replaced', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+
+    const outcome = await call({ title: 'Payment fees', content: '2 percent late fee', keep_both: true, decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', replaces: null, approved: false });
+    const active = listEntries(project).filter(entry => entry.lifecycle === 'active').map(entry => entry.id);
+    expect(active).toEqual([old.id, outcome.body?.id].sort());
+  });
+
+  it('replaces with the revision the preview showed supersedes the old entry on the decision day', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+
+    const outcome = await call({
+      title: 'Payment terms revised',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+    });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', replaces: { source: 'wiki', id: old.id } });
+    const newId = outcome.body?.id ?? '';
+    expect(readEntry(project, old.id)).toMatchObject({ lifecycle: 'superseded', validUntil: '2027-01-15', supersededBy: newId });
+    expect(readEntry(project, newId)).toMatchObject({ lifecycle: 'active', validFrom: '2027-01-15', supersedes: [old.id] });
+  });
+
+  it('a revision the preview did not show writes nothing and returns a new preview', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+
+    const outcome = await call({
+      title: 'Payment terms revised',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 7,
+    });
+
+    expect(outcome.body?.status).toBe('stale_preview');
+    expect(outcome.body?.preview?.similar).toEqual([expect.objectContaining({ id: old.id, revision: 1 })]);
+    expect(wikiFiles()).toEqual(before);
+    expect(readEntry(project, old.id)).toMatchObject({ lifecycle: 'active', revision: 1 });
+  });
+
+  it('replaces an id that is not similar any more writes nothing and returns a new preview', async () => {
+    createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+
+    const outcome = await call({
+      title: 'Payment terms revised',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      replaces: 'no-such-entry.md',
+      expected_revision: 1,
+    });
+
+    expect(outcome.body?.status).toBe('stale_preview');
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('two saves with the same preview write one entry, and the second one returns a new preview', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const shown = await call({ title: 'Payment terms revised', content: 'Net 30', preview: true });
+    expect(shown.body?.preview?.similar[0]).toMatchObject({ id: old.id, revision: 1 });
+    const args = {
+      title: 'Payment terms revised',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+    };
+
+    // Two processes act on one preview: the first to take the lock writes, the second finds the entry changed.
+    const first = await call(args);
+    const second = await call(args);
+
+    expect(first.body?.status).toBe('saved');
+    expect(second.body?.status).toBe('stale_preview');
+    expect(wikiFiles()).toHaveLength(2);
+    expect(listEntries(project).filter(entry => entry.lifecycle === 'active')).toHaveLength(1);
+    expect(second.body?.preview?.similar).toEqual([expect.objectContaining({ id: first.body?.id, revision: 1 })]);
+  });
+
+  it('replaces together with keep_both is refused and writes nothing', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+
+    const outcome = await call({
+      title: 'Payment terms revised',
+      content: 'Net 30',
+      replaces: old.id,
+      expected_revision: 1,
+      keep_both: true,
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('not both');
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('a blank title is refused and writes nothing', async () => {
+    const before = wikiFiles();
+
+    const outcome = await call({ title: '   ', content: 'Net 14' });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('an entry needs a title');
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('a Claude Code note replaced by a name and hash is recorded by path and hash, and the note is not changed', async () => {
+    writeNote('Refunds go to the card.\n');
+    const noteHash = sha256Hex('Refunds go to the card.');
+    const shown = await call({ title: 'Payment policy update', content: 'Refunds go to the original card.', preview: true });
+    expect(shown.body?.preview?.similar).toEqual([expect.objectContaining({ id: doubles.note.file, source: 'native', revision: null, sha256: noteHash })]);
+
+    const outcome = await call({
+      title: 'Payment refunds',
+      content: 'Refunds go to the original card.',
+      decided_at: '2027-01-15',
+      replaces: doubles.note.file,
+      expected_sha256: noteHash,
+    });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', replaces: { source: 'native', id: doubles.note.file } });
+    const saved = readEntry(project, outcome.body?.id ?? '');
+    expect(saved?.replacedNote).toEqual({ path: join(noteDir, doubles.note.file), sha256: noteHash });
+    expect(readFileSync(join(noteDir, doubles.note.file), 'utf8')).toBe('Refunds go to the card.\n');
+  });
+
+  it('a note changed after the preview writes nothing and returns a new preview with its new hash', async () => {
+    writeNote('Refunds go to the card.\n');
+    const oldHash = sha256Hex('Refunds go to the card.');
+    const before = wikiFiles();
+    writeNote('Refunds go to the card within 30 days.\n');
+
+    const outcome = await call({
+      title: 'Payment refunds',
+      content: 'Refunds go to the original card.',
+      decided_at: '2027-01-15',
+      replaces: doubles.note.file,
+      expected_sha256: oldHash,
+    });
+
+    expect(outcome.body?.status).toBe('stale_preview');
+    expect(outcome.body?.preview?.similar).toEqual([
+      expect.objectContaining({ id: doubles.note.file, source: 'native', sha256: sha256Hex('Refunds go to the card within 30 days.') }),
+    ]);
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('a note that an active entry already replaced is refused under the lock, so a second save writes nothing', async () => {
+    writeNote('Refunds go to the card.\n');
+    const noteHash = sha256Hex('Refunds go to the card.');
+    const args = {
+      title: 'Payment refunds',
+      content: 'Refunds go to the original card.',
+      decided_at: '2027-01-15',
+      replaces: doubles.note.file,
+      expected_sha256: noteHash,
+    };
+    const first = await call(args);
+    const before = wikiFiles();
+
+    const second = await call({ ...args, title: 'Payment refunds again' });
+
+    expect(first.body?.status).toBe('saved');
+    expect(second.body?.status).toBe('stale_preview');
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('the remember request of the session approves the saved entry', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = SESSION;
+    expect(recordUserRequest(project, SESSION, 'remember: payments are net 14')).toBe(true);
+
+    const outcome = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: true });
+    const id = outcome.body?.id ?? '';
+    expect(isApproved(project, id, readEntry(project, id)?.sha256 ?? '')).toBe(true);
+  });
+
+  it('without a remember request the saved entry waits for approval', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = SESSION;
+
+    const outcome = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: false });
+    const id = outcome.body?.id ?? '';
+    expect(isApproved(project, id, readEntry(project, id)?.sha256 ?? '')).toBe(false);
+  });
+});
+
+describe('memory_save to the global library', () => {
+  let library: string;
+
+  beforeEach(() => {
+    library = join(base, 'omc-home', 'global-memory', 'wiki');
+  });
+
+  /** The page files of a wiki directory, sorted; none when the directory does not exist. */
+  function pagesIn(dir: string): string[] {
+    return existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.md')).sort() : [];
+  }
+
+  /** The preview token of a global preview of this text. The preview itself must succeed. */
+  async function previewGlobal(title: string, content: string): Promise<string> {
+    const shown = await call({ title, content, scope: 'global', preview: true });
+    expect(shown.isError).toBe(false);
+    const token = shown.body?.preview?.preview_token;
+    if (token === undefined) throw new Error('the global preview has no token');
+    return token;
+  }
+
+  it('without scope a save goes to the project and the library stays empty', async () => {
+    const outcome = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved' });
+    expect(outcome.body?.scope).toBeUndefined();
+    expect(wikiFiles()).toHaveLength(1);
+    expect(pagesIn(library)).toEqual([]);
+  });
+
+  it('a global preview names the library and a token, and writes nothing', async () => {
+    const shown = await call({ title: 'Invoices', content: 'Net 14', scope: 'global', preview: true });
+
+    expect(shown.body?.status).toBe('needs_choice');
+    expect(shown.body?.preview?.place).toBe(library);
+    expect(shown.body?.preview?.preview_token).toMatch(/^[0-9a-f]{64}$/);
+    expect(pagesIn(library)).toEqual([]);
+    expect(existsSync(join(project, '.omc'))).toBe(false);
+  });
+
+  it('a global save without a preview is refused and writes nothing', async () => {
+    const outcome = await call({ title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15', scope: 'global' });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain('needs a preview first');
+    expect(pagesIn(library)).toEqual([]);
+    expect(existsSync(join(project, '.omc'))).toBe(false);
+  });
+
+  it('a global save with the token of a preview of other text is refused and writes nothing', async () => {
+    const token = await previewGlobal('Invoices', 'Net 14');
+
+    const outcome = await call({
+      title: 'Invoices',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      scope: 'global',
+      preview_token: token,
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(pagesIn(library)).toEqual([]);
+  });
+
+  it('a global save with its preview token writes to the library, is not approved, and leaves the project wiki alone', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = SESSION;
+    expect(recordUserRequest(project, SESSION, 'remember: invoices are net 14')).toBe(true);
+    const token = await previewGlobal('Invoices', 'Net 14');
+
+    const outcome = await call({
+      title: 'Invoices',
+      content: 'Net 14',
+      decided_at: '2027-01-15',
+      scope: 'global',
+      preview_token: token,
+    });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: false, scope: 'global' });
+    const id = outcome.body?.id ?? '';
+    expect(pagesIn(library)).toEqual([id]);
+    expect(readEntry(globalWikiOf(project), id)).not.toBeNull();
+    expect(existsSync(join(project, '.omc'))).toBe(false);
+
+    // The remember request was not spent on the library entry, so the next project save still gets it.
+    const projectSaved = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-15' });
+    expect(projectSaved.body).toMatchObject({ status: 'saved', approved: true });
+  });
+
+  it('a global save goes to the OMC_HOME of the session', async () => {
+    process.env.OMC_HOME = join(base, 'other-home');
+
+    const shown = await call({ title: 'Invoices', content: 'Net 14', scope: 'global', preview: true });
+
+    expect(shown.body?.preview?.place).toBe(join(base, 'other-home', 'global-memory', 'wiki'));
+  });
+
+  it('a global replacement keeps the old version in the library history and names the revision it read', async () => {
+    const token = await previewGlobal('Invoices', 'Net 14');
+    const first = await call({
+      title: 'Invoices',
+      content: 'Net 14',
+      decided_at: '2027-01-10',
+      scope: 'global',
+      preview_token: token,
+    });
+    const id = first.body?.id ?? '';
+
+    const shown = await call({ title: 'Invoices revised', content: 'Net 30', scope: 'global', preview: true });
+    expect(shown.body?.preview?.similar).toEqual([expect.objectContaining({ id, source: 'wiki', revision: 1 })]);
+    const second = await call({
+      title: 'Invoices revised',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      scope: 'global',
+      preview_token: shown.body?.preview?.preview_token,
+      replaces: id,
+      expected_revision: 1,
+    });
+
+    expect(second.body).toMatchObject({ status: 'saved', scope: 'global', replaces: { source: 'wiki', id } });
+    expect(readEntry(globalWikiOf(project), id)).toMatchObject({ lifecycle: 'superseded' });
+    expect(existsSync(join(library, HISTORY_DIR))).toBe(true);
+    expect(existsSync(join(project, '.omc'))).toBe(false);
+  });
+
+  it('a global replacement with a stale revision writes nothing and returns a new preview', async () => {
+    const token = await previewGlobal('Invoices', 'Net 14');
+    const first = await call({
+      title: 'Invoices',
+      content: 'Net 14',
+      decided_at: '2027-01-10',
+      scope: 'global',
+      preview_token: token,
+    });
+    const id = first.body?.id ?? '';
+    const before = pagesIn(library);
+
+    const stale = await call({
+      title: 'Invoices revised',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      scope: 'global',
+      preview_token: await previewGlobal('Invoices revised', 'Net 30'),
+      replaces: id,
+      expected_revision: 7,
+    });
+
+    expect(stale.body?.status).toBe('stale_preview');
+    expect(stale.body?.preview?.preview_token).toMatch(/^[0-9a-f]{64}$/);
+    expect(pagesIn(library)).toEqual(before);
+    expect(readEntry(globalWikiOf(project), id)).toMatchObject({ lifecycle: 'active' });
+  });
+
+  it('the off-record refusal stops a global save, and the preview still works', async () => {
+    const token = await previewGlobal('Invoices', 'Net 14');
+    doubles.refusal = 'Memory write refused: this session is off-record.';
+
+    const refused = await call({
+      title: 'Invoices',
+      content: 'Net 14',
+      decided_at: '2027-01-15',
+      scope: 'global',
+      preview_token: token,
+    });
+    const shown = await call({ title: 'Invoices', content: 'Net 14', scope: 'global', preview: true });
+
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('off-record');
+    expect(shown.body?.status).toBe('needs_choice');
+    expect(pagesIn(library)).toEqual([]);
+  });
+
+  it('the blacklist of the project applies to a global save and writes nothing', async () => {
+    process.env.OMC_MEMORY_GUARD = '1';
+    addBlacklistEntry(project, { pattern: 'vault-key', kind: 'substring', reason: 'test' });
+    const token = await previewGlobal('Vault', 'The vault-key is kept elsewhere');
+
+    const outcome = await call({
+      title: 'Vault',
+      content: 'The vault-key is kept elsewhere',
+      decided_at: '2027-01-15',
+      scope: 'global',
+      preview_token: token,
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(pagesIn(library)).toEqual([]);
+  });
+});

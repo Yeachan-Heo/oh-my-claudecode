@@ -17,6 +17,8 @@ import { agentYieldTool } from './agent-yield-tools.js';
 import { askLaterTool, wishCaptureTool } from './wish-tools.js';
 import { outputTools } from './output-tools.js';
 import { recallTools } from './recall-tools.js';
+import { memoryEntryTool } from './memory-entry.js';
+import { memorySaveTool } from './memory-save.js';
 import { zodToJsonSchema } from './zod-json-schema.js';
 import { buildDefaultOnTools, buildOptInTools, outputToolsEnabled } from './opt-in-tools.js';
 import { desktopTools, desktopToolsEnabled } from './desktop/index.js';
@@ -64,6 +66,10 @@ export const allCustomTools: GenericToolDefinition[] = [
   ...(outputToolsEnabled(process.env) ? outputTools as unknown as GenericToolDefinition[] : []),
   // Opt-in: the recall tool is part of this aggregate only when the recall search switch is on when the module loads (OMC_RECALL_SEARCH=1, or OMC_MEMORY=1 with it unset).
   ...(memorySwitch('recallSearch', process.env) ? recallTools as unknown as GenericToolDefinition[] : []),
+  // Opt-in, as in the MCP registry: memory_save and memory_entry are part of this aggregate only when OMC_MEMORY=1 is set when the module loads.
+  ...(memorySwitch('memory', process.env)
+    ? [memorySaveTool, memoryEntryTool] as unknown as GenericToolDefinition[]
+    : []),
   // Opt-in groups (OMC_ENABLE_TOOLS): empty unless a group is named. The custom group is standalone-only (buildCustomTools).
   ...(buildOptInTools(process.env) as unknown as GenericToolDefinition[]),
   // Opt-in, as the task-list tool above: the desktop tools are part of this aggregate only when OMC_DESKTOP=1 is set.

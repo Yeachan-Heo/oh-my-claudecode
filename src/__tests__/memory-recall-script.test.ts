@@ -1,8 +1,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { dirname, join } from 'node:path';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { consumeUserRequest, userRequestStorePath } from '../features/memory/confirmation.js';
+import { SAVE_REMINDER } from '../hooks/memory-recall/save-reminder.js';
+import { resolveSessionMemoryRoot } from '../hooks/project-memory/root.js';
 import { writePage } from '../hooks/wiki/storage.js';
 import { getSessionStateDir } from '../lib/worktree-paths.js';
 
@@ -18,6 +21,13 @@ function tempDir(prefix: string): string {
   execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
   tempDirs.push(dir);
   return dir;
+}
+
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(dir, entry.name);
+    return entry.isDirectory() ? filesUnder(path) : [path];
+  });
 }
 
 function writeDeployPage(cwd: string): void {
@@ -134,5 +144,137 @@ describe('scripts/memory-recall.mjs', () => {
     expect(readFileSync(join(getSessionStateDir('s-script-5', cwd), 'memory-recall.json'), 'utf-8')).toBeDefined();
     expect(result.stdout).toContain('wiki:deploy');
     expect(result.stdout.length).toBeLessThanOrEqual(1500);
+  });
+
+  describe('remember requests and the save reminder', () => {
+    const KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_JEV_LOG_DIR', 'OMC_MEMORY', 'OMC_MEMORY_RECALL', 'OMC_OFF_RECORD'] as const;
+    const saved: Partial<Record<(typeof KEYS)[number], string | undefined>> = {};
+    let base = '';
+    let home = '';
+    let repoCount = 0;
+
+    beforeEach(() => {
+      for (const key of KEYS) {
+        saved[key] = process.env[key];
+        delete process.env[key];
+      }
+      base = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-remember-')));
+      home = join(base, 'home');
+      mkdirSync(home, { recursive: true });
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+      process.env.OMC_HOME = join(base, 'omc');
+    });
+
+    afterEach(() => {
+      for (const key of KEYS) {
+        if (saved[key] === undefined) delete process.env[key];
+        else process.env[key] = saved[key];
+      }
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    // A git repository under the test base: its own memory location and its own mark.
+    function repo(): string {
+      repoCount += 1;
+      const dir = join(base, `repo-${repoCount}`);
+      mkdirSync(dir, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+      return realpathSync.native(dir);
+    }
+
+    function rootOf(cwd: string): string {
+      const session = resolveSessionMemoryRoot(cwd);
+      if (!session.ok) throw new Error(session.reason);
+      return session.root;
+    }
+
+    it.each([
+      ['a Polish request', 'zapamiętaj, że wdrażamy w czwartek'],
+      ['an English request', 'remember that we deploy on Thursday'],
+      ['the marker line', 'omc: remember the deploy day'],
+    ])('leaves the remember mark for %s', (_label, prompt) => {
+      process.env.OMC_MEMORY = '1';
+      const cwd = repo();
+      const sessionId = `s-remember-${repoCount}`;
+      const result = runHook({ hook_event_name: 'UserPromptSubmit', session_id: sessionId, cwd, prompt }, { OMC_MEMORY: '1' });
+      expect(result.status).toBe(0);
+      expect(consumeUserRequest(rootOf(cwd), sessionId)).toBe(true);
+    });
+
+    it('leaves no mark for a question about the past', () => {
+      process.env.OMC_MEMORY = '1';
+      const cwd = repo();
+      runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-question', cwd, prompt: PAST_PROMPT }, { OMC_MEMORY: '1' });
+      expect(consumeUserRequest(rootOf(cwd), 's-question')).toBe(false);
+    });
+
+    it('makes no mark without OMC_MEMORY=1', () => {
+      const cwd = repo();
+      const result = runHook(
+        { hook_event_name: 'UserPromptSubmit', session_id: 's-no-switch', cwd, prompt: 'remember that we deploy on Thursday' },
+        { OMC_MEMORY_RECALL: 'on' },
+      );
+      expect(result.status).toBe(0);
+      expect(existsSync(userRequestStorePath())).toBe(false);
+    });
+
+    it('gives the save reminder at PreCompact with no earlier recall items', () => {
+      const cwd = repo();
+      const result = runHook({ hook_event_name: 'PreCompact', session_id: 's-reminder', cwd }, { OMC_MEMORY: '1' });
+      expect(result.status).toBe(0);
+      expect(result.stdout.split('\n')).toContain(SAVE_REMINDER);
+    });
+
+    it('withholds the save reminder when OMC_MEMORY_RECALL=off is set beside OMC_MEMORY=1', () => {
+      const cwd = repo();
+      const result = runHook(
+        { hook_event_name: 'PreCompact', session_id: 's-reminder-off', cwd },
+        { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'off' },
+      );
+      expect(result.stdout.trim()).toBe('');
+    });
+
+    it('withholds the reminder and the mark in an off-record session', () => {
+      process.env.OMC_MEMORY = '1';
+      const cwd = repo();
+      const jevDir = join(base, 'jev');
+      mkdirSync(join(jevDir, 'off-record'), { recursive: true });
+      writeFileSync(join(jevDir, 'off-record', 's-off-record'), '');
+      const env = { OMC_MEMORY: '1', OMC_JEV_LOG_DIR: jevDir };
+      runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-off-record', cwd, prompt: 'remember that we deploy on Thursday' }, env);
+      expect(consumeUserRequest(rootOf(cwd), 's-off-record')).toBe(false);
+      const reminder = runHook({ hook_event_name: 'PreCompact', session_id: 's-off-record', cwd }, env);
+      expect(reminder.stdout.trim()).toBe('');
+    });
+
+    it('gives no reminder without OMC_MEMORY=1', () => {
+      const cwd = repo();
+      const result = runHook({ hook_event_name: 'PreCompact', session_id: 's-no-switch-reminder', cwd }, { OMC_MEMORY_RECALL: 'on' });
+      expect(result.stdout.trim()).toBe('');
+    });
+
+    it('writes nothing of the conversation to disk', () => {
+      const cwd = repo();
+      const token = 'kalafior-7312';
+      const prompt = `remember that the cauliflower release is ${token}`;
+      runHook({ hook_event_name: 'UserPromptSubmit', session_id: 's-no-disk', cwd, prompt }, { OMC_MEMORY: '1' });
+      runHook({ hook_event_name: 'PreCompact', session_id: 's-no-disk', cwd }, { OMC_MEMORY: '1' });
+      expect(filesUnder(base).some((file) => readFileSync(file, 'utf-8').includes(token))).toBe(false);
+    });
+
+    it('answers the prompt and leaves a damaged store as it is', () => {
+      const cwd = repo();
+      const storePath = userRequestStorePath();
+      mkdirSync(dirname(storePath), { recursive: true });
+      writeFileSync(storePath, 'not json');
+      const result = runHook(
+        { hook_event_name: 'UserPromptSubmit', session_id: 's-damaged', cwd, prompt: 'remember that we deploy on Thursday' },
+        { OMC_MEMORY: '1' },
+      );
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout.trim())).toEqual({ continue: true, suppressOutput: true });
+      expect(readFileSync(storePath, 'utf-8')).toBe('not json');
+    });
   });
 });
