@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { currentProcessStartIdentity, PROCESS_START_PROBE_TIMEOUT_MS } from '../../team/team-owner-epoch.js';
 import { UNIT_MARKER } from './units.js';
-import { taskInstalled } from './windows-task.js';
+import { taskInstalled, taskPath } from './windows-task.js';
 
 /** A program start that exited this recently still counts as owning its service: the next child is about to start. */
 const RECENT_EXIT_MS = 60_000;
@@ -133,8 +133,14 @@ function logOf(name: string): string {
 }
 
 export function serviceStatus(name: string): ServiceStatus {
-  if (!serviceInstalled(name)) return { state: 'not installed', reason: `no unit file for ${name}`, log: null };
   const log = logOf(name);
+  let installed: boolean;
+  try {
+    installed = serviceInstalled(name);
+  } catch (error) {
+    return { state: 'unknown', reason: `cannot query ${taskPath(name)}: ${(error as Error).message}`, log };
+  }
+  if (!installed) return { state: 'not installed', reason: `no unit file for ${name}`, log: null };
   let state: ServiceState | null;
   try {
     state = readServiceState(name);

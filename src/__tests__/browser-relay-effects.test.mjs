@@ -1,4 +1,4 @@
-/* global process, setTimeout */
+/* global process, setImmediate, setTimeout */
 // The effects of an action in the relay of a native Chrome session (scripts/lib/browser-relay.mjs, `effects`). The MCP server is a
 // fake child process, and the browser is a fake DevTools WebSocket: new_page opens a page in the session window through it. The
 // effects log is either a recording fake, or the real log with its send recorded. HOME and USERPROFILE point into a temporary
@@ -17,8 +17,8 @@ import { relayStdio } from '../../scripts/lib/browser-relay.mjs';
 const NODE_22_OR_NEWER = Number.parseInt(process.versions.node, 10) >= 22;
 
 // The server: list_pages lists pages.json as `N: Page (url)`. A call with `hold` is logged and never answered, a call with `fail` gets an
-// error answer. A click answers with a line written by hand, so that a test can see whether the relay changed it. After a click it exits
-// FAKE_EXIT_AFTER_MS later, when that variable is set. Every tools/call is logged first.
+// error answer, and a call with `text` answers that text. A click answers with a line written by hand, so that a test can see whether the
+// relay changed it. After a click it exits FAKE_EXIT_AFTER_MS later, when that variable is set. Every tools/call is logged first.
 const SERVER_SCRIPT = String.raw`
 const fs = require('fs');
 const path = require('path');
@@ -42,6 +42,10 @@ process.stdin.on('data', (chunk) => {
     if (args.hold) continue;
     if (args.fail) {
       write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: name + ' failed' } }));
+      continue;
+    }
+    if (typeof args.text === 'string') {
+      write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { content: [{ type: 'text', text: args.text }] } }));
       continue;
     }
     if (name === 'list_pages') {
@@ -118,8 +122,8 @@ async function waitFor(check, timeoutMs = 5_000) {
   if (!check()) throw new Error('timed out');
 }
 
-// An effects log that records what the relay asks of it. Its end() gives `lines`.
-function recordingEffects(lines = []) {
+// An effects log that records what the relay asks of it. Its end() gives `lines`, or fails when `fail` is set.
+function recordingEffects(lines = [], { fail = false } = {}) {
   const calls = { own: [], begun: [], ended: [] };
   let seq = 0;
   return {
@@ -133,6 +137,7 @@ function recordingEffects(lines = []) {
     },
     end: async (token) => {
       calls.ended.push(token);
+      if (fail) throw new Error('log failed');
       return lines;
     },
   };
@@ -224,7 +229,7 @@ describe.runIf(NODE_22_OR_NEWER)('the effects of an action in a native Chrome se
     }
   });
 
-  it('holds the answer of an action for its effects, and keeps it when the server ends 20 ms after the answer', async () => {
+  it('holds the answer of an action for its effects, and has it out before the drained promise when the server ends 20 ms after the answer', async () => {
     const effects = recordingEffects(['Console error: boom']);
     const session = await startSession({ pages: [USER], effects, exitAfterMs: 20 });
     try {
@@ -232,11 +237,77 @@ describe.runIf(NODE_22_OR_NEWER)('the effects of an action in a native Chrome se
       await session.answer(1);
       session.call(2, 'click', { pageId: 2 });
 
-      const answer = await session.answer(2);
+      await session.drained;
+      await new Promise((resolveTick) => setImmediate(resolveTick));
+      const answer = session.lines().find((line) => line.id === 2);
       expect(answer.result.content[0].text).toBe('click  ok\nEffects:\n- Console error: boom');
       expect(effects.calls.begun.map((token) => token.targetId)).toEqual(['N1']);
       expect(effects.calls.ended).toEqual(effects.calls.begun);
-      await session.drained;
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('passes the answer on as it came when the effects log fails', async () => {
+    const session = await startSession({ pages: [USER], effects: recordingEffects([], { fail: true }) });
+    try {
+      session.call(1, 'new_page', { url: 'https://a.test/' });
+      await session.answer(1);
+      session.call(2, 'click', { pageId: 2 });
+
+      await session.answer(2);
+      expect(session.rawLines()).toContain(RAW_CLICK_ANSWER(2));
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('lists an effect that the answer shows only inside its snapshot, and one that only starts like a word of the answer', async () => {
+    const effects = recordingEffects(['Now at https://a.test/', 'Download started: raport.pdf', 'Console error: Success']);
+    const answer = [
+      'Successfully clicked on the element.',
+      '## Latest page snapshot',
+      'uid=1_0 RootWebArea "A" url="https://a.test/"',
+      '  uid=1_1 link "raport.pdf" url="https://a.test/raport.pdf"',
+    ].join('\n');
+    const session = await startSession({ pages: [USER], effects });
+    try {
+      session.call(1, 'new_page', { url: 'https://a.test/' });
+      await session.answer(1);
+      session.call(2, 'click', { pageId: 2, text: answer });
+
+      const shown = await session.answer(2);
+      expect(shown.result.content[0].text).toBe(`${answer}\nEffects:\n- Now at https://a.test/\n- Download started: raport.pdf\n- Console error: Success`);
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('leaves out an effect whose address the answer has as a whole word outside its snapshot', async () => {
+    const effects = recordingEffects(['Now at https://a.test/']);
+    const session = await startSession({ pages: [USER], effects });
+    try {
+      session.call(1, 'new_page', { url: 'https://a.test/' });
+      await session.answer(1);
+      session.call(2, 'click', { pageId: 2, text: 'Page is now at https://a.test/ .' });
+
+      const answer = await session.answer(2);
+      expect(answer.result.content[0].text).toBe('Page is now at https://a.test/ .');
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('keeps an effect whose address the answer only has as the start of a longer word', async () => {
+    const effects = recordingEffects(['Now at https://a.test/']);
+    const session = await startSession({ pages: [USER], effects });
+    try {
+      session.call(1, 'new_page', { url: 'https://a.test/' });
+      await session.answer(1);
+      session.call(2, 'click', { pageId: 2, text: 'Page is https://a.test/done' });
+
+      const answer = await session.answer(2);
+      expect(answer.result.content[0].text).toBe('Page is https://a.test/done\nEffects:\n- Now at https://a.test/');
     } finally {
       await session.close();
     }
@@ -318,7 +389,41 @@ describe.runIf(NODE_22_OR_NEWER)('the effects of an action in a native Chrome se
       const answer = await session.answer(3);
       expect(answer.result.content[0].text).toBe('click  ok\nEffects:\n- Console error: boom');
       expect(effects.calls.begun.map((token) => token.targetId)).toEqual(['N1']);
+      expect(effects.calls.own).toContain('N1');
       expect(effects.calls.own).not.toContain('U1');
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('gives the effects of the first action on a popup of the session window that no new_page recorded', async () => {
+    const effects = recordingEffects(['Console error: boom']);
+    const session = await startSession({
+      pages: [USER, { targetId: 'P1', url: 'https://popup.test/', openerId: 'W1' }],
+      guardPages: true,
+      effects,
+    });
+    try {
+      session.call(1, 'click', { pageId: 2 });
+
+      const answer = await session.answer(1);
+      expect(answer.result.content[0].text).toBe('click  ok\nEffects:\n- Console error: boom');
+      expect(effects.calls.begun.map((token) => token.targetId)).toEqual(['P1']);
+      expect(effects.calls.own).toContain('P1');
+    } finally {
+      await session.close();
+    }
+  });
+
+  it('without the page guard, gives no effects to an action on a page the session did not open', async () => {
+    const effects = recordingEffects(['Console error: boom']);
+    const session = await startSession({ pages: [USER], effects });
+    try {
+      session.call(1, 'click', { pageId: 1 });
+
+      await session.answer(1);
+      expect(session.rawLines()).toContain(RAW_CLICK_ANSWER(1));
+      expect(effects.calls.begun).toEqual([]);
     } finally {
       await session.close();
     }

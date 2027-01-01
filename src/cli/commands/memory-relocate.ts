@@ -24,7 +24,7 @@ import { terminalText } from '../../lib/terminal-text.js';
 import { getProjectIdentifier } from '../../lib/worktree-paths.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
-import { autoMemoryDir, autoMemoryProjectOf, carryConsent, movedProjectName } from '../../../scripts/lib/auto-memory-store.mjs';
+import { autoMemoryProjectOf, carryConsent, movedProjectName, storeLocationOf } from '../../../scripts/lib/auto-memory-store.mjs';
 import { gitRoot } from '../../../scripts/lib/auto-checkpoint-switch.mjs';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
 import { defaultMemoryDir, locateNativeMemory } from '../../../scripts/lib/native-memory-dir.mjs';
@@ -85,9 +85,11 @@ interface Context {
   inGit: boolean;
   /** The OMC state root of the project. */
   omcRoot: string;
-  /** The project of the automatic memory, and the state root its store lives under. */
+  /** The project of the automatic memory (its consent). */
   autoRoot: string;
-  autoOmcRoot: string;
+  /** The state root and the folder of the automatic memory store of this directory; null when its location is refused. */
+  storeOmcRoot: string | null;
+  storeDir: string | null;
 }
 
 interface Tally {
@@ -226,13 +228,15 @@ async function contextOf(directory: string, env: NodeJS.ProcessEnv): Promise<Con
   const repo = gitRoot(directory);
   const root = realOf(repo ?? (env.CLAUDE_PROJECT_DIR ? resolve(env.CLAUDE_PROJECT_DIR) : directory));
   const autoRoot = autoMemoryProjectOf(directory);
+  const store = await storeLocationOf(directory, env);
   return {
     root,
     env,
     inGit: repo !== null,
     omcRoot: await resolveOmcStateRoot(directory),
     autoRoot,
-    autoOmcRoot: await resolveOmcStateRoot(autoRoot),
+    storeOmcRoot: store?.omcRoot ?? null,
+    storeDir: store?.dir ?? null,
   };
 }
 
@@ -532,8 +536,12 @@ function copyEvents(fromRoot: string, toRoot: string, run: Run): void {
 
 // The automatic memory store of the source, under the state root it had (or the current one without a state of its own).
 function copyAutoMemory(source: ProjectPlace, run: Run, ctx: Context): void {
-  const from = join(source.omcRoot ?? ctx.autoOmcRoot, 'auto-memory', movedProjectName(source.path));
-  const to = autoMemoryDir(ctx.autoOmcRoot, ctx.autoRoot);
+  if (ctx.storeOmcRoot === null || ctx.storeDir === null) {
+    fail(run, 'the automatic memory', 'its memory location is refused');
+    return;
+  }
+  const from = join(source.omcRoot ?? ctx.storeOmcRoot, 'auto-memory', movedProjectName(source.path));
+  const to = ctx.storeDir;
   if (!isDirAt(from) || sameDir(from, to)) return;
   let items: CopyItem[] = [];
   attempt(run, from, () => {

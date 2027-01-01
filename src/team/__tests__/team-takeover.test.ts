@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { hostBootNow } from '../host-boot.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
+import { addFormerLeaderSession, readTeamConfig, rebindTeamLeaderSession } from '../monitor.js';
 import { isFormerLeaderSession, takeoverTeam } from '../team-takeover.js';
 import { killTeamSession } from '../tmux-session.js';
+import type { TeamLeaderDescription, TeamLeaderReason, TeamLeaderState } from '../team-leader.js';
 import type { TeamConfig, TeamLeaderProcess, TeamSleepState, TmuxServerIdentity, WorkerInfo, WorkerParked } from '../types.js';
 
 // The tmux server is a stub: panes live in a map from pane id to `session:window`, and `join-pane` moves a pane between windows.
@@ -45,10 +47,9 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
       const window = state.panes.get(pane);
       return { stdout: window === undefined ? '\t:\n' : `${pane}\t${window}\n`, stderr: '' };
     }
-    if (command === 'list-windows') {
-      // A window exists while a pane is in it: tmux closes a window with its last pane.
-      const windows = new Set(state.panes.values());
-      return { stdout: [...windows].map((window) => `${window}\n`).join(''), stderr: '' };
+    if (command === 'list-panes') {
+      // Every pane with the `session:window` it is in: a window exists while a pane is in it, as tmux closes a window with its last pane.
+      return { stdout: [...state.panes].map(([pane, window]) => `${pane}\t${window}\n`).join(''), stderr: '' };
     }
     if (command === 'join-pane') {
       const source = args[args.indexOf('-s') + 1] as string;
@@ -79,17 +80,25 @@ vi.mock('../team-owner-epoch.js', async (importOriginal) => ({
   observeProcessIdentity: vi.fn((record: { pid: number }) => state.processes.get(record.pid) ?? 'dead'),
 }));
 
-// The leader state of the replaced leader is read from state.processes, as the takeover sees it; describeTeamLeader's own readers are
-// covered by team-leader.test.ts. A record without a leader process reads as unknown, as describeTeamLeader reads it.
-vi.mock('../team-leader.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../team-leader.js')>()),
-  observeTeamLeader: (config: Pick<TeamConfig, 'leader_process'>) => {
+// The leader state of the replaced leader is read from state.processes, as the takeover and the rebind see it; describeTeamLeader's own
+// readers are covered by team-leader.test.ts. A record without a leader process reads as unknown.
+vi.mock('../team-leader.js', async (importOriginal) => {
+  const observeTeamLeader = (config: Pick<TeamConfig, 'leader_process'>): TeamLeaderState => {
     if (config.leader_process === undefined) return 'unknown';
     const observed = state.processes.get(config.leader_process.pid) ?? 'dead';
     return observed === 'matching' ? 'alive' : observed;
-  },
-  currentLeaderProcess: () => state.leaderProcess,
-}));
+  };
+  return {
+    ...(await importOriginal<typeof import('../team-leader.js')>()),
+    observeTeamLeader,
+    describeTeamLeader: (config: Pick<TeamConfig, 'leader_process'>): TeamLeaderDescription => {
+      const observed = observeTeamLeader(config);
+      const reason: TeamLeaderReason = observed === 'alive' ? 'same_process' : observed === 'dead' ? 'process_ended' : 'unreadable';
+      return { state: observed, reason };
+    },
+    currentLeaderProcess: () => state.leaderProcess,
+  };
+});
 
 vi.mock('../team-ops.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../team-ops.js')>()),
@@ -112,6 +121,7 @@ let cwd: string;
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
 let previousStateDir: string | undefined;
+let previousOmcHome: string | undefined;
 let previousSession: string | undefined;
 
 const configPath = (): string => absPath(cwd, TeamPaths.config(TEAM));
@@ -178,13 +188,15 @@ function sleepingState(): TeamSleepState {
 }
 
 beforeEach(() => {
-  cwd = mkdtempSync(join(tmpdir(), 'team-takeover-'));
+  cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'team-takeover-')));
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
+  previousOmcHome = process.env.OMC_HOME;
   previousStateDir = process.env.OMC_STATE_DIR;
   previousSession = process.env.CLAUDE_SESSION_ID;
   process.env.HOME = cwd;
   process.env.USERPROFILE = cwd;
+  process.env.OMC_HOME = join(cwd, 'omc-home');
   delete process.env.OMC_STATE_DIR;
   delete process.env.CLAUDE_SESSION_ID;
   vi.clearAllMocks();
@@ -205,6 +217,8 @@ afterEach(() => {
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = previousUserProfile;
+  if (previousOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = previousOmcHome;
   if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
   else process.env.OMC_STATE_DIR = previousStateDir;
   if (previousSession === undefined) delete process.env.CLAUDE_SESSION_ID;
@@ -481,6 +495,27 @@ describe('takeoverTeam', () => {
     expect(state.commands.filter((command) => command.startsWith('kill-'))).toEqual([]);
   });
 
+  it('does not name the old window when the old leader pane is gone, though another pane of the user is still in it', async () => {
+    state.panes.delete('%1');
+    state.panes.set('%7', 'team:0');
+    writeConfig(baseConfig({ tmux_window_owned: true }));
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', moved_panes: ['%2', '%3'] });
+    expect(result).not.toHaveProperty('former_window_kept');
+  });
+
+  it('names the window the old leader pane is in now, when that is not the team window', async () => {
+    state.panes.set('%1', 'old:2');
+    writeConfig(baseConfig({ tmux_window_owned: true }));
+
+    const result = await takeoverTeam(TEAM, cwd, { sessionId: NEW_SESSION, paneId: '%9' });
+
+    expect(result).toMatchObject({ outcome: 'taken_over', former_window_kept: 'old:2' });
+    expect(killTeamSession).not.toHaveBeenCalled();
+  });
+
   it('names the team own window when another pane is still in it', async () => {
     state.panes.set('%7', 'team:0');
     writeConfig(baseConfig({ tmux_window_owned: true }));
@@ -535,6 +570,47 @@ describe('takeoverTeam', () => {
     expect(await isFormerLeaderSession(TEAM, cwd, NEW_SESSION)).toBe(false);
     expect(write).toMatchObject({ ok: false, error: { code: 'leader_moved' } });
     expect(read.ok).toBe(true);
+  });
+});
+
+describe('former leader records', () => {
+  it('keeps the first former leader through more than ten replacements, and the config stays readable', async () => {
+    writeConfig(baseConfig({ leader_session_id: NEW_SESSION, former_leaders: [{ session_id: OLD_SESSION, replaced_at: TS }] }));
+
+    let replaced = OLD_SESSION;
+    for (let index = 1; index <= 11; index++) {
+      const successor = `session-${index}`;
+      expect(await addFormerLeaderSession(TEAM, cwd, replaced, successor)).toBe(true);
+      replaced = successor;
+    }
+
+    const config = await readTeamConfig(TEAM, cwd);
+    expect(config?.former_leaders?.map((leader) => leader.session_id)).toHaveLength(12);
+    expect(config?.former_leaders?.[0]?.session_id).toBe(OLD_SESSION);
+    expect(await isFormerLeaderSession(TEAM, cwd, OLD_SESSION)).toBe(true);
+  });
+});
+
+describe('rebindTeamLeaderSession', () => {
+  it('does not take the team from a live leader of another pid when the reading has no process', async () => {
+    state.processes = new Map([[OLD_PID, 'matching']]);
+    writeConfig(baseConfig());
+    const before = readConfigText();
+
+    expect(await rebindTeamLeaderSession(TEAM, cwd, OLD_SESSION, NEW_SESSION, { pid: NEW_PROCESS.pid })).toBe(false);
+    expect(readConfigText()).toBe(before);
+  });
+
+  it('moves the team when the reading has no process but has the recorded pid, keeping the recorded process', async () => {
+    state.processes = new Map([[OLD_PID, 'matching']]);
+    writeConfig(baseConfig());
+
+    expect(await rebindTeamLeaderSession(TEAM, cwd, OLD_SESSION, NEW_SESSION, { pid: OLD_PID })).toBe(true);
+    expect(readConfigFile()).toMatchObject({
+      leader_session_id: NEW_SESSION,
+      leader_process: expect.objectContaining({ pid: OLD_PID }),
+      state_revision: 2,
+    });
   });
 });
 

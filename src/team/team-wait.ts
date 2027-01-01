@@ -20,6 +20,7 @@ import {
   STALL_GRACE_MS,
   deriveWorkerAttention,
   isWorkerDead,
+  silenceStartMs,
   workableTaskIds,
   type WorkerAttention,
   type WorkerAttentionKind,
@@ -65,6 +66,7 @@ export const TEAM_WAIT_REASONS = [
   'question',
   'worker_blocked',
   'worker_waiting',
+  'worker_remote_disconnected',
   'worker_not_reporting',
   'worker_silent',
   'team_idle',
@@ -86,6 +88,7 @@ const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
   waiting: 'worker_waiting',
   provider_error: 'worker_provider_error',
   blocked: 'worker_blocked',
+  remote_disconnected: 'worker_remote_disconnected',
   not_reporting: 'worker_not_reporting',
   silent: 'worker_silent',
 };
@@ -97,6 +100,7 @@ const ATTENTION_REASON_ORDER: readonly TeamWaitReason[] = [
   'question',
   'worker_blocked',
   'worker_waiting',
+  'worker_remote_disconnected',
   'worker_not_reporting',
   'worker_silent',
 ];
@@ -206,28 +210,56 @@ function isWaiterRunning(waiter: TeamWaitWaiter): boolean {
     && !isProcessIdentityDead({ pid: waiter.pid, process_started_at: waiter.process_started_at });
 }
 
+/** What a write of the wait state does with the waiter that is in the file. */
+type WaitStateWrite =
+  /** A round's write: refused while a waiter of another token is in the file. */
+  | { kind: 'hold'; state: TeamWaitState }
+  /** A takeover: replaces a waiter only while the file still holds `from` or a stopped waiter, and keeps the file's reported. */
+  | { kind: 'takeover'; from: string | undefined; state: TeamWaitState }
+  /**
+   * The end of a wait: merges its reported into the file's and keeps a waiter of another token. A key this wait read from the
+   * file and then dropped stays out; a key another writer added is kept.
+   */
+  | { kind: 'release'; reported: Record<string, string>; known: ReadonlySet<string> };
+
+/** The state to write, or null when the write is refused. `latest` is the file as read under the lock. */
+function nextWaitState(write: WaitStateWrite, latest: TeamWaitState, token: string): TeamWaitState | null {
+  const other = latest.waiter && latest.waiter.token !== token ? latest.waiter : undefined;
+  switch (write.kind) {
+    case 'hold':
+      return other ? null : write.state;
+    case 'takeover':
+      return other && other.token !== write.from && isWaiterRunning(other) ? null : { ...write.state, reported: latest.reported };
+    case 'release': {
+      const merged: Record<string, string> = {};
+      for (const [key, time] of Object.entries(latest.reported)) {
+        if (!Object.prototype.hasOwnProperty.call(write.reported, key) && write.known.has(key)) continue;
+        merged[key] = time;
+      }
+      return { schema_version: WAIT_STATE_SCHEMA_VERSION, waiter: other, reported: { ...merged, ...write.reported } };
+    }
+  }
+}
+
 /**
- * Writes under the lifecycle lock. A team root that is gone is never recreated, and a
- * replaced instance is never written to. A normal write leaves a waiter of another token
- * in place; only a takeover replaces it. Returns false when nothing was written.
+ * Writes under the lifecycle lock. A team root that is gone is never recreated, and a replaced instance is never written
+ * to. The file is read again under the lock, so a takeover is compared with the waiter that is there now. Returns false
+ * when nothing was written.
  */
 async function saveWaitState(
   cwd: string,
   team: string,
   instanceId: string,
   token: string,
-  state: TeamWaitState,
-  takeover: boolean,
+  write: WaitStateWrite,
 ): Promise<boolean> {
   try {
     return await withTeamInstanceLifecycleLock(cwd, team, async () => {
       if (!existsSync(absPath(cwd, TeamPaths.root(team)))) return false;
       await assertTeamInstanceUnderLock(createTeamInstanceBinding({ teamName: team, cwd, instanceId }));
-      if (!takeover) {
-        const latest = await readWaitState(cwd, team);
-        if (latest.waiter && latest.waiter.token !== token) return false;
-      }
-      await atomicWriteJson(absPath(cwd, TeamPaths.waitState(team)), state);
+      const next = nextWaitState(write, await readWaitState(cwd, team), token);
+      if (next === null) return false;
+      await atomicWriteJson(absPath(cwd, TeamPaths.waitState(team)), next);
       return true;
     });
   } catch {
@@ -329,10 +361,18 @@ function isFreeWorker(
   if (asking) return false;
   // A provider error stops the worker, and a waiting one needs an answer: its idle pane does not mean it is free.
   if (attention?.kind === 'provider_error' || attention?.kind === 'waiting') return false;
-  if (attention && attention.kind !== 'silent' && worker.paneState !== 'busy') return true;
+  // A worker whose remote link is down still works on its host: neither its pane nor its silence frees it.
+  if (worker.remoteLink?.state === 'reconnecting') return false;
+  if (
+    attention &&
+    attention.kind !== 'silent' &&
+    attention.kind !== 'remote_disconnected' &&
+    worker.paneState !== 'busy'
+  ) {
+    return true;
+  }
   if (worker.paneState === 'idle' || worker.paneState === 'trust') return true;
-  const unchangedMs = now - (worker.unchangedSince === undefined ? Number.NaN : Date.parse(worker.unchangedSince));
-  return workableTaskIds(worker, tasks).length === 0 && unchangedMs >= DEFAULT_SILENCE_MS;
+  return workableTaskIds(worker, tasks).length === 0 && now - silenceStartMs(worker) >= DEFAULT_SILENCE_MS;
 }
 
 function countTasks(tasks: SnapshotTasks): TeamWaitTasks {
@@ -350,7 +390,10 @@ function openTaskIds(tasks: SnapshotTasks): string[] {
   return tasks.items.filter((task) => OPEN_TASK_STATUSES.has(task.status)).map((task) => task.id).sort();
 }
 
-/** The sentence `omc team wait` prints as `next`; the commands are rendered for the caller's install. */
+/**
+ * The sentence `omc team wait` prints as `next`; the commands are rendered for the caller's install.
+ * The notes about questions go before the step: a step can end with a command, and a sentence after it would read as part of that command.
+ */
 function nextStep(
   reason: TeamWaitReason,
   team: string,
@@ -363,11 +406,11 @@ function nextStep(
   if (reason === 'question') {
     const askers = new Set(questions.map((question) => question.worker));
     return workers.some((entry) => !askers.has(entry.worker))
-      ? `${step} Also check the workers listed in this result.`
+      ? `Also check the workers listed in this result. ${step}`
       : step;
   }
   if (questions.length > 0 && reason !== 'superseded' && reason !== 'team_closed') {
-    return `${step} Also answer the open questions listed in this result.`;
+    return `Also answer the open questions listed in this result. ${step}`;
   }
   return step;
 }
@@ -406,6 +449,8 @@ function reasonStep(reason: TeamWaitReason, team: string, blockedIds: string[], 
       return `Send the worker an answer with ${formatOmcCliInvocation('team api send-message')}, then run ${waitAgain()}.`;
     case 'worker_waiting':
       return `Open the worker pane and answer the question, then run ${waitAgain()}.`;
+    case 'worker_remote_disconnected':
+      return `The worker's remote link is down, and the worker may still be working on its host. Check ${status}, then run ${waitAgain()}.`;
     case 'worker_not_reporting':
     case 'worker_silent':
       return `Look at the worker pane before you act; nothing was stopped. Then run ${waitAgain()}.`;
@@ -471,27 +516,25 @@ export async function waitForTeam(
     next: nextStep(reason, team, blockedIds, sleepPhase, questions, workers),
   });
 
-  // Writes only when the content changes from the last write of this wait. Returns true when
-  // this wait's waiter is in the file.
-  let saved = '';
-  const write = async (next: TeamWaitState, takeover: boolean): Promise<boolean> => {
-    const json = JSON.stringify(next);
-    if (json === saved) return true;
-    if (!(await saveWaitState(cwd, team, instanceId, token, next, takeover))) return false;
-    saved = json;
-    return true;
-  };
   // The reported map of the last round; kept when this wait drops its waiter.
   let reported: Record<string, string> = {};
-  // Drops this wait's waiter. A waiter of another token is left in place, with its record.
+  // The keys of the file as this wait last read it, so that a release can tell a key it dropped from a key another writer added.
+  let knownKeys: ReadonlySet<string> = new Set<string>();
+  // Drops this wait's waiter. The reported of the file is merged in, and a waiter of another token is left in place.
   const release = async (): Promise<void> => {
-    await saveWaitState(cwd, team, instanceId, token, { schema_version: WAIT_STATE_SCHEMA_VERSION, reported }, false);
+    await saveWaitState(cwd, team, instanceId, token, { kind: 'release', reported, known: knownKeys });
   };
 
   const claimed = await readWaitState(cwd, team);
   reported = claimed.reported;
-  // The startup takeover is the only write that replaces a waiter of another token.
-  let holding = await write({ ...claimed, waiter }, true);
+  knownKeys = new Set(Object.keys(claimed.reported));
+  // The waiter read at startup. A failed startup write is retried against it in the loop below.
+  const startupWaiter = claimed.waiter?.token;
+  let holding = await saveWaitState(cwd, team, instanceId, token, {
+    kind: 'takeover',
+    from: startupWaiter,
+    state: { ...claimed, waiter },
+  });
 
   let failures = 0;
   let lastError = '';
@@ -504,12 +547,21 @@ export async function waitForTeam(
   let questions: OpenLeaderQuestion[] = [];
 
   for (;;) {
-    const current = await readWaitState(cwd, team);
+    let current = await readWaitState(cwd, team);
     if (current.waiter && current.waiter.token !== token) {
-      // Superseded only after this wait held the file; until then, take over from a stopped waiter.
+      // Superseded only after this wait held the file. Until then, a stopped waiter is taken over, and so is the live waiter
+      // seen at startup when the startup write failed and left it in place.
       if (holding) return done('superseded', now(), null, [], []);
-      if (!isWaiterRunning(current.waiter)) holding = await write({ ...current, waiter }, true);
+      if (!isWaiterRunning(current.waiter) || current.waiter.token === startupWaiter) {
+        holding = await saveWaitState(cwd, team, instanceId, token, {
+          kind: 'takeover',
+          from: current.waiter.token,
+          state: { ...current, waiter },
+        });
+        if (holding) current = await readWaitState(cwd, team);
+      }
     }
+    knownKeys = new Set(Object.keys(current.reported));
 
     let snapshot: TeamSnapshotV2 | null;
     let config: TeamConfig | null;
@@ -651,7 +703,14 @@ export async function waitForTeam(
     if (idleReady && idleKey !== null && isNew(idleKey)) return finish('team_idle', idleKey);
     if (options.timeoutMs !== undefined && at - startedAt >= options.timeoutMs) return finish('timeout');
 
-    if (await write({ schema_version: WAIT_STATE_SCHEMA_VERSION, waiter, reported }, false)) holding = true;
+    // A round writes only what the file does not hold yet. When the file already holds this state, this wait's waiter is in it.
+    const roundState: TeamWaitState = { schema_version: WAIT_STATE_SCHEMA_VERSION, waiter, reported };
+    if (
+      JSON.stringify(roundState) === JSON.stringify(current)
+      || (await saveWaitState(cwd, team, instanceId, token, { kind: 'hold', state: roundState }))
+    ) {
+      holding = true;
+    }
     await sleep(TEAM_WAIT_POLL_MS);
   }
 }

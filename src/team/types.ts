@@ -509,6 +509,8 @@ export interface WorkerInfo {
   worktree_detached?: boolean;
   worktree_created?: boolean;
   team_state_root?: string;
+  /** Set for a worker that runs on a remote host: the host, the workspace it works in there, and its remote worker id. Absent for a local worker. */
+  remote?: { host: string; workspace: string; worker_id: string };
   /**
    * Verdict-output file path for CLI-worker output contract (AC-7).
    * Set when the worker was spawned for a reviewer role on any non-Claude
@@ -716,7 +718,7 @@ export interface TeamConfig {
   /** Host and boot the team was started or rebound on. Absent on teams created before this field. */
   host_boot?: TeamHostBoot;
   leader_process?: TeamLeaderProcess;
-  /** Leader sessions replaced by a takeover, newest last. At most 10. */
+  /** Leader sessions replaced by a takeover, newest last. At most 100; older ones are dropped. */
   former_leaders?: TeamFormerLeader[];
   sleep?: TeamSleepState;
 }

@@ -1,5 +1,5 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { once } from 'node:events';
@@ -8,6 +8,7 @@ import { ruleRunsFile } from '../../features/event-rules/journal.js';
 import { eventWatchDaemonFile, subscriptionStateFile } from '../../features/event-watch/paths.js';
 import { startSubscription } from '../../features/event-watch/websocket.js';
 import { isProcessAlive, stopBackground } from '../../features/event-watch/daemon.js';
+import { SERVICE_BUSY_EXIT } from '../../lib/daemon-code.js';
 import { runEventWatch, type EventWatchOptions } from '../commands/event-watch.js';
 import type { NotificationConfig } from '../../notifications/types.js';
 
@@ -87,24 +88,30 @@ async function statusLines(): Promise<string[]> {
 }
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-event-watch-cli-'));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-event-watch-cli-')));
   repo = join(root, 'repo');
   mkdirSync(repo);
   execFileSync('git', ['init', '-q', repo]);
   previous = {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
     OMC_HOME: process.env.OMC_HOME,
     CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
     OMC_EVENT_WATCH: process.env.OMC_EVENT_WATCH,
+    OMC_SERVICE: process.env.OMC_SERVICE,
     OMC_TELEGRAM: process.env.OMC_TELEGRAM,
     OMC_WEBHOOK: process.env.OMC_WEBHOOK,
     OMC_NOTIFY: process.env.OMC_NOTIFY,
   };
+  process.env.HOME = join(root, 'home');
+  process.env.USERPROFILE = process.env.HOME;
   process.env.OMC_HOME = join(root, 'omc-home');
   // start reads the eventWatch section of .omc-config.json from the Claude config dir: keep the user's own file out.
   process.env.CLAUDE_CONFIG_DIR = join(root, 'claude-config');
   process.env.OMC_TELEGRAM = '1';
   notificationConfig = { enabled: true, telegram: { enabled: true, botToken: 'token', chatId: 'chat' } };
   delete process.env.OMC_EVENT_WATCH;
+  delete process.env.OMC_SERVICE;
   delete process.env.OMC_WEBHOOK;
   delete process.env.OMC_NOTIFY;
 });
@@ -399,6 +406,82 @@ describe('omc event-watch command', () => {
       expect(spawnFn).not.toHaveBeenCalled();
       expect(child.exitCode).toBeNull();
       expect(child.signalCode).toBeNull();
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('under the service, a refusal because a rule session runs exits with SERVICE_BUSY_EXIT and the watcher keeps running', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    process.env.OMC_SERVICE = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    writeRuleRuns([startedRow('svc', new Date(Date.now() - 60_000).toISOString())]);
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(SERVICE_BUSY_EXIT);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('A rule session is running'));
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('outside the service, the same refusal exits with 1', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    writeRuleRuns([startedRow('manual', new Date(Date.now() - 60_000).toISOString())]);
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('A rule session is running'));
+      expect(spawnFn).not.toHaveBeenCalled();
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('a rules-only watcher whose rule-runs file cannot be read is left running: exit 1, a message with the file and the reason, no spawn', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    // A directory where the runs file should be: reading it fails, so no session can be ruled out.
+    mkdirSync(ruleRunsFile(), { recursive: true });
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining(`cannot read ${ruleRunsFile()}: `));
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('omc event-watch stop'));
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(child.exitCode).toBeNull();
+      expect(child.signalCode).toBeNull();
+    } finally {
+      errors.mockRestore();
+      child.kill('SIGKILL');
+      rmSync(eventWatchDaemonFile(), { force: true });
+    }
+  });
+
+  it('under the service, an unreadable rule-runs file still exits with 1: only a running session is a wait', async () => {
+    process.env.OMC_EVENT_WATCH = '1';
+    process.env.OMC_SERVICE = '1';
+    const child = startRulesOnlyDaemon(new Date(Date.now() - 10 * 60_000).toISOString());
+    mkdirSync(ruleRunsFile(), { recursive: true });
+    const spawnFn = vi.fn((_argv: string[]) => process.pid);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await runEventWatch('start', baseOptions(), { spawn: spawnFn })).toBe(1);
+      expect(spawnFn).not.toHaveBeenCalled();
+      expect(child.exitCode).toBeNull();
     } finally {
       errors.mockRestore();
       child.kill('SIGKILL');

@@ -91,6 +91,23 @@ vi.mock('../model-contract.js', async importOriginal => ({
   getWorkerEnv: vi.fn(() => ({})),
 }));
 
+// Runs once, just before the next team-instance lifecycle lock is taken. A test uses it to change the team state between the
+// pre-lock read and the owner election, which is the first lock a recovery takes.
+const lockHook = vi.hoisted(() => ({ beforeNext: undefined as (() => void) | undefined }));
+
+vi.mock('../team-instance.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../team-instance.js')>();
+  return {
+    ...actual,
+    withTeamInstanceLifecycleLock: <T>(cwd: string, teamName: string, fn: () => Promise<T> | T, timeoutMs?: number): Promise<T> => {
+      const beforeNext = lockHook.beforeNext;
+      lockHook.beforeNext = undefined;
+      beforeNext?.();
+      return actual.withTeamInstanceLifecycleLock(cwd, teamName, fn, timeoutMs);
+    },
+  };
+});
+
 paneMocks.spawnOwnedWorkerInPane.mockImplementation(async (sessionName: string, ownership: { paneId: string }, config: unknown) => {
   await paneMocks.spawnWorkerInPane(sessionName, ownership.paneId, config);
   return { ownership };
@@ -1544,6 +1561,71 @@ describe('recovery pane rollback evidence', () => {
     await expectTimeoutPastDeadline(teamName, requestId, recoveryId, execute);
   });
 
+  // A split pane an earlier attempt of this recovery recorded, and a decision record that cannot be read. The recovery must
+  // end before it splits again; the recorded pane is the only thing it may touch.
+  async function seedUnreadableDecisionWithEarlierSplit(teamName: string, requestId: string, recoveryId: string): Promise<() => Promise<unknown>> {
+    await seedLayoutCleanupFailure(teamName);
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+    writeRecoveryIntent(teamName, requestId, recoveryId, 0);
+    await recordRecoveryPaneSplit({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }, recoveryId, 'earlier-attempt', '%2');
+    const decisionPath = absPath(cwd, TeamPaths.recoveryConversation(teamName, recoveryId));
+    mkdirSync(join(decisionPath, '..'), { recursive: true });
+    writeFileSync(decisionPath, 'not json');
+    return () => executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID, resumeConversation: true });
+  }
+
+  it('stops the pane an earlier attempt recorded and splits nothing when the decision record cannot be read', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-decision-unreadable-'));
+    const teamName = 'decision-unreadable-team';
+    const requestId = 'decision-unreadable-request';
+    const recoveryId = 'decision-unreadable-recovery';
+    const execute = await seedUnreadableDecisionWithEarlierSplit(teamName, requestId, recoveryId);
+    const restoreKill = killPanesCleanly();
+    try {
+      await expect(execute()).resolves.toMatchObject({ outcome: 'failed', error: 'invalid_persisted_state', recoveryId });
+    } finally {
+      restoreKill();
+    }
+    expect(paneMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+    expect(paneMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+    expect(paneSplitRecords(teamName, recoveryId)).toEqual([]);
+  });
+
+  it('keeps the pane marker of an earlier attempt that cannot be proven stopped, and splits nothing', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-decision-survivor-'));
+    const teamName = 'decision-survivor-team';
+    const requestId = 'decision-survivor-request';
+    const recoveryId = 'decision-survivor-recovery';
+    const execute = await seedUnreadableDecisionWithEarlierSplit(teamName, requestId, recoveryId);
+    // %2 stays alive: the kill fails and the pane is not proven dead.
+    await expect(execute()).resolves.toMatchObject({ outcome: 'failed', error: 'worker_cleanup_incomplete', recoveryId });
+    expect(paneMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+    expect(paneSplitRecords(teamName, recoveryId)).toEqual(['earlier-attempt.json']);
+  });
+
+  it('ends a recovery as team_mutation_busy when a sleep starts after its owner was chosen, before any pane is split', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-sleep-after-owner-'));
+    const teamName = 'sleep-after-owner-team';
+    const requestId = 'sleep-after-owner-request';
+    const recoveryId = 'sleep-after-owner-recovery';
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    await seedLayoutCleanupFailure(teamName);
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+    // The pre-lock check reads the config with no sleep. The sleep is written just before the owner election reads it under the lock.
+    lockHook.beforeNext = () => {
+      const now = new Date().toISOString();
+      const config = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+      config.sleep = { phase: 'stopping', reason: 'user', owner: { pid: process.pid, process_started_at: 'fixture-process-start' }, requested_at: now, updated_at: now };
+      writeFileSync(configPath, JSON.stringify(config));
+    };
+    const result = await executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID });
+    expect(lockHook.beforeNext).toBeUndefined();
+    expect(result).toMatchObject({ outcome: 'failed', error: 'team_mutation_busy', recoveryId });
+    expect(paneMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+  });
+
   it('puts the persisted CLI home of a replacement worker into its recovery gate env', async () => {
     cwd = mkdtempSync(join(tmpdir(), 'recovery-cli-home-'));
     const teamName = 'cli-home-recovery-team';
@@ -1696,9 +1778,7 @@ describe('recovery pane rollback evidence', () => {
     const started = JSON.parse(readFileSync(startedPath, 'utf8')) as Record<string, unknown>;
     const currentIdentity = await getProcessStartIdentity(process.pid);
     expect(currentIdentity).toBeTruthy();
-    const reusedIdentity = currentIdentity!.startsWith('ticks:')
-      ? `ticks:${BigInt(currentIdentity!.slice('ticks:'.length)) + 1n}`
-      : String(BigInt(currentIdentity!) + 1n);
+    const reusedIdentity = String(BigInt(currentIdentity!) + 1n);
     writeFileSync(startedPath, JSON.stringify({
       ...started,
       pid: process.pid,
@@ -1835,6 +1915,16 @@ describe('recovery of a parked worker', () => {
     return { configPath, recoveryId, result };
   }
 
+  // Waits for a replacement's bootstrap to end, at most 5 s. Bounded on purpose: a provider that never ends must not run into the
+  // test timeout in the cleanup, because that would replace the error the recovery itself raised.
+  async function settleBootstrap(bootstrap: Promise<unknown> | undefined): Promise<void> {
+    if (!bootstrap) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<void>(resolve => { timer = setTimeout(resolve, 5_000); });
+    await Promise.race([bootstrap.catch(() => undefined), limit]);
+    clearTimeout(timer);
+  }
+
   // Recovers a worker parked on %1 while %1 is a live pane: its provider ended, but the number now belongs to another pane. The team's
   // leader is on `leaderPaneId`. The adoption mock refuses that pane as the leader's, the way adoptWorkerPaneOwnership does (leader_alias),
   // and accepts every other pane, so an adoption of %1 is visible to the assertions.
@@ -1949,7 +2039,7 @@ describe('recovery of a parked worker', () => {
     } finally {
       paneMocks.adoptWorkerPaneOwnership.mockImplementation(defaultAdoption!);
       writeFileSync(stopPath, 'stop');
-      await replacement.bootstrap?.catch(() => undefined);
+      await settleBootstrap(replacement.bootstrap);
       if (replacement.attempt) await retireWorkerLaunchAttempt(replacement.attempt, 'test_cleanup').catch(() => false);
     }
     return { configPath, recoveryId, result };

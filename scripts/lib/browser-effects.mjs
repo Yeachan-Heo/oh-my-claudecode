@@ -36,15 +36,8 @@ function exceptionText(details) {
  * - `own(targetId)` makes the log send Runtime.enable to that page, once; before the page is attached, as soon as it is.
  * - `begin(targetId)` starts an action and returns its token; `end(token)` returns the effects as lines, in event order.
  * `listTargets()` gives the target list, read only when a new page has no address of its own.
- * `browserDownloads` switches the download source from Page.downloadWillBegin to Browser.downloadWillBegin, which is also
- * enabled on connect with Browser.setDownloadBehavior; the caller sets it when Chrome does not send the page event.
  */
-export function createEffectsLog({
-  listTargets,
-  now = () => Date.now(),
-  listTimeoutMs = LIST_TIMEOUT_MS,
-  browserDownloads = false,
-} = {}) {
+export function createEffectsLog({ listTargets, now = () => Date.now(), listTimeoutMs = LIST_TIMEOUT_MS } = {}) {
   let send = null;
   const targetOfSession = new Map();
   const sessionOfTarget = new Map();
@@ -53,7 +46,8 @@ export function createEffectsLog({
   const mainFrameOfTarget = new Map();
   const lastUrlOfTarget = new Map();
   const records = new Set();
-  const downloadSource = browserDownloads ? 'Browser.downloadWillBegin' : 'Page.downloadWillBegin';
+  // The guids of the downloads counted so far: a download can be reported by both download events.
+  const downloads = new Set();
 
   // Runtime.enable to the page of `targetId`, when its session is attached and the guard has given us its send.
   const enableRuntime = (targetId) => {
@@ -78,9 +72,15 @@ export function createEffectsLog({
     addEvent(targetId, { kind: 'nav', url, mainOnly: true });
   };
 
-  const download = ({ frameId, suggestedFilename }) => {
-    const targetId = targetOfFrame.get(frameId);
+  // A download names its page by the session of Page.downloadWillBegin, or by the frame of Browser.downloadWillBegin. A target=_blank page
+  // has no frame event before its download, and its frame id is its target id.
+  const download = ({ frameId, guid, suggestedFilename }, sessionId) => {
+    const targetId = targetOfSession.get(sessionId) ?? targetOfFrame.get(frameId) ?? (sessionOfTarget.has(frameId) ? frameId : undefined);
     if (targetId === undefined) return;
+    if (typeof guid === 'string') {
+      if (downloads.has(guid)) return;
+      downloads.add(guid);
+    }
     addEvent(targetId, { kind: 'download', name: String(suggestedFilename ?? '') });
   };
 
@@ -116,7 +116,7 @@ export function createEffectsLog({
     const params = message.params ?? {};
     if (method === 'Target.attachedToTarget') return attached(params);
     if (method === 'Target.detachedFromTarget') return detached(params);
-    if (method === downloadSource) return download(params);
+    if (method === 'Browser.downloadWillBegin' || method === 'Page.downloadWillBegin') return download(params, sessionId);
 
     const targetId = targetOfSession.get(sessionId);
     if (targetId === undefined) return;
@@ -128,9 +128,10 @@ export function createEffectsLog({
           addEvent(targetId, { kind: 'fail', url: frame.unreachableUrl });
           return;
         }
+        // The address of a frame leaves out its fragment, which urlFragment carries, with its '#'.
         if (frame.parentId === undefined) {
           mainFrameOfTarget.set(targetId, frame.id);
-          mainNavigated(targetId, frame.url);
+          mainNavigated(targetId, typeof frame.url === 'string' ? frame.url + (frame.urlFragment ?? '') : frame.url);
         }
         return;
       }
@@ -154,7 +155,8 @@ export function createEffectsLog({
 
   const connect = (sendFn) => {
     send = sendFn;
-    if (browserDownloads) send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true });
+    // Chrome reports a download of a target=_blank page only with download events enabled on the browser connection.
+    send('Browser.setDownloadBehavior', { behavior: 'default', eventsEnabled: true });
     for (const targetId of owned) enableRuntime(targetId);
   };
 

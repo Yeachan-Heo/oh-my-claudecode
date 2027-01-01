@@ -85,6 +85,10 @@ jobs:
       - name: Build the CLI bundle for agent tests
         run: node scripts/build-cli.mjs
 
+      # The remote team tests start bridge/runtime-cli.cjs, which neither the tsc step nor the CLI bundle builds.
+      - name: Build the runtime CLI bundle for remote team tests
+        run: node scripts/build-runtime-cli.mjs
+
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
         timeout-minutes: 5
@@ -135,6 +139,10 @@ jobs:
       # The agent tests start bridge/cli.cjs, which the tsc step does not build.
       - name: Build the CLI bundle for agent tests
         run: node scripts/build-cli.mjs
+
+      # The remote team tests start bridge/runtime-cli.cjs, which neither the tsc step nor the CLI bundle builds.
+      - name: Build the runtime CLI bundle for remote team tests
+        run: node scripts/build-runtime-cli.mjs
 
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
@@ -211,7 +219,7 @@ jobs:
           echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
 
       - name: Run browser launcher suites
-        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
+        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/browser-relay-tab-guard.test.ts src/__tests__/browser-effects.test.mjs src/__tests__/browser-relay-effects.test.mjs tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
 
   test-windows:
     name: Test (Windows path suite)

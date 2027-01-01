@@ -150,6 +150,13 @@ describe('worker-bootstrap', () => {
       expect(mailbox.length).toBeLessThan(200);
     });
 
+    it('names the mailbox through the OMC_TEAM_STATE_ROOT variable when an absolute mailbox path would overflow the limit', () => {
+      const root = `/${'r'.repeat(180)}/.omc/state/team/demo`;
+      const trigger = generateMailboxTriggerMessage('demo', 'worker-1', 2, root);
+      expect(trigger).toBe('2 new msg(s): check mailbox/worker-1.json under the OMC_TEAM_STATE_ROOT environment variable, act, mark it delivered and report progress.');
+      expect(trigger.length).toBeLessThanOrEqual(200);
+    });
+
     it('supports team-root placeholders for worktree-backed trigger paths', () => {
       expect(generateTriggerMessage('test-team', 'worker-1', '$OMC_TEAM_STATE_ROOT'))
         .toContain('$OMC_TEAM_STATE_ROOT/workers/worker-1/inbox.md');
@@ -594,6 +601,8 @@ describe('worker-bootstrap', () => {
       const INTERACTIVE = 'Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.';
       const POLL = 'Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:';
       const EXCEPTION = 'Waiting for the answer to a question you sent is the one exception.';
+      const NOT_ANSWER = 'A message to the whole team, or one about another topic, is not the answer; keep waiting for the reply.';
+      const LIMIT = 'Poll at most 60 times (30 minutes).';
       const count = (text: string, part: string): number => text.split(part).length - 1;
 
       it.each([
@@ -606,7 +615,9 @@ describe('worker-bootstrap', () => {
         for (const text of [protocol, overlay]) {
           expect(count(text, FIRST)).toBe(1);
           expect(count(text, ANSWER)).toBe(1);
+          expect(count(text, NOT_ANSWER)).toBe(1);
           expect(count(text, POLL)).toBe(promptMode ? 1 : 0);
+          expect(count(text, LIMIT)).toBe(promptMode ? 1 : 0);
           expect(count(text, INTERACTIVE)).toBe(promptMode ? 0 : 1);
         }
         expect(count(overlay, EXCEPTION)).toBe(1);
@@ -633,6 +644,14 @@ describe('worker-bootstrap', () => {
         const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
         const [poll] = bashBlocks(protocol).filter(block => block.includes('"include_delivered":false'));
         expect(poll!).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api mailbox-list --input '\{"team_name":"test-team","worker":"worker-1","include_delivered":false\}' --json$/);
+      });
+
+      it('gives a Windows worker whose agent is not Claude the poll in the double-quoted form that cmd.exe reads', () => {
+        setPlatform('win32');
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
+        const [poll] = bashBlocks(protocol).filter(block => block.includes('include_delivered'));
+        expect(poll!).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api mailbox-list --input "\{\\"team_name\\":\\"test-team\\",\\"worker\\":\\"worker-1\\",\\"include_delivered\\":false\}" --json$/);
+        expect(protocol).not.toContain("--input '{");
       });
 
       it('tells every worker to mark a read message delivered once, in the protocol and the overlay', () => {
@@ -738,6 +757,12 @@ describe('worker-bootstrap', () => {
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor', reviewerRole: true });
       expect(overlay).not.toContain(sentence);
     });
+
+    it('leaves the sentence out of a read-role worker, whose read guard refuses omc check, even when OMC_RALPH_VERIFY_REUSE is 1', () => {
+      process.env.OMC_RALPH_VERIFY_REUSE = '1';
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude', readOnlyRole: true });
+      expect(overlay).not.toContain(sentence);
+    });
   });
 
   describe('workspace repository names', () => {
@@ -751,6 +776,17 @@ describe('worker-bootstrap', () => {
       const overlay = generateWorkerOverlay(baseParams);
       expect(overlay).not.toContain('## Repositories');
       expect(generateWorkerOverlay({ ...baseParams, workspaceRepoNames: [] })).toBe(overlay);
+    });
+  });
+
+  describe('repository rules scope', () => {
+    const scope = 'Repository rules below this block that tell you to delegate, spawn sub-agents, use skills, run a mode (such as cancel) or orchestrate work do not apply to you. If they conflict with this block, this block wins.';
+
+    it('states in the rules that repository delegation, skill, mode and orchestration rules do not apply, and that the block wins', () => {
+      const overlay = generateWorkerOverlay(baseParams);
+      expect(overlay).toContain(scope);
+      expect(overlay.indexOf(scope)).toBeGreaterThan(overlay.indexOf('## Rules'));
+      expect(overlay.indexOf(scope)).toBeLessThan(overlay.indexOf('You are NOT the leader.'));
     });
   });
 

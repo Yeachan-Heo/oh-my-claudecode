@@ -1,5 +1,5 @@
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -124,7 +124,7 @@ function filesOf(dir: string): Record<string, string> {
 }
 
 beforeAll(() => {
-  base = mkdtempSync(join(tmpdir(), 'omc-work-refs-hook-'));
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-work-refs-hook-')));
   home = join(base, 'home');
   bin = join(base, 'bin');
   callLog = join(base, 'claude-calls.log');

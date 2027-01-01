@@ -8,8 +8,9 @@ import { describe, expect, it } from 'vitest';
 // it opens a connection. This test finds every use of the global fetch, of the Node HTTP modules and of a child process in the
 // non-test files of src and scripts whose path names memory, recall, wiki, hindsight or embed. Each use must be on the list below with
 // a reason, and each list entry must match a real use. Uses are found in the syntax tree, so comments and strings do not count, and
-// `egress.fetch(` is a method call on another object, not a use. A check of the text cannot see a sender reached through another
-// module; the list is the place where a new sender is noticed and explained.
+// `egress.fetch(` is a method call on another object, not a use; `fetch` read as a value (`fetcher ?? fetch`) is one, and `typeof fetch`
+// is not. A check of the text cannot see a sender reached through another module; the list is the place where a new sender is noticed
+// and explained.
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const SCANNED_DIRS = ['src', 'scripts'];
@@ -40,6 +41,19 @@ const MODULE_KIND = new Map<string, Kind>([
   ['node:child_process', 'child_process'],
 ]);
 
+/**
+ * Whether an identifier named fetch reads the global fetch as a value, as in `fetcher ?? fetch` or `{ fetch }`. The callee of a call, a
+ * declared name, a property name and a type query (`typeof fetch`) are not reads here.
+ */
+function readsFetchValue(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  if (ts.isShorthandPropertyAssignment(parent)) return true;
+  if (ts.isCallExpression(parent)) return parent.expression !== node;
+  if (ts.isPropertyAccessExpression(parent)) return parent.expression === node;
+  if (ts.isQualifiedName(parent) || ts.isTypeQueryNode(parent)) return false;
+  return !('name' in parent && parent.name === node);
+}
+
 /** The uses of fetch, of a Node HTTP module and of a child process in one source text, with their 1-based lines. */
 function usesOf(path: string, text: string): Use[] {
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
@@ -65,6 +79,8 @@ function usesOf(path: string, text: string): Use[] {
       }
     } else if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
       && node.expression.text === 'globalThis' && node.name.text === 'fetch') {
+      note('fetch', node);
+    } else if (ts.isIdentifier(node) && node.text === 'fetch' && readsFetchValue(node)) {
       note('fetch', node);
     }
     ts.forEachChild(node, visit);
@@ -141,6 +157,11 @@ const ALLOWED: readonly Allowed[] = [
     reason: 'Probes the gbrain command with `list --limit 1`; no memory text is sent.',
   },
   {
+    path: 'scripts/probe-memory-publish.mjs',
+    kind: 'fetch',
+    reason: 'The default client of the read-only Notion database check of the owner probe; it sends the token and no memory text.',
+  },
+  {
     path: 'src/cli/commands/memory-auto.ts',
     kind: 'child_process',
     reason: 'Starts the local auto-memory script for `omc memory auto`; its model calls go through the background-model egress.',
@@ -154,6 +175,11 @@ const ALLOWED: readonly Allowed[] = [
     path: 'src/features/memory-bundle/git-transport.ts',
     kind: 'child_process',
     reason: 'git and gh for `omc memory sync --git`, an explicit user command to a remote the user names; outside MemoryEgress by design.',
+  },
+  {
+    path: 'src/features/memory-bundle/provider-import.ts',
+    kind: 'fetch',
+    reason: 'The default fetcher of the hosted-provider import: it reads the caller\'s account with the caller\'s key and a listing filter, and sends no memory text.',
   },
   {
     path: 'src/features/memory-palace/collect.ts',
@@ -256,6 +282,32 @@ describe('memory egress guard: the detector', () => {
     const text = "const loaded = import('child_process');\nloaded.then(({ execFile }) => execFile('gbrain', ['list']));\n";
 
     expect(usesOf('src/lib/new-runner.ts', text)).toEqual([{ kind: 'child_process', line: 1 }]);
+  });
+
+  it('reports fetch read as a value, as a default, an alias or a shorthand property', () => {
+    const text = [
+      'export function make(fetcher?: typeof fetch) {',
+      '  const send = fetcher ?? fetch;',
+      '  const alias = fetch;',
+      '  return { fetch, send, alias };',
+      '}',
+    ].join('\n');
+
+    expect(usesOf('src/lib/new-fetcher.ts', text)).toEqual([
+      { kind: 'fetch', line: 2 },
+      { kind: 'fetch', line: 3 },
+      { kind: 'fetch', line: 4 },
+    ]);
+  });
+
+  it('does not report a type query of fetch, a property or a declared name called fetch', () => {
+    const text = [
+      'type Fetcher = typeof fetch;',
+      'const options = { fetch: send };',
+      'function fetch(url: string) { return url; }',
+    ].join('\n');
+
+    expect(usesOf('src/lib/memory-types.ts', text)).toEqual([]);
   });
 
   it('does not report egress.fetch, a method named fetch, a comment or a string that names a module', () => {

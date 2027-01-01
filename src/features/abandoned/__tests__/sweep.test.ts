@@ -98,6 +98,7 @@ function depsOf(w: World, root: string, extra: SweepDeps = {}) {
   const stop = vi.fn(async (_pid: string, _options: { strict: boolean }): Promise<StopResult> => SIGNALLED);
   const deps: SweepDeps = {
     now: () => w.now,
+    modeFile: join(root, 'abandoned', 'cleanup-mode'),
     stateFile: join(root, 'abandoned', 'state.json'),
     lockFile: join(root, 'abandoned', 'sweep.lock'),
     listTeams: async () => w.teams,
@@ -125,6 +126,13 @@ describe('sweepSettings', () => {
     [''],
   ])('is off when OMC_ABANDONED_CLEANUP is %s', (value) => {
     expect(sweepSettings(value === undefined ? {} : { OMC_ABANDONED_CLEANUP: value }, 'linux')).toBeNull();
+  });
+
+  it('a mode file wins over the environment, and off in it turns the sweep off', () => {
+    expect(sweepSettings({ OMC_ABANDONED_CLEANUP: 'stop' }, 'linux', 'off')).toBeNull();
+    expect(sweepSettings({}, 'linux', 'stop')).toEqual({ mode: 'stop', graceMs: 30 * MINUTE });
+    expect(sweepSettings({ OMC_ABANDONED_CLEANUP: 'stop' }, 'linux', 'report')).toEqual({ mode: 'report', graceMs: 30 * MINUTE });
+    expect(sweepSettings({ OMC_ABANDONED_CLEANUP: 'stop' }, 'win32', 'stop')).toEqual({ mode: 'report', graceMs: 30 * MINUTE });
   });
 
   it('reports only in report mode and stops idle leftovers in stop mode', () => {
@@ -444,6 +452,37 @@ describe('runAbandonedCycle', () => {
     expect(kept.first_seen_at).toBe(at(START));
   });
 
+  it('a leader that cannot be read again keeps the waiting entry and tries no sleep', async () => {
+    const w = worldOf(root);
+    const readings: LeaderAssessment[] = [DEAD, DEAD, { state: 'unknown', reason: 'unreadable' }];
+    const { deps, sleep } = depsOf(w, root, { assessLeader: async () => readings.shift() ?? DEAD });
+    const [waiting] = await runAbandonedCycle(STOP, deps);
+
+    w.now = START + 30 * MINUTE;
+    const items = await runAbandonedCycle(STOP, deps);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(items).toEqual([waiting]);
+    expect(items[0]?.first_seen_at).toBe(at(START));
+  });
+
+  it('writes a sleep before a later step of the cycle fails, so the sleep is kept', async () => {
+    const w = worldOf(root);
+    w.processes = [ownedOf()];
+    const { deps, sleep } = depsOf(w, root, {
+      assessProcess: async () => {
+        throw new Error('read failed');
+      },
+    });
+    await runAbandonedCycle(STOP, deps);
+
+    w.now = START + 30 * MINUTE;
+    await expect(runAbandonedCycle(STOP, deps)).rejects.toThrow('read failed');
+    expect(sleep).toHaveBeenCalledOnce();
+    expect(readAbandonedState(join(root, 'abandoned', 'state.json')).items).toContainEqual(
+      expect.objectContaining({ key: KEY, state: 'stopped' }),
+    );
+  });
+
   it('a team that appears while the sweep runs gets its entry at the next cycle', async () => {
     const w = worldOf(root);
     w.teams = [];
@@ -576,5 +615,55 @@ describe('runAbandonedSweep', () => {
     await runAbandonedSweep(deps);
     expect(sleep).not.toHaveBeenCalled();
     expect(readFileSync(join(root, 'abandoned', 'state.json'), 'utf8')).toContain('report mode stops nothing');
+  });
+
+  it('a mode file of off ends a sweep that a session started with the setting on, before its next cycle', async () => {
+    const w = worldOf(root);
+    const modeFile = join(root, 'abandoned', 'cleanup-mode');
+    writeFileSync(modeFile, 'stop\n');
+    const { deps, sleep } = depsOf(w, root, {
+      env,
+      platform: 'linux',
+      wait: async (ms) => {
+        w.now += ms;
+        if (w.now >= START + 25 * MINUTE) writeFileSync(modeFile, 'off\n');
+      },
+    });
+    await runAbandonedSweep(deps);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(w.now).toBe(START + 25 * MINUTE);
+  });
+
+  it('a mode file of stop runs a sweep while the environment has no setting', async () => {
+    const w = worldOf(root);
+    writeFileSync(join(root, 'abandoned', 'cleanup-mode'), 'stop\n');
+    const { deps, sleep } = depsOf(w, root, { env: {}, platform: 'linux' });
+    await runAbandonedSweep(deps);
+    expect(sleep).toHaveBeenCalledOnce();
+  });
+
+  it('a mode file that is broken falls back to the environment', async () => {
+    const w = worldOf(root);
+    writeFileSync(join(root, 'abandoned', 'cleanup-mode'), 'bogus\n');
+    const { deps, sleep } = depsOf(w, root, { env, platform: 'linux' });
+    await runAbandonedSweep(deps);
+    expect(sleep).toHaveBeenCalledOnce();
+  });
+
+  it('reads the setting before each cycle, so a change of it applies from the next cycle', async () => {
+    const w = worldOf(root);
+    const live: NodeJS.ProcessEnv = { OMC_ABANDONED_CLEANUP: 'stop' };
+    const { deps, sleep } = depsOf(w, root, {
+      env: live,
+      platform: 'linux',
+      wait: async (ms) => {
+        w.now += ms;
+        if (w.now >= START + 25 * MINUTE) live.OMC_ABANDONED_CLEANUP = 'report';
+        if (w.now >= START + 40 * MINUTE) delete live.OMC_ABANDONED_CLEANUP;
+      },
+    });
+    await runAbandonedSweep(deps);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(w.now).toBe(START + 40 * MINUTE);
   });
 });

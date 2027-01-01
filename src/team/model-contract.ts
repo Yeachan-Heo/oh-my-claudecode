@@ -8,6 +8,7 @@ import { BUILTIN_EXTERNAL_MODEL_DEFAULTS, isBedrock, isVertexAI, isProviderSpeci
 import { REASONING_EFFORT_BY_PROVIDER } from '../config/loader.js';
 import { isAllowedLoopbackProxyUrl } from '../utils/ssrf-guard.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
+import { CHAT_SWITCHES, leadAlertSettings } from '../../scripts/lib/worker-alert-env.cjs';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import {
@@ -42,6 +43,7 @@ import { loadAcpConfig } from '../acp/config.js';
 import { AcpError } from '../acp/jsonrpc.js';
 import type { AcpWorkerProvider } from './acp-worker.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
+import { REMOTE_ATTACH_ARGS } from './remote-protocol.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -801,6 +803,11 @@ export function hostLaunchBinary(providerBinary: string, env: NodeJS.ProcessEnv 
   return backend === 'host' ? providerBinary : resolveContainerRuntimeBinary(backend);
 }
 
+/** Whether an argv is the panel of a remote worker: the OMC CLI path, then REMOTE_ATTACH_ARGS, then the spec file. */
+function isRemoteAttachArgv(argv: readonly string[]): boolean {
+  return argv.length === REMOTE_ATTACH_ARGS.length + 2 && REMOTE_ATTACH_ARGS.every((arg, index) => argv[index + 1] === arg);
+}
+
 export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDescriptor {
   const descriptor = value as Partial<WorkerLaunchDescriptor> | null;
   if (!descriptor || descriptor.schema_version !== 1
@@ -831,8 +838,10 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
   // The cursor flags belong to a host launch's argv. A container's argv carries them after the image, where the
-  // provider runs, so they are kept in place there.
-  const args = descriptor.provider === 'cursor' && containerRuntimeOfBinary(descriptor.binary) === undefined
+  // provider runs, so they are kept in place there. A remote worker's panel runs the OMC CLI, not the provider, so it gets none.
+  const args = descriptor.provider === 'cursor'
+    && containerRuntimeOfBinary(descriptor.binary) === undefined
+    && !isRemoteAttachArgv(descriptor.args)
     ? [
         '--force',
         '--trust',
@@ -1052,6 +1061,43 @@ function acpLaunchModel(agentType: CliAgentType, model: string | undefined): str
   return agentType === 'codex' && model === BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel ? undefined : model;
 }
 
+/** The reasoning efforts a program takes from OMC. A value outside them is refused, and the allowed ones are named. */
+function assertValidLaunchEffort(provider: CliAgentType, effort: string): void {
+  if (REASONING_EFFORT_BY_PROVIDER[provider]?.has(effort)) return;
+  const allowed = [...(REASONING_EFFORT_BY_PROVIDER[provider] ?? [])].join(', ');
+  throw new LaunchSettingsError(
+    'invalid_effort',
+    effort,
+    provider,
+    `"${effort}" is not a reasoning effort of ${provider}. Allowed: ${allowed}`,
+    allowed,
+  );
+}
+
+/**
+ * The model name the runtime CLI's --model carries for an ACP launch. A provider that takes an effort gets it on that name as
+ * model[effort], which the ACP client sends through session/set_model. A provider without one ignores the effort, as its native
+ * launch does. With no model there is no name to carry the effort, so the launch starts on the agent's own model without it.
+ */
+function acpHostModel(
+  agentType: AcpWorkerProvider,
+  model: string | undefined,
+  reasoningEffort: string | undefined,
+): string | undefined {
+  if (reasoningEffort === undefined || LAUNCH_SETTINGS[agentType].effort === null) return model;
+  assertValidLaunchEffort(agentType, reasoningEffort);
+  if (model === undefined) return undefined;
+  return `${model}[${reasoningEffort}]`;
+}
+
+/** The reasoning effort an ACP launch carries on its host model name, as model[effort]; undefined when it carries none. */
+function acpEffortOf(args: readonly string[]): string | undefined {
+  const separator = args.indexOf('--');
+  const hostArgs = args.slice(0, separator < 0 ? args.length : separator);
+  const at = hostArgs.indexOf('--model');
+  return at < 0 ? undefined : /\[([^[\]]+)\]$/.exec(hostArgs[at + 1] ?? '')?.[1];
+}
+
 /**
  * Launch descriptor for a team worker that runs over ACP. The descriptor starts the runtime CLI in its `--acp-worker` mode,
  * and the program after `--` is the provider's verified binary, or the command of a user entry in acp.agents. Gemini and
@@ -1085,8 +1131,9 @@ export function buildAcpWorkerLaunchDescriptor(
     programArgs = agentType === 'gemini' ? [...launchArgs, '--acp'] : ['acp'];
   }
   const model = acpLaunchModel(agentType, config.model);
+  const hostName = acpHostModel(agentType, model, config.reasoningEffort);
   const modelInProgram = installed && agentType === 'gemini';
-  const hostModel = model !== undefined && !modelInProgram ? ['--model', model] : [];
+  const hostModel = hostName !== undefined && !modelInProgram ? ['--model', hostName] : [];
   const origin = installed || entry.origin === 'user' ? 'user' : 'default';
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
@@ -1235,16 +1282,7 @@ export function withLaunchSettings(
     if (!effort) {
       throw new LaunchSettingsError('effort_unsupported', settings.reasoningEffort, provider, `${provider} takes no reasoning effort from OMC`);
     }
-    const allowed = [...(REASONING_EFFORT_BY_PROVIDER[provider] ?? [])].join(', ');
-    if (!REASONING_EFFORT_BY_PROVIDER[provider]?.has(settings.reasoningEffort)) {
-      throw new LaunchSettingsError(
-        'invalid_effort',
-        settings.reasoningEffort,
-        provider,
-        `"${settings.reasoningEffort}" is not a reasoning effort of ${provider}. Allowed: ${allowed}`,
-        allowed,
-      );
-    }
+    assertValidLaunchEffort(provider, settings.reasoningEffort);
     effortOption = { flag: effort.flag, valuePrefix: effort.valuePrefix, value: effort.valueOf(settings.reasoningEffort) };
   }
   const start = programArgsStart(descriptor);
@@ -1277,7 +1315,10 @@ function withAcpLaunchSettings(
   }
   if (settings.model === undefined) return descriptor;
   assertValidLaunchModel(provider, settings.model);
-  return { ...descriptor, model: settings.model, args: setAcpModelArg(descriptor.args, provider, settings.model) };
+  // A change of the model alone keeps the effort the launch carries on its host model name.
+  const effort = acpEffortOf(descriptor.args);
+  const name = effort === undefined ? settings.model : `${settings.model}[${effort}]`;
+  return { ...descriptor, model: settings.model, args: setAcpModelArg(descriptor.args, provider, name) };
 }
 
 /**
@@ -1480,6 +1521,9 @@ export function getWorkerEnv(
     if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
       workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
     }
+    // The failed-turn alert of a Claude worker reads the lead's alert settings from this one variable (scripts/lib/worker-alert-env.cjs).
+    const leadAlert = leadAlertSettings(env);
+    if (leadAlert !== undefined) workerEnv.OMC_WORKER_ALERT_LEAD = leadAlert;
   }
 
   if (agentType === 'openhands') {
@@ -1490,7 +1534,7 @@ export function getWorkerEnv(
   return workerEnv;
 }
 
-/** The passthrough list, the work point switches, the team worker notify and reports switches and the check queue switch and slot count: a recorded setting reaches a recovered worker as it reached the started one. */
+/** The passthrough list, the work point switches, the team worker notify and reports switches, the check queue switch and slot count, and the git prompt switch: a recorded setting reaches a recovered worker as it reached the started one. */
 const LAUNCH_SWITCH_ENV_ALLOWLIST = [
   'OMC_TEAM_WORKER_ENV_PASSTHROUGH',
   'OMC_PRESERVE_DIRTY',
@@ -1499,6 +1543,7 @@ const LAUNCH_SWITCH_ENV_ALLOWLIST = [
   'OMC_TEAM_WORKER_REPORTS',
   'OMC_CHECK_QUEUE',
   'OMC_CHECK_QUEUE_SLOTS',
+  'OMC_GIT_NO_PROMPTS',
 ] as const;
 
 /** Variables that a launch never records, even when a list above would carry them. */
@@ -1506,7 +1551,7 @@ const UNRECORDED_LAUNCH_ENV_KEYS: ReadonlySet<string> = new Set([
   'OMC_PROXY_TRANSPARENT',
 ]);
 
-/** Every variable name a worker launch reads from the environment, and so every name a record test must clear. */
+/** Variables a worker record may keep or getWorkerEnv copies; a record test clears them. Not exhaustive: other launch reads, such as OMC_ACCOUNT_POOL, are not listed. */
 export const LAUNCH_ENV_NAMES: readonly string[] = [
   ...WORKER_MODEL_ENV_ALLOWLIST,
   ...CLAUDE_WORKER_ENV_ALLOWLIST,
@@ -1514,6 +1559,8 @@ export const LAUNCH_ENV_NAMES: readonly string[] = [
   ...ACCOUNT_SESSION_ENV_ALLOWLIST,
   ...LAUNCH_SWITCH_ENV_ALLOWLIST,
   ...UNRECORDED_LAUNCH_ENV_KEYS,
+  ...CHAT_SWITCHES,
+  'OMC_WORKER_ALERT_LEAD',
   'OMC_TEAM_PR_FLOW',
   'OMC_CLAUDE_CONFIG_DIR',
 ];
@@ -1559,14 +1606,18 @@ export function recordableLaunchEnv(
   const passthrough = passthroughNames(env);
   const namesOnly = new Set<string>(passthrough.filter((key) => hasValue(env[key])));
   const stored: Record<string, string> = {};
+  // The config directory reaches only a Claude worker (getWorkerEnv), so only a Claude record keeps it.
   const keys: readonly string[] = agentType === 'claude'
-    ? [...WORKER_MODEL_ENV_ALLOWLIST, ...CLAUDE_WORKER_ENV_ALLOWLIST, ...LAUNCH_SWITCH_ENV_ALLOWLIST]
+    ? [...WORKER_MODEL_ENV_ALLOWLIST, ...CLAUDE_WORKER_ENV_ALLOWLIST, ...LAUNCH_SWITCH_ENV_ALLOWLIST, 'OMC_CLAUDE_CONFIG_DIR']
     : [...WORKER_MODEL_ENV_ALLOWLIST, ...LAUNCH_SWITCH_ENV_ALLOWLIST];
   for (const key of keys) {
-    const value = env[key];
+    // The passthrough list is kept as the names that pass the launch check (worker-launch-ack.ts), so an entry that is not a name is not recorded.
+    const value = key === 'OMC_TEAM_WORKER_ENV_PASSTHROUGH' ? passthrough.join(',') : env[key];
     if (!hasValue(value) || UNRECORDED_LAUNCH_ENV_KEYS.has(key) || passthrough.includes(key)) continue;
     // The reports switch reaches the worker only at 1 (getWorkerEnv), so only 1 is kept on the record.
     if (key === 'OMC_TEAM_WORKER_REPORTS' && value !== '1') continue;
+    // The git prompt switch reaches the worker only at 1 (getWorkerEnv), so only 1 is kept on the record.
+    if (key === 'OMC_GIT_NO_PROMPTS' && value !== '1') continue;
     if (key === 'ANTHROPIC_BASE_URL') {
       if (isAllowedLoopbackProxyUrl(value, loopbackProxyPortOf(env))) continue;
       if (!urlHasNoCredentials(value)) {
@@ -1579,6 +1630,12 @@ export function recordableLaunchEnv(
       continue;
     }
     stored[key] = value;
+  }
+  // The lead's alert settings hold no secret (scripts/lib/worker-alert-env.cjs), so a Claude worker gets them back from the record on recovery.
+  const leadAlert = agentType === 'claude' ? leadAlertSettings(env) : undefined;
+  if (leadAlert !== undefined) {
+    if (leadAlert.length > WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH) namesOnly.add('OMC_WORKER_ALERT_LEAD');
+    else stored.OMC_WORKER_ALERT_LEAD = leadAlert;
   }
   // The gateway header is a credential; it is recorded by name only, and only where getWorkerEnv would pass it to the worker.
   if (joinsAccountSession(agentType, env) && hasValue(env.ANTHROPIC_CUSTOM_HEADERS)) namesOnly.add('ANTHROPIC_CUSTOM_HEADERS');

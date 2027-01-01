@@ -14,6 +14,7 @@ export const ASK_USAGE = [
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --agent-prompt <role> "<prompt>"',
   '   or: omc ask <claude|codex|gemini|antigravity|grok|cursor|muse|copilot|opencode|blackbox|openhands> --agent-prompt=<role> --prompt "<prompt>"',
   'Agent roles analyst, architect, code-reviewer, critic, document-specialist, explore and security-reviewer run read-only by default on claude, codex and gemini; --allow-write gives write access.',
+  'Put a prompt that names an ask flag (--read-only, --allow-write, --prompt-stdin, --agent-prompt) in quotes; unquoted, the flag name is read as the flag.',
 ].join('\n');
 
 const ASK_PROVIDERS = [
@@ -142,6 +143,13 @@ function promptTextAfter(promptFlag: string, words: readonly string[]): string {
   return words.join(' ').trim();
 }
 
+/** Text collected before a prompt flag would be replaced by the text after it, so the combination is refused. */
+function refuseTextBeforePromptFlag(promptFlag: string, collectedPrompt: string): void {
+  if (collectedPrompt) {
+    throw askUsageError(`Text before ${promptFlag} would be dropped: give the whole prompt after ${promptFlag} and no text before it.`);
+  }
+}
+
 export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
   const [providerRaw, ...rest] = args;
   const provider = (providerRaw || '').toLowerCase();
@@ -197,13 +205,16 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
     }
 
     if (token === '-p' || token === '--print' || token === '--prompt') {
+      refuseTextBeforePromptFlag(token, prompt);
       prompt = promptTextAfter(token, rest.slice(i + 1));
       break;
     }
 
     if (token.startsWith('-p=') || token.startsWith('--print=') || token.startsWith('--prompt=')) {
+      const flagName = token.split('=')[0];
+      refuseTextBeforePromptFlag(flagName, prompt);
       const inlinePrompt = token.split('=').slice(1).join('=').trim();
-      const remainder = promptTextAfter(token.split('=')[0], rest.slice(i + 1));
+      const remainder = promptTextAfter(flagName, rest.slice(i + 1));
       prompt = [inlinePrompt, remainder].filter(Boolean).join(' ').trim();
       break;
     }

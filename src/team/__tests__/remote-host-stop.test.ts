@@ -225,6 +225,17 @@ describe('worker_stop remove', () => {
     expect(existsSync(join(stateRootOf(), rel))).toBe(true);
   });
 
+  it.skipIf(process.platform === 'win32')('keeps a copy with a file whose name has a colon that the leader rejected and names files_not_sent as the reason', async () => {
+    await prepare();
+    const rel = `workers/${WORKER}/files/out/report-03:00.md`;
+    const bytes = Buffer.from('report at three\n');
+    writeFileSync(join(stateRootOf(), rel), bytes);
+    recordDelivered(ID, { [rel]: { sha256: sha(bytes), rejected: 'the leader cannot store this path (ENOENT)' } });
+
+    expect(await stop('remove', base)).toEqual({ event: 'stopped', kept: remoteWorkerDir(ID), reason: 'files_not_sent' });
+    expect(existsSync(join(stateRootOf(), rel))).toBe(true);
+  });
+
   it('does not let a state file of the team in the worktree block the removal', async () => {
     await prepare();
     mkdirSync(join(worktreeOf(), '.omc', 'state'), { recursive: true });

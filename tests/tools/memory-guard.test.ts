@@ -950,6 +950,18 @@ print(json.dumps([on_tty, stdin, seen(["bash", "-c", "sleep 60; exec sleep 61"])
       [true, true, true, true, true, false, true, true], true, true, false, true, true, [true, false, true, true], true]);
   });
 
+  it('a single-dash -rcfile or -init-file takes the next word as its value, as the double-dash form does', () => {
+    expect(runJson<unknown>(`
+print(json.dumps([
+    mg.shell_runs_script(["bash", "-rcfile", "/tmp/custom", "-i"], True),
+    mg.shell_runs_script(["bash", "-init-file", "/tmp/custom"], True),
+    mg.shell_runs_script(["bash", "-rcfile", "rc.sh"], True),
+    mg.shell_runs_script(["bash", "-rcfile", "rc.sh"], False),
+    mg.shell_runs_script(["bash", "-rcfile", "/tmp/custom", "job.sh"], True),
+    mg.shell_runs_script(["bash", "-init-file", "/tmp/custom", "job.sh"], True),
+]))`)).toEqual([false, false, false, true, true, true]);
+  });
+
   it('a sampling zone below a threshold is refused', () => {
     expect(runJson<unknown>(`
 out = []

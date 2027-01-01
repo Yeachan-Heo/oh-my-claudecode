@@ -206,6 +206,48 @@ describe('notion sink', () => {
     expect(progress).not.toHaveBeenCalled();
   });
 
+  it('unmarks the pending record when Notion refuses the create call with a client error', async () => {
+    responder = request => (request.method === 'POST' && request.path === '/v1/pages')
+      ? { status: 400, body: { code: 'validation_error' } }
+      : defaultResponder(request);
+    const state: { notionPage?: string } = {};
+    const progress = (patch: { notionPage?: string }) => Object.assign(state, patch);
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+
+    expect(await sinkFor().publish(entry({ body }), progress)).toMatchObject({ kind: 'skip' });
+    expect(state.notionPage).toBeUndefined();
+  });
+
+  it('unmarks the pending record when the switch holds the create call, and sends nothing', async () => {
+    responder = request => {
+      if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) {
+        // The switch goes on after the lookup and before the create call.
+        setSwitch();
+        return { status: 200, body: { results: [] } };
+      }
+      return defaultResponder(request);
+    };
+    const state: { notionPage?: string } = {};
+    const progress = (patch: { notionPage?: string }) => Object.assign(state, patch);
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+
+    expect(await sinkFor().publish(entry({ body }), progress)).toMatchObject({ kind: 'hold' });
+    expect(writes()).toHaveLength(0);
+    expect(state.notionPage).toBeUndefined();
+  });
+
+  it('keeps the pending record when the create call fails on the server, since Notion may have made the page', async () => {
+    responder = request => (request.method === 'POST' && request.path === '/v1/pages')
+      ? { status: 500, body: { code: 'internal_server_error' } }
+      : defaultResponder(request);
+    const state: { notionPage?: string } = {};
+    const progress = (patch: { notionPage?: string }) => Object.assign(state, patch);
+    const body = Array.from({ length: 150 }, (_, index) => `line ${index}`).join('\n');
+
+    expect(await sinkFor().publish(entry({ body }), progress)).toMatchObject({ kind: 'retry' });
+    expect(state).toEqual({ notionPage: 'pending' });
+  });
+
   it('leaves a row alone and writes nothing, whatever its children hold', async () => {
     responder = request => {
       if (request.method === 'POST' && request.path === `/v1/databases/${DATABASE}/query`) return { status: 200, body: { results: [{ id: 'whole' }] } };

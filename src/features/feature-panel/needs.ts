@@ -341,7 +341,7 @@ function projectConfigRead(path: string, cwd: string): ConfigRead {
 }
 
 /** The keys that omc reads from the project file as well as the user file: the loader merges both. */
-const PROJECT_AND_USER_PREFIXES = ['autopilot.', 'companyContext.'];
+const PROJECT_AND_USER_PREFIXES = ['autopilot.', 'companyContext.', 'mcpServers.'];
 
 /**
  * The read of a config need as omc reads it. An omc-jsonc key that omc reads from the project file is looked up there: `finalize.*` only

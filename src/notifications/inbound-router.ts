@@ -44,6 +44,43 @@ export interface InboundMessage {
    * settled once the message is injected or dropped for good, and failed back to the queue when its injection fails.
    */
   row?: number;
+  /**
+   * The recipient the message was first attempted for. Set by the reply listener at that attempt, never by a platform, so
+   * a retry reaches the same task or pane even when the sender has selected another task since.
+   */
+  recipient?: RouteRecipient;
+}
+
+/** A named chat task, as its sender addressed it: the name, and the pane and tmux server it ran on then. */
+export interface TaskRecipient {
+  kind: "task";
+  name: string;
+  paneId: string;
+  server: string;
+}
+
+/** The pane of a route, as it was when the message was first attempted. */
+export interface PaneRecipient {
+  kind: "pane";
+  paneId: string;
+}
+
+/** Where a routed message is typed: the named task of its sender, or the pane of its route. */
+export type RouteRecipient = TaskRecipient | PaneRecipient;
+
+/** Reads a recipient stored with a queue row; anything that is not one is no recipient. */
+export function parseRouteRecipient(value: unknown): RouteRecipient | undefined {
+  if (!isRecord(value)) return undefined;
+  if (value.kind === "pane" && typeof value.paneId === "string") return { kind: "pane", paneId: value.paneId };
+  if (
+    value.kind === "task" &&
+    typeof value.name === "string" &&
+    typeof value.paneId === "string" &&
+    typeof value.server === "string"
+  ) {
+    return { kind: "task", name: value.name, paneId: value.paneId, server: value.server };
+  }
+  return undefined;
 }
 
 /** A message matched to the route that covers it. */
@@ -269,6 +306,7 @@ export class InboundBatcher {
   private readonly pending = new Map<string, PendingBatch>();
   private readonly immediate: PendingBatch[] = [];
   private readonly held = new Map<string, HeldBatch>();
+  private readonly dropped: InboundBatch[] = [];
 
   constructor(
     private readonly options: {
@@ -327,11 +365,28 @@ export class InboundBatcher {
     held.dueAt = Math.max(held.dueAt, dueAt);
   }
 
+  /**
+   * Takes the batches that /stop dropped since the last call. Their messages end without an injection, and the sender
+   * of each is told that its text was not delivered.
+   */
+  takeDropped(): InboundBatch[] {
+    return this.dropped.splice(0);
+  }
+
   /** Queues a message that was accepted: a command at once, a text after its debounce. */
   enqueue(message: InboundMessage, match: RouteMatch): void {
     const now = this.options.now();
     const key = batchKey(match, message.senderId);
     if (message.text.startsWith("/")) {
+      // /stop drops the texts of its sender that still wait for their debounce: they were sent before the stop and must not
+      // be typed after it.
+      if (STOP_COMMAND.test(message.text.trim())) {
+        const waitingTexts = this.pending.get(key);
+        if (waitingTexts) {
+          this.pending.delete(key);
+          this.dropped.push(toBatch(waitingTexts.match, waitingTexts.messages, 0));
+        }
+      }
       // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
       // that was selected when they were sent.
       // An urgent command does not wait for the texts before it (see isUrgentCommand).
@@ -400,6 +455,8 @@ export class InboundBatcher {
 
 /** Commands that act at once and do not wait for the sender's texts: /stop interrupts the session, /approve and /deny decide its approval. */
 const URGENT_COMMAND = /^\/(stop|approve|deny)(@\w+)?(\s|$)/i;
+/** The stop command: it also drops the sender's texts that still wait for their debounce. */
+const STOP_COMMAND = /^\/stop(@\w+)?(\s|$)/i;
 
 /** Whether a text is one of the commands that act at once (see URGENT_COMMAND). */
 export function isUrgentCommand(text: string): boolean {

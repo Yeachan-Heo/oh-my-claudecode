@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, realpathSync, utimesSync } from 'node:fs';
+import { mkdirSync, realpathSync, renameSync, utimesSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runTuneCommand } from '../../../cli/commands/tune.js';
@@ -156,6 +156,42 @@ describe('tuner memory location', () => {
     expect(calls).toHaveLength(2);
     expect(calls[1].prompt).toContain('Please fix the lint errors.');
     expect(calls[1].prompt).not.toContain('we use tabs after all');
+  });
+
+  it('a linked worktree moved by mv is checked without OMC_MEMORY, as the `.` checkout', async () => {
+    delete process.env.OMC_MEMORY;
+    const { wt } = repoWithWorktree();
+    const moved = join(box.root, 'moved');
+    renameSync(wt, moved);
+    const movedRoot = realpathSync(moved);
+    setTunerMode(movedRoot, 'on');
+    await memoryAt(movedRoot, [tabsDirective]);
+    writeSessionIn(box, movedRoot, 'sess-moved', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+
+    const report = await tunePreferences({ directory: movedRoot, now: NOW });
+
+    expect(report.lines.join('\n')).not.toContain('nothing is checked or saved');
+    expect(report.calls).toBe(1);
+    const review = await reviewCorrections({ directory: movedRoot });
+    expect(review.lines.join('\n')).toContain('Use spaces');
+  });
+
+  it('a linked worktree moved by mv is refused under OMC_MEMORY=1, as its memory location is', async () => {
+    process.env.OMC_MEMORY = '1';
+    const { wt } = repoWithWorktree();
+    const moved = join(box.root, 'moved');
+    renameSync(wt, moved);
+    const movedRoot = realpathSync(moved);
+    setTunerMode(movedRoot, 'on');
+    writeSessionIn(box, movedRoot, 'sess-moved', [{ role: 'user', text: 'we use spaces now', ts: new Date(NOW - HOUR / 2).toISOString() }]);
+    setAnswer(box, JSON.stringify({ correction: 'Use spaces', evidence: 'we use spaces now' }));
+
+    const report = await tunePreferences({ directory: movedRoot, now: NOW });
+
+    expect(report.lines.join('\n')).toContain('Memory location refused:');
+    expect(report.calls).toBe(0);
+    expect(readCalls(box)).toHaveLength(0);
   });
 
   it('unreadable answers are counted per checkout: a worktree does not take over the count of the main worktree', async () => {

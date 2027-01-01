@@ -311,12 +311,13 @@ async function getProcessStartTimeWindowsPowerShellProcess(pid: number, deadline
 
 async function getProcessStartTimeMacOS(pid: number, deadlineAt?: number): Promise<number | undefined> {
   try {
+    // lstart carries no zone and is read in the local zone; run ps in UTC so the start time is the same across DST changes.
     const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'lstart='], {
-      env: { ...process.env, LC_ALL: 'C' },
+      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
       timeout: Math.max(1, Math.min(5000, remainingDeadlineMs(deadlineAt) ?? 5000)),
       windowsHide: true
     });
-    const date = new Date(stdout.trim());
+    const date = new Date(`${stdout.trim()} UTC`);
     return isNaN(date.getTime()) ? undefined : date.getTime();
   } catch {
     return undefined;
@@ -366,10 +367,11 @@ export function getProcessStartIdentitySync(pid: number): string | null {
   }
   if (process.platform === 'darwin') {
     try {
+      // lstart carries no zone and is read in the local zone; run ps in UTC so the start time is the same across DST changes.
       const result = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='],
-        { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } });
+        { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
       if (result.status !== 0 || !result.stdout) return null;
-      const time = new Date(result.stdout.trim()).getTime();
+      const time = new Date(`${result.stdout.trim()} UTC`).getTime();
       return Number.isNaN(time) ? null : String(time);
     } catch {
       return null;

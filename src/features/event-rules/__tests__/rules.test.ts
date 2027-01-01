@@ -136,6 +136,18 @@ describe('event rules file', () => {
     expect(readEntries()).toEqual([]);
   });
 
+  it('lists a rule whose session id is not safe as unreadable, and keeps the other rules', () => {
+    writeEntries([stored('good'), stored('escape', { target: { kind: 'session', sessionId: '../x' } })]);
+
+    const list = listRules(file);
+    expect(list.rules.map((rule) => rule.name)).toEqual(['good']);
+    expect(list.unreadable).toEqual([{ name: 'escape', reason: 'Invalid session ID: path traversal not allowed (../x)' }]);
+    expect(() => enableRule('escape', file)).toThrow('rule escape is unreadable');
+
+    removeRule('escape', file);
+    expect(readEntries().map((entry) => entry.name)).toEqual(['good']);
+  });
+
   it('refuses a write while another writer holds the lock, and leaves the file as it was', () => {
     writeFileSync(lockPathFor(file), 'held');
     expect(() => addRule(input('ship-notes'), file)).toThrow('Failed to acquire file lock');
@@ -191,6 +203,7 @@ describe('parseRule', () => {
     ['new without claude', { target: { kind: 'new', cwd: '/work/shop', access: 'read', commands: [], maxUsd: 2 } }, 'claude'],
     ['new without max usd', { target: { kind: 'new', cwd: '/work/shop', access: 'read', commands: [], claude: 'claude' } }, 'maxUsd'],
     ['session without id', { target: { kind: 'session' } }, 'sessionId'],
+    ['session id with traversal', { target: { kind: 'session', sessionId: '../x' } }, 'path traversal not allowed'],
     ['unknown key', { extra: 1 }, 'Unrecognized'],
   ];
 

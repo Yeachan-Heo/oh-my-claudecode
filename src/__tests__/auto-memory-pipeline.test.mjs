@@ -841,6 +841,53 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     expect(run(box, ['gaps', '--project', repo], memory).stdout.trim()).toBe('');
   }, 120000);
 
+  it('a transcript directory shared by two projects whose paths encode to one name yields only the sessions of this project', () => {
+    const box = sandbox();
+    const own = join(box.root, 'a-b');
+    const other = join(box.root, 'a', 'b');
+    mkdirSync(own, { recursive: true });
+    mkdirSync(other, { recursive: true });
+    writeSession(box, other, 'aaa-other', { idleMs: 20 * HOUR });
+    writeSession(box, own, 'zzz-own', { idleMs: 20 * HOUR });
+    expect(run(box, ['gaps', '--project', own], memory).stdout.split('\n').filter(Boolean)).toEqual(['zzz-own']);
+    const built = rebuild(box, own, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(existsSync(join(storeIn(join(own, '.omc'), own), 'raw', 'aaa-other.md'))).toBe(false);
+  }, 120000);
+
+  it('a session file without any cwd is left out, and the sessions after it in the same directory are still read', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'zzz-own', { idleMs: 20 * HOUR });
+    const bare = join(transcriptDir(box, box.project), 'aaa-nocwd.jsonl');
+    writeFileSync(bare, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'Fix the build.' } }) + '\n');
+    const at = new Date(Date.now() - 20 * HOUR);
+    utimesSync(bare, at, at);
+    expect(run(box, ['gaps', '--project', box.project], memory).stdout.split('\n').filter(Boolean)).toEqual(['zzz-own']);
+    const built = rebuild(box, box.project, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+  }, 120000);
+
+  it('without OMC_MEMORY the shared transcript directory is read whole, as before: every session in it is listed, with or without a cwd', () => {
+    const box = sandbox();
+    const own = join(box.root, 'a-b');
+    const other = join(box.root, 'a', 'b');
+    mkdirSync(own, { recursive: true });
+    mkdirSync(other, { recursive: true });
+    writeSession(box, other, 'aaa-other', { idleMs: 20 * HOUR });
+    writeSession(box, own, 'zzz-own', { idleMs: 20 * HOUR });
+    const bare = join(transcriptDir(box, own), 'mmm-nocwd.jsonl');
+    writeFileSync(bare, JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), message: { role: 'user', content: 'Fix the build.' } }) + '\n');
+    const at = new Date(Date.now() - 20 * HOUR);
+    utimesSync(bare, at, at);
+    const off = { OMC_MEMORY: '' };
+    expect(run(box, ['gaps', '--project', own], off).stdout.split('\n').filter(Boolean).sort()).toEqual(['aaa-other', 'mmm-nocwd', 'zzz-own']);
+    const built = rebuild(box, own, [], off);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(3);
+  }, 120000);
+
   it('the security switch in the directory of a subdirectory session refuses a remote endpoint for the rebuild', () => {
     const box = sandbox();
     const repo = join(box.root, 'repo');

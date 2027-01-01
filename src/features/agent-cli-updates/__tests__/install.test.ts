@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -84,6 +84,7 @@ function makeDeps(
     probe: probeOf,
     check: async (agents) => {
       checks.push(agents);
+      return [];
     },
     run: (argv) => {
       runs.push(argv);
@@ -96,6 +97,14 @@ function makeDeps(
     ...over,
   };
   return { deps, runs, checks };
+}
+
+// A program whose npm package sits beside it, as an npm global install on Windows lays it out.
+function npmBeside(dir: string, pkg: string): string {
+  const pkgDir = join(dir, 'node_modules', ...pkg.split('/'));
+  mkdirSync(pkgDir, { recursive: true });
+  writeFileSync(join(pkgDir, 'package.json'), '{}');
+  return join(dir, 'codex.cmd');
 }
 
 function bump(agent: 'codex' | 'gemini', version: string): (argv: string[]) => CommandResult {
@@ -164,9 +173,15 @@ describe('updatePlan', () => {
     expect(updatePlan('codex', binaryPath, realPath, '0.177.0', NPM_ROOT)).toBeUndefined();
   });
 
-  it('gives no command for a program in PNPM_HOME', () => {
-    process.env.PNPM_HOME = '/opt/pnpm';
-    expect(updatePlan('codex', '/opt/pnpm/codex', '/opt/pnpm/codex', '0.177.0')).toBeUndefined();
+  it('gives no command for a program in PNPM_HOME once pnpm has its global store there', () => {
+    process.env.PNPM_HOME = join(tmp, 'pnpm');
+    mkdirSync(join(tmp, 'pnpm', 'global'), { recursive: true });
+    expect(updatePlan('codex', join(tmp, 'pnpm', 'codex'), join(tmp, 'pnpm', 'codex'), '0.177.0')).toBeUndefined();
+  });
+
+  it('does not take a program in a PNPM_HOME shared with other programs for a pnpm one', () => {
+    process.env.PNPM_HOME = join(tmp, 'bin');
+    expect(updatePlan('codex', join(tmp, 'bin', 'codex'), join(tmp, 'bin', 'codex'), '0.177.0')).toEqual(['codex', 'update']);
   });
 
   it('uses the own update command of an agent in the table and gives none for the rest', () => {
@@ -340,11 +355,54 @@ describe('updateAgents', () => {
     expect(runs).toEqual([]);
   });
 
-  it('on Windows prints the command and installs nothing', async () => {
+  it('on Windows prints the npm command when npm installed the program beside its shim', async () => {
     seed({ codex: { installed: '0.177.0', latest: '0.180.0' } });
-    const { deps, runs } = makeDeps(undefined, { platform: 'win32' });
+    const shim = npmBeside(join(tmp, 'npm'), '@openai/codex');
+    const { deps, runs } = makeDeps(undefined, { platform: 'win32', probe: () => ({ found: true, path: shim, version: 'codex 0.177.0' }) });
     expect(await updateAgents({}, deps)).toEqual({ lines: [`codex: run this to update: ${CODEX_COMMAND}`], failed: false });
     expect(runs).toEqual([]);
+  });
+
+  it('on Windows does not print the npm command for a codex that npm did not install', async () => {
+    seed({ codex: { installed: '0.177.0', latest: '0.180.0' } });
+    const { deps, runs } = makeDeps(undefined, { platform: 'win32', probe: () => ({ found: true, path: join(tmp, 'winget', 'codex.exe'), version: 'codex 0.177.0' }) });
+    expect(await updateAgents({}, deps)).toEqual({ lines: ['codex: run this to update: codex update'], failed: false });
+    expect(runs).toEqual([]);
+  });
+
+  it('on Windows gives no command for a codex before its own update command that npm did not install', async () => {
+    seed({ codex: { installed: '0.125.0', latest: '0.180.0' } });
+    const { deps, runs } = makeDeps(undefined, { platform: 'win32', probe: () => ({ found: true, path: join(tmp, 'winget', 'codex.exe'), version: 'codex 0.125.0' }) });
+    expect(await updateAgents({}, deps)).toEqual({ lines: ['codex: installed by another tool; update it there'], failed: false });
+    expect(runs).toEqual([]);
+  });
+
+  it('says it could not check an agent whose newest version cannot be read, and not that all are up to date', async () => {
+    const { deps, runs } = makeDeps(undefined, { check: async () => ['codex'] });
+    expect(await updateAgents({}, deps)).toEqual({ lines: ['codex: could not check the newest version'], failed: false });
+    expect(runs).toEqual([]);
+  });
+
+  it('does not install an agent that is already at the newest version', async () => {
+    seed({ codex: { installed: '0.177.0', latest: '0.180.0' } });
+    versions.codex = '0.180.0';
+    const { deps, runs } = makeDeps();
+    expect(await updateAgents({}, deps)).toEqual({ lines: [UP_TO_DATE], failed: false });
+    expect(runs).toEqual([]);
+  });
+
+  it('picks the opencode package by the version probed now, not the one the state recorded', async () => {
+    seed({ opencode: { installed: '1.9.0', latest: '2.1.0' } });
+    let current = '2.0.0';
+    const { deps, runs } = makeDeps(() => {
+      current = '2.1.0';
+      return OK;
+    }, {
+      probe: (agent) => (agent === 'opencode' ? { found: true, path: '/usr/bin/opencode', version: `opencode ${current}` } : probeOf(agent)),
+      realpath: () => '/usr/lib/node_modules/@opencode/cli/bin/opencode',
+    });
+    expect(await updateAgents({}, deps)).toEqual({ lines: ['opencode: updated 2.0.0 -> 2.1.0'], failed: false });
+    expect(runs).toEqual([['npm', 'install', '-g', '@opencode/cli@latest']]);
   });
 
   it('on Windows prints the own update command of an agent that has one', async () => {
@@ -359,6 +417,13 @@ describe('agentCliUpdateRunning', () => {
   it('is false without a lock file and creates no state directory', () => {
     expect(agentCliUpdateRunning()).toBe(false);
     expect(existsSync(dirname(getGlobalOmcStatePath(LOCK_NAME)))).toBe(false);
+  });
+
+  it('is false for a lock whose owner is gone, and does not take or remove that lock', () => {
+    mkdirSync(dirname(getGlobalOmcStatePath(LOCK_NAME)), { recursive: true });
+    writeFileSync(getGlobalOmcStatePath(LOCK_NAME), JSON.stringify({ pid: 2147483646, timestamp: NOW }));
+    expect(agentCliUpdateRunning()).toBe(false);
+    expect(readFileSync(getGlobalOmcStatePath(LOCK_NAME), 'utf8')).toContain('2147483646');
   });
 
   it('is true while the lock is held and false once it is released', () => {

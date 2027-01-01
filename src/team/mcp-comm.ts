@@ -12,6 +12,7 @@ import {
   readDispatchRequest,
   readDispatchRequestStrict,
   transitionDispatchRequest,
+  listDispatchRequests,
   markDispatchRequestNotified,
   patchPendingDispatchReason,
   type StrictDispatchReadResult,
@@ -75,7 +76,14 @@ export interface InboxWriter {
 
 /** Dependency interface for mailbox message operations */
 export interface MailboxSender {
-  sendDirectMessage(teamName: string, fromWorker: string, toWorker: string, body: string, cwd: string): Promise<{ message_id: string; to_worker: string }>;
+  sendDirectMessage(
+    teamName: string,
+    fromWorker: string,
+    toWorker: string,
+    body: string,
+    cwd: string,
+    options?: { messageId?: string },
+  ): Promise<{ message_id: string; to_worker: string }>;
   /** Retained for callers that provide the historical mailbox sender shape. */
   broadcastMessage(teamName: string, fromWorker: string, body: string, cwd: string): Promise<Array<{ message_id: string; to_worker: string }>>;
   markMessageNotified(teamName: string, workerName: string, messageId: string, cwd: string): Promise<void | boolean>;
@@ -566,6 +574,8 @@ export interface QueueDirectMessageParams {
   body: string;
   triggerMessage: string;
   cwd: string;
+  /** Stable id for the message; a repeated call with it never queues or notifies a second time. */
+  messageId?: string;
   transportPreference?: TeamDispatchRequestInput['transport_preference'];
   fallbackAllowed?: boolean;
   notify: TeamNotifier;
@@ -573,9 +583,29 @@ export interface QueueDirectMessageParams {
 }
 
 export async function queueDirectMailboxMessage(params: QueueDirectMessageParams): Promise<DispatchOutcome> {
-  const message = await params.deps.sendDirectMessage(params.teamName, params.fromWorker, params.toWorker, params.body, params.cwd);
+  const message = await params.deps.sendDirectMessage(
+    params.teamName,
+    params.fromWorker,
+    params.toWorker,
+    params.body,
+    params.cwd,
+    { messageId: params.messageId },
+  );
   let queued: { request: TeamDispatchRequest; deduped: boolean };
   try {
+    // A request for this message already exists, pending or finished: do not queue or notify it again.
+    const existing = (await listDispatchRequests(params.teamName, params.cwd))
+      .find((request) => request.message_id === message.message_id);
+    if (existing) {
+      return {
+        ok: false,
+        transport: 'none',
+        reason: 'duplicate_dispatch_request',
+        request_id: existing.request_id,
+        message_id: message.message_id,
+        to_worker: params.toWorker,
+      };
+    }
     queued = await enqueueDispatchRequest(
       params.teamName,
       {

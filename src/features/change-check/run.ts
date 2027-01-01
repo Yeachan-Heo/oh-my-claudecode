@@ -310,8 +310,16 @@ async function execute(check: PlannedCheck, ctx: RunContext, tree: string | null
   let run = await runCheckCommand(check.argv, check.cwd, ctx.timeoutMs);
   if (ctx.stop.signal !== null) return null;
   if (run.error !== null || run.timedOut) return unknownOutcome(check, ctx, check.argv, check.scope, run);
-  if (check.name === 'tests' && check.scope === 'related' && judgeRelated(run.exitCode ?? 1, readLog(run.log)) === 'run-full') {
-    ctx.print('  tests: no related test ran, so the full command runs');
+  if (check.name === 'tests' && check.scope === 'related') {
+    const verdict = judgeRelated(run.exitCode ?? 1, readLog(run.log));
+    if (verdict === 'passed') return outcomeOf(check, ctx, check.argv, 'related', run, start, true);
+    // A related run that did not pass decides nothing: the full command runs, as it does in ralph.
+    if (verdict === 'failed') forgetRun(ctx, check, start);
+    ctx.print(
+      verdict === 'run-full'
+        ? '  tests: no related test ran, so the full command runs'
+        : '  tests: the related run failed, so the full command runs',
+    );
     run = await runCheckCommand(check.fullArgv, check.cwd, ctx.timeoutMs);
     if (ctx.stop.signal !== null) return null;
     if (run.error !== null || run.timedOut) return unknownOutcome(check, ctx, check.fullArgv, 'full', run);
@@ -337,7 +345,7 @@ function outcomeOf(
 ): CheckOutcome {
   const passed = run.exitCode === 0;
   if (!passed) {
-    for (const key of [...start.forget, ...keysAfter(ctx, check)]) forgetPass(key);
+    forgetRun(ctx, check, start);
   } else if (remember) {
     // The key is that of the copy as the run left it. It also names the copy when the state the run started from had ignored
     // entries beyond the known caches, because the run may have removed them.
@@ -353,6 +361,11 @@ function outcomeOf(
     output: passed ? [] : tailOf(readLog(run.log)),
     log: run.log,
   };
+}
+
+/** Removes the passes of both commands for the state the run started from and for the state it left. */
+function forgetRun(ctx: RunContext, check: PlannedCheck, start: RunStart): void {
+  for (const key of [...start.forget, ...keysAfter(ctx, check)]) forgetPass(key);
 }
 
 /**

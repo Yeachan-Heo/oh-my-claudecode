@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'crypto';
 import { execFileSync, execSync, spawn } from 'child_process';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { cpSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdtempSync, unlinkSync } from 'fs';
+import { cpSync, mkdirSync, rmSync, existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, mkdtempSync, unlinkSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { tmpdir } from 'os';
 
-import { emergencyMutateStateFileIf, recoverEmergencyStateFile, captureModeStateCleanup, findSessionOwnedStateCandidates, getStateMutationLockDiagnostic, writeModeState, readModeState, readModeStateWithMeta, clearModeStateFile, withStateFileMutationLock, writeStateFileLockedIf } from '../mode-state-io.js';
+import { emergencyMutateStateFileIf, recoverEmergencyStateFile, captureModeStateCleanup, findCompletedSessionStateCandidates, findSessionOwnedStateCandidates, getStateMutationLockDiagnostic, writeModeState, readModeState, readModeStateWithMeta, clearModeStateFile, withStateFileMutationLock, writeStateFileLockedIf } from '../mode-state-io.js';
 import { atomicWriteJsonSync } from '../atomic-write.js';
 import { clearWorktreeCache, getOmcRoot, getProjectIdentifier } from '../worktree-paths.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
@@ -42,7 +42,7 @@ function currentProcessStart(): string {
 }
 describe('mode-state-io', () => {
   beforeEach(() => {
-    tempDir = mkdtempSync(join(tmpdir(), 'mode-state-io-test-'));
+    tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'mode-state-io-test-')));
     process.env.HOME = tempDir;
     process.env.USERPROFILE = tempDir;
     clearWorktreeCache();
@@ -429,6 +429,41 @@ describe('mode-state-io', () => {
       );
 
       expect(findSessionOwnedStateCandidates('ralph', 'session-requester', tempDir)).toEqual([]);
+    });
+  });
+
+  // -----------------------------------------------------------------------
+  // findCompletedSessionStateCandidates
+  // -----------------------------------------------------------------------
+  describe('findCompletedSessionStateCandidates', () => {
+    const ENDED_AT = '2026-12-31T10:00:00.000Z';
+
+    /** Plants a session that ended at ENDED_AT, with an active ralph state that carries `extra`. */
+    function plantEndedSession(sessionId: string, extra: Record<string, unknown>): void {
+      const omcRoot = getOmcRoot(tempDir);
+      mkdirSync(join(omcRoot, 'sessions'), { recursive: true });
+      writeFileSync(join(omcRoot, 'sessions', `${sessionId}.json`), JSON.stringify({ session_id: sessionId, ended_at: ENDED_AT }));
+      const sessionDir = join(omcRoot, 'state', 'sessions', sessionId);
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(join(sessionDir, 'ralph-state.json'), JSON.stringify({ active: true, session_id: sessionId, ...extra }));
+    }
+
+    it('treats a mode started before the recorded end as finished by that end', () => {
+      plantEndedSession('ended-before', { started_at: '2026-12-31T09:00:00.000Z' });
+
+      expect(findCompletedSessionStateCandidates('ralph', tempDir).map((candidate) => candidate.completedSessionId)).toEqual(['ended-before']);
+    });
+
+    it('does not treat a mode started after the recorded end as finished, because a resumed session started it', () => {
+      plantEndedSession('resumed-after', { started_at: '2026-12-31T11:00:00.000Z' });
+
+      expect(findCompletedSessionStateCandidates('ralph', tempDir)).toEqual([]);
+    });
+
+    it('treats a mode without started_at as finished by the recorded end', () => {
+      plantEndedSession('no-start-time', {});
+
+      expect(findCompletedSessionStateCandidates('ralph', tempDir).map((candidate) => candidate.completedSessionId)).toEqual(['no-start-time']);
     });
   });
 

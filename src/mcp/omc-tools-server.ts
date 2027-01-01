@@ -107,7 +107,8 @@ export function createOmcToolsServer(context?: OmcToolContext) {
         ...(def._meta ? { _meta: def._meta } : {}),
       },
       async (args: unknown) => {
-        const workingDirectory = workingDirectoryOf(args);
+        // A call without its own workingDirectory writes from the session directory.
+        const workingDirectory = workingDirectoryOf(args) ?? context?.workingDirectory;
         const call = () => def.handler(args, context);
         return await (workingDirectory === undefined ? call() : withWriteOrigin(resolve(workingDirectory), call));
       }

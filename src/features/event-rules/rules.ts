@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { validateSessionId } from '../../lib/worktree-paths.js';
 import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN } from '../../hooks/session-end/routing.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import type { EventRule, RuleEvent } from './types.js';
@@ -79,6 +80,11 @@ function ruleProblem(rule: EventRule): string | null {
 
   const { target } = rule;
   if (target.kind === 'session') {
+    try {
+      validateSessionId(target.sessionId);
+    } catch (error) {
+      return messageOf(error);
+    }
     return rule.prompt.length > PROMPT_MAX_SESSION ? `prompt is longer than ${PROMPT_MAX_SESSION} characters` : null;
   }
   if (rule.prompt.length > PROMPT_MAX_NEW) return `prompt is longer than ${PROMPT_MAX_NEW} characters`;
@@ -140,9 +146,11 @@ function messageOf(error: unknown): string {
  */
 function readEntries(file: string): unknown[] {
   if (!existsSync(file)) return [];
+  // A read error (EACCES, EISDIR) is not a JSON error: it reaches the caller as it is.
+  const text = readFileSync(file, 'utf8');
   let content: unknown;
   try {
-    content = JSON.parse(readFileSync(file, 'utf8'));
+    content = JSON.parse(text);
   } catch (error) {
     throw new Error(`${file} is not valid JSON: ${messageOf(error)}`);
   }

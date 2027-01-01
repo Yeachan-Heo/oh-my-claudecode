@@ -94,13 +94,14 @@ async function redriveRecipient(ctx: RedriveContext, config: TeamConfig, recipie
   if (!paneId) return;
 
   const requests = await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: recipient });
+  // The gap above sees only this process's attempts; an entry updated inside the gap means another process already acted.
+  if (requests.some((request) => nowMs - Date.parse(request.updated_at) < RETRY_GAP_MS)) return;
   const pending = requests
     .filter((request) => request.status === 'pending' && RETRYABLE_REASONS.has(request.last_reason ?? ''))
     .sort((left, right) => Date.parse(left.created_at) - Date.parse(right.created_at));
 
   const existing = pending[0];
   if (existing) {
-    if (nowMs - Date.parse(existing.updated_at) < RETRY_GAP_MS) return;
     if (hasRecentSeries(requests, Date.parse(existing.created_at), nowMs)) return;
     if (existing.pane_id !== paneId) {
       const moved = await retargetPendingMailboxRequest(teamName, existing, paneId, cwd);

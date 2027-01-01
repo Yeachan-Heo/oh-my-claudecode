@@ -95,6 +95,7 @@ export function canonicalizeWorkers(workers: WorkerInfo[]): WorkerCanonicalizati
       worktree_detached: backfillBoolean(winner.worktree_detached, loser.worktree_detached),
       worktree_created: backfillBoolean(winner.worktree_created, loser.worktree_created),
       team_state_root: backfillText(winner.team_state_root, loser.team_state_root),
+      remote: winner.remote ?? loser.remote,
     });
   }
 

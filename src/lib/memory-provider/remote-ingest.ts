@@ -39,7 +39,10 @@ const CAPTURE_BUDGET_MS = 2000;
 const MIN_NEXT_BATCH_MS = 500;
 /** A lock left by a hook that was killed is reaped after this age, once its holder is gone. */
 const LOCK_STALE_MS = 5000;
-/** The spool holds at most this many envelopes; the oldest go first, with a row in dropped.jsonl. */
+/**
+ * The spool holds at most this many envelopes. Over it, the envelopes of a refused checkout go first, then the oldest; each drop has a
+ * row in dropped.jsonl.
+ */
 const MAX_SPOOL_ENVELOPES = 500;
 /**
  * dropped.jsonl keeps this many rows with a body (a refused envelope) and this many rows without one (pauses, the cap of the
@@ -348,29 +351,39 @@ function queueLines(queue: string, lines: string[]): void {
 
 /**
  * The entries that a checkout queued before the queue moved to the project memory (OMC_MEMORY=1) sit in its own .omc. The caller
- * holds the spool lock: the entries move into the queue of the project, each with this checkout as its origin, and the next send
- * from this checkout takes them. Nothing moves when the two are the same directory.
+ * holds the spool lock of the queue. The legacy spool lock is taken for the read and the removal, so an entry that an old holder
+ * merges in meanwhile is not lost; when that lock stays busy until the deadline, nothing moves and the next call adopts the entries.
+ * The entries move into the queue of the project, each with this checkout as its origin, and the next send from this checkout takes
+ * them. Nothing moves when the two are the same directory or the legacy directory does not exist.
  */
-function adoptLegacyQueue(root: string, queue: string): void {
+function adoptLegacyQueue(root: string, queue: string, deadline: number): void {
   const legacy = join(getOmcRoot(root), 'state', 'memory-remote');
-  if (sameDirectory(legacy, queue)) return;
-  const legacyInbox = inboxDirOf(legacy);
-  const files = existsSync(legacyInbox) ? readdirSync(legacyInbox).filter(name => name.endsWith('.jsonl')).sort() : [];
-  const lines = [
-    ...readSpool(legacy),
-    ...files.flatMap(file => readFileSync(join(legacyInbox, file), 'utf-8').split('\n').filter(line => line.trim() !== '')),
-  ];
-  if (lines.length > 0) queueLines(queue, lines.map(line => withOrigin(line, root)));
-  rmSync(spoolPathIn(legacy), { force: true });
-  for (const file of files) rmSync(join(legacyInbox, file), { force: true });
-  rmSync(join(legacy, 'state.json'), { force: true });
+  if (sameDirectory(legacy, queue) || !existsSync(legacy)) return;
+  const lock = acquireSpoolLock(legacy, deadline);
+  if (lock === null) return;
+  try {
+    const legacyInbox = inboxDirOf(legacy);
+    const files = existsSync(legacyInbox) ? readdirSync(legacyInbox).filter(name => name.endsWith('.jsonl')).sort() : [];
+    const lines = [
+      ...readSpool(legacy),
+      ...files.flatMap(file => readFileSync(join(legacyInbox, file), 'utf-8').split('\n').filter(line => line.trim() !== '')),
+    ];
+    if (lines.length > 0) queueLines(queue, lines.map(line => withOrigin(line, root)));
+    rmSync(spoolPathIn(legacy), { force: true });
+    for (const file of files) rmSync(join(legacyInbox, file), { force: true });
+    rmSync(join(legacy, 'state.json'), { force: true });
+  } finally {
+    releaseFileLockSync(lock);
+  }
 }
 
 /**
- * Moves the inbox into the spool, oldest first. The cap drops the oldest envelopes of the head, with a row of their count.
- * Caller holds the spool lock.
+ * Moves the inbox into the spool, oldest first. Over the cap, the envelopes whose checkout refuses the send go first, oldest first:
+ * they wait for that switch to lift, so they must not push out an envelope that may go out. Then the oldest of the rest. The first
+ * `heldCount` lines are the held head and are trimmed only by the second rule, so the held lines stay a prefix. The cap drops with
+ * a row of the count. Caller holds the spool lock.
  */
-function mergeInbox(queue: string): void {
+function mergeInbox(queue: string, refused: (origin: string | undefined) => boolean, heldCount: number): void {
   const dir = inboxDirOf(queue);
   if (!existsSync(dir)) return;
   const files = readdirSync(dir).filter(name => name.endsWith('.jsonl')).sort();
@@ -380,11 +393,15 @@ function mergeInbox(queue: string): void {
     lines.push(...readFileSync(join(dir, file), 'utf-8').split('\n').filter(line => line.trim() !== ''));
   }
   const trimmed = Math.max(0, lines.length - MAX_SPOOL_ENVELOPES);
+  const dropped = new Set<number>();
   if (trimmed > 0) {
     appendRows(queue, [{ ts: new Date().toISOString(), event: 'remote_dropped', reason: 'spool_full', count: trimmed }]);
-    lines.splice(0, trimmed);
+    const stopped = lines.map((line, i) => i >= heldCount && refused(originOf(line)));
+    // Stopped envelopes first, then the rest; each group in the order of the spool.
+    const order = lines.map((_, i) => i).sort((a, b) => Number(stopped[b]) - Number(stopped[a]) || a - b);
+    for (const i of order.slice(0, trimmed)) dropped.add(i);
   }
-  writeSpool(queue, lines);
+  writeSpool(queue, lines.filter((_, i) => !dropped.has(i)));
   for (const file of files) rmSync(join(dir, file), { force: true });
 }
 
@@ -614,15 +631,15 @@ export async function flushRemoteSpool(
   const secrets = loadSecretLiterals();
   if (secrets.notice !== '' || secrets.withheld !== '') return;
   const queue = remoteDirOf(root, env);
-  adoptLegacyQueue(root, queue);
+  adoptLegacyQueue(root, queue, deadline);
   const state = readRemoteState(queue);
   const before = JSON.stringify(state);
-  mergeInbox(queue);
+  const originRefusals = new Map<string, boolean>();
+  const refusedOrigin = (origin: string | undefined): boolean => originRefused(origin, env, originRefusals);
+  mergeInbox(queue, refusedOrigin, state.held.length);
   gateSpool(queue, env, secrets.literals, now);
   state.held = heldHead(readSpool(queue), state.held);
   const run: Run = { refusals: state.refusals };
-  const originRefusals = new Map<string, boolean>();
-  const refusedOrigin = (origin: string | undefined): boolean => originRefused(origin, env, originRefusals);
   if (state.retryAfter <= now) {
     partitionSpool(queue, state.held.length, refusedOrigin);
     let lastBatchMs = 0;

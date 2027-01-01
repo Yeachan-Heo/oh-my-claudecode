@@ -54,6 +54,38 @@ describe('readPaneInputField', () => {
       .toEqual({ kind: 'unknown' });
   });
 
+  it('reports a choice dialog whose footer follows other hints as unknown', () => {
+    expect(readPaneInputField(`${RULE}\n❯ 1. Yes\n  2. No\n${RULE}\n↑/↓ to navigate · Esc to cancel`))
+      .toEqual({ kind: 'unknown' });
+  });
+
+  it('reads draft text that mentions the dialog keys below the divider as text, not as a footer', () => {
+    expect(readPaneInputField(`${RULE}\n❯ hello\n${RULE}\nPress Esc to cancel the run`))
+      .toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'hello', styled: false });
+  });
+
+  it('reads an empty Claude field with a status row below it as empty', () => {
+    expect(readPaneInputField(`${RULE}\n❯ \n${RULE}\n  ? for shortcuts`))
+      .toEqual({ kind: 'empty', agent: 'claude', shell: false });
+  });
+
+  it('does not read a quoted numbered option above an empty Claude field as a choice', () => {
+    expect(readPaneInputField(`  > 1. Yes\n  2. No\n${RULE}\n❯ \n${RULE}`))
+      .toEqual({ kind: 'empty', agent: 'claude', shell: false });
+  });
+
+  it('reads a Codex composer whose footer names a model other than GPT', () => {
+    const captured = ['› ', ' ', '  o4-mini high · /private/tmp/work', '  ← for agents · ? for shortcuts'].join('\n');
+    expect(readPaneInputField(captured)).toEqual({ kind: 'empty', agent: 'codex', shell: false });
+    expect(readPaneInputField('› first\n  second\n\n  o4-mini high · /private/tmp/work'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
+  });
+
+  it('reads a Codex draft above a GPT footer that has a status segment before the directory', () => {
+    expect(readPaneInputField('› first\n  second\n\n  gpt-5.3-codex high · 80% left · ~/proj'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
+  });
+
   it('reports Codex chooser screens as unknown instead of reading the selected row as text', () => {
     const frames: string[][] = [
       ['codex', '0.167.0', 'trust.txt'],
@@ -471,6 +503,15 @@ const GREY_CASES: [name: string, sgr: string, text: string | null][] = [
   // 38:2::r:g:b with the empty colour-space slot
   ['38:2:: colon form at grey edge is a hint', '\x1b[38:2::60:60:60mtry this\x1b[0m', null],
   ['38:2:: colon form one below grey edge is kept', '\x1b[38:2::59:59:59mhello', 'hello'],
+  // 38:2:<colour-space>:r:g:b with a written colour-space id reads the channels after it
+  ['38:2:0 colon form at grey edge is a hint', '\x1b[38:2:0:60:60:60mtry this\x1b[0m', null],
+  ['38:2:0 colon form one below grey edge is kept', '\x1b[38:2:0:59:59:59mhello', 'hello'],
+
+  // 58 is an underline colour: its subparameters are skipped, so they neither fade nor clear the text
+  ['58;2 underline colour does not fade the text', '\x1b[58;2;60;60;60mhello', 'hello'],
+  ['58;5 underline colour does not make text grey', '\x1b[58;5;8mhello', 'hello'],
+  ['58:2:: colon underline colour does not fade the text', '\x1b[58:2::60:60:60mhello', 'hello'],
+  ['38;5 grey is kept after an underline colour', '\x1b[58;2;0;0;0m\x1b[38;5;244mtry this\x1b[0m', null],
 
   // 38;2 grey: high channel in 60-190 and max-min <= 12 (isGrey)
   ['38;2 low edge 60 is a hint', '\x1b[38;2;60;60;60mtry this\x1b[0m', null],
@@ -615,7 +656,7 @@ describe('readPaneInputField on recorded pane-input frames', () => {
     expect(inputFieldIsExactly(field, 'first second')).toBe(true);
   });
 
-  it('reads a Codex composer with a queued message above it as empty', () => {
+  it('reads a Codex composer with sent messages above it as empty', () => {
     expect(readPaneInputField(input('codex', '0.178.0', 'queued.txt')))
       .toEqual({ kind: 'empty', agent: 'codex', shell: false });
   });

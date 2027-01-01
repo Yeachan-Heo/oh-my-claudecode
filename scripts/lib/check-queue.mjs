@@ -395,6 +395,9 @@ const PS_ELAPSED = /^(?:(\d+)-)?(?:(\d+):)?(\d+):(\d{2})$/;
 // apostrophe inside its single-quoted eval argument.
 const EVAL_WORD = /(?:^|[\s;&|(])eval /g;
 const APOSTROPHE_ESCAPE = `'"'"'`;
+// The prefix that the Bash intercept rule tail puts in front of a pipeline (bash-intercept.mjs rewriteBashCommand). The digest of a call is taken
+// before that rule runs, so the eval of a rewritten call carries this prefix and the digest does not.
+const PIPEFAIL_PREFIX = 'set -o pipefail; ';
 
 /** The file id of the tool ticket of a call: `tool-` and 32 hex digits of SHA-256 over the session id and the tool use id. */
 export function toolTicketId(sessionId, toolUseId) {
@@ -515,16 +518,21 @@ function evalArgumentEnd(line, start) {
 }
 
 // Whether a command line runs the command of the digest: the argument of an `eval ` in the raw line, normalized, is that command, compared
-// whole. A command that only begins with the digested text does not match.
+// whole, or that command with PIPEFAIL_PREFIX in front. A command that only begins with the digested text does not match.
 function lineRunsDigest(line, digest) {
   for (const match of line.matchAll(EVAL_WORD)) {
     const start = match.index + match[0].length;
     const end = evalArgumentEnd(line, start);
     if (end === null) continue;
     const text = normalizeCommand(line.slice(start, end));
-    if (text.length === digest.length && sha256Of(text) === digest.sha256) return true;
+    const unprefixed = text.startsWith(PIPEFAIL_PREFIX) ? text.slice(PIPEFAIL_PREFIX.length) : text;
+    if (isDigestedText(text, digest) || isDigestedText(unprefixed, digest)) return true;
   }
   return false;
+}
+
+function isDigestedText(text, digest) {
+  return text.length === digest.length && sha256Of(text) === digest.sha256;
 }
 
 // Whether the command line of pid runs the command of the digest. Unreadable text counts as no.

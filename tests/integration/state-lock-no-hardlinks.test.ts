@@ -13,10 +13,18 @@ import { pathToFileURL } from 'url';
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach, vi } from 'vitest';
 
 const linkFault = vi.hoisted(() => {
-  const state = { enabled: false };
+  const state = {
+    enabled: false,
+    // A file to remove as soon as the read of it, which is the next one, completes; and the descriptor of that read.
+    vanishAfterRead: null as string | null,
+    vanishingFd: null as number | null,
+  };
   const withLinkFault = async (importOriginal: () => Promise<Record<string, unknown>>) => {
     const actual = await importOriginal();
     const realLinkSync = actual.linkSync as (existing: string, path: string) => void;
+    const realOpenSync = actual.openSync as (path: string, ...rest: unknown[]) => number;
+    const realCloseSync = actual.closeSync as (fd: number) => void;
+    const realUnlinkSync = actual.unlinkSync as (path: string) => void;
     return {
       ...actual,
       linkSync: (existing: string, path: string) => {
@@ -24,6 +32,19 @@ const linkFault = vi.hoisted(() => {
           throw Object.assign(new Error(`ENOTSUP: operation not supported, link '${path}'`), { code: 'ENOTSUP' });
         }
         return realLinkSync(existing, path);
+      },
+      openSync: (path: string, ...rest: unknown[]) => {
+        const fd = realOpenSync(path, ...rest);
+        if (path === state.vanishAfterRead) state.vanishingFd = fd;
+        return fd;
+      },
+      closeSync: (fd: number) => {
+        realCloseSync(fd);
+        if (fd !== state.vanishingFd) return;
+        const path = state.vanishAfterRead;
+        state.vanishingFd = null;
+        state.vanishAfterRead = null;
+        if (path !== null) realUnlinkSync(path);
       },
     };
   };
@@ -139,6 +160,7 @@ describe.each(['owner-file', 'sqlite'] as Backend[])('empty lock file on the %s 
 
   afterEach(() => {
     linkFault.state.enabled = false;
+    linkFault.state.vanishAfterRead = null;
     process.env.OMC_TEST_FLOCK_AVAILABLE = '0';
   });
 
@@ -157,6 +179,18 @@ describe.each(['owner-file', 'sqlite'] as Backend[])('empty lock file on the %s 
     expect(await releaser.exited).toBe(0);
     expect(lib.releaseStateFileLockSync(lock!)).toBe(true);
   }, 30_000);
+
+  it('takes the lock when the empty lock file is removed right after it was read', () => {
+    const lockPath = join(tmpRoot, `${backend}-vanished.json.mutation.lock`);
+    writeFileSync(lockPath, '');
+    linkFault.state.vanishAfterRead = lockPath;
+
+    const lock = lib.acquireStateFileLockAtPathSync(lockPath, 3);
+    expect(linkFault.state.vanishAfterRead, 'the file was read and then removed').toBeNull();
+    expect(lock, 'a lock file that is gone is free, not unverifiable').not.toBeNull();
+    expect(lib.getStateFileLockFailureKind()).toBeNull();
+    expect(lib.releaseStateFileLockSync(lock!)).toBe(true);
+  });
 
   it('refuses a stale empty lock file with its path and leaves it in place', () => {
     const lockPath = join(tmpRoot, `${backend}-stale.json.mutation.lock`);

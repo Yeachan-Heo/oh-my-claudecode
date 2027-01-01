@@ -29,6 +29,7 @@ import {
   autoMemoryEnabled,
   autoMemoryProjectOf,
   movedProjectName,
+  storeLocationOf,
 } from '../../../../scripts/lib/auto-memory-store.mjs';
 import { encodeProjectPath } from '../../../../scripts/lib/encode-project-path.mjs';
 import {
@@ -78,6 +79,7 @@ const HISTORY_ON = { OMC_MEMORY_HISTORY: '1' };
 const CLEARED = [
   'OMC_STATE_DIR',
   'OMC_PROJECT_MOVE',
+  'OMC_MEMORY',
   'OMC_MEMORY_HISTORY',
   'OMC_AUTO_MEMORY',
   'CLAUDE_CODE_PROJECT_DIR',
@@ -626,6 +628,32 @@ describe('omc memory relocate', () => {
     expect(read(join(store, 'memory_summary.md')).trim()).toBe('Old summary');
     expect(autoMemoryEnabled({}, project)).toBe(false);
     expect(stdoutText()).not.toContain('Automatic memory stays on for this project.');
+  });
+
+  it('copies the auto memory store of a folder outside git from the folder it moved with, under OMC_MEMORY=1', async () => {
+    setEnv('OMC_MEMORY', '1');
+    const oldPath = join(work, 'shop');
+    write(join(oldPath, '.omc', 'auto-memory', movedProjectName(oldPath), 'memory_summary.md'), 'Old summary\n');
+    const project = join(work, 'shop-api');
+    renameSync(oldPath, project);
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    const location = await storeLocationOf(project, process.env);
+    expect(read(join(location?.dir ?? '', 'memory_summary.md')).trim()).toBe('Old summary');
+  });
+
+  it('notices a moved folder outside git that holds only its auto memory store, under OMC_MEMORY=1', async () => {
+    setEnv('OMC_PROJECT_MOVE', '1');
+    setEnv('OMC_MEMORY', '1');
+    const oldPath = join(work, 'shop');
+    mkdirSync(oldPath, { recursive: true });
+    expect(checkProjectMove({ directory: oldPath, omcRoot: await resolveOmcStateRoot(oldPath), env: process.env })).toBeNull();
+    write(join(oldPath, '.omc', 'auto-memory', movedProjectName(oldPath), 'memory_summary.md'), 'Old summary\n');
+    const project = join(work, 'shop-api');
+    renameSync(oldPath, project);
+
+    const move = checkProjectMove({ directory: project, omcRoot: await resolveOmcStateRoot(project), env: process.env });
+    expect(move?.sources.map((source) => source.path)).toEqual([oldPath]);
   });
 
   it('writes no history and no change row when OMC_MEMORY_HISTORY is 0, but still copies the memory', async () => {

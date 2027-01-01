@@ -39,6 +39,19 @@ async function frame(body) {
   return envelope.untrustedEnvelope(body, 'process-output') || body;
 }
 
+// The Claude Code process that started this hook (run.cjs passes its parent). Once it is gone the hook is orphaned, and it must
+// not take a message that no session will read. Without the value the host is taken as alive.
+function hostAlive(env) {
+  const pid = Number(env.OMC_HOOK_RUNNER_PARENT_PID);
+  if (!Number.isSafeInteger(pid) || pid <= 1) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Returns the exit code: 2 when a rule message or PR events woke the session, 0 otherwise. */
@@ -55,6 +68,8 @@ async function run() {
   }
   // Only the user's session is woken: a subagent, a team worker or a headless run leaves the events pending, without waiting.
   if (!ownsWatchEvents(data)) return 0;
+  // Checked before the waiter file is written, so an orphan cannot replace the waiter of a live session.
+  if (!hostAlive(process.env)) return 0;
   const sessionId = String(data.session_id || data.sessionId || '');
   const cwd = data.cwd || process.cwd();
   // Rule messages are read from the inbox of the session they name, so a hook without a session id has none to read.
@@ -75,6 +90,7 @@ async function run() {
   const ruleDeadline = startMs + RULE_WAKE_MAX_MS;
 
   for (;;) {
+    if (!hostAlive(process.env)) return 0;
     const current = readWaiter(waiterFile);
     if (!current || current.pid !== me.pid || current.startMs !== me.startMs) return 0;
     const now = Date.now();

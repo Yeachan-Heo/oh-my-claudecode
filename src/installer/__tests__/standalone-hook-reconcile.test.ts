@@ -117,6 +117,8 @@ const STANDALONE_HOOK_LIB_FILES = [
   'secret-substitute.mjs',
   'session-guard.mjs',
   'session-owner.mjs',
+  'session-recover-host.mjs',
+  'session-recover.mjs',
   'shell-options.mjs',
   'shell-parse.mjs',
   'shell-wrappers.mjs',
@@ -241,6 +243,13 @@ describe('install() standalone hook reconciliation', () => {
   it('keeps the installer helper list in alphabetical order', async () => {
     const installer = await loadInstaller();
     expect([...installer.STANDALONE_HOOK_LIB_FILES]).toEqual([...installer.STANDALONE_HOOK_LIB_FILES].sort());
+  });
+
+  it('installs the Windows host reader that the installed session-recover.mjs spawns from its own directory', async () => {
+    const source = readFileSync(join(process.cwd(), 'scripts', 'lib', 'session-recover.mjs'), 'utf-8');
+    expect(source).toContain("new URL('./session-recover-host.mjs', import.meta.url)");
+    const installer = await loadInstaller();
+    expect(installer.STANDALONE_HOOK_LIB_FILES).toContain('session-recover-host.mjs');
   });
 
   it('loads the memory root from the installed hooks/lib, so every helper it imports is installed', async () => {

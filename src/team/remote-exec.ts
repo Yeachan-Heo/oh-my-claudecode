@@ -1,15 +1,17 @@
 /**
  * `omc team remote-exec <worker home>`: the process a remote worker runs in its tmux session on this host. It takes a run slot of
- * the worker's grant, starts the agent in the worker's worktree, records the run, and keeps the agent while the leader keeps
- * contacting the host. It always ends by writing the exit record and then freeing the slot.
+ * the worker's grant, starts the agent in the worker's worktree, records the run, types the leader's startup command once the agent
+ * is ready, and keeps the agent while the leader keeps contacting the host. It always ends by writing the exit record and then
+ * freeing the slot.
  */
 import { type ChildProcess, spawn } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'fs';
+import { readFile } from 'fs/promises';
 import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join } from 'path';
 import { acquireSlot, allowedOps, RemoteError, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
 import { assignTrees, type ProcessRow, readProcessTable } from '../platform/process-table.js';
-import { getPromptModeArgs } from './model-contract.js';
+import { getPromptModeArgs, isPromptModeAgent } from './model-contract.js';
 import { buildRemoteAgentLaunch, type RemoteAgentLaunch, type RemoteAgentLaunchDeps } from './remote-exec-launch.js';
 import { readJsonObjectOrNull, writeJsonAtomic } from './remote-files.js';
 import { STOP_GRACE_MS } from './remote-host-run.js';
@@ -21,7 +23,10 @@ import {
   workerStateRoot,
 } from './remote-host-store.js';
 import { REMOTE_CONTACT_LIMIT_MS, REMOTE_WORKER_ID_PATTERN, type RemoteRun, type RemoteStart } from './remote-protocol.js';
+import { deliverRemoteStart, remoteAgentScreen } from './remote-startup.js';
+import { buildStartupInboxTrigger, getWorkerStartupEvidencePolicy } from './runtime-v2.js';
 import { currentStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
+import type { StartupScreen } from './tmux-session.js';
 import { findCodexWorkerConversation, type WorkerConversation } from './worker-conversation.js';
 
 /** How often the leader's contact is checked. */
@@ -38,6 +43,8 @@ const KILL_AFTER_MS = STOP_GRACE_MS - 2_000;
 /** After the agent has ended, its descendants that are still running are checked this often. */
 const SETTLE_POLL_MS = 100;
 const DIR_MODE = 0o700;
+/** The variable that names the launch attempt of a worker. The launch sets it for the agent, and the agent's children inherit it. */
+const LAUNCH_ATTEMPT_VARIABLE = 'OMC_WORKER_LAUNCH_ATTEMPT_ID';
 
 export interface RemoteExecOptions {
   /** How long the leader may go without contacting the host before the agent is stopped. Defaults to 24 hours. */
@@ -48,6 +55,8 @@ export interface RemoteExecOptions {
   deps?: Partial<RemoteAgentLaunchDeps>;
   /** The OMC CLI that the `omc` command of the worker runs. Defaults to the CLI that runs this process. */
   cli?: string;
+  /** The screen the startup command is typed into. Defaults to the tmux session of the worker; tests replace it. */
+  screen?: StartupScreen;
 }
 
 /** The text of the `omc` command of a worker: the CLI, run by the node that runs this process, with the arguments it is given. */
@@ -88,8 +97,14 @@ function lastContactMs(dir: string, startedMs: number): number {
   return existsSync(path) ? statSync(path).mtimeMs : startedMs;
 }
 
-/** Writes run.json for a new run: this process is the run, and its run number is one above the previous run's. */
-function writeRunRecord(dir: string, record: { identity: string; launchAttemptId: string; startedMs: number; fresh: boolean }): void {
+/**
+ * Writes run.json for a new run: this process is the run, and its run number is one above the previous run's. `started` is set when the
+ * run needs no startup command, as for a prompt-mode agent.
+ */
+function writeRunRecord(
+  dir: string,
+  record: { identity: string; launchAttemptId: string; startedMs: number; fresh: boolean; started: boolean },
+): void {
   const previous = readJsonObjectOrNull(join(dir, 'run.json'), 'worker_state_invalid');
   const previousRun: unknown = previous === null ? 0 : previous.run;
   if (!Number.isSafeInteger(previousRun)) throw new RemoteError('worker_state_invalid', 'run.json does not hold a run number');
@@ -101,7 +116,15 @@ function writeRunRecord(dir: string, record: { identity: string; launchAttemptId
     started_at: new Date(record.startedMs).toISOString(),
     fresh: record.fresh,
   };
+  if (record.started) run.started = true;
   writeJsonAtomic(join(dir, 'run.json'), run);
+}
+
+/** Marks the run of this process as started: its agent has received the leader's command. */
+function markRunStarted(dir: string): void {
+  const run = readJsonObjectOrNull(join(dir, 'run.json'), 'worker_state_invalid');
+  if (run === null) throw new RemoteError('worker_state_invalid', 'run.json does not exist');
+  writeJsonAtomic(join(dir, 'run.json'), { ...run, started: true });
 }
 
 /**
@@ -149,22 +172,69 @@ interface ProcessRef {
 }
 
 /**
- * The descendants of the agent, each with its start identity. A process is listed only when a second read of the process table still
- * puts it under the agent, so a pid reused between the reads is not taken for a descendant. Empty when the table cannot be read.
+ * The descendants of the agent, each with its start identity: the processes that a second read of the process table still puts under
+ * the agent, so a pid reused between the reads is not taken for a descendant, and the processes of the launch attempt that have lost
+ * their parent. Empty when the table cannot be read. When the second read fails, only the processes of the launch attempt are kept.
  */
-async function agentDescendants(agentPid: number): Promise<ProcessRef[]> {
+async function agentDescendants(agentPid: number, launchAttemptId: string): Promise<ProcessRef[]> {
   const descendantPids = (table: ReadonlyMap<number, ProcessRow>): number[] =>
     (assignTrees(table, [{ key: 'agent', pid: agentPid }]).get('agent') ?? []).filter((pid) => pid !== agentPid);
   const first = await readProcessTable();
   if (first === null) return [];
-  const listed = descendantPids(first).flatMap((pid) => {
+  const underAgent = descendantPids(first);
+  const listed = underAgent.flatMap((pid) => {
     const identity = currentStrictProcessStartIdentity(pid);
     return identity === null ? [] : [{ pid, process_started_at: identity }];
   });
+  const orphans = await launchAttemptOrphans(first, agentPid, launchAttemptId, new Set(underAgent));
   const second = await readProcessTable();
-  if (second === null) return [];
-  const still = new Set(descendantPids(second));
-  return listed.filter((ref) => still.has(ref.pid));
+  const still = new Set(second === null ? [] : descendantPids(second));
+  return [...listed.filter((ref) => still.has(ref.pid)), ...orphans];
+}
+
+/**
+ * The processes of the launch attempt that are no longer under the agent, because their parent ended before the listing. Linux only:
+ * the environment of a process names the launch attempt that started it. A process whose environment cannot be read is not taken. The
+ * agent, this process, their ancestors and the processes already listed under the agent are never taken.
+ */
+async function launchAttemptOrphans(
+  table: ReadonlyMap<number, ProcessRow>,
+  agentPid: number,
+  launchAttemptId: string,
+  underAgent: ReadonlySet<number>,
+): Promise<ProcessRef[]> {
+  if (process.platform !== 'linux') return [];
+  const ancestors = ancestorsOf(table, process.pid);
+  const candidates = [...table.keys()].filter((pid) => pid !== agentPid && !underAgent.has(pid) && !ancestors.has(pid));
+  const found = await Promise.all(candidates.map(async (pid) => {
+    // The identity is read before the environment. A pid reused in between then gives an identity that signalSame refuses, and a
+    // process whose environment was read is the one the identity names.
+    const identity = currentStrictProcessStartIdentity(pid);
+    if (identity === null || !(await startedUnderLaunchAttempt(pid, launchAttemptId))) return null;
+    return { pid, process_started_at: identity };
+  }));
+  return found.filter((ref): ref is ProcessRef => ref !== null);
+}
+
+/** The process and its ancestors in the table. The walk stops at a missing parent or at a pid it has seen. */
+function ancestorsOf(table: ReadonlyMap<number, ProcessRow>, pid: number): Set<number> {
+  const found = new Set<number>([pid]);
+  let parent = table.get(pid)?.ppid;
+  while (parent !== undefined && !found.has(parent)) {
+    found.add(parent);
+    parent = table.get(parent)?.ppid;
+  }
+  return found;
+}
+
+/** Whether the environment of a process, as it was when the process started, names the launch attempt. Unreadable is not a match. */
+async function startedUnderLaunchAttempt(pid: number, launchAttemptId: string): Promise<boolean> {
+  try {
+    const entries = (await readFile(`/proc/${pid}/environ`, 'utf8')).split('\0');
+    return entries.includes(`${LAUNCH_ATTEMPT_VARIABLE}=${launchAttemptId}`);
+  } catch {
+    return false;
+  }
 }
 
 /** Signals a process only while it still has the identity it was listed with. A process that has already ended is not an error. */
@@ -256,7 +326,7 @@ function superviseAgent(
       if (terminating || agentPid === undefined) return;
       terminating = true;
       killTimer = setTimeout(killAll, KILL_AFTER_MS);
-      void agentDescendants(agentPid).then((found) => {
+      void agentDescendants(agentPid, start.launch_attempt_id).then((found) => {
         collected = true;
         descendants = found;
         if (!exited && !killed) child.kill('SIGTERM');
@@ -269,6 +339,31 @@ function superviseAgent(
       if (stopReason !== undefined) return;
       stopReason = reason;
       if (spawned) terminate();
+    };
+
+    /**
+     * Types the leader's command into the agent once its screen is ready, then marks the run started. A start that ends with a reason
+     * stops the agent with that reason. The screen reads as gone once the agent has ended or is being stopped.
+     */
+    const startCommand = (): void => {
+      const gone = (): boolean => exited || stopReason !== undefined;
+      const screen = options.screen ?? remoteAgentScreen(workerId, spec.agent, gone);
+      void deliverRemoteStart({
+        screen,
+        message: buildStartupInboxTrigger(dir, spec.team, spec.worker, start.launch_attempt_id),
+        resumeChoice: spec.agent === 'claude' && !launch.fresh,
+        policy: getWorkerStartupEvidencePolicy(spec.agent),
+        onStarted: () => {
+          if (!gone()) markRunStarted(dir);
+        },
+      })
+        .then((result) => {
+          if (!result.ok && !exited) stop(result.reason);
+        })
+        .catch((error: unknown) => {
+          console.error(error instanceof Error ? error.message : String(error));
+          if (!exited) stop('start_failed');
+        });
     };
 
     child.once('error', (error) => {
@@ -305,13 +400,15 @@ function superviseAgent(
         }, CODEX_POLL_MS);
         intervals.add(poll);
       }
+      const promptMode = isPromptModeAgent(spec.agent);
       try {
-        writeRunRecord(dir, { identity, launchAttemptId: start.launch_attempt_id, startedMs, fresh: launch.fresh });
+        writeRunRecord(dir, { identity, launchAttemptId: start.launch_attempt_id, startedMs, fresh: launch.fresh, started: promptMode });
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error));
         stop('start_failed');
       }
       if (stopReason !== undefined) terminate();
+      else if (!promptMode) startCommand();
     });
 
     child.once('exit', (code) => {

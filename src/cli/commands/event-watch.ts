@@ -13,10 +13,12 @@ import {
   stopBackground,
   subscriptionStates,
 } from '../../features/event-watch/daemon.js';
+import { ruleRunsFile } from '../../features/event-rules/journal.js';
 import { readEventWatchConfig } from '../../features/event-watch/config.js';
 import { gitStateFile } from '../../features/event-watch/paths.js';
 import type { WatchOptions } from '../../features/event-watch/loop.js';
 import type { WatchEventName } from '../../features/event-watch/types.js';
+import { SERVICE_BUSY_EXIT } from '../../lib/daemon-code.js';
 import { getEnabledPlatforms, getNotificationConfig } from '../../notifications/config.js';
 
 export interface EventWatchOptions {
@@ -194,29 +196,47 @@ function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: Event
   return notificationProblem();
 }
 
+/** Why a rules-only watcher stays in place. `sessionRunning` is true only when a rule session is the cause. */
+interface RulesOnlyRefusal {
+  message: string;
+  sessionRunning: boolean;
+}
+
 /**
  * A full watcher replaces a rules-only one: the rules-only process is stopped first and must exit within 10 s.
  * Refused while any rule session runs, including one an earlier watcher left open and this one took over, and a copy in
- * progress. Returns the reason, or undefined when the way is clear.
+ * progress, and while the runs file cannot be read. Returns the refusal, or undefined when the way is clear.
  */
-async function stopRulesOnlyWatcher(): Promise<string | undefined> {
+async function stopRulesOnlyWatcher(): Promise<RulesOnlyRefusal | undefined> {
   const running = runningDaemon();
   if (running?.rules !== 'only') return undefined;
-  if (ruleSessionRunning()) {
-    return 'A rule session is running. Try again when it ends.';
+  let sessionRunning: boolean;
+  try {
+    sessionRunning = ruleSessionRunning();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return {
+      message: `cannot read ${ruleRunsFile()}: ${reason}; the rules-only watcher (pid ${running.pid}) keeps running and no full watcher starts. Make the file readable, or stop the watcher with: omc event-watch stop`,
+      sessionRunning: false,
+    };
+  }
+  if (sessionRunning) {
+    return { message: 'A rule session is running. Try again when it ends.', sessionRunning: true };
   }
   try {
     stopBackground();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // A stop that killed the watcher and then failed to write its rows still leaves a dead process, and the start goes on.
-    if (isProcessAlive(running.pid)) return message;
+    if (isProcessAlive(running.pid)) return { message, sessionRunning: false };
     console.error(message);
     return undefined;
   }
   const deadline = Date.now() + RULES_ONLY_STOP_MS;
   while (isProcessAlive(running.pid)) {
-    if (Date.now() >= deadline) return `the rules-only watcher (pid ${running.pid}) did not stop within 10 s`;
+    if (Date.now() >= deadline) {
+      return { message: `the rules-only watcher (pid ${running.pid}) did not stop within 10 s`, sessionRunning: false };
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   return undefined;
@@ -279,10 +299,11 @@ export async function runEventWatch(
 
   // Every way that starts a full watcher, detached or in the foreground, replaces a rules-only one first.
   if (options.rulesOnly !== true) {
-    const stopProblem = await stopRulesOnlyWatcher();
-    if (stopProblem !== undefined) {
-      console.error(stopProblem);
-      return 1;
+    const refusal = await stopRulesOnlyWatcher();
+    if (refusal !== undefined) {
+      console.error(refusal.message);
+      // Under the service a running rule session is a wait, not a failure: the service retries without counting it.
+      return refusal.sessionRunning && process.env.OMC_SERVICE === '1' ? SERVICE_BUSY_EXIT : 1;
     }
   }
   if (action === 'start' && options.foreground !== true) {

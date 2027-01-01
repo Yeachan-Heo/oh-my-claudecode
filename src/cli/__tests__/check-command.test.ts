@@ -536,11 +536,12 @@ describe('omc check: outcomes', () => {
 
       const first = await omcCheck(dir);
       expect(first.exitCode).toBe(1);
-      expect(runCount()).toBe(1);
+      // The related run fails, so the full command runs as well: each failing check counts two runs.
+      expect(runCount()).toBe(2);
 
       const second = await omcCheck(dir);
       expect(second.exitCode).toBe(1);
-      expect(runCount()).toBe(2);
+      expect(runCount()).toBe(4);
       expect(text(second)).toMatch(/^  tests\s+failed\s/m);
     },
     MANY_RUNS_MS,
@@ -559,12 +560,12 @@ describe('omc check: outcomes', () => {
       mark('fail');
       const failed = await omcCheck(dir, ['--fresh']);
       expect(failed.exitCode).toBe(1);
-      expect(runCount()).toBe(2);
+      expect(runCount()).toBe(3);
 
       mark('fail', false);
       const after = await omcCheck(dir);
       expect(after.exitCode).toBe(0);
-      expect(runCount()).toBe(3);
+      expect(runCount()).toBe(4);
       expect(text(after)).not.toMatch(/^  tests\s+reused\s/m);
     },
     MANY_RUNS_MS,
@@ -584,7 +585,7 @@ describe('omc check: outcomes', () => {
       mark('write-env');
       const failed = await omcCheck(dir, ['--fresh']);
       expect(failed.exitCode).toBe(1);
-      expect(runCount()).toBe(2);
+      expect(runCount()).toBe(3);
       expect(existsSync(join(dir, '.env'))).toBe(true);
 
       // Back to the state that the pass was recorded for: nothing may be reused.
@@ -593,7 +594,7 @@ describe('omc check: outcomes', () => {
       mark('write-env', false);
       const after = await omcCheck(dir);
       expect(after.exitCode).toBe(0);
-      expect(runCount()).toBe(3);
+      expect(runCount()).toBe(4);
       expect(text(after)).not.toMatch(/^  tests\s+reused\s/m);
     },
     MANY_RUNS_MS,

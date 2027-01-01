@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -72,7 +72,7 @@ let now: number;
 let logs: string[];
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'event-rules-journal-'));
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'event-rules-journal-')));
   now = T;
   logs = [];
 });
@@ -94,9 +94,11 @@ describe('admission under the file lock', () => {
     const first = journal();
     const second = journal();
     expect(second.read().runs.size).toBe(0);
-    expect(first.reserve(copying('r1'), 5)).toBe('start');
-    expect(second.reserve(copying('r2'), 5)).toBe('open');
-    expect(rowsInFile().filter((row) => row.type === 'copying')).toHaveLength(1);
+    // Two runs are opened by another journal after the read: the decision under the lock sees both, and refuses a third.
+    expect(first.reserve(copying('r1', T, 'pr:1'), 5)).toBe('start');
+    expect(first.reserve(copying('r2', T, 'pr:2'), 5)).toBe('start');
+    expect(second.reserve(copying('r3', T, 'pr:3'), 5)).toBe('full');
+    expect(rowsInFile().filter((row) => row.type === 'copying')).toHaveLength(2);
   });
 
   it('commitSpawn of a run that another journal has closed writes nothing and returns false', () => {
@@ -125,10 +127,23 @@ describe('rows that cannot be written', () => {
     expect(writer.flush()).toBe(false);
     expect(() => writer.reserve(copying('r2', T, 'pr:13'), 5)).toThrow();
 
+    // The file works again. The next reserve writes the waiting started row first, without a flush of its own.
     rmSync(file, { recursive: true });
-    expect(writer.flush()).toBe(true);
     expect(writer.reserve(copying('r2', T, 'pr:13'), 5)).toBe('start');
     expect(rowsInFile().map((row) => row.type)).toEqual(['started', 'copying']);
+  });
+
+  it('flushReport says whether it wrote the waiting rows: an idle flush writes nothing and reports nothing', () => {
+    const file = ruleRunsFile(dir);
+    const writer = journal();
+    mkdirSync(file);
+    writer.write([started('r1', T, 'pr:12')]);
+    expect(writer.flushReport()).toBe('waiting');
+
+    rmSync(file, { recursive: true });
+    expect(writer.flushReport()).toBe('wrote');
+    expect(rowsInFile().map((row) => row.type)).toEqual(['started']);
+    expect(writer.flushReport()).toBe('idle');
   });
 
   it('rows() throws when the file cannot be read', () => {

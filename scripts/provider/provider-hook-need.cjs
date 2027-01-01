@@ -107,6 +107,8 @@ function isLifecycleCommand(input) {
   if (!input || typeof input !== 'object') return false;
   if (input.tool_name !== 'Bash') return false;
   const raw = String(input.tool_input?.command ?? '');
+  // Bash drops a NUL byte, so the text that runs is not the text read here: a command with NUL is never a lifecycle command (it counts against the budget).
+  if (raw.includes('\0')) return false;
   const head = teamApiStdinHead(raw);
   const cmd = head ?? raw;
   if (!LIFECYCLE_COMMAND.test(cmd)) return false;

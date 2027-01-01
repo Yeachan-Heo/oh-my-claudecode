@@ -1,4 +1,4 @@
-import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -7,6 +7,7 @@ import {
   assertNoPreflightProblems,
   formatPreflight,
   localFindings,
+  preflightInput,
   preflightWorkers,
   runTeamStartPreflight,
   TeamPreflightError,
@@ -14,6 +15,7 @@ import {
   type PreflightInput,
   type PreflightWorker,
 } from '../start-preflight.js';
+import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../../config/models.js';
 import { launchSelection, type CliAgentType } from '../model-contract.js';
 import { resolveTeamStartupPlan, type StartTeamV2Config, type TeamStartupPlan } from '../runtime-v2.js';
 import type { CanonicalTeamRole } from '../../shared/types.js';
@@ -327,13 +329,18 @@ interface LaunchWorker {
  * A plan of the given workers from the real plan resolver. Each assignment then takes the agent, role, model and effort the test
  * names: the routing that would set them is not what these tests check.
  */
-function launchPlan(dir: string, workers: LaunchWorker[]): { config: StartTeamV2Config; plan: TeamStartupPlan } {
+function launchPlan(
+  dir: string,
+  workers: LaunchWorker[],
+  workerHosts?: StartTeamV2Config['workerHosts'],
+): { config: StartTeamV2Config; plan: TeamStartupPlan } {
   const config: StartTeamV2Config = {
     teamName: 'team',
     workerCount: workers.length,
     agentTypes: workers.map((worker) => worker.agentType),
     tasks: [{ subject: 'Work', description: 'Work.' }],
     cwd: dir,
+    ...(workerHosts === undefined ? {} : { workerHosts }),
   };
   const base = resolveTeamStartupPlan(config, {
     pluginConfig: {},
@@ -355,8 +362,13 @@ function launchPlan(dir: string, workers: LaunchWorker[]): { config: StartTeamV2
   return { config, plan: { ...base, startupAssignments } };
 }
 
-function launchWorkers(dir: string, workers: LaunchWorker[], env: NodeJS.ProcessEnv): PreflightWorker[] {
-  const { config, plan } = launchPlan(dir, workers);
+function launchWorkers(
+  dir: string,
+  workers: LaunchWorker[],
+  env: NodeJS.ProcessEnv,
+  workerHosts?: StartTeamV2Config['workerHosts'],
+): PreflightWorker[] {
+  const { config, plan } = launchPlan(dir, workers, workerHosts);
   return preflightWorkers(config, plan, { env, platform: 'linux', uid: 1000 });
 }
 
@@ -460,6 +472,92 @@ describe('start preflight: model and effort of each worker', () => {
   });
 });
 
+describe('start preflight: effort of an ACP worker', () => {
+  const ENV_NAMES = ['HOME', 'USERPROFILE', 'OMC_HOME'] as const;
+  const saved: Record<string, string | undefined> = {};
+  const acpCodex = (dir: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv =>
+    hostEnv(dir, { OMC_TEAM_ACP: 'codex', OMC_TEAM_WORKER_PERMISSIONS: 'bypass', ...extra });
+
+  beforeEach(() => {
+    // The ACP transport reads the user's ACP config from the account's Omc home, so the home is isolated.
+    for (const name of ENV_NAMES) saved[name] = process.env[name];
+    const root = tempDir('omc-start-preflight-acp-');
+    process.env.HOME = root;
+    process.env.USERPROFILE = root;
+    process.env.OMC_HOME = join(root, 'omc-home');
+  });
+
+  afterEach(() => {
+    for (const name of ENV_NAMES) {
+      const value = saved[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  it('shows no effort for a Codex worker on the built-in model, which the ACP launch does not name', () => {
+    const dir = project({});
+    const env = acpCodex(dir);
+    const workers = launchWorkers(dir, [{ agentType: 'codex', role: 'executor', model: BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel, reasoningEffort: 'high' }], env);
+    expect(workers).toEqual([
+      { name: 'worker-1', agent_type: 'codex', role: 'executor', model: null, effort: null, effort_source: null },
+    ]);
+    expect(formatPreflight(1, [], env, workers)).toBe(
+      'Team check: 1 worker, ok\n  worker-1: codex executor, model default of the CLI, effort default of the CLI',
+    );
+  });
+
+  it('shows the model and effort of a Codex worker that names its own model', () => {
+    const dir = project({});
+    const workers = launchWorkers(dir, [{ agentType: 'codex', role: 'executor', model: 'gpt-5.5', reasoningEffort: 'high' }], acpCodex(dir));
+    expect(workers[0]).toMatchObject({ model: 'gpt-5.5', effort: 'high', effort_source: 'role' });
+  });
+
+  it('keeps the native launch unchanged: the built-in model and the role effort', () => {
+    const dir = project({});
+    const workers = launchWorkers(dir, [{ agentType: 'codex', role: 'executor', model: BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel, reasoningEffort: 'high' }], hostEnv(dir));
+    expect(workers[0]).toMatchObject({ model: BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel, effort: 'high', effort_source: 'role' });
+  });
+
+  it('warns that the effort is not passed to an ACP Codex worker without a model name to carry it', () => {
+    const dir = project({});
+    const blocked = (worker: PreflightInput['workers'][number]): PreflightInput => ({
+      teamName: 'team',
+      cwd: dir,
+      worktrees: false,
+      workers: [worker],
+      missingBinaries: [],
+    });
+    const findings = localFindings(
+      blocked({ name: 'worker-1', agentType: 'codex', model: BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel, reasoningEffort: 'high' }),
+      { env: acpCodex(dir), platform: 'linux', uid: 1000, agentCliUpdating: false },
+    );
+    expect(findings).toEqual([
+      {
+        level: 'warning',
+        code: 'acp_effort_not_passed',
+        message: 'worker-1: the codex ACP launch passes no effort (high) without a model name to carry it.',
+        fix: 'Name a model other than the built-in default for this worker, or leave codex out of OMC_TEAM_ACP to pass the effort.',
+      },
+    ]);
+    expect(() => assertNoPreflightProblems(blocked(codexWorker), findings, {})).not.toThrow();
+  });
+
+  it('warns nothing for an ACP Codex worker that names a model, or for a native Codex worker', () => {
+    const dir = project({});
+    const withModel = localFindings(
+      { teamName: 'team', cwd: dir, worktrees: false, workers: [{ name: 'worker-1', agentType: 'codex', model: 'gpt-5.5', reasoningEffort: 'high' }], missingBinaries: [] },
+      { env: acpCodex(dir), platform: 'linux', uid: 1000, agentCliUpdating: false },
+    );
+    expect(withModel).toEqual([]);
+    const native = localFindings(
+      { teamName: 'team', cwd: dir, worktrees: false, workers: [{ name: 'worker-1', agentType: 'codex', reasoningEffort: 'high' }], missingBinaries: [] },
+      { env: hostEnv(dir), platform: 'linux', uid: 1000, agentCliUpdating: false },
+    );
+    expect(native).toEqual([]);
+  });
+});
+
 describe('start preflight: effort of a Claude worker by backend', () => {
   const highRole: LaunchWorker[] = [{ agentType: 'claude', role: 'critic', reasoningEffort: 'high' }];
 
@@ -499,6 +597,91 @@ describe('start preflight: effort of a Claude worker by backend', () => {
     ]);
     expect(formatPreflight(2, [], env, workers)).toContain('  worker-1: claude critic, model default of the CLI, effort unknown, because OMC_TEAM_EXECUTION_BACKEND is invalid');
     expect(JSON.stringify(workers)).not.toContain('low');
+  });
+});
+
+describe('start preflight: remote workers', () => {
+  // The plan resolver checks the host against the user registry under OMC_HOME, so the tests name one host there.
+  let omcHome: string;
+  beforeEach(() => {
+    omcHome = tempDir('omc-start-preflight-home-');
+    writeFileSync(join(omcHome, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com', root: '/srv/app' }]));
+    vi.stubEnv('OMC_HOME', omcHome);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('leaves the remote worker out of the local input, and gives an all-remote team an empty input', () => {
+    const dir = project({});
+    const mixed = launchPlan(dir, [
+      { agentType: 'claude', role: 'executor' },
+      { agentType: 'codex', role: 'executor', model: 'gpt-5.5', reasoningEffort: 'high' },
+    ], [undefined, { name: 'build', workspace: '/srv/app' }]);
+    expect(preflightInput(mixed.plan).workers.map((worker) => worker.name)).toEqual(['worker-1']);
+
+    const allRemote = launchPlan(dir, [{ agentType: 'codex', role: 'executor' }], [{ name: 'build', workspace: '/srv/app' }]);
+    expect(preflightInput(allRemote.plan).workers).toEqual([]);
+  });
+
+  it('lists every worker, the remote one with its host, and counts all of them in the header', () => {
+    const dir = project({});
+    const env = hostEnv(dir);
+    const { config, plan } = launchPlan(dir, [
+      { agentType: 'claude', role: 'executor' },
+      { agentType: 'codex', role: 'executor', model: 'gpt-5.5', reasoningEffort: 'high' },
+    ], [undefined, { name: 'build', workspace: '/srv/app' }]);
+    const workers = preflightWorkers(config, plan, { env, platform: 'linux', uid: 1000 });
+    expect(workers).toHaveLength(2);
+    expect(workers[0]).not.toHaveProperty('host');
+    expect(workers[1]).toEqual({
+      name: 'worker-2',
+      agent_type: 'codex',
+      role: 'executor',
+      model: 'gpt-5.5',
+      effort: 'high',
+      effort_source: 'role',
+      host: 'build',
+    });
+    expect(formatPreflight(1, [], env, workers)).toBe(
+      'Team check: 2 workers, ok\n  worker-1: claude executor, model default of the CLI, effort default of the CLI\n  worker-2: codex executor @build, model gpt-5.5, effort high',
+    );
+  });
+
+  it('gives a remote Claude worker its role effort, and not the leader level or the Claude settings level', () => {
+    const dir = project({ 'config/settings.json': JSON.stringify({ env: { CLAUDE_CODE_EFFORT_LEVEL: 'max' } }) });
+    const env = hostEnv(dir, { CLAUDE_CODE_EFFORT_LEVEL: 'low' });
+    const remote = launchWorkers(dir, [{ agentType: 'claude', role: 'critic', reasoningEffort: 'high' }], env, [{ name: 'build' }]);
+    expect(remote[0]).toMatchObject({ effort: 'high', effort_source: 'role', host: 'build' });
+    // The same worker on this host still takes the leader level.
+    expect(launchWorkers(dir, [{ agentType: 'claude', role: 'critic', reasoningEffort: 'high' }], env)[0]).toMatchObject({
+      effort: 'max',
+      effort_source: 'CLAUDE_CODE_EFFORT_LEVEL',
+    });
+  });
+
+  it('gives a remote worker no effort when its role passes none', () => {
+    const dir = project({});
+    const env = hostEnv(dir, { CLAUDE_CODE_EFFORT_LEVEL: 'low' });
+    expect(launchWorkers(dir, [{ agentType: 'claude', role: 'critic' }], env, [{ name: 'build' }])[0]).toMatchObject({
+      effort: null,
+      effort_source: null,
+      host: 'build',
+    });
+  });
+
+  it('does not ask the Codex account for a remote Codex worker', async () => {
+    codexAccount.readCodexAccount.mockReset();
+    const dir = project({});
+    const { config, plan } = launchPlan(dir, [{ agentType: 'codex', role: 'executor', model: 'gpt-9', reasoningEffort: 'high' }], [{ name: 'build' }]);
+    const selections = preflightWorkers(config, plan, { env: {}, platform: 'linux', uid: 1000 });
+    const { findings } = await runTeamStartPreflight(
+      preflightInput(plan),
+      { env: { PATH: '', OMC_CODEX_DISCOVERY: '1' }, platform: 'linux', uid: 1000, agentCliUpdating: false },
+      { selections, binaries: new Map<CliAgentType, string>([['codex', '/fake/bin/codex']]) },
+    );
+    expect(codexAccount.readCodexAccount).not.toHaveBeenCalled();
+    expect(findings).toEqual([]);
   });
 });
 
@@ -542,8 +725,12 @@ describe('launchSelection', () => {
 
 describe('start preflight: Codex account of the Codex workers', () => {
   const LISTED = [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }];
-  const RESET = 1798725900;
   const FIX_LIMIT = 'Wait for the reset or give these tasks to another agent.';
+
+  /** A Unix time in seconds an hour ahead, so the window is still in force when the check runs. */
+  function futureReset(): number {
+    return Math.floor(Date.now() / 1000) + 3600;
+  }
 
   function codexAnswer(overrides: Partial<CodexModelDiscovery> = {}): CodexModelDiscovery {
     return { models: LISTED, entitlement: 'unverified', ...overrides };
@@ -601,10 +788,10 @@ describe('start preflight: Codex account of the Codex workers', () => {
 
   it('warns at 90 percent of a usage window and not at 89', async () => {
     const dir = project({});
-    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 89, resetsAt: RESET }] }));
+    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 89, resetsAt: futureReset() }] }));
     expect((await codexCheck(dir, one('gpt-5.5'))).findings).toEqual([]);
 
-    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 90, resetsAt: RESET }] }));
+    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 90, resetsAt: futureReset() }] }));
     const { findings } = await codexCheck(dir, one('gpt-5.5'));
     expect(findings).toHaveLength(1);
     expect(findings[0]).toMatchObject({ level: 'warning', code: 'codex_limit_low', fix: FIX_LIMIT });
@@ -617,6 +804,26 @@ describe('start preflight: Codex account of the Codex workers', () => {
     expect(findings).toEqual([
       { level: 'warning', code: 'codex_limit_low', message: 'worker-1: the codex weekly limit is used up.', fix: FIX_LIMIT },
     ]);
+  });
+
+  it('does not warn about a usage window whose reset time has passed', async () => {
+    const dir = project({});
+    const past = Math.floor(Date.now() / 1000) - 60;
+    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 100, resetsAt: past }] }));
+    expect((await codexCheck(dir, one('gpt-5.5'))).findings).toEqual([]);
+
+    codexAccount.readCodexAccount.mockResolvedValue(
+      codexAnswer({
+        rateLimits: [
+          { minutes: 300, usedPercent: 100, resetsAt: past },
+          { minutes: 10080, usedPercent: 95, resetsAt: futureReset() },
+        ],
+      }),
+    );
+    const { findings } = await codexCheck(dir, one('gpt-5.5'));
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({ level: 'warning', code: 'codex_limit_low' });
+    expect(findings[0].message).toMatch(/^worker-1: the codex weekly limit is 95% used and resets at /);
   });
 
   it('reports nothing when codex does not answer in time', async () => {
@@ -675,7 +882,7 @@ describe('start preflight: Codex account of the Codex workers', () => {
     await codexCheck(dir, one('gpt-9'), { OMC_TEAM_PREFLIGHT_SKIP: 'codex_model_not_listed,codex_limit_low' });
     expect(codexAccount.readCodexAccount).not.toHaveBeenCalled();
 
-    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 96, resetsAt: RESET }] }));
+    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 96, resetsAt: futureReset() }] }));
     const { findings } = await codexCheck(dir, one('gpt-9'), { OMC_TEAM_PREFLIGHT_SKIP: 'codex_model_not_listed' });
     expect(codesOf(findings)).toEqual(['codex_limit_low']);
   });

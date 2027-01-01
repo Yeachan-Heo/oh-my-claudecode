@@ -2,10 +2,10 @@
  * The claim of a session turn, on every platform: a live owner blocks the claim, while a dead pid (in the JSON format or as a bare
  * number, the format before start identities) and an empty claim are taken over. test-windows runs this file on windows-2022.
  */
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { claimSessionTurn } from '../registry.js';
@@ -20,7 +20,7 @@ describe('session turn claim (every platform)', () => {
   const stateDir = process.env.OMC_STATE_DIR;
 
   beforeEach(() => {
-    cwd = mkdtempSync(join(tmpdir(), 'omc-acp-claim-'));
+    cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-acp-claim-')));
     // Its own state root: a directory outside git shares the one of the home with the other ACP test files.
     process.env.OMC_STATE_DIR = join(cwd, 'state-root');
     mkdirSync(getOmcRoot(cwd), { recursive: true });
@@ -102,8 +102,14 @@ describe('session turn claim (every platform)', () => {
 
   it('takes over an empty claim, whose writer died before it held the claim', () => {
     plant('');
-
-    expectTaken();
+    // The pause before an empty claim is taken over is a blocking Atomics.wait: stub it so the test does not sleep.
+    const pause = vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out');
+    try {
+      expectTaken();
+      expect(pause).toHaveBeenCalledTimes(1);
+    } finally {
+      pause.mockRestore();
+    }
   });
 
   it('takes over a claim whose pid now runs another process (another start identity)', () => {

@@ -25,15 +25,25 @@ function oneLine(text: string): string {
 /** The code of a release refused for a worker with no pane whose stop is not proven. The worker list follows after a colon. */
 const MISSING_PANE_LIVENESS_CODE = 'scale_down_worker_liveness_unknown:missing_pane_id';
 
+/** Release codes that carry the task id or the worker name after a colon. The worker is stopped, but its release is not finished. */
+const RELEASE_NOT_FINISHED_PREFIXES = ['task_release_failed:', 'release_record_failed:'];
+
 /**
  * Text shown to the user for a refused team command. An unknown code is returned unchanged, so a new
  * code stays visible until it gets a text here.
  */
 export function teamCommandErrorText(code: string, context: TeamCommandErrorContext = {}): string {
+  if (RELEASE_NOT_FINISHED_PREFIXES.some((prefix) => code.startsWith(prefix))) {
+    return `${context.worker} is stopped, but its release is not finished: ${code}. Run the same command again.`;
+  }
   const kind = code === MISSING_PANE_LIVENESS_CODE || code.startsWith(`${MISSING_PANE_LIVENESS_CODE}:`)
     ? MISSING_PANE_LIVENESS_CODE
     : code;
   switch (kind) {
+    case 'team_asleep':
+      return context.command === 'release'
+        ? `${context.team} is asleep, so ${context.worker} was not released. Wake it with: omc team wake ${context.team}`
+        : `${context.team} is asleep, so the task was not retried. Wake it with: omc team wake ${context.team}`;
     case 'leader_only':
       return 'A team worker cannot run this command. Ask the leader.';
     case 'team_not_found':
@@ -65,10 +75,14 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
         + `Run: omc team api recover-worker --input '{"team_name":"${context.team}","worker":"${context.worker}"}' --json`;
     case 'team_mutation_busy':
       return 'Another change of this team is in progress. Nothing was stopped. Run the same command again in a minute.';
+    case 'release_interrupted_after_stop':
+      return `${context.worker} is stopped, but its release is not finished. Run the same command again.`;
     case 'team_shutting_down':
       return `${context.team} is shutting down.`;
     case 'worker_liveness_unknown':
       return `Cannot tell whether ${context.worker} is still running, so it was not restarted. Check its pane.`;
+    case 'remote_launch_settings_fixed':
+      return `The model and effort of remote worker ${context.worker} cannot be changed. Start a new team to use another model or effort.`;
     case MISSING_PANE_LIVENESS_CODE:
       return `${context.worker} has no recorded pane and its stop is not proven, so it was not released. It may still be running. `
         + `Check it with: omc team status ${context.team}.`;

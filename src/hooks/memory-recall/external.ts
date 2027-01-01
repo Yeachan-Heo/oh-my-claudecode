@@ -77,19 +77,19 @@ export async function externalRecallText(
 
 /**
  * The claude-mem context of a session start, as the envelope text; null when the service is off, out of scope, or empty.
- * The switch counts from the memory egress of cwd and the session root, and from the configured repository root and the project
- * root of that repository root. With budgetMs the request ends at the budget too: its timeout is the smaller of the configured
- * timeout and budgetMs.
+ * The switch counts from the memory egress of cwd and the session root, from the project root of cwd, and from the configured
+ * repository root and the project root of that repository root. With budgetMs the request ends at the budget too: its timeout
+ * is the smaller of the configured timeout and budgetMs.
  */
 export async function externalSessionStartText(cwd: string, env: NodeJS.ProcessEnv, budgetMs?: number): Promise<string | null> {
   const session = resolveSessionMemoryRoot(cwd);
   if (!session.ok) return null;
   const config = loadClaudeMemConfig(env, cwd);
   if (config === null || !isInsideRepository(config.repositoryRoot, cwd)) return null;
-  // A configured root below the project does not hide the switch of the project root: projectRootOf walks up to its .git entry.
+  // The project root of cwd and of the configured root counts even when no git probe answers: projectRootOf reads the .git entries.
   const egress = memoryEgress(cwd, session.root, {
     env,
-    extraDirs: [config.repositoryRoot, projectRootOf(config.repositoryRoot)],
+    extraDirs: [projectRootOf(cwd), config.repositoryRoot, projectRootOf(config.repositoryRoot)],
   });
   if (egress.disabled()) return null;
   const requestConfig = budgetMs === undefined ? config : { ...config, timeoutMs: Math.min(config.timeoutMs, budgetMs) };

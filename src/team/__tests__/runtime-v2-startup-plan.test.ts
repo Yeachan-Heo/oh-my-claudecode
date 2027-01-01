@@ -170,6 +170,28 @@ describe('resolveTeamStartupPlan', () => {
     expect(existsSync(join(workspace, '.omc'))).toBe(false);
   });
 
+  it('takes every repository the marker lists when the start is in the parent folder', () => {
+    const workspace = makeWorkspace({ repos: ['backend', 'frontend'] }, ['backend', 'frontend']);
+    const plan = resolveTeamStartupPlan(makeConfig(workspace), {
+      ...deps,
+      pluginConfig: { team: { ops: { worktreeMode: 'named' } } },
+    });
+
+    expect(plan.workspaceRepos?.map((repo) => repo.name)).toEqual(['backend', 'frontend']);
+    expect(plan.workspaceRepos?.[1]?.repoRoot).toBe(join(workspace, 'frontend'));
+  });
+
+  it('gives no repositories to a start inside one repository of the workspace', () => {
+    const workspace = makeWorkspace({ repos: ['backend', 'frontend'] }, ['backend', 'frontend']);
+    const plan = resolveTeamStartupPlan(makeConfig(join(workspace, 'backend')), {
+      ...deps,
+      pluginConfig: { team: { ops: { worktreeMode: 'named' } } },
+    });
+
+    expect(plan.worktreeMode).toBe('named');
+    expect(plan.workspaceRepos).toBeUndefined();
+  });
+
   it('refuses --repos in a folder without a workspace marker', () => {
     const workspace = makeWorkspace(undefined, ['backend', 'frontend']);
 

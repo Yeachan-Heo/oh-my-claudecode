@@ -1339,6 +1339,19 @@ describe('fast call relay', () => {
     expect(rest.timing).toEqual({ totalMs: 10, firstTextMs: 5, firstSentMs: expect.any(Number) });
   });
 
+  it('a line that is said but not recorded throws the record failure, and is not said again', async () => {
+    const current = await startRig(quiet);
+    rig = current;
+    const phone = await connectCall(current);
+    await setUp(current, phone);
+    current.writer.recordTurn = () => {
+      throw new Error('disk full');
+    };
+    expect(() => phone.live.say('Halo.')).toThrow('the line was said but is not recorded: disk full');
+    await waitUntil(() => tokens(phone.messages).includes('Halo.'));
+    expect(tokens(phone.messages).filter((token) => token === 'Halo.')).toHaveLength(1);
+  });
+
   it('a line of the owner after the greeting was given up does not owe the greeting to the next turn', async () => {
     const current = await startRig(async (input, context) => {
       if (!input.opening) return reply('');

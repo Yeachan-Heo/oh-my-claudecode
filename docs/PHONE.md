@@ -59,7 +59,7 @@ Then setup does the following, in this order:
 
 Setup changes nothing until every question is answered. A refusal in the middle rolls back what it already wrote. Running
 setup again does not create a second trunk or a second install: it keeps the stored values, except the ones taken from the
-environment, and asks only for what is missing. It refuses to run during a call.
+environment, and asks only for what is missing. It refuses to run during a call, and while the trunk of a failed first setup is not removed (see [Removing the phone](#removing-the-phone)).
 
 Start the voice process, then place a first call:
 
@@ -261,13 +261,18 @@ Remove does this, in order:
 
 1. Waits for a call in progress to end, and stops the voice process.
 2. Ends the session.
-3. Deletes the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. It asks
-   for the Twilio Auth Token unless
-   `OMC_TWILIO_AUTH_TOKEN` is set, and does not store it.
+3. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It asks for the Twilio Auth Token unless `OMC_TWILIO_AUTH_TOKEN` is set, and does not store it.
 4. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
 
+When a first setup fails after it has created a trunk and cannot remove that trunk itself, it keeps the phone files, so `omc phone remove` can delete the trunk. Until `omc phone remove` has removed those files, a new setup refuses to run, before it asks anything. Otherwise a failed setup removes the files it created and gives back the bytes of the files it changed.
+
 If Twilio or LiveKit refuses, or a step fails, remove stops there and keeps the settings. The message says so. Run
-`omc phone remove` again to finish.
+`omc phone remove` again to finish. One exception is an install that never finished, whose `calls.json` has no trunk id.
+When its trunks cannot be removed, remove still deletes the phone files, because a second remove could no longer find
+those trunks. It prints the trunks to delete by hand (the SIP trunk and the credential list `omc-phone` in the Twilio
+console, and the outbound trunk `omc-phone-twilio` in LiveKit), then exits with code 1. The same happens when the phone's
+Python environment is missing and the install never finished. The settings are kept when the Twilio Auth Token is empty,
+and after any failure of an install that did finish.
 
 Remove does not close your Twilio or LiveKit accounts, does not release your phone number, and does not delete the
 voice you chose at Fish Audio.

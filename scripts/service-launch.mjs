@@ -193,6 +193,23 @@ function childEnvOf(env, name, launcher) {
   return { ...env, OMC_SERVICE: '1', OMC_SERVICE_NAME: name, OMC_SERVICE_LAUNCHER: launcher };
 }
 
+/** Resolves after `ms`, or at once when `signal` aborts; the timer and the listener are released then, so a stop leaves nothing running. */
+function sleepUnlessAborted(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    signal.addEventListener('abort', finish);
+  });
+}
+
 const LOG_LIMIT_BYTES = 1024 * 1024;
 const DRAIN_TIMEOUT_MS = 1000;
 
@@ -383,9 +400,9 @@ function recordFailure(state, reason, at) {
 }
 
 /**
- * Runs the service in the foreground and returns the exit status. `deps` carries env, sleep(ms) → Promise, out and err, and
- * platform (default process.platform), which decides where the child's output goes. With --which it prints the code that would
- * run and returns 0, or returns 1 when there is none; nothing is started or written.
+ * Runs the service in the foreground and returns the exit status. `deps` carries env, sleep(ms, signal) → Promise that ends
+ * early when `signal` aborts, out and err, and platform (default process.platform), which decides where the child's output goes.
+ * With --which it prints the code that would run and returns 0, or returns 1 when there is none; nothing is started or written.
  */
 export async function runLaunch(argv, deps) {
   const { env: processEnv, sleep, out, err } = deps;
@@ -451,20 +468,20 @@ export async function runLaunch(argv, deps) {
 
   let current = null;
   let stopping = false;
-  let wake;
-  const stopped = new Promise((resolve) => {
-    wake = resolve;
-  });
+  const stopRequest = new AbortController();
   const onTerm = () => {
     if (stopping) return;
     stopping = true;
     state.stopped_at = nowIso();
     writeJsonAtomic(statePath, state);
     if (current !== null) current.kill('SIGTERM');
-    wake(false);
+    stopRequest.abort();
   };
-  // Resolves true when the pause ends, false when the service is asked to stop during it.
-  const pause = (ms) => Promise.race([sleep(ms).then(() => !stopping), stopped]);
+  // Resolves true when the pause ends, false when the service is asked to stop during it; a stop also ends the timer.
+  const pause = async (ms) => {
+    await sleep(ms, stopRequest.signal);
+    return !stopping;
+  };
 
   process.on('SIGTERM', onTerm);
   try {
@@ -565,7 +582,7 @@ function isEntry() {
 if (isEntry()) {
   process.exitCode = await runLaunch(process.argv.slice(2), {
     env: process.env,
-    sleep: (ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)),
+    sleep: sleepUnlessAborted,
     out: (text) => process.stdout.write(text),
     err: (text) => process.stderr.write(text),
   });

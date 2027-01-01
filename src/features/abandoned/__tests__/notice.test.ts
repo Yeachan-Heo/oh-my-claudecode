@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { takeAbandonedNotices } from '../notice.js';
+import { takeAbandonedNotices, type ShownMail } from '../notice.js';
 import { readAbandonedState, updateAbandonedState, type AbandonedItem } from '../state.js';
 
 // While `busy` is set, every state lock attempt reports busy, as a lock held by another process does.
@@ -99,13 +99,13 @@ describe('abandoned notices', () => {
       { kind: 'process', name: PROCESS_NAME, state: 'refused', evidence: 'SIGTERM was refused' },
       '[OMC] An orphaned lsp process (pid 4321) could not be stopped (SIGTERM was refused). See: omc doctor processes',
     ],
-  ])('shows the exact message for %s', (_label, overrides, expected) => {
+  ])('shows the exact message for %s', async (_label, overrides, expected) => {
     updateAbandonedState(() => [itemOf(overrides.kind === 'process' ? PROCESS_KEY : TEAM_KEY, overrides)], NOW, { file });
 
-    expect(takeAbandonedNotices(NOW, { file })).toEqual([expected]);
+    expect(await takeAbandonedNotices(NOW, { file })).toEqual([expected]);
   });
 
-  it('shows nothing and marks nothing for a waiting team or an unknown process', () => {
+  it('shows nothing and marks nothing for a waiting team or an unknown process', async () => {
     updateAbandonedState(
       () => [
         itemOf(TEAM_KEY, { state: 'waiting' }),
@@ -115,59 +115,114 @@ describe('abandoned notices', () => {
       { file },
     );
 
-    expect(takeAbandonedNotices(NOW, { file })).toEqual([]);
+    expect(await takeAbandonedNotices(NOW, { file })).toEqual([]);
     expect(readAbandonedState(file).items.map((item) => [item.notified_state, item.notified_at])).toEqual([
       [null, null],
       [null, null],
     ]);
   });
 
-  it('shows a state once, then shows the next state of the same entry', () => {
+  it('shows a state once, then shows the next state of the same entry', async () => {
     updateAbandonedState(() => [itemOf(TEAM_KEY, { state: 'busy' })], NOW, { file });
-    expect(takeAbandonedNotices(NOW, { file })).toEqual([busyTeam('api')]);
+    expect(await takeAbandonedNotices(NOW, { file })).toEqual([busyTeam('api')]);
 
-    expect(takeAbandonedNotices(NOW + 1, { file })).toEqual([]);
+    expect(await takeAbandonedNotices(NOW + 1, { file })).toEqual([]);
 
     updateAbandonedState((items) => items.map((item): AbandonedItem => ({ ...item, state: 'stopped' })), NOW + 2, { file });
-    expect(takeAbandonedNotices(NOW + 3, { file })).toEqual([
+    expect(await takeAbandonedNotices(NOW + 3, { file })).toEqual([
       '[OMC] Team api in /work/app lost its leader and was idle, so its workers were stopped. Reports, tasks and worktrees are kept. From a Claude session in that directory run: omc team takeover api. Then: omc team wake api',
     ]);
   });
 
-  it('shows at most five entries per call and the sixth on the next call', () => {
+  it('shows at most five entries per call and the sixth on the next call', async () => {
     const six = Array.from({ length: 6 }, (_, index) =>
       itemOf(`team:instance-${index + 1}:${index + 1}:linux:boot-a:${index + 1}`, { name: `api-${index + 1}`, state: 'busy' }),
     );
     updateAbandonedState(() => six, NOW, { file });
 
-    expect(takeAbandonedNotices(NOW, { file })).toEqual(six.slice(0, 5).map((item) => busyTeam(item.name)));
-    expect(takeAbandonedNotices(NOW + 1, { file })).toEqual([busyTeam('api-6')]);
-    expect(takeAbandonedNotices(NOW + 2, { file })).toEqual([]);
+    expect(await takeAbandonedNotices(NOW, { file })).toEqual(six.slice(0, 5).map((item) => busyTeam(item.name)));
+    expect(await takeAbandonedNotices(NOW + 1, { file })).toEqual([busyTeam('api-6')]);
+    expect(await takeAbandonedNotices(NOW + 2, { file })).toEqual([]);
   });
 
-  it('returns nothing and changes nothing when the lock is held by another process', () => {
+  it('returns nothing and changes nothing when the lock is held by another process', async () => {
     updateAbandonedState(() => [itemOf(TEAM_KEY, { state: 'busy' })], NOW, { file });
     const before = readFileSync(file, 'utf8');
     lockMode.busy = true;
 
-    expect(takeAbandonedNotices(NOW, { file })).toEqual([]);
+    expect(await takeAbandonedNotices(NOW, { file })).toEqual([]);
     expect(readFileSync(file, 'utf8')).toBe(before);
 
     lockMode.busy = false;
-    expect(takeAbandonedNotices(NOW + 1, { file })).toEqual([busyTeam('api')]);
+    expect(await takeAbandonedNotices(NOW + 1, { file })).toEqual([busyTeam('api')]);
   });
 
-  it('returns nothing and leaves a broken file as it is', () => {
+  it('returns nothing and leaves a broken file as it is', async () => {
     writeFileSync(file, 'not json');
 
-    expect(takeAbandonedNotices(NOW, { file })).toEqual([]);
+    expect(await takeAbandonedNotices(NOW, { file })).toEqual([]);
     expect(readFileSync(file, 'utf8')).toBe('not json');
   });
 
-  it('returns nothing and creates nothing when there is no state file', () => {
+  it('returns nothing and creates nothing when there is no state file', async () => {
     const absent = join(root, 'elsewhere', 'state.json');
 
-    expect(takeAbandonedNotices(NOW, { file: absent })).toEqual([]);
+    expect(await takeAbandonedNotices(NOW, { file: absent })).toEqual([]);
     expect(existsSync(dirname(absent))).toBe(false);
+  });
+
+  describe('a team the session start showed in its team-mail block', () => {
+    const OMC_ROOT = '/state/app';
+
+    function shownMail(overrides: Partial<ShownMail> = {}): ShownMail {
+      return { teams: ['api'], omcRoot: OMC_ROOT, resolveRoot: () => Promise.resolve(OMC_ROOT), ...overrides };
+    }
+
+    it('is passed over when it resolves to the same state root, and marked shown without a message', async () => {
+      updateAbandonedState(() => [itemOf(TEAM_KEY, { state: 'busy' })], NOW, { file });
+
+      expect(await takeAbandonedNotices(NOW, { file, shownMail: shownMail() })).toEqual([]);
+      expect(readAbandonedState(file).items[0]).toMatchObject({ notified_state: 'busy', notified_at: at(NOW) });
+      expect(await takeAbandonedNotices(NOW + 1, { file })).toEqual([]);
+    });
+
+    it('is shown when a team of the same name resolves to another state root', async () => {
+      updateAbandonedState(() => [itemOf(TEAM_KEY, { state: 'busy' })], NOW, { file });
+
+      const otherRoot = shownMail({ resolveRoot: () => Promise.resolve('/state/other') });
+      expect(await takeAbandonedNotices(NOW, { file, shownMail: otherRoot })).toEqual([busyTeam('api')]);
+    });
+
+    it('is shown when its directory cannot be resolved', async () => {
+      updateAbandonedState(() => [itemOf(TEAM_KEY, { state: 'busy' })], NOW, { file });
+
+      const unresolved = shownMail({ resolveRoot: () => Promise.reject(new Error('unreadable')) });
+      expect(await takeAbandonedNotices(NOW, { file, shownMail: unresolved })).toEqual([busyTeam('api')]);
+    });
+
+    it('is shown when the block does not name it', async () => {
+      updateAbandonedState(() => [itemOf(TEAM_KEY, { state: 'busy' })], NOW, { file });
+
+      expect(await takeAbandonedNotices(NOW, { file, shownMail: shownMail({ teams: ['other'] }) })).toEqual([busyTeam('api')]);
+    });
+
+    it('is not marked when it has no message to show', async () => {
+      updateAbandonedState(() => [itemOf(TEAM_KEY, { state: 'waiting' })], NOW, { file });
+
+      expect(await takeAbandonedNotices(NOW, { file, shownMail: shownMail() })).toEqual([]);
+      expect(readAbandonedState(file).items[0]).toMatchObject({ notified_state: null, notified_at: null });
+    });
+
+    it('takes no place among the five shown', async () => {
+      const six = Array.from({ length: 6 }, (_, index) =>
+        itemOf(`team:instance-${index + 1}:${index + 1}:linux:boot-a:${index + 1}`, { name: `api-${index + 1}`, state: 'busy' }),
+      );
+      updateAbandonedState(() => six, NOW, { file });
+
+      expect(await takeAbandonedNotices(NOW, { file, shownMail: shownMail({ teams: ['api-1'] }) })).toEqual(
+        six.slice(1).map((item) => busyTeam(item.name)),
+      );
+      expect(await takeAbandonedNotices(NOW + 1, { file })).toEqual([]);
+    });
   });
 });

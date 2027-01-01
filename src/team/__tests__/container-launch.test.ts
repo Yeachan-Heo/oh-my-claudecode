@@ -8,6 +8,7 @@ import {
   buildContainerRunArgv,
   containerForwardedEnv,
   containerNameFor,
+  containerNoPromptEnv,
   containerRuntimeOfDescriptor,
   readContainerTeamConfig,
   resolveExecutionBackend,
@@ -61,6 +62,15 @@ const CONTAINER_ENV = {
   OMC_TEAM_CONTAINER_IMAGE: 'img:1',
   OMC_TEAM_CONTAINER_ENV: 'ANTHROPIC_API_KEY',
 };
+
+const PROMPT_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
+
+// The host's own flag and prompt variables are removed, so only the values given here reach the launch.
+function launchEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...CONTAINER_ENV };
+  for (const name of ['OMC_GIT_NO_PROMPTS', ...PROMPT_NAMES]) delete env[name];
+  return { ...env, ...extra };
+}
 
 describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
   let savedEnv: NodeJS.ProcessEnv;
@@ -498,14 +508,6 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
 
   describe('git and ssh prompt pairs in the container', () => {
     const PAIRS = ['GIT_TERMINAL_PROMPT=0', 'GCM_INTERACTIVE=never', 'GIT_ASKPASS=', 'SSH_ASKPASS=', 'SSH_ASKPASS_REQUIRE=force'];
-    const PROMPT_NAMES = ['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE'];
-
-    // The host's own flag and prompt variables are removed, so only the values given here reach the launch.
-    function launchEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-      const env: NodeJS.ProcessEnv = { ...process.env, ...CONTAINER_ENV };
-      for (const name of ['OMC_GIT_NO_PROMPTS', ...PROMPT_NAMES]) delete env[name];
-      return { ...env, ...extra };
-    }
 
     it('gives the container the five pairs as literal -e values when OMC_GIT_NO_PROMPTS is 1', () => {
       const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({ OMC_GIT_NO_PROMPTS: '1' })).args;
@@ -540,6 +542,36 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       expect(args.filter((arg) => arg === 'GIT_ASKPASS' || arg.startsWith('GIT_ASKPASS='))).toEqual(['GIT_ASKPASS']);
       expect(args[args.indexOf('GIT_ASKPASS') - 1]).toBe('-e');
       expect(args.filter((arg) => PAIRS.includes(arg))).toEqual(PAIRS.filter((pair) => !pair.startsWith('GIT_ASKPASS=')));
+    });
+  });
+
+  describe('GIT_ASKPASS next to a forwarded SSH_ASKPASS', () => {
+    it('leaves GIT_ASKPASS out when SSH_ASKPASS is forwarded and set, so no empty askpass hides it', () => {
+      const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({
+        OMC_GIT_NO_PROMPTS: '1',
+        OMC_TEAM_CONTAINER_ENV: 'SSH_ASKPASS',
+        SSH_ASKPASS: '/home/leader/ssh-askpass.sh',
+      })).args;
+      expect(args.some((arg) => arg.startsWith('GIT_ASKPASS'))).toBe(false);
+      expect(args.some((arg) => arg.startsWith('SSH_ASKPASS='))).toBe(false);
+      expect(args[args.indexOf('SSH_ASKPASS') - 1]).toBe('-e');
+    });
+
+    it('keeps the GIT_ASKPASS pair when SSH_ASKPASS is set but not forwarded', () => {
+      const args = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], launchEnv({
+        OMC_GIT_NO_PROMPTS: '1',
+        SSH_ASKPASS: '/home/leader/ssh-askpass.sh',
+      })).args;
+      expect(args).toContain('GIT_ASKPASS=');
+    });
+
+    it('keeps the GIT_ASKPASS pair when SSH_ASKPASS is forwarded but not set on the host', () => {
+      expect(containerNoPromptEnv({ OMC_GIT_NO_PROMPTS: '1' }, ['SSH_ASKPASS'])).toEqual({
+        GIT_TERMINAL_PROMPT: '0',
+        GCM_INTERACTIVE: 'never',
+        GIT_ASKPASS: '',
+        SSH_ASKPASS_REQUIRE: 'force',
+      });
     });
   });
 

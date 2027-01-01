@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { serviceCommand } from '../../../cli/commands/service.js';
 import { stopDaemon } from '../../rate-limit-wait/daemon.js';
+import { servicesDir } from '../status.js';
 
 vi.mock('../../rate-limit-wait/daemon.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../rate-limit-wait/daemon.js')>()),
@@ -244,7 +245,33 @@ describe.runIf(process.platform === 'linux')('omc service platform switches', ()
   });
 });
 
+describe.runIf(process.platform === 'linux')('omc service unit file mode', () => {
+  it('writes the unit as 0600 even when an earlier install left it 0644', async () => {
+    expect(await serviceCommand(['install', 'wait'])).toBe(0);
+    chmodSync(unitPath('wait'), 0o644);
+
+    const code = await serviceCommand(['install', 'wait']);
+
+    expect(code).toBe(0);
+    expect(statSync(unitPath('wait')).mode & 0o777).toBe(0o600);
+  });
+});
+
 describe.runIf(process.platform === 'linux')('omc service install in a Claude Code session', () => {
+  it('does not refuse OMC_RECOVER=0 from the shell, and settings.json decides', async () => {
+    // beforeEach sets OMC_STATE_DIR in the shell. settings.json holds the same value, so OMC_RECOVER is the only shell-only value here.
+    writeSettings({ OMC_STATE_DIR: stateDir });
+    process.env.CLAUDECODE = '1';
+    process.env.OMC_RECOVER = '0';
+
+    const code = await serviceCommand(['install', 'recover']);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')).env.OMC_RECOVER).toBe('1');
+    expect(existsSync(unitPath('recover'))).toBe(true);
+    expect(printed(errorSpy)).not.toContain('OMC_RECOVER=0 is set in this shell');
+  });
+
   it('refuses a shell switch that settings.json does not set, and changes nothing', async () => {
     process.env.CLAUDECODE = '1';
     process.env.OMC_TELEGRAM = '1';
@@ -271,6 +298,19 @@ describe.runIf(process.platform === 'linux')('omc service install in a Claude Co
 });
 
 describe.runIf(process.platform === 'linux')('omc service install and settings.json', () => {
+  it('refuses before it writes any switch when the shell sets OMC_RECOVER=0, even if event-watch comes first', async () => {
+    process.env.OMC_RECOVER = '0';
+
+    const code = await serviceCommand(['install', 'event-watch', 'recover']);
+
+    expect(code).toBe(2);
+    expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')).env).toEqual({});
+    expect(existsSync(unitPath('event-watch'))).toBe(false);
+    expect(existsSync(unitPath('recover'))).toBe(false);
+    expect(calls()).toEqual([]);
+    expect(printed(errorSpy)).toContain('Session recording is still off here');
+  });
+
   it('sets OMC_RECOVER to 1 in settings.json when it holds 0, and installs recover', async () => {
     writeSettings({ OMC_RECOVER: '0' });
 
@@ -323,6 +363,63 @@ describe.runIf(process.platform === 'linux')('omc service install over an instal
   });
 });
 
+describe.runIf(process.platform === 'linux')('omc service install when the service manager cannot be reached', () => {
+  it('stops no daemon and writes nothing', async () => {
+    // The service manager stand-in fails, so install must stop at its first check, before any switch, stop or write.
+    const systemctl = join(root, 'bin', 'systemctl');
+    writeFileSync(systemctl, '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\nexit 1\n');
+    chmodSync(systemctl, 0o755);
+
+    const code = await serviceCommand(['install', 'recover', 'wait']);
+
+    expect(code).toBe(1);
+    expect(stopDaemon).not.toHaveBeenCalled();
+    expect(calls()).toEqual(['systemctl --user show-environment']);
+    expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')).env).toEqual({});
+    expect(existsSync(unitPath('recover'))).toBe(false);
+    expect(existsSync(unitPath('wait'))).toBe(false);
+    expect(existsSync(join(servicesDir(), 'launch.mjs'))).toBe(false);
+    expect(printed(errorSpy)).toContain('cannot reach the service manager');
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service install with the node binary', () => {
+  it('runs the node binary that PATH links to, not the version directory of the running one', async () => {
+    const link = join(root, 'bin', basename(process.execPath));
+    symlinkSync(process.execPath, link);
+
+    const code = await serviceCommand(['install', 'wait']);
+
+    expect(code).toBe(0);
+    expect(readFileSync(unitPath('wait'), 'utf8')).toContain(`ExecStart=${link} `);
+  });
+
+  it('runs the running binary, not a directory link on PATH into its version directory (fnm)', async () => {
+    // fnm puts a per-shell directory link first on PATH; its bin/node is the running binary, and the link is removed when
+    // its shell ends. The unit must name the version directory instead.
+    const versionDir = join(root, 'fnm', 'node-versions', 'v22.0.0');
+    mkdirSync(join(versionDir, 'bin'), { recursive: true });
+    const running = join(versionDir, 'bin', 'node');
+    writeFileSync(running, '#!/bin/sh\nexit 0\n');
+    chmodSync(running, 0o755);
+    symlinkSync(versionDir, join(root, 'fnm_multishell'));
+    process.env.PATH = `${join(root, 'fnm_multishell', 'bin')}:${process.env.PATH ?? ''}`;
+    const execPath = process.execPath;
+    process.execPath = running;
+    try {
+      const code = await serviceCommand(['install', 'wait']);
+
+      expect(code).toBe(0);
+      const unit = readFileSync(unitPath('wait'), 'utf8');
+      expect(unit).toContain(`ExecStart=${running} `);
+      // The recorded PATH still lists the per-shell link; only the ExecStart line must not name it.
+      expect(unit).not.toMatch(/^ExecStart=.*fnm_multishell/m);
+    } finally {
+      process.execPath = execPath;
+    }
+  });
+});
+
 describe.runIf(process.platform === 'linux')('omc service start with the unit environment', () => {
   it('keeps a switch that settings.json sets out of the unit, and the next start reads the new value from settings.json', async () => {
     process.env.OMC_PANEL_QUOTA_WAIT = '1';
@@ -348,6 +445,7 @@ describe.runIf(process.platform === 'linux')('omc service start with the unit en
     const started = spawnSync(process.execPath, [join(home, '.omc', 'services', 'launch.mjs'), 'wait'], {
       env: { ...unitEnv, HOME: home },
       encoding: 'utf8',
+      timeout: 20_000,
     });
 
     expect(started.status).toBe(0);

@@ -138,15 +138,17 @@ function leaderTranscript(omcRoot: string, sessionId: string | undefined): strin
   return typeof path === 'string' ? path : undefined;
 }
 
-/** The transcript of a worker's conversation, from its provider-session.json; undefined when there is none. */
-function workerTranscript(workerDir: string, worker: WorkerInfo, unreadable: string[]): string | undefined {
+/**
+ * The transcript of a worker's conversation, from its provider-session.json; undefined when there is none or the file does not read.
+ * A broken file of one helper is no sign of activity, and it does not stop the team from being listed.
+ */
+function workerTranscript(workerDir: string, worker: WorkerInfo): string | undefined {
   const path = join(workerDir, 'provider-session.json');
   if (!existsSync(path)) return undefined;
   let record: JsonObject;
   try {
     record = readJsonObject(path);
-  } catch (error) {
-    unreadable.push(`${path}: ${errorText(error)}`);
+  } catch {
     return undefined;
   }
   const { provider, session_id: sessionId, transcript_path: transcriptPath } = record;
@@ -161,7 +163,7 @@ function workerTranscript(workerDir: string, worker: WorkerInfo, unreadable: str
 }
 
 /** The newest modification time of the team's files: its config, its leader's transcript, and each worker's transcript, status and heartbeat. */
-function newestActivity(omcRoot: string, teamRoot: string, config: TeamConfig, unreadable: string[]): number {
+function newestActivity(omcRoot: string, teamRoot: string, config: TeamConfig): number {
   const times = [
     mtimeOf(join(teamRoot, 'config.json')),
     mtimeOf(leaderTranscript(omcRoot, config.leader_session_id)),
@@ -172,7 +174,7 @@ function newestActivity(omcRoot: string, teamRoot: string, config: TeamConfig, u
     times.push(
       mtimeOf(join(workerDir, 'status.json')),
       mtimeOf(join(workerDir, 'heartbeat.json')),
-      mtimeOf(workerTranscript(workerDir, worker, unreadable)),
+      mtimeOf(workerTranscript(workerDir, worker)),
     );
   }
   return Math.max(0, ...times);
@@ -184,15 +186,14 @@ function interruptedTeamAt(args: {
   omcRoot: string;
   host: TeamHostBoot;
   bootTime: number;
-  unreadable: string[];
 }): InterruptedTeam | undefined {
-  const { name, projectRoot, omcRoot, host, bootTime, unreadable } = args;
+  const { name, projectRoot, omcRoot, host, bootTime } = args;
   const teamRoot = join(omcRoot, 'state', 'team', name);
   const configPath = join(teamRoot, 'config.json');
   if (!existsSync(configPath)) return undefined;
   const config = readTeamConfig(configPath);
   if (config.lifecycle_state !== 'active' || !isTeamFromEarlierBoot(config, host)) return undefined;
-  const lastActivityMs = newestActivity(omcRoot, teamRoot, config, unreadable);
+  const lastActivityMs = newestActivity(omcRoot, teamRoot, config);
   return {
     name,
     projectRoot,
@@ -226,7 +227,7 @@ export function scanInterruptedTeams(options: InterruptedTeamOptions = {}): Inte
     for (const name of names) {
       if (!isTeamName(name)) continue;
       try {
-        const team = interruptedTeamAt({ name, projectRoot, omcRoot, host, bootTime, unreadable });
+        const team = interruptedTeamAt({ name, projectRoot, omcRoot, host, bootTime });
         if (team) teams.push(team);
       } catch (error) {
         unreadable.push(`${join(teamsDir, name, 'config.json')}: ${errorText(error)}`);

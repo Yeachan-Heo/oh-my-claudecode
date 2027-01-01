@@ -116,6 +116,20 @@ describe('recordedEnv', () => {
     }
   });
 
+  it('lets a proxy that settings.json sets win over the same proxy in another letter case', () => {
+    const lower = record('wait', { https_proxy: 'http://shell:3128' }, { HTTPS_PROXY: 'http://settings:3128' });
+    expect(lower.values).not.toHaveProperty('https_proxy');
+    expect(lower.overridden).toEqual(['https_proxy']);
+
+    const upper = record('wait', { HTTPS_PROXY: 'http://shell:3128' }, { https_proxy: 'http://settings:3128' });
+    expect(upper.values).not.toHaveProperty('HTTPS_PROXY');
+    expect(upper.overridden).toEqual(['HTTPS_PROXY']);
+
+    const same = record('wait', { https_proxy: 'http://proxy:3128' }, { HTTPS_PROXY: 'http://proxy:3128' });
+    expect(same.values).not.toHaveProperty('https_proxy');
+    expect(same.overridden).toEqual([]);
+  });
+
   it('names a quota read URL that carries a key in its query and does not copy it', () => {
     const url = `https://quota.example/read?key=${QUOTA_KEY}`;
     const result = record('wait', { OMC_PANEL_QUOTA_READ_URL: url });

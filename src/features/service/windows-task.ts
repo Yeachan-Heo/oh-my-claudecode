@@ -159,11 +159,26 @@ function decodeSchtasksOutput(bytes: Buffer): string {
   return bytes.toString('utf8');
 }
 
-/** The XML of the task, or null when schtasks finds no task of that name. */
+/** True when the task list, which names every task by its full path, contains the path. */
+function listsTask(path: string, schtasks: Schtasks): boolean {
+  const target = path.toLowerCase();
+  return decodeSchtasksOutput(schtasks(['/Query', '/FO', 'CSV', '/NH']))
+    .split(/\r?\n/)
+    .some((line) => {
+      const name = /^"([^"]*)"/.exec(line);
+      return name !== null && name[1].toLowerCase() === target;
+    });
+}
+
+/**
+ * The XML of the task, or null when the task is not in the task list. schtasks fails the same way for a missing task and
+ * for a timeout or denied access, so a failed query is reported as missing only when the list confirms it.
+ */
 export function queryTaskXml(name: string, schtasks: Schtasks = runSchtasks): string | null {
   try {
     return decodeSchtasksOutput(schtasks(['/Query', '/TN', taskPath(name), '/XML']));
-  } catch {
+  } catch (error) {
+    if (listsTask(taskPath(name), schtasks)) throw error;
     return null;
   }
 }

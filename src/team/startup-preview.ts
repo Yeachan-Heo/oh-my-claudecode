@@ -28,6 +28,9 @@ export interface TeamStartupPreview {
     model?: string | null;
     effort?: string | null;
     effort_source?: PreflightWorker['effort_source'];
+    /** Present only for a remote worker: the ssh host it runs on and the folder there. */
+    host?: string;
+    workspace?: string | null;
   }>;
   /** `task_index` is one-based, matching the task ids written to team state. */
   task_assignments: Array<{
@@ -80,20 +83,27 @@ export function buildTeamStartupPreview(
   }
   const configuredAgents = plan.workerNames.map((worker, index) => {
     const agentType = plan.startupAssignments.get(worker)!.agentType;
-    const binaryError = plan.missingBinaryReasons.find(
-      (entry) => entry.agentType === agentType,
-    );
+    const remote = plan.workerHosts?.[index];
+    // A remote worker's binary is on its host; the leader's resolution does not describe it.
+    const binaryError = remote === undefined
+      ? plan.missingBinaryReasons.find((entry) => entry.agentType === agentType)
+      : undefined;
     const launch = launchByWorker.get(worker);
     return {
       worker,
       agent_type: agentType,
       role: workerRoleOf(plan.startupAssignments.get(worker)!.role, config.workerRoles?.[index], agentType),
-      binary_path: plan.resolvedBinaryPaths.get(agentType) ?? null,
+      binary_path: remote === undefined ? (plan.resolvedBinaryPaths.get(agentType) ?? null) : null,
       binary_error: binaryError?.reason ?? null,
       trust_level: plan.workerTrust.get(worker) ?? null,
       ...(launch ? { model: launch.model, effort: launch.effort, effort_source: launch.effort_source } : {}),
+      ...(remote === undefined ? {} : { host: remote.name, workspace: remote.workspace ?? null }),
     };
   });
+  // The Codex account is asked for local Codex workers only.
+  const localCodex = plan.workerNames.some(
+    (worker, index) => plan.startupAssignments.get(worker)!.agentType === 'codex' && plan.workerHosts?.[index] === undefined,
+  );
 
   const allocationByTask = new Map(
     plan.startupAllocations.map((allocation) => [allocation.taskIndex, allocation]),
@@ -142,7 +152,7 @@ export function buildTeamStartupPreview(
       ok: plan.missingBinaryReasons.length === 0 && !hasProblem,
     },
     ...(preflightOn
-      ? { preflight: { findings, not_run: env.OMC_CODEX_DISCOVERY === '1' && configuredAgents.some((agent) => agent.agent_type === 'codex') ? ['codex_account'] : [] } }
+      ? { preflight: { findings, not_run: env.OMC_CODEX_DISCOVERY === '1' && localCodex ? ['codex_account'] : [] } }
       : {}),
     future_gates: [
       'cli_binary_preflight',

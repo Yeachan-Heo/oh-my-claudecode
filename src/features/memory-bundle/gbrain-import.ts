@@ -232,12 +232,14 @@ function pageText(page: FetchedPage, slug: string): string {
 
 /** The start of the text ingest adds to a page after it was written: mergePage (src/hooks/wiki/ingest.ts) appends each update after it. */
 const APPENDED_SEPARATOR = '\n\n---\n\n## Update (';
+/** What gbrain text holds in place of APPENDED_SEPARATOR: it still renders as a rule, but a later run cannot take it for the ingest's separator. */
+const GBRAIN_SEPARATOR_REPLACEMENT = '\n\n- - -\n\n## Update (';
 
 /**
  * The content of an imported page. A replaced page keeps the `## Update` blocks added after the import: only the gbrain part is replaced.
  */
 function contentOf(title: string, body: string, previous: string | undefined): string {
-  const head = `\n# ${title}\n\n${body}\n`;
+  const head = `\n# ${title}\n\n${body}\n`.replaceAll(APPENDED_SEPARATOR, GBRAIN_SEPARATOR_REPLACEMENT);
   if (previous === undefined) return head;
   const at = previous.indexOf(APPENDED_SEPARATOR);
   if (at === -1) return head;

@@ -438,7 +438,7 @@ function verifySegment(segment, depth) {
   }
   if (name === 'eval') return evaluateVerify(args.join(' '), depth + 1);
   if (SHELL_NAMES.has(name)) {
-    const text = shellCommandText(args);
+    const text = shellCommandText(args, name);
     if (text !== undefined) return evaluateVerify(text, depth + 1);
     // a shell with no script file reads its script from the input, which the guard does not read
     return parseGetopt(args).operands.length > 0 ? ALLOW : refuse(`${name} reads its script from its input`);

@@ -312,7 +312,7 @@ function ownerLive(owner: MutationLockOwner): boolean | null {
 const LINK_UNSUPPORTED_CODES = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR']);
 
 // An empty lock artifact younger than this is still being written by its publisher.
-const EMPTY_LOCK_GRACE_MS = 5000;
+export const EMPTY_LOCK_GRACE_MS = 5000;
 
 /**
  * Publish the owner record at `path`, which must not exist. The fully written temp
@@ -1914,15 +1914,15 @@ function discoverStateFile(path: string, extra: Partial<StateFileDiscovery> = {}
   }
 }
 
-function hasAuthenticatedCompletionEvidence(path: string, sessionId: string): boolean {
+/** The end time (epoch ms) that a completion record names for `sessionId`, or null when the record proves no end. */
+function authenticatedCompletionEndMs(path: string, sessionId: string): number | null {
   try {
     const evidence = JSON.parse(readFileSync(path, 'utf-8')) as Record<string, unknown>;
-    return evidence.session_id === sessionId
-      && typeof evidence.ended_at === 'string'
-      && evidence.ended_at.trim().length > 0
-      && Number.isFinite(Date.parse(evidence.ended_at));
+    if (evidence.session_id !== sessionId || typeof evidence.ended_at !== 'string' || evidence.ended_at.trim().length === 0) return null;
+    const endedMs = Date.parse(evidence.ended_at);
+    return Number.isFinite(endedMs) ? endedMs : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -2046,10 +2046,15 @@ export function findCompletedSessionStateCandidates(
   for (const sid of listSessionIds(baseDir)) {
     if (requesterSessionId && sid === requesterSessionId) continue;
     const completionEvidencePath = join(getOmcRoot(baseDir), 'sessions', `${sid}.json`);
-    if (!hasAuthenticatedCompletionEvidence(completionEvidencePath, sid)) continue;
+    const endedMs = authenticatedCompletionEndMs(completionEvidencePath, sid);
+    if (endedMs === null) continue;
     const candidatePath = resolveSessionStatePaths(mode, sid, baseDir).sessionScoped;
     const candidate = discoverStateFile(candidatePath, { completedSessionId: sid, completionEvidencePath });
-    if (candidate?.state.active === true && candidate.ownerSessionId === sid) matches.push(candidate);
+    if (candidate?.state.active !== true || candidate.ownerSessionId !== sid) continue;
+    // A mode started after the recorded end was started by a resumed session; that end does not finish it.
+    const startedMs = typeof candidate.state.started_at === 'string' ? Date.parse(candidate.state.started_at) : NaN;
+    if (Number.isFinite(startedMs) && startedMs > endedMs) continue;
+    matches.push(candidate);
   }
   return matches;
 }

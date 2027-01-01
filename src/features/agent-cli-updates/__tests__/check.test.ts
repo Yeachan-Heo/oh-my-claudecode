@@ -152,6 +152,23 @@ describe('agent CLI version check', () => {
     expect(readAgentCliUpdateState().agents.opencode).toEqual({ installed: '2.0.0-beta.1', latest: '2.1.0' });
   });
 
+  it('returns the agent whose newest version the source did not give', async () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    codexStatus = 500;
+    expect(await runAgentCliCheck({ now: NOW, probe })).toEqual(['codex']);
+    expect(readAgentCliUpdateState().agents.codex).toBeUndefined();
+  });
+
+  it('returns the agent whose installed version cannot be read', async () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    expect(await runAgentCliCheck({ now: NOW, probe: () => ({ found: true }) })).toEqual(['codex']);
+  });
+
+  it('returns no agent when every used agent was checked', async () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    expect(await runAgentCliCheck({ now: NOW, probe })).toEqual([]);
+  });
+
   it('makes no request for an agent that is not in used', async () => {
     markAgentsUsed(['codex'], { now: NOW });
     await runAgentCliCheck({ now: NOW, probe });

@@ -10,12 +10,19 @@ import {
   awaitWorkerLaunchAcknowledgement,
   awaitWorkerLaunchProviderStarted,
   buildWorkerLaunchBootstrapSpec,
+  materializeProviderSpawnInvocation,
   observeWorkerLaunchProvider,
   prepareWorkerLaunchAttempt,
   retireAndCleanupCurrentWorkerLaunchAttempt,
   runWorkerLaunchBootstrap,
 } from '../worker-launch-ack.js';
 import { isProcessAlive } from '../../platform/process-utils.js';
+
+// The spy passes every call through; the alert test reads the completion identity the gate hands to it.
+vi.mock('../worker-launch-ack.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../worker-launch-ack.js')>();
+  return { ...actual, materializeProviderSpawnInvocation: vi.fn(actual.materializeProviderSpawnInvocation) };
+});
 
 const fsFault = vi.hoisted(() => ({
   target: undefined as string | undefined,
@@ -136,6 +143,46 @@ describe('worker recovery activation gate', () => {
       launch_nonce: launchAttempt.nonce,
       pane_attempt_id: 'attempt-a',
     });
+  });
+
+  it.runIf(process.platform !== 'win32')('binds the completion identity to the gate env, and still gives the provider the alert env of the process', async () => {
+    const readyPath = join(cwd, 'alert-ready.json');
+    const activatePath = join(cwd, 'alert-activate.json');
+    const runPath = join(cwd, 'alert-run.json');
+    const report = join(cwd, 'alert-provider.txt');
+    const lead = JSON.stringify({ OMC_TELEGRAM: '1' });
+    vi.stubEnv('OMC_WORKER_ALERT_ENV', JSON.stringify({ OMC_TELEGRAM_BOT_TOKEN: 'tok-panel' }));
+    const launchAttempt = await acceptedAttempt('worker-1', '%2', 'recovery-alert', 3, 'attempt-alert');
+    const record = { recovery_id: 'recovery-alert', worker_name: 'worker-1', replacement_generation: 3,
+      pane_attempt_id: 'attempt-alert', launch_attempt_id: launchAttempt.attempt_id, launch_nonce: launchAttempt.nonce,
+      instance_id: INSTANCE_ID, written_at: new Date().toISOString() };
+    writeFileSync(activatePath, JSON.stringify(record));
+    writeFileSync(runPath, JSON.stringify(record));
+    await expect(runWorkerActivationGate({
+      recoveryId: 'recovery-alert',
+      workerName: 'worker-1',
+      replacementGeneration: 3,
+      paneAttemptId: 'attempt-alert',
+      readyPath,
+      activatePath,
+      runPath,
+      providerArgv: [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(report)},process.env.OMC_WORKER_ALERT_ENV??'');setTimeout(()=>process.exit(0),350)`],
+      launchAttempt,
+      cwd,
+      env: { OMC_WORKER_ALERT_LEAD: lead },
+      timeoutMs: 1_000,
+      pollIntervalMs: 5,
+    })).resolves.toMatchObject({ outcome: 'ran', exitCode: 0 });
+
+    // The provider reads the token from the process env the gate inherits.
+    expect(readFileSync(report, 'utf8')).toContain('tok-panel');
+    // The completion identity is validated against its own provider_env (materialize refuses a mismatched digest), so it is
+    // bound to the gate env: the lead switch is there, and the token from the process env is not.
+    const identity = vi.mocked(materializeProviderSpawnInvocation).mock.calls
+      .map(([, options]) => options?.completionIdentity)
+      .find(spec => spec?.provider_env.OMC_WORKER_ALERT_LEAD === lead);
+    expect(identity).toBeDefined();
+    expect(JSON.stringify(identity)).not.toContain('tok-panel');
   });
 
   it.runIf(process.platform !== 'win32')('refuses to spawn a provider whose binary changed after attestation', async () => {

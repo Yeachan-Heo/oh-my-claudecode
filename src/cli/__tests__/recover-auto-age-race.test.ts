@@ -3,7 +3,10 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSyn
 import { join } from 'node:path';
 import { type ProcessLookup, scanSessions } from '../../features/session-recovery/scan.js';
 
-/** Runs once, just before the state path of this mode is looked up for this session. */
+/**
+ * Runs once, just before the state path of this mode is looked up for this session. Mode 'record' runs it just before the session record
+ * is read, which is the first read of the age judgment.
+ */
 const race = vi.hoisted(() => ({ mode: '', sessionId: '', resume: null as ((path: string) => void) | null }));
 
 vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
@@ -17,6 +20,21 @@ vi.mock('../../lib/worktree-paths.js', async (importOriginal) => {
         resume(actual.resolveSessionStatePaths(...args).sessionScoped);
       }
       return actual.resolveSessionStatePaths(...args);
+    },
+  };
+});
+
+vi.mock('../../features/session-recovery/offers.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../features/session-recovery/offers.js')>();
+  return {
+    ...actual,
+    readSessionRecoverRecordStrict: (omcRoot: string, sessionId: string) => {
+      if (race.resume && race.mode === 'record' && sessionId === race.sessionId) {
+        const resume = race.resume;
+        race.resume = null;
+        resume(join(omcRoot, 'state', 'sessions', sessionId, 'recover.json'));
+      }
+      return actual.readSessionRecoverRecordStrict(omcRoot, sessionId);
     },
   };
 });
@@ -235,6 +253,27 @@ describe('omc recover auto while another window resumes the newest session', () 
     expect(race.resume).toBeNull();
     expect(auto.lines).toContainEqual(expect.stringMatching(/^age cutoffs not available: ELOOP.*; nothing resumed$/));
     expect(startedSessions(f)).toEqual([]);
+  });
+
+  it('counts the activity from before the restart when the other window resumes the newest session before its record is read', async () => {
+    const f = lateResumesAt('record');
+    race.resume = () => sessionRow(f, 'late', { hostPid: 4343, hostStart: 'HOST-4343', bootTime: BOOT }, BOOT - 3600);
+    const auto = captured();
+    await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive }, auto.out);
+    expect(race.resume).toBeNull();
+    expect(auto.lines).toContainEqual(expect.stringContaining('early: skipped, stopped before the restart'));
+    expect(startedSessions(f)).toEqual([]);
+    const saved = (JSON.parse(readFileSync(join(f.globalRoot, 'recover', 'age-cutoffs.json'), 'utf-8')) as { cutoffs: Array<{ newest_ms: number }> }).cutoffs;
+    expect(saved.map((entry) => entry.newest_ms)).toContain((BOOT - 3600) * 1000);
+  });
+
+  it('does not count the activity the other window writes after the restart, before its record is read', async () => {
+    const f = lateResumesAt('record');
+    race.resume = () => sessionRow(f, 'late', { hostPid: 4343, hostStart: 'HOST-4343', bootTime: BOOT }, BOOT + 60);
+    await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive }, captured().out);
+    expect(race.resume).toBeNull();
+    const saved = (JSON.parse(readFileSync(join(f.globalRoot, 'recover', 'age-cutoffs.json'), 'utf-8')) as { cutoffs: Array<{ newest_ms: number }> }).cutoffs;
+    expect(saved.filter((entry) => entry.newest_ms > (BOOT - 3600) * 1000)).toEqual([]);
   });
 
   it('does not save the activity of the resumed session as a cutoff of the earlier start', async () => {

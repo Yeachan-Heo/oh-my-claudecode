@@ -6,7 +6,7 @@
  */
 import { execFileSync } from 'child_process';
 import { randomUUID } from 'crypto';
-import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
+import { linkSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'fs';
 import { isAbsolute, join } from 'path';
 import { GRANT_PATTERN, RemoteError, isTrustedWorkspace, remoteRoot } from '../../scripts/lib/remote-runs.mjs';
 import { loadConfig } from '../config/loader.js';
@@ -181,17 +181,22 @@ function baseOf(workspace: string, commits: string[]): string | null {
   return present ?? null;
 }
 
-/** The host identity: a UUID in remote-host-id, created once. The same host answers with the same identity afterwards. */
+/**
+ * The host identity: a UUID in remote-host-id, created once. The same host answers with the same identity afterwards. The file
+ * appears with its full content in one link, so a concurrent probe never reads an empty identity.
+ */
 function hostIdOf(): string {
   const dir = remoteRoot();
   const path = join(dir, 'remote-host-id');
   mkdirSync(dir, { recursive: true, mode: DIR_MODE });
-  const id = randomUUID();
+  const staging = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(staging, `${randomUUID()}\n`, { mode: 0o600 });
   try {
-    writeFileSync(path, `${id}\n`, { flag: 'wx', mode: 0o600 });
-    return id;
+    linkSync(staging, path);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+  } finally {
+    unlinkSync(staging);
   }
   const stored = readFileSync(path, 'utf8').trim();
   if (!HOST_ID_PATTERN.test(stored)) throw new RemoteError('host_id_invalid', 'remote-host-id does not hold a host id');

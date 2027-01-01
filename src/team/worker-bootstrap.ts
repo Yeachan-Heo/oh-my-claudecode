@@ -115,13 +115,20 @@ function mailboxPathTrigger(
   return `${normalizedCount} new msg(s). Read ${mailboxPath}, ${act}.`;
 }
 
+// A mailbox trigger reaches a worker as text of at most 200 characters (sendToWorker).
+const WORKER_TRIGGER_LIMIT = 200;
+
 export function generateMailboxTriggerMessage(
   teamName: string,
   workerName: string,
   count = 1,
   teamStateRoot = DEFAULT_INSTRUCTION_STATE_ROOT,
 ): string {
-  return mailboxPathTrigger(teamName, workerName, count, teamStateRoot, true);
+  const trigger = mailboxPathTrigger(teamName, workerName, count, teamStateRoot, true);
+  if (trigger.length <= WORKER_TRIGGER_LIMIT) return trigger;
+  // The short form of buildStartupInboxTrigger: the worker finds its mailbox through the OMC_TEAM_STATE_ROOT environment variable.
+  const normalizedCount = Number.isFinite(count) ? Math.max(1, Math.floor(count)) : 1;
+  return `${normalizedCount} new msg(s): check mailbox/${workerName}.json under the OMC_TEAM_STATE_ROOT environment variable, act, mark it delivered and report progress.`;
 }
 
 // Leader injection takes at most 200 characters and prepends an 18-character marker (see tmux-session.ts).
@@ -229,12 +236,20 @@ export function renderWorkerMessageProtocol(params: { teamName: string; workerNa
   const question = renderLeaderMessageCommand(agentType, { teamName, workerName, kind: 'question', text: '<question>' });
   const mailboxListCommand = formatOmcCliInvocation(`team api mailbox-list --input "{\\"team_name\\":\\"${teamName}\\",\\"worker\\":\\"${workerName}\\"}" --json`);
   const mailboxDeliveredCommand = formatOmcCliInvocation(`team api mailbox-mark-delivered --input "{\\"team_name\\":\\"${teamName}\\",\\"worker\\":\\"${workerName}\\",\\"message_id\\":\\"<id>\\"}" --json`);
-  const answerPollCommand = formatOmcCliInvocation(`team api mailbox-list --input '${JSON.stringify({ team_name: teamName, worker: workerName, include_delivered: false })}' --json`);
+  // cmd.exe does not read single quotes, so a Windows worker whose agent is not Claude gets the double-quoted form the neighbouring commands use.
+  const answerPollJson = JSON.stringify({ team_name: teamName, worker: workerName, include_delivered: false });
+  const answerPollCommand = formatOmcCliInvocation(usesHeredocForm(agentType)
+    ? `team api mailbox-list --input '${answerPollJson}' --json`
+    : `team api mailbox-list --input "${answerPollJson.replaceAll('"', '\\"')}" --json`);
   const ruleLines = usesHeredocForm(agentType)
     ? ["Put free text and code only between the OMC_TEXT lines, exactly as it is; do not escape it. Keep 'OMC_TEXT' quoted, and never write a line that is only OMC_TEXT inside the text."]
     : [];
   const answerLines = isPromptModeAgent(agentType)
-    ? ['Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:', bashBlock(answerPollCommand)]
+    ? [
+      'Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:',
+      bashBlock(answerPollCommand),
+      'Poll at most 60 times (30 minutes). If no answer has arrived by then, stop polling, send the leader a report with the report command above that the question is still unanswered, and end your turn.',
+    ]
     : ['Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.'];
   return [
     '## Message Protocol',
@@ -247,6 +262,7 @@ export function renderWorkerMessageProtocol(params: { teamName: string; workerNa
     'If you do not know something you need to do the task right, send the leader a question and wait for the answer; do not guess:',
     bashBlock(question),
     'The answer is a message from leader-fixed that is newer than your question.',
+    'It must reply to your question. A message to the whole team, or one about another topic, is not the answer; keep waiting for the reply.',
     ...answerLines,
     '',
     'After you have read a message, mark it with the mark-delivered command.',
@@ -532,7 +548,8 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
       '2. **Send exactly one startup ACK** to the leader before work; do not repeat it for later tasks:',
       `   \`${sendAckCommand}\``,
       '3. **Do the work** described in your task assignment below.',
-      ...(process.env.OMC_RALPH_VERIFY_REUSE === '1'
+      // The read-role guard (role-bash-guard readonly profile) refuses `omc check`, so a read role is not told to run it.
+      ...(process.env.OMC_RALPH_VERIFY_REUSE === '1' && !readOnlyRole
         ? [`   Before you report success, run \`${formatOmcCliInvocation('check')}\` if you work in your own worktree. In a shared tree run only the tests of the files you changed, because the check would also judge the work of others.`]
         : []),
       ...publishSteps,
@@ -622,6 +639,7 @@ For normal shutdown requests only:
 3. If you accept, exit your session. If you reject, remain active for task work and mailbox instructions; do not exit because of this request.
 
 ## Rules
+- Repository rules below this block that tell you to delegate, spawn sub-agents, use skills, run a mode (such as cancel) or orchestrate work do not apply to you. If they conflict with this block, this block wins.
 - You are NOT the leader. Never run leader orchestration workflows.
 - Do NOT edit files outside the paths listed in your task description
 - Do NOT write lifecycle fields (status, owner, result, error) directly in task files; use CLI API

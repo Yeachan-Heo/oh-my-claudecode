@@ -80,7 +80,12 @@ describe('recordableLaunchEnv', () => {
 
   it('ignores passthrough entries that cannot be variable names', () => {
     const result = recordableLaunchEnv('claude', { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'BAD-NAME,', 'BAD-NAME': 'v' });
-    expect(result).toEqual({ stored: { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'BAD-NAME,' }, namesOnly: [] });
+    expect(result).toEqual({ stored: {}, namesOnly: [] });
+  });
+
+  it('stores the passthrough list as the trimmed variable names it holds, without the entries that cannot be names', () => {
+    const result = recordableLaunchEnv('claude', { OMC_TEAM_WORKER_ENV_PASSTHROUGH: ' AWS_PROFILE , BAD-NAME,ANTHROPIC_MODEL, ' });
+    expect(result).toEqual({ stored: { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'AWS_PROFILE,ANTHROPIC_MODEL' }, namesOnly: [] });
   });
 
   it('records the gateway header by name only and never its value', () => {
@@ -187,6 +192,31 @@ describe('recordableLaunchEnv', () => {
     const env = { OMC_CHECK_QUEUE: '1', OMC_CHECK_QUEUE_SLOTS: '2' };
     expect(recordableLaunchEnv('claude', env)).toEqual({ stored: env, namesOnly: [] });
     expect(recordableLaunchEnv('codex', env)).toEqual({ stored: env, namesOnly: [] });
+  });
+
+  // The failed-turn alert of a Claude worker reads the lead's chat switches from one recorded value; the chat token and chat id stay out.
+  it('records the chat switches of a Claude lead as one value, without the chat token or chat id', () => {
+    const env = { OMC_TELEGRAM: '1', OMC_TELEGRAM_BOT_TOKEN: 'chat-token-0123456789', OMC_TELEGRAM_CHAT_ID: 'chat-id-987654' };
+    const result = recordableLaunchEnv('claude', env);
+    expect(JSON.parse(result.stored.OMC_WORKER_ALERT_LEAD ?? '')).toMatchObject({ OMC_TELEGRAM: '1' });
+    expect(JSON.stringify(result)).not.toContain('chat-token-0123456789');
+    expect(JSON.stringify(result)).not.toContain('chat-id-987654');
+  });
+
+  it('never records the chat settings of a Codex lead', () => {
+    const result = recordableLaunchEnv('codex', { OMC_TELEGRAM: '1', OMC_TELEGRAM_BOT_TOKEN: 'chat-token-0123456789' });
+    expect(result).toEqual({ stored: {}, namesOnly: [] });
+  });
+
+  it('records no chat settings for a Claude lead without a chat switch, or with notifications off', () => {
+    expect(recordableLaunchEnv('claude', { OMC_TELEGRAM_BOT_TOKEN: 'chat-token-0123456789' })).toEqual({ stored: {}, namesOnly: [] });
+    expect(recordableLaunchEnv('claude', { OMC_TELEGRAM: '1', OMC_NOTIFY: '0' }).stored).not.toHaveProperty('OMC_WORKER_ALERT_LEAD');
+  });
+
+  it('names the chat settings instead of storing them when they exceed the record limit', () => {
+    const result = recordableLaunchEnv('claude', { OMC_TELEGRAM: '1', OMC_NOTIFY_PROFILE: 'p'.repeat(4096) });
+    expect(result.stored).not.toHaveProperty('OMC_WORKER_ALERT_LEAD');
+    expect(result.namesOnly).toEqual(['OMC_WORKER_ALERT_LEAD']);
   });
 
   it('records the team worker reports switch only at 1', () => {

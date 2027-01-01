@@ -8,6 +8,7 @@ import {
   InboundBatcher,
   isUrgentCommand,
   parseReplyRoutes,
+  parseRouteRecipient,
   resolveRoute,
   toBatch,
   type Consideration,
@@ -214,19 +215,47 @@ describe("InboundBatcher", () => {
     expect(batcher.flush().map((batch) => batch.text)).toEqual(["a"]);
   });
 
-  it("sends /stop, /approve and /deny at once, not behind the sender's pending texts", () => {
+  it("sends /approve and /deny at once, not behind the sender's pending texts", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, slashKeepsOrder: () => true });
+
+    batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
+    clock.now = 100;
+    batcher.push(message({ messageId: "2", text: "/approve" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "3", text: "/deny" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/approve", "/deny"]);
+    clock.now = 1100;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["a"]);
+  });
+
+  it("drops the sender's pending texts on /stop: they are not typed after the stop and are handed out as dropped", () => {
     const clock = { now: 0 };
     const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now, slashKeepsOrder: () => true });
 
     batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
     clock.now = 100;
     batcher.push(message({ messageId: "2", text: "/stop" }), ROUTE_MATCH);
-    batcher.push(message({ messageId: "3", text: "/approve" }), ROUTE_MATCH);
-    batcher.push(message({ messageId: "4", text: "/deny" }), ROUTE_MATCH);
 
-    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop", "/approve", "/deny"]);
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
     clock.now = 1100;
-    expect(batcher.flush().map((batch) => batch.text)).toEqual(["a"]);
+    expect(batcher.flush()).toEqual([]);
+    expect(batcher.takeDropped().map((batch) => batch.messages.map((item) => item.messageId))).toEqual([["1"]]);
+    expect(batcher.takeDropped()).toEqual([]);
+  });
+
+  it("drops the pending texts on /stop without named chat tasks, and keeps the texts sent after it", () => {
+    const clock = { now: 0 };
+    const batcher = new InboundBatcher({ debounceMs: 1000, now: () => clock.now });
+
+    batcher.push(message({ messageId: "1", text: "a" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "2", text: "/stop" }), ROUTE_MATCH);
+    batcher.push(message({ messageId: "3", text: "b" }), ROUTE_MATCH);
+
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["/stop"]);
+    expect(batcher.takeDropped().map((batch) => batch.text)).toEqual(["a"]);
+    clock.now = 1100;
+    expect(batcher.flush().map((batch) => batch.text)).toEqual(["b"]);
   });
 
   it("keeps other commands after the sender's pending texts when named chat tasks are on", () => {
@@ -260,6 +289,17 @@ describe("InboundBatcher", () => {
     expect(isUrgentCommand("/stopnow")).toBe(false);
     expect(isUrgentCommand("please /stop")).toBe(false);
     expect(isUrgentCommand("/status")).toBe(false);
+  });
+
+  it("reads a stored recipient only when it names a task or a pane completely", () => {
+    const task = { kind: "task", name: "a", paneId: "%9", server: "1:1" };
+
+    expect(parseRouteRecipient(task)).toEqual(task);
+    expect(parseRouteRecipient({ kind: "pane", paneId: "%7" })).toEqual({ kind: "pane", paneId: "%7" });
+    expect(parseRouteRecipient({ kind: "task", name: "a", paneId: "%9" })).toBeUndefined();
+    expect(parseRouteRecipient({ kind: "pane" })).toBeUndefined();
+    expect(parseRouteRecipient("%7")).toBeUndefined();
+    expect(parseRouteRecipient(null)).toBeUndefined();
   });
 
   it("drops a repeated message id within 20 minutes and accepts it again after 21", () => {

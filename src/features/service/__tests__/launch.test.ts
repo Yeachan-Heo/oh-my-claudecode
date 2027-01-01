@@ -5,6 +5,7 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 import {
   copyFileSync,
   existsSync,
@@ -71,7 +72,7 @@ if (step.wait) {
 
 interface LaunchDeps {
   env: NodeJS.ProcessEnv;
-  sleep: (ms: number) => Promise<void>;
+  sleep: (ms: number, signal: AbortSignal) => Promise<void>;
   out: (text: string) => void;
   err: (text: string) => void;
   platform?: NodeJS.Platform;
@@ -698,18 +699,53 @@ describe('SIGTERM', () => {
     pluginRoot('5.32.0');
     setPlan([{ wait: true }]);
     const child = spawn(process.execPath, [LAUNCHER, 'wait'], { env, stdio: 'ignore' });
-    const exited = new Promise<number | null>((resolve) => {
-      child.once('exit', (code) => resolve(code));
-    });
+    try {
+      await until(() => logLines().includes('ready'));
 
-    await until(() => existsSync(logFile) && readFileSync(logFile, 'utf8').includes('ready'));
-    child.kill('SIGTERM');
+      expect(await terminate(child)).toBe(0);
+      expect(logLines()).toContain('term');
+      expect(record().stopped_at).not.toBeNull();
+    } finally {
+      killIfAlive(child);
+    }
+  }, 30_000);
 
-    expect(await exited).toBe(0);
-    expect(readFileSync(logFile, 'utf8')).toContain('term');
-    expect(record().stopped_at).not.toBeNull();
+  onPosix('ends at once when SIGTERM arrives during the 30 s pause after code 76', async () => {
+    pluginRoot('5.32.0');
+    setPlan([{ exit: 76 }]);
+    const child = spawn(process.execPath, [LAUNCHER, 'wait'], { env, stdio: 'ignore' });
+    try {
+      await until(() => existsSync(statePath()) && record().last_exit === 76);
+
+      expect(await terminate(child)).toBe(0);
+    } finally {
+      killIfAlive(child);
+    }
   }, 30_000);
 });
+
+/** Sends SIGTERM and resolves with the exit code, or 'hung' when the process is still alive 10 s later. */
+function terminate(child: ChildProcess): Promise<number | null | 'hung'> {
+  const exited = new Promise<number | null>((resolve) => {
+    child.once('exit', (code) => resolve(code));
+  });
+  const hung = new Promise<'hung'>((resolve) => {
+    const timer = setTimeout(() => resolve('hung'), 10_000);
+    void exited.then(() => clearTimeout(timer));
+  });
+  child.kill('SIGTERM');
+  return Promise.race([exited, hung]);
+}
+
+/** Kills the process when it is still running, so a failed check does not leave it behind. */
+function killIfAlive(child: ChildProcess): void {
+  if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+}
+
+/** The lines of the fixture log. Checks compare whole lines, so a word inside a path does not match. */
+function logLines(): string[] {
+  return existsSync(logFile) ? readFileSync(logFile, 'utf8').split('\n') : [];
+}
 
 async function until(check: () => boolean): Promise<void> {
   const deadline = Date.now() + 10_000;

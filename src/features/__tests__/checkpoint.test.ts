@@ -74,6 +74,15 @@ function makeRepo(): string {
   return dir;
 }
 
+/** A linked worktree of `dir`, checked out at a detached HEAD in a directory of its own. */
+function linkedWorktree(dir: string): string {
+  const parent = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-checkpoint-worktree-")));
+  tempDirs.push(parent);
+  const worktree = join(parent, "wt");
+  git(dir, ["worktree", "add", "-q", "--detach", worktree]);
+  return worktree;
+}
+
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
@@ -122,6 +131,45 @@ describe("nested repositories, turn points and pruning", () => {
     expect(pruneCheckpoints(dir, { prefix: "auto ", keep: 1, maxAgeMs: Number.MAX_SAFE_INTEGER })).toBe(1);
     expect(listCheckpoints(dir)).toHaveLength(1);
     expect(git(dir, ["for-each-ref", "refs/omc/turns/"]).split("\n").filter(Boolean)).toHaveLength(1);
+  });
+
+  it("keeps the turn alias of each worktree apart, so --turn finds the point of the worktree it runs in", () => {
+    const dir = makeRepo();
+    const worktree = linkedWorktree(dir);
+    writeFileSync(join(dir, "base.txt"), "main\n");
+    const main = recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: first");
+    writeFileSync(join(worktree, "base.txt"), "linked\n");
+    const linked = recordTurnPoint(worktree, "sess1", 1, "auto t1 sess1/main: first");
+
+    expect(linked).not.toBe(main);
+    expect(checkpointIdForTurn(dir, 1)).toBe(main);
+    expect(checkpointIdForTurn(worktree, 1)).toBe(linked);
+    expect(git(worktree, ["show", `${checkpointIdForTurn(worktree, 1)}:base.txt`])).toBe("linked");
+  });
+
+  it("refuses --turn in a worktree whose turn has its point only in another worktree", () => {
+    const dir = makeRepo();
+    const worktree = linkedWorktree(dir);
+    writeFileSync(join(dir, "base.txt"), "main\n");
+    recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: first");
+
+    expect(() => checkpointIdForTurn(worktree, 1)).toThrow(CheckpointError);
+  });
+
+  it("drops the aliases of the older layout when it prunes, and keeps the alias of a live point", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    recordTurnPoint(dir, "sess1", 1, "manual turn one");
+    const kept = git(dir, ["rev-parse", checkpointIdForTurn(dir, 1)]);
+    git(dir, ["update-ref", "refs/omc/turns/sess1/7", kept]);
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    recordTurnPoint(dir, "sess1", 2, "auto t2 sess1/main: second");
+
+    expect(pruneCheckpoints(dir, { prefix: "auto ", keep: 0, maxAgeMs: Number.MAX_SAFE_INTEGER })).toBe(1);
+    const aliases = git(dir, ["for-each-ref", "--format=%(refname)", "refs/omc/turns/"]).split("\n").filter(Boolean);
+    expect(aliases).toHaveLength(1);
+    expect(aliases[0]).toMatch(/\/sess1\/1$/);
+    expect(checkpointIdForTurn(dir, 1)).toBe(kept.slice(0, 12));
   });
 });
 
@@ -1055,6 +1103,28 @@ describe("diffCheckpoint", () => {
 
     rmSync(join(dir, "credentials.json"));
     expect(diffCheckpoint(dir, id)).toEqual([{ status: "D", path: "credentials.json" }]);
+  });
+
+  it("reports a secret that the manual point holds as M once its content changes, without writing the new content", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "credentials.json"), '{"token":"t0p-secret"}\n');
+    const id = createCheckpoint(dir, "P");
+
+    writeFileSync(join(dir, "credentials.json"), '{"token":"n3w-secret"}\n');
+    expect(diffCheckpoint(dir, id)).toEqual([{ status: "M", path: "credentials.json" }]);
+    expect(objectStore(dir)).not.toContain("n3w-secret");
+  });
+
+  it("compares a secret link that the manual point holds by its target", () => {
+    const dir = makeRepo();
+    symlinkSync("target-one", join(dir, "api.key"));
+    const id = createCheckpoint(dir, "P");
+    expect(diffCheckpoint(dir, id)).toEqual([]);
+
+    rmSync(join(dir, "api.key"));
+    symlinkSync("target-two", join(dir, "api.key"));
+    expect(diffCheckpoint(dir, id)).toEqual([{ status: "M", path: "api.key" }]);
+    expect(objectStore(dir)).not.toContain("target-two");
   });
 
   it("still reports a deleted ordinary untracked file as D", () => {

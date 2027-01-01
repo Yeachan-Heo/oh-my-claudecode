@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
+import { currentProcessStartIdentity } from "../team/team-owner-epoch.js";
 import { copyHookLibDir } from "./helpers/hook-lib.js";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -185,9 +186,12 @@ function addQuestion(f: Fixture, team: string, messageId: string, fields: Record
   });
 }
 
-// The wait of an `omc team wait` run by a live process: the team's waiter is alive, so the gate skips that team.
+// The wait of an `omc team wait` run by a live process: the team's waiter is alive, so the gate skips that team. Like the runtime, the wait
+// records the start identity of its process; the gate reads a wait without a valid identity as not running.
 function addLiveWaiter(f: Fixture, team: string): void {
-  writeJson(join(teamDir(f, team), "wait-state.json"), { waiter: { pid: process.pid } });
+  writeJson(join(teamDir(f, team), "wait-state.json"), {
+    waiter: { pid: process.pid, process_started_at: currentProcessStartIdentity(process.pid) },
+  });
 }
 
 const RUNNING_TEAM_WAIT = (team: string) => [{ id: "b1", type: "shell", status: "running", command: `omc team wait ${team}` }];

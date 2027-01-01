@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -100,13 +100,33 @@ function cleanGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-/** A repository whose `npm run test` runs `check`, with one changed file. test-results/ and local-cache/ are ignored. */
-function makeCheckRepo(dir: string, check: string): string {
+/** A stand-in for vitest: a related run (one with --changed) fails, the full run passes. */
+const FAKE_VITEST = `#!/usr/bin/env node
+if (process.argv.includes('--changed')) {
+  console.log('Tests 1 failed');
+  process.exit(1);
+}
+process.exit(0);
+`;
+
+/** Installs FAKE_VITEST where `npm run` finds the vitest binary: a file for POSIX shells and a cmd shim for Windows. */
+function installFakeVitest(dir: string): void {
+  const bin = join(dir, 'node_modules', '.bin');
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, 'vitest'), FAKE_VITEST);
+  chmodSync(join(bin, 'vitest'), 0o755);
+  writeFileSync(join(bin, 'vitest.cmd'), '@node "%~dp0vitest" %*\r\n');
+}
+
+/**
+ * A repository whose `npm run test` runs `test`, with one changed file. test-results/, local-cache/ and node_modules/ are ignored.
+ */
+function makeCheckRepo(dir: string, check: string, test = 'node check.mjs'): string {
   mkdirSync(join(dir, 'src'), { recursive: true });
   writeFileSync(join(dir, 'src', 'a.ts'), 'export const a = 1;\n');
   writeFileSync(join(dir, 'check.mjs'), check);
-  writeFileSync(join(dir, 'package.json'), `${JSON.stringify({ private: true, scripts: { test: 'node check.mjs' } }, null, 2)}\n`);
-  writeFileSync(join(dir, '.gitignore'), 'test-results/\nlocal-cache/\n');
+  writeFileSync(join(dir, 'package.json'), `${JSON.stringify({ private: true, scripts: { test } }, null, 2)}\n`);
+  writeFileSync(join(dir, '.gitignore'), 'test-results/\nlocal-cache/\nnode_modules/\n');
   const git = (args: string[]): void => {
     execFileSync('git', args, { cwd: dir, env: cleanGitEnv(), stdio: 'ignore', windowsHide: true });
   };
@@ -163,6 +183,24 @@ describe('runChecks and the pass memory', () => {
     mkdirSync(join(first, 'local-cache'));
     writeFileSync(join(first, 'local-cache', 'cache.bin'), 'x\n');
     expect(statusesOf(await runTests(first))).toEqual(['reused']);
+  }, 120_000);
+
+  it('runs the full command when the related run fails, and the full run decides', async () => {
+    const dir = join(workspace(), 'repo');
+    installFakeVitest(dir);
+    makeCheckRepo(dir, '', 'vitest run');
+    // The change is measured from main. On main itself the base is the checked-out branch and the whole command runs.
+    execFileSync('git', ['checkout', '-q', '-b', 'feature'], { cwd: dir, env: cleanGitEnv(), stdio: 'ignore', windowsHide: true });
+    const lines: string[] = [];
+    const result = await runChecks(
+      { cwd: dir, full: false, fresh: false, timeoutMs: 60_000 },
+      (line: string): void => {
+        lines.push(line);
+      },
+    );
+    expect(lines).toContain('  tests: the related run failed, so the full command runs');
+    expect(result.checks).toMatchObject([{ status: 'passed', scope: 'full' }]);
+    expect(result.status).toBe('passed');
   }, 120_000);
 
   it('checks again after a failure, once the ignored entry that the pass was written with returns', async () => {

@@ -32,6 +32,8 @@ const state = vi.hoisted(() => ({
   realRetire: new Set<string>(),
   /** Workers whose container removal fails. */
   containerFails: new Set<string>(),
+  /** Descendants the pane tree termination names as still running; none when empty. */
+  survivors: [] as number[],
   /** Conversation each worker resolves to, keyed by worker name. */
   conversations: new Map<string, unknown>(),
   tasks: [] as Array<{ id: string; owner?: string; status: string }>,
@@ -71,21 +73,28 @@ vi.mock('../tmux-session.js', async (importOriginal) => ({
   }),
 }));
 
-vi.mock('../runtime-v2.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../runtime-v2.js')>()),
-  // Ownership of a worker's pane comes from its config; the tmux identity check is not what these cases exercise.
-  configuredPaneOwnership: (config: { tmux_session?: string }, worker: { pane_id?: string }) => worker.pane_id
-    ? { provider: 'tmux', providerTarget: config.tmux_session, paneId: worker.pane_id, splitTarget: '', leaderPaneId: '', reservedPaneIds: [], source: 'adopted' }
-    : null,
-}));
+vi.mock('../runtime-v2.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../runtime-v2.js')>();
+  return {
+    ...actual,
+    // A case names the descendants its pane tree termination leaves running; without them the real fence is used.
+    paneTreeFence: (ownership: Parameters<typeof actual.paneTreeFence>[0]) => state.survivors.length > 0
+      ? { read: async () => undefined, terminate: async () => [{ outcome: 'unverifiable' as const, survivors: state.survivors }] }
+      : actual.paneTreeFence(ownership),
+    // Ownership of a worker's pane comes from its config; the tmux identity check is not what these cases exercise.
+    configuredPaneOwnership: (config: { tmux_session?: string }, worker: { pane_id?: string }) => worker.pane_id
+      ? { provider: 'tmux', providerTarget: config.tmux_session, paneId: worker.pane_id, splitTarget: '', leaderPaneId: '', reservedPaneIds: [], source: 'adopted' }
+      : null,
+  };
+});
 
 vi.mock('../worker-launch-ack.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../worker-launch-ack.js')>();
   return {
     ...actual,
-    retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: Parameters<typeof actual.retireAndCleanupCurrentWorkerLaunchAttempt>[0], reason: string, cleanup: () => Promise<boolean>) => {
+    retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (attempt: Parameters<typeof actual.retireAndCleanupCurrentWorkerLaunchAttempt>[0], reason: string, cleanup: () => Promise<boolean>, beforeProviderTermination?: Parameters<typeof actual.retireAndCleanupCurrentWorkerLaunchAttempt>[3]) => {
       state.events.push(`retire:${attempt.worker_name}`);
-      if (state.realRetire.has(attempt.worker_name)) return actual.retireAndCleanupCurrentWorkerLaunchAttempt(attempt, reason, cleanup);
+      if (state.realRetire.has(attempt.worker_name)) return actual.retireAndCleanupCurrentWorkerLaunchAttempt(attempt, reason, cleanup, beforeProviderTermination);
       const cleaned = await cleanup();
       return cleaned && (state.cleanupReturns.get(attempt.worker_name) ?? true);
     }),
@@ -274,6 +283,7 @@ beforeEach(() => {
   state.events = [];
   state.interruptFinalWrite = false;
   state.containerFails.clear();
+  state.survivors = [];
   state.realRetire.clear();
   state.conversations.clear();
   state.tasks = [];
@@ -352,6 +362,21 @@ describe('sleepTeam', () => {
     expect(config.sleep?.phase).toBe('partial');
     expect(config.workers[1]!.pane_id).toBe('%2');
     expect(config.workers[1]).not.toHaveProperty('parked');
+  });
+
+  it('keeps the pane of a worker whose pane tree still has a running descendant: partial, and no pane is closed', async () => {
+    writeConfig(baseConfig());
+    // This test process is alive, so a descendant it names has not ended.
+    state.survivors = [process.pid];
+
+    const result = await sleep();
+
+    expect(result.outcome).toBe('partial');
+    expect(result.workers.map((worker) => worker.stopped)).toEqual([false, false]);
+    expect(killed()).toEqual([]);
+    const config = readConfigFile();
+    expect(config.workers.map((worker) => worker.pane_id)).toEqual(['%1', '%2']);
+    expect(config.workers.some((worker) => 'parked' in worker)).toBe(false);
   });
 
   it('keeps the pane_id when the provider is dead but the stop returned false: partial', async () => {
@@ -611,6 +636,29 @@ describe('sleepTeam', () => {
           updated_at: parkedAt,
         },
       }],
+      ['a reserved scale-up', {
+        active_scale_up: {
+          operation_id: 'scale-up-1',
+          phase: 'reserved',
+          pid: process.pid,
+          process_started_at: identity,
+          state_revision: 1,
+          created_at: parkedAt,
+          updated_at: parkedAt,
+        },
+      }],
+      ['a scale-down in its effects', {
+        active_scale_down: {
+          operation_id: 'scale-down-1',
+          phase: 'effects',
+          pid: process.pid,
+          process_started_at: identity,
+          workers: [],
+          state_revision: 1,
+          created_at: parkedAt,
+          updated_at: parkedAt,
+        },
+      }],
     ])('refuses while %s is in progress, and changes nothing', async (_label, extra) => {
       const config = baseConfig(extra);
       writeConfig(config);
@@ -667,13 +715,11 @@ describe('sleepTeam', () => {
           updated_at: parkedAt,
         },
       }],
-    ])('refuses over %s even though its owner is dead, and changes nothing', async (_label, extra) => {
-      const config = baseConfig(extra);
-      writeConfig(config);
+    ])('goes ahead over %s when its owner is dead', async (_label, extra) => {
+      writeConfig(baseConfig(extra));
 
-      await expect(sleep()).resolves.toEqual({ outcome: 'refused', reason: 'team_mutation_busy', workers: [] });
-      expect(readConfigFile()).toEqual(config);
-      expect(killed()).toEqual([]);
+      await expect(sleep()).resolves.toMatchObject({ outcome: 'asleep' });
+      expect(readConfigFile().sleep).toMatchObject({ phase: 'asleep' });
     });
   });
 

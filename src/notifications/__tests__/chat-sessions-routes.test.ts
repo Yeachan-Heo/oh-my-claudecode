@@ -71,7 +71,7 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
       sendToPane(paneId, text, pressEnter) ? "delivered" : "not_attempted",
     ),
     // The gate of c00277cc04 sends only to a pane whose provider runs; the sandbox has no process table.
-    providerRunningInPane: vi.fn(() => true),
+    providerRunningInPaneAsync: vi.fn(async (_paneId: string, _socket?: string): Promise<boolean | null> => true),
     listTmuxPanesStrict: vi.fn(() => tmux.panes),
   };
 });

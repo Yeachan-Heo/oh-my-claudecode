@@ -930,7 +930,7 @@ const features: FeatureEntry[] = [
       kind: 'manual',
       howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "defaultAgentType": "codex", "worktreeMode": "detached", "multiplexer": "herdr", "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Only the keys you change are needed. maxAgents: an integer from 1 to 20 (default 20); omc team reads it. defaultAgentType: a built-in provider or a custom provider name (default claude); omc team uses it when the spec names no agent type (no spec, N or N:role). The project file cannot set it under OMC_TEAM_WORKER_PERMISSIONS=guarded or probe. worktreeMode: disabled or off (default: all workers share the leader checkout), detached (a detached worktree per worker) or branch or named (a branch omc-team/<team>/<worker> per worker); the leader checkout must be clean. OMC_TEAM_PR_FLOW=1 and auto-merge force branch mode. OMC_TEAM_WORKTREE_MODE overrides the config when it is set, even to an empty value. linkNodeModules: true (default false) links the packages of the leader node_modules into new worker worktrees; host backend only. It is skipped for workspaces and for different dependencies, and a worker then gets an instruction to install. A file edited inside a linked package also changes the leader package. The same switch applies to task folders from omc worktree create, where it defaults to true. multiplexer: tmux (default) or herdr, which runs the worker panes and the leader session in Herdr; herdr needs the herdr binary, at HERDR_BIN_PATH when that is an absolute path to an existing file, else on PATH. OMC_TEAM_MULTIPLEXER overrides the config when it is tmux or herdr; other values are ignored. costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md; omc team does not read them.',
     },
-    whenUnset: { state: 'depends', note: 'Defaults: at most 20 workers (3 start when no count is given, or as many as maxAgents when it is lower), claude, worktrees off, packages not linked, tmux, normal cost mode, 30 s task-list review, 15 s shutdown wait.' },
+    whenUnset: { state: 'depends', note: 'Defaults: at most 20 workers (up to 3 start when no count is given, fewer when the task splits into fewer parts, or as many as maxAgents when it is lower), claude, worktrees off, packages not linked, tmux, normal cost mode, 30 s task-list review, 15 s shutdown wait.' },
     effects: [
       {
         kind: 'blocks',
@@ -1533,7 +1533,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_KEEP_TEAMS_AFTER_RESTART',
     feature: 'team-runtime',
     title: 'Keep teams after a restart',
-    summary: 'Off by default. Set to 1: the cleanup of an old session keeps its team during or after a computer restart.',
+    summary: 'Off by default. Set to 1: old-session cleanup keeps its team after a restart and on Linux systemd shutdown.',
     switch: { kind: 'env', env: 'OMC_KEEP_TEAMS_AFTER_RESTART', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -1548,6 +1548,11 @@ const settings: SettingEntry[] = [
     whenUnset: { state: 'off' },
     effects: [
       {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'Downloads the published rules from GitHub; no token and no project data are sent.',
+      },
+      {
         kind: 'writes-files',
         when: 'on',
         text: 'Saves the downloaded rules and the time of each attempt in the pane-rules folder of the OMC state folder.',
@@ -1559,7 +1564,7 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAM_MAIL_RETRY',
     feature: 'team-runtime',
     title: 'Retry team messages that stayed unsent',
-    summary: 'Off by default. Set to 1: OMC sends again a team message that a worker pane did not take.',
+    summary: 'Off by default. Set to 1: omc team wait and status resend unsent team messages to workers and the leader.',
     switch: { kind: 'env', env: 'OMC_TEAM_MAIL_RETRY', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [],
@@ -1736,7 +1741,7 @@ const settings: SettingEntry[] = [
       kind: 'manual',
       env: 'OMC_TEAM_TASK_FAILURE_LIMIT',
       off: '0',
-      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 1 to 100 in your shell before omc team starts. 0 turns all of it off: no refusal, no blocked report, no leader message. Unset or any other value: retry, wait, status and the leader message use 3 failures, but claim-task is never refused.',
+      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 1 to 100 in your shell before omc team starts. 0 turns the limit off: failures are still recorded, but nothing is refused, blocked or reported. Unset or any other value: retry, wait, status and the leader message use 3 failures, but claim-task is never refused.',
     },
     whenUnset: { state: 'off' },
     effects: [

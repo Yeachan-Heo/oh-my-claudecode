@@ -308,6 +308,35 @@ describe('pull requests and issues', () => {
   });
 });
 
+/** The lower bound of the created filter on the runs query, as an ISO time. */
+function runsFrom(gh: FakeGh): string {
+  const call = gh.calls.find((entry) => entry.includes('actions/runs?')) ?? '';
+  return decodeURIComponent(/created=([^&\s]+)/.exec(call)?.[1] ?? '').replace(/^>=/, '');
+}
+
+describe('CI runs query window', () => {
+  it('starts at the CI cursor when the cursor is older than the 24 hour window', async () => {
+    const cursor = NOW - 3 * DAY;
+    const gh = fakeGh(github({ runs: [] }));
+    await readRepoEvents(REPO, CI, { list: cursor, ci: cursor }, createEventsState(), gh, 'watch', () => NOW);
+    expect(runsFrom(gh)).toBe(new Date(cursor).toISOString());
+  });
+
+  it('never starts after the CI cursor, even when the clock has moved on since the cursor was set', async () => {
+    const cursor = NOW - DAY;
+    const gh = fakeGh(github({ runs: [] }));
+    await readRepoEvents(REPO, CI, { list: cursor, ci: cursor }, createEventsState(), gh, 'watch', () => NOW + MIN);
+    expect(runsFrom(gh)).toBe(new Date(cursor).toISOString());
+  });
+
+  it('starts at the 24 hour window when the cursor is newer than the window', async () => {
+    const cursor = NOW - MIN;
+    const gh = fakeGh(github({ runs: [] }));
+    await readRepoEvents(REPO, CI, { list: cursor, ci: cursor }, createEventsState(), gh, 'watch', () => NOW);
+    expect(runsFrom(gh)).toBe(new Date(NOW - DAY).toISOString());
+  });
+});
+
 describe('budget and errors', () => {
   it('a rate budget under 200 skips the read: no list and no GraphQL call', async () => {
     const gh = fakeGh(github({ core: 150, pulls: [pull(1, 5)], runs: [run(80, 5)], rollups: { [sha(80)]: 'SUCCESS' } }));

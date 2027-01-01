@@ -37,12 +37,12 @@ vi.mock('../../cli/tmux-utils.js', async importOriginal => ({
 }));
 
 const tmuxDetectorMocks = vi.hoisted(() => ({
-  providerRunningInPane: vi.fn((): boolean | null => true),
+  providerRunningInPaneAsync: vi.fn(async (): Promise<boolean | null> => true),
 }));
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async importOriginal => ({
   ...await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>(),
-  providerRunningInPane: tmuxDetectorMocks.providerRunningInPane,
+  providerRunningInPaneAsync: tmuxDetectorMocks.providerRunningInPaneAsync,
 }));
 
 const cmuxMocks = vi.hoisted(() => ({
@@ -57,7 +57,7 @@ vi.mock('../cmux.js', async importOriginal => ({
 beforeEach(() => {
   tmuxUtilsMocks.tmuxExecAsync.mockReset();
   tmuxUtilsMocks.tmuxCmdAsync.mockReset();
-  tmuxDetectorMocks.providerRunningInPane.mockReset().mockReturnValue(true);
+  tmuxDetectorMocks.providerRunningInPaneAsync.mockReset().mockResolvedValue(true);
   cmuxMocks.cmuxCaptureSurface.mockReset().mockResolvedValue('');
 });
 
@@ -681,7 +681,7 @@ describe('direct mailbox input guard', () => {
     tmuxUtilsMocks.tmuxExecAsync
       .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: 'user@host:~$ \n', stderr: '' });
-    tmuxDetectorMocks.providerRunningInPane.mockReturnValue(false);
+    tmuxDetectorMocks.providerRunningInPaneAsync.mockResolvedValue(false);
     const dependencies = effectDependencies();
 
     const result = await invokeDirectMailboxEffect(leaderTarget(), 'mailbox trigger', dependencies);
@@ -695,7 +695,7 @@ describe('direct mailbox input guard', () => {
       .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
-    tmuxDetectorMocks.providerRunningInPane.mockReturnValue(null);
+    tmuxDetectorMocks.providerRunningInPaneAsync.mockResolvedValue(null);
     const dependencies = effectDependencies();
 
     const result = await invokeDirectMailboxEffect(leaderTarget(), 'mailbox trigger', dependencies);
@@ -713,7 +713,7 @@ describe('direct mailbox input guard', () => {
       .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
-    tmuxDetectorMocks.providerRunningInPane.mockReturnValue(false);
+    tmuxDetectorMocks.providerRunningInPaneAsync.mockResolvedValue(false);
     const dependencies = {
       ...effectDependencies(),
       serverIdentityDependencies: {
@@ -738,7 +738,7 @@ describe('direct mailbox input guard', () => {
       .mockResolvedValueOnce({ stdout: '%9\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' })
       .mockResolvedValueOnce({ stdout: '› ready\n', stderr: '' });
-    tmuxDetectorMocks.providerRunningInPane.mockReturnValueOnce(true).mockReturnValueOnce(false);
+    tmuxDetectorMocks.providerRunningInPaneAsync.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     const dependencies = effectDependencies();
 
     const result = await invokeDirectMailboxEffect(workerTarget(), 'mailbox trigger', dependencies);

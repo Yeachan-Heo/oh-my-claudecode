@@ -15,7 +15,7 @@ import {
 import { addRule, disableRule, enableRule, type NewRule } from '../rules.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
-const TSX_LOADER = join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs');
+const TSX_LOADER = pathToFileURL(join(REPO_ROOT, 'node_modules', 'tsx', 'dist', 'loader.mjs')).href;
 const INBOX_URL = pathToFileURL(join(REPO_ROOT, 'src', 'features', 'event-rules', 'inbox.ts')).href;
 const CHILD_TIMEOUT_MS = 30_000;
 const SESSION = 'sess-1';

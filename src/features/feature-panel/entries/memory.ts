@@ -40,7 +40,7 @@ const memory: GroupFile = {
         {
           kind: 'writes-files',
           when: 'on',
-          text: 'Writes copies of Claude Code\'s memory files and the changed lines, also text you deleted, to the OMC state directory. Changes older than 90 days leave the disk at the next Claude Code event with the switch on, at most once a day.',
+          text: 'Writes copies of Claude Code\'s memory files and the changed lines, also text you deleted, to the OMC state directory. Changes older than 90 days in this project leave the disk at the next Claude Code event with the switch on, at most once a day.',
         },
       ],
       surface: 'session',

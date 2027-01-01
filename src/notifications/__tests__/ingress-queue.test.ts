@@ -157,6 +157,49 @@ describe("ingress queue on disk", () => {
     expect(row).toEqual({ state: "done", payload: "null" });
   });
 
+  it("keeps the recipient of a row after the file is closed and opened again", () => {
+    const file = join(dir, "ingress.sqlite");
+    const queue = openIngressQueue(file);
+    const id = queue.enqueue("telegram", { text: "kept" }, 0);
+    queue.setRecipient(id, { kind: "task", name: "a", paneId: "%9", server: "1:1" });
+    queue.close();
+
+    const reopened = openIngressQueue(file);
+    expect(reopened.due(0)).toMatchObject([{ id, recipient: { kind: "task", name: "a", paneId: "%9", server: "1:1" } }]);
+    reopened.close();
+  });
+
+  it("opens a file of the first schema with its rows, which get a recipient like any other row", () => {
+    const file = join(dir, "ingress.sqlite");
+    const old = new Database(file);
+    old.exec(`
+      CREATE TABLE IF NOT EXISTS ingress (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        platform TEXT NOT NULL,
+        ts TEXT NOT NULL,
+        payload TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending', 'done', 'dead')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        next_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS ingress_due ON ingress (state, next_at);
+    `);
+    old
+      .prepare("INSERT INTO ingress (platform, ts, payload, state, attempts, next_at) VALUES ('telegram', ?, ?, 'pending', 0, 0)")
+      .run(new Date(0).toISOString(), JSON.stringify({ paneId: "%3", text: "old row" }));
+    old.close();
+
+    const queue = openIngressQueue(file);
+    const [row] = queue.due(0);
+    expect(row).toMatchObject({ platform: "telegram", state: "pending", payload: { paneId: "%3", text: "old row" } });
+    expect(row.recipient).toBeUndefined();
+
+    queue.setRecipient(row.id, { kind: "pane", paneId: "%3" });
+    expect(queue.due(0)[0].recipient).toEqual({ kind: "pane", paneId: "%3" });
+    queue.close();
+  });
+
   it("marks an unreadable row dead and keeps the drain going past it", async () => {
     const file = join(dir, "ingress.sqlite");
     const queue = openIngressQueue(file);

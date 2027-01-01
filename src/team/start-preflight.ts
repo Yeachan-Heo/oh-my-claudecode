@@ -6,6 +6,7 @@
  */
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../config/models.js';
 import { codexModelListed, type CodexModelDiscovery } from '../lib/codex-model-discovery.js';
 import { readCodexAccount } from './codex-account-check.js';
 import { getContract, getWorkerEnv, launchSelection, type CliAgentType } from './model-contract.js';
@@ -14,7 +15,8 @@ import { codexWorkerHome, resolveWorkerPermission } from './worker-permissions.j
 import { cliHomeEnv } from './stage-router.js';
 import { workerRoleOf } from './track-record.js';
 import { parseEnvPassthrough, workerReceivesEnvName } from './worker-launch-ack.js';
-import { WORKER_LAUNCH_ENV_NAME_PATTERN } from './types.js';
+import { resolveWorkerTransport } from './worker-transport.js';
+import { WORKER_LAUNCH_ENV_NAME_PATTERN, type WorkerTransport } from './types.js';
 import { AGENT_CLI_UPDATING_LINES, agentCliUpdateRunning } from '../features/agent-cli-updates/install.js';
 import { collectEvidence, type SettingsSource } from '../policy/evidence.js';
 import { readProjectRequirements } from '../../scripts/lib/project-requirements.mjs';
@@ -34,6 +36,9 @@ export interface PreflightInputWorker {
   agentType: CliAgentType;
   permissionRole?: CanonicalTeamRole;
   cliHome?: CliHome;
+  /** The model and effort the worker's assignment asks for, before the transport decides what reaches its CLI. */
+  model?: string;
+  reasoningEffort?: string;
 }
 
 export interface PreflightInput {
@@ -63,6 +68,8 @@ export interface PreflightWorker {
   effort: string | null;
   /** 'unknown' when OMC_TEAM_EXECUTION_BACKEND is invalid: the start refuses that, so the check cannot tell what the worker gets. */
   effort_source: 'role' | 'CLAUDE_CODE_EFFORT_LEVEL' | 'unknown' | null;
+  /** The remote host the worker runs on. Absent for a local worker. */
+  host?: string;
 }
 
 /** Warnings from the Codex account. They never block the start. */
@@ -109,19 +116,35 @@ export function preflightEnabled(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_TEAM_PREFLIGHT === '1';
 }
 
+/** The workers of the plan that run on this host. A remote worker is left out: its checks run on its own host. */
 export function preflightInput(plan: TeamStartupPlan): PreflightInput {
+  const remote = remoteHostNames(plan);
   return {
     teamName: plan.sanitizedTeamName,
     cwd: plan.leaderCwd,
     worktrees: plan.workspaceMode === 'worktree',
-    workers: [...plan.startupAssignments].map(([name, assignment]) => ({
-      name,
-      agentType: assignment.agentType,
-      permissionRole: assignment.permissionRole,
-      cliHome: assignment.cliHome,
-    })),
+    workers: [...plan.startupAssignments]
+      .filter(([name]) => !remote.has(name))
+      .map(([name, assignment]) => ({
+        name,
+        agentType: assignment.agentType,
+        permissionRole: assignment.permissionRole,
+        cliHome: assignment.cliHome,
+        model: assignment.model,
+        reasoningEffort: assignment.reasoningEffort,
+      })),
     missingBinaries: plan.missingBinaryReasons,
   };
+}
+
+/** The host of each remote worker of the plan, by worker name. A local worker has no entry. */
+function remoteHostNames(plan: TeamStartupPlan): Map<string, string> {
+  const hosts = new Map<string, string>();
+  plan.workerNames.forEach((worker, index) => {
+    const remote = plan.workerHosts?.[index];
+    if (remote !== undefined) hosts.set(worker, remote.name);
+  });
+  return hosts;
 }
 
 /**
@@ -143,6 +166,7 @@ export function localFindings(input: PreflightInput, host: PreflightHost = {}): 
   const rootBypass = claudeRootBypassFinding(input, env, platform, uid);
   if (rootBypass) findings.push(rootBypass);
   findings.push(...requirementFindings(input, host));
+  findings.push(...acpEffortFindings(input, env));
   if (host.agentCliUpdating ?? agentCliUpdateRunning()) {
     findings.push({
       level: 'warning',
@@ -219,6 +243,54 @@ function skipEntries(env: NodeJS.ProcessEnv): string[] {
     .split(',')
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
+}
+
+/**
+ * The model and effort a worker's launch passes to its CLI, by its transport. An ACP launch names no model for the built-in Codex
+ * default, as acpLaunchModel in model-contract does, and carries the effort only on a model name.
+ */
+function passedByTransport(
+  agentType: CliAgentType,
+  model: string | undefined,
+  effort: string | undefined,
+  transport: WorkerTransport,
+): { model: string | undefined; effort: string | undefined } {
+  if (transport !== 'acp') return { model, effort };
+  const acpModel = agentType === 'codex' && model === BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel ? undefined : model;
+  return { model: acpModel, effort: acpModel === undefined ? undefined : effort };
+}
+
+/**
+ * The transport a worker's launch uses. An invalid OMC_TEAM_ACP throws at the start, which refuses it; a check reports the native
+ * launch and does not throw.
+ */
+function transportOf(agentType: CliAgentType, env: NodeJS.ProcessEnv, cwd: string): WorkerTransport {
+  try {
+    return resolveWorkerTransport(agentType, env, cwd).transport;
+  } catch {
+    return 'native';
+  }
+}
+
+/**
+ * Warnings for the efforts an ACP launch drops: the role asks for an effort the contract passes, but the worker has no model name to
+ * carry it. The worker still starts, on the agent's own model.
+ */
+function acpEffortFindings(input: PreflightInput, env: NodeJS.ProcessEnv): PreflightFinding[] {
+  return input.workers.flatMap((worker): PreflightFinding[] => {
+    if (worker.reasoningEffort === undefined) return [];
+    if (launchSelection(worker.agentType, worker.model, worker.reasoningEffort).effort === null) return [];
+    const transport = transportOf(worker.agentType, env, input.cwd);
+    if (passedByTransport(worker.agentType, worker.model, worker.reasoningEffort, transport).effort !== undefined) return [];
+    return [
+      {
+        level: 'warning',
+        code: 'acp_effort_not_passed',
+        message: `${worker.name}: the ${worker.agentType} ACP launch passes no effort (${worker.reasoningEffort}) without a model name to carry it.`,
+        fix: `Name a model other than the built-in default for this worker, or leave ${worker.agentType} out of OMC_TEAM_ACP to pass the effort.`,
+      },
+    ];
+  });
 }
 
 function applySkips(findings: PreflightFinding[], env: NodeJS.ProcessEnv): PreflightFinding[] {
@@ -425,7 +497,8 @@ interface CodexHomeGroup {
 function codexHomeGroups(input: PreflightInput, env: NodeJS.ProcessEnv, selections: PreflightWorker[]): CodexHomeGroup[] {
   const groups = new Map<string, CodexHomeGroup>();
   for (const selection of selections) {
-    if (selection.agent_type !== 'codex') continue;
+    // A remote worker's account is on its host, so the leader does not ask for it.
+    if (selection.agent_type !== 'codex' || selection.host !== undefined) continue;
     const cliHome = input.workers.find((worker) => worker.name === selection.name)?.cliHome;
     const home = codexWorkerHome(env, cliHome);
     if ('unknown' in home) continue;
@@ -455,6 +528,8 @@ function codexGroupFindings(group: CodexHomeGroup, answer: CodexModelDiscovery):
   const names = group.workers.map((worker) => worker.name).join(', ');
   for (const limit of answer.rateLimits ?? []) {
     if (limit.usedPercent < CODEX_LIMIT_WARN_PERCENT) continue;
+    // A window whose reset time has passed is no longer in force.
+    if (limit.resetsAt !== null && limit.resetsAt * 1000 <= Date.now()) continue;
     const state = limit.usedPercent >= 100 ? 'is used up' : `is ${limit.usedPercent}% used`;
     const reset = limit.resetsAt === null ? '' : ` and resets at ${localStamp(limit.resetsAt)}`;
     findings.push({
@@ -522,11 +597,18 @@ function effortOf(variable: string | undefined | null, roleEffort: string | null
  */
 export function preflightWorkers(config: StartTeamV2Config, plan: TeamStartupPlan, host: PreflightHost = {}): PreflightWorker[] {
   const input = preflightInput(plan);
+  const env = host.env ?? process.env;
+  const remote = remoteHostNames(plan);
   return plan.workerNames.map((worker, index): PreflightWorker => {
     const assignment = plan.startupAssignments.get(worker)!;
-    const selection = launchSelection(assignment.agentType, assignment.model, assignment.reasoningEffort);
+    const workerHost = remote.get(worker);
+    // The leader's transport setting does not reach another host: a remote worker starts natively there.
+    const transport = workerHost === undefined ? transportOf(assignment.agentType, env, input.cwd) : 'native';
+    const passed = passedByTransport(assignment.agentType, assignment.model, assignment.reasoningEffort, transport);
+    const selection = launchSelection(assignment.agentType, passed.model, passed.effort);
+    // A remote worker's effort comes from its role only: the leader's level and Claude settings do not reach its host.
     const variable =
-      assignment.agentType === 'claude'
+      assignment.agentType === 'claude' && workerHost === undefined
         ? effortLevelVariable(input, input.workers.find((entry) => entry.name === worker)!, host)
         : undefined;
     return {
@@ -535,12 +617,14 @@ export function preflightWorkers(config: StartTeamV2Config, plan: TeamStartupPla
       role: workerRoleOf(assignment.role, config.workerRoles?.[index], assignment.agentType),
       model: selection.model,
       ...effortOf(variable, selection.effort),
+      ...(workerHost === undefined ? {} : { host: workerHost }),
     };
   });
 }
 
 function workerLine(worker: PreflightWorker): string {
-  return `  ${worker.name}: ${worker.agent_type} ${worker.role}, model ${worker.model ?? 'default of the CLI'}, effort ${effortText(worker)}`;
+  const where = worker.host === undefined ? '' : ` @${worker.host}`;
+  return `  ${worker.name}: ${worker.agent_type} ${worker.role}${where}, model ${worker.model ?? 'default of the CLI'}, effort ${effortText(worker)}`;
 }
 
 function effortText(worker: PreflightWorker): string {
@@ -557,7 +641,8 @@ function plural(count: number, word: string): string {
 
 /**
  * Header, one line per worker when `workers` is given, then problems and warnings. Without findings the header reads
- * `Team check: N workers, ok`.
+ * `Team check: N workers, ok`. N is the length of `workers` when it is given, because that list holds the remote workers
+ * too, which the local input leaves out. Without it, N is `workerCount`.
  */
 export function formatPreflight(
   workerCount: number,
@@ -565,12 +650,13 @@ export function formatPreflight(
   env: NodeJS.ProcessEnv,
   workers: PreflightWorker[] = [],
 ): string {
+  const total = workers.length > 0 ? workers.length : workerCount;
   const problems = findings.filter((finding) => finding.level === 'problem');
   const warnings = findings.filter((finding) => finding.level === 'warning');
-  const counts = [plural(workerCount, 'worker')];
+  const counts = [plural(total, 'worker')];
   if (problems.length > 0) counts.push(plural(problems.length, 'problem'));
   if (warnings.length > 0) counts.push(plural(warnings.length, 'warning'));
-  const header = findings.length === 0 ? `Team check: ${plural(workerCount, 'worker')}, ok` : `Team check: ${counts.join(', ')}`;
+  const header = findings.length === 0 ? `Team check: ${plural(total, 'worker')}, ok` : `Team check: ${counts.join(', ')}`;
   const lines = [header, ...workers.map(workerLine)];
   for (const finding of [...problems, ...warnings]) {
     lines.push(`${finding.level}: ${finding.message}`, `  fix: ${finding.fix}`);

@@ -440,7 +440,8 @@ describe('killTeamSession safeguards', () => {
   });
 
   it.skipIf(!supportsStrictTmuxFixture)('observes dedicated-window absence when inventory has no matching window', async () => {
-    mocked.listedPanes = '';
+    // Another live pane keeps the inventory non-empty; the leader pane %10 is missing from it.
+    mocked.listedPanes = '%12\n';
     mocked.listedWindows = '@5\t$1\tleader-session\t0\n@6\t$1\tleader-session\t1\n';
     await expect(observeTeamSessionTargetPresence({
       sessionName: 'leader-session:3',

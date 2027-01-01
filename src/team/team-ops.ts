@@ -29,6 +29,7 @@ import { workerWorktreeCommitBlock } from './worker-commit-cadence.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
+import { atomicWriteJson } from './fs-utils.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { loadCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
 import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
@@ -954,9 +955,11 @@ async function completionRefusalFor(
     const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
     let commitError: string | undefined;
     if (blocked === undefined && autoMerge) {
+      // AGENTS.md is never committed, as the commit cadence hook does not commit it: a worker edit to it would carry the overlay
+      // block into the commit. Such an edit stays uncommitted and is reported as a change below.
       commitError = autoCommitWorkerWorktree(
         wtPath,
-        agentsIsOverlay ? ['AGENTS.md', CLAUDE_HOOK_SETTINGS_PATH] : [CLAUDE_HOOK_SETTINGS_PATH],
+        ['AGENTS.md', CLAUDE_HOOK_SETTINGS_PATH],
         COMPLETION_COMMIT_MESSAGE,
       );
     }
@@ -1030,6 +1033,76 @@ export async function teamTransitionTaskStatus(
   });
 }
 
+/** Worker files that name the launch attempt they were written under. */
+const PROVIDER_ATTEMPT_RECORD_FILES = ['provider-session.json', 'provider-failure.json', 'provider-state.json'] as const;
+
+export interface RebindRemoteClaimsResult {
+  /** Ids of the in-progress tasks whose claim moved to the new launch attempt. */
+  tasks: string[];
+  /** Names of the worker's provider records that moved to the new launch attempt. */
+  files: string[];
+}
+
+function isOpenClaimOf(task: TeamTask, workerName: string): boolean {
+  return task.status === 'in_progress' && task.owner === workerName && task.claim?.owner === workerName;
+}
+
+/**
+ * Moves a reattached worker's open claims and provider records to `newAttemptId`. Only the attempts that the worker's
+ * in-progress claims still name, and `previousAttemptId` (the launch attempt the worker had before the reattach), are moved,
+ * so a record of any other attempt stays as it is. Tokens, leases and versions are kept. The provider records are rewritten
+ * first and the claims second: an interrupted call still finds the old attempt in the open claims, so running it again
+ * finishes the work and a finished call changes nothing.
+ */
+export async function teamRebindRemoteClaims(
+  teamName: string,
+  workerName: string,
+  newAttemptId: string,
+  cwd: string,
+  previousAttemptId: string | undefined,
+): Promise<RebindRemoteClaimsResult> {
+  if (newAttemptId.trim() === '') throw new Error('invalid_launch_attempt_id');
+  const openTasks = (await teamListTasks(teamName, cwd)).filter((task) => isOpenClaimOf(task, workerName));
+
+  const previousAttemptIds = new Set<string>();
+  if (previousAttemptId !== undefined && previousAttemptId !== newAttemptId) previousAttemptIds.add(previousAttemptId);
+  for (const task of openTasks) {
+    const attemptId = task.claim?.launch_attempt_id;
+    if (attemptId !== undefined && attemptId !== newAttemptId) previousAttemptIds.add(attemptId);
+  }
+
+  const workerDirPath = absPath(cwd, TeamPaths.workerDir(teamName, workerName));
+  const files: string[] = [];
+  for (const name of PROVIDER_ATTEMPT_RECORD_FILES) {
+    const path = join(workerDirPath, name);
+    const read = await readPersistedJson<unknown>(path);
+    if (read.kind !== 'value' || !isPlainRecord(read.value)) continue;
+    const attemptId = read.value.launch_attempt_id;
+    if (typeof attemptId !== 'string' || !previousAttemptIds.has(attemptId)) continue;
+    atomicWriteJson(path, { ...read.value, launch_attempt_id: newAttemptId });
+    files.push(name);
+  }
+
+  const tasks: string[] = [];
+  for (const task of openTasks) {
+    const lock = await withTaskClaimLock(teamName, task.id, cwd, async () => {
+      const current = await teamReadTask(teamName, task.id, cwd);
+      if (!current || !current.claim || !isOpenClaimOf(current, workerName)) return false;
+      if (current.claim.launch_attempt_id === newAttemptId) return false;
+      const updated: TeamTaskV2 = {
+        ...normalizeTask(current),
+        claim: { ...current.claim, launch_attempt_id: newAttemptId },
+      };
+      await writeAtomic(canonicalTaskFilePath(teamName, task.id, cwd), JSON.stringify(updated, null, 2));
+      return true;
+    });
+    if (!lock.ok) throw new Error(`task_claim_lock_busy:${task.id}`);
+    if (lock.value) tasks.push(task.id);
+  }
+
+  return { tasks, files };
+}
+
 export async function teamReleaseTaskClaim(
   teamName: string,
   taskId: string,
@@ -1089,8 +1162,12 @@ export async function teamRenewTaskClaim(
   claimToken: string,
   workerName: string,
   cwd: string,
+  leaseMs?: number,
 ): Promise<RenewTaskClaimResult> {
-  return renewTaskClaimImpl(taskId, claimToken, workerName, claimExtensionDeps(teamName, cwd));
+  return renewTaskClaimImpl(taskId, claimToken, workerName, {
+    ...claimExtensionDeps(teamName, cwd),
+    ...(leaseMs === undefined ? {} : { leaseMs }),
+  });
 }
 
 /**
@@ -1106,13 +1183,14 @@ export async function teamExtendClaimForQuestion(teamName: string, workerName: s
   }
 }
 
-function recoveryTransitionDeps(teamName: string, cwd: string, launchAttemptId?: string) {
+function recoveryTransitionDeps(teamName: string, cwd: string, launchAttemptId?: string, leaseMs?: number) {
   return {
     teamName, cwd, readTask: teamReadTask,
     readTeamConfig: teamReadConfig as (tn: string, c: string) => Promise<{ workers: Array<{ name: string }> } | null>,
     withTaskClaimLock, normalizeTask, isTerminalTaskStatus: isTerminalTeamTaskStatus,
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c), writeAtomic,
     ...(launchAttemptId ? { launchAttemptId } : {}),
+    ...(leaseMs === undefined ? {} : { leaseMs }),
     readRecoverySidecar: async (tn: string, recoveryId: string, tid: string, c: string): Promise<TaskRecoveryRequeueSidecar | null | 'malformed'> => {
       const path = absPath(c, TeamPaths.taskRecoverySidecar(tn, recoveryId, tid));
       if (!existsSync(path)) return null;
@@ -1140,8 +1218,8 @@ export async function teamReleaseRecoveryReservation(teamName: string, cwd: stri
 }
 
 /** Runtime-owner-only continuation adoption; call before provider launch. */
-export async function teamAdoptRecoveryReservations(teamName: string, cwd: string, taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, launchAttemptId?: string): Promise<TaskRecoveryAdoptionResult[]> {
-  return adoptRecoveryReservationsImpl(taskIds, workerName, proof, recoveryTransitionDeps(teamName, cwd, launchAttemptId));
+export async function teamAdoptRecoveryReservations(teamName: string, cwd: string, taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, launchAttemptId?: string, leaseMs?: number): Promise<TaskRecoveryAdoptionResult[]> {
+  return adoptRecoveryReservationsImpl(taskIds, workerName, proof, recoveryTransitionDeps(teamName, cwd, launchAttemptId, leaseMs));
 }
 
 /** Hands a released worker's in_progress, pending and blocked tasks back to the queue; throws when a task's claim lock cannot be taken. */
@@ -1385,18 +1463,37 @@ async function writeMailbox(teamName: string, workerName: string, mailbox: TeamM
   await writeAtomic(p, JSON.stringify(mailbox, null, 2));
 }
 
+const MESSAGE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Appends one message to the recipient's mailbox. A `messageId` makes the send idempotent: a message that already
+ * has that id with the same sender, recipient, body and kind is returned without a second append or event, and any
+ * other message with that id is refused as `message_id_conflict`.
+ */
 export async function teamSendMessage(
   teamName: string,
   fromWorker: string,
   toWorker: string,
   body: string,
   cwd: string,
-  options: { kind?: TeamMessageKind } = {},
+  options: { kind?: TeamMessageKind; messageId?: string } = {},
 ): Promise<TeamMailboxMessage> {
+  if (options.messageId !== undefined && !MESSAGE_ID_PATTERN.test(options.messageId)) {
+    throw new Error('invalid_message_id');
+  }
   return withMailboxLock(teamName, toWorker, cwd, async () => {
     const mailbox = await readMailbox(teamName, toWorker, cwd, { failClosed: true });
+    if (options.messageId !== undefined) {
+      const existing = mailbox.messages.find((entry) => entry.message_id === options.messageId);
+      if (existing) {
+        if (existing.from_worker !== fromWorker || existing.to_worker !== toWorker || existing.body !== body || existing.kind !== options.kind) {
+          throw new Error('message_id_conflict');
+        }
+        return existing;
+      }
+    }
     const message: TeamMailboxMessage = {
-      message_id: randomUUID(),
+      message_id: options.messageId ?? randomUUID(),
       from_worker: fromWorker,
       to_worker: toWorker,
       body,

@@ -4,6 +4,7 @@ import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import {
   installTask,
+  queryTaskXml,
   renderTaskEnv,
   renderTaskXml,
   type Schtasks,
@@ -20,6 +21,8 @@ import {
 
 const MARKED_TASK = '<Task><RegistrationInfo><Description>Installed by omc service</Description></RegistrationInfo></Task>';
 const FOREIGN_TASK = '<Task><RegistrationInfo><Description>Made by hand</Description></RegistrationInfo></Task>';
+/** The error of execFileSync when schtasks runs past its time limit. */
+const TIMEOUT = Object.assign(new Error('spawnSync schtasks ETIMEDOUT'), { code: 'ETIMEDOUT' });
 
 /** The three forms schtasks output can take. */
 const OUTPUT_FORMS: Record<string, (text: string) => Buffer> = {
@@ -36,14 +39,30 @@ interface FakeTasks {
   schtasks: Schtasks;
 }
 
-/** A schtasks stand-in: /Query answers with queryOutput (or fails when it is null); /End fails, as for a task not running. */
-function fakeTasks(queryOutput: Buffer | null): FakeTasks {
+interface FakeFailures {
+  /** Makes /Query /TN ... /XML fail with this error. */
+  query?: Error;
+  /** Makes the task list query (/Query /FO CSV /NH) fail with this error. */
+  list?: Error;
+}
+
+/**
+ * A schtasks stand-in. /Query /XML answers with queryOutput and fails as for a missing task when it is null; the task list
+ * names the task only when queryOutput is set. /End fails, as for a task not running.
+ */
+function fakeTasks(queryOutput: Buffer | null, failures: FakeFailures = {}): FakeTasks {
   const fake: FakeTasks = { calls: [], created: [], schtasks: () => Buffer.alloc(0) };
   fake.schtasks = (args) => {
     fake.calls.push([...args]);
-    if (args[0] === '/Query') {
+    if (args[0] === '/Query' && args.includes('/XML')) {
+      if (failures.query !== undefined) throw failures.query;
       if (queryOutput === null) throw new Error('ERROR: The system cannot find the file specified.');
       return queryOutput;
+    }
+    if (args[0] === '/Query') {
+      if (failures.list !== undefined) throw failures.list;
+      const listed = queryOutput === null ? '' : '"\\OMC\\wait","N/A","Ready"\r\n';
+      return Buffer.from(`"\\Microsoft\\Windows\\Defrag\\ScheduledDefrag","N/A","Ready"\r\n${listed}`, 'utf8');
     }
     if (args[0] === '/End') throw new Error('ERROR: The task is not running.');
     if (args[0] === '/Create') fake.created.push(readFileSync(args[args.indexOf('/XML') + 1]));
@@ -243,6 +262,17 @@ describe('installTask', () => {
     expect(fake.calls.map((call) => call[0])).toEqual(['/Query']);
     expect(existsSync(join(dir, 'wait.env.json'))).toBe(false);
   });
+
+  it('stops when the query of an existing task times out, and changes nothing', () => {
+    const fake = fakeTasks(Buffer.from(MARKED_TASK), { query: TIMEOUT });
+
+    expect(() =>
+      installTask({ name: 'wait', dir, node: 'node.exe', launcher: 'launch.mjs', args: [], env: {} }, fake.schtasks),
+    ).toThrow('ETIMEDOUT');
+
+    expect(fake.calls.filter((call) => call[0] === '/Create' || call[0] === '/End')).toEqual([]);
+    expect(existsSync(join(dir, 'wait.env.json'))).toBe(false);
+  });
 });
 
 describe('uninstallTask', () => {
@@ -270,6 +300,38 @@ describe('uninstallTask', () => {
     expect(uninstallTask('wait', dir, fake.schtasks)).toBe('absent');
 
     expect(fake.calls.filter((call) => call[0] === '/Delete')).toEqual([]);
+  });
+
+  it('keeps the task and its environment file when the query times out', () => {
+    const fake = fakeTasks(Buffer.from(MARKED_TASK), { query: TIMEOUT });
+    writeFileSync(join(dir, 'wait.env.json'), '{}');
+
+    expect(() => uninstallTask('wait', dir, fake.schtasks)).toThrow('ETIMEDOUT');
+
+    expect(fake.calls.filter((call) => call[0] === '/Delete')).toEqual([]);
+    expect(existsSync(join(dir, 'wait.env.json'))).toBe(true);
+  });
+});
+
+describe('queryTaskXml', () => {
+  it('returns null when the task list does not name the task', () => {
+    expect(queryTaskXml('wait', fakeTasks(null).schtasks)).toBeNull();
+  });
+
+  it('returns null for a failed query when the task list does not name the task', () => {
+    expect(queryTaskXml('wait', fakeTasks(null, { query: TIMEOUT }).schtasks)).toBeNull();
+  });
+
+  it('passes on a failed query when the task list names the task', () => {
+    const fake = fakeTasks(Buffer.from(MARKED_TASK), { query: TIMEOUT });
+
+    expect(() => queryTaskXml('wait', fake.schtasks)).toThrow('ETIMEDOUT');
+  });
+
+  it('passes on the failure of the task list when the query failed too', () => {
+    const fake = fakeTasks(null, { query: TIMEOUT, list: new Error('ERROR: Access is denied.') });
+
+    expect(() => queryTaskXml('wait', fake.schtasks)).toThrow('Access is denied');
   });
 });
 
