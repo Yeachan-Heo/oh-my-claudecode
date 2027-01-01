@@ -751,6 +751,13 @@ describe('SessionEnd durable worker', () => {
     }
   });
 
+  it('forwards OMC_RECOVER into the worker environment, an empty value included', () => {
+    for (const value of ['1', '']) {
+      vi.stubEnv('OMC_RECOVER', value);
+      expect(workerEnvironment()).toHaveProperty('OMC_RECOVER', value);
+    }
+  });
+
   it('keeps the metrics the session end recorded when the foreground cleanup runs again', async () => {
     const directory = project();
     const sessionId = 'metrics-second-run';

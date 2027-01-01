@@ -1533,9 +1533,9 @@ const settings: SettingEntry[] = [
     name: 'OMC_KEEP_TEAMS_AFTER_RESTART',
     feature: 'team-runtime',
     title: 'Keep teams after a restart',
-    summary: 'Off by default. Set to 1: old-session cleanup keeps its team after a restart and on Linux systemd shutdown.',
+    summary: 'Set to 1: old-session cleanup keeps its team after a restart and on Linux systemd shutdown.',
     switch: { kind: 'env', env: 'OMC_KEEP_TEAMS_AFTER_RESTART', on: '1', off: '0' },
-    whenUnset: { state: 'off' },
+    whenUnset: { state: 'depends', note: 'Off unless OMC_RECOVER=1, which keeps the team when this is unset or empty, so omc recover can resume it.' },
     effects: [],
   },
   {
