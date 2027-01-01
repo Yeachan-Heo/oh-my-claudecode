@@ -836,17 +836,44 @@ describe('deriveWorkerAttention: provider state', () => {
     expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
   });
 
-  it('waiting row: one turn keeps one key, though its record is rewritten', () => {
+  it('waiting row: a choice dialog keeps one key per turn, though its record is rewritten', () => {
     const first = snapshotOf(
-      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', turn_id: 'turn-7', updated_at: minutesAgo(3) }) })],
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', reason: 'choice_dialog', turn_id: 'turn-7', updated_at: minutesAgo(3) }) })],
       [],
     );
     const later = snapshotOf(
-      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', turn_id: 'turn-7', updated_at: minutesAgo(1) }) })],
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', reason: 'choice_dialog', turn_id: 'turn-7', updated_at: minutesAgo(1) }) })],
       [],
     );
     expect(deriveWorkerAttention(first, { now: NOW }).map((entry) => entry.key)).toEqual(['waiting:worker-1:turn-7']);
     expect(deriveWorkerAttention(later, { now: NOW }).map((entry) => entry.key)).toEqual(['waiting:worker-1:turn-7']);
+  });
+
+  it('waiting row: a second question in the same turn gets its own key', () => {
+    const question = (updatedMinutes: number) =>
+      snapshotOf(
+        [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', reason: 'permission', turn_id: 'turn-7', updated_at: minutesAgo(updatedMinutes) }) })],
+        [],
+      );
+    expect(deriveWorkerAttention(question(3), { now: NOW }).map((entry) => entry.key)).toEqual([`waiting:worker-1:${minutesAgo(3)}`]);
+    expect(deriveWorkerAttention(question(2), { now: NOW }).map((entry) => entry.key)).toEqual([`waiting:worker-1:${minutesAgo(2)}`]);
+  });
+
+  it('waiting row: a waiting record older than the threshold stays when silenceMs is 0', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', reason: 'permission', updated_at: minutesAgo(31) }) })],
+      [],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW, silenceMs: 0 }).map((entry) => entry.kind)).toEqual(['waiting']);
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual([]);
+  });
+
+  it('waiting row: a choice dialog never ages out', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', reason: 'choice_dialog', updated_at: minutesAgo(90) }) })],
+      [],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
   });
 
   it('waiting row: a waiting record older than 30 minutes no longer hides the worker other attention', () => {
@@ -979,6 +1006,54 @@ describe('deriveWorkerAttention: remote link', () => {
     ]);
   });
 
+  it('names the held branch first in the reason of an ended link that has stayed ended for ten minutes, under the same key', () => {
+    const error = 'The leader\'s copy of the worker does not have omc-remote/w1 checked out';
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(40), remoteLink: { ...link('ended', minutesAgo(10)), held: error } })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'remote_disconnected',
+        reason: `the leader's worker branch does not take the worker's commits: ${error}; the remote link to build ended 10m ago and the worker still has open tasks; its agent on the host may still be working`,
+        since: minutesAgo(10),
+        task_ids: ['1'],
+        key: 'remote_disconnected:worker-1',
+      },
+    ]);
+  });
+
+  it('keeps the held branch of an ended link inside the reason that formatWorkerAttention prints', () => {
+    const error = `The leader's copy ${'of the worker '.repeat(30)}does not have omc-remote/w1 checked out`;
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(40), remoteLink: { ...link('ended', minutesAgo(10)), held: error } })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    const [entry] = deriveWorkerAttention(snapshot, { now: NOW });
+    expect(formatWorkerAttention(entry, NOW)).toContain(
+      `reason="the leader's worker branch does not take the worker's commits: ${error.slice(0, 200)}`,
+    );
+  });
+
+  it('gives one remote_work_held entry for a connected link with a held error, and its reason is that error', () => {
+    const error = 'The leader\'s copy of the worker does not have omc-remote/w1 checked out';
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(5), remoteLink: { ...link('connected', minutesAgo(5)), held: error } })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'remote_work_held',
+        reason: error,
+        since: minutesAgo(5),
+        task_ids: ['1'],
+        key: `remote_work_held:worker-1:${error}`,
+      },
+    ]);
+  });
+
   it('gives no entry for an ended link before it has been ended for ten minutes, even with a screen still for forty minutes', () => {
     const snapshot = snapshotOf(
       [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(40), remoteLink: link('ended', minutesAgo(9)) })],
@@ -993,6 +1068,73 @@ describe('deriveWorkerAttention: remote link', () => {
       [task('1', 'completed', { owner: 'worker-1' })],
     );
     expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('gives one remote_work_held entry for an ended link with a held error and an open task', () => {
+    const error = 'The leader\'s copy of the worker does not have omc-remote/w1 checked out';
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(5), remoteLink: { ...link('ended', minutesAgo(5)), held: error } })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'remote_work_held',
+        reason: error,
+        since: minutesAgo(5),
+        task_ids: ['1'],
+        key: `remote_work_held:worker-1:${error}`,
+      },
+    ]);
+  });
+
+  it('gives no remote_work_held entry for an ended link with a held error and no open task', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(5), remoteLink: { ...link('ended', minutesAgo(5)), held: 'held' } })],
+      [task('1', 'completed', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('a dead worker with an ended link and a held error gives the dead entry', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-1',
+          liveness: 'dead',
+          providerLiveness: 'dead',
+          assignedTasks: ['1'],
+          unchangedSince: minutesAgo(5),
+          remoteLink: { ...link('ended', minutesAgo(5)), held: 'held' },
+        }),
+      ],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['dead']);
+  });
+
+  it('gives no remote_work_held entry once the held error is cleared', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(5), remoteLink: link('connected', minutesAgo(5)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('gives no remote_work_held entry for a host error on a connected link, and the silence check still runs', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(40), remoteLink: { ...link('connected', minutesAgo(40)), last_error: 'the nudge did not reach the agent session' } })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['silent']);
+  });
+
+  it('a reconnecting link with a last error gives remote_disconnected, not remote_work_held', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], remoteLink: { ...link('reconnecting', minutesAgo(10)), last_error: 'ssh exited 255' } })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['remote_disconnected']);
   });
 
   it('the silence clock starts when a connected link came back, not at the last screen change', () => {

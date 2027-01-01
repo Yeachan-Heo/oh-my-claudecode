@@ -5,9 +5,11 @@ import { readFileSync, realpathSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { LAUNCH_ENV_NAMES } from '../model-contract.js';
-import { remoteSpecPath } from '../remote-launch.js';
-import { writeRemoteLink } from '../remote-link.js';
-import { TeamPaths, absPath } from '../state-paths.js';
+import { buildRemoteLaunchDescriptor, remoteSpecPath, type RemoteFinalizeResult } from '../remote-launch.js';
+import { readRemoteLink, writeRemoteLink } from '../remote-link.js';
+import { TeamPaths, absPath, canonicalTeamStateRoot, teamWorkspaceHash } from '../state-paths.js';
+import { disposeTeamInstanceUnderLock } from '../team-instance.js';
+import type { TeamInstanceBinding, TeamInstanceCleanupResult, WorkerInfo } from '../types.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 // A remote worker of a team start: its panel is launched in a pane like a local worker's, and the leader prepares the host copy.
@@ -30,7 +32,7 @@ const mocks = vi.hoisted(() => ({
   prepareRemoteWorker: vi.fn(),
   deliverStartupInbox: vi.fn(async () => ({ ok: true, reason: 'sent' })),
   retryStartupInboxSubmit: vi.fn(),
-  finalizeRemoteWorker: vi.fn(async () => undefined),
+  finalizeRemoteWorker: vi.fn(async (): Promise<RemoteFinalizeResult> => ({ outcome: 'removed', warnings: [] })),
 }));
 
 const launchMocks = vi.hoisted(() => ({
@@ -101,6 +103,11 @@ vi.mock('../remote-launch.js', async (importOriginal) => ({
   finalizeRemoteWorker: mocks.finalizeRemoteWorker,
 }));
 
+vi.mock('../team-instance.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../team-instance.js')>();
+  return { ...actual, disposeTeamInstanceUnderLock: vi.fn(actual.disposeTeamInstanceUnderLock) };
+});
+
 const TEAM = 'remote-team-start';
 const WORKER = 'worker-1';
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678';
@@ -132,12 +139,13 @@ function readJson(text: string): { workers: Array<Record<string, unknown>> } {
   return JSON.parse(text) as { workers: Array<Record<string, unknown>> };
 }
 
-// `started` is the host's report that the agent got past its startup screens; `lastError` is the reason the host gave when it ended.
+// `started` is the host's report that the agent got past its startup screens; `lastError` is the reason the host gave when it ended;
+// `runExit` is the exit reason the bridge writes when a run ends: an empty string when the host gave none, and absent until a run ends.
 async function publishLink(
   cwd: string,
   attemptId: string,
   state: 'connected' | 'reconnecting' | 'ended',
-  options: { started?: boolean; lastError?: string } = {},
+  options: { started?: boolean; lastError?: string; runExit?: string } = {},
 ): Promise<void> {
   await mkdir(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), { recursive: true });
   await writeRemoteLink(TEAM, WORKER, cwd, {
@@ -148,6 +156,7 @@ async function publishLink(
     fetched_head: null,
     last_error: options.lastError ?? null,
     ...(options.started ? { started: true as const } : {}),
+    ...(options.runExit !== undefined ? { run_exit: options.runExit } : {}),
   });
 }
 
@@ -163,9 +172,36 @@ async function publishStatus(cwd: string, attemptId: string): Promise<void> {
   }));
 }
 
+// A remote launch runs the OMC CLI beside the runtime CLI that OMC_RUNTIME_CLI_PATH names. The bridge is built outside the tests, so the
+// test names an empty runtime CLI in a temporary folder and returns the folder for its caller to remove.
+async function stubRuntimeCli(): Promise<string> {
+  const dir = realpathSync.native(await mkdtemp(join(tmpdir(), 'remote-team-start-cli-')));
+  writeFileSync(join(dir, 'cli.cjs'), '');
+  writeFileSync(join(dir, 'runtime-cli.cjs'), '');
+  vi.stubEnv('OMC_RUNTIME_CLI_PATH', join(dir, 'runtime-cli.cjs'));
+  return dir;
+}
+
+async function linkStarted(cwd: string): Promise<boolean> {
+  return (await readRemoteLink(TEAM, WORKER, cwd))?.started === true;
+}
+
+// Timers that publish the link or the status later. They are cleared after each test, so a test that fails early cannot write into a
+// folder that is already removed.
+const pendingTimers: Array<ReturnType<typeof setTimeout>> = [];
+
+function publishLater(delayMs: number, publish: () => Promise<void>): void {
+  pendingTimers.push(setTimeout(() => void publish(), delayMs));
+}
+
+function clearPendingTimers(): void {
+  for (const timer of pendingTimers.splice(0)) clearTimeout(timer);
+}
+
 describe('team start with a remote worker', () => {
   let cwd = '';
   let home = '';
+  let runtimeCliDir = '';
   let restoreConsole: (() => void) | undefined;
 
   beforeEach(async () => {
@@ -177,6 +213,7 @@ describe('team start with a remote worker', () => {
     vi.stubEnv('OMC_HOME', home);
     vi.stubEnv('OMC_STATE_DIR', undefined);
     for (const name of LAUNCH_ENV_NAMES) vi.stubEnv(name, undefined);
+    runtimeCliDir = await stubRuntimeCli();
     writeFileSync(join(home, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com', root: '/srv/app' }]));
     vi.resetModules();
     mocks.createTeamSession.mockResolvedValue({
@@ -264,9 +301,11 @@ describe('team start with a remote worker', () => {
 
   afterEach(async () => {
     restoreConsole?.();
+    clearPendingTimers();
     vi.unstubAllEnvs();
     if (cwd) removeWithPushGuards(cwd);
     if (home) await rm(home, { recursive: true, force: true });
+    if (runtimeCliDir) await rm(runtimeCliDir, { recursive: true, force: true });
   });
 
   // The dispatch of a remote worker runs its notify, which is where the link is waited for and the startup evidence is read.
@@ -278,6 +317,8 @@ describe('team start with a remote worker', () => {
   }
 
   it('starts a prompt-mode remote worker with the host state root in its remote.json, and records the remote worker', async () => {
+    const xdgConfigHome = join(home, 'xdg-config');
+    vi.stubEnv('XDG_CONFIG_HOME', xdgConfigHome);
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     restoreConsole = () => errorLog.mockRestore();
     dispatchRunsNotify();
@@ -319,9 +360,11 @@ describe('team start with a remote worker', () => {
     expect(String(spec.initial_prompt)).not.toContain(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)));
 
     // The panel runs the remote attach of this spec, not the agent.
-    const panel = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as { launchBinary: string; launchArgs: string[] };
+    const panel = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as { launchBinary: string; launchArgs: string[]; envVars: Record<string, string> };
     expect(panel.launchBinary).toBe(process.execPath);
     expect(panel.launchArgs.slice(1)).toEqual(['team', 'remote-attach', '--spec', remoteSpecPath(cwd, TEAM, WORKER)]);
+    // The panel starts under the leader's config roots, so it reads the same ssh-hosts.json.
+    expect(panel.envVars).toMatchObject({ OMC_HOME: home, XDG_CONFIG_HOME: xdgConfigHome });
 
     const config = readJson(await readFile(absPath(cwd, TeamPaths.config(TEAM)), 'utf8'));
     const worker = config.workers[0];
@@ -338,12 +381,23 @@ describe('team start with a remote worker', () => {
   });
 
   it('waits for a slow host start instead of reporting the startup evidence missing', async () => {
-    dispatchRunsNotify();
+    // The notify of the dispatch runs only after the host reported the start: the link shows it started when notify begins and when it returns.
+    const startedAtNotify: boolean[] = [];
+    mocks.queueInboxInstruction.mockImplementation(async (params: {
+      notify: (target: unknown, message: string) => Promise<unknown>;
+      triggerMessage: string;
+    }) => {
+      startedAtNotify.push(await linkStarted(cwd));
+      const result = await params.notify({}, params.triggerMessage);
+      startedAtNotify.push(await linkStarted(cwd));
+      return result;
+    });
     // The link comes up and the host reports the start 1.2 s after the panel starts. The start waits for both and succeeds.
     panelStarted = async (attemptId) => {
-      setTimeout(() => {
-        void publishLink(cwd, attemptId, 'connected', { started: true }).then(() => publishStatus(cwd, attemptId));
-      }, 1_200);
+      publishLater(1_200, async () => {
+        await publishLink(cwd, attemptId, 'connected', { started: true });
+        await publishStatus(cwd, attemptId);
+      });
     };
     const { startTeamV2 } = await import('../runtime-v2.js');
 
@@ -358,11 +412,17 @@ describe('team start with a remote worker', () => {
     });
 
     expect(runtime.startupFailures ?? []).toEqual([]);
+    expect(startedAtNotify).toEqual([true, true]);
     const config = readJson(await readFile(absPath(cwd, TeamPaths.config(TEAM)), 'utf8'));
     expect(config.workers[0]).toMatchObject({ remote: { host: 'build' } });
   });
 
   it('keeps a team without remote workers as it was: an empty probe list, no host copy, and a local panel', async () => {
+    // The local dispatch runs its notify: the instruction is sent to the pane, and the status the worker writes settles the start.
+    dispatchRunsNotify();
+    panelStarted = async (attemptId) => {
+      await publishStatus(cwd, attemptId);
+    };
     const { startTeamV2 } = await import('../runtime-v2.js');
 
     const runtime = await startTeamV2({
@@ -377,6 +437,7 @@ describe('team start with a remote worker', () => {
     expect(runtime.startupFailures ?? []).toEqual([]);
     expect(mocks.probeRemoteWorkers).toHaveBeenCalledWith(cwd, []);
     expect(mocks.prepareRemoteWorker).not.toHaveBeenCalled();
+    expect(mocks.deliverStartupInbox).toHaveBeenCalledTimes(1);
     const launch = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as { launchArgs: string[] };
     expect(launch.launchArgs).not.toContain('remote-attach');
     const config = readJson(await readFile(absPath(cwd, TeamPaths.config(TEAM)), 'utf8'));
@@ -464,6 +525,155 @@ describe('team start with a remote worker', () => {
     ]);
     expect(mocks.finalizeRemoteWorker).toHaveBeenCalledTimes(1);
   });
+
+  it('prints the warnings and where unsaved work was kept when a failed start finishes its host copy', async () => {
+    mocks.finalizeRemoteWorker.mockResolvedValueOnce({
+      outcome: 'kept',
+      reason: 'dirty',
+      path: '/srv/kept/worker-1',
+      warnings: ['the host kept the copy of an unfinished task'],
+    });
+    panelStarted = async (attemptId) => {
+      await publishLink(cwd, attemptId, 'ended', { lastError: 'claude_directory_consent_required' });
+    };
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+
+      const runtime = await startTeamV2({
+        teamName: TEAM,
+        workerCount: 1,
+        agentTypes: ['claude'],
+        workerHosts: [{ name: 'build' }],
+        tasks: TASKS,
+        cwd,
+        pluginConfig: {},
+      });
+
+      expect(runtime.startupFailures).toEqual([expect.objectContaining({ worker: WORKER })]);
+      const written = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+      expect(written).toContain('[team/runtime-v2] the host kept the copy of an unfinished task\n');
+      expect(written).toContain('Unsaved work was kept on build: /srv/kept/worker-1 (dirty: the copy has uncommitted changes)\n');
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it("does not send the leader's default model to the host", async () => {
+    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '1');
+    vi.stubEnv('ANTHROPIC_MODEL', 'leader-model');
+    dispatchRunsNotify();
+    panelStarted = async (attemptId) => {
+      await publishLink(cwd, attemptId, 'connected', { started: true });
+      await publishStatus(cwd, attemptId);
+    };
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    const runtime = await startTeamV2({
+      teamName: TEAM,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      workerHosts: [{ name: 'build' }],
+      tasks: [{ subject: 'Task', description: 'Do it', role: 'executor' }],
+      cwd,
+      pluginConfig: {},
+    });
+
+    expect(runtime.startupFailures ?? []).toEqual([]);
+    const [, targets] = mocks.probeRemoteWorkers.mock.calls[0] as [string, Array<Record<string, unknown>>];
+    expect(targets).toMatchObject([{ worker: WORKER, agent: 'claude', model: null }]);
+    expect(mocks.prepareRemoteWorker.mock.calls[0]?.[2]).toMatchObject({ agent: 'claude', model: null });
+  });
+});
+
+function cleanedInstance(instance: TeamInstanceBinding): TeamInstanceCleanupResult {
+  return {
+    outcome: 'cleaned',
+    binding: instance,
+    receipt: {
+      schema_version: 1,
+      kind: 'team-instance-cleanup',
+      instance_id: instance.instance_id,
+      team_name: instance.team_name,
+      cwd: instance.cwd,
+      workspace_hash: instance.workspace_hash,
+      state_root: instance.state_root,
+      detached_root: join(instance.cwd, 'detached'),
+      receipt_path: join(instance.cwd, 'receipt.json'),
+      phase: 'completed',
+      authorization: { protocol: 'caller-owned-final-state-v1', providers: 'disposed', panes: 'disposed', worktrees: 'disposed' },
+      created_at: '2027-01-01T00:00:00.000Z',
+      updated_at: '2027-01-01T00:00:00.000Z',
+    },
+  };
+}
+
+describe('rollbackStartedNativeWorktreeStartup with a kept remote copy', () => {
+  // The folders are removed in afterEach, so a failed removal is reported after the test's own assertions and does not replace them.
+  let runtimeCli = '';
+  let cwd = '';
+
+  afterEach(async () => {
+    if (cwd) removeWithPushGuards(cwd);
+    if (runtimeCli) await rm(runtimeCli, { recursive: true, force: true });
+  });
+
+  it('writes the host warnings and the kept path, and completes the rollback', async () => {
+    vi.clearAllMocks();
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      runtimeCli = await stubRuntimeCli();
+      cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'remote-start-rollback-')));
+      initLeaderRepo(cwd, 'main');
+      const instance: TeamInstanceBinding = {
+        instance_id: '44444444-4444-4444-8444-444444444444',
+        team_name: TEAM,
+        cwd,
+        workspace_hash: teamWorkspaceHash(cwd, TEAM),
+        state_root: canonicalTeamStateRoot(cwd, TEAM),
+      };
+      const worker: WorkerInfo = {
+        name: WORKER,
+        index: 1,
+        role: 'executor',
+        assigned_tasks: [],
+        worker_cli: 'claude',
+        worktree_path: join(cwd, 'wt'),
+        worktree_branch: `omc-team/${TEAM}/${WORKER}`,
+        remote: { host: 'build', workspace: '/srv/app', worker_id: 'worker-id' },
+        launch_descriptor: buildRemoteLaunchDescriptor('claude', null, remoteSpecPath(cwd, TEAM, WORKER)),
+      };
+      mocks.finalizeRemoteWorker.mockResolvedValueOnce({
+        outcome: 'kept',
+        reason: 'dirty',
+        path: '/srv/kept/worker-1',
+        warnings: ['the host kept the copy of an unfinished task'],
+      });
+      vi.mocked(disposeTeamInstanceUnderLock).mockResolvedValueOnce(cleanedInstance(instance));
+      const { rollbackStartedNativeWorktreeStartup } = await import('../runtime-v2.js');
+
+      await expect(rollbackStartedNativeWorktreeStartup({
+        teamName: TEAM,
+        cwd,
+        cause: new Error('start_failed'),
+        sessionName: `${TEAM}:0`,
+        leaderPaneId: null,
+        workerPaneIds: [],
+        sessionMode: 'split-pane',
+        startedContainers: [{ workerName: WORKER, descriptor: worker.launch_descriptor!, worker }],
+        instance,
+      })).resolves.toBeUndefined();
+
+      const written = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+      expect(written).toContain('[team/runtime-v2] the host kept the copy of an unfinished task\n');
+      expect(written).toContain('Unsaved work was kept on build: /srv/kept/worker-1 (dirty: the copy has uncommitted changes)\n');
+      expect(mocks.finalizeRemoteWorker).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(disposeTeamInstanceUnderLock)).toHaveBeenCalledTimes(1);
+    } finally {
+      stderr.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe('waitForRemoteStart', () => {
@@ -475,6 +685,7 @@ describe('waitForRemoteStart', () => {
   });
 
   afterEach(async () => {
+    clearPendingTimers();
     if (cwd) removeWithPushGuards(cwd);
   });
 
@@ -496,12 +707,25 @@ describe('waitForRemoteStart', () => {
     await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', { linkMs: 1_000, startMs: 0 })).resolves.toEqual({ outcome: 'timeout' });
   });
 
-  it('waits for the link within linkMs, and then for the start within startMs', async () => {
+  it('gives the start its own limit: a start 1.5 s after the link connected is not cut off at linkMs', async () => {
+    // The link is up before the call, so linkMs (100 ms) is never waited for. startMs runs from the connection: 5 s leaves 3.5 s of slack
+    // above the 1.5 s start, which a slow machine needs. A limit shared by both would give up at the second poll, 500 ms in, before the report.
+    await publishLink(cwd, 'attempt-a', 'connected');
     const { waitForRemoteStart } = await import('../runtime-v2.js');
-    setTimeout(() => void publishLink(cwd, 'attempt-a', 'connected'), 100);
-    setTimeout(() => void publishLink(cwd, 'attempt-a', 'connected', { started: true }), 300);
+    // The timer starts after the import, so a cold import cannot let the report arrive before the call.
+    publishLater(1_500, () => publishLink(cwd, 'attempt-a', 'connected', { started: true }));
 
-    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', { linkMs: 1_000, startMs: 1_000 })).resolves.toEqual({ outcome: 'started' });
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', { linkMs: 100, startMs: 5_000 })).resolves.toEqual({ outcome: 'started' });
+  });
+
+  it('counts the start limit from the connection, not from the call', async () => {
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
+    // The link connects 3 s into the call and the host reports the start at 7 s. startMs (6 s) runs from the connection, so the start
+    // is in time. Counted from the call, it would end at 6 s and miss the report.
+    publishLater(3_000, () => publishLink(cwd, 'attempt-a', 'connected'));
+    publishLater(7_000, () => publishLink(cwd, 'attempt-a', 'connected', { started: true }));
+
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', { linkMs: 20_000, startMs: 6_000 })).resolves.toEqual({ outcome: 'started' });
   });
 
   it('does not take a link of another attempt for this start, and gives up at its limit', async () => {
@@ -527,6 +751,30 @@ describe('waitForRemoteStart', () => {
     const { waitForRemoteStart } = await import('../runtime-v2.js');
 
     await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', quick)).resolves.toEqual({ outcome: 'ended', reason: null });
+  });
+
+  it('resolves started when the agent started and the run ended, also when the link refused a verdict', async () => {
+    await publishLink(cwd, 'attempt-a', 'ended', { started: true, lastError: 'verdict refused: the branch moved on', runExit: 'completed' });
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
+
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', quick)).resolves.toEqual({ outcome: 'started' });
+  });
+
+  it('resolves started when the agent started and the run ended with an empty run_exit, the host having given no reason', async () => {
+    await publishLink(cwd, 'attempt-a', 'ended', { started: true, runExit: '' });
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
+
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', quick)).resolves.toEqual({ outcome: 'started' });
+  });
+
+  it('resolves ended with the host reason when the agent started but the run left no run_exit', async () => {
+    await publishLink(cwd, 'attempt-a', 'ended', { started: true, lastError: 'claude_directory_consent_required' });
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
+
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', quick)).resolves.toEqual({
+      outcome: 'ended',
+      reason: 'claude_directory_consent_required',
+    });
   });
 
   it('keeps a started agent started while its link reconnects', async () => {
@@ -577,12 +825,21 @@ describe('startup reasons of a remote start', () => {
   });
 
   it('reports an ack timeout when the link is reconnecting at the evidence check', async () => {
-    await publishLink(cwd, 'attempt-a', 'reconnecting', { started: true });
+    await publishLink(cwd, 'attempt-a', 'reconnecting');
     const { remoteEvidenceFailureReason } = await import('../runtime-v2.js');
     const fallback = vi.fn(async () => 'worker_startup_evidence_missing');
 
     await expect(remoteEvidenceFailureReason(TEAM, WORKER, cwd, 'attempt-a', fallback)).resolves.toBe('startup_ack_timeout');
     expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it('keeps the evidence reason for a started agent whose link is reconnecting', async () => {
+    await publishLink(cwd, 'attempt-a', 'reconnecting', { started: true });
+    const { remoteEvidenceFailureReason } = await import('../runtime-v2.js');
+    const fallback = vi.fn(async () => 'worker_startup_evidence_missing');
+
+    await expect(remoteEvidenceFailureReason(TEAM, WORKER, cwd, 'attempt-a', fallback)).resolves.toBe('worker_startup_evidence_missing');
+    expect(fallback).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the evidence reason for a started agent whose link gave no reason', async () => {

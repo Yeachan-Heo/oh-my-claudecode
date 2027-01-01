@@ -38,6 +38,14 @@ const DESCRIPTOR: WorkerLaunchDescriptor = {
   binary: 'claude',
   args: ['--model', 'sonnet'],
 };
+const ACP_DESCRIPTOR: WorkerLaunchDescriptor = {
+  schema_version: 1,
+  provider: 'codex',
+  model: null,
+  binary: 'node',
+  args: ['--acp-worker'],
+  transport: 'acp',
+};
 
 let cwd: string;
 let previousHome: string | undefined;
@@ -685,5 +693,25 @@ describe('retryTeamTask', () => {
 
   it('tells the user to run recover-worker when a worker is busy with another task', () => {
     expect(teamCommandErrorText('worker_busy', { team: TEAM, worker: WORKER, task: '5' })).toContain('recover-worker');
+  });
+
+  it('says that the reasoning effort cannot change on a retry over ACP, and stops nothing', async () => {
+    await writeFailedTask();
+    await setConfig({
+      workers: [{ name: WORKER, index: 1, role: 'executor', assigned_tasks: ['5'], launch_descriptor: ACP_DESCRIPTOR }],
+    });
+
+    const result = await retry({ reasoningEffort: 'high' });
+    expect(result).toMatchObject({ ok: false, error: 'effort_unsupported', context: { worker: WORKER, provider: 'codex' } });
+    if (result.ok) throw new Error('expected a refusal');
+    expect(teamCommandErrorText(result.error, result.context)).toBe(
+      'reasoning effort cannot be changed on a retry over ACP.',
+    );
+    expect(steps).toEqual([]);
+    expect(readStatus('2')).toBe('failed');
+  });
+
+  it('keeps the provider text for an effort refused without a reason', () => {
+    expect(teamCommandErrorText('effort_unsupported', { provider: 'codex' })).toBe('codex takes no reasoning effort from OMC.');
   });
 });

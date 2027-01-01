@@ -704,6 +704,8 @@ const SYSTEM_ECHO_SIGNATURES = [
 ];
 
 const MAX_STATE_PROMPT_LEN = 500;
+// Must match PASTED_ECHO_PROMPT_SENTINEL in scripts/keyword-detector.mjs.
+const PASTED_ECHO_PROMPT_SENTINEL = '(prompt omitted: pasted system echo)';
 
 function stripSystemEchoes(text) {
   if (typeof text !== 'string' || text.length === 0) return '';
@@ -749,7 +751,7 @@ function sanitizePromptForState(prompt) {
   }
 
   if (looksLikeSystemEcho(trimmed)) {
-    return '(prompt omitted: pasted system echo)';
+    return PASTED_ECHO_PROMPT_SENTINEL;
   }
 
   const base = stripped.length > 0 ? stripped : trimmed;
@@ -1906,6 +1908,32 @@ async function activateState(directory, prompt, stateName, sessionId, options = 
       state.awaiting_confirmation = true;
       state.awaiting_confirmation_set_at = now;
     }
+  } else if (stateName === 'ralplan') {
+    // Ralplan needs active + session_id for stop-hook enforcement
+    state = {
+      active: true,
+      started_at: now,
+      session_id: sessionId || undefined,
+      project_path: directory,
+      awaiting_confirmation: true,
+      awaiting_confirmation_set_at: now,
+      last_checked_at: now
+    };
+  } else if (stateName === 'ultragoal') {
+    // Ultragoal persists a durable goal workflow and requires Claude /goal parity.
+    state = {
+      active: true,
+      started_at: now,
+      current_phase: 'executing',
+      original_prompt: safePrompt,
+      session_id: sessionId || undefined,
+      project_path: directory,
+      reinforcement_count: 0,
+      max_reinforcements: 50,
+      awaiting_confirmation: true,
+      awaiting_confirmation_set_at: now,
+      last_checked_at: now
+    };
   } else {
     state = {
       active: true,
@@ -2887,8 +2915,12 @@ async function main() {
       return;
     }
 
-    // Activate states for modes that need them
-    const stateModes = resolved.filter(m => ['ralph', 'autopilot'].includes(m.name));
+    // Activate states for modes that need them. A prompt that sanitizes to the pasted-echo sentinel has no recoverable user request,
+    // so a state armed from it could never be attributed or confirmed: it starts nothing, as in scripts/keyword-detector.mjs.
+    const isPastedEchoPrompt = sanitizePromptForState(prompt) === PASTED_ECHO_PROMPT_SENTINEL;
+    const stateModes = isPastedEchoPrompt
+      ? []
+      : resolved.filter(m => ['ralph', 'ultragoal', 'autopilot', 'ralplan'].includes(m.name));
     for (const mode of stateModes) {
       const activationError = await activateState(directory, prompt, mode.name, sessionId, {
         confirmedBySlash: mode.name === 'ralph' && /^\s*\/(?:oh-my-claudecode:)?ralph(?:\s|$|:)/i.test(prompt),

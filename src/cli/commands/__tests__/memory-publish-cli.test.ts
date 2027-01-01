@@ -7,13 +7,15 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Command } from 'commander';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { getWikiDir, listPages } from '../../../hooks/wiki/storage.js';
 import { enqueuePublish, listPublishQueue, projectSegment, publishEnabled, publishQueueDir, readPublishEntry, type PublishEntry } from '../../../features/memory-publish/queue.js';
 import { allTools } from '../../../mcp/tool-registry.js';
 import { callStandaloneTool } from '../../../mcp/standalone-handlers.js';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
+import { resolveSessionStateAnchor } from '../../../lib/worktree-paths.js';
 import { memoryImportFromCommand } from '../memory-bundle.js';
 import { memoryPublishDrainCommand, memoryPublishObsidianCommand } from '../memory-publish.js';
 
@@ -76,6 +78,37 @@ function wikiEntry(key = 'auth.md'): Omit<PublishEntry, 'sinks'> {
 /** The lines the publish drain printed on stdout. */
 function logged(): string[] {
   return vi.mocked(console.log).mock.calls.map(call => String(call[0]));
+}
+
+// index.ts parses process.argv when it loads unless OMC_CLI_SKIP_PARSE is set; the memory commands below run through its program.
+let savedSkipParse: string | undefined;
+let program: Command;
+
+beforeAll(async () => {
+  savedSkipParse = process.env.OMC_CLI_SKIP_PARSE;
+  process.env.OMC_CLI_SKIP_PARSE = '1';
+  const { buildProgram } = await import('../../index.js');
+  program = buildProgram();
+}, 20_000);
+
+afterAll(() => {
+  if (savedSkipParse === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
+  else process.env.OMC_CLI_SKIP_PARSE = savedSkipParse;
+});
+
+/**
+ * Runs `omc memory ...` through the program of src/cli/index.ts, so the preAction hook of the memory command sets OMC_MEMORY from
+ * settings.json before the subcommand runs, as in the CLI. Gives the exit code the subcommand set.
+ */
+async function runMemory(args: string[]): Promise<number> {
+  const previous = process.exitCode;
+  process.exitCode = undefined;
+  try {
+    await program.parseAsync(['node', 'omc', 'memory', ...args]);
+    return Number(process.exitCode ?? 0);
+  } finally {
+    process.exitCode = previous;
+  }
 }
 
 /** Writes one entry of the publish queue, as the stores do when publishing is on. */
@@ -281,6 +314,86 @@ describe('memory publish from a linked worktree under OMC_MEMORY=1', () => {
     expect(logged()).not.toContain('gbrain stopped');
     expect(calls()).toEqual([]);
     expect(listPublishQueue(project)).toHaveLength(1);
+  });
+
+  it('a manual drain takes OMC_MEMORY=1 from settings.json and holds the excluded content of the queue the hooks filled', async () => {
+    // Queued under OMC_MEMORY=1 from the worktree before its switch exists, so the entry sits in the project's shared queue.
+    enqueuePublish(project, [wikiEntry()], process.env, worktree);
+    expect(listPublishQueue(project)).toHaveLength(1);
+    holdExternalServices(worktree);
+    // The shell does not set OMC_MEMORY: only the settings.json of an isolated config dir does.
+    const configDir = join(root, 'claude-config');
+    mkdirSync(configDir);
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_MEMORY: '1' } }));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    const shellMemory = process.env.OMC_MEMORY;
+    delete process.env.OMC_MEMORY;
+    try {
+      expect(await runMemory(['publish', 'drain', '--project', worktree])).toBe(0);
+    } finally {
+      // The memory command sets OMC_MEMORY from settings.json; the process gets back the value the test started with.
+      if (shellMemory === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = shellMemory;
+    }
+    expect(logged()).toContain('gbrain held auth.md: security.disableExternalLLM is set: no gbrain command is started');
+    expect(calls()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(listPublishQueue(project)).toHaveLength(1);
+  });
+
+  it('names the older queue and its count when the drain runs under OMC_MEMORY=1 and that queue is not empty', async () => {
+    // A hook wrote this entry from the worktree with the switch off: it sits in the worktree's own queue, which the drain of the project does not read.
+    const off = { ...process.env, OMC_MEMORY: '0' };
+    const anchor = resolveSessionStateAnchor(worktree, off);
+    enqueuePublish(worktree, [{ ...wikiEntry(), project: worktree }], off, worktree);
+    expect(listPublishQueue(anchor, off)).toHaveLength(1);
+    expect(await memoryPublishDrainCommand({ project: worktree })).toBe(0);
+    const errors = vi.mocked(console.error).mock.calls.map(call => String(call[0]));
+    expect(errors).toContain(`warning: ${publishQueueDir(anchor, off)} holds 1 queued entries that this drain does not read`);
+    expect(errors).toContain(`warning: to send them, run in ${anchor}: OMC_MEMORY=0 omc memory publish drain (PowerShell: $env:OMC_MEMORY = '0'; omc memory publish drain; Remove-Item Env:OMC_MEMORY)`);
+    expect(listPublishQueue(anchor, off)).toHaveLength(1);
+  });
+
+  it.skipIf(onWindows)('imports from the worktree under the switch that settings.json holds, into the project memory', async () => {
+    const configDir = join(root, 'import-config');
+    mkdirSync(configDir);
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_MEMORY: '1' } }));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    listing(['people-ana']);
+    writeFileSync(join(fakeDir, 'people-ana.json'), JSON.stringify({ slug: 'people-ana', title: 'Ana', compiled_truth: 'Ana runs the team.' }));
+    // The shell does not set OMC_MEMORY: only the settings.json of the isolated config dir does.
+    const shellMemory = process.env.OMC_MEMORY;
+    delete process.env.OMC_MEMORY;
+    try {
+      expect(await runMemory(['import', '--from', 'gbrain', '--apply', '--all', '--project', worktree])).toBe(0);
+    } finally {
+      // The memory command sets OMC_MEMORY from settings.json; the process gets back the value the test started with.
+      if (shellMemory === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = shellMemory;
+    }
+    // Under the switch the worktree writes into the memory of the project, which is where the page is read from.
+    expect(listPages(project)).toHaveLength(1);
+  });
+
+  it('exports from the worktree under the switch that settings.json holds, the same memory the hooks wrote', async () => {
+    // A hook writes the page from the worktree under OMC_MEMORY=1: it lands in the memory of the project.
+    ingestKnowledge(worktree, { title: 'Auth', content: 'Token rules.', tags: [], category: 'reference', sources: [] });
+    expect(listPages(project)).toHaveLength(1);
+    const configDir = join(root, 'export-config');
+    mkdirSync(configDir);
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_MEMORY: '1' } }));
+    vi.stubEnv('CLAUDE_CONFIG_DIR', configDir);
+    // The shell does not set OMC_MEMORY: only the settings.json of the isolated config dir does.
+    const shellMemory = process.env.OMC_MEMORY;
+    delete process.env.OMC_MEMORY;
+    try {
+      expect(await runMemory(['export', '--json-file', join(root, 'bundle.json'), '--project', worktree])).toBe(0);
+    } finally {
+      // The memory command sets OMC_MEMORY from settings.json; the process gets back the value the test started with.
+      if (shellMemory === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = shellMemory;
+    }
+    expect(logged().some(line => line.startsWith('exported 1 concepts '))).toBe(true);
   });
 
   it('sends to the Obsidian vault from the worktree that holds the switch', async () => {

@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
@@ -117,6 +117,90 @@ describe('remote link record', () => {
     expect(await readRemoteLink(TEAM, WORKER, cwd)).toEqual(link({ started: true }));
   });
 
+  it('reads back a record that carries held', async () => {
+    await writeRemoteLink(TEAM, WORKER, cwd, link({ held: 'leader branch is checked out elsewhere' }));
+
+    expect(await readRemoteLink(TEAM, WORKER, cwd)).toEqual(link({ held: 'leader branch is checked out elsewhere' }));
+  });
+
+  it('reads back a record that carries held_verdicts', async () => {
+    const held = [{ path: `workers/${WORKER}/verdict-1-attempt-1.json`, sha256: 'b'.repeat(64), head: HEAD }];
+    await writeRemoteLink(TEAM, WORKER, cwd, link({ held: 'the merge failed', held_verdicts: held }));
+
+    expect(await readRemoteLink(TEAM, WORKER, cwd)).toEqual(link({ held: 'the merge failed', held_verdicts: held }));
+  });
+
+  it('reads back a record that carries dropped_verdicts and run_exit', async () => {
+    const dropped = [{ path: `workers/${WORKER}/verdict-1-attempt-1.json`, sha256: 'b'.repeat(64), reason: 'the merge failed' }];
+    await writeRemoteLink(TEAM, WORKER, cwd, link({ last_error: 'the merge failed', dropped_verdicts: dropped, run_exit: 'terminated' }));
+
+    expect(await readRemoteLink(TEAM, WORKER, cwd)).toEqual(link({ last_error: 'the merge failed', dropped_verdicts: dropped, run_exit: 'terminated' }));
+  });
+
+  it('reads back an empty run_exit, the mark of a run that gave no exit reason', async () => {
+    await writeRemoteLink(TEAM, WORKER, cwd, link({ run_exit: '' }));
+
+    expect(await readRemoteLink(TEAM, WORKER, cwd)).toEqual(link({ run_exit: '' }));
+  });
+
+  it('writes no dropped_verdicts key once the list is empty', async () => {
+    await writeRemoteLink(TEAM, WORKER, cwd, link({ dropped_verdicts: [] }));
+
+    expect(JSON.parse(await readFile(linkFile(cwd), 'utf8'))).not.toHaveProperty('dropped_verdicts');
+  });
+
+  it('reads a record written before dropped_verdicts and run_exit existed, with neither key', async () => {
+    await writeRawLink(JSON.stringify(link({ last_error: 'old failure' })));
+
+    const read = await readRemoteLink(TEAM, WORKER, cwd);
+
+    expect(read).toEqual(link({ last_error: 'old failure' }));
+    expect(read).not.toHaveProperty('dropped_verdicts');
+    expect(read).not.toHaveProperty('run_exit');
+  });
+
+  it('reads a record written before held_verdicts existed, with no held_verdicts key', async () => {
+    await writeRawLink(JSON.stringify(link({ held: 'leader branch is checked out elsewhere' })));
+
+    const read = await readRemoteLink(TEAM, WORKER, cwd);
+
+    expect(read).toEqual(link({ held: 'leader branch is checked out elsewhere' }));
+    expect(read).not.toHaveProperty('held_verdicts');
+  });
+
+  it('reads a record whose held_verdicts is empty with no held_verdicts key', async () => {
+    await writeRawLink(JSON.stringify({ ...link(), held_verdicts: [] }));
+
+    const read = await readRemoteLink(TEAM, WORKER, cwd);
+
+    expect(read).toEqual(link());
+    expect(read).not.toHaveProperty('held_verdicts');
+  });
+
+  it('writes no held_verdicts key once the list is empty', async () => {
+    await writeRemoteLink(TEAM, WORKER, cwd, link({ held_verdicts: [] }));
+
+    expect(JSON.parse(await readFile(linkFile(cwd), 'utf8'))).not.toHaveProperty('held_verdicts');
+  });
+
+  it('reads a record written before held existed, with no held key', async () => {
+    await writeRawLink(JSON.stringify(link()));
+
+    const read = await readRemoteLink(TEAM, WORKER, cwd);
+
+    expect(read).toEqual(link());
+    expect(read).not.toHaveProperty('held');
+  });
+
+  it('reads a record whose held is empty with no held key', async () => {
+    await writeRawLink(JSON.stringify({ ...link(), held: '' }));
+
+    const read = await readRemoteLink(TEAM, WORKER, cwd);
+
+    expect(read).toEqual(link());
+    expect(read).not.toHaveProperty('held');
+  });
+
   it('reads null when the worker has no link file', async () => {
     expect(await readRemoteLink(TEAM, WORKER, cwd)).toBeNull();
   });
@@ -131,6 +215,16 @@ describe('remote link record', () => {
     ['a launch_attempt_id that is not a string', JSON.stringify({ ...link(), launch_attempt_id: 7 })],
     ['a host that is not a string', JSON.stringify({ ...link(), host: null })],
     ['a started that is not true', JSON.stringify({ ...link(), started: false })],
+    ['a held that is not a string', JSON.stringify({ ...link(), held: 5 })],
+    ['a held_verdicts that is not a list', JSON.stringify({ ...link(), held_verdicts: 'x' })],
+    ['a held_verdicts entry that is not an object', JSON.stringify({ ...link(), held_verdicts: [null] })],
+    ['a held_verdicts entry with no head', JSON.stringify({ ...link(), held_verdicts: [{ path: 'p', sha256: 's' }] })],
+    ['a held_verdicts entry whose sha256 is not a string', JSON.stringify({ ...link(), held_verdicts: [{ path: 'p', sha256: 1, head: HEAD }] })],
+    ['a dropped_verdicts that is not a list', JSON.stringify({ ...link(), dropped_verdicts: 'x' })],
+    ['a dropped_verdicts entry that is not an object', JSON.stringify({ ...link(), dropped_verdicts: [null] })],
+    ['a dropped_verdicts entry with no reason', JSON.stringify({ ...link(), dropped_verdicts: [{ path: 'p', sha256: 's' }] })],
+    ['a dropped_verdicts entry whose sha256 is not a string', JSON.stringify({ ...link(), dropped_verdicts: [{ path: 'p', sha256: 1, reason: 'r' }] })],
+    ['a run_exit that is not a string', JSON.stringify({ ...link(), run_exit: 7 })],
   ])('reads null for %s', async (_label, body) => {
     await writeRawLink(body);
 

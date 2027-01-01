@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
@@ -8,6 +8,7 @@ import { projectSshHostsPath } from '../../lib/ssh-hosts.js';
 import { resolveTeamStartupPlan, startTeamV2 } from '../runtime-v2.js';
 import type { StartTeamV2Config, TeamStartupPlanDeps } from '../runtime-v2.js';
 import { teamStateRoot } from '../state-paths.js';
+import { getDefaultModelMedium } from '../../config/models.js';
 
 const TEAM = 'remote-team';
 const REPOS = ['backend', 'frontend'];
@@ -19,9 +20,12 @@ const USER_REGISTRY = [
 
 let home: string;
 let sshLog: string;
+const madeDirs: string[] = [];
 
 function rootDir(prefix: string): string {
-  return realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  madeDirs.push(dir);
+  return dir;
 }
 
 // A fake ssh on the PATH records each call. A remote start that reached ssh would leave the log behind.
@@ -39,7 +43,11 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  vi.unstubAllEnvs();
+  try {
+    vi.unstubAllEnvs();
+  } finally {
+    for (const dir of madeDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 function deps(overrides: Partial<TeamStartupPlanDeps> = {}): TeamStartupPlanDeps {
@@ -278,5 +286,126 @@ describe('resolveTeamStartupPlan: remote workers', () => {
     expect(existsSync(teamStateRoot(cwd, TEAM))).toBe(false);
     // The fake ssh is called once: the probe. Nothing is prepared or started on the host.
     expect(readFileSync(sshLog, 'utf8')).toBe('called\n');
+  });
+});
+
+describe('resolveTeamStartupPlan: model of a remote worker', () => {
+  it("gives a local worker the leader's default model and keeps it off a remote worker", () => {
+    const cwd = rootDir('omc-remote-start-cwd-');
+    const plan = resolveTeamStartupPlan(
+      config(cwd, { agentTypes: ['claude', 'claude'] }),
+      deps({ env: { CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_MODEL: 'leader-model' } }),
+    );
+
+    expect(plan.startupAssignments.get('worker-1')?.model).toBe('leader-model');
+    expect(plan.startupAssignments.get('worker-2')?.model).toBeUndefined();
+    expectNothingStarted(cwd);
+  });
+
+  it('sends the model set for its role to a remote worker', () => {
+    const cwd = rootDir('omc-remote-start-cwd-');
+    const plan = resolveTeamStartupPlan(
+      config(cwd, {
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Implement parser', description: 'Add the parser.', role: 'executor' }],
+        workerHosts: [{ name: 'build' }],
+      }),
+      deps({
+        env: { ANTHROPIC_MODEL: 'leader-model' },
+        pluginConfig: { team: { roleRouting: { executor: { provider: 'claude', model: 'role-model' } } } },
+      }),
+    );
+
+    expect(plan.startupAssignments.get('worker-1')?.model).toBe('role-model');
+    expectNothingStarted(cwd);
+  });
+
+  it('sends no model to a remote worker whose role names none in team.roleRouting', () => {
+    const cwd = rootDir('omc-remote-start-cwd-');
+    const plan = resolveTeamStartupPlan(
+      config(cwd, {
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Implement parser', description: 'Add the parser.', role: 'executor' }],
+        workerHosts: [{ name: 'build' }],
+      }),
+      deps(),
+    );
+
+    expect(plan.startupAssignments.get('worker-1')?.model).toBeUndefined();
+    expectNothingStarted(cwd);
+  });
+
+  it('keeps the default model of a local worker whose role names no model', () => {
+    const cwd = rootDir('omc-remote-start-cwd-');
+    const plan = resolveTeamStartupPlan(
+      config(cwd, {
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Implement parser', description: 'Add the parser.', role: 'executor' }],
+        workerHosts: [undefined],
+      }),
+      deps(),
+    );
+
+    expect(plan.startupAssignments.get('worker-1')?.model).toBe(getDefaultModelMedium());
+    expectNothingStarted(cwd);
+  });
+
+  it('sends a non-Claude model to a remote worker only when its role writes it', () => {
+    const cwd = rootDir('omc-remote-start-cwd-');
+    const tasks = [{ subject: 'Implement parser', description: 'Add the parser.', role: 'executor' }];
+    const remoteCodex = (model: string) => resolveTeamStartupPlan(
+      config(cwd, { workerCount: 1, agentTypes: ['codex'], tasks, workerHosts: [{ name: 'build' }] }),
+      deps({ pluginConfig: { team: { roleRouting: { executor: { provider: 'codex', model } } } } }),
+    );
+
+    // A tier name is not a codex model, so the leader's codex default does not reach the host.
+    expect(remoteCodex('MEDIUM').startupAssignments.get('worker-1')?.model).toBeUndefined();
+    expect(remoteCodex('gpt-test').startupAssignments.get('worker-1')?.model).toBe('gpt-test');
+    expectNothingStarted(cwd);
+  });
+
+  it("sends a remote worker the alias of its role's Claude tier, and keeps the leader's model id on a local worker", () => {
+    vi.stubEnv('OMC_MODEL_HIGH', '');
+    vi.stubEnv('CLAUDE_CODE_BEDROCK_OPUS_MODEL', '');
+    vi.stubEnv('ANTHROPIC_DEFAULT_OPUS_MODEL', 'us.anthropic.claude-opus-x');
+    const cwd = rootDir('omc-remote-start-cwd-');
+    const tasks = [
+      { subject: 'Implement parser', description: 'Add the parser.', role: 'executor', owner: 'worker-1' },
+      { subject: 'Review parser', description: 'Check the parser.', role: 'executor', owner: 'worker-2' },
+    ];
+    const plan = resolveTeamStartupPlan(
+      config(cwd, { agentTypes: ['claude', 'claude'], tasks }),
+      deps({ pluginConfig: { team: { roleRouting: { executor: { provider: 'claude', model: 'HIGH' } } } } }),
+    );
+
+    expect(plan.startupAssignments.get('worker-1')?.model).toBe('us.anthropic.claude-opus-x');
+    expect(plan.startupAssignments.get('worker-2')?.model).toBe('opus');
+    expectNothingStarted(cwd);
+  });
+
+  it.each([
+    ['HIGH', 'opus', 'OPUS'],
+    ['MEDIUM', 'sonnet', 'SONNET'],
+    ['LOW', 'haiku', 'HAIKU'],
+  ])('sends a remote worker the %s tier of Claude as the %s alias, whatever the leader resolves it to', (tier, alias, family) => {
+    vi.stubEnv(`OMC_MODEL_${tier}`, '');
+    vi.stubEnv(`CLAUDE_CODE_BEDROCK_${family}_MODEL`, '');
+    vi.stubEnv(`ANTHROPIC_DEFAULT_${family}_MODEL`, `us.anthropic.claude-${alias}-x`);
+    const cwd = rootDir('omc-remote-start-cwd-');
+    const plan = resolveTeamStartupPlan(
+      config(cwd, {
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Implement parser', description: 'Add the parser.', role: 'executor', owner: 'worker-1' }],
+        workerHosts: [{ name: 'build' }],
+      }),
+      deps({ pluginConfig: { team: { roleRouting: { executor: { provider: 'claude', model: tier } } } } }),
+    );
+
+    expect(plan.startupAssignments.get('worker-1')?.model).toBe(alias);
+    expectNothingStarted(cwd);
   });
 });

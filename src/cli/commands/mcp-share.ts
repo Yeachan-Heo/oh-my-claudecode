@@ -17,6 +17,7 @@ import type { Command } from 'commander';
 import {
   getClaudeMcpConfigPath,
   getUnifiedMcpRegistryEntry,
+  normalizeRegistryEntry,
   readSyncedServerDigests,
   removeUnifiedMcpRegistryEntryKeepingClaude,
   replaceClaudeMcpEntry,
@@ -137,6 +138,22 @@ function ownEntry(map: Record<string, unknown>, name: string): unknown {
 
 function sameJson(left: unknown, right: unknown): boolean {
   return left !== undefined && right !== undefined && stableStringify(left) === stableStringify(right);
+}
+
+/** The entry fields the registry does not keep, such as oauth or cwd. */
+function unlistedFields(entry: unknown): Record<string, unknown> {
+  if (!isRecord(entry)) return {};
+  return Object.fromEntries(Object.entries(entry).filter(([key]) => !REGISTRY_ENTRY_FIELDS.has(key) && key !== 'dormant'));
+}
+
+/**
+ * Whether two entries of one place are the same. Both go through the registry normalization, so an empty `headers` object
+ * or `dormant: false` is no difference. Every other field is compared as it is.
+ */
+function sameEntry(left: unknown, right: unknown): boolean {
+  if (left === undefined || right === undefined) return false;
+  return sameJson(normalizeRegistryEntry(left) ?? left, normalizeRegistryEntry(right) ?? right)
+    && sameJson(unlistedFields(left), unlistedFields(right));
 }
 
 function parseJsonObject(file: string, text: string): Record<string, unknown> {
@@ -328,7 +345,7 @@ function bridgeOfRecord(name: string, record: SharedRecord): Record<string, unkn
 function placeHoldsOurs(place: SharedPlace, name: string, record: SharedRecord): boolean {
   const current = place === 'registry' ? getUnifiedMcpRegistryEntry(name) : ownEntry(claudeServers(), name);
   const original = record.original[place];
-  return sameJson(current, bridgeOfRecord(name, record)) || (original !== undefined && sameJson(current, original));
+  return sameEntry(current, bridgeOfRecord(name, record)) || (original !== undefined && sameEntry(current, original));
 }
 
 /**

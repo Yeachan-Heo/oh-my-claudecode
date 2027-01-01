@@ -967,6 +967,7 @@ describe('team wait: remote links', () => {
     fetched_head: null,
     last_error: null,
   });
+  const HELD = "The leader's copy of the worker does not have omc-remote/w1 checked out";
 
   it('keeps a reconnecting worker quiet for nine minutes and reports worker_remote_disconnected at ten', async () => {
     const snap = snapshotOf([worker('worker-1', { remoteLink: link('reconnecting', T0) })], [task('1', 'in_progress', 'worker-1')]);
@@ -1025,6 +1026,82 @@ describe('team wait: remote links', () => {
       next: expect.stringContaining(`recover-worker --input '{"team_name":"${TEAM}","worker":"worker-1","request_id":"`),
     });
     expect(reported).toMatchObject({ next: expect.stringContaining('Do not merge its work by hand') });
+    expect(reported.ok && reported.next).not.toContain('Remove the cause');
+  });
+
+  it('tells the leader to remove the cause of a held branch before it recovers a worker whose ended link has been held for ten minutes', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: { ...link('ended', T0 - 10 * MINUTE), held: HELD }, paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+    const rows = [configWorker('worker-1', { pane_id: '%3', remote: REMOTE })];
+
+    const reported = await runWait(cwd, {
+      snapshot: () => snap,
+      workers: ['worker-1'],
+      config: () => config(['worker-1'], { workers: rows, tmux_server_identity: IDENTITY }),
+    });
+
+    if (!reported.ok) throw new Error('expected a reason');
+    expect(reported).toMatchObject({
+      reason: 'worker_remote_disconnected',
+      waited_ms: 0,
+      workers: [{ worker: 'worker-1', kind: 'remote_disconnected', new: true, reason: expect.stringContaining(HELD) }],
+    });
+    const cause = reported.next.indexOf("Remove the cause given in the worker's reason in this result first");
+    const recover = reported.next.indexOf('recover-worker --input');
+    expect(cause).toBeGreaterThanOrEqual(0);
+    expect(cause).toBeLessThan(recover);
+    expect(reported.next).toContain('Close the panel of worker-1 by running this command:');
+  });
+
+  it('tells the leader that the sync of an ended link has stopped when its branch is held, before ten minutes have passed', async () => {
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: { ...link('ended', T0 - 5 * MINUTE), held: HELD }, paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+    const rows = [configWorker('worker-1', { pane_id: '%3', remote: REMOTE })];
+
+    const result = await runWait(cwd, {
+      snapshot: () => snap,
+      workers: ['worker-1'],
+      config: () => config(['worker-1'], { workers: rows, tmux_server_identity: IDENTITY }),
+    });
+
+    if (!result.ok) throw new Error('expected a reason');
+    expect(result).toMatchObject({
+      reason: 'worker_remote_work_held',
+      waited_ms: 0,
+      workers: [{ worker: 'worker-1', kind: 'remote_work_held', reason: HELD }],
+    });
+    expect(result.next).toContain('The remote link of worker-1 has ended, so its sync is over and it will not fetch the commits by itself.');
+    expect(result.next).toContain("Remove the cause given in the worker's reason in this result first");
+    expect(result.next).toContain('Close the panel of worker-1 by running this command:');
+    expect(result.next).toContain('Do not type /exit or Ctrl+C into its screen');
+    expect(result.next).toContain(`recover-worker --input '{"team_name":"${TEAM}","worker":"worker-1","request_id":"`);
+  });
+
+  it('keeps one remote_disconnected key while the held branch of an ended link changes its text, so the change does not alarm again', async () => {
+    seedWaitState({ reported: { 'remote_disconnected:worker-1': iso(T0 + 10 * MINUTE) } });
+    const withHeld = (held: string): TeamSnapshotV2 => snapshotOf(
+      [worker('worker-1', { remoteLink: { ...link('ended', T0), held }, paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, {
+      snapshot: (at) => withHeld(at < T0 + 12 * MINUTE ? 'first error' : 'second error'),
+      workers: ['worker-1'],
+      start: T0 + 10 * MINUTE,
+      timeoutMinutes: 5,
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'timeout',
+      waited_ms: 5 * MINUTE,
+      workers: [{ worker: 'worker-1', kind: 'remote_disconnected', new: false, reason: expect.stringContaining('second error') }],
+    });
+    expect(Object.keys(readWaitStateFile().reported)).toEqual(['remote_disconnected:worker-1']);
   });
 
   it('tells the leader to close the remote panel with a command on the tmux socket of the team, and puts the recover command on a line of its own', async () => {
@@ -1140,6 +1217,88 @@ describe('team wait: remote links', () => {
     expect(result).toMatchObject({ reason: 'worker_dead', workers: [{ worker: 'worker-1' }] });
     expect(result.next).toContain('or finish its tasks yourself');
   });
+
+  const heldError = 'The leader\'s copy of the worker does not have omc-remote/w1 checked out';
+  const heldLink = (since: number): NonNullable<SnapshotWorker['remoteLink']> => ({ ...link('connected', since), held: heldError });
+
+  it('ends once with worker_remote_work_held for a held error, and stays quiet while that error is still reported', async () => {
+    const held = snapshotOf([worker('worker-1', { remoteLink: heldLink(T0 - 5 * MINUTE) })], [task('1', 'in_progress', 'worker-1')]);
+
+    const first = await runWait(cwd, { snapshot: () => held, workers: ['worker-1'] });
+
+    expect(first).toMatchObject({
+      ok: true,
+      reason: 'worker_remote_work_held',
+      waited_ms: 0,
+      workers: [{ worker: 'worker-1', kind: 'remote_work_held', reason: heldError, task_ids: ['1'], new: true }],
+      next: expect.stringContaining('The leader\'s worker branch'),
+    });
+    expect(Object.keys(readWaitStateFile().reported)).toEqual([`remote_work_held:worker-1:${heldError}`]);
+
+    const quiet = await runWait(cwd, { snapshot: () => held, workers: ['worker-1'], timeoutMinutes: 10 });
+    expect(quiet).toMatchObject({
+      ok: true,
+      reason: 'timeout',
+      workers: [{ worker: 'worker-1', kind: 'remote_work_held', new: false }],
+    });
+  });
+
+  it('alarms again with worker_remote_work_held once the held error has been gone for two rounds and is back', async () => {
+    const items = [task('1', 'in_progress', 'worker-1')];
+    seedWaitState({ reported: { [`remote_work_held:worker-1:${heldError}`]: iso(T0) } });
+    const clear = snapshotOf([worker('worker-1', { remoteLink: link('connected', T0 - 5 * MINUTE) })], items);
+    const held = snapshotOf([worker('worker-1', { remoteLink: heldLink(T0 - 5 * MINUTE) })], items);
+
+    const result = await runWait(cwd, {
+      snapshot: (at) => (at === T0 || at >= T0 + 3 * TEAM_WAIT_POLL_MS ? held : clear),
+      workers: ['worker-1'],
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'worker_remote_work_held',
+      waited_ms: 3 * TEAM_WAIT_POLL_MS,
+      workers: [{ worker: 'worker-1', kind: 'remote_work_held', new: true }],
+    });
+  });
+
+  it('does not end with team_idle for a worker with held work and an idle pane', async () => {
+    seedWaitState({ reported: { [`remote_work_held:worker-1:${heldError}`]: iso(T0) } });
+    const held = snapshotOf([worker('worker-1', { remoteLink: heldLink(T0 - 5 * MINUTE), paneState: 'idle' })], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, { snapshot: () => held, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: 10 * MINUTE });
+  });
+
+  it('does not end with team_idle for held work whose blocked status hides the held entry and whose pane is idle', async () => {
+    seedWaitState({ reported: { 'blocked:worker-1:needs an answer': iso(T0) } });
+    const blockedAndHeld = snapshotOf(
+      [
+        worker('worker-1', {
+          remoteLink: heldLink(T0 - 5 * MINUTE),
+          paneState: 'idle',
+          status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) },
+        }),
+      ],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => blockedAndHeld, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: 10 * MINUTE });
+  });
+
+  it('reports team_idle three minutes after held work whose only open task cannot start', async () => {
+    seedWaitState({ reported: { [`remote_work_held:worker-1:${heldError}`]: iso(T0) } });
+    // Task 1 failed for good, so task 2 waits behind it: the worker has an open task, but none of its work can start.
+    const items = [task('1', 'failed', 'worker-1'), { ...task('2', 'pending', 'worker-1'), depends_on: ['1'] }];
+    const held = snapshotOf([worker('worker-1', { remoteLink: heldLink(T0 - 5 * MINUTE), paneState: 'idle' })], items);
+
+    const result = await runWait(cwd, { snapshot: () => held, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_idle', waited_ms: 3 * MINUTE });
+  });
 });
 
 describe('team wait: takeover and state', () => {
@@ -1150,14 +1309,14 @@ describe('team wait: takeover and state', () => {
     lockHooks.beforeLock = undefined;
   });
 
-  it.skipIf(live === null)('does not take over a dead waiter when a live wait takes the file before the takeover write', async () => {
+  it.skipIf(live === null)('ends superseded, without taking over the dead waiter, when a live wait takes the file before the takeover write', async () => {
     const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
     seedWaitState({ waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null } });
     lockHooks.beforeLock = () => seedWaitState({ waiter: { token: 'newer-wait', pid: process.pid, process_started_at: live } });
 
-    const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'], timeoutMinutes: 1 });
+    const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'] });
 
-    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(result).toMatchObject({ ok: true, reason: 'superseded', waited_ms: 0 });
     expect(readWaitStateFile().waiter).toMatchObject({ token: 'newer-wait' });
   });
 
@@ -1200,7 +1359,7 @@ describe('team wait: takeover and state', () => {
     expect(seen[0]).not.toMatchObject({ token: 'old-wait' });
   });
 
-  it.skipIf(live === null)('ends with its reported merged into the file, and leaves a live waiter of another token in place', async () => {
+  it.skipIf(live === null)('ends superseded without merging its reported into the file, when a live wait takes the file before the startup write', async () => {
     lockHooks.beforeLock = () => seedWaitState({ waiter: { token: 'newer-wait', pid: process.pid, process_started_at: live } });
     const blocked = snapshotOf(
       [worker('worker-1', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } })],
@@ -1209,11 +1368,9 @@ describe('team wait: takeover and state', () => {
 
     const result = await runWait(cwd, { snapshot: () => blocked, workers: ['worker-1'] });
 
-    expect(result).toMatchObject({ ok: true, reason: 'worker_blocked' });
-    expect(readWaitStateFile()).toMatchObject({
-      waiter: { token: 'newer-wait' },
-      reported: { 'blocked:worker-1:needs an answer': iso(T0) },
-    });
+    expect(result).toMatchObject({ ok: true, reason: 'superseded', waited_ms: 0 });
+    expect(readWaitStateFile()).toMatchObject({ waiter: { token: 'newer-wait' } });
+    expect(readWaitStateFile().reported).toEqual({});
   });
 
   it('does not report superseded when the first takeover fails over a dead waiter', async () => {
@@ -1422,6 +1579,20 @@ describe('team wait: monitor failures, state and errors', () => {
       timeoutMinutes: 1,
     });
     expect(recovering).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('keeps a reported key that another writer added before a monitor failure, when the wait ends with that failure', async () => {
+    const result = await runWait(cwd, {
+      workers: ['worker-1'],
+      snapshot: (at) => {
+        if (at === T0) seedWaitState({ ...readWaitStateFile(), reported: { 'silent:worker-1': iso(T0) } });
+        return new Error('boom');
+      },
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'monitor_failed' } });
+    expect(readWaitStateFile().reported).toEqual({ 'silent:worker-1': iso(T0) });
+    expect(readWaitStateFile().waiter).toBeUndefined();
   });
 
   it('reports a running wait only for a waiter with a valid process identity', async () => {

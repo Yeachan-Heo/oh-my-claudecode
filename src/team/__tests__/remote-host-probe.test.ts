@@ -159,7 +159,7 @@ describe('the answer', () => {
     const answer = await workerProbe(probeRequest({ commits: [UNKNOWN_COMMIT, firstCommit, secondCommit] }), deps());
     expect(answer).toEqual({
       event: 'worker_probe',
-      protocol: 1,
+      protocol: 2,
       omc_version: getRuntimePackageVersion(),
       host_id: expect.stringMatching(UUID_PATTERN),
       base: firstCommit,

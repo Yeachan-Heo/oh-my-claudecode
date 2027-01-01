@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as platform from '../../../platform/index.js';
 import type { CliProbeResult } from '../../../team/cli-detection.js';
 import type { BuiltinAgentType } from '../../../team/providers.js';
 import { getOmcConfigDir } from '../../../utils/config-dir.js';
@@ -174,9 +175,9 @@ describe('updatePlan', () => {
   });
 
   it('gives no command for a program in PNPM_HOME once pnpm has its global store there', () => {
-    process.env.PNPM_HOME = join(tmp, 'pnpm');
-    mkdirSync(join(tmp, 'pnpm', 'global'), { recursive: true });
-    expect(updatePlan('codex', join(tmp, 'pnpm', 'codex'), join(tmp, 'pnpm', 'codex'), '0.177.0')).toBeUndefined();
+    process.env.PNPM_HOME = join(tmp, 'pnpm-home');
+    mkdirSync(join(tmp, 'pnpm-home', 'global'), { recursive: true });
+    expect(updatePlan('codex', join(tmp, 'pnpm-home', 'codex'), join(tmp, 'pnpm-home', 'codex'), '0.177.0')).toBeUndefined();
   });
 
   it('does not take a program in a PNPM_HOME shared with other programs for a pnpm one', () => {
@@ -345,6 +346,13 @@ describe('updateAgents', () => {
     expect(log).toContain('codex: updated 0.177.0 -> 0.180.0');
   });
 
+  it('auto writes the agents it could not check to the update log before returning', async () => {
+    const { deps } = makeDeps(undefined, { check: async () => ['codex'] });
+    expect(await updateAgents({ auto: true }, deps)).toEqual({ lines: ['codex: could not check the newest version'], failed: false });
+    const log = readFileSync(join(getOmcConfigDir(), 'agent-cli-updates.log'), 'utf8');
+    expect(log).toContain('codex: could not check the newest version');
+  });
+
   it.each([
     ['Volta', VOLTA_SHIM],
     ['mise from Homebrew', MISE_CELLAR],
@@ -424,6 +432,39 @@ describe('agentCliUpdateRunning', () => {
     writeFileSync(getGlobalOmcStatePath(LOCK_NAME), JSON.stringify({ pid: 2147483646, timestamp: NOW }));
     expect(agentCliUpdateRunning()).toBe(false);
     expect(readFileSync(getGlobalOmcStatePath(LOCK_NAME), 'utf8')).toContain('2147483646');
+  });
+
+  it('is false when the live owner PID now has another start identity', () => {
+    mkdirSync(dirname(getGlobalOmcStatePath(LOCK_NAME)), { recursive: true });
+    writeFileSync(getGlobalOmcStatePath(LOCK_NAME), JSON.stringify({ pid: process.pid, timestamp: NOW, start: 'original-start' }));
+    const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('reused-start');
+    try {
+      expect(agentCliUpdateRunning()).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('is true when the live owner PID still has the recorded start identity', () => {
+    mkdirSync(dirname(getGlobalOmcStatePath(LOCK_NAME)), { recursive: true });
+    writeFileSync(getGlobalOmcStatePath(LOCK_NAME), JSON.stringify({ pid: process.pid, timestamp: NOW, start: 'same-start' }));
+    const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue('same-start');
+    try {
+      expect(agentCliUpdateRunning()).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('is true when the start identity of the live owner PID cannot be read', () => {
+    mkdirSync(dirname(getGlobalOmcStatePath(LOCK_NAME)), { recursive: true });
+    writeFileSync(getGlobalOmcStatePath(LOCK_NAME), JSON.stringify({ pid: process.pid, timestamp: NOW, start: 'original-start' }));
+    const spy = vi.spyOn(platform, 'getProcessStartIdentitySync').mockReturnValue(null);
+    try {
+      expect(agentCliUpdateRunning()).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('is true while the lock is held and false once it is released', () => {

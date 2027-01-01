@@ -15,7 +15,7 @@ import {
 import { homedir, tmpdir } from 'node:os';
 import { basename, delimiter, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { getOmcRoot, getProjectOmcDir } from '../../../lib/worktree-paths.js';
 import { removeTaskFolder } from '../../task-folder/index.js';
 import {
   formatWorktreeReport,
@@ -915,7 +915,7 @@ describe('worktree report workspace state', () => {
     vi.stubEnv('OMC_STATE_DIR', '');
     vi.stubEnv('OMC_DISABLE_MULTIREPO', '');
     rmSync(root, { recursive: true, force: true });
-    root = join(home, 'Documents', 'ws');
+    root = join(home, 'projects', 'ws');
     write(join(root, '.omc-workspace'), '{}\n');
   });
 
@@ -934,6 +934,34 @@ describe('worktree report workspace state', () => {
     return copy;
   }
 
+  it('does not stop when the home directory is the filesystem root, and still reports the copies', () => {
+    const repo = makeRepo('app');
+    const merged = detachedCopy(repo, 'merged');
+    ageCopy(merged);
+    vi.stubEnv('HOME', '/');
+    vi.stubEnv('USERPROFILE', '/');
+
+    expect(entryAt(report(repo), merged).verdict).toBe('removable');
+  });
+
+  it('gives no warning about the legacy ~/.omc when OMC_STATE_DIR is set', () => {
+    const repo = makeRepo('app');
+    vi.stubEnv('OMC_STATE_DIR', join(home, 'state'));
+    const legacy = getProjectOmcDir(home);
+    mkdirSync(legacy);
+    // The centralized state dir of the home directory exists too: the pair is what triggers the notice.
+    mkdirSync(getOmcRoot(home), { recursive: true });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+
+    try {
+      report(repo);
+      const messages = warn.mock.calls.map((call) => String(call[0]));
+      expect(messages.filter((message) => message.includes(legacy))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('keeps the copies of a team whose state is under the home directory, though the workspace has its own root', () => {
     const frontend = makeRepo('frontend');
     const backend = makeRepo('backend');
@@ -941,6 +969,7 @@ describe('worktree report workspace state', () => {
     const omc = getOmcRoot(home);
     write(join(omc, 'state', 'team', 't1', 'config.json'), '{}\n');
     const copies = [workerCopy(omc, frontend), workerCopy(omc, backend)];
+    expect(getOmcRoot(root)).not.toBe(omc);
 
     const result = runWorktreeReport({ repos: [frontend, backend], cwd: root, idleDays: 0 });
     for (const copy of copies) {

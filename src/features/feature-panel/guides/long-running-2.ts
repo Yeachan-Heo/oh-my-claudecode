@@ -25,7 +25,7 @@ export const guide: GuideFile = {
     'stop-primary': {
       does: 'Claude gets one clear answer when it wants to finish, not up to five. The checks look at a nearly full conversation, the token budget, departures from a workflow, modes still running, such as ralph, and code to simplify. The most important objection stands first.',
       when: 'Two checks object at the same moment, and Claude follows the less important one.',
-      after: 'The checks themselves do not change. If the token budget stops Claude, the message of the running mode is shortened to its name. The request to simplify code waits until nothing else objects. If the joining step itself fails, all five checks let Claude stop. Works only with the OMC plugin.',
+      after: 'The checks themselves do not change. If the token budget stops Claude, the message of the running mode is shortened to its name, and its team question stays. The request to simplify code waits until nothing else objects. If the joining step itself fails, all five checks let Claude stop. Works only with the OMC plugin.',
       with: [],
     },
     'stop-gate-strict-critic': {

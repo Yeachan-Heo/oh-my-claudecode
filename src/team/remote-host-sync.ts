@@ -15,7 +15,9 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -35,6 +37,7 @@ import {
   requireGrantSpec,
   stagingPath,
   touchContact,
+  withWorkerLock,
   workerStateRoot,
 } from './remote-host-store.js';
 import {
@@ -79,7 +82,7 @@ const LEADER_SHARED_FILES: ReadonlySet<string> = new Set(['config.json', 'manife
 const FILES_IN = 'files/in/';
 const TASK_FILE = /^tasks\/[^/]+\.json$/;
 /** Codes of refusals that a leader file gets as a stored answer with the reason, instead of ending the sync. */
-const REFUSAL_CODES: ReadonlySet<string> = new Set(['bad_request', 'not_a_file', 'already_present']);
+const REFUSAL_CODES: ReadonlySet<string> = new Set(['bad_request', 'not_a_file', 'already_present', 'name_differs']);
 
 /** How a sync ends: a newer connection took over, or the leader closed its input. Any other failure rejects the promise. */
 export type HostSyncEnd = 'superseded' | 'input_ended';
@@ -139,8 +142,8 @@ class HostSync {
   private readonly stateMs: number;
   private readonly reader = new LineReader();
   private readonly joiners = new Map<string, PartJoiner>();
-  /** Files the host sent and the leader has not stored yet, by wire path; null for a removed file. */
-  private readonly pending = new Map<string, { sha256: string | null }>();
+  /** Files the host sent and the leader has not stored yet, by wire path; null for a removed file. A verdict keeps the head it was sent at. */
+  private readonly pending = new Map<string, { sha256: string | null; head?: string }>();
   /** The stat of each file the host has settled, so a file is read again only when its time or size changes. */
   private readonly memo = new Map<string, string>();
   private readonly sentApi = new Set<string>();
@@ -277,7 +280,7 @@ class HostSync {
     }
   }
 
-  private tick(): void {
+  private async tick(): Promise<void> {
     if (!this.current()) return;
     this.delivered = readDelivered(this.workerId);
     const before = this.refresh();
@@ -288,7 +291,7 @@ class HostSync {
     this.wasAlive = before.alive;
     this.sendApi();
     this.sendGone();
-    this.scanFiles(before.head);
+    await this.scanFiles(before.head);
     this.emitState();
   }
 
@@ -381,10 +384,10 @@ class HostSync {
     this.write({ event: 'gone', path });
   }
 
-  private scanFiles(head: string | undefined): void {
+  private async scanFiles(head: string | undefined): Promise<void> {
     const files = this.hostFiles();
     const positions = outPositions(files, this.outPrefix());
-    for (const rel of files) this.scanFile(rel, positions.get(rel), head);
+    for (const rel of files) await this.scanFile(rel, positions.get(rel), head);
   }
 
   /** The wire paths of the files the host exchanges for the worker, sorted. */
@@ -404,7 +407,7 @@ class HostSync {
     return `workers/${this.worker}/files/out/`;
   }
 
-  private scanFile(rel: string, position: number | undefined, head: string | undefined): void {
+  private async scanFile(rel: string, position: number | undefined, head: string | undefined): Promise<void> {
     const path = join(this.stateRoot, rel);
     const stat = lstatOrNull(path);
     if (stat === null || stat.isDirectory()) return;
@@ -416,18 +419,18 @@ class HostSync {
     } else if (this.memo.get(rel) === key) {
       return;
     }
-    if (this.decide(rel, path, stat, position, rejectedVerdict)) this.memo.set(rel, key);
+    if (await this.decide(rel, path, stat, position, rejectedVerdict)) this.memo.set(rel, key);
   }
 
   /** Decides one file. Returns false when it must be looked at again on the next tick, and true when it is settled. */
-  private decide(rel: string, path: string, stat: Stats, position: number | undefined, forced: boolean): boolean {
+  private async decide(rel: string, path: string, stat: Stats, position: number | undefined, forced: boolean): Promise<boolean> {
     const outFile = rel.startsWith(this.outPrefix());
     const reason = refusedReason(rel, stat, position, outFile);
     if (reason !== undefined) {
       const version = fileVersion(path);
       if (version === null) return false;
       if (this.delivered[rel]?.sha256 === version) return true;
-      this.rejectHere(rel, version, reason);
+      await this.rejectHere(rel, version, reason);
       return true;
     }
     return outFile ? this.sendOut(rel, path, stat, forced) : this.sendSmall(rel, path, forced);
@@ -447,19 +450,21 @@ class HostSync {
     return true;
   }
 
-  private sendSmall(rel: string, path: string, forced: boolean): boolean {
+  private async sendSmall(rel: string, path: string, forced: boolean): Promise<boolean> {
     const bytes = readOrNull(path);
     if (bytes === null) return false;
     const version = sha256Of(bytes);
     if (this.isKnown(rel, version, forced)) return true;
-    if (isVerdictPath(this.worker, rel)) {
+    const verdict = isVerdictPath(this.worker, rel);
+    if (verdict) {
       // verdictGate reads the state after the bytes above, and sends it before the verdict.
-      const gate = this.verdictGate(rel, version);
+      const gate = await this.verdictGate(rel, version);
       if (gate !== 'send') return gate === 'settled';
     } else if (!this.stateBeforeFile()) {
       return false;
     }
-    this.pending.set(rel, { sha256: version });
+    // The gate has just read the head that the leader gets in the state line before the verdict: a refusal is answered against it.
+    this.pending.set(rel, verdict ? { sha256: version, head: this.latest.head ?? '' } : { sha256: version });
     for (const fields of encodeParts(bytes)) this.write({ event: 'file', path: rel, sha256: version, ...fields });
     return true;
   }
@@ -468,7 +473,7 @@ class HostSync {
    * Before a verdict is sent, the worktree is committed when it is dirty. A failed commit waits for the next tick while the agent lives;
    * after the agent has ended, the verdict is recorded as rejected with the reason.
    */
-  private verdictGate(rel: string, sha: string): 'send' | 'retry' | 'settled' {
+  private async verdictGate(rel: string, sha: string): Promise<'send' | 'retry' | 'settled'> {
     const state = this.refresh();
     if (state.dirty !== true) {
       // The agent may have committed after the head of this tick was read: the leader gets the head before the verdict.
@@ -487,7 +492,7 @@ class HostSync {
       this.lastError = `${rel}: ${reason}`;
       return 'retry';
     }
-    this.rejectHere(rel, sha, reason);
+    await this.rejectHere(rel, sha, reason);
     return 'settled';
   }
 
@@ -495,32 +500,33 @@ class HostSync {
     return join(remoteWorkerDir(this.workerId), 'worktree');
   }
 
-  private record(entries: Record<string, DeliveredEntry>): void {
-    recordDelivered(this.workerId, entries);
-    Object.assign(this.delivered, entries);
+  /**
+   * Stores one entry of delivered.json under the worker lock. A rejected verdict keeps the head it was sent at in sync.json, so the
+   * next tick sends it again when that head changes.
+   */
+  private async record(rel: string, entry: DeliveredEntry, head?: string): Promise<void> {
+    const rejectedVerdict = entry.rejected !== undefined && isVerdictPath(this.worker, rel);
+    if (rejectedVerdict) this.heads[rel] = head ?? '';
+    await withWorkerLock(this.workerId, () => {
+      recordDelivered(this.workerId, { [rel]: entry });
+      // A newer connection may have taken the token during a commit; this one must not take it back.
+      if (rejectedVerdict && this.holdsToken()) this.writeMarker();
+    });
+    this.delivered[rel] = entry;
   }
 
   /** Records a refusal made by the host. The state names the file and the reason. */
-  private rejectHere(rel: string, sha: string, reason: string): void {
-    this.record({ [rel]: { sha256: sha, rejected: reason } });
-    this.rememberVerdictRejection(rel);
+  private async rejectHere(rel: string, sha: string, reason: string): Promise<void> {
+    await this.record(rel, { sha256: sha, rejected: reason }, this.latest.head);
     this.lastError = `${rel}: ${reason}`;
   }
 
-  /** A rejected verdict is sent again when the head changes, so the head it was rejected at is kept in sync.json. */
-  private rememberVerdictRejection(rel: string): void {
-    if (!isVerdictPath(this.worker, rel)) return;
-    this.heads[rel] = this.refresh().head ?? '';
-    // A newer connection may have taken the token during a commit; this one must not take it back.
-    if (this.holdsToken()) this.writeMarker();
-  }
-
-  private onFile(line: LeaderLine): void {
+  private async onFile(line: LeaderLine): Promise<void> {
     const bytes = this.feed(`file:${line.path}:${line.sha256}`, line, { maxBytes: REMOTE_FILE_MAX_BYTES, sha256: line.sha256 });
     if (bytes === undefined) return;
     const kind = leaderFileKind(this.worker, line.path);
     const rejected = kind === null ? 'the host does not take this path from the leader' : this.place(line.path, kind, bytes);
-    if (rejected === undefined && kind === 'startup') this.record({ [line.path]: { sha256: line.sha256 } });
+    if (rejected === undefined && kind === 'startup') await this.record(line.path, { sha256: line.sha256 });
     this.write({ event: 'stored', path: line.path, sha256: line.sha256, ...(rejected === undefined ? {} : { rejected }) });
   }
 
@@ -534,6 +540,7 @@ class HostSync {
   private place(path: string, kind: LeaderFileKind, bytes: Buffer): string | undefined {
     try {
       const real = resolveInside(this.stateRoot, path);
+      refuseOtherNames(this.stateRoot, path);
       if (kind === 'startup' && existsSync(real)) throw new RemoteError('already_present', 'the host already has this file');
       if (existsSync(real) && statSync(real).isDirectory()) throw new RemoteError('not_a_file', 'the path is a directory');
       mkdirSync(dirname(real), { recursive: true, mode: DIR_MODE });
@@ -549,11 +556,26 @@ class HostSync {
   private remove(path: string): string | undefined {
     try {
       const real = resolveInside(this.stateRoot, path);
+      refuseOtherNames(this.stateRoot, path);
       if (existsSync(real) && statSync(real).isDirectory()) throw new RemoteError('not_a_file', 'the path is a directory');
       rmSync(real, { force: true });
+      this.removeEmptyFolders(path);
       return undefined;
     } catch (error) {
       return refusal(error);
+    }
+  }
+
+  /** Removes the folders under files/in that a gone file leaves empty, from the deepest up. The folder files/in itself stays. */
+  private removeEmptyFolders(path: string): void {
+    const base = `workers/${this.worker}/${FILES_IN}`;
+    if (!path.startsWith(base)) return;
+    const names = path.slice(base.length).split('/');
+    for (let depth = names.length - 1; depth >= 1; depth--) {
+      const dir = join(this.stateRoot, base, ...names.slice(0, depth));
+      const stat = lstatOrNull(dir);
+      if (stat === null || !stat.isDirectory() || readdirSync(dir).length > 0) return;
+      rmdirSync(dir);
     }
   }
 
@@ -597,16 +619,12 @@ class HostSync {
   }
 
   /** The leader's answer to a file, gone or verdict of the host. A stored answer records the version it answers; a stale one is ignored. */
-  private onStored(line: StoredLine): void {
+  private async onStored(line: StoredLine): Promise<void> {
     const sent = this.pending.get(line.path);
     if (sent === undefined || (line.sha256 !== undefined && line.sha256 !== sent.sha256)) return;
     this.pending.delete(line.path);
-    if (line.rejected === undefined) {
-      this.record({ [line.path]: { sha256: sent.sha256 } });
-      return;
-    }
-    this.record({ [line.path]: { sha256: sent.sha256, rejected: line.rejected } });
-    this.rememberVerdictRejection(line.path);
+    const entry: DeliveredEntry = line.rejected === undefined ? { sha256: sent.sha256 } : { sha256: sent.sha256, rejected: line.rejected };
+    await this.record(line.path, entry, sent.head);
   }
 }
 
@@ -726,6 +744,31 @@ function replyOf(bytes: Buffer): Record<string, unknown> {
     throw new RemoteError('bad_reply', 'a reply is not an answer of the team API');
   }
   return value;
+}
+
+/**
+ * Throws when a name of the wire path is held only under another letter case, or, on macOS, another Unicode form of its name, which the
+ * system finds for that path. The names are checked from the root down, so a folder held under another spelling refuses the files in it.
+ * Such a file is neither written over nor removed, because it is not the leader's file.
+ */
+function refuseOtherNames(root: string, path: string): void {
+  let dir = root;
+  for (const name of path.split('/')) {
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) return;
+    refuseOtherName(dir, name);
+    dir = join(dir, name);
+  }
+}
+
+function refuseOtherName(directory: string, name: string): void {
+  if (lstatOrNull(join(directory, name)) === null) return;
+  const entries = readdirSync(directory);
+  if (entries.includes(name)) return;
+  const wanted = name.normalize('NFC');
+  if (process.platform === 'darwin' && entries.some((entry) => entry.normalize('NFC') === wanted)) return;
+  const folded = wanted.toLowerCase();
+  const held = entries.find((entry) => entry.normalize('NFC').toLowerCase() === folded) ?? basename(realpathSync.native(join(directory, name)));
+  throw new RemoteError('name_differs', `the host holds this file under another form of its name: ${held}`);
 }
 
 /** The reason of a refusal that the leader gets as a stored answer. Any other error ends the sync. */

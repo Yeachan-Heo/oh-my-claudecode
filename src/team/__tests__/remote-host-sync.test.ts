@@ -5,12 +5,12 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { PassThrough } from 'stream';
 import { TMUX_SOCKET } from '../remote-host-run.js';
-import { readDelivered, remoteWorkerDir, workerStateRoot } from '../remote-host-store.js';
+import { readDelivered, remoteWorkerDir, withWorkerLock, workerStateRoot } from '../remote-host-store.js';
 import { remoteWorkerId } from '../remote-protocol.js';
 import { runHostSync, type HostSyncDeps, type HostSyncEnd } from '../remote-host-sync.js';
 import { sha256Of } from '../remote-files.js';
@@ -407,6 +407,110 @@ describe('leader files', () => {
     expect(fileLinesAt(conn, ready)).toEqual([]);
     conn.close();
   });
+
+  it('refuses a path that climbs out of files/in, and writes nothing outside the worker', async () => {
+    const { id, stateRoot } = prepare();
+    const conn = connect(id);
+    sendFile(conn, `workers/${WORKER}/files/in/../../../x`, Buffer.from('x'));
+    await waitUntil(() => storedLines(conn).length === 1);
+    expect(storedLines(conn)[0]).toHaveProperty('rejected');
+    expect(existsSync(join(stateRoot, 'workers', 'x'))).toBe(false);
+    expect(existsSync(join(stateRoot, 'workers', WORKER, 'x'))).toBe(false);
+    conn.close();
+  });
+
+  it('removes a file in files/in when the leader reports it gone, and refuses gone for any other path', async () => {
+    const { id, stateRoot } = prepare();
+    const inbox = `workers/${WORKER}/files/in/a.txt`;
+    const other = `workers/${OTHER_WORKER}/files/in/b.txt`;
+    const status = `workers/${WORKER}/status.json`;
+    writeWorkerFile(stateRoot, 'status.json', '{"state":"working"}\n');
+    mkdirSync(dirname(join(stateRoot, other)), { recursive: true });
+    writeFileSync(join(stateRoot, other), 'b');
+
+    const conn = connect(id);
+    sendFile(conn, inbox, Buffer.from('a'));
+    await waitUntil(() => storedLines(conn).length === 1);
+    expect(readFileSync(join(stateRoot, inbox), 'utf8')).toBe('a');
+
+    conn.send({ event: 'gone', path: inbox });
+    conn.send({ event: 'gone', path: other });
+    conn.send({ event: 'gone', path: status });
+    await waitUntil(() => storedLines(conn).length === 4);
+    expect(storedLines(conn).map((line) => line.rejected !== undefined)).toEqual([false, false, true, true]);
+    expect(existsSync(join(stateRoot, inbox))).toBe(false);
+    expect(readFileSync(join(stateRoot, other), 'utf8')).toBe('b');
+    expect(readFileSync(join(stateRoot, status), 'utf8')).toBe('{"state":"working"}\n');
+    conn.close();
+  });
+});
+
+/** Whether the file system of a directory finds a name under another letter case, as the default macOS and Windows file systems do. */
+function ignoresLetterCase(directory: string): boolean {
+  const probe = join(directory, 'LetterCase.probe');
+  writeFileSync(probe, '');
+  try {
+    return existsSync(join(directory, 'lettercase.probe'));
+  } finally {
+    rmSync(probe, { force: true });
+  }
+}
+
+describe('leader file names', () => {
+  it('refuses a leader file under another letter case of a file the host holds, and keeps the host file where the system ignores case', async () => {
+    const { id, stateRoot } = prepare();
+    const dir = join(stateRoot, 'workers', WORKER, 'files', 'in');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'a.txt'), 'kept');
+    const folded = ignoresLetterCase(dir);
+    const upper = `workers/${WORKER}/files/in/A.txt`;
+    const conn = connect(id);
+
+    sendFile(conn, upper, Buffer.from('new'));
+    await waitUntil(() => storedLines(conn).length === 1);
+    conn.send({ event: 'gone', path: upper });
+    await waitUntil(() => storedLines(conn).length === 2);
+
+    const refusal = 'the host holds this file under another form of its name: a.txt';
+    expect(storedLines(conn).map((line) => line.rejected)).toEqual(folded ? [refusal, refusal] : [undefined, undefined]);
+    expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe('kept');
+    conn.close();
+  });
+
+  it('refuses a leader file under a folder the host holds only under another letter case, and keeps the host file where the system ignores case', async () => {
+    const { id, stateRoot } = prepare();
+    const dir = join(stateRoot, 'workers', WORKER, 'files', 'in');
+    mkdirSync(join(dir, 'dir'), { recursive: true });
+    writeFileSync(join(dir, 'dir', 'x'), 'kept');
+    const folded = ignoresLetterCase(dir);
+    const conn = connect(id);
+
+    sendFile(conn, `workers/${WORKER}/files/in/Dir/x`, Buffer.from('new'));
+    await waitUntil(() => storedLines(conn).length === 1);
+
+    const refusal = 'the host holds this file under another form of its name: dir';
+    expect(storedLines(conn).map((line) => line.rejected)).toEqual([folded ? refusal : undefined]);
+    expect(readFileSync(join(dir, 'dir', 'x'), 'utf8')).toBe('kept');
+    conn.close();
+  });
+
+  it('stores a folder the leader renamed only in letter case, once the old folder is gone and the folders it leaves empty are removed', async () => {
+    const { id, stateRoot } = prepare();
+    const dir = join(stateRoot, 'workers', WORKER, 'files', 'in');
+    const conn = connect(id);
+
+    sendFile(conn, `workers/${WORKER}/files/in/dir/x`, Buffer.from('old'));
+    await waitUntil(() => storedLines(conn).length === 1);
+    conn.send({ event: 'gone', path: `workers/${WORKER}/files/in/dir/x` });
+    await waitUntil(() => storedLines(conn).length === 2);
+    sendFile(conn, `workers/${WORKER}/files/in/Dir/x`, Buffer.from('new'));
+    await waitUntil(() => storedLines(conn).length === 3);
+
+    expect(storedLines(conn).map((line) => line.rejected)).toEqual([undefined, undefined, undefined]);
+    expect(readdirSync(dir)).toEqual(['Dir']);
+    expect(readFileSync(join(dir, 'Dir', 'x'), 'utf8')).toBe('new');
+    conn.close();
+  });
 });
 
 describe('worker files', () => {
@@ -565,6 +669,43 @@ describe('worker files', () => {
     }
   });
 
+  it('waits for the worker lock before it records a stored file, and sends the next line only after the record', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/status.json`;
+    const bytes = '{"state":"working"}\n';
+    writeWorkerFile(stateRoot, 'status.json', bytes);
+    const sent: Array<{ workerId: string; text: string }> = [];
+    const conn = connect(id, {
+      sendKeys: (workerId, text) => {
+        sent.push({ workerId, text });
+      },
+    });
+    await waitUntil(() => fileLinesAt(conn, path).length > 0);
+
+    let entered = false;
+    let release: () => void = () => undefined;
+    const held = withWorkerLock(id, () => {
+      entered = true;
+      return new Promise<void>((resolve) => {
+        release = () => resolve();
+      });
+    });
+    await waitUntil(() => entered);
+
+    conn.send({ event: 'stored', path, sha256: sha256Of(bytes) });
+    conn.send({ event: 'nudge', text: 'wake up' });
+    await pause(10);
+    expect(readDelivered(id)[path]).toBeUndefined();
+    expect(sent).toEqual([]);
+
+    release();
+    await held;
+    await waitUntil(() => sent.length === 1);
+    expect(readDelivered(id)[path]).toEqual({ sha256: sha256Of(bytes) });
+    expect(sent).toEqual([{ workerId: id, text: 'wake up' }]);
+    conn.close();
+  });
+
   it('refuses a JSON file over its limit and gives the reason in the state', async () => {
     const { id, stateRoot } = prepare();
     const path = `workers/${WORKER}/heartbeat.json`;
@@ -689,6 +830,36 @@ describe('verdicts', () => {
     writeWorkerFile(stateRoot, 'verdict.json', fixed);
     await waitUntil(() => fileLinesAt(conn, verdictPath).length === 2);
     expect(bytesOf(fileLinesAt(conn, verdictPath)[1])).toEqual(Buffer.from(fixed));
+    conn.close();
+  });
+
+  it('sends a rejected verdict again when the head moved after it was sent', async () => {
+    setCommitIdentity();
+    const { id, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, verdictPath).length === 1);
+    execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-q', '-m', 'agent work'], { cwd: worktree });
+    conn.send({ event: 'stored', path: verdictPath, sha256: sha256Of(verdict), rejected: 'the verdict is not valid JSON' });
+    await waitUntil(() => readDelivered(id)[verdictPath]?.rejected !== undefined);
+    await waitUntil(() => fileLinesAt(conn, verdictPath).length === 2);
+    expect(bytesOf(fileLinesAt(conn, verdictPath)[1])).toEqual(Buffer.from(verdict));
+    conn.close();
+  });
+
+  it('does not send a rejected verdict again while neither its head nor its bytes change', async () => {
+    const { id, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, verdictPath).length === 1);
+    conn.send({ event: 'stored', path: verdictPath, sha256: sha256Of(verdict), rejected: 'the verdict is not valid JSON' });
+    await waitUntil(() => readDelivered(id)[verdictPath]?.rejected !== undefined);
+    await pause(10);
+    expect(fileLinesAt(conn, verdictPath)).toHaveLength(1);
     conn.close();
   });
 

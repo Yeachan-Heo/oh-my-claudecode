@@ -18,7 +18,7 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { NOTE as BROWSER_NOTE } from './adapters/browser.js';
 import { readConfigKey, readProjectConfigKey, type ConfigRead } from './config-store.js';
 import { isRegularFile } from '../whats-new/record.js';
-import { activeLeafNeeds, checkResult, envNeedNames, missingGaps, type NeedContext } from './needs.js';
+import { activeLeafNeeds, checkResult, configReadOf, envNeedNames, missingGaps, type NeedContext } from './needs.js';
 import { defaultDeps, loadPanelWith, locationOf, type PanelDeps } from './panel.js';
 import { loadedBySettings, readsSessionLayers, settingsValueSeen, variableOf } from './registry.js';
 import {
@@ -654,10 +654,12 @@ function needFindings(run: Run): Finding[] {
 
 /**
  * An omc-jsonc key as the panel and the loader read it: the project file `.claude/omc.jsonc` first, the user file when the project does not
- * set it or cannot be read (the loader skips such a file).
+ * set it or cannot be read (the loader skips such a file). A `finalize.*` key is read as the needs read it: from the project file only,
+ * because omc finalize ignores the user file.
  */
-function omcJsoncRead(cwd: string, keyPath: string): ConfigRead {
-  const project = readProjectConfigKey(cwd, keyPath);
+function omcJsoncRead(run: Run, keyPath: string): ConfigRead {
+  if (keyPath.startsWith('finalize.')) return configReadOf(needContextOf(run), 'omc-jsonc', keyPath);
+  const project = readProjectConfigKey(run.deps.cwd, keyPath);
   return project.ok && project.present ? project : readConfigKey('omc-jsonc', keyPath);
 }
 
@@ -691,7 +693,7 @@ function valueFindings(run: Run, name: string): Finding[] {
   const file = name.slice(0, colon);
   if (colon > 0 && CONFIG_FILES.includes(file as ConfigFile)) {
     const keyPath = name.slice(colon + 1);
-    const read = file === 'omc-jsonc' ? omcJsoncRead(run.deps.cwd, keyPath) : readConfigKey(file as ConfigFile, keyPath);
+    const read = file === 'omc-jsonc' ? omcJsoncRead(run, keyPath) : readConfigKey(file as ConfigFile, keyPath);
     if (!read.ok) return [unknown(`${name} cannot be read.`)];
     return [ok(`${name}: ${read.present ? 'set' : 'not set'}.`)];
   }

@@ -632,6 +632,26 @@ describe('start preflight: remote workers', () => {
     expect(preflightInput(allRemote.plan).workers).toEqual([]);
   });
 
+  it('checks the requires bin list on this host only when a local worker runs here', () => {
+    const dir = project({ '.claude/omc.jsonc': JSON.stringify({ requires: { bin: ['ffmpeg'] } }) });
+    const env = hostEnv(dir);
+    const host = { env, platform: 'linux' as const, uid: 1000, agentCliUpdating: false };
+    const allRemote = launchPlan(dir, [{ agentType: 'codex', role: 'executor' }], [{ name: 'build', workspace: '/srv/app' }]);
+    expect(localFindings(preflightInput(allRemote.plan), host)).toEqual([]);
+
+    const mixed = launchPlan(
+      dir,
+      [
+        { agentType: 'claude', role: 'executor' },
+        { agentType: 'codex', role: 'executor' },
+      ],
+      [undefined, { name: 'build', workspace: '/srv/app' }],
+    );
+    expect(localFindings(preflightInput(mixed.plan), host)).toEqual([
+      expect.objectContaining({ level: 'problem', code: 'bin_missing', message: 'ffmpeg is not on PATH.' }),
+    ]);
+  });
+
   it('lists every worker, the remote one with its host, and counts all of them in the header', () => {
     const dir = project({});
     const env = hostEnv(dir);
@@ -686,6 +706,28 @@ describe('start preflight: remote workers', () => {
     const { findings } = await runTeamStartPreflight(
       preflightInput(plan),
       { env: { PATH: '', OMC_CODEX_DISCOVERY: '1' }, platform: 'linux', uid: 1000, agentCliUpdating: false },
+      { selections, binaries: new Map<CliAgentType, string>([['codex', '/fake/bin/codex']]) },
+    );
+    expect(codexAccount.readCodexAccount).not.toHaveBeenCalled();
+    expect(findings).toEqual([]);
+  });
+
+  it('keeps a remote Codex worker on its host even when the leader runs Codex over ACP', async () => {
+    codexAccount.readCodexAccount.mockReset();
+    const dir = project({});
+    const { config, plan } = launchPlan(
+      dir,
+      [{ agentType: 'codex', role: 'executor', model: 'gpt-5.5', reasoningEffort: 'high' }],
+      [{ name: 'build' }],
+    );
+    // The leader's OMC_TEAM_ACP does not reach the host: the remote worker is checked and launched as a native one.
+    const selections = preflightWorkers(config, plan, { env: { OMC_TEAM_ACP: 'codex' }, platform: 'linux', uid: 1000 });
+    expect(selections).toEqual([
+      { name: 'worker-1', agent_type: 'codex', role: 'executor', model: 'gpt-5.5', effort: 'high', effort_source: 'role', host: 'build' },
+    ]);
+    const { findings } = await runTeamStartPreflight(
+      preflightInput(plan),
+      { env: { PATH: '', OMC_CODEX_DISCOVERY: '1', OMC_TEAM_ACP: 'codex' }, platform: 'linux', uid: 1000, agentCliUpdating: false },
       { selections, binaries: new Map<CliAgentType, string>([['codex', '/fake/bin/codex']]) },
     );
     expect(codexAccount.readCodexAccount).not.toHaveBeenCalled();

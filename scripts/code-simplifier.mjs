@@ -27,6 +27,7 @@ import { jevNoulOf, jevStateIds, recordJevApplied, recordJevShadow, setJevHookCo
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { yieldToDispatcher } from './lib/stop-primary.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { isCodeSimplifierEnabled, readGlobalOmcConfig } from './lib/global-omc-config.mjs';
 
 // Opt-in text cleaning (OMC_CONTEXT_TEXT_SANITIZE=1 or true): file names from git are escaped, not cleaned, only when the switch is on.
@@ -94,6 +95,11 @@ async function main() {
     try {
       data = JSON.parse(input);
     } catch {
+      process.stdout.write(JSON.stringify({ continue: true }) + '\n');
+      return;
+    }
+    // A Stop at a full context, a user abort and an authentication error are never blocked, and pass before any state is read or written.
+    if (isContextLimitStop(data) || isUserAbort(data) || isAuthenticationError(data)) {
       process.stdout.write(JSON.stringify({ continue: true }) + '\n');
       return;
     }

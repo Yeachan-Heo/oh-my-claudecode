@@ -127,7 +127,9 @@ function liveStartIdentity(pid) {
       return /^[1-9]\d*$/.test(ticks) ? `linux:${ticks}` : null;
     }
     if (process.platform === "win32") {
-      const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`], { encoding: "utf8", windowsHide: true, timeout: START_PROBE_TIMEOUT_MS });
+      // A bare name is searched in the working directory first on Windows, and the hook runs in the project.
+      const shell = join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+      const result = spawnSync(shell, ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`], { encoding: "utf8", windowsHide: true, timeout: START_PROBE_TIMEOUT_MS });
       const ticks = result.status === 0 ? result.stdout.trim() : "";
       return /^[1-9]\d*$/.test(ticks) ? `win32:${ticks}` : null;
     }
@@ -185,10 +187,24 @@ function shownQuestionIds(path) {
 }
 
 /**
+ * Writes the ids of the team questions shown to the leader to the gate record at `path`. Returns false when the record cannot be written.
+ */
+export function recordTeamQuestion(path, messageIds) {
+  try {
+    atomicWriteFileSync(path, JSON.stringify({ message_ids: messageIds }));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The leader's Stop reminder for the worker questions it has not answered, or null when this Stop is released. `text` is the block reason.
- * Nothing is written here: `commit()` records the questions shown in state/sessions/<session>/team-question-gate.json and returns false
- * when that record cannot be written. `sessionId` is the sanitized session id (the record's directory), `sessionIdRaw` the one the team
- * manifest names. Any error releases the Stop.
+ * `path` is the gate record (state/sessions/<session>/team-question-gate.json) and `messageIds` the full list of question ids it must hold
+ * once the question is shown: the ids shown before and the new ones. Nothing is written here: `commit()` records them and returns false
+ * when that record cannot be written. The dispatcher (scripts/stop-dispatch.mjs) records them itself after it prints the answer.
+ * `sessionId` is the sanitized session id (the record's directory), `sessionIdRaw` the one the team manifest names. Any error releases
+ * the Stop.
  */
 export function teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw) {
   try {
@@ -203,7 +219,7 @@ export function teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw)
     const recordPath = join(omcRoot, "state", "sessions", sessionId, GATE_FILE);
     const shown = new Set(shownQuestionIds(recordPath));
     const fresh = stalledWaiters(omcRoot, sessionIdRaw, Date.now(), shown).filter(
-      (waiter) => !waitRunning(omcRoot, waiter.team) && waiter.messageIds.some((id) => !shown.has(id)),
+      (waiter) => waiter.messageIds.some((id) => !shown.has(id)) && !waitRunning(omcRoot, waiter.team),
     );
     if (fresh.length === 0) return null;
     const notice = stalledWaitersNotice(fresh);
@@ -212,14 +228,9 @@ export function teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw)
 
     return {
       text: `[TEAM QUESTION] ${notice}`,
-      commit: () => {
-        try {
-          atomicWriteFileSync(recordPath, JSON.stringify({ message_ids: recorded }));
-          return true;
-        } catch {
-          return false;
-        }
-      },
+      path: recordPath,
+      messageIds: recorded,
+      commit: () => recordTeamQuestion(recordPath, recorded),
     };
   } catch {
     return null;

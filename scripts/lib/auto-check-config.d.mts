@@ -12,8 +12,8 @@ export function stopBudgetMs(raw: unknown): number;
 /** How to start an argv on this platform. Windows shims are started through cmd.exe. */
 export function spawnSpecFor(argv: string[], platform?: string, comspec?: string, pathEnv?: string): SpawnSpec;
 
-/** The working tree of `dir` and the repository it belongs to: `root` is the directory with the `.git` entry (or `dir` outside git), `key` the main repository of that tree. */
-export function repoOf(dir: string): { root: string; key: string };
+/** The working tree of `dir` and the repository it belongs to: `root` is the directory with the `.git` entry (or `dir` outside git), `key` the main repository of that tree. `unresolved` is true when its git link cannot be read. */
+export function repoOf(dir: string): { root: string; key: string; unresolved: boolean };
 
 /** Whether the user config has at least one repository entry under `autoCheck.repos`. */
 export function hasAutoCheckEntries(): boolean;
@@ -29,8 +29,8 @@ export interface AutoCheckConfig {
   maxFixRounds: number;
 }
 
-/** The working tree of `dir` (the directory with its `.git` entry) and the key its settings are saved under: the main repository of a worktree. */
-export function repoOf(dir: string): { root: string; key: string };
+/** The working tree of `dir` (the directory with its `.git` entry) and the key its settings are saved under: the main repository of a worktree. `unresolved` is true when its git link cannot be read. */
+export function repoOf(dir: string): { root: string; key: string; unresolved: boolean };
 
 /** The `autoCheck` settings of the repository `key` (from repoOf), or null when the user config has no entry for it. */
 export function readAutoCheckConfig(key: string): AutoCheckConfig | null;

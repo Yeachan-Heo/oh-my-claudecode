@@ -483,6 +483,76 @@ describe('cli-detection', () => {
     );
   });
 
+  it.each([
+    ['Polish letters', 'C:\\Users\\Michał\\npm\\provider.cmd'],
+    ['Polish letters with z-dot', 'C:\\Users\\Żółw\\npm\\provider.cmd'],
+    ['CJK directory', 'C:\\工具\\provider.cmd'],
+    ['combining mark', 'C:\\Tools\\cafe\u0301\\provider.cmd'],
+    ['parenthesized x86 directory', 'C:\\Program Files (x86)\\Provider\\provider.cmd'],
+    ['open parenthesis', 'C:\\Tools\\pro(vider.cmd'],
+    ['close parenthesis', 'C:\\Tools\\pro)vider.cmd'],
+    ['apostrophe', "C:\\Users\\O'Brien\\npm\\provider.cmd"],
+    ['at sign', 'C:\\Tools\\pro@vider.cmd'],
+    ['plus', 'C:\\Tools\\pro+vider.cmd'],
+    ['comma', 'C:\\Tools\\pro,vider.cmd'],
+    ['equals', 'C:\\Tools\\pro=vider.cmd'],
+    ['dollar', 'C:\\Tools\\pro$vider.cmd'],
+    ['tilde', 'C:\\RUNNER~1\\pro~vider.cmd'],
+  ])('starts a batch path containing %s through COMSPEC inside double quotes', (_name, resolvedPath) => {
+    restorePlatform = setProcessPlatform('win32');
+    vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: `${resolvedPath}\r\n` }))
+      .mockReturnValueOnce(spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'provider 7.0.0\r\n' }));
+
+    expect(probeCli('provider')).toEqual({ found: true, path: resolvedPath, version: 'provider 7.0.0' });
+    expect(mockSpawnSync).toHaveBeenNthCalledWith(
+      3,
+      'C:\\Windows\\System32\\cmd.exe',
+      ['/d', '/s', '/c', `""${resolvedPath}" "--version""`],
+      expect.objectContaining({ windowsVerbatimArguments: true }),
+    );
+  });
+
+  it.each([
+    ['percent', 'C:\\Tools\\pro%vider.cmd'],
+    ['exclamation', 'C:\\Tools\\pro!vider.cmd'],
+    ['double quote', 'C:\\Tools\\pro"vider.cmd'],
+    ['line feed', 'C:\\Tools\\pro\nvider.cmd'],
+    ['carriage return', 'C:\\Tools\\pro\rvider.cmd'],
+    ['NUL', `C:\\Tools\\pro${String.fromCharCode(0)}vider.cmd`],
+  ])('never starts a batch path containing %s through COMSPEC', (_name, resolvedPath) => {
+    restorePlatform = setProcessPlatform('win32');
+    vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+    const directResult = spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException });
+    mockSpawnSync.mockReturnValueOnce(directResult);
+
+    expect(runResolvedCli(resolvedPath, ['auth'], 5000)).toBe(directResult);
+    expect(mockSpawnSync).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs a Unicode and parenthesized batch path through COMSPEC inside double quotes', () => {
+    restorePlatform = setProcessPlatform('win32');
+    vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');
+    mockSpawnSync
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'C:\\Program Files (x86)\\Żółw\\Michał\\provider.cmd\r\n' }))
+      .mockReturnValueOnce(spawnResult({ status: null, signal: null, error: { code: 'EINVAL' } as NodeJS.ErrnoException }))
+      .mockReturnValueOnce(spawnResult({ status: 0, stdout: 'provider 7.0.0\r\n' }));
+
+    expect(probeCli('provider')).toEqual({
+      found: true,
+      path: 'C:\\Program Files (x86)\\Żółw\\Michał\\provider.cmd',
+      version: 'provider 7.0.0',
+    });
+    expect(mockSpawnSync).toHaveBeenNthCalledWith(
+      3,
+      'C:\\Windows\\System32\\cmd.exe',
+      ['/d', '/s', '/c', '""C:\\Program Files (x86)\\Żółw\\Michał\\provider.cmd" "--version""'],
+      expect.objectContaining({ windowsVerbatimArguments: true }),
+    );
+  });
+
   it('runs a batch file with a non-ASCII letter and parentheses through COMSPEC with literal arguments', () => {
     restorePlatform = setProcessPlatform('win32');
     vi.stubEnv('COMSPEC', 'C:\\Windows\\System32\\cmd.exe');

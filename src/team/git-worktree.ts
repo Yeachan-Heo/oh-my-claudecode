@@ -624,7 +624,8 @@ export function workerWorktreeChangesOutside(
   isOverlay: (statusPath: string, status: string) => boolean,
 ): WorkerWorktreeChangeCheck {
   try {
-    const entries = execFileSync('git', ['status', '--porcelain', '--untracked-files=all', '--', '.', OMC_STATE_EXCLUDE], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
+    // --no-optional-locks: reading the status does not rewrite the index, so polling it never contends with the worker's own git commands.
+    const entries = execFileSync('git', ['--no-optional-locks', 'status', '--porcelain', '--untracked-files=all', '--', '.', OMC_STATE_EXCLUDE], { cwd: wtPath, encoding: 'utf-8', stdio: 'pipe', windowsHide: true })
       .split('\n')
       .filter(line => line.trim().length > 0);
     return { changed: entries.some(line => !isOverlay(statusEntryPath(line), line.slice(0, 2))) };

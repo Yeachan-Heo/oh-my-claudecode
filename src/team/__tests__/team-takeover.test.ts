@@ -229,6 +229,14 @@ afterEach(() => {
 });
 
 describe('takeoverTeam', () => {
+  it('takes the name as the runtime stores it and does not normalize it: a name typed in capitals is refused as invalid', async () => {
+    writeConfig(baseConfig());
+    const before = readConfigText();
+
+    await expect(takeoverTeam('API', cwd, { sessionId: NEW_SESSION, paneId: '%9' })).rejects.toThrow('invalid_team_name');
+    expect(readConfigText()).toBe(before);
+  });
+
   it('moves two live worker panes into the caller window and records the new leader, its pane and window', async () => {
     writeConfig(baseConfig());
 

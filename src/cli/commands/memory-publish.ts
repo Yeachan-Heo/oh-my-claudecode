@@ -11,7 +11,7 @@ import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { claimDrain, releaseDrain } from '../../features/memory-publish/drainer.js';
 import { outwardEntry, publishOffRecord } from '../../features/memory-publish/guard.js';
 import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage, type ObsidianPublishResult } from '../../features/memory-publish/obsidian.js';
-import { missingExcludedPaths, projectSegment } from '../../features/memory-publish/queue.js';
+import { drainMemorySwitch, listPublishQueue, missingExcludedPaths, projectSegment, publishQueueDir } from '../../features/memory-publish/queue.js';
 import { runMemoryPublishDrain } from '../../features/memory-publish/run.js';
 import { commandMemoryRoot } from './memory.js';
 
@@ -113,21 +113,39 @@ export interface MemoryPublishDrainOptions {
 }
 
 /**
- * `omc memory publish drain`: drains the queue of the project now, in this process. The external switch is read for the directory the drain
- * runs for: --project when it is given, else the process directory.
+ * With OMC_MEMORY=1 the queue is the memory state of the project. Entries a hook wrote in the directory with the switch off stay in the
+ * queue of that directory, which a drain run from another folder does not read. A drain run in that folder, or with --project set to it, names that queue and its count, and the folder to send them from, once.
+ */
+function warnOlderQueue(directory: string, project: string): void {
+  if (!memorySwitch('memory', process.env)) return;
+  const older = { ...process.env, OMC_MEMORY: '0' };
+  const olderRoot = resolveSessionStateAnchor(directory, older);
+  const olderDir = publishQueueDir(olderRoot, older);
+  if (olderDir === publishQueueDir(project, process.env)) return;
+  const count = listPublishQueue(olderRoot, older).length;
+  if (count === 0) return;
+  console.error(`warning: ${olderDir} holds ${count} queued entries that this drain does not read`);
+  console.error(`warning: to send them, run in ${olderRoot}: OMC_MEMORY=0 omc memory publish drain (PowerShell: $env:OMC_MEMORY = '0'; omc memory publish drain; Remove-Item Env:OMC_MEMORY)`);
+}
+
+/**
+ * `omc memory publish drain`: drains the queue of the project now, in this process. The project is the one of --project when it is given,
+ * else the process directory. OMC_MEMORY from settings.json is set before this runs (applySettingsMemorySwitch).
  */
 export async function memoryPublishDrainCommand(options: MemoryPublishDrainOptions): Promise<number> {
   // A typing error in an excluded path leaves the project it means published.
   const missing = missingExcludedPaths();
   if (missing.length > 0) console.error(`warning: OMC_MEMORY_PUBLISH_EXCLUDE names paths that do not exist: ${missing.join(', ')}`);
+  const directory = resolve(options.project ?? process.cwd());
   const project = publishRootOf(options.project);
   if (project === null) return 1;
+  warnOlderQueue(directory, project);
   if (!claimDrain(project)) {
     console.log('another publish drain of this project is running');
     return 0;
   }
   try {
-    const report = await runMemoryPublishDrain(project, process.env, resolve(options.project ?? process.cwd()));
+    const report = await runMemoryPublishDrain(project, process.env, directory);
     console.log(`published ${report.published}, skipped ${report.skipped}`);
     // A held entry is a security hold, not a failure: it stays queued and the exit code stays 0.
     if (report.held.length > 0) console.log(`held ${report.held.length}, they stay queued`);
@@ -140,6 +158,15 @@ export async function memoryPublishDrainCommand(options: MemoryPublishDrainOptio
   } finally {
     releaseDrain(project);
   }
+}
+
+/**
+ * Sets OMC_MEMORY from the user's settings.json when the shell does not set it. index.ts registers it as the preAction hook of the memory
+ * command, so every `omc memory` subcommand addresses the same memory as the hooks before it runs.
+ */
+export function applySettingsMemorySwitch(): void {
+  const fromSettings = drainMemorySwitch();
+  if (fromSettings !== undefined) process.env.OMC_MEMORY = fromSettings;
 }
 
 /** Registers `omc memory publish obsidian|drain` under the memory command. */

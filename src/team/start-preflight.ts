@@ -472,7 +472,8 @@ function requirementFindings(input: PreflightInput, host: PreflightHost): Prefli
       });
     }
   }
-  if (!container) {
+  // A team whose workers all run on remote hosts runs no program on this host; those hosts check their own programs.
+  if (!container && input.workers.length > 0) {
     for (const name of missingBin(requirements.bin, env, platform)) {
       findings.push({ level: 'problem', code: 'bin_missing', message: `${name} is not on PATH.`, fix: 'Install it or add its folder to PATH.' });
     }

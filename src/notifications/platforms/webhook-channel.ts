@@ -2,8 +2,8 @@
  * Shared server for chat platforms that push events to us over HTTP. One route per platform: the route verifies the
  * request before its body is parsed, parses the verified body into inbound messages, and the server hands each new
  * message to the handler once. The answer is sent only after the handler has returned, so a handler that writes to the
- * durable queue makes the 200 mean "stored". A bad check gets 401 and nothing is parsed; a failing handler gets 500 so
- * the platform retries.
+ * durable queue makes the 200 mean "stored". A bad check gets 401 and nothing is parsed; a body that does not parse
+ * gets 400; a failing handler, or a verified body the route cannot store, gets 500 so the platform retries.
  */
 
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -17,6 +17,14 @@ const MAX_BODY_BYTES = 256 * 1024;
 const DEDUP_TTL_MS = 20 * 60 * 1000;
 const DEDUP_LIMIT = 5000;
 
+/** Thrown by a route's parse when the verified body is valid but the server cannot keep it: the answer is 500, not 400. */
+export class WebhookStorageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WebhookStorageError";
+  }
+}
+
 export interface WebhookRoute {
   readonly path: string;
   /** Serves GET /health on the channel's address with 200 and the text ok. */
@@ -27,7 +35,7 @@ export interface WebhookRoute {
   challenge?(query: URLSearchParams): { status: number; body: string };
   /** Authenticity check on the raw request. Runs before the body is parsed. */
   verify(headers: IncomingHttpHeaders, body: string): boolean | Promise<boolean>;
-  /** Inbound messages carried by a verified body. Throws on a malformed body. */
+  /** Inbound messages carried by a verified body. Throws on a malformed body; throws WebhookStorageError when storage fails. */
   parse(body: string): InboundMessage[] | Promise<InboundMessage[]>;
 }
 
@@ -141,7 +149,11 @@ async function handle(
   let messages: InboundMessage[];
   try {
     messages = await route.parse(body);
-  } catch {
+  } catch (error) {
+    if (error instanceof WebhookStorageError) {
+      log(`ERROR: ${route.path} ${error.message}`);
+      return respond(response, 500);
+    }
     return respond(response, 400);
   }
   const now = Date.now();

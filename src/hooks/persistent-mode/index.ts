@@ -186,15 +186,19 @@ function hasNamedWorkflowMarkers(state: unknown): boolean {
 }
 
 /**
- * Whether the autopilot run of this session is paused. Same condition as isAutopilotPaused in autopilot/enforcement.ts:
- * a string that Date.parse reads. A run of another session is not paused for this one.
+ * Whether the Ralph loop of this session is released because its autopilot parent is paused. Needs a Ralph slot in the ledger
+ * (see ralphUnderAutopilot). Only a loop that started no later than the pause is released: a `/ralph` run after the pause is
+ * a new loop. The start is the later readable time of the ledger slot and of the loop state, since a restarted `/ralph` keeps
+ * the old slot time. A loop without a readable start is not released. A run of another session is not paused for this one.
  */
-function isPausedAutopilotRun(directory: string, sessionId?: string): boolean {
-  const state = readAutopilotState(directory, sessionId);
-  return state !== null
-    && state.session_id === sessionId
-    && typeof state.paused_at === 'string'
-    && !Number.isNaN(Date.parse(state.paused_at));
+function isRalphReleasedWithPausedAutopilot(directory: string, sessionId: string | undefined, slotStartedAt: unknown): boolean {
+  const autopilot = readAutopilotState(directory, sessionId);
+  if (autopilot === null || autopilot.session_id !== sessionId) return false;
+  const pausedAt = parseTimestamp(autopilot.paused_at);
+  if (pausedAt === null) return false;
+  const starts = [parseTimestamp(slotStartedAt), parseTimestamp(readRalphState(directory, sessionId)?.started_at)]
+    .filter((value): value is number => value !== null);
+  return starts.length > 0 && Math.max(...starts) <= pausedAt;
 }
 
 function isEnforceableNamedAutopilotState(
@@ -3254,6 +3258,7 @@ async function resolvePersistentModeBlock(
   let workflowAuthority: string | null = null;
   // A live Ralph slot is a child of the autopilot unless the ledger names another parent (see runRalphPriority).
   let ralphUnderAutopilot = false;
+  let ralphSlotStartedAt: unknown = undefined;
   try {
     const { readSkillActiveStateNormalized, resolveAuthoritativeWorkflowSkill } =
       await import('../skill-state/index.js');
@@ -3268,6 +3273,7 @@ async function resolvePersistentModeBlock(
           ? slot.parent_skill.toLowerCase().replace(/^oh-my-claudecode:/, '')
           : 'autopilot';
         ralphUnderAutopilot = parent === 'autopilot';
+        ralphSlotStartedAt = slot.started_at;
       }
     }
   } catch {
@@ -3317,8 +3323,8 @@ async function resolvePersistentModeBlock(
     // restored/cache artifacts (including tombstoned workflow slots) after
     // cancel/state_clear has made the registry empty.
     if (tombstonedWorkflowModes.has('ralph') || !isModeActive('ralph', workingDir, sessionId)) return null;
-    // A paused autopilot releases the Ralph loop under it, so the loop does not resume the paused run.
-    if (ralphUnderAutopilot && isPausedAutopilotRun(workingDir, sessionId)) return null;
+    // A paused autopilot releases a Ralph loop under it that started before the pause, so the loop does not resume the paused run.
+    if (ralphUnderAutopilot && isRalphReleasedWithPausedAutopilot(workingDir, sessionId, ralphSlotStartedAt)) return null;
     return checkRalphLoop(sessionId, workingDir, cancelInProgress, stopContext?.transcript_path ?? stopContext?.transcriptPath);
   };
 

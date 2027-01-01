@@ -913,7 +913,7 @@ const file: GroupFile = {
       name: 'OMC_BROWSER_EFFECTS',
       feature: 'browser',
       title: 'Show what pages did after an action',
-      summary: 'Action replies list what the pages did: navigation, new pages, downloads and errors. Native Chrome only.',
+      summary: 'Replies to actions on the session\'s pages can list navigation, new pages, downloads, errors. Native Chrome.',
       switch: { kind: 'env', env: 'OMC_BROWSER_EFFECTS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],

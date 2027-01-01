@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, writeFile } from 'fs/promises';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
+import { RemoteError } from '../../../scripts/lib/remote-runs.mjs';
 import type { PluginConfig } from '../../shared/types.js';
 import type { PaneProcessTree, PaneTreeTermination } from '../tmux-session.js';
 import type { RemoteFinalizeResult, RemoteWorkerContext } from '../remote-launch.js';
@@ -27,6 +28,8 @@ const FIXTURE_LAUNCH_DESCRIPTOR = {
   args: [] as string[],
 };
 const REMOTE = { host: 'build', workspace: '/srv/app', worker_id: 'rw-demo-team-worker-2' };
+/** The message finalizeRemoteWorker gives when the host has no copy of a worker the leader still links. */
+const UNKNOWN_COPY = 'build has no copy of worker-2 under the current grant, so its work was not checked there. It may be under the previous grant, in remote-workers/rw-demo-team-worker-2 on build. Nothing was removed there.';
 
 const tmuxUtilsMocks = vi.hoisted(() => ({
   tmuxExec: vi.fn(),
@@ -507,7 +510,7 @@ describe('remote workers in scale-down and scale-up', () => {
 
     const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true }, SCALE_ENV);
 
-    expect(result).toEqual({ ok: false, error: 'worker_remote_cleanup_failed: host build did not answer' });
+    expect(result).toEqual({ ok: false, error: 'worker_remote_cleanup_failed:worker-2: host build did not answer' });
     expect(gitWorktreeMocks.removeWorkerWorktree).not.toHaveBeenCalled();
     expect(existsSync(worktreePath())).toBe(true);
     expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
@@ -525,20 +528,103 @@ describe('remote workers in scale-down and scale-up', () => {
     expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
   });
 
-  it('removes the local copy of a remote worker whose unsaved work stays on its host, and says where that work is', async () => {
+  it('releases a remote worker with force when the host has no copy of it, warns, and removes the local copy', async () => {
     config = twoWorkerConfig({ remote: REMOTE });
-    remoteLaunchMocks.finalizeRemoteWorker.mockResolvedValueOnce({
-      outcome: 'kept', reason: 'dirty', path: '/work/kept/worker-2', warnings: [],
-    });
+    mkdirSync(worktreePath(), { recursive: true });
+    remoteLaunchMocks.finalizeRemoteWorker.mockRejectedValueOnce(
+      new RemoteError('worker_unknown_to_host', `worker_remote_cleanup_failed: ${UNKNOWN_COPY}`),
+    );
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
       const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true }, SCALE_ENV);
 
       expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-2'] });
       expect(gitWorktreeMocks.removeWorkerWorktree).toHaveBeenCalledWith('demo-team', 'worker-2', resolve(cwd));
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
       expect(stderr.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain(
-        'Unsaved work was kept on build: /work/kept/worker-2',
+        `worker-2 @build: worker_remote_cleanup_failed: ${UNKNOWN_COPY} The worker is released without checking that copy.`,
       );
+    } finally {
+      stderr.mockRestore();
+    }
+  });
+
+  it('refuses without force when the host has no copy of the remote worker, and advises --force', async () => {
+    config = twoWorkerConfig({ remote: REMOTE });
+    mkdirSync(worktreePath(), { recursive: true });
+    remoteLaunchMocks.finalizeRemoteWorker.mockRejectedValueOnce(
+      new RemoteError('worker_unknown_to_host', `worker_remote_cleanup_failed: ${UNKNOWN_COPY}`),
+    );
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 0 }, SCALE_ENV);
+
+    expect(result).toEqual({
+      ok: false,
+      error: `worker_remote_cleanup_failed:worker-2: ${UNKNOWN_COPY} Add --force to release the worker without checking that copy.`,
+    });
+    expect(gitWorktreeMocks.removeWorkerWorktree).not.toHaveBeenCalled();
+    expect(existsSync(worktreePath())).toBe(true);
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+    expect(config.active_scale_down).toMatchObject({ phase: 'failed' });
+  });
+
+  it('keeps the remote worker with force when the host does not confirm the cleanup, and gives no --force advice', async () => {
+    config = twoWorkerConfig({ remote: REMOTE });
+    mkdirSync(worktreePath(), { recursive: true });
+    remoteLaunchMocks.finalizeRemoteWorker.mockRejectedValueOnce(
+      new RemoteError('host_unconfirmed', 'worker_remote_cleanup_failed: build did not confirm the removal of the worker'),
+    );
+
+    const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true }, SCALE_ENV);
+
+    expect(result).toEqual({
+      ok: false,
+      error: 'worker_remote_cleanup_failed:worker-2: build did not confirm the removal of the worker',
+    });
+    expect(gitWorktreeMocks.removeWorkerWorktree).not.toHaveBeenCalled();
+    expect(existsSync(worktreePath())).toBe(true);
+    expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1', 'worker-2']);
+    expect(config.active_scale_down).toMatchObject({ phase: 'failed' });
+  });
+
+  const keptCases: ReadonlyArray<[string, RemoteFinalizeResult, string]> = [
+    [
+      'a dirty copy',
+      { outcome: 'kept', reason: 'dirty', path: '/work/kept/worker-2', warnings: [] },
+      'Unsaved work was kept on build: /work/kept/worker-2 (dirty: the copy has uncommitted changes)\n',
+    ],
+    [
+      'a copy with a file the leader refused',
+      { outcome: 'kept', reason: 'files_not_sent', path: '/work/kept/worker-2', warnings: [] },
+      'Unsaved work was kept on build: /work/kept/worker-2 (files_not_sent: the leader or the host refused a verdict or a file under files/out)\n',
+    ],
+    [
+      'a copy kept for a reason the leader does not know',
+      { outcome: 'kept', reason: 'quota_full', path: '/work/kept/worker-2', warnings: [] },
+      'Unsaved work was kept on build: /work/kept/worker-2 (quota_full: see the host)\n',
+    ],
+    [
+      'a copy without a path',
+      { outcome: 'kept', reason: 'dirty', warnings: [] },
+      'Unsaved work was kept on build: path not reported (dirty: the copy has uncommitted changes)\n',
+    ],
+    [
+      'a copy without a reason',
+      { outcome: 'kept', path: '/work/kept/worker-2', warnings: [] },
+      'Unsaved work was kept on build: /work/kept/worker-2 (reason not reported)\n',
+    ],
+  ];
+
+  it.each(keptCases)('removes the local copy of a remote worker with %s on its host, and says where that work is and why', async (_case, finalized, line) => {
+    config = twoWorkerConfig({ remote: REMOTE });
+    remoteLaunchMocks.finalizeRemoteWorker.mockResolvedValueOnce(finalized);
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], force: true }, SCALE_ENV);
+
+      expect(result).toMatchObject({ ok: true, removedWorkers: ['worker-2'] });
+      expect(gitWorktreeMocks.removeWorkerWorktree).toHaveBeenCalledWith('demo-team', 'worker-2', resolve(cwd));
+      expect(stderr.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain(line);
     } finally {
       stderr.mockRestore();
     }

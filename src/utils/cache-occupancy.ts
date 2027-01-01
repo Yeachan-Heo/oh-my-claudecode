@@ -30,8 +30,11 @@ function processStartIdentity(pid: number): string | null {
     } catch { return null; }
   }
   if (process.platform === 'darwin') {
+    // LC_ALL=C and TZ=UTC, read as UTC: the same identity as scripts/lib/cache-occupancy.mjs in every zone and locale.
     try {
-      return String(Number(new Date(execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8' }).trim()).getTime()));
+      const lstart = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }).trim();
+      const value = new Date(`${lstart} UTC`).getTime();
+      return Number.isFinite(value) ? String(value) : null;
     } catch { return null; }
   }
   if (process.platform === 'win32') {

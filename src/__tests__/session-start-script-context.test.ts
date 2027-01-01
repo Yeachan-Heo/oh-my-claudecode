@@ -760,7 +760,7 @@ describe('session-start.mjs regression #1386', () => {
     // The first exec of a new script can take seconds on a loaded host, longer than the probe cap.
     spawnSync(ps, ['warmup'], { env: { ...psEnv, PS_LOG: '/dev/null' }, timeout: 30000 });
     // An older plugin version whose live session the fake ps confirms.
-    expect(publishCacheOccupancy(join(pluginParent, 'older'), configDir, process.pid, String(new Date(lstart).getTime()))).toBe(true);
+    expect(publishCacheOccupancy(join(pluginParent, 'older'), configDir, process.pid, String(Date.parse(`${lstart} UTC`)))).toBe(true);
     writeFileSync(legacyPath, JSON.stringify({ tool_input_preview: 'legacy payload that outlives the worker' }));
 
     const worker = spawn(NODE, ['--import', platformPreload, SCRIPT_PATH, '--stabilize-legacy-tool-failure-state', omcRoot, '50', '400'], {

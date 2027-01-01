@@ -1872,6 +1872,26 @@ describe('ACP worker launch: reasoning effort', () => {
     expect(retried.model).toBe('gpt-5.6');
   });
 
+  it('does not add the effort to a model name that already ends in a bracket', () => {
+    const descriptor = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'x[high]', reasoningEffort: 'high' }), {});
+    expect(hostArgsOf(descriptor.args).slice(-2)).toEqual(['--model', 'x[high]']);
+    expect(descriptor.args.join(' ')).not.toContain('[high][high]');
+  });
+
+  it('does not carry a bracket suffix that is not an effort of the provider into a retry', () => {
+    const launch = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'sonnet[1m]' }), {});
+    const retried = withLaunchSettings(launch, { model: 'gpt-5.6' });
+    expect(hostArgsOf(retried.args).slice(-2)).toEqual(['--model', 'gpt-5.6']);
+    expect(retried.model).toBe('gpt-5.6');
+  });
+
+  it('refuses an effort on a retry over ACP with the retry message', () => {
+    const launch = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5' }), {});
+    expect(refusalOf(() => withLaunchSettings(launch, { reasoningEffort: 'high' })).message).toBe(
+      'reasoning effort cannot be changed on a retry over ACP',
+    );
+  });
+
   it('ignores the effort for Gemini, as its native launch does', () => {
     const descriptor = buildAcpWorkerLaunchDescriptor(
       'gemini',

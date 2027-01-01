@@ -414,12 +414,19 @@ function recordedRound(review: StoredReview, pr: number, cwd: string): RoundReco
   return readRoundsState(pr, cwd).rounds.find((record) => record.fingerprint === fingerprint);
 }
 
-const WORD_CHARACTER = /[\p{L}\p{N}_]/u;
+/**
+ * A letter or a digit that joins a word. The scripts written without spaces between words are not: a name inside a run of them is
+ * a whole word. Script_Extensions is tested, since a mark such as U+30FC is Common by script but belongs to Katakana and Hiragana.
+ */
+const WORD_CHARACTER =
+  /^(?![\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmer}\p{scx=Myanmar}])[\p{L}\p{N}]$/u;
 
-/** Whether the fragment occurs in the text as whole words: no letter, digit or underscore on either side of it. */
+/** Whether the fragment occurs in the text as whole words: no word character on either side of it. */
 function namesWhole(text: string, fragment: string): boolean {
   for (let at = text.indexOf(fragment); at !== -1; at = text.indexOf(fragment, at + 1)) {
-    if (!WORD_CHARACTER.test(text.charAt(at - 1)) && !WORD_CHARACTER.test(text.charAt(at + fragment.length))) return true;
+    const before = [...text.slice(Math.max(0, at - 2), at)].pop() ?? '';
+    const after = [...text.slice(at + fragment.length, at + fragment.length + 2)][0] ?? '';
+    if (!WORD_CHARACTER.test(before) && !WORD_CHARACTER.test(after)) return true;
   }
   return false;
 }

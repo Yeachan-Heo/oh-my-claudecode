@@ -727,7 +727,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     });
   }
 
-  type RecoveryProvider = 'codex' | 'cursor' | 'grok';
+  type RecoveryProvider = 'codex' | 'cursor' | 'grok' | 'gemini';
 
   // A grok worker runs in prompt mode, so its descriptor ends with `-p <prompt>`.
   const GROK_PROMPT_ARGS = ['--always-approve', '-p', 'Read your team inbox and start your assigned task.'];
@@ -735,7 +735,7 @@ describe('runtime v2 startup inbox dispatch', () => {
   async function seedOwnerRecoveryFixture(
     provider: RecoveryProvider,
     label: string,
-    launch: { binary: string; binary_attestation?: unknown } = { binary: `/usr/bin/${provider}` },
+    launch: { binary: string; binary_attestation?: unknown; transport?: 'acp'; args?: string[] } = { binary: `/usr/bin/${provider}` },
   ): Promise<{
     teamName: string;
     requestId: string;
@@ -753,7 +753,8 @@ describe('runtime v2 startup inbox dispatch', () => {
       provider,
       model: null,
       binary: launch.binary,
-      args: provider === 'grok' ? GROK_PROMPT_ARGS : [],
+      args: launch.args ?? (provider === 'grok' ? GROK_PROMPT_ARGS : []),
+      ...(launch.transport ? { transport: launch.transport } : {}),
       ...(launch.binary_attestation ? { binary_attestation: launch.binary_attestation } : {}),
     };
     const worker = {
@@ -5098,6 +5099,100 @@ describe('runtime v2 startup inbox dispatch', () => {
     60_000,
   );
 
+  it('writes an ACP gemini recovery inbox with the end-of-turn wait and no mailbox poll', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-gemini-acp-');
+    mocks.autoStartupEvidence = false;
+    modelContractMocks.isPromptModeAgent.mockImplementation((agentType?: string) => agentType === 'gemini');
+    const program = join(cwd, 'gemini-acp');
+    await writeFile(program, '#!/bin/sh\n', 'utf-8');
+    const fixture = await seedOwnerRecoveryFixture('gemini', 'acp-inbox', {
+      binary: process.execPath,
+      transport: 'acp',
+      args: ['/recorded/install/runtime-cli.cjs', '--acp-worker', '--provider', 'gemini', '--origin', 'user', '--', program],
+    });
+    await seedOwnedRecoveryTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+    const deliveryGate = deferred<void>();
+    const probeGate = deferred<void>();
+    const evidenceGate = deferred<void>();
+    startupDeliveryGate = deliveryGate;
+    configureOwnerEvidenceProbe('current', probeGate, evidenceGate);
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const recoveryPromise = executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+
+    await awaitGateOrRecoveryFailure(deliveryGate.promise, recoveryPromise, 'acp recovery delivery');
+    await flushRealIo();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushRealIo();
+    await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'acp recovery probe');
+    await vi.advanceTimersByTimeAsync(1_500);
+    await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'acp recovery evidence');
+    await flushRealIo();
+    await vi.advanceTimersByTimeAsync(250);
+
+    await expect(recoveryPromise).resolves.toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
+    const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf-8');
+    expect(inbox).toContain('You own adopted task 1 at checkpoint sequence 1.');
+    expect(inbox).toContain('Then end your turn without exiting');
+    expect(inbox).not.toContain('every 30 seconds');
+    expect(inbox).not.toContain('include_delivered');
+  }, 60_000);
+
+  it('writes an ACP gemini inbox for an owned retried task with the end-of-turn wait and no mailbox poll', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    cwd = await mkdtempFixture('omc-runtime-v2-owner-gemini-acp-retried-');
+    mocks.autoStartupEvidence = false;
+    modelContractMocks.isPromptModeAgent.mockImplementation((agentType?: string) => agentType === 'gemini');
+    const program = join(cwd, 'gemini-acp');
+    await writeFile(program, '#!/bin/sh\n', 'utf-8');
+    const fixture = await seedOwnerRecoveryFixture('gemini', 'acp-retried', {
+      binary: process.execPath,
+      transport: 'acp',
+      args: ['/recorded/install/runtime-cli.cjs', '--acp-worker', '--provider', 'gemini', '--origin', 'user', '--', program],
+    });
+    await seedRetriedOwnedTask(fixture.teamName);
+    configureOwnerPaneLifecycle();
+    const deliveryGate = deferred<void>();
+    const probeGate = deferred<void>();
+    const evidenceGate = deferred<void>();
+    startupDeliveryGate = deliveryGate;
+    configureOwnerEvidenceProbe('current', probeGate, evidenceGate);
+
+    const { executeRecoverDeadWorkerV2Owner } = await import('../runtime-v2.js');
+    const recoveryPromise = executeRecoverDeadWorkerV2Owner({
+      teamName: fixture.teamName,
+      cwd,
+      workerName: 'worker-1',
+      requestId: fixture.requestId,
+      instanceId: fixture.instanceId,
+    });
+
+    await awaitGateOrRecoveryFailure(deliveryGate.promise, recoveryPromise, 'acp retried recovery delivery');
+    await flushRealIo();
+    await vi.advanceTimersByTimeAsync(30_000);
+    await flushRealIo();
+    await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'acp retried recovery probe');
+    await vi.advanceTimersByTimeAsync(1_500);
+    await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'acp retried recovery evidence');
+    await flushRealIo();
+    await vi.advanceTimersByTimeAsync(250);
+
+    await expect(recoveryPromise).resolves.toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
+    const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf-8');
+    expect(inbox).toContain('Task ID: 1');
+    expect(inbox).toContain('Then end your turn without exiting');
+    expect(inbox).not.toContain('every 30 seconds');
+    expect(inbox).not.toContain('include_delivered');
+  }, 60_000);
+
   it('keeps a committed recovery resumable when its dispatch store refuses writes, then completes it on retry', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-owner-store-refused-');
     useProductionLaunchFence();
@@ -7040,6 +7135,11 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect.any(String),
         expect.objectContaining({ readyTimeoutMs: 120_000 }),
       );
+      // An ACP worker takes its task over the session, so its inbox ends the turn and does not poll the mailbox.
+      const inbox = await readFile(absPath(cwd, TeamPaths.inbox('dispatch-team', 'worker-1')), 'utf-8');
+      expect(inbox).toContain('Then end your turn without exiting');
+      expect(inbox).not.toContain('every 30 seconds');
+      expect(inbox).not.toContain('include_delivered');
     } finally {
       if (originalAcp === undefined) delete process.env.OMC_TEAM_ACP;
       else process.env.OMC_TEAM_ACP = originalAcp;

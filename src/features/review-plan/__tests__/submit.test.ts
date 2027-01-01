@@ -648,6 +648,20 @@ ${ledger(1, OTHER_HEAD)}`);
     expect(callsMatching(calls, '--method POST')).toHaveLength(0);
   });
 
+  it.each([
+    { neighbour: 'an underscore', line: '_Token_ is unchecked in src/a.ts.' },
+    { neighbour: 'Han characters', line: '这是Token的问题 in src/a.ts.' },
+    { neighbour: 'Hiragana characters', line: 'これはTokenです in src/a.ts.' },
+    { neighbour: 'a Katakana prolonged sound mark', line: 'サーバーTokenのエラー in src/a.ts.' },
+  ])('refuses a deferred short summary that stands next to $neighbour', async ({ line }) => {
+    const calls: Call[] = [];
+    await recordDeferredRound([{ ...DEFERRED, summary: 'Token', shortSummary: 'Token' }, PUBLISHED]);
+    await writeFile(reportFile, `## Review\n\n${line}\n`);
+
+    expect(() => submitReview(submitOptions({ calls }))).toThrow(/defers: remove them from the report/);
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+  });
+
   it('fails the posting when the review POST is refused, and dismisses nothing', async () => {
     await expect(run({ hub: hubWith({ postStatus: 1 }) })).rejects.toThrow(/422/);
   });

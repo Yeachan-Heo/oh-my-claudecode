@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdtemp, mkdir, rm, writeFile } from 'fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'fs/promises';
 import { realpathSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
@@ -129,7 +129,12 @@ function leaderTarget(): MailboxNotificationTarget {
 }
 
 import { redriveMailboxNotifications } from '../mailbox-redrive.js';
-import { enqueueDispatchRequest, listDispatchRequests, markDispatchRequestNotified } from '../dispatch-queue.js';
+import {
+  enqueueDispatchRequest,
+  listDispatchRequests,
+  markDispatchRequestNotified,
+  patchPendingDispatchReason,
+} from '../dispatch-queue.js';
 
 const teamName = 'redrive-team';
 const okOutcome: DispatchOutcome = { ok: true, transport: 'tmux_send_keys', reason: 'worker_pane_notified' };
@@ -162,7 +167,10 @@ describe('mailbox redrive', () => {
   let previousMailRetry: string | undefined;
   let previousLeaderDraftGuard: string | undefined;
 
-  async function writeTeamConfig(workers: Array<{ name: string; pane_id?: string }>, leaderPaneId?: string): Promise<void> {
+  async function writeTeamConfig(
+    workers: Array<{ name: string; pane_id?: string; remote?: { host: string; workspace: string; worker_id: string } }>,
+    leaderPaneId?: string,
+  ): Promise<void> {
     await writeFile(teamStatePath(cwd, 'config.json'), JSON.stringify({
       instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
       name: teamName,
@@ -178,6 +186,7 @@ describe('mailbox redrive', () => {
         role: 'executor',
         assigned_tasks: [],
         ...(worker.pane_id ? { pane_id: worker.pane_id } : {}),
+        ...(worker.remote ? { remote: worker.remote } : {}),
       })),
       created_at: '2026-03-06T00:00:00.000Z',
       next_task_id: 2,
@@ -230,10 +239,10 @@ describe('mailbox redrive', () => {
     await rm(cwd, { recursive: true, force: true });
   });
 
-  it('retries a request that waited for a trust decision for more than 31 s with one attempt', async () => {
+  it('retries a request that waited for a trust decision for more than 35 s with one attempt', async () => {
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-1', '%1', 'trust_prompt_pending'), cwd);
 
-    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
 
     expect(result).toEqual({ attempted: 1, notified: 1 });
     expect(mailboxMocks.attempt).toHaveBeenCalledTimes(1);
@@ -241,7 +250,7 @@ describe('mailbox redrive', () => {
       teamName,
       recipient: 'worker-1',
       triggerMessage: 'trigger-msg-1',
-    }), expect.anything());
+    }), expect.objectContaining({ readGuard: expect.any(Function) }));
   });
 
   it('makes no attempt for a request that is less than 30 s old', async () => {
@@ -253,6 +262,18 @@ describe('mailbox redrive', () => {
     expect(mailboxMocks.attempt).not.toHaveBeenCalled();
   });
 
+  it('makes no attempt for a fresh request that no attempt has touched and leaves it pending', async () => {
+    await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-1', '%1', 'notification_not_started'), cwd);
+
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 10_000 });
+
+    expect(result).toEqual({ attempted: 0, notified: 0 });
+    expect(mailboxMocks.attempt).not.toHaveBeenCalled();
+    const requests = await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: 'worker-1' });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ message_id: 'msg-1', status: 'pending', last_reason: 'notification_not_started' });
+  });
+
   it('makes no attempt while a newer entry of the recipient is inside the gap, with no attempt in this process', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(base);
@@ -260,7 +281,38 @@ describe('mailbox redrive', () => {
     vi.setSystemTime(base + 20_000);
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-2', '%1', 'trust_prompt_pending'), cwd);
 
-    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
+
+    expect(result).toEqual({ attempted: 0, notified: 0 });
+    expect(mailboxMocks.attempt).not.toHaveBeenCalled();
+  });
+
+  it('redrives an older request although a fresh entry of the recipient was never attempted', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(base);
+    await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-1', '%1', 'trust_prompt_pending'), cwd);
+    vi.setSystemTime(base + 10_000);
+    await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-2', '%1', 'notification_not_started'), cwd);
+
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
+
+    expect(result).toEqual({ attempted: 1, notified: 1 });
+    expect(mailboxMocks.attempt).toHaveBeenCalledTimes(1);
+    expect(mailboxMocks.attempt).toHaveBeenCalledWith(expect.objectContaining({
+      recipient: 'worker-1',
+      triggerMessage: 'trigger-msg-1',
+    }), expect.objectContaining({ readGuard: expect.any(Function) }));
+  });
+
+  it('holds back an older request while a fresh attempt of another process is inside the gap', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(base);
+    await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-1', '%1', 'trust_prompt_pending'), cwd);
+    vi.setSystemTime(base + 10_000);
+    const fresh = await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-2', '%1', 'notification_not_started'), cwd);
+    await patchPendingDispatchReason(teamName, fresh.request.request_id, 'trust_prompt_pending', cwd);
+
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
 
     expect(result).toEqual({ attempted: 0, notified: 0 });
     expect(mailboxMocks.attempt).not.toHaveBeenCalled();
@@ -295,24 +347,24 @@ describe('mailbox redrive', () => {
     await writeWorkerMailbox('worker-1', [{ message_id: 'msg-1', createdAt: base }]);
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-2', '%1', 'trust_prompt_pending'), cwd);
 
-    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
 
     expect(result).toEqual({ attempted: 0, notified: 0 });
     expect(mailboxMocks.attempt).not.toHaveBeenCalled();
     expect(await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: 'worker-1' })).toHaveLength(1);
   });
 
-  it('creates one request and makes one attempt for an unread message older than 31 s with no request', async () => {
+  it('creates one request and makes one attempt for an unread message older than 35 s with no request', async () => {
     await writeWorkerMailbox('worker-1', [{ message_id: 'msg-1', createdAt: base }]);
 
-    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
 
     expect(result).toEqual({ attempted: 1, notified: 1 });
     const requests = await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: 'worker-1' });
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({ message_id: 'msg-1', pane_id: '%1', last_reason: 'notification_not_started' });
     expect(mailboxMocks.attempt).toHaveBeenCalledTimes(1);
-    expect(mailboxMocks.attempt).toHaveBeenCalledWith(expect.objectContaining({ requestId: requests[0]?.request_id }), expect.anything());
+    expect(mailboxMocks.attempt).toHaveBeenCalledWith(expect.objectContaining({ requestId: requests[0]?.request_id }), expect.objectContaining({ readGuard: expect.any(Function) }));
   });
 
   it('makes one attempt for the oldest of three pending requests and none for the rest after a success', async () => {
@@ -329,20 +381,44 @@ describe('mailbox redrive', () => {
       return okOutcome;
     });
 
-    const first = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
-    const second = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 62_000 });
+    const first = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
+    const second = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 70_000 });
 
     expect(first).toEqual({ attempted: 1, notified: 1 });
     expect(second).toEqual({ attempted: 0, notified: 0 });
     expect(mailboxMocks.attempt).toHaveBeenCalledTimes(1);
-    expect(mailboxMocks.attempt).toHaveBeenCalledWith(expect.objectContaining({ requestId: oldest?.request_id }), expect.anything());
+    expect(mailboxMocks.attempt).toHaveBeenCalledWith(expect.objectContaining({ requestId: oldest?.request_id }), expect.objectContaining({ readGuard: expect.any(Function) }));
+  });
+
+  it('marks a remote recipient notified after its pending request is redriven, so the next call makes no attempt', async () => {
+    await writeTeamConfig([{
+      name: 'worker-1',
+      pane_id: '%1',
+      remote: { host: 'build', workspace: '/srv/app', worker_id: 'redrive-team-worker-1' },
+    }]);
+    await writeWorkerMailbox('worker-1', [{ message_id: 'msg-1', createdAt: base }]);
+    await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-1', '%1', 'trust_prompt_pending'), cwd);
+
+    const first = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
+    const second = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 70_000 });
+
+    expect(first).toEqual({ attempted: 1, notified: 1 });
+    expect(second).toEqual({ attempted: 0, notified: 0 });
+    expect(mailboxMocks.attempt).not.toHaveBeenCalled();
+    const requests = await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: 'worker-1' });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ message_id: 'msg-1', status: 'notified' });
+    const mailbox = JSON.parse(await readFile(teamStatePath(cwd, 'mailbox', 'worker-1.json'), 'utf8')) as {
+      messages: Array<{ message_id: string; notified_at?: string }>;
+    };
+    expect(mailbox.messages.find((message) => message.message_id === 'msg-1')?.notified_at).toEqual(expect.any(String));
   });
 
   it('retargets a pending request to the configured pane before the attempt', async () => {
     await writeTeamConfig([{ name: 'worker-1', pane_id: '%new' }]);
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-1', '%old', 'trust_prompt_pending'), cwd);
 
-    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
 
     expect(result).toEqual({ attempted: 1, notified: 1 });
     const requests = await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: 'worker-1' });
@@ -357,7 +433,7 @@ describe('mailbox redrive', () => {
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-worker', '%1', 'trust_prompt_pending'), cwd);
     mailboxMocks.attempt.mockResolvedValueOnce(failedOutcome);
 
-    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
 
     expect(result).toEqual({ attempted: 2, notified: 1 });
     expect(mailboxMocks.attempt.mock.calls.map((call) => call[0].recipient)).toEqual(['worker-1', 'leader-fixed']);
@@ -375,11 +451,11 @@ describe('mailbox redrive', () => {
       };
     }));
 
-    const pending = redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
+    const pending = redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
     while (mailboxMocks.attempt.mock.calls.length === 0) {
       await new Promise((resolve) => setImmediate(resolve));
     }
-    const concurrent = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
+    const concurrent = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 35_000 });
     await vi.advanceTimersByTimeAsync(5_000);
 
     await expect(pending).resolves.toEqual({ attempted: 1, notified: 0 });
@@ -410,7 +486,7 @@ describe('mailbox redrive', () => {
       return effect.kind === 'confirmed' ? okOutcome : failedOutcome;
     });
 
-    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => Date.now() + 31_000 });
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => Date.now() + 35_000 });
 
     expect(result).toEqual({ attempted: 1, notified: 1 });
     expect(pane.literals).toEqual(['[OMC_TMUX_INJECT] trigger-msg-leader']);

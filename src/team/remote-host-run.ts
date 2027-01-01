@@ -4,7 +4,7 @@
  * the worker holds the agent, so separate connections to the host give the same answers.
  */
 import { execFileSync } from 'child_process';
-import { existsSync, readdirSync, rmSync } from 'fs';
+import { existsSync, lstatSync, readdirSync, rmSync } from 'fs';
 import { join, relative, sep } from 'path';
 import { allowedOps, isTrustedWorkspace, RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { CLAUDE_HOOK_SETTINGS_PATH, workerWorktreeChangesOutside } from './git-worktree.js';
@@ -136,15 +136,41 @@ async function untilDead(run: RemoteRun, graceMs: number): Promise<void> {
   }
 }
 
+/** The stat fields that change when the content of a file changes. */
+interface StatKey {
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+}
+
+/** A file version as of the last check of its worker directory, with the stat it was read under. */
+interface FileMemo extends StatKey {
+  version: string | null;
+}
+
+/** The file versions of each worker directory as of its last check, keyed by the directory. Each check replaces its entry, so removed files drop out. */
+const fileMemo = new Map<string, Map<string, FileMemo>>();
+
+/** The stat of a file, or undefined when it cannot be stat'ed; fileVersion then decides what that means. */
+function statKey(path: string): StatKey | undefined {
+  try {
+    const stat = lstatSync(path);
+    return { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs };
+  } catch {
+    return undefined;
+  }
+}
+
 /** The names in a directory, or none when the directory does not exist. */
 function fileNames(dir: string): string[] {
   return existsSync(dir) ? readdirSync(dir) : [];
 }
 
-/** The paths of the files and links under a directory. Directories are walked, links are not followed. A missing directory has none. */
+/** The paths of the files and links under a directory, in name order. Directories are walked, links are not followed. A missing directory has none. */
 function listEntries(dir: string): string[] {
   if (!existsSync(dir)) return [];
-  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+  const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return entries.flatMap((entry) => {
     const path = join(dir, entry.name);
     return entry.isDirectory() ? listEntries(path) : [path];
   });
@@ -153,7 +179,8 @@ function listEntries(dir: string): string[] {
 /**
  * Whether the worker has nothing left with its leader: the agent is gone, every outbox entry has its reply, and every file the host
  * exchanges for the worker is recorded in delivered.json at its current version. A removed provider failure blocks until its removal
- * is recorded. Paths in delivered.json are relative to the team state root. Reads the files each time, so every caller gets the same answer.
+ * is recorded. Paths in delivered.json are relative to the team state root. A file is hashed again only when its size, mtime or ctime
+ * changed since the last check of the worker, so a check of an unchanged worker reads no file content.
  */
 export function workerDrained(workerId: string, spec: Pick<RemoteWorkerSpec, 'team' | 'worker'>, agentAlive: boolean): boolean {
   if (agentAlive) return false;
@@ -164,11 +191,27 @@ export function workerDrained(workerId: string, spec: Pick<RemoteWorkerSpec, 'te
   }
   const stateRoot = workerStateRoot(workerId, spec.team);
   const delivered = readDelivered(workerId);
-  for (const path of listEntries(join(stateRoot, 'workers', spec.worker))) {
+  const workerRoot = join(stateRoot, 'workers', spec.worker);
+  const previous = fileMemo.get(workerRoot) ?? new Map<string, FileMemo>();
+  const current = new Map<string, FileMemo>();
+  let settled = true;
+  for (const path of listEntries(workerRoot)) {
     const rel = relative(stateRoot, path).split(sep).join('/');
     if (!isRemoteHostFile(spec.worker, rel)) continue;
-    if (delivered[rel]?.sha256 !== fileVersion(path)) return false;
+    // The stat is read before the file, so a write in between changes the stat and the next check hashes the file again.
+    const key = statKey(path);
+    const memo = previous.get(path);
+    const version = key !== undefined && memo !== undefined && memo.size === key.size && memo.mtimeMs === key.mtimeMs && memo.ctimeMs === key.ctimeMs
+      ? memo.version
+      : fileVersion(path);
+    if (key !== undefined) current.set(path, { ...key, version });
+    if (delivered[rel]?.sha256 !== version) {
+      settled = false;
+      break;
+    }
   }
+  fileMemo.set(workerRoot, current);
+  if (!settled) return false;
   const failure = `workers/${spec.worker}/${PROVIDER_FAILURE}`;
   return fileVersion(join(stateRoot, failure)) !== null || delivered[failure] === undefined || delivered[failure]?.sha256 === null;
 }
@@ -184,7 +227,8 @@ function worktreeHead(worktree: string): string | undefined {
 
 /**
  * Starts the agent of a prepared worker in its tmux session, in its worktree, and waits until the agent records its run or exits. The
- * agent outlives the connection that started it. A start that expects another attempt than the running one starts nothing.
+ * agent outlives the connection that started it. A start that expects another attempt than the running one starts nothing, and so does
+ * a start of an attempt that has started here before.
  */
 export async function workerStart(input: WorkerStartInput, waitMs = START_WAIT_MS): Promise<RemoteWorkerState> {
   const { grant, worker_id: workerId, agent } = input;
@@ -208,6 +252,8 @@ export async function workerStart(input: WorkerStartInput, waitMs = START_WAIT_M
       return { ...workerState(workerId, grant), alive: false };
     }
     if (live) return { ...workerState(workerId, grant), reused: true };
+    // The attempt has started here already: its reply may have been lost. Answer with its run; no second agent starts.
+    if (previous !== null && previous.launch_attempt_id === input.launch_attempt_id) return workerState(workerId, grant);
 
     if (!isWorktreeReady(workerId)) throw new RemoteError('worker_not_prepared', 'the worker has no ready worktree; prepare it first');
     const worktree = join(dir, 'worktree');

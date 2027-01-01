@@ -10,6 +10,7 @@ import { join } from 'path';
 import { GRANT_PATTERN, RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { unlockExternalPushGuards } from './external-push-guard.js';
 import { fileVersion } from './remote-files.js';
+import { VERDICT_FILE } from './remote-protocol.js';
 import { stopWorkerProcess, workerDrained, workerState } from './remote-host-run.js';
 import {
   readDelivered,
@@ -90,12 +91,17 @@ function dropStrayBundle(workerId: string, grant: string): WorkerStopped {
   return { event: 'stopped', missing: true };
 }
 
-/** Whether a file the worker sent is rejected at its current version. The leader has an answer for it, but has not taken it. */
+/**
+ * Whether a file or a verdict the worker sent is rejected at its current version. The leader has an answer for it, but has not taken it.
+ * An accepted verdict has no rejection, so it does not keep the copy.
+ */
 function filesNotSent(workerId: string, spec: StoredWorkerSpec): boolean {
   const stateRoot = workerStateRoot(workerId, spec.team);
-  const prefix = `workers/${spec.worker}/files/out/`;
+  const prefix = `workers/${spec.worker}/`;
   for (const [path, entry] of Object.entries(readDelivered(workerId))) {
     if (!path.startsWith(prefix)) continue;
+    const rest = path.slice(prefix.length);
+    if (!rest.startsWith('files/out/') && !VERDICT_FILE.test(rest)) continue;
     if (entry.rejected === undefined || entry.sha256 === null) continue;
     if (fileVersion(join(stateRoot, path)) === entry.sha256) return true;
   }

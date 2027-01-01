@@ -32,6 +32,11 @@ import { readRevisionedTeamConfig, validateLegacyTeamConfig } from './monitor.js
 
 const MIN_RECOVERY_TIMEOUT_MS = 180_000;
 const MAX_RECOVERY_TIMEOUT_MS = 300_000;
+/**
+ * Client wait for recovering a remote worker. It covers the host phases (state, sync, start of the panel, work evidence and
+ * connection). A bundle download can take longer; the owner then still saves its result, which is read back later.
+ */
+const REMOTE_RECOVERY_TIMEOUT_MS = 480_000;
 
 export interface RecoveryOwnerBootstrap {
   expectedEpoch: number;
@@ -731,10 +736,9 @@ export function createRecoveryOwnerClient(
     bootstrapOwner?: (input: RecoverDeadWorkerOwnerInput, priorEpoch: number | null) => Promise<boolean> } = {},
 ): RecoveryOwnerClient {
   /**
-   * Makes a live owner serve an intent of this team. A missing or dead owner is bootstrapped for that intent's
-   * own request; a live or unknown owner is left alone.
+   * Bootstraps a missing or dead owner of this team for that intent's own request; a live or unknown owner is left alone.
+   * Returns the epoch this call published, or null when no owner was raised.
    */
-  /** Returns the epoch this call published, or null when no owner was raised. */
   const raiseOwner = async (ownerInput: RecoverDeadWorkerOwnerInput): Promise<number | null> => {
     if (await teamRecoveryState(ownerInput.cwd, ownerInput.teamName) !== 'v2') return null;
     const availability = ownerAvailability(ownerInput.cwd, ownerInput.teamName);
@@ -764,9 +768,14 @@ export function createRecoveryOwnerClient(
   return {
     async recoverDeadWorker(input: RecoverDeadWorkerOwnerInput): Promise<RecoverDeadWorkerV2Result> {
       const requestId = input.requestId || randomUUID();
+      // An unreadable config keeps the local window; the existing checks below report its state.
+      const remote = await readRevisionedTeamConfig(input.teamName, input.cwd)
+        .then((team) => team?.config.workers.some((worker) => worker.name === input.workerName && worker.remote !== undefined) ?? false)
+        .catch(() => false);
       const normalized = { ...input, requestId, instanceId: normalizeRecoveryInstanceId(input.instanceId),
         timeoutMs: timeoutBudget(input.timeoutMs,
-        timing.minTimeoutMs ?? MIN_RECOVERY_TIMEOUT_MS, timing.maxTimeoutMs ?? MAX_RECOVERY_TIMEOUT_MS) };
+        timing.minTimeoutMs ?? (remote ? REMOTE_RECOVERY_TIMEOUT_MS : MIN_RECOVERY_TIMEOUT_MS),
+        timing.maxTimeoutMs ?? (remote ? REMOTE_RECOVERY_TIMEOUT_MS : MAX_RECOVERY_TIMEOUT_MS)) };
       const payload: RecoveryRequestPayload = { operation: 'recover-worker', workspaceHash: workspaceHash(normalized.cwd),
         teamName: normalized.teamName, workerName: normalized.workerName, instanceId: normalized.instanceId };
       const admitted = await withTeamInstanceLifecycleLock(

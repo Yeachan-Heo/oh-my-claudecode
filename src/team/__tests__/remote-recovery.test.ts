@@ -97,7 +97,7 @@ vi.mock('../../platform/process-utils.js', async (importOriginal) => {
     ...actual,
     // The provider the fake panel reports is this test process.
     isProcessIdentityLive: async (pid: number, identity: string) =>
-      pid === process.pid && identity === 'fixture-provider-start' ? 'live' : actual.isProcessIdentityLive(pid, identity),
+      pid === process.pid && identity === 'linux:4242' ? 'live' : actual.isProcessIdentityLive(pid, identity),
   };
 });
 vi.mock('../remote-transfer.js', async (importOriginal) => ({
@@ -108,13 +108,14 @@ vi.mock('../remote-branch.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../remote-branch.js')>()),
   fetchRemoteBranch: vi.fn(),
 }));
+// Without importOriginal: loading the real bridge here loads remote-launch.ts inside this mock, and its later import of the bridge then gets the real one.
 vi.mock('../remote-bridge.js', () => ({ syncRemoteWorker: vi.fn() }));
 vi.mock('../../lib/ssh-hosts.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/ssh-hosts.js')>()),
   loadSshHosts: vi.fn(),
 }));
 
-import { reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
+import { canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
 import { executeRecoverDeadWorkerV2Owner } from '../runtime-v2.js';
 import { syncRemoteWorker } from '../remote-bridge.js';
 import { fetchRemoteBranch } from '../remote-branch.js';
@@ -166,6 +167,7 @@ interface SpawnedPanel {
 let cwd = '';
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
+let previousRuntimeCliPath: string | undefined;
 let deadAttempt: WorkerLaunchAttempt;
 let spawned: SpawnedPanel[] = [];
 const timers: NodeJS.Timeout[] = [];
@@ -175,6 +177,7 @@ let panelScript: (attemptId: string, runPath: string) => Promise<void> = started
 beforeEach(async () => {
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
+  previousRuntimeCliPath = process.env.OMC_RUNTIME_CLI_PATH;
   spawned = [];
   vi.mocked(transfer).mockReset();
   vi.mocked(syncRemoteWorker).mockReset();
@@ -221,7 +224,7 @@ beforeEach(async () => {
       const statusPath = absPath(cwd, TeamPaths.workerStatus(TEAM, WORKER));
       mkdirSync(dirname(statusPath), { recursive: true });
       writeFileSync(statusPath, JSON.stringify({ state: 'working', current_task_id: '1', launch_attempt_id: attempt.attempt_id, updated_at: new Date().toISOString() }));
-      writeFileSync(`${gate.runPath}.launched`, JSON.stringify({ ...record, provider_pid: process.pid, provider_start_identity: 'fixture-provider-start' }));
+      writeFileSync(`${gate.runPath}.launched`, JSON.stringify({ ...record, provider_pid: process.pid, provider_start_identity: 'linux:4242' }));
     }, 5);
     timers.push(watcher);
     await panelScript(attempt.attempt_id, gate.runPath);
@@ -241,6 +244,8 @@ afterEach(() => {
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = previousUserProfile;
+  if (previousRuntimeCliPath === undefined) delete process.env.OMC_RUNTIME_CLI_PATH;
+  else process.env.OMC_RUNTIME_CLI_PATH = previousRuntimeCliPath;
 });
 
 function linkOf(launchAttemptId: string, state: RemoteLinkRecord['state'], options: { lastError?: string | null; started?: boolean } = {}): RemoteLinkRecord {
@@ -265,6 +270,7 @@ async function setUpRemoteTeam(): Promise<Record<string, string>> {
   cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'remote-recovery-')));
   process.env.HOME = cwd;
   process.env.USERPROFILE = cwd;
+  useTestRuntimeCli();
   await reserveTeamInstance({ teamName: TEAM, cwd, instanceId: TEAM_INSTANCE_ID });
   deadAttempt = await vi.importActual<typeof launchAck>('../worker-launch-ack.js').then((actual) => actual.prepareWorkerLaunchAttempt({
     cwd,
@@ -483,6 +489,31 @@ describe('remote worker recovery chooses its way before any team state changes',
     expect(spawned[0]!.expectAttemptId).toBeNull();
   });
 
+  it('recovers a dead agent whose fetch outlasts the deadline that was still open when the attempt started', async () => {
+    await setUpRemoteTeam();
+    // The intent's deadline falls two seconds after the intent is written, so the attempt starts before it; the fetch below
+    // returns only after it has passed.
+    writeRecoveryIntent(298_000);
+    const deadlineAt = Date.now() + 2_000;
+    hostState({ alive: false, drained: false, run: 2, head: '', launch_attempt_id: 'attempt-dead' });
+    vi.mocked(syncRemoteWorker).mockImplementation(async () => {
+      hostState({ alive: false, drained: true, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
+      return 0;
+    });
+    vi.mocked(fetchRemoteBranch).mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, deadlineAt + 20 - Date.now())));
+      return { fetched_head: HEAD };
+    });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
+    expect(fetchRemoteBranch).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(modePath(), 'utf8'))).toEqual({
+      mode: 'replace',
+      host_attempt_id: 'attempt-dead',
+      previous_attempt_id: deadAttempt.attempt_id,
+    });
+  });
+
   it('leaves the choice open and the team unchanged when the sync of a dead agent fails', async () => {
     const before = await setUpRemoteTeam();
     hostState({ alive: false, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
@@ -502,5 +533,211 @@ describe('remote worker recovery chooses its way before any team state changes',
 
     expect(isRemoteLaunch(moved, TEAM, WORKER, cwd)).toBe(true);
     expect(isRemoteLaunch(descriptor, TEAM, 'worker-2', cwd)).toBe(false);
+  });
+
+  it('rebuilds the panel of a worker whose saved launch names an older OMC CLI, and saves the CLI of this leader', async () => {
+    await setUpRemoteTeam();
+    persistWorkerCliPath(join(cwd, 'older-omc', 'cli.cjs'));
+    rmSync(join(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), 'remote-link.json'));
+    hostState({ alive: false, drained: true, missing: true, run: 0, head: '' });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
+    expect(spawned).toHaveLength(1);
+    expect(workerLaunchOnDisk().args[0]).toBe(join(cwd, 'bridge', 'cli.cjs'));
+  });
+});
+
+/** Names a runtime CLI in a bridge directory of this case, with an OMC CLI beside it, so no case needs a build of the bridge. */
+function useTestRuntimeCli(): void {
+  const bridge = join(cwd, 'bridge');
+  mkdirSync(bridge, { recursive: true });
+  writeFileSync(join(bridge, 'runtime-cli.cjs'), '');
+  writeFileSync(join(bridge, 'cli.cjs'), '');
+  process.env.OMC_RUNTIME_CLI_PATH = join(bridge, 'runtime-cli.cjs');
+}
+
+/** Sets the OMC CLI path of the worker's saved launch, as a launch made before the CLI moved leaves it. */
+function persistWorkerCliPath(cliPath: string): void {
+  const path = absPath(cwd, TeamPaths.config(TEAM));
+  const config = JSON.parse(readFileSync(path, 'utf8')) as { workers: Array<{ launch_descriptor: { args: string[] } }> };
+  const launch = config.workers[0]!.launch_descriptor;
+  launch.args = [cliPath, ...launch.args.slice(1)];
+  writeFileSync(path, JSON.stringify(config));
+}
+
+/** The launch descriptor of the worker as the config on disk holds it now. */
+function workerLaunchOnDisk(): { args: string[] } {
+  const config = JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(TEAM)), 'utf8')) as { workers: Array<{ launch_descriptor: { args: string[] } }> };
+  return config.workers[0]!.launch_descriptor;
+}
+
+/** The team config as it is on disk now. */
+function configOnDisk(): { active_recovery?: Record<string, unknown> } {
+  return JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(TEAM)), 'utf8'));
+}
+
+/** Merges the patch into the team config on disk, as an earlier owner of the team left it. */
+function patchConfig(patch: Record<string, unknown>): void {
+  const path = absPath(cwd, TeamPaths.config(TEAM));
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), ...patch }));
+}
+
+/** An active recovery of the worker, in the shape an election reserves it, held by an earlier owner of the team. */
+function activeRecovery(requestId: string, recoveryId: string): Record<string, unknown> {
+  const now = new Date().toISOString();
+  return {
+    request_id: requestId,
+    recovery_id: recoveryId,
+    worker_name: WORKER,
+    owner_epoch: 1,
+    owner_nonce: 'earlier-owner',
+    phase: 'reserved',
+    state_revision: 3,
+    created_at: now,
+    updated_at: now,
+  };
+}
+
+/** The persisted intent of the recovery, written the way its admission writes it, created the given time ago. */
+function writeRecoveryIntent(ageMs: number): void {
+  const workspaceHash = createHash('sha256').update(cwd).digest('hex');
+  const payload = { operation: 'recover-worker' as const, workspaceHash, teamName: TEAM, workerName: WORKER, instanceId: TEAM_INSTANCE_ID };
+  const path = absPath(cwd, TeamPaths.recoveryIntent(TEAM, RECOVERY_ID));
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify({
+    schema_version: 1,
+    kind: 'recover-worker',
+    request_id: REQUEST_ID,
+    recovery_id: RECOVERY_ID,
+    operation: payload.operation,
+    workspace_hash: workspaceHash,
+    payload_hash: canonicalRecoveryPayloadHash(payload),
+    team_name: TEAM,
+    worker_name: WORKER,
+    instance_id: TEAM_INSTANCE_ID,
+    created_at: new Date(Date.now() - ageMs).toISOString(),
+  }));
+}
+
+/** The task files of a snapshot. */
+function taskFiles(files: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(files).filter(([name]) => name.startsWith('tasks/')));
+}
+
+describe('remote worker recovery asks a host that does not know the worker only through the leader link', () => {
+  it('leaves the liveness unknown while the leader holds the link, and reattaches the live agent on the same request', async () => {
+    const before = await setUpRemoteTeam();
+    hostState({ alive: false, drained: true, missing: true, run: 0, head: '' });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', error: 'worker_liveness_unknown', recoveryId: RECOVERY_ID });
+    expect(snapshot()).toEqual(before);
+    expect(existsSync(modePath())).toBe(false);
+    expect(spawned).toHaveLength(0);
+    expect(tmuxMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+
+    hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
+    expect(JSON.parse(readFileSync(modePath(), 'utf8'))).toEqual({
+      mode: 'reattach',
+      host_attempt_id: 'attempt-live',
+      previous_attempt_id: deadAttempt.attempt_id,
+    });
+    expect(stateRequests()).toHaveLength(2);
+  });
+
+  it('replaces the worker without a sync when the host does not know it and the leader has no link', async () => {
+    await setUpRemoteTeam();
+    rmSync(join(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), 'remote-link.json'));
+    hostState({ alive: false, drained: true, missing: true, run: 0, head: '' });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
+    expect(JSON.parse(readFileSync(modePath(), 'utf8'))).toEqual({
+      mode: 'replace',
+      host_attempt_id: null,
+      previous_attempt_id: deadAttempt.attempt_id,
+    });
+    expect(syncRemoteWorker).not.toHaveBeenCalled();
+    expect(spawned[0]!.expectAttemptId).toBeNull();
+  });
+
+  it('leaves the choice open when the host reports the worker missing only after the sync of a dead agent', async () => {
+    const before = await setUpRemoteTeam();
+    hostState({ alive: false, drained: false, run: 2, head: '', launch_attempt_id: 'attempt-dead' });
+    vi.mocked(syncRemoteWorker).mockImplementation(async () => {
+      hostState({ alive: false, drained: true, missing: true, run: 0, head: '' });
+      return 0;
+    });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', error: 'worker_liveness_unknown', recoveryId: RECOVERY_ID });
+    expect(syncRemoteWorker).toHaveBeenCalledTimes(1);
+    expect(fetchRemoteBranch).not.toHaveBeenCalled();
+    expect(existsSync(modePath())).toBe(false);
+    expect(snapshot()).toEqual(before);
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('does not ask the host about a recovery that another recovery holds, and leaves that recovery and the tasks as they were', async () => {
+    const before = await setUpRemoteTeam();
+    patchConfig({ active_recovery: activeRecovery('other-request', 'other-recovery') });
+    hostState({ alive: false, drained: true, missing: true, run: 0, head: '' });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', error: 'team_mutation_busy', recoveryId: RECOVERY_ID });
+    expect(transfer).not.toHaveBeenCalled();
+    expect(configOnDisk().active_recovery).toMatchObject({ request_id: 'other-request', recovery_id: 'other-recovery' });
+    expect(taskFiles(snapshot())).toEqual(taskFiles(before));
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('finishes a shutdown without asking the host and leaves no active recovery behind', async () => {
+    await setUpRemoteTeam();
+    patchConfig({ lifecycle_state: 'shutting_down' });
+    hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', error: 'team_shutting_down', recoveryId: RECOVERY_ID });
+    expect(transfer).not.toHaveBeenCalled();
+    expect(configOnDisk().active_recovery).toBeUndefined();
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('finishes a shutdown of its own recovery without asking the host and releases the recovery', async () => {
+    await setUpRemoteTeam();
+    patchConfig({ active_recovery: activeRecovery(REQUEST_ID, RECOVERY_ID), lifecycle_state: 'shutting_down' });
+    hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', error: 'team_shutting_down', recoveryId: RECOVERY_ID });
+    expect(transfer).not.toHaveBeenCalled();
+    expect(configOnDisk().active_recovery).toBeUndefined();
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('keeps its own recovery while the host does not know the worker, and releases it once the intent is past its deadline', async () => {
+    await setUpRemoteTeam();
+    patchConfig({ active_recovery: activeRecovery(REQUEST_ID, RECOVERY_ID) });
+    writeRecoveryIntent(0);
+    hostState({ alive: false, drained: true, missing: true, run: 0, head: '' });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', error: 'worker_liveness_unknown', recoveryId: RECOVERY_ID });
+    expect(configOnDisk().active_recovery).toMatchObject({ recovery_id: RECOVERY_ID });
+    expect(stateRequests()).toHaveLength(1);
+    expect(spawned).toHaveLength(0);
+
+    writeRecoveryIntent(301_000);
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout', recoveryId: RECOVERY_ID });
+    expect(configOnDisk().active_recovery).toBeUndefined();
+    expect(readRecoveryOutcome(cwd, REQUEST_ID)).toMatchObject({ kind: 'final' });
+    expect(stateRequests()).toHaveLength(1);
+    expect(spawned).toHaveLength(0);
+  });
+
+  it('records the timeout of a recovery with no active recovery, without asking the host', async () => {
+    await setUpRemoteTeam();
+    writeRecoveryIntent(301_000);
+    hostState({ alive: false, drained: true, missing: true, run: 0, head: '' });
+
+    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', error: 'recovery_request_timeout', recoveryId: RECOVERY_ID });
+    expect(transfer).not.toHaveBeenCalled();
+    expect(configOnDisk().active_recovery).toBeUndefined();
+    expect(readRecoveryOutcome(cwd, REQUEST_ID)).toMatchObject({ kind: 'final' });
+    expect(spawned).toHaveLength(0);
   });
 });

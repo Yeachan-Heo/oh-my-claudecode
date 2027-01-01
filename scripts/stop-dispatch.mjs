@@ -218,6 +218,16 @@ async function main() {
   const output = combineStopOutputs(results);
   await recordDecision(data, results, output);
   console.log(JSON.stringify(output));
+  // The team question is recorded only after the answer is printed, so it is shown again at the next Stop if this record is lost.
+  const question = results.find((result) => result.output?.teamQuestion)?.output.teamQuestion;
+  if (question && output.decision === 'block' && output.continue !== false) {
+    try {
+      const { recordTeamQuestion } = await import('./lib/stalled-waiters.mjs');
+      recordTeamQuestion(question.path, question.messageIds);
+    } catch {
+      // The question is already shown; a failed import or write never changes the answer, and must not print a second object.
+    }
+  }
 }
 
 main().catch(() => {

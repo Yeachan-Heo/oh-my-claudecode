@@ -81,7 +81,7 @@ function writeState(box: Sandbox, items: Record<string, unknown>[]): void {
   writeFileSync(box.stateFile, JSON.stringify({ schema_version: 1, items }, null, 2));
 }
 
-function stoppedTeam(name: string, cwd: string, key: string): Record<string, unknown> {
+function teamItem(name: string, cwd: string, key: string, state: string, evidence = 'leader gone'): Record<string, unknown> {
   return {
     key,
     kind: 'team',
@@ -89,12 +89,48 @@ function stoppedTeam(name: string, cwd: string, key: string): Record<string, unk
     cwd,
     first_seen_at: AT,
     checked_at: AT,
-    state: 'stopped',
+    state,
     cause: 'leader_dead',
-    evidence: 'leader gone',
+    evidence,
     notified_state: null,
     notified_at: null,
   };
+}
+
+function stoppedTeam(name: string, cwd: string, key: string): Record<string, unknown> {
+  return teamItem(name, cwd, key, 'stopped');
+}
+
+function busyTeamText(name: string, cwd: string): string {
+  return `[OMC] Team ${name} in ${cwd} lost its leader but is still working. Nothing was stopped. Take it over from a Claude session in that directory: omc team takeover ${name}`;
+}
+
+function refusedTeamText(name: string, cwd: string, evidence: string): string {
+  return `[OMC] Team ${name} in ${cwd} lost its leader, but its workers could not all be stopped (${evidence}). See: omc doctor processes`;
+}
+
+// A team with one finished result. Without a leader session the team-mail block shows it at once.
+function finishedTeam(box: Sandbox, name: string): void {
+  const tasks = join(box.project, '.omc', 'state', 'team', name, 'tasks');
+  mkdirSync(tasks, { recursive: true });
+  const completedAt = new Date(Date.now() - 60_000).toISOString();
+  const task = { id: '1', status: 'completed', owner: 'worker-1', result: `Result of ${name}.`, completed_at: completedAt };
+  writeFileSync(join(tasks, 'task-1.json'), JSON.stringify(task));
+}
+
+// The detached sweep of a start gives up while this lock is held, so it cannot rewrite the state the case reads.
+function runWithSweepLock(box: Sandbox, run: () => void): void {
+  const lock = acquireFileLockSync(join(box.omcHome, 'state', 'abandoned', 'sweep.lock'));
+  expect(lock).not.toBeNull();
+  try {
+    run();
+  } finally {
+    if (lock) releaseFileLockSync(lock);
+  }
+}
+
+function contextOf(stdout: string): string {
+  return (JSON.parse(stdout) as { hookSpecificOutput?: { additionalContext?: string } }).hookSpecificOutput?.additionalContext ?? '';
 }
 
 function stoppedTeamText(name: string, cwd: string): string {
@@ -197,5 +233,64 @@ describe.skipIf(!built)('session-start abandoned leftovers: notice and sweep', (
     expect(message).toContain(stoppedTeamText('api', dirA));
     expect(message).toContain(stoppedTeamText('api', dirB));
     expect(message.split('\n').filter((line) => line.includes('Team api'))).toHaveLength(2);
+  });
+
+  it('shows a busy team that the team-mail block does not name, the fourth of four teams', () => {
+    const box = sandbox();
+    for (const name of ['alpha', 'beta', 'gamma', 'zeta']) finishedTeam(box, name);
+    writeState(box, [teamItem('zeta', box.project, 'team:zeta-instance:4242:start-z', 'busy')]);
+
+    runWithSweepLock(box, () => {
+      const result = runHook(box);
+      expect(result.status).toBe(0);
+      const context = contextOf(result.stdout);
+      expect(context).toContain('[TEAM MAIL] Team work is waiting in this project: alpha (');
+      expect(context).toContain('and 1 more teams');
+      expect(context).not.toContain('zeta');
+      expect(messageOf(result.stdout)).toContain(busyTeamText('zeta', box.project));
+    });
+  });
+
+  it('shows a busy team when the team-mail block is in its short form', () => {
+    const box = sandbox();
+    for (const name of ['alpha', 'beta', 'gamma']) finishedTeam(box, name);
+    writeState(box, [teamItem('alpha', box.project, 'team:alpha-instance:4242:start-a', 'busy')]);
+
+    runWithSweepLock(box, () => {
+      // A budget of 400 characters leaves the short form of the three teams, not the full one.
+      const result = runHook(box, { OMC_SESSION_START_CONTEXT_BUDGET: '400' });
+      expect(result.status).toBe(0);
+      const context = contextOf(result.stdout);
+      expect(context).toContain('[TEAM MAIL] Team work is waiting in: alpha, beta, gamma');
+      expect(context).not.toContain('read it:');
+      expect(messageOf(result.stdout)).toContain(busyTeamText('alpha', box.project));
+    });
+  });
+
+  it('shows a refused team that the full team-mail block names', () => {
+    const box = sandbox();
+    finishedTeam(box, 'api');
+    writeState(box, [teamItem('api', box.project, 'team:api-instance:4242:start-a', 'refused', 'a worker is still running')]);
+
+    runWithSweepLock(box, () => {
+      const result = runHook(box);
+      expect(result.status).toBe(0);
+      expect(contextOf(result.stdout)).toContain('[TEAM MAIL] Team work is waiting in this project: api (');
+      expect(messageOf(result.stdout)).toContain(refusedTeamText('api', box.project, 'a worker is still running'));
+    });
+  });
+
+  it('keeps the abandoned notice ahead of the other messages for the user', () => {
+    const box = sandbox();
+    writeState(box, [teamItem('api', box.project, 'team:api-instance:4242:start-a', 'busy')]);
+
+    runWithSweepLock(box, () => {
+      // The retired preflight setting adds a message of its own, which the notice must precede.
+      const result = runHook(box, { OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD: '1' });
+      expect(result.status).toBe(0);
+      const message = messageOf(result.stdout);
+      expect(message.startsWith(busyTeamText('api', box.project))).toBe(true);
+      expect(message).toContain('OMC_AGENT_PREFLIGHT_CONTEXT_THRESHOLD is retired');
+    });
   });
 });

@@ -60,7 +60,9 @@ import {
   type WorkerStatus,
 } from "./team-ops.js";
 import { recordRetiredWorker } from "./team-history.js";
+import { RemoteError } from "../../scripts/lib/remote-runs.mjs";
 import { finalizeRemoteWorker, type RemoteFinalizeResult } from "./remote-launch.js";
+import { keptCopyNotice } from "./remote-protocol.js";
 import {
   isValidTmuxServerIdentity,
   type TeamConfig,
@@ -80,7 +82,6 @@ import {
   capturePaneProcessTree,
   terminatePaneProcessTree,
   verifyTeamTargetOwnership,
-  sanitizeName,
   getOwnedWorkerLiveness,
   killOwnedWorkerPane,
   spawnOwnedWorkerInPane,
@@ -131,6 +132,7 @@ import {
 } from "./git-worktree.js";
 import { externalWorkerPushGuardEnv } from "./external-push-guard.js";
 import { hasProcessEnded } from "../platform/process-utils.js";
+import { sanitizeTeamName } from "./team-name.js";
 import { accountPassthrough } from "../../scripts/lib/github-account.mjs";
 import {
   currentProcessStartIdentity,
@@ -544,7 +546,7 @@ export async function scaleUpOwned(
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 
-  const sanitized = sanitizeName(teamName);
+  const sanitized = sanitizeTeamName(teamName);
   const leaderCwd = resolve(cwd);
 
   return await withScalingLock(
@@ -1860,6 +1862,7 @@ export async function scaleUpOwned(
               teamName: sanitized,
               workerName,
               agentType: workerAgentType,
+              transport: workerTransport,
               tasks: tasks.map((t, idx) => ({
                 id: String(idx + 1),
                 subject: t.subject,
@@ -2265,7 +2268,7 @@ export async function scaleDownOwned(
   // Scale-down has no environment gate; the parameter keeps the call shape of scaleUp.
   _env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScaleDownResult | ScaleError> {
-  const sanitized = sanitizeName(teamName);
+  const sanitized = sanitizeTeamName(teamName);
   const leaderCwd = resolve(cwd);
   const force = options.force === true;
   const drainTimeoutMs = options.drainTimeoutMs ?? 30_000;
@@ -3280,9 +3283,14 @@ export async function scaleDownOwned(
           finalized = await finalizeRemoteWorker(w, { teamName: sanitized, cwd: leaderCwd });
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          const reason = message.startsWith("worker_remote_cleanup_failed")
-            ? message
-            : `worker_remote_cleanup_failed:${w.name}: ${message}`;
+          const unknownToHost = err instanceof RemoteError && err.code === "worker_unknown_to_host";
+          if (unknownToHost && force) {
+            process.stderr.write(`${w.name} @${remote.host}: ${message} The worker is released without checking that copy.\n`);
+            continue;
+          }
+          const detail = message.replace(/^worker_remote_cleanup_failed:?\s*/, "");
+          const advice = unknownToHost ? " Add --force to release the worker without checking that copy." : "";
+          const reason = `worker_remote_cleanup_failed:${w.name}: ${detail}${advice}`;
           await markScaleDownFailed(reason);
           return { ok: false, error: reason };
         }
@@ -3290,7 +3298,7 @@ export async function scaleDownOwned(
           process.stderr.write(`${w.name} @${remote.host}: ${warning}\n`);
         }
         if (finalized.outcome === "kept") {
-          process.stderr.write(`Unsaved work was kept on ${remote.host}: ${finalized.path ?? finalized.reason ?? "path not reported"}\n`);
+          process.stderr.write(keptCopyNotice(remote.host, finalized.path, finalized.reason));
         }
       }
       for (const w of targetWorkers) {

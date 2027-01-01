@@ -238,8 +238,10 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
       writeTeam(project, { name, leaderSession: OTHER_SESSION, tasks: [finishedTask('1', ago(2 * HOUR))] });
     }
 
-    const context = runHook(hook, project, hookEnv({ OMC_SESSION_START_CONTEXT_BUDGET: '400' }), 'startup');
-    expect(context).toContain('[TEAM MAIL] Team work is waiting in: alpha, beta, gamma.');
+    const env = hookEnv({ OMC_SESSION_START_CONTEXT_BUDGET: '400' });
+    const prefix = omcPrefix(env);
+    const context = runHook(hook, project, env, 'startup');
+    expect(context).toContain(`[TEAM MAIL] Team work is waiting in: alpha, beta, gamma. Run ${prefix} team status alpha.`);
     expect(context).not.toContain('read it:');
     expect(existsSync(join(project, '.omc', 'state', 'team', 'alpha', 'start-notice.json'))).toBe(false);
   });
@@ -362,6 +364,58 @@ describe.each(['script', 'template'] as const)('%s hook passes the leader module
   });
 });
 
+// Each hook bounds the leader reading by the time it has left, less the output reserve. The bound is capped by the platform limit and is at
+// least 1 ms, since a timeout of 0 would mean no limit.
+const OBSERVE_BUDGET_CALL: Record<'script' | 'template', RegExp> = {
+  script: /observeBudgetMs:\s*Math\.max\(\s*1,\s*Math\.min\(process\.platform === 'win32' \? 3000 : 300,\s*SESSION_START_INNER_MS - performance\.now\(\) - SESSION_START_OUTPUT_RESERVE_MS\s*\)/,
+  template: /observeBudgetMs:\s*Math\.max\(\s*1,\s*Math\.min\(process\.platform === 'win32' \? 3000 : 300,\s*sessionStartDeadline - Date\.now\(\) - SESSION_START_OUTPUT_RESERVE_MS\s*\)/,
+};
+
+describe.each(['script', 'template'] as const)('%s hook bounds the leader reading by the time left', (kind) => {
+  it('passes observeBudgetMs with the time left and a lower bound of 1', () => {
+    const source = readFileSync(kind === 'template' ? TEMPLATE_HOOK : SCRIPT_HOOK, 'utf8');
+    const start = source.indexOf('teamMailStartBlock({');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const call = source.slice(start, source.indexOf('});', start));
+    expect(call).toMatch(OBSERVE_BUDGET_CALL[kind]);
+  });
+});
+
+// A name of 50 characters and the longest command prefix (the plugin bridge) leave no room for the command beside the first team. The short
+// line then names the teams without it and stays within its limit.
+describe('team mail short form with a long command prefix', () => {
+  let root: string;
+  let project: string;
+
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-mail-short-')));
+    project = join(root, 'project');
+    mkdirSync(project, { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('keeps a short line of at most 200 characters for two teams with 50-character names', () => {
+    const longName = 'long-team-name-'.padEnd(50, 'x');
+    writeTeam(project, { name: longName, leaderSession: SESSION, messages: [report('r-1', ago(HOUR))] });
+    writeTeam(project, { name: 'team-b', leaderSession: SESSION, messages: [report('r-2', ago(HOUR))] });
+
+    // A PATH that holds no omc makes omcPrefix take the plugin bridge, the longest prefix.
+    const block = teamMailStartBlock({
+      omcRoot: join(project, '.omc'),
+      sessionId: SESSION,
+      env: { PATH: join(root, 'no-bin'), CLAUDE_PLUGIN_ROOT: join(root, 'plugin') },
+    }) as { short: string | null } | null;
+
+    const short = block?.short ?? null;
+    expect(short).not.toBeNull();
+    expect(short).toContain(longName);
+    expect(short?.length).toBeLessThanOrEqual(200);
+  });
+});
+
 // The leader reading called directly, with a budget the child cannot run out of: alive and dead do not depend on how fast the machine starts it.
 describe('team mail leader reading at session start', () => {
   const LEADER_MODULE = join(REPO, 'dist', 'team', 'team-leader.js');
@@ -434,6 +488,19 @@ describe('team mail leader reading at session start', () => {
     expect(block?.teams).toEqual(['dead-leader']);
     expect(block?.full).toContain(
       'dead-leader (1 unread report, oldest 5m, its leader session is gone; to lead it here: omc team takeover dead-leader)',
+    );
+  });
+
+  it('reads a dead leader at once under a fractional observation budget', () => {
+    writeTeam(project, {
+      name: 'fractional-budget',
+      leaderSession: OTHER_SESSION,
+      leaderProcess: endedLeader(),
+      messages: [report('r-1', ago(5 * MINUTE))],
+    });
+
+    expect(startBlock(LARGE_BUDGET_MS + 0.5)?.full).toContain(
+      'fractional-budget (1 unread report, oldest 5m, its leader session is gone; to lead it here: omc team takeover fractional-budget)',
     );
   });
 

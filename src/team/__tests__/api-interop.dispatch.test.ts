@@ -45,6 +45,13 @@ function mockOwnedTmuxPanes(...paneIds: string[]): void {
   });
 }
 
+/** The tmux calls that send keys, from either mocked tmux runner. */
+function sendKeysCalls(): string[][] {
+  return [...tmuxUtilsMocks.tmuxCmdAsync.mock.calls, ...tmuxUtilsMocks.tmuxExecAsync.mock.calls]
+    .map(([args]) => args)
+    .filter((args) => args.some((arg) => arg.includes('send-keys')));
+}
+
 function teamStatePath(cwd: string, teamName: string, ...segments: string[]): string {
   return join(getOmcRoot(cwd), 'state', 'team', teamName, ...segments);
 }
@@ -435,6 +442,96 @@ describe('team api dispatch-aware messaging', () => {
     const requests = await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: 'leader-fixed' });
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({ request_id: outcome.request_id, message_id: outcome.message_id, status: 'notified' });
+  });
+
+  it('leaves a remote worker to its host bridge: the message is notified, not delivered, and no pane is written', async () => {
+    const configPath = teamStatePath(cwd, teamName, 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(configPath, JSON.stringify({
+      ...config,
+      workers: [{
+        name: 'worker-1',
+        index: 1,
+        role: 'executor',
+        assigned_tasks: [],
+        pane_id: '%9',
+        remote: { host: 'build', workspace: '/srv/app', worker_id: 'dispatch-team-worker-1-0123456789abcdef' },
+      }],
+    }, null, 2));
+    mockOwnedTmuxPanes('%9');
+
+    const result = await executeTeamApiOperation('send-message', {
+      team_name: teamName,
+      from_worker: 'leader-fixed',
+      to_worker: 'worker-1',
+      body: 'Continue on the remote host',
+    }, cwd);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const outcome = result.data.notification_outcome as { request_id?: string; message_id?: string };
+    expect(outcome).toMatchObject({ ok: true, transport: 'none', reason: 'remote_bridge' });
+    const mailbox = JSON.parse(await readFile(
+      teamStatePath(cwd, teamName, 'mailbox', 'worker-1.json'),
+      'utf8',
+    )) as { messages: Array<{ message_id: string; notified_at?: string; delivered_at?: string }> };
+    const message = mailbox.messages.find((entry) => entry.message_id === outcome.message_id);
+    expect(message?.notified_at).toEqual(expect.any(String));
+    expect(message?.delivered_at).toBeUndefined();
+    const requests = await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: 'worker-1' });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({ request_id: outcome.request_id, message_id: outcome.message_id, status: 'notified' });
+    expect(sendKeysCalls()).toEqual([]);
+  });
+
+  it.skipIf(!supportsStrictTmuxFixture)('writes only to the local worker pane beside a remote worker in the same team', async () => {
+    const configPath = teamStatePath(cwd, teamName, 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(configPath, JSON.stringify({
+      ...config,
+      worker_count: 2,
+      leader_pane_id: '%0',
+      workers: [
+        { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], pane_id: '%9' },
+        {
+          name: 'worker-2',
+          index: 2,
+          role: 'executor',
+          assigned_tasks: [],
+          pane_id: '%8',
+          remote: { host: 'build', workspace: '/srv/app', worker_id: 'dispatch-team-worker-2-0123456789abcdef' },
+        },
+      ],
+    }, null, 2));
+    mockOwnedTmuxPanes('%0', '%8', '%9');
+
+    const remote = await executeTeamApiOperation('send-message', {
+      team_name: teamName,
+      from_worker: 'leader-fixed',
+      to_worker: 'worker-2',
+      body: 'Remote continue',
+    }, cwd);
+    expect(remote).toMatchObject({
+      ok: true,
+      operation: 'send-message',
+      data: { notification_outcome: { ok: true, transport: 'none', reason: 'remote_bridge' } },
+    });
+    expect(sendKeysCalls()).toEqual([]);
+
+    const local = await executeTeamApiOperation('send-message', {
+      team_name: teamName,
+      from_worker: 'leader-fixed',
+      to_worker: 'worker-1',
+      body: 'Local continue',
+    }, cwd);
+    expect(local).toMatchObject({
+      ok: true,
+      operation: 'send-message',
+      data: { notification_outcome: { reason: 'worker_pane_notified' } },
+    });
+    const writes = sendKeysCalls();
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes.every((args) => args.some((arg) => arg.includes('%9')))).toBe(true);
   });
 
   it('uses the canonical worker pane when duplicate worker records exist', async () => {

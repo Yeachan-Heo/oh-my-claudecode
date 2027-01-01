@@ -534,13 +534,14 @@ function copyEvents(fromRoot: string, toRoot: string, run: Run): void {
   }
 }
 
-// The automatic memory store of the source, under the state root it had (or the current one without a state of its own).
+// The automatic memory store of the source, under the state root it had, else under the state root of this directory. A refused
+// location takes no copy: a store of the source under that root is a failed copy, so the move stays open.
 function copyAutoMemory(source: ProjectPlace, run: Run, ctx: Context): void {
+  const from = join(source.omcRoot ?? ctx.storeOmcRoot ?? ctx.omcRoot, 'auto-memory', movedProjectName(source.path));
   if (ctx.storeOmcRoot === null || ctx.storeDir === null) {
-    fail(run, 'the automatic memory', 'its memory location is refused');
+    if (isDirAt(from)) fail(run, 'the automatic memory', 'its memory location is refused');
     return;
   }
-  const from = join(source.omcRoot ?? ctx.storeOmcRoot, 'auto-memory', movedProjectName(source.path));
   const to = ctx.storeDir;
   if (!isDirAt(from) || sameDir(from, to)) return;
   let items: CopyItem[] = [];

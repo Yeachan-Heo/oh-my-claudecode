@@ -2,7 +2,7 @@
  * Tests of the launch of the panel of a remote worker: its descriptor, the check that a persisted descriptor is that panel, the cursor
  * flags, remote.json and the launch record of a host team. Each test runs with HOME, USERPROFILE and OMC_HOME in a temporary directory.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, relative } from 'path';
@@ -55,13 +55,17 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  for (const key of ENV_KEYS) {
-    const value = saved.get(key);
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
+  try {
+    vi.unstubAllEnvs();
+    for (const key of ENV_KEYS) {
+      const value = saved.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    saved.clear();
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
-  saved.clear();
-  rmSync(base, { recursive: true, force: true });
 });
 
 function specOf(overrides: Partial<RemoteLaunchSpec> = {}): RemoteLaunchSpec {
@@ -148,6 +152,8 @@ describe('remotePanelConfigEnv', () => {
   });
 
   it('reads the environment it is given, not the process environment', () => {
+    vi.stubEnv('OMC_HOME', join(base, 'process-omc'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(base, 'process-config'));
     expect(remotePanelConfigEnv({})).toEqual({});
   });
 });
