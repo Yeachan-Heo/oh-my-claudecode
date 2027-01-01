@@ -8,6 +8,7 @@ import type { Writable } from 'node:stream';
 
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, isProcessIdentityLive, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import type { CliAgentType } from './model-contract.js';
+import { paneTreeCaptureRequired } from './pane-tree-switch.js';
 import { isProviderName } from './providers.js';
 import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
 import { readBootId } from './host-boot.js';
@@ -1349,8 +1350,9 @@ export async function retireWorkerLaunchAttempt(
  * a caller persisted earlier (persistWorkerLaunchFencedCapture, before it asked the worker to exit) or a run before this one left is passed
  * back to the hook as its argument: the provider may be gone by then, so a read taken now can miss the descendants that left its process
  * group, and it may still be live (the termination failed), so the hook reads again and returns what is to replace the file, the old
- * identities included. A capture that cannot be written stops the retirement before the provider is terminated. The file goes once
- * `cleanup` has succeeded.
+ * identities included. A capture that cannot be written stops the retirement before the provider is terminated when
+ * paneTreeCaptureRequired() (OMC_TEAM_KILL_PANE_TREE=1); otherwise a warning is written and the termination goes on with the trees in memory.
+ * The file goes once `cleanup` has succeeded.
  */
 export async function retireAndCleanupCurrentWorkerLaunchAttempt(
   attempt: WorkerLaunchAttempt,
@@ -1405,7 +1407,9 @@ export async function retireAndCleanupCurrentWorkerLaunchAttempt(
         let capture: unknown;
         try { capture = await beforeProviderTermination(persisted); } catch { /* a failed read does not hold up the termination */ }
         if (capture !== undefined && capture !== null && !await persistWorkerLaunchFencedCapture(attempt, capture)) {
-          return false; // a capture that could be lost is not taken into the termination of the provider
+          // a capture that could be lost is not taken into the termination of the provider when the switch requires it
+          if (paneTreeCaptureRequired()) return false;
+          console.warn(`[OMC] The process list of ${attempt.worker_name} could not be saved; closing continues.`);
         }
       }
       if (!await terminateWorkerLaunchProvider(attempt)) return false;

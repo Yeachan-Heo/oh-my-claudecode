@@ -1,6 +1,7 @@
 import type { MailboxNotificationTarget } from "./mailbox-notification-guard.js";
 import type { PaneProcessTree, WorkerPaneOwnership } from "./tmux-session.js";
 import type { TmuxServerIdentity } from "./types.js";
+import { paneTreeKillEnabled } from "./pane-tree-switch.js";
 
 /** The two tmux session functions the read needs, passed by the caller so that this module does not import the one that uses it. */
 export interface PaneTreeReadOps {
@@ -20,7 +21,7 @@ export async function capturePaneProcessTreeOfWorkerPane(
   ops: PaneTreeReadOps,
 ): Promise<PaneProcessTree | null> {
   if (
-    process.env.OMC_TEAM_KILL_PANE_TREE !== "1" ||
+    !paneTreeKillEnabled() ||
     !ownership?.tmuxServerIdentity ||
     !ownership.paneId.startsWith("%") ||
     ownership.paneId === ownership.leaderPaneId ||
@@ -103,7 +104,7 @@ export async function readFencedPaneTree(
   earlier: ReadonlyArray<PaneProcessTree | null | undefined> = [],
 ): Promise<{ trees: PaneProcessTree[]; record: ReturnType<typeof serializePaneTree>[] | undefined }> {
   // a capture left by a run with the switch on is not used with it off: nothing is signalled then
-  const kept = process.env.OMC_TEAM_KILL_PANE_TREE === "1" ? revivePaneTrees(persisted) : [];
+  const kept = paneTreeKillEnabled() ? revivePaneTrees(persisted) : [];
   const fresh = await capturePaneProcessTreeOfWorkerPane(ownership, ops);
   const all = uniquePaneTrees([...kept, ...earlier, fresh]);
   const signalledByCaller = new Set(uniquePaneTrees(earlier).map((tree) => JSON.stringify(serializePaneTree(tree))));

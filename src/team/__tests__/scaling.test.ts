@@ -294,6 +294,15 @@ vi.mock('../../config/loader.js', async (importOriginal) => {
 });
 
 vi.mock('../runtime-owner-client.js', () => ({ resolveRuntimeCliPath: () => '/runtime-cli.js' }));
+// The switch that decides whether a save that failed stops the scale down: the real one unless a test sets it.
+const paneTreeSwitchMocks = vi.hoisted(() => ({ captureRequired: null as boolean | null }));
+vi.mock('../pane-tree-switch.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../pane-tree-switch.js')>();
+  return {
+    ...actual,
+    paneTreeCaptureRequired: (env?: NodeJS.ProcessEnv) => paneTreeSwitchMocks.captureRequired ?? actual.paneTreeCaptureRequired(env),
+  };
+});
 vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
   ...workerLaunchMocks,
   // The guard environment (external-push-guard.ts) builds the worker env with the real function.
@@ -2647,6 +2656,56 @@ describe('scaleUp duplicate worker guard', () => {
   }, 30_000);
 
   // A live worker whose launch attempt cannot be loaded (missing, of an earlier version, another identity) cannot have its tree saved either.
+  it('goes on with the tree in memory, and warns, when a tree read before the drain request cannot be saved and the switch does not require it', async () => {
+    const previousSwitch = process.env.OMC_TEAM_KILL_PANE_TREE;
+    process.env.OMC_TEAM_KILL_PANE_TREE = '1';
+    paneTreeSwitchMocks.captureRequired = false;
+    const tree = { panePid: 4000, pids: [4001], startIdentities: new Map<number, string | null>([[4001, 'linux:1:4001']]) };
+    let rootGone = false;
+    config = makeConfig({
+      state_revision: 4,
+      worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, role: 'claude', assigned_tasks: [], pane_id: '%1' },
+        { name: 'worker-2', index: 2, role: 'claude', assigned_tasks: [], pane_id: '%2', worker_cli: 'claude',
+          launch_attempt_id: 'attempt-2', launch_descriptor: FIXTURE_LAUNCH_DESCRIPTOR },
+      ],
+    });
+    tmuxSessionMocks.getWorkerLiveness.mockReset();
+    tmuxSessionMocks.getWorkerLiveness.mockImplementation(async () => (rootGone ? 'dead' : 'alive'));
+    tmuxSessionMocks.capturePaneProcessTree.mockReset();
+    tmuxSessionMocks.capturePaneProcessTree.mockImplementation(async () => (rootGone ? null : tree));
+    tmuxSessionMocks.terminatePaneProcessTree.mockReset();
+    teamOpsMocks.writeAtomic.mockReset();
+    teamOpsMocks.teamReadWorkerStatus.mockImplementation(async () => {
+      rootGone = true;
+      return { state: 'done', updated_at: new Date().toISOString() };
+    });
+    workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
+    workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
+      attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',
+    });
+    workerLaunchMocks.addToWorkerLaunchFencedCapture.mockReset();
+    workerLaunchMocks.addToWorkerLaunchFencedCapture.mockResolvedValue(false); // no save of a tree succeeds
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const result = await scaleDown('demo-team', cwd, { workerNames: ['worker-2'], drainTimeoutMs: 10_000 },
+        { OMC_TEAM_SCALING_ENABLED: '1' } as NodeJS.ProcessEnv);
+      expect(result).not.toMatchObject({ ok: false, error: expect.stringContaining('pane_tree_capture_unsaved') });
+      expect(warn.mock.calls.map(([message]) => String(message))).toContain('[OMC] The process list of worker-2 could not be saved; closing continues.');
+      expect(tmuxSessionMocks.terminatePaneProcessTree.mock.calls.map((call) => call[0])).toContainEqual(tree);
+    } finally {
+      warn.mockRestore();
+      paneTreeSwitchMocks.captureRequired = null;
+      if (previousSwitch === undefined) delete process.env.OMC_TEAM_KILL_PANE_TREE;
+      else process.env.OMC_TEAM_KILL_PANE_TREE = previousSwitch;
+      workerLaunchMocks.addToWorkerLaunchFencedCapture.mockReset();
+      workerLaunchMocks.addToWorkerLaunchFencedCapture.mockResolvedValue(true);
+      tmuxSessionMocks.capturePaneProcessTree.mockReset();
+      tmuxSessionMocks.terminatePaneProcessTree.mockReset();
+    }
+  });
+
   it('requests no drain and fails the scale down when the launch attempt of a worker with a read tree cannot be loaded', async () => {
     const previousSwitch = process.env.OMC_TEAM_KILL_PANE_TREE;
     process.env.OMC_TEAM_KILL_PANE_TREE = '1';

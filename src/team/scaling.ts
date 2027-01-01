@@ -97,6 +97,7 @@ import {
   serializePaneTree,
   uniquePaneTrees,
 } from "./pane-tree-read.js";
+import { paneTreeCaptureRequired, paneTreeKillEnabled } from "./pane-tree-switch.js";
 import { herdrWorkspaceIdFromSessionTarget } from "./herdr-session.js";
 import { parseReadyTimeoutMs } from "./ready-timeout.js";
 import {
@@ -2770,16 +2771,18 @@ export async function scaleDownOwned(
           /* reading a tree must not hold up the scale down: the read before the launch fence is still taken */
         }
       };
-      const treeKillSwitch = process.env.OMC_TEAM_KILL_PANE_TREE === "1";
-      if (treeKillSwitch)
+      if (paneTreeKillEnabled())
         await Promise.all(targetWorkers.map(captureEarlyPaneTree));
-      if (captureUnsaved.length > 0) {
+      if (captureUnsaved.length > 0 && paneTreeCaptureRequired()) {
         // The tree of a worker that finishes during the drain is then in memory only; no drain request has gone out, so the scale down
         // fails as a retryable operation instead.
         const reason = `pane_tree_capture_unsaved:${captureUnsaved.join(",")}`;
         await markScaleDownFailed(reason);
         return { ok: false, error: reason };
       }
+      // Not required by the switch: the trees stay in memory, and the scale down goes on with them.
+      for (const name of captureUnsaved)
+        console.warn(`[OMC] The process list of ${name} could not be saved; closing continues.`);
 
       // Phase 1: Set workers to 'draining' status. Worktree safety is checked
       // after the drain/kill boundary so active workers can finish and clean up
@@ -2802,7 +2805,7 @@ export async function scaleDownOwned(
         const deadline = Date.now() + drainTimeoutMs;
         while (Date.now() < deadline) {
           // A worker that is drained goes on running until it reports done or its pane dies: what it starts meanwhile is read here.
-          if (treeKillSwitch)
+          if (paneTreeKillEnabled())
             await Promise.all(targetWorkers.map(captureEarlyPaneTree));
           const allDrained = await Promise.all(
             targetWorkers.map(async (w) => {
