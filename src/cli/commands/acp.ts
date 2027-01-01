@@ -174,11 +174,12 @@ export function acpCommand(): Command {
       // A run record that `spawn --resume` continues has a control endpoint and takes the cancel as a session does.
       const takesCancel = record.mode === 'session' || record.controlEndpoint !== undefined;
       if (!takesCancel && record.status === 'running' && isTurnOwnerAlive(cwd, record)) {
-        console.error(
-          `${record.id} is not closed: its run is still going (pid ${record.ownerPid}). Ctrl-C in its terminal stops it; ` +
+        const howToStop = record.team_worker !== undefined
+          ? `It is the team worker ${record.team_worker}: Ctrl-C in its pane ends its turn, and Ctrl-C without a turn ends the worker.`
+          : 'Ctrl-C in its terminal stops it; ' +
             'a run in the background stops when that process gets SIGTERM: check first that the pid still belongs to omc. ' +
-            'A run of the acp_run tool has no terminal: that process is the MCP server, and the run ends by itself or at its timeout.',
-        );
+            'A run of the acp_run tool has no terminal: that process is the MCP server, and the run ends by itself or at its timeout.';
+        console.error(`${record.id} is not closed: its run is still going (pid ${record.ownerPid}). ${howToStop}`);
         process.exitCode = 1;
         return;
       }

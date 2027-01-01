@@ -70,6 +70,16 @@ describe('omc acp close and the owner of a run', () => {
     expect(readSession(cwd, ID)?.status).toBe('running');
   });
 
+  it('keeps a live team worker open and says how to end the worker', async () => {
+    const cwd = crashedRun(undefined, 'first');
+    saveSession({ ...readSession(cwd, ID)!, team_worker: 'demo/worker-1' });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await runAcp(['close', ID, '--cwd', cwd]);
+    expect(process.exitCode).toBe(1);
+    expect(error.mock.calls.flat().join('\n')).toContain('team worker demo/worker-1: Ctrl-C in its pane ends its turn, and Ctrl-C without a turn ends the worker');
+    expect(readSession(cwd, ID)?.status).toBe('running');
+  });
+
   it('closes a resumed run whose live owner does not take the cancel, and says so', async () => {
     const cwd = crashedRun(claimOf('first'), 'first', true);
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
