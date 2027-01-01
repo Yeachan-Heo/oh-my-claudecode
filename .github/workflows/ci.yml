@@ -91,6 +91,13 @@ jobs:
       - name: Run functional tests (shard ${{ matrix.shard }}/2)
         run: npm test -- --run --shard=${{ matrix.shard }}/2
 
+      # Runs once, in shard 1, so the tmux smoke test is not run by both shards.
+      - name: Run omc team wait tmux smoke test
+        if: matrix.shard == 1
+        env:
+          OMC_TEAM_TMUX_SMOKE: '1'
+        run: npx vitest run src/team/__tests__/team-tmux-smoke.test.ts -t "wakes omc team wait"
+
       # Runs once, in shard 1: the benchmark is serialized and must not share the runner pool with another shard.
       - name: Run subagent-lock performance test
         if: matrix.shard == 1

@@ -331,6 +331,20 @@ describe.skipIf(process.platform === 'win32')('fake team provider scenarios', ()
     await shutDown(run);
   });
 
+  it('claim-and-hold: claims the task, shows the spinner and holds it without transitioning', async () => {
+    const run = startFake('claim-and-hold');
+    await run.waitForOutput('❯ ');
+    await writeTaskInbox();
+    sendStartupTrigger(run);
+    await run.waitForOutput(frame('claude/2.1.325/busy-spinner.txt'));
+    await waitUntil(async () => (await traceSteps()).includes('holding'), run.output);
+    expect((await traceSteps()).slice(0, 8)).toEqual([
+      'banner', 'idle-prompt', 'await-startup-trigger', 'read-inbox', 'claim-task', 'busy', 'hold-task', 'holding',
+    ]);
+    expect((await apiCalls()).map(call => call.operation)).toEqual(['claim-task']);
+    expect(run.child.exitCode).toBeNull();
+  });
+
   it('codex-hooks-review: waits for choice 3 before drawing the codex idle prompt', async () => {
     const run = startFake('codex-hooks-review');
     await run.waitForOutput(frame('codex/unversioned/hooks-review.txt'));

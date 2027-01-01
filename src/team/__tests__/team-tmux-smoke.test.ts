@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, openSync } from 'node:fs';
 import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -53,9 +53,16 @@ type TraceEntry = {
   step: string;
   pid: number;
   process_started_at: string | null;
+  worker?: string;
   failed_step?: string;
   message?: string;
 };
+
+interface OmcRun {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolveSleep => setTimeout(resolveSleep, ms));
@@ -175,6 +182,8 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
   let tracePath = '';
   let socketsBefore = new Set<string>();
   const savedEnv = new Map<string, string | undefined>();
+  // omc CLI processes a test starts and may leave running, such as a wait that a failing assertion skipped.
+  const omcChildren: ChildProcess[] = [];
 
   // Every later provider launch reads the shim afresh, so a test can change
   // how only the replacement worker behaves.
@@ -265,6 +274,9 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
 
   afterEach(async () => {
     const leftovers: string[] = [];
+    for (const child of omcChildren.splice(0)) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
     if (ownerTeam) {
       const owner = (await readTeamConfig(ownerTeam.teamName, ownerTeam.cwd).catch(() => null))?.runtime_owner_epoch;
       ownerTeam = null;
@@ -607,6 +619,39 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     return [...new Set((await readTrace()).map(entry => entry.pid))];
   }
 
+  // Runs the omc shim in the test's workdir. `done` settles when the process exits.
+  function runOmc(args: string[]): { child: ChildProcess; done: Promise<OmcRun> } {
+    const child = spawn(join(binDir, 'omc'), args, { cwd, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    omcChildren.push(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => { stdout += chunk; });
+    child.stderr.on('data', (chunk: string) => { stderr += chunk; });
+    const done = new Promise<OmcRun>((resolveRun, reject) => {
+      child.once('error', reject);
+      child.once('close', code => resolveRun({ code, stdout, stderr }));
+    });
+    return { child, done };
+  }
+
+  // Two claude workers, each claiming its own task and holding it in progress.
+  async function startHoldingTeam(): Promise<Awaited<ReturnType<typeof startTeamV2>>> {
+    await writeClaudeShim('claim-and-hold');
+    return startTeamV2({
+      teamName: `tmux-wait-${randomUUID().slice(0, 8)}`,
+      workerCount: 2,
+      agentTypes: ['claude', 'claude'],
+      tasks: [
+        { subject: 'First task', description: 'Claim this task and keep it in progress.' },
+        { subject: 'Second task', description: 'Claim this task and keep it in progress.' },
+      ],
+      pluginConfig: {},
+      cwd,
+    });
+  }
+
   it.skipIf(STOP_SCENARIO)('recovers a worker killed after its task completed, then shuts the team down', async () => {
     await withKilledWorkerTeam(async team => {
       const result = await team.recover('smoke-recover-1');
@@ -639,4 +684,48 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
       expect(await stepsOfProvider(freshPid!), await team.diagnostics()).toContain('idle-prompt');
     });
   }, 300_000);
+
+  it('wakes omc team wait when a worker with an open task dies', async () => {
+    const runtime = await startHoldingTeam();
+    expect(runtime.startupFailures, await traceDiagnostics()).toEqual([]);
+    const wait = runOmc(['team', 'wait', runtime.teamName, '--json']);
+
+    const isWorkerTwoHolding = (entry: TraceEntry) => entry.step === 'holding' && entry.worker?.endsWith('/worker-2') === true;
+    const entries = await waitFor('worker-2 to hold task 2', readTrace, found => found.some(isWorkerTwoHolding), 60_000, traceDiagnostics);
+    const killedAt = Date.now();
+    process.kill(entries.find(isWorkerTwoHolding)!.pid, 'SIGKILL');
+
+    const outcome = await wait.done;
+    expect(Date.now() - killedAt, await traceDiagnostics()).toBeLessThan(30_000);
+    expect(outcome.code, outcome.stderr).toBe(0);
+    expect(JSON.parse(outcome.stdout.trim())).toMatchObject({
+      schema_version: '1.0',
+      ok: true,
+      team: runtime.teamName,
+      reason: 'worker_dead',
+      workers: [expect.objectContaining({ worker: 'worker-2', kind: 'dead', task_ids: ['2'] })],
+    });
+  }, 180_000);
+
+  it('wakes omc team wait with team_closed when shutdown --force runs during the wait', async () => {
+    const runtime = await startHoldingTeam();
+    expect(runtime.startupFailures, await traceDiagnostics()).toEqual([]);
+    const wait = runOmc(['team', 'wait', runtime.teamName, '--json']);
+    // The wait writes its waiter record before its first poll, so the shutdown below runs while it waits.
+    await waitFor(
+      'omc team wait to record itself as the waiter',
+      () => readFile(absPath(cwd, TeamPaths.waitState(runtime.teamName)), 'utf8').catch(() => ''),
+      state => state.includes('"waiter"'),
+      60_000,
+    );
+
+    const shutdown = await runOmc(['team', 'shutdown', runtime.teamName, '--force']).done;
+    expect(shutdown.code, shutdown.stderr).toBe(0);
+
+    const outcome = await wait.done;
+    expect(outcome.code, outcome.stderr).toBe(0);
+    expect(JSON.parse(outcome.stdout.trim())).toMatchObject({ ok: true, team: runtime.teamName, reason: 'team_closed' });
+    // The wait must not recreate the state that shutdown removed.
+    expect(existsSync(absPath(cwd, TeamPaths.root(runtime.teamName)))).toBe(false);
+  }, 180_000);
 });

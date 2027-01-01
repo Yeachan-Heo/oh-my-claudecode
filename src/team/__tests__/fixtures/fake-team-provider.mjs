@@ -159,6 +159,11 @@ const completeTask = {
   skip: ({ idle }) => idle === true,
   run: ({ completeCommand, claimToken }) => { runTeamApi(completeCommand.replace('<claim_token>', claimToken)); },
 };
+// Traces the worker's identity so a test can find and kill the process mid-task.
+const holdTask = {
+  name: 'hold-task',
+  run: () => { trace('holding', { worker: process.env.OMC_TEAM_WORKER }); },
+};
 const completedPrompt = {
   name: 'idle-prompt',
   run: () => { process.stdout.write(`\ntask completed\n${IDLE_PROMPT}`); },
@@ -308,6 +313,19 @@ const SCENARIOS = {
     working: [showFrame('busy', 'claude/2.1.325/busy-spinner.txt'), pause('working', BUSY_MS)],
     completed: showFrame('idle-prompt', 'claude/2.1.325/done.txt'),
   }),
+  // Claims its task, shows the busy spinner and never completes it, so the
+  // provider can be killed while the task is still in progress.
+  'claim-and-hold': [
+    banner,
+    idlePrompt,
+    awaitStartupTrigger,
+    readInbox,
+    claimTask,
+    showFrame('busy', 'claude/2.1.325/busy-spinner.txt'),
+    holdTask,
+    awaitShutdownRequest,
+    writeShutdownAck,
+  ],
   'codex-hooks-review': lifecycle({
     startup: [
       showFrame('hooks-review', 'codex/unversioned/hooks-review.txt'),
