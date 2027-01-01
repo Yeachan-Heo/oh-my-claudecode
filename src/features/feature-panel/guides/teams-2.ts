@@ -199,7 +199,7 @@ export const guide: GuideFile = {
       does: 'When Claude starts after a stop, a /clear or a /resume, it sees one line that names the teams with work waiting for it: worker reports nobody has read, open questions, and finished tasks with results. The line also names the commands that read them.',
       when: 'A session stopped in the middle of a team run, and the new session would otherwise assign the same work again.',
       example: 'After a crash, the next session starts with a line that names team alpha, where a worker left a report that nobody read.',
-      after: 'Unread reports and open questions stay in the line until their lead marks them handled. A finished result is named once, and comes back only when a newer one finishes. Teams that cannot be read are left out without an error. Set OMC_TEAM_MAIL_REMINDERS=0 to turn the line off.',
+      after: 'Unread reports and open questions stay until their lead marks them handled. A finished result is named once. A team with a live leader in another session is left out; one whose leader has ended shows at once, and one with unknown leader state after 30 minutes. Set OMC_TEAM_MAIL_REMINDERS=0 to turn the line off.',
       with: [],
     },
     'herdr-bridge': {
