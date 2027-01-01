@@ -4,13 +4,20 @@
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listOwned, registerOwned } from '../../../../scripts/lib/owned-processes.mjs';
-import { doctorProcessesCommand } from '../doctor-processes.js';
+import { assessOwned } from '../../../features/abandoned/assess.js';
+import { updateAbandonedState, type AbandonedItem } from '../../../features/abandoned/state.js';
+import { doctorProcessesCommand, stopOwnedRecord } from '../doctor-processes.js';
+
+vi.mock('../../../features/abandoned/assess.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../features/abandoned/assess.js')>();
+  return { ...actual, assessOwned: vi.fn(actual.assessOwned) };
+});
 
 const OWNED_MODULE = fileURLToPath(new URL('../../../../scripts/lib/owned-processes.mjs', import.meta.url));
 
@@ -34,6 +41,11 @@ if (mode === 'detached' || mode === 'shielded') {
   const leader = spawn('sh', ['-c', grandchildScript, out + '.grandchild', shieldedGrandchild], { detached: true, stdio: 'ignore' });
   leader.unref();
   pid = leader.pid;
+} else if (mode === 'provider') {
+  // The way an omc ask or infer call runs its provider: the provider is a child of the registered process, in the same group.
+  const leader = spawn('sh', ['-c', 'sleep 1000 & echo $! > "$0"; wait', out + '.grandchild'], { stdio: 'ignore' });
+  leader.unref();
+  pid = leader.pid;
 } else if (mode === 'named') {
   const child = spawn(process.execPath, ['-e', "require('node:fs').writeFileSync('/proc/self/comm', 'foo) Z'); setInterval(() => {}, 1000)"], { stdio: 'ignore' });
   child.unref();
@@ -44,7 +56,7 @@ if (mode === 'detached' || mode === 'shielded') {
   pid = child.pid;
 }
 registerOwned({ pid, kind, group: group === '1' });
-if (mode === 'detached' || mode === 'shielded') {
+if (mode === 'detached' || mode === 'shielded' || mode === 'provider') {
   for (let i = 0; i < 300; i++) {
     if (existsSync(out + '.grandchild') && readFileSync(out + '.grandchild', 'utf8').trim()) break;
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -101,6 +113,28 @@ function recordAt(home: string, pid: number): { id: string; path: string; value:
   return { id: found.id, path, value: JSON.parse(readFileSync(path, 'utf8')) };
 }
 
+function setDeadline(home: string, pid: number, deadlineAt: string): void {
+  const record = recordAt(home, pid);
+  writeFileSync(record.path, JSON.stringify({ ...record.value, deadlineAt }));
+}
+
+function abandonedItem(overrides: Partial<AbandonedItem> = {}): AbandonedItem {
+  return {
+    key: 'team:abc:123:456',
+    kind: 'team',
+    name: 'api',
+    cwd: '/work/project',
+    first_seen_at: '2027-01-01T00:00:00.000Z',
+    checked_at: '2027-01-01T00:00:00.000Z',
+    state: 'waiting',
+    cause: 'leader_dead',
+    evidence: 'the leader session is not in the session list',
+    notified_state: null,
+    notified_at: null,
+    ...overrides,
+  };
+}
+
 describe('omc doctor processes', () => {
   let home: string;
   let savedHome: string | undefined;
@@ -110,7 +144,7 @@ describe('omc doctor processes', () => {
   let pids: number[];
 
   beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), 'omc-doctor-processes-'));
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-doctor-processes-')));
     mkdirSync(join(home, 'state', 'processes'), { recursive: true });
     savedHome = process.env.OMC_HOME;
     savedSwitch = process.env.OMC_PROCESS_REGISTRY;
@@ -142,7 +176,7 @@ describe('omc doctor processes', () => {
 
   // Starts a registrant under the temporary home and returns the pid it registered. The registrant has exited and
   // been reaped when this returns. Detached mode also returns the grandchild pid it started.
-  function registerAsOrphan(mode: 'detached' | 'shielded' | 'plain' | 'named', kind: string, group: boolean): { pid: number; grandchild?: number } {
+  function registerAsOrphan(mode: 'detached' | 'shielded' | 'plain' | 'named' | 'provider', kind: string, group: boolean): { pid: number; grandchild?: number } {
     const script = join(home, `registrant-${randomUUID()}.mjs`);
     writeFileSync(script, REGISTRANT);
     const out = join(home, `pid-${randomUUID()}`);
@@ -179,7 +213,7 @@ describe('omc doctor processes', () => {
   it('prints an empty list as JSON when the switch is on', async () => {
     const code = await doctorProcessesCommand({ json: true });
     expect(code).toBe(0);
-    expect(JSON.parse(logged[0])).toMatchObject({ recording: true, processes: [], notes: [] });
+    expect(JSON.parse(logged[0])).toMatchObject({ recording: true, processes: [], abandoned: [], notes: [] });
   });
 
   it.skipIf(process.platform === 'win32')('lists a record whose registering process is alive as running and stops nothing', async () => {
@@ -208,13 +242,13 @@ describe('omc doctor processes', () => {
     const { pid, grandchild } = registerAsOrphan('shielded', 'council', true);
     expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
 
-    const code = await doctorProcessesCommand({ stop: String(pid) });
+    const result = await stopOwnedRecord(String(pid));
 
-    expect(code).toBe(0);
+    expect(result).toMatchObject({ outcome: 'signalled', ended: false });
+    expect(result.reason).toContain('other members of its process group are still running');
     expect(await waitEnded(pid)).toBe(true);
     expect(endedNow(grandchild!)).toBe(false);
     expect(recordFiles(home)).toHaveLength(1);
-    expect(logged.join('\n')).toContain('other members of its process group are still running');
   }, 15_000);
 
   it.skipIf(process.platform === 'win32')('refuses a second stop once the group leader has ended, says the members run on, and signals nothing', async () => {
@@ -232,6 +266,36 @@ describe('omc doctor processes', () => {
     expect(recordFiles(home)).toHaveLength(1);
   }, 15_000);
 
+  it.skipIf(process.platform === 'win32')('a strict stop signals a language server that the assessment calls stoppable after 61 s, and it ends', async () => {
+    const { pid } = registerAsOrphan('plain', 'lsp', false);
+    // The assessment takes 61 s: the stop's own deadline must be counted from after it, not from before.
+    const realNow = Date.now.bind(Date);
+    let shiftMs = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + shiftMs);
+    vi.mocked(assessOwned).mockImplementationOnce(async () => {
+      shiftMs += 61_000;
+      return 'stoppable';
+    });
+
+    const result = await stopOwnedRecord(String(pid), { strict: true });
+
+    expect(result).toMatchObject({ outcome: 'signalled', ended: true });
+    expect(await waitEnded(pid)).toBe(true);
+    expect(recordFiles(home)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('a strict stop refuses a language server that the assessment calls busy, and signals nothing', async () => {
+    const { pid } = registerAsOrphan('plain', 'lsp', false);
+    vi.mocked(assessOwned).mockResolvedValueOnce('busy');
+
+    const result = await stopOwnedRecord(String(pid), { strict: true });
+
+    expect(result).toMatchObject({ outcome: 'refused', ended: false });
+    expect(result.reason).toContain('busy');
+    expect(endedNow(pid)).toBe(false);
+    expect(recordFiles(home)).toHaveLength(1);
+  });
+
   it.skipIf(process.platform === 'win32')('stops an orphan language-server child by its identity and removes the record', async () => {
     const { pid } = registerAsOrphan('plain', 'lsp', false);
     expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
@@ -241,6 +305,99 @@ describe('omc doctor processes', () => {
     expect(code).toBe(0);
     expect(await waitEnded(pid)).toBe(true);
     expect(recordFiles(home)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('stops an ask process together with the provider it started', async () => {
+    const { pid, grandchild } = registerAsOrphan('provider', 'ask', false);
+    expect(listOwned().processes.find((p: { pid: number }) => p.pid === pid)).toMatchObject({ state: 'orphan' });
+
+    const code = await doctorProcessesCommand({ stop: String(pid) });
+
+    expect(code).toBe(0);
+    expect(await waitEnded(pid)).toBe(true);
+    expect(await waitEnded(grandchild!)).toBe(true);
+    expect(recordFiles(home)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('strict stop of an infer process past its deadline stops it with its provider', async () => {
+    const { pid, grandchild } = registerAsOrphan('provider', 'infer', false);
+    setDeadline(home, pid, new Date(Date.now() - 1000).toISOString());
+
+    const result = await stopOwnedRecord(String(pid), { strict: true });
+
+    expect(result.outcome).toBe('signalled');
+    expect(await waitEnded(pid)).toBe(true);
+    expect(await waitEnded(grandchild!)).toBe(true);
+    expect(recordFiles(home)).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')('strict stop before the deadline refuses and signals neither the process nor its provider', async () => {
+    const { pid, grandchild } = registerAsOrphan('provider', 'ask', false);
+    setDeadline(home, pid, new Date(Date.now() + 60_000).toISOString());
+
+    const result = await stopOwnedRecord(String(pid), { strict: true });
+
+    expect(result.outcome).toBe('refused');
+    expect(result.reason).toContain('busy');
+    expect(endedNow(pid)).toBe(false);
+    expect(endedNow(grandchild!)).toBe(false);
+    expect(recordFiles(home)).toHaveLength(1);
+  });
+
+  it.skipIf(process.platform === 'win32')('lists an orphan under the Abandoned heading and stops nothing', async () => {
+    const { pid } = registerAsOrphan('plain', 'lsp', false);
+
+    expect(await doctorProcessesCommand({})).toBe(0);
+
+    expect(logged).toContain('Abandoned');
+    expect(endedNow(pid)).toBe(false);
+  });
+
+  it('lists an entry of the abandoned state under one Abandoned heading, with no process record', async () => {
+    updateAbandonedState(() => [abandonedItem()], Date.now());
+
+    expect(await doctorProcessesCommand({})).toBe(0);
+
+    expect(logged.filter((line) => line === 'Abandoned')).toHaveLength(1);
+    expect(logged).not.toContain('No recorded processes.');
+    expect(logged).toContain('state\tkind\tname\tdirectory\tfirst seen\tevidence');
+    expect(logged).toContain('waiting\tteam\tapi\t/work/project\t2027-01-01T00:00:00.000Z\tthe leader session is not in the session list');
+  });
+
+  it('puts the entries of the abandoned state in the JSON list', async () => {
+    updateAbandonedState(() => [abandonedItem()], Date.now());
+
+    expect(await doctorProcessesCommand({ json: true })).toBe(0);
+
+    const list = JSON.parse(logged[0]) as { processes: unknown[]; abandoned: AbandonedItem[] };
+    expect(list.processes).toEqual([]);
+    expect(list.abandoned).toEqual([expect.objectContaining({ key: 'team:abc:123:456', name: 'api', state: 'waiting' })]);
+  });
+
+  it.skipIf(process.platform === 'win32')('prints the orphans before the abandoned entries, under one heading', async () => {
+    const { pid } = registerAsOrphan('plain', 'lsp', false);
+    updateAbandonedState(() => [abandonedItem()], Date.now());
+
+    expect(await doctorProcessesCommand({})).toBe(0);
+
+    const heading = logged.indexOf('Abandoned');
+    const orphanRow = logged.findIndex((line) => line.startsWith(`${pid}\t`));
+    const entryRow = logged.findIndex((line) => line.startsWith('waiting\tteam\t'));
+    expect(logged.filter((line) => line === 'Abandoned')).toHaveLength(1);
+    expect(heading).toBeGreaterThanOrEqual(0);
+    expect(orphanRow).toBeGreaterThan(heading);
+    expect(entryRow).toBeGreaterThan(orphanRow);
+    expect(endedNow(pid)).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('lists a running record without the Abandoned heading', async () => {
+    const child = liveChild();
+    expect(registerOwned({ pid: child.pid!, kind: 'lsp', group: false })).not.toBeNull();
+
+    expect(await doctorProcessesCommand({})).toBe(0);
+
+    expect(logged).not.toContain('Abandoned');
+    expect(endedNow(child.pid!)).toBe(false);
   });
 
   it.skipIf(process.platform === 'win32')('refuses a record whose registering process is alive, and signals nothing', async () => {

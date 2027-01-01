@@ -1042,6 +1042,29 @@ function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
   }
 }
 
+// Detached sweep of the leftovers of earlier sessions (dist/features/abandoned/sweep.js). The sweep runs for up to 24 hours, so its cwd is
+// the home directory: on Windows a directory that is a process's cwd cannot be removed while the process runs.
+function sweepAbandonedInBackground(pluginRoot) {
+  const sweepModuleUrl = pathToFileURL(join(pluginRoot, 'dist', 'features', 'abandoned', 'sweep.js')).href;
+  const childSource = `import(${JSON.stringify(sweepModuleUrl)})\n`
+    + `  .then(({ runAbandonedSweep }) => runAbandonedSweep())\n`
+    + `  .then(() => process.exit(0), () => process.exit(1));`;
+
+  try {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      cwd: homedir(),
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The sweep is best-effort: the next start runs it again.
+  }
+}
+
 function hasProjectMemoryContent(memory) {
   return Boolean(
     memory &&
@@ -3256,6 +3279,21 @@ async function main() {
     }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
+    // Leftovers of earlier sessions (OMC_ABANDONED_CLEANUP=report or stop), for the top-level session only. The messages are taken before
+    // the sweep starts, so the sweep does not change an entry before it is shown. A missing build or an error adds no message.
+    if (
+      (process.env.OMC_ABANDONED_CLEANUP === 'report' || process.env.OMC_ABANDONED_CLEANUP === 'stop')
+      && isTopLevelSession(data)
+      && process.env.OMC_HOOK_BACKGROUND_CHILD !== '1'
+    ) {
+      try {
+        const { takeAbandonedNotices } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'abandoned', 'notice.js')).href);
+        for (const line of takeAbandonedNotices(Date.now())) userMessages.push(cleanBlock(line));
+      } catch {
+        // The notices are advisory: never break session start on them.
+      }
+      sweepAbandonedInBackground(getRuntimeBaseDir());
+    }
     // Opt-in tool pruning (OMC_TOOLPRUNE=apply): after the project has been quiet, its unused tools go to permissions.deny.
     if (process.env.OMC_TOOLPRUNE === 'apply') {
       try {

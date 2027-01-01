@@ -351,6 +351,44 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md#check-queue',
   },
   {
+    id: 'abandoned-cleanup',
+    group: 'long-running',
+    title: 'Stop teams and programs left behind',
+    summary: 'After a session ends, report its idle teams and programs, or stop them once a grace time passes.',
+    switch: {
+      kind: 'env',
+      env: 'OMC_ABANDONED_CLEANUP',
+      on: 'stop',
+      off: '0',
+      modes: [
+        { value: 'report', label: 'only report them' },
+        { value: 'stop', label: 'stop the idle ones after the grace time' },
+      ],
+    },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Keeps the list of abandoned teams and programs in abandoned/state.json under the OMC state folder.',
+      },
+      {
+        kind: 'blocks',
+        when: 'on',
+        mode: 'stop',
+        text: 'An idle team whose leader is gone is put to sleep, and an orphaned program OMC started is stopped, after the grace time. Reports, tasks and worktrees are kept.',
+      },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'A detached Node process started at session start checks at least every 5 minutes. It ends when nothing is left to watch, or after 24 hours.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
     id: 'report-stuck',
     group: 'long-running',
     title: 'Let an agent report that it is stuck',
@@ -1102,6 +1140,7 @@ const settings: SettingEntry[] = [
   { kind: 'value', name: 'OMC_KEEP_AWAKE_POLL_MS', feature: 'keep-awake' },
   { kind: 'value', name: 'OMC_KEEP_AWAKE_TTL_SEC', feature: 'keep-awake' },
   { kind: 'value', name: 'OMC_CHECK_QUEUE_SLOTS', feature: 'check-queue' },
+  { kind: 'value', name: 'OMC_ABANDONED_GRACE_MINUTES', feature: 'abandoned-cleanup' },
   {
     kind: 'option',
     name: 'OMC_GRAPH_REPAIR_TORN_WAL',

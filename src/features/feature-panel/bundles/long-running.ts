@@ -229,6 +229,11 @@ export const bundles: readonly BundleEntry[] = [
         without: 'Unconfirmed omc escalate problems are not listed at start or sent to chat again.',
         startsOff: 'It sends messages to your chat apps.',
       },
+      {
+        feature: 'abandoned-cleanup',
+        without: 'Teams and programs left by a session that ended stay open until you find them yourself.',
+        startsOff: 'It can stop idle teams and programs by itself once the grace time passes.',
+      },
     ],
     uses: [],
     skills: [],

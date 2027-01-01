@@ -352,6 +352,8 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'CHECK_QUEUE',
     'CHECK_QUEUE_SLOTS',
     'CHECK_QUEUE_HELD',
+    'ABANDONED_CLEANUP',
+    'ABANDONED_GRACE_MINUTES',
   ],
   safety: [
     'GIT_GUARDRAILS',
