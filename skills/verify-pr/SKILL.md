@@ -46,8 +46,8 @@ Every subcommand refuses unless `OMC_ENABLE_VERIFY_PR=1` is set.
    With `--no-publish`, stop after the check and report the round directory.
    A round prepared with `--watch` is marked in the watch gate after it: `omc verify-pr watch-gate <n> --repo <owner/repo> --complete <head-sha>`
    once it is posted or finished. If the round is refused or aborted, `--release` gives its head back so the gate resyncs it.
-7. Run `omc verify-pr stop <round>` when the round is finished. It removes the container of a container round; a `vm`, `microvm` or `host`
-   round has none to remove.
+7. Run `omc verify-pr stop <round>` when the round is finished. It removes the container of a container round; a `vm`, `microvm`, `host`
+   or `waived` round has none to remove.
 
 ## Verdicts
 

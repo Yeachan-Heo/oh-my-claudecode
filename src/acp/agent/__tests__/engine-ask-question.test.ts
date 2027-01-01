@@ -39,4 +39,43 @@ describe('AgentSession and AskUserQuestion', () => {
     ]);
     session.close();
   });
+
+  it('tells the model to end its turn after the question and not to ask again', async () => {
+    const decisions: Message[] = [];
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* (_text: string, control: QueryControl) {
+        decisions.push(await control.canUseTool('AskUserQuestion', { questions: [] }, 'tool-ask'));
+        yield resultMessage('s');
+      })) as typeof query);
+    const session = await AgentSession.start({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-ask-')) });
+
+    await session.prompt('ask me', { onEvent: () => undefined, onPermission: async () => true });
+    expect(decisions).toEqual([
+      expect.objectContaining({
+        behavior: 'deny',
+        message: expect.stringMatching(/then end your turn and wait for the user to answer\. Do not call AskUserQuestion again\./),
+      }),
+    ]);
+    session.close();
+  });
+
+  it('denies a second AskUserQuestion in the same turn without asking the client', async () => {
+    const decisions: Message[] = [];
+    const onPermission = vi.fn(async () => true);
+    vi.mocked(query).mockImplementationOnce(((params: Parameters<typeof query>[0]) =>
+      makeQuery(params as never, async function* (_text: string, control: QueryControl) {
+        decisions.push(await control.canUseTool('AskUserQuestion', { questions: [] }, 'tool-ask-1'));
+        decisions.push(await control.canUseTool('AskUserQuestion', { questions: [] }, 'tool-ask-2'));
+        yield resultMessage('s');
+      })) as typeof query);
+    const session = await AgentSession.start({ cwd: mkdtempSync(join(tmpdir(), 'omc-engine-ask-')) });
+
+    await expect(session.prompt('ask me', { onEvent: () => undefined, onPermission })).resolves.toBe('end_turn');
+    expect(onPermission).not.toHaveBeenCalled();
+    expect(decisions).toEqual([
+      expect.objectContaining({ behavior: 'deny' }),
+      expect.objectContaining({ behavior: 'deny' }),
+    ]);
+    session.close();
+  });
 });

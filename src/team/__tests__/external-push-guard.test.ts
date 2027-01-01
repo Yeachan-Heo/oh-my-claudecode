@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it, vi } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
 import {
   chmodSync,
@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -165,20 +166,19 @@ describe("external worker push guard", () => {
     expect(pushed.status, pushed.stderr).toBe(0);
   });
 
-  it("under the PR flow reads the push URL in the worker's environment and stores no credential of it", () => {
+  it("under the PR flow pushes to origin's own address, not to the rewrite the leader's git config holds", () => {
     const f = fixture();
     const config = join(f.root, "leader.gitconfig");
     // git reads a backslash in a value as an escape, so the Windows path is quoted.
     writeFileSync(config, `[url "https://user:TOKEN123@example.invalid/"]\n\tpushInsteadOf = ${JSON.stringify(f.root + sep)}\n`);
-    // The worker's environment drops GIT_CONFIG_GLOBAL, so its git does not see this rewrite of the leader.
-    vi.stubEnv("GIT_CONFIG_GLOBAL", config);
-    try {
-      const env = { ...BASE_ENV, ...claudeWorkerEnv(f, true) };
-      const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], env);
-      expect(pushed.status, pushed.stderr).toBe(0);
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    // Control: the leader's git rewrites the push address of origin, so the worker's push below is not a vacuous pass.
+    const leaderEnv = { ...BASE_ENV, GIT_CONFIG_GLOBAL: config };
+    expect(git(f.work, ["remote", "get-url", "--push", "origin"], leaderEnv).stdout).toContain("https://user:TOKEN123@example.invalid/");
+    // The worker's environment drops GIT_CONFIG_GLOBAL, so its git does not see the rewrite and the push lands at origin itself.
+    const env = { ...BASE_ENV, ...claudeWorkerEnv(f, true) };
+    const pushed = git(f.work, ["push", "origin", `HEAD:refs/heads/${OWN}`], env);
+    expect(pushed.status, pushed.stderr).toBe(0);
+    expect(remoteRefs(f.origin)).toBe(`refs/heads/${OWN}\n`);
     git(f.work, ["config", "remote.origin.pushurl", "https://user:TOKEN123@example.invalid/repo.git"]);
     guardFor(f, OWN);
     expect(readFileSync(join(f.guardDir, "pre-push"), "utf8")).not.toContain("TOKEN123");
@@ -321,6 +321,7 @@ describe("external worker push guard", () => {
   // The PreToolUse guard reads the text of a command, so it cannot know what these push. git does.
   it.each([
     `T='git push origin HEAD:main'; trap "$T" EXIT`,
+    "trap $'git push origin HEAD:main' EXIT",
     "echo 'git push origin HEAD:main' > push.sh; sh push.sh",
     `node -e 'require("child_process").execSync("git push origin HEAD:main")'`,
   ])("under the PR flow stops a Claude worker's push to main from %s", (command) => {
@@ -569,5 +570,72 @@ describe("external worker push guard", () => {
     expect(pushed.stderr).toContain("origin has several push URLs; the worker push guard allows exactly one.");
     expect(remoteRefs(other)).toBe("");
     expect(remoteRefs(f.origin)).toBe("");
+  });
+
+  describe("refuseEverywhere", () => {
+    // The folder is a repository (the team repository) and holds a nested repository, backend, with its own origin.
+    function nestedFixture() {
+      const root = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-push-guard-")));
+      roots.push(root);
+      const origin = join(root, "backend-origin.git");
+      const workspace = join(root, "ws");
+      const backend = join(workspace, "backend");
+      git(root, ["init", "-q", "--bare", origin]);
+      git(root, ["init", "-q", workspace]);
+      git(workspace, ["commit", "-q", "--allow-empty", "-m", "init"]);
+      git(root, ["init", "-q", backend]);
+      git(backend, ["commit", "-q", "--allow-empty", "-m", "init"]);
+      git(backend, ["remote", "add", "origin", origin]);
+      return { root, origin, workspace, backend, guardDir: join(root, "guard") };
+    }
+
+    it("refuses a push from the nested repository when the option is set", () => {
+      const f = nestedFixture();
+      const env = {
+        ...BASE_ENV,
+        ...installExternalPushGuard({
+          worktree: f.workspace,
+          guardDir: f.guardDir,
+          inherited: {},
+          refuseEverywhere: true,
+        }),
+      };
+      const pushed = git(f.backend, ["push", "origin", "HEAD:refs/heads/feature"], env);
+      expect(pushed.status).not.toBe(0);
+      expect(pushed.stderr).toContain("may not push");
+      expect(remoteRefs(f.origin)).toBe("");
+    });
+
+    it("lets the same push through without the option, since the guard names only the folder's own repository", () => {
+      const f = nestedFixture();
+      const env = {
+        ...BASE_ENV,
+        ...installExternalPushGuard({ worktree: f.workspace, guardDir: f.guardDir, inherited: {} }),
+      };
+      const pushed = git(f.backend, ["push", "origin", "HEAD:refs/heads/feature"], env);
+      expect(pushed.status, pushed.stderr).toBe(0);
+      expect(remoteRefs(f.origin)).toBe("refs/heads/feature\n");
+    });
+
+    it("passes the option from the worker environment to the guard", () => {
+      const f = nestedFixture();
+      const env = {
+        ...BASE_ENV,
+        ...externalWorkerPushGuardEnv({
+          agentType: "codex",
+          cwd: f.workspace,
+          teamName: "team-push",
+          workerName: "w1",
+          worktree: f.workspace,
+          prFlow: false,
+          inherited: {},
+          refuseEverywhere: true,
+        }),
+      };
+      const pushed = git(f.backend, ["push", "origin", "HEAD:refs/heads/feature"], env);
+      expect(pushed.status).not.toBe(0);
+      expect(pushed.stderr).toContain("may not push");
+      expect(remoteRefs(f.origin)).toBe("");
+    });
   });
 });

@@ -28,7 +28,7 @@ export async function runTuner({ directory, target, now = Date.now() }: { direct
     calls += report.calls;
   }
   if (target === 'all' || target === 'preferences') {
-    const report = await tunePreferences({ directory: projectRoot, now });
+    const report = await tunePreferences({ directory, now });
     lines.push(...report.lines);
     calls += report.calls;
   }

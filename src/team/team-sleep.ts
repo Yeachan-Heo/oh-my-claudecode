@@ -9,6 +9,7 @@ import { describeTeamLeader } from './team-leader.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import { isTeamFromEarlierBoot } from './host-boot.js';
 import { teamListTasks } from './team-ops.js';
+import { withSleep } from './team-config-commit.js';
 import { getOwnedWorkerLiveness, killOwnedWorkerPane, type WorkerPaneOwnership } from './tmux-session.js';
 import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider, retireAndCleanupCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
 import { resolveWorkerConversation, type WorkerConversation } from './worker-conversation.js';
@@ -93,7 +94,7 @@ function leaderRefusal(config: TeamConfig, expected: SleepTeamOptions['expectedL
   if (!leader) return 'leader_unknown';
   const recorded = config.leader_process;
   if (!recorded || recorded.pid !== leader.pid || recorded.start_identity !== leader.start_identity) return 'leader_changed';
-  // Leader records hold the non-strict start identity (team-leader.ts), so the leader is judged by describeTeamLeader, as the hooks judge it.
+  // The leader is judged by describeTeamLeader, as the hooks judge it.
   const state = describeTeamLeader(config).state;
   if (state === 'alive') return 'leader_alive';
   if (state === 'unknown') return 'leader_unknown';
@@ -113,13 +114,6 @@ async function confirmIdleWithin(confirm: (config: TeamConfig) => Promise<boolea
   }
 }
 
-function withSleep(config: TeamConfig, sleep: TeamSleepState | undefined): TeamConfig {
-  const next: TeamConfig = { ...config };
-  if (sleep) next.sleep = sleep;
-  else delete next.sleep;
-  return next;
-}
-
 /**
  * The sleep state a refused idle check puts back. A taken-over phase is not restored: when a worker is already parked the team is
  * partly asleep, otherwise nothing was stopped and the team is awake.
@@ -130,7 +124,7 @@ function restoredSleep(config: TeamConfig, previous: TeamSleepState | undefined,
   return config.workers.some((worker) => worker.parked) ? { ...previous, phase: 'partial' } : undefined;
 }
 
-function conversationRecord(conversation: WorkerConversation | null): WorkerParked['conversation'] {
+export function conversationRecord(conversation: WorkerConversation | null): WorkerParked['conversation'] {
   return conversation
     ? { provider: conversation.provider, session_id: conversation.session_id, transcript_path: conversation.transcript_path }
     : null;
@@ -203,9 +197,12 @@ async function stopWorker(config: TeamConfig, instanceId: TeamInstanceId, worker
   if (worker.parked && !worker.pane_id) {
     return { name: worker.name, stopped: !worker.parked.cleanup_pending, resumable: worker.parked.conversation !== null, park: null };
   }
-  // The conversation a parked worker was parked with is kept; only a worker without one reads its conversation now.
+  // The conversation a parked worker was parked with is kept; only a worker without one reads its conversation now. An ACP
+  // worker has no provider conversation, so none is read for it.
   const conversation = worker.parked?.conversation
-    ?? conversationRecord(await resolveWorkerConversation(config, worker, cwd).catch(() => null));
+    ?? (worker.launch_descriptor?.transport === 'acp'
+      ? null
+      : conversationRecord(await resolveWorkerConversation(config, worker, cwd).catch(() => null)));
   const resumable = conversation !== null;
   // A worker that was never launched has neither a pane nor a launch attempt: nothing runs for it, so it is stopped already.
   if (!worker.pane_id && !worker.launch_attempt_id) return { name: worker.name, stopped: true, resumable, park: null };

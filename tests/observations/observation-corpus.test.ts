@@ -69,7 +69,7 @@ describe('observation corpora (knowledge agent)', () => {
   });
 
   it('writes a corpus file that keeps only the rows of the filters', () => {
-    const result = buildCorpus({ omcRoot, name: 'auth', filters: { query: 'auth', types: ['decision'], limit: 50 } });
+    const result = buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { query: 'auth', types: ['decision'], limit: 50 } });
 
     expect(result.count).toBe(1);
     const file = JSON.parse(readFileSync(join(omcRoot, 'corpora', 'auth.json'), 'utf8'));
@@ -77,8 +77,18 @@ describe('observation corpora (knowledge agent)', () => {
     expect(file.filters).toMatchObject({ query: 'auth', types: ['decision'], limit: 50 });
   });
 
+  it('reads the observations from the events root and writes the corpus under the corpora root', () => {
+    const corporaRoot = join(root, 'memory', '.omc');
+
+    const result = buildCorpus({ omcRoot: corporaRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
+
+    expect(result.count).toBe(3);
+    expect(existsSync(join(corporaRoot, 'corpora', 'auth.json'))).toBe(true);
+    expect(existsSync(join(omcRoot, 'corpora'))).toBe(false);
+  });
+
   it('primes a corpus with a session that persists, in the corpus directory', async () => {
-    buildCorpus({ omcRoot, name: 'auth', filters: { limit: 50 } });
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
     const runModel = vi.fn(async () => reply('primed'));
 
     const { sessionId } = await primeCorpus({ omcRoot, name: 'auth', runModel, sessionId: '11111111-2222-4333-8444-555555555555' });
@@ -92,7 +102,7 @@ describe('observation corpora (knowledge agent)', () => {
   });
 
   it('answers a question by resuming the primed session', async () => {
-    buildCorpus({ omcRoot, name: 'auth', filters: { limit: 50 } });
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
     await primeCorpus({ omcRoot, name: 'auth', runModel: async () => reply('ok'), sessionId: '11111111-2222-4333-8444-555555555555' });
     const runModel = vi.fn(async () => reply('because of tokens'));
 
@@ -104,7 +114,7 @@ describe('observation corpora (knowledge agent)', () => {
   });
 
   it('reprimes once when claude reports that the session is gone, then answers', async () => {
-    buildCorpus({ omcRoot, name: 'auth', filters: { limit: 50 } });
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
     await primeCorpus({ omcRoot, name: 'auth', runModel: async () => reply('ok'), sessionId: '11111111-2222-4333-8444-555555555555' });
     const runModel = vi.fn()
       .mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'No conversation found with session ID: 11111111-2222-4333-8444-555555555555', error: null, timedOut: false })
@@ -120,14 +130,14 @@ describe('observation corpora (knowledge agent)', () => {
   });
 
   it('refuses a query on a corpus that was never primed', async () => {
-    buildCorpus({ omcRoot, name: 'auth', filters: { limit: 50 } });
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { limit: 50 } });
 
     await expect(queryCorpus({ omcRoot, name: 'auth', question: 'x', runModel: vi.fn() })).rejects.toThrow(/not primed/);
   });
 
   it('lists corpora with their row count and primed state', async () => {
-    buildCorpus({ omcRoot, name: 'auth', filters: { query: 'auth', limit: 50 } });
-    buildCorpus({ omcRoot, name: 'cache', filters: { query: 'cache', limit: 50 } });
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { query: 'auth', limit: 50 } });
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'cache', filters: { query: 'cache', limit: 50 } });
     await primeCorpus({ omcRoot, name: 'auth', runModel: async () => reply('ok'), sessionId: '11111111-2222-4333-8444-555555555555' });
 
     expect(listCorpora(omcRoot)).toEqual([
@@ -137,16 +147,16 @@ describe('observation corpora (knowledge agent)', () => {
   });
 
   it('rebuilds the file and primes a new session', async () => {
-    const first = await rebuildCorpus({ omcRoot, name: 'auth', filters: { query: 'auth', limit: 50 }, runModel: async () => reply('ok') });
+    const first = await rebuildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { query: 'auth', limit: 50 }, runModel: async () => reply('ok') });
 
     expect(first.count).toBe(2);
     expect(existsSync(join(omcRoot, 'corpora', 'auth', 'metadata.json'))).toBe(true);
   });
 
   it('rebuilds with the saved filters when no filter is given', async () => {
-    buildCorpus({ omcRoot, name: 'auth', filters: { query: 'auth', limit: 50 } });
+    buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: { query: 'auth', limit: 50 } });
 
-    const rebuilt = await rebuildCorpus({ omcRoot, name: 'auth', filters: {}, runModel: async () => reply('ok') });
+    const rebuilt = await rebuildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'auth', filters: {}, runModel: async () => reply('ok') });
 
     expect(rebuilt.count).toBe(2);
     expect(JSON.parse(readFileSync(join(omcRoot, 'corpora', 'auth.json'), 'utf8')).filters).toMatchObject({ query: 'auth', limit: 50 });
@@ -162,7 +172,7 @@ describe('observation corpora (knowledge agent)', () => {
       closeEvents(db);
     }
 
-    const result = buildCorpus({ omcRoot, name: 'day', filters: { dateStart: '2026-12-22', dateEnd: '2026-12-22' } });
+    const result = buildCorpus({ omcRoot, eventsRoot: omcRoot, name: 'day', filters: { dateStart: '2026-12-22', dateEnd: '2026-12-22' } });
 
     expect(result.count).toBe(2);
     const file = JSON.parse(readFileSync(join(omcRoot, 'corpora', 'day.json'), 'utf8'));
@@ -170,6 +180,6 @@ describe('observation corpora (knowledge agent)', () => {
   });
 
   it('rejects a corpus name that is not a plain slug', () => {
-    expect(() => buildCorpus({ omcRoot, name: '../escape', filters: {} })).toThrow(TypeError);
+    expect(() => buildCorpus({ omcRoot, eventsRoot: omcRoot, name: '../escape', filters: {} })).toThrow(TypeError);
   });
 });

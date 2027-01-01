@@ -69,7 +69,8 @@ function readSessionMeta(path: string): { id: string; cwd: string; startedAt?: s
   }
 }
 
-function rolloutFiles(directory: string): string[] {
+/** Rollout files under `directory`, in all its subdirectories; `pattern` matches their names. A missing directory has none. */
+export function rolloutFiles(directory: string, pattern: RegExp = /^rollout-.*\.jsonl$/): string[] {
   const files: string[] = [];
   let entries;
   try {
@@ -79,8 +80,8 @@ function rolloutFiles(directory: string): string[] {
   }
   for (const entry of entries) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) files.push(...rolloutFiles(path));
-    else if (entry.isFile() && /^rollout-.*\.jsonl$/.test(entry.name)) files.push(path);
+    if (entry.isDirectory()) files.push(...rolloutFiles(path, pattern));
+    else if (entry.isFile() && pattern.test(entry.name)) files.push(path);
   }
   return files;
 }
@@ -111,7 +112,13 @@ export function discoverCodexSessions(
     if (options.modifiedAfterMs !== undefined && !modifiedAtOrAfter(path, options.modifiedAfterMs)) continue;
     const meta = readSessionMeta(path);
     if (!meta || resolve(meta.cwd) !== current) continue;
-    const mtime = statSync(path).mtimeMs;
+    let mtime: number;
+    try {
+      mtime = statSync(path).mtimeMs;
+    } catch {
+      // The rollout was removed after it was listed: it is skipped, the rest are still listed.
+      continue;
+    }
     found.push({
       path,
       sessionId: meta.id,

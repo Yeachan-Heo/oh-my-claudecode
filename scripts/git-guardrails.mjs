@@ -126,17 +126,22 @@ let activeBudget = null;
 // Every budget of one reading ends at the deadline of the first.
 function freshBudget() {
   const deadline = activeBudget?.deadline ?? Math.min(Date.now() + READ_LIMIT_MS, hookDeadline - COPY_MS);
-  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map(), branches: new Map(), deadline, functions: activeBudget?.functions ?? false };
+  return { remaining: MAX_SHELL_TEXT, texts: MAX_SHELL_TEXTS, scan: MAX_SCAN_WORK, inherited: MAX_INHERITED_WORK, read: new Map(), branches: new Map(), deadline, functions: activeBudget?.functions ?? false, printers: activeBudget?.printers ?? false };
 }
 // Whether a command line defines a shell function: f() or function f. A function may source a here-document of a trap action (. /dev/stdin <<E), so
 // such a line reads every trap action with a here-document whole (actionCommands). A word of the line that only looks like a definition gives the same reading: it may only add assignments.
 // Any white space that \s matched before: the Unicode White_Space set, plus U+001C to U+001F and the byte order mark U+FEFF, which it does not.
 const WHITE = '\\p{White_Space}\\u001c-\\u001f\\ufeff';
 const FUNCTION_DEFINITION = new RegExp(`function[${WHITE}]|[^${WHITE};&|(){}][${WHITE}]*\\([${WHITE}]*\\)`, 'u');
-// The budget of the reading of one command line: it records whether the line defines a function (functions), and the readings inside it inherit that.
+// A definition of echo or printf as a shell function (echo() { ...; } or function echo). Such a function runs its arguments in its own way, so the
+// words of echo and printf are not only words to print (namesWrittenBy, closesScope).
+const PRINTER_DEFINITION = /(?:^|[\s;&|(){}'"])(?:function\s+)?(?:echo|printf)\s*\(\s*\)|\bfunction\s+(?:echo|printf)\b/;
+// The budget of the reading of one command line: it records whether the line defines a function (functions) and whether it defines echo or printf as one
+// (printers), and the readings inside it inherit that.
 function commandBudget(command) {
   const budget = freshBudget();
   budget.functions = FUNCTION_DEFINITION.test(command);
+  budget.printers = PRINTER_DEFINITION.test(command);
   return budget;
 }
 // Ends a reading that is past its deadline. Called for each command and each assignment read.
@@ -1308,7 +1313,8 @@ function namesWrittenBy(words) {
     names.push(named[1]);
     return true;
   };
-  const printing = PRINTING_COMMANDS.has(words[0]);
+  // A line that defines echo or printf as a function may run its words as commands, so they are not exempt from the reads of names.
+  const printing = PRINTING_COMMANDS.has(words[0]) && activeBudget?.printers !== true;
   // The first read, mapfile, readarray or getopts of the command, and whether a name of its own follows it.
   let reader = null;
   let readerNamed = false;
@@ -1782,6 +1788,13 @@ function shellCommandInfo(tokens) {
   return read;
 }
 
+// The texts without a plain word that repeats the one right before it, as a long tail of -cc gives: running such a word once more changes nothing, and
+// reading each of 130000 takes seconds. A directory word stays, since two runs move twice. One further on stays too: it can end a here-document.
+const PLAIN_WORD_TEXT = /^[A-Za-z0-9_@%:,./-]+$/;
+function withoutRepeatedWords(texts) {
+  return texts.filter((text, i) => i === 0 || text !== texts[i - 1] || !PLAIN_WORD_TEXT.test(text) || DIRECTORY_WORDS.has(text));
+}
+
 function readShellCommand(tokens, budget) {
   const command = commandStart(tokens);
   if (!command) return { text: null, trap: false };
@@ -1800,7 +1813,7 @@ function readShellCommand(tokens, budget) {
     // Under xargs a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
-  return { text: texts.length > 0 ? texts.join('\n') : null, trap };
+  return { text: texts.length > 0 ? withoutRepeatedWords(texts).join('\n') : null, trap };
 }
 
 // The long options the verdict tests, per subcommand. git takes any unique prefix of a long option (reset --har, clean --f, branch --forc), so a
@@ -2087,7 +2100,7 @@ function isSkipped(label) {
 // topLevel: the tokens are one simple command of the command line itself, not a command that a wrapper or a shell text runs. Only such a push
 // can be exempt under the team PR flow: its wrapper and directory were read by scripts/lib/pr-flow-guard.mjs, which refuses the rest.
 function destructiveLabel(tokens, inherited = new Map(), topLevel = false) {
-  const invocation = gitInvocation(tokens, inherited);
+  const invocation = gitInvocation(variableProgramAsGit(tokens, inherited), inherited);
   if (!invocation) return null;
   if (invocation.label) return invocation.label;
   const configLabel = hookConfigLabel(invocation, inherited);
@@ -2571,12 +2584,14 @@ const DIRECTORY_WORDS = new Set(['cd', 'pushd', 'popd']);
 // The commands that leave the directory of the shell where they find it: a program or a shell runs in a child process. Any other command word (eval,
 // source, a function, a keyword, a wrapper, an assignment) may move the directory, so the directory after it is not known.
 const KEEPS_DIRECTORY = new Set(['echo', 'printf', 'true', 'test', 'pwd', 'date', 'sleep', 'ls', 'cat', 'grep', 'wc', 'head', 'tail', 'sort', 'mkdir', 'touch', 'git', 'npm', 'npx', 'node', 'python', 'python3', 'pytest', 'make', 'bash', 'sh']);
+// The shell words that print: a line that defines one of them as a function (PRINTER_DEFINITION) runs its function instead, which may change the directory.
+const PRINTER_WORDS = new Set(['echo', 'printf']);
 
 // Whether a command of a command line leaves the directory where it finds it: a command of KEEPS_DIRECTORY, or a cd or pushd to one literal path.
 function closesScope(words) {
   const word = words[0];
   if (DIRECTORY_WORDS.has(word)) return word !== 'popd' && words.length === 2 && literalDirectory(words[1], '/') !== null;
-  return KEEPS_DIRECTORY.has(word);
+  return KEEPS_DIRECTORY.has(word) && !(PRINTER_WORDS.has(word) && activeBudget?.printers === true);
 }
 
 // Whether a command moves the directory or sets a GIT_DIR or GIT_WORK_TREE variable, at any level: a cd, pushd or popd word, or the same in a shell
@@ -2965,6 +2980,16 @@ function assignedPrograms(name, assigned) {
   return readings;
 }
 
+// The call with its program word read as git when the variable it is holds git (`c=git; $c reset --hard`, or the same in a trap action that assigns it):
+// the words of the call as they stand otherwise. A program that holds git and another value is read as git, since the guard cannot tell which runs.
+function variableProgramAsGit(tokens, assigned) {
+  const command = commandStart(tokens);
+  if (!command || command.label || command.scanner === 'find') return tokens;
+  const program = SINGLE_VARIABLE.exec(tokens[command.index] ?? '');
+  if (program === null || !assigned.has(program[1]) || !assignedPrograms(program[1], assigned).has('git')) return tokens;
+  return spliceWords(tokens, command.index, ['git']);
+}
+
 // The stages of a call whose program is a variable that the text assigns (`c=git; sub=push; $c $sub origin main`), and whose subcommand, gh group or gh
 // action holds a parameter (PARAMETER_TEXT: `$sub`, `${sub:-push}`, `$a$b`, `"$@"`). The values assigned to the program say which program it is (programReadings).
 // A variable program the text does not assign is not read (`$cmd $args`, `"$PY" x.py merge`): the rule covers the variables of the same text, and the rest
@@ -3004,7 +3029,8 @@ function refusedAliasExpansion(subcommand, words) {
 }
 
 // The pushes and merges the second reading (parsedDestructiveLabel) reads, in order, as 'push', 'merge' and 'head' (a move of HEAD), and as 'hidden-push' and 'hidden-merge' for a push or merge a substitution hides (substitutedStage). It follows the shell texts a command runs itself (sh -c), not alias texts: an alias text the check does not read is marked 'alias' at every level (refusedAliasExpansion), and deliveryTargets refuses the call for that mark. A text too large to read is marked 'oversized' and reported with its reason. A text
-// the parser cannot read gives none here; commandLabels reports it as an unknown label.
+// the parser cannot read with a nesting too deep, an ambiguous construct or an unterminated here-document gives none here (deliveryStages returns early);
+// commandLabels reports those as an unknown label. Other parse errors are read as far as the parser goes.
 export function parsedDeliveryStages(command) {
   const previousBudget = activeBudget;
   activeBudget ??= commandBudget(command);
@@ -3789,6 +3815,33 @@ function overwrittenBranch(args) {
   return at === -1 ? null : args[at];
 }
 
+// The branch names of the repository at dir, listed by one git call for the reading (kept in its budget); null when git cannot list them.
+function branchNamesOf(dir) {
+  const key = JSON.stringify(['branch-names', dir]);
+  let names = activeBudget.branches.get(key);
+  if (names === undefined) {
+    checkTime();
+    names = listBranchNames(dir);
+    activeBudget.branches.set(key, names);
+  }
+  return names;
+}
+
+function listBranchNames(dir) {
+  const result = spawnSync('git', ['-C', dir, 'for-each-ref', '--format=%(refname)', 'refs/heads/'], { encoding: 'utf8', timeout: BOUNDED_GIT_TIMEOUT_MS, windowsHide: true });
+  if (result.error || result.status !== 0) return null;
+  return new Set(result.stdout.split('\n').filter((line) => line.startsWith('refs/heads/')).map((line) => line.slice('refs/heads/'.length)));
+}
+
+// Whether refs/heads/<name> exists in the repository at dir: one listing answers for every name of the reading. A name the listing lacks is absent,
+// unless a listed name differs from it only in case (a case-insensitive file system may find that one): git rev-parse decides then.
+function branchPresenceOf(dir, name) {
+  const names = branchNamesOf(dir);
+  if (names !== null && names.has(name)) return 'present';
+  if (names !== null && ![...names].some((listed) => listed.toLowerCase() === name.toLowerCase())) return 'absent';
+  return branchPresence(dir, name);
+}
+
 // Whether git branch -f, -M or -C can overwrite a branch of the target: false only when git says the branch it names does not exist.
 // The answer is kept for each directory and name in the budget of the reading, so a line that overwrites one branch many times runs git once.
 function branchMayExist(target) {
@@ -3798,7 +3851,7 @@ function branchMayExist(target) {
   let presence = activeBudget.branches.get(key);
   if (presence === undefined) {
     checkTime();
-    presence = branchPresence(target.dir, name);
+    presence = branchPresenceOf(target.dir, name);
     activeBudget.branches.set(key, presence);
   }
   return presence !== 'absent';
@@ -3811,8 +3864,14 @@ function worktreePathOf(target) {
   const words = (target.gitArgs ?? []).slice(1).filter((arg) => arg !== '--' && !arg.startsWith('-'));
   const word = words.at(-1);
   if (word === undefined || target.targetUncertain || !LITERAL_PATH.test(word)) return null;
-  const written = resolve(target.dir, word);
-  return namedWorktree(listedWorktrees(target.dir), written, word) ?? written;
+  return removedWorktree(target.dir, word);
+}
+
+// The work tree that git worktree remove names by word, in the directory dir: the work tree git lists for it (namedWorktree), else the path the word
+// names as it stands, resolved against dir. A word that is not a literal path is not looked up.
+function removedWorktree(dir, word) {
+  const written = resolve(dir, word);
+  return LITERAL_PATH.test(word) ? (namedWorktree(listedWorktrees(dir), written, word) ?? written) : written;
 }
 
 // The paths of the work trees of the repository at dir, as git worktree list --porcelain prints them; null when git cannot list them.
@@ -3846,23 +3905,41 @@ const sharedGuardRequested = () => process.env.OMC_SHARED_CHECKOUT_GUARD === '1'
 
 // The branch names of git switch and git checkout options that take a value as the next word.
 const BRANCH_VALUE_OPTIONS = new Set(['--conflict']);
-// The options of git switch and git checkout that create or detach a branch: the branch they move is not one that exists.
-const SWITCH_CREATES = new Set(['-c', '-C', '--create', '--force-create', '--orphan', '--detach', '-d']);
-const CHECKOUT_CREATES = new Set(['-b', '-B', '--orphan', '--detach', '-d']);
+// The options of git rebase that take a value as the next word, as the branch change of a rebase reads them (the -C of rebase is glued to its value).
+const REBASE_BRANCH_VALUE_OPTIONS = new Set(['--onto', '-s', '--strategy', '-X', '--strategy-option', '-x', '--exec']);
+const SYMBOLIC_REF_VALUE_OPTIONS = new Set(['-m']);
+// The long options of git switch and git checkout that create a branch or detach HEAD: the branch they move is not one that exists. --create=NAME is the same option.
+const CREATE_LONGS = new Set(['--create', '--force-create', '--orphan', '--detach']);
+// The short options that create a branch, by command: git switch -c and -C, git checkout -b and -B, and -d (detach). A letter in a cluster counts wherever it stands,
+// as git reads it: -qb, -bnowa and -cnowa create a branch, since the value of -b or -c is the rest of the word.
+const CREATE_LETTERS = { switch: 'cCd', checkout: 'bBd' };
 // An alias name git reads (a plain word). Other names are not looked up with git config.
 const ALIAS_NAME = /^[A-Za-z][\w-]*$/;
 const ALIAS_CONFIG_LIMIT_MS = 1_000;
 
+// Whether the options of git switch or git checkout (the words before --) create or detach a branch: a create long option, with or without =NAME, or
+// a create letter in a short cluster (CREATE_LETTERS).
+function createsBranch(subcommand, args) {
+  const letters = CREATE_LETTERS[subcommand];
+  for (const arg of args) {
+    if (arg === '--') return false;
+    if (arg.startsWith('--')) {
+      if (CREATE_LONGS.has(arg.split('=')[0])) return true;
+    } else if (/^-[^-]/.test(arg) && [...arg.slice(1)].some((letter) => letters.includes(letter))) return true;
+  }
+  return false;
+}
+
 // The operands of git arguments: the words that are not options. A bare - (the previous branch) is one, and so is every word after --. A value option
-// (BRANCH_VALUE_OPTIONS) takes the word after it.
-function operandsOf(args) {
+// (valueOptions, BRANCH_VALUE_OPTIONS by default) takes the word after it.
+function operandsOf(args, valueOptions = BRANCH_VALUE_OPTIONS) {
   const operands = [];
   let literal = false;
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index];
     if (!literal && arg === '--') literal = true;
     else if (literal || arg === '-' || !arg.startsWith('-')) operands.push(arg);
-    else if (BRANCH_VALUE_OPTIONS.has(arg)) index += 1;
+    else if (valueOptions.has(arg)) index += 1;
   }
   return operands;
 }
@@ -3870,8 +3947,7 @@ function operandsOf(args) {
 // The branch a git switch or git checkout moves: { ref } with the branch it names (null when it creates or detaches one), or null when the command
 // moves no branch (a file restore, a patch, no operand).
 function branchChangeOf(subcommand, args) {
-  const creates = subcommand === 'switch' ? SWITCH_CREATES : CHECKOUT_CREATES;
-  if (args.some((arg) => creates.has(arg))) return { ref: null };
+  if (createsBranch(subcommand, args)) return { ref: null };
   if (subcommand === 'switch') {
     const [ref] = operandsOf(args);
     return ref === undefined ? null : { ref };
@@ -3898,7 +3974,20 @@ function checkoutChangeOf(words, dir) {
     const at = args.findIndex((arg) => !arg.startsWith('-'));
     if (at === -1 || args[at] !== 'remove') return null;
     const [path] = operandsOf(args.slice(at + 1));
-    return path === undefined ? null : { kind: 'remove', dir, ref: null, path: resolve(dir, path) };
+    return path === undefined ? null : { kind: 'remove', dir, ref: null, path: removedWorktree(dir, path) };
+  }
+  // git rebase <upstream> <branch> checks out <branch> before it rebases it. A rebase with one operand (or --onto with one operand) moves no branch.
+  if (subcommand === 'rebase') {
+    const operands = operandsOf(args, REBASE_BRANCH_VALUE_OPTIONS);
+    return operands.length >= 2 ? { kind: 'switch', dir, ref: operands[1], path: null } : null;
+  }
+  // git stash branch <name> creates the branch and checks it out.
+  if (subcommand === 'stash') return args[0] === 'branch' ? { kind: 'switch', dir, ref: null, path: null } : null;
+  // git symbolic-ref HEAD refs/heads/<name> makes HEAD name another branch. A read of HEAD, or a delete, moves nothing.
+  if (subcommand === 'symbolic-ref') {
+    const operands = operandsOf(args, SYMBOLIC_REF_VALUE_OPTIONS);
+    if (operands.length !== 2 || operands[0] !== 'HEAD' || args.includes('-d') || args.includes('--delete')) return null;
+    return { kind: 'switch', dir, ref: operands[1].replace(/^refs\/heads\//, ''), path: null };
   }
   return null;
 }

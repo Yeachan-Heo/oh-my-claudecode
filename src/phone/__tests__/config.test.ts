@@ -1,7 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { readCallsConfig } from '../../voice/calls/config.js';
 import { phoneEnabled, readPhoneConfig, writePhoneConfig } from '../config.js';
 import { phonePaths } from '../paths.js';
@@ -20,7 +22,7 @@ describe('phone settings in calls.json', () => {
   let file: string;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-phone-config-'));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-phone-config-')));
     file = join(root, 'calls.json');
   });
 
@@ -163,6 +165,67 @@ describe('phone settings in calls.json', () => {
     writePhoneConfig({ trunkId: undefined }, file);
     expect(readPhoneConfig(file).trunkId).toBeUndefined();
     expect(read()).toEqual({ phone: { port: 8093 } });
+  });
+
+  it('takes the owner number in the forms the voice process reads, and reads it back in E.164 form', () => {
+    write({ phone: { ownerNumber: '+48 500-100-200' } });
+    expect(readPhoneConfig(file).ownerNumber).toBe('+48500100200');
+    write({ phone: { ownerNumber: '500100200' } });
+    expect(readPhoneConfig(file).ownerNumber).toBe('+48500100200');
+    write({ phone: { ownerNumber: '+1 (202) 555-0123' } });
+    expect(readPhoneConfig(file).ownerNumber).toBe('+12025550123');
+  });
+
+  it('refuses an owner number that the voice process would refuse: a seven-digit one is refused on read and on write', () => {
+    write({ phone: { ownerNumber: '+1234567' } });
+    expect(() => readPhoneConfig(file)).toThrow(/^calls\.json phone\.ownerNumber must be an E\.164 number$/);
+
+    write({ phone: { port: 8092 } });
+    const before = readFileSync(file, 'utf8');
+    const message = messageOf(() => writePhoneConfig({ ownerNumber: '+1234567' }, file));
+    expect(message).toBe('calls.json phone.ownerNumber must be an E.164 number');
+    expect(message).not.toContain('1234567');
+    expect(readFileSync(file, 'utf8')).toBe(before);
+  });
+
+  it('releases the lock it takes for a write, so the next command can take it', () => {
+    writePhoneConfig({ port: 8093 }, file);
+    expect(read()).toEqual({ phone: { port: 8093 } });
+    expect(existsSync(lockPathFor(file))).toBe(false);
+  });
+
+  it('writes at once while this process already holds the lock, as setup does for its whole run', () => {
+    const held = acquireFileLockSync(lockPathFor(file));
+    if (held === null) throw new Error('the test could not take the lock');
+    try {
+      writePhoneConfig({ port: 8093, missedCall: true }, file);
+    } finally {
+      releaseFileLockSync(held);
+    }
+    expect(read()).toEqual({ phone: { port: 8093, missedCall: true } });
+  });
+
+  it('refuses while another live process holds the lock, and changes nothing', () => {
+    write({ phone: { port: 8092 } });
+    const before = readFileSync(file, 'utf8');
+    const other: ChildProcess = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      // The lock names another live pid, so it is not this process's lock and must not be taken over.
+      writeFileSync(lockPathFor(file), JSON.stringify({ pid: other.pid, timestamp: Date.now() }));
+      expect(messageOf(() => writePhoneConfig({ port: 8093 }, file))).toBe('calls.json is being written by another command.');
+      expect(readFileSync(file, 'utf8')).toBe(before);
+    } finally {
+      other.kill('SIGKILL');
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('writes through a symbolic link: the link stays, and its target gets the change', () => {
+    const target = join(root, 'real-calls.json');
+    writeFileSync(target, JSON.stringify({ provider: 'mock' }));
+    symlinkSync(target, file);
+    writePhoneConfig({ port: 8093 }, file);
+    expect(lstatSync(file).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ provider: 'mock', phone: { port: 8093 } });
   });
 });
 

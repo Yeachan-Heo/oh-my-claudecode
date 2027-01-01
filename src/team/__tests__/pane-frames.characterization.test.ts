@@ -37,7 +37,8 @@ interface Outputs {
   trust: PaneTrustPromptKind | null;
 }
 
-// What classifyPane reads for the idle nudge and the monitor, which pass no provider.
+// What classifyPane reads with no provider. The idle nudge and the monitor pass the worker's provider, so the
+// provider-aware block below pins what they read for the frames that need a provider's own patterns.
 type StateName = PaneState['kind'] extends infer K ? K extends 'trust' ? `trust:${PaneTrustPromptKind}` : K : never;
 
 type Row = Outputs &
@@ -48,7 +49,7 @@ const TRUST_READY = 'a trust prompt is reported ready';
 const TRUST_MID_DRAW = 'the trust dialog caught while Claude Code draws it (about 4 ms): its focused "❯ No, exit" line reads as an idle prompt and the trust detector does not read it yet';
 const BUSY_READY = 'ready and busy at once: the input box stays drawn while the provider works';
 const SHELL_IDLE = 'the provider has exited and its shell prompt reads as idle; the nudge and the monitor rule it out only when provider liveness confirms the exit';
-const CURSOR_UNREAD = 'without the provider, Cursor\'s → prompt and stop hint are not read; no Cursor frame has been recorded';
+const CURSOR_UNREAD = 'without the provider, Cursor\'s → prompt and stop hint are not read; the Cursor frames are migrated from tests, none recorded from a live cursor-agent';
 
 const TABLE: Readonly<Record<string, Row>> = {
   'claude/2.1.142/idle-bypass.txt': { ready: true, busy: false, trust: null, state: 'idle' },
@@ -186,6 +187,24 @@ describe('pane classifiers on the frame corpus (characterization)', () => {
       trust: detectPaneTrustPromptKind(captured, entry.provider),
     };
     expect(actual).toEqual({ ready: row!.ready, busy: row!.busy, trust: row!.trust });
+  });
+});
+
+// The frames whose reading depends on the worker's provider: Cursor's arrow prompt and work line are read only with
+// its patterns, and the trust dialogs are read with their own provider's kinds.
+const WITH_PROVIDER: ReadonlyArray<readonly [string, CliAgentType, StateName]> = [
+  ['cursor/unversioned/idle-arrow.txt', 'cursor', 'idle'],
+  ['cursor/unversioned/busy-ctrl-c.txt', 'cursor', 'busy'],
+  ['cursor/unversioned/workspace-trust.txt', 'cursor', 'trust:cursor_workspace_trust'],
+  ['claude/2.1.325/trust.txt', 'claude', 'trust:claude_directory'],
+  ['codex/0.167.0/trust.txt', 'codex', 'trust:codex_directory'],
+];
+
+describe('the decision state with the worker provider (characterization)', () => {
+  it.each(WITH_PROVIDER)('%s is read as %s', (file, provider, expected) => {
+    const state = classifyPane(observePane(readFileSync(join(CORPUS_ROOT, file), 'utf8'), provider));
+    const name = state.kind === 'trust' ? `trust:${state.trust}` : state.kind;
+    expect(name).toBe(expected);
   });
 });
 

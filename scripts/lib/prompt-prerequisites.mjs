@@ -29,6 +29,8 @@ const EXIT_HINT = 'To leave this gate, run the cancel skill (Skill tool, skill "
 const REQUIREMENT_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf', '.ipynb']);
 // A file with a NUL byte in its first BINARY_PROBE_BYTES is binary. Only that much is read to tell.
 const BINARY_PROBE_BYTES = 8192;
+// Byte order marks of UTF-16 little-endian and big-endian text.
+const UTF16_BOMS = [Buffer.from([0xff, 0xfe]), Buffer.from([0xfe, 0xff])];
 const UNREADABLE_BINARY_EXTENSIONS = new Set([...BINARY_EXTENSIONS].filter((extension) => !REQUIREMENT_EXTENSIONS.has(extension)));
 
 // Mirrors src/utils/paths.ts:getConfigDir
@@ -119,13 +121,16 @@ function stateFileOf(omcRoot, sessionId) {
   return join(omcRoot, 'state', 'sessions', sessionId, `${STATE_MODE}-state.json`);
 }
 
-// A NUL byte in the first BINARY_PROBE_BYTES of a file that is not a type Read shows (REQUIREMENT_EXTENSIONS).
+// A NUL byte in the first BINARY_PROBE_BYTES of a file that is not a type Read shows (REQUIREMENT_EXTENSIONS). UTF-16 text that starts
+// with a byte order mark has NUL bytes by design, so it is text.
 function hasNulByte(absolutePath) {
   const buffer = Buffer.alloc(BINARY_PROBE_BYTES);
   const fd = openSync(absolutePath, 'r');
   try {
     const length = readSync(fd, buffer, 0, buffer.length, 0);
-    return buffer.subarray(0, length).includes(0);
+    const head = buffer.subarray(0, length);
+    if (UTF16_BOMS.some((bom) => head.subarray(0, bom.length).equals(bom))) return false;
+    return head.includes(0);
   } finally {
     closeSync(fd);
   }

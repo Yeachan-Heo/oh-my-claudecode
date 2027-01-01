@@ -1,10 +1,11 @@
-import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
-import { existsSync } from 'fs';
+import { describe, it, expect, afterEach, beforeEach, vi, type MockInstance } from 'vitest';
+import { existsSync, realpathSync } from 'fs';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import { absPath, TeamPaths } from '../../../team/state-paths.js';
+import { isFormerLeaderSession, leaderMovedMessage, takeoverTeam, type TakeoverTeamResult } from '../../../team/team-takeover.js';
 import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
 import { executeTeamApiOperation } from '../../../team/api-interop.js';
 import { retryTeamTask } from '../../../team/task-retry.js';
@@ -31,6 +32,16 @@ vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
 vi.mock('../../../team/task-retry.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../team/task-retry.js')>();
   return { ...actual, retryTeamTask: vi.fn(actual.retryTeamTask) };
+});
+
+// The takeover calls are spies that keep the real implementation unless a test sets a result for one call.
+vi.mock('../../../team/team-takeover.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/team-takeover.js')>();
+  return {
+    ...actual,
+    takeoverTeam: vi.fn(actual.takeoverTeam),
+    isFormerLeaderSession: vi.fn(actual.isFormerLeaderSession),
+  };
 });
 
 /** Helper: capture console.log output during a callback */
@@ -88,8 +99,8 @@ describe('omc team --auto-merge hand-off', () => {
   let wd: string;
   let previousCwd: string;
   let previousEnv: Map<string, string | undefined>;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
 
   beforeEach(async () => {
     wd = await mkdtemp(join(tmpdir(), 'omc-team-auto-merge-'));
@@ -158,10 +169,23 @@ describe('team state from a subdirectory of the repository root', () => {
 });
 
 describe('teamCommand help output', () => {
+  it('does not list the hidden remote-exec command', async () => {
+    const logs = await captureLog(() => teamCommand(['--help']));
+    expect(logs.join('\n')).not.toContain('remote-exec');
+  });
+
+  it('says a replaced leader cannot sleep, wake or shut down, and does not promise wake when the server is gone', async () => {
+    const logs = await captureLog(() => teamCommand(['--help']));
+    expect(logs[0]).toContain('cannot sleep, wake or shut down the team any more');
+    expect(logs[0]).not.toContain('cannot start');
+    expect(logs[0]).toContain('omc team wake cannot bring the workers back yet');
+  });
+
   it('prints team help for --help', async () => {
     const logs = await captureLog(() => teamCommand(['--help']));
     expect(logs[0]).toContain('omc team api <operation>');
-    expect(logs[0]).toContain('--force skips the task-status gate and graceful waits');
+    expect(logs[0]).toContain('--force skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; the other cleanup verification still applies.');
+    expect(logs[0]).toContain('After a successful shutdown the team\'s state is removed, tasks and messages included, unless the result is preserved.');
     expect(logs[0]).toContain('Unverified worker/provider cleanup preserves worktrees and team state');
     expect(logs[0]).toContain('Errors report the outcome and reason/detail');
     expect(logs[0]).toContain('preserved outcomes name affected workers');
@@ -171,6 +195,11 @@ describe('teamCommand help output', () => {
   it('prints team help for help alias', async () => {
     const logs = await captureLog(() => teamCommand(['help']));
     expect(logs[0]).toContain('omc team api <operation>');
+  });
+
+  it('lists the release command in team help', async () => {
+    const logs = await captureLog(() => teamCommand(['--help']));
+    expect(logs[0]).toContain('omc team release <team-name> <worker> [--force]');
   });
 
   it('prints api help for omc team api --help', async () => {
@@ -192,6 +221,25 @@ describe('teamCommand help output', () => {
     const logs = await captureLog(() => teamCommand(['api', '--help', 'claim-task']));
     expect(logs[0]).toContain('Usage: omc team api claim-task');
     expect(logs[0]).toContain('expected_version');
+  });
+});
+
+describe('teamCommand release without a worker', () => {
+  afterEach(() => {
+    process.exitCode = 0;
+  });
+
+  it('exits with code 1 and prints the usage when no worker is named', async () => {
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    try {
+      await teamCommand(['release', 't']);
+      expect(process.exitCode).toBe(1);
+      expect(errors).toEqual(['Usage: omc team release <team-name> <worker> [--force]']);
+    } finally {
+      console.error = originalError;
+    }
   });
 });
 
@@ -963,6 +1011,193 @@ describe('buildTeamLaunchTasks per-worker fanout', () => {
   });
 });
 
+describe('omc team takeover output and the replaced leader', () => {
+  const OLD_SESSION = 'aaaaaaaa-old-session';
+  const TEAM_ENV = ['OMC_TEAM_WORKER', 'OMX_TEAM_WORKER'] as const;
+  let wd: string;
+  let previousCwd: string;
+  let previousEnv: Map<string, string | undefined>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
+
+  beforeEach(async () => {
+    wd = await mkdtemp(join(tmpdir(), 'omc-team-takeover-output-'));
+    previousCwd = process.cwd();
+    process.chdir(wd);
+    previousEnv = new Map<string, string | undefined>(TEAM_ENV.map((name) => [name, process.env[name]] as const));
+    for (const name of TEAM_ENV) delete process.env[name];
+    vi.mocked(takeoverTeam).mockClear();
+    vi.mocked(isFormerLeaderSession).mockClear();
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    for (const [name, value] of previousEnv) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+    process.exitCode = 0;
+  });
+
+  it('quotes the socket path and the session name in the attach command', async () => {
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'refused',
+      reason: 'tmux_server_mismatch',
+      attach_to: { socket_path: '/tmp/my sock/tmux', session: 'my team' },
+      moved_panes: [],
+      messages: [],
+      next_step: null,
+    } as unknown as TakeoverTeamResult);
+
+    await teamCommand(['takeover', 'api']);
+
+    expect(errorSpy.mock.calls.map((call) => String(call[0]))).toContainEqual(
+      expect.stringContaining("tmux -S '/tmp/my sock/tmux' attach -t 'my team'"),
+    );
+    expect(process.exitCode).toBe(2);
+  });
+
+  it('names the panes in this window apart from the panes still outside it', async () => {
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'panes_moved_partially',
+      reason: 'pane_move_failed',
+      previous_leader: { session_id: OLD_SESSION, state: 'alive' },
+      moved_panes: ['%2'],
+      left_panes: ['%3'],
+      messages: [],
+      next_step: null,
+    } as unknown as TakeoverTeamResult);
+
+    await teamCommand(['takeover', 'api']);
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0]));
+    expect(printed).toContain('Worker panes in this window: %2. The team still names the former leader.');
+    expect(printed).toContain('Worker panes still outside this window: %3.');
+    expect(printed.join('\n')).not.toMatch(/outside this window: .*%2/);
+    expect(process.exitCode).toBe(4);
+  });
+
+  it.each<[string | null, string | null]>([
+    ['wake', 'Next: omc team wake api'],
+    ['takeover_from_team_server', "Next: run omc team takeover api from a session on the team's tmux server"],
+    ['check_tmux_server', "Next: check the team's tmux server first (its state cannot be read), then run omc team wake api"],
+    [null, null],
+  ])('prints the next step for next_step %s', async (nextStep, line) => {
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'taken_over',
+      previous_leader: { session_id: null, state: 'none' },
+      moved_panes: [],
+      messages: [],
+      next_step: nextStep,
+    } as unknown as TakeoverTeamResult);
+
+    await teamCommand(['takeover', 'api']);
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0]));
+    if (line === null) {
+      expect(printed.some((text) => text.startsWith('Next: '))).toBe(false);
+    } else {
+      expect(printed).toContain(line);
+    }
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('prints the wake step and no shutdown or --force advice after it', async () => {
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'taken_over',
+      previous_leader: { session_id: null, state: 'none' },
+      moved_panes: [],
+      messages: [],
+      next_step: 'wake',
+    } as unknown as TakeoverTeamResult);
+    await teamCommand(['takeover', 'api']);
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0]));
+    const next = printed.indexOf('Next: omc team wake api');
+    expect(next).toBeGreaterThanOrEqual(0);
+    expect(printed.slice(next + 1)).toEqual([]);
+    expect(printed.join('\n')).not.toContain('shutdown');
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('names a former leader window that was kept, in the text and in the JSON result', async () => {
+    const taken = {
+      outcome: 'taken_over',
+      previous_leader: { session_id: OLD_SESSION, state: 'alive' },
+      moved_panes: ['%2'],
+      messages: [],
+      next_step: 'wake',
+      former_window_kept: 'api-leader',
+    };
+    vi.mocked(takeoverTeam).mockResolvedValueOnce(taken as unknown as TakeoverTeamResult);
+    await teamCommand(['takeover', 'api']);
+    expect(logSpy.mock.calls.map((call) => String(call[0]))).toContain('Former leader window kept: api-leader. Close it by hand if nothing else runs in it.');
+
+    vi.mocked(takeoverTeam).mockResolvedValueOnce(taken as unknown as TakeoverTeamResult);
+    const logs = await captureLog(() => teamCommand(['takeover', 'api', '--json']));
+    expect(JSON.parse(logs[0])).toMatchObject({ outcome: 'taken_over', former_window_kept: 'api-leader' });
+  });
+
+  it('gives next_step and its command in the JSON result, and no next_notes', async () => {
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'taken_over',
+      previous_leader: { session_id: null, state: 'none' },
+      moved_panes: [],
+      messages: [],
+      next_step: 'wake',
+    } as unknown as TakeoverTeamResult);
+    const wake = await captureLog(() => teamCommand(['takeover', 'api', '--json']));
+    expect(JSON.parse(wake[0])).toMatchObject({ next_step: 'wake', next: 'omc team wake api' });
+    expect(JSON.parse(wake[0])).not.toHaveProperty('next_notes');
+
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'taken_over',
+      previous_leader: { session_id: null, state: 'none' },
+      moved_panes: [],
+      messages: [],
+      next_step: null,
+    } as unknown as TakeoverTeamResult);
+    const none = await captureLog(() => teamCommand(['takeover', 'api', '--json']));
+    expect(JSON.parse(none[0])).toMatchObject({ next_step: null, next: null });
+    expect(JSON.parse(none[0])).not.toHaveProperty('next_notes');
+  });
+
+  it('refuses sleep and wake for a replaced session with a JSON error object, and shutdown with text', async () => {
+    vi.mocked(isFormerLeaderSession).mockResolvedValueOnce(true);
+    const slept = await captureLog(() => teamCommand(['sleep', 'api', '--json']));
+    expect(JSON.parse(slept[0])).toEqual({
+      schema_version: '1.0',
+      ok: false,
+      error: { code: 'leader_moved', message: leaderMovedMessage('api') },
+    });
+    expect(process.exitCode).toBe(2);
+
+    process.exitCode = 0;
+    vi.mocked(isFormerLeaderSession).mockResolvedValueOnce(true);
+    const woken = await captureLog(() => teamCommand(['wake', 'api', '--json']));
+    expect(JSON.parse(woken[0])).toMatchObject({ ok: false, error: { code: 'leader_moved' } });
+    expect(process.exitCode).toBe(2);
+
+    process.exitCode = 0;
+    vi.mocked(isFormerLeaderSession).mockResolvedValueOnce(true);
+    await teamCommand(['shutdown', 'api']);
+    expect(errorSpy.mock.calls.map((call) => String(call[0]))).toContain(leaderMovedMessage('api'));
+    expect(process.exitCode).toBe(2);
+  });
+
+  it('lets a replaced session read the last wake report with wake --report', async () => {
+    const logs = await captureLog(() => teamCommand(['wake', 'api', '--report', '--json']));
+
+    expect(isFormerLeaderSession).not.toHaveBeenCalled();
+    expect(JSON.parse(logs[0])).toMatchObject({ team: 'api', code: 2, message: 'Team "api" is not active.' });
+  });
+});
+
 describe('omc team read', () => {
   // A valid team name: validateTeamName needs two or more characters, and the read finds no conversation for any other.
   const READ_TEAM = 'read-team';
@@ -970,8 +1205,8 @@ describe('omc team read', () => {
   const LAUNCH_ATTEMPT_ID = '0123456789abcdef';
   let wd: string;
   let previousCwd: string;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
   let logs: string[];
   let errors: string[];
 
@@ -1106,8 +1341,8 @@ describe('omc team retry', () => {
   let previousUserProfile: string | undefined;
   let previousOmcWorker: string | undefined;
   let previousOmxWorker: string | undefined;
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
   let logs: string[];
   let errors: string[];
 
@@ -1297,5 +1532,80 @@ describe('omc team retry', () => {
     await teamCommand(['api', 'retry-task', '--help']);
     expect(logs[0]).toContain('Usage: omc team api retry-task');
     expect(logs[0]).toContain('override_reason');
+  });
+});
+
+describe('omc team reserved subcommands', () => {
+  let wd: string;
+  let previousCwd: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousRuntimeV2: string | undefined;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
+  let errors: string[];
+
+  beforeEach(async () => {
+    wd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-reserved-')));
+    previousCwd = process.cwd();
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousRuntimeV2 = process.env.OMC_RUNTIME_V2;
+    delete process.env.OMC_RUNTIME_V2;
+    process.env.HOME = wd;
+    process.env.USERPROFILE = wd;
+    process.chdir(wd);
+    errors = [];
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
+    autoMergeMocks.startTeamV2.mockClear();
+    process.exitCode = undefined;
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousRuntimeV2 === undefined) delete process.env.OMC_RUNTIME_V2;
+    else process.env.OMC_RUNTIME_V2 = previousRuntimeV2;
+    process.exitCode = undefined;
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('prints the usage and exits 1 for remote-exec with no directory, and starts no team', async () => {
+    await teamCommand(['remote-exec']);
+
+    expect(errors).toEqual(['Usage: omc team remote-exec <worker home>']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('prints the usage and exits 1 for remote-exec with an argument after the directory, and starts no team', async () => {
+    await teamCommand(['remote-exec', '/x', '--json']);
+
+    expect(errors).toEqual(['Usage: omc team remote-exec <worker home>']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('refuses a directory that is not a remote worker home, exits 1, and starts no team', async () => {
+    await teamCommand(['remote-exec', '/x']);
+
+    expect(errors).toEqual(['remote-exec needs the home of a remote worker: <root>/remote-workers/<worker_id>']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, string[]]>([
+    ['a task that mentions remote-exec after its first word', ['fix', 'remote-exec', 'bug']],
+    ['a task whose first word starts with remote-exec', ['remote-exec is broken']],
+  ])('does not refuse %s as a reserved subcommand', async (_label, args) => {
+    await teamCommand(args);
+
+    expect(errors.join('\n')).not.toContain('Unsupported team command');
   });
 });

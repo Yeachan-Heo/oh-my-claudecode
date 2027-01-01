@@ -14,6 +14,7 @@ import { DEFAULT_MISSION_BOARD_CONFIG } from './mission-board.js';
 import type { JevLiveState } from '../hooks/jev/live-state.js';
 import type { AccountPoolView } from './accounts-pool.js';
 import type { AttentionCache } from '../features/attention/index.js';
+import type { AgentCliUpdateState } from '../features/agent-cli-updates/state.js';
 
 // Re-export for convenience
 import type { AgentKind, IncomingAgentMessage } from './agent-kind.js';
@@ -385,6 +386,12 @@ export interface AgentMetricCharts {
   charts: MetricChart[];
 }
 
+/** The queue place of a session's waiting check ticket: `position` (1-based) of `waiting` waiting runs. */
+export interface CheckQueueWait {
+  position: number;
+  waiting: number;
+}
+
 export interface HudRenderContext {
   /** Context window percentage (0-100) */
   contextPercent: number;
@@ -421,6 +428,9 @@ export interface HudRenderContext {
 
   /** Background tasks from HUD state */
   backgroundTasks: BackgroundTask[];
+
+  /** Queue place of this session's waiting check ticket; null when it has none or the check queue is not in use */
+  checkQueue?: CheckQueueWait | null;
 
   /** Working directory */
   cwd: string;
@@ -480,6 +490,9 @@ export interface HudRenderContext {
 
   /** Latest available Claude Code version (null if up to date or unknown) */
   claudeCodeUpdateAvailable?: string | null;
+
+  /** Agent CLI versions from the state file; null when OMC_AGENT_CLI_UPDATE_CHECK is off */
+  agentCliUpdates?: AgentCliUpdateState | null;
 
   /** Total tool_use blocks seen in transcript */
   toolCallCount: number;
@@ -584,6 +597,7 @@ export interface HudLabels {
   skill: string;
   ralph: string;
   background: string;
+  checkQueue: string;
   thinking: string;
   model: string;
   staged: string;
@@ -601,6 +615,7 @@ export const DEFAULT_HUD_LABELS: HudLabels = {
   skill: 'S',
   ralph: 'ralph',
   background: 'bg',
+  checkQueue: 'queue',
   thinking: 'thinking',
   model: 'model',
   staged: '+',
@@ -620,6 +635,7 @@ export const HUD_LOCALE_LABELS: Record<HudLocale, HudLabels> = {
     skill: '技能',
     ralph: '循环',
     background: '后台',
+    checkQueue: '排队',
     thinking: '思考',
     model: '模型',
     staged: '已暂存',
@@ -689,6 +705,7 @@ export interface HudElementConfig {
   agentsFormat: AgentsFormat;
   agentsMaxLines: number;  // Max agent detail lines for multiline format (default: 5)
   backgroundTasks: boolean;
+  checkQueue: boolean;        // Show this session's place in the check queue (omc queue)
   todos: boolean;
   permissionStatus: boolean;  // Show pending permission indicator
   thinking: boolean;          // Show extended thinking indicator
@@ -707,7 +724,7 @@ export interface HudElementConfig {
   showTokens?: boolean;           // Show last-request token usage when enabled (tok:i1.2k/o340)
   enterpriseMode?: boolean;       // Explicit override for enterprise mode (undefined = auto-detect)
   showEnterpriseCost?: boolean;   // Whether to render enterprise billing cost (default: true when enterprise)
-  showCostForecast?: boolean;     // Show the cost forecast for the rest of the run (default: false; OMC_COST_FORECAST=1 also enables it)
+  showCostForecast?: boolean;     // Show the cost forecast for the rest of the run (default: false; OMC_COST_FORECAST=1 also enables it; OMC_COST_FORECAST=0 turns it off even when this is true)
   useBars: boolean;           // Show visual progress bars instead of/alongside percentages
   showCallCounts?: boolean;   // Show tool/agent/skill call counts on the right of the status line (default: true)
   callCountsFormat?: CallCountsFormat; // Controls call count icon rendering: auto (platform default), emoji, or ascii
@@ -769,7 +786,7 @@ export const DEFAULT_ELEMENT_ORDER: Required<LayoutConfig> = {
   main: [
     'omcLabel', 'model', 'effort', 'claudeLabel', 'accountPool', 'enterpriseCost', 'costForecast', 'rateLimits', 'customBuckets', 'permission', 'thinking',
     'promptTime', 'session', 'tokens', 'ralph', 'autopilot', 'prd',
-    'skills', 'lastSkill', 'contextBar', 'agents', 'background',
+    'skills', 'lastSkill', 'contextBar', 'agents', 'background', 'checkQueue',
     'callCounts', 'lastTool', 'sessionSummary', 'jev', 'attention',
   ],
   // metrics comes after the warnings: the output is cut from its end, and a warning must not be cut by a chart.
@@ -832,6 +849,7 @@ export const DEFAULT_HUD_CONFIG: HudConfig = {
     agentsFormat: 'multiline', // Multi-line for rich agent visualization
     agentsMaxLines: 5, // Show up to 5 agent detail lines
     backgroundTasks: true,
+    checkQueue: true,
     todos: true,
     lastSkill: true,
     permissionStatus: false,  // Disabled: heuristic-based, causes false positives
@@ -900,6 +918,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     agentsFormat: 'count',
     agentsMaxLines: 0,
     backgroundTasks: false,
+    checkQueue: false,
     todos: true,
     permissionStatus: false,
     jev: true,
@@ -949,6 +968,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     agentsFormat: 'multiline',
     agentsMaxLines: 3,
     backgroundTasks: true,
+    checkQueue: true,
     todos: true,
     permissionStatus: false,
     jev: true,
@@ -998,6 +1018,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     agentsFormat: 'multiline',
     agentsMaxLines: 10,
     backgroundTasks: true,
+    checkQueue: true,
     todos: true,
     permissionStatus: false,
     jev: true,
@@ -1047,6 +1068,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     agentsFormat: 'codes',
     agentsMaxLines: 0,
     backgroundTasks: false,
+    checkQueue: false,
     todos: true,
     permissionStatus: false,
     jev: true,
@@ -1096,6 +1118,7 @@ export const PRESET_CONFIGS: Record<HudPreset, Partial<HudElementConfig>> = {
     agentsFormat: 'multiline',
     agentsMaxLines: 5,
     backgroundTasks: true,
+    checkQueue: true,
     todos: true,
     permissionStatus: false,
     jev: true,

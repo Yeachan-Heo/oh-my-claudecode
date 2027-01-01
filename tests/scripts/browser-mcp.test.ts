@@ -214,6 +214,7 @@ if (mode) {
         const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }) + '\\n');
         const name = message.params.name;
         const args = message.params.arguments || {};
+        fs.appendFileSync(path.join(process.env.FAKE_ROOT, 'calls.log'), JSON.stringify(message.params) + '\\n');
         if (name === 'list_pages') {
           const answer = () => {
             if (process.env.FAKE_LIST_ERROR) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'list failed' } }) + '\\n');
@@ -1828,6 +1829,25 @@ setInterval(() => {}, 1000);
     await waitFor(() => !isAlive(pid));
   }, 60_000);
 
+  // Both waits run at once: the first session waits for Chrome, and the second one for the lock that the first one holds.
+  it.runIf(NODE_22_OR_NEWER)('two sessions wait for a Chrome that takes 31 s to open its DevTools port', async () => {
+    const sb = makeSandbox({ chrome: true });
+    const slow = sandboxEnv(sb, { FAKE_CHROME_BIND_DELAY_MS: '31000' });
+    const savedHome = process.env.HOME;
+    process.env.HOME = sb.home;
+    const names = ['slow-a', 'slow-b'];
+    try {
+      const first = acquireBrowser({ profile: managedProfile(names[0]!), ownerPid: process.pid, env: slow });
+      await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+      const second = acquireBrowser({ profile: managedProfile(names[1]!), ownerPid: process.pid, env: sandboxEnv(sb) });
+      const results = await Promise.allSettled([first, second]);
+      expect(results.map((result) => (result.status === 'rejected' ? String(result.reason) : 'started'))).toEqual(['started', 'started']);
+    } finally {
+      for (const name of names) await releaseBrowser({ profile: managedProfile(name), ownerPid: process.pid });
+      process.env.HOME = savedHome;
+    }
+  }, 120_000);
+
   it('starts the browser that the profile executablePath names, not the one on CHROME_PATH', async () => {
     const sb = makeSandbox({ chrome: false });
     const marked = (name: string) => `
@@ -3017,6 +3037,12 @@ process.stdin.on('data', (chunk) => {
     fs.appendFileSync(rawLog, line + '\\n');
     const message = JSON.parse(line);
     if (message.method === 'notifications/cancelled') { cancelledIds.add(JSON.stringify(message.params.requestId)); continue; }
+    // FAKE_INSTRUCTIONS is the server's own instructions; FAKE_INIT_ERROR answers initialize with an error.
+    if (message.method === 'initialize') {
+      if (process.env.FAKE_INIT_ERROR) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32600, message: 'no init' } }) + '\\n');
+      else reply(message.id, { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1.0.0' }, instructions: process.env.FAKE_INSTRUCTIONS });
+      continue;
+    }
     if (message.method !== 'tools/call') continue;
     if (process.env.FAKE_STRAY_OWN) reply('omc-relay:99', { content: [{ type: 'text', text: 'LEAKED' }] });
     const name = message.params.name;
@@ -3213,6 +3239,71 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
       expect(relay.clientLines()).toEqual([{ jsonrpc: '2.0', id: 7, result: { content: [{ type: 'text', text: "navigated page 2 to https://example.com/a\nOpened page 2 in this session's window." }] } }]);
     } finally {
       relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('adds the sign-in rule after the server instructions in the answer to initialize', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_INSTRUCTIONS: 'Server text.' });
+    try {
+      relay.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
+      await waitFor(() => relay.clientLines().length === 1);
+      const result = relay.clientLines()[0].result;
+      expect(result.protocolVersion).toBe('2024-11-05');
+      expect(result.serverInfo).toEqual({ name: 'fake', version: '1.0.0' });
+      expect(result.instructions.startsWith('Server text.\n\nSign-in pages: when a page shows a sign-in form, stop.')).toBe(true);
+      expect(result.instructions).toContain('Ask the user to sign in once in a visible browser window');
+      expect(result.instructions).toContain('do not ask for one in the chat');
+      expect(result.instructions).toContain('set headless: false for this profile and restart Claude Code');
+      expect(result.instructions.endsWith('use only those values.')).toBe(true);
+      expect(serverLines(sb).some((line) => line.includes('"method":"initialize"'))).toBe(true);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('adds the sign-in rule as the only instructions when the server sends none', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const relay = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] });
+    try {
+      relay.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+      await waitFor(() => relay.clientLines().length === 1);
+      expect(relay.clientLines()[0].result.instructions.startsWith('Sign-in pages: ')).toBe(true);
+    } finally {
+      relay.kill();
+      browser.close();
+    }
+  }, 60_000);
+
+  it('adds the sign-in rule to the answer to initialize when the session has no window, as when its window could not be opened', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const relay = startRelay(sb, null, { FAKE_INSTRUCTIONS: 'Server text.' });
+    try {
+      relay.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+      await waitFor(() => relay.clientLines().length === 1);
+      const result = relay.clientLines()[0].result;
+      expect(result.serverInfo).toEqual({ name: 'fake', version: '1.0.0' });
+      expect(result.instructions.startsWith('Server text.\n\nSign-in pages: when a page shows a sign-in form, stop.')).toBe(true);
+      expect(result.instructions.endsWith('use only those values.')).toBe(true);
+    } finally {
+      relay.kill();
+    }
+  }, 60_000);
+
+  it('passes an error answer to initialize on unchanged', async () => {
+    const sb = makeSandbox({ chrome: false });
+    const browser = await fakeBrowser(sb.root, false);
+    const failing = startRelay(sb, { wsUrl: browser.wsUrl, targetId: 'W1', tabs: [] }, { FAKE_INIT_ERROR: '1' });
+    try {
+      failing.send({ jsonrpc: '2.0', id: 2, method: 'initialize', params: {} });
+      await waitFor(() => failing.clientLines().length === 1);
+      expect(failing.clientLines()[0]).toEqual({ jsonrpc: '2.0', id: 2, error: { code: -32600, message: 'no init' } });
+    } finally {
+      failing.kill();
       browser.close();
     }
   }, 60_000);
@@ -3536,6 +3627,27 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     } finally {
       run.kill();
     }
+  }, 60_000);
+
+  it('takes full out of take_snapshot only when OMC_BROWSER_SNAPSHOT_DELTA is 1', async () => {
+    // The arguments of take_snapshot that the server gets, for a run with the given environment.
+    const serverArgs = async (extra: Record<string, string>) => {
+      const sb = makeSandbox({ chrome: true });
+      const run = startRelayedRun(sb, { FAKE_MCP_MODE: 'relay', ...extra });
+      try {
+        run.send({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'take_snapshot', arguments: { pageId: 1, full: true } } });
+        await waitFor(() => run.responses().length === 1);
+        run.end();
+        expect(await run.exited, run.stderr()).toBe(0);
+        const calls = readLines(join(sb.root, 'calls.log')).map((line) => JSON.parse(line));
+        return calls.find((params) => params.name === 'take_snapshot')?.arguments;
+      } finally {
+        run.kill();
+      }
+    };
+    expect(await serverArgs({ OMC_BROWSER_SNAPSHOT_DELTA: '1' })).toEqual({ pageId: 1 });
+    expect(await serverArgs({})).toEqual({ pageId: 1, full: true });
+    expect(await serverArgs({ OMC_BROWSER_SNAPSHOT_DELTA: '0' })).toEqual({ pageId: 1, full: true });
   }, 60_000);
 
   it('finds the popups of the session pages and of their popups, and no page with another opener', () => {
@@ -4011,12 +4123,12 @@ describe('browser skill', () => {
     expect(description).not.toMatch(/Playwright/);
   });
 
-  it('says each native Chrome session gets its own window, new_page pages go into it, and the agent works only in the pages this session opened', () => {
+  it('says each native Chrome session gets its own window, new_page opens there, and the agent works only in pages it opened and closes no others', () => {
     const skill = readFileSync(join(REPO, 'skills', 'browser', 'SKILL.md'), 'utf8');
     expect(skill).toContain('its own window');
-    expect(skill).toContain('pages that `new_page` opens go into that window');
-    expect(skill).toContain('says which pages this session opened');
-    expect(skill).toContain('does not close windows or pages it did not open');
+    expect(skill).toContain('`new_page` opens there');
+    expect(skill).toContain('work only in pages it opened');
+    expect(skill).toContain('close no others');
   });
 
   it('needs no npm package on Node.js 22 and does not ask a plugin user to install ws', () => {
@@ -4026,6 +4138,44 @@ describe('browser skill', () => {
     expect(skill).not.toMatch(/Install `ws`/);
   });
 });
+
+// Starts a live launcher session and keeps the launcher's stderr. An unexpected end closes the MCP connection with only
+// "Connection closed", so the thrown error carries the launcher's stderr, which names the reason it exited.
+function connectLive(env: Record<string, string>, name: string) {
+  const client = new Client({ name, version: '0.0.0' });
+  const transport = new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'pipe' });
+  let stderr = '';
+  transport.stderr?.on('data', (chunk: Buffer | string) => {
+    stderr = (stderr + String(chunk)).slice(-8000);
+  });
+  const withStderr = (error: unknown): Error => {
+    const message = error instanceof Error ? error.message : String(error);
+    return new Error(`${message}\nlauncher stderr:\n${stderr || '(empty)'}`, { cause: error });
+  };
+  return {
+    async start(): Promise<void> {
+      try {
+        await client.connect(transport);
+      } catch (error) {
+        throw withStderr(error);
+      }
+    },
+    async callTool(params: Parameters<Client['callTool']>[0]) {
+      try {
+        return await client.callTool(params);
+      } catch (error) {
+        throw withStderr(error);
+      }
+    },
+    async close(): Promise<void> {
+      try {
+        await client.close();
+      } catch (error) {
+        throw withStderr(error);
+      }
+    },
+  };
+}
 
 describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live browser (CHROME_PATH set)', () => {
   it('two sessions of one profile share one Chrome and its tab, as the skill says', async () => {
@@ -4038,10 +4188,10 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
       OMC_STATE_DIR: sb.state,
       CHROME_PATH: process.env.CHROME_PATH ?? '',
     };
-    const connect = async (): Promise<Client> => {
-      const client = new Client({ name: 'omc-browser-live-test', version: '0.0.0' });
-      await client.connect(new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'ignore' }));
-      return client;
+    const connect = async () => {
+      const session = connectLive(env, 'omc-browser-live-test');
+      await session.start();
+      return session;
     };
 
     const first = await connect();
@@ -4110,10 +4260,10 @@ describe.runIf(Boolean(process.env.CHROME_PATH) && NODE_22_OR_NEWER)('live brows
       OMC_STATE_DIR: sb.state,
       CHROME_PATH: process.env.CHROME_PATH ?? '',
     };
-    const connect = async (): Promise<Client> => {
-      const client = new Client({ name: 'omc-browser-live-native', version: '0.0.0' });
-      await client.connect(new StdioClientTransport({ command: process.execPath, args: [SCRIPT, 'run'], env, stderr: 'ignore' }));
-      return client;
+    const connect = async () => {
+      const session = connectLive(env, 'omc-browser-live-native');
+      await session.start();
+      return session;
     };
 
     const first = await connect();

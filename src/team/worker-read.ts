@@ -467,7 +467,7 @@ function parkedConversationOf(worker: WorkerInfo, cwd: string): ReadConversation
 
 /**
  * The conversation a read follows. A parked worker with a recorded conversation follows the one it was parked with, whichever
- * launch recorded the current one. Otherwise it is the recorded conversation of the worker's launch attempt. Discover never
+ * launch recorded the current one. Otherwise it is the recorded conversation of the worker's launch attempt and provider. Discover never
  * applies to a parked worker; without discover nothing is looked up or written.
  */
 export async function conversationOf(
@@ -484,7 +484,8 @@ export async function conversationOf(
   if (discover && worker.parked === undefined) {
     return { conversation: await resolveWorkerConversation(config, worker, cwd), earlier };
   }
-  return { conversation: earlier ? null : recorded, earlier };
+  const sameProvider = recorded?.provider === worker.worker_cli;
+  return { conversation: earlier || !sameProvider ? null : recorded, earlier };
 }
 
 function transcriptOf(worker: WorkerInfo, conversation: ReadConversation): string | null {
@@ -522,10 +523,12 @@ export function claudeTranscriptPath(cwd: string, sessionId: string): string | n
 }
 
 /**
- * The entries of a worker since `cursor`. The conversation is the one recorded for the worker's launch attempt, or for a
- * parked worker the one it was parked with; with `discover` a Codex rollout of that attempt is looked up and recorded too. Without a readable transcript the worker's
- * panel is read. A cursor that does not decode throws `Invalid cursor`. With no conversation and no panel to read, a worker
- * that is not parked throws `The panel of <worker> cannot be read and no conversation is recorded.`
+ * The entries of a worker since `cursor`. The conversation is the one recorded for the worker's current launch attempt and
+ * provider, or, for a parked worker with one recorded, the one it was parked with. A conversation of an earlier launch is
+ * not read. With `discover`, a worker that is not parked also has its conversation looked up: a Codex worker without a
+ * record has its rollout found and recorded. Without a readable transcript the worker's panel is read. A cursor that does
+ * not decode throws `Invalid cursor`. With no conversation and no panel to read, a worker that is not parked throws
+ * `The panel of <worker> cannot be read and no conversation is recorded.`
  */
 export async function readWorkerEntries(options: {
   config: TeamConfig;

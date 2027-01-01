@@ -95,6 +95,8 @@ function socketClass() {
  * Connect to the browser WebSocket and attach to its pages. Resolves with `{ close }` once attached, and rejects when the
  * attach fails or does not answer within `attachTimeoutMs`.
  * `schedule(fn, ms)` returns a cancel function; tests inject a fake clock through it.
+ * `onEvent(message)` gets every event without an id, before the dialog handling; an error thrown there is ignored.
+ * Resolves with `{ close, send }`; `send(method, params, sessionId)` sends a command on the same connection.
  */
 export async function startDialogGuard({
   wsUrl,
@@ -106,6 +108,7 @@ export async function startDialogGuard({
   WebSocketImpl,
   signal,
   onFailure = () => {},
+  onEvent = () => {},
 }) {
   const Socket = WebSocketImpl ?? socketClass();
   return new Promise((resolveStart, rejectStart) => {
@@ -217,9 +220,15 @@ export async function startDialogGuard({
           attached = true;
           clearTimeout(attachTimer);
           detachSignal();
-          resolveStart({ close });
+          resolveStart({ close, send });
         }
         return;
+      }
+
+      try {
+        onEvent(message);
+      } catch {
+        // The event log is best effort: a failure there must not stop the dialog answers.
       }
 
       if (message.method === 'Target.attachedToTarget') {

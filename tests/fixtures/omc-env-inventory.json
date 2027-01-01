@@ -22,6 +22,14 @@
       "class": "public"
     },
     {
+      "name": "OMC_ABANDONED_CLEANUP",
+      "class": "public"
+    },
+    {
+      "name": "OMC_ABANDONED_GRACE_MINUTES",
+      "class": "public"
+    },
+    {
       "name": "OMC_ACCOUNTS_GUARD",
       "class": "public"
     },
@@ -55,6 +63,14 @@
     },
     {
       "name": "OMC_AFK_INCLUDE_USER_SETTINGS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_CLI_AUTO_UPDATE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_AGENT_CLI_UPDATE_CHECK",
       "class": "public"
     },
     {
@@ -258,6 +274,18 @@
       "class": "internal"
     },
     {
+      "name": "OMC_CHECK_QUEUE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHECK_QUEUE_SLOTS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_CHECK_REUSE",
+      "class": "public"
+    },
+    {
       "name": "OMC_CI_EVIDENCE",
       "class": "public"
     },
@@ -438,8 +466,16 @@
       "class": "internal"
     },
     {
+      "name": "OMC_DAEMON_DETACHED",
+      "class": "internal"
+    },
+    {
       "name": "OMC_DAEMON_HANDOFF",
       "class": "public"
+    },
+    {
+      "name": "OMC_DAEMON_SUCCESSOR",
+      "class": "internal"
     },
     {
       "name": "OMC_DAILY_CHAIN_LIMIT",
@@ -902,6 +938,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_HOOK_BACKGROUND_CHILD",
+      "class": "internal"
+    },
+    {
       "name": "OMC_HOOK_BRIDGE",
       "class": "internal"
     },
@@ -1230,6 +1270,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_MCP_LIST_RECORD",
+      "class": "public"
+    },
+    {
       "name": "OMC_MCP_PAYLOAD_FILTER",
       "class": "public"
     },
@@ -1279,6 +1323,10 @@
     },
     {
       "name": "OMC_MEETINGS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_MEMORY",
       "class": "public"
     },
     {
@@ -1734,6 +1782,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_PANE_RULES_UPDATE",
+      "class": "public"
+    },
+    {
       "name": "OMC_PARALLEL_EXECUTION",
       "class": "public"
     },
@@ -1811,10 +1863,6 @@
     },
     {
       "name": "OMC_PRIVATE_TAGS",
-      "class": "public"
-    },
-    {
-      "name": "OMC_PROCESS_REGISTRY",
       "class": "public"
     },
     {
@@ -1932,6 +1980,10 @@
     {
       "name": "OMC_RALPH_LOOP_SESSION_TIMEOUT_SECONDS",
       "class": "internal"
+    },
+    {
+      "name": "OMC_RALPH_VERIFY_RELATED",
+      "class": "public"
     },
     {
       "name": "OMC_RALPH_VERIFY_REUSE",
@@ -2103,6 +2155,10 @@
     },
     {
       "name": "OMC_RESEARCH_MIN_RUNS",
+      "class": "public"
+    },
+    {
+      "name": "OMC_RESOURCES",
       "class": "public"
     },
     {
@@ -2506,6 +2562,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_ACP",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_ALLOW_KILL_CURRENT_SESSION",
       "class": "internal"
     },
@@ -2566,6 +2626,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_LEADER_DRAFT_GUARD",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_LEADER_MAX_NUDGE_COUNT",
       "class": "internal"
     },
@@ -2582,7 +2646,15 @@
       "class": "internal"
     },
     {
+      "name": "OMC_TEAM_MAIL_RETRY",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_MULTIPLEXER",
+      "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_NAME",
       "class": "public"
     },
     {
@@ -2612,6 +2684,10 @@
     {
       "name": "OMC_TEAM_READY_TIMEOUT_MS",
       "class": "public"
+    },
+    {
+      "name": "OMC_TEAM_REMOTE_HOME",
+      "class": "internal"
     },
     {
       "name": "OMC_TEAM_REPORT",
@@ -2984,6 +3060,14 @@
     {
       "name": "OMC_UPDATE_RECONCILE",
       "class": "internal"
+    },
+    {
+      "name": "OMC_UPDATE_REGISTRY_BASE",
+      "class": "public"
+    },
+    {
+      "name": "OMC_USAGE_REPORT",
+      "class": "public"
     },
     {
       "name": "OMC_VERIFY_ASSETS_BRANCH",

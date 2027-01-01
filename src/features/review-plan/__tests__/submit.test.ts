@@ -3,7 +3,8 @@
  * Every gh call goes to an in-memory fake; no network and no real gh runs.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { submitReview, type GhResult, type GhRunner, type SubmitOptions, type SubmitResult } from '../submit.js';
@@ -121,6 +122,8 @@ interface Run {
 }
 
 let dir: string;
+let home: string;
+let savedHome: { HOME: string | undefined; USERPROFILE: string | undefined };
 let reportFile: string;
 let artifactFile: string;
 let planFile: string;
@@ -202,14 +205,71 @@ async function run(input: RunInput = {}): Promise<Run> {
 
 const callsMatching = (calls: Call[], fragment: string): Call[] => calls.filter((call) => call.args.join(' ').includes(fragment));
 
+/** A HIGH fails-closed new-surface finding: the critical floor defers it. */
+const DEFERRED = {
+  severity: 'HIGH',
+  confidence: 'HIGH',
+  direction: 'fails-closed',
+  baseline: 'new-surface',
+  file: 'src/a.ts',
+  summary: 'Token is not checked',
+  shortSummary: 'Token is not checked',
+  failureScenario: 'A request without a token reaches the handler',
+};
+
+/** A HIGH finding with no axes: the critical floor publishes it. */
+const PUBLISHED = {
+  severity: 'HIGH',
+  confidence: 'HIGH',
+  file: 'src/a.ts',
+  summary: 'Crash',
+  shortSummary: 'Crash',
+  failureScenario: 'Crash on empty input',
+};
+
+/** Saves a review with these findings, records its round at the critical floor and checks that the round defers and publishes. */
+async function recordDeferredRound(findings: unknown[]): Promise<void> {
+  process.env.OMC_REVIEW_ROUNDS = '1';
+  await writeFixtures('REQUEST CHANGES', HEAD, []);
+  const saved = JSON.parse(await readFile(artifactFile, 'utf8'));
+  await writeFile(artifactFile, JSON.stringify({ ...saved, findings }));
+  const round = recordRound({ pr: PR, artifactFile, srcLines: 10, floor: 'critical', cwd: dir });
+  expect(round.deferred.length).toBeGreaterThan(0);
+  expect(round.publish.length).toBeGreaterThan(0);
+}
+
+/** The options of a submission of the fixtures, with the fake gh of the default hub. */
+function submitOptions({ dryRun = false, calls = [] }: { dryRun?: boolean; calls?: Call[] } = {}): SubmitOptions {
+  return {
+    repo: REPO,
+    pr: PR,
+    artifactFile,
+    planFile,
+    cwd: dir,
+    dryRun,
+    gh: fakeGh(hubWith(), calls),
+    warn: () => undefined,
+  };
+}
+
 beforeEach(async () => {
-  dir = await mkdtemp(join(tmpdir(), 'omc-review-submit-'));
+  dir = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-review-submit-')));
+  // A project outside git keeps its review rounds under the home directory. Each test gets its own home, so no round carries over.
+  home = join(dir, 'home');
+  await mkdir(home);
+  savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
   process.env.OMC_ENABLE_REVIEW_SUBMIT = '1';
 });
 
 afterEach(async () => {
   delete process.env.OMC_ENABLE_REVIEW_SUBMIT;
   delete process.env.OMC_REVIEW_ROUNDS;
+  if (savedHome.HOME === undefined) delete process.env.HOME;
+  else process.env.HOME = savedHome.HOME;
+  if (savedHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = savedHome.USERPROFILE;
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -521,6 +581,39 @@ ${ledger(1, OTHER_HEAD)}`);
     expect(callsMatching(calls, '--method POST')).toHaveLength(1);
     expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
     expect(result.staleReviewsDismissed).toBe(0);
+  });
+
+  it.each([false, true])('refuses a report that names a finding the round defers, before anything is posted (dry-run %s)', async (dryRun) => {
+    const calls: Call[] = [];
+    await recordDeferredRound([DEFERRED, PUBLISHED]);
+    await writeFile(reportFile, '## Review\n\nToken is not checked in src/a.ts.\n');
+
+    expect(() => submitReview(submitOptions({ dryRun, calls }))).toThrow(/defers: remove them from the report/);
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+    expect(callsMatching(calls, '--method PUT')).toHaveLength(0);
+  });
+
+  it('posts a report that names only a finding the round publishes', async () => {
+    const calls: Call[] = [];
+    await recordDeferredRound([DEFERRED, PUBLISHED]);
+    await writeFile(reportFile, '## Review\n\nCrash on empty input in src/a.ts.\n');
+
+    const result = submitReview(submitOptions({ calls }));
+
+    expect(result).toMatchObject({ posted: true, event: 'REQUEST_CHANGES' });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
+  });
+
+  it('does not refuse a report that names a deferred finding under the text of a published one', async () => {
+    const calls: Call[] = [];
+    const sameText = { ...PUBLISHED, summary: DEFERRED.summary, shortSummary: DEFERRED.shortSummary };
+    await recordDeferredRound([DEFERRED, sameText]);
+    await writeFile(reportFile, `## Review\n\n${DEFERRED.summary} in src/a.ts.\n`);
+
+    const result = submitReview(submitOptions({ calls }));
+
+    expect(result).toMatchObject({ posted: true });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
   });
 
   it('fails the posting when the review POST is refused, and dismisses nothing', async () => {

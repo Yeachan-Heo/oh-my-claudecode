@@ -171,6 +171,8 @@ export interface FeedbackBaseline {
   version: 1;
   /** ISO 8601. */
   recordedAt: string;
+  /** Commit the tree was at when recorded; absent in documents written before it was stored. */
+  head?: string;
   commands: Record<string, CommandBaseline>;
 }
 
@@ -271,13 +273,27 @@ export function baselinePath(stateRoot: string, sessionId: string): string {
   return join(stateRoot, 'state', 'sessions', sessionId, FEEDBACK_BASELINE_FILENAME);
 }
 
+/** A full commit id as `git rev-parse HEAD` prints it (SHA-1 or SHA-256). */
+const COMMIT_ID_PATTERN = /^[0-9a-f]{40,64}$/;
+
+/** The value as a commit id, or undefined when it is not one. */
+function commitIdOf(value: unknown): string | undefined {
+  return typeof value === 'string' && COMMIT_ID_PATTERN.test(value) ? value : undefined;
+}
+
 export function readBaseline(path: string): FeedbackBaseline | null {
   try {
     const parsed: unknown = JSON.parse(fs.readFileSync(path, 'utf8'));
     if (!parsed || typeof parsed !== 'object') return null;
     const doc = parsed as Partial<FeedbackBaseline>;
     if (doc.version !== 1 || !doc.commands || typeof doc.commands !== 'object') return null;
-    return { version: 1, recordedAt: typeof doc.recordedAt === 'string' ? doc.recordedAt : '', commands: doc.commands as Record<string, CommandBaseline> };
+    const head = commitIdOf(doc.head);
+    return {
+      version: 1,
+      recordedAt: typeof doc.recordedAt === 'string' ? doc.recordedAt : '',
+      ...(head ? { head } : {}),
+      commands: doc.commands as Record<string, CommandBaseline>,
+    };
   } catch {
     return null;
   }
@@ -395,8 +411,17 @@ export interface BaselineWriteResult {
  *
  * A failed live write leaves the archive in place: when `writeFileSync` fails
  * partway (ENOSPC/EFBIG) that archive is the only intact recovery copy.
+ *
+ * `head` is the commit the tree was at when recorded. It is stored only when it
+ * is a full commit id; any other value is dropped, so the document never holds
+ * a head that `readBaseline` would not return.
  */
-export function recordBaseline(path: string, commands: Record<string, CommandBaseline>, now: Date = new Date()): BaselineWriteResult {
+export function recordBaseline(
+  path: string,
+  commands: Record<string, CommandBaseline>,
+  now: Date = new Date(),
+  head?: string,
+): BaselineWriteResult {
   // The lock lives beside the baseline, so its parent must exist first.
   try {
     fs.mkdirSync(dirname(path), { recursive: true });
@@ -412,7 +437,9 @@ export function recordBaseline(path: string, commands: Record<string, CommandBas
       const previousPath = archiveBaseline(path, now);
       if (previousPath === null && fs.existsSync(path)) return { written: false, added: 0, removed: 0 };
       try {
-        fs.writeFileSync(path, `${JSON.stringify({ version: 1, recordedAt: now.toISOString(), commands }, null, 2)}\n`, 'utf8');
+        const commitId = commitIdOf(head);
+        const document = { version: 1, recordedAt: now.toISOString(), ...(commitId ? { head: commitId } : {}), commands };
+        fs.writeFileSync(path, `${JSON.stringify(document, null, 2)}\n`, 'utf8');
       } catch {
         // Deliberately keep the archive: a partial live write makes it the only
         // intact copy of the document the caller was replacing.

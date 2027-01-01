@@ -17,7 +17,7 @@ export const guide: GuideFile = {
     'mcp-servers': {
       does: 'You can search a public list of MCP servers, the programs that give Claude extra tools, and add one from the terminal. Claude is also told at session start when a server that you listed as required is not connected.',
       when: 'You use several servers and notice only in the middle of a task that one of them is not running.',
-      after: 'The search works even with this bundle off. The warning normally says nothing until you list your servers under mcp.required in ~/.claude/.omc-config.json, and it shows the last check, not the current moment. Starting servers on request and calling them from the terminal stay off until you turn them on.',
+      after: 'The search works even with this bundle off. The warning normally says nothing until you list servers under mcp.required in ~/.claude/.omc-config.json, and shows the last check, not now. Starting servers on request, calling them from the terminal and saving the server list at start stay off until you turn them on.',
       youNeed: 'For the warning: OMC as a Claude Code plugin and a project in git. For servers from the list: npx, which comes with Node.js.',
     },
     'special-files': {
@@ -81,6 +81,12 @@ export const guide: GuideFile = {
       does: 'MCP servers that you seldom use stay out of your sessions until Claude needs one. Such a server is a program that gives Claude extra tools. Claude searches the servers you marked as dormant, starts one and can stop it again.',
       when: 'You have ten servers, need most of them once a month, and all of them start with every session.',
       after: 'First add "dormant": true to a server in ~/.config/omc/mcp-registry.json (macOS and Windows: ~/.omc/mcp-registry.json), run omc setup and restart Claude Code. Only servers started by a command can be woken; one with a web address stays unavailable. After you turn this off, run omc setup again to get them back.',
+      with: [],
+    },
+    'mcp-list-record': {
+      does: 'Each new Claude Code session notes which MCP servers it starts with. Later, omc mcp stale lists the open sessions whose server list now differs, so you see which of them still run with the old list.',
+      when: 'You changed your MCP servers and want to know which open sessions still have the previous ones.',
+      after: 'Of each server only its name and a fingerprint are saved, never the values of env settings or headers. A file is deleted after 30 days. A compact start keeps the record of the session before it. omc mcp stale only reads: it starts and restarts no server, and it reports that recording is off while this is off.',
       with: [],
     },
     'mcp-call': {

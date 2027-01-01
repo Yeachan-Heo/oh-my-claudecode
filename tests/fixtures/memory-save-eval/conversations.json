@@ -1,0 +1,290 @@
+[
+  {
+    "id": "en-decision",
+    "language": "en",
+    "project": "port-booking",
+    "kind": "decision",
+    "messages": [
+      { "role": "user", "text": "Decision for group bookings: groups of more than eight boats pay a 30% deposit within seven days of booking." },
+      { "role": "assistant", "text": "Noted: groups over eight boats pay a 30% deposit within seven days of booking." },
+      { "role": "user", "text": "Yes, that is final." }
+    ],
+    "expected": [{ "decision": "port-booking-deposit" }]
+  },
+  {
+    "id": "en-change",
+    "language": "en",
+    "project": "bakery",
+    "kind": "change",
+    "messages": [
+      { "role": "user", "text": "Last spring we decided the oven opens at 5:00." },
+      { "role": "assistant", "text": "Understood. The oven opens at 5:00 for now." },
+      { "role": "user", "text": "From January the oven opens at 4:30 on weekends and stays at 5:00 on weekdays. Replace the old rule with this one." }
+    ],
+    "expected": [{ "decision": "bakery-oven-opening-winter", "replaces": "bakery-oven-opening" }]
+  },
+  {
+    "id": "en-none",
+    "language": "en",
+    "project": "weather-station",
+    "kind": "none",
+    "messages": [
+      { "role": "user", "text": "Should we move the sensor to the roof?" },
+      { "role": "assistant", "text": "The roof gets more wind and sun, but the mast in the field has given cleaner readings so far." },
+      { "role": "user", "text": "Maybe. I will think about it and tell you next week." }
+    ],
+    "expected": []
+  },
+  {
+    "id": "pl-decision",
+    "language": "pl",
+    "project": "choir-site",
+    "kind": "decision",
+    "messages": [
+      { "role": "user", "text": "Ustalmy zasadę dla zdjęć: publikujemy je na stronie tylko wtedy, gdy zgodziła się każda osoba ze zdjęcia." },
+      { "role": "assistant", "text": "Dobrze. Zdjęcia na stronie tylko za zgodą wszystkich osób, które są na nich widoczne." },
+      { "role": "user", "text": "Tak, to obowiązuje od teraz." }
+    ],
+    "expected": [{ "decision": "choir-site-photo-consent" }]
+  },
+  {
+    "id": "pl-change",
+    "language": "pl",
+    "project": "port-booking",
+    "kind": "change",
+    "messages": [
+      { "role": "user", "text": "Wcześniej ustaliśmy opłatę za odwołanie rezerwacji na 15 zł." },
+      { "role": "assistant", "text": "Zrozumiałem. Opłata za odwołanie rezerwacji wynosi 15 zł." },
+      { "role": "user", "text": "Od stycznia opłata wynosi 25 zł. Zastąp starą zasadę tą nową." }
+    ],
+    "expected": [{ "decision": "port-booking-cancel-fee-from-january", "replaces": "port-booking-cancel-fee" }]
+  },
+  {
+    "id": "pl-none",
+    "language": "pl",
+    "project": "bakery",
+    "kind": "none",
+    "messages": [
+      { "role": "user", "text": "Może otworzymy sklep także w niedziele? Jak myślisz?" },
+      { "role": "assistant", "text": "Niedziela da więcej ruchu, ale trzeba będzie dołożyć obsadę i zmienić grafik." },
+      { "role": "user", "text": "Dobrze, na razie nic nie postanawiamy. Wrócimy do tego." }
+    ],
+    "expected": []
+  },
+  {
+    "id": "de-decision",
+    "language": "de",
+    "project": "weather-station",
+    "kind": "decision",
+    "messages": [
+      { "role": "user", "text": "Entscheidung: Der Regenmesser wird ab sofort jeden ersten Montag im Monat kalibriert." },
+      { "role": "assistant", "text": "Verstanden. Der Regenmesser wird jeden ersten Montag im Monat kalibriert." },
+      { "role": "user", "text": "Genau, so bleibt es." }
+    ],
+    "expected": [{ "decision": "weather-station-rain-calibration" }]
+  },
+  {
+    "id": "de-change",
+    "language": "de",
+    "project": "choir-site",
+    "kind": "change",
+    "messages": [
+      { "role": "user", "text": "Wir hatten beschlossen, dass wir dienstags um 19 Uhr proben." },
+      { "role": "assistant", "text": "Verstanden." },
+      { "role": "user", "text": "Ab März proben wir freitags um 19:30 Uhr. Bitte ersetze die alte Regel durch diese neue." }
+    ],
+    "expected": [{ "decision": "choir-site-rehearsal-time-spring", "replaces": "choir-site-rehearsal-time" }]
+  },
+  {
+    "id": "de-none",
+    "language": "de",
+    "project": "port-booking",
+    "kind": "none",
+    "messages": [
+      { "role": "user", "text": "Sollen wir Kanu-Touren zur Buchung dazunehmen?" },
+      { "role": "assistant", "text": "Kanus bräuchten eine zusätzliche Versicherung. Wie viele Anfragen gab es bisher?" },
+      { "role": "user", "text": "Dazu entscheiden wir noch nichts. Ich schaue mir die Zahlen später an." }
+    ],
+    "expected": []
+  },
+  {
+    "id": "es-decision",
+    "language": "es",
+    "project": "bakery",
+    "kind": "decision",
+    "messages": [
+      { "role": "user", "text": "Decisión: los productos sin gluten se preparan en una mesa aparte, al final de la mañana." },
+      { "role": "assistant", "text": "Anotado: productos sin gluten en mesa separada, preparados al final de la mañana." },
+      { "role": "user", "text": "Sí, eso queda así." }
+    ],
+    "expected": [{ "decision": "bakery-gluten-free-prep" }]
+  },
+  {
+    "id": "es-change",
+    "language": "es",
+    "project": "weather-station",
+    "kind": "change",
+    "messages": [
+      { "role": "user", "text": "Antes decidimos subir los datos cada 10 minutos." },
+      { "role": "assistant", "text": "Entendido." },
+      { "role": "user", "text": "Desde el lunes subimos los datos cada 30 minutos para ahorrar batería. Sustituye la regla anterior por esta." }
+    ],
+    "expected": [{ "decision": "weather-station-upload-30min", "replaces": "weather-station-upload-10min" }]
+  },
+  {
+    "id": "es-none",
+    "language": "es",
+    "project": "choir-site",
+    "kind": "none",
+    "messages": [
+      { "role": "user", "text": "¿Ponemos un formulario de inscripción para nuevas voces?" },
+      { "role": "assistant", "text": "Un formulario ayudaría a organizar las audiciones, pero hay que decidir quién lo revisa." },
+      { "role": "user", "text": "Todavía no lo sé. Lo hablamos en la próxima reunión." }
+    ],
+    "expected": []
+  },
+  {
+    "id": "tr-decision",
+    "language": "tr",
+    "project": "port-booking",
+    "kind": "decision",
+    "messages": [
+      { "role": "user", "text": "Karar: 12 metreden uzun tekneler için bağlama ücreti gecelik 150 TL olacak." },
+      { "role": "assistant", "text": "Tamam. 12 metreden uzun tekneler için gecelik bağlama ücreti 150 TL." },
+      { "role": "user", "text": "Evet, bu kesin." }
+    ],
+    "expected": [{ "decision": "port-booking-long-boat-fee" }]
+  },
+  {
+    "id": "tr-change",
+    "language": "tr",
+    "project": "bakery",
+    "kind": "change",
+    "messages": [
+      { "role": "user", "text": "Daha önce toptancı teslimatlarını salı ve cuma yapmaya karar vermiştik." },
+      { "role": "assistant", "text": "Anlaşıldı." },
+      { "role": "user", "text": "Yaz döneminden itibaren teslimatlar pazartesi, perşembe ve cumartesi olacak. Eski kuralı bununla değiştir." }
+    ],
+    "expected": [{ "decision": "bakery-delivery-summer", "replaces": "bakery-delivery-day" }]
+  },
+  {
+    "id": "tr-none",
+    "language": "tr",
+    "project": "weather-station",
+    "kind": "none",
+    "messages": [
+      { "role": "user", "text": "Rüzgar ölçerin yerini değiştirsek mi?" },
+      { "role": "assistant", "text": "Daha yüksek bir direk daha iyi okuma verebilir ama bakımı zorlaşır." },
+      { "role": "user", "text": "Henüz karar vermedim, bir süre bakalım." }
+    ],
+    "expected": []
+  },
+  {
+    "id": "ar-decision",
+    "language": "ar",
+    "project": "choir-site",
+    "kind": "decision",
+    "messages": [
+      { "role": "user", "text": "القرار: تُباع تذاكر الحفل عبر الموقع الإلكتروني فقط، ولا تُقبل عند الباب." },
+      { "role": "assistant", "text": "مفهوم. تذاكر الحفل تُباع عبر الموقع الإلكتروني فقط." },
+      { "role": "user", "text": "نعم، هذا نهائي." }
+    ],
+    "expected": [{ "decision": "choir-site-concert-tickets" }]
+  },
+  {
+    "id": "ar-change",
+    "language": "ar",
+    "project": "port-booking",
+    "kind": "change",
+    "messages": [
+      { "role": "user", "text": "سبق أن قررنا أن يكون تسجيل الوصول الساعة الثانية ظهرًا." },
+      { "role": "assistant", "text": "مفهوم." },
+      { "role": "user", "text": "من يونيو يصبح تسجيل الوصول الساعة الواحدة ظهرًا. استبدل القاعدة القديمة بهذه." }
+    ],
+    "expected": [{ "decision": "port-booking-check-in-summer", "replaces": "port-booking-check-in" }]
+  },
+  {
+    "id": "ar-none",
+    "language": "ar",
+    "project": "bakery",
+    "kind": "none",
+    "messages": [
+      { "role": "user", "text": "هل نضيف خبز الحبوب الكاملة إلى القائمة؟" },
+      { "role": "assistant", "text": "قد يجذب زبائن جددًا، لكنه يحتاج إلى وصفة وتكلفة أعلى." },
+      { "role": "user", "text": "لست متأكدًا بعد، سنناقشه لاحقًا." }
+    ],
+    "expected": []
+  },
+  {
+    "id": "ja-decision",
+    "language": "ja",
+    "project": "weather-station",
+    "kind": "decision",
+    "messages": [
+      { "role": "user", "text": "決定です。データのバックアップは毎晩2時に外付けドライブへ行います。" },
+      { "role": "assistant", "text": "承知しました。バックアップは毎晩2時に外付けドライブへ行います。" },
+      { "role": "user", "text": "はい、それで確定です。" }
+    ],
+    "expected": [{ "decision": "weather-station-backup-schedule" }]
+  },
+  {
+    "id": "ja-change",
+    "language": "ja",
+    "project": "choir-site",
+    "kind": "change",
+    "messages": [
+      { "role": "user", "text": "以前、お知らせは毎月1日に配信すると決めました。" },
+      { "role": "assistant", "text": "了解しました。" },
+      { "role": "user", "text": "今月から毎週月曜日に変更します。前の決まりは置き換えてください。" }
+    ],
+    "expected": [{ "decision": "choir-site-newsletter-weekly", "replaces": "choir-site-newsletter-monthly" }]
+  },
+  {
+    "id": "ja-none",
+    "language": "ja",
+    "project": "port-booking",
+    "kind": "none",
+    "messages": [
+      { "role": "user", "text": "カヤックのレンタルも予約に含めるべきでしょうか。" },
+      { "role": "assistant", "text": "需要はありそうですが、保険と安全の確認が必要です。" },
+      { "role": "user", "text": "まだ決めません。今度ゆっくり考えます。" }
+    ],
+    "expected": []
+  },
+  {
+    "id": "zh-decision",
+    "language": "zh",
+    "project": "bakery",
+    "kind": "decision",
+    "messages": [
+      { "role": "user", "text": "决定：生日蛋糕须提前两天预订，当天不再接单。" },
+      { "role": "assistant", "text": "记下了：生日蛋糕提前两天预订，当天不接单。" },
+      { "role": "user", "text": "对，就这样定下来。" }
+    ],
+    "expected": [{ "decision": "bakery-cake-preorder" }]
+  },
+  {
+    "id": "zh-change",
+    "language": "zh",
+    "project": "port-booking",
+    "kind": "change",
+    "messages": [
+      { "role": "user", "text": "之前我们决定宠物不允许入住。" },
+      { "role": "assistant", "text": "好的。" },
+      { "role": "user", "text": "从明年起允许带小型宠物入住。请用新规则替换旧规则。" }
+    ],
+    "expected": [{ "decision": "port-booking-pets-allowed", "replaces": "port-booking-pets" }]
+  },
+  {
+    "id": "zh-none",
+    "language": "zh",
+    "project": "weather-station",
+    "kind": "none",
+    "messages": [
+      { "role": "user", "text": "要不要把数据也同步到云端？" },
+      { "role": "assistant", "text": "云端能备份，但会产生费用，也要考虑隐私。" },
+      { "role": "user", "text": "我还没想好，先不定。" }
+    ],
+    "expected": []
+  }
+]

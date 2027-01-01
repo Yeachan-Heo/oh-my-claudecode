@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -280,5 +280,63 @@ describe('runPrWatchCycle', () => {
     expect(summaries.filter((summary) => summary.includes('first'))).toHaveLength(1);
     expect(summaries.filter((summary) => summary.includes('second'))).toHaveLength(1);
     expect(cursors).toEqual([stamp(-59), stamp(-59), stamp(-58), stamp(-58)]);
+  });
+
+  it('reads a PR whose clone directory was removed: gh runs in the state root, no HEAD is read, and the merge is saved', async () => {
+    const clone = realpathSync.native(mkdtempSync(join(tmpdir(), 'pr-watch-clone-')));
+    rmSync(clone, { recursive: true, force: true });
+    const key: PrKey = { ...GITHUB_12, number: 21 };
+    addWatch({ ...key, url: 'https://github.com/acme/app/pull/21', cwd: clone, nowMs: 2 }, root);
+    const gh = scriptedGh({ checks: '[]', comments: [], rate: RATE_OK, head: 'abc123', state: 'MERGED' });
+    const cwds: Array<string | undefined> = [];
+    // Like execFile, a cwd that does not exist fails the call.
+    const run: GhRunner = async (args, options) => {
+      cwds.push(options?.cwd);
+      if (options?.cwd !== undefined && !existsSync(options.cwd)) throw new Error(`spawn gh ENOENT: ${options.cwd}`);
+      return gh.run(args, options);
+    };
+    const heads: string[] = [];
+    const cycle = { ...context(run), headOf: async (dir: string) => { heads.push(dir); return undefined; } };
+
+    await runPrWatchCycle(cycle, createDaemonState());
+
+    expect(logged.filter((entry) => entry.event === 'poll_failed')).toEqual([]);
+    expect(heads).toEqual([]);
+    expect(new Set(cwds)).toEqual(new Set([root]));
+    expect(readRecord(key, root)?.lastState).toBe('MERGED');
+  });
+
+  it('reads a PR whose clone directory exists in that directory, with HEAD read from it', async () => {
+    const clone = realpathSync.native(mkdtempSync(join(tmpdir(), 'pr-watch-clone-')));
+    addWatch({ ...GITHUB_12, number: 22, url: 'https://github.com/acme/app/pull/22', cwd: clone, nowMs: 2 }, root);
+    const gh = scriptedGh({ checks: '[]', comments: [], rate: RATE_OK, head: 'abc123' });
+    const cwds: Array<string | undefined> = [];
+    const run: GhRunner = (args, options) => {
+      cwds.push(options?.cwd);
+      return gh.run(args, options);
+    };
+    const heads: string[] = [];
+    const cycle = { ...context(run), headOf: async (dir: string) => { heads.push(dir); return undefined; } };
+
+    await runPrWatchCycle(cycle, createDaemonState());
+
+    expect(heads).toEqual([clone]);
+    expect(cwds).toContain(clone);
+    rmSync(clone, { recursive: true, force: true });
+  });
+
+  it('still logs a real gh failure for a PR whose clone directory was removed', async () => {
+    const clone = realpathSync.native(mkdtempSync(join(tmpdir(), 'pr-watch-clone-')));
+    rmSync(clone, { recursive: true, force: true });
+    const url = 'https://github.com/acme/app/pull/23';
+    addWatch({ ...GITHUB_12, number: 23, url, cwd: clone, nowMs: 2 }, root);
+    const gh = scriptedGh({ checks: '[]', comments: [], rate: RATE_OK, head: 'abc123' });
+    const run: GhRunner = (args, options) => (args[0] === 'pr' && args[2] === url
+      ? Promise.resolve({ code: 1, stdout: '', stderr: 'boom' })
+      : gh.run(args, options));
+
+    await runPrWatchCycle(context(run), createDaemonState());
+
+    expect(logged).toContainEqual(expect.objectContaining({ event: 'poll_failed', pr: url }));
   });
 });

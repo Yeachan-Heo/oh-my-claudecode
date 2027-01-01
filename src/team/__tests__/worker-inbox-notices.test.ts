@@ -185,6 +185,7 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
   });
 
   it('reconciles legacy unmarked rebase notices against a finished rebase and delivers the legacy audit once', async () => {
+    writeTeamFile(TeamPaths.config(teamName), [{ name: workerName }]);
     createWorkerWorktree(false);
     await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
     await appendToInbox(teamName, workerName, conflictNotice, cwd);
@@ -322,7 +323,31 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     expect(await keptByEveryWriter()).toEqual([false, false, false]);
   });
 
+  it('keeps a legacy rebase notice when no team file can be read, because nothing then names the worktree', async () => {
+    createWorkerWorktree(false);
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+  });
+
+  it('uses the default worktree when a readable config lists no worktree for the worker', async () => {
+    writeTeamFile(TeamPaths.config(teamName), []);
+    const gitDir = createWorkerWorktree(true);
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+
+    rmSync(join(gitDir, 'rebase-merge'), { recursive: true });
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
+  });
+
+  it('reads the manifest when the config has no workers array and no state revision', async () => {
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    mkdirSync(dirname(configPath), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({ name: teamName }));
+    writeTeamFile(TeamPaths.manifest(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
+    createWorkerWorktree(true, elsewhere());
+    expect(await keptByEveryWriter()).toEqual([true, true, true]);
+  });
+
   it('keeps a legacy rebase notice during an apply-backend rebase and drops it once the rebasing marker is gone', async () => {
+    writeTeamFile(TeamPaths.config(teamName), [{ name: workerName }]);
     const applyDir = join(createWorkerWorktree(false), 'rebase-apply');
     mkdirSync(applyDir);
     writeFileSync(join(applyDir, 'rebasing'), '');
@@ -420,6 +445,7 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
   });
 
   it('follows a worktree whose .git is a directory: keeps the notice during a rebase and drops it afterwards', async () => {
+    writeTeamFile(TeamPaths.config(teamName), [{ name: workerName }]);
     const gitDir = join(getWorktreePath(cwd, teamName, workerName), '.git');
     mkdirSync(join(gitDir, 'rebase-merge'), { recursive: true });
     expect(await keptByEveryWriter()).toEqual([true, true, true]);

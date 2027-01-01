@@ -109,19 +109,22 @@ function attentionFor(
 
   // The recorded error wins over a failed provider state: it names the error and keeps the entry it had before.
   if (worker.providerFailure && open.length > 0) {
-    const { error, at } = worker.providerFailure;
+    const { error, at, resetsAt } = worker.providerFailure;
+    // Only a Codex limit record carries resetsAt: a time, or null when the reset time is unknown.
+    const reset = resetsAt === undefined ? '' : resetsAt === null ? '; reset time unknown' : `; resets at ${resetsAt}`;
     return {
       worker: worker.name,
       kind: 'provider_error',
-      reason: `the provider returned ${error}`,
+      reason: `the provider returned ${error}${reset}`,
       since: at,
       task_ids: open,
       key: `provider_error:${worker.name}:${error}`,
     };
   }
 
-  // Without a recorded error, a failed turn is reported with the same provider_error kind.
-  if (providerState?.state === 'failed' && open.length > 0) {
+  // Without a recorded error, a failed turn is reported with the same provider_error kind. A worker stopped by its input or a signal
+  // did not fail a turn.
+  if (providerState?.state === 'failed' && providerState.reason !== 'worker_stopped' && open.length > 0) {
     return {
       worker: worker.name,
       kind: 'provider_error',

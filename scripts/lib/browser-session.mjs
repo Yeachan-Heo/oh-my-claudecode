@@ -23,8 +23,10 @@ import {
 } from './browser-profiles.mjs';
 import { compareStartIdentity, recordedStartIdentity } from './state-lock.mjs';
 
-const START_TIMEOUT_MS = 20_000;
-const LOCK_TIMEOUT_MS = 30_000;
+// The first Chrome start on a cold machine can take over 20 s to open its DevTools endpoint.
+const START_TIMEOUT_MS = 60_000;
+// A start holds its locks until Chrome answers or was stopped, and another session waits for that.
+const LOCK_TIMEOUT_MS = START_TIMEOUT_MS + 30_000;
 const PROBE_TIMEOUT_MS = 2_000;
 const PROBE_ATTEMPTS = 3;
 const PROBE_RETRY_MS = 500;

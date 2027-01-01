@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance, teamWaitGuidance } from '../leader-nudge-guidance.js';
 import type { TeamSnapshotV2 } from '../runtime-v2.js';
+import type { TeamTask } from '../types.js';
 
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
 
@@ -17,12 +18,24 @@ function deadWorker(): SnapshotWorker {
   return { alive: false, providerLiveness: 'dead', status: { state: 'working' } } as unknown as SnapshotWorker;
 }
 
-function snapshotWith(workers: SnapshotWorker[]) {
+function snapshotWith(workers: SnapshotWorker[], items: TeamTask[] = []) {
   return {
     workers,
     nonReportingWorkers: [] as string[],
-    tasks: { total: 2, pending: 2, blocked: 0, in_progress: 0, completed: 0, failed: 0, items: [] },
+    tasks: { total: 2, pending: 2, blocked: 0, in_progress: 0, completed: 0, failed: 0, items },
   };
+}
+
+function taskWithFailures(id: string, status: TeamTask['status'], count: number): TeamTask {
+  const failures = Array.from({ length: count }, () => ({ at: '2026-03-06T00:00:00.000Z', worker: 'worker-1', reason: 'tests red', source: 'worker' }));
+  return {
+    id,
+    subject: `Task ${id}`,
+    description: '',
+    status,
+    created_at: '2026-03-06T00:00:00.000Z',
+    failure_record: { count, total: count, failures, retries: [] },
+  } as TeamTask;
 }
 
 describe('deriveTeamLeaderGuidance', () => {
@@ -150,6 +163,62 @@ describe('deriveTeamLeaderGuidance', () => {
   });
 });
 
+describe('deriveTeamLeaderGuidance with blocked tasks', () => {
+  const terminal = { pending: 0, blocked: 0, inProgress: 0, completed: 2, failed: 1 };
+
+  it('reuses the team instead of shutting it down when no task is open and one is blocked', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: terminal,
+      workers: { total: 2, alive: 2, idle: 2, nonReporting: 0 },
+      blockedAfterFailures: ['4'],
+    });
+
+    expect(guidance.nextAction).toBe('reuse-current-team');
+    expect(guidance.reason).toBe('task_blocked_after_failures:4');
+    expect(guidance.message).toBe(
+      'Task 4 reached the failure limit and is not handed out again. Read its reasons in omc team status, '
+      + 'then retry it with --override or drop it. Shut down only after that decision.',
+    );
+  });
+
+  it('names every blocked task when several reached the limit', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: terminal,
+      workers: { total: 2, alive: 2, idle: 2, nonReporting: 0 },
+      blockedAfterFailures: ['4', '5'],
+    });
+
+    expect(guidance.reason).toBe('task_blocked_after_failures:4,5');
+    expect(guidance.message).toContain('Tasks 4, 5 reached the failure limit and are not handed out again.');
+    expect(guidance.message).toContain('retry them with --override or drop them');
+  });
+
+  it('keeps the state guidance and adds the decision when other work is still open', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: { pending: 2, blocked: 0, inProgress: 0, completed: 0, failed: 0 },
+      workers: { total: 2, alive: 2, idle: 2, nonReporting: 0 },
+      blockedAfterFailures: ['4'],
+    });
+
+    expect(guidance.nextAction).toBe('reuse-current-team');
+    expect(guidance.reason).toContain('all_alive_workers_idle');
+    expect(guidance.message).toContain('Reuse the current team and reassign, unblock, or restart the pending work.');
+    expect(guidance.message).toContain('Task 4 reached the failure limit; decide on it with omc team status.');
+  });
+
+  it('keeps the shutdown guidance and nothing extra without a blocked task', () => {
+    const guidance = deriveTeamLeaderGuidance({
+      tasks: terminal,
+      workers: { total: 2, alive: 2, idle: 2, nonReporting: 0 },
+      blockedAfterFailures: [],
+    });
+
+    expect(guidance.nextAction).toBe('shutdown');
+    expect(guidance.reason).toContain('all_tasks_terminal');
+    expect(guidance.message).not.toContain('failure limit');
+  });
+});
+
 describe('teamWaitGuidance', () => {
   it('builds the running variant from the team name', () => {
     const text = teamWaitGuidance('fix-the-bug', true);
@@ -210,6 +279,42 @@ describe('buildTeamLeaderGuidanceInput', () => {
 
     expect(guidance.nextAction).toBe('wait-for-team');
     expect(guidance.reason).toContain('alive=1');
+  });
+
+  it('lists a failed task that reached the failure limit as blocked', () => {
+    const input = buildTeamLeaderGuidanceInput(snapshotWith(
+      [worker('idle', 'alive')],
+      [taskWithFailures('4', 'failed', 3), taskWithFailures('5', 'failed', 2)],
+    ));
+
+    expect(input.blockedAfterFailures).toEqual(['4']);
+  });
+
+  it('does not list a task that was reopened after its override', () => {
+    const input = buildTeamLeaderGuidanceInput(snapshotWith(
+      [worker('idle', 'alive')],
+      [taskWithFailures('4', 'pending', 3)],
+    ));
+
+    expect(input.blockedAfterFailures).toEqual([]);
+  });
+
+  it('blocks nothing when the failure limit is 0', () => {
+    const input = buildTeamLeaderGuidanceInput(
+      snapshotWith([worker('idle', 'alive')], [taskWithFailures('4', 'failed', 3)]),
+      0,
+    );
+
+    expect(input.blockedAfterFailures).toEqual([]);
+  });
+
+  it('uses the given failure limit', () => {
+    const input = buildTeamLeaderGuidanceInput(
+      snapshotWith([worker('idle', 'alive')], [taskWithFailures('4', 'failed', 2)]),
+      2,
+    );
+
+    expect(input.blockedAfterFailures).toEqual(['4']);
   });
 
   it('builds the same input with and without the switch when no provider is dead', () => {

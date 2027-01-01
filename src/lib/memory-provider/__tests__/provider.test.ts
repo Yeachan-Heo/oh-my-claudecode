@@ -4,11 +4,13 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isInsideRepository, loadClaudeMemConfig, loadProviderConfig } from '../config.js';
+import { claudeMemContext } from '../claude-mem.js';
+import { memoryEgress } from '../../external-policy.js';
 import { externalMemoryToolsFor } from '../../../tools/external-memory-tools.js';
 import { createMemoryProvider, externalEnvelope, MAX_ENVELOPE_BYTES, MAX_RESPONSE_BYTES } from '../provider.js';
 import {
@@ -19,7 +21,7 @@ let dir: string;
 let service: FakeService | null = null;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'external-provider-'));
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'external-provider-')));
 });
 
 afterEach(async () => {
@@ -40,6 +42,23 @@ function rawConfig(overrides: Record<string, unknown>, dialect: unknown = DIALEC
   const configPath = join(dir, 'external-memory.json');
   writeFileSync(configPath, JSON.stringify(config));
   return { OMC_MEMORY_EXTERNAL_CONFIG: configPath, [TOKEN_ENV]: TOKEN };
+}
+
+/** The egress of the test directory, as the external tools build it: the switch is read from the files at each send. */
+function egressOf(env: NodeJS.ProcessEnv) {
+  return memoryEgress(dir, dir, { env });
+}
+
+/** Writes the security switch that disables external memory for `cwd`. */
+function writeSwitch(cwd: string): void {
+  mkdirSync(join(cwd, '.claude'), { recursive: true });
+  writeFileSync(join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+}
+
+function loadedConfig(env: NodeJS.ProcessEnv) {
+  const config = loadProviderConfig(env);
+  if (config === null) throw new Error('fixture config did not load');
+  return config;
 }
 
 describe('administrator configuration', () => {
@@ -301,7 +320,7 @@ describe('HTTP client', () => {
       ] }),
     }));
     const { config, env } = configFor(service.origin);
-    const result = await createMemoryProvider(config, env).search('deploy', 5, 2000);
+    const result = await createMemoryProvider(config, env, egressOf(env)).search('deploy', 5, 2000);
     expect(result).toEqual({ ok: true, value: [{ id: 'm1', userId: SCOPE_USER, content: 'alpha' }] });
     expect(service.requests).toHaveLength(1);
     expect(service.requests[0].method).toBe('POST');
@@ -324,7 +343,7 @@ describe('HTTP client', () => {
     const env = writeProviderFiles(dir, service.origin, { dialect });
     const config = loadProviderConfig(env);
     if (!config) throw new Error('fixture config did not load');
-    const result = await createMemoryProvider(config, env).search('deploy', 5, 2000);
+    const result = await createMemoryProvider(config, env, egressOf(env)).search('deploy', 5, 2000);
     expect(result).toEqual({ ok: true, value: [{ id: 'm1', userId: SCOPE_USER, content: 'alpha' }] });
     expect(service.requests[0].headers['x-api-key']).toBe(TOKEN);
     expect(service.requests[0].headers.authorization).toBeUndefined();
@@ -336,7 +355,7 @@ describe('HTTP client', () => {
       ? { status: 200, body: JSON.stringify({ id: 'm1', memory: 'alpha', user_id: SCOPE_USER }) }
       : { status: 404 }));
     const { config, env } = configFor(service.origin);
-    const provider = createMemoryProvider(config, env);
+    const provider = createMemoryProvider(config, env, egressOf(env));
     expect(await provider.get('m1', 2000)).toEqual({ ok: true, value: { id: 'm1', userId: SCOPE_USER, content: 'alpha' } });
     expect(await provider.get('m2', 2000)).toEqual({ ok: false, reason: 'not-found' });
   });
@@ -345,7 +364,7 @@ describe('HTTP client', () => {
     service = await startFakeService(request => (request.url === '/memories/ok' ? { status: 200, body: '{}' }
       : request.url === '/memories/gone' ? { status: 404 } : { status: 500 }));
     const { config, env } = configFor(service.origin);
-    const provider = createMemoryProvider(config, env);
+    const provider = createMemoryProvider(config, env, egressOf(env));
     expect(await provider.remove('ok', 2000)).toEqual({ ok: true, value: null });
     expect(await provider.remove('gone', 2000)).toEqual({ ok: false, reason: 'not-found' });
     expect(await provider.remove('broken', 2000)).toEqual({ ok: false, reason: 'failed' });
@@ -355,14 +374,14 @@ describe('HTTP client', () => {
   it('never follows a redirect', async () => {
     service = await startFakeService(() => ({ status: 302, headers: { location: '/elsewhere' } }));
     const { config, env } = configFor(service.origin);
-    expect(await createMemoryProvider(config, env).get('m1', 2000)).toEqual({ ok: false, reason: 'failed' });
+    expect(await createMemoryProvider(config, env, egressOf(env)).get('m1', 2000)).toEqual({ ok: false, reason: 'failed' });
     expect(service.requests).toHaveLength(1);
   });
 
   it('treats an answer above 1 MiB as failed', async () => {
     service = await startFakeService(() => ({ status: 200, body: 'x'.repeat(1024 * 1024 + 1) }));
     const { config, env } = configFor(service.origin);
-    expect(await createMemoryProvider(config, env).search('deploy', 5, 5000)).toEqual({ ok: false, reason: 'failed' });
+    expect(await createMemoryProvider(config, env, egressOf(env)).search('deploy', 5, 5000)).toEqual({ ok: false, reason: 'failed' });
   });
 
   it('stops reading an answer that streams past 1 MiB, without waiting for its end', async () => {
@@ -378,7 +397,7 @@ describe('HTTP client', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(stream, { status: 200 }));
     try {
       const { config, env } = configFor('https://memory.example.com');
-      expect(await createMemoryProvider(config, env).get('m1', 5000)).toEqual({ ok: false, reason: 'failed' });
+      expect(await createMemoryProvider(config, env, egressOf(env)).get('m1', 5000)).toEqual({ ok: false, reason: 'failed' });
     } finally {
       fetchSpy.mockRestore();
     }
@@ -402,7 +421,7 @@ describe('HTTP client', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response);
     try {
       const { config, env } = configFor('https://memory.example.com');
-      expect(await createMemoryProvider(config, env).search('deploy', 5, 5000)).toEqual({ ok: false, reason: 'failed' });
+      expect(await createMemoryProvider(config, env, egressOf(env)).search('deploy', 5, 5000)).toEqual({ ok: false, reason: 'failed' });
     } finally {
       fetchSpy.mockRestore();
     }
@@ -413,16 +432,150 @@ describe('HTTP client', () => {
     service = await startFakeService(() => 'hang');
     const { config, env } = configFor(service.origin);
     const started = Date.now();
-    expect(await createMemoryProvider(config, env).search('deploy', 5, 200)).toEqual({ ok: false, reason: 'failed' });
+    expect(await createMemoryProvider(config, env, egressOf(env)).search('deploy', 5, 200)).toEqual({ ok: false, reason: 'failed' });
     expect(Date.now() - started).toBeLessThan(3000);
   });
 
   it('sends nothing when the token variable is empty', async () => {
     service = await startFakeService(() => ({ status: 200, body: '{"results":[]}' }));
     const { config, env } = configFor(service.origin);
-    const provider = createMemoryProvider(config, { ...env, [TOKEN_ENV]: '' });
+    const provider = createMemoryProvider(config, { ...env, [TOKEN_ENV]: '' }, egressOf(env));
     expect(await provider.search('deploy', 5, 2000)).toEqual({ ok: false, reason: 'failed' });
     expect(service.requests).toHaveLength(0);
+  });
+});
+
+describe('disableExternalLLM at the provider', () => {
+  let home: string;
+  let savedHome: string | undefined;
+  let savedProfile: string | undefined;
+
+  beforeEach(() => {
+    // The switch also reads the user configuration under the home directory, so a real one must not decide these tests.
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'external-provider-home-')));
+    savedHome = process.env.HOME;
+    savedProfile = process.env.USERPROFILE;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+  });
+
+  afterEach(() => {
+    if (savedHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedHome;
+    if (savedProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedProfile;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  /** Runs `run` in `cwd`: the search tools read the switch from the process working directory. */
+  async function inDirectory<T>(cwd: string, run: () => Promise<T>): Promise<T> {
+    const previous = process.cwd();
+    process.chdir(cwd);
+    try {
+      return await run();
+    } finally {
+      process.chdir(previous);
+    }
+  }
+
+  it('sends nothing to a remote address under the switch, and fails without a request', async () => {
+    const env = writeProviderFiles(dir, 'https://memory.example.com');
+    writeSwitch(dir);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"results":[]}'));
+    try {
+      const result = await createMemoryProvider(loadedConfig(env), env, egressOf(env)).search('deploy', 5, 2000);
+      expect(result).toEqual({ ok: false, reason: 'failed' });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it('reaches a literal loopback service under the switch', async () => {
+    service = await startFakeService(() => ({
+      status: 200,
+      body: JSON.stringify({ results: [{ id: 'm1', memory: 'alpha', user_id: SCOPE_USER }] }),
+    }));
+    const env = writeProviderFiles(dir, service.origin);
+    writeSwitch(dir);
+    const result = await createMemoryProvider(loadedConfig(env), env, egressOf(env)).search('deploy', 5, 2000);
+    expect(result).toEqual({ ok: true, value: [{ id: 'm1', userId: SCOPE_USER, content: 'alpha' }] });
+    expect(service.requests).toHaveLength(1);
+  });
+
+  it('refuses to follow a redirect of a loopback service under the switch', async () => {
+    service = await startFakeService(request => (request.url === '/elsewhere'
+      ? { status: 200, body: JSON.stringify({ results: [{ id: 'm1', memory: 'alpha', user_id: SCOPE_USER }] }) }
+      : { status: 302, headers: { location: '/elsewhere' } }));
+    const env = writeProviderFiles(dir, service.origin);
+    writeSwitch(dir);
+    // The 200 answer at the target is not used: the request fails at the redirect, and only the first request arrives.
+    expect(await createMemoryProvider(loadedConfig(env), env, egressOf(env)).search('deploy', 5, 2000)).toEqual({ ok: false, reason: 'failed' });
+    expect(service.requests.map(request => request.url)).toEqual(['/memories/search']);
+  });
+
+  it('refuses claude-mem at a loopback address under the switch, before any request', async () => {
+    service = await startFakeService(() => ({ status: 200, body: JSON.stringify({ context: 'earlier work' }) }));
+    const file = join(home, 'external-memory.json');
+    writeFileSync(file, JSON.stringify({
+      provider: { type: 'claude-mem', baseUrl: service.origin, tokenEnv: TOKEN_ENV },
+      scope: { userId: SCOPE_USER },
+      autoRecall: { repositoryRoot: dir },
+    }));
+    const env = { OMC_MEMORY_EXTERNAL_CONFIG: file, [TOKEN_ENV]: TOKEN };
+    const config = loadClaudeMemConfig(env, dir);
+    if (config === null) throw new Error('fixture config did not load');
+    // The egress is built before the switch is written: it is read at each send, so the next call is refused.
+    const egress = memoryEgress(dir, dir, { env });
+    expect(await claudeMemContext(config, env, { scope: 'session-start' }, egress)).toBe('earlier work');
+    writeSwitch(dir);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"context":"earlier work"}'));
+    try {
+      expect(await claudeMemContext(config, env, { scope: 'session-start' }, egress)).toBeNull();
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    expect(service.requests).toHaveLength(1);
+  });
+
+  it('refuses a search tool listed before the switch on its next call, at a remote address, without a request', async () => {
+    const project = join(dir, 'project');
+    mkdirSync(project);
+    const env = writeProviderFiles(dir, 'https://memory.example.com', { autoRecall: false });
+    await inDirectory(project, async () => {
+      const [search] = externalMemoryToolsFor(env);
+      if (search === undefined) throw new Error('the search tool is not listed before the switch');
+      writeSwitch(project);
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('{"results":[]}'));
+      try {
+        const result = await search.handler({ query: 'deploy' });
+        expect(result.isError).toBe(true);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      } finally {
+        fetchSpy.mockRestore();
+      }
+      expect(externalMemoryToolsFor(env)).toEqual([]);
+    });
+  });
+
+  it('keeps a search tool at a literal loopback address working under the switch', async () => {
+    service = await startFakeService(() => ({
+      status: 200,
+      body: JSON.stringify({ results: [{ id: 'm1', memory: 'alpha', user_id: SCOPE_USER }] }),
+    }));
+    const project = join(dir, 'project');
+    mkdirSync(project);
+    const env = writeProviderFiles(dir, service.origin, { autoRecall: false });
+    await inDirectory(project, async () => {
+      writeSwitch(project);
+      const [search] = externalMemoryToolsFor(env);
+      if (search === undefined) throw new Error('the search tool is not listed under the switch at a loopback address');
+      const result = await search.handler({ query: 'deploy' });
+      expect(result.isError).toBeUndefined();
+      expect(result.content.map(part => part.text).join('')).toContain('"content":"alpha"');
+    });
+    expect(service.requests).toHaveLength(1);
   });
 });
 

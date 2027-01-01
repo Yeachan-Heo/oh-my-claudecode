@@ -55,6 +55,7 @@ import { renderSessionSummary } from "./elements/session-summary.js";
 import { renderLastTool } from "./elements/last-tool.js";
 import { renderJev } from "./elements/jev.js";
 import { renderAttention } from "./elements/attention.js";
+import { renderCheckQueue } from "./elements/check-queue.js";
 
 /**
  * ANSI escape sequence regex (matches the sequences stripped by stringWidth).
@@ -575,6 +576,11 @@ export async function render(
     if (bg) rendered.set("background", bg);
   }
 
+  if (enabledElements.checkQueue) {
+    const queue = renderCheckQueue(context.checkQueue ?? null, hudLabels);
+    if (queue) rendered.set("checkQueue", queue);
+  }
+
   const showCounts = enabledElements.showCallCounts ?? true;
   if (showCounts) {
     const counts = renderCallCounts(
@@ -649,6 +655,7 @@ export async function render(
       claudeCodeUpdateAvailable: context.claudeCodeUpdateAvailable ?? null,
       omcUnbuiltVersion: context.omcUnbuiltVersion ?? null,
       omcVersion: context.omcVersion ?? null,
+      agentCliUpdates: context.agentCliUpdates ?? null,
     });
     if (updateHints.length > 0) renderedDetail.set("updateHint", updateHints);
   }

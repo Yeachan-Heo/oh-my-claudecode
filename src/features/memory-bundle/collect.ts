@@ -9,11 +9,14 @@ import { createHash } from 'node:crypto';
 import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
 import { readAllPages } from '../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../hooks/wiki/types.js';
-import { getOmcRoot, getWorktreeNotepadPath, OmcPaths } from '../../lib/worktree-paths.js';
+import { getNotepadPath } from '../../hooks/notepad/index.js';
+import { resolveMemoryLocation } from '../../lib/memory-location.js';
+import { getOmcRoot, OmcPaths } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
   eventsDbPath,
@@ -22,6 +25,7 @@ import {
   openEvents,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
 import { type BundleElement, elementsOf, isConceptPath, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
@@ -259,8 +263,33 @@ function skillElements(projectRoot: string, skipped: string[], unreadable: strin
   return elements;
 }
 
+/**
+ * The root that holds the project memory of `projectRoot`. Under OMC_MEMORY=1 it is the root of resolveSessionMemoryRoot, so a linked
+ * worktree reads and writes the project memory of its main worktree; otherwise it is `projectRoot` itself. Throws
+ * `Memory location refused: ...` when the memory location is refused, before anything is read or written.
+ */
+export function projectMemoryRootOf(projectRoot: string): string {
+  if (!memorySwitch('memory', process.env)) return projectRoot;
+  const session = resolveSessionMemoryRoot(projectRoot);
+  if (!session.ok) throw new Error(`Memory location refused: ${session.reason}`);
+  return session.root;
+}
+
+/**
+ * The .omc that holds the snapshots, the import journals and the sync state of `projectRoot`. Under OMC_MEMORY=1 it is the .omc of its memory
+ * location (resolveMemoryLocation), so a linked worktree keeps them in its main worktree and they outlive `git worktree remove`; otherwise
+ * getOmcRoot. Throws `Memory location refused: ...` as projectMemoryRootOf does. The events database does not use it: it stays in getOmcRoot.
+ */
+export function memoryOmcRootOf(projectRoot: string): string {
+  if (!memorySwitch('memory', process.env)) return getOmcRoot(projectRoot);
+  const location = resolveMemoryLocation(projectRoot, process.env);
+  if (!location.ok) throw new Error(`Memory location refused: ${location.reason}`);
+  return location.omcRoot;
+}
+
+/** The notepad, or none when it does not exist. A refused memory location throws with its reason, from getNotepadPath. */
 function notepadElement(projectRoot: string, unreadable: string[] | undefined): BundleElement | null {
-  const path = getWorktreeNotepadPath(projectRoot);
+  const path = getNotepadPath(projectRoot);
   if (!existsSync(path)) return null;
   const body = readTextOf(path, 'notepad', unreadable);
   return body === undefined ? null : { kind: 'notepad', id: 'notepad', updated: fileTime(path), body, meta: {} };
@@ -317,14 +346,15 @@ export function maskElement(element: BundleElement): BundleElement {
 
 /** Every element of the memory set of `projectRoot`. Order: notes, directives, wiki, skills, notepad, observations. */
 export async function collectElements(projectRoot: string, options: CollectOptions = {}): Promise<BundleElement[]> {
-  const memory = await loadProjectMemory(projectRoot);
+  const memory = await loadProjectMemory(projectMemoryRootOf(projectRoot));
   const pages = await readAllPages(projectRoot);
+  const skipped = options.skipped ?? [];
   const notepad = notepadElement(projectRoot, options.unreadable);
   const elements: BundleElement[] = [
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),
     ...pages.map(wikiElement),
-    ...skillElements(projectRoot, options.skipped ?? [], options.unreadable),
+    ...skillElements(projectRoot, skipped, options.unreadable),
     ...(notepad ? [notepad] : []),
     ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
   ];

@@ -190,3 +190,43 @@ describe('feedProjectMemory (environment.md)', () => {
     expect(second!.frontmatter.created).toBe(first!.frontmatter.created);
   });
 });
+
+describe('Wiki session start notice for pages in the shared home', () => {
+  let home: string;
+  let project: string;
+  let originalHome: string | undefined;
+  let originalUserProfile: string | undefined;
+  let originalMemory: string | undefined;
+
+  beforeEach(async () => {
+    originalHome = process.env.HOME;
+    originalUserProfile = process.env.USERPROFILE;
+    originalMemory = process.env.OMC_MEMORY;
+    home = fs.realpathSync(await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-legacy-home-')));
+    project = fs.realpathSync(await fsp.mkdtemp(path.join(os.tmpdir(), 'wiki-legacy-project-')));
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.OMC_MEMORY = '1';
+    clearWorktreeCache();
+    fs.mkdirSync(path.join(home, '.omc', 'wiki'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.omc', 'wiki', 'deploy.md'), '---\ntitle: Deploy\n---\n\nDeploy notes.\n');
+  });
+
+  afterEach(async () => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
+    if (originalMemory === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = originalMemory;
+    clearWorktreeCache();
+    await fsp.rm(home, { recursive: true, force: true });
+    await fsp.rm(project, { recursive: true, force: true });
+  });
+
+  it('shows the pages of the shared home once for a project, and nothing after that', () => {
+    const first = onSessionStart({ cwd: project }).additionalContext;
+    expect(first).toContain(path.join(home, '.omc', 'wiki'));
+    expect(onSessionStart({ cwd: project }).additionalContext).toBeUndefined();
+  });
+});

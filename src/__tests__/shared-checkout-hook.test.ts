@@ -342,14 +342,23 @@ describe('the switch', () => {
   );
 
   it(
-    'with OMC_GIT_GUARDRAILS=0 and the switch unset, run.cjs exits before the guard: no refusal, no session list',
+    'with OMC_GIT_GUARDRAILS=0 and the switch unset, run.cjs exits before the guard starts: no refusal, no session list, no hook row',
     () => {
       const s = sandbox();
       listSessions(s, [row(OTHER, s.repo)]);
-      const outcome = runThroughRunCjs(s, 'git switch other', { OMC_GIT_GUARDRAILS: '0', OMC_SHARED_CHECKOUT_GUARD: undefined });
+      // With OMC_HOOK_TIMING=1 run.cjs appends a row only when it starts the worker of a hook, so the row tells the two paths apart:
+      // the pre-check exit (no row), and the guard that starts and then does nothing (a row).
+      const timing = join(s.root, 'timing');
+      const rowFile = join(timing, 'hook-timing.jsonl');
+      const env: Env = { OMC_GIT_GUARDRAILS: '0', OMC_SHARED_CHECKOUT_GUARD: undefined, OMC_HOOK_TIMING: '1', OMC_JEV_LOG_DIR: timing };
+      const outcome = runThroughRunCjs(s, 'git switch other', env);
       expect(outcome.status).toBe(0);
       expect(outcome.stderr).toBe('');
       expect(claudeCalls(s)).toEqual([]);
+      expect(existsSync(rowFile)).toBe(false);
+      const started = runThroughRunCjs(s, 'git switch other', { ...env, OMC_SHARED_CHECKOUT_GUARD: '1' });
+      expect(started.status).toBe(2);
+      expect(readFileSync(rowFile, 'utf8')).toContain('git-guardrails.mjs');
     },
     SLOW_MS,
   );
@@ -377,7 +386,7 @@ describe('the switch', () => {
       const wt = join(s.root, 'wt');
       git(s.repo, 'worktree', 'add', '-b', 'wtb', wt);
       writeFileSync(s.agentsFile, JSON.stringify([row(OTHER, s.repo), row(OTHER_TWO, wt, 'web-fix', OTHER_TWO_PID)]));
-      fakeClaude(s, `echo "$@" >> "${s.claudeLog}"\nsleep 2.5\ncat "${s.agentsFile}"\nexit 0`);
+      fakeClaude(s, `echo "$@" >> "${s.claudeLog}"\nsleep 1\ncat "${s.agentsFile}"\nexit 0`);
       const outcome = runGuard(s, { command: `git switch other && git -C ${wt} switch -c fresh` });
       expect(outcome.status).toBe(2);
       expect(claudeCalls(s)).toHaveLength(1);

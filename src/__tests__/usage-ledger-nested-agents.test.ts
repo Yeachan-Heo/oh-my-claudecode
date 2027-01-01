@@ -1,9 +1,9 @@
 // Subagent transcripts at any depth under a session's subagents folder: the usage ledger and the spend admission count each
 // one once, and a symbolic link is neither followed nor counted.
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error spend-admission.mjs is a plain .mjs module without a declaration file
 import { subagentLaunchStop } from '../../scripts/lib/spend-admission.mjs';
 import { readUsageRows, scanSessionUsage, sessionKey } from '../../scripts/lib/usage-ledger.mjs';
@@ -14,7 +14,7 @@ afterAll(() => {
 });
 
 function tempRoot(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-nested-agents-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-nested-agents-')));
   dirs.push(dir);
   return dir;
 }
@@ -77,6 +77,26 @@ describe('usage ledger: subagent transcripts at any depth', () => {
     const stop = (bound: number) => subagentLaunchStop({ stateRoot: root, sessionId: 'sess', transcriptPath: transcript, agentId: 'n1', bound });
     expect(stop(41)).toBeNull();
     expect(stop(40)?.code).toBe('spend_launch_bound_exceeded');
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('skips an unreadable nested subfolder, names it on stderr, and still counts its siblings', () => {
+    const { root, transcript, key } = sessionWith({ 'workflows/w1/agent-n1.jsonl': 40, 'locked/agent-n2.jsonl': 7 });
+    const locked = join(root, 'sess', 'subagents', 'locked');
+    const written: string[] = [];
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+      written.push(String(chunk));
+      return true;
+    });
+    chmodSync(locked, 0);
+    try {
+      expect(scanSessionUsage({ stateRoot: root, key, transcriptPath: transcript })).not.toBeNull();
+    } finally {
+      chmodSync(locked, 0o755);
+      spy.mockRestore();
+    }
+    expect(rowsOf(root, key, 'agent-n1')).toHaveLength(1);
+    expect(rowsOf(root, key, 'agent-n2')).toHaveLength(0);
+    expect(written.join('')).toContain('[SPEND] subagent folder locked');
   });
 
   it.skipIf(process.platform === 'win32')('does not follow or count a symbolic link to a subagent transcript', () => {

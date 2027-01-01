@@ -2,8 +2,8 @@
 // The one starter for command files on Windows. npm writes a .cmd shim beside every package bin, and gems and other installers
 // write .cmd or .bat files. spawn cannot start those without a shell, so commandInvocation picks how each one runs: a shim that
 // names a package bin script runs through node (a JavaScript file, or a file without an extension whose first line is a node
-// shebang, as oxfmt and biome ship), a shim that names a native .exe other than node.exe runs that .exe as it is (a package bin
-// written as an .exe, as the claude package ships), and any other .cmd or .bat runs through cmd.exe with every argument quoted.
+// shebang, as oxfmt and biome ship), a shim whose line passes only %* to a native .exe other than node.exe runs that .exe as it is
+// (a package bin written as an .exe, as the claude package ships), and any other .cmd or .bat runs through cmd.exe with every argument quoted.
 // A program of any other kind runs as it is.
 import { Buffer } from 'node:buffer';
 import { closeSync, existsSync, readSync } from 'node:fs';
@@ -18,6 +18,8 @@ const NODE_SHEBANG = /^#!\s*(?:\S*\/)?(?:env\s+(?:-S\s+)?)?node\s*$/;
 // npm's shim names its script relative to its own directory: "%~dp0\..\prettier\bin\prettier.cjs" or "%dp0%\node_modules\...".
 const SHIM_TARGET = /"%(?:~dp0|dp0%)\\([^"]+)"/gi;
 const EXECUTABLE_FILE = /\.exe$/i;
+// What may follow the .exe on its shim line: only %*. Fixed arguments before it would be lost when the .exe runs directly, so such a line keeps cmd.exe.
+const ARGUMENTS_ONLY = /^\s*%\*\s*$/;
 // npm's shim runs node.exe beside it before the bin, so that target is not the bin of the package.
 const NODE_EXE = /(^|[\\/])node\.exe$/i;
 // cmd.exe reads these even inside double quotes: a percent sign expands a variable, a bang does when delayed expansion is on
@@ -98,7 +100,7 @@ export function binScriptOf(shim) {
   return null;
 }
 
-// The native .exe a .cmd shim starts, other than node.exe: the first existing one it names, or null when it names none.
+// The native .exe a .cmd shim starts, other than node.exe: the first existing one its line names with only %* after it, or null when none.
 function binExecutableOf(shim) {
   let text;
   try {
@@ -106,9 +108,12 @@ function binExecutableOf(shim) {
   } catch {
     return null;
   }
-  for (const match of text.matchAll(SHIM_TARGET)) {
-    const file = resolve(dirname(shim), ...match[1].split('\\'));
-    if (EXECUTABLE_FILE.test(file) && !NODE_EXE.test(file) && existsSync(file)) return file;
+  for (const line of text.split(/\r?\n/)) {
+    for (const match of line.matchAll(SHIM_TARGET)) {
+      const file = resolve(dirname(shim), ...match[1].split('\\'));
+      const rest = line.slice(match.index + match[0].length);
+      if (EXECUTABLE_FILE.test(file) && !NODE_EXE.test(file) && ARGUMENTS_ONLY.test(rest) && existsSync(file)) return file;
+    }
   }
   return null;
 }
@@ -123,7 +128,7 @@ function quoteForCmd(arg) {
 
 /**
  * How spawn starts a program with its arguments on this platform: `{ file, args, windowsVerbatimArguments }`, to pass to spawn as
- * they are. A shim that names a native .exe starts that .exe with the arguments unchanged. Throws, before anything starts, when a
+ * they are. A shim whose line passes only %* to a native .exe starts that .exe with the arguments unchanged. Throws, before anything starts, when a
  * .cmd or .bat path or argument holds a character cmd.exe would read, which only the cmd.exe route reads.
  */
 export function commandInvocation(program, args, { platform = process.platform, comspec = process.env.ComSpec || 'cmd.exe' } = {}) {

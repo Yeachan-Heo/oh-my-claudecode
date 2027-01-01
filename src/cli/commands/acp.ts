@@ -14,7 +14,7 @@ import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
 import { loginReport } from '../../acp/credentials.js';
-import { isPidAlive, listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
+import { isPidAlive, listSessions, resolveSessionTarget, saveSessionIn, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 
 /** Exit code of a turn that was cancelled (SIGINT convention). */
@@ -169,8 +169,9 @@ export function acpCommand(): Command {
     .action(async (target: string | undefined, options: { cwd: string }) => {
       assertAcpEnabled();
       const record = resolveSessionTarget(options.cwd, target);
-      // Closed first: the turn that ends after the cancel keeps the record closed.
-      saveSession(touch({ ...record, status: 'closed' }));
+      // Closed first: the turn that ends after the cancel keeps the record closed. It is saved in this project's directory, the one it was found in.
+      const cwd = resolve(options.cwd);
+      saveSessionIn(cwd, touch({ ...record, cwd, status: 'closed' }));
       if (record.status === 'running' && record.mode === 'session') {
         try {
           await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id);
@@ -191,9 +192,9 @@ export function acpCommand(): Command {
     .command('doctor [alias]')
     .description('Show the adapter command of each agent alias, its --version, and which session a target resolves to')
     .option('--cwd <dir>', 'Project directory', process.cwd())
-    .option('--reap', 'Only stop the adapters of orphaned records (owner gone, not updated for 15 minutes)')
+    .option('--reap', 'Only stop the adapters of orphaned records (owner gone, not updated for 15 minutes); works without OMC_ACP')
     .action(async (alias: string | undefined, options: { cwd: string; reap?: boolean }) => {
-      assertAcpEnabled();
+      // Reaping only stops the adapters of records already saved and starts nothing, so it runs without the switch.
       if (options.reap) {
         const { reaped, unstopped } = await reapOrphans(options.cwd);
         console.log(`reaped: ${reaped.length > 0 ? reaped.join(', ') : 'none'}`);
@@ -202,6 +203,7 @@ export function acpCommand(): Command {
         }
         return;
       }
+      assertAcpEnabled();
       const config = loadAcpConfig(options.cwd);
       // Without a name, doctor probes the defaults and the user config only: a project alias runs only when it is named.
       const aliases = alias === undefined ? Object.keys(config.agents).filter((name) => !config.projectAliases.includes(name)) : [alias];

@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync as createTempDir, readFileSync, readdirSync, realpathSync, writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getProcessStartIdentity, isProcessAlive } from '../../platform/process-utils.js';
 import { hostBootNow } from '../host-boot.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import type { PaneTreeTermination } from '../tmux-session.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
+import { tmuxExecAsync } from '../../cli/tmux-utils.js';
+import { resolveValidatedBinaryPath } from '../model-contract.js';
 
 const paneMocks = vi.hoisted(() => {
   const state: {
@@ -36,14 +40,14 @@ const paneMocks = vi.hoisted(() => {
     state.serverIdentity = identity;
   },
   capturePaneProcessTree: vi.fn(async (_identity: unknown, _paneId: string): Promise<unknown> => null),
-  terminatePaneProcessTree: vi.fn(async (_tree: unknown): Promise<void> => undefined),
+  terminatePaneProcessTree: vi.fn(async (_tree: unknown): Promise<PaneTreeTermination> => ({ outcome: 'exited', survivors: [] })),
   splitTeamWorkerPaneWithEvidence: vi.fn(async () => ({ commandSucceeded: true, provider: 'tmux' as const,
     splitTarget: '%0', direction: 'right' as const, rawOutput: '%2\n', stderr: '', paneId: '%2' as string | null,
     ...(state.serverIdentity ? { tmuxServerIdentity: state.serverIdentity } : {}) })),
   spawnWorkerInPane: vi.fn(async (_sessionName: string, _paneId: string, _config: unknown) => { throw new Error('spawn failed --api-key SUPERSECRET after pane creation'); }),
   spawnOwnedWorkerInPane: vi.fn(),
   killTeamPane: vi.fn(async (_paneId: string) => { throw new Error('pane still alive'); }),
-  killOwnedWorkerPane: vi.fn(),
+  killOwnedWorkerPane: vi.fn(async (_ownership: { paneId: string }): Promise<PaneTreeTermination | null> => null),
   applyMainVerticalLayout: vi.fn(async () => undefined),
   workerPaneBelongsToProviderTarget: vi.fn(async () => true),
   adoptWorkerPaneOwnership: vi.fn(async (input: { provider: 'tmux' | 'cmux'; providerTarget: string; paneId: string }) => ({
@@ -71,7 +75,7 @@ vi.mock('../../cli/tmux-utils.js', async importOriginal => ({
     stderr: '',
   })),
   tmuxCmdAsync: vi.fn(async (args: string[]) => ({
-    stdout: args.includes('#{pid}') ? `${process.pid}\n` : '',
+    stdout: args.includes('#{pid}') ? `${process.pid}\n` : args.includes('#{pane_in_mode}') ? '0\n' : '',
     stderr: '',
   })),
 }));
@@ -93,6 +97,7 @@ paneMocks.spawnOwnedWorkerInPane.mockImplementation(async (sessionName: string, 
 });
 paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
   await paneMocks.killTeamPane(ownership.paneId);
+  return null;
 });
 
 import { canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest as persistRecoveryRequest } from '../recovery-request-store.js';
@@ -104,6 +109,7 @@ import {
   withTeamInstanceLifecycleLock,
 } from '../team-instance.js';
 import { absPath, TeamPaths } from '../state-paths.js';
+import { teamCreateTask } from '../team-ops.js';
 import {
   awaitWorkerLaunchAcknowledgement,
   awaitWorkerLaunchProviderStarted,
@@ -544,10 +550,12 @@ describe('recovery pane rollback evidence', () => {
     paneMocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
       events.push(`terminate:${providerState()}${captured === detached ? '' : ':other'}`);
       if (paneDiesWithProvider) paneMocks.setPaneLiveness('%2', 'dead');
+      return { outcome: 'exited', survivors: [] };
     });
     paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       events.push('kill-pane');
       paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+      return null;
     });
     try {
       await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
@@ -568,6 +576,93 @@ describe('recovery pane rollback evidence', () => {
       paneMocks.verifyTeamTargetOwnership.mockImplementation(verifyDefault);
       paneMocks.capturePaneProcessTree.mockReset();
       paneMocks.terminatePaneProcessTree.mockReset();
+    }
+  });
+
+  // The confirming loop of the rollback runs its kill of the pane twice while the pane stays alive; a descendant that survives the tree kill is
+  // named once, by the warning the loop writes when it gives up.
+  it('names the descendants that survive the confirming kills of a rolled back recovery pane', async () => {
+    cwd = mkdtempSync(join(tmpdir(), 'recovery-rollback-survivor-'));
+    const teamName = 'rollback-survivor-team';
+    const requestId = 'rollback-survivor-request';
+    const recoveryId = 'rollback-survivor-recovery';
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    await reservePersistedTeamInstance(teamName, cwd);
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName,
+      worker_count: 1,
+      workers: [{ name: 'worker-1', index: 1, ...launchMetadata, replacement_generation: 1 }],
+      agent_type: 'claude',
+      created_at: new Date().toISOString(),
+      tmux_session: `${teamName}:0`,
+      lifecycle_state: 'active',
+      state_revision: 1,
+      leader_pane_id: '%leader',
+    }));
+    await activatePersistedTeamInstance(teamName, cwd);
+    await attachPersistedPriorLaunch(teamName, configPath);
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+    paneMocks.setPaneLiveness('%1', 'dead');
+    paneMocks.setPaneLiveness('%2', 'alive');
+    const stopPath = join(cwd, `${teamName}-new-provider-stop`);
+    const providerScript = [
+      "const fs=require('node:fs')",
+      `const stopPath=${JSON.stringify(stopPath)}`,
+      'const deadline=Date.now()+20000',
+      'const timer=setInterval(()=>{if(fs.existsSync(stopPath)||Date.now()>deadline){clearInterval(timer);process.exit(0)}},10)',
+    ].join(';');
+    let bootstrap: Promise<unknown> = Promise.resolve();
+    paneMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (_sessionName, ownership) => {
+      const attempt = await prepareWorkerLaunchAttempt({ cwd, teamName, workerName: 'worker-1', paneId: ownership.paneId,
+        instanceId: TEAM_INSTANCE_ID, provider: 'claude', runtimeCliPath: '/runtime-cli.cjs', context: { kind: 'recovery',
+          recovery_id: recoveryId, replacement_generation: 2, pane_attempt_id: 'test-pane-attempt' } });
+      bootstrap = runWorkerLaunchBootstrap(buildWorkerLaunchBootstrapSpec(attempt, [process.execPath, '-e', providerScript], cwd));
+      await expect(awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 1_000, pollIntervalMs: 5 })).resolves.toEqual({ ok: true });
+      await expect(awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 2_000, pollIntervalMs: 5 })).resolves.toBe(true);
+      let reads = 0;
+      return Object.defineProperty({ ownership }, 'attempt', {
+        enumerable: true,
+        get: () => {
+          if (reads++ === 0) throw new Error('activation record failed');
+          return attempt;
+        },
+      });
+    });
+    const defaultKill = paneMocks.killOwnedWorkerPane.getMockImplementation()!;
+    const survivor = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { stdio: 'ignore' });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let killsOfNewPane = 0;
+    paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+      if (ownership.paneId !== '%2') return null;
+      killsOfNewPane += 1;
+      // the kill of the retirement: the pane is gone with its provider
+      if (killsOfNewPane === 1) {
+        paneMocks.setPaneLiveness('%2', 'dead');
+        return null;
+      }
+      // the confirming loop: the pane stays alive, and the tree kill leaves the descendant running
+      paneMocks.setPaneLiveness('%2', 'alive');
+      return { outcome: 'unverifiable', survivors: [survivor.pid!] };
+    });
+    try {
+      await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
+        .resolves.toMatchObject({ outcome: 'failed', error: 'spawn_failed', recoveryId });
+
+      expect(killsOfNewPane).toBeGreaterThanOrEqual(3);
+      const lines = warn.mock.calls.map(([line]) => String(line)).filter(line => line.includes('may still be running'));
+      expect(lines).toEqual([expect.stringContaining(`worker-1: these processes started in its pane may still be running: ${survivor.pid}.`)]);
+      const evidenceRoot = absPath(cwd, `.omc/state/team/${teamName}/recovery/rollback-failures/${recoveryId}`);
+      const evidenceFiles = readdirSync(evidenceRoot);
+      expect(evidenceFiles.length).toBeGreaterThan(0);
+      expect(JSON.parse(readFileSync(join(evidenceRoot, evidenceFiles.at(-1)!), 'utf8'))).toMatchObject({ pane_id: '%2', liveness: 'alive' });
+    } finally {
+      warn.mockRestore();
+      survivor.kill('SIGKILL');
+      writeFileSync(stopPath, 'stop');
+      await bootstrap.catch(() => undefined);
+      paneMocks.killOwnedWorkerPane.mockImplementation(defaultKill);
     }
   });
 
@@ -732,6 +827,7 @@ describe('recovery pane rollback evidence', () => {
         paneMocks.setPaneLiveness('%1', 'dead');
       }
       // Successful owned kill of the legacy pane — do not throw
+      return null;
     });
 
     await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
@@ -848,7 +944,7 @@ describe('recovery pane rollback evidence', () => {
     reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
       workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
     paneMocks.setPaneLiveness('%1', 'alive');
-    paneMocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+    paneMocks.killOwnedWorkerPane.mockResolvedValue(null);
 
     await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }))
       .resolves.toMatchObject({ outcome: 'failed', error: 'worker_cleanup_incomplete', recoveryId });
@@ -1077,6 +1173,11 @@ describe('recovery pane rollback evidence', () => {
       });
       expect(readFileSync(providerObservedPath, 'utf8')).toContain('Recovery completed for this idle worker.');
       expect(readFileSync(providerObservedPath, 'utf8')).not.toContain('STALE PRE-RECOVERY INBOX');
+      // A recovered worker without a task still gets the message protocol, and its prompt-mode poll names the answer.
+      const observedInbox = readFileSync(providerObservedPath, 'utf8');
+      expect(observedInbox.split('## Message Protocol')).toHaveLength(2);
+      expect(observedInbox.split('If you do not know something you need to do the task right')).toHaveLength(2);
+      expect(observedInbox).toContain('"include_delivered":false');
       const followupRequestId = 'idle-gemini-followup-request';
       const followupRecoveryId = 'idle-gemini-followup-recovery';
       reserveRecoveryRequest(cwd, followupRequestId, {
@@ -1298,9 +1399,11 @@ describe('recovery pane rollback evidence', () => {
   function killPanesCleanly(): () => void {
     paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+      return null;
     });
     return () => paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       await paneMocks.killTeamPane(ownership.paneId);
+      return null;
     });
   }
 
@@ -1938,5 +2041,147 @@ describe('recovery of a parked worker', () => {
     expect(result).toMatchObject({ outcome: 'failed', error: 'worker_liveness_unknown', recoveryId });
     expect(paneMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
     expect(JSON.parse(readFileSync(configPath, 'utf8')).active_recovery).toMatchObject({ recovery_id: recoveryId, worker_name: 'worker-1' });
+  });
+});
+
+describe('recovery onto a Codex folder trust dialog', () => {
+  // Codex's folder dialog, as Codex 0.177 draws it. The startup wait stops at it and reports codex_workspace_untrusted; the
+  // legacy "Do you trust the contents of this directory?" dialog is answered with its first choice instead, so it is not used here.
+  const trustDialog = 'Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.\n› 1. Trust and continue\n  2. Quit\n';
+
+  it('ends a worker with a pending task as worker_startup_not_ready, with one start and no active recovery', async () => {
+    cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'recovery-codex-trust-')));
+    const teamName = 'codex-trust-team';
+    const requestId = 'codex-trust-request';
+    const recoveryId = 'codex-trust-recovery';
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    const stopPath = join(cwd, 'codex-trust-provider-stop');
+    const replacement: {
+      bootstrap?: ReturnType<typeof runWorkerLaunchBootstrap>;
+      attempt?: Awaited<ReturnType<typeof prepareWorkerLaunchAttempt>>;
+    } = {};
+    const providerScript = [
+      "const fs=require('node:fs')",
+      `const stopPath=${JSON.stringify(stopPath)}`,
+      'const deadline=Date.now()+10000',
+      'const timer=setInterval(()=>{if(fs.existsSync(stopPath)){clearInterval(timer);process.exit(0)}if(Date.now()>deadline){clearInterval(timer);process.exit(2)}},10)',
+    ].join(';');
+    await reservePersistedTeamInstance(teamName, cwd);
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName,
+      worker_count: 1,
+      next_task_id: 1,
+      workers: [{
+        name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [], worker_cli: 'codex',
+        launch_descriptor: { schema_version: 1, provider: 'codex', model: null, binary: process.execPath, args: ['-e', providerScript] },
+        pane_id: '%1', replacement_generation: 1, working_dir: cwd,
+      }],
+      agent_type: 'codex', created_at: new Date().toISOString(), tmux_session: `${teamName}:0`,
+      lifecycle_state: 'active', state_revision: 1, leader_pane_id: '%9',
+      service_descriptor: {
+        schema_version: 1,
+        service_generation: 1,
+        service_attempt_id: 'service-attempt',
+        workspace_root: cwd,
+        auto_merge_enabled: false,
+        cadence_policy: 'disabled',
+      },
+    }));
+    await activatePersistedTeamInstance(teamName, cwd);
+    await attachPersistedPriorLaunch(teamName, configPath);
+    await teamCreateTask(teamName, { subject: 'Trust dialog', description: 'Runs once the folder is trusted', status: 'pending', owner: 'worker-1' }, cwd);
+    reserveRecoveryRequest(cwd, requestId, {
+      operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'),
+      teamName,
+      workerName: 'worker-1',
+      instanceId: TEAM_INSTANCE_ID,
+    }, recoveryId);
+    paneMocks.setPaneLiveness('%1', 'dead');
+    paneMocks.setPaneLiveness('%2', 'alive');
+
+    // The replacement's pane shows Codex's folder trust dialog for every capture; the startup wait reads it there.
+    const defaultTmuxExec = vi.mocked(tmuxExecAsync).getMockImplementation()!;
+    const defaultValidatedBinary = vi.mocked(resolveValidatedBinaryPath).getMockImplementation()!;
+    const defaultKill = paneMocks.killOwnedWorkerPane.getMockImplementation()!;
+    vi.mocked(tmuxExecAsync).mockImplementation((async (args: string[]) =>
+      args.includes('capture-pane') ? { stdout: trustDialog, stderr: '' } : defaultTmuxExec(args)) as never);
+    vi.mocked(resolveValidatedBinaryPath).mockImplementation(((agentType: string) =>
+      agentType === 'codex' ? process.execPath : defaultValidatedBinary(agentType as never)) as never);
+    paneMocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
+      paneMocks.setPaneLiveness(ownership.paneId, 'dead');
+      return null;
+    });
+    paneMocks.spawnOwnedWorkerInPane.mockImplementationOnce(async (
+      _sessionName: string,
+      ownership: { paneId: string },
+      config: {
+        cwd: string;
+        launchStateCwd: string;
+        teamName: string;
+        workerName: string;
+        provider: 'codex';
+        launchBootstrapPath: string;
+        launchBinary: string;
+        launchArgs: string[];
+        envVars: Record<string, string>;
+        instanceId: string;
+        launchContext?: { kind: 'recovery'; recovery_id: string; replacement_generation: number; pane_attempt_id: string };
+      },
+    ) => {
+      const attempt = await prepareWorkerLaunchAttempt({
+        cwd: config.launchStateCwd,
+        teamName: config.teamName,
+        workerName: config.workerName,
+        instanceId: config.instanceId,
+        paneId: ownership.paneId,
+        provider: config.provider,
+        runtimeCliPath: config.launchBootstrapPath,
+        context: config.launchContext,
+      });
+      replacement.attempt = attempt;
+      const gateSpec = JSON.parse(config.envVars.OMC_RECOVERY_GATE_SPEC);
+      const transport = await materializeWorkerLaunchTransport({
+        attempt,
+        providerArgv: [config.launchBinary, ...config.launchArgs],
+        cwd: config.cwd,
+        providerEnv: {
+          ...config.envVars,
+          OMC_WORKER_LAUNCH_ATTEMPT_ID: attempt.attempt_id,
+          OMC_RECOVERY_GATE_SPEC: JSON.stringify({ ...gateSpec, launchAttempt: attempt }),
+        },
+        releaseAfterSpawn: true,
+        windowsDelivery: false,
+      });
+      const bootstrapSpec = await readAndConsumeWorkerLaunchDescriptor(transport.bootstrapDescriptorPath);
+      replacement.bootstrap = runWorkerLaunchBootstrap(bootstrapSpec);
+      const accepted = await awaitWorkerLaunchAcknowledgement(attempt, { timeoutMs: 2_000, pollIntervalMs: 5 });
+      if (!accepted.ok) throw new Error(`launch acknowledgement failed: ${accepted.reason}`);
+      await expect(awaitWorkerLaunchProviderStarted(attempt, { timeoutMs: 10_000, pollIntervalMs: 5 })).resolves.toBe(true);
+      return { ownership, provider: config.provider, attempt };
+    });
+
+    let result: Awaited<ReturnType<typeof executeRecoverDeadWorkerV2Owner>> | undefined;
+    try {
+      result = await executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID });
+    } finally {
+      vi.mocked(tmuxExecAsync).mockImplementation(defaultTmuxExec);
+      vi.mocked(resolveValidatedBinaryPath).mockImplementation(defaultValidatedBinary);
+      paneMocks.killOwnedWorkerPane.mockImplementation(defaultKill);
+      if (replacement.attempt) await retireAndCleanupCurrentWorkerLaunchAttempt(replacement.attempt, 'test_cleanup', async () => true).catch(() => false);
+      writeFileSync(stopPath, 'stop');
+      await replacement.bootstrap?.catch(() => undefined);
+    }
+    // One start: the trust dialog stops the worker's first start, and the failure is final rather than transient.
+    expect(result).toMatchObject({
+      outcome: 'failed',
+      committed: false,
+      error: 'worker_startup_not_ready',
+      message: 'worker_startup_not_ready:codex_workspace_untrusted',
+      recoveryId,
+    });
+    expect(paneMocks.spawnOwnedWorkerInPane).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).active_recovery).toBeUndefined();
   });
 });

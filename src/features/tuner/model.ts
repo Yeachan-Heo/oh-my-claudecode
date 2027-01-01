@@ -123,10 +123,12 @@ export async function askTunerModel({
       return { ok: false, reason: 'failed' };
     }
 
-    // Counted before the call starts: a call that fails still uses the day's limit.
+    // Counted before the call starts: a call that fails still uses the day's limit. The state is read again: the tuners write their own
+    // entries of the same file outside this lock, and those must not be lost.
+    const fresh = readTunerState(directory);
     writeTunerState(directory, {
-      ...state,
-      calls: { ...state.calls, [tuner]: [...callsInDay(state, tuner, now), now] },
+      ...fresh,
+      calls: { ...fresh.calls, [tuner]: [...callsInDay(fresh, tuner, now), now] },
     });
 
     const result = await lib.runClaudeChild({ env: process.env, role, model: TUNER_MODEL, prompt, maxTurns: 1 });

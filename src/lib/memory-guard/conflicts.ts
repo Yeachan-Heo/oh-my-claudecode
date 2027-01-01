@@ -14,7 +14,6 @@ import { atomicWriteFileSync } from '../atomic-write.js';
 import { getOmcRoot } from '../worktree-paths.js';
 import { maskForStorage } from '../../../scripts/lib/tool-output-redact.mjs';
 import { assertNotBlacklisted, blacklistRootOf } from './blacklist.js';
-import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { isActivePage, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
@@ -30,7 +29,7 @@ import {
   wikiBody,
   wikiFilenameOf,
 } from './items.js';
-import { openConflicts, readMemorySync, sortedPair, type OpenConflict } from './open-conflicts.js';
+import { openConflicts, readMemorySync, sessionMemoryRootOf, sortedPair, type OpenConflict } from './open-conflicts.js';
 
 export { openConflicts, type OpenConflict };
 
@@ -201,7 +200,7 @@ async function replaceSide(root: string, memoryRoot: string, kept: string, repla
 export async function resolveConflict(
   root: string,
   input: ResolveConflictInput,
-  memoryRoot: string = resolveAnchoredProjectMemoryRoot(root),
+  memoryRoot: string = sessionMemoryRootOf(root),
 ): Promise<string> {
   const { id, other, resolution } = input;
   if (textOf(root, memoryRoot, id) === null || textOf(root, memoryRoot, other) === null) {

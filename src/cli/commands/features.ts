@@ -34,6 +34,7 @@ import type {
   SwitchView,
   WhenUnset,
 } from '../../features/feature-panel/types.js';
+import { effectsOfChange, modeOfChange } from '../../features/feature-panel/types.js';
 import { readUserSettingsEnv, TOOL_GROUP_VARIABLES } from '../../features/whats-new/index.js';
 import { loadedFromSettings } from '../settings-env.js';
 import { bundleCommand, conflictsOfFeature, controlOf, placeText, placesOfFeature, settingDetails, stateWord, titleOf } from './features-bundle.js';
@@ -64,7 +65,7 @@ function plain(text: string): string {
  * The deps of a command. The shell values are the process values, but the switches that `omc` loaded from settings.json are
  * removed: they are not shell values, and a change of the file must not be reported as a shell value that wins.
  */
-function commandDeps(): PanelDeps {
+export function commandDeps(): PanelDeps {
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const [name, value] of loadedFromSettings) {
     if (env[name] === value) delete env[name];
@@ -331,18 +332,6 @@ interface Intent {
   force: boolean;
 }
 
-/** The effects of the change: those of the state it leads to. A reset leads to the default. */
-function effectsOf(intent: Intent): Effect[] {
-  const { whenUnset } = intent.view;
-  const states: Array<'on' | 'off'> =
-    intent.to === 'reset' ? (whenUnset.state === 'depends' ? ['on', 'off'] : [whenUnset.state]) : [intent.to];
-  return intent.view.effects.filter(
-    // Without --mode every mode's effects are shown; effectLines says which mode each one belongs to.
-    (effect) =>
-      states.includes(effect.when) && (effect.mode === undefined || intent.mode === undefined || effect.mode === intent.mode),
-  );
-}
-
 /** The default after a reset: the code default that the report also uses, with the note of a switch that depends on something else. */
 function defaultAfterResetText(whenUnset: WhenUnset, codeDefault: 'on' | 'off' | undefined): string {
   if (codeDefault === undefined) return defaultText(whenUnset);
@@ -351,8 +340,10 @@ function defaultAfterResetText(whenUnset: WhenUnset, codeDefault: 'on' | 'off' |
 
 function previewLines(intent: Intent, codeDefault: 'on' | 'off' | undefined): string[] {
   const target = intent.to === 'reset' ? 'its default' : intent.to;
-  const mode = intent.mode === undefined ? '' : ` (mode ${intent.mode})`;
-  const lines = [`Before it is saved: ${intent.label} to ${target}${mode}.`, ...effectLines(effectsOf(intent))];
+  const named = modeOfChange(intent.view, intent.to, intent.mode);
+  const mode = named === undefined ? '' : ` (mode ${named})`;
+  const effects = effectsOfChange(intent.view, intent.to, intent.mode);
+  const lines = [`Before it is saved: ${intent.label} to ${target}${mode}.`, ...effectLines(effects)];
   if (intent.to === 'reset') lines.push(`Default after reset: ${defaultAfterResetText(intent.view.whenUnset, codeDefault)}`);
   lines.push(...missingLines(intent.missing));
   return lines;
@@ -502,9 +493,17 @@ async function change(intent: Intent): Promise<void> {
     reportKeptBy(savedDeps, intent, after, wanted);
     return;
   }
-  // A mode that was asked for is compared too: a shell or file value can keep another mode on.
-  if (intent.mode !== undefined && after.mode !== intent.mode) {
-    say(`${intent.label}: the mode is ${after.mode ?? 'not set'}, not ${intent.mode}, from ${SOURCE_TEXT[after.source]}.`);
+  // A reset removes the variable, so a mode that is still on comes from the shell or a project file: the command says which one.
+  if (intent.to === 'reset') {
+    if (after.mode !== undefined && (after.source === 'shell' || after.source === 'project')) {
+      say(`${intent.label}: the mode stays ${after.mode}, from ${SOURCE_TEXT[after.source]}.`);
+    }
+    return;
+  }
+  // The mode that the change leaves on is compared too: a shell or file value can keep another mode on, also after a plain `on`.
+  const named = modeOfChange(intent.view, intent.to, intent.mode);
+  if (named !== undefined && after.mode !== named) {
+    say(`${intent.label}: the mode is ${after.mode ?? 'not set'}, not ${named}, from ${SOURCE_TEXT[after.source]}.`);
   }
 }
 
@@ -717,7 +716,7 @@ export function featuresCommand(): Command {
     .command('show <id>')
     .description('Show one feature: its state, effects, needs and settings')
     .option('--json', 'Output as JSON')
-    .action((id: string, options: { json?: boolean }) => run(() => show(id, options)));
+    .action((id: string, options: { json?: boolean }, command: Command) => run(() => show(id, { ...command.parent?.opts(), ...options })));
 
   cmd
     .command('enable <id>')
@@ -756,7 +755,9 @@ export function featuresCommand(): Command {
     .command('doctor [id]')
     .description('Check a feature, or every feature that is on, and say what to do about a problem')
     .option('--json', 'Output as JSON')
-    .action((id: string | undefined, options: { json?: boolean }) => run(() => doctor(id, options)));
+    .action((id: string | undefined, options: { json?: boolean }, command: Command) =>
+      run(() => doctor(id, { ...command.parent?.opts(), ...options })),
+    );
 
   cmd.addCommand(
     bundleCommand({

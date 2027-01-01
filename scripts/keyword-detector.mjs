@@ -431,14 +431,15 @@ function sanitizeForKeywordDetection(text) {
     // are Unicode-aware (\w.-, Latin letters beyond ASCII such as ą and ł, and the NON_LATIN_SCRIPT_PATTERN ranges)
     // so CJK file names like
     // docs/コードレビュー.md are stripped. The final segment is bounded: a CJK-capable stem ending
-    // in a .ext, OR an ASCII-only extensionless name — so a no-space CJK directive following a path
-    // (e.g. src/auth.tsをコードレビューして) is NOT consumed by a greedy CJK tail and the alias
+    // in a .ext, OR an extensionless name of ASCII and Latin letters (Polish diacritics included),
+    // so a no-space CJK directive following a path (e.g. src/auth.tsをコードレビューして) is NOT
+    // consumed by a greedy CJK tail and the alias
     // still activates.
     // The ideographic space U+3000 is both whitespace and inside the segment ranges, so without the
     // second lookbehind every character of a long run of them would start another scan of the rest of
     // the run. A position right after a U+3000 that is itself a possible start never wins over that
     // earlier one, so it is skipped.
-    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, targetBoundary)
+    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F]+)/gm, targetBoundary)
     // 5. Strip markdown code blocks (existing)
     .replace(/```[\s\S]*?```/g, targetBoundary)
     // 6. Strip inline code (existing)
@@ -750,7 +751,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|„[^”\n]{1,400}”|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
+  /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|„[^”“\n]{1,400}[”“]|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
   // A retelling request quotes an instruction; it does not ask to run the mode.
   /(?<![\p{L}\p{N}_])перескажи(?:те)?(?![\p{L}\p{N}_])/iu,
@@ -949,7 +950,7 @@ function insideWrappedQuote(text, position) {
     // SQL and Python literal prefixes are not contractions.
     // A trailing inch mark (12" wide) cannot open a multiline quotation.
     // Escaped quote literals (\" and \') are not delimiters.
-    const quotes = /«[^«»]*»|“[^“”]*”|„[^„”]*”|(?<![\d\\])"(?:[^"\\]|\\[\s\S])*"|‘(?:[^‘’]|(?<=[\p{L}\p{N}])’(?=\p{L}))*’|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
+    const quotes = /«[^«»]*»|“[^“”]*”|„[^„”“]*[”“]|(?<![\d\\])"(?:[^"\\]|\\[\s\S])*"|‘(?:[^‘’]|(?<=[\p{L}\p{N}])’(?=\p{L}))*’|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
     // Prefixed openers share the next non-word apostrophe. Cache even
     // failed searches so each suffix is scanned at most once.
     const delimiter = /(?<!\\)(?:(?<![\p{L}\p{N}])'|'(?!\p{L}))/gu;
@@ -2727,7 +2728,7 @@ const NO_RECALL_NOTE = 'OMC: no-recall: no learned skills for this prompt.';
 /** The reason of the `omc: help` block: the forms of the record commands and the session's state. */
 function recordHelpReason(offRecord) {
   return [
-    'OMC record commands (OMC_OFF_RECORD=1). Write one on the first line of a prompt:',
+    'OMC record commands (OMC_OFF_RECORD=1, or OMC_MEMORY=1 with OMC_OFF_RECORD unset). Write one on the first line of a prompt:',
     '- omc: off-record: this session sends nothing out and writes no <remember> entry.',
     '- omc: on-record: this session sends again',
     '- omc: no-recall <prompt>: no learned skills for this prompt',
@@ -2840,8 +2841,8 @@ function plainText(value) {
 }
 
 /**
- * Work refs (opt-in: OMC_WORK_REFS=1). Records the issue or PR number that the prompt names and the one of the checked-out branch
- * for this session. When another live session holds the same number, the user gets one system message per pair; nothing is blocked.
+ * Work refs (opt-in: OMC_WORK_REFS=1). Records the issue or PR number that the prompt names, the one of the checked-out branch, and the
+ * one the teleported worktree holding the directory names, for this session. When another live session holds the same number, the user gets one system message per pair; nothing is blocked.
  * An off-record session, and a prompt that is the off-record command, record nothing. The module loads only while the switch is on.
  * Any failure leaves the hook unchanged.
  */
@@ -2859,6 +2860,7 @@ async function attachWorkRefNotice(prompt, sessionId, directory) {
     const asked = [
       fromPrompt && { ...fromPrompt, source: 'prompt' },
       fromBranch && { ...fromBranch, source: 'branch' },
+      ...work.worktreeRefsOf(directory),
     ].filter(Boolean);
     if (asked.length === 0) {
       work.touchWorkSession({ sessionId, cwd: directory, pid });
@@ -2985,11 +2987,11 @@ function addTimeLine(output, line) {
 let finishPlanAttestationNotice = null;
 
 /**
- * `omc: off-record` that recorded nothing (OMC_OFF_RECORD unset, or no session id). The notice joins the single JSON this
+ * `omc: off-record` that recorded nothing (the off-record switch is off, or no session id). The notice joins the single JSON this
  * hook prints, as systemMessage (suppressOutput is dropped so it shows), and is printed on its own when the hook prints
  * nothing else. It is shown once. Returns the function that prints it when nothing else was printed.
  */
-const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 and a session id.';
+const OFF_RECORD_NOT_STARTED = 'omc: off-record did not start: this session still sends as usual. Off-record needs OMC_OFF_RECORD=1 (or OMC_MEMORY=1 with OMC_OFF_RECORD unset) and a session id.';
 // A near miss of the command in a session that is already off-record: nothing changes, and the session stays off-record.
 const OFF_RECORD_NEAR_MISS_STAYS = 'omc: off-record was not read as the command (the first line must be exactly `omc: off-record`). This session is already off-record and stays so.';
 let finishOffRecordNotice = null;
@@ -3206,9 +3208,33 @@ async function startPromptPrerequisites(directory, sessionId, prompt, keywords) 
 
 const REQUIREMENT_NOTICE_MODES = new Set(['ralph', 'autopilot', 'team']);
 
+// Push check (OMC_PUSH_CHECK=1, scripts/lib/push-check.mjs): the texts for a run that must push. It runs only for a push prompt and a
+// mode that ends with a push. Its time is the hook deadline less 1.5 s, at most 5 s. Under 1 s it is skipped, and it says so.
+const PUSH_CHECK_MODES = new Set(['ralph', 'autopilot', 'ultragoal', 'team']);
+const PUSH_CHECK_MAX_MS = 5000;
+const PUSH_CHECK_MIN_MS = 1000;
+const PUSH_CHECK_ANSWER_MS = 1500;
+const PUSH_CHECK_NO_TIME = 'Push check: skipped, there was no time left. Run omc doctor push.';
+const PUSH_CHECK_GUARD = 'Push check: in this mode the git guardrail refuses git push from the agent. Push the branch yourself at the end, or start Claude Code with OMC_GIT_GUARDRAILS=0.';
+
+// The push check texts of one run, empty when the check does not apply. A check that ran shows the guardrail text too, whether the push
+// worked or not, because the guardrail refuses the push from the agent either way.
+async function pushCheckTexts(directory, modes, prompt) {
+  if (process.env.OMC_PUSH_CHECK !== '1' || !modes.some(mode => PUSH_CHECK_MODES.has(mode))) return [];
+  const { checkPush, pushCheckWarnings, wantsPr, wantsPush } = await import('./lib/push-check.mjs');
+  if (!wantsPush(prompt)) return [];
+  const deadline = Number(process.env.OMC_HOOK_DEADLINE_MS);
+  const timeoutMs = deadline > 0 ? Math.min(PUSH_CHECK_MAX_MS, deadline - Date.now() - PUSH_CHECK_ANSWER_MS) : PUSH_CHECK_MAX_MS;
+  if (timeoutMs < PUSH_CHECK_MIN_MS) return [PUSH_CHECK_NO_TIME];
+  const result = await checkPush({ cwd: directory, pr: wantsPr(prompt), env: process.env, timeoutMs });
+  const texts = pushCheckWarnings(result);
+  if (result.push !== 'skipped' && process.env.OMC_GIT_GUARDRAILS !== '0') texts.push(PUSH_CHECK_GUARD);
+  return texts;
+}
+
 // Notices for the runs that start, as a text for the additionalContext ("" when there is none). Each part has its own try/catch, so a
 // failing part is empty and the others still run. The notice is also set as systemMessage and its shown time is recorded per session.
-// Never throws.
+// The push check follows the notice in its own try/catch, and its texts are a block of their own. Never throws.
 async function startNotices(directory, sessionId, modes, prompt) {
   const parts = [];
   try {
@@ -3218,16 +3244,27 @@ async function startNotices(directory, sessionId, modes, prompt) {
     }
   } catch { /* fail-open: this part is empty */ }
   const notice = parts.filter(Boolean).join('\n');
-  if (!notice) return '';
-  attachSystemMessage(notice);
+  let text = '';
+  if (notice) {
+    attachSystemMessage(notice);
+    try {
+      if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
+        const { recordNotice } = await import('./lib/project-requirements.mjs');
+        const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
+        recordNotice(writePath, notice, Date.now());
+      }
+    } catch { /* fail-open: the notice is shown again next time */ }
+    text = `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
+  }
   try {
-    if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
-      const { recordNotice } = await import('./lib/project-requirements.mjs');
-      const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
-      recordNotice(writePath, notice, Date.now());
+    const pushTexts = await pushCheckTexts(directory, modes, prompt);
+    if (pushTexts.length > 0) {
+      const pushText = pushTexts.join(' ');
+      attachSystemMessage(pushText);
+      text += `[OMC CHECK] ${pushText} Tell the user this first, before other work.\n\n`;
     }
-  } catch { /* fail-open: the notice is shown again next time */ }
-  return `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
+  } catch { /* fail-open: the push check gives no text */ }
+  return text;
 }
 
 // Memory history (OMC_MEMORY_HISTORY=1, scripts/lib/memory-history.mjs). The switch is read here, before any module loads, so with the
@@ -3361,7 +3398,7 @@ async function main() {
       if (recordCommand === 'off' && !recorded) finishOffRecordNotice = attachOffRecordNotice();
     }
 
-    // Record commands act only with OMC_OFF_RECORD=1. `omc: help` blocks the prompt with the list of forms; the host
+    // Record commands act only with the off-record switch (OMC_OFF_RECORD=1, or OMC_MEMORY=1 with OMC_OFF_RECORD unset). `omc: help` blocks the prompt with the list of forms; the host
     // keeps the prompt in its transcript. `omc: no-recall` adds a note to this hook's output and the prompt goes on.
     const recordSwitch = offRecordSwitchOn() ? parseRecordSwitch(prompt) : { command: null, rest: '' };
     if (recordSwitch.command === 'help') {

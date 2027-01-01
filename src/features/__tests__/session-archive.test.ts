@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -350,10 +350,39 @@ describe('omc session archive, archived, restore', () => {
     expect(sessionOpenCommand(SESSION, out)).toBe(0);
     const printed = String(out.log.mock.calls[0][0]);
     expect(printed).toMatch(/^claude --resume /);
-    const unpacked = printed.slice('claude --resume '.length);
+    const unpacked = printed.slice('claude --resume '.length).replace(/^"(.*)"$/, '$1');
     expect(sha256(readFileSync(unpacked))).toBe(sha256(before));
     expect(unpacked.startsWith(archiveDir)).toBe(true);
     expect(existsSync(original)).toBe(false);
+  });
+
+  it('quotes the resume path with double quotes on Windows', () => {
+    const home = join(root, 'omc home');
+    vi.stubEnv('OMC_HOME', home);
+    writeTranscript(SESSION, 25);
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+
+    const out = logger();
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      expect(sessionOpenCommand(SESSION, out)).toBe(0);
+    } finally {
+      Object.defineProperty(process, 'platform', platform!);
+    }
+    expect(out.log).toHaveBeenCalledWith(`claude --resume "${join(home, 'state', 'session-archive', 'open', `${SESSION}.jsonl`)}"`);
+  });
+
+  it('takes the session id from the archive file name, not from the meta content', () => {
+    writeTranscript(SESSION, 25);
+    expect(sessionArchiveCommand([SESSION], {}, logger())).toBe(0);
+    // The meta file now sits under another session's name but still names SESSION.
+    renameSync(join(archiveDir, PROJECT, `${SESSION}.meta.json`), join(archiveDir, PROJECT, `${OTHER}.meta.json`));
+
+    const out = logger();
+    expect(sessionArchivedCommand({}, out)).toBe(0);
+    expect(out.log).toHaveBeenCalledWith('No archived sessions.');
+    expect(sessionOpenCommand(SESSION, logger())).toBe(1);
   });
 });
 

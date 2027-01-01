@@ -122,7 +122,7 @@ const features: FeatureEntry[] = [
     summary: 'When you run an OMC check, compare your Codex model with the list from the Codex program.',
     switch: flag('OMC_CODEX_DISCOVERY'),
     whenUnset: OFF,
-    effects: [runs('on', 'Provider checks and omc config --validate start codex app-server, read its model list and stop it.')],
+    effects: [runs('on', 'Provider checks and omc config --validate start codex app-server, read its model list and stop it. With OMC_TEAM_PREFLIGHT=1, omc team does the same for its Codex workers and reads the usage limits.')],
     surface: 'cli',
     needs: [{ kind: 'program', anyOf: ['codex'] }],
     docs: 'docs/REFERENCE.md#environment-variables',

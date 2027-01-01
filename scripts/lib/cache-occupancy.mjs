@@ -27,7 +27,7 @@ export function identity(pid, probeTimeoutMs = 3000) {
     try {
       if (probeTimeoutMs <= 0) return null;
       const timeout = Math.max(1, Math.min(2000, Math.floor(probeTimeoutMs)));
-      const result = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout });
+      const result = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout, env: { ...process.env, LC_ALL: 'C' } });
       const value = new Date(result.stdout?.trim()).getTime();
       return result.status === 0 && Number.isFinite(value) ? String(value) : null;
     } catch { return null; }
@@ -87,7 +87,8 @@ function identities(pids, probeTimeoutMs = 3000, records = []) {
     // when only some are gone), so a missing pid is simply absent from the map.
     try {
       const timeout = Math.max(1, Math.min(2000, Math.floor(probeTimeoutMs)));
-      const result = spawnSync('ps', ['-p', validPids.join(','), '-o', 'pid=,lstart='], { encoding: 'utf8', timeout });
+      // LC_ALL=C as in state-lock.mjs processStartIdentity: a localized lstart does not parse as a Date, so the two identities would differ.
+      const result = spawnSync('ps', ['-p', validPids.join(','), '-o', 'pid=,lstart='], { encoding: 'utf8', timeout, env: { ...process.env, LC_ALL: 'C' } });
       if (result.error || (result.status !== 0 && result.status !== 1)) return new Map();
       const found = new Map();
       for (const line of (result.stdout ?? '').split('\n')) {

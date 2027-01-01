@@ -110,6 +110,7 @@ export async function whatsNewNotice(): Promise<string> {
 }
 
 import type {
+  NotificationConfig,
   NotificationEvent,
   NotificationPlatform,
   NotificationPayload,
@@ -117,6 +118,7 @@ import type {
   DispatchResult,
   TelegramNotificationConfig,
 } from "./types.js";
+import type { ChatPlatformConfig } from "./chat-delivery.js";
 import type { SessionMapping } from "./session-registry.js";
 import {
   getNotificationConfig,
@@ -257,6 +259,40 @@ function cutReply(text: string, length: number): string {
  */
 const CHAT_QUEUE_PLATFORMS: ReadonlySet<string> = new Set(["telegram", "discord", "discord-bot", "slack", "slack-bot"]);
 
+/** The chat platforms the channel stream writes text blocks to. */
+const STREAM_CHAT_PLATFORMS = ["telegram", "discord-bot", "slack-bot"] as const;
+
+/**
+ * The chats a failed turn's alert leaves out, because the channel stream already writes that turn's text to them. Three
+ * things must hold: the failed session streams (without its own OMC_CHANNEL_STREAM flag its hook writes nothing for the
+ * stream), the running daemon writes to the chat, and the chat is the platform's configured target. An unreadable daemon
+ * state leaves every chat in. Loaded only for turn-failed.
+ */
+async function streamCoveredPlatforms(
+  config: NotificationConfig,
+  platforms: ReadonlySet<NotificationPlatform>,
+): Promise<NotificationPlatform[]> {
+  const { parseChannelStreamFlags } = await import("./channel-stream.js");
+  if (parseChannelStreamFlags(process.env.OMC_CHANNEL_STREAM).size === 0) return [];
+  let targets: Set<string>;
+  try {
+    const { activeStreamBlockTargets } = await import("./reply-listener.js");
+    targets = new Set(activeStreamBlockTargets());
+  } catch {
+    return [];
+  }
+  if (targets.size === 0) return [];
+  const { chatTarget } = await import("./chat-delivery.js");
+  const covered: NotificationPlatform[] = [];
+  for (const platform of STREAM_CHAT_PLATFORMS) {
+    if (!platforms.has(platform)) continue;
+    const block = getEffectivePlatformConfig<ChatPlatformConfig>(platform, config, "turn-failed");
+    const target = block === undefined ? undefined : chatTarget(platform, block);
+    if (target !== undefined && targets.has(`${platform}|${target}`)) covered.push(platform);
+  }
+  return covered;
+}
+
 /**
  * Whether a result was accepted for delivery and its message is repeated by the chat queue without a new call: a chat
  * message the queue took, whose key was not refused and whose chat holds no entry refused with its key. A webhook or relay
@@ -313,6 +349,8 @@ export async function notify(
     platforms?: NotificationPlatform[];
     /** Presence reading the caller already took; notify() uses it instead of reading the source again. */
     presence?: PresenceReading;
+    /** Set by a caller whose turn text reaches the chats later: a turn-failed alert then keeps every chat, even one the stream writes to. */
+    streamDeferred?: true;
   },
 ): Promise<DispatchResult | null> {
   // OMC_NOTIFY=0 suppresses all CCNotifier events (set by `omc --notify false`)
@@ -364,8 +402,8 @@ export async function notify(
     if (!config || !isEventEnabled(config, event)) {
       return null;
     }
-    // agent-stuck and session-stop are sent only when their entry is explicitly enabled in the profile selected above (a missing entry is not enough).
-    if ((event === "agent-stuck" || event === "session-stop") && config.events?.[event]?.enabled !== true) {
+    // agent-stuck, session-stop and turn-failed are sent only when their entry is explicitly enabled in the profile selected above (a missing entry is not enough).
+    if ((event === "agent-stuck" || event === "session-stop" || event === "turn-failed") && config.events?.[event]?.enabled !== true) {
       return null;
     }
 
@@ -532,6 +570,9 @@ export async function notify(
         ? enabledPlatforms
         : enabledPlatforms.filter((platform) => data.platforms!.includes(platform)),
     );
+    if (event === "turn-failed" && data.streamDeferred !== true) {
+      for (const platform of await streamCoveredPlatforms(config, activePlatforms)) activePlatforms.delete(platform);
+    }
     // With the chat queue on (OMC_NOTIFY_OUTBOX=1), a session-end message for a chat goes to the queue at once: the hook
     // does not wait for the network, and the queue's worker sends it. A platform the queue did not take is sent directly.
     const chatQueue = outboxEnabled() ? await import("./chat-outbox.js") : undefined;

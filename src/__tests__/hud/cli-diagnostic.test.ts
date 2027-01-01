@@ -82,7 +82,10 @@ describe('HUD CLI diagnostic (no stdin, no watch mode)', () => {
     vi.doMock('../../hud/custom-rate-provider.js', () => ({ executeCustomProvider: vi.fn(async () => null) }));
     vi.doMock('../../hud/render.js', () => ({ render: vi.fn(async () => '[HUD] ok') }));
     vi.doMock('../../hud/elements/api-key-source.js', () => ({ detectApiKeySource: vi.fn(() => null) }));
-    vi.doMock('../../hud/mission-board.js', () => ({ refreshMissionBoardState: vi.fn(async () => null) }));
+    vi.doMock('../../hud/mission-board.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../../hud/mission-board.js')>()),
+      refreshMissionBoardState: vi.fn(async () => null),
+    }));
     vi.doMock('../../hud/sanitize.js', () => ({ sanitizeOutput: vi.fn((value: string) => value) }));
     vi.doMock('../../lib/version.js', () => ({
       getRuntimePackageVersion: vi.fn(() => overrides.hudVersion ?? '4.10.1'),

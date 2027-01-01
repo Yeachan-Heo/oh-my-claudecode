@@ -229,5 +229,8 @@ export const guide: GuideFile = {
     OMC_MEDIA_REMOTE: 'It matters only while OMC_MEDIA_ASK_REMOTE=1. Turn it on when your recordings may go to the address in OMC_VOICE_STT_URL, for example because this computer has no recognizer of its own.',
     OMC_MEDIA_VIDEO_SPEECH: 'For talks, lessons and screen recordings with a voice. At most 10 minutes of sound are read, and your message waits longer. Claude also gets a tool to read a chosen part of a video. The sound may go to the speech service you set.',
     OMC_MEDIA_RECALL: 'For sessions with many pictures or recordings of one subject. When other files have saved text, each new or changed file starts a paid call to a small Claude model, which gets its name and that text. It needs media memory.',
+    OMC_BROWSER_SNAPSHOT_DELTA: 'For long sessions on one page. After the first read, a snapshot lists only the changed lines; full: true on a read gives the whole tree. Native Chrome profile only: other profiles and Firefox are not changed.',
+    OMC_BROWSER_PAGE_GUARD: 'For people who keep their own tabs open in the same Chrome while Claude works. Clicks, typing and other actions on a page this session did not open are refused; reading such a page still works. Native Chrome profile only.',
+    OMC_BROWSER_EFFECTS: 'For agents that act on pages and then read a whole page to see what happened. After a browser action, the reply ends with an Effects list: navigation, new pages, downloads and console errors. Native Chrome profile only.',
   },
 };

@@ -24,7 +24,7 @@ import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
 import { wikiAddTool } from '../tools/wiki-tools.js';
 
 const REPLY_MAX_BYTES = 3000;
-const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY_INDEX', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CONFIG_DIR'] as const;
+const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CONFIG_DIR'] as const;
 const FAKE_TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
 const ON = { OMC_RECALL_SEARCH: '1' };
 const QUERY = 'blue green deploy';
@@ -363,6 +363,78 @@ describe('recall_search: word filter', () => {
     });
 
     expect(result.hits).toEqual([]);
+  });
+});
+
+describe('recall_search: foreign repository workingDirectory', () => {
+  let foreign = '';
+
+  beforeEach(async () => {
+    foreign = realpathSync(mkdtempSync(join(tempRoot, 'foreign-')));
+    execFileSync('git', ['init', '-q'], { cwd: foreign });
+    addWorkingMemoryEntry(foreign, 'deploy uses blue green in the other project');
+    await saveProjectMemory(foreign, {
+      version: '1.0.0',
+      projectRoot: foreign,
+      lastScanned: '2026-12-10T10:00:00.000Z',
+      notes: 'deploy uses blue green in the other project',
+    } as unknown as Parameters<typeof saveProjectMemory>[1]);
+    mkdirSync(join(foreign, '.omc', 'wiki'), { recursive: true });
+    writeFileSync(
+      join(foreign, '.omc', 'wiki', 'deploy.md'),
+      '---\ntitle: deploy\ncategory: reference\nconfidence: high\ntags: [deploy]\nupdated: 2026-12-10\n---\n\nDeploy with blue green rollout in the other project.\n',
+      'utf-8',
+    );
+  });
+
+  it('refuses the notepad, project memory and wiki of the foreign repository under OMC_MEMORY=1, with the reason and no index', async () => {
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_INDEX = '1';
+    const { recallSearch } = await recall();
+    const scopes = ['notepad', 'project-memory', 'wiki'] as const;
+
+    const result = await recallSearch({ query: QUERY, scopes: [...scopes], workingDirectory: foreign });
+
+    expect(result.hits).toEqual([]);
+    expect(result.scopeErrors).toEqual(scopes);
+    for (const scope of scopes) expect(result.refusals[scope], scope).toContain('belongs to a different repository');
+    expect(existsSync(memoryIndexPath(foreign))).toBe(false);
+  });
+
+  it('replies with the refusals and no text of the foreign repository under OMC_MEMORY=1', async () => {
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_INDEX = '1';
+
+    const reply = await (await recallHandler())({ query: QUERY, scopes: ['notepad', 'project-memory', 'wiki'], workingDirectory: foreign }) as Reply;
+    const text = replyText(reply);
+
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('Memory location refused for notepad:');
+    expect(text).toContain('Memory location refused for project-memory:');
+    expect(text).toContain('Memory location refused for wiki:');
+    expect(text).not.toContain('other project');
+    expect(text).not.toContain('scope=');
+    expect(existsSync(memoryIndexPath(foreign))).toBe(false);
+  });
+
+  it('reads none of the foreign notepad, project memory or wiki without OMC_MEMORY=1', async () => {
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY, scopes: ['notepad', 'project-memory', 'wiki'], workingDirectory: foreign });
+
+    expect(result.hits).toEqual([]);
+    expect(result.refusals).toEqual({});
+    expect(existsSync(memoryIndexPath(foreign))).toBe(false);
+  });
+
+  it('still answers the notepad of the session repository under OMC_MEMORY=1', async () => {
+    process.env.OMC_MEMORY = '1';
+    addWorkingMemoryEntry(root, 'deploy uses blue green here');
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY, scopes: ['notepad'], workingDirectory: root });
+
+    expect(result.hits.map((hit) => hit.scope)).toEqual(['notepad']);
+    expect(result.refusals).toEqual({});
   });
 });
 

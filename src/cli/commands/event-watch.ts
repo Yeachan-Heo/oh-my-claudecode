@@ -1,10 +1,12 @@
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { readGitStates } from '../../features/event-watch/git.js';
 import {
   type SpawnFn,
   eventWatchLogFile,
+  isProcessAlive,
+  ruleSessionRunning,
   runForeground,
   runningDaemon,
   startBackground,
@@ -25,6 +27,7 @@ export interface EventWatchOptions {
   staleMin: string;
   deployDrift?: string;
   foreground?: boolean;
+  rulesOnly?: boolean;
 }
 
 export interface EventWatchDeps {
@@ -35,6 +38,8 @@ export interface EventWatchDeps {
 
 const ACTIONS = ['start', 'stop', 'status'] as const;
 const GH_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+/** How long a rules-only watcher may take to exit after SIGTERM before the start is refused. */
+const RULES_ONLY_STOP_MS = 10_000;
 
 function collect(value: string, previous: string[]): string[] {
   return [...previous, value];
@@ -55,6 +60,7 @@ export function eventWatchCommand(): Command {
     .option('--stale-min <minutes>', 'minutes a tmux pane must stay unchanged before tmux-stale', '10')
     .option('--deploy-drift <checkout>', 'checkout to compare with the cached plugin every five minutes')
     .option('--foreground', 'run in the foreground (with start)')
+    .addOption(new Option('--rules-only', 'run only the event rules (set by omc event-rules enable)').hideHelp())
     .action(async (action: string | undefined, options: EventWatchOptions) => {
       process.exitCode = await runEventWatch(action, options);
     });
@@ -67,6 +73,7 @@ function optionArgs(options: EventWatchOptions): string[] {
   if (options.gh !== undefined) args.push('--gh', options.gh);
   if (options.ghStatus === true) args.push('--gh-status');
   if (options.deployDrift !== undefined) args.push('--deploy-drift', resolve(options.deployDrift));
+  if (options.rulesOnly === true) args.push('--rules-only');
   return args;
 }
 
@@ -77,10 +84,23 @@ function flagProblem(options: EventWatchOptions): string | undefined {
   const minutes = Number(options.staleMin);
   if (!Number.isFinite(minutes) || minutes <= 0) return '--stale-min must be a positive number of minutes';
   if (options.gh !== undefined && !GH_SLUG.test(options.gh)) return '--gh must be owner/repo';
+  if (options.rulesOnly === true && (options.git.length > 0 || options.gh !== undefined || options.ghStatus === true || options.deployDrift !== undefined)) {
+    return '--rules-only runs no watcher: drop --git, --gh, --gh-status and --deploy-drift';
+  }
   return undefined;
 }
 
 function watchOptions(options: EventWatchOptions): WatchOptions | string {
+  if (options.rulesOnly === true) {
+    return {
+      gitRepos: [],
+      intervalMs: Number(options.interval) * 1000,
+      staleMs: Number(options.staleMin) * 60_000,
+      keywords: [],
+      tmux: false,
+      rulesOnly: true,
+    };
+  }
   let config: ReturnType<typeof readEventWatchConfig>;
   try {
     config = readEventWatchConfig();
@@ -162,8 +182,9 @@ function notificationProblem(): string | undefined {
     : 'no event-watch event reaches a notification platform: set a platform switch (OMC_TELEGRAM=1, OMC_DISCORD=1, OMC_SLACK=1, OMC_FEISHU=1 or OMC_WEBHOOK=1) and enable that platform in "notifications" in .omc-config.json';
 }
 
-/** What stops a run before any process is detached. */
+/** What stops a run before any process is detached. A rules-only run needs only gh. */
 function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: EventWatchDeps): string | undefined {
+  if (options.rulesOnly === true) return (deps.checkGh ?? checkGh)();
   const notRepo = watch.gitRepos.find((repo) => !isGitRepository(repo));
   if (notRepo !== undefined) return `${notRepo} is not a git repository; pass --git <path> to a repository`;
   if (options.gh !== undefined) {
@@ -171,6 +192,34 @@ function runProblem(options: EventWatchOptions, watch: WatchOptions, deps: Event
     if (ghProblem !== undefined) return ghProblem;
   }
   return notificationProblem();
+}
+
+/**
+ * A full watcher replaces a rules-only one: the rules-only process is stopped first and must exit within 10 s.
+ * Refused while any rule session runs, including one an earlier watcher left open and this one took over, and a copy in
+ * progress. Returns the reason, or undefined when the way is clear.
+ */
+async function stopRulesOnlyWatcher(): Promise<string | undefined> {
+  const running = runningDaemon();
+  if (running?.rules !== 'only') return undefined;
+  if (ruleSessionRunning()) {
+    return 'A rule session is running. Try again when it ends.';
+  }
+  try {
+    stopBackground();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    // A stop that killed the watcher and then failed to write its rows still leaves a dead process, and the start goes on.
+    if (isProcessAlive(running.pid)) return message;
+    console.error(message);
+    return undefined;
+  }
+  const deadline = Date.now() + RULES_ONLY_STOP_MS;
+  while (isProcessAlive(running.pid)) {
+    if (Date.now() >= deadline) return `the rules-only watcher (pid ${running.pid}) did not stop within 10 s`;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return undefined;
 }
 
 /** Runs one `omc event-watch` action and returns the process exit code. */
@@ -194,7 +243,12 @@ export async function runEventWatch(
   }
 
   if (action === 'stop') {
-    console.log(stopBackground() === 'stopped' ? 'event-watch stopped' : 'event-watch is not running');
+    try {
+      console.log(stopBackground() === 'stopped' ? 'event-watch stopped' : 'event-watch is not running');
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
     return 0;
   }
   if (action === 'status') {
@@ -223,8 +277,20 @@ export async function runEventWatch(
     return 1;
   }
 
+  // Every way that starts a full watcher, detached or in the foreground, replaces a rules-only one first.
+  if (options.rulesOnly !== true) {
+    const stopProblem = await stopRulesOnlyWatcher();
+    if (stopProblem !== undefined) {
+      console.error(stopProblem);
+      return 1;
+    }
+  }
   if (action === 'start' && options.foreground !== true) {
-    const started = startBackground([process.argv[1] ?? '', 'event-watch', '--foreground', ...optionArgs(options)], deps.spawn);
+    const started = startBackground(
+      [process.argv[1] ?? '', 'event-watch', '--foreground', ...optionArgs(options)],
+      deps.spawn,
+      { rules: options.rulesOnly === true ? 'only' : 'with-watch' },
+    );
     console.log(
       started.status === 'started'
         ? `event-watch started (pid ${started.pid}); log: ${eventWatchLogFile()}`

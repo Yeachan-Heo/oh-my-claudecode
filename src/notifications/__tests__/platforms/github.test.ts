@@ -517,6 +517,25 @@ describe("GitHub channel: replies and failures", () => {
     expect(fx.claudeCalls()).toHaveLength(1);
   });
 
+  it("posts the rest of an answer when one segment's POST was refused, and never posts that segment again", async () => {
+    const count = join(fx.dir, "post-count");
+    const gh = join(fx.bin, "gh-refuse-second");
+    // Refuses only the second POST; every other call goes to the fake gh.
+    writeFileSync(gh, `#!/bin/sh\ncase "$*" in *POST*)\n  n=$(cat '${count}' 2>/dev/null || echo 0)\n  n=$((n + 1))\n  echo "$n" > '${count}'\n  if [ "$n" = 2 ]; then cat > /dev/null; echo refused >&2; exit 1; fi ;;\nesac\nexec '${options.ghCommand}' "$@"\n`);
+    chmodSync(gh, 0o755);
+    fx.setAnswer("a".repeat(REPLY_SEGMENT_BYTES) + "b".repeat(REPLY_SEGMENT_BYTES) + "end");
+
+    const first = await pollGithubOnce({ ...options, ghCommand: gh });
+    freshActivity();
+    const second = await pollGithubOnce({ ...options, ghCommand: gh });
+
+    expect(first).toMatchObject([{ outcome: "skipped" }, { outcome: "send_unknown", error: expect.stringContaining("refused") }]);
+    expect(second).toEqual([]);
+    // The refused segment never reached the fake gh, and was not sent again: only the first and the last were posted.
+    expect(fx.posts()).toEqual(["a".repeat(REPLY_SEGMENT_BYTES), "end"]);
+    expect(fx.claudeCalls()).toHaveLength(1);
+  });
+
   it("keeps the poll going after one thread fails, and records the failure", async () => {
     fx.setFixture("notifications", [githubThread("5", "mention", 13), githubThread("1", "mention", 12)]);
 

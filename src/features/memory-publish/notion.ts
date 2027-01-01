@@ -5,6 +5,7 @@
  * Apache-2.0): 2022-06-28 API version, 100 children per request, at least 334 ms between requests, 200,000 characters per property,
  * and a 500 KB request cap that shortens the longest text and never the key.
  */
+import { MemoryEgressRefused, type MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
 import type { PublishProgress, PublishResult, PublishSink } from './drain.js';
 import { projectSegment, type PublishEntry } from './queue.js';
 
@@ -45,8 +46,9 @@ export interface NotionSinkOptions {
   databaseId: string;
   sourceId: string;
   autoCreateProperties: boolean;
+  /** The egress that every call for this entry goes through: under disableExternalLLM the entry is held. */
+  egressFor: (entry: PublishEntry) => MemoryEgress;
   baseUrl?: string;
-  fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
   minIntervalMs?: number;
@@ -138,7 +140,6 @@ interface Schema {
 
 export function createNotionSink(options: NotionSinkOptions): PublishSink {
   const base = options.baseUrl ?? NOTION_API_BASE;
-  const fetchImpl = options.fetchImpl ?? fetch;
   const sleep = options.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms)));
   const now = options.now ?? Date.now;
   const minIntervalMs = options.minIntervalMs ?? NOTION_MIN_INTERVAL_MS;
@@ -146,13 +147,13 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
   let lastRequestAt = Number.NEGATIVE_INFINITY;
   let schema: Schema | null = null;
 
-  /** One throttled call. `exportKey` is the value a shortened request must keep whole. */
-  async function request(method: string, path: string, body?: unknown, exportKey = ''): Promise<unknown> {
+  /** One throttled call through `egress`. `exportKey` is the value a shortened request must keep whole. */
+  async function request(egress: MemoryEgress, method: string, path: string, body?: unknown, exportKey = ''): Promise<unknown> {
     const wait = lastRequestAt + minIntervalMs - now();
     if (wait > 0) await sleep(wait);
     lastRequestAt = now();
     const text = body === undefined ? undefined : fitRequest(body as Json, exportKey, log);
-    const response = await fetchImpl(`${base}${path}`, {
+    const response = await egress.fetch(`${base}${path}`, {
       method,
       headers: {
         authorization: `Bearer ${options.token}`,
@@ -162,7 +163,7 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
       body: text,
       redirect: 'error',
       signal: AbortSignal.timeout(NOTION_REQUEST_TIMEOUT_MS),
-    });
+    }, 'refuse');
     if (response.ok) return response.json();
     const errorBody = await response.json().catch(() => ({})) as { code?: string };
     throw new NotionHttpError(
@@ -172,9 +173,9 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
     );
   }
 
-  async function loadSchema(): Promise<Schema> {
+  async function loadSchema(egress: MemoryEgress): Promise<Schema> {
     if (schema) return schema;
-    const database = await request('GET', `/databases/${options.databaseId}`) as { properties?: Record<string, { type?: string }> };
+    const database = await request(egress, 'GET', `/databases/${options.databaseId}`) as { properties?: Record<string, { type?: string }> };
     const existing = database.properties ?? {};
     const titleProperty = Object.entries(existing).find(([, property]) => property.type === 'title')?.[0] ?? 'Name';
     const writable = new Set<string>();
@@ -187,7 +188,7 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
     }
     if (Object.keys(missing).length > 0) {
       if (options.autoCreateProperties) {
-        await request('PATCH', `/databases/${options.databaseId}`, { properties: missing });
+        await request(egress, 'PATCH', `/databases/${options.databaseId}`, { properties: missing });
         for (const name of Object.keys(missing)) writable.add(name);
       } else {
         log(`[memory-publish] notion database lacks ${Object.keys(missing).join(', ')}; not written`);
@@ -230,8 +231,8 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
   }
 
   /** The id of the page that holds the export key, or null. */
-  async function findPage(exportKey: string): Promise<string | null> {
-    const result = await request('POST', `/databases/${options.databaseId}/query`, {
+  async function findPage(egress: MemoryEgress, exportKey: string): Promise<string | null> {
+    const result = await request(egress, 'POST', `/databases/${options.databaseId}/query`, {
       filter: { property: EXPORT_KEY, rich_text: { equals: exportKey } },
       page_size: 1,
     }) as { results?: Array<{ id?: unknown }> };
@@ -240,10 +241,10 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
   }
 
   /** One block batch, retried in place on 429 and 5xx with the Retry-After hint or a doubling wait. */
-  async function sendBlockBatch(pageId: string, children: Json[]): Promise<void> {
+  async function sendBlockBatch(egress: MemoryEgress, pageId: string, children: Json[]): Promise<void> {
     for (let attempt = 0; ; attempt++) {
       try {
-        await request('PATCH', `/blocks/${pageId}/children`, { children });
+        await request(egress, 'PATCH', `/blocks/${pageId}/children`, { children });
         return;
       } catch (error) {
         const transient = error instanceof NotionHttpError && (error.status === 429 || error.status >= 500);
@@ -254,12 +255,12 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
     }
   }
 
-  async function createPage(entry: PublishEntry, exportKey: string, current: Schema, progress?: PublishProgress): Promise<void> {
+  async function createPage(egress: MemoryEgress, entry: PublishEntry, exportKey: string, current: Schema, progress?: PublishProgress): Promise<void> {
     const blocks = blocksOf(entry.body);
     // Recorded before the create call: if its answer is lost (a timeout, a 502 or 504) after Notion made the page, the next attempt finds
     // the page by its key and archives it, instead of taking a page cut to its first batch as done.
     if (blocks.length > NOTION_BLOCK_BATCH) progress?.({ notionPage: PENDING_PAGE });
-    const created = await request('POST', '/pages', {
+    const created = await request(egress, 'POST', '/pages', {
       parent: { database_id: options.databaseId },
       properties: pageProperties(entry, exportKey, current),
       children: blocks.slice(0, NOTION_BLOCK_BATCH),
@@ -270,10 +271,10 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
     progress?.({ notionPage: pageId });
     for (let sent = NOTION_BLOCK_BATCH; sent < blocks.length; sent += NOTION_BLOCK_BATCH) {
       try {
-        await sendBlockBatch(pageId, blocks.slice(sent, sent + NOTION_BLOCK_BATCH));
+        await sendBlockBatch(egress, pageId, blocks.slice(sent, sent + NOTION_BLOCK_BATCH));
       } catch (error) {
         // The page holds only some of its blocks. Archive it, so the retry creates the page whole: a database query skips archived pages.
-        const archived = await request('PATCH', `/pages/${pageId}`, { archived: true }).then(() => true, () => false);
+        const archived = await request(egress, 'PATCH', `/pages/${pageId}`, { archived: true }).then(() => true, () => false);
         if (archived) progress?.({ notionPage: undefined });
         log(`[memory-publish] notion page ${exportKey}: a block batch was not written; ${archived ? 'the page is archived and the entry retried' : 'the page could not be archived, so the next attempt archives it'}`);
         throw error;
@@ -285,27 +286,28 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
   return {
     name: 'notion',
     async publish(entry: PublishEntry, progress?: PublishProgress): Promise<PublishResult> {
+      const egress = options.egressFor(entry);
       const exportKey = `${options.sourceId}:${projectSegment(entry.project)}:${entry.key}`;
       let current: Schema;
       let existing: string | null;
       try {
-        current = await loadSchema();
+        current = await loadSchema(egress);
         if (!current.writable.has(EXPORT_KEY)) {
           return { kind: 'stop', reason: 'the Notion database has no writable Export Key property' };
         }
-        existing = await findPage(exportKey);
+        existing = await findPage(egress, exportKey);
       } catch (error) {
         return notionFailure(error, true);
       }
       try {
         if (existing === null) {
-          await createPage(entry, exportKey, current, progress);
+          await createPage(egress, entry, exportKey, current, progress);
           return { kind: 'done' };
         }
         // Only the page this entry was writing is archived: the page its queue file names, or the page under the key when its create call was
         // pending, which this entry began. Any other row is left as it is, whatever its blocks.
         if (existing !== entry.notionPage && entry.notionPage !== PENDING_PAGE) return { kind: 'done' };
-        await request('PATCH', `/pages/${existing}`, { archived: true });
+        await request(egress, 'PATCH', `/pages/${existing}`, { archived: true });
         progress?.({ notionPage: undefined });
         return { kind: 'retry', reason: `Notion page ${exportKey} was left by an earlier attempt that did not finish; it is archived for a retry` };
       } catch (error) {
@@ -316,10 +318,12 @@ export function createNotionSink(options: NotionSinkOptions): PublishSink {
 }
 
 /**
- * The result of a failed Notion call. Refusals of the token or the database stop the sink. A 400 on the schema or the lookup is a
- * configuration fault and stops it too; a 400 on one page skips that entry. Rate limits and server errors retry.
+ * The result of a failed Notion call. A call the egress refused holds the entry, which stays queued. Refusals of the token or the database stop
+ * the sink. A 400 on the schema or the lookup is a configuration fault and stops it too; a 400 on one page skips that entry. Rate limits
+ * and server errors retry.
  */
 function notionFailure(error: unknown, configuration: boolean): PublishResult {
+  if (error instanceof MemoryEgressRefused) return { kind: 'hold', reason: error.message };
   if (error instanceof NotionHttpError) {
     if ([401, 403, 404].includes(error.status) || (configuration && error.status === 400)) {
       return { kind: 'stop', reason: `Notion refused the request (${error.status}${error.code ? `, ${error.code}` : ''})` };
@@ -333,7 +337,7 @@ function notionFailure(error: unknown, configuration: boolean): PublishResult {
 }
 
 /** The Notion sink from the environment. `OMC_NOTION_TOKEN`, `OMC_NOTION_DATABASE_ID`, `OMC_NOTION_AUTO_CREATE_PROPERTIES` (default true). */
-export function notionSinkFromEnv(env: NodeJS.ProcessEnv, sourceId: string): PublishSink {
+export function notionSinkFromEnv(env: NodeJS.ProcessEnv, sourceId: string, egressFor: NotionSinkOptions['egressFor']): PublishSink {
   const token = (env.OMC_NOTION_TOKEN ?? '').trim();
   const databaseId = normalizeNotionDatabaseId(env.OMC_NOTION_DATABASE_ID ?? '');
   if (!isNotionToken(token) || databaseId === null) {
@@ -349,5 +353,6 @@ export function notionSinkFromEnv(env: NodeJS.ProcessEnv, sourceId: string): Pub
     databaseId,
     sourceId,
     autoCreateProperties: (env.OMC_NOTION_AUTO_CREATE_PROPERTIES ?? '').trim().toLowerCase() !== 'false',
+    egressFor,
   });
 }

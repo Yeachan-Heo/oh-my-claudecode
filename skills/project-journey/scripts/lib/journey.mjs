@@ -118,7 +118,7 @@ function transcriptParts(entries) {
 // owner typed), the last assistant text of the main thread and its usage rows. With `root`, only the transcripts of that project are
 // parsed. A transcript whose working directory lies in no git repository (a removed worktree whose folder sat outside one, for example)
 // cannot be placed in a project: it is counted in `stats.unplaced_transcripts`, and it is parsed only without `root`. `stats.transcripts_read` counts the
-// transcripts parsed. Subagent transcripts (`subagents/*.jsonl`) have no owner prompts; their usage rows are sidechain rows. An owner prompt
+// transcripts parsed. Subagent transcripts (`agent-*.jsonl` under `subagents/`, at any depth) have no owner prompts; their usage rows are sidechain rows. An owner prompt
 // that an agent wrote first is left out by the text of the agent in every transcript read, the subagents' included.
 export async function readSessions({ since = 0, root = null, includeSubagents = false, stats = {} } = {}) {
   const rootOf = createRootOf();

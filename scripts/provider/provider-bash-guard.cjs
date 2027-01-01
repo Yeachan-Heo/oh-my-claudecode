@@ -429,7 +429,8 @@ const decodeAnsiCUtf8 = (body) => {
 // The worker channel of the team mode, as OMC renders it to a worker (src/team/worker-bootstrap.ts, src/team/runtime-v2.ts): the whole instruction is `omc` or `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs`,
 // `team api`, one verb of the closed list of the verbs a worker is told to call, `--input` with ONE word (in single quotes, or in double quotes without $ and backtick, a backslash only before " or \) and
 // optionally `--json`, and nothing else; or the two rendered stdin forms whose payload is a quoted here-document of the marker OMC_TEXT (src/cli/commands/team.ts, scripts/lib/team-api-text-command.mjs).
-// Only that instruction is exempt from the kill text rule and the tmux rule; every other rule reads it.
+// Only that instruction is exempt from the kill text rule and the tmux rule; every other rule reads it. The verb list is the same as WORKER_TEAM_API_VERBS in
+// src/hooks/bridge.ts and templates/hooks/pre-tool-use.mjs; a verb outside it (broadcast, a leader verb) is read as any other command.
 const TEAM_API_VERBS = ['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint'];
 const TEAM_API_PREFIX_PATTERN = '(?:omc|node "\\$CLAUDE_PLUGIN_ROOT"/bridge/cli\\.cjs) team api';
 const TEAM_API_CHANNEL = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input (?:'[^']*'|"(?:[^"\\\\$\`]|\\\\["\\\\])*")(?: --json)?$`);
@@ -437,11 +438,11 @@ const TEAM_API_STDIN_MARKER = 'OMC_TEXT';
 const TEAM_API_STDIN_HEREDOC = ` <<'${TEAM_API_STDIN_MARKER}'`;
 const TEAM_API_STDIN_TEXT_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input '([^']*)' --text-stdin [a-z_]+(?: --json)?$`);
 const TEAM_API_STDIN_JSON_HEAD = new RegExp(`^${TEAM_API_PREFIX_PATTERN} (?:${TEAM_API_VERBS.join('|')}) --input - --json$`);
-// The same canonical spelling as scripts/lib/team-api-text-command.mjs: the header, the quoted here-document marker alone on the last line, no marker line inside the body,
-// and JSON that re-serializes to the exact text OMC renders. Anything else (an unquoted delimiter, a second command, trailing text on the marker line) is read as any other command.
+// The same canonical spelling as scripts/lib/team-api-text-command.mjs: the header ends with exactly ` <<'OMC_TEXT'` (no space inside the quotes), the marker is the whole last line
+// (a trailing space or CR is not the marker), no line of the body equals the marker, and the text form takes JSON that re-serializes to the exact text OMC renders.
+// The JSON form takes a body that is exactly one canonical JSON value. Anything else (`<< 'OMC_TEXT'` with a space, an unquoted delimiter, a second command, trailing text on the
+// marker line) is read as any other command. A NUL byte never reaches this function: reason() refuses it first.
 function teamApiStdinHead(raw) {
-  // Bash drops NUL bytes when it reads the script, so a command with NUL is never a rendered form.
-  if (raw.includes('\0')) return null;
   const lines = raw.split('\n');
   if (lines.length < 3 || lines[lines.length - 1] !== TEAM_API_STDIN_MARKER) return null;
   const first = lines[0];

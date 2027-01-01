@@ -543,7 +543,8 @@ export async function sendDiscordBot(
   // Each part carries the mention and the task label ahead of its text, so both come off the content limit.
   const overhead =
     (config.mention ? config.mention.length + 1 : 0) + taskLabelOf("discord-bot", config.channelId, payload.tmuxPaneId).length;
-  return sendChunks("discord-bot", chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
+  const message = redactTokens(payload.message, { tokenShapedAuthorization: true });
+  return sendChunks("discord-bot", chunkBlock(message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
     sendDiscordBotText(config, { ...payload, message: text }),
   );
 }
@@ -821,7 +822,9 @@ export async function sendTelegram(
   options: { replyMarkup?: unknown } = {},
 ): Promise<NotificationResult> {
   if (!channelMediaEnabled()) return sendTelegramText(config, payload, options.replyMarkup);
-  const chunks = chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH - telegramPartPrefixLength(config, payload));
+  // Masked before the split: the parts that a failed series returns to the queue are masked as well.
+  const message = redactTokens(payload.message, { tokenShapedAuthorization: true });
+  const chunks = chunkBlock(message, TELEGRAM_MAX_TEXT_LENGTH - telegramPartPrefixLength(config, payload));
   let sent = 0;
   // Buttons go once, under the last part of a split message.
   return sendChunks("telegram", chunks, (text) =>
@@ -1251,7 +1254,8 @@ export async function sendSlackBot(
   if (!channelMediaEnabled()) return sendSlackBotText(config, payload);
   const limit = Math.max(1000, config.textChunkLimit ?? SLACK_DEFAULT_TEXT_CHUNK_LIMIT);
   const overhead = composeSlackText("", config.mention).length;
-  return sendChunks("slack-bot", chunkBlock(payload.message, limit - overhead), (text) =>
+  const message = redactTokens(payload.message, { tokenShapedAuthorization: true });
+  return sendChunks("slack-bot", chunkBlock(message, limit - overhead), (text) =>
     sendSlackBotText(config, { ...payload, message: text }),
   );
 }
@@ -1291,7 +1295,7 @@ async function sendSlackBotText(
       return await httpFailure("slack-bot", response);
     }
 
-    const data = await response.json() as { ok: boolean; ts?: string; error?: string };
+    const data = ((await response.json()) ?? {}) as { ok: boolean; ts?: string; error?: string };
     if (data.ok !== true) {
       const retry = slackRetry(data.error, response.headers.get("Retry-After"))
         ?? (typeof data.ok !== "boolean" ? { delivered: "unknown" as const } : undefined);

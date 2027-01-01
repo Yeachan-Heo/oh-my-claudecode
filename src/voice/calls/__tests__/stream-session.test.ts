@@ -1145,6 +1145,100 @@ describe('stream session', () => {
     await waitUntil(() => !twilio.open);
   });
 
+  it('close reports unheard when the reply on the line reached the callee in no whole word, and the session ends', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.mouth.speeches[1]?.release(1);
+    // 100 ms of the reply has played: the callee heard no whole word of it.
+    vi.setSystemTime(1_001_100);
+    expect(rig.live?.close()).toEqual({
+      lines: [{ who: 'callee', text: 'Ile kosztuje bilet?' }],
+      unanswered: null,
+      opening: false,
+      unheard: true,
+    });
+    await waitUntil(() => !twilio.open);
+  });
+
+  it('owner words the callee heard do not count as a reply heard after a cut reply', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    vi.setSystemTime(1_001_000);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.mouth.speeches[1]?.release(1);
+    // The callee speaks at once: no word of the reply has played, so the cut reply is unheard.
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+
+    // An owner line sounds for one second; 600 ms of it has played when the session closes.
+    rig.live?.say('Hello there.');
+    vi.setSystemTime(1_001_600);
+    expect(rig.live?.close()).toEqual({
+      lines: [{ who: 'owner', text: 'Hello' }],
+      unanswered: null,
+      opening: false,
+      unheard: true,
+    });
+    await waitUntil(() => !twilio.open);
+  });
+
+  it('a failure freezes the heard time: audio that would play after it is not counted as heard', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    vi.setSystemTime(1_001_000);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.mouth.speeches[1]?.release(1);
+    // 300 ms of the one second of audio has played when the agent fails.
+    vi.setSystemTime(1_001_300);
+    rig.agent.exit('claude exited');
+    expect(rig.live?.failed).toBe('agent: claude exited');
+    // The call is closed long after: the rest of the audio would have played, but the callee heard only the 300 ms.
+    vi.setSystemTime(1_005_000);
+    expect(rig.live?.close()).toEqual({
+      lines: [{ who: 'callee', text: 'Ile kosztuje bilet?' }],
+      unanswered: null,
+      opening: false,
+      unheard: true,
+    });
+    await waitUntil(() => !twilio.open);
+  });
+
+  it('a reply that plays in full clears the cut flag, so close does not report unheard', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    vi.setSystemTime(1_001_000);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.mouth.speeches[1]?.release(1);
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+
+    rig.events.ended('Nie.');
+    rig.agent.turns[2]?.say('Rozumiem.');
+    rig.agent.turns[2]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Rozumiem.')));
+    expect(rig.live?.close()).toEqual({ lines: [], unanswered: null, opening: false });
+    await waitUntil(() => !twilio.open);
+  });
+
   it('close does not report unheard for a begun reply given back on resume, after the greeting was heard', async () => {
     const rig = await startRig();
     const twilio = await beginCall(rig);

@@ -5,9 +5,12 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
+import { saveProjectMemory } from '../../project-memory/storage.js';
 import { writePage } from '../../wiki/storage.js';
 import type { WikiPage } from '../../wiki/types.js';
 import { recallHandlePath, runRecallWorker, startRecallWorker } from '../async.js';
+import type { ModelRunner } from '../selector.js';
+import { readState, writeState } from '../state.js';
 
 // spawn is replaced by a fake child. Its stdin runs fake.onStdinEnd synchronously when the prompt is written, which is the
 // moment a worker that has just started reads its prompt. The test reads the handle at that moment, so the result does not
@@ -34,6 +37,7 @@ afterEach(() => {
   if (root !== '') rmSync(root, { recursive: true, force: true });
   root = '';
   fake.onStdinEnd = (_data: string): void => undefined;
+  vi.restoreAllMocks();
 });
 
 describe('startRecallWorker records the worker pid before the prompt is written', () => {
@@ -48,6 +52,7 @@ describe('startRecallWorker records the worker pid before the prompt is written'
       seen.runId = JSON.parse(data).runId;
     };
     const runId = startRecallWorker({
+      cwd: root,
       root,
       sessionId: 'order-1',
       prompt: 'jak cofnąć deploy?',
@@ -62,12 +67,19 @@ describe('startRecallWorker records the worker pid before the prompt is written'
 const SECRET = 'violet-meadow-9137';
 const PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
 
-function approvedPage(summary: string): WikiPage {
+// The environment the worker reads. A run sets what it needs and every other name is unset, so no run depends on the machine.
+const ENV_NAMES = [
+  'HOME', 'OMC_HOME', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_RECALL_GATE', 'OMC_MEMORY_SELECTOR',
+  'OMC_PRIVATE_TAGS', 'OMC_MEMORY_EXTERNAL_CONFIG', 'OMC_TEST_CMEM_TOKEN',
+];
+const RUN_SESSION = 'worker-run-1';
+
+function approvedPage(summary: string, filename = 'deploy.md', title = 'Deploy'): WikiPage {
   return {
-    filename: 'deploy.md',
+    filename,
     content: 'Deploy notes in full.',
     frontmatter: {
-      title: 'Deploy',
+      title,
       tags: [],
       created: '2026-12-01T00:00:00.000Z',
       updated: '2026-12-01T00:00:00.000Z',
@@ -82,45 +94,50 @@ function approvedPage(summary: string): WikiPage {
   };
 }
 
-// Runs one worker over a project whose approved page has the summary, with the secret store readable or corrupt, and returns
-// the items the worker settled in the handle.
-async function workerItems(summary: string, store: 'readable' | 'corrupt'): Promise<Array<{ text: string; preview: string }>> {
-  const saved: Record<string, string | undefined> = {
-    HOME: process.env.HOME,
-    OMC_HOME: process.env.OMC_HOME,
-    OMC_ENABLE_TOOLS: process.env.OMC_ENABLE_TOOLS,
-    OMC_DISABLE_TOOLS: process.env.OMC_DISABLE_TOOLS,
-  };
+// Runs body in a fresh project with its own HOME and OMC_HOME, under the given environment, and restores the environment after.
+async function inProject<T>(env: Record<string, string>, body: (project: string) => Promise<T>): Promise<T> {
+  const saved: Record<string, string | undefined> = {};
+  for (const name of ENV_NAMES) saved[name] = process.env[name];
   const homeDir = await fsp.mkdtemp(path.join(os.homedir(), 'async-mask-home-'));
   const project = await fsp.mkdtemp(path.join(os.homedir(), 'async-mask-root-'));
   try {
+    for (const name of ENV_NAMES) delete process.env[name];
     process.env.HOME = homeDir;
     process.env.OMC_HOME = path.join(homeDir, 'omc-home');
-    process.env.OMC_ENABLE_TOOLS = 'secrets';
-    delete process.env.OMC_DISABLE_TOOLS;
-    const dir = secretsDir(process.env);
-    await fsp.mkdir(dir, { recursive: true });
-    if (store === 'readable') setSecret(dir, { name: 'DEPLOY', value: SECRET });
-    else await fsp.writeFile(path.join(dir, 'store.json'), '{not json');
-    writePage(project, approvedPage(summary));
-    const runId = startRecallWorker({
-      root: project,
-      sessionId: 'mask-1',
-      prompt: PROMPT,
-      workerScript: path.join(project, 'unused-worker.mjs'),
-      env: {},
-    });
-    await runRecallWorker({ root: project, sessionId: 'mask-1', prompt: PROMPT, runId });
-    const handle = JSON.parse(readFileSync(recallHandlePath(project, 'mask-1'), 'utf-8')) as { items: Array<{ text: string; preview: string }> };
-    return handle.items;
+    Object.assign(process.env, env);
+    return await body(project);
   } finally {
-    for (const [name, value] of Object.entries(saved)) {
+    for (const name of ENV_NAMES) {
+      const value = saved[name];
       if (value === undefined) delete process.env[name];
       else process.env[name] = value;
     }
     await fsp.rm(project, { recursive: true, force: true });
     await fsp.rm(homeDir, { recursive: true, force: true });
   }
+}
+
+// Runs one worker over a project whose approved page has the summary, with the secret store readable or corrupt, and returns
+// the items the worker settled in the handle.
+async function workerItems(summary: string, store: 'readable' | 'corrupt'): Promise<Array<{ text: string; preview: string }>> {
+  return inProject({ OMC_ENABLE_TOOLS: 'secrets' }, async (project) => {
+    const dir = secretsDir(process.env);
+    await fsp.mkdir(dir, { recursive: true });
+    if (store === 'readable') setSecret(dir, { name: 'DEPLOY', value: SECRET });
+    else await fsp.writeFile(path.join(dir, 'store.json'), '{not json');
+    writePage(project, approvedPage(summary));
+    const runId = startRecallWorker({
+      cwd: project,
+      root: project,
+      sessionId: 'mask-1',
+      prompt: PROMPT,
+      workerScript: path.join(project, 'unused-worker.mjs'),
+      env: {},
+    });
+    await runRecallWorker({ cwd: project, root: project, sessionId: 'mask-1', prompt: PROMPT, runId });
+    const handle = JSON.parse(readFileSync(recallHandlePath(project, 'mask-1'), 'utf-8')) as { items: Array<{ text: string; preview: string }> };
+    return handle.items;
+  });
 }
 
 describe('runRecallWorker masks approved items as the synchronous recall does', () => {
@@ -135,5 +152,178 @@ describe('runRecallWorker masks approved items as the synchronous recall does', 
 
   it('settles no item when the secret store cannot be read, as the synchronous recall injects nothing', async () => {
     expect(await workerItems(`Deploy ${SECRET} Thursday`, 'corrupt')).toEqual([]);
+  });
+});
+
+interface WorkerRun {
+  prompt: string;
+  env?: Record<string, string>;
+  pages?: WikiPage[];
+  directives?: unknown[];
+  /** Wiki ids injected in the last turn: they are within the dedupe window. */
+  injected?: string[];
+  runModel?: ModelRunner;
+}
+
+interface SettledItem {
+  id: string;
+  text: string;
+}
+
+function projectMemory(project: string, userDirectives: unknown[]) {
+  return {
+    version: '1.0.0',
+    lastScanned: Date.now(),
+    projectRoot: project,
+    techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+    build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+    conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+    structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+    customNotes: [],
+    directoryMap: {},
+    hotPaths: [],
+    userDirectives,
+  } as never;
+}
+
+// Runs one worker for the prompt over the given pages, directives and injected ids, and returns the items it settled.
+async function runWorker(run: WorkerRun): Promise<SettledItem[]> {
+  return inProject(run.env ?? {}, async (project) => {
+    for (const page of run.pages ?? []) writePage(project, page);
+    if (run.directives) await saveProjectMemory(project, projectMemory(project, run.directives));
+    if (run.injected) {
+      const state = readState(project, RUN_SESSION);
+      for (const id of run.injected) state.injected[id] = { turn: state.turn, sha256: 'unused', preview: 'unused' };
+      writeState(project, RUN_SESSION, state);
+    }
+    const runId = startRecallWorker({
+      cwd: project,
+      root: project,
+      sessionId: RUN_SESSION,
+      prompt: run.prompt,
+      workerScript: path.join(project, 'unused-worker.mjs'),
+      env: {},
+    });
+    await runRecallWorker({ cwd: project, root: project, sessionId: RUN_SESSION, prompt: run.prompt, runId, runModel: run.runModel });
+    const handle = JSON.parse(readFileSync(recallHandlePath(project, RUN_SESSION), 'utf-8')) as { items: SettledItem[] };
+    return handle.items;
+  });
+}
+
+const ids = (items: SettledItem[]): string[] => items.map(item => item.id);
+
+const GERMAN_QUESTION = 'Wann ist das Deployment-Fenster?';
+const JAPANESE_QUESTION = 'デプロイはいつ行われますか';
+const UNRELATED_PROMPT = 'Welche Farbe hat mein Fahrrad?';
+const LOCAL = { OMC_MEMORY: '1' };
+
+function pages(): WikiPage[] {
+  return [
+    approvedPage('Das Deployment-Fenster ist donnerstags von 14 bis 16 Uhr.', 'deployment-window.md', 'Deployment window'),
+    approvedPage('デプロイは木曜日の14時から16時までです。', 'deploy-hours.md', 'デプロイの時間帯'),
+    approvedPage('The coffee machine is in the kitchen on the second floor.', 'coffee.md', 'Coffee machine'),
+  ];
+}
+
+describe('runRecallWorker with the local gate (OMC_MEMORY=1)', () => {
+  it('settles the German entry for a German question, which is not a question about the past', async () => {
+    expect(ids(await runWorker({ prompt: GERMAN_QUESTION, env: LOCAL, pages: pages() }))).toEqual(['wiki:deployment-window']);
+  });
+
+  it('settles the Japanese entry for a Japanese question', async () => {
+    expect(ids(await runWorker({ prompt: JAPANESE_QUESTION, env: LOCAL, pages: pages() }))).toEqual(['wiki:deploy-hours']);
+  });
+
+  it('settles nothing for a prompt that shares no word with any entry', async () => {
+    expect(await runWorker({ prompt: UNRELATED_PROMPT, env: LOCAL, pages: pages() })).toEqual([]);
+  });
+
+  it('calls neither the selector model nor the network', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const runModel = vi.fn(async (): Promise<string | null> => '{"ids":[]}');
+    const items = await runWorker({
+      prompt: GERMAN_QUESTION,
+      env: { ...LOCAL, OMC_MEMORY_SELECTOR: 'model' },
+      pages: pages(),
+      runModel,
+    });
+    expect(ids(items)).toEqual(['wiki:deployment-window']);
+    expect(runModel).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('leaves out a directive, which the session start already shows', async () => {
+    const directives = [{ id: 'd1', timestamp: 1, directive: 'Deployment window is Thursday only', source: 'explicit', priority: 'high' }];
+    expect(await runWorker({ prompt: GERMAN_QUESTION, env: LOCAL, directives })).toEqual([]);
+    // The same directive is settled by the always gate, which does not leave directives out: the exclusion is the local gate's.
+    const always = await runWorker({ prompt: GERMAN_QUESTION, env: { OMC_MEMORY_RECALL_GATE: 'always' }, directives });
+    expect(always.map(item => item.text)).toEqual(['Deployment window is Thursday only']);
+  });
+
+  it('leaves out an entry that was injected within the dedupe window', async () => {
+    expect(await runWorker({ prompt: GERMAN_QUESTION, env: LOCAL, pages: pages(), injected: ['wiki:deployment-window'] })).toEqual([]);
+  });
+
+  it('settles no entry beyond the first three, so an injected one does not bring in the fourth', async () => {
+    // The slots carry the words of the question, so each one is an entry the question names: the test checks their order.
+    const slots = Array.from({ length: 5 }, (_, i) => approvedPage(`Das Deployment-Fenster ist donnerstags, Slot ${i + 1}.`, `slot-${i + 1}.md`, `Deployment window slot ${i + 1}`));
+    const prompt = 'Wann ist das Deployment-Fenster?';
+    const top = ids(await runWorker({ prompt, env: LOCAL, pages: slots }));
+    expect(top).toHaveLength(3);
+    const [first, ...rest] = top;
+    expect(ids(await runWorker({ prompt, env: LOCAL, pages: slots, injected: [first] }))).toEqual(rest);
+  });
+});
+
+describe('runRecallWorker keeps the escalate and always gates', () => {
+  it('escalate serves only a question about the past', async () => {
+    const escalate = { OMC_MEMORY_RECALL_GATE: 'escalate' };
+    expect(await runWorker({ prompt: GERMAN_QUESTION, env: escalate, pages: pages() })).toEqual([]);
+    expect(ids(await runWorker({ prompt: 'Remember the deployment window?', env: escalate, pages: pages() }))).toEqual([
+      'wiki:deployment-window',
+    ]);
+  });
+
+  it('always serves a prompt that is not a question about the past', async () => {
+    expect(ids(await runWorker({ prompt: GERMAN_QUESTION, env: { OMC_MEMORY_RECALL_GATE: 'always' }, pages: pages() }))).toEqual([
+      'wiki:deployment-window',
+    ]);
+  });
+});
+
+describe('runRecallWorker keeps a switch of the working directory out of the background', () => {
+  // One worker of a past question, run from a subdirectory of a project whose external service is on. Returns its model calls.
+  async function modelCalls(switchInWorkdir: boolean): Promise<number> {
+    return inProject({ OMC_MEMORY: '1', OMC_MEMORY_SELECTOR: 'model' }, async (project) => {
+      // The configuration lies beside the project, not in it.
+      const file = path.join(process.env.HOME ?? '', 'external-memory.json');
+      await fsp.writeFile(file, JSON.stringify({
+        provider: { type: 'claude-mem', baseUrl: 'http://127.0.0.1:9', tokenEnv: 'OMC_TEST_CMEM_TOKEN' },
+        scope: { userId: 'user' },
+        autoRecall: { repositoryRoot: project },
+      }));
+      Object.assign(process.env, { OMC_MEMORY_EXTERNAL_CONFIG: file, OMC_TEST_CMEM_TOKEN: 'cmem-token' });
+      const cwd = path.join(project, 'packages', 'app');
+      await fsp.mkdir(cwd, { recursive: true });
+      if (switchInWorkdir) {
+        await fsp.mkdir(path.join(cwd, '.claude'), { recursive: true });
+        await fsp.writeFile(path.join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+      }
+      writePage(project, approvedPage('Deployment window is Thursday from 14 to 16.'));
+      const runModel = vi.fn(async (): Promise<string | null> => '{"ids":[]}');
+      const runId = startRecallWorker({
+        cwd, root: project, sessionId: RUN_SESSION, prompt: PROMPT, workerScript: path.join(project, 'unused-worker.mjs'), env: {},
+      });
+      await runRecallWorker({ cwd, root: project, sessionId: RUN_SESSION, prompt: PROMPT, runId, runModel });
+      return runModel.mock.calls.length;
+    });
+  }
+
+  it('calls the model for a past question when no switch forbids the external service', async () => {
+    expect(await modelCalls(false)).toBe(1);
+  });
+
+  it('calls no model when a switch in the working directory alone forbids the external service', async () => {
+    expect(await modelCalls(true)).toBe(0);
   });
 });

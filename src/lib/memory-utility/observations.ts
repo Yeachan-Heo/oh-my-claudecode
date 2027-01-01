@@ -6,7 +6,7 @@
 import { createHash } from 'crypto';
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { getOmcRoot } from '../worktree-paths.js';
+import { memoryStateRoot } from '../memory-location.js';
 import {
   OBSERVATION_SCHEMA,
   UTILITY_EVIDENCE,
@@ -20,7 +20,7 @@ export function utilityEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
 }
 
 export function utilityDir(root: string): string {
-  return join(getOmcRoot(root), 'memory', 'utility');
+  return join(memoryStateRoot(root), 'memory', 'utility');
 }
 
 export function observationsPath(root: string): string {

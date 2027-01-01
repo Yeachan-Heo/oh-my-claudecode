@@ -2,7 +2,7 @@
  * Dynamic worker scaling for team mode — Phase 1: Manual Scaling.
  *
  * Provides scale_up (add workers mid-session) and scale_down (drain + remove idle workers).
- * Gated behind the OMC_TEAM_SCALING_ENABLED environment variable.
+ * scale_up is gated behind the OMC_TEAM_SCALING_ENABLED environment variable; scale_down is not.
  *
  * Key design decisions:
  * - Monotonic worker index counter (next_worker_index in config) ensures unique names
@@ -15,6 +15,7 @@ import { mkdir, readFile, rm } from "fs/promises";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import {
+  buildAcpWorkerLaunchDescriptor,
   buildValidatedWorkerLaunchDescriptor,
   buildWorkerArgv,
   clearResolvedPathCache,
@@ -30,6 +31,7 @@ import {
   hostLaunchBinary,
   assertSandboxAllowsWorktreeFlow,
   type CliAgentType,
+  type WorkerLaunchConfig,
 } from "./model-contract.js";
 import {
   assertWorkerBinaryAttested,
@@ -52,6 +54,7 @@ import {
   teamWriteWorkerIdentity,
   teamReadWorkerStatus,
   teamAppendEvent,
+  teamReturnTasksOfReleasedWorker,
   writeAtomic,
   type WorkerInfo,
   type WorkerStatus,
@@ -88,6 +91,8 @@ import {
   type WorkerPaneOwnership,
   isHerdrSessionTarget,
   providerForTeamTarget,
+  type PaneTreeTermination,
+  warnPaneTreeSurvivors,
 } from "./tmux-session.js";
 import {
   capturePaneProcessTreeOfWorkerPane,
@@ -95,6 +100,7 @@ import {
   serializePaneTree,
   uniquePaneTrees,
 } from "./pane-tree-read.js";
+import { paneTreeCaptureRequired, paneTreeKillEnabled } from "./pane-tree-switch.js";
 import { herdrWorkspaceIdFromSessionTarget } from "./herdr-session.js";
 import { parseReadyTimeoutMs } from "./ready-timeout.js";
 import {
@@ -106,12 +112,15 @@ import {
   teamStateRoot as resolveTeamStateRoot,
 } from "./state-paths.js";
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
+import { parseTeamAcpSwitch, resolveWorkerTransport } from "./worker-transport.js";
+import type { AcpWorkerProvider } from "./acp-worker.js";
 import { packagesNeedInstallNote, writeWorkerOverlay } from "./worker-bootstrap.js";
 import {
   prFlowPublishBase,
   shouldInjectContract,
 } from "./cli-worker-contract.js";
 import {
+  ensureWorkerWorkspaceCopies,
   ensureWorkerWorktree,
   installWorktreeRootAgents,
   prepareWorkerWorktreeForRemoval,
@@ -120,6 +129,7 @@ import {
   type TeamWorktreeMode,
 } from "./git-worktree.js";
 import { externalWorkerPushGuardEnv } from "./external-push-guard.js";
+import { accountPassthrough } from "../../scripts/lib/github-account.mjs";
 import {
   currentProcessStartIdentity,
   isProcessIdentityDead,
@@ -129,6 +139,7 @@ import {
   addToWorkerLaunchFencedCapture,
   discardWorkerLaunchFencedCapture,
   loadWorkerLaunchAttempt,
+  observeWorkerLaunchProvider,
   retireAndCleanupCurrentWorkerLaunchAttempt,
 } from "./worker-launch-ack.js";
 import {
@@ -258,10 +269,28 @@ export interface ScaleUpResult {
   servicesSync: "synced" | "repair_required";
 }
 
+export interface ScaleDownKeptWorktree {
+  worker: string;
+  path: string;
+  branch?: string;
+  reason: string;
+}
+
+/** Without ScaleDownOptions.release the release fields are absent; with it `scaleDown` returns a ScaleReleaseResult. */
 export interface ScaleDownResult {
   ok: true;
   removedWorkers: string[];
   newWorkerCount: number;
+  returnedTaskIds?: string[];
+  keptWorktrees?: ScaleDownKeptWorktree[];
+  releaseRecordPath?: string;
+}
+
+/** The result of a release (`release: true`): the release fields are always present. */
+export interface ScaleReleaseResult extends ScaleDownResult {
+  returnedTaskIds: string[];
+  keptWorktrees: ScaleDownKeptWorktree[];
+  releaseRecordPath: string;
 }
 
 export interface ScaleError {
@@ -399,6 +428,21 @@ function workerPaneOwnershipInput(
   };
 }
 
+/** Whether a worker names a pane to address. */
+function workerHasPane(worker: WorkerInfo): boolean {
+  return typeof worker.pane_id === "string" && worker.pane_id.trim().length > 0;
+}
+
+/**
+ * Whether a worker without a pane is provably stopped: it was never launched (no launch attempt), or it is parked with no cleanup pending.
+ * These are the facts `stopWorker` in team-sleep.ts reads. Any other worker without a pane has no proof of its death.
+ */
+function workerStoppedWithoutPane(worker: WorkerInfo): boolean {
+  if (workerHasPane(worker)) return false;
+  if (worker.parked) return !worker.parked.cleanup_pending;
+  return !worker.launch_attempt_id;
+}
+
 /**
  * Returns true if the active_scale_up fence blocks team mutations.
  * A 'committed' fence proves workers were durably persisted and the
@@ -447,9 +491,10 @@ export async function scaleUpOwned(
     };
   }
 
-  // An invalid permission switch fails here, before any worker is reserved or launched.
+  // An invalid permission or ACP switch fails here, before any worker is reserved or launched.
   try {
     parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
+    parseTeamAcpSwitch(env.OMC_TEAM_ACP);
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -868,6 +913,11 @@ export async function scaleUpOwned(
       const teamStateRoot =
         config.team_state_root ?? resolveTeamStateRoot(leaderCwd, sanitized);
       const worktreeMode: TeamWorktreeMode = config.worktree_mode ?? "disabled";
+      // A multi-repository team gives each worker a copy of every repository of the workspace.
+      const workspaceRepos = config.workspace_repos?.map((repo) => ({
+        name: repo.name,
+        repoRoot: repo.repo_root,
+      }));
       // Packages are linked only on request (team.ops.linkNodeModules) and on the host backend, where the leader checkout is visible.
       // The config is read only when both hold, so a disabled or container scale-up never depends on it.
       let linkPackages = false;
@@ -902,17 +952,18 @@ export async function scaleUpOwned(
       const pendingPanes = new Map<string, string>();
       const paneOwnerships = new Map<string, WorkerPaneOwnership>();
 
+      // The worktree and its metadata were made under leader_cwd (workCwd), so they are removed there too.
       const cleanupScaledWorkerWorktree = (
         workerName: string,
         created: boolean,
       ): void => {
         if (created) {
-          removeWorkerWorktree(sanitized, workerName, leaderCwd);
+          removeWorkerWorktree(sanitized, workerName, workCwd);
         } else {
           const restored = restoreWorktreeRootAgents(
             sanitized,
             workerName,
-            leaderCwd,
+            workCwd,
           );
           if (restored.reason === "agents_dirty") {
             throw new Error(
@@ -1030,25 +1081,31 @@ export async function scaleUpOwned(
           // the kill of the pane refuses.
           let fencedTrees: PaneProcessTree[] = [];
           const killPane = async (): Promise<boolean> => {
-            for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
-            if (
-              ownership &&
-              (await getOwnedWorkerLiveness(ownership).catch(
-                () => "unknown" as const,
-              )) === "dead"
-            )
-              return true;
-            if (!ownership) return false;
-            for (let attempt = 0; attempt < 2; attempt++) {
-              await killOwnedWorkerPane(ownership).catch(() => undefined);
+            const results: PaneTreeTermination[] = [];
+            try {
+              for (const tree of fencedTrees) results.push(await terminatePaneProcessTree(tree));
               if (
+                ownership &&
                 (await getOwnedWorkerLiveness(ownership).catch(
                   () => "unknown" as const,
                 )) === "dead"
               )
                 return true;
+              if (!ownership) return false;
+              for (let attempt = 0; attempt < 2; attempt++) {
+                const killed = await killOwnedWorkerPane(ownership).catch(() => null);
+                if (killed) results.push(killed);
+                if (
+                  (await getOwnedWorkerLiveness(ownership).catch(
+                    () => "unknown" as const,
+                  )) === "dead"
+                )
+                  return true;
+              }
+              return false;
+            } finally {
+              warnPaneTreeSurvivors(attributableWorkerName ?? candidate, results);
             }
-            return false;
           };
           const cleaned = launch
             ? await retireAndCleanupCurrentWorkerLaunchAttempt(
@@ -1505,8 +1562,9 @@ export async function scaleUpOwned(
           await mkdir(workerDirPath, { recursive: true });
           let worktree: ReturnType<typeof ensureWorkerWorktree> = null;
           if (worktreeMode !== "disabled") {
+            // The folder is made under the team's leader_cwd, as ensureWorkerWorktree and ensureWorkerWorkspaceCopies make it.
             const worktreePath = join(
-              teamOmcRoot(leaderCwd),
+              teamOmcRoot(workCwd),
               "team",
               sanitized,
               "worktrees",
@@ -1520,11 +1578,16 @@ export async function scaleUpOwned(
               path: worktreePath,
             };
             pendingWorktrees.push(pending);
-            worktree = ensureWorkerWorktree(sanitized, workerName, workCwd, {
-              mode: worktreeMode,
-              requireCleanLeader: true,
-              ...(linkPackages ? { linkNodeModules: true } : {}),
-            });
+            worktree = workspaceRepos !== undefined
+              ? ensureWorkerWorkspaceCopies(sanitized, workerName, workCwd, workspaceRepos, {
+                mode: worktreeMode,
+                ...(linkPackages ? { linkNodeModules: true } : {}),
+              })
+              : ensureWorkerWorktree(sanitized, workerName, workCwd, {
+                mode: worktreeMode,
+                requireCleanLeader: true,
+                ...(linkPackages ? { linkNodeModules: true } : {}),
+              });
             if (worktree) {
               pending.created = worktree.created;
               pending.path = worktree.path;
@@ -1532,26 +1595,42 @@ export async function scaleUpOwned(
           }
           const workerCwd = worktree?.path ?? workCwd;
 
+          const launchConfig: WorkerLaunchConfig = {
+            teamName: sanitized,
+            workerName,
+            cwd: workerCwd,
+            leaderCwd: workCwd,
+            resolvedBinaryPath: launchBinary,
+            // Only a role that all owned tasks name explicitly selects the permission profile.
+            ...(permissionRole ? { role: permissionRole } : {}),
+            ...(workerCliHome ? { cliHome: workerCliHome } : {}),
+            stateRoot: teamStateRoot,
+            ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
+            ...(workerModel ? { model: workerModel } : {}),
+            ...(workerReasoningEffort
+              ? { reasoningEffort: workerReasoningEffort }
+              : {}),
+          };
+          const workerTransport = resolveWorkerTransport(workerAgentType, env, workCwd).transport;
+
           let launchDescriptor;
-          if (resolveExecutionBackend(env) === "host") {
+          if (workerTransport === "acp") {
+            // The pane runs the runtime CLI in its --acp-worker mode; the provider's own argv is not the pane's command.
+            try {
+              launchDescriptor = buildAcpWorkerLaunchDescriptor(
+                workerAgentType as AcpWorkerProvider,
+                launchConfig,
+                env,
+              );
+            } catch (error) {
+              return await rollbackScaleUp(
+                `Invalid worker launch descriptor for ${workerName}: ${error instanceof Error ? error.message : String(error)}`,
+              );
+            }
+          } else if (resolveExecutionBackend(env) === "host") {
             let launchArgs: string[];
             try {
-              const [, ...args] = buildWorkerArgv(workerAgentType, {
-                teamName: sanitized,
-                workerName,
-                cwd: workerCwd,
-                leaderCwd: workCwd,
-                resolvedBinaryPath: launchBinary,
-                // Only a role that all owned tasks name explicitly selects the permission profile.
-                ...(permissionRole ? { role: permissionRole } : {}),
-                ...(workerCliHome ? { cliHome: workerCliHome } : {}),
-                stateRoot: teamStateRoot,
-                ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
-                ...(workerModel ? { model: workerModel } : {}),
-                ...(workerReasoningEffort
-                  ? { reasoningEffort: workerReasoningEffort }
-                  : {}),
-              });
+              const [, ...args] = buildWorkerArgv(workerAgentType, launchConfig);
               launchArgs = args;
             } catch (error) {
               return await rollbackScaleUp(
@@ -1580,21 +1659,7 @@ export async function scaleUpOwned(
             try {
               const builtDescriptor = buildValidatedWorkerLaunchDescriptor(
                 workerAgentType,
-                {
-                  teamName: sanitized,
-                  workerName,
-                  cwd: workerCwd,
-                  leaderCwd: workCwd,
-                  resolvedBinaryPath: launchBinary,
-                  ...(permissionRole ? { role: permissionRole } : {}),
-                  ...(workerCliHome ? { cliHome: workerCliHome } : {}),
-                  stateRoot: teamStateRoot,
-                  ...(env.OMC_SANDBOX_MODE ? { sandboxMode: env.OMC_SANDBOX_MODE } : {}),
-                  ...(workerModel ? { model: workerModel } : {}),
-                  ...(workerReasoningEffort
-                    ? { reasoningEffort: workerReasoningEffort }
-                    : {}),
-                },
+                launchConfig,
                 [],
                 env,
               );
@@ -1689,6 +1754,7 @@ export async function scaleUpOwned(
               readGuard,
             ),
             ...cliHomeEnv(workerCliHome),
+            ...(launchDescriptor.transport === "acp" ? { OMC_TEAM_WORKER_TRANSPORT: "acp" } : {}),
             OMC_TEAM_STATE_ROOT: teamStateRoot,
             OMC_TEAM_LEADER_CWD: workCwd,
             ...(worktree
@@ -1709,6 +1775,7 @@ export async function scaleUpOwned(
               worktree: workerCwd,
               prFlow: extraEnv.OMC_TEAM_PR_FLOW === "1",
               inherited: extraEnv,
+              refuseEverywhere: workspaceRepos !== undefined,
             });
           } catch (error) {
             return await rollbackScaleUp(
@@ -1716,6 +1783,9 @@ export async function scaleUpOwned(
             );
           }
           Object.assign(extraEnv, guardEnv);
+          if (resolveExecutionBackend(env) === "host") {
+            Object.assign(extraEnv, accountPassthrough(leaderCwd, env));
+          }
 
           try {
             const workerOverlayParams = {
@@ -1737,6 +1807,9 @@ export async function scaleUpOwned(
                 ? { reviewerRole: true }
                 : {}),
               readOnlyRole: isReadOnlyTeamWorker(workerAgentType, permissionRole),
+              ...(config.workspace_repos !== undefined
+                ? { workspaceRepoNames: config.workspace_repos.map((repo) => repo.name) }
+                : {}),
               // packagesNotLinked is set only when linking was requested, so no extra gate is needed.
               ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
             };
@@ -2067,6 +2140,22 @@ export async function scaleUpOwned(
 
 // ── Scale Down ────────────────────────────────────────────────────────────────
 
+/** Worktree refusals that a release keeps and reports; removeWorkerWorktree and prepareWorkerWorktreeForRemoval (git-worktree.ts) throw them. */
+const RELEASE_KEPT_WORKTREE_CODES: ReadonlySet<string> = new Set([
+  "worktree_dirty",
+  "worktree_unmerged",
+  "agents_dirty",
+  "worktree_preserve_incomplete",
+]);
+
+/** The refusal code of a worktree removal error (its `code`, else the `code:` prefix of its message), when a release keeps that worktree. */
+function keptWorktreeRefusal(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
+  const prefix = error instanceof Error ? /^([a-z_]+):/.exec(error.message)?.[1] : undefined;
+  const refusal = typeof code === "string" ? code : prefix;
+  return refusal !== undefined && RELEASE_KEPT_WORKTREE_CODES.has(refusal) ? refusal : undefined;
+}
+
 export interface ScaleDownOptions {
   /** Worker names to remove. If empty, removes idle workers up to `count`. */
   workerNames?: string[];
@@ -2076,6 +2165,11 @@ export interface ScaleDownOptions {
   force?: boolean;
   /** Drain timeout in milliseconds. Default: 30000. */
   drainTimeoutMs?: number;
+  /**
+   * Release exactly one named worker (`omc team release`): the last worker may leave, its tasks go back to the queue, a worktree that holds
+   * unsaved work is kept and reported, and a record of the release is written before the config drops the worker.
+   */
+  release?: true;
 }
 
 /**
@@ -2084,14 +2178,25 @@ export interface ScaleDownOptions {
  * Sets targeted workers to 'draining' status, waits for them to finish
  * current work (or force kills), then removes tmux panes and updates config.
  */
+export function scaleDownOwned(
+  teamName: string,
+  cwd: string,
+  options: ScaleDownOptions & { release: true },
+  env?: NodeJS.ProcessEnv,
+): Promise<ScaleReleaseResult | ScaleError>;
+export function scaleDownOwned(
+  teamName: string,
+  cwd: string,
+  options?: ScaleDownOptions,
+  env?: NodeJS.ProcessEnv,
+): Promise<ScaleDownResult | ScaleError>;
 export async function scaleDownOwned(
   teamName: string,
   cwd: string,
   options: ScaleDownOptions = {},
-  env: NodeJS.ProcessEnv = process.env,
+  // Scale-down has no environment gate; the parameter keeps the call shape of scaleUp.
+  _env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScaleDownResult | ScaleError> {
-  assertScalingEnabled(env);
-
   const sanitized = sanitizeName(teamName);
   const leaderCwd = resolve(cwd);
   const force = options.force === true;
@@ -2171,13 +2276,24 @@ export async function scaleDownOwned(
       if (targetWorkers.length === 0) {
         return { ok: false, error: "No workers selected for removal" };
       }
+      if (options.release && targetWorkers.length !== 1) {
+        return { ok: false, error: "release_requires_one_worker" };
+      }
 
-      // Minimum worker guard: must keep at least 1 worker
-      if (config.workers.length - targetWorkers.length < 1) {
+      // Minimum worker guard: must keep at least 1 worker, unless a release takes the last one
+      if (!options.release && config.workers.length - targetWorkers.length < 1) {
         return {
           ok: false,
           error: "Cannot remove all workers — at least 1 must remain",
         };
+      }
+      // A release of a worker without a pane needs proof that the worker is stopped before any fence is written: a refusal leaves the team as it was.
+      if (options.release) {
+        const unproven = targetWorkers
+          .filter((worker) => !workerHasPane(worker) && !workerStoppedWithoutPane(worker))
+          .map((worker) => worker.name);
+        if (unproven.length > 0)
+          return { ok: false, error: `scale_down_worker_liveness_unknown:missing_pane_id:${unproven.join(",")}` };
       }
       let operationId = randomUUID();
       let selectedNames = targetWorkers.map((worker) => worker.name);
@@ -2254,7 +2370,7 @@ export async function scaleDownOwned(
             // Reclaim/resume policy:
             // - draining + dead owner: replace with new draining (no effects started)
             // - failed + same/dead owner: RESUME the exact operation_id + workers (never retarget)
-            // - effects (any owner): fail-closed
+            // - effects (any owner): fail-closed, except a release over a dead owner (resumed like failed)
             let resumeFailed: TeamScaleDownAttempt | null = null;
             if (existingScaleDown) {
               const ownerDead = isProcessIdentityDead(existingScaleDown);
@@ -2267,6 +2383,13 @@ export async function scaleDownOwned(
                 existingScaleDown.phase === "failed" &&
                 (ownerDead || sameOwner)
               ) {
+                resumeFailed = existingScaleDown;
+              } else if (
+                existingScaleDown.phase === "effects" &&
+                ownerDead &&
+                options.release
+              ) {
+                // Effects of a dead owner are resumed like a failed attempt: each of them is checked again before it is repeated.
                 resumeFailed = existingScaleDown;
               } else if (existingScaleDown.phase === "draining" && ownerDead) {
                 // fall through to new reservation over dead draining
@@ -2283,6 +2406,11 @@ export async function scaleDownOwned(
             if (resumeFailed) {
               // Resume exact failed transaction — same operation_id and worker set.
               const resumeWorkers = resumeFailed.workers;
+              // A release never retargets an unfinished attempt: the attempt's other workers must be released first.
+              const unfinished = options.release
+                ? resumeWorkers.find((worker) => !selectedNames.includes(worker.name))
+                : undefined;
+              if (unfinished) throw new Error(`release_unfinished:${unfinished.name}`);
               const selected = resumeWorkers.map((w) =>
                 current.config.workers.find((worker) => worker.name === w.name),
               );
@@ -2410,6 +2538,10 @@ export async function scaleDownOwned(
         !identitiesMatch(targetWorkers, activeFence.workers)
       ) {
         return { ok: false, error: "team_mutation_busy" };
+      }
+      // A resumed attempt keeps the worker set it was persisted with; a release needs exactly one of them, before any effect.
+      if (options.release && targetWorkers.length !== 1) {
+        return { ok: false, error: "release_requires_one_worker" };
       }
 
       const markScaleDownFailed = async (reason: string): Promise<void> => {
@@ -2667,20 +2799,25 @@ export async function scaleDownOwned(
             ),
           );
         }).catch(() => false);
+      // A release takes a worker without a pane only when that worker is provably stopped: it has no drain, no pane close and no final
+      // pane check. Any other worker without a pane fails the fence, as before.
+      const stoppedWithoutPane = new Set(
+        options.release
+          ? targetWorkers.filter(workerStoppedWithoutPane).map((worker) => worker.name)
+          : [],
+      );
       const unaddressableWorkers = targetWorkers
-        .filter(
-          (worker) =>
-            typeof worker.pane_id !== "string" ||
-            worker.pane_id.trim().length === 0,
-        )
+        .filter((worker) => !workerHasPane(worker) && !stoppedWithoutPane.has(worker.name))
         .map((worker) => worker.name);
       if (unaddressableWorkers.length > 0) {
         const reason = `scale_down_worker_liveness_unknown:missing_pane_id:${unaddressableWorkers.join(",")}`;
         await markScaleDownFailed(reason);
         return { ok: false, error: reason };
       }
+      const paneWorkers = targetWorkers.filter((worker) => !stoppedWithoutPane.has(worker.name));
 
       const removedNames: string[] = [];
+      const keptWorktrees: ScaleDownKeptWorktree[] = [];
 
       // Opt-in tree kill (OMC_TEAM_KILL_PANE_TREE): the process tree of each live worker pane is read before the workers are asked to
       // drain. A worker that finishes during the drain wait exits, its pane root goes with it, and a descendant that left its process
@@ -2762,21 +2899,23 @@ export async function scaleDownOwned(
           /* reading a tree must not hold up the scale down: the read before the launch fence is still taken */
         }
       };
-      const treeKillSwitch = process.env.OMC_TEAM_KILL_PANE_TREE === "1";
-      if (treeKillSwitch)
-        await Promise.all(targetWorkers.map(captureEarlyPaneTree));
-      if (captureUnsaved.length > 0) {
+      if (paneTreeKillEnabled())
+        await Promise.all(paneWorkers.map(captureEarlyPaneTree));
+      if (captureUnsaved.length > 0 && paneTreeCaptureRequired()) {
         // The tree of a worker that finishes during the drain is then in memory only; no drain request has gone out, so the scale down
         // fails as a retryable operation instead.
         const reason = `pane_tree_capture_unsaved:${captureUnsaved.join(",")}`;
         await markScaleDownFailed(reason);
         return { ok: false, error: reason };
       }
+      // Not required by the switch: the trees stay in memory, and the scale down goes on with them.
+      for (const name of captureUnsaved)
+        console.warn(`[OMC] The process list of ${name} could not be saved; closing continues.`);
 
       // Phase 1: Set workers to 'draining' status. Worktree safety is checked
       // after the drain/kill boundary so active workers can finish and clean up
       // ordinary in-progress work before removal is attempted.
-      for (const w of targetWorkers) {
+      for (const w of paneWorkers) {
         const drainingStatus: WorkerStatus = {
           state: "draining",
           reason: "scale_down requested by leader",
@@ -2794,10 +2933,10 @@ export async function scaleDownOwned(
         const deadline = Date.now() + drainTimeoutMs;
         while (Date.now() < deadline) {
           // A worker that is drained goes on running until it reports done or its pane dies: what it starts meanwhile is read here.
-          if (treeKillSwitch)
-            await Promise.all(targetWorkers.map(captureEarlyPaneTree));
+          if (paneTreeKillEnabled())
+            await Promise.all(paneWorkers.map(captureEarlyPaneTree));
           const allDrained = await Promise.all(
-            targetWorkers.map(async (w) => {
+            paneWorkers.map(async (w) => {
               const status = await teamReadWorkerStatus(
                 sanitized,
                 w.name,
@@ -2847,7 +2986,9 @@ export async function scaleDownOwned(
       }
 
       // Phase 3: Retire and terminate each exact provider before destructive pane cleanup.
-      for (const worker of targetWorkers) {
+      // A cmux surface never reports its own death: the death of its provider is proved by the launch record after the retirement.
+      const providerDeathProven = new Set<string>();
+      for (const worker of paneWorkers) {
         const paneId = worker.pane_id!;
         const provider =
           worker.launch_descriptor?.provider ?? worker.worker_cli;
@@ -2871,13 +3012,20 @@ export async function scaleDownOwned(
         // A dead Herdr agent does not prove its tab is closed (the agent
         // inventory lists live agents only), so its pane is adopted too. For a
         // dead agent a refused adoption is not a failure: the tab may be gone.
-        const herdrPane =
-          providerForTeamTarget(config.tmux_session, paneId) === "herdr";
+        const paneProvider = providerForTeamTarget(config.tmux_session, paneId);
+        const herdrPane = paneProvider === "herdr";
         if (initialPaneLiveness !== "dead" || herdrPane) {
           const ownershipResult = await adoptWorkerPaneOwnership(
             workerPaneOwnershipInput(config, worker.name, paneId),
           );
-          if (!ownershipResult.ok && initialPaneLiveness !== "dead") {
+          // A release of a cmux worker whose surface is no longer listed (an earlier attempt closed it, or it went away) is not refused
+          // here: a surface that is not ours is never closed, and the provider's death is taken from its launch record after the retirement.
+          const surfaceNotOwned =
+            options.release === true &&
+            paneProvider === "cmux" &&
+            !ownershipResult.ok &&
+            ownershipResult.reason === "pane_foreign";
+          if (!ownershipResult.ok && initialPaneLiveness !== "dead" && !surfaceNotOwned) {
             const reason = `pane_cleanup_failed:${worker.name}:${ownershipResult.reason}`;
             await markScaleDownFailed(reason);
             return { ok: false, error: reason };
@@ -2921,13 +3069,14 @@ export async function scaleDownOwned(
             attempt,
             "scale_down",
             async () => {
+              const results: PaneTreeTermination[] = [];
               try {
                 // The trees read before the drain request, before the fence and at it, first: the pane may be gone by now, and the
                 // descendants they name still run.
-                if (earlyTree) await terminatePaneProcessTree(earlyTree);
-                for (const tree of laterEarlyTrees) await terminatePaneProcessTree(tree);
-                if (paneTree) await terminatePaneProcessTree(paneTree);
-                for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
+                if (earlyTree) results.push(await terminatePaneProcessTree(earlyTree));
+                for (const tree of laterEarlyTrees) results.push(await terminatePaneProcessTree(tree));
+                if (paneTree) results.push(await terminatePaneProcessTree(paneTree));
+                for (const tree of fencedTrees) results.push(await terminatePaneProcessTree(tree));
                 // Verify pane-workspace membership independently of agent liveness.
                 // Even if the agent dies before cleanup, we must verify the pane
                 // is actually removed from the provider target.
@@ -2957,9 +3106,13 @@ export async function scaleDownOwned(
                   cleanupAttempt < 2;
                   cleanupAttempt++
                 ) {
-                  await killOwnedWorkerPane(paneOwnership);
+                  const killed = await killOwnedWorkerPane(paneOwnership);
+                  if (killed) results.push(killed);
                   lastLiveness = await getOwnedWorkerLiveness(paneOwnership);
                   if (lastLiveness === "dead") return true;
+                  // A closed cmux surface reads as unknown, never dead: a release returns here and takes the provider's death from the launch
+                  // record after the retirement (below). The surface is not closed a second time.
+                  if (options.release && paneOwnership.provider === "cmux" && lastLiveness === "unknown") return true;
                 }
                 paneCleanupError =
                   lastLiveness === "alive"
@@ -2970,6 +3123,8 @@ export async function scaleDownOwned(
                 paneCleanupError =
                   error instanceof Error ? error.message : String(error);
                 return false;
+              } finally {
+                warnPaneTreeSurvivors(worker.name, results);
               }
             },
             async (persisted) => {
@@ -2989,6 +3144,16 @@ export async function scaleDownOwned(
           await markScaleDownFailed(reason);
           return { ok: false, error: reason };
         }
+        // The provider's death is proved after the retirement, as the sleep proves it: a cmux pane whose launch record does not prove it fails
+        // the release with the same reason an unknown pane gave before.
+        if (options.release && paneProvider === "cmux") {
+          if ((await observeWorkerLaunchProvider(attempt)) !== "dead") {
+            const reason = `pane_cleanup_failed:${worker.name}:pane_liveness_unknown`;
+            await markScaleDownFailed(reason);
+            return { ok: false, error: reason };
+          }
+          providerDeathProven.add(worker.name);
+        }
       }
 
       if (!(await assertScaleDownEffectsAuthority())) {
@@ -2998,13 +3163,17 @@ export async function scaleDownOwned(
         return { ok: false, error: "team_mutation_busy" };
       }
       const liveness = await Promise.all(
-        targetWorkers.map(async (w) => {
+        paneWorkers.map(async (w) => {
           const ownership = w.pane_id
             ? configuredPaneOwnership(config, w.pane_id, w.name)
             : null;
           return [
             w.name,
-            ownership ? await getOwnedWorkerLiveness(ownership) : "unknown",
+            providerDeathProven.has(w.name)
+              ? "dead"
+              : ownership
+                ? await getOwnedWorkerLiveness(ownership)
+                : "unknown",
           ] as const;
         }),
       );
@@ -3038,6 +3207,7 @@ export async function scaleDownOwned(
           }
         }
         if (w.worktree_path) {
+          const worktreePath = w.worktree_path;
           try {
             if (w.worktree_created) {
               removeWorkerWorktree(sanitized, w.name, leaderCwd);
@@ -3046,16 +3216,60 @@ export async function scaleDownOwned(
                 sanitized,
                 w.name,
                 leaderCwd,
-                w.worktree_path,
+                worktreePath,
               );
             }
           } catch (err) {
-            const reason = `Failed to remove worktree for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
-            await markScaleDownFailed(reason);
-            return { ok: false, error: reason };
+            const refusal = options.release ? keptWorktreeRefusal(err) : undefined;
+            if (refusal === undefined) {
+              const reason = `Failed to remove worktree for ${w.name}: ${err instanceof Error ? err.message : String(err)}`;
+              await markScaleDownFailed(reason);
+              return { ok: false, error: reason };
+            }
+            keptWorktrees.push({
+              worker: w.name,
+              path: worktreePath,
+              ...(w.worktree_branch ? { branch: w.worktree_branch } : {}),
+              reason: refusal,
+            });
           }
         }
         removedNames.push(w.name);
+      }
+
+      // A release hands the worker's tasks back to the queue and writes the record of the release before the config drops the worker.
+      let releaseOutcome: { returnedTaskIds: string[]; releaseRecordPath: string } | undefined;
+      if (options.release) {
+        const released = targetWorkers[0]!;
+        let returnedTaskIds: string[];
+        try {
+          returnedTaskIds = await teamReturnTasksOfReleasedWorker(sanitized, released.name, leaderCwd);
+        } catch (error) {
+          const taskId = error instanceof Error && "taskId" in error ? String(error.taskId) : "unknown";
+          const reason = `task_release_failed:${taskId}`;
+          await markScaleDownFailed(reason);
+          return { ok: false, error: reason };
+        }
+        const keptWorktree = keptWorktrees.find((kept) => kept.worker === released.name);
+        let releaseRecordPath: string;
+        try {
+          releaseRecordPath = absPath(leaderCwd, TeamPaths.releaseRecord(sanitized, released.name, operationId));
+          await writeAtomic(releaseRecordPath, JSON.stringify({
+            schema_version: 1,
+            worker: released.name,
+            released_at: new Date().toISOString(),
+            provider: released.launch_descriptor?.provider ?? released.worker_cli ?? null,
+            worktree_path: released.worktree_path ?? null,
+            worktree_branch: released.worktree_branch ?? null,
+            worktree_kept_reason: keptWorktree?.reason ?? null,
+            returned_task_ids: returnedTaskIds,
+          }, null, 2));
+        } catch {
+          const reason = `release_record_failed:${released.name}`;
+          await markScaleDownFailed(reason);
+          return { ok: false, error: reason };
+        }
+        releaseOutcome = { returnedTaskIds, releaseRecordPath };
       }
 
       // Phase 5: Update config and release the durable scale-down reservation.
@@ -3167,6 +3381,7 @@ export async function scaleDownOwned(
         ok: true,
         removedWorkers: removedNames,
         newWorkerCount: config.worker_count,
+        ...(releaseOutcome ? { ...releaseOutcome, keptWorktrees } : {}),
       };
     },
   );
@@ -3196,9 +3411,19 @@ export async function scaleUp(
 
 /**
  * Public scale-down facade; force and drain behavior are delegated unchanged.
- *
- * @deprecated No replacement; removal in the next major.
  */
+export function scaleDown(
+  teamName: string,
+  cwd: string,
+  options: ScaleDownOptions & { release: true },
+  env?: NodeJS.ProcessEnv,
+): Promise<ScaleReleaseResult | ScaleError>;
+export function scaleDown(
+  teamName: string,
+  cwd: string,
+  options?: ScaleDownOptions,
+  env?: NodeJS.ProcessEnv,
+): Promise<ScaleDownResult | ScaleError>;
 export async function scaleDown(
   teamName: string,
   cwd: string,

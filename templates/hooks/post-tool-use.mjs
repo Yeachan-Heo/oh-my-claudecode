@@ -11,6 +11,7 @@ import { MASKED_WRITE_WARNING, redactToolResponse } from './lib/tool-output-reda
 import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
 import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 
 hardenWindowsExeSearch();
@@ -22,6 +23,8 @@ const __dirname = dirname(__filename);
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { atomicWriteFileSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { memoryOmcRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-root.mjs')).href);
+const { memorySwitch } = createRequire(import.meta.url)('./lib/memory-switch.cjs');
 const { clearFailureSeriesOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-failure-series.mjs')).href);
 
 // The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
@@ -76,9 +79,10 @@ const NOTEPAD_TEMPLATE = '# Notepad\n' +
 const NOTE_STRUCTURE_SPACES =
   /(?<=^\s*##) (?!#)|(?<=##) (?=Working Memory|MANUAL)|(?<=###) (?=\d{4}-\d{2}-\d{2} \d{2}:\d{2})/gm;
 
-// Initialize notepad.md if needed
+// Initialize notepad.md if needed. Under OMC_MEMORY=1 it is in the memory location of the directory; null when that is refused.
 async function initNotepad(directory) {
-  const omcDir = await resolveOmcStateRoot(directory);
+  const omcDir = memorySwitch('memory', process.env) ? await memoryOmcRoot(directory) : await resolveOmcStateRoot(directory);
+  if (omcDir === null) return null;
   const notepadPath = join(omcDir, 'notepad.md');
 
   if (!existsSync(omcDir)) {
@@ -493,7 +497,7 @@ async function main() {
 
     // Initialize notepad and process tags
     const notepadPath = await initNotepad(directory);
-    processRememberTags(rememberText, notepadPath, toolName);
+    if (notepadPath) processRememberTags(rememberText, notepadPath, toolName);
 
     answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
   } catch (error) {

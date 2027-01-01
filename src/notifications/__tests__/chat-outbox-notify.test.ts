@@ -179,7 +179,6 @@ afterEach(() => {
 });
 
 describe("notify() with the chat queue", () => {
-  // Fails today: the refused send is not queued, so anySuccess is false, no queue directory exists and no worker starts.
   it("queues a refused Telegram alert; the direct try is the only request until the worker sends it with its reply mapping", async () => {
     telegram.answer = () => ECONNREFUSED;
 
@@ -312,8 +311,6 @@ describe("notify() with the chat queue", () => {
     expect(parts[0]).not.toContain("aaa");
   });
 
-  // Fails today: queueFailedChats passes only retry.unsent, so the part with the unknown outcome (the 500) is left out and
-  // the queue holds just the third part.
   it("queues the uncertain part and the unsent parts of a split message, in order", async () => {
     process.env.OMC_CHANNEL_MEDIA = "1";
     telegram.answer = (_body, n) =>
@@ -337,8 +334,6 @@ describe("notify() with the chat queue", () => {
     expect(parts[1]).not.toContain("bbb");
   });
 
-  // Fails today: the 401 entry holds the chat, so the network failure is queued but nothing sends it until a new key.
-  // Today's result has no refusedKey, so willRetryByItself counts it as repeated by the queue.
   it("does not count a network failure as repeated by the queue while the chat waits for a new key", async () => {
     telegram.answer = () => UNAUTHORIZED;
     await question();

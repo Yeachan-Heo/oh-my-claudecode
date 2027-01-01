@@ -194,6 +194,32 @@ describe("nostr relay adapter", () => {
     );
     expect(result.success).toBe(false);
   });
+
+  it("reports the send as uncertain when a relay took the event and never answered OK", async () => {
+    const relay = await startFakeWsServer();
+    servers.push(relay);
+    // Only the publish timeout is faked; the sockets are real.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const sent = sendNostr(
+        { event: "session-stop", sessionId: "s", message: "x" } as never,
+        { OMC_NOSTR_PRIVATE_KEY: aliceSecret.toString("hex"), OMC_NOSTR_RELAYS: relay.url, OMC_NOSTR_HOME_CHANNEL: bobPub },
+      );
+      for (let i = 0; i < 1000 && relay.connections[0]?.received.length !== 1; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      expect(relay.connections[0]?.received).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(await sent).toEqual({
+        platform: "nostr",
+        success: false,
+        error: "no relay confirmed the message; it may still have been delivered",
+        retry: { delivered: "unknown" },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("qqbot", () => {

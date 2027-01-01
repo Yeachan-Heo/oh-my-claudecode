@@ -48,7 +48,9 @@ function fail(logger: LoggerLike, error: unknown): number {
 }
 
 function shellPath(path: string): string {
-  return /^[A-Za-z0-9_./:@%+=,-]+$/.test(path) ? path : `'${path.replace(/'/g, `'\\''`)}'`;
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(path)) return path;
+  // cmd.exe and PowerShell do not take single quotes as quoting; a Windows path cannot contain a double quote.
+  return process.platform === 'win32' ? `"${path}"` : `'${path.replace(/'/g, `'\\''`)}'`;
 }
 
 /** `omc session archive`: copies transcripts into the archive. Returns the process exit code. */

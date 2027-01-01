@@ -732,6 +732,37 @@ describe('deriveWorkerAttention: provider state', () => {
     ]);
   });
 
+  it('provider_error row: a worker_stopped state with an open task is a normal stop, while another reason still gives an entry', () => {
+    const stopped = snapshotOf(
+      [worker({ name: 'worker-2', assignedTasks: ['2'], providerState: providerState({ state: 'failed', reason: 'worker_stopped', updated_at: minutesAgo(4) }) })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(stopped, { now: NOW })).toEqual([]);
+
+    // Positive control: the same open task with a real failure reason is a failed turn.
+    const failed = snapshotOf(
+      [worker({ name: 'worker-2', assignedTasks: ['2'], providerState: providerState({ state: 'failed', reason: 'usage_limit_exceeded', updated_at: minutesAgo(4) }) })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(failed, { now: NOW }).map((entry) => entry.kind)).toEqual(['provider_error']);
+  });
+
+  it('provider_error row: a worker_stopped state after the task is completed gives no entry', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-2', assignedTasks: ['2'], providerState: providerState({ state: 'failed', reason: 'worker_stopped' }) })],
+      [task('2', 'completed', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('provider_error row: a worker_stopped state of a worker stopped on purpose gives no entry', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-2', stoppedOnPurpose: true, assignedTasks: ['2'], providerState: providerState({ state: 'failed', reason: 'worker_stopped' }) })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
   it('provider_error row: a failed turn without an open task gives no entry', () => {
     const snapshot = snapshotOf(
       [worker({ name: 'worker-2', assignedTasks: ['2'], providerState: providerState({ state: 'failed', reason: 'usage_limit_exceeded' }) })],
@@ -760,6 +791,33 @@ describe('deriveWorkerAttention: provider state', () => {
         since: minutesAgo(4),
         task_ids: ['2'],
         key: 'provider_error:worker-2:usage_limit_exceeded',
+      },
+    ]);
+  });
+
+  it.each([
+    ['a reset time', { resetsAt: '2026-12-30T22:00:00.000Z' }, 'the provider returned rate_limit; resets at 2026-12-30T22:00:00.000Z'],
+    ['an unknown reset time', { resetsAt: null }, 'the provider returned rate_limit; reset time unknown'],
+    ['no reset field', {}, 'the provider returned rate_limit'],
+  ])('provider_error row names %s in the reason, with the same key', (_label, extra, reason) => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-2',
+          assignedTasks: ['2'],
+          providerFailure: { error: 'rate_limit', at: minutesAgo(4), launch_attempt_id: null, ...extra },
+        }),
+      ],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-2',
+        kind: 'provider_error',
+        reason,
+        since: minutesAgo(4),
+        task_ids: ['2'],
+        key: 'provider_error:worker-2:rate_limit',
       },
     ]);
   });

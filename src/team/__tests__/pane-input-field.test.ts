@@ -6,6 +6,7 @@ import type { PaneInputField } from '../pane-input-field.js';
 import { inputFieldHolds, inputFieldIsExactly, readPaneInputField } from '../pane-input-field.js';
 
 const FRAMES = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames');
+const PANE_INPUT = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-input');
 const frame = (...parts: string[]): string => readFileSync(join(FRAMES, ...parts), 'utf8');
 const RULE = '─'.repeat(40);
 
@@ -214,6 +215,13 @@ describe('readPaneInputField', () => {
       '  ← for agents · ? for shortcuts',
     ].join('\n');
     expect(readPaneInputField(captured)).toEqual({ kind: 'unknown' });
+  });
+
+  it('closes a Codex draft at the flush divider above the footer', () => {
+    expect(readPaneInputField(`› first\n  second\n${RULE}\n  GPT-6-Astra medium · /private/tmp/work`))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
+    expect(readPaneInputField(`› first\nsecond\n${RULE}\n  GPT-6-Astra medium · /private/tmp/work`))
+      .toEqual({ kind: 'unknown' });
   });
 
   it('reports an anchor-shaped Codex draft row touching the footer as unknown', () => {
@@ -553,5 +561,62 @@ describe('readPaneInputField grey placeholder SGR', () => {
     expect(field).toEqual(text === null
       ? { kind: 'empty', agent: 'claude', shell: false }
       : { kind: 'text', agent: 'claude', shell: false, text, styled: true });
+  });
+});
+
+/**
+ * Frames recorded from Claude Code 2.1.358 and Codex 0.178.0 (see fixtures/pane-input/manifest.json).
+ * There is no claude/placeholder frame: this Claude Code version draws no hint in an empty REPL field.
+ */
+describe('readPaneInputField on recorded pane-input frames', () => {
+  const input = (...parts: string[]): string => readFileSync(join(PANE_INPUT, ...parts), 'utf8');
+
+  it('reads the idle Claude field as empty', () => {
+    expect(readPaneInputField(input('claude', '2.1.358', 'empty.txt')))
+      .toEqual({ kind: 'empty', agent: 'claude', shell: false });
+  });
+
+  it('reads a typed Claude draft as text', () => {
+    const field = readPaneInputField(input('claude', '2.1.358', 'typed.txt'));
+    expect(field).toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'my draft', styled: true });
+    expect(inputFieldHolds(field, 'my draft')).toBe(true);
+  });
+
+  it('reads a two-line Claude draft as one message', () => {
+    const field = readPaneInputField(input('claude', '2.1.358', 'two-lines.txt'));
+    expect(field).toEqual({ kind: 'text', agent: 'claude', shell: false, text: 'first\n  second', styled: true });
+    expect(inputFieldIsExactly(field, 'first second')).toBe(true);
+  });
+
+  it('reads a Claude field with a queued message as empty', () => {
+    expect(readPaneInputField(input('claude', '2.1.358', 'queued.txt')))
+      .toEqual({ kind: 'empty', agent: 'claude', shell: false });
+  });
+
+  it('reads a Codex composer holding one space as empty', () => {
+    expect(readPaneInputField(input('codex', '0.178.0', 'empty.txt')))
+      .toEqual({ kind: 'empty', agent: 'codex', shell: false });
+  });
+
+  it('reads the Codex placeholder as empty', () => {
+    expect(readPaneInputField(input('codex', '0.178.0', 'placeholder.txt')))
+      .toEqual({ kind: 'empty', agent: 'codex', shell: false });
+  });
+
+  it('reads a typed Codex draft as text', () => {
+    const field = readPaneInputField(input('codex', '0.178.0', 'typed.txt'));
+    expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'my draft', styled: true });
+    expect(inputFieldHolds(field, 'my draft')).toBe(true);
+  });
+
+  it('reads a two-line Codex draft as one message', () => {
+    const field = readPaneInputField(input('codex', '0.178.0', 'two-lines.txt'));
+    expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: true });
+    expect(inputFieldIsExactly(field, 'first second')).toBe(true);
+  });
+
+  it('reads a Codex composer with a queued message above it as empty', () => {
+    expect(readPaneInputField(input('codex', '0.178.0', 'queued.txt')))
+      .toEqual({ kind: 'empty', agent: 'codex', shell: false });
   });
 });

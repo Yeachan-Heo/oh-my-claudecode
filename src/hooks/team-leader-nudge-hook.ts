@@ -362,6 +362,7 @@ export async function maybeNudgeLeader(params: {
       idle: staleness.idleWorkerCount,
       nonReporting: staleness.nonReportingWorkerCount,
     },
+    wait: { teamName, running: false },
   });
 
   // Check cooldown

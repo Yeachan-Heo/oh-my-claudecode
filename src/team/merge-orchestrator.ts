@@ -60,7 +60,9 @@
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, readlinkSync, rmSync, statSync, mkdirSync, mkdtempSync, symlinkSync } from 'node:fs';
+import {
+  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, symlinkSync,
+} from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 
@@ -1845,40 +1847,64 @@ function computePatchSet(cwd: string, include: string, exclude: string, contextL
   return readPatchSet(cwd, [`--unified=${contextLines}`, include, `^${exclude}`]);
 }
 
+/** Runs Git with its standard output written to `output`, and standard input read from `input` when given. */
+function gitToFile(cwd: string, args: string[], output: string, input?: string): void {
+  const out = openSync(output, 'w');
+  const inFd = input === undefined ? undefined : openSync(input, 'r');
+  try {
+    execFileSync('git', args, { cwd, stdio: [inFd ?? 'ignore', out, 'pipe'], windowsHide: true });
+  } finally {
+    closeSync(out);
+    if (inFd !== undefined) closeSync(inFd);
+  }
+}
+
+/** The number of commits in the output of `git log -p`, read in parts because it can be larger than a string can be. */
+function countPatchCommits(path: string): number {
+  const file = openSync(path, 'r');
+  try {
+    const part = Buffer.alloc(1024 * 1024);
+    let count = 0;
+    let rest = '';
+    for (;;) {
+      const size = readSync(file, part, 0, part.length, null);
+      const lines = (rest + part.toString('latin1', 0, size)).split('\n');
+      if (size > 0) rest = lines.pop()!;
+      count += lines.filter((line) => /^commit [0-9a-f]{40,64}$/.test(line)).length;
+      if (size === 0) return count;
+    }
+  } finally {
+    closeSync(file);
+  }
+}
+
 function readPatchSet(cwd: string, args: string[]): PatchSet {
-  const diff = execFileSync('git', ['log', ...PATCH_LOG_OPTIONS, ...args], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: PATCH_BUFFER_SIZE,
-  });
   const byCommit = new Map<string, string>();
   const ids = new Set<string>();
   const counts = new Map<string, number>();
   let commitCount = 0;
-  for (const line of diff.split('\n')) {
-    if (/^commit [0-9a-f]{40,64}$/.test(line)) commitCount += 1;
-  }
-  if (!diff.trim()) return { byCommit, ids, counts, commitCount };
-  const patchIds = execFileSync('git', ['patch-id', '--stable'], {
-    cwd,
-    input: diff,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: PATCH_BUFFER_SIZE,
-  });
-  for (const line of patchIds.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split(/\s+/);
-    if (parts.length !== 2 || !HEX_SHA.test(parts[0]!) || !HEX_SHA.test(parts[1]!)) {
-      throw new Error('patch_id_parse_failed');
+  // A diff can outgrow any fixed buffer, so Git writes it to a file that patch-id reads from disk.
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-patch-')));
+  try {
+    const diffPath = join(dir, 'diff.patch');
+    const idsPath = join(dir, 'patch-ids.txt');
+    gitToFile(cwd, ['log', ...PATCH_LOG_OPTIONS, ...args], diffPath);
+    if (statSync(diffPath).size === 0) return { byCommit, ids, counts, commitCount: 0 };
+    commitCount = countPatchCommits(diffPath);
+    gitToFile(cwd, ['patch-id', '--stable'], idsPath, diffPath);
+    for (const line of readFileSync(idsPath, 'utf-8').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts.length !== 2 || !HEX_SHA.test(parts[0]!) || !HEX_SHA.test(parts[1]!)) {
+        throw new Error('patch_id_parse_failed');
+      }
+      byCommit.set(parts[1]!, parts[0]!);
+      ids.add(parts[0]!);
+      counts.set(parts[0]!, (counts.get(parts[0]!) ?? 0) + 1);
     }
-    byCommit.set(parts[1]!, parts[0]!);
-    ids.add(parts[0]!);
-    counts.set(parts[0]!, (counts.get(parts[0]!) ?? 0) + 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
   return { byCommit, ids, counts, commitCount };
 }
@@ -3818,12 +3844,14 @@ export async function startMergeOrchestrator(
    * `git reset --soft <old base>` or a forced rebase.
    */
   function droppedLeaderCommits(leaderSha: string): string[] {
-    let reflog: string;
-    try {
-      reflog = gitOutput(config.repoRoot, 'reflog', 'show', '--format=%H', `refs/heads/${leaderBranchName}`);
-    } catch {
-      return [];
-    }
+    // A failed read is not an empty reflog: an empty list would let dropped work come back, so the error propagates.
+    const reflog = execFileSync('git', ['reflog', 'show', '--format=%H', `refs/heads/${leaderBranchName}`], {
+      cwd: config.repoRoot,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+      maxBuffer: PATCH_BUFFER_SIZE,
+    }).trim();
     const key = `${leaderSha}\n${reflog}`;
     if (droppedLeaderCache?.key === key) return droppedLeaderCache.commits;
     const candidates: string[] = [];
@@ -4576,14 +4604,19 @@ export async function startMergeOrchestrator(
     entry.consecutiveFailures += 1;
     const key = `${leaderSha}:${workerSha}`;
     if (entry.leaderBlockedKey !== key) {
+      // The key says the notice reached the leader, so it is set only after the inbox write succeeds.
+      try {
+        await appendToLeaderInbox(config.teamName, formatLeaderBlockedMessage({
+          workerName: entry.workerName,
+          workerBranch: entry.workerBranch,
+          leaderBranch: config.leaderBranch,
+          worktreePath,
+          detail,
+        }), config.cwd);
+      } catch {
+        return 'leader-blocked'; // not marked as sent: the next attempt writes it again
+      }
       entry.leaderBlockedKey = key;
-      await appendToLeaderInbox(config.teamName, formatLeaderBlockedMessage({
-        workerName: entry.workerName,
-        workerBranch: entry.workerBranch,
-        leaderBranch: config.leaderBranch,
-        worktreePath,
-        detail,
-      }), config.cwd).catch(() => undefined);
       if (!ownsService()) return 'leader-blocked';
       await logEvent({ type: 'leader_blocked', worker: entry.workerName, reason: detail });
       await logEvent({ type: 'publication_blocked', worker: entry.workerName, reason: detail });
@@ -4750,6 +4783,8 @@ export async function startMergeOrchestrator(
         }
         return 'worker-base-unknown';
       }
+      // The worker can be read again: a later refusal is a new one and is logged again.
+      refusedWorkers.delete(entry.workerName);
       const draining = deadline !== undefined;
       const wtPath = entry.workerWorktreePath;
       let workerSha: string;
@@ -5244,7 +5279,9 @@ export async function startMergeOrchestrator(
         }
       } catch {
         // A live tip can be reconciled on a later poll or drain when Git is readable, which verifies this base first.
+        // Until a poll checks it, the registration's notice to the leader stays owed.
         if (!withdrawnTips.has(workerName)) entry.baseSha ??= freshWorktreeBaseSha;
+        entry.noticeOwed = true;
       }
       workers.set(workerName, entry);
       savedNotices.delete(workerName);

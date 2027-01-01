@@ -40,12 +40,13 @@ import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
 import { getGlobalOmcStatePath, getGlobalOmcStateRoot } from "../utils/paths.js";
-import { getOmcRoot, projectOmcRoot } from "../lib/worktree-paths.js";
+import { projectOmcRoot } from "../lib/worktree-paths.js";
 import {
   loadsInChild,
   nextDaemonCode,
   RUNNING_VERSION,
   rejectDaemonCode,
+  SERVICE_BUSY_EXIT,
   SERVICE_RESTART_EXIT,
   serviceUpdate,
   watchSuccessor,
@@ -69,7 +70,7 @@ import {
 } from "../team/herdr-session.js";
 import { isHerdrPaneId, resolveTeamMultiplexer, tmuxFormatEscape } from "../team/tmux-session.js";
 import { getCurrentHerdrPaneId } from "./tmux.js";
-import { CHANNEL_TICK_MS, createDaemonChannelStream } from "./channel-stream.js";
+import { CHANNEL_TICK_MS, createDaemonChannelStream, parseChannelStreamFlags } from "./channel-stream.js";
 import { ensureChatWorker } from "./chat-outbox.js";
 import { busyChatCount } from "./chat-state.js";
 import {
@@ -87,6 +88,7 @@ import {
   ChatActivation,
   debounceMsFromEnv,
   InboundBatcher,
+  isUrgentCommand,
   resolveRoute,
   toBatch,
   type Consideration,
@@ -183,7 +185,13 @@ import {
 
 import type { NotificationConfig, ReplyConfig, ReplyRoute, XReplyConfig } from "./types.js";
 import type { DiscordVoiceSession } from "../meetings/discord-voice.js";
-import { defaultChannelHttp } from "./channel-transports.js";
+import {
+  defaultChannelHttp,
+  discordDestination,
+  slackDestination,
+  telegramDestination,
+  type ChannelDestination,
+} from "./channel-transports.js";
 import { runChannelAction } from "./channel-actions.js";
 import {
   INJECTION_REACTIONS,
@@ -204,7 +212,9 @@ import {
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import { paneAcceptsReply } from "../team/pane-readiness.js";
+import { PANE_INPUT_BUSY, withPaneInputLock } from "../team/pane-input-lock.js";
 import { INGRESS_MAX_ATTEMPTS } from "./ingress-queue.js";
+import { fileRefusalText, NO_PROJECT_REFUSAL } from "./media-classify.js";
 import {
   getProcessStartIdentity,
   isProcessAlive,
@@ -395,6 +405,8 @@ export interface ReplyListenerState {
   voiceOrigin?: VoiceOrigin;
   /** Platforms that refused their credentials at startup (OMC_CHANNELS_OPS=1). */
   startupFailures?: StartupFailure[];
+  /** Chats the channel stream writes text blocks to, as `<platform>|<target>`; empty unless OMC_CHANNEL_STREAM has blocks. */
+  streamBlockTargets?: string[];
 }
 
 /** When a Telegram voice message reached a session (ISO time), and which session it was. */
@@ -565,6 +577,35 @@ function writeDaemonState(state: ReplyListenerState): void {
 /** The last Telegram voice message delivered to a session, or null. */
 export function getVoiceOrigin(): VoiceOrigin | null {
   return readDaemonState()?.voiceOrigin ?? null;
+}
+
+/**
+ * The chats the running daemon's channel stream writes text blocks to, as `<platform>|<target>`. Empty when no daemon runs.
+ * The daemon records the list at start (streamBlockTargetsOf) and clears it when it stops.
+ */
+export function activeStreamBlockTargets(): string[] {
+  if (!isDaemonRunning()) return [];
+  return readDaemonState()?.streamBlockTargets ?? [];
+}
+
+/**
+ * The chat targets the channel stream writes text blocks to: the same destinations createDaemonChannelStream builds, only
+ * with the blocks flag set. Empty without that flag.
+ * @internal Exported for testing only.
+ */
+export function streamBlockTargetsOf(config: ReplyListenerDaemonConfig, env: NodeJS.ProcessEnv): string[] {
+  if (!parseChannelStreamFlags(env.OMC_CHANNEL_STREAM).has("blocks")) return [];
+  const destinations: ChannelDestination[] = [];
+  if (config.telegramBotToken && config.telegramChatId) {
+    destinations.push(telegramDestination({ botToken: config.telegramBotToken, chatId: config.telegramChatId }, defaultChannelHttp));
+  }
+  if (config.discordBotToken && config.discordChannelId) {
+    destinations.push(discordDestination({ botToken: config.discordBotToken, channelId: config.discordChannelId }, defaultChannelHttp));
+  }
+  if (config.slackBotToken && config.slackChannelId) {
+    destinations.push(slackDestination({ botToken: config.slackBotToken, channelId: config.slackChannelId }, defaultChannelHttp));
+  }
+  return destinations.map((destination) => `${destination.platform}|${destination.target}`);
 }
 
 /** Writes one line to the reply-listener log. The voice-reply path uses it because its Stop-hook child discards stderr. */
@@ -917,7 +958,7 @@ export type RouteResult = "unrouted" | "consumed" | "queued";
 
 function routeMessage(message: InboundMessage, config: ReplyListenerDaemonConfig, cutoff: number | null): RouteResult {
   // A message sent before the cut is consumed without a route, so the caller advances its cursor past it.
-  if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return "consumed";
+  if (sentBeforeCut(message, cutoff)) return "consumed";
   if (!routesEnabled(config)) return "unrouted";
   if (message.text === "") return "unrouted";
   const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
@@ -943,6 +984,54 @@ function routeMessage(message: InboundMessage, config: ReplyListenerDaemonConfig
  */
 export function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig, cutoff: number | null): boolean {
   return routeMessage(message, config, cutoff) !== "unrouted";
+}
+
+/** A message sent before the cut is consumed without a route, so none of its files is saved. */
+function sentBeforeCut(message: InboundMessage, cutoff: number | null): boolean {
+  return cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff;
+}
+
+/**
+ * Saves the files of a message that a chat route takes into a pane, in the inbox of the project the route works in, and
+ * returns the message with its text and its file parts (`attachments`). A message the route does not take into a pane
+ * (sent before the cut, no route, no pane, a room) keeps no file: its text names them as omitted. Never throws: a failure
+ * to find the project or to save a file gives the omitted text and a refusal, and the message goes on.
+ */
+async function attachRouteFiles(
+  message: InboundMessage,
+  files: readonly InboundFile[],
+  config: ReplyListenerDaemonConfig,
+  cutoff: number | null,
+): Promise<InboundMessage> {
+  if (!channelMediaEnabled() || files.length === 0) return message;
+  const omitted: InboundMessage = { ...message, text: routedText(message.text, true) };
+  if (sentBeforeCut(message, cutoff) || !routesEnabled(config)) return omitted;
+  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  if (match === null || !hasPane(match) || match.route.visibleReplies === "message_tool") return omitted;
+  try {
+    const session = match.route.target.session;
+    const registered = session === undefined ? undefined : lookupBySessionId(session)?.projectPath;
+    const project = registered || projectDirOfPane(selectedTaskOf(message)?.paneId ?? match.paneId);
+    const parts = await renderInboundParts(files, {
+      inboxDir: join(projectOmcRoot(project), "inbox", message.messageId),
+      maxBytes: mediaLimitBytes(config.mediaMaxMb),
+      maxVoiceChars: config.maxMessageLength,
+      skipAudio: true,
+      // Audio is left out on a route, so nothing is transcribed here.
+      transcribe: () => Promise.reject(new Error("audio is left out on a route")),
+    });
+    const refusal = fileRefusalText(parts);
+    if (parts.includes("[attachment: unavailable]")) log("WARN: Route files not saved: download failed");
+    const attachments = parts.map((part) => (part === "[attachment: unavailable]" ? "[attachment: omitted]" : part));
+    if (refusal !== null && chatRouting().activation.injects(match, message)) {
+      await sendFileRefusal(config, message, refusal);
+    }
+    return { ...message, text: messageLead(message.text, files.length, attachments), attachments };
+  } catch (error) {
+    log(`WARN: Route files not saved: ${redactTokens(errorText(error))}`);
+    if (chatRouting().activation.injects(match, message)) await sendFileRefusal(config, message, NO_PROJECT_REFUSAL);
+    return omitted;
+  }
 }
 
 /**
@@ -1241,6 +1330,7 @@ async function routeIdentity<T>(platform: string, read: () => Promise<T>): Promi
 export function resetBotIdentitiesForTests(): void {
   telegramBotIdentity = null;
   discordBotUserId = null;
+  slackBotUserId = null;
   identityOutage.clear();
 }
 
@@ -1278,16 +1368,25 @@ export async function deliverRoutedMessages(
   rateLimiter: Pick<RateLimiter, "canProceed" | "nextFreeAt">,
 ): Promise<void> {
   if (!routing) return;
-  const { batcher } = routing;
-  // When a batch goes back to the batcher, the later batches of its conversation in this pass go back too, in order.
-  const deferred = new Set<string>();
+  const { batcher, activation } = routing;
+  // A batch that goes back to the batcher, or whose rows the rate limit defers, holds the later batches of its conversation
+  // in this pass: they wait until the deferral is due, in order, so a newer message does not overtake the older one.
+  // An urgent command (/stop, /approve, /deny) is not held.
+  const deferred = new Map<string, number>();
   for (const batch of batcher.flush()) {
     const { route } = batch.match;
     // The batch belongs to the sender of its addressee: for a put-back injection that is its mention, not its context.
     const first = addressee(batch);
     const conversation = batchKey(batch.match, first.senderId);
-    if (deferred.has(conversation)) {
-      batcher.requeue(batch, Date.now());
+    const waitUntil = deferred.get(conversation);
+    if (waitUntil !== undefined && !isUrgentCommand(batch.text)) {
+      // A batch with queue rows waits in the queue, due when the deferred rows of its conversation are due: the queue
+      // delivers due rows in id order. Only a batch without rows goes back to the batcher.
+      if (batch.messages.some((message) => message.row !== undefined)) {
+        await retryRouted(config, batch, "waits behind deferred", waitUntil);
+      } else {
+        batcher.requeue(batch, waitUntil);
+      }
       continue;
     }
 
@@ -1296,9 +1395,8 @@ export async function deliverRoutedMessages(
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, chat command ${first.messageId} waits for a later attempt`);
         state.errors++;
-        if (await retryRouted(config, batch, "rate limit", rateLimiter.nextFreeAt())) {
-          deferred.add(conversation);
-        }
+        await retryRouted(config, batch, "rate limit", rateLimiter.nextFreeAt());
+        deferred.set(conversation, rateLimiter.nextFreeAt());
         continue;
       }
       await runChatCommand(config, first, command, batch.match.paneId);
@@ -1310,20 +1408,21 @@ export async function deliverRoutedMessages(
     // Without a selection it goes to the pane the route names. An unreadable task file stops the delivery rather than
     // sending to the wrong pane.
     let paneId: string | null;
+    let refusal: string | null = null;
+    // The messages the activation takes as injections. A batch with none is context only.
+    const injected = batch.messages.filter(
+      (message) => batch.decided !== undefined || activation.injects(batch.match, message),
+    );
     try {
       const task = selectedTaskOf(first);
-      const refusal = task ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
-      if (refusal !== null) {
-        await sendChatCommandReply(config, first, refusal);
-        await settleRouted(batch.messages, "dropped");
-        continue;
-      }
+      // A refusal closes a dead task, so it is asked only for a batch that injects into that task.
+      refusal = task && injected.length > 0 ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
       paneId = task?.paneId ?? batch.match.paneId;
     } catch (error) {
       state.errors++;
       log(`WARN: Chat tasks unreadable, routed message not delivered: ${errorText(error)}`);
       const requeued = await retryRouted(config, batch, "chat tasks unreadable");
-      if (requeued) deferred.add(conversation);
+      if (requeued) deferred.set(conversation, Date.now());
       continue;
     }
     // routeMessage queues only matches that have a pane; a pane that is gone since then ends the messages here.
@@ -1336,12 +1435,21 @@ export async function deliverRoutedMessages(
     // A put-back injection is typed as it was decided and is not considered again. Any other batch is considered now:
     // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
     // The budget counts the text without the separator a sender may type, as the pane receives it.
+    const encode = (text: string): string => sanitizeReplyText(composeInboundText(text, []), label, injectionConfig);
+    // A refused batch keeps its context: only its injecting messages end with the refusal. The rest is considered as
+    // context, so the next mention still carries it.
+    const toConsider = refusal === null ? batch.messages : batch.messages.filter((message) => !injected.includes(message));
     const { injections, released }: Consideration = batch.decided
       ? { injections: [batch.decided], released: [] }
-      : routing.activation.consider(batch.match, batch.messages, (text) =>
-          sanitizeReplyText(composeInboundText(text, []), label, injectionConfig),
-        );
+      : activation.consider(batch.match, toConsider, encode);
     await settleRouted(released, "dropped");
+    if (refusal !== null) {
+      await sendChatCommandReply(config, first, refusal);
+      // A put-back batch injects its own messages, which are `injected` already: each message ends once.
+      const ended = new Set([...injected, ...injections.flatMap((injection) => injection.messages)]);
+      await settleRouted([...ended], "dropped");
+      continue;
+    }
     // The injections from one on go back together, in order, each as it was decided.
     const putBack = async (from: number, error: string, deferUntil?: number): Promise<boolean> => {
       let held = false;
@@ -1355,12 +1463,16 @@ export async function deliverRoutedMessages(
         const trigger = addressee(decidedBatch(batch, injection));
         log(`WARN: Rate limit exceeded, routed message ${trigger.messageId} waits for a later injection`);
         state.errors++;
-        if (await putBack(index, "rate limit", rateLimiter.nextFreeAt())) deferred.add(conversation);
+        await putBack(index, "rate limit", rateLimiter.nextFreeAt());
+        deferred.set(conversation, rateLimiter.nextFreeAt());
         break;
       }
       const outcome = await injectReplyOutcome(
         paneId,
-        composeInboundText(injection.text, []),
+        composeInboundText(
+          injection.text,
+          injection.messages.flatMap((message) => message.attachments ?? []),
+        ),
         label,
         injectionConfig,
         undefined,
@@ -1386,7 +1498,7 @@ export async function deliverRoutedMessages(
         // A message without a queue row cannot wait for the queue, and no later injection may overtake it:
         // the rest of the batch goes back too.
         if (injection.messages.some((message) => message.row === undefined)) {
-          if (await putBack(index, "pane injection failed")) deferred.add(conversation);
+          if (await putBack(index, "pane injection failed")) deferred.set(conversation, Date.now());
           break;
         }
         await retryRouted(config, decidedBatch(batch, injection), "pane injection failed");
@@ -1688,6 +1800,99 @@ function nameSessionPane(paneId: string, requestText: string): void {
   }
 }
 
+/** The message a file refusal answers. Sending a reply needs its platform, chat, thread and id only. */
+function refusalTarget(platform: InboundMessage["platform"], chat: string, messageId: string, thread?: string): InboundMessage {
+  return { platform, chat, thread, messageId, senderId: "", sender: "", text: "" };
+}
+
+/** Tells the sender why a file was not taken, as a reply to its message. Non-critical: a failed send is only logged. */
+async function sendFileRefusal(config: ReplyListenerDaemonConfig, message: InboundMessage, text: string): Promise<void> {
+  try {
+    await sendChatCommandReply(config, message, text);
+  } catch (error) {
+    log(`WARN: File refusal not sent: ${redactTokens(errorText(error))}`);
+  }
+}
+
+/** Said to the sender of a file that no route or reply takes, when the bot is addressed: the message names it or replies to it. */
+const UNROUTED_REFUSAL = "File not taken: reply to a message from OMC, or set up a chat route.";
+
+/**
+ * Refuses the files of a Telegram message that no route or reply takes, when the bot is addressed: the chat is private,
+ * or the message names the bot or replies to its message. The bot account is read only when the poll has none; a failed
+ * read sends nothing. Nothing happens without OMC_CHANNEL_MEDIA=1.
+ */
+async function refuseUnroutedTelegramFiles(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  bot: TelegramBot | null,
+  msg: any,
+  fileCount: number,
+): Promise<void> {
+  if (!channelMediaEnabled() || fileCount === 0 || String(msg.chat.id) !== config.telegramChatId) return;
+  if (msg.from === undefined) return;
+  const privateChat = msg.from.id === msg.chat.id;
+  if (!privateChat && !(config.authorizedTelegramUserIds ?? []).includes(String(msg.from.id))) return;
+  let addressed = privateChat;
+  if (!addressed) {
+    const identity = bot ?? (await routeIdentity("telegram", () => telegramBotAccount(botToken)));
+    if (identity === null) return;
+    const inbound = telegramInbound(msg, identity);
+    addressed = inbound.mentionsBot === true || inbound.replyToBot === true;
+  }
+  if (addressed) {
+    await sendFileRefusal(config, refusalTarget("telegram", config.telegramChatId ?? "", String(msg.message_id)), UNROUTED_REFUSAL);
+  }
+}
+
+/** The parts of a Discord message that the refusal of its files reads. */
+interface DiscordMessageParts {
+  id: string;
+  author: { id: string };
+  attachments?: DiscordAttachment[];
+  mentions?: Array<{ id: string }>;
+  referenced_message?: { author: { id: string } } | null;
+}
+
+/**
+ * Refuses the files of a Discord message that no route or reply takes, when its author is authorized and the message names
+ * the bot or replies to its message. The bot account is read only when the poll has none; a failed read sends nothing.
+ */
+async function refuseUnroutedDiscordFiles(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  botId: string | null,
+  msg: DiscordMessageParts,
+): Promise<void> {
+  if (!channelMediaEnabled() || !config.authorizedDiscordUserIds.includes(msg.author.id)) return;
+  if ((msg.attachments?.length ?? 0) === 0) return;
+  const id = botId ?? (await routeIdentity("discord", () => discordBotAccountId(botToken)));
+  if (id === null) return;
+  const addressed = (msg.mentions ?? []).some((user) => user.id === id) || msg.referenced_message?.author.id === id;
+  if (addressed) {
+    await sendFileRefusal(config, refusalTarget("discord-bot", config.discordChannelId ?? "", msg.id), UNROUTED_REFUSAL);
+  }
+}
+
+/**
+ * Refuses the files of a Slack message that no route or thread takes, when it is in a direct message channel or its text
+ * names the bot. The bot user is read only for a channel message; a failed read sends nothing.
+ */
+async function refuseUnroutedSlackFiles(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  channel: string,
+  event: { ts: string; text: string; files?: SlackFile[] },
+  thread: string | undefined,
+): Promise<void> {
+  if (!channelMediaEnabled() || (event.files?.length ?? 0) === 0) return;
+  if (!channel.startsWith("D")) {
+    const botUserId = await routeIdentity("slack", () => slackBotAccountId(botToken));
+    if (botUserId === null || !event.text.includes(`<@${botUserId}>`)) return;
+  }
+  await sendFileRefusal(config, refusalTarget("slack-bot", channel, event.ts, thread), UNROUTED_REFUSAL);
+}
+
 /** A chat route or a room takes the text only. A message with files says so, so the sender knows they were left out. */
 function routedText(text: string, hasFiles: boolean): string {
   if (!channelMediaEnabled() || !hasFiles) return text;
@@ -1777,7 +1982,7 @@ function telegramInbound(msg: any, bot: TelegramBot): InboundMessage {
     sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
     messageId: String(msg.message_id),
     // A caption is text only with OMC_CHANNEL_MEDIA=1; without it a photo message carries no text, as before.
-    text: routedText(msg.text ?? (channelMediaEnabled() ? msg.caption : undefined) ?? "", telegramHasFiles(msg)),
+    text: msg.text ?? (channelMediaEnabled() ? msg.caption : undefined) ?? "",
     // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
     replyToBot: repliedToId !== undefined && String(repliedToId) === bot.id,
     mentionsBot: telegramMentionsBot(msg, bot),
@@ -2015,8 +2220,8 @@ export function replyForPane(
   let path: string;
   try {
     path = saveReplyText(replyFilesDir(paneId, mapping), body);
-  } catch {
-    log(`ERROR: Failed to save the reply for pane ${paneId}`);
+  } catch (error) {
+    log(`ERROR: Failed to save the reply for pane ${paneId}: ${errorText(error)}`);
     return null;
   }
   return composeInboundText(header.trim(), [replyFilePart(path), partsText]);
@@ -2259,6 +2464,19 @@ export async function injectReplyResult(
   );
 }
 
+/** The socket path of the tmux server a pane belongs to, or null when tmux does not report it. */
+function paneSocketPath(paneId: string): string | null {
+  try {
+    const socket = tmuxExec(
+      ["display-message", "-p", "-t", paneId, "#{socket_path}"],
+      { stripTmux: true, timeout: 5000 },
+    ).trim();
+    return socket === "" ? null : socket;
+  } catch {
+    return null;
+  }
+}
+
 /** Sends one reply; `sendText` types the text into a tmux pane and reports how far it got. */
 async function injectReplyOutcome(
   paneId: string,
@@ -2281,51 +2499,83 @@ async function injectReplyOutcome(
       : "not_attempted";
   }
 
-  // 1. Verify pane has content (non-empty pane = active session per registry)
-  const content = capturePaneContent(paneId, 15);
+  // Reads the pane, checks it and types into it. Under the pane input lock when OMC_CHANNEL_MEDIA=1 (see below).
+  const typeIntoPane = async (): Promise<PaneSendOutcome> => {
+    // 1. Verify pane has content (non-empty pane = active session per registry)
+    const content = capturePaneContent(paneId, 15);
 
-  if (!content.trim()) {
-    log(
-      `WARN: Pane ${paneId} appears empty. Skipping injection, removing stale mapping.`,
-    );
-    removeMessagesByPane(paneId);
-    return "not_attempted";
-  }
+    if (!content.trim()) {
+      log(
+        `WARN: Pane ${paneId} appears empty. Skipping injection, removing stale mapping.`,
+      );
+      removeMessagesByPane(paneId);
+      return "not_attempted";
+    }
 
-  if (interrupt) return sendInterrupt();
+    if (interrupt) return sendInterrupt();
 
-  // Type only into a pane whose agent still runs: a pane whose agent exited shows its shell, which the screen
-  // cannot tell apart. A trust prompt or a choice dialog gets no reply, except the ask-user-question dialog that the reply answers.
-  if (
-    providerRunningInPane(paneId) !== true ||
-    !paneAcceptsReply(content, mapping?.event === "ask-user-question")
-  ) {
-    log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
-    return "not_attempted";
-  }
+    // Type only into a pane whose agent still runs: a pane whose agent exited shows its shell, which the screen
+    // cannot tell apart. A trust prompt or a choice dialog gets no reply, except the ask-user-question dialog that the reply answers.
+    if (
+      providerRunningInPane(paneId) !== true ||
+      !paneAcceptsReply(content, mapping?.event === "ask-user-question")
+    ) {
+      log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
+      return "not_attempted";
+    }
 
-  const typed = replyForPane(paneId, text, platform, config, mapping);
-  if (typed === null) return "not_attempted";
-  const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
-  const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
+    const typed = replyForPane(paneId, text, platform, config, mapping);
+    if (typed === null) return "not_attempted";
+    const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
+    const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
-  let outcome: PaneSendOutcome;
-  if (mapping?.event === "ask-user-question") {
-    // Several tmux calls: a failure can come after some keys were typed.
-    outcome = sendReplyInjectionSteps(paneId, steps) ? "delivered" : "unconfirmed";
-  } else {
-    outcome = sendText(paneId, preview);
-  }
+    let outcome: PaneSendOutcome;
+    if (mapping?.event === "ask-user-question") {
+      // Several tmux calls: a failure can come after some keys were typed.
+      outcome = sendReplyInjectionSteps(paneId, steps) ? "delivered" : "unconfirmed";
+    } else {
+      outcome = sendText(paneId, preview);
+    }
 
-  if (outcome === "delivered") {
-    log(
-      `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
-    );
-  } else {
-    log(`ERROR: Failed to inject reply into pane ${paneId}`);
-  }
+    if (outcome === "delivered") {
+      log(
+        `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
+      );
+    } else {
+      log(`ERROR: Failed to inject reply into pane ${paneId}`);
+    }
 
-  return outcome;
+    return outcome;
+  };
+
+  // /stop only sends Escape, so it takes no lock. A pane whose socket cannot be read is typed into without one.
+  if (interrupt || !channelMediaEnabled()) return typeIntoPane();
+  const socketPath = paneSocketPath(paneId);
+  if (socketPath === null) return typeIntoPane();
+  const locked = await withPaneInputLock(socketPath, paneId, 15_000, typeIntoPane);
+  if (locked !== PANE_INPUT_BUSY) return locked;
+  log(`WARN: Pane ${paneId} input lock is still busy, typing without it.`);
+  return typeIntoPane();
+}
+
+/**
+ * Types a chat message's reply into its session's pane. When the pane does not take it, the chat of the message is told
+ * that it was not delivered, as the Telegram paths tell it. Returns true when the reply reached the pane.
+ */
+async function injectReplyTellingChat(
+  config: ReplyListenerDaemonConfig,
+  message: InboundMessage,
+  paneId: string,
+  text: string,
+  platform: string,
+  mapping?: SessionMapping,
+): Promise<boolean> {
+  const outcome = await injectReplyOutcome(paneId, text, platform, config, mapping, (pane, value) =>
+    sendToPane(pane, value, true) ? "delivered" : "not_attempted",
+  );
+  if (outcome === "delivered") return true;
+  await sendChatCommandReply(config, message, replyRefusalText(outcome));
+  return false;
 }
 
 /**
@@ -2723,6 +2973,24 @@ async function discordBotAccountId(token: string): Promise<string> {
   return me.id;
 }
 
+/** The Slack bot's user id, read once with auth.test and kept for the process. A channel message names the bot by it. */
+let slackBotUserId: string | null = null;
+
+async function slackBotAccountId(token: string): Promise<string> {
+  if (slackBotUserId !== null) return slackBotUserId;
+  const response = await fetch("https://slack.com/api/auth.test", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(10000),
+  });
+  const me = (await response.json()) as { ok?: unknown; user_id?: unknown };
+  if (!response.ok || me.ok !== true || typeof me.user_id !== "string") {
+    throw new Error("Slack auth.test returned no bot user id");
+  }
+  slackBotUserId = me.user_id;
+  return me.user_id;
+}
+
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
 
@@ -2833,7 +3101,7 @@ export async function pollDiscord(
         !repliedTo &&
         botId !== null &&
         routeInbound(
-          { ...inbound, text: routedText(msg.content, (msg.attachments?.length ?? 0) > 0) },
+          await attachRouteFiles(inbound, discordInboundFiles(msg.attachments ?? []), config, cutoff),
           config,
           cutoff,
         )
@@ -2842,6 +3110,9 @@ export async function pollDiscord(
         writeDaemonState(state);
         continue;
       }
+
+      // A file no route or reply takes is refused when the message is addressed to the bot. The filters below go on as before.
+      if (!repliedTo) await refuseUnroutedDiscordFiles(config, botToken, botId, msg);
 
       // Filter: message has message_reference (it's a reply)
       if (!msg.message_reference?.message_id) {
@@ -2954,11 +3225,19 @@ export async function pollDiscord(
 
       // Inject reply
       const injectedAt = Date.now();
-      const success = await injectReply(
+      const success = await injectReplyTellingChat(
+        config,
+        {
+          platform: "discord-bot",
+          chat: config.discordChannelId ?? "",
+          messageId: msg.id,
+          senderId: msg.author.id,
+          sender: msg.author.username ?? msg.author.id,
+          text,
+        },
         mapping.tmuxPaneId,
         text,
         "discord",
-        config,
         mapping,
       );
       if (success) {
@@ -3039,15 +3318,25 @@ export async function pollTelegram(
         }
         handledAlbums.add(albumId);
       }
+      // The members of an album are all its updates in this page; a single message is its only member.
+      const members = albumId === undefined ? [update] : updates.filter((u) => u.message?.media_group_id === albumId);
 
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
         : null;
-      if (bot !== null && !repliedTo && routeInbound(telegramInbound(msg, bot), config, cutoff)) {
-        state.telegramLastUpdateId = update.update_id;
-        writeDaemonState(state);
-        continue;
+      if (!repliedTo) {
+        // The caption of an album, and the mentions in it, come from the first member that has a caption.
+        const captioned = members.map((member) => member.message).find((member) => member.caption !== undefined);
+        const routeMsg = captioned === undefined ? msg : { ...msg, caption: captioned.caption, caption_entities: captioned.caption_entities };
+        const files = members.flatMap((member) => telegramFiles(member.message, botToken));
+        if (bot !== null && routeInbound(await attachRouteFiles(telegramInbound(routeMsg, bot), files, config, cutoff), config, cutoff)) {
+          state.telegramLastUpdateId = update.update_id;
+          writeDaemonState(state);
+          continue;
+        }
+        // A file no route takes is refused when the bot is addressed. The filters below go on as before.
+        await refuseUnroutedTelegramFiles(config, botToken, bot, routeMsg, files.length);
       }
 
       // Filter: message has reply_to_message
@@ -3152,7 +3441,6 @@ export async function pollTelegram(
       }
 
       if (channelMediaEnabled() && (albumId !== undefined || telegramHasFiles(msg) || locationFromTelegram(msg) !== null)) {
-        const members = albumId === undefined ? [update] : updates.filter((u) => u.message?.media_group_id === albumId);
         await handleTelegramMedia(config, state, rateLimiter, mapping, members);
         continue;
       }
@@ -3383,17 +3671,21 @@ export async function discordMessageText(
   mapping: SessionMapping,
   message: { id: string; content: string; attachments?: DiscordAttachment[] },
 ): Promise<string> {
+  const target = refusalTarget("discord-bot", config.discordChannelId ?? "", message.id);
   if (!mapping.projectPath) {
     log(`Discord files of message ${message.id} dropped: the session has no project path`);
+    await sendFileRefusal(config, target, NO_PROJECT_REFUSAL);
     return composeInboundText(attachmentPlaceholder(message.content, message.attachments?.length ?? 0), []);
   }
   const files = discordInboundFiles(message.attachments ?? []);
   const parts = await renderInboundParts(files, {
-    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", message.id),
+    inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", message.id),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     maxVoiceChars: config.maxMessageLength,
     transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
   });
+  const refusal = fileRefusalText(parts);
+  if (refusal !== null) await sendFileRefusal(config, target, refusal);
   return composeInboundText(messageLead(message.content, files.length, parts), parts);
 }
 
@@ -3407,17 +3699,21 @@ export async function slackMessageText(
   mapping: SessionMapping | undefined,
   event: { ts: string; text: string; files?: SlackFile[] },
 ): Promise<string> {
+  const target = refusalTarget("slack-bot", config.slackChannelId ?? "", event.ts);
   if (!mapping?.projectPath) {
     log(`Slack files of message ${event.ts} dropped: the session has no project path`);
+    await sendFileRefusal(config, target, NO_PROJECT_REFUSAL);
     return composeInboundText(attachmentPlaceholder(event.text, event.files?.length ?? 0), []);
   }
   const files = slackInboundFiles(event.files ?? [], botToken);
   const parts = await renderInboundParts(files, {
-    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", event.ts),
+    inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", event.ts),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     maxVoiceChars: config.maxMessageLength,
     transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
   });
+  const refusal = fileRefusalText(parts);
+  if (refusal !== null) await sendFileRefusal(config, target, refusal);
   return composeInboundText(messageLead(event.text, files.length, parts), parts);
 }
 
@@ -3429,11 +3725,12 @@ interface TelegramMessageParts extends TelegramLocationParts {
   media_group_id?: string;
   photo?: TelegramFileRef[];
   document?: TelegramFileRef;
+  video?: TelegramFileRef;
 }
 
 /** True when the message carries a photo or a document. */
 function telegramHasFiles(message: TelegramMessageParts): boolean {
-  return (message.photo?.length ?? 0) > 0 || message.document !== undefined;
+  return (message.photo?.length ?? 0) > 0 || message.document !== undefined || message.video !== undefined;
 }
 
 /** The largest photo size and the document of a message as inbound files. Photos are JPEG. */
@@ -3445,8 +3742,8 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
     files.push({
       name: `${photo.file_unique_id ?? photo.file_id}.jpg`,
       size: photo.file_size,
-      download: (dest, maxBytes) =>
-        downloadTelegramFile(botToken, photo.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
+      download: (dest, maxBytes, signal) =>
+        downloadTelegramFile(botToken, photo.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS, signal),
     });
   }
   const document = message.document;
@@ -3455,8 +3752,18 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
       name: document.file_name ?? document.file_unique_id ?? document.file_id,
       mime: document.mime_type,
       size: document.file_size,
-      download: (dest, maxBytes) =>
-        downloadTelegramFile(botToken, document.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
+      download: (dest, maxBytes, signal) =>
+        downloadTelegramFile(botToken, document.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS, signal),
+    });
+  }
+  const video = message.video;
+  if (video) {
+    files.push({
+      name: video.file_name ?? `${video.file_unique_id ?? video.file_id}.mp4`,
+      mime: video.mime_type,
+      size: video.file_size,
+      download: (dest, maxBytes, signal) =>
+        downloadTelegramFile(botToken, video.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS, signal),
     });
   }
   return files;
@@ -3500,11 +3807,18 @@ async function handleTelegramMedia(
       log(`Telegram files of message ${messageId} dropped: the session has no project path`);
     } else {
       parts = await renderInboundParts(files, {
-        inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", String(messageId)),
+        inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", String(messageId)),
         maxBytes: mediaLimitBytes(config.mediaMaxMb),
         maxVoiceChars: config.maxMessageLength,
         transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
       });
+    }
+  }
+  if (files.length > 0) {
+    // Named to the sender after the download, when the files are known: a file the bot did not take is said so.
+    const refusal = mapping.projectPath ? fileRefusalText(parts) : NO_PROJECT_REFUSAL;
+    if (refusal !== null) {
+      await sendFileRefusal(config, refusalTarget("telegram", config.telegramChatId ?? "", String(messageId)), refusal);
     }
   }
   const location = updates.map((update) => locationFromTelegram(update.message)).find((found) => found !== null);
@@ -4367,7 +4681,22 @@ async function handleFeishuMessage(
   // The envelope names the sender, the chat and the send time; injectReply applies sanitizeReplyInput
   const sentAt = new Date(Number(msg.create_time)).toISOString();
   const envelope = `[Feishu | ${senderId} | ${msg.chat_id} | ${sentAt}] ${composeInboundText(text, [])}`;
-  const success = await injectReply(mapping.tmuxPaneId, envelope, "feishu", config, mapping);
+  const success = await injectReplyTellingChat(
+    config,
+    {
+      platform: "feishu",
+      chat: String(msg.chat_id),
+      messageId: String(msg.message_id),
+      senderId: senderId ?? "",
+      sender: senderId ?? "",
+      appId: target.appId,
+      text,
+    },
+    mapping.tmuxPaneId,
+    envelope,
+    "feishu",
+    mapping,
+  );
   if (!success) {
     state.errors++;
     return;
@@ -4500,6 +4829,13 @@ async function pollLoop(): Promise<void> {
 
   const config = await buildDaemonConfig();
   if (!config) {
+    // Under the service, no config means wait for a settings change: SERVICE_BUSY_EXIT restarts it without counting a failure.
+    if (process.env.OMC_SERVICE === "1") {
+      log(
+        "No notification config for the reply listener: nothing to listen to, the service waits for a settings change",
+      );
+      process.exit(SERVICE_BUSY_EXIT);
+    }
     log("ERROR: No notification config found for reply listener, exiting");
     process.exit(1);
   }
@@ -4519,6 +4855,7 @@ async function pollLoop(): Promise<void> {
   }
 
   const state = resumeDaemonState(readDaemonState());
+  state.streamBlockTargets = streamBlockTargetsOf(config, process.env);
   await recordDaemonStartIdentity(state);
 
   const rateLimiter = new RateLimiter(config.rateLimitPerMinute);
@@ -4606,15 +4943,12 @@ async function pollLoop(): Promise<void> {
               };
               noteFollowThroughMessage(inbound, log);
               const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
-              if (
-                !repliedTo &&
-                routeInbound(
-                  { ...inbound, text: routedText(event.text, (event.files?.length ?? 0) > 0) },
-                  config,
-                  null,
-                )
-              ) {
-                return;
+              if (!repliedTo) {
+                // A file without a download address is not saved: the text names it as omitted, as for any file a route leaves out.
+                const files = slackInboundFiles(event.files ?? [], slackBotToken ?? "");
+                const unsaved = files.length === 0 && (event.files?.length ?? 0) > 0;
+                const routed = unsaved ? { ...inbound, text: routedText(event.text, true) } : inbound;
+                if (routeInbound(await attachRouteFiles(routed, files, config, null), config, null)) return;
               }
 
               // Rate limiting
@@ -4667,6 +5001,7 @@ async function pollLoop(): Promise<void> {
               // Discord and Telegram already skip when no match is found.
 
               if (!targetPaneId) {
+                await refuseUnroutedSlackFiles(config, slackBotToken, slackChannelId, event, threadRoot);
                 log("WARN: No target pane found for Slack message, skipping");
                 return;
               }
@@ -4688,11 +5023,20 @@ async function pollLoop(): Promise<void> {
 
               // Inject reply
               const injectedAt = Date.now();
-              const success = await injectReply(
+              const success = await injectReplyTellingChat(
+                config,
+                {
+                  platform: "slack-bot",
+                  chat: slackChannelId ?? "",
+                  messageId: event.ts,
+                  ...(event.thread_ts ? { thread: event.thread_ts } : {}),
+                  senderId: event.user ?? "",
+                  sender: event.user ?? "",
+                  text,
+                },
                 targetPaneId,
                 text,
                 "slack",
-                config,
                 targetMapping,
               );
               if (success) {
@@ -4789,10 +5133,11 @@ async function pollLoop(): Promise<void> {
     if (process.env.OMC_SERVICE === "1") {
       log(`OMC ${next.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
       // The stopped state is written from a copy: when a write fails, the live state still runs and the inputs restart.
-      writeDaemonState({ ...state, isRunning: false, pid: null });
+      writeDaemonState({ ...state, isRunning: false, pid: null, streamBlockTargets: [] });
       removePidFile();
       state.isRunning = false;
       state.pid = null;
+      state.streamBlockTargets = [];
       return SERVICE_RESTART_EXIT;
     }
     writeDaemonState(state);
@@ -4848,7 +5193,8 @@ async function pollLoop(): Promise<void> {
     // A busy listener keeps its turn and moves on a later poll.
     if (next === null || listenerBusy()) return null;
     const modulePath = join(next.root, "dist", "notifications", "reply-listener.js");
-    if (!(await loadsInChild(modulePath))) {
+    // Running code needs no load check: a settings change restarts the same version.
+    if (next.version !== RUNNING_VERSION && !(await loadsInChild(modulePath))) {
       log(`OMC ${next.version} does not load; staying on ${RUNNING_VERSION}`);
       rejectDaemonCode(next.version);
       return null;
@@ -4877,6 +5223,7 @@ async function pollLoop(): Promise<void> {
     stopInputs();
     log("Shutdown signal received");
     state.isRunning = false;
+    state.streamBlockTargets = [];
     writeDaemonState(state);
     removePidFile();
     process.exit(0);
@@ -4909,8 +5256,8 @@ async function pollLoop(): Promise<void> {
   while (state.isRunning) {
     try {
       // Newer code is acted on before any poll, so a listener that moves never polls again. Every path needs
-      // OMC_DAEMON_HANDOFF=1; with it unset the loop takes no extra await.
-      if (handoffEnabled()) {
+      // OMC_DAEMON_HANDOFF=1 or a service run; otherwise the loop takes no extra await.
+      if (handoffEnabled() || process.env.OMC_SERVICE === "1") {
         const exitCode = await takeNewerCode();
         if (exitCode !== null) {
           process.exit(exitCode);
@@ -4941,6 +5288,7 @@ async function pollLoop(): Promise<void> {
         if (channelOpsEnabled() && verdict === "all-failed" && !adapterListening) {
           log("ERROR: Every configured platform refused its credentials, exiting");
           state.isRunning = false;
+          state.streamBlockTargets = [];
           writeDaemonState(state);
           removePidFile();
           process.exit(1);
@@ -5280,6 +5628,43 @@ function startReplyListenerLocked(): DaemonResponse {
 }
 
 /**
+ * Under the start lock, makes this process the listener when none runs: the saved state keeps its cursors and gets a new
+ * generation, and the PID record and the state name this process. Returns the refusal message, or null when claimed.
+ * @internal Exported for testing only.
+ */
+export function claimForegroundListener(): string | null {
+  const lock = acquireFileLockSync(START_LOCK_PATH, START_LOCK_OPTIONS);
+  if (lock === null) return "Reply listener is being replaced";
+  try {
+    if (isDaemonRunning()) return "Reply listener daemon is already running";
+    const state = resumeDaemonState(readDaemonState());
+    state.generation = randomUUID();
+    state.processStartIdentity = undefined;
+    writePidFile({ pid: process.pid, generation: state.generation });
+    writeDaemonState(state);
+    return null;
+  } finally {
+    releaseFileLockSync(lock);
+  }
+}
+
+/**
+ * Runs the listener in this process, as a service run or a foreground one. A refusal stops the run with SERVICE_BUSY_EXIT
+ * under OMC_SERVICE=1, which the service retries without counting a failure; otherwise the refusal is printed and the code
+ * is 1. Resolves 0 when the poll loop ends.
+ */
+export async function runReplyListenerForeground(): Promise<number> {
+  const refusal = claimForegroundListener();
+  if (refusal !== null) {
+    if (process.env.OMC_SERVICE === "1") return SERVICE_BUSY_EXIT;
+    console.error(refusal);
+    return 1;
+  }
+  await pollLoop();
+  return 0;
+}
+
+/**
  * Takes the start lock, retrying every REPLACE_STEP_MS until `timeoutMs` has passed. Each try is a single non-blocking
  * attempt, so a holder in this process can finish while the caller waits.
  */
@@ -5363,7 +5748,7 @@ function launchSuccessor(modulePath: string, carried: ReplyListenerState): Launc
 /** Writes the stopped state with its cursors and the mark that the next start takes them over, and removes the PID record. */
 function keepStoppedState(carried: ReplyListenerState): void {
   try {
-    writeDaemonState({ ...carried, isRunning: false, pid: null, replacementFailed: true });
+    writeDaemonState({ ...carried, isRunning: false, pid: null, replacementFailed: true, streamBlockTargets: [] });
     removePidFile();
   } catch (error) {
     log(`Could not record the failed replacement: ${errorText(error)}`);
@@ -5499,6 +5884,7 @@ export async function stopReplyListener(): Promise<DaemonResponse> {
     removePidFile();
     state.isRunning = false;
     state.pid = null;
+    state.streamBlockTargets = [];
     writeDaemonState(state);
     log(`Reply listener daemon stopped (PID ${record.pid})`);
     return {

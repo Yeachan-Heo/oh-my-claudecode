@@ -297,15 +297,15 @@ describe("pairing", () => {
     expect(JSON.parse(readFileSync(allow, "utf-8"))).toEqual({ senders: [] });
   });
 
-  it("writes nothing and reports unreadable when the seen file does not parse", () => {
+  it("removes the sender and leaves an unreadable seen file as it is", () => {
     const { env, notify } = notifyEnv();
     const allow = join(notify, "allow-fake-chat.json");
     const seen = join(notify, "seen-fake-chat.json");
     writeFileSync(allow, JSON.stringify({ senders: ["alice"] }));
     writeFileSync(seen, "{not json");
 
-    expect(revokePairing("fake-chat", "alice", env)).toBe("unreadable");
-    expect(readFileSync(allow, "utf-8")).toBe(JSON.stringify({ senders: ["alice"] }));
+    expect(revokePairing("fake-chat", "alice", env)).toBe("revoked-seen-unreadable");
+    expect(JSON.parse(readFileSync(allow, "utf-8"))).toEqual({ senders: [] });
     expect(readFileSync(seen, "utf-8")).toBe("{not json");
   });
 

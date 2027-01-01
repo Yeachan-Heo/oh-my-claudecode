@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from 'fs';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 import { gunzipSync, gzipSync } from 'zlib';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { validateSessionId } from '../../lib/worktree-paths.js';
@@ -331,6 +331,8 @@ export function archiveSession(sessionId: string, options: { move?: boolean } = 
 }
 
 function readMetaFile(file: string, project: string): ArchiveMeta | undefined {
+  // The file name is the session id: the archive files are found by it, so a meta that names another session is not this archive.
+  const sessionId = basename(file).slice(0, -'.meta.json'.length);
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(file, 'utf-8'));
@@ -339,7 +341,7 @@ function readMetaFile(file: string, project: string): ArchiveMeta | undefined {
   }
   if (!parsed || typeof parsed !== 'object') return undefined;
   const meta = parsed as ArchiveMeta;
-  if (typeof meta.sessionId !== 'string' || meta.project !== project || !Array.isArray(meta.subagents)) return undefined;
+  if (meta.sessionId !== sessionId || meta.project !== project || !Array.isArray(meta.subagents)) return undefined;
   if (typeof meta.archivedAt !== 'string' || Number.isNaN(Date.parse(meta.archivedAt))) return undefined;
   return meta;
 }

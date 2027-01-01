@@ -73,7 +73,8 @@ describe('omc recover auto while another window resumes the newest session', () 
     ['right after its activity was read', BOOT + 60],
     ['but does nothing in it yet', BOOT - 3600],
   ])('still counts what the newest session did before the restart when the other window resumes it %s', async (_name, activity) => {
-    const f = lateResumesAt('recover');
+    // The team state of the newest session is looked up after both reads of its record, so the resume comes after them.
+    const f = lateResumesAt('team');
     race.resume = () => sessionRow(f, 'late', { hostPid: 4343, hostStart: 'HOST-4343', bootTime: BOOT }, activity);
     const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive };
     for (let run = 0; run < 2; run += 1) {
@@ -97,8 +98,10 @@ describe('omc recover auto while another window resumes the newest session', () 
       writeFileSync(path, JSON.stringify({ ...record, bootTime: String(record.bootTime) }));
     }],
   ])('resumes nothing when the record of the newest session %s any more', async (_name, damage) => {
-    const f = lateResumesAt('recover');
-    race.resume = damage;
+    // The turn state of the newest session is looked up between the two reads of its record, and the damage goes to that record.
+    const f = lateResumesAt('turn');
+    const record = join(f.omcRoot, 'state', 'sessions', 'late', 'recover.json');
+    race.resume = () => damage(record);
     const auto = captured();
     expect(await recoverAutoCommand({ globalRoot: f.globalRoot, bootTime: BOOT, processInfo: alive }, auto.out)).toBe(1);
     expect(race.resume).toBeNull();

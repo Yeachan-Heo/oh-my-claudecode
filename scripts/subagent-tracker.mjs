@@ -2,9 +2,10 @@
 /* global process, console, setTimeout, clearTimeout */
 import { createRequire } from 'module';
 import { join } from 'path';
-import { existsSync } from 'fs';
+import { existsSync, readdirSync } from 'fs';
 const require = createRequire(import.meta.url);
 import { readStdin } from './lib/stdin.mjs';
+import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 const { roleOf, writeAgentRole } = require('./provider/lib/agent-role.cjs');
 
 function shouldSkipSubagentTracker(action) {
@@ -191,6 +192,26 @@ async function settleBackgroundRecords(data) {
   } catch { /* fail-open */ }
 }
 
+// Whether the check-queue directory holds a tool ticket file. Read before the queue module is loaded.
+function hasToolTicketFile() {
+  try {
+    return readdirSync(getGlobalOmcStatePath('check-queue')).some((name) => name.startsWith('tool-'));
+  } catch {
+    return false;
+  }
+}
+
+// The tool tickets of a stopped subagent (scripts/lib/check-queue.mjs) end with it. The queue module loads only when a tool ticket file exists.
+// Called only for a stop that is not blocked. Fail-open.
+async function releaseSubagentToolTickets(data) {
+  if (typeof data.session_id !== 'string' || typeof data.agent_id !== 'string' || data.agent_id === '') return;
+  if (!hasToolTicketFile()) return;
+  try {
+    const lib = await import('./lib/check-queue.mjs');
+    lib.releaseAgentToolTickets({ sessionId: data.session_id, agentId: data.agent_id });
+  } catch { /* fail-open */ }
+}
+
 async function main() {
   const action = process.argv[2]; // 'start' or 'stop'
 
@@ -260,6 +281,7 @@ async function main() {
         if (result?.decision !== 'block' && verdictBlock?.decision !== 'block') {
           await runAgentPool(data);
           await settleBackgroundRecords(data);
+          await releaseSubagentToolTickets(data);
         }
       }
     } else {

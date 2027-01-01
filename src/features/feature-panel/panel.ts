@@ -35,6 +35,7 @@ import {
   type EnvChange,
   type EnvChangeResult,
 } from '../whats-new/index.js';
+import { isRegularFile } from '../whats-new/record.js';
 import type {
   AdapterName,
   Change,
@@ -108,7 +109,9 @@ function listItemsOf(variable: string, text: string): string[] {
 
 /** Whether a value of a list variable names the item. A value that is not text names nothing. */
 function listedIn(variable: string, item: string, value: unknown): boolean {
-  return typeof value === 'string' && listItemsOf(variable, value).includes(item);
+  if (typeof value !== 'string') return false;
+  const wanted = TOOL_GROUP_VARIABLES.includes(variable) ? item.toLowerCase() : item;
+  return listItemsOf(variable, value).includes(wanted);
 }
 
 interface Lookup {
@@ -135,6 +138,8 @@ interface Layers {
 
 function projectEnv(path: string): { env: Record<string, unknown>; problem?: string } {
   if (!existsSync(path)) return { env: {} };
+  // Checked before the read: reading a FIFO waits for a writer that may never come.
+  if (!isRegularFile(path)) return { env: {}, problem: `settings.json is not a regular file: ${path}` };
   let settings: unknown;
   try {
     settings = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
@@ -786,6 +791,13 @@ function modesOf(sw: Switch): Mode[] | undefined {
   return undefined;
 }
 
+/** The value a plain `on` writes to the variable of a switch: the on value of an env switch, or of the variable of a command switch. */
+function onValueOf(sw: Switch): string | undefined {
+  if (sw.kind === 'env') return sw.on;
+  if (sw.kind === 'command') return sw.env?.on;
+  return undefined;
+}
+
 function isSetOf(sw: Switch, ctx: Ctx): boolean {
   switch (sw.kind) {
     case 'env':
@@ -854,12 +866,14 @@ function heldOf(sw: Switch, ctx: Ctx): string | undefined {
 /** The view of a switch. `ctx` is the context of its feature: a project file that the omc commands do not read does not hold a `cli` switch. */
 function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[], ctx: Ctx): SwitchView {
   const held = heldOf(sw, ctx);
+  const onValue = onValueOf(sw);
   const view: SwitchView = {
     ...resolved,
     modes: modesOf(sw),
     whenUnset,
     effects,
     canReset: sw.kind !== 'command',
+    ...(onValue === undefined ? {} : { onValue }),
     offByUser: offByUserOf(sw, ctx),
     ...(held === undefined ? {} : { held }),
     ...(sw.kind === 'config' && strictForcing(sw, ctx) !== undefined ? { forcedByStrict: true as const } : {}),

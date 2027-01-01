@@ -1,9 +1,10 @@
 /**
- * Client of a Hindsight memory server (its HTTP API), used by the hindsight tools. Plain fetch, with a timeout and a cap
- * on the reply size. The server and the bank come from the OMC_HINDSIGHT_* variables. Error text is redacted before a
- * caller shows it (redactHindsightText).
+ * Client of a Hindsight memory server (its HTTP API), used by the hindsight tools. Requests go through the memory egress of
+ * the caller (security.disableExternalLLM), with a timeout and a cap on the reply size. The server and the bank come from the
+ * OMC_HINDSIGHT_* variables. Error text is redacted before a caller shows it (redactHindsightText).
  */
 
+import type { MemoryEgress } from '../../scripts/lib/memory-egress.mjs';
 import { isOffRecordEgress } from '../../scripts/lib/off-record-gate.mjs';
 import { redactTokens } from '../notifications/redact.js';
 import { validateServiceUrl } from '../utils/ssrf-guard.js';
@@ -34,10 +35,15 @@ export interface HindsightConfig {
   apiKey: string | undefined;
   bank: string;
   timeoutMs: number;
+  /** The gate of every request: under disableExternalLLM only a literal loopback address is reached. */
+  egress: MemoryEgress;
 }
 
-/** The settings of the server, read from the environment. `root` is the project that the default bank is taken from. */
-export function loadHindsightConfig(root: string): HindsightConfig {
+/**
+ * The settings of the server, read from the environment. `root` is the project that the default bank is taken from; `egress` is the
+ * egress of the directory the requests are made from.
+ */
+export function loadHindsightConfig(root: string, egress: MemoryEgress): HindsightConfig {
   const baseUrl = process.env.OMC_HINDSIGHT_URL?.trim();
   if (!baseUrl) throw new Error('OMC_HINDSIGHT_URL is not set: set it to the base URL of the Hindsight server');
   const check = validateServiceUrl(baseUrl, { allowLoopbackHttp: true });
@@ -47,6 +53,7 @@ export function loadHindsightConfig(root: string): HindsightConfig {
     apiKey: process.env.OMC_HINDSIGHT_API_KEY || undefined,
     bank: process.env.OMC_HINDSIGHT_BANK?.trim() || defaultBank(root),
     timeoutMs: timeoutFromEnv(),
+    egress,
   };
 }
 
@@ -112,7 +119,8 @@ async function post(config: HindsightConfig, suffix: string, body: unknown): Pro
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   try {
     const url = `${config.baseUrl}/v1/default/banks/${encodeURIComponent(config.bank)}${suffix}`;
-    const response = await fetch(url, {
+    // Under disableExternalLLM the egress refuses before a connection opens, except for a literal loopback address.
+    const response = await config.egress.fetch(url, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -123,7 +131,7 @@ async function post(config: HindsightConfig, suffix: string, body: unknown): Pro
       signal: controller.signal,
       // A redirect would repeat the POST, with its body, to a host that validateServiceUrl never checked.
       redirect: 'error',
-    });
+    }, 'allow');
     const text = await readBounded(response);
     if (!response.ok) {
       const excerpt = redactHindsightText(text).slice(0, ERROR_EXCERPT_CHARS);

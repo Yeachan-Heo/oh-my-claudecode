@@ -23,6 +23,18 @@ export function projectIdentifierOf(directory: string, env?: Record<string, stri
 /** The project root that holds the .omc of a directory (workspace root, or git top), or null outside both. */
 export function projectRootOf(directory: string): string | null;
 
+/** Whether a workspace root is a safe place for the state: not home, a filesystem root, a temp or system directory, nor under a sensitive name. */
+export function isSafeWorkspaceRoot(workspaceRoot: string): boolean;
+
+/** The git top level of a directory as getGitTopLevel reports it, or null outside a repository and when git cannot say. */
+export function gitTopOf(directory: string): string | null;
+
+/** The session anchor of a directory: the git top level under OMC_STATE_DIR, else the worktree root (the outermost superproject of a submodule). */
+export function sessionAnchorOf(directory: string): string;
+
+/** The URL of the built worktree-paths module, or an empty string when there is none. */
+export function builtWorktreePathsUrl(): string;
+
 /** The session-scoped and legacy paths of a state file for a worktree directory. */
 export function resolveSessionStatePathsForHook(
   directory: string,

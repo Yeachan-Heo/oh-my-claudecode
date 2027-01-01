@@ -11,6 +11,9 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { getOmcConfigDir } from './config-dir.mjs';
 import { withStateFileLockSync } from './state-lock.mjs';
+import { memorySwitch } from './memory-switch.cjs';
+import { resolveOmcStateRoot } from './state-root.mjs';
+import { memoryOmcRoot, memoryProjectRootOf } from './memory-root.mjs';
 
 export const SUMMARY_CHARS = 1500;
 export const MAX_SESSIONS_PER_RUN = 8;
@@ -52,7 +55,8 @@ export function projectMemoryRootOf(cwd) {
 
 // The project of the autonomous memory: its store, its day mark, its lease and its consent. A git checkout, its linked worktrees and its
 // subdirectories are one project, named by the primary checkout (the parent of the common git directory). The files are read without
-// spawning git. Outside git the project is projectMemoryRootOf(cwd).
+// spawning git. Outside git the project is projectMemoryRootOf(cwd). Under OMC_MEMORY=1 storeLocationOf places the store by the memory
+// location of the directory instead; the consent stays keyed by this project.
 export function autoMemoryProjectOf(cwd) {
   const start = resolve(cwd);
   for (let current = start; ;) {
@@ -105,6 +109,34 @@ export function movedProjectName(oldPath) {
 // The store of a project: <omcRoot>/auto-memory/<name>. `project` is a result of autoMemoryProjectOf.
 export function autoMemoryDir(omcRoot, project) {
   return join(omcRoot, 'auto-memory', projectNameOf(project));
+}
+
+// The store of the autonomous memory of `directory`, with the project root (`root`) its transcripts and skill drafts belong to: one
+// place for all three. Without OMC_MEMORY=1 the project is the one of the autonomous memory (autoMemoryProjectOf) and `root` the project of
+// projectMemoryRootOf. With OMC_MEMORY=1 both are the memory location the memory tools use (memoryProjectRootOf, memoryOmcRoot), so a linked
+// worktree shares the store of its repository and a folder that is no repository has its own. Null when that location is refused.
+// `legacyDir` is the store the earlier versions kept under the home state root, when it still exists under OMC_MEMORY=1: view and clear
+// name it, and it is never read or removed.
+export async function storeLocationOf(directory, env = process.env) {
+  if (!memorySwitch('memory', env)) {
+    const projectRoot = autoMemoryProjectOf(directory);
+    const omcRoot = await resolveOmcStateRoot(projectRoot);
+    return { root: projectMemoryRootOf(directory), omcRoot, dir: autoMemoryDir(omcRoot, projectRoot), legacyDir: null };
+  }
+  const root = memoryProjectRootOf(directory);
+  if (root === null) return null;
+  const omcRoot = await memoryOmcRoot(directory);
+  if (omcRoot === null) return null;
+  const dir = autoMemoryDir(omcRoot, root);
+  return { root, omcRoot, dir, legacyDir: await earlierStoreOf(directory, dir) };
+}
+
+// The store the earlier versions wrote for `directory`: the one under the state root of its autonomous-memory project, when it is not `dir`
+// and it exists.
+async function earlierStoreOf(directory, dir) {
+  const projectRoot = autoMemoryProjectOf(directory);
+  const legacy = autoMemoryDir(await resolveOmcStateRoot(projectRoot), projectRoot);
+  return legacy !== dir && existsSync(legacy) ? legacy : null;
 }
 
 // The consent to the autonomous memory, one entry per project: { "<project name>": true } in <Claude config dir>/.omc/auto-memory-consent.json.

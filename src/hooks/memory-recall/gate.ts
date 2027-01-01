@@ -7,23 +7,32 @@ import { userWords } from '../memory-capture/transcript.js';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 import { secretLiteralParts } from '../../../scripts/lib/secret-mask.mjs';
 import { highConfidenceSecretParts } from '../../../scripts/lib/jev-mask.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 /** off: the hook does nothing. shadow: the same path, recorded instead of injected. on: injected. */
 export type RecallMode = 'off' | 'shadow' | 'on';
 
-/** escalate: search only for past questions. always: search for every user prompt. */
-export type RecallGate = 'escalate' | 'always';
+/**
+ * escalate: search only for past questions, with the judge and the reranker. always: search for every user prompt, with
+ * the judge and the reranker. local: search every user prompt on this machine only; no judge, reranker, vectors or
+ * external service.
+ */
+export type RecallGate = 'escalate' | 'always' | 'local';
 
-/** OMC_MEMORY_RECALL. Any other value is off. */
+/** OMC_MEMORY_RECALL, or OMC_MEMORY=1 when it is unset. Any other value is off. */
 export function recallMode(env: NodeJS.ProcessEnv = process.env): RecallMode {
-  const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
-  if (value === 'on' || value === 'shadow') return value;
-  return 'off';
+  return memorySwitch('recall', env);
 }
 
-/** OMC_MEMORY_RECALL_GATE. Any other value is escalate. */
-export function recallGate(env: NodeJS.ProcessEnv = process.env): RecallGate {
-  return String(env.OMC_MEMORY_RECALL_GATE ?? '').trim().toLowerCase() === 'always' ? 'always' : 'escalate';
+/**
+ * OMC_MEMORY_RECALL_GATE: always, escalate or local. `auto`, a blank value and any other value mean the default: local with
+ * OMC_MEMORY=1, escalate without it. With an external service that has autoRecall configured (`externalAutoRecall`), the default is escalate: the
+ * administrator's configuration is the user's consent to send past questions there, and local would stop that search.
+ */
+export function recallGate(env: NodeJS.ProcessEnv = process.env, externalAutoRecall = false): RecallGate {
+  const value = String(env.OMC_MEMORY_RECALL_GATE ?? '').trim().toLowerCase();
+  if (value === 'always' || value === 'escalate' || value === 'local') return value;
+  return memorySwitch('memory', env) && !externalAutoRecall ? 'local' : 'escalate';
 }
 
 // Wording of a question about the past, in Polish and English. A letter on either side of a word breaks the match.
@@ -34,12 +43,13 @@ export function isPastQuestion(prompt: string): boolean {
   return PAST_QUESTION.test(prompt);
 }
 
-// `omc: no-recall <prompt>` on the first line: this prompt gets no recall, in any letter case. It takes effect only with
-// OMC_OFF_RECORD=1, the switch of the record commands (the same rule as isNoRecallPrompt in scripts/lib/off-record-gate.mjs).
+// `omc: no-recall <prompt>` on the first line: this prompt gets no recall, in any letter case. It takes effect when the
+// off-record switch is on: OMC_OFF_RECORD=1, or OMC_MEMORY=1 with OMC_OFF_RECORD unset (the rule of offRecordSwitchOn in
+// scripts/lib/off-record-gate.mjs, which is the same switch).
 const NO_RECALL_LINE = /^omc: no-recall(?=\s|$)/i;
 
 export function isNoRecallTurn(prompt: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  return String(env.OMC_OFF_RECORD ?? '').trim() === '1' && NO_RECALL_LINE.test(prompt.trimStart());
+  return memorySwitch('offRecord', env) && NO_RECALL_LINE.test(prompt.trimStart());
 }
 
 // Prompts that the host sends on its own: a background report, a scheduled task, a message from another session.

@@ -14,13 +14,15 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { dirname, join } from 'path';
 import { getRuntimePackageRoot } from '../../utils/package-dir.js';
 import { getMemoryPath, loadProjectMemory } from '../../hooks/project-memory/storage.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { getGitTopLevel } from '../../lib/worktree-paths.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { checkInstructionBytes, chooseInstructionTarget, InstructionsError, refuseClearingBlock } from '../../lib/instructions/file.js';
 import { planInstructionFile } from '../../lib/instructions/plan.js';
 import { proposeInstructions } from '../../lib/instructions/propose.js';
 import { syncInstructionDecisions } from '../../lib/instructions/sync.js';
-import { collectRules, memoryHoldsRuleSource, type InstructionRule } from '../../lib/instructions/rules.js';
+import { collectRules, maskRuleSecrets, memoryHoldsRuleSource, type InstructionRule } from '../../lib/instructions/rules.js';
 
 export interface InstructionsOptions {
   /** Directory inside the repository to work in. */
@@ -55,6 +57,17 @@ function repositoryRoot(cwd: string): string {
   return root;
 }
 
+/**
+ * The project memory root the rules are read from: under OMC_MEMORY=1 the root the hooks and tools use for `cwd`, where a refused
+ * location throws its reason; otherwise the repository root.
+ */
+function projectMemoryRootFor(cwd: string, root: string): string {
+  if (!memorySwitch('memory', process.env)) return root;
+  const session = resolveSessionMemoryRoot(cwd);
+  if (!session.ok) throw new InstructionsError(1, `Memory location refused: ${session.reason}`);
+  return session.root;
+}
+
 function readTarget(root: string, target: string): string {
   const path = join(root, target);
   if (!existsSync(path)) return '';
@@ -85,7 +98,7 @@ export async function instructionsPlanCommand(options: InstructionsOptions, logg
   try {
     const root = repositoryRoot(options.cwd);
     const target = chooseInstructionTarget(root, options.target);
-    const memory = await requireMemory(root);
+    const memory = await requireMemory(projectMemoryRootFor(options.cwd, root));
     const current = readTarget(root, target);
     refuseClearingBlock(current, memoryHoldsRuleSource(memory));
     const plan = planInstructionFile(current, activeRules(root, target, memory));
@@ -96,7 +109,7 @@ export async function instructionsPlanCommand(options: InstructionsOptions, logg
     }
     logger.log(`--- ${target}`);
     logger.log(`+++ ${target} (planned)`);
-    for (const line of plan.removed) logger.log(`-${line}`);
+    for (const line of plan.removed) logger.log(`-${maskRuleSecrets(line)}`);
     for (const line of plan.added) logger.log(`+${line}`);
     return 0;
   } catch (error) {
@@ -112,7 +125,7 @@ export async function instructionsProposeCommand(options: InstructionsOptions, l
   try {
     const root = repositoryRoot(options.cwd);
     const target = chooseInstructionTarget(root, options.target);
-    const memory = await requireMemory(root);
+    const memory = await requireMemory(projectMemoryRootFor(options.cwd, root));
     const rules = activeRules(root, target, memory);
     logger.log(proposeInstructions(root, target, rules, memoryHoldsRuleSource(memory)).message);
     return 0;

@@ -180,7 +180,7 @@ export const bundles: readonly BundleEntry[] = [
     addons: [
       {
         feature: 'process-registry',
-        without: 'You cannot look up language servers or council helpers that a crashed session left running.',
+        without: 'You cannot look up leftover language servers, council helpers, or omc ask and omc infer model run calls.',
       },
       {
         feature: 'tools-info',

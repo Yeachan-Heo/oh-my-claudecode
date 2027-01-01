@@ -4,6 +4,7 @@
 // Everything here is fail-open: a hook never fails because the watch failed.
 // A hook that shows events claims them, so no other hook or wake shows them again. A claim takes whole events within
 // INBOX_BYTES; an event alone over that limit is claimed too and shown shortened. SessionStart peeks and confirms instead.
+// Event-rule messages (OMC_EVENT_WATCH=1) follow the same pattern with one message per call, and their text is never cut.
 
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -13,6 +14,8 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // Bytes of event summaries that one hook call shows. Events beyond it stay pending for the next claim.
 const INBOX_BYTES = 4000;
 const SHORTENED_MARK = '\n[omc pr-watch: event shortened to fit the delivery limit]';
+// The id of a rule message in peek results: the prefix, the session id, ':' and the message id. A session id has no ':'.
+const RULE_PREFIX = 'rule:';
 
 /** The longest start of the text that is at most maxBytes in UTF-8, cut between characters. */
 function clipBytes(text, maxBytes) {
@@ -30,6 +33,23 @@ async function watchStore() {
   } catch {
     return null;
   }
+}
+
+async function inboxStore() {
+  try {
+    return await import(pathToFileURL(join(HERE, '..', '..', 'dist', 'features', 'event-rules', 'inbox.js')).href);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The text of one rule message: the command the user set, then the event framed as untrusted data. The frame is always applied,
+ * whatever OMC_UNTRUSTED_ENVELOPE says. Throws when the frame module cannot load, so the message is not shown unframed.
+ */
+export async function prWatchRuleText(message) {
+  const { untrustedEnvelopeAround } = await import('./context-text-sanitize.mjs');
+  return `[omc event rule ${message.rule}] The user set this rule. Do the following now:\n${message.prompt}\n${untrustedEnvelopeAround(message.event, 'process-output')}`;
 }
 
 function sessionOf(data) {
@@ -63,7 +83,12 @@ async function framedText(summaries) {
  * so the owner check (ownsWatchEvents) covers each hook that claims, UserPromptSubmit included.
  */
 export async function prWatchInboxText(data) {
-  if (process.env.OMC_PR_WATCH !== '1' || !ownsWatchEvents(data)) return '';
+  if (!ownsWatchEvents(data)) return '';
+  return `${await claimPrEventsText(data)}${await claimRuleText(data)}`;
+}
+
+async function claimPrEventsText(data) {
+  if (process.env.OMC_PR_WATCH !== '1') return '';
   try {
     const store = await watchStore();
     if (!store) return '';
@@ -76,12 +101,38 @@ export async function prWatchInboxText(data) {
 }
 
 /**
+ * Claims the oldest rule message of the session. The text is built before the claim, so a message that cannot be framed stays
+ * in the inbox. Another caller that claims it first leaves this one with nothing.
+ */
+async function claimRuleText(data) {
+  if (process.env.OMC_EVENT_WATCH !== '1') return '';
+  try {
+    const sessionId = sessionOf(data);
+    const inbox = await inboxStore();
+    if (!inbox) return '';
+    const [message] = inbox.peekMessages(sessionId);
+    if (!message) return '';
+    const text = await prWatchRuleText(message);
+    return inbox.claimMessage(sessionId, message.id) ? `${text}\n\n` : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
  * The events pending for this directory and session, for SessionStart. Nothing is claimed here: the caller confirms the ids
  * of this text once the text is part of the final context. What a claim would take within INBOX_BYTES is offered, in order.
  */
 export async function prWatchPeek(data) {
+  if (!ownsWatchEvents(data)) return { ids: [], text: '' };
+  const pr = await peekPrEvents(data);
+  const rule = await peekRuleText(data);
+  return { ids: [...pr.ids, ...rule.ids], text: `${pr.text}${rule.text}` };
+}
+
+async function peekPrEvents(data) {
   const none = { ids: [], text: '' };
-  if (process.env.OMC_PR_WATCH !== '1' || !ownsWatchEvents(data)) return none;
+  if (process.env.OMC_PR_WATCH !== '1') return none;
   try {
     const store = await watchStore();
     if (!store) return none;
@@ -93,14 +144,46 @@ export async function prWatchPeek(data) {
   }
 }
 
+/** The oldest rule message of the session, not claimed: prWatchConfirm removes it once the session has it. */
+async function peekRuleText(data) {
+  const none = { ids: [], text: '' };
+  if (process.env.OMC_EVENT_WATCH !== '1') return none;
+  try {
+    const sessionId = sessionOf(data);
+    const inbox = await inboxStore();
+    if (!inbox) return none;
+    const [message] = inbox.peekMessages(sessionId);
+    if (!message) return none;
+    return { ids: [`${RULE_PREFIX}${sessionId}:${message.id}`], text: `${await prWatchRuleText(message)}\n\n` };
+  } catch {
+    return none;
+  }
+}
+
 /** Marks the events of prWatchPeek as shown. Ids that are no longer pending are ignored by the store. */
 export async function prWatchConfirm(ids) {
-  if (ids.length === 0) return;
+  const prIds = ids.filter((id) => !id.startsWith(RULE_PREFIX));
+  if (prIds.length > 0) {
+    try {
+      const store = await watchStore();
+      if (store) store.confirmPending(prIds);
+    } catch {
+      // Not confirmed means shown again at the next claim: a duplicate, never a loss.
+    }
+  }
+  for (const id of ids.filter((item) => item.startsWith(RULE_PREFIX))) await confirmRuleMessage(id);
+}
+
+/** Removes a rule message that prWatchPeek showed. Ids that are not in the inbox are ignored. */
+async function confirmRuleMessage(id) {
+  const rest = id.slice(RULE_PREFIX.length);
+  const cut = rest.indexOf(':');
+  if (cut < 1) return;
   try {
-    const store = await watchStore();
-    if (store) store.confirmPending(ids);
+    const inbox = await inboxStore();
+    if (inbox) inbox.confirmMessages(rest.slice(0, cut), [rest.slice(cut + 1)]);
   } catch {
-    // Not confirmed means shown again at the next claim: a duplicate, never a loss.
+    // Not confirmed means shown again at the next start: a duplicate, never a loss.
   }
 }
 

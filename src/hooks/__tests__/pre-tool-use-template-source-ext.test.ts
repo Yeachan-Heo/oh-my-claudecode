@@ -312,6 +312,30 @@ describe('team api text form', () => {
     expect(output.continue).toBe(true);
     expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
   });
+
+  it('denies a command with a NUL byte, which the shell would drop', () => {
+    const output = runPreToolUseHookRaw('Bash', { command: 't\u0000mux split-window -h' }, process.cwd(), worker);
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('denies a text form whose body holds a NUL byte', () => {
+    const output = runPreToolUseHookRaw('Bash', { command: textForm('hello\u0000') }, process.cwd(), worker);
+    expect(output.continue).toBe(true);
+    expect(output.hookSpecificOutput?.permissionDecision).toBe('deny');
+  });
+
+  it('reads the body of a broadcast or cleanup text form in full, and lets the same body through send-message', () => {
+    const text = 'use tmux split-window';
+    for (const verb of ['broadcast', 'cleanup']) {
+      const command = `omc team api ${verb} --input '${input}' --text-stdin body <<'OMC_TEXT'\n${text}\nOMC_TEXT`;
+      const output = runPreToolUseHookRaw('Bash', { command }, process.cwd(), worker);
+      expect(output.hookSpecificOutput?.permissionDecision, verb).toBe('deny');
+    }
+
+    const output = runPreToolUseHookRaw('Bash', { command: textForm(text) }, process.cwd(), worker);
+    expect(output.hookSpecificOutput?.permissionDecision).not.toBe('deny');
+  });
 });
 
 describe('pre-tool-use template retired skill names', () => {

@@ -1,4 +1,5 @@
 import { generateKeyPairSync, createVerify } from "node:crypto";
+import { getEventListeners } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -457,6 +458,37 @@ describe("google chat inbound", () => {
     expect(acked).toEqual([["ack-old", "ack-new"]]);
     expect(ackSignals[0]).toBeInstanceOf(AbortSignal);
     expect(log).toHaveBeenCalledWith(expect.stringContaining("dropped message pub-old"));
+  });
+
+  it("keeps one abort listener while the loop waits between empty pulls, and an abort ends the wait at once", async () => {
+    const { file } = serviceAccountFile();
+    const controller = new AbortController();
+    const log = vi.fn();
+    let pulls = 0;
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (url === TOKEN_URL) return json({ access_token: "ya29.empty", expires_in: 3600 });
+      if (url === PULL_URL) pulls++;
+      return json({});
+    });
+    vi.useFakeTimers();
+    try {
+      const running = runGoogleChatInbound({
+        settings: { ...settings, serviceAccountFile: file },
+        signal: controller.signal,
+        log,
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+        onMessage: () => {},
+      });
+      for (let i = 0; i < 5; i++) await vi.advanceTimersByTimeAsync(3000);
+      expect(pulls).toBeGreaterThanOrEqual(3);
+      expect(getEventListeners(controller.signal, "abort").length).toBeLessThanOrEqual(1);
+      controller.abort();
+      // The pending wait must end on abort itself: the fake clock is not advanced again here.
+      await running;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(log).not.toHaveBeenCalled();
   });
 
   it("stops at 401 after one log line and does not pull again", async () => {

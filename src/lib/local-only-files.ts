@@ -163,6 +163,25 @@ export function localOnlyFiles(copy: string, mainRepo: string): string[] {
   return found;
 }
 
+/**
+ * Paths whose changes `git status` does not show: skip-worktree (tag `S`, or `s` with assume-unchanged) and
+ * assume-unchanged (a lowercase tag). A skip-worktree path that is not on disk is a sparse-checkout gap, not a change.
+ * Throws when git ls-files fails.
+ */
+export function hiddenChanges(copy: string): string[] {
+  const hidden: string[] = [];
+  for (const record of git(copy, ['ls-files', '-v', '-z']).split('\0')) {
+    // Each record is `<tag> <path>`; the path is not quoted with -z.
+    const tag = record.charAt(0);
+    const path = record.slice(2);
+    const skipWorktree = tag === 'S' || tag === 's';
+    if (!skipWorktree && !/^[a-z]$/.test(tag)) continue;
+    if (skipWorktree && lstatOrNull(join(copy, path)) === null) continue;
+    hidden.push(path);
+  }
+  return hidden;
+}
+
 /** Ignored paths from git status; a directory keeps its trailing slash. */
 function ignoredEntries(copy: string): string[] {
   const records = git(copy, ['status', '--porcelain=v1', '-z', '--ignored=traditional', '--untracked-files=normal']).split('\0');

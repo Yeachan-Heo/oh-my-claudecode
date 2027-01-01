@@ -11,7 +11,7 @@ export const guide: GuideFile = {
     'ralph-runs': {
       does: 'Claude works on a task in new sessions until your checks pass. You start it with omc ralph loop. In each round one session does the work and a second one reviews it. When the reviewer accepts, OMC runs the check commands from your task file, and all of them must succeed.',
       when: 'A task is too long for one conversation, and your tests can tell whether it is done.',
-      after: 'Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. Off at first: Check Ralph\'s claims before it ends, Skip repeated Ralph checks, and Your settings in unattended runs.',
+      after: 'Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. Off at first: Check Ralph\'s claims before it ends, Skip repeated Ralph checks, Related tests only while stories remain, and Your settings in unattended runs.',
       youNeed: 'The claude program, and a file prd.json in the project with the task and its check commands (feedbackCommands). Without these commands the loop does not start.',
     },
     'graph-flows': {
@@ -29,7 +29,7 @@ export const guide: GuideFile = {
     'unattended-runs': {
       does: 'The computer does not fall asleep while a Claude session is working. When you open a new session, Claude is told about long runs that a crash left marked as active, so you can continue or cancel them. It can also resume work after a usage limit or a restart.',
       when: 'You start a long task in the evening and want to find it finished, not cut short because the laptop went to sleep.',
-      after: 'Closing a laptop lid can still put it to sleep. The report on abandoned runs is always on. Off at first: Resume after a usage limit, Keep omc wait up to date, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, which skips prompts.',
+      after: 'Closing the lid can still sleep it. Abandoned-run reports stay on. Off at first: Resume after a usage limit, Keep daemons up to date, Reopen long runs after a restart, Wait for quota in team workers, Clean up abandoned teams, Repeat problems nobody confirmed, and Approve exact requests in advance, skipping prompts.',
       youNeed: 'OMC installed as a Claude Code plugin, and the system tool that prevents sleep: caffeinate on macOS, systemd-inhibit on Linux, PowerShell on Windows.',
     },
   },
@@ -41,6 +41,19 @@ export const guide: GuideFile = {
       with: [
         { feature: 'ultragoal-boundary-review', why: 'Asks for the same approvals after every goal, so with it you do not need this one.' },
       ],
+    },
+    'check-queue': {
+      does: 'Commands that you start with omc queue run wait for a free check slot on this computer, then run. Every session shares the slots, so full test suites started at once take turns. With OMC_CHECK_QUEUE=1, heavy test, build and type-check commands Claude runs wait too.',
+      when: 'Several Claude sessions or terminals run test suites or builds on the same computer at the same time, and the machine slows down or runs out of memory.',
+      example: 'omc queue run -- npx vitest run waits for a slot, prints its place in line, then runs the tests. omc queue lists the slots in use and the commands that wait.',
+      after: 'Unless OMC_CHECK_QUEUE=1, only omc queue run commands wait; at 1, Claude\'s heavy ones too, up to 9 minutes. A command waiting over 10 minutes starts without a slot. OMC_CHECK_QUEUE_SLOTS sets how many run at once; unset, one per 4 cores or 4 GiB, whichever is less. With 0, on Windows or with CI set, they start at once.',
+      with: [],
+    },
+    'abandoned-cleanup': {
+      does: 'When a session ends without closing its agent teams, the teams lose their leader and keep their workers open. OMC finds them, and the programs the session started and left running, and tells you at the next session start.',
+      when: 'A Claude session crashed or was closed during a team run, and the team\'s workers are still open on this computer.',
+      after: 'Off at first. report only lists them, in omc doctor processes; programs need OMC_PROCESS_REGISTRY=1. stop sleeps an idle team, keeping its reports, tasks and worktrees, and stops an orphaned program. Busy or unknown ones are never stopped. OMC_ABANDONED_GRACE_MINUTES: 5 to 1440 minutes, else 30. Windows: report only.',
+      with: [],
     },
     'ultragoal-inspect': {
       does: 'You get the command omc ultragoal inspect. It compares the plan of an ultragoal run, the OMC mode that splits a big job into goals, with the log of what happened. It lists where the two disagree, for example a goal marked complete that the log does not confirm.',
@@ -93,10 +106,23 @@ export const guide: GuideFile = {
       with: [],
     },
     'ralph-verify-reuse': {
-      does: 'Ralph spends less time on tests. If the commit and the files are the same as at the last run of a check command, omc ralph verify takes the saved result and does not start the command again. Ralph is the OMC mode that repeats work until it is verified.',
+      does: 'Ralph spends less time on tests. If the commit and files match the last run of a check command, omc ralph verify reuses the saved result. Shared omc check results count too; build and the final full run always run. Ralph is the OMC mode that repeats work until verified.',
       when: 'Your tests take ten minutes, and Ralph starts them again although no file has changed.',
       example: 'omc ralph verify says "reused the remembered result" and names the command. omc ralph verify --fresh runs everything anyway.',
       after: 'The saved result can be wrong if a test depends on something git does not track, such as an ignored file, a server or the date. A saved failure is reused too. Once all parts of the task are marked done, every check runs for real. It does not speed up omc ralph loop. Needs a project in git.',
+      with: [],
+    },
+    'ralph-verify-related': {
+      does: 'While Ralph stories remain, omc ralph verify runs only the tests that relate to the change since the baseline. Once every story is complete, it runs each command in full, as before.',
+      when: 'A long Ralph task runs its whole test suite after each story, and most of those tests never touch the code you changed.',
+      after: 'A break in code that no related test covers shows up only at the end. A baseline that is missing, failing or no longer an ancestor of HEAD runs every command in full.',
+      with: [{ feature: 'ralph-verify-reuse', why: 'Needs it on: without it this switch does nothing.' }],
+    },
+    'check-reuse': {
+      does: 'omc check runs the lint, type and test checks of your change. When a command passed on the same files within the last 24 hours, omc check reports it as reused and does not start it again. A failure is never stored.',
+      when: 'Your test suite takes minutes, and you run omc check again on files that have not changed since the last pass.',
+      example: 'omc check prints the status reused and "same files passed" with the time. omc check --fresh runs every check again and still stores a pass.',
+      after: 'Only passes are stored. The record does not see every environment variable, so a check that depends on a server, the date or ignored build output can pass here while it would fail now. Use --fresh after you rebuild ignored output such as dist/. Set OMC_CHECK_REUSE=0 to turn the reuse off.',
       with: [],
     },
     'afk-user-settings': {
@@ -211,14 +237,14 @@ export const guide: GuideFile = {
       ],
     },
     'daemon-handoff': {
-      does: 'The program behind omc wait, which resumes sessions after a usage limit, keeps up with OMC updates. It checks that the new version loads, starts a new copy with the same settings and the same list of waiting sessions, and ends. Without this it stays on the old version.',
+      does: 'Background programs keep up with OMC updates: omc wait, and the detached omc event-watch and omc pr-watch daemons. Each checks that the new version loads, starts a copy with the same settings and ends. Without this they stay on the old version.',
       when: 'You leave omc wait running for weeks and update OMC in between, but the running program still has a bug that the update fixed.',
       example: 'omc wait --start runs the program in the background. After the next omc update it changes to the new version, and you do not have to restart it.',
-      after: 'Restart omc wait once after you turn this on. If the new copy does not start, the old one keeps running. In the foreground, omc wait only notes in its log that it needs a restart. omc event-watch and omc pr-watch do not switch: at session start, at most once a day, the OMC plugin tells you how to restart them.',
+      after: 'Restart each daemon once after you turn this on: one started without the switch never moves. If the new copy does not start, the old one keeps running. Foreground runs (omc wait --foreground, event-watch in a terminal) do not move. Session start names each daemon that has no version on record, at most once a day.',
       with: [
         { feature: 'wait', why: 'The program that this keeps up to date.' },
-        { feature: 'event-watch', why: 'Does not switch by itself; you get a message on how to restart it.' },
-        { feature: 'pr-watch', why: 'Does not switch by itself either; the same message covers it.' },
+        { feature: 'event-watch', why: 'Its detached daemon switches to the new version too.' },
+        { feature: 'pr-watch', why: 'Its detached daemon switches to the new version too.' },
       ],
     },
     recover: {
@@ -248,6 +274,13 @@ export const guide: GuideFile = {
       when: 'A nightly script reported a failed backup to the chat, and the message got lost among the others.',
       example: 'omc escalate -s high "Backup failed" reports a problem. omc escalate ack <id> confirms it and ends the reminders.',
       after: 'The problem\'s text goes to chat apps set up for notifications and switched on in that session, for example with OMC_TELEGRAM=1; otherwise it stays in the project. OMC sends a reminder only when a session starts, and at most twice per problem. omc escalate itself also works while this is off.',
+      with: [],
+    },
+    resources: {
+      does: 'Adds the command omc resources. It prints one row for each Claude Code session and team worker on this computer, with its memory, CPU use, process count and folder, the largest first. It only reads the process table, team files and claude agents --json, so no program is stopped.',
+      when: 'A session or a team worker feels slow, and you want to see which one uses the memory or the CPU before you stop anything.',
+      example: 'omc resources prints the table. omc resources --json prints the whole report as JSON for a script.',
+      after: 'Read-only, and a detached program is not listed. It runs on Linux and macOS only; on Windows it says so and exits with code 2. CPU is measured over half a second, so it is a snapshot. A worker whose process cannot be confirmed is listed with unknown values.',
       with: [],
     },
   },

@@ -7,6 +7,15 @@ export const GRANT_PATTERN: RegExp;
 /** Permission modes, least permissive first. */
 export const PERMISSION_MODES: readonly string[];
 
+/** Operations a grant may run: task starts a run, overview reads the attention overview of this host. */
+export const REMOTE_OPS: readonly string[];
+
+/** Request names of the remote worker operations. A grant runs them only with its worker permission, never with task or overview. */
+export const WORKER_OPS: ReadonlySet<string>;
+
+/** The permissions a grant entry may list: the request operations, and worker for the worker operations. */
+export const GRANT_OPS: readonly string[];
+
 /** A failure with the code the remote caller sees, for example workspace_not_trusted or grant_limit. */
 export class RemoteError extends Error {
   readonly code: string;
@@ -21,6 +30,18 @@ export function permissionAtMost(requested: string, ceiling: string): string;
 
 /** The ceiling of this host. A missing file means `default`. Throws RemoteError with code ceiling_invalid otherwise. */
 export function readCeiling(): string;
+
+/** The operations remote-grants.json lists for a grant, or undefined when it has no entry for the grant. Throws RemoteError grants_invalid. */
+export function explicitGrantOps(grant: string): string[] | undefined;
+
+/** The operations a grant may run. Without an entry, task only. Throws RemoteError grants_invalid. */
+export function allowedOps(grant: string): string[];
+
+/** Allows or denies one operation of a grant and returns the operations it now lists. Throws RemoteError grants_invalid. */
+export function setGrantOp(grant: string, op: string, allowed: boolean): string[];
+
+/** Takes away a grant's operations beyond task. Returns whether the grants file changed. Throws RemoteError grants_invalid. */
+export function dropGrantOps(grant: string): boolean;
 
 /** Whether `path` is `root` or lies inside it. Both paths are real paths. */
 export function isInside(root: string, path: string): boolean;

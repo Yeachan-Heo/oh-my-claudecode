@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { git, useMergeFixture, withFailingGit } from './helpers/merge-fixture.js';
 import { startMergeOrchestrator, recoverFromRestart } from '../merge-orchestrator.js';
@@ -15,6 +15,8 @@ import { leaderInboxPath } from '../leader-inbox.js';
 
 const stateWriteFailure = vi.hoisted(() => ({ fail: false }));
 const refListFailure = vi.hoisted(() => ({ fail: false }));
+const heldPinFailure = vi.hoisted(() => ({ fail: false }));
+const leaderInboxFailure = vi.hoisted(() => ({ fail: false }));
 vi.mock('../merge-tip-refs.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../merge-tip-refs.js')>();
   return {
@@ -22,6 +24,23 @@ vi.mock('../merge-tip-refs.js', async importOriginal => {
     loadMergedTips: (...args: Parameters<typeof actual.loadMergedTips>) => {
       if (refListFailure.fail) throw new Error('injected merged tip ref list failure');
       return actual.loadMergedTips(...args);
+    },
+    pinHeldWorker: (...args: Parameters<typeof actual.pinHeldWorker>) => {
+      if (heldPinFailure.fail) {
+        heldPinFailure.fail = false;
+        throw new Error('injected held worker pin failure');
+      }
+      return actual.pinHeldWorker(...args);
+    },
+  };
+});
+vi.mock('../leader-inbox.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../leader-inbox.js')>();
+  return {
+    ...actual,
+    appendToLeaderInbox: (...args: Parameters<typeof actual.appendToLeaderInbox>) => {
+      if (leaderInboxFailure.fail) return Promise.reject(new Error('injected leader inbox write failure'));
+      return actual.appendToLeaderInbox(...args);
     },
   };
 });
@@ -54,6 +73,8 @@ describe('M6: restart recovery', () => {
   afterEach(() => {
     stateWriteFailure.fail = false;
     refListFailure.fail = false;
+    heldPinFailure.fail = false;
+    leaderInboxFailure.fail = false;
   });
 
   function refHasFile(ref: string, path: string): boolean {
@@ -537,6 +558,73 @@ describe('M6: restart recovery', () => {
     expect(fixture.getBranchSha(config.leaderBranch)).toBe(reset);
     expect(fixture.getBranchSha(worker.branch)).toBe(sha);
     expect(ancestryStatus(sha)).toBe(1);
+  });
+
+  it('runs the leader hooks in the merge checkout when core.hooksPath is relative', async () => {
+    const worker = fixture.workers[0];
+    const hooks = join(config.repoRoot, '.githooks');
+    const log = join(config.repoRoot, 'pre-merge-commit.log');
+    mkdirSync(hooks);
+    git(config.repoRoot, 'config', 'core.hooksPath', '.githooks');
+    writeFileSync(join(hooks, 'pre-merge-commit'), ['#!/bin/sh', `pwd -P >> "${log}"`, 'exit 0', ''].join('\n'), { mode: 0o755 });
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    const sha = await fixture.commitFile(worker.name, 'worker.txt', 'worker result\n');
+
+    await handle.pollOnce();
+
+    expect(ancestryStatus(sha)).toBe(0);
+    expect(readFileSync(log, 'utf-8').trim().split('\n')).toContain(realpathSync(handle.getState().mergerWorktreePath));
+    expect(await drain(handle)).toEqual({ unmerged: [] });
+  });
+
+  it('writes the leader-blocked notice again after its first write failed', async () => {
+    const worker = fixture.workers[0];
+    const handle = await start();
+    await handle.registerWorker(worker.name);
+    writeFileSync(join(config.repoRoot, 'README.md'), '# leader edit in progress\n');
+    await fixture.commitFile(worker.name, 'README.md', '# worker edit\n');
+
+    leaderInboxFailure.fail = true;
+    await handle.pollOnce();
+    leaderInboxFailure.fail = false;
+
+    expect(leaderInbox()).not.toContain('## Auto-merge waiting');
+    expect(events().filter((event) => event.type === 'leader_blocked')).toEqual([]);
+
+    await handle.pollOnce();
+
+    expect(leaderInbox()).toContain('## Auto-merge waiting');
+    expect(events().filter((event) => event.type === 'leader_blocked')).toHaveLength(1);
+    expect(await drain(handle)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'leader-blocked' }],
+    });
+  });
+
+  it('tells the leader about a held worker whose registration could not finish', async () => {
+    const worker = fixture.workers[0];
+    const reset = fixture.getBranchSha(config.leaderBranch);
+    const initial = await start();
+    await initial.registerWorker(worker.name, reset);
+    await fixture.commitFile(worker.name, 'merged.txt', 'accepted work\n');
+    await initial.pollOnce();
+    expect(await drain(initial)).toEqual({ unmerged: [] });
+
+    git(config.repoRoot, 'reset', '--hard', reset);
+    await fixture.commitFile(worker.name, 'newer.txt', 'follow-up work\n');
+
+    const restarted = await start();
+    heldPinFailure.fail = true;
+    await restarted.registerWorker(worker.name, reset);
+    expect(heldPinFailure.fail).toBe(false);
+    expect(leaderInbox()).not.toContain('## Auto-merge held:');
+
+    await restarted.pollOnce();
+
+    expect(leaderInbox()).toContain('## Auto-merge held:');
+    expect(await drain(restarted)).toEqual({
+      unmerged: [{ workerName: worker.name, reason: 'worker-base-unknown' }],
+    });
   });
 
   it('resumes merging new worker work after the user brings merged commits back into the leader', async () => {

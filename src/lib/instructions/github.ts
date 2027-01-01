@@ -50,7 +50,7 @@ export interface InstructionPr {
  */
 export function listPrs(root: string, state: 'open' | 'closed'): InstructionPr[] {
   const parsed = parseJson(
-    runGh(root, ['pr', 'list', '--head', INSTRUCTIONS_BRANCH, '--state', state, '--json', 'number,isCrossRepository,headRefOid']),
+    runGh(root, ['pr', 'list', '--head', INSTRUCTIONS_BRANCH, '--state', state, '--limit', '1000', '--json', 'number,isCrossRepository,headRefOid']),
   );
   if (!Array.isArray(parsed)) throw new InstructionsError(1, 'gh pr list returned an unexpected shape');
   return parsed.flatMap((item: { number?: unknown; isCrossRepository?: unknown; headRefOid?: unknown }) => {

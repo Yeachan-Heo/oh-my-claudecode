@@ -36,6 +36,7 @@ import {
   DispatchLockTimeoutError,
   enqueueDispatchRequest,
   readDispatchRequestStrict,
+  retargetPendingMailboxRequest,
   transitionDispatchRequest,
   type TeamDispatchRequest,
 } from '../dispatch-queue.js';
@@ -69,6 +70,17 @@ const futureRow = {
   endpoint: 'https://example.invalid/hook',
   status: 'pending',
 };
+
+function pendingMailbox(overrides: Partial<TeamDispatchRequest> = {}): TeamDispatchRequest {
+  return pending({
+    kind: 'mailbox',
+    message_id: 'msg-1',
+    trigger_message: 'Check your mailbox.',
+    pane_id: '%1',
+    last_reason: 'trust_prompt_pending',
+    ...overrides,
+  });
+}
 
 describe('dispatch queue store integrity', () => {
   let cwd: string;
@@ -420,6 +432,66 @@ describe('dispatch queue store integrity', () => {
       // A nudge row is never strict-valid (the strict reader accepts only mailbox rows), so the stable id is checked by a transition.
       await expect(transitionDispatchRequest(teamName, rows[0].request_id as string, 'pending', 'notified', {}, cwd))
         .resolves.toMatchObject({ request_id: rows[0].request_id, status: 'notified' });
+    });
+  });
+
+  describe('retargetPendingMailboxRequest', () => {
+    const expected = {
+      request_id: 'request-1',
+      last_reason: 'trust_prompt_pending',
+      updated_at: timestamp,
+      pane_id: '%1',
+    };
+
+    it('moves an unchanged pending mailbox request to the new pane and keeps its reason and time', async () => {
+      const other = pending({ request_id: 'other-1' });
+      await writeFile(storePath, JSON.stringify([pendingMailbox(), other]), 'utf8');
+
+      await expect(retargetPendingMailboxRequest(teamName, expected, '%2', cwd)).resolves.toBe(true);
+
+      const rows = await storedRows();
+      expect(rows[0]).toMatchObject({
+        request_id: 'request-1',
+        status: 'pending',
+        pane_id: '%2',
+        last_reason: 'trust_prompt_pending',
+        updated_at: timestamp,
+      });
+      expect(rows[1]).toEqual(other);
+      await expect(readDispatchRequestStrict(teamName, 'request-1', cwd)).resolves.toMatchObject({
+        kind: 'valid',
+        request: { pane_id: '%2' },
+      });
+    });
+
+    it.each([
+      ['the status is notified', { status: 'notified' as const }],
+      ['the last_reason changed', { last_reason: 'choice_dialog_open' }],
+      ['the updated_at changed', { updated_at: '2026-07-13T00:05:00.000Z' }],
+      ['the pane_id changed', { pane_id: '%9' }],
+      ['the kind is not mailbox', { kind: 'nudge' as const }],
+    ])('leaves the store unchanged when %s', async (_label, change) => {
+      await writeFile(storePath, JSON.stringify([pendingMailbox(change)]), 'utf8');
+      const before = await readFile(storePath, 'utf8');
+
+      await expect(retargetPendingMailboxRequest(teamName, expected, '%2', cwd)).resolves.toBe(false);
+
+      await expect(readFile(storePath, 'utf8')).resolves.toBe(before);
+    });
+
+    it('returns false when the request already points at that pane', async () => {
+      await writeFile(storePath, JSON.stringify([pendingMailbox()]), 'utf8');
+      const before = await readFile(storePath, 'utf8');
+
+      await expect(retargetPendingMailboxRequest(teamName, expected, '%1', cwd)).resolves.toBe(false);
+
+      await expect(readFile(storePath, 'utf8')).resolves.toBe(before);
+    });
+
+    it('returns false for a blank pane id or a missing store', async () => {
+      await expect(retargetPendingMailboxRequest(teamName, expected, '  ', cwd)).resolves.toBe(false);
+      await expect(retargetPendingMailboxRequest(teamName, expected, '%2', cwd)).resolves.toBe(false);
+      expect(existsSync(storePath)).toBe(false);
     });
   });
 });

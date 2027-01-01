@@ -2,11 +2,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mailEnvelopeText, replyPath, runIsolated } from '../isolated.js';
+import { mailEnvelopeText, replyKey, replyPath, runIsolated } from '../isolated.js';
 
-// A stand-in for the claude CLI: it records its argv (NUL separated) and its stdin, then prints a reply.
+// A stand-in for the claude CLI: it counts its runs in runs.log, records its argv (NUL separated) and its stdin, then prints a reply.
 const FAKE_CLAUDE = `#!/bin/sh
 dir="$FAKE_CLAUDE_DIR"
+echo run >> "$dir/runs.log"
 printf '%s\\0' "$@" > "$dir/argv"
 printf '%s' "$DISABLE_OMC" > "$dir/disable-omc"
 printf '%s' "$CLAUDE_CODE_DISABLE_CLAUDE_MDS" > "$dir/disable-claude-mds"
@@ -107,6 +108,29 @@ describe('isolated mail run', () => {
     const files = ['a/b', 'a:b', 'a_b', 'A_b', `${'x'.repeat(300)}1`, `${'x'.repeat(300)}2`].map((key) => replyPath(outDir, key).toLowerCase());
     expect(new Set(files).size).toBe(files.length);
     await expect(runIsolated({ key: 'x'.repeat(300), prompt: 'x', outDir })).resolves.toBe(replyPath(outDir, 'x'.repeat(300)));
+  });
+
+  it('gives two mails with the same text and no Message-ID different keys when their Date differs, and one key otherwise', () => {
+    const mail = { messageId: undefined, sender: 'szef@firma.pl', subject: 's', body: 'Zrób kopię.' };
+    const monday = replyKey({ ...mail, date: 'Mon, 04 Jan 2027 10:00:00 +0000' });
+    expect(replyKey({ ...mail, date: 'Tue, 05 Jan 2027 10:00:00 +0000' })).not.toBe(monday);
+    expect(replyKey({ ...mail, date: 'Mon, 04 Jan 2027 10:00:00 +0000', body: 'Zrób kopię.\r' })).toBe(monday);
+  });
+
+  it('runs claude again for a mail that differs only in its Date, and reuses the reply of a copy with the same Date', async () => {
+    const outDir = join(root, 'out');
+    const mail = { messageId: undefined, sender: 'szef@firma.pl', subject: 's', body: 'Zrób kopię.' };
+    const monday = replyKey({ ...mail, date: 'Mon, 04 Jan 2027 10:00:00 +0000' });
+    const tuesday = replyKey({ ...mail, date: 'Tue, 05 Jan 2027 10:00:00 +0000' });
+
+    const first = await runIsolated({ key: monday, prompt: 'x', outDir });
+    const copy = await runIsolated({ key: replyKey({ ...mail, date: 'Mon, 04 Jan 2027 10:00:00 +0000' }), prompt: 'x', outDir });
+    expect(copy).toBe(first);
+    expect(readFileSync(join(root, 'runs.log'), 'utf8').trim().split('\n')).toHaveLength(1);
+
+    const second = await runIsolated({ key: tuesday, prompt: 'x', outDir });
+    expect(second).not.toBe(first);
+    expect(readFileSync(join(root, 'runs.log'), 'utf8').trim().split('\n')).toHaveLength(2);
   });
 
   it('fails without writing a reply when claude exits with an error', async () => {

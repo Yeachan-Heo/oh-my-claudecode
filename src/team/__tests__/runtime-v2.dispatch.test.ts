@@ -3,6 +3,7 @@ import { existsSync, writeFileSync } from 'fs';
 import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
 import { removeWithPushGuardsAsync } from './push-guard-cleanup.js';
+import type { PaneTreeTermination } from '../tmux-session.js';
 
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -147,6 +148,7 @@ import {
   promptModeRecoveryRequiresProgressEvidence,
   waitForStartupEvidenceBudget,
 } from '../runtime-v2.js';
+import { startupActivitySignal } from '../pane-readiness.js';
 
 const ORIGINAL_INSTANCE_ID = '66666666-6666-4666-8666-666666666666';
 
@@ -210,7 +212,7 @@ const mocks = vi.hoisted(() => {
     const [command, argv] = args;
     return command === 'git' && Array.isArray(argv) && argv.includes('--git-common-dir')
       ? { status: 0, stdout: '/fake-team-repo/.git\n', stderr: '' }
-      : { status: 0 };
+      : { status: 0, stdout: '', stderr: '' };
   };
   return {
     tmuxServerIdentity,
@@ -226,9 +228,9 @@ const mocks = vi.hoisted(() => {
     waitForPaneReady: vi.fn(),
     applyMainVerticalLayout: vi.fn(),
     killWorkerPanes: vi.fn(async () => undefined),
-    killOwnedWorkerPane: vi.fn<(ownership: { paneId: string }) => Promise<void>>(async () => {}),
+    killOwnedWorkerPane: vi.fn<(ownership: { paneId: string }) => Promise<PaneTreeTermination | null>>(async () => null),
     capturePaneProcessTree: vi.fn<(identity: unknown, paneId: string) => Promise<unknown>>(async () => null),
-    terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<void>>(async () => undefined),
+    terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<PaneTreeTermination>>(async () => ({ outcome: 'exited', survivors: [] })),
     // The proof that a pane is still a pane of the team's provider target, asked before a pane tree is read (set to owned before each test).
     verifyTeamTargetOwnership: vi.fn<(target: { paneId: string }) => Promise<{ kind: string }>>(async () => ({ kind: 'owned' })),
     killTeamSession: vi.fn(async () => {}),
@@ -402,6 +404,7 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  buildAcpWorkerLaunchDescriptor: (await importOriginal<typeof import('../model-contract.js')>()).buildAcpWorkerLaunchDescriptor,
   launchSelection: (await importOriginal<typeof import('../model-contract.js')>()).launchSelection,
   readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   recordableLaunchEnv: (await importOriginal<typeof import('../model-contract.js')>()).recordableLaunchEnv,
@@ -959,6 +962,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     ));
     mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       deadPanes.add(ownership.paneId);
+      return null;
     });
     return deadPanes;
   }
@@ -1197,7 +1201,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     mocks.capturePaneProcessTree.mockReset();
     mocks.capturePaneProcessTree.mockResolvedValue(null);
     mocks.terminatePaneProcessTree.mockReset();
-    mocks.terminatePaneProcessTree.mockResolvedValue(undefined);
+    mocks.terminatePaneProcessTree.mockResolvedValue({ outcome: 'exited', survivors: [] });
     mocks.verifyTeamTargetOwnership.mockReset();
     mocks.verifyTeamTargetOwnership.mockResolvedValue({ kind: 'owned' });
     mocks.getWorkerLiveness.mockReset();
@@ -1525,6 +1529,14 @@ describe('runtime v2 startup inbox dispatch', () => {
     if (cwd) await removeWithPushGuardsAsync(cwd);
   });
 
+  it('reads a project with no GitHub account when the git probe prints nothing', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-account-probe-');
+    const { readGithubAccount } = await import('../../../scripts/lib/github-account.mjs');
+
+    expect(readGithubAccount(cwd)).toBeNull();
+    expect(mocks.spawnSync).toHaveBeenCalledWith('git', expect.arrayContaining(['--get-regexp']), expect.objectContaining({ cwd }));
+  });
+
   it('starts a team from the repository root with its work and state in the root', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-root-start-');
     const { startTeamV2 } = await import('../runtime-v2.js');
@@ -1706,14 +1718,51 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(lifecycle).toContain('Only after a successful claim');
     expect(lifecycle).toContain('If the claim fails, do not send the startup ACK or begin work');
     expect(lifecycle).toContain('exactly once before work; do not resend it if already sent');
-    expect(lifecycle).not.toContain('team api send-message --input');
+    // The report command is the here-document form: free text goes between the OMC_TEXT lines, not in a double-quoted --input.
+    expect(lifecycle).not.toContain('team api send-message --input "');
+    expect(lifecycle).toContain("team api send-message --input '");
+    expect(lifecycle).toContain("--text-stdin body --json <<'OMC_TEXT'");
+    expect(lifecycle.split('never write a line that is only OMC_TEXT inside the text')).toHaveLength(2);
     expect(lifecycle.indexOf(role ? '4. Write the structured verdict' : '4. On completion')).toBeGreaterThan(work);
     if (role) {
       expect(lifecycle).not.toContain('team api transition-task-status --input');
       expect(inbox).toContain('review completion report');
     } else {
       expect(lifecycle).toContain('team api transition-task-status --input');
+      expect(lifecycle).toContain("--text-stdin error --json <<'OMC_TEXT'");
     }
+  });
+
+  it.each([
+    ['claude', false],
+    ['gemini', true],
+  ] as const)('gives a %s task instruction the question and mark-delivered protocol once, with the wait its agent takes', async (agentType, promptMode) => {
+    // The module mock answers false for every agent; the wait follows the agent's real prompt-mode contract.
+    const contract = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.isPromptModeAgent.mockImplementation(contract.isPromptModeAgent);
+    const { buildV2TaskInstruction } = await import('../runtime-v2.js');
+    const instruction = buildV2TaskInstruction(
+      'dispatch-team',
+      'worker-1',
+      { subject: 'Protocol', description: 'Verify the question protocol.' },
+      '1',
+      agentType,
+    );
+    const count = (part: string): number => instruction.split(part).length - 1;
+    expect(count('If you do not know something you need to do the task right, send the leader a question and wait for the answer; do not guess:')).toBe(1);
+    expect(count('The answer is a message from leader-fixed that is newer than your question.')).toBe(1);
+    expect(count('Waiting for the answer to a question you sent is the one exception.')).toBe(1);
+    expect(count('After you have read a message, mark it with the mark-delivered command.')).toBe(1);
+    expect(count(promptMode
+      ? 'Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:'
+      : 'Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.')).toBe(1);
+    expect(count(promptMode
+      ? 'Then end your turn without exiting and without transitioning the task.'
+      : 'Then run this command every 30 seconds until the answer arrives')).toBe(0);
+    // The one-line form of a Windows worker whose agent is not Claude escapes its quotes; the here-document form does not.
+    expect(instruction).toMatch(/"kind\\?":\\?"question\\?"/);
+    expect(instruction).toContain('mailbox-mark-delivered --input "{\\"team_name\\":\\"dispatch-team\\",\\"worker\\":\\"worker-1\\"');
+    if (promptMode) expect(instruction).toContain('"include_delivered":false');
   });
 
   it('does not publish a corrupt canonical task when startup publication is interrupted', async () => {
@@ -2522,7 +2571,7 @@ describe('runtime v2 startup inbox dispatch', () => {
 
     const inboxPath = absPath(cwd, TeamPaths.inbox('dispatch-team', 'worker-1'));
     const inbox = await readFile(inboxPath, 'utf-8');
-    expect(inbox).toContain('"result"');
+    expect(inbox).toContain("--text-stdin result --json <<'OMC_TEXT'");
     expect(inbox).toContain('Subagent skip reason:');
     expect(inbox).not.toContain('Subagent spawn evidence:');
     expect(inbox).not.toContain('only when explicitly allowed by the leader');
@@ -3569,6 +3618,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       mocks.killOwnedWorkerPane.mockImplementationOnce(async (...args: unknown[]) => {
         const [ownership] = args as [{ paneId: string }];
         deadPaneIds.add(ownership.paneId);
+        return null;
       });
       mocks.workerPaneBelongsToOwnedProviderTarget.mockImplementation(async (...args: unknown[]) => {
         const [{ paneId }] = args as [{ paneId: string }];
@@ -3638,7 +3688,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     let events: string[] = [];
     const tree = (): string[] => events.filter(event => ['capture', 'provider terminated', 'terminate', 'terminate other', 'kill-pane'].includes(event));
 
-    function useFencedRetirement(options: { paneDeadAfterTermination?: boolean; kill?: (ownership: { paneId: string }) => Promise<void> } = {}): void {
+    function useFencedRetirement(options: { paneDeadAfterTermination?: boolean; kill?: (ownership: { paneId: string }) => Promise<PaneTreeTermination | null> } = {}): void {
       events = [];
       process.env.OMC_TEAM_KILL_PANE_TREE = '1';
       launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
@@ -3657,11 +3707,12 @@ describe('runtime v2 startup inbox dispatch', () => {
       });
       mocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
         events.push(captured === DETACHED ? 'terminate' : 'terminate other');
+        return { outcome: 'exited', survivors: [] };
       });
-      const kill = options.kill ?? (async () => undefined);
+      const kill = options.kill ?? (async () => null);
       mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
         events.push('kill-pane');
-        await kill(ownership);
+        return kill(ownership);
       });
       if (options.paneDeadAfterTermination) {
         mocks.getWorkerLiveness.mockImplementation(async () => (events.includes('provider terminated') ? 'dead' : 'alive'));
@@ -4997,6 +5048,8 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
     const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf8');
     expect(inbox).toContain('Task ID: 1');
+    expect(inbox.split('## Message Protocol')).toHaveLength(2);
+    expect(inbox.split('If you do not know something you need to do the task right')).toHaveLength(2);
     expect(inbox).toContain('## Previous attempts');
     expect(inbox).toContain('- worker-1: tests red');
     expect(mocks.deliverStartupInbox).toHaveBeenCalledTimes(1);
@@ -6625,6 +6678,151 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(mocks.sendToWorker).not.toHaveBeenCalled();
   });
 
+  it('starts a gemini worker over ACP without the prompt flag and sends its startup trigger to the pane once', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-gemini-acp-');
+    const originalAcp = process.env.OMC_TEAM_ACP;
+    process.env.OMC_TEAM_ACP = 'gemini';
+    modelContractMocks.isPromptModeAgent.mockImplementation((agentType?: string) => agentType === 'gemini');
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+
+      await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['gemini'],
+        tasks: [{ subject: 'Dispatch test', description: 'Verify gemini over ACP' }],
+        cwd,
+      });
+
+      expect(modelContractMocks.getPromptModeArgs).not.toHaveBeenCalled();
+      expect(mocks.spawnWorkerInPane).toHaveBeenCalledTimes(1);
+      const config = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as {
+        launchBinary: string;
+        launchArgs: string[];
+        envVars: Record<string, string>;
+      };
+      expect(config.launchBinary).toBe(process.execPath);
+      expect(config.launchArgs).toEqual(expect.arrayContaining([
+        '--acp-worker',
+        '--provider',
+        'gemini',
+        '--',
+        '/usr/bin/gemini',
+        '--acp',
+      ]));
+      expect(config.envVars.OMC_TEAM_WORKER_TRANSPORT).toBe('acp');
+      expect(mocks.sendToWorker).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalAcp === undefined) delete process.env.OMC_TEAM_ACP;
+      else process.env.OMC_TEAM_ACP = originalAcp;
+    }
+  });
+
+  it('refuses an unknown OMC_TEAM_ACP name before any pane or team state exists', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-acp-unknown-');
+    const originalAcp = process.env.OMC_TEAM_ACP;
+    process.env.OMC_TEAM_ACP = 'foo';
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+
+      await expect(startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['gemini'],
+        tasks: [{ subject: 'Dispatch test', description: 'Verify unknown ACP name' }],
+        cwd,
+      })).rejects.toThrow(
+        'Invalid OMC_TEAM_ACP value "foo": use 0 or a comma-separated list of gemini, opencode, codex',
+      );
+      expect(mocks.createTeamSession).not.toHaveBeenCalled();
+      expect(mocks.spawnWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      if (originalAcp === undefined) delete process.env.OMC_TEAM_ACP;
+      else process.env.OMC_TEAM_ACP = originalAcp;
+    }
+  });
+
+  it('says once why an ACP-named provider runs in its own screen, and does not mark its worker as ACP', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-acp-refused-');
+    const originalAcp = process.env.OMC_TEAM_ACP;
+    const originalSandbox = process.env.OMC_SANDBOX_MODE;
+    process.env.OMC_TEAM_ACP = 'codex';
+    process.env.OMC_SANDBOX_MODE = 'workspace-write';
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+
+      await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['codex'],
+        tasks: [{ subject: 'Dispatch test', description: 'Verify refused ACP reason' }],
+        cwd,
+      });
+
+      const acpLines = stderr.mock.calls
+        .map((call) => String(call[0]))
+        .filter((chunk) => chunk.startsWith('ACP is not used'));
+      expect(acpLines).toEqual([
+        'ACP is not used for codex: OMC_SANDBOX_MODE is set; the worker runs in its own screen.\n',
+      ]);
+      const config = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { envVars?: Record<string, string> };
+      expect(config.envVars?.OMC_TEAM_WORKER_TRANSPORT).toBeUndefined();
+    } finally {
+      stderr.mockRestore();
+      if (originalAcp === undefined) delete process.env.OMC_TEAM_ACP;
+      else process.env.OMC_TEAM_ACP = originalAcp;
+      if (originalSandbox === undefined) delete process.env.OMC_SANDBOX_MODE;
+      else process.env.OMC_SANDBOX_MODE = originalSandbox;
+    }
+  });
+
+  it('gives an ACP worker the Codex startup window and reads its busy line', () => {
+    expect(getWorkerStartupEvidencePolicy('gemini', 'acp')).toEqual(getWorkerStartupEvidencePolicy('codex'));
+    expect(getWorkerStartupEvidencePolicy('gemini')).toMatchObject({ engagedPaneRecheckBudgetMs: 0 });
+    expect(startupActivitySignal('gemini', 'acp')).toBe('busy_line');
+    expect(startupActivitySignal('gemini')).toBeNull();
+  });
+
+  it('accepts an ACP worker whose screen is busy when evidence lands at 40s', async () => {
+    vi.useFakeTimers();
+    const policy = getWorkerStartupEvidencePolicy('gemini', 'acp');
+    const startedAt = Date.now();
+    let hasEvidence = false;
+    setTimeout(() => { hasEvidence = true; }, 40_000);
+    const evidencePromise = settleStartupEvidence(
+      policy,
+      budgetMs => waitForStartupEvidenceBudget(async () => hasEvidence, budgetMs),
+      undefined,
+      async () => 'busy',
+    );
+
+    await vi.advanceTimersByTimeAsync(40_000);
+    await expect(evidencePromise).resolves.toEqual({ settled: true, paneBusy: true });
+    expect(Date.now() - startedAt).toBe(40_000);
+  });
+
+  it('fails an ACP worker whose screen is not busy when no evidence lands by 31s', async () => {
+    vi.useFakeTimers();
+    const policy = getWorkerStartupEvidencePolicy('gemini', 'acp');
+    const startedAt = Date.now();
+    const evidencePromise = settleStartupEvidence(
+      policy,
+      budgetMs => waitForStartupEvidenceBudget(async () => false, budgetMs),
+      undefined,
+      async () => 'idle',
+    );
+    let settled = false;
+    void evidencePromise.finally(() => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(30_999);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(evidencePromise).resolves.toEqual({ settled: false, paneBusy: false });
+    expect(Date.now() - startedAt).toBe(31_000);
+  });
+
   describe.skipIf(process.platform === 'win32')('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
     async function startWithBinaryReplacedAfterPreflight(
       swapAt: 'before_lifecycle_lock' | 'before_first_spawn' | 'none' = 'before_first_spawn',
@@ -6764,6 +6962,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         ));
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           if (!settlementFails) deadPanes.add(ownership.paneId);
+          return null;
         });
         const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
         mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
@@ -7415,7 +7614,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(retirementPending).toBe(true);
         expect(existsSync(splitPath)).toBe(true);
 
-        mocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+        mocks.killOwnedWorkerPane.mockResolvedValue(null);
         mocks.getWorkerLiveness.mockResolvedValue('dead');
         const second = await executeRecovery(fixture);
         expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -7471,6 +7670,7 @@ describe('runtime v2 startup inbox dispatch', () => {
             killed = true;
             transientLivenessUnknown = true;
           }
+          return null;
         });
         const first = await executeRecovery(fixture);
         expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
@@ -7512,6 +7712,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         });
         mocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
           events.push(captured === detached ? 'terminate' : 'terminate other');
+          return { outcome: 'exited', survivors: [] };
         });
         launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
           _attempt: DurableWorkerLaunchAttempt,
@@ -7599,6 +7800,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         // stops that pane now that the stop works, and the refusal is final.
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           deadPanes.add(ownership.paneId);
+          return null;
         });
         const second = await executeRecovery(fixture);
         expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -7709,6 +7911,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         startNewOwnerProcess();
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           deadPanes.add(ownership.paneId);
+          return null;
         });
         const second = await executeRecovery(fixture);
         expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -7980,6 +8183,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => dead.has(paneId) ? 'dead' : 'alive');
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           dead.add(ownership.paneId);
+          return null;
         });
         const result = await executeRecovery(fixture);
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -8005,6 +8209,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           if (ownership.paneId === '%3') throw new Error('owned_pane_tmux_server_identity_unknown');
           dead.add(ownership.paneId);
+          return null;
         });
         const result = await executeRecovery(fixture);
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });

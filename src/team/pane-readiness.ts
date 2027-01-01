@@ -1,5 +1,6 @@
 import type { CliAgentType } from './model-contract.js';
 import { isBuiltinAgentType, type BuiltinAgentType } from './providers.js';
+import type { WorkerTransport } from './types.js';
 import {
   BUNDLED_PANE_RULES,
   RULES_FILE_LINE_LIMIT,
@@ -675,7 +676,10 @@ export function paneHasStartupBanner(
 
 export function startupActivitySignal(
   provider?: CliAgentType,
+  transport?: WorkerTransport,
 ): StartupActivitySignal | null {
+  // An ACP worker's pane shows the busy line of the program it hosts, whichever provider that is.
+  if (transport === 'acp') return 'busy_line';
   return patternsFor(provider).startupActivity;
 }
 
@@ -830,6 +834,12 @@ function echoRunsThrough(
   return true;
 }
 
+// A busy work line wraps in a narrow pane, so its timer can start the next line: "(esc to cancel," over "12s)".
+function busyTimerAt(lines: readonly string[], index: number): boolean {
+  const line = lines[index] ?? '';
+  return BUSY_TIMER_LINE.test(line) || BUSY_TIMER_LINE.test(line + (lines[index + 1] ?? ''));
+}
+
 function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedText?: string): boolean {
   const prompt = lines.findLastIndex((line) => promptLine.test(line));
   if (prompt < 0) return false;
@@ -845,7 +855,7 @@ function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedT
       .some(
         (line, index) =>
           CHOICE_FOOTER_LINE.test(line) &&
-          !BUSY_TIMER_LINE.test(line) &&
+          !busyTimerAt(lines, prompt + 1 + index) &&
           !(
             typedText !== undefined &&
             echoRunsThrough(lines, prompt, prompt + 1 + index, promptLine, typedText)

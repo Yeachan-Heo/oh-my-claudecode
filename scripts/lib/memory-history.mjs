@@ -22,7 +22,7 @@ const PRUNE_EVERY_MS = 24 * 60 * 60 * 1000;
 const MAX_ROWS = 1000;
 const MAX_HISTORY_BYTES = 5 * 1024 * 1024;
 const MAX_FILES = 1000;
-const MAX_FILE_BYTES = 256 * 1024;
+export const MAX_FILE_BYTES = 256 * 1024;
 const DIR_MODE = 0o700;
 
 export function memoryHistoryOn(env = process.env) {
@@ -405,8 +405,9 @@ function inOrder(part, whole) {
 
 // True when `disk` differs from `written` (both non-null) only in its YAML header, which Claude Code can add or change on a
 // Write or Edit of a memory file. The text under the header is the same, and every header line of `written` is still in the
-// header of `disk`, in the same order: a field another session added keeps its own row, a changed or removed one does not.
-// The modified field is masked in both texts already.
+// header of `disk`, in the same order. A field another session added is then taken as part of the author's write, so it has
+// no row of its own: the trade-off is that such a field is recorded as the author's change. A field that another session
+// changed or removed fails this test and keeps its own uncertain row. The modified field is masked in both texts already.
 function differsOnlyInHeader(written, disk) {
   if (written === null || disk === null || written === disk) return false;
   const have = splitHeader(disk);
@@ -475,8 +476,8 @@ export function recordMemoryChanges(input) {
  * - base === after while base !== before, and the text before the last recorded change is `before` (priorHash in the index):
  *   another hook recorded the write already, so only base -> disk is left, uncertain. Without that proof the pair is recorded.
  * - the after text and the disk differ only in their YAML header (see differsOnlyInHeader): the disk is the after text.
- * A file too large to read keeps its last known text, so a later shrink is compared with that text. A file skipped
- * with no known text starts its chain at the author's before, with no first step, and gets no row without a pair.
+ * A file too large to read keeps its last known text, so a later shrink is compared with that text. A tracked file with
+ * no known text starts its chain at the author's before, with no first step, and gets no row without a pair.
  *
  * `event` is the event of the rows, `undoes` the id a certain row takes back. With no index yet, the current state becomes
  * the baseline and no row is written. A corrupt index or texts.json counts as missing, so the baseline is taken from the
@@ -527,8 +528,8 @@ export function applyMemoryChanges(input) {
     const prev = oldTexts.get(name);
     const base = prev === undefined ? null : comparable(prev);
     const disk = raw === null ? null : comparable(raw);
-    // A file skipped as too large with no known text: only the author's write can start its chain.
-    const textless = old?.skipped === true && prev === undefined;
+    // A tracked file with no known text (texts.json lost or unreadable): only the author's write can start its chain.
+    const textless = old !== null && prev === undefined;
     const passed = baseline
       ? []
       : addFileChanges(name, isWrittenPair(own[name]) ? own[name] : null, { base, disk, priorHash: old?.priorHash, textless }, { earlier, certain, later });
@@ -552,8 +553,17 @@ export function applyMemoryChanges(input) {
     [certain, true],
     [later, false],
   ].filter(([list]) => list.length > 0).map(([list, isCertain]) => rowOf(list, isCertain, meta));
-  if (rows.length > 0) storeChanges(dir, rows);
+  // A row over MAX_FILE_BYTES is left out: it would push the rest of the history out.
+  const stored = rows.filter((row) => Buffer.byteLength(JSON.stringify(row)) <= MAX_FILE_BYTES);
+  const previous = stored.length > 0 ? readChangeLines(dir) : null;
+  if (stored.length > 0) storeChanges(dir, stored);
   if (pruneDue(dir, now)) pruneUnderLock(dir, now);
   if (!baseline && rows.length === 0 && sameFiles(files, oldFiles) && sameTexts(texts, oldTexts)) return;
-  saveState(dir, memoryDir, files, texts);
+  try {
+    saveState(dir, memoryDir, files, texts);
+  } catch (error) {
+    // The index still holds the state before this record, so the next record takes these changes again: their rows go back.
+    if (previous !== null) writeChangeLines(dir, previous);
+    throw error;
+  }
 }

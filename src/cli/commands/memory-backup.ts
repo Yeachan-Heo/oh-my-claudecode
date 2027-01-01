@@ -24,6 +24,8 @@ export interface MemoryBackupScope {
   ifDue?: boolean;
   /** Restore a snapshot taken in another project (its project identifier differs from this project's). */
   otherProject?: boolean;
+  /** Restore the events database and skills of the snapshot too, also when it was taken in another checkout. */
+  wholeSet?: boolean;
 }
 
 function projectOf(scope: MemoryBackupScope): string {
@@ -35,8 +37,11 @@ export async function memoryBackupRunCommand(scope: MemoryBackupScope = {}): Pro
   try {
     const options = { projectRoot: projectOf(scope), env: scope.env, now: scope.now };
     const result = scope.ifDue ? runMemoryBackupIfDue(options) : runMemoryBackup(options);
-    if (result === null) console.log('backup skipped: the newest snapshot is within the interval');
-    else console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
+    if (result === null) {
+      console.log('backup skipped: the newest snapshot is within the interval');
+      return 0;
+    }
+    console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
     return 0;
   } catch (error) {
     console.error(`memory backup failed: ${errorMessage(error)}`);
@@ -44,11 +49,11 @@ export async function memoryBackupRunCommand(scope: MemoryBackupScope = {}): Pro
   }
 }
 
-/** `omc memory backup list`: one line per snapshot, `BAD` when its verification fails. */
+/** `omc memory backup list`: one line per snapshot with its checkout, `BAD` when its verification fails. */
 export async function memoryBackupListCommand(scope: MemoryBackupScope = {}): Promise<number> {
   try {
     for (const snapshot of listMemoryBackups(projectOf(scope))) {
-      console.log(`${snapshot.name} ${snapshot.bad ? 'BAD' : 'ok'}${snapshot.reason ? ` (${snapshot.reason})` : ''}`);
+      console.log(`${snapshot.name} ${snapshot.bad ? 'BAD' : 'ok'}${snapshot.reason ? ` (${snapshot.reason})` : ''}, checkout ${snapshot.checkout}`);
     }
     return 0;
   } catch (error) {
@@ -75,8 +80,18 @@ export async function memoryBackupStatusCommand(scope: MemoryBackupScope = {}): 
 /** `omc memory restore <snapshot>`: a pre-restore snapshot first, then the snapshot's memory set replaces the current one. */
 export async function memoryRestoreCommand(name: string, scope: MemoryBackupScope = {}): Promise<number> {
   try {
-    const result = await restoreMemoryBackup({ projectRoot: projectOf(scope), name, env: scope.env, now: scope.now, otherProject: scope.otherProject === true });
+    const result = await restoreMemoryBackup({
+      projectRoot: projectOf(scope),
+      name,
+      env: scope.env,
+      now: scope.now,
+      otherProject: scope.otherProject === true,
+      wholeSet: scope.wholeSet === true,
+    });
     console.log(`restored ${result.restored} files from ${name}, removed ${result.removed}`);
+    if (result.scope === 'shared') {
+      console.log(`only the shared memory (project memory, notepad, wiki) was restored; ${result.skipped} files of another checkout (events database, skills) were left as they are; --whole-set restores them too`);
+    }
     console.log(`pre-restore snapshot: ${result.preRestore}`);
     return 0;
   } catch (error) {
@@ -104,7 +119,8 @@ export function registerMemoryBackupCommands(memoryCmd: Command): void {
     });
   withProject(memoryCmd.command('restore <snapshot>').description('Restore the memory set from a snapshot (a pre-restore snapshot is taken first)'))
     .option('--other-project', 'Restore a snapshot taken in another project (refused otherwise)')
-    .action(async (snapshot: string, options: { project?: string; otherProject?: boolean }) => {
-      process.exitCode = await memoryRestoreCommand(snapshot, { project: options.project, otherProject: options.otherProject });
+    .option('--whole-set', 'Restore the events database and skills of the snapshot too, also from another checkout or a removed worktree')
+    .action(async (snapshot: string, options: { project?: string; otherProject?: boolean; wholeSet?: boolean }) => {
+      process.exitCode = await memoryRestoreCommand(snapshot, { project: options.project, otherProject: options.otherProject, wholeSet: options.wholeSet });
     });
 }

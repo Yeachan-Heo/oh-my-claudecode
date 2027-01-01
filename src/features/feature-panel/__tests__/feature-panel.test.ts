@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isAdapterActivated, platformAdapter, platformSwitchName } from '../../../notifications/platforms/registry.js';
 import { getUserConfigPath } from '../../../utils/paths.js';
 import { ADAPTERS } from '../adapters/index.js';
-import { FEATURE_REGISTRY, buildRegistry, loadedBySettings, variableOf } from '../registry.js';
+import { FEATURE_REGISTRY, REGISTRY, buildRegistry, loadedBySettings, variableOf } from '../registry.js';
 import { applyChangesWith, keepersOf, loadPanelWith, type PanelDeps } from '../panel.js';
 import type { FeatureEntry, FeatureView, GroupFile, SettingEntry, Source, ViewState } from '../types.js';
 
@@ -116,6 +116,22 @@ describe('feature registry', () => {
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item },
     });
     expect(buildRegistry(sampleFiles([list('t-a', 'a'), list('t-b', 'b')])).features).toHaveLength(2);
+  });
+});
+
+describe('autopilot descriptions match what the skill and the hooks do', () => {
+  it('names the user config file in the config directory of each platform, as the skill does', () => {
+    const entry = FEATURE_REGISTRY.find((feature) => feature.id === 'autopilot-settings');
+    expect(JSON.stringify(entry?.switch)).toContain('$XDG_CONFIG_HOME');
+    expect(JSON.stringify(entry?.switch)).toContain('%APPDATA% on Windows');
+  });
+
+  it('says that a named --workflow run ignores the pause keys', () => {
+    for (const name of ['omc-jsonc:autopilot.pauseAfterExpansion', 'omc-jsonc:autopilot.pauseAfterPlanning']) {
+      const option = REGISTRY.settings.find((setting) => setting.name === name);
+      expect(option, name).toBeDefined();
+      expect(JSON.stringify(option), name).toContain('A named --workflow run');
+    }
   });
 });
 

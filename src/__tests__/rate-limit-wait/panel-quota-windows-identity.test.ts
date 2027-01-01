@@ -28,31 +28,32 @@ import { tmuxExec, tmuxSpawn } from '../../cli/tmux-utils.js';
 const PANE = { id: '%7', session: 'omc-team-a', windowIndex: 0, paneIndex: 1 } as TmuxPane;
 const REAL_PLATFORM = Object.getOwnPropertyDescriptor(process, 'platform');
 
-// Rows of the process table: "<pid>|<parent pid>|<start ticks>|<name>|<command line>". The pane root 4242 (parent 100)
+// Rows of the process table: "<pid>|<parent pid>|<start ticks>|<creation ticks>|<name>|<command line>". Here the creation
+// ticks equal the start ticks; a row without start ticks has empty ticks. The pane root 4242 (parent 100)
 // started at 7000; 5000 is unrelated, its parent is not listed.
-const ROOT = '4242|100|7000|pwsh.exe|pwsh';
-const UNRELATED = '5000|1|9|explorer.exe|explorer';
-const PROVIDER = '4243|4242|1795000000123|claude.exe|claude --resume';
-const PROVIDER_SCRIPT = '4243|4242|1795000000123|cmd.exe|cmd.exe /d /s /c ""C:\\Users\\u\\AppData\\Roaming\\npm\\claude.cmd" --resume"';
-const NODE_CLI = '4243|4242|1795000000123|node.exe|"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js"';
-const BACKGROUND_JOB = '4243|4242|1795000000123|notepad.exe|notepad notes.txt';
-const CMD_ROOT = '4242|100|7000|cmd.exe|C:\\WINDOWS\\system32\\cmd.exe';
+const ROOT = '4242|100|7000|7000|pwsh.exe|pwsh';
+const UNRELATED = '5000|1|9|9|explorer.exe|explorer';
+const PROVIDER = '4243|4242|1795000000123|1795000000123|claude.exe|claude --resume';
+const PROVIDER_SCRIPT = '4243|4242|1795000000123|1795000000123|cmd.exe|cmd.exe /d /s /c ""C:\\Users\\u\\AppData\\Roaming\\npm\\claude.cmd" --resume"';
+const NODE_CLI = '4243|4242|1795000000123|1795000000123|node.exe|"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js"';
+const BACKGROUND_JOB = '4243|4242|1795000000123|1795000000123|notepad.exe|notepad notes.txt';
+const CMD_ROOT = '4242|100|7000|7000|cmd.exe|C:\\WINDOWS\\system32\\cmd.exe';
 // The rows a worker launch leaves below its pane's shell on native Windows. The pane runs launch.cmd, so the runtime CLI is its
 // child; the runtime CLI starts a supervising cmd (launch.cmd in omc-provider-*), which runs the provider line from its
 // environment in an inner cmd, and that cmd runs npm's claude.cmd shim, so the provider's node is the inner cmd's child. After
 // the provider exits, the supervisor holds with a ping. `parent` starts the runtime CLI, `base` is its PID.
 function launchRows(parent: number, base: number) {
   return {
-    runtime: `${base}|${parent}|7100|node.exe|"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\.claude\\plugins\\cache\\omc\\oh-my-claudecode\\bridge\\runtime-cli.cjs" --worker-launch`,
-    supervisor: `${base + 1}|${base}|7200|cmd.exe|C:\\WINDOWS\\System32\\cmd.exe /d /v:off /s /c ""C:\\Users\\u\\AppData\\Local\\Temp\\omc-provider-Ab3dEf\\launch.cmd""`,
-    inner: `${base + 2}|${base + 1}|7300|cmd.exe|C:\\WINDOWS\\System32\\cmd.exe /d /v:off /s /c "set "_OMC_PL_0F1E2D3C4B5A6978=" & %_OMC_PL_0F1E2D3C4B5A6978%"`,
-    provider: `${base + 3}|${base + 2}|7400|node.exe|"C:\\Program Files\\nodejs\\node.exe"  "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js" --resume`,
-    hold: `${base + 4}|${base + 1}|7500|PING.EXE|C:\\WINDOWS\\system32\\PING.EXE -n 3600 127.0.0.1`,
+    runtime: `${base}|${parent}|7100|7100|node.exe|"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\.claude\\plugins\\cache\\omc\\oh-my-claudecode\\bridge\\runtime-cli.cjs" --worker-launch`,
+    supervisor: `${base + 1}|${base}|7200|7200|cmd.exe|C:\\WINDOWS\\System32\\cmd.exe /d /v:off /s /c ""C:\\Users\\u\\AppData\\Local\\Temp\\omc-provider-Ab3dEf\\launch.cmd""`,
+    inner: `${base + 2}|${base + 1}|7300|7300|cmd.exe|C:\\WINDOWS\\System32\\cmd.exe /d /v:off /s /c "set "_OMC_PL_0F1E2D3C4B5A6978=" & %_OMC_PL_0F1E2D3C4B5A6978%"`,
+    provider: `${base + 3}|${base + 2}|7400|7400|node.exe|"C:\\Program Files\\nodejs\\node.exe"  "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js" --resume`,
+    hold: `${base + 4}|${base + 1}|7500|7500|PING.EXE|C:\\WINDOWS\\system32\\PING.EXE -n 3600 127.0.0.1`,
   };
 }
 // The same launch from a pwsh pane: pwsh runs launch.cmd through a cmd.exe that is the pane root's only child.
-const PWSH_LAUNCHER = '4243|4242|7050|cmd.exe|C:\\WINDOWS\\system32\\cmd.exe /d /s /c ".omc\\state\\team\\t\\workers\\worker-1\\launch-attempts\\a1\\launch.cmd"';
-const table = (...rows: string[]): string => `0|0|||\n${rows.join('\n')}\n`;
+const PWSH_LAUNCHER = '4243|4242|7050|7050|cmd.exe|C:\\WINDOWS\\system32\\cmd.exe /d /s /c ".omc\\state\\team\\t\\workers\\worker-1\\launch-attempts\\a1\\launch.cmd"';
+const table = (...rows: string[]): string => `0|0||||\n${rows.join('\n')}\n`;
 const failure = (): Error => Object.assign(new Error('spawn powershell ENOENT'), { code: 'ENOENT' });
 
 // What the next Win32_Process read returns; an Error makes that read fail.
@@ -104,22 +105,22 @@ describe('panel quota wait on native Windows', () => {
     });
 
     it('is null when the pane root has two children', () => {
-      processTable = table(ROOT, PROVIDER, '4244|4242|1795000000456|node.exe|node worker.js');
+      processTable = table(ROOT, PROVIDER, '4244|4242|1795000000456|1795000000456|node.exe|node worker.js');
       expect(panelQuotaTmux.providerIdentity(PANE)).toBeNull();
     });
 
     it('is null when the only child is older than the pane root: a PID that a process reused is not the pane\'s program', () => {
-      processTable = table(ROOT, '4243|4242|1000|claude.exe|claude');
+      processTable = table(ROOT, '4243|4242|1000|1000|claude.exe|claude');
       expect(panelQuotaTmux.providerIdentity(PANE)).toBeNull();
     });
 
     it('is null when the child start time is not reported', () => {
-      processTable = table(ROOT, '4243|4242||claude.exe|claude');
+      processTable = table(ROOT, '4243|4242|||claude.exe|claude');
       expect(panelQuotaTmux.providerIdentity(PANE)).toBeNull();
     });
 
     it('is null when a second child has no start time, since that row may be a child too', () => {
-      processTable = table(ROOT, PROVIDER, '4244|4242||node.exe|node');
+      processTable = table(ROOT, PROVIDER, '4244|4242|||node.exe|node');
       expect(panelQuotaTmux.providerIdentity(PANE)).toBeNull();
     });
 
@@ -138,7 +139,7 @@ describe('panel quota wait on native Windows', () => {
     it('differs when the child with the same PID has another start time: the wait is bound to that incarnation', () => {
       processTable = table(ROOT, PROVIDER);
       const first = panelQuotaTmux.providerIdentity(PANE);
-      processTable = table(ROOT, '4243|4242|1795000000456|claude.exe|claude --resume');
+      processTable = table(ROOT, '4243|4242|1795000000456|1795000000456|claude.exe|claude --resume');
       const second = panelQuotaTmux.providerIdentity(PANE);
       expect(first).toBe('4243:1795000000123');
       expect(second).toBe('4243:1795000000456');
@@ -196,16 +197,16 @@ describe('panel quota wait on native Windows', () => {
     it('a worker launch with a process below it that has no start time is not told apart: null', () => {
       paneAnswers('cmd');
       const rows = launchRows(4242, 4243);
-      processTable = table(CMD_ROOT, rows.runtime, '4244|4243||cmd.exe|C:\\WINDOWS\\System32\\cmd.exe /d /v:off /s /c "x"');
+      processTable = table(CMD_ROOT, rows.runtime, '4244|4243|||cmd.exe|C:\\WINDOWS\\System32\\cmd.exe /d /v:off /s /c "x"');
       expect(panelQuotaTmux.providerRunning(PANE)).toBeNull();
     });
 
     it('a single child that names claude only in a path, a file or a user name is not the provider: false', () => {
-      processTable = table(ROOT, '4243|4242|1795000000456|notepad.exe|notepad "C:\\Users\\u\\CLAUDE.md"');
+      processTable = table(ROOT, '4243|4242|1795000000456|1795000000456|notepad.exe|notepad "C:\\Users\\u\\CLAUDE.md"');
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
-      processTable = table(ROOT, '4243|4242|1795000000456|node.exe|"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\claude-mem\\worker.js"');
+      processTable = table(ROOT, '4243|4242|1795000000456|1795000000456|node.exe|"C:\\Program Files\\nodejs\\node.exe" "C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\claude-mem\\worker.js"');
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
-      processTable = table(ROOT, '4243|4242|1795000000456|python.exe|"C:\\Users\\Claude\\AppData\\Local\\Programs\\python.exe" -m http.server');
+      processTable = table(ROOT, '4243|4242|1795000000456|1795000000456|python.exe|"C:\\Users\\Claude\\AppData\\Local\\Programs\\python.exe" -m http.server');
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
     });
 
@@ -215,17 +216,17 @@ describe('panel quota wait on native Windows', () => {
     });
 
     it('a shell with the provider and another child is not running only the provider: false', () => {
-      processTable = table(ROOT, PROVIDER, '4244|4242|1795000000456|node.exe|node worker.js');
+      processTable = table(ROOT, PROVIDER, '4244|4242|1795000000456|1795000000456|node.exe|node worker.js');
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
     });
 
     it('a shell whose only child is older than it is a reused PID, not its child: false', () => {
-      processTable = table(ROOT, '4243|4242|1000|claude.exe|claude');
+      processTable = table(ROOT, '4243|4242|1000|1000|claude.exe|claude');
       expect(panelQuotaTmux.providerRunning(PANE)).toBe(false);
     });
 
     it('a shell with a child whose start time is not reported is not told apart: null', () => {
-      processTable = table(ROOT, '4243|4242||claude.exe|claude');
+      processTable = table(ROOT, '4243|4242|||claude.exe|claude');
       expect(panelQuotaTmux.providerRunning(PANE)).toBeNull();
     });
 
