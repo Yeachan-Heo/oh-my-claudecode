@@ -19,6 +19,7 @@ import {
   STALL_GRACE_MS,
   deriveWorkerAttention,
   isWorkerDead,
+  silenceStartMs,
   workableTaskIds,
   type WorkerAttention,
   type WorkerAttentionKind,
@@ -55,6 +56,7 @@ export const TEAM_WAIT_REASONS = [
   'worker_provider_error',
   'worker_blocked',
   'worker_waiting',
+  'worker_remote_disconnected',
   'worker_not_reporting',
   'worker_silent',
   'team_idle',
@@ -76,6 +78,7 @@ const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
   waiting: 'worker_waiting',
   provider_error: 'worker_provider_error',
   blocked: 'worker_blocked',
+  remote_disconnected: 'worker_remote_disconnected',
   not_reporting: 'worker_not_reporting',
   silent: 'worker_silent',
 };
@@ -86,6 +89,7 @@ const ATTENTION_REASON_ORDER: readonly TeamWaitReason[] = [
   'worker_provider_error',
   'worker_blocked',
   'worker_waiting',
+  'worker_remote_disconnected',
   'worker_not_reporting',
   'worker_silent',
 ];
@@ -285,10 +289,18 @@ function isFreeWorker(
   if (isWorkerDead(worker)) return true;
   // A provider error stops the worker, and a waiting one needs an answer: its idle pane does not mean it is free.
   if (attention?.kind === 'provider_error' || attention?.kind === 'waiting') return false;
-  if (attention && attention.kind !== 'silent' && worker.paneState !== 'busy') return true;
+  // A worker whose remote link is down still works on its host: neither its pane nor its silence frees it.
+  if (worker.remoteLink?.state === 'reconnecting') return false;
+  if (
+    attention &&
+    attention.kind !== 'silent' &&
+    attention.kind !== 'remote_disconnected' &&
+    worker.paneState !== 'busy'
+  ) {
+    return true;
+  }
   if (worker.paneState === 'idle' || worker.paneState === 'trust') return true;
-  const unchangedMs = now - (worker.unchangedSince === undefined ? Number.NaN : Date.parse(worker.unchangedSince));
-  return workableTaskIds(worker, tasks).length === 0 && unchangedMs >= DEFAULT_SILENCE_MS;
+  return workableTaskIds(worker, tasks).length === 0 && now - silenceStartMs(worker) >= DEFAULT_SILENCE_MS;
 }
 
 function countTasks(tasks: SnapshotTasks): TeamWaitTasks {
@@ -338,6 +350,8 @@ function nextStep(reason: TeamWaitReason, team: string, blockedIds: string[], sl
       return `Send the worker an answer with ${formatOmcCliInvocation('team api send-message')}, then run ${waitAgain()}.`;
     case 'worker_waiting':
       return `Open the worker pane and answer the question, then run ${waitAgain()}.`;
+    case 'worker_remote_disconnected':
+      return `The worker's remote link is down, and the worker may still be working on its host. Check ${status}, then run ${waitAgain()}.`;
     case 'worker_not_reporting':
     case 'worker_silent':
       return `Look at the worker pane before you act; nothing was stopped. Then run ${waitAgain()}.`;

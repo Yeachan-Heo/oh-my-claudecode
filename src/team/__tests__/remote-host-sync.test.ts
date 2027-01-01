@@ -1,0 +1,487 @@
+/**
+ * Tests of the host end of worker_sync. Each test runs with HOME, USERPROFILE and OMC_HOME set to a temporary directory, and git
+ * with no identity of its own. The host looks at its files every TICK_MS; the waits poll the output until it shows the expected line,
+ * so no test depends on how fast the machine is.
+ */
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { execFileSync } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { dirname, join } from 'path';
+import { PassThrough } from 'stream';
+import { readDelivered, remoteWorkerDir, workerStateRoot } from '../remote-host-store.js';
+import { remoteWorkerId } from '../remote-protocol.js';
+import { runHostSync, type HostSyncDeps, type HostSyncEnd } from '../remote-host-sync.js';
+import { sha256Of } from '../remote-files.js';
+import { encodeLine, encodeParts, type WireLine } from '../remote-sync-wire.js';
+import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+
+const GRANT = 'grant-a';
+const TEAM = 'team-a';
+const WORKER = 'worker-1';
+const OTHER_WORKER = 'worker-2';
+const TICK_MS = 10;
+const STATE_MS = 60_000;
+const WAIT_MS = 5_000;
+const MESSAGE_ID = '6f1e2c9a-5b3d-4e8f-9a7b-2c4d6e8f0a1b';
+const OTHER_MESSAGE_ID = '0b9c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3';
+const ENV_KEYS = [
+  'HOME',
+  'USERPROFILE',
+  'OMC_HOME',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_AUTHOR_NAME',
+  'GIT_AUTHOR_EMAIL',
+  'GIT_COMMITTER_NAME',
+  'GIT_COMMITTER_EMAIL',
+] as const;
+
+type Line = Record<string, unknown>;
+
+interface Connection {
+  done: Promise<HostSyncEnd>;
+  send(line: WireLine): void;
+  close(): void;
+  lines(): Line[];
+}
+
+interface Prepared {
+  id: string;
+  dir: string;
+  stateRoot: string;
+  worktree: string;
+}
+
+let root: string;
+let connections: Connection[];
+const saved = new Map<string, string | undefined>();
+
+beforeEach(() => {
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-remote-host-sync-')));
+  connections = [];
+  for (const key of ENV_KEYS) {
+    saved.set(key, process.env[key]);
+    delete process.env[key];
+  }
+  process.env.HOME = root;
+  process.env.USERPROFILE = root;
+  process.env.OMC_HOME = root;
+  process.env.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
+  writeFileSync(join(root, 'gitconfig'), '[user]\n\tuseConfigOnly = true\n');
+  writeFileSync(join(root, 'remote-grants.json'), JSON.stringify({ [GRANT]: { ops: ['worker'] } }));
+});
+
+afterEach(() => {
+  for (const connection of connections) connection.close();
+  for (const key of ENV_KEYS) {
+    const value = saved.get(key);
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  saved.clear();
+  rmSync(root, { recursive: true, force: true });
+});
+
+/** The id and directories of a worker, as worker_prepare leaves them: the outbox, the replies and a stored spec. */
+function prepare(): Prepared {
+  const id = remoteWorkerId(TEAM, WORKER, 'instance-1');
+  const dir = remoteWorkerDir(id);
+  for (const sub of ['outbox', 'replies']) mkdirSync(join(dir, sub), { recursive: true });
+  writeFileSync(join(dir, 'spec.json'), JSON.stringify({
+    grant: GRANT,
+    repo: join(root, 'repo'),
+    team: TEAM,
+    worker: WORKER,
+    agent: 'claude',
+    model: null,
+    effort: null,
+    role: null,
+    base_commit: 'base',
+    digest: 'digest-1',
+  }));
+  return { id, dir, stateRoot: workerStateRoot(id, TEAM), worktree: join(dir, 'worktree') };
+}
+
+/** Opens one connection to the host of the worker. Its output is read as lines. */
+function connect(id: string, deps?: HostSyncDeps): Connection {
+  const input = new PassThrough();
+  let text = '';
+  const output = {
+    write(chunk: string): boolean {
+      text += chunk;
+      return true;
+    },
+  };
+  const done = runHostSync({ grant: GRANT, worker_id: id, input, output, tickMs: TICK_MS, stateMs: STATE_MS }, deps);
+  done.catch(() => undefined);
+  const connection: Connection = {
+    done,
+    send: (line) => {
+      input.write(encodeLine(line));
+    },
+    close: () => {
+      input.end();
+    },
+    lines: () => text.split('\n').filter((line) => line !== '').map((line) => JSON.parse(line) as Line),
+  };
+  connections.push(connection);
+  return connection;
+}
+
+async function waitUntil(check: () => boolean): Promise<void> {
+  const deadline = Date.now() + WAIT_MS;
+  while (!check()) {
+    if (Date.now() >= deadline) throw new Error('the condition was not met in time');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function pause(ticks: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ticks * TICK_MS));
+}
+
+function linesOf(connection: Connection, event: string): Line[] {
+  return connection.lines().filter((line) => line.event === event);
+}
+
+function fileLinesAt(connection: Connection, path: string): Line[] {
+  return linesOf(connection, 'file').filter((line) => line.path === path);
+}
+
+function storedLines(connection: Connection): Line[] {
+  return linesOf(connection, 'stored');
+}
+
+function bytesOf(line: Line): Buffer {
+  return Buffer.from(String(line.data), 'base64');
+}
+
+/** Sends a file of the leader in its parts. Returns the sha256 of the bytes. */
+function sendFile(connection: Connection, path: string, bytes: Buffer): string {
+  const sha256 = sha256Of(bytes);
+  for (const fields of encodeParts(bytes)) connection.send({ event: 'file', path, sha256, ...fields });
+  return sha256;
+}
+
+function sendReply(connection: Connection, id: string, answer: unknown): void {
+  for (const fields of encodeParts(Buffer.from(JSON.stringify(answer), 'utf8'))) {
+    connection.send({ event: 'reply', id, ...fields });
+  }
+}
+
+/** Writes the run record of the worker: alive when the pid of this test process is the agent, dead when its identity is another one. */
+function writeAgentRun(dir: string, alive: boolean): void {
+  const own = currentStrictProcessStartIdentity(process.pid);
+  if (own === null) throw new Error('this process has no start identity');
+  const identity = alive ? own : own.replace(/\d$/, (digit) => (digit === '1' ? '2' : '1'));
+  writeFileSync(join(dir, 'run.json'), JSON.stringify({
+    pid: process.pid,
+    start_identity: identity,
+    run: 1,
+    launch_attempt_id: 'attempt-1',
+    started_at: new Date().toISOString(),
+  }));
+}
+
+/** Creates a git repository on the base commit at the worktree, with the identity this test gives it. */
+function initRepo(worktree: string): string {
+  mkdirSync(worktree, { recursive: true });
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'omc-test',
+    GIT_AUTHOR_EMAIL: 'omc-test@example.invalid',
+    GIT_COMMITTER_NAME: 'omc-test',
+    GIT_COMMITTER_EMAIL: 'omc-test@example.invalid',
+  };
+  execFileSync('git', ['init', '-q'], { cwd: worktree, env });
+  execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-q', '-m', 'base'], { cwd: worktree, env });
+  return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8', env }).trim();
+}
+
+function writeWorkerFile(stateRoot: string, name: string, content: string | Buffer): string {
+  const path = join(stateRoot, 'workers', WORKER, name);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, content);
+  return path;
+}
+
+describe('connections', () => {
+  it('ends an older connection when a newer one starts, and writes nothing more for it', async () => {
+    const { id } = prepare();
+    const first = connect(id);
+    await waitUntil(() => linesOf(first, 'state').length > 0);
+
+    const second = connect(id);
+    expect(await first.done).toBe('superseded');
+    const written = first.lines();
+    expect(written[written.length - 1]).toEqual({ event: 'superseded' });
+
+    await pause(5);
+    expect(first.lines()).toHaveLength(written.length);
+    second.close();
+  });
+
+  it('sends a file again after a broken connection, and not after the leader stores it', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/heartbeat.json`;
+    const bytes = Buffer.from('{"beat":1}\n');
+    writeWorkerFile(stateRoot, 'heartbeat.json', bytes);
+
+    const first = connect(id);
+    await waitUntil(() => fileLinesAt(first, path).length > 0);
+    first.close();
+    expect(await first.done).toBe('input_ended');
+
+    const second = connect(id);
+    await waitUntil(() => fileLinesAt(second, path).length > 0);
+    second.send({ event: 'stored', path, sha256: sha256Of(bytes) });
+    await waitUntil(() => readDelivered(id)[path] !== undefined);
+    second.close();
+    expect(await second.done).toBe('input_ended');
+
+    const third = connect(id);
+    await waitUntil(() => linesOf(third, 'state').length > 0);
+    expect(fileLinesAt(third, path)).toEqual([]);
+  });
+
+  it('sends the outbox entries in order, and writes the reply of the leader for its entry', async () => {
+    const { id, dir } = prepare();
+    const input = { team_name: TEAM };
+    writeFileSync(join(dir, 'outbox', `000000000001-${MESSAGE_ID}.json`), JSON.stringify({
+      seq: 1,
+      id: MESSAGE_ID,
+      op: 'read-config',
+      input,
+      digest: 'digest-1',
+    }));
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'api').length === 1);
+    const api = linesOf(conn, 'api')[0];
+    expect(api).toMatchObject({ seq: 1, id: MESSAGE_ID, op: 'read-config', part: 0, parts: 1 });
+    expect(JSON.parse(bytesOf(api).toString('utf8'))).toEqual(input);
+
+    const answer = { ok: true, operation: 'read-config', data: { name: TEAM } };
+    sendReply(conn, MESSAGE_ID, answer);
+    await waitUntil(() => linesOf(conn, 'replied').some((line) => line.id === MESSAGE_ID));
+    expect(JSON.parse(readFileSync(join(dir, 'replies', `${MESSAGE_ID}.json`), 'utf8'))).toEqual(answer);
+    conn.close();
+  });
+
+  it('confirms a reply for an entry that is gone without writing a reply file', async () => {
+    const { id, dir } = prepare();
+    const conn = connect(id);
+    sendReply(conn, OTHER_MESSAGE_ID, { ok: true, operation: 'read-config', data: {} });
+    await waitUntil(() => linesOf(conn, 'replied').some((line) => line.id === OTHER_MESSAGE_ID));
+    expect(existsSync(join(dir, 'replies', `${OTHER_MESSAGE_ID}.json`))).toBe(false);
+    conn.close();
+  });
+
+  it('types the nudge into the agent session without control characters, cut to 200 characters', async () => {
+    const { id } = prepare();
+    const sent: Array<{ workerId: string; text: string }> = [];
+    const conn = connect(id, {
+      sendKeys: (workerId, text) => {
+        sent.push({ workerId, text });
+      },
+    });
+    conn.send({ event: 'nudge', text: `wake\u0007 up\n${'x'.repeat(300)}` });
+    await waitUntil(() => sent.length === 1);
+    expect(sent[0]).toEqual({ workerId: id, text: `wake up${'x'.repeat(300)}`.slice(0, 200) });
+    conn.close();
+  });
+});
+
+describe('leader files', () => {
+  it('stores a file of this worker under its path and confirms it', async () => {
+    const { id, stateRoot } = prepare();
+    const conn = connect(id);
+    const path = `workers/${WORKER}/inbox.md`;
+    sendFile(conn, path, Buffer.from('hello\n'));
+    await waitUntil(() => storedLines(conn).length === 1);
+    expect(storedLines(conn)[0]).not.toHaveProperty('rejected');
+    expect(readFileSync(join(stateRoot, path), 'utf8')).toBe('hello\n');
+    conn.close();
+  });
+
+  it('refuses a path outside the paths of this worker, and writes nothing for it', async () => {
+    const { id, stateRoot } = prepare();
+    const conn = connect(id);
+    sendFile(conn, 'tasks/../../x', Buffer.from('x'));
+    sendFile(conn, `workers/${OTHER_WORKER}/inbox.md`, Buffer.from('y'));
+    await waitUntil(() => storedLines(conn).length === 2);
+    expect(storedLines(conn).map((line) => line.rejected !== undefined)).toEqual([true, true]);
+    expect(existsSync(join(stateRoot, '..', 'x'))).toBe(false);
+    expect(existsSync(join(stateRoot, 'workers', OTHER_WORKER, 'inbox.md'))).toBe(false);
+    conn.close();
+  });
+
+  it('writes a first-sync file only when the host has none, and does not send it back', async () => {
+    const { id, stateRoot } = prepare();
+    writeWorkerFile(stateRoot, 'heartbeat.json', '{"host":true}\n');
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').length > 0);
+
+    const ready = `workers/${WORKER}/.ready`;
+    sendFile(conn, ready, Buffer.from(''));
+    sendFile(conn, `workers/${WORKER}/heartbeat.json`, Buffer.from('{"leader":true}\n'));
+    await waitUntil(() => storedLines(conn).length === 2);
+
+    expect(storedLines(conn).map((line) => line.rejected !== undefined)).toEqual([false, true]);
+    expect(readFileSync(join(stateRoot, 'workers', WORKER, 'heartbeat.json'), 'utf8')).toBe('{"host":true}\n');
+    expect(readDelivered(id)[ready]).toEqual({ sha256: sha256Of(Buffer.from('')) });
+
+    await pause(10);
+    expect(fileLinesAt(conn, ready)).toEqual([]);
+    conn.close();
+  });
+});
+
+describe('worker files', () => {
+  it('sends the files of the worker, and an output file as out, and records the version that is stored', async () => {
+    const { id, stateRoot } = prepare();
+    const status = writeWorkerFile(stateRoot, 'status.json', '{"state":"working"}\n');
+    const report = join(stateRoot, 'workers', WORKER, 'files', 'out', 'report.txt');
+    mkdirSync(dirname(report), { recursive: true });
+    writeFileSync(report, 'report');
+
+    const conn = connect(id);
+    const statusPath = `workers/${WORKER}/status.json`;
+    const reportPath = `workers/${WORKER}/files/out/report.txt`;
+    await waitUntil(() => fileLinesAt(conn, statusPath).length > 0 && linesOf(conn, 'out').length > 0);
+    expect(linesOf(conn, 'out')[0]).toEqual({ event: 'out', path: reportPath, size: 6, sha256: sha256Of('report') });
+    expect(bytesOf(fileLinesAt(conn, statusPath)[0])).toEqual(readFileSync(status));
+
+    conn.send({ event: 'stored', path: statusPath, sha256: sha256Of('{"state":"working"}\n') });
+    conn.send({ event: 'stored', path: reportPath, sha256: sha256Of('report') });
+    await waitUntil(() => readDelivered(id)[reportPath] !== undefined && readDelivered(id)[statusPath] !== undefined);
+    expect(readDelivered(id)[reportPath]).toEqual({ sha256: sha256Of('report') });
+    conn.close();
+  });
+
+  it('refuses a JSON file over its limit and gives the reason in the state', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/heartbeat.json`;
+    writeWorkerFile(stateRoot, 'heartbeat.json', 'x'.repeat(70 * 1024));
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => typeof line.error === 'string'));
+    expect(fileLinesAt(conn, path)).toEqual([]);
+    expect(readDelivered(id)[path]).toMatchObject({ rejected: expect.stringContaining('larger than') });
+    conn.close();
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a link and gives the reason in the state', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/shutdown-ack.json`;
+    mkdirSync(join(stateRoot, 'workers', WORKER), { recursive: true });
+    symlinkSync(join(root, 'elsewhere.json'), join(stateRoot, path));
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => line.error === `${path}: a link is not sent`));
+    expect(fileLinesAt(conn, path)).toEqual([]);
+    conn.close();
+  });
+
+  it('sends the provider failure as gone once it is removed, and records the removal when it is stored', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/provider-failure.json`;
+    const failure = writeWorkerFile(stateRoot, 'provider-failure.json', '{"code":"quota"}\n');
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, path).length > 0);
+    conn.send({ event: 'stored', path, sha256: sha256Of('{"code":"quota"}\n') });
+    await waitUntil(() => readDelivered(id)[path] !== undefined);
+
+    rmSync(failure);
+    await waitUntil(() => linesOf(conn, 'gone').length > 0);
+    expect(linesOf(conn, 'gone')[0]).toEqual({ event: 'gone', path });
+    conn.send({ event: 'stored', path });
+    await waitUntil(() => readDelivered(id)[path]?.sha256 === null);
+    conn.close();
+  });
+
+  it('refuses provider-state.json over its 16 KiB limit', async () => {
+    const { id, stateRoot } = prepare();
+    writeWorkerFile(stateRoot, 'provider-state.json', 'x'.repeat(20 * 1024));
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => typeof line.error === 'string'));
+    expect(readDelivered(id)[`workers/${WORKER}/provider-state.json`]).toMatchObject({
+      rejected: expect.stringContaining('larger than 16384 bytes'),
+    });
+    conn.close();
+  });
+});
+
+describe('verdicts', () => {
+  const verdictPath = `workers/${WORKER}/verdict.json`;
+  const verdict = '{"verdict":"approve"}\n';
+
+  it('commits a dirty worktree before it sends the verdict', async () => {
+    process.env.GIT_AUTHOR_NAME = 'omc-test';
+    process.env.GIT_AUTHOR_EMAIL = 'omc-test@example.invalid';
+    process.env.GIT_COMMITTER_NAME = 'omc-test';
+    process.env.GIT_COMMITTER_EMAIL = 'omc-test@example.invalid';
+    const { id, stateRoot, worktree } = prepare();
+    const base = initRepo(worktree);
+    writeFileSync(join(worktree, 'a.test.ts'), 'test\n');
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, verdictPath).length > 0);
+    const lines = conn.lines();
+    const committed = lines.findIndex((line) => line.event === 'state' && line.dirty === false && line.head !== base);
+    const sent = lines.findIndex((line) => line.event === 'file' && line.path === verdictPath);
+    expect(committed).toBeGreaterThanOrEqual(0);
+    expect(sent).toBeGreaterThan(committed);
+    expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: worktree, encoding: 'utf8' }).trim()).not.toBe(base);
+    expect(execFileSync('git', ['status', '--porcelain'], { cwd: worktree, encoding: 'utf8' }).trim()).toBe('');
+    conn.close();
+  });
+
+  it('keeps the verdict back when the commit fails, and gives the reason in the state', async () => {
+    const { id, stateRoot, worktree } = prepare();
+    initRepo(worktree);
+    writeFileSync(join(worktree, 'a.test.ts'), 'test\n');
+    writeWorkerFile(stateRoot, 'verdict.json', verdict);
+
+    const conn = connect(id);
+    await waitUntil(() => linesOf(conn, 'state').some((line) => typeof line.error === 'string'));
+    expect(fileLinesAt(conn, verdictPath)).toEqual([]);
+    const entry = readDelivered(id)[verdictPath];
+    expect(entry?.sha256).toBe(sha256Of(verdict));
+    expect(entry?.rejected).toContain('not committed before the verdict');
+    conn.close();
+  });
+});
+
+describe('agent end', () => {
+  it('checks the files again after the agent ends, before it reports the worker drained', async () => {
+    const stamp = 1_700_000_000;
+    const { id, dir, stateRoot } = prepare();
+    const path = `workers/${WORKER}/heartbeat.json`;
+    const file = writeWorkerFile(stateRoot, 'heartbeat.json', 'aaaa');
+    utimesSync(file, stamp, stamp);
+    writeAgentRun(dir, true);
+
+    const conn = connect(id);
+    await waitUntil(() => fileLinesAt(conn, path).length === 1);
+    conn.send({ event: 'stored', path, sha256: sha256Of('aaaa') });
+    await waitUntil(() => readDelivered(id)[path] !== undefined);
+
+    // Same size and time as before: while the agent runs, the file is not read again.
+    writeFileSync(file, 'bbbb');
+    utimesSync(file, stamp, stamp);
+    await pause(10);
+    expect(fileLinesAt(conn, path)).toHaveLength(1);
+
+    writeAgentRun(dir, false);
+    await waitUntil(() => fileLinesAt(conn, path).length === 2);
+    expect(bytesOf(fileLinesAt(conn, path)[1])).toEqual(Buffer.from('bbbb'));
+    const stateAtSend = conn.lines().filter((line) => line.event === 'state').pop();
+    expect(stateAtSend).toMatchObject({ alive: false, drained: false });
+
+    conn.send({ event: 'stored', path, sha256: sha256Of('bbbb') });
+    await waitUntil(() => conn.lines().some((line) => line.event === 'state' && line.alive === false && line.drained === true));
+    conn.close();
+  });
+});

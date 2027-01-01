@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import {
@@ -831,10 +832,29 @@ function writesAsLeader(operation: TeamApiOperation, args: Record<string, unknow
   return (operation === 'send-message' || operation === 'broadcast') && String(args.from_worker || '').trim() === 'leader-fixed';
 }
 
+/** Options only an internal caller sets; the public CLI never passes them. */
+export interface TeamApiInternalOptions {
+  /** Stable id of the message a send-message writes, or of the broadcast whose recipient copies derive theirs from it. */
+  messageId?: string;
+}
+
+/**
+ * The id of one recipient's copy of a broadcast: a version 5 style UUID of the broadcast's id and the recipient, so a replay of the
+ * broadcast reaches the same messages.
+ */
+function broadcastRecipientMessageId(broadcastId: string, recipient: string): string {
+  const bytes = createHash('sha256').update(`${broadcastId}\n${recipient}`).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export async function executeTeamApiOperation(
   operation: TeamApiOperation,
   args: Record<string, unknown>,
   fallbackCwd: string,
+  internal: TeamApiInternalOptions = {},
 ): Promise<TeamApiEnvelope> {
   try {
     validateCommonFields(args);
@@ -1023,6 +1043,7 @@ export async function executeTeamApiOperation(
           toPaneId: target.paneId,
           body,
           triggerMessage,
+          messageId: internal.messageId,
           cwd,
           notify: (_target, resolvedTriggerMessage, context) => notifyMailboxTarget({
             teamName,
@@ -1033,14 +1054,14 @@ export async function executeTeamApiOperation(
             cwd,
           }),
           deps: {
-            sendDirectMessage: async (resolvedTeamName, resolvedFromWorker, resolvedToWorker, resolvedBody, resolvedCwd) => {
+            sendDirectMessage: async (resolvedTeamName, resolvedFromWorker, resolvedToWorker, resolvedBody, resolvedCwd, options) => {
               const saved = await sendDirectMessage(
                 resolvedTeamName,
                 resolvedFromWorker,
                 resolvedToWorker,
                 resolvedBody,
                 resolvedCwd,
-                { kind },
+                { kind, messageId: options?.messageId },
               );
               message = saved;
               await applyQuestionStateAfterSend(resolvedTeamName, resolvedFromWorker, resolvedToWorker, kind, saved, resolvedCwd);
@@ -1111,6 +1132,11 @@ export async function executeTeamApiOperation(
                 resolvedToWorker,
                 resolvedBody,
                 resolvedCwd,
+                {
+                  messageId: internal.messageId === undefined
+                    ? undefined
+                    : broadcastRecipientMessageId(internal.messageId, resolvedToWorker),
+                },
               );
               messages.push(message);
               return message;
