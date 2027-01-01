@@ -562,6 +562,19 @@ function gitToFile(cwd: string, args: string[], output: string, input?: string):
   }
 }
 
+const COMMON_WORDS = new Set((
+  'begin break case catch const continue default do done elif else end endif esac exit false fi finally for if in let loop new nil none null '
+  + 'pass return super switch then this true try undefined var void while yield'
+).split(' '));
+
+/** Whether an equal line elsewhere shows repeated work. Short lines such as `}` or `return 0;` are the same in unrelated work. */
+function isTellingLine(line: string): boolean {
+  if (line.length >= 8) return true;
+  const words = line.match(/[\p{L}\p{N}_$]+/gu) ?? [];
+  const names = words.filter((word) => !/^\d+$/.test(word));
+  return names.length > 0 ? names.some((word) => !COMMON_WORDS.has(word.toLowerCase())) : words.length > 0;
+}
+
 /** Like gitOutput(), for output that can outgrow any fixed buffer: Git writes it to a file first. */
 function gitOutputOfAnySize(cwd: string, ...args: string[]): string {
   const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-diff-')));
@@ -2720,8 +2733,7 @@ export async function startMergeOrchestrator(
       for (const line of patch.split('\n')) {
         if (line.startsWith('diff --git ')) inHunk = false;
         else if (line.startsWith('@@ ')) inHunk = true;
-        // Short lines such as `}` are the same in unrelated work.
-        else if (inHunk && /^[+-]/.test(line) && line.slice(1).trim().length >= 8) changes.add(line[0] + line.slice(1).trim());
+        else if (inHunk && /^[+-]/.test(line) && isTellingLine(line.slice(1).trim())) changes.add(line[0] + line.slice(1).trim());
       }
       return changes;
     };

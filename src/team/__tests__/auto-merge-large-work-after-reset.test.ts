@@ -31,9 +31,12 @@ describe('large work after a reset', () => {
     { old: 0, own: 0, leaderDid: 'removed', then: 'new work', submodule: true },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', noDiff: true },
     { old: 0, own: 0, leaderDid: 'removed', then: 'new work', noDiff: true },
-  ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string; submodule?: boolean; noDiff?: boolean }>;
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'a=1\nb=2\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '- 1\n- 2\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: 'try {\n}\nreturn;\nelse 0\n' },
+  ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string; submodule?: boolean; noDiff?: boolean; short?: string }>;
 
-  it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then, folder $folder, submodule $submodule, -diff $noDiff', async ({ old, own, leaderDid, then, folder, submodule, noDiff }) => {
+  it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then, folder $folder, submodule $submodule, -diff $noDiff, short lines $short', async ({ old, own, leaderDid, then, folder, submodule, noDiff, short }) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -58,7 +61,7 @@ describe('large work after a reset', () => {
       addSubmodule();
       git(cwd, 'commit', '-qm', 'add the submodule');
       saved = git(cwd, 'rev-parse', 'HEAD');
-    } else saved = await fixture.commitFile(worker.name, 'worker.txt', text('removed', old));
+    } else saved = await fixture.commitFile(worker.name, 'worker.txt', short ?? text('removed', old));
     writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
     git(repoRoot, 'add', 'leader.txt');
     git(repoRoot, 'commit', '-qm', 'leader');
@@ -78,20 +81,21 @@ describe('large work after a reset', () => {
       git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'publish worker', worker.branch);
       git(repoRoot, 'reset', '-q', '--hard', leader);
       // Without the removal in the leader's reflog, only the repeated work shows it.
-      if (folder || submodule || noDiff) git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${leaderBranch}`);
+      if (folder || submodule || noDiff || short) git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${leaderBranch}`);
     }
     git(cwd, 'reset', '-q', '--hard', leaderBranch);
     if (then === 'old work again') {
       if (submodule) addSubmodule();
       else git(cwd, 'checkout', '-q', saved, '--', 'worker.txt');
-      if (noDiff) {
+      if (noDiff || short) {
         // A new name and new contents: only a line shows that it is the old work.
         git(cwd, 'mv', 'worker.txt', 'moved.txt');
         appendFileSync(join(cwd, 'moved.txt'), 'one more line of the worker\n');
         git(cwd, 'add', 'moved.txt');
       }
     }
-    writeFileSync(join(cwd, 'own.txt'), text('own', own));
+    // New work can have the same short lines without a name, such as `}`.
+    writeFileSync(join(cwd, 'own.txt'), text('own', own) + (then === 'new work' ? short ?? '' : ''));
     git(cwd, 'add', 'own.txt');
     git(cwd, 'commit', '-qm', 'after the reset');
 

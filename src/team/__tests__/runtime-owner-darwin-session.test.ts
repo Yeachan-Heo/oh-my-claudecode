@@ -485,6 +485,21 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     expect(isAlive(hidden.pid!)).toBe(true);
   });
 
+  it.each(['ssh: /tmp/a b/socket [mux]', 'gpg-agent'])('does not hold cleanup on `%s` with a hidden environment inside the team paths', async (program) => {
+    const root = tempDir('omc-darwin-hidden-agent-');
+    const instanceId = 'darwin-hidden-agent';
+    const { pid, startedAt } = await startOwner(true);
+    const isTitle = program.startsWith('ssh: ');
+    const file = join(root, isTitle ? 'ssh' : program);
+    symlinkSync(process.execPath, file);
+    const agent = await spawnReady(file, ['-e', isTitle ? `process.title = ${JSON.stringify(program)}; ${READY_SLEEP}` : READY_SLEEP], root, unmarkedEnv());
+    native.hiddenEnvironments.add(agent.pid!);
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId))
+      .resolves.toBe('already-dead');
+    expect(isAlive(agent.pid!)).toBe(true);
+  });
+
   it('reports unknown when the working directory of a hidden-environment process cannot be read', async () => {
     const root = tempDir('omc-darwin-fenced-hidden-cwd-');
     const instanceId = 'darwin-fenced-hidden-cwd';

@@ -393,7 +393,20 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
       }
       if (typeof cwd !== 'string') return { status: 'unknown' };
       if (context.teamRoots.some((root) => pathIsWithinRoot(cwd, root))
-        && (!inTerminal || canComeFromHook(entry, listing.entries, native, context))) return { status: 'unknown' };
+        && (!inTerminal || canComeFromHook(entry, listing.entries, native, context))) {
+        // As on Linux, an agent is known by its command line, which stays readable.
+        let command: string[] | null;
+        try {
+          command = readDarwinCommand(entry.pid);
+        } catch {
+          return { status: 'unknown' };
+        }
+        if (command === null) {
+          exited = true;
+          continue;
+        }
+        if (!isAgent(command)) return { status: 'unknown' };
+      }
       settled.add(entry.pid);
     }
     if (members.length > 0) return { status: 'alive', members };
