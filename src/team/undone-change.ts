@@ -563,6 +563,14 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
   let renames: Map<string, Set<string>> | undefined;
   let leaderRenames: Array<Map<string, Set<string>>> | undefined;
   const isFile = (entry: Side | undefined): entry is Side => entry !== undefined && entry.mode.startsWith('100');
+  const keptEntry = (file: string, name: string): Side | undefined => {
+    const entry = entryAt(repoRoot, tip, name);
+    return isFile(entry) && !hasPath(repoRoot, leaderSha, name)
+      && linesSince(repoRoot, commit, file, new Map(), tip, name) !== undefined ? entry : undefined;
+  };
+  const isEmptyFile = (entry: Side): boolean => (
+    entry.mode.startsWith('100') && git(repoRoot, 'cat-file', '-s', entry.sha).toString('utf-8').trim() === '0'
+  );
   const renamedByLeader = (path: string): Array<{ name: string; entry: Side }> => {
     leaderRenames ??= git(repoRoot, 'merge-base', '--all', commit, leaderSha).toString('utf-8').split('\n').filter(Boolean)
       .map((base) => renamesSince(repoRoot, base, leaderSha));
@@ -593,14 +601,14 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     if (from.mode === NO_FILE && isFile(to) && !hasPath(repoRoot, leaderSha, path) && hunksOf(repoRoot, `${commit}^`, commit, path).length === 0) {
       // An empty file has no lines to compare. Whatever the worker wrote into it, it still has the dropped file.
       renames ??= renamesSince(repoRoot, commit, tip, touched);
-      return [path, ...(renames.get(path) ?? [])].some((name) => isFile(entryAt(repoRoot, tip, name)) && !hasPath(repoRoot, leaderSha, name)
-        && linesSince(repoRoot, commit, path, new Map(), tip, name) !== undefined);
+      return [path, ...(renames.get(path) ?? [])].some((name) => keptEntry(path, name) !== undefined);
     }
     const own = edited.get(path);
     // A worker that put a link or a submodule in place of the file has nothing of its content left, as if it had deleted the file.
     if (own && own.to.mode !== NO_FILE && (own.from.mode === NO_FILE || own.to.mode.slice(0, 3) === own.from.mode.slice(0, 3))) {
       const undone = undoneIn(path);
-      if (undone.length > 0 && (editsSymlink(own.to, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone, undefined, { commit, path, name: path }))) return true;
+      if (undone.length > 0 && (editsSymlink(own.to, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone, undefined, { commit, path, name: path })
+        || (own.from.mode === NO_FILE && isEmptyFile(own.to) && keptEntry(path, path) !== undefined))) return true;
     }
     // The worker can have the file under another name or as a copy, whatever is at the path now.
     renames ??= renamesSince(repoRoot, commit, tip, touched);
@@ -613,7 +621,8 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
       const target = edited.get(name)!.to;
       if (leader && target.mode === leader.mode && target.sha === leader.sha) return false;
       return editsSymlink(target, to) || editsHunksOf(repoRoot, leaderSha, tip, path, undone, leader
-        ? entryHunksOf(repoRoot, leader, target) : hunksOf(repoRoot, leaderSha, tip, name), { commit, path, name });
+        ? entryHunksOf(repoRoot, leader, target) : hunksOf(repoRoot, leaderSha, tip, name), { commit, path, name })
+        || (isEmptyFile(target) && keptEntry(path, name) !== undefined);
     });
   });
 }

@@ -109,8 +109,8 @@ const COMMENT = /\s*(?:\/\/|\/\*).*$|(?:^|\s+)#.*$/;
 const METHOD = /^(?:\p{L}+\s+)*[\p{L}_$#][\p{L}\p{N}_$]*\s*\([^()]*\)[^()=|&?]*\{/u;
 /** The head of a control-flow statement, such as `if (ready) {`, which has the shape of a method but is not a declaration. */
 const CONTROL = /^(?:else\s+)?(?:if|for|while|switch|catch|foreach|with)\s*\(|^for\s+await\s*\(/u;
-/** A name with its opening bracket. In a text a space is between them, so that counts only for the first word. */
-const CALLED = /(?:^([\p{L}_$][\p{L}\p{N}_$.]*)\s+|([\p{L}_$][\p{L}\p{N}_$]*)(?:\?\.|!)?(?:<[^()]*>)?)\(/gu;
+/** A name with its opening bracket, or its tagged template. In a text a space is between them, so that counts only for the first word. */
+const CALLED = /(?:^([\p{L}_$][\p{L}\p{N}_$.]*)\s+\(|([\p{L}_$][\p{L}\p{N}_$]*)(?:\?\.|!)?(?:<[^()]*>)?(?:\(|`))/gu;
 
 /**
  * Whether a line calls something, in whatever form: `await enableFast();`, `ready && enableFast(); // now`, or `return enableFast(` of a call

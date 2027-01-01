@@ -850,7 +850,7 @@ export async function startMergeOrchestrator(
     try {
       // A tip that was merged before has nothing new, also when the leader now has it only as a copy.
       if (Array.from(mergedTips).some((tip) => isAncestor(tips.workerSha, tip))) return;
-      staleBaseSha = formerLeaderCommit(tips) ?? droppedLeaderCommit(tips);
+      staleBaseSha = formerLeaderCommit(tips) ?? droppedLeaderCommitsOf(tips)[0];
       if (!staleBaseSha && (!baseSha || isAncestor(baseSha, tips.leaderSha))) return;
     } catch {
       // Git could not tell; the message is owed until a later check can.
@@ -928,8 +928,8 @@ export async function startMergeOrchestrator(
           if (changed) persistState();
         }
         // The worker's base can be one that both still have. Without this record it would count again once the reflog has expired.
-        const dropped = droppedLeaderCommit(tips);
-        const recorded = recordCarriedCommits(entry, Array.from(new Set([...(dropped ? [dropped] : []), ...carriedDroppedLeaderCommits(entry.workerBranch, tips)])));
+        const dropped = droppedLeaderCommitsOf(tips);
+        const recorded = recordCarriedCommits(entry, Array.from(new Set([...dropped, ...carriedDroppedLeaderCommits(entry.workerBranch, tips)])));
         await reportUnknownBase(entry, tips);
         if (!recorded) entry.noticeOwed = true; // the message does not settle the evidence
       }
@@ -1076,11 +1076,11 @@ export async function startMergeOrchestrator(
     return former.size > 1 ? shas('merge-base', '--independent', ...former) : Array.from(former);
   }
 
-  /** A dropped leader commit whose changes the worker would bring back, judged from file contents. */
-  function droppedLeaderCommit(tips: WorkerTips): string | undefined {
+  /** The dropped leader commits whose changes the worker would bring back, judged from file contents. */
+  function droppedLeaderCommitsOf(tips: WorkerTips): string[] {
     const { workerSha, leaderSha } = tips;
     const { repoRoot } = config;
-    return formerLeaderTips(tips).find((tip) => {
+    return formerLeaderTips(tips).filter((tip) => {
       const bases = mergeBases(tip, leaderSha);
       if (bases.length === 0) return true;
       const missing = gitOutput(repoRoot, 'rev-list', '--parents', tip, `^${leaderSha}`).split('\n').filter(Boolean)
@@ -1260,7 +1260,7 @@ export async function startMergeOrchestrator(
   /**
    * Commits the leader dropped whose change the worker has under any commit id, whole or edited, and still adds to the merge base.
    * Merging it again would bring back work the leader removed. With `underNewIds`, commits that the worker still contains
-   * are left out: droppedLeaderCommit() judges those by what the worker's files have of them.
+   * are left out: droppedLeaderCommitsOf() judges those by what the worker's files have of them.
    */
   function carriedDroppedLeaderCommits(workerBranch: string, tips: WorkerTips, underNewIds = false): string[] {
     const { workerSha, leaderSha } = tips;
@@ -1536,7 +1536,7 @@ export async function startMergeOrchestrator(
       if (!baseSha) continue;
       if (isAncestor(baseSha, workerSha) && isAncestor(baseSha, leaderSha)) {
         // The worker may have picked up a later leader commit that the leader dropped since.
-        if (droppedLeaderCommit(tips)) {
+        if (droppedLeaderCommitsOf(tips).length > 0) {
           // A withdrawn worker's commits are recorded, so the hold outlasts the leader's reflog.
           if (!formerLeaderCommit(tips) && carriesDroppedLeaderWork(entry.workerBranch, tips)) return 'withdrawn';
           continue;
