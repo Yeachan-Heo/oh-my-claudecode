@@ -1717,9 +1717,18 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     const file = `workers/${WORKER}/files/in/a.txt`;
     const ready = `workers/${WORKER}/.ready`;
     const task = 'tasks/task-1.json';
+    // A whole task record: the lease renewal of each connection reads every task, and a record it refuses drops the connection.
+    const taskOwnedBy = (owner: string): string => JSON.stringify({
+      id: '1',
+      subject: 'bridge task',
+      description: 'a task that moves to another worker',
+      status: 'in_progress',
+      owner,
+      created_at: new Date(START).toISOString(),
+    });
     leaderFile(file, 'a');
     leaderFile(ready, '');
-    leaderFile(task, JSON.stringify({ id: '1', owner: WORKER, status: 'in_progress' }));
+    leaderFile(task, taskOwnedBy(WORKER));
     connections(
       { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
       { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })], echoStored: true },
@@ -1729,10 +1738,11 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, onFirstSync: () => { firstSyncs += 1; } });
     await until(() => firstSyncs === 1);
+    expect(JSON.parse(sentFileText(task))).toMatchObject({ id: '1', owner: WORKER });
     const root = teamStateRoot(base, TEAM);
     rmSync(join(root, file));
     rmSync(join(root, ready));
-    leaderFile(task, JSON.stringify({ id: '1', owner: 'worker-2', status: 'in_progress' }));
+    leaderFile(task, taskOwnedBy('worker-2'));
     await scanUntil(fire, active, () => goneLines().length === 1);
     // The leader sends a nudge only once no file waits for its answer, so the nudge shows that the stored answer to the gone line is handled.
     writeWaitingMessages([MESSAGE_ID]);

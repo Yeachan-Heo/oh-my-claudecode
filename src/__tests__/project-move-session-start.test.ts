@@ -29,6 +29,8 @@ afterEach(() => {
 });
 
 // Runs session-start as its own process, the way Claude Code runs it. The switch is set per run: undefined removes it.
+// Detached children of a start (the update check of a folder outside git, for one) write into the test folder for seconds after the
+// start returns, and the cleanup would race them. OMC_HOOK_BACKGROUND_CHILD keeps the start from starting any of them.
 function sessionStart(cwd: string, switchValue: string | undefined): string {
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
@@ -36,6 +38,7 @@ function sessionStart(cwd: string, switchValue: string | undefined): string {
     CLAUDE_CONFIG_DIR: claudeDir,
     OMC_HOME: join(base, 'omc-home'),
     OMC_NOTIFY: '0',
+    OMC_HOOK_BACKGROUND_CHILD: '1',
   };
   for (const key of ['OMC_PROJECT_MOVE', 'OMC_STATE_DIR', 'CLAUDE_PROJECT_DIR', 'CLAUDE_CODE_ENTRYPOINT', 'OMC_TEAM_WORKER', 'OMC_WORKER_LEAN_START']) {
     delete env[key];

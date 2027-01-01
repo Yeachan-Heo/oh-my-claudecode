@@ -259,8 +259,6 @@ export function createJournal(options: {
   dir?: string;
   clock?: () => number;
   log: (line: string) => void;
-  /** Called after the waiting rows are written, so that a fault the write ends can be told to the owner. */
-  onWrote?: () => void;
 }): RunJournal {
   const file = ruleRunsFile(options.dir);
   const clock = options.clock ?? Date.now;
@@ -279,17 +277,7 @@ export function createJournal(options: {
       return 'waiting';
     }
     pending = [];
-    notifyWrote();
     return 'wrote';
-  }
-
-  /** A failing callback is logged: a write that succeeded is not reported as failed. */
-  function notifyWrote(): void {
-    try {
-      options.onWrote?.();
-    } catch (error) {
-      options.log(`[event-rules] ${file}: ${messageOf(error)}`);
-    }
   }
 
   function flush(): boolean {

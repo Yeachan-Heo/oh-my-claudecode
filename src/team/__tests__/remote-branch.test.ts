@@ -48,6 +48,12 @@ function git(cwd: string, ...args: string[]): string {
   }).trim();
 }
 
+/** Turns off the background housekeeping git starts after a commit, fetch or merge, which could write into the repository after the test. */
+function quietRepo(repo: string): void {
+  git(repo, 'config', 'gc.auto', '0');
+  git(repo, 'config', 'maintenance.auto', 'false');
+}
+
 function commitFile(repo: string, name: string, text: string, message: string): string {
   writeFileSync(join(repo, name), text);
   git(repo, 'add', '--', name);
@@ -109,13 +115,16 @@ beforeEach(() => {
   origin = join(root, 'origin');
   mkdirSync(origin);
   git(origin, 'init', '-q', '-b', 'main');
+  quietRepo(origin);
   base = commitFile(origin, 'base.txt', 'base\n', 'base');
   leader = join(root, 'leader');
   git(root, 'clone', '-q', origin, leader);
+  quietRepo(leader);
   worktree = join(root, 'worktree');
   git(leader, 'worktree', 'add', '-q', '-b', BRANCH, worktree, base);
   hostRepo = join(root, 'host');
   git(root, 'clone', '-q', origin, hostRepo);
+  quietRepo(hostRepo);
   git(hostRepo, 'checkout', '-q', '-b', `omc-remote/${WORKER_ID}`);
 
   transferMock.mockReset();

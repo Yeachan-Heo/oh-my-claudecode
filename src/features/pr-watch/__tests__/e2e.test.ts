@@ -43,6 +43,19 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Resolves once the process is gone: SIGTERM returns before the daemon has exited. */
+async function waitForExit(pid: number): Promise<void> {
+  for (let i = 0; i < 200; i += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    await sleep(25);
+  }
+  throw new Error(`pr-watch daemon ${pid} is still running after SIGTERM`);
+}
+
 describe('pr-watch end to end', () => {
   let work: string;
   let home: string;
@@ -86,7 +99,10 @@ describe('pr-watch end to end', () => {
     }
     expect(JSON.stringify(pending)).toContain('ci_failure');
     expect(prWatchDaemonStatus(prWatchRoot()).running).toBe(true);
-    expect(stopPrWatchDaemon(prWatchRoot()).success).toBe(true);
+    const stopped = stopPrWatchDaemon(prWatchRoot());
+    expect(stopped.success).toBe(true);
+    if (stopped.pid === undefined) throw new Error(`no daemon pid to wait for: ${stopped.message}`);
+    await waitForExit(stopped.pid);
   }, 60_000);
 
   it('two processes claiming the same pending events deliver them once', async () => {
@@ -121,6 +137,8 @@ describe('pr-watch end to end', () => {
     };
     const before = readRecord(GITHUB_12, prWatchRoot())?.pending.length ?? 0;
     expect(before).toBeGreaterThan(0);
+    // The daemon is gone, so a lock it was killed while holding is not live; remove it before taking the lock here.
+    rmSync(lock, { force: true });
     writeFileSync(lock, '', { flag: 'wx' });
     let counts: number[] = [];
     try {

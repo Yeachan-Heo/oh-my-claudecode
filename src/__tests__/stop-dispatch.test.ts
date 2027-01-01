@@ -287,7 +287,7 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     // The real hooks, imported by stubs as in the test above.
     writeStub('budget-guard', `await import(${JSON.stringify(pathToFileURL(BUDGET_GUARD).href)});\n`);
     writeStub('persistent-mode', `await import(${JSON.stringify(pathToFileURL(PERSISTENT_MODE).href)});\n`);
-    const env = { ...dispatcherEnv(true), OMC_BUDGET_ENFORCE: 'active', OMC_RUN_BUDGET_TOKENS: '100' };
+    const env: NodeJS.ProcessEnv = { ...dispatcherEnv(true), OMC_BUDGET_ENFORCE: 'active', OMC_RUN_BUDGET_TOKENS: '100' };
     delete env.OMC_TEAM_WORKER;
     delete env.OMC_TEAM_MAIL_REMINDERS;
 

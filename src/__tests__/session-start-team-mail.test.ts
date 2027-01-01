@@ -238,8 +238,10 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
       writeTeam(project, { name, leaderSession: OTHER_SESSION, tasks: [finishedTask('1', ago(2 * HOUR))] });
     }
 
-    const context = runHook(hook, project, hookEnv({ OMC_SESSION_START_CONTEXT_BUDGET: '400' }), 'startup');
-    expect(context).toContain('[TEAM MAIL] Team work is waiting in: alpha, beta, gamma.');
+    const env = hookEnv({ OMC_SESSION_START_CONTEXT_BUDGET: '400' });
+    const prefix = omcPrefix(env);
+    const context = runHook(hook, project, env, 'startup');
+    expect(context).toContain(`[TEAM MAIL] Team work is waiting in: alpha, beta, gamma. Run ${prefix} team status alpha.`);
     expect(context).not.toContain('read it:');
     expect(existsSync(join(project, '.omc', 'state', 'team', 'alpha', 'start-notice.json'))).toBe(false);
   });

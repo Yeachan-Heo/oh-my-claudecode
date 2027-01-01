@@ -574,7 +574,7 @@ describe('team cli', () => {
     const teamName = 'mixed-preserved-team';
     const stateRoot = await writeTeamWithWorkers(teamName, [
       { name: 'worker-1', index: 1, role: 'executor', operational_state: 'starting' },
-      { name: 'worker-2', index: 2, role: 'executor', pane_id: '%4', operational_state: 'working' },
+      { name: 'worker-2', index: 2, role: 'executor', pane_id: '%4', operational_state: 'active' },
     ]);
     mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'preserved', reason: 'provider_cleanup_unverified', workers: ['worker-1', 'worker-2'] });
 
@@ -611,7 +611,7 @@ describe('team cli', () => {
     const workerId = remoteWorkerId(teamName, 'worker-2', INSTANCE_ID);
     const stateRoot = await writeTeamWithWorkers(teamName, [
       { name: 'worker-1', index: 1, role: 'executor', operational_state: 'starting' },
-      { name: 'worker-2', index: 2, role: 'executor', pane_id: '%4', operational_state: 'working', remote: { host: 'build', workspace: '/srv/app', worker_id: workerId } },
+      { name: 'worker-2', index: 2, role: 'executor', pane_id: '%4', operational_state: 'active', remote: { host: 'build', workspace: '/srv/app', worker_id: workerId } },
     ]);
     mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'preserved', reason: 'provider_cleanup_unverified', workers: ['worker-1'] });
 
@@ -632,7 +632,7 @@ describe('team cli', () => {
     const teamName = 'remote-only-team';
     const workerId = remoteWorkerId(teamName, 'worker-1', INSTANCE_ID);
     await writeTeamWithWorkers(teamName, [
-      { name: 'worker-1', index: 1, role: 'executor', pane_id: '%3', operational_state: 'working', remote: { host: 'build', workspace: '/srv/app', worker_id: workerId } },
+      { name: 'worker-1', index: 1, role: 'executor', pane_id: '%3', operational_state: 'active', remote: { host: 'build', workspace: '/srv/app', worker_id: workerId } },
     ]);
     mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'preserved', reason: 'worker_panes_alive', workers: ['worker-1'] });
 
@@ -656,7 +656,7 @@ describe('team cli', () => {
     expect(typed).toHaveLength(33);
     expect(slug).toHaveLength(30);
     await writeTeamWithWorkers(slug, [
-      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'active' },
     ]);
     vi.stubEnv('OMC_RUNTIME_V2', '1');
 
@@ -690,7 +690,7 @@ describe('team cli', () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     process.exitCode = 0;
     await writeTeamWithWorkers('gamma-team', [
-      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'active' },
     ]);
     mocks.scaleDown.mockResolvedValue({
       ok: true,
@@ -723,7 +723,7 @@ describe('team cli', () => {
     const stored = 'abcdefghij'.repeat(3);
     expect(typed).toHaveLength(33);
     await writeTeamWithWorkers(stored, [
-      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'active' },
     ]);
     mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'cleaned' });
 
@@ -748,7 +748,7 @@ describe('team cli', () => {
     const stored = 'abcdefghij'.repeat(3);
     expect(typed).toHaveLength(33);
     await writeTeamWithWorkers(stored, [
-      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'active' },
     ]);
     mocks.scaleDown.mockResolvedValue({
       ok: true,
@@ -792,7 +792,7 @@ describe('team cli', () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     process.exitCode = 0;
     await writeTeamWithWorkers('delta-team', [
-      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'active' },
     ]);
 
     await teamCommand(['show', 'Delta-Team']);
@@ -810,7 +810,7 @@ describe('team cli', () => {
     const typed = `${'ABCDEFGHIJ'.repeat(3)}123`;
     const stored = 'abcdefghij'.repeat(3);
     await writeTeamWithWorkers(stored, [
-      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'active' },
     ]);
 
     await teamCommand(['show', typed]);

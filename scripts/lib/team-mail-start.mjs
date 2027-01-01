@@ -196,7 +196,7 @@ function fullText(shown, prefix, now) {
  */
 function shortText(shown, prefix) {
   const names = shown.map((item) => item.team);
-  for (const ending of [` Run ${prefix} team status ${names[0]}.`, '.']) {
+  for (const ending of [`. Run ${prefix} team status ${names[0]}.`, '.']) {
     for (let kept = names.length; kept >= 1; kept -= 1) {
       const more = names.length - kept;
       const text = `[TEAM MAIL] Team work is waiting in: ${names.slice(0, kept).join(', ')}${more > 0 ? `, and ${more} more` : ''}${ending}`;

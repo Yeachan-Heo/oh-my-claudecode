@@ -1509,7 +1509,7 @@ describe('event rule runs', () => {
     ]);
   });
 
-  it('a copying row that is declined ends no write fault, so the next refused write notices again', async () => {
+  it('a copying row that is declined ends no write fault, so the next refused write is not announced again', async () => {
     enable(readRule('review'), T - 60 * MIN);
     const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: fakeClaude().run });
     const heldRow = (run: string): object => ({
