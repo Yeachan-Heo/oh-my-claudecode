@@ -100,7 +100,7 @@ const assignedIn = (line: string): string => line.replace(/^(?:(?:const|let|var)
 /** A line that gives something a name or imports one. Another line of the same form then names another thing. */
 const isNaming = (line: string): boolean => (
   definedIn(line) !== undefined
-  || /^(?:import\b|(?:\p{L}+\s+)*(?:function|class|def|func|fn|interface|type|enum|namespace|module|struct|trait)\b)/u.test(line)
+  || /^(?:import\b(?!\s*[(.])|(?:\p{L}+\s+)*(?:function|class|def|func|fn|interface|type|enum|namespace|module|struct|trait)\b)/u.test(line)
 );
 
 /** A comment at the end of a line, or one that is the whole line. */
@@ -112,7 +112,12 @@ const CONTROL = /^(?:else\s+)?(?:if|for|while|switch|catch|foreach|with)\s*\(|^f
 /** A name with its opening bracket. In a text a space is between them, so that counts only for the first word. */
 const CALLED = /(?:^([\p{L}_$][\p{L}\p{N}_$.]*)\s+|([\p{L}_$][\p{L}\p{N}_$]*)(?:\?\.|!)?(?:<[^()]*>)?)\(/gu;
 /** A name right before a backtick, except one that ends a text of several lines, such as `end` and a semicolon. */
-const TAGGED = /([\p{L}_$][\p{L}\p{N}_$]*)(?:<[^()]*>)?`(?![;,)\]}]+\s*$)/gu;
+const TAGGED = /([\p{L}_$][\p{L}\p{N}_$]*)(?:\[(?:[^[\]]|\[[^[\]]*\])*\])*(?:<[^()]*>)?`(?![;,)\]}]+\s*$)/gu;
+
+/** A call through an element, such as `handlers["slow"]();`. A Markdown link has no name right before its brackets. */
+const ELEMENT_CALL = /[\p{L}\p{N}_$)](?:(?:\?\.|!)?\[(?:[^[\]]|\[[^[\]]*\])*\])+(?:\?\.|!)?(?:<[^()]*>)?\(/u;
+/** A call of an expression, such as `(slow ?? fast)();`, an import as a call, or `new Slow;`. */
+const OTHER_CALL = /^(?:(?:await|return|void|yield|new)\s+|[!;])*\(.*\)(?:\?\.|!)?\(|\bimport\(|^(?:(?:await|return|void|throw)\s+)*new\s+[\p{L}_$][\p{L}\p{N}_$.]*\s*;/u;
 
 /** Whether a line calls a function with a template. Behind an odd number of backticks, the next one ends a text, such as in a Markdown line. */
 const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TAGGED))
@@ -125,7 +130,7 @@ const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TA
 const hasCall = (line: string): boolean => {
   const code = assignedIn(line.replace(COMMENT, ''));
   if (isNaming(code) || (METHOD.test(code) && !CONTROL.test(code))) return false;
-  return hasTaggedTemplate(code) || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!));
+  return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!));
 };
 
 /** A line with its words left out: lines such as `<Fast />` and `<Slow />` have the same form. */
@@ -420,15 +425,17 @@ function discardedTips(repoRoot: string, tip: string, commit: string): string[] 
   return undefined;
 }
 
-/**
- * The new lines of these hunks that are followed lines, each with its first text. A setting that now sets another name is a different line.
- */
+/** Whether a followed line is still the one with this first text. A setting that now sets another name is a different line. */
+export const isStillLine = (line: string, first: string): boolean => (
+  line === first || (line !== '' && (isEntry(first) || settingOf(first) === undefined || settingOf(line) === settingOf(first)))
+);
+
+/** The new lines of these hunks that are followed lines, each with its first text. */
 export function followedLinesIn(hunks: Place[], places: Lines): Array<{ line: string; first: string }> {
   return hunks.flatMap((hunk) => linesWith(hunk, '+').flatMap((line, i) => {
     const first = places.get(hunk.to + i);
     if (first === undefined) return [];
-    const isSame = line === first || (line !== '' && (isEntry(first) || settingOf(first) === undefined || settingOf(line) === settingOf(first)));
-    return isSame ? [{ line, first }] : [];
+    return isStillLine(line, first) ? [{ line, first }] : [];
   }));
 }
 

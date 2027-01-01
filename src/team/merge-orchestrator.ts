@@ -87,8 +87,9 @@ import {
   unpinMergedTip,
 } from './merge-tip-refs.js';
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
+import { copiesLinesOf } from './copied-lines.js';
 import {
-  addsLinesOf, addsOnlyLinesOf, copiesLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
+  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
 } from './undone-change.js';
 
 // ---------------------------------------------------------------------------

@@ -6,6 +6,7 @@ import { commit, config, fixture, git, leaderFiles, poll, start, useDroppedCommi
 
 const far = Array.from({ length: 24 }, (_, i) => `const value${i} = ${i};`);
 const text = (...lines: string[]): string => `${lines.join('\n')}\n`;
+/** The content of each file, or null to delete it. */
 type Files = Record<string, string | null>;
 
 describe('dropped leader lines that the worker changed in several steps', () => {
@@ -22,7 +23,7 @@ describe('dropped leader lines that the worker changed in several steps', () => 
         if (content === null) unlinkSync(join(cwd, path));
         else writeFileSync(join(cwd, path), content);
       }
-      git(cwd, 'add', '-A');
+      git(cwd, 'add', '-A', '.');
       git(cwd, 'commit', '-q', '--allow-empty', '-m', 'Change files');
     };
     commit(config.repoRoot, 'x.ts', before);
@@ -55,7 +56,6 @@ describe('dropped leader lines that the worker changed in several steps', () => 
   const list = (...entries: string[]): string => text('const modes = [', ...entries, '];');
   const yaml = (...blank: string[]): string => text('text: |', '  first', ...blank, '  second');
   const own = (line: string): string => text('export function own(items: number[]) {', `  ${line}`, '}');
-  const inFinal = (line: string): string => text('export function final(items: number[]) {', `  ${line}`, '}');
 
   it.each([
     ['edited a line and then copied it to another file', {
@@ -66,11 +66,6 @@ describe('dropped leader lines that the worker changed in several steps', () => 
       before: plain, dropped: block('const leaderSecond = items[1];'), kept: plain,
       edits: [{ 'x.ts': block('const leaderSecond = items[2];') }, { 'x.ts': block('const leaderSecond = items[3];') },
         { 'own.ts': own('const leaderSecond = items[3];') }, { 'own.ts': own('const leaderSecond = items[4];') }],
-    }],
-    ['copied an edited line again and deleted the copy that had it', {
-      before: plain, dropped: block('const leaderSecond = items[1];'), kept: plain,
-      edits: [{ 'own.ts': own('const leaderSecond = items[1];') }, { 'own.ts': own('const leaderSecond = items[2];') }],
-      later: [{ 'final.ts': inFinal('const leaderSecond = items[2];'), 'own.ts': null }],
     }],
     ['moved a separator to another place and then changed it', {
       before: text('first', ...far, 'last'), dropped: text('first', '===', ...far, 'last'), kept: text('first', ...far, '---', 'last'),
@@ -161,5 +156,68 @@ describe('dropped leader lines that the worker changed in several steps', () => 
     await poll(handle);
     expect(leaderFiles().includes(name)).toBe(!keeps);
     expect((await handle.drainAndStop()).unmerged).toHaveLength(keeps ? 1 : 0);
+  });
+
+  const second = (index: number): string => `const leaderSecond = items[${index}];`;
+  const late = (name: string, line: string): string => text(`export const ${name} = (items: number[]) => {`, ...far, `  ${line}`, '};');
+  const copiedFirst = { before: plain, dropped: block(second(1)), kept: plain };
+
+  it.each([
+    ['edited a copy, took the removal and then moved the edited line to a third file', {
+      ...copiedFirst, edits: [{ 'own.ts': own(second(1)) }, { 'own.ts': own(second(2)) }],
+      later: [{ 'final.ts': late('final', second(2)) }, { 'own.ts': null }],
+    }],
+    ['moved the line of its edited copy to another file in one commit', {
+      ...copiedFirst, edits: [{ 'own.ts': own(second(1)) }, { 'own.ts': own(second(2)) }],
+      later: [{ 'final.ts': late('final', second(2)), 'own.ts': null }],
+    }],
+    ['copied a line on after the removal and edited only the last copy', {
+      ...copiedFirst, edits: [{ 'own.ts': own(second(1)) }],
+      later: [{ 'final.ts': late('final', second(1)) }, { 'own.ts': null }, { 'final.ts': late('final', second(2)) }],
+    }],
+    ['edited a line in each of three copies', {
+      ...copiedFirst, edits: [{ 'own.ts': own(second(1)) }, { 'own.ts': own(second(2)) }],
+      later: [{ 'next.ts': late('next', second(2)) }, { 'own.ts': null }, { 'next.ts': late('next', second(3)) },
+        { 'final.ts': text('// final', late('final', second(3))) }, { 'next.ts': null }, { 'final.ts': text('// final', late('final', second(4))) }],
+    }],
+  ] as Array<[string, Parameters<typeof run>[0]]>)('holds a worker that %s', async (_name, steps) => {
+    expect(await run(steps)).toBe('held');
+  });
+
+  it.each([
+    ['deleted its edited copy and then wrote the same line elsewhere', {
+      ...copiedFirst, edits: [{ 'own.ts': own(second(1)) }, { 'own.ts': own(second(2)) }],
+      later: [{ 'own.ts': null }, { 'final.ts': late('final', second(2)) }],
+    }],
+    ['changed its copy into a line that the leader has and then wrote that line elsewhere', {
+      before: text('first();', second(0), 'last();'), dropped: text('first();', second(0), second(1), 'last();'), kept: text('first();', second(0), 'last();'),
+      edits: [{ 'own.ts': own(second(1)) }, { 'own.ts': own(second(0)) }],
+      later: [{ 'final.ts': late('final', second(0)) }, { 'own.ts': null }],
+    }],
+    ['made its copied setting the value of another one and then wrote that elsewhere', {
+      before: plain, dropped: text('first();', 'leaderMode: fast', 'last();'), kept: plain,
+      edits: [{ 'own.yaml': text('own:', '  leaderMode: fast') }, { 'own.yaml': text('own:', '  workerKey: leaderMode') }],
+      later: [{ 'final.yaml': text('final:', ...far, '  workerKey: leaderMode') }, { 'own.yaml': null }],
+    }],
+  ] as Array<[string, Parameters<typeof run>[0]]>)('releases a worker that %s', async (_name, steps) => {
+    expect(await run(steps)).toBe('merged');
+  });
+
+  it.each([
+    ['handlers["slow"]();', 'held'],
+    ['this.handlers[names[0]]?.();', 'held'],
+    ['(slow ?? fallback)();', 'held'],
+    ['await (0, modes.slow)();', 'held'],
+    ['handlers["slow"]`now`;', 'held'],
+    ['await import("./slow.js");', 'held'],
+    ['new Slow;', 'held'],
+    ['See [slow](docs/slow.md).', 'merged'],
+    ['Set `modes[0]` to slow.', 'merged'],
+    ['import slow from "./slow.js";', 'merged'],
+  ])('with `%s` in place of a dropped call, a worker is %s', async (line, result) => {
+    const edited = text('first();', line, 'last();');
+    expect(await run({
+      before: plain, dropped: text('first();', 'enableFast();', 'last();'), kept: edited, edits: [{ 'x.ts': edited }],
+    })).toBe(result);
   });
 });
