@@ -72,6 +72,10 @@ describe('dropped leader lines that the worker changed in several steps', () => 
       before: text('first', ...far, 'last'), dropped: text('first', '===', ...far, 'last'), kept: text('first', ...far, '---', 'last'),
       edits: [{ 'x.ts': text('first', ...far, '===', 'last') }, { 'x.ts': text('first', ...far, '---', 'last') }],
     }],
+    ['moved a separator, had other signs in its old place for a while, and then changed it', {
+      before: text('first', ...far, 'last'), dropped: text('first', '===', ...far, 'last'), kept: text('first', ...far, '---', 'last'),
+      edits: [{ 'x.ts': text('first', '~~', 'own text', ...far, '===', 'last') }, { 'x.ts': text('first', ...far, '---', 'last') }],
+    }],
     ['changed the spaces of a line of only spaces and then the next line', {
       before: yaml(), dropped: yaml('  '), kept: text('text: |', '  first', '    ', '  edited'),
       edits: [{ 'x.ts': yaml('    ') }, { 'x.ts': text('text: |', '  first', '    ', '  edited') }],
@@ -255,6 +259,18 @@ describe('dropped leader lines that the worker changed in several steps', () => 
   ])('when the leader drops `%s` and the worker has `%s` in its place, the worker is %s', async (line, other, result) => {
     const edited = text('first();', other, 'last();');
     expect(await run({ before: plain, dropped: text('first();', line, 'last();'), kept: edited, edits: [{ 'x.ts': edited }] })).toBe(result);
+  });
+
+  it.each([
+    [';;', ';;;', 'held'],
+    ['--', '~~', 'held'],
+    ['}', '}}', 'held'],
+    ['}', '});', 'merged'],
+  ])('when the leader drops `%s` and the worker has `%s` there and changed the next line too, the worker is %s', async (line, other, result) => {
+    const edited = text('first:', other, 'next: changed', 'last:');
+    expect(await run({
+      before: text('first:', 'next: one', 'last:'), dropped: text('first:', line, 'next: one', 'last:'), kept: edited, edits: [{ 'x.ts': edited }],
+    })).toBe(result);
   });
 
   it.each([

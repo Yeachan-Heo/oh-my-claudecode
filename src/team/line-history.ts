@@ -152,6 +152,8 @@ interface NewLines {
   markers: Map<string, number[]>;
   forms: Map<string, number[]>;
   calls: number[];
+  /** Lines without words, by their signs. */
+  signs: Map<string, number[]>;
 }
 
 interface HunkIndex {
@@ -163,7 +165,12 @@ interface HunkIndex {
   fresh: NewLines;
   /** The entries among them, by the setting that they are. */
   entries: Map<string | undefined, number[]>;
+  /** Whether both sides have only lines without words. */
+  wordless: boolean;
 }
+
+/** New lines that an old one can have become. Old lines with the same key have the same ones. */
+type Group = readonly [key: string, places: () => number[]];
 
 function addTo<K>(map: Map<K, number[]>, key: K, place: number): void {
   const places = map.get(key);
@@ -171,10 +178,17 @@ function addTo<K>(map: Map<K, number[]>, key: K, place: number): void {
   else map.set(key, [place]);
 }
 
+/**
+ * The signs of a line without words, for a comparison with another one. Brackets close or open a block, and code has them everywhere, so
+ * `});` is not an edited `}`. Any other signs can be edited ones, such as `;;;` for `;;` in a text.
+ */
+const signsOf = (line: string): string => (/[()[\]{}]/.test(line) ? Array.from(new Set(line.replace(/\s/g, ''))).sort().join('') : '');
+
 function indexLines(lines: ReadonlyArray<readonly [number, string]>): NewLines {
-  const index: NewLines = { equal: new Map(), topics: new Map(), defined: new Map(), markers: new Map(), forms: new Map(), calls: [] };
+  const index: NewLines = { equal: new Map(), topics: new Map(), defined: new Map(), markers: new Map(), forms: new Map(), calls: [], signs: new Map() };
   for (const [place, line] of lines) {
     addTo(index.equal, line, place);
+    if (areWordless([line])) addTo(index.signs, signsOf(line), place);
     // A line without a name is similar to none.
     if (!hasName(line)) continue;
     for (const word of topicsOf(line)) addTo(index.topics, word, place);
@@ -194,37 +208,50 @@ function indexHunk(hunk: Place): HunkIndex {
   const fresh = to.flatMap((line, i): Array<[number, string]> => (old.has(withoutComma(line)) ? [] : [[i, line]]));
   const entries = new Map<string | undefined, number[]>();
   for (const [i, line] of fresh) if (isEntry(line)) addTo(entries, settingOf(line), i);
-  return { from, to, first, fresh: indexLines(fresh), entries };
+  return { from, to, first, fresh: indexLines(fresh), entries, wordless: areWordless(from) && areWordless(to) };
 }
 
 /**
- * How many words of `line` each new line has too. A line that defines another name, such as `const size = limit;` after
+ * The new lines that have a word of `line` too, by word. A line that defines another name, such as `const size = limit;` after
  * `const limit = 100;`, only uses the first name, so that one does not count.
  */
-function sharedCounts(index: NewLines, line: string): Map<number, number> {
-  const counts = new Map<number, number>();
+function sharedGroups(index: NewLines, line: string): Group[] {
   const name = definedIn(line);
-  for (const word of topicsOf(line)) {
-    for (const place of index.topics.get(word) ?? []) {
-      const other = index.defined.get(place);
-      if (word === name && other !== undefined && other !== name) continue;
-      counts.set(place, (counts.get(place) ?? 0) + 1);
+  return Array.from(topicsOf(line), (word): Group => {
+    const places = index.topics.get(word) ?? [];
+    return word === name
+      ? [`name ${word}`, () => places.filter((place) => [undefined, name].includes(index.defined.get(place)))]
+      : [`word ${word}`, () => places];
+  });
+}
+
+/** The new lines that have more than half of the words of `line`. */
+function mostlyShared(index: NewLines, line: string): Group {
+  const groups = sharedGroups(index, line);
+  return [`most ${groups.map(([key]) => key).sort().join(' ')}`, () => {
+    const found = groups.map(([, places]) => places()).sort((a, b) => a.length - b.length);
+    // Such a line has at least one word of any half, so the half with the rarest words finds it.
+    const half = Math.ceil(found.length / 2);
+    const counts = new Map<number, number>();
+    for (const place of found.slice(0, half).flat()) counts.set(place, (counts.get(place) ?? 0) + 1);
+    for (const places of found.slice(half)) {
+      const has = new Set(places);
+      for (const [place, count] of counts) if (has.has(place)) counts.set(place, count + 1);
     }
-  }
-  return counts;
+    return Array.from(counts).filter(([, count]) => count > groups.length / 2).map(([place]) => place);
+  }];
 }
 
 /** The new lines that share a word with `before` or `text`, the same line in the first commit, or have the marker or form of `before`. */
-function similarLines(index: NewLines, before: string, text: string): Set<number> {
-  const places = new Set<number>();
-  if (![before, text].some(hasName)) return places;
-  const add = (found: Iterable<number> = []): void => { for (const place of found) places.add(place); };
-  for (const line of new Set([before, text])) add(sharedCounts(index, line).keys());
-  if (markerOf(before) !== '') add(index.markers.get(markerOf(before)));
+function similarLines(index: NewLines, before: string, text: string): Group[] {
+  if (![before, text].some(hasName)) return areWordless([before]) ? [[`signs ${signsOf(before)}`, () => index.signs.get(signsOf(before)) ?? []]] : [];
+  const groups = [before, text].flatMap((line) => sharedGroups(index, line));
+  const [marker, form] = [markerOf(before), formOf(before)];
+  if (marker !== '') groups.push([`marker ${marker}`, () => index.markers.get(marker) ?? []]);
   // Words alone have no form.
-  if (!isNaming(before) && /[^x\s]/.test(formOf(before))) add(index.forms.get(formOf(before)));
-  if (hasCall(before)) add(index.calls);
-  return places;
+  if (!isNaming(before) && /[^x\s]/.test(form)) groups.push([`form ${form}`, () => index.forms.get(form) ?? []]);
+  if (hasCall(before)) groups.push(['calls', () => index.calls]);
+  return groups;
 }
 
 /**
@@ -233,8 +260,10 @@ function similarLines(index: NewLines, before: string, text: string): Set<number
  *   Without a new entry, an expression in the list can be the edited one, such as `slowMode(),`: a line with a comma, or the one in its place.
  * - A setting such as `mode: fast` stays where a new line has its name, also in a comment.
  * - Any other line stays where a new one shares a word with it, or has the same marker or form, such as another heading or call.
- * - A line without words, such as `=====`, stays where its hunk has only such lines on both sides.
+ * - A line without words, such as `=====`, stays where its hunk has only such lines on both sides, or another one with such signs.
  * A line that is nowhere in its hunk can have been moved to another one, also with an edit that keeps more than half of its words.
+ * A new line that several old ones can have become belongs to the last of them. The old lines are read from the last one, so each group of
+ * new lines is read once, and a large rewrite does not compare each pair of lines.
  */
 function moveLines(lines: Lines, hunks: Place[]): Lines {
   const moved = new Map<number, string>();
@@ -245,43 +274,64 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
     return index;
   };
   let added: NewLines | undefined;
-  for (const [line, text] of lines) {
+  const known = new Map<HunkIndex | NewLines, Map<string, boolean>>();
+  /** Puts `text` in the places of these groups of a hunk, whose new lines begin at `start`, and tells whether there is one. */
+  const put = (index: HunkIndex | NewLines, start: number, groups: Group[], text: string): boolean => {
+    const read = known.get(index) ?? new Map<string, boolean>();
+    known.set(index, read);
+    let found = false;
+    for (const [key, places] of groups) {
+      if (!read.has(key)) {
+        const all = places();
+        read.set(key, all.length > 0);
+        for (const place of all) if (!moved.has(start + place)) moved.set(start + place, text);
+      }
+      found ||= read.get(key)!;
+    }
+    return found;
+  };
+  for (const [line, text] of Array.from(lines).sort(([a], [b]) => b - a)) {
     const name = isEntry(text) ? undefined : settingOf(text)?.slice(0, -1).replace(/["'`]/g, '');
     let shift = 0;
-    let places = [line];
+    let inHunk = false;
     for (const hunk of hunks) {
       if (hunk.end <= line) shift += hunk.added - (hunk.end - hunk.start);
       else if (hunk.start <= line) {
-        const { from, to, first, fresh, entries } = indexOf(hunk);
+        inHunk = true;
+        const index = indexOf(hunk);
+        const { from, to, first, fresh, entries } = index;
         const at = line - hunk.start;
         const before = from[at]!;
         const key = withoutComma(before);
         const same = to[at] !== undefined && withoutComma(to[at]!) === key ? at : first.get(key);
-        let found: Iterable<number>;
-        if (same !== undefined) found = [same];
-        else if (name) found = to.flatMap((next, i) => (next.includes(name) ? [i] : []));
+        const placesOf = (test: (next: string) => boolean) => (): number[] => to.flatMap((next, i) => (test(next) ? [i] : []));
+        let groups: Group[];
+        if (same !== undefined) groups = [[`at ${same}`, () => [same]]];
+        else if (name) groups = [[`has ${name}`, placesOf((next) => next.includes(name))]];
         else if (isEntry(text)) {
-          found = entries.get(settingOf(before))
-            ?? to.flatMap((next, i) => (next.replace(COMMENT, '') !== '' && ((before.endsWith(',') && next.endsWith(',')) || (from.length === to.length && i === at)) ? [i] : []));
-        }
-        else if (before !== '' && areWordless(from) && areWordless(to)) found = to.flatMap((next, i) => (next !== '' ? [i] : []));
-        else found = similarLines(fresh, before, text);
-        places = Array.from(found, (i) => hunk.to + i);
-        if (places.length === 0 && (before.length >= TELLING_LENGTH || isEntry(before) || SEPARATOR.test(before) || hasName(before))) {
-          added ??= indexLines(hunks.flatMap((other) => indexOf(other).to.map((next, i): [number, string] => [other.to + i, next])));
-          places = added.equal.get(before) ?? [];
-          if (places.length === 0 && !isEntry(text) && !name) {
-            const half = topicsOf(before).size / 2;
-            places = Array.from(sharedCounts(added, before)).filter(([, count]) => count > half).map(([place]) => place);
+          const setting = settingOf(before);
+          const isFilled = (next: string | undefined): boolean => next !== undefined && next.replace(COMMENT, '') !== '';
+          if (entries.has(setting)) groups = [[`entry ${setting}`, () => entries.get(setting)!]];
+          else {
+            groups = before.endsWith(',') ? [['comma', placesOf((next) => next.endsWith(',') && isFilled(next))]] : [];
+            if (from.length === to.length && isFilled(to[at])) groups.push([`at ${at}`, () => [at]]);
           }
         }
-        shift = 0;
+        else if (before !== '' && index.wordless) groups = [['filled', placesOf((next) => next !== '')]];
+        else groups = similarLines(fresh, before, text);
+        // Another line of signs in the hunk can also be a new one, so the same line elsewhere counts too.
+        const isUnsure = same === undefined && !index.wordless && areWordless([before]);
+        if ((!put(index, hunk.to, groups, text) || isUnsure) && (before.length >= TELLING_LENGTH || isEntry(before) || SEPARATOR.test(before) || hasName(before))) {
+          added ??= indexLines(hunks.flatMap((other) => indexOf(other).to.map((next, i): [number, string] => [other.to + i, next])));
+          const all = added;
+          if (!put(all, 0, [[`equal ${before}`, () => all.equal.get(before) ?? []]], text) && !isEntry(text) && !name) put(all, 0, [mostlyShared(all, before)], text);
+        }
         break;
       } else break;
     }
-    for (const place of places) moved.set(place + shift, text);
+    if (!inHunk && !moved.has(line + shift)) moved.set(line + shift, text);
   }
-  return moved;
+  return new Map(Array.from(moved).sort(([a], [b]) => a - b));
 }
 
 /** The blob of each of these paths in each commit; none for a missing path, a folder or a submodule. */

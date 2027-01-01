@@ -27,7 +27,7 @@ describe('a large rewrite of dropped leader lines', () => {
     git(cwd, 'commit', '-qm', 'Update x.ts');
   };
 
-  const pollRewrite = async (size: number, undone: boolean, ownLine: (i: number) => string): Promise<number> => {
+  const pollRewrite = async (size: number, undone: boolean, ownLine: (i: number) => string, leaderLine = (i: number): string => `const leaderValue${i} = computeLeader(${i});`): Promise<number> => {
     const { repoRoot, leaderBranch } = fixture;
     const worker = fixture.workers[0]!;
     const cwd = worker.worktreePath;
@@ -40,7 +40,7 @@ describe('a large rewrite of dropped leader lines', () => {
     });
     await handle.registerWorker(worker.name, base);
     await handle.pollOnce();
-    commit(repoRoot, block((i) => `const leaderValue${i} = computeLeader(${i});`, size));
+    commit(repoRoot, block(leaderLine, size));
     git(cwd, 'merge', '-q', '--ff-only', leaderBranch);
     commit(cwd, block(ownLine, size));
     if (undone) {
@@ -53,7 +53,7 @@ describe('a large rewrite of dropped leader lines', () => {
     const time = performance.now() - start;
     await handle.drainAndStop();
 
-    expect(git(repoRoot, 'show', `${leaderBranch}:x.ts`)).not.toContain('computeLeader');
+    expect(git(repoRoot, 'show', `${leaderBranch}:x.ts`)).not.toContain(leaderLine(0));
     return time;
   };
 
@@ -63,6 +63,10 @@ describe('a large rewrite of dropped leader lines', () => {
     ['that the leader first removed in another commit', true],
   ])(`does not block the merge loop for a worker that rewrote ${SIZE} lines %s`, async (_name, undone) => {
     expect(await pollRewrite(SIZE, undone, (i) => `export let mine${i} = [${i}, own${i}];`)).toBeLessThan(LIMIT_MS);
+  }, 600_000);
+
+  it('does not compare each pair of lines that all call the same function', async () => {
+    expect(await pollRewrite(4_000, true, (i) => `const after${i} = computeLeader();`, (i) => `const before${i} = computeLeader();`)).toBeLessThan(LIMIT_MS);
   }, 600_000);
 
   it('does not scan the common `const` bucket for a large rewrite that keeps the same keywords on both sides', async () => {
