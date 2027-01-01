@@ -394,7 +394,7 @@ describe('leader panel draft guard with OMC_TEAM_MAIL_RETRY=1', () => {
   });
 
   itOnFixture('submit_only: our text with more in the field keeps the keys off, and one notice comes at minute 11', async () => {
-    const state = setupPane({ field: `${MESSAGE} and more`, styled: true });
+    const state = setupPane({ field: `${PREFIXED} and more`, styled: true });
 
     expect((await attempt(MESSAGE, { mode: 'submit_only' })).result).toEqual(NOT_SUBMITTED);
     expect(leaderAlertCount()).toBe(0);
@@ -498,7 +498,7 @@ describe('leader panel draft guard without its switches', () => {
 
   itOnFixture('with OMC_TEAM_LEADER_DRAFT_GUARD=0 a person text with ours gets no keys, no wait and no notice', async () => {
     process.env.OMC_TEAM_LEADER_DRAFT_GUARD = '0';
-    const state = setupPane({ field: `${MESSAGE} and more`, styled: true });
+    const state = setupPane({ field: `${PREFIXED} and more`, styled: true });
 
     expect((await attempt(MESSAGE, { mode: 'submit_only' })).result).toEqual(NOT_SUBMITTED);
     atMinute(11);

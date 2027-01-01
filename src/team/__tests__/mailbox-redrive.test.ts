@@ -35,7 +35,7 @@ const tmuxFake = vi.hoisted(() => ({ pane: undefined as FakePane | undefined }))
 vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../cli/tmux-utils.js')>(),
   tmuxExecAsync: vi.fn(async (args: string[]) => {
-    if (args.includes('list-panes')) return { stdout: '%L\n', stderr: '' };
+    if (args.includes('list-panes')) return { stdout: '%2\n', stderr: '' };
     if (args.includes('capture-pane')) return { stdout: fakeScreen(), stderr: '' };
     return { stdout: '', stderr: '' };
   }),
@@ -53,7 +53,7 @@ vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal
 }));
 
 const RULE = '─'.repeat(40);
-const LEADER_PANE = '%L';
+const LEADER_PANE = '%2';
 const redriveIdentity: TmuxServerIdentity = {
   socket_path: '/tmp/omc-redrive-leader.sock',
   server_pid: 4242,
@@ -160,6 +160,7 @@ describe('mailbox redrive', () => {
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
   let previousMailRetry: string | undefined;
+  let previousLeaderDraftGuard: string | undefined;
 
   async function writeTeamConfig(workers: Array<{ name: string; pane_id?: string }>, leaderPaneId?: string): Promise<void> {
     await writeFile(teamStatePath(cwd, 'config.json'), JSON.stringify({
@@ -203,9 +204,11 @@ describe('mailbox redrive', () => {
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousMailRetry = process.env.OMC_TEAM_MAIL_RETRY;
+    previousLeaderDraftGuard = process.env.OMC_TEAM_LEADER_DRAFT_GUARD;
     process.env.HOME = cwd;
     process.env.USERPROFILE = cwd;
     process.env.OMC_TEAM_MAIL_RETRY = '1';
+    delete process.env.OMC_TEAM_LEADER_DRAFT_GUARD;
 
     await mkdir(teamStatePath(cwd, 'tasks'), { recursive: true });
     await mkdir(teamStatePath(cwd, 'mailbox'), { recursive: true });
@@ -222,6 +225,8 @@ describe('mailbox redrive', () => {
     else process.env.USERPROFILE = previousUserProfile;
     if (previousMailRetry === undefined) delete process.env.OMC_TEAM_MAIL_RETRY;
     else process.env.OMC_TEAM_MAIL_RETRY = previousMailRetry;
+    if (previousLeaderDraftGuard === undefined) delete process.env.OMC_TEAM_LEADER_DRAFT_GUARD;
+    else process.env.OMC_TEAM_LEADER_DRAFT_GUARD = previousLeaderDraftGuard;
     await rm(cwd, { recursive: true, force: true });
   });
 
@@ -333,8 +338,8 @@ describe('mailbox redrive', () => {
   });
 
   it('attempts the worker before the leader', async () => {
-    await writeTeamConfig([{ name: 'worker-1', pane_id: '%1' }], '%L');
-    await enqueueDispatchRequest(teamName, requestInput('leader-fixed', 'msg-leader', '%L', 'leader_draft_pending'), cwd);
+    await writeTeamConfig([{ name: 'worker-1', pane_id: '%1' }], LEADER_PANE);
+    await enqueueDispatchRequest(teamName, requestInput('leader-fixed', 'msg-leader', LEADER_PANE, 'leader_draft_pending'), cwd);
     await sleep(5);
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-worker', '%1', 'trust_prompt_pending'), cwd);
     mailboxMocks.attempt.mockResolvedValueOnce(failedOutcome);
@@ -392,7 +397,7 @@ describe('mailbox redrive', () => {
       return effect.kind === 'confirmed' ? okOutcome : failedOutcome;
     });
 
-    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => Date.now() + 31_000 });
 
     expect(result).toEqual({ attempted: 1, notified: 1 });
     expect(pane.literals).toEqual(['[OMC_TMUX_INJECT] trigger-msg-leader']);
