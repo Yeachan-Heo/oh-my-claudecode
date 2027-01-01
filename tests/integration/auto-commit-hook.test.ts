@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listCheckpoints } from '../../src/features/checkpoint/index.js';
 import { undoLastAutoCommit } from '../../src/cli/undo.js';
@@ -280,6 +280,31 @@ describe('auto commits of a turn', () => {
     writeFileSync(join(dir, 'c.txt'), 'newer\n');
     const third = JSON.parse((await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env))).stdout);
     expect(third.systemMessage).toBeUndefined();
+  });
+
+  it('leaves files of secrets out by their name and commits the ones that only sound like it', async () => {
+    const secret = [
+      '.env', '.env.local', '.envrc', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', 'id_ed25519.pub', 'certs/server.PEM', 'a.key', 'a.p12', 'a.pfx',
+      'a.jks', 'a.keystore', 'a.kdbx', 'a.ppk', 'credentials', 'credentials.json', '.credentials.json', 'config/secrets.yaml', 'secrets.yml',
+      'secrets.json', 'secrets.env', 'secrets.toml', '.htpasswd', '.npmrc', '.netrc', '.pypirc', '.pgpass', '.git-credentials', 'a.tfstate',
+      'a.tfstate.backup', 'a.tfstate.1700000000.backup', 'infra/prod.tfvars', 'infra/prod.tfvars.json',
+    ];
+    const ordinary = [
+      'design-tokens.json', 'src/theme/tokens.json', 'src/locales/token-list.json', 'service-account-schema.json', 'src/id_rsa_test.ts', 'src/app.ts',
+      'src/secrets.ts', 'docs/credentials.md',
+    ];
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+    const env = { OMC_AUTO_COMMIT: '1' };
+    await runHook(KEYWORD_DETECTOR, { session_id: 's1', prompt: 'fix bug', cwd: dir }, dir, hookEnv(home, env));
+    await runHook(PRE_TOOL_ENFORCER, { session_id: 's1', cwd: dir, tool_name: 'Write', tool_input: { file_path: 'src/app.ts' } }, dir, hookEnv(home, env));
+    for (const name of [...secret, ...ordinary]) {
+      mkdirSync(dirname(join(dir, name)), { recursive: true });
+      writeFileSync(join(dir, name), 'x\n');
+    }
+    await runHook(AUTO_COMMIT, STOP(dir), dir, hookEnv(home, env));
+
+    expect(git(dir, ['show', '--name-only', '--format=', 'HEAD']).split('\n').filter(Boolean).sort()).toEqual([...ordinary].sort());
   });
 
   it('names the left-out file when it is the only change, and together with a refused commit', async () => {
