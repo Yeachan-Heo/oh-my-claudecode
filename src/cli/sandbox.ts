@@ -76,7 +76,7 @@ export function sandboxCommand(): Command {
 
   command
     .command('destroy <branch-id>')
-    .description('Remove a branch worktree and release its hold on the snapshot')
+    .description('Delete a branch worktree with its unmerged changes, without asking, and release its hold on the snapshot')
     .action((branchId: string) => {
       run(() => {
         const removed = createLocalWorktreeProvider(process.cwd()).destroy(branchId);
