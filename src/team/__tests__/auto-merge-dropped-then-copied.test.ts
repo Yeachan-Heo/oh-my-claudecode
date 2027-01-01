@@ -87,4 +87,44 @@ describe('a dropped line that a worker edited', () => {
     expect(leaderFiles().includes('newer.txt')).toBe(expected);
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
+
+  it.each([
+    ['holds a worker that kept an edited copy of the line in another file through a squash', 'enableFast();', true],
+    ['holds a worker that edited the line, copied it and kept the edited copy through a squash', 'enableSlow();', true],
+    ['merges a worker that took its edited copy out before the squash', 'enableFast();', false],
+  ])('%s', async (_name, copied, kept) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const own = (line: string): string => `export function own() {\n  ${line}\n}\n`;
+    commit(config.repoRoot, 'x.ts', restoredText());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    const merged = commit(cwd, 'worker.txt', 'worker work\n');
+    await poll(handle);
+    expect(leaderFiles()).toContain('worker.txt');
+
+    commit(config.repoRoot, 'x.ts', `${restoredText()}enableFast();\n`);
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    if (copied === 'enableSlow();') commit(cwd, 'x.ts', `${restoredText()}${copied}\n`);
+    commit(cwd, 'own.ts', own(copied));
+    commit(cwd, 'own.ts', own('enableSlow(1);'));
+    commit(config.repoRoot, 'x.ts', restoredText());
+    takeRemoval(cwd, restoredText());
+    git(config.repoRoot, 'reset', '--hard', base);
+    git(config.repoRoot, 'cherry-pick', merged);
+    await poll(handle);
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).not.toContain('enable');
+    expect(leaderFiles()).not.toContain('own.ts');
+
+    git(config.repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    if (!kept) commit(cwd, 'own.ts', own('return 7;'));
+    git(cwd, 'reset', '--soft', merged);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    expect(git(cwd, 'show', 'HEAD:own.ts').includes('enableSlow')).toBe(kept);
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(!kept);
+    expect(leaderFiles().includes('own.ts')).toBe(!kept);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(kept ? 1 : 0);
+  });
 });

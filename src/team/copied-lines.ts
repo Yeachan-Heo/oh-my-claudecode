@@ -26,9 +26,12 @@ const linkTargets = (repoRoot: string, sha: string): Set<string> => {
  * Whether the change `base..tip` adds a line that the worker copied to another place while it had this commit, also a single one, and also if
  * it edited the line before or the copy later, or copied the copy again. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
  * same line written after the worker took the removal is its own. The worker can have renamed the file first. A line that the leader still has is not withdrawn. One that the repository
- * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
+ * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing. With `left`, only
+ * these lines count as kept: the worker rewrote its branch after `tip`, and they are what it still adds.
  */
-export function copiesLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
+export function copiesLinesOf(
+  repoRoot: string, commit: string, base: string, leaderSha: string, tip: string, left?: ReadonlySet<string>,
+): boolean {
   const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).flatMap((path) => (
     Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).values(), (hunks) => ({ path, lines: hunks.flat().filter(canTell) }))
   )).filter(({ lines }) => lines.length > 0);
@@ -43,6 +46,7 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
     if (!withdrawn.has(line)) withdrawn.set(line, !hasLine(repoRoot, `${commit}^`, line) && !hasLine(repoRoot, leaderSha, line) && !isLinked(line));
     return withdrawn.get(line)!;
   };
+  const isLeft = (line: string): boolean => left === undefined || (left.has(line) && canTell(line) && isWithdrawn(line));
   const contents = new Map<string, string[]>();
   const linesOf = (sha: string, path: string): string[] => {
     const key = `${sha}:${path}`;
@@ -116,7 +120,7 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
     if ([path, ...(renamesSince(repoRoot, sha, tip).get(path) ?? [])].some((name) => {
       const kept = linesSince(repoRoot, sha, path, lines, tip, name);
       return kept !== undefined && kept.size > 0 && followedLinesIn(hunksOf(repoRoot, base, tip, name), kept)
-        .some(({ line, first }) => line !== copied.get(first) && isWithdrawn(copied.get(first)!));
+        .some(({ line, first }) => line !== copied.get(first) && isWithdrawn(copied.get(first)!) && isLeft(line));
     })) return true;
     const places = followLines(repoRoot, sha, new Map([[path, lines]]), tip);
     return history.some(([later, ...parents]) => {
@@ -148,13 +152,13 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
       if (lines.has(line) && !copied.has(line) && addsCopy(parents[0]!, sha, target, line, followed!.get(sha))) copied.add(line);
     }
     return copied.size > 0
-      && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line)) || keepsEdited(parents[0]!, sha, target, new Map(Array.from(copied, (line) => [line, line]))));
+      && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line) && isLeft(line)) || keepsEdited(parents[0]!, sha, target, new Map(Array.from(copied, (line) => [line, line]))));
   }));
 }
 
 /**
  * Whether `tip` adds an edited form of a line of this commit, by the history of `heldTip`. The worker had that tip when it was held, and
- * then rewrote its branch: its own history no longer leads from the dropped line to the edited one.
+ * then rewrote its branch: its own history no longer leads from the dropped line to the edited one, or to a copy in another place.
  */
 export function keepsEditedLinesOf(repoRoot: string, commit: string, heldTip: string, bases: string[], leaderSha: string, tip: string): boolean {
   const starts = new Map(Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys(), (path) => [
@@ -175,5 +179,6 @@ export function keepsEditedLinesOf(repoRoot: string, commit: string, heldTip: st
         && !hasLine(repoRoot, `${commit}^`, line) && !hasLine(repoRoot, leaderSha, line)) edited.add(line);
     }
   }
-  return edited.size > 0 && bases.some((base) => addedLines(repoRoot, base, tip).flat(2).some((line) => edited.has(line)));
+  const left = new Set(bases.flatMap((base) => addedLines(repoRoot, base, tip).flat(2)));
+  return Array.from(edited).some((line) => left.has(line)) || (left.size > 0 && copiesLinesOf(repoRoot, commit, commit, leaderSha, heldTip, left));
 }
