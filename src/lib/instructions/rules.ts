@@ -38,6 +38,12 @@ const maskKeys = (text: string, keyShapes?: boolean): string => {
 const OPENING_EDGES = [/(?<![A-Za-z0-9_.-])[_.-]*_(?=[A-Za-z0-9])/g, /(?<![A-Za-z0-9_])_+(?=[A-Za-z0-9])/g];
 const CLOSING_EDGE = /(?<=[A-Za-z0-9-])(?=[_.]+(?![A-Za-z0-9_.-]))/g;
 
+// Only the opening edge before a GitHub token is set apart in the first pass: a partial mask inside its JWT (a key shape in the payload)
+// would hide its end from GITHUB_JWT, and the later edge pass could no longer mask the signature.
+const GITHUB_OPENING_EDGES = [/(?<![A-Za-z0-9_.-])[_.-]*_(?=ghs_)/g, /(?<![A-Za-z0-9_])_+(?=ghs_)/g];
+const separateGithubOpeningEdges = (text: string): string =>
+  GITHUB_OPENING_EDGES.reduce((current, opening) => current.replace(opening, '$&\0'), text);
+
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 function sha1(text: string): string {
@@ -53,8 +59,9 @@ function sha1(text: string): string {
 export function maskRuleSecrets(text: string): string {
   if (PRIVATE_KEY_BLOCK.test(text)) return text;
   // The text is read as it is, then with the edges set apart. Each reading only adds to what is masked. The names that
-  // OMC_REDACT_KEY_SHAPES=1 looks for are read in the first.
-  let masked = maskKeys(text.replaceAll('\0', ' '));
+  // OMC_REDACT_KEY_SHAPES=1 looks for are read in the first. The opening edge of a GitHub token is set apart there too, before
+  // another pattern can mask a part of it.
+  let masked = maskKeys(separateGithubOpeningEdges(text.replaceAll('\0', ' ')));
   for (const opening of OPENING_EDGES) {
     masked = maskKeys(masked.replace(opening, '$&\0').replace(CLOSING_EDGE, '\0'), false);
     masked = maskKeys(masked.replace(opening, '$&\0'), false);

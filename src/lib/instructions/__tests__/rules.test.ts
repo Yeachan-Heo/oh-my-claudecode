@@ -79,6 +79,20 @@ describe('collectRules', () => {
     expect(textsOf(tokens.map((token) => `Never print ${token} here`))).toEqual(masked);
   });
 
+  it.each(['', '1'])('masks the signature of an emphasized GitHub JWT that holds a key shape (OMC_REDACT_KEY_SHAPES=%s)', (keyShapes) => {
+    vi.stubEnv('OMC_REDACT_KEY_SHAPES', keyShapes);
+    const jwt = ['ghs_eyJ' + 'a'.repeat(20), 'b'.repeat(10) + '-sk-' + 'c'.repeat(12) + 'd'.repeat(10), 'e'.repeat(30)].join('.');
+
+    const masked = textsOf([`Use _${jwt}_ here`, `Use __${jwt}__ here`]);
+
+    for (const text of masked) {
+      expect(text).toMatch(/^Use _+ghs_\*+_* here$/);
+      expect(text).not.toContain('bbbbbbbbbb');
+      expect(text).not.toContain('cccccccccccc');
+      expect(text).not.toContain('eeeeeeeeee');
+    }
+  });
+
   it('masks a key that a token is compared with, and masks nothing more in a masked rule', () => {
     const [masked] = textsOf([`Fail if access_token===${GOOGLE_API_KEY.value} or ghs_abc_defghijklmnopq`]);
     expect(masked).toBe('Fail if access_token===AIza[REDACTED] or ghs_****');
