@@ -73,7 +73,7 @@ describe('saved worker bases after a publication that the leader reflog no longe
     execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', env: { ...process.env, GIT_EDITOR: 'true' } }).trim()
   );
 
-  async function handOver(probe: Probe, change: Change, log: Log, published: boolean, expires: 'before' | 'after' = 'before') {
+  async function handOver(probe: Probe, change: Change, log: Log, published: boolean, expires: 'before' | 'after' = 'before', hasLeaderLog = true) {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -95,6 +95,8 @@ describe('saved worker bases after a publication that the leader reflog no longe
       teamName, instanceId: randomUUID(), repoRoot, leaderBranch: fixture.leaderBranch, cwd: repoRoot,
       pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
     };
+    // Git makes the file again with the next change of the branch.
+    if (!hasLeaderLog) rmSync(resolve(repoRoot, git(repoRoot, 'rev-parse', '--git-path', `logs/refs/heads/${fixture.leaderBranch}`)));
     const first = active = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
     if (probe === 'rebase-state') fault.path = join(git(cwd, 'rev-parse', '--absolute-git-dir'), 'rebase-merge');
     if (probe === 'worker-tip') fault.tipRef = `refs/heads/${worker.branch}`;
@@ -163,6 +165,24 @@ describe('saved worker bases after a publication that the leader reflog no longe
   ] as Array<[Probe, Change, Log]>)('holds removed work (first read: %s, worker then: %s, worker reflog: %s)', async (probe, change, log) => {
     expect(await handOver(probe, change, log, true)).toEqual({ reasons: ['worker-base-unknown'], onLeader: false });
   }, 30_000);
+
+  it.each(['append', 'amend', 'nothing', 'aborts a rebase', 'finishes a rebase'] as Change[])(
+    'holds removed work when the leader had no reflog at first (worker then: %s)', async (change) => {
+      expect(await handOver('works', change, 'complete', true, 'before', false)).toEqual({ reasons: ['worker-base-unknown'], onLeader: false });
+    }, 30_000,
+  );
+
+  it.each(['append', 'nothing', 'aborts a rebase'] as Change[])(
+    'merges work that was never published when the leader has no reflog (worker then: %s)', async (change) => {
+      expect(await handOver('works', change, 'complete', false, 'before', false)).toEqual({ reasons: [], onLeader: true });
+    }, 30_000,
+  );
+
+  it.each(['aborts a rebase', 'finishes a rebase'] as Change[])(
+    'holds removed work when the leader got its first reflog while the worker rebased (worker then: %s)', async (change) => {
+      expect(await handOver('works', change, 'complete', true, 'after', false)).toEqual({ reasons: ['worker-base-unknown'], onLeader: false });
+    }, 30_000,
+  );
 
   it.each(['aborts a rebase', 'finishes a rebase'] as Change[])(
     'holds removed work when the leader reflog expires after the next owner found the rebase (worker then: %s)', async (change) => {

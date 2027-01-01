@@ -88,7 +88,7 @@ import {
 } from './merge-tip-refs.js';
 import { isReplayOf } from './rebase-copy.js';
 import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
-import { isSameReflogFile, leaderReflogFileId } from './leader-reflog-file.js';
+import { NO_FILE, isSameReflogFile, leaderReflogFileId } from './leader-reflog-file.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -2364,6 +2364,8 @@ export async function startMergeOrchestrator(
     if (!pending) return;
     if (rebaseDir) {
       if (tips.workerSha === pending.originalSha) {
+        // Without a leader reflog a merge fence could never be lifted. This evidence still shows whether one was made since.
+        if (pending.leaderSha && pending.leaderLog === NO_FILE) return;
         // The branch has not moved since registration, so the active rebase is the first possible rewrite.
         if (pending.leaderSha && pending.leaderLog) {
           // The leader can have published and removed the saved tip since. Like a base retired before a merge, this one
@@ -3382,6 +3384,8 @@ export async function startMergeOrchestrator(
 
   /** Restore or keep the base after a rebase only when the rewrite evidence confirms it. */
   function restoreAbortedRebaseBase(entry: WorkerEntry, rebase: NonNullable<WorkerEntry['rebase']>, workerSha: string): void {
+    // The pending evidence of the same tip also shows what the leader had, so only its own check may settle this rebase.
+    if (entry.pendingBase?.originalSha === rebase.originalSha) return;
     try {
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
       const recorded = entry.retiredBase ?? rebase.evidence;

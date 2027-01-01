@@ -23,7 +23,7 @@ describe('identity of the leader reflog file', () => {
   const git = (...args: string[]): string => execFileSync(
     'git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: repo, encoding: 'utf-8', stdio: 'pipe' },
   ).trim();
-  const id = (): string | undefined => leaderReflogFileId(repo, 'lead');
+  const id = (): string => leaderReflogFileId(repo, 'lead');
   const stat = (ino: bigint, birthtimeNs: bigint, ctimeNs: bigint): string => {
     fault.stat = () => ({ ino, birthtimeNs, ctimeNs });
     return id()!;
@@ -63,6 +63,8 @@ describe('identity of the leader reflog file', () => {
   });
 
   it('gives no identity to a branch without a reflog file', () => {
-    expect(leaderReflogFileId(repo, 'other')).toBeUndefined();
+    const none = leaderReflogFileId(repo, 'other');
+    expect(isSameReflogFile(none, leaderReflogFileId(repo, 'other'))).toBe(true);
+    expect(isSameReflogFile(none, id())).toBe(false);
   });
 });

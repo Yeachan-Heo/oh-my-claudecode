@@ -7,17 +7,17 @@ import { resolve } from 'node:path';
 /** Stands for a file that could not be identified: nothing shows later that it is still the same one. */
 const UNKNOWN_FILE = 'unknown:0';
 
-/**
- * Identifies the reflog file, or undefined when there is none, for example with another ref storage format. A failed read is not
- * the same as no file: it gives an identity that no file matches.
- */
-export function leaderReflogFileId(repoRoot: string, leaderBranch: string): string | undefined {
+/** Stands for no file, for example with another ref storage format. A file made later can have been rewritten as well, so it does not match. */
+export const NO_FILE = 'none';
+
+/** Identifies the reflog file. A failed read is not the same as no file: it gives an identity that no file matches. */
+export function leaderReflogFileId(repoRoot: string, leaderBranch: string): string {
   try {
     const path = execFileSync('git', ['rev-parse', '--git-path', `logs/refs/heads/${leaderBranch}`], {
       cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
     }).replace(/\r?\n$/, '');
     const { ino, birthtimeNs } = statSync(resolve(repoRoot, path), { bigint: true, throwIfNoEntry: false }) ?? {};
-    return ino === undefined ? undefined : `${ino}:${birthtimeNs}`;
+    return ino === undefined ? NO_FILE : `${ino}:${birthtimeNs}`;
   } catch {
     return UNKNOWN_FILE;
   }
