@@ -15,7 +15,7 @@
 
 import { existsSync, readdirSync, readFileSync } from 'fs';
 import { basename, join } from 'path';
-import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { historyEnabled, sha256Hex } from '../../hooks/wiki/history.js';
 import { checkDecidedAt, localDay, runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
@@ -26,7 +26,6 @@ import {
   isPageFilename,
   pageFileExists,
   parseFrontmatter,
-  projectOfWiki,
   resolvePageFilename,
   titleToSlug,
   updateIndexUnsafe,
@@ -112,6 +111,8 @@ export interface EntryRecord {
   sha256: string;
   /** The note of the Claude Code memory this entry replaced, when it replaced one */
   replacedNote: ReplacedNote | undefined;
+  /** The text the recall hook shows for this page, when the page has one */
+  recallSummary: string | undefined;
 }
 
 /** What the entry must still look like when it is replaced: the revision and the file bytes the caller read. */
@@ -128,7 +129,7 @@ export interface ReplaceOptions {
 export function createEntry(project: WikiRoot, input: EntryInput): EntryRef {
   const root = wikiRootOf(project);
   requireTitle(input.title);
-  assertNotBlacklisted(projectOfWiki(root), entryTexts(input));
+  assertNotBlacklistedInWiki(root, entryTexts(input));
   const decidedOn = decisionDay(input.decidedOn);
   return withWikiLock(root, () => {
     const now = nowIso();
@@ -194,7 +195,7 @@ export function replaceEntry(
 ): EntryRef {
   const root = wikiRootOf(project);
   requireTitle(input.title);
-  assertNotBlacklisted(projectOfWiki(root), entryTexts(input));
+  assertNotBlacklistedInWiki(root, entryTexts(input));
   if (resolvePageFilename(root, input.title) === oldId) return replaceInPlace(root, oldId, input, options);
   let receipt: ReturnType<typeof runWikiLifecycle>;
   try {
@@ -223,9 +224,10 @@ export function replaceEntry(
 }
 
 /**
- * A new version of an active entry under its own title: the same file, so the id and the title stay. The revision and the
+ * A new version of an active entry under its own title: the same file, so the id and the title stay, and the revision and the
  * file hash the caller read are checked under the lock, as edit checks them, and the old version stays in the history.
- * Fields the input leaves out (origin, evidence) are cleared, as a correct clears them; the rest of the page is kept.
+ * Fields the input leaves out (origin, evidence) are cleared, as a correct clears them; the rest of the page is kept, except the
+ * recall approval: the new text has to be shown and approved again, so recall and recall_summary are cleared.
  */
 function replaceInPlace(
   root: WikiRoot,
@@ -268,6 +270,8 @@ function replaceInPlace(
         about: (input.about ?? []).filter(item => item !== ''),
         valid_from: decidedOn,
         valid_until: undefined,
+        recall: undefined,
+        recall_summary: undefined,
         relations: fm.relations?.filter(relation => content.includes(relation.evidence)),
       },
       content,
@@ -424,6 +428,7 @@ function toRecord(wikiDir: string, stored: StoredPage): EntryRecord {
     revision: fm.revision ?? 1,
     sha256: stored.sha256,
     replacedNote: replacedNoteOf(fm.sources),
+    recallSummary: fm.recall_summary,
   };
 }
 

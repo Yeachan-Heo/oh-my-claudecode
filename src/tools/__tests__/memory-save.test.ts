@@ -23,11 +23,26 @@ const doubles = vi.hoisted(() => ({
   note: { file: 'payment-policy.md', title: 'Payment policy' },
   /** When set, the next judgment returns this: what a caller judged before another write that the test makes first. */
   judged: null as SimilarEntry[] | null,
+  /** When set, the next consent check runs it first: a change a test makes between the write and the approval. */
+  onConsume: null as (() => void) | null,
 }));
 
 vi.mock('../../features/memory/write-gate.js', () => ({
   memoryWriteRefusal: () => doubles.refusal,
 }));
+
+vi.mock('../../features/memory/confirmation.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../features/memory/confirmation.js')>();
+  return {
+    ...actual,
+    consumeUserRequest: (root: string, sessionId: string | undefined) => {
+      const hook = doubles.onConsume;
+      doubles.onConsume = null;
+      hook?.();
+      return actual.consumeUserRequest(root, sessionId);
+    },
+  };
+});
 
 vi.mock('../../../scripts/lib/native-memory-dir.mjs', async importOriginal => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -146,6 +161,7 @@ beforeEach(() => {
   doubles.noteDir = noteDir;
   doubles.refusal = null;
   doubles.judged = null;
+  doubles.onConsume = null;
   clearWorktreeCache();
   // Only Date is faked: the tests name days in January 2027 and do not depend on the real date.
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -164,6 +180,7 @@ afterEach(() => {
   savedEnv.clear();
   doubles.refusal = null;
   doubles.judged = null;
+  doubles.onConsume = null;
   doubles.noteDir = '';
   rmSync(base, { recursive: true, force: true });
 });
@@ -184,6 +201,18 @@ function wikiFiles(): string[] {
 
 function writeNote(text: string): void {
   writeFileSync(join(noteDir, doubles.note.file), text);
+}
+
+/** Records the remember request of the session for the project: the next save of the session may approve its entry. */
+function rememberSession(): void {
+  process.env.CLAUDE_CODE_SESSION_ID = SESSION;
+  expect(recordUserRequest(project, SESSION, 'remember: test request')).toBe(true);
+}
+
+/** Gives a page the recall approval in its frontmatter: the hook shows the summary, and the page file changes. */
+function markRecall(path: string, summary: string): void {
+  const text = readFileSync(path, 'utf-8');
+  writeFileSync(path, text.replace('\n---\n', `\nrecall: true\nrecall_summary: "${summary}"\n---\n`));
 }
 
 describe('memory_save', () => {
@@ -564,6 +593,103 @@ describe('memory_save', () => {
     const id = outcome.body?.id ?? '';
     expect(isApproved(project, id, readEntry(project, id)?.sha256 ?? '')).toBe(false);
   });
+
+  it('a text with CRLF line ends is approved as the LF text that was written', async () => {
+    rememberSession();
+
+    const outcome = await call({ title: 'Payment terms', content: 'Net 14\r\nPaid monthly\r\n', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: true, content: 'Net 14\nPaid monthly\n' });
+  });
+
+  it('an identical entry that is already approved comes back approved, and the remember request stays for the next save', async () => {
+    rememberSession();
+    const first = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-10' });
+    expect(first.body).toMatchObject({ status: 'saved', approved: true });
+    rememberSession();
+
+    const again = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-15' });
+    expect(again.body).toMatchObject({ status: 'saved', unchanged: true, approved: true });
+
+    const other = await call({ title: 'Invoices', content: 'Net 30', decided_at: '2027-01-15' });
+    expect(other.body).toMatchObject({ status: 'saved', approved: true });
+  });
+
+  it('an identical entry with a recall summary the user has not seen is not approved, and the remember request stays', async () => {
+    const first = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-10' });
+    markRecall(readEntry(project, first.body?.id ?? '')?.path ?? '', 'Pay by card');
+    rememberSession();
+
+    const again = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-15' });
+    expect(again.body).toMatchObject({ status: 'saved', unchanged: true, approved: false });
+
+    const other = await call({ title: 'Invoices', content: 'Net 30', decided_at: '2027-01-15' });
+    expect(other.body).toMatchObject({ status: 'saved', approved: true });
+  });
+
+  it('a same-title replacement clears the recall approval of the replaced page', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    markRecall(readEntry(project, old.id)?.path ?? '', 'Pay by card');
+    const shown = await call({ title: 'Payment terms', content: 'Net 30', preview: true });
+    const previewed = shown.body?.preview?.similar[0];
+
+    const outcome = await call({
+      title: 'Payment terms',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+      expected_sha256: previewed?.sha256,
+    });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', id: old.id });
+    const stored = readEntry(project, old.id);
+    expect(stored?.recallSummary).toBeUndefined();
+    expect(readFileSync(stored?.path ?? '', 'utf-8')).not.toContain('recall');
+  });
+
+  it('a page changed between the write and the approval is not approved', async () => {
+    rememberSession();
+    doubles.onConsume = () => {
+      const page = listEntries(project).find(entry => entry.content.includes('Net 14'));
+      if (page !== undefined) writeFileSync(page.path, readFileSync(page.path, 'utf-8').replace('Net 14', 'Net 15'));
+    };
+
+    const outcome = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: false });
+    const id = outcome.body?.id ?? '';
+    expect(readEntry(project, id)?.content).toContain('Net 15');
+    expect(isApproved(project, id, readEntry(project, id)?.sha256 ?? '')).toBe(false);
+  });
+
+  it('a similar entry of the library is marked with its store, so the same title in both stores is two entries', async () => {
+    createEntry(globalWikiOf(project), { title: 'Payment terms', body: 'Net 30', decidedOn: '2027-01-10' });
+    createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+
+    const shown = await call({ title: 'Payment terms revised', content: 'Net 45', preview: true });
+
+    expect(shown.body?.preview?.similar.map(entry => entry.scope)).toEqual(['project', 'global']);
+  });
+
+  it('replaces an active entry while the same text is already active under another entry, and writes nothing', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const same = createEntry(project, { title: 'Payment fees', body: 'Net 30', decidedOn: '2027-01-10' });
+    const before = wikiFiles();
+
+    const outcome = await call({
+      title: 'Payment fees',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+    });
+
+    expect(outcome.isError).toBe(true);
+    expect(outcome.text).toContain(same.id);
+    expect(wikiFiles()).toEqual(before);
+    expect(readEntry(project, old.id)).toMatchObject({ lifecycle: 'active' });
+  });
 });
 
 describe('memory_save to the global library', () => {
@@ -679,9 +805,12 @@ describe('memory_save to the global library', () => {
     const home = join(base, 'home');
 
     const reply = await memorySaveTool.handler({ workingDirectory: home, title: 'Invoices', content: 'Net 14' });
+    const toLibrary = await memorySaveTool.handler({ workingDirectory: home, title: 'Invoices', content: 'Net 14', scope: 'global' });
 
     expect(reply.isError).toBe(true);
-    expect(reply.content[0]?.text).toContain('Error saving memory');
+    expect(reply.content[0]?.text).toContain('Memory location refused');
+    expect(toLibrary.isError).toBe(true);
+    expect(toLibrary.content[0]?.text).toContain('Memory location refused');
     expect(pagesIn(library)).toEqual([]);
     expect(existsSync(join(home, '.omc'))).toBe(false);
   });

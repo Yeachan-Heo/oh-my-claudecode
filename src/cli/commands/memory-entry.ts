@@ -21,11 +21,11 @@ import {
 import { type EntryRecord, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
-import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { RECEIPTS_DIR, runWikiLifecycle, type WikiLifecycleReceipt } from '../../hooks/wiki/lifecycle.js';
-import { getWikiDir, projectOfWiki, type WikiRoot } from '../../hooks/wiki/storage.js';
+import { getWikiDir, type WikiRoot } from '../../hooks/wiki/storage.js';
 import { maskForStorage } from '../../../scripts/lib/tool-output-redact.mjs';
 
 type ExitCode = 0 | 1 | 2;
@@ -250,7 +250,7 @@ export async function memoryEntryEditCommand(name: string, options: MemoryEntryE
     const id = entryIdOf(name);
     const entry = readEntry(place.wiki, id);
     if (entry === null) return refuse(json, 1, `no entry named ${terminalText(id)}`);
-    assertNotBlacklisted(projectOfWiki(place.wiki), [content]);
+    assertNotBlacklistedInWiki(place.wiki, [content]);
     const requestId = newRequestId('edit');
     runWikiLifecycle(place.wiki, {
       action: 'edit',

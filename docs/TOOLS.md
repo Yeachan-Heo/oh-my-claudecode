@@ -231,7 +231,7 @@ Use for progress tracking, next steps, and information discovered during work.
 
 #### `notepad_write_manual`
 
-Deprecated: use Claude Code auto memory or a manual edit of the notepad file. It still runs and is removed in the next major.
+Deprecated: use `memory_save`, or Claude Code auto memory when `memory_save` is not available. It still runs and is removed in the next major.
 
 Manually saves a note at a specific location.
 
@@ -2753,12 +2753,12 @@ Saves a decision or a conclusion as a wiki entry, or shows what a save would do.
 - `decided_at`: the day of the decision, as `YYYY-MM-DD`, not later than today. It becomes the entry's `valid_from`; the save date is kept as `created`.
 - `about`: files, issue numbers or components the entry is about. Matched exactly.
 - `evidence`: a short quote or link the entry rests on.
-- `preview`: when `true`, nothing is written. The reply has `status: "needs_choice"` and a `preview` object with `place` (the wiki directory the entry would go to), `title`, `content` and `similar`, up to three similar entries. Each similar entry has `id`, `source` (`wiki` or `native`), `title`, `revision`, `sha256` and `reason` (the query words and fragments it matched).
+- `preview`: when `true`, nothing is written. The reply has `status: "needs_choice"` and a `preview` object with `place` (the wiki directory the entry would go to), `title`, `content` and `similar`, up to three similar entries. Each similar entry has `id`, `source` (`wiki` or `native`), `scope` (`project` or `global`: the store it is in), `title`, `revision`, `sha256` and `reason` (the query words and fragments it matched).
 - `replaces`: the `id` of an entry this one replaces. A replaced wiki entry keeps its history and is marked superseded; searches return the new one. A Claude Code note is not changed or deleted. OMC keeps its path and hash, and hides it from results while its text stays the same.
 - `keep_both`: `true` saves the new entry next to a similar one; neither replaces the other.
 - `expected_revision`: the `revision` of the wiki entry named in `replaces`, as the preview showed it. A change since the preview gives `stale_preview`. Do not give it when the replaced entry is a Claude Code note.
 - `expected_sha256`: the 64-character `sha256` the preview showed. It is required when `replaces` names a Claude Code note; a change to the note since the preview gives `stale_preview`. For a wiki entry it is an extra check of the page file, when given.
-- `scope`: `project` or `global`. Without `scope` the entry goes to the project, or to the global library when `OMC_ONLY_TOOLS=memory` is set or the directory has no project. `scope: "global"` saves to the global library, which every project reads, at once; no preview is needed.
+- `scope`: `project` or `global`. Without `scope` the entry goes to the project, or to the global library when `OMC_ONLY_TOOLS=memory` is set. A directory with no project refuses every save. `scope: "global"` saves to the global library, which every project reads, at once; no preview is needed.
 
 The reply has a `status`:
 
@@ -2766,7 +2766,7 @@ The reply has a `status`:
 - `needs_choice`: a similar entry exists, so nothing is written. The reply lists the similar entries. Call again with `replaces` set to one of them, or with `keep_both: true`. When the choice is unclear, ask the user first.
 - `stale_preview`: the entry being replaced, or a similar entry, changed after the preview, so nothing is written. The reply gives a new preview; decide again from it.
 
-A directory with no project, such as a home directory or a drive root, has no project memory: a save without `scope` goes to the library there, and a save with `scope: "project"` is refused. A call whose `workingDirectory` is a foreign repository is refused. While the session is off-record (`omc: off-record` on the first line of a prompt, with `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` with `OMC_OFF_RECORD` unset), saves are refused with a message that says how to return: `omc: on-record` on the first line of a prompt. `preview` still works.
+A directory with no project, such as a home directory or a drive root, has no project memory: every `memory_save` call there, with or without `scope` or `preview`, fails and writes nothing. A call whose `workingDirectory` is a foreign repository is refused. While the session is off-record (`omc: off-record` on the first line of a prompt, with `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` with `OMC_OFF_RECORD` unset), saves are refused with a message that says how to return: `omc: on-record` on the first line of a prompt. `preview` still works.
 
 A global entry is saved in one call:
 

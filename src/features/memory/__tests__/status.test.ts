@@ -262,6 +262,22 @@ describe('memoryStatus', () => {
     expect(status.counts.waitingForConsentGlobal).toEqual([]);
   });
 
+  it('an unreadable global library is a gap with its reason, its counts are unknown, and the project counts stay', () => {
+    page('deploy.md', true, SUMMARY);
+    const library = globalWikiOf(root).wikiDir;
+    mkdirSync(dirname(library), { recursive: true });
+    writeFileSync(library, 'not a directory');
+
+    const status = memoryStatus(root, FULL_ENV);
+
+    const gap = status.gaps.find((item) => item.id === 'library');
+    expect(gap?.detail).toContain(library);
+    expect(gap?.effect).toContain('page count');
+    expect(status.counts.globalWikiPages).toBeNull();
+    expect(status.counts.waitingForConsentGlobal).toBeNull();
+    expect(status.counts.wikiPages).toBe(1);
+  });
+
   it('offers no library page and no library count when OMC_MEMORY is off', () => {
     libraryPage('shared-deploy.md', true, SUMMARY);
 

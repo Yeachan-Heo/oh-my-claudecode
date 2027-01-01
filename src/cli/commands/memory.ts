@@ -144,9 +144,9 @@ function memoryStatusLines(status: MemoryStatus): string[] {
     lines.push(`  waiting for consent: ${counts.waitingForConsent.length}`);
     for (const id of counts.waitingForConsent) lines.push(`    ${terminalText(id)}`);
   }
-  // The library is listed apart from the project; it is counted under OMC_MEMORY=1 only.
-  if (counts.globalWikiPages !== null) {
-    lines.push(`  global library pages: ${counts.globalWikiPages}`);
+  // The library is listed apart from the project; it is counted under OMC_MEMORY=1 only, and unknown when it cannot be read.
+  if (status.switches.some(sw => sw.name === 'memory' && sw.value === true)) {
+    lines.push(`  global library pages: ${counts.globalWikiPages ?? 'unknown'}`);
     if (counts.waitingForConsentGlobal === null) {
       lines.push('  global library waiting for consent: unknown');
     } else {

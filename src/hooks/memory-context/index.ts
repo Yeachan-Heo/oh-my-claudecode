@@ -1,55 +1,51 @@
 /**
- * The memory context of a session start: the blocks the start shows, each kept within its character limit (select.ts).
- * In order: the Priority Context of the notepad, the rules (directives and manual notes), the approved pages of the project and
- * of the library, the environment page, and the summary text the caller passes in. Room a block does not use goes to the next one.
+ * The memory context of a session start under OMC_MEMORY=1: the rules (project directives and manual notes) and the approved pages.
+ * The Priority Context of the notepad, the environment page and the summary are not part of it: the start shows those itself.
  *
- * Pages pass the one consent filter that the recall uses (consentedPagesOf under OMC_MEMORY=1, the recall flag otherwise), so the
- * start and the recall show the same pages. Rules and notes are not gated here yet, as before.
+ * Rules are chosen the way the project summary chooses them (project-memory/formatter.ts). Pages pass the consent filter the recall
+ * uses (consentedPagesOf), the memory utility attenuation, and the secret gate and masking of the recall. Each block is kept within
+ * its character limit (select.ts). Without OMC_MEMORY=1 nothing is returned.
  *
- * Under OMC_MEMORY=1 the start also shares the list of shown pages with the prompts of the session: a page shown within the dedupe
- * window is left out, and the pages the blocks show are recorded only when the caller calls commit() after writing them out.
+ * The module records nothing: the caller records the pages it wrote out with commitSessionStartMemory (memory-recall/bridge.ts).
  */
 
-import { getPriorityContext } from '../notepad/index.js';
-import { readPage } from '../wiki/storage.js';
-import { resolveSessionMemoryRoot } from '../project-memory/root.js';
-import { loadProjectMemory } from '../project-memory/storage.js';
-import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
-import type { DirectiveProvisional, UserDirective } from '../project-memory/types.js';
-import {
-  consentedPagesOf,
-  identifiedDirectivesOf,
-  loadApprovedCandidates,
-  projectRulesOf,
-  type Candidate,
-} from '../memory-recall/candidates.js';
-import { dedupedRecently, recordShownApproved } from '../memory-recall/recall.js';
-import { emptyState, readState } from '../memory-recall/state.js';
-import { isTunerOn } from '../../features/tuner/state.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
+import { isTunerOn } from '../../features/tuner/state.js';
+import { consentedPagesOf, identifiedDirectivesOf, memoryMtimeOf, type Candidate } from '../memory-recall/candidates.js';
+import { maskMemoryText } from '../memory-recall/gate.js';
+import { attenuatedIds, dedupedRecently, type ShownPage } from '../memory-recall/recall.js';
+import { emptyState, readState } from '../memory-recall/state.js';
+import { MAX_DIRECTIVE_ITEMS, MAX_LEARNING_ITEMS, scoreDirective, scoreLearning } from '../project-memory/formatter.js';
+import { hotPathScopeOf } from '../project-memory/hot-path-tracker.js';
+import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
+import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../project-memory/root.js';
+import { loadProjectMemory } from '../project-memory/storage.js';
+import type { CustomNote, ProjectMemoryContext } from '../project-memory/types.js';
+import { publicMemoryItemId } from '../wiki/memory-index.js';
 import { charsOf, selectBlock, type BlockItem } from './select.js';
 
 /** The character limit of each block at a session start. Room a block leaves unused goes to the next block. */
-export const START_LIMITS = { priority: 600, rules: 700, approved: 1200, environment: 400, summary: 900 } as const;
+export const START_LIMITS = { rules: 700, pages: 1200 } as const;
 
 /** The kind of a block a start shows: the caller labels each one by it. */
-export type MemoryBlockKind = 'priority' | 'rules' | 'pages' | 'environment' | 'summary';
+export type MemoryBlockKind = 'rules' | 'pages';
 
-/** The environment page: written from the project scan, so it is shown without approval. */
-const ENVIRONMENT_PAGE = 'environment.md';
-const ENVIRONMENT_ID = 'wiki:environment';
+/** Whether a SessionStart source means the context was emptied: a compaction or a clear. */
+export function isAfterClear(source?: string): boolean {
+  return source === 'compact' || source === 'clear';
+}
 
 export interface MemoryContextInput {
-  moment: 'start';
-  /** The payload's directory: the session memory root and the notepad are resolved from it. */
+  /** The payload's directory: the session memory root and the project memory are resolved from it. */
   cwd: string;
-  /** The session whose shown pages are read and, through commit(), recorded. */
+  /** The session whose dedupe window the pages are checked against. */
   sessionId: string;
+  /** The SessionStart source. After a compaction or a clear no page is held back by the dedupe window. */
+  source?: string;
   env?: NodeJS.ProcessEnv;
   /** The epoch ms the validity and the ages are judged at. Defaults to now. */
   now?: number;
-  /** The summary text of the session, the last block. The caller writes it; this module only limits it. */
-  summary?: string;
 }
 
 /** A block of the memory context: its kind and its text. */
@@ -59,34 +55,25 @@ export interface MemoryBlock {
 }
 
 export interface MemoryContext {
-  /** The non-empty blocks in order. The caller labels and joins them. */
+  /** The non-empty blocks in order: the rules, then the pages. The caller labels and joins them. */
   blocks: MemoryBlock[];
-  /** How many items the blocks left out. Each block that left any out ends with a line that says so. */
-  omitted: number;
-  /** How many pages wait for consent: servable, but not approved for their current text. Zero without OMC_MEMORY=1. */
+  /** The pages the blocks show. The caller records them with commitSessionStartMemory once the blocks are written out. */
+  shown: ShownPage[];
+  /** The project and library pages whose current text has no approval. Only the count: no title is given. */
   waiting: number;
-  /**
-   * Records the pages the blocks show as shown, so the prompts of the session do not show them again within the dedupe window.
-   * The caller calls it once the blocks are in the hook output; until then nothing is recorded. Records nothing without
-   * OMC_MEMORY=1. It may throw on a state file that cannot be written: the caller wraps it like the other hook writes.
-   */
-  commit: () => void;
 }
 
 interface PendingBlock {
   kind: MemoryBlockKind;
   items: BlockItem[];
+  /** A line that keeps its place at the end of the block and is not counted among the items left out. */
+  tail: string | null;
   limit: number;
 }
 
-/** Lines of a text as block items, with the HTML comments removed and blank lines dropped. */
-function linesOf(text: string | null | undefined): BlockItem[] {
-  return (text ?? '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .split('\n')
-    .map(line => line.trim())
-    .filter(line => line !== '')
-    .map(line => ({ line }));
+interface Rules {
+  items: BlockItem[];
+  tail: string | null;
 }
 
 /** A text on one line: its white space runs become one space. */
@@ -94,116 +81,111 @@ function collapse(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-function ruleItem(rule: Candidate): BlockItem {
-  return { line: `- ${collapse(rule.text)} [${rule.id}]`, idLine: `- [${rule.id}]` };
-}
-
-/** The label of a directive's priority in the start summary: a high-priority directive is critical. */
-function priorityLabelOf(priority: UserDirective['priority']): string {
-  return priority === 'high' ? 'critical' : 'note';
-}
-
 /**
- * The rules of the project as block items. A directive with a correction waiting from the offline tuner shows the correction,
- * marked (provisional), only while the tuner is on, as the start summary shows it. The count of waiting corrections ends the list
- * with or without the tuner, as the summary does. A rule is matched to its directive by the id of the rule.
+ * The rules of the project, chosen as the project summary chooses them: the highest ranked active directives (critical first, then the
+ * newest) and the highest ranked manual notes, at most three of each. A conflicted item is left out, as the recall leaves it out.
+ * A directive with a correction waiting from the offline tuner shows the correction, marked, only while the tuner is on.
  */
-async function ruleItemsOf(root: string, now: number, tunerOn: boolean): Promise<BlockItem[]> {
-  const rules = await projectRulesOf(root, now);
+async function rulesOf(root: string, cwd: string, now: number, tunerOn: boolean): Promise<Rules> {
   const memory = await loadProjectMemory(root);
-  const corrections = new Map<string, { priority: UserDirective['priority']; provisional: DirectiveProvisional }>();
-  for (const { id, directive } of identifiedDirectivesOf(root, memory)) {
-    if (!directive.provisional || directive.conflicted || !isDirectiveActive(directive, now)) continue;
-    corrections.set(id, { priority: directive.priority, provisional: directive.provisional });
-  }
-  let pending = 0;
-  for (const directive of memory?.userDirectives ?? []) {
-    if (directive.provisional && !directive.conflicted && isDirectiveActive(directive, now)) pending += 1;
-  }
-  const items: BlockItem[] = rules.map((rule) => {
-    const correction = rule.kind === 'directive' ? corrections.get(rule.id) : undefined;
-    if (!tunerOn || correction === undefined) return ruleItem(rule);
-    return {
-      line: `- ${priorityLabelOf(correction.priority)} (provisional): ${collapse(correction.provisional.text)} [${rule.id}]`,
-      idLine: `- [${rule.id}]`,
-    };
+  if (memory === null) return { items: [], tail: null };
+
+  const directives = identifiedDirectivesOf(root, memory).filter(
+    ({ directive }) => !directive.conflicted && isDirectiveActive(directive, now),
+  );
+  const pendingCorrections = directives.filter(({ directive }) => directive.provisional !== undefined).length;
+  const context: ProjectMemoryContext = { workingDirectory: hotPathScopeOf(root, cwd), now, tunerOn };
+
+  const directiveItems = [...directives]
+    .sort((a, b) => scoreDirective(b.directive) - scoreDirective(a.directive))
+    .slice(0, MAX_DIRECTIVE_ITEMS)
+    .map(({ id, directive }) => {
+      const label = directive.priority === 'high' ? 'critical' : 'note';
+      const correction = tunerOn && directive.provisional !== undefined ? directive.provisional.text : null;
+      const marker = correction === null ? '' : ' (provisional)';
+      return { line: `- ${label}${marker}: ${collapse(correction ?? directive.directive)} [${id}]`, idLine: `- [${id}]` };
+    });
+
+  const mtime = memoryMtimeOf(root);
+  const seenNoteIds = new Set<string>();
+  const notes: Array<{ id: string; note: CustomNote }> = [];
+  (memory.customNotes ?? []).forEach((note, index) => {
+    if (typeof note.content !== 'string') return;
+    const writtenAt = typeof note.timestamp === 'number' ? note.timestamp : mtime;
+    const id = publicMemoryItemId(seenNoteIds, 'note', writtenAt, index);
+    if (note.conflicted || note.content.trim() === '') return;
+    notes.push({ id, note: { ...note, timestamp: writtenAt } });
   });
-  if (pending > 0) items.push({ line: `- ${pending} corrections await review (used only while the tuner is on)` });
-  return items;
+  const noteItems = notes
+    .sort((a, b) => scoreLearning(b.note, context) - scoreLearning(a.note, context))
+    .slice(0, MAX_LEARNING_ITEMS)
+    .map(({ id, note }) => ({ line: `- note [${note.category}]: ${collapse(note.content)} [${id}]`, idLine: `- [${id}]` }));
+
+  return {
+    items: [...directiveItems, ...noteItems],
+    tail: pendingCorrections > 0 ? `- ${pendingCorrections} corrections await review (used only while the tuner is on)` : null,
+  };
 }
 
-function pageItem(page: Candidate): BlockItem {
-  const name = collapse(page.title) !== '' ? collapse(page.title) : page.id;
-  return { line: `- ${name} (${page.id}): ${collapse(page.text)}` };
-}
-
-/** The Priority Context of the notepad of `cwd`, or null when it cannot be read: the start goes on without it. */
-function priorityOf(cwd: string): string | null {
-  try {
-    return getPriorityContext(cwd);
-  } catch {
-    return null;
-  }
+/** One approved page as a block item: its title (or its id when it has none), its id, and its approved text on one line. */
+function pageItem(page: Candidate, mask: (text: string) => string): BlockItem {
+  const title = collapse(mask(page.title));
+  return { line: `- ${title !== '' ? title : page.id} (${page.id}): ${collapse(mask(page.text))}` };
 }
 
 /**
  * Fills the blocks in order. A block that does not use its whole limit passes the rest on, so the next block may take more
  * than its own limit. `placed` holds the items whose line the block text shows.
  */
-function packBlocks(blocks: PendingBlock[]): { blocks: MemoryBlock[]; omitted: number; placed: Set<BlockItem> } {
+function packBlocks(blocks: PendingBlock[]): { blocks: MemoryBlock[]; placed: Set<BlockItem> } {
   const texts: MemoryBlock[] = [];
   const placed = new Set<BlockItem>();
-  let omitted = 0;
   let carry = 0;
   for (const block of blocks) {
     const room = block.limit + carry;
-    const selected = selectBlock(block.items, room);
-    omitted += selected.omitted;
+    const tail = block.tail ?? '';
+    const selected = selectBlock(block.items, tail === '' ? room : room - charsOf(tail) - 1);
     const kept = new Set(selected.text.split('\n'));
     for (const item of block.items) {
       if (kept.has(item.line) || (item.idLine !== undefined && kept.has(item.idLine))) placed.add(item);
     }
-    if (selected.text !== '') texts.push({ kind: block.kind, text: selected.text });
-    carry = room - charsOf(selected.text);
+    const text = [selected.text, tail].filter(part => part !== '').join('\n');
+    if (text !== '') texts.push({ kind: block.kind, text });
+    carry = room - charsOf(text);
   }
-  return { blocks: texts, omitted, placed };
+  return { blocks: texts, placed };
 }
 
-/** The memory context of a session start. A directory whose memory location is refused gets no blocks. */
+/**
+ * The memory context of a session start. Without OMC_MEMORY=1, or when the memory location is refused, there are no blocks.
+ */
 export async function composeMemoryContext(input: MemoryContextInput): Promise<MemoryContext> {
   const env = input.env ?? process.env;
+  if (!memorySwitch('memory', env)) return { blocks: [], shown: [], waiting: 0 };
   const session = resolveSessionMemoryRoot(input.cwd);
-  if (!session.ok) return { blocks: [], omitted: 0, waiting: 0, commit: () => {} };
+  if (!session.ok) return { blocks: [], shown: [], waiting: 0 };
   const root = session.root;
   const now = input.now ?? Date.now();
-  const memoryOn = memorySwitch('memory', env);
 
-  const approved = memoryOn
-    ? consentedPagesOf(root, now)
-    : { pages: (await loadApprovedCandidates(root, now, env)).filter(candidate => candidate.kind === 'wiki'), waiting: 0 };
-  // Without OMC_MEMORY=1 no record is read, so no page is left out for having been shown.
-  const recorded = memoryOn ? readState(root, input.sessionId) : emptyState();
-  const pages = approved.pages.filter(
-    page => page.id !== ENVIRONMENT_ID && !dedupedRecently(recorded, page.id, memoryOn ? page.sha256 : undefined),
-  );
-  const rules = await ruleItemsOf(root, now, isTunerOn(input.cwd));
-  const environment = readPage(root, ENVIRONMENT_PAGE);
-  const pageItems = pages.map(pageItem);
+  const secrets = loadSecretLiterals();
+  const mask = (text: string): string => maskMemoryText(text, secrets.literals);
+  // After a compaction or a clear the context that showed a page is gone, so the dedupe window holds nothing back.
+  const recorded = isAfterClear(input.source) ? emptyState() : readState(root, input.sessionId);
+  const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.cwd), env);
+  const consented = consentedPagesOf(root, now);
+  // As the recall does: with an unreadable secret store no page is shown.
+  const pages: Candidate[] = secrets.notice
+    ? []
+    : consented.pages.filter(page => !attenuated.has(page.id) && !dedupedRecently(recorded, page.id, page.sha256));
 
+  const rules = await rulesOf(root, input.cwd, now, isTunerOn(input.cwd));
+  const pageItems = pages.map(page => pageItem(page, mask));
   const packed = packBlocks([
-    { kind: 'priority', items: linesOf(priorityOf(input.cwd)), limit: START_LIMITS.priority },
-    { kind: 'rules', items: rules, limit: START_LIMITS.rules },
-    { kind: 'pages', items: pageItems, limit: START_LIMITS.approved },
-    { kind: 'environment', items: linesOf(environment?.content), limit: START_LIMITS.environment },
-    { kind: 'summary', items: linesOf(input.summary), limit: START_LIMITS.summary },
+    { kind: 'rules', items: rules.items, tail: rules.tail, limit: START_LIMITS.rules },
+    { kind: 'pages', items: pageItems, tail: null, limit: START_LIMITS.pages },
   ]);
-  const shownPages = pages.filter((_, index) => packed.placed.has(pageItems[index]));
-  return {
-    blocks: packed.blocks,
-    omitted: packed.omitted,
-    waiting: approved.waiting,
-    commit: () => {
-      if (memoryOn) recordShownApproved(root, input.sessionId, shownPages);
-    },
-  };
+  const shown = pages
+    .filter((_, index) => packed.placed.has(pageItems[index]))
+    .map(page => ({ id: page.id, sha256: page.sha256 }));
+  return { blocks: packed.blocks, shown, waiting: consented.waiting };
 }

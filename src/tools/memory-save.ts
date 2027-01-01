@@ -9,10 +9,11 @@
  * the file hash and that the entry is still active under the lock, and a change makes the call return stale_preview with a new
  * preview and write nothing.
  *
- * Without `scope` the entry goes to the project. In OMC_ONLY_TOOLS=memory, and in a directory with no project, it goes to the global
- * library, which holds for every project. The remember request of the session approves the saved entry, in the project or in the
- * library; without it the entry waits for approval. Approval is granted only when the entry read back has the title and text that
- * were written. The result names the place, the text and the commands that approve and revoke the entry.
+ * Without `scope` the entry goes to the project. In OMC_ONLY_TOOLS=memory it goes to the global library, which holds for every
+ * project. A directory with no project is refused with the reason. The remember request of the session approves the saved entry, in
+ * the project or in the library; without it the entry waits for approval. Approval is granted only when the entry read back has the
+ * title and text that were written, and no recall summary the user has not seen. The result names the place, the text and the
+ * commands that approve and revoke the entry.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -20,7 +21,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { MEMORY_WRITE_RULE } from '../../scripts/lib/memory-write-rule.mjs';
 import { nativeMemoryDir } from '../../scripts/lib/native-memory-dir.mjs';
-import { approveEntry, approveGlobalEntry } from '../features/memory/approvals.js';
+import { approveEntry, approveGlobalEntry, isApproved, isGlobalApproved } from '../features/memory/approvals.js';
 import { consumeUserRequest } from '../features/memory/confirmation.js';
 import { globalWikiOf } from '../features/memory/global.js';
 import {
@@ -37,7 +38,7 @@ import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { parseOnlyTools } from '../mcp/disable-tools.js';
 import { localDay } from '../hooks/wiki/lifecycle.js';
 import { getWikiDir, projectOfWiki, type WikiRoot } from '../hooks/wiki/storage.js';
-import { MemoryLocationRefused, resolveWikiRoot } from './wiki-root.js';
+import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
 const memorySaveShape = {
@@ -69,8 +70,8 @@ interface Draft {
 interface Place {
   target: WikiRoot;
   stores: WikiRoot[];
-  /** The project of the directory of the call, or null when it has none */
-  project: string | null;
+  /** The project of the directory of the call */
+  project: string;
 }
 
 /** A similar entry and the store it was found in. */
@@ -79,12 +80,15 @@ interface Found {
   entry: SimilarEntry;
 }
 
+/** A similar entry and the store it is in, so the caller can name it in the store of the save. */
+type PreviewEntry = SimilarEntry & { scope: 'project' | 'global' };
+
 interface Preview {
   /** The wiki directory the entry would be written to */
   place: string;
   title: string;
   content: string;
-  similar: SimilarEntry[];
+  similar: PreviewEntry[];
 }
 
 interface ApprovalOutcome {
@@ -131,6 +135,11 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The text with LF line ends: entries are stored with them, so the judgment and the approval compare the same text. */
+function toLf(text: string): string {
+  return text.replace(/\r\n/g, '\n');
+}
+
 /** True when both roots name the same wiki directory. */
 function sameStore(a: WikiRoot, b: WikiRoot): boolean {
   return getWikiDir(a) === getWikiDir(b);
@@ -146,17 +155,24 @@ function findAll(stores: WikiRoot[], draft: Draft): Found[] {
   return stores.flatMap(root => findSimilar(root, draft).map(entry => ({ root, entry })));
 }
 
-function previewOf(root: WikiRoot, draft: Draft, similar: SimilarEntry[]): Preview {
-  return { place: getWikiDir(root), title: draft.title, content: draft.content, similar };
+/** The preview of a save into the target: the similar entries, each with the store it is in. */
+function previewOf(target: WikiRoot, draft: Draft, found: Found[]): Preview {
+  const similar = found.map((f): PreviewEntry => ({ ...f.entry, scope: typeof f.root === 'string' ? 'project' : 'global' }));
+  return { place: getWikiDir(target), title: draft.title, content: draft.content, similar };
 }
 
 function needsChoice(place: Place, draft: Draft, found: Found[]): SaveResult {
-  return { status: 'needs_choice', preview: previewOf(place.target, draft, found.map(f => f.entry)) };
+  return { status: 'needs_choice', preview: previewOf(place.target, draft, found) };
 }
 
 /** A new preview of the current state. Judged again here, so the caller sees what a save would do now. */
 function staleOf(place: Place, draft: Draft): SaveResult {
-  return { status: 'stale_preview', preview: previewOf(place.target, draft, findAll(place.stores, draft).map(f => f.entry)) };
+  return { status: 'stale_preview', preview: previewOf(place.target, draft, findAll(place.stores, draft)) };
+}
+
+/** True when the named entry is still active: it is among the similar entries, or its wiki page of the target is active. */
+function isActive(target: WikiRoot, found: Found[], id: string): boolean {
+  return found.some(f => f.entry.id === id) || readEntry(target, id)?.lifecycle === 'active';
 }
 
 /**
@@ -204,15 +220,35 @@ function write(
  */
 function approveWritten(place: Place, id: string, draft: Draft): ApprovalOutcome {
   try {
-    if (place.project === null || !consumeUserRequest(place.project, process.env.CLAUDE_CODE_SESSION_ID)) return { approved: false };
-    const entry = readEntry(place.target, id);
-    if (!holdsText(entry, draft)) return { approved: false };
-    if (typeof place.target === 'string') approveEntry(place.target, id, entry.sha256);
-    else approveGlobalEntry(id, entry.sha256);
+    const sha256 = approvableSha256(place, id, draft);
+    if (sha256 === null) return { approved: false };
+    if (isApprovedIn(place, id, sha256)) return { approved: true };
+    if (!consumeUserRequest(place.project, process.env.CLAUDE_CODE_SESSION_ID)) return { approved: false };
+    // The page is read again after the request is found: a change made in between is not approved.
+    if (approvableSha256(place, id, draft) !== sha256) return { approved: false };
+    if (typeof place.target === 'string') approveEntry(place.target, id, sha256);
+    else approveGlobalEntry(id, sha256);
     return { approved: true };
   } catch (error) {
     return { approved: false, approval_error: errorText(error) };
   }
+}
+
+/**
+ * The sha256 of the entry when it holds the written text and its recall summary, if it has one, is the text written: the user has
+ * seen the text, not another summary. Null otherwise.
+ */
+function approvableSha256(place: Place, id: string, draft: Draft): string | null {
+  const entry = readEntry(place.target, id);
+  if (!holdsText(entry, draft)) return null;
+  const summary = entry.recallSummary ?? '';
+  if (summary.trim() !== '' && summary !== draft.content) return null;
+  return entry.sha256;
+}
+
+/** True when the store of the target already approves the entry with this sha256. */
+function isApprovedIn(place: Place, id: string, sha256: string): boolean {
+  return typeof place.target === 'string' ? isApproved(place.target, id, sha256) : isGlobalApproved(id, sha256);
 }
 
 /** The commands that approve and revoke an entry, with the library flag for the global library. */
@@ -248,6 +284,9 @@ function save(place: Place, args: MemorySaveArgs): SaveResult {
   const identical = found.find(f => sameStore(f.root, place.target) && f.entry.source === 'wiki'
     && holdsText(readEntry(place.target, f.entry.id), draft));
   if (identical !== undefined) {
+    if (args.replaces !== undefined && args.replaces !== identical.entry.id && isActive(place.target, found, args.replaces)) {
+      throw new Error(`the text is already active as ${identical.entry.id}: name that entry in replaces, or leave replaces out`);
+    }
     const entry = readEntry(place.target, identical.entry.id);
     if (!holdsText(entry, draft)) throw new Error(`the entry ${identical.entry.id} cannot be read after it was judged`);
     return savedOf(place, draft, entry.id, entry.path, null, true);
@@ -287,14 +326,12 @@ function save(place: Place, args: MemorySaveArgs): SaveResult {
   return savedOf(place, draft, ref.id, ref.path, replaced?.entry ?? null, false);
 }
 
-/** Where a call with this scope goes. Without a project, only the global library is left, and it refuses a directory with no project. */
-function placeOf(scope: 'project' | 'global', project: string | null, dir: string): Place {
-  if (scope === 'global') {
-    const library = globalWikiOf(project ?? dir);
-    return { target: library, stores: project === null ? [library] : [library, project], project };
-  }
-  if (project === null) throw new Error('memory entries need a project directory, not an empty path');
-  return { target: project, stores: [project, globalWikiOf(project)], project };
+/** Where a call with this scope goes: the project, or the global library of the project. Both are searched for similar entries. */
+function placeOf(scope: 'project' | 'global', project: string): Place {
+  const library = globalWikiOf(project);
+  return scope === 'global'
+    ? { target: library, stores: [library, project], project }
+    : { target: project, stores: [project, library], project };
 }
 
 /** True when OMC_ONLY_TOOLS names the memory group: a memory-only server has no other use for a scope than the library. */
@@ -312,23 +349,20 @@ export const memorySaveTool: ToolDefinition<typeof memorySaveShape> = {
     + 'When similar entries exist, a save waits: name one of them in the same store with replaces and expected_revision '
     + '(for a note: expected_sha256), or set keep_both. '
     + 'When the entry changed since the preview, the result is stale_preview with a new preview and nothing is written. '
-    + 'Without scope the entry goes to this project, or to the global library when the server runs only the memory tools or the directory has no project. '
+    + 'Without scope the entry goes to this project, or to the global library when the server runs only the memory tools. A directory with no project is refused with the reason. '
     + 'scope "global" saves to the global library, which holds for every project.',
   schema: memorySaveShape,
-  handler: async (args) => {
-    const dir = args.workingDirectory || process.cwd();
+  handler: async (rawArgs) => {
+    const args: MemorySaveArgs = { ...rawArgs, title: toLf(rawArgs.title), content: toLf(rawArgs.content) };
     const resolved = resolveWikiRoot(args.workingDirectory);
-    // A directory with no project is refused as a memory location: only the global library can take its entries.
-    const projectless = !resolved.ok && resolved.error instanceof MemoryLocationRefused;
-    if (!resolved.ok && !projectless) return failure(resolved.error.message);
-    const project = resolved.ok ? resolved.root : null;
-    const scope = args.scope ?? (projectless || onlyMemoryTools() ? 'global' : 'project');
-    if (scope === 'project' && project === null) return failure(resolved.ok ? '' : resolved.error.message);
+    // A directory with no project is refused here with the reason: the memory location says why.
+    if (!resolved.ok) return failure(resolved.error.message);
+    const scope = args.scope ?? (onlyMemoryTools() ? 'global' : 'project');
     try {
-      const place = placeOf(scope, project, dir);
+      const place = placeOf(scope, resolved.root);
       const draft: Draft = { title: args.title, content: args.content };
       if (args.preview === true) {
-        return reply({ status: 'needs_choice', preview: previewOf(place.target, draft, findAll(place.stores, draft).map(f => f.entry)) });
+        return reply({ status: 'needs_choice', preview: previewOf(place.target, draft, findAll(place.stores, draft)) });
       }
       const refusal = memoryWriteRefusal();
       if (refusal !== null) return failure(refusal);

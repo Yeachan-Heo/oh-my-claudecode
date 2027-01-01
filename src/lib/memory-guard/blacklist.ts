@@ -2,6 +2,8 @@
  * The memory blacklist (OMC_MEMORY_GUARD=1): patterns that no memory write may contain.
  *
  * Entries live in .omc/memory/blacklist.json of the repository: every worktree of one repository shares the list.
+ * The global library has a list of its own, global-memory/blacklist.json, beside its wiki; assertNotBlacklistedInWiki checks a
+ * library write against that list and against the list of the project the write comes from.
  * A substring entry matches without regard to case;
  * a regex entry is compiled case-insensitively. memory_blacklist add runs safe-regex on it (memory-guard-tools.ts), so a regex entry
  * that can take exponential time is refused when it is added; the hook and the write checks only compile it. safe-regex is a heuristic: it refuses nested repetition and too many
@@ -54,13 +56,14 @@ export function blacklistRootOf(root: string): string {
 /** The shared root from git, or null when git did not answer (not a repository, a missing directory, a failed or slow call). */
 function gitCommonRootOf(root: string): string | null {
   try {
-    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    // No --path-format: it needs git 2.31. The common dir may come back relative to root, so it is resolved against root.
+    const commonDir = resolve(root, execFileSync('git', ['rev-parse', '--git-common-dir'], {
       cwd: root,
       encoding: 'utf-8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
       timeout: 5000,
-    }).trim();
+    }).trim());
     return basename(commonDir) === '.git' ? dirname(commonDir) : root;
   } catch {
     return null;
@@ -73,7 +76,10 @@ export function blacklistPath(root: string): string {
 }
 
 export function readBlacklist(root: string): BlacklistEntry[] {
-  const path = blacklistPath(root);
+  return readBlacklistFile(blacklistPath(root));
+}
+
+function readBlacklistFile(path: string): BlacklistEntry[] {
   if (!existsSync(path)) return [];
   let parsed: unknown = null;
   try {
@@ -153,7 +159,12 @@ export function removeBlacklistEntry(root: string, id: string): boolean {
  */
 export function assertNotBlacklisted(root: string, texts: string[]): void {
   if (!memoryGuardEnabled()) return;
-  for (const entry of readBlacklist(root)) {
+  refuseMatching(readBlacklist(root), texts);
+}
+
+/** Throws `BLACKLISTED:<id>` when any of the texts matches one of the entries. */
+function refuseMatching(entries: BlacklistEntry[], texts: string[]): void {
+  for (const entry of entries) {
     let matched = false;
     try {
       matched = texts.some(text => blacklistMatches(entry, text));
@@ -162,6 +173,32 @@ export function assertNotBlacklisted(root: string, texts: string[]): void {
     }
     if (matched) throw new Error(`BLACKLISTED:${entry.id}`);
   }
+}
+
+/**
+ * A place a memory write goes to: a project root, or the global library with the project its writes come from (GlobalWiki in
+ * hooks/wiki/storage.ts). Structural here, so this layer does not import the wiki.
+ */
+export type BlacklistTarget = string | { readonly wikiDir: string; readonly project: string };
+
+/** The library's own list: blacklist.json beside its wiki directory, so global-memory/blacklist.json for global-memory/wiki. */
+function libraryBlacklistPath(wikiDir: string): string {
+  return join(dirname(wikiDir), 'blacklist.json');
+}
+
+/**
+ * Throws `BLACKLISTED:<id>` when a text matches an entry of the list the write goes to. A project is checked against its own list.
+ * The global library is checked against its own list and then against the list of the project the write comes from. Only with the
+ * guard on.
+ */
+export function assertNotBlacklistedInWiki(target: BlacklistTarget, texts: string[]): void {
+  if (typeof target === 'string') {
+    assertNotBlacklisted(target, texts);
+    return;
+  }
+  if (!memoryGuardEnabled()) return;
+  refuseMatching(readBlacklistFile(libraryBlacklistPath(target.wikiDir)), texts);
+  refuseMatching(readBlacklist(target.project), texts);
 }
 
 interface StoredText {

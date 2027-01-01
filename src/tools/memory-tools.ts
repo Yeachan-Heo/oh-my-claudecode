@@ -210,7 +210,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'project_memory_add_directive',
-  description: 'Add a user directive to OMC project memory, for a rule that has an expiry or a priority. Other facts go to memory_save, or to Claude Code auto memory when memory_save is not available. A standing team rule goes to CLAUDE.md, only when the user agrees.',
+  description: 'Add a user directive to OMC project memory, for a rule that has an expiry or a priority. Other facts go to memory_save, or to Claude Code auto memory when memory_save is not available. A standing team rule goes to CLAUDE.md, only when the user agrees. If auto memory is off, use CLAUDE.md when the user agrees.',
   schema: {
     directive: z.string().max(500).describe('The directive (e.g., "Always use TypeScript strict mode")'),
     context: z.string().max(500).optional().describe('Additional context for the directive'),

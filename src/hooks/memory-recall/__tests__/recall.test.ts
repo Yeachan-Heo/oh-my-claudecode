@@ -29,8 +29,7 @@ import { readEntry } from '../../../features/memory/entries.js';
 import { globalWikiOf } from '../../../features/memory/global.js';
 import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
-import { recallForPrompt } from '../bridge.js';
-import { composeMemoryContext } from '../../memory-context/index.js';
+import { commitSessionStartMemory, recallForPrompt, sessionStartMemory } from '../bridge.js';
 import { recordFeedback, recordOwnerCorrection } from '../../memory-utility/record.js';
 import { readObservations } from '../../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../../lib/memory-utility/projection.js';
@@ -935,9 +934,9 @@ describe('approved items under OMC_MEMORY=1', () => {
   it('does not show again a page the session start showed, and shows it again after a compaction', async () => {
     await writeSchedule(SUMMARY);
     approveAsSaved('deploy.md');
-    const start = await composeMemoryContext({ moment: 'start', cwd: root, sessionId: SESSION });
+    const start = await sessionStartMemory({ cwd: root, sessionId: SESSION });
     expect(start.blocks.map(block => block.text).join('\n')).toContain(SUMMARY);
-    start.commit();
+    commitSessionStartMemory({ cwd: root, sessionId: SESSION, shown: start.shown });
     expect((await ask(SCHEDULE_PROMPT)).context ?? '').not.toContain(`- wiki:deploy: ${SUMMARY}`);
     expect(await preCompactText(root, SESSION)).toContain('wiki:deploy');
 
@@ -945,7 +944,7 @@ describe('approved items under OMC_MEMORY=1', () => {
     expect((await ask(SCHEDULE_PROMPT)).context).toContain(`- wiki:deploy: ${SUMMARY}`);
   });
 
-  it('keeps a changed text out of the dedupe window without OMC_MEMORY=1, as before', async () => {
+  it('keeps a changed text inside the dedupe window without OMC_MEMORY=1, as before', async () => {
     delete process.env.OMC_MEMORY;
     const env = { OMC_MEMORY_RECALL: 'on' };
     await writeSchedule(SUMMARY);

@@ -8,12 +8,14 @@ import {
 } from '../../scripts/lib/memory-write-rule.mjs';
 
 const REPO_ROOT = resolve(join(import.meta.dirname, '../..'));
-const COPIES = ['docs/CLAUDE.md', 'skills/remember/SKILL.md'];
+const COPIES = ['CLAUDE.md', 'docs/CLAUDE.md', 'skills/remember/SKILL.md'];
 /** Files that describe memory to the model or to users. They hold no copy of the rule, only short claims about it. */
 const DESCRIPTIONS = [
   'README.md',
   'agents/executor.md',
   'docs/ARCHITECTURE.md',
+  'docs/MIGRATION.md',
+  'docs/TOOLS.md',
   'src/tools/memory-tools.ts',
   'src/tools/notepad-tools.ts',
   'src/tools/wiki-tools.ts',
@@ -54,5 +56,27 @@ describe('memory write rule copies', () => {
     const text = readFileSync(join(REPO_ROOT, relativePath), 'utf8');
     expect(text).not.toContain(MEMORY_WRITE_RULE_START);
     expect(text).not.toContain(MEMORY_WRITE_RULE.split('\n')[0]);
+  });
+
+  it('tells the user how to approve an entry that is not approved', () => {
+    expect(MEMORY_WRITE_RULE).toContain(
+      'When the result says approved: false, the entry is not shown automatically: tell the user how to approve it.',
+    );
+  });
+
+  it('names the fallback when an OMC tool named in the rule is not available', () => {
+    expect(MEMORY_WRITE_RULE).toContain(
+      'If another tool named here is not available, a rule goes to CLAUDE.md when the user agrees, and the work note is skipped.',
+    );
+  });
+
+  it('sends the findings of a background subagent to the main session', () => {
+    expect(MEMORY_WRITE_RULE).toContain('from the report of a background subagent the main session takes them itself.');
+  });
+
+  it('tells the skill to replace a Claude Code note with expected_sha256', () => {
+    expect(readFileSync(join(REPO_ROOT, 'skills/remember/SKILL.md'), 'utf8')).toContain(
+      '(for a Claude Code note pass `expected_sha256` instead)',
+    );
   });
 });

@@ -70,7 +70,7 @@ const NOTEPAD_TEMPLATE = '# Notepad\n' +
   '## Priority Context\n' +
   '<!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->\n\n' +
   '## Working Memory\n' +
-  '<!-- Session notes. Auto-pruned after 7 days. -->\n\n' +
+  '<!-- Session notes. Removed only by notepad_prune. -->\n\n' +
   '## MANUAL\n' +
   '<!-- User content. Never auto-pruned. -->\n';
 

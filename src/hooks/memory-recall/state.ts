@@ -19,6 +19,11 @@ export interface InjectedRecord {
   sha256: string;
   /** The text as it was injected, up to 220 characters. */
   preview: string;
+  /**
+   * Set on a record that a session start after a compaction or a clear wrote. One compaction keeps the record in the dedupe window,
+   * and then the mark is removed, so the first prompt after the compaction does not repeat the item.
+   */
+  moment?: 'after-compact';
 }
 
 export interface RecallState {
@@ -68,12 +73,15 @@ export function writeState(root: string, sessionId: string, state: RecallState):
 /**
  * Lets the items injected so far be injected again after a compaction removed them: the records leave the dedupe
  * window. They stay, so a later change or removal of such an item is still reported, and the summary still lists it.
+ * A record marked `after-compact` stays in the window through this one compaction, and loses the mark.
  */
 export function expireDedupe(root: string, sessionId: string): void {
   if (!existsSync(statePaths(root, sessionId).effectiveRead)) return;
   const state = readState(root, sessionId);
   const expire = (records: Record<string, InjectedRecord>): Record<string, InjectedRecord> =>
-    Object.fromEntries(Object.entries(records).map(([id, record]) => [id, { ...record, turn: Math.min(record.turn, state.turn - DEDUPE_TURNS) }]));
+    Object.fromEntries(Object.entries(records).map(([id, record]) => [id, record.moment === undefined
+      ? { ...record, turn: Math.min(record.turn, state.turn - DEDUPE_TURNS) }
+      : { turn: record.turn, sha256: record.sha256, preview: record.preview }]));
   const pointed = Object.fromEntries(
     Object.entries(state.pointed).map(([id, turn]) => [id, Math.min(turn, state.turn - DEDUPE_TURNS)]),
   );

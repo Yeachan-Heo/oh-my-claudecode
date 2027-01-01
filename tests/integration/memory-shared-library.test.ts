@@ -83,7 +83,7 @@ async function saveFrom(dir: string): Promise<SaveBody> {
   const reply = await memorySaveTool.handler({
     title: TITLE,
     content: DECISION,
-    decided_at: '2027-01-02',
+    decided_at: '2026-03-01',
     scope: 'global',
     workingDirectory: dir,
   });
@@ -101,6 +101,8 @@ function approveLibraryEntry(id: string): void {
 
 /** The search of a session in the project at `dir`. */
 async function searchFrom(dir: string): Promise<string> {
+  process.chdir(dir);
+  clearWorktreeCache();
   const search = recallTools.find((tool) => tool.name === 'recall_search');
   if (search === undefined) throw new Error('recall_search is not registered');
   const reply = await search.handler({ query: QUERY, workingDirectory: dir });

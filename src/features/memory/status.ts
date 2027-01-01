@@ -28,7 +28,7 @@ import { listProjects, projectRegistryPath, type ProjectEntry } from './projects
 // The switches in the order of SWITCH_VARIABLES, which lists the variable of each switch in the order of memory-switch.cjs.
 const SWITCH_NAMES: readonly MemorySwitchName[] = ['memory', 'index', 'recall', 'recallSearch', 'history', 'offRecord', 'capture'];
 
-export type MemoryGapId = 'location' | 'switch' | 'sqlite' | 'index' | 'plugin' | 'session' | 'registry' | 'approvals';
+export type MemoryGapId = 'location' | 'switch' | 'sqlite' | 'index' | 'plugin' | 'session' | 'registry' | 'approvals' | 'library';
 
 /** A missing piece: what is missing, and what that does to the memory. */
 export interface MemoryGap {
@@ -214,8 +214,23 @@ export function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env)
     });
   }
 
-  // The library is shown under OMC_MEMORY=1 only, like the consent of its pages.
-  const globalWikiPages = memoryOn && resolvable ? listPages(globalWikiOf(root)).length : null;
+  // The library is read under OMC_MEMORY=1 only, like the consent of its pages. A library that cannot be read is a gap of its
+  // own: its counts stay unknown, and the rest of the status is still returned.
+  let globalWikiPages: number | null = null;
+  let libraryFiles: WikiFile[] | null = null;
+  if (memoryOn && resolvable) {
+    try {
+      const library = globalWikiOf(root);
+      globalWikiPages = listPages(library).length;
+      libraryFiles = wikiFilesOf(library);
+    } catch (error) {
+      gaps.push({
+        id: 'library',
+        detail: errorText(error),
+        effect: 'The global library cannot be read: its page count and the pages waiting for consent in it are unknown, and its pages are not offered until it is repaired.',
+      });
+    }
+  }
   let waiting: string[] | null = null;
   let waitingGlobal: string[] | null = null;
   if (resolvable) {
@@ -224,7 +239,7 @@ export function memoryStatus(root: string, env: NodeJS.ProcessEnv = process.env)
       if (memoryOn) {
         const approved = approvedHashesOf(root);
         waiting = waitingForConsent(wikiFilesOf(root), approved.project);
-        waitingGlobal = waitingForConsent(wikiFilesOf(globalWikiOf(root)), approved.global);
+        waitingGlobal = libraryFiles === null ? null : waitingForConsent(libraryFiles, approved.global);
       } else {
         waiting = [];
         waitingGlobal = [];

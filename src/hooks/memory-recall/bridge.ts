@@ -5,7 +5,7 @@
  * since synchronous reads of the wiki cannot be interrupted. The hook must never block the prompt.
  */
 
-import { preCompactText, postCompactClear, runRecall } from './recall.js';
+import { preCompactText, postCompactClear, recordShownApproved, runRecall, type ShownPage } from './recall.js';
 import { isNoRecallTurn, isUserPrompt, recallMode } from './gate.js';
 import {
   cancelRecallWorker, deliverRecallAnswer, isRecallWorker, recallAsyncOn, recallHandlePath, recallWaitMs, runRecallWorker,
@@ -19,7 +19,7 @@ import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../project-m
 import { refreshIndex } from '../wiki/memory-index.js';
 import { memoryEgress } from '../../lib/external-policy.js';
 import { recordUserRequest } from '../../features/memory/confirmation.js';
-import { composeMemoryContext, type MemoryContext } from '../memory-context/index.js';
+import { composeMemoryContext, isAfterClear, type MemoryContext } from '../memory-context/index.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
@@ -192,24 +192,42 @@ export function sessionStartExternal(input: { cwd: string; env?: NodeJS.ProcessE
   return within(externalSessionStartText(input.cwd, input.env ?? process.env, input.budgetMs), input.budgetMs, null);
 }
 
-export { composeMemoryContext };
-
-/**
- * The memory context of a session start (composeMemoryContext), or null when it fails or the budget ends first. The caller calls the
- * result's commit() once the blocks are written out; nothing is recorded as shown before that.
- */
-export function sessionStartMemory(input: {
+/** The input of a session start: the payload's directory and session, and the SessionStart source (startup, resume, compact or clear). */
+export interface SessionStartMemoryInput {
   cwd: string;
   sessionId: string;
+  source?: string;
   env?: NodeJS.ProcessEnv;
-  summary?: string;
-  budgetMs: number;
-}): Promise<MemoryContext | null> {
-  return within<MemoryContext | null>(
-    composeMemoryContext({ moment: 'start', cwd: input.cwd, sessionId: input.sessionId, env: input.env ?? process.env, summary: input.summary }),
-    input.budgetMs,
-    null,
-  );
+}
+
+export type SessionStartMemory = MemoryContext;
+
+/**
+ * The memory blocks of a session start (composeMemoryContext). The caller runs it in a child process with a time limit. Nothing is
+ * recorded here: the caller calls commitSessionStartMemory once it has written the blocks out. A failure gives no blocks and
+ * no waiting count.
+ */
+export async function sessionStartMemory(input: SessionStartMemoryInput): Promise<SessionStartMemory> {
+  try {
+    return await composeMemoryContext({ cwd: input.cwd, sessionId: input.sessionId, source: input.source, env: input.env });
+  } catch {
+    // Fail-open: the start goes on without memory blocks.
+    return { blocks: [], shown: [], waiting: 0 };
+  }
+}
+
+/**
+ * Records the pages a session start wrote out as shown, so the prompts of the session do not repeat them within the dedupe window.
+ * Only with OMC_MEMORY=1. Fail-open: a state file that cannot be written leaves the dedupe as it was.
+ */
+export function commitSessionStartMemory(input: { cwd: string; sessionId: string; source?: string; shown: ShownPage[] }): void {
+  if (!memorySwitch('memory', process.env)) return;
+  try {
+    const root = hookMemoryRoot(input.cwd);
+    if (root !== null) recordShownApproved(root, input.sessionId, input.shown, isAfterClear(input.source));
+  } catch {
+    // Fail-open: a store that cannot be written leaves the dedupe as it was.
+  }
 }
 
 /** The list of items injected in this session, for the summary before a compaction. Only with OMC_MEMORY_RECALL=on. */

@@ -16,8 +16,8 @@ import { activeDirectives } from "./directive-lifecycle.js";
 
 const SUMMARY_CHAR_BUDGET = 650;
 const MAX_HOT_PATH_ITEMS = 3;
-const MAX_DIRECTIVE_ITEMS = 3;
-const MAX_LEARNING_ITEMS = 3;
+export const MAX_DIRECTIVE_ITEMS = 3;
+export const MAX_LEARNING_ITEMS = 3;
 // With the text cleaning writers a path or a command is written exactly; one whose written form is longer than this is
 // replaced by a notice (see escapeIdentifier).
 const MAX_HOT_PATH_CHARS = 200;
@@ -330,14 +330,14 @@ function trimToBudget(summary: string, budget: number): string {
   return `${summary.slice(0, budget - 1).trimEnd()}…`;
 }
 
-function scoreDirective(directive: UserDirective): number {
+export function scoreDirective(directive: UserDirective): number {
   return (
     (directive.priority === "high" ? 1_000_000_000_000 : 0) +
     directive.timestamp
   );
 }
 
-function scoreLearning(
+export function scoreLearning(
   note: CustomNote,
   context: ProjectMemoryContext,
 ): number {

@@ -15,14 +15,14 @@ import type { WikiOrigin } from '../wiki/types.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
-import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
+import { consentedPagesOf, dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
 import { rankMemory, type MemoryRankCandidate } from '../wiki/memory-rank.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
   hintFor, judgeConfigFrom, JUDGE_TIMEOUT_MS, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits,
   type JudgeConfig, type JudgeFailure,
 } from './judge.js';
-import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
+import { DEDUPE_TURNS, expireDedupe, readState, writeState, type InjectedRecord, type RecallState } from './state.js';
 import { autoRecallServiceOf, externalRecallText } from './external.js';
 import { memoryEgress } from '../../lib/external-policy.js';
 import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
@@ -560,21 +560,28 @@ export function postCompactClear(root: string, sessionId: string): void {
   expireDedupe(root, sessionId);
 }
 
+/** An approved page the session start wrote out: its id and the sha256 of its approved text, as the start read them. */
+export interface ShownPage {
+  id: string;
+  sha256: string;
+}
+
 /**
  * Records the approved pages that the session start showed, so the prompts of the session do not show them again within the dedupe
- * window. The start calls it from its commit() once its blocks are in the hook output. Nothing is recorded when the secret store
- * is unreadable, because the recall then selects nothing either.
+ * window. The caller runs it once the blocks are in the hook output. A page whose approved text changed since the start read it is
+ * not recorded. `afterClear` marks the records of a start after a compaction or a clear (see InjectedRecord.moment). Nothing is
+ * recorded when the secret store is unreadable, because the recall then selects nothing either.
  */
-export function recordShownApproved(root: string, sessionId: string, pages: Candidate[]): void {
+export function recordShownApproved(root: string, sessionId: string, shown: ShownPage[], afterClear = false): void {
   const secrets = loadSecretLiterals();
-  if (secrets.notice || pages.length === 0) return;
+  if (secrets.notice || shown.length === 0) return;
+  const pages = new Map(consentedPagesOf(root, Date.now()).pages.map(page => [page.id, page]));
   const state = readState(root, sessionId);
-  for (const page of pages) {
-    state.injected[page.id] = {
-      turn: state.turn,
-      sha256: page.sha256,
-      preview: cpSlice(maskMemoryText(page.text, secrets.literals), PREVIEW_CHARS),
-    };
+  for (const { id, sha256 } of shown) {
+    const page = pages.get(id);
+    if (page === undefined || page.sha256 !== sha256) continue;
+    const record: InjectedRecord = { turn: state.turn, sha256, preview: cpSlice(maskMemoryText(page.text, secrets.literals), PREVIEW_CHARS) };
+    state.injected[id] = afterClear ? { ...record, moment: 'after-compact' } : record;
   }
   writeState(root, sessionId, state);
 }

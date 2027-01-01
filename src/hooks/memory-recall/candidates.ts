@@ -189,7 +189,7 @@ export interface IdentifiedDirective {
 }
 
 /** The modification time of the project memory file: the time an entry without a timestamp is taken to be written. */
-function memoryMtimeOf(root: string): number {
+export function memoryMtimeOf(root: string): number {
   return statSync(readableMemoryPath(root), { throwIfNoEntry: false })?.mtimeMs ?? Date.now();
 }
 

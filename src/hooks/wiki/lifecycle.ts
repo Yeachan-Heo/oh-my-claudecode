@@ -17,7 +17,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { type Claim, listClaims, readClaim, writeClaimUnsafe } from './claims.js';
 import {
   appendSnapshotUnsafe,
@@ -38,7 +38,6 @@ import {
   isPageFilename,
   pageFileExists,
   parseFrontmatter,
-  projectOfWiki,
   readAllPages,
   readPage,
   resolvePageFilename,
@@ -407,7 +406,7 @@ function correct(
   requestId: string,
   effects: WikiLifecycleEffect[],
 ): void {
-  assertNotBlacklisted(projectOfWiki(root), [request.title, request.content]);
+  assertNotBlacklistedInWiki(root, [request.title, request.content]);
   const decidedAt = request.decidedAt === undefined ? undefined : checkDecidedAt(request.decidedAt);
   const original = loadPage(root, request.page);
   requireDecidedAfter(original, decidedAt);
@@ -472,7 +471,7 @@ function edit(
   requestId: string,
   effects: WikiLifecycleEffect[],
 ): void {
-  assertNotBlacklisted(projectOfWiki(root), [request.content]);
+  assertNotBlacklistedInWiki(root, [request.content]);
   const page = loadPage(root, request.page);
   requireActive(page);
   requireRevision(page, request.expectedRevision);
@@ -684,7 +683,7 @@ function merge(
   requireRevision(survivor, expectedRevision);
   const other = loadPage(root, otherName);
   requireActive(other);
-  assertNotBlacklisted(projectOfWiki(root), [survivor.content, other.content]);
+  assertNotBlacklistedInWiki(root, [survivor.content, other.content]);
 
   // Check everything that can refuse before the first write. A line this version cannot read is not carried over by a write
   // that sets its field, so a merge whose survivor or merged page holds one is refused.
@@ -845,10 +844,10 @@ function undo(root: WikiRoot, targetId: string, undoRequestId: string): void {
   for (const effect of target.effects) {
     if (effect.kind === 'archive') {
       const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
-      if (existsSync(archived)) assertNotBlacklisted(projectOfWiki(root), [readFileSync(archived, 'utf-8')]);
+      if (existsSync(archived)) assertNotBlacklistedInWiki(root, [readFileSync(archived, 'utf-8')]);
     } else if (effect.kind === 'write') {
       const bytes = readSnapshotBytes(wikiDir, effect.filename, effect.revisionBefore);
-      if (bytes) assertNotBlacklisted(projectOfWiki(root), [bytes.toString('utf-8')]);
+      if (bytes) assertNotBlacklistedInWiki(root, [bytes.toString('utf-8')]);
     }
   }
   const steps: Array<() => void> = [];

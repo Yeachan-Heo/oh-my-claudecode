@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import {
   memoryDiagnoseCommand,
   memoryForgetCommand,
@@ -281,6 +281,33 @@ describe('omc memory subcommands', () => {
       const approved = capture();
       await memoryStatusCommand(root, approved.logger);
       expect(approved.lines).toContain('  global library waiting for consent: 0');
+    } finally {
+      rmSync(omcHome, { recursive: true, force: true });
+    }
+  });
+
+  it('status keeps the project counts and shows an unreadable global library as unknown, with its reason as a gap', async () => {
+    const omcHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-cli-omc-')));
+    process.env.OMC_HOME = omcHome;
+    try {
+      page('deploy-plan.md', []);
+      // A file where the library directory belongs: the library cannot be listed.
+      const library = globalWikiOf(root).wikiDir;
+      mkdirSync(dirname(library), { recursive: true });
+      writeFileSync(library, 'not a directory');
+      process.env.OMC_MEMORY = '1';
+      process.env.OMC_MEMORY_INDEX = '0';
+      process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+      const out = capture();
+
+      await memoryStatusCommand(root, out.logger);
+
+      expect(out.lines).toContain('  wiki pages: 1');
+      expect(out.lines).toContain('  waiting for consent: 1');
+      expect(out.lines).toContain('  global library pages: unknown');
+      expect(out.lines).toContain('  global library waiting for consent: unknown');
+      expect(out.lines.some(line => line.startsWith('  library: '))).toBe(true);
+      expect(out.lines.some(line => line.startsWith('    effect: The global library cannot be read'))).toBe(true);
     } finally {
       rmSync(omcHome, { recursive: true, force: true });
     }

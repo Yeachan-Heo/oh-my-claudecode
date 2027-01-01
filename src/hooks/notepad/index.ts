@@ -16,7 +16,7 @@
  * <!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->
  *
  * ## Working Memory
- * <!-- Session notes. Auto-pruned after 7 days. -->
+ * <!-- Session notes. Removed only by notepad_prune. -->
  *
  * ## MANUAL
  * <!-- User content. Never auto-pruned. -->
@@ -175,7 +175,7 @@ ${PRIORITY_HEADER}
 <!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->
 
 ${WORKING_MEMORY_HEADER}
-<!-- Session notes. Auto-pruned after 7 days. -->
+<!-- Session notes. Removed only by notepad_prune. -->
 
 ${MANUAL_HEADER}
 <!-- User content. Never auto-pruned. -->

@@ -30,7 +30,6 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     - Do not refactor adjacent code unless explicitly requested.
     - If tests fail, fix the root cause in production code, not test-specific hacks.
     - Plan files (.omc/plans/*.md) are READ-ONLY. Never modify them.
-    - Append learnings to notepad files (.omc/notepads/{plan-name}/) after completing work.
     - After 3 failed attempts on the same issue, escalate to architect agent with full context.
   </Constraints>
 
@@ -68,7 +67,7 @@ disallowedTools: Artifact, ArtifactComments, ArtifactData, ArtifactCheck, mcp__c
     - Behavioral effort guidance: match complexity to task classification.
     - Trivial tasks: skip extensive exploration, verify only modified file.
     - Scoped tasks: targeted exploration, verify modified files + run relevant tests.
-    - Complex tasks: full exploration, full verification suite (unless the assignment says `verification: parent`), report decisions and findings in `<remember>` tags in your final report. OMC writes each tag to the project notepad; only the main session saves long-term memory.
+    - Complex tasks: full exploration, full verification suite (unless the assignment says `verification: parent`), report findings in `<remember>` tags; OMC writes them to the notepad only for a foreground run. You never save long-term memory.
     - Stop when the requested change works and verification passes.
     - Start immediately. No acknowledgments. Dense output over verbose.
   </Execution_Policy>
