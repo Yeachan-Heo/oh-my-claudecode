@@ -163,6 +163,34 @@ function isAgent(command: string[]): boolean {
 const isGit = (command: string): boolean => /^git(?:-|$)/.test(basename(command));
 
 /**
+ * Whether a living Git process with the owner's marker is above this one. Git then waits for it, or for a process that started it, so
+ * ending Git would remove the only trace of a hook that hid or cleared its own environment.
+ */
+function hasMarkedGitAbove(pid: number, marker: string): boolean {
+  try {
+    for (const ancestor of linuxAncestors(pid) ?? []) {
+      const environment = readLinuxHookEnvironment(ancestor);
+      // A failed read does not show that a Git process has no marker.
+      const mayBeMarked = environment.kind === 'error' || (environment.kind === 'ok' && environment.value.split('\0').includes(marker));
+      if (mayBeMarked && isGit(readFileSync(`/proc/${ancestor}/cmdline`, 'utf8').split('\0')[0] ?? '')) return true;
+    }
+    return false;
+  } catch (error) {
+    return procErrorRead(error).kind !== 'gone';
+  }
+}
+
+/** A process without the owner's marker: one that Git still waits for can be a hook that cleared its environment. Agents never are. */
+function unmarkedState(pid: number, marker: string): 'skip' | 'exited' | 'blocking' {
+  if (!hasMarkedGitAbove(pid, marker)) return 'skip';
+  try {
+    return isAgent(readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8').split('\0')) ? 'skip' : 'blocking';
+  } catch (error) {
+    return procErrorRead(error).kind === 'gone' ? 'exited' : 'blocking';
+  }
+}
+
+/**
  * A process of this user that hides its directory and environment (PR_SET_DUMPABLE=0). Agents do that, but a hook can too. Its
  * command line and its parents stay readable: it is a hook if it runs a hook file, or if a Git process with the owner's marker is
  * above it. It is never ended, because its own marker cannot be read. One that became another program and lost its Git parent cannot be
@@ -176,16 +204,7 @@ function hiddenHookState(pid: number, marker: string): 'skip' | 'exited' | 'inco
     return procErrorRead(error).kind === 'gone' ? 'exited' : 'inconclusive';
   }
   if (isAgent(words)) return 'skip';
-  try {
-    for (const ancestor of linuxAncestors(pid) ?? []) {
-      const environment = readLinuxHookEnvironment(ancestor);
-      // A failed read does not show that a Git process has no marker. Ending it would remove the only trace of this hook.
-      const mayBeMarked = environment.kind === 'error' || (environment.kind === 'ok' && environment.value.split('\0').includes(marker));
-      if (mayBeMarked && isGit(readFileSync(`/proc/${ancestor}/cmdline`, 'utf8').split('\0')[0] ?? '')) return 'blocking';
-    }
-  } catch {
-    return 'blocking';
-  }
+  if (hasMarkedGitAbove(pid, marker)) return 'blocking';
   return words.some((argument) => GIT_HOOK_NAMES.has(basename(argument))) ? 'inconclusive' : 'skip';
 }
 
@@ -200,7 +219,8 @@ function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | '
   if (environment.kind === 'gone') return 'exited';
   if (environment.kind !== 'ok') return environment.kind === 'denied' ? hiddenHookState(pid, marker) : 'inconclusive';
   const entries = environment.value.split('\0');
-  if (!entries.includes(marker) || !entries.some((entry) => entry.startsWith('GIT_PREFIX='))) return 'skip';
+  if (!entries.includes(marker)) return unmarkedState(pid, marker);
+  if (!entries.some((entry) => entry.startsWith('GIT_PREFIX='))) return 'skip';
   let command: string;
   try {
     command = readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8');
@@ -254,7 +274,8 @@ export function classifyFencedOwnerHook(
         if (environment.value === '' || environment.value.split('\0').includes(context.marker)) {
           return { status: 'inconclusive' };
         }
-        return { status: 'skip' };
+        const unmarked = unmarkedState(pid, context.marker);
+        return unmarked === 'blocking' ? { status: 'inconclusive', blocking: true } : { status: unmarked };
       }
       if (environment.kind === 'gone') return { status: 'exited' };
       if (environment.kind !== 'denied') return { status: 'inconclusive' };
@@ -295,7 +316,8 @@ export function classifyFencedOwnerHook(
       // An empty environment can be a transient read during exec and does not prove the marker absent.
       return { status: 'inconclusive' };
     }
-    return { status: 'skip' };
+    const unmarked = unmarkedState(pid, context.marker);
+    return unmarked === 'blocking' ? { status: 'inconclusive', blocking: true } : { status: unmarked };
   }
   const owner = linuxProcEntryOwner(pid);
   if (owner === 'gone') return { status: 'exited' };

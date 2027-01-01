@@ -96,14 +96,21 @@ describe.skipIf(process.platform !== 'linux')('owner Git hooks outside the team 
     ).toBe('stopped');
   }, 20_000);
 
-  it('keeps a foreground hook helper that execs outside the team paths inconclusive', async () => {
+  it.each([
+    ['a foreground hook helper that execs outside the team paths', 'outside', true],
+    ['a foreground hook helper that cleared the marker', 'inside', false],
+    ['a foreground hook helper that cleared the marker outside the team paths', 'outside', false],
+  ])('keeps %s inconclusive', async (_name, place, marked) => {
     const root = tempDir('omc-helper-root-');
-    const outside = tempDir('omc-helper-outside-');
+    const outside = place === 'outside' ? tempDir('omc-helper-outside-') : root;
     const pidFile = join(outside, 'pid');
     const helper = join(root, 'helper.py');
     writeFileSync(helper, `
-import os, time
-os.setsid()
+import os, sys, time
+if len(sys.argv) == 1:
+    os.setsid()
+    if not ${marked ? 'True' : 'False'}:
+        os.execve(sys.executable, [sys.executable, __file__, 'again'], {'PATH': os.environ['PATH']})
 os.chdir(${JSON.stringify(outside)})
 with open(${JSON.stringify(pidFile)}, 'w') as handle:
     handle.write(str(os.getpid()))
