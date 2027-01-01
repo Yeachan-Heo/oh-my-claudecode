@@ -152,7 +152,7 @@ function windowsCommandLineNamesTeam(commandLine: string, teamPaths: readonly st
   return false;
 }
 
-/** The shutdown process and its ancestors in the table are never the dead owner's hook orphans. */
+/** The shutdown process and its ancestors in the table, from the process up. */
 function windowsSelfAndAncestorPids(table: Map<number, { ppid: number; startTicks: string | null }>): Set<number> {
   const pids = new Set<number>([process.pid]);
   let cursor = process.pid;
@@ -217,12 +217,18 @@ export function windowsOwnerStartTicks(
  * A verified process stays the owner's when its own parent has exited, and its children with it.
  * While its PID is listed without a readable start time, it may still run, which makes the tree unknown.
  *
+ * The shutdown can run below a hook of the dead owner. Git and that hook still work then, so they make the tree unknown,
+ * but are never members: ending them would end the shutdown too. Another program of the owner above the shutdown, such as
+ * the terminal it runs in, does not count.
+ *
  * A hook grandchild can outlive its direct parent, breaking the parent chain.
  * Once the owner is dead, we also inspect the same table for processes started
  * at or after the owner whose parent is missing or was replaced by a newer
  * process, and that can be tied to this team by a command line naming the
  * repository or a worktree. Those processes make the tree unknown and are
- * named in the refusal, but are never terminated on that evidence alone. This
+ * named in the refusal, but are never terminated on that evidence alone. One
+ * without a readable start time counts too, unless its parent is older than the
+ * owner. The ancestors of the shutdown do not: a user's shell looks the same. This
  * tie is best-effort: a hook whose command line does not name the repository or
  * one of its worktrees cannot be distinguished from an unrelated orphan from
  * the available data and is therefore not refused. Unrelated orphans that do
@@ -268,8 +274,12 @@ export function readWindowsOwnerTree(
   let ambiguous = false;
   const ambiguousPids = new Set<number>();
   const selfAndAncestors = rootAlive ? new Set<number>() : windowsSelfAndAncestorPids(table);
+  const ancestors = Array.from(selfAndAncestors);
+  /** Whether this ancestor of the shutdown is a Git process, or has one between it and the shutdown. */
+  const runsShutdownThroughGit = (ancestor: number): boolean => ancestors.slice(1, ancestors.indexOf(ancestor) + 1)
+    .some((between) => /^git(\.exe)?$/i.test(table.get(between)?.name ?? ''));
   for (const child of byParent.get(pid) ?? []) {
-    if (child.pid === pid || selfAndAncestors.has(child.pid)) continue;
+    if (child.pid === pid || (selfAndAncestors.has(child.pid) && !runsShutdownThroughGit(child.pid))) continue;
     if (child.startTicks === null || !/^[1-9]\d*$/.test(child.startTicks)) {
       ambiguous = true;
       ambiguousPids.add(child.pid);
@@ -278,7 +288,7 @@ export function readWindowsOwnerTree(
     const ticks = BigInt(child.startTicks);
     if (ticks < rootTicks) continue;
     if (excludeChildAtOrAfter !== undefined && ticks >= excludeChildAtOrAfter) continue;
-    if (!rootAlive && !verified.has(`${child.pid}:${child.startTicks}`)) {
+    if (selfAndAncestors.has(child.pid) || (!rootAlive && !verified.has(`${child.pid}:${child.startTicks}`))) {
       ambiguous = true;
       ambiguousPids.add(child.pid);
       continue;
@@ -290,13 +300,18 @@ export function readWindowsOwnerTree(
   }
   const verifiedPids = new Set(Array.from(verified, (identity) => Number(identity.split(':')[0])));
   for (const [verifiedPid, { startTicks }] of table) {
-    if (!verifiedPids.has(verifiedPid) || seen.has(verifiedPid) || selfAndAncestors.has(verifiedPid)) continue;
+    if (!verifiedPids.has(verifiedPid) || seen.has(verifiedPid) || (!rootAlive && verifiedPid === process.pid)) continue;
     if (startTicks === null || !/^[1-9]\d*$/.test(startTicks)) {
       ambiguous = true;
       ambiguousPids.add(verifiedPid);
       continue;
     }
     if (!verified.has(`${verifiedPid}:${startTicks}`)) continue;
+    if (selfAndAncestors.has(verifiedPid)) {
+      ambiguous = true;
+      ambiguousPids.add(verifiedPid);
+      continue;
+    }
     seen.add(verifiedPid);
     members.push({ pid: verifiedPid, startTicks, depth: 0 });
     queue.push({ pid: verifiedPid, startTicks: BigInt(startTicks), depth: 0 });
@@ -323,16 +338,15 @@ export function readWindowsOwnerTree(
     for (const [candidatePid, entry] of table) {
       if (candidatePid <= 1 || candidatePid === pid || seen.has(candidatePid)
         || selfAndAncestors.has(candidatePid)) continue;
-      if (entry.startTicks === null || !/^[1-9]\d*$/.test(entry.startTicks)) continue;
-      let ticks: bigint;
-      try {
-        ticks = BigInt(entry.startTicks);
-      } catch {
-        continue;
+      if (entry.startTicks === null) {
+        // Only a parent older than the owner is surely its real one: a PID is given out again after its process has ended.
+        const parentTicks = table.get(entry.ppid)?.startTicks;
+        if (entry.ppid <= 1 || (parentTicks && BigInt(parentTicks) < rootTicks)) continue;
+      } else {
+        // A process that got the owner's PID does not explain an orphan: a surviving hook can have started it later.
+        if (BigInt(entry.startTicks) < rootTicks) continue;
+        if (!windowsParentLinkIsBroken(table, { pid: candidatePid, ppid: entry.ppid, startTicks: entry.startTicks })) continue;
       }
-      // A process that got the owner's PID does not explain an orphan: a surviving hook can have started it later.
-      if (ticks < rootTicks) continue;
-      if (!windowsParentLinkIsBroken(table, { pid: candidatePid, ppid: entry.ppid, startTicks: entry.startTicks })) continue;
       if (!windowsCommandLineNamesTeam(entry.commandLine, teamPaths)) continue;
       orphanPids.add(candidatePid);
     }

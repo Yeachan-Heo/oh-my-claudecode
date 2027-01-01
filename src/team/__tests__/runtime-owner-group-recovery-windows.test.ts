@@ -262,6 +262,73 @@ describe('Windows owner tree classification and recovery', () => {
     }
   });
 
+  const OWNER_GIT = '2147483646|2147483647|2000|2000|git.exe|git merge';
+  const HOOK = '2147483645|2147483646|3000|3000|sh.exe|sh .git/hooks/post-merge';
+  const shutdownBelow = (parent: number): string => `${process.pid}|${parent}|4000|4000|node.exe|node omc team shutdown`;
+
+  it.skipIf(process.platform === 'win32').each([
+    ['waits for the Git process and hook of the owner that run the shutdown', [OWNER_GIT, HOOK, shutdownBelow(2_147_483_645)], [2_147_483_646]],
+    ['waits for them while the start time of that Git process cannot be read',
+      ['2147483646|2147483647|||git.exe|git merge', HOOK, shutdownBelow(2_147_483_645)], [2_147_483_646]],
+    ['waits for them after another process got the PID of the owner',
+      ['2147483647|1|5000|5000|other.exe|', OWNER_GIT, HOOK, shutdownBelow(2_147_483_645)], [2_147_483_646]],
+    ['waits for a program of the owner whose Git process runs the shutdown',
+      ['2147483644|2147483647|1500|1500|cmd.exe|cmd /c git merge', '2147483646|2147483644|2000|2000|git.exe|git merge', HOOK, shutdownBelow(2_147_483_645)], [2_147_483_644]],
+    ['goes on when a terminal that the owner started runs the shutdown',
+      ['2147483646|2147483647|2000|2000|psmux.exe|psmux server', '2147483645|2147483646|3000|3000|pwsh.exe|pwsh', shutdownBelow(2_147_483_645)], null],
+    ['goes on when the owner itself had started the shutdown', [shutdownBelow(2_147_483_647)], null],
+    ['goes on when a Git process that is not of the owner runs the shutdown',
+      ['2147483643|1|500|500|pwsh.exe|pwsh', '2147483646|2147483643|2000|2000|git.exe|git -C C:\\team-repo stop', shutdownBelow(2_147_483_646)], null],
+    ['goes on when a shell with the team path, whose parent has exited, runs the shutdown',
+      ['2147483645|2147483643|3000|3000|sh.exe|sh -c "cd C:\\team-repo && omc team shutdown"', shutdownBelow(2_147_483_645)], null],
+    ['waits for an orphan with a team path whose start time cannot be read',
+      ['2147483640|2147483641|||sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout'], [2_147_483_640]],
+    ['waits for it also when a process newer than the owner has the PID of its parent',
+      ['2147483641|1|3000|3000|other.exe|', '2147483640|2147483641|||sh.exe|sh -c hook C:\\team-repo\\.git\\hooks\\post-checkout'], [2_147_483_640]],
+    ['goes on with an unreadable process with a team path whose parent is older than the owner',
+      ['2147483641|1|500|500|explorer.exe|', '2147483640|2147483641|||code.exe|code C:\\team-repo'], null],
+    ['goes on with an unreadable orphan without a team path', ['2147483640|2147483641|||sh.exe|sh -c hook'], null],
+  ] as Array<[string, string[], number[] | null]>)('after the Windows owner has ended, %s', (_name, rows, pids) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const restorePowerShell = installFakeWindowsPowerShell(['1|0|1|1|System|', ...rows].join('\n') + '\n');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      expect(inspectServiceOwnerGroup(2_147_483_647, 'win32:1000', 'win32:1000', ['C:\\team-repo'])).toEqual(
+        pids ? { status: 'unknown', pids } : { status: 'stopped' },
+      );
+    } finally {
+      restorePowerShell();
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('does not count a verified hook that runs the shutdown among the processes to end', () => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const restorePowerShell = installFakeWindowsPowerShell(['1|0|1|1|System|', HOOK, shutdownBelow(2_147_483_645)].join('\n') + '\n');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      expect(readWindowsOwnerTree(2_147_483_647, '1000', [], new Set(['2147483645:3000']))).toEqual({ status: 'unknown', pids: [2_147_483_645] });
+    } finally {
+      restorePowerShell();
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('does not end a live Windows owner whose hook runs the shutdown', async () => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const restorePowerShell = installFakeWindowsPowerShell(
+      ['1|0|1|1|System|', '2147483647|1|1000|1000|owner.exe|', OWNER_GIT, HOOK, shutdownBelow(2_147_483_645)].join('\n') + '\n',
+      { afterTermination: '1|0|1|1|System|\n' },
+    );
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      await expect(terminateServiceOwnerProcessGroup(2_147_483_647, 'win32:1000', 'win32:1000', 10_000)).resolves.toBe('unknown');
+    } finally {
+      restorePowerShell();
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  });
+
   it.skipIf(process.platform === 'win32') (
     'ignores a Windows orphan that cannot be tied to the team',
     () => {

@@ -579,6 +579,8 @@ export async function terminateServiceOwnerProcessGroup(
       const tree = readWindowsOwnerTree(pid, rootStartTicks, teamPaths, verified);
       if (tree.status === 'unknown') return 'unknown';
       if (tree.status === 'stopped') return result;
+      // A hook of the owner runs this shutdown, which would end itself with the tree.
+      if (tree.members.some(member => member.pid === process.pid)) return 'unknown';
       for (const member of tree.members) verified.add(`${member.pid}:${member.startTicks}`);
       const remaining = deadline - Date.now();
       if (remaining <= 0) return 'deadline-exceeded';
