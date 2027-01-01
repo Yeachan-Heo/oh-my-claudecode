@@ -1451,6 +1451,8 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     expect(leaderHas(BODY_LAST)).toBe(true);
     expect(existsSync(hostWorkerDir())).toBe(false);
     expect(hostAgents()).toHaveLength(0);
+    // A preserved shutdown keeps the team state for the follow-up shutdown: the state is checked here, so a loss is named by this stage.
+    expect(await readTeamConfig(team, fx().leaderRepo), 'team state after the preserved shutdown').not.toBeNull();
   }, STAGE_MS);
 
   it('writes the remote.log of the worker in order: each lost connection is followed by a new one', () => {

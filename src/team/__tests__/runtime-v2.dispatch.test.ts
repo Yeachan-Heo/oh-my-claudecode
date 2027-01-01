@@ -5769,15 +5769,14 @@ describe('runtime v2 startup inbox dispatch', () => {
       instanceId: fixture.instanceId,
     });
 
-    await deliveryGate.promise;
+    await awaitGateOrRecoveryFailure(deliveryGate.promise, recoveryPromise, 'target read delivery');
     await flushRealIo();
     await vi.advanceTimersByTimeAsync(30_000);
     await flushRealIo();
-    await probeGate.promise;
+    await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'target read probe');
     await vi.advanceTimersByTimeAsync(1_500);
-    await evidenceGate.promise;
-    await flushRealIo();
-    await vi.advanceTimersByTimeAsync(250);
+    await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'target read evidence');
+    await settleRecoveryOnFakeClock(recoveryPromise);
 
     await expect(recoveryPromise).resolves.toMatchObject({
       outcome: 'recovered',

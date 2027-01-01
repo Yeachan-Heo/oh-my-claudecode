@@ -492,7 +492,7 @@ export interface PersistentRecoveryOwnerLoopOptions {
   monitor?: (teamName: string, cwd: string, expectedInstanceId: string) => Promise<TeamSnapshotV2 | null>;
   verifyFence?: (input: RecoverDeadWorkerOwnerInput, fence: OwnerFence, expectedEpoch?: number) => boolean;
   shouldContinue?: (iteration: number) => boolean;
-  shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string; closedBy: 'runtime-exit' }) => Promise<void>;
+  shutdown?: (teamName: string, cwd: string, options: { force: boolean; instanceId: string; onlyIfShuttingDown: true; closedBy: 'runtime-exit' }) => Promise<void>;
   /** The cleanup a yielding owner runs before it exits. Resolves true when the merges were quiesced within its bound. */
   settleBeforeYield?: (teamName: string) => Promise<boolean>;
 }
@@ -636,6 +636,7 @@ export async function runPersistentRecoveryOwnerLoop(
         await shutdown(input.teamName, input.cwd, {
           force: true,
           instanceId: expectedInstanceId,
+          onlyIfShuttingDown: true,
           closedBy: 'runtime-exit',
         });
       } catch (error) {
@@ -735,6 +736,7 @@ export async function runPersistentRecoveryOwnerLoop(
         await shutdown(input.teamName, input.cwd, {
           force: true,
           instanceId: expectedInstanceId,
+          onlyIfShuttingDown: true,
           closedBy: 'runtime-exit',
         });
       } catch (error) {

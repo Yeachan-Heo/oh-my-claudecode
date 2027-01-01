@@ -1755,6 +1755,8 @@ export interface ShutdownOptionsV2 {
   instanceId?: TeamInstanceId;
   /** Why the team closes; recorded in the team history. */
   closedBy?: TeamClosedBy;
+  /** Close only a shutdown that is already in progress. Checked under the lifecycle lock, before any state change or pane kill. */
+  onlyIfShuttingDown?: boolean;
 }
 
 export type ShutdownTeamV2Result =
@@ -14113,14 +14115,14 @@ async function shutdownTeamState(
       cwd,
       instanceId: options.instanceId,
     });
+    let retried: Awaited<ReturnType<typeof retryTeamInstanceDisposal>> | null = null;
     try {
       // A retained receipt authorizes only this original transaction, even
       // when a replacement now occupies the canonical team name.
-      await retryTeamInstanceDisposal(
+      retried = await retryTeamInstanceDisposal(
         originalInstance,
         TEAM_INSTANCE_FINAL_DISPOSAL_AUTHORIZATION,
       );
-      return { outcome: "cleaned" };
     } catch (error) {
       if (
         !(
@@ -14134,6 +14136,13 @@ async function shutdownTeamState(
           detail: error instanceof Error ? error.message : String(error),
         };
       }
+    }
+    if (retried) {
+      // A completed receipt is no shutdown in progress: it must not close a team that a replacement now holds, or release its reservation.
+      if (retried.outcome === "already_cleaned" && options.onlyIfShuttingDown) {
+        throw new Error("shutdown_not_in_progress");
+      }
+      return { outcome: "cleaned" };
     }
   }
   const assertShutdownGate = async (
@@ -14238,6 +14247,8 @@ async function shutdownTeamState(
       });
       instance = boundInstance;
       await assertTeamInstanceUnderLock(boundInstance);
+      if (options.onlyIfShuttingDown && current.config.lifecycle_state !== "shutting_down")
+        throw new Error("shutdown_not_in_progress");
       if (
         !current.config.tmux_session ||
         (!current.config.tmux_session.startsWith("cmux:") &&
@@ -14949,11 +14960,14 @@ async function shutdownTeamState(
     return outcome;
   };
   const settled = await Promise.allSettled(config.workers.map((worker) => closeWorker(worker)));
-  // The first failure, in config.workers order, is thrown once every worker has been closed.
-  const closed = settled.map((result) => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
+  // The first failure, in config.workers order, is thrown once every worker has been closed. The shutdown fence is rolled back first, so the
+  // team is not left in shutting_down with no owner to finish it.
+  const firstRejected = settled.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (firstRejected) {
+    if (!(await rollbackShutdownForRetry())) await finalizeAutoMerge();
+    throw firstRejected.reason;
+  }
+  const closed = settled.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
   const providerCleanupFailures = closed.filter((o) => o.providerFailed).map((o) => o.name);
   const paneCleanupAlive = closed.filter((o) => o.pane === "alive").map((o) => o.name);
   const paneCleanupUnknown = closed.filter((o) => o.pane === "unknown").map((o) => o.name);
@@ -15154,7 +15168,8 @@ async function shutdownTeamState(
   }
   // A remote worker's copy is finished here, after its panel was stopped above: its agent stops, its work is fetched, and only then its
   // copy is removed. Every remote worker is tried. A failed finish keeps the team state. A forced shutdown goes on instead and reports that
-  // the agent may still run on its host, except when the leader session ended: then the team state is the only record left, so it stays.
+  // the agent may still run on its host, except when the leader session ended or the runtime closes the team by itself: then the team
+  // state is the only record left, so it stays.
   const remoteFailures: Array<{ worker: WorkerInfo; message: string }> = [];
   for (const worker of config.workers) {
     if (
@@ -15178,7 +15193,7 @@ async function shutdownTeamState(
     }
   }
   if (remoteFailures.length > 0) {
-    if (!force || options.closedBy === "leader-session-ended") {
+    if (!force || options.closedBy === "leader-session-ended" || options.closedBy === "runtime-exit") {
       if (!(await rollbackShutdownForRetry())) await finalizeAutoMerge();
       return {
         outcome: "failed",
