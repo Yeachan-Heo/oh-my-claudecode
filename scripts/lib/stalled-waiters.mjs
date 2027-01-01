@@ -23,14 +23,17 @@ function leaderTeams(omcRoot, sessionId) {
 
 /**
  * Waiters of the leader of this session: one entry per worker with an open question to the leader, oldest question first. Each has the
- * age of its oldest question in milliseconds, that question's text, and the ids of every open question of the worker.
+ * age of its oldest question in milliseconds, the text of its oldest question not in `shown` (the ids already shown; the oldest question
+ * when none is shown), and the ids of every open question of the worker.
  */
-export function stalledWaiters(omcRoot, sessionId, now = Date.now()) {
+export function stalledWaiters(omcRoot, sessionId, now = Date.now(), shown = new Set()) {
   const waiting = new Map();
   for (const team of leaderTeams(omcRoot, sessionId)) {
     // openLeaderQuestions is oldest first, so the first question of a worker is its oldest.
     for (const question of openLeaderQuestions(omcRoot, team)) {
       const key = `${team}\n${question.fromWorker}`;
+      const ask = question.body.replace(/\s+/g, " ").trim().slice(0, REQUEST_MAX_CHARS);
+      const isShown = shown.has(question.messageId);
       let entry = waiting.get(key);
       if (!entry) {
         const created = Date.parse(question.createdAt);
@@ -38,10 +41,15 @@ export function stalledWaiters(omcRoot, sessionId, now = Date.now()) {
           id: question.fromWorker,
           team,
           at: Number.isFinite(created) ? created : now,
-          ask: question.body.replace(/\s+/g, " ").trim().slice(0, REQUEST_MAX_CHARS),
+          ask,
+          askShown: isShown,
           messageIds: [],
         };
         waiting.set(key, entry);
+      } else if (entry.askShown && !isShown) {
+        // The oldest question the leader has not been shown yet is the one to ask about.
+        entry.ask = ask;
+        entry.askShown = false;
       }
       entry.messageIds.push(question.messageId);
     }
@@ -138,7 +146,7 @@ export function teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw)
 
     const recordPath = join(omcRoot, "state", "sessions", sessionId, GATE_FILE);
     const shown = new Set(shownQuestionIds(recordPath));
-    const fresh = stalledWaiters(omcRoot, sessionIdRaw).filter(
+    const fresh = stalledWaiters(omcRoot, sessionIdRaw, Date.now(), shown).filter(
       (waiter) => !waitRunning(omcRoot, waiter.team) && waiter.messageIds.some((id) => !shown.has(id)),
     );
     if (fresh.length === 0) return null;

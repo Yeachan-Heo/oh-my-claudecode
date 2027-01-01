@@ -208,6 +208,21 @@ describe('team question reminder', () => {
     expect(reminder()).toBeNull();
   });
 
+  it('asks about the new question, not the first one, once the first is shown', () => {
+    const dir = writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    expect(reminder().commit()).toBe(true);
+
+    writeFileSync(
+      join(dir, 'mailbox', 'leader-fixed.json'),
+      JSON.stringify({ messages: [question('q1', 'worker-1'), question('q2', 'worker-1', { body: 'second question', created_at: new Date(NOW - 60_000).toISOString() })] }),
+    );
+    const held = reminder();
+
+    expect(held).not.toBeNull();
+    expect(held.text).toContain('asked "second question"');
+    expect(held.text).not.toContain('question q1');
+  });
+
   it('holds the Stop again for a new question only', () => {
     const dir = writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
     expect(reminder().commit()).toBe(true);
@@ -285,7 +300,9 @@ describe('team question reminder', () => {
 
     const exited = spawnSync(process.execPath, ['-e', '']).pid;
     waitState('alpha', exited);
-    expect(reminder({}, SESSION, SESSION)).not.toBeNull();
+    const again = reminder();
+    expect(again).not.toBeNull();
+    expect(again.text).toContain('in team `alpha`');
   });
 
   it('releases the Stop when the record of shown questions cannot be read', () => {
