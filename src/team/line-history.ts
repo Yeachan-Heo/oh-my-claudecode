@@ -370,6 +370,18 @@ function discardedTips(repoRoot: string, tip: string, commit: string): string[] 
 }
 
 /**
+ * The new lines of these hunks that are followed lines, each with its first text. A setting that now sets another name is a different line.
+ */
+export function followedLinesIn(hunks: Place[], places: Lines): Array<{ line: string; first: string }> {
+  return hunks.flatMap((hunk) => linesWith(hunk, '+').flatMap((line, i) => {
+    const first = places.get(hunk.to + i);
+    if (first === undefined) return [];
+    const isSame = line === first || (line !== '' && (isEntry(first) || settingOf(first) === undefined || settingOf(line) === settingOf(first)));
+    return isSame ? [{ line, first }] : [];
+  }));
+}
+
+/**
  * Whether `tip` still has a line that a dropped commit added, with another text. Each pair is a hunk of `tip` and the one of the commit in
  * the same place, both against the leader, and `similar` gives the lines of the second one that the first one has in a similar form.
  * A worker that took the removal of a line and wrote a similar one later has its own line: the history does not lead from one to the other.
@@ -377,13 +389,14 @@ function discardedTips(repoRoot: string, tip: string, commit: string): string[] 
  * and made again under its name is the worker's own. Where the branch does not have the commit, its history does not lead to a file with
  * another name, or the earlier tips are not known, the text decides. In a file with another name, an unchanged line counts as well,
  * because the other rules look at the first name only.
+ * `mine` and `dropped` are all hunks of both sides: the history also follows a line that the worker moved away from its place.
  */
 export function hasEditedLineOf(
   repoRoot: string, commit: string, path: string, tip: string, name: string, pairs: ReadonlyArray<readonly [Place, Place]>,
-  similar: (mine: Place, theirs: Place) => string[],
+  mine: Place[], dropped: Place[], similar: (mine: Place, theirs: Place) => string[],
 ): boolean {
   const lines = new Map<number, string>();
-  for (const [, theirs] of pairs) {
+  for (const theirs of dropped) {
     const replaced = new Set(linesWith(theirs, '-').map(withoutComma));
     linesWith(theirs, '+').forEach((line, i) => {
       if ((line !== '' || name !== path) && !replaced.has(withoutComma(line))) lines.set(theirs.to + i, line);
@@ -391,20 +404,15 @@ export function hasEditedLineOf(
   }
   if (lines.size === 0) return false;
   const kept = linesSince(repoRoot, commit, path, lines, tip, name);
-  const isSimilar = (): boolean => pairs.some(([mine, theirs]) => setsTheSame(mine, theirs) || similar(mine, theirs).length > 0);
+  const isSimilar = (): boolean => pairs.some(([own, theirs]) => setsTheSame(own, theirs) || similar(own, theirs).length > 0);
   if (!kept) {
     const isInHistory = run(repoRoot, ['rev-list', '-1', commit, `^${tip}`]) === '';
     return !(isInHistory && name === path) && isSimilar();
   }
   const has = (places: Lines): boolean => {
     const left = new Set(places.values());
-    return pairs.some(([mine, theirs]) => similar(mine, theirs).some((line) => left.has(line))
-      || linesWith(mine, '+').some((line, i) => {
-        const dropped = places.get(mine.to + i);
-        if (dropped === undefined) return false;
-        if (line === dropped) return name !== path;
-        return line !== '' && (isEntry(dropped) || settingOf(dropped) === undefined || settingOf(line) === settingOf(dropped));
-      }));
+    return pairs.some(([own, theirs]) => similar(own, theirs).some((line) => left.has(line)))
+      || followedLinesIn(mine, places).some(({ line, first }) => line !== first || name !== path);
   };
   if (has(kept)) return true;
   const discarded = discardedTips(repoRoot, tip, commit);

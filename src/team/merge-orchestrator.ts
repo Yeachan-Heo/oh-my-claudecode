@@ -3131,6 +3131,22 @@ export async function startMergeOrchestrator(
     persistState();
   }
 
+  /** Keeps the dropped leader commits that a held worker has, so the hold outlasts the leader's reflog. */
+  function recordCarriedCommits(entry: WorkerEntry, commits: string[]): void {
+    const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
+    const carriedDropped = commits.filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
+    if (carriedDropped.length > 0) {
+      try {
+        pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
+        for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
+        pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
+        carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
+      } catch {
+        entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
+      }
+    }
+  }
+
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown' | 'unreadable',
@@ -3168,6 +3184,9 @@ export async function startMergeOrchestrator(
           entry.heldTipSha = tips.workerSha;
           if (changed) persistState();
         }
+        // The worker's base can be one that both still have. Without this record it would count again once the reflog has expired.
+        const dropped = droppedLeaderCommit(tips);
+        recordCarriedCommits(entry, Array.from(new Set([...(dropped ? [dropped] : []), ...carriedDroppedLeaderCommits(entry.workerBranch, tips)])));
         await reportUnknownBase(entry, tips);
       }
       return;
@@ -3179,19 +3198,7 @@ export async function startMergeOrchestrator(
       heldWorkers.set(heldName, saved);
       if (!saved) entry.noticeOwed = true; // the next poll checks the worker again, although nothing moved
     }
-    const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
-    const carriedDropped = carriedDroppedLeaderCommits(entry.workerBranch, tips)
-      .filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
-    if (carriedDropped.length > 0) {
-      try {
-        pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
-        for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
-        pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
-        carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
-      } catch {
-        entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
-      }
-    }
+    recordCarriedCommits(entry, carriedDroppedLeaderCommits(entry.workerBranch, tips));
     if (entry.withdrawnReported) return;
     const told = await tellLeader(entry, formatWorkerWithdrawnMessage({
       workerName: entry.workerName,
