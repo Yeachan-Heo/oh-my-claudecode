@@ -34,6 +34,13 @@ describe('large work after a reset', () => {
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'a=1\nb=2\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '- 1\n- 2\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: 'try {\n}\nreturn;\nelse 0\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: 'return 0;\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: 'return null;\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: 'return undefined;\n} catch {\n} else if (!true) {\n    continue;\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: '} catch (error) {\n  throw error;\n}\nexport default {\n"use strict";\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'return 86400;\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'return total;\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '/*********/\n' },
   ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string; submodule?: boolean; noDiff?: boolean; short?: string }>;
 
   it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then, folder $folder, submodule $submodule, -diff $noDiff, short lines $short', async ({ old, own, leaderDid, then, folder, submodule, noDiff, short }) => {
@@ -94,7 +101,7 @@ describe('large work after a reset', () => {
         git(cwd, 'add', 'moved.txt');
       }
     }
-    // New work can have the same short lines without a name, such as `}`.
+    // New work can have the same lines without a name, such as `}` or `return null;`.
     writeFileSync(join(cwd, 'own.txt'), text('own', own) + (then === 'new work' ? short ?? '' : ''));
     git(cwd, 'add', 'own.txt');
     git(cwd, 'commit', '-qm', 'after the reset');
