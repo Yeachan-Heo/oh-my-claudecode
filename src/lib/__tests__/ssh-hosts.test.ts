@@ -113,6 +113,33 @@ describe('validateSshHostEntry', () => {
     expect(result).toEqual({ ok: true, entry: { name: 'prod', host: 'example.com' } });
   });
 
+  it.each([
+    ['an entry that is undefined', undefined, 'the entry is not an object'],
+    ['an entry that is null', null, 'the entry is not an object'],
+    ['an entry that is an array', ['prod'], 'the entry is not an object'],
+    ['an entry without a name', { host: 'example.com' }, 'name must be 1 to 64 characters: letters, digits, "_" or "-"'],
+    ['an entry whose name and host are both invalid', { host: '-x' }, 'name must be 1 to 64 characters: letters, digits, "_" or "-"'],
+    ['a user that is null', { name: 'prod', host: 'example.com', user: null }, 'user has the same form as host'],
+    ['a port that is a string', { name: 'prod', host: 'example.com', port: '22' }, 'port must be an integer from 1 to 65535'],
+    [
+      'a key that does not exist',
+      { name: 'prod', host: 'example.com', key: '/nonexistent/ssh-hosts-key' },
+      'key must be an absolute path to an existing file',
+    ],
+    [
+      'a root that is relative',
+      { name: 'prod', host: 'example.com', root: 'srv/app' },
+      'root must be an absolute path of at most 4096 characters, without a NUL character',
+    ],
+    [
+      'a root that contains a NUL character',
+      { name: 'prod', host: 'example.com', root: '/srv/\0app' },
+      'root must be an absolute path of at most 4096 characters, without a NUL character',
+    ],
+  ])('reports the first problem for %s', (_label, value, reason) => {
+    expect(validateSshHostEntry(value)).toEqual({ ok: false, reason });
+  });
+
   it.each(['id%foo', 'id${OMC_REVIEW_KEY}', 'id$OMC_REVIEW_KEY'])(
     'rejects a key path containing OpenSSH expansion syntax: %s',
     (filename) => {
@@ -518,6 +545,25 @@ describe('sshTargetArgs', () => {
         : check.entry.host;
       const target = check.entry.user !== undefined ? `${check.entry.user}@${host}` : host;
       expect(sshTargetArgs(check.entry).slice(-2)).toEqual(['--', target]);
+    }
+  });
+});
+
+describe('ssh host registry dependencies', () => {
+  it('loads without the zod package', async () => {
+    vi.resetModules();
+    vi.doMock('zod', () => {
+      throw new Error('the ssh host registry must not load zod');
+    });
+    try {
+      const module = await import('../ssh-hosts.js');
+      expect(module.validateSshHostEntry({ name: 'prod', host: 'example.com' })).toEqual({
+        ok: true,
+        entry: { name: 'prod', host: 'example.com' },
+      });
+    } finally {
+      vi.doUnmock('zod');
+      vi.resetModules();
     }
   });
 });

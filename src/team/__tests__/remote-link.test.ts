@@ -1,12 +1,14 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createMonitorFixture } from './helpers/runtime-v2-monitor-fixture.js';
 import { adoptionLeaseMs, readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from '../remote-link.js';
 import { REMOTE_TASK_LEASE_MS } from '../remote-protocol.js';
+import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { teamStateRoot } from '../state-paths.js';
 import { TASK_CLAIM_LEASE_MS } from '../state/tasks.js';
 import { teamAdoptRecoveryReservations, teamPublishTaskRecoveryCheckpoint } from '../team-ops.js';
@@ -77,11 +79,21 @@ function linkFile(cwd: string, team = TEAM): string {
   return join(teamStateRoot(cwd, team), 'workers', WORKER, 'remote-link.json');
 }
 
+/**
+ * Makes `dir` a git repository before any team state is written there. Outside a repository the state goes to the HOME
+ * that every test of the run shares, so one test's link or reservation is seen by the next.
+ */
+function initRepo(dir: string): void {
+  execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  clearWorktreeCache();
+}
+
 describe('remote link record', () => {
   let cwd: string;
 
   beforeEach(async () => {
     cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-remote-link-store-')));
+    initRepo(cwd);
   });
 
   afterEach(async () => {
@@ -159,6 +171,7 @@ describe('recovery adoption lease of a remote worker', () => {
 
   beforeEach(async () => {
     cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-remote-link-adopt-')));
+    initRepo(cwd);
     await mkdir(join(teamStateRoot(cwd, TEAM), 'tasks'), { recursive: true });
     await writeFile(join(teamStateRoot(cwd, TEAM), 'config.json'), JSON.stringify({
       name: TEAM,

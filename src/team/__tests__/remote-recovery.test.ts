@@ -108,10 +108,7 @@ vi.mock('../remote-branch.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../remote-branch.js')>()),
   fetchRemoteBranch: vi.fn(),
 }));
-vi.mock('../remote-bridge.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../remote-bridge.js')>()),
-  syncRemoteWorker: vi.fn(),
-}));
+vi.mock('../remote-bridge.js', () => ({ syncRemoteWorker: vi.fn() }));
 vi.mock('../../lib/ssh-hosts.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/ssh-hosts.js')>()),
   loadSshHosts: vi.fn(),

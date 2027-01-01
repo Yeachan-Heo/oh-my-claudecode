@@ -189,6 +189,8 @@ describe('runChecks and the pass memory', () => {
     const dir = join(workspace(), 'repo');
     installFakeVitest(dir);
     makeCheckRepo(dir, '', 'vitest run');
+    // The change is measured from main. On main itself the base is the checked-out branch and the whole command runs.
+    execFileSync('git', ['checkout', '-q', '-b', 'feature'], { cwd: dir, env: cleanGitEnv(), stdio: 'ignore', windowsHide: true });
     const lines: string[] = [];
     const result = await runChecks(
       { cwd: dir, full: false, fresh: false, timeoutMs: 60_000 },

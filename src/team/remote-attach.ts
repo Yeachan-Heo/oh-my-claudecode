@@ -9,7 +9,7 @@ import { spawn } from 'child_process';
 import { readFileSync } from 'fs';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { loadSshHosts, sshTargetArgs, type SshHost } from '../lib/ssh-hosts.js';
-import { exchange } from '../tools/remote-tools.js';
+import { exchange } from '../lib/remote-exchange.js';
 import { syncRemoteWorker } from './remote-bridge.js';
 import { readRemoteLink, writeRemoteLink } from './remote-link.js';
 import { REMOTE_WORKER_ID_PATTERN, type RemoteLaunchSpec } from './remote-protocol.js';

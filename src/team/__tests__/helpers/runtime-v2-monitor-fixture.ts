@@ -1,6 +1,9 @@
 import { vi } from 'vitest';
+import { execFileSync } from 'child_process';
+import { existsSync } from 'fs';
 import { mkdir, rm, writeFile } from 'fs/promises';
 import { join } from 'path';
+import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { reserveTeamInstance } from '../../team-instance.js';
 import { teamStateRoot } from '../../state-paths.js';
 
@@ -67,6 +70,15 @@ vi.mock('../../tmux-session.js', async (importOriginal) => {
     captureOwnedTeamPane: mocks.captureOwnedTeamPane,
   };
 });
+
+/**
+ * Makes `cwd` a git repository before any team state is written there. Outside a repository the state goes to the HOME that the
+ * whole test run shares, so one test's reservation or config is seen by the next test.
+ */
+function initTeamRepo(cwd: string): void {
+  if (!existsSync(join(cwd, '.git'))) execFileSync('git', ['init', '-q'], { cwd, stdio: 'ignore' });
+  clearWorktreeCache();
+}
 
 export function createMonitorFixture(getCwd: () => string) {
   let restoreFixtureEnv: (() => void) | undefined;
@@ -136,6 +148,7 @@ export function createMonitorFixture(getCwd: () => string) {
     workerCli?: string,
   ): Promise<void> {
     const cwd = getCwd();
+    initTeamRepo(cwd);
     if (reserve) await reserveTeamInstance({ teamName: 'demo-team', cwd, instanceId });
     const teamRoot = teamStateRoot(cwd, 'demo-team');
     await mkdir(join(teamRoot, 'tasks'), { recursive: true });
