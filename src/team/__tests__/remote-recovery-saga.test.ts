@@ -67,6 +67,8 @@ const tmuxMocks = vi.hoisted(() => {
     killTeamPane: vi.fn(async () => undefined),
   };
 });
+// The launch attempt the fixture's dead agent was prepared with; the provider of every other attempt is alive.
+const launchFixture = vi.hoisted(() => ({ deadAttemptId: '' }));
 vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../cli/tmux-utils.js')>()),
   tmuxExecAsync: tmuxMocks.tmuxExecAsync,
@@ -82,9 +84,9 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
   retireWorkerLaunchAttempt: vi.fn(async () => true),
   terminateWorkerLaunchProvider: vi.fn(async () => true),
   retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (_attempt: unknown, _reason: string, cleanup: () => Promise<boolean>) => cleanup()),
-  loadWorkerLaunchAttempt: vi.fn(async () => null),
   loadCurrentWorkerLaunchAttempt: vi.fn(async () => null),
-  observeWorkerLaunchProvider: vi.fn(async () => 'dead' as const),
+  observeWorkerLaunchProvider: vi.fn(async (attempt: { attempt_id: string }): Promise<'alive' | 'dead'> =>
+    attempt.attempt_id === launchFixture.deadAttemptId ? 'dead' : 'alive'),
   isWorkerLaunchAttemptAccepted: vi.fn(async () => true),
   isWorkerLaunchAttemptCurrent: vi.fn(async () => true),
   isWorkerLaunchRetirementPending: vi.fn(async () => false),
@@ -132,6 +134,7 @@ import { transfer } from '../remote-transfer.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import { reserveTeamInstance } from '../team-instance.js';
+import { ensureRuntimeCheckpoints } from '../runtime-checkpoint.js';
 import { teamRebindRemoteClaims } from '../team-ops.js';
 import * as launchAck from '../worker-launch-ack.js';
 import type { WorkerLaunchAttempt } from '../worker-launch-ack.js';
@@ -174,7 +177,7 @@ let deadAttempt: WorkerLaunchAttempt;
 let spawned: SpawnedPanel[] = [];
 const timers: NodeJS.Timeout[] = [];
 /** What the fake host reports for the panel's launch attempt. Each scenario sets it. */
-let panelScript: (attemptId: string) => Promise<void> = startedPanel;
+let panelScript: (attemptId: string, runPath: string) => Promise<void> = startedPanel;
 
 beforeEach(() => {
   previousHome = process.env.HOME;
@@ -224,7 +227,7 @@ beforeEach(() => {
       writeFileSync(`${gate.runPath}.launched`, JSON.stringify({ ...record, provider_pid: process.pid, provider_start_identity: 'fixture-provider-start' }));
     }, 5);
     timers.push(watcher);
-    await panelScript(attempt.attempt_id);
+    await panelScript(attempt.attempt_id, gate.runPath);
     return { ownership, provider: 'claude' as const, attempt };
   });
 });
@@ -260,13 +263,21 @@ async function startedPanel(attemptId: string): Promise<void> {
   await writeRemoteLink(TEAM, WORKER, cwd, linkOf(attemptId, 'connected', { started: true }));
 }
 
-/** The host reports the agent connected, and the agent ends a moment later with the given reason, never started. */
-function endedAfterConnectPanel(reason: string): (attemptId: string) => Promise<void> {
-  return async (attemptId) => {
+/**
+ * The host reports the agent connected, then ended with the given reason, never started. The end comes only after the leader
+ * published the run record and the connected link had been visible for a while, so a connection alone is not taken as a start.
+ */
+function endedAfterConnectPanel(reason: string): (attemptId: string, runPath: string) => Promise<void> {
+  return async (attemptId, runPath) => {
     await writeRemoteLink(TEAM, WORKER, cwd, linkOf(attemptId, 'connected'));
-    timers.push(setTimeout(() => {
-      void writeRemoteLink(TEAM, WORKER, cwd, linkOf(attemptId, 'ended', { lastError: reason }));
-    }, 50));
+    const watcher = setInterval(() => {
+      if (!existsSync(runPath)) return;
+      clearInterval(watcher);
+      timers.push(setTimeout(() => {
+        void writeRemoteLink(TEAM, WORKER, cwd, linkOf(attemptId, 'ended', { lastError: reason }));
+      }, 1_000));
+    }, 5);
+    timers.push(watcher);
   };
 }
 
@@ -289,6 +300,7 @@ async function setUpRemoteTeam(task: 'in_progress' | 'none'): Promise<Record<str
     runtimeCliPath: '/runtime-cli.cjs',
   }));
   // The dead agent's launch is the current one of the worker, so the recovery reads its pane as the worker's.
+  launchFixture.deadAttemptId = deadAttempt.attempt_id;
   vi.mocked(launchAck.loadCurrentWorkerLaunchAttempt).mockImplementation(async () => deadAttempt);
   const processStartedAt = currentStrictProcessStartIdentity();
   if (!processStartedAt) throw new Error('fixture tmux process identity unavailable');
@@ -309,6 +321,14 @@ async function setUpRemoteTeam(task: 'in_progress' | 'none'): Promise<Record<str
     lifecycle_state: 'active',
     state_revision: 3,
     tmux_server_identity: identity,
+    service_descriptor: {
+      schema_version: 1,
+      service_generation: 1,
+      service_attempt_id: 'service-attempt-1',
+      auto_merge_enabled: false,
+      workspace_root: cwd,
+      cadence_policy: 'disabled',
+    },
     workers: [{
       name: WORKER,
       index: 1,
@@ -335,6 +355,8 @@ async function setUpRemoteTeam(task: 'in_progress' | 'none'): Promise<Record<str
       claim: { owner: WORKER, token: CLAIM_TOKEN, leased_until: new Date(Date.now() + 3_600_000).toISOString(), launch_attempt_id: deadAttempt.attempt_id },
     })
     : JSON.stringify({ id: '1', subject: 'Build', description: 'Build it', status: 'completed', owner: WORKER, version: 2 }));
+  // The open task needs a recovery checkpoint before the recovery may reserve it, as a worker stopped by the runtime would leave.
+  if (task === 'in_progress') await ensureRuntimeCheckpoints(TEAM, WORKER, cwd, 'worker_stopped');
   const workerDir = absPath(cwd, TeamPaths.workerDir(TEAM, WORKER));
   mkdirSync(workerDir, { recursive: true });
   writeFileSync(join(workerDir, 'inbox.md'), ORIGINAL_INBOX);
@@ -411,7 +433,7 @@ describe('remote worker recovery, from the choice to the start of the new panel'
     await setUpRemoteTeam('in_progress');
     hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
 
-    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', recoveryId: RECOVERY_ID });
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
 
     expect(spawned).toHaveLength(1);
     const panel = spawned[0]!;
@@ -419,8 +441,9 @@ describe('remote worker recovery, from the choice to the start of the new panel'
     expect(panel.expectAttemptId).toBe('attempt-live');
     // The leader published the gate's run record under the new launch attempt.
     expect(JSON.parse(readFileSync(panel.runPath, 'utf8'))).toMatchObject({ launch_attempt_id: panel.attemptId, worker_name: WORKER });
-    // The open task stays with the worker, moved to the new attempt with its token kept.
-    expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { token: CLAIM_TOKEN, launch_attempt_id: panel.attemptId } });
+    // The open task stays with the worker: this attempt adopted it, under a new claim token.
+    expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: panel.attemptId } });
+    expect(readTask().claim?.token).not.toBe(CLAIM_TOKEN);
     // The provider record follows the attempt too.
     expect(JSON.parse(readFileSync(workerFile('provider-session.json'), 'utf8'))).toEqual({ launch_attempt_id: panel.attemptId, session_id: 'session-1' });
     // A reattached agent gets no new instruction.
@@ -429,7 +452,7 @@ describe('remote worker recovery, from the choice to the start of the new panel'
   });
 
   it('fails a reattach whose link connects and then ends before the host reports the agent started', async () => {
-    const before = await setUpRemoteTeam('in_progress');
+    await setUpRemoteTeam('in_progress');
     hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
     panelScript = endedAfterConnectPanel('agent_gone');
 
@@ -440,10 +463,11 @@ describe('remote worker recovery, from the choice to the start of the new panel'
       recoveryId: RECOVERY_ID,
     });
     expect(spawned).toHaveLength(1);
-    // The panel is stopped, and the open task stays where the dead agent left it, not on the panel that never started.
+    // The panel that never started is stopped.
     expect(tmuxMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
-    expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { token: CLAIM_TOKEN } });
-    expect(snapshot().config).not.toEqual(before.config);
+    // The open task stays in progress with the worker. Its adoption moved the claim to this panel's attempt before the start was waited for.
+    expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: spawned[0]!.attemptId } });
+    expect(readTask().claim?.token).not.toBe(CLAIM_TOKEN);
   });
 
   it('replaces a dead agent that had no work: the replacement succeeds once the host reports it started, with no evidence to wait for', async () => {
@@ -470,10 +494,11 @@ describe('remote worker recovery, from the choice to the start of the new panel'
       recoveryId: RECOVERY_ID,
     });
     expect(spawned).toHaveLength(1);
-    // The task the dead agent held is back in the queue: no owner and no claim name the ended launch.
-    expect(readTask()).toMatchObject({ status: 'pending' });
-    expect(readTask().claim).toBeUndefined();
-    expect(readFileSync(workerFile('inbox.md'), 'utf8')).toBe(ORIGINAL_INBOX);
+    // The open task stays in progress with the worker, adopted by this panel's attempt under a new claim: a failed start does not requeue it.
+    expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: spawned[0]!.attemptId } });
+    expect(readTask().claim?.token).not.toBe(CLAIM_TOKEN);
+    // The inbox holds the continuation that adoption composed before the start, not the instruction of the dead agent.
+    expect(readFileSync(workerFile('inbox.md'), 'utf8')).not.toBe(ORIGINAL_INBOX);
   });
 
   it('rebinds the reattached claims after an interruption that followed the config save, and keeps the attempt the worker had', async () => {
@@ -488,15 +513,20 @@ describe('remote worker recovery, from the choice to the start of the new panel'
     const firstAttempt = spawned[0]!.attemptId;
     const saved = JSON.parse(readFileSync(absPath(cwd, TeamPaths.config(TEAM)), 'utf8')) as { workers: Array<{ launch_attempt_id?: string }> };
     expect(saved.workers[0]!.launch_attempt_id).toBe(firstAttempt);
-    // Nothing moved yet: the provider record and the claim still name the dead attempt.
+    // Adoption of the open claim already ran before the rebinding: the claim names this attempt and has a new token.
+    // The provider record still names the dead attempt, because the rebinding that moves it did not run.
+    expect(readTask().claim?.launch_attempt_id).toBe(firstAttempt);
+    const adoptedToken = readTask().claim?.token;
+    expect(adoptedToken).not.toBe(CLAIM_TOKEN);
     expect(JSON.parse(readFileSync(workerFile('provider-session.json'), 'utf8'))).toEqual({ launch_attempt_id: deadAttempt.attempt_id, session_id: 'session-1' });
-    expect(readTask().claim?.launch_attempt_id).toBe(deadAttempt.attempt_id);
 
-    // The retry names the attempt the worker had before the reattach, which the choice kept, not the one the config now names.
-    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, recoveryId: RECOVERY_ID });
-    const secondAttempt = spawned[1]!.attemptId;
-    expect(teamRebindRemoteClaims).toHaveBeenLastCalledWith(TEAM, WORKER, secondAttempt, cwd, deadAttempt.attempt_id);
-    expect(JSON.parse(readFileSync(workerFile('provider-session.json'), 'utf8'))).toEqual({ launch_attempt_id: secondAttempt, session_id: 'session-1' });
-    expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { token: CLAIM_TOKEN, launch_attempt_id: secondAttempt } });
+    // The retry adopts the panel the first run started instead of starting another one. Its rebinding moves the provider record
+    // from the attempt the worker had before the reattach, which the choice kept.
+    await expect(recover()).resolves.toMatchObject({ outcome: 'recovered', committed: true, activation: 'active', servicesSync: 'synced', recoveryId: RECOVERY_ID });
+    expect(spawned).toHaveLength(1);
+    expect(teamRebindRemoteClaims).toHaveBeenLastCalledWith(TEAM, WORKER, firstAttempt, cwd, deadAttempt.attempt_id);
+    expect(JSON.parse(readFileSync(workerFile('provider-session.json'), 'utf8'))).toEqual({ launch_attempt_id: firstAttempt, session_id: 'session-1' });
+    expect(readTask()).toMatchObject({ status: 'in_progress', owner: WORKER, claim: { launch_attempt_id: firstAttempt } });
+    expect(readTask().claim?.token).toBe(adoptedToken);
   });
 });
