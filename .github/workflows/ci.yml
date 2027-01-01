@@ -519,6 +519,10 @@ jobs:
       - name: Generate Firefox hub bundle
         run: node scripts/build-firefox-hub.mjs
 
+      # The shipping gate requires bridge/mcp-shared.cjs (the omc-mcp-shared bin); it is gitignored, so a clean checkout builds it here.
+      - name: Generate shared MCP server bundle
+        run: node scripts/build-mcp-shared.mjs
+
       - name: Verify committed plugin shipping surface
         run: npm run plugin:shipping:verify
 
@@ -910,6 +914,9 @@ jobs:
 
       - name: Generate Firefox hub bundle
         run: node scripts/build-firefox-hub.mjs
+
+      - name: Generate shared MCP server bundle
+        run: node scripts/build-mcp-shared.mjs
 
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify

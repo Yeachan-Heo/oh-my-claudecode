@@ -35,6 +35,11 @@ const WORD_SHARE_MIN = 0.5;
 const OTHER_PROJECT_WORD_SHARE_MIN = 0.75;
 /** Most hits from other projects in one answer. Starting value; the measurement sets it. */
 const OTHER_PROJECT_LIMIT = 2;
+/**
+ * A CJK text that the query does not hold whole also needs its matched characters to be more than one part in this many
+ * of the query's words.
+ */
+const CJK_QUERY_PARTS = 6;
 /** Age in days at which the order score of a working note halves. Starting value; the measurement sets it. */
 const NOTE_HALF_LIFE_DAYS = 90;
 
@@ -202,6 +207,12 @@ function wordWeight(count: number, weighing: number): number {
   return 1 + Math.log((pool + 1) / Math.max(count, 1)) / Math.log(pool + 1);
 }
 
+/** The query terms, and how many they are without the CJK bigrams, which repeat the characters of a CJK run. */
+interface QueryWords {
+  texts: ReadonlySet<string>;
+  count: number;
+}
+
 /**
  * The folded words of one field, all of its texts together, with the field weight. `headWords`: the exact words of its texts
  * that admit the entry (see headFieldOf).
@@ -297,29 +308,44 @@ function matchTerm(
 }
 
 /**
- * A title, alias or tag field. Each of its texts is judged alone: an exact word of a text admits the entry only when
- * the query's exact words make up enough of that text's words, so the aliases of one entry do not dilute each other.
- * A text of three or more words with no CJK character needs more than half. In a longer title, half of the words
- * can be common words alone, so a question that shares only those would admit the entry. Any other text needs half.
- * A word that no query term can be (see isQueryTerm) is left out of the count, and so is a CJK bigram: it repeats two
- * characters of its run, so a CJK text is judged by its characters.
+ * Whether a text admits its entry, given how many of its countable words the query holds. A text without a CJK character
+ * needs half, or more than half for three or more countable words. A CJK text admits its entry when the query holds all
+ * of it, characters and bigrams, or when the query holds at least half of its characters and those are more than one
+ * part in CJK_QUERY_PARTS of the query's words: a long question that names a few characters of a short title does not
+ * admit it.
  */
-function headFieldOf(weight: number, texts: readonly string[], termTexts: ReadonlySet<string>): Field {
+function isHeadText(hits: number, countable: number, whole: boolean, cjk: boolean, queryCount: number): boolean {
+  if (hits === 0) return false;
+  if (!cjk) return countable >= 3 ? hits * 2 > countable : hits * 2 >= countable;
+  return whole || (hits * 2 >= countable && hits * CJK_QUERY_PARTS > queryCount);
+}
+
+/**
+ * A title, alias or tag field. Each of its texts is judged alone, so the aliases of one entry do not dilute each other.
+ * A text of three or more words with no CJK character needs more than half of its words to be query words: in a longer
+ * title, half of the words can be common words alone, so a question that shares only those would admit the entry. Other
+ * texts are judged by isHeadText. A word that no query term can be (see isQueryTerm) is left out of the count, and so is
+ * a CJK bigram: it repeats two characters of its run, so a CJK text is judged by its characters.
+ */
+function headFieldOf(weight: number, texts: readonly string[], query: QueryWords): Field {
   const words = new Set<string>();
   const headWords = new Set<string>();
   for (const text of texts) {
     const own = new Set(searchTokens(text));
     let hits = 0;
     let countable = 0;
+    let whole = true;
     for (const word of own) {
       words.add(word);
-      if (!isQueryTerm(word) || isCjkBigram(word)) continue;
+      if (!isQueryTerm(word)) continue;
+      const found = query.texts.has(word);
+      whole = whole && found;
+      if (isCjkBigram(word)) continue;
       countable++;
-      if (termTexts.has(word)) hits++;
+      if (found) hits++;
     }
-    const needMore = countable >= 3 && !CJK_CHAR.test(text);
-    if (hits > 0 && (needMore ? hits * 2 > countable : hits * 2 >= countable)) {
-      for (const word of own) if (termTexts.has(word)) headWords.add(word);
+    if (isHeadText(hits, countable, whole, CJK_CHAR.test(text), query.count)) {
+      for (const word of own) if (query.texts.has(word)) headWords.add(word);
     }
   }
   return { weight, words, headWords };
@@ -334,14 +360,14 @@ const NO_HEAD_WORDS: ReadonlySet<string> = new Set<string>();
  */
 function fieldsOf(
   candidate: MemoryRankCandidate,
-  termTexts: ReadonlySet<string>,
+  query: QueryWords,
   cache: Map<string, Set<string>>,
 ): { fields: Field[]; key: string; grams: Set<string> } {
   const body = searchTokens(candidate.body);
   const fields: Field[] = [
-    headFieldOf(TITLE_WEIGHT, [candidate.title], termTexts),
-    headFieldOf(ALIAS_WEIGHT, candidate.aliases, termTexts),
-    headFieldOf(TAG_WEIGHT, candidate.tags, termTexts),
+    headFieldOf(TITLE_WEIGHT, [candidate.title], query),
+    headFieldOf(ALIAS_WEIGHT, candidate.aliases, query),
+    headFieldOf(TAG_WEIGHT, candidate.tags, query),
     { weight: BODY_WEIGHT, words: new Set(body), headWords: NO_HEAD_WORDS },
   ];
   const grams = new Set<string>();
@@ -421,9 +447,8 @@ interface Row {
  * the weight of all query terms, including those no entry has. A term weighs by wordWeight, counting only the entries of
  * the current project, team and library, so another project's entries never change it. A term none of them has weighs as
  * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
- * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text: more than half for a text of three or
- * more words with no CJK character, half for any other (see headFieldOf). The field weights and the age only
- * order the hits. A replaced entry is returned only for a date before its replacement.
+ * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). The field weights and the age
+ * only order the hits. A replaced entry is returned only for a date before its replacement.
  */
 export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRankCandidate[]): MemoryRankHit[] {
   const terms = queryTermsOf(query.text);
@@ -431,11 +456,14 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
   const at = query.asOf ?? query.today;
   const cache = new Map<string, Set<string>>();
 
-  const termTexts = new Set(terms.map(term => term.text));
+  const asked: QueryWords = {
+    texts: new Set(terms.map(term => term.text)),
+    count: terms.filter(term => !isCjkBigram(term.text)).length,
+  };
   const rows: Row[] = [];
   for (const candidate of candidates) {
     if (!inForce(candidate, at)) continue;
-    const { fields, key, grams } = fieldsOf(candidate, termTexts, cache);
+    const { fields, key, grams } = fieldsOf(candidate, asked, cache);
     const matches: TermMatch[] = [];
     for (const term of terms) {
       const match = matchTerm(term, fields, grams, cache);
