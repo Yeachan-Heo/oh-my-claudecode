@@ -20,7 +20,7 @@ import { stripAnsi } from '../../utils/string-width.js';
 const MARKER = /\*\*\*/g;
 const GITHUB_JWT_START = /ghs_(?:\d+_)?eyJ/;
 /** A Bearer value that is masked in part. */
-const MASKED_BEARER_VALUE = /(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]*\*{3}[A-Za-z0-9._~+/=*-]*/gi;
+const MASKED_BEARER_VALUE = /(\bbearer\s+)[A-Za-z0-9._~+/=-]*\*{3}[A-Za-z0-9._~+/=*-]*/gi;
 
 function markerCount(text: string): number {
   return text.match(MARKER)?.length ?? 0;
