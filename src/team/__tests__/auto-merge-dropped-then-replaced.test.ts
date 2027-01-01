@@ -89,6 +89,8 @@ describe('dropped leader work in the history of a worker', () => {
     ['an entry that it edited while it added a comment', list(), list('- fast'), [list('# why', '- slow')], list('# why', '- slow'), []],
     ['a JSON entry that it edited while it added one', list(), list('  "fast",'), [list('  "slow",', '  "own",')], list('  "slow",', '  "own",'), []],
     ['an entry that it edited while it removed the one above', list('- keep'), list('- keep', '- fast'), [list('- slow')], list('- slow'), []],
+    ['a dropped entry that it edited with another one and then removed that one', list('- keep'), list('- fast', '- keep'),
+      [list('- own', '- slow'), list('- slow')], list('- slow'), []],
     ['a final boolean in a JSON array', list(), list('  true'), [list('  false')], list('  false'), []],
     ['a final null in a JSON array', list(), list('  null'), [list('  "slow"')], list('  "slow"'), []],
     ['a final bare entry of a list', list(), list('  fast'), [list('  slow')], list('  slow'), []],
@@ -168,12 +170,13 @@ describe('dropped leader work in the history of a worker', () => {
   });
 
   it.each([
-    ['holds a worker that still has it in a renamed file', true],
-    ['merges a worker that took it out and renamed the file', false],
-  ])('after the leader dropped a blank line of a YAML text, %s', async (_name, keeps) => {
+    ['holds a worker that still has it in a renamed file', true, '', ['edited', 'second']],
+    ['holds a worker that still has it, with spaces, in a renamed file', true, '  ', ['first', 'edited']],
+    ['merges a worker that took it out and renamed the file', false, '', ['edited', 'second']],
+  ])('after the leader dropped a blank line of a YAML text, %s', async (_name, keeps, blankLine, edited) => {
     const cwd = fixture.workers[0]!.worktreePath;
-    const text = (blank: boolean, first = 'first'): string => [
-      'text: |', `  ${first}`, ...(blank ? [''] : []), '  second', ...Array.from({ length: 12 }, (_, i) => `key${i}: ${i}`), '',
+    const text = (blank: boolean, [first, second]: string[] = ['first', 'second']): string => [
+      'text: |', `  ${first}`, ...(blank ? [blankLine] : []), `  ${second}`, ...Array.from({ length: 12 }, (_, i) => `key${i}: ${i}`), '',
     ].join('\n');
     commit(config.repoRoot, 'x.yaml', text(false));
     git(cwd, 'reset', '--hard', config.leaderBranch);
@@ -183,13 +186,13 @@ describe('dropped leader work in the history of a worker', () => {
     git(cwd, 'merge', '--ff-only', config.leaderBranch);
     commit(config.repoRoot, 'x.yaml', text(false));
     git(cwd, 'mv', 'x.yaml', 'renamed.yaml');
-    commit(cwd, 'renamed.yaml', text(keeps, 'edited'));
+    commit(cwd, 'renamed.yaml', text(keeps, edited));
     try {
       git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
     } catch {
       // A conflict: the worker resolves it below.
     }
-    writeFileSync(join(cwd, 'renamed.yaml'), text(keeps, 'edited'));
+    writeFileSync(join(cwd, 'renamed.yaml'), text(keeps, edited));
     git(cwd, 'add', '-A', '.');
     git(cwd, 'commit', '-m', 'Merge the leader');
     git(config.repoRoot, 'reset', '--hard', base);
