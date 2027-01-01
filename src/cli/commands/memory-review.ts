@@ -307,8 +307,9 @@ export async function memoryReviewCommand(options: MemoryReviewOptions, consent:
       try {
         await removeNotReviewed(projectRootOf(directory), removed, Date.now());
       } catch (error) {
-        // A damaged list is left unchanged and named by the gap above; it does not fail the approval.
-        if (!(error instanceof DamagedListError)) listError = terminalText(messageOf(error));
+        // A damaged list is left unchanged and does not fail an approval. A rejection is kept only in the list, so one that
+        // could not be written is reported.
+        if (!(error instanceof DamagedListError) || rejectedIds.length > 0) listError = terminalText(messageOf(error));
       }
     }
     if (listError !== null || result.libraryFailure !== null) {

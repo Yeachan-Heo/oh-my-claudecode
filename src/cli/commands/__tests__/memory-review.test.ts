@@ -608,6 +608,31 @@ describe('not reviewed', () => {
     ]);
   });
 
+  it('reports a rejection that a list damaged after the listing cannot keep, and leaves the damaged list as it is', async () => {
+    const dir = project();
+    await saveMemory(dir, { customNotes: [NOTE, OTHER_NOTE] });
+    await memoryReviewCommand({ project: dir }, noTerminal);
+    const rejectedNumber = numberOf(approvableOf({ kind: 'note', note: OTHER_NOTE }).entryId);
+    clearOutputs();
+    let asked = 0;
+    const ask = async (): Promise<string> => {
+      asked += 1;
+      if (asked === 1) return '';
+      // The list is damaged between the listing and the answer, so the rejection cannot be written.
+      mkdirSync(dirname(transitionStorePath()), { recursive: true });
+      writeFileSync(transitionStorePath(), '{ not json');
+      return String(rejectedNumber);
+    };
+
+    expect(await memoryReviewCommand({ project: dir }, { interactive: true, ask })).toBe(1);
+
+    expect(errors.join('\n')).toContain('rejection not saved');
+    expect(errors.join('\n')).toContain('not-reviewed list is damaged');
+    expect(logs.join('\n')).not.toContain('Rejected');
+    expect(approvedHashesOf(dir).project.size).toBe(0);
+    expect(readFileSync(transitionStorePath(), 'utf-8')).toBe('{ not json');
+  });
+
   it('off the record, the listing writes no not reviewed list and marks what the start shows as not reviewed', async () => {
     const dir = project();
     await saveMemory(dir, { customNotes: [NOTE] });

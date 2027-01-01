@@ -878,7 +878,7 @@ function absorb(
 }
 
 /**
- * The survivor after a merge: the aliases, relations and merged_from of the merged page. A quote is added to the survivor's
+ * The survivor after a merge: the aliases and relations of the merged page, and under OMC_MEMORY=1 the merged_from names it holds. A quote is added to the survivor's
  * content only when the merged page still holds it, so a relation that is already dead stays dead. A link in an added
  * quote or in moved evidence points at the survivor, and the links it names are added to the survivor's links.
  */
@@ -897,6 +897,8 @@ function absorbInto(root: WikiRoot, survivor: WikiPage, other: WikiPage): WikiPa
   const linkNames = [...quotes, ...movedEvidence].flatMap(text => extractWikiLinkNames(text));
   const links = unique([...survivor.frontmatter.links, ...linkNames.map(name => resolvePageFilename(root, name))])
     .filter(link => link !== survivor.filename);
+  // Under OMC_MEMORY=1 the names an earlier merge took in move with the page, so a chain of merges keeps them.
+  const earlier = memorySwitch('memory', process.env) ? (other.frontmatter.merged_from ?? []) : [];
   return {
     ...survivor,
     content: quotes.length === 0 ? survivor.content : `${survivor.content.trimEnd()}\n\n${quotes.join('\n\n')}\n`,
@@ -904,7 +906,7 @@ function absorbInto(root: WikiRoot, survivor: WikiPage, other: WikiPage): WikiPa
       ...survivor.frontmatter,
       ...absorbed,
       links,
-      merged_from: unique([...(survivor.frontmatter.merged_from ?? []), ...(other.frontmatter.merged_from ?? []), other.filename]),
+      merged_from: unique([...(survivor.frontmatter.merged_from ?? []), ...earlier, other.filename]),
     },
   };
 }

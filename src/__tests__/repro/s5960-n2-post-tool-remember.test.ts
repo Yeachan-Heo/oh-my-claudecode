@@ -21,7 +21,7 @@ const AGENT_TYPE = 'oh-my-claudecode:executor';
 const OLD_PRIORITY = 'OLD PRIORITY FACT kept by the user';
 const AGENT_PRIORITY = 'NEW PRIORITY FROM AGENT OUTPUT';
 const AGENT_NOTE = 'AGENT WORKING NOTE';
-const SECOND_NOTE = 'SECOND AGENT WORKING NOTE';
+const SECOND_NOTE = 'ANOTHER AGENT SCRATCH NOTE';
 const PROMPT_NOTE = 'PROMPT ONLY NOTE FROM THE CALLER';
 const MULTI_NOTE = 'first line "quoted"\nsecond line';
 const INVENTED_TOKEN = 'ghp_REPROFAKE0123456789ABCD';
@@ -113,9 +113,8 @@ async function repoWithPriority(name: string): Promise<{ dir: string; notepad: N
   return { dir, notepad };
 }
 
-// Counts the lines equal to the needle: a needle can be a part of another note's line, so a substring count overcounts.
 function occurrences(text: string, needle: string): number {
-  return text.split(/\r?\n/).filter((line) => line === needle).length;
+  return text.split(needle).length - 1;
 }
 
 describe('[D00875] remember tags of a subagent report', () => {
