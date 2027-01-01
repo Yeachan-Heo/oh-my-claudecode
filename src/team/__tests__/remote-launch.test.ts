@@ -3,7 +3,7 @@
  * flags, remote.json and the launch record of a host team. Each test runs with HOME, USERPROFILE and OMC_HOME in a temporary directory.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, relative } from 'path';
 import { assertHostRecordedLaunch } from '../container-launch-record.js';
@@ -207,10 +207,20 @@ describe('buildRemoteLaunchDescriptor', () => {
   });
 
   it('attests node, and only node, when the attestation switch is on', () => {
+    // The binary is a file of this test: the node of the runner can sit under a directory that other users may write.
+    const node = join(base, 'node');
+    writeFileSync(node, '#!/bin/sh\nexit 0\n');
+    chmodSync(node, 0o755);
+    const real = process.execPath;
     process.env.OMC_WORKER_BINARY_ATTEST = '1';
-    const descriptor = buildRemoteLaunchDescriptor('claude', null, specPathOf(WORKER));
-    expect(descriptor.binary).toBe(process.execPath);
-    expect(descriptor.binary_attestation?.status).toMatch(/^(attested|skipped_platform)$/);
+    Object.defineProperty(process, 'execPath', { configurable: true, value: node });
+    try {
+      const descriptor = buildRemoteLaunchDescriptor('claude', null, specPathOf(WORKER));
+      expect(descriptor.binary).toBe(node);
+      expect(descriptor.binary_attestation?.status).toMatch(/^(attested|skipped_platform)$/);
+    } finally {
+      Object.defineProperty(process, 'execPath', { configurable: true, value: real });
+    }
   });
 });
 

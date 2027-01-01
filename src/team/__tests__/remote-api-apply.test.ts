@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -148,6 +149,7 @@ describe('applyRemoteApi', () => {
     process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = ATTEMPT;
     delete process.env.OMC_TEAM_TASK_LEASE_MS;
     cwd = tempDir();
+    execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'ignore' });
     await writeTeam(cwd, [WORKER, PEER, THIRD]);
   });
 
@@ -158,34 +160,34 @@ describe('applyRemoteApi', () => {
   });
 
   it('answers a repeated request with the same reply and writes one message', async () => {
-    const args = { team_name: TEAM, from_worker: PEER, to_worker: WORKER, body: 'hello' };
+    const args = { team_name: TEAM, from_worker: WORKER, to_worker: PEER, body: 'hello' };
     const first = await apply(cwd, 1, '11111111-1111-4111-8111-111111111111', 'send-message', args);
     const second = await apply(cwd, 1, '11111111-1111-4111-8111-111111111111', 'send-message', args);
 
     expect(first.ok).toBe(true);
     expect(second).toEqual(first);
-    expect(await teamListMailbox(TEAM, WORKER, cwd)).toHaveLength(1);
+    expect(await teamListMailbox(TEAM, PEER, cwd)).toHaveLength(1);
   });
 
   it('runs a request again after a stop during its run, and still writes one message', async () => {
     const id = '22222222-2222-4222-8222-222222222222';
     writeJournal(cwd, { last_seq: 1, applying: { seq: 1, id, op: 'send-message' }, replies: [] });
 
-    const reply = await apply(cwd, 1, id, 'send-message', { team_name: TEAM, from_worker: PEER, to_worker: WORKER, body: 'again' });
+    const reply = await apply(cwd, 1, id, 'send-message', { team_name: TEAM, from_worker: WORKER, to_worker: PEER, body: 'again' });
 
     expect(reply.ok).toBe(true);
-    expect(await teamListMailbox(TEAM, WORKER, cwd)).toHaveLength(1);
+    expect(await teamListMailbox(TEAM, PEER, cwd)).toHaveLength(1);
     expect(readJournal(cwd).applying).toBeNull();
   });
 
   it('answers a request older than the last one started with reply_expired, without running it', async () => {
-    await apply(cwd, 1, '33333333-3333-4333-8333-333333333333', 'send-message', { team_name: TEAM, from_worker: PEER, to_worker: WORKER, body: 'a' });
-    await apply(cwd, 2, '44444444-4444-4444-8444-444444444444', 'send-message', { team_name: TEAM, from_worker: PEER, to_worker: WORKER, body: 'b' });
+    await apply(cwd, 1, '33333333-3333-4333-8333-333333333333', 'send-message', { team_name: TEAM, from_worker: WORKER, to_worker: PEER, body: 'a' });
+    await apply(cwd, 2, '44444444-4444-4444-8444-444444444444', 'send-message', { team_name: TEAM, from_worker: WORKER, to_worker: PEER, body: 'b' });
 
-    const late = await apply(cwd, 1, '55555555-5555-4555-8555-555555555555', 'send-message', { team_name: TEAM, from_worker: PEER, to_worker: WORKER, body: 'late' });
+    const late = await apply(cwd, 1, '55555555-5555-4555-8555-555555555555', 'send-message', { team_name: TEAM, from_worker: WORKER, to_worker: PEER, body: 'late' });
 
     expect(late).toMatchObject({ ok: false, error: { code: 'reply_expired' } });
-    expect(await teamListMailbox(TEAM, WORKER, cwd)).toHaveLength(2);
+    expect(await teamListMailbox(TEAM, PEER, cwd)).toHaveLength(2);
   });
 
   it('keeps at most 200 replies, so a request whose reply was dropped is reply_expired', async () => {

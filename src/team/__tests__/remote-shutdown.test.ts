@@ -98,6 +98,7 @@ beforeEach(async () => {
     steps.push('fetch');
     return { fetched_head: head };
   });
+  await reserveTeam();
   writeRemoteSpec(remoteSpecPath(cwd, TEAM, WORKER), spec());
   await writeRemoteLink(TEAM, WORKER, cwd, {
     host: 'build',
@@ -209,11 +210,6 @@ function writeTeamConfig(worker: WorkerInfo): string {
   return root;
 }
 
-async function activateTeam(worker: WorkerInfo): Promise<string> {
-  await reserveTeam();
-  return writeTeamConfig(worker);
-}
-
 async function shutdown(options: { force?: boolean; closedBy?: 'leader-session-ended' } = {}) {
   const { shutdownTeamV2 } = await import('../runtime-v2.js');
   return shutdownTeamV2(TEAM, cwd, { timeoutMs: 0, ...options });
@@ -225,7 +221,7 @@ function stderrText(spy: { mock: { calls: unknown[][] } }): string {
 
 describe('shutdownTeamV2 with a remote worker', () => {
   it('stops the agent, fetches its last commit, and only then removes the copy', async () => {
-    const root = await activateTeam(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
 
     await expect(shutdown()).resolves.toEqual({ outcome: 'cleaned' });
 
@@ -235,7 +231,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it.each([false, true])('keeps a dirty copy on the host and reports its path (force: %s)', async (force) => {
-    await activateTeam(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.remove = stopped({ kept: REMOTE_PATH, reason: 'dirty' });
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
@@ -248,7 +244,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('keeps a copy whose files are over the size limit on the host', async () => {
-    await activateTeam(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.remove = stopped({ kept: REMOTE_PATH, reason: 'files_not_sent' });
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
@@ -261,7 +257,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('keeps the team state when the host does not answer', async () => {
-    const root = await activateTeam(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.reachable = false;
 
     const result = await shutdown();
@@ -273,7 +269,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('keeps the team state under force when the leader session ended and the host does not answer', async () => {
-    const root = await activateTeam(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.reachable = false;
 
     const result = await shutdown({ force: true, closedBy: 'leader-session-ended' });
@@ -284,7 +280,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('goes on under force when the host does not answer and names the host to revoke', async () => {
-    const root = await activateTeam(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.reachable = false;
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
@@ -300,7 +296,7 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('cleans up on a second shutdown once the host answers again', async () => {
-    const root = await activateTeam(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
     hostAnswers.reachable = false;
     await expect(shutdown()).resolves.toMatchObject({ outcome: 'failed', reason: 'worker_remote_cleanup_failed' });
     expect(existsSync(root)).toBe(true);
@@ -313,7 +309,6 @@ describe('shutdownTeamV2 with a remote worker', () => {
   });
 
   it('keeps the leader worktree with unmerged commits as preserved even though the host copy is removed', async () => {
-    await reserveTeam();
     mkdirSync(teamStateRoot(cwd, TEAM), { recursive: true });
     const worktree = createWorkerWorktree(TEAM, WORKER, cwd);
     const root = writeTeamConfig(stoppedRemoteWorker(worktree.path, worktree.branch));
@@ -383,7 +378,7 @@ describe('rollbackStartedNativeWorktreeStartup with a remote worker', () => {
 
   it('finishes the copy of the failed start on the host before it disposes the team state', async () => {
     const worker = remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`);
-    const root = await activateTeam(worker);
+    const root = writeTeamConfig(worker);
     const instance = instanceOf();
     vi.mocked(disposeTeamInstanceUnderLock).mockResolvedValueOnce(cleanupOf(instance));
     const { rollbackStartedNativeWorktreeStartup } = await import('../runtime-v2.js');
@@ -397,7 +392,7 @@ describe('rollbackStartedNativeWorktreeStartup with a remote worker', () => {
 
   it('keeps the copy and the team state when the host does not answer', async () => {
     const worker = remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`);
-    const root = await activateTeam(worker);
+    const root = writeTeamConfig(worker);
     hostAnswers.reachable = false;
     const { rollbackStartedNativeWorktreeStartup } = await import('../runtime-v2.js');
 

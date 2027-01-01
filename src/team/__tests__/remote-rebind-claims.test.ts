@@ -263,7 +263,8 @@ describe('teamRebindRemoteClaims', () => {
 
     expect(result).toEqual({ tasks: [second.id], files: [] });
     expect((await readTask(cwd, second.id)).claim).toMatchObject({ token: expect.any(String), launch_attempt_id: NEW_ATTEMPT });
-    expect((await readTask(cwd, first.id)).claim).toEqual(moved.claim);
+    // The first claim already names the new attempt, so the rerun leaves it as the interrupted call wrote it.
+    expect((await readTask(cwd, first.id)).claim).toEqual({ ...moved.claim, launch_attempt_id: NEW_ATTEMPT });
   });
 
   it('rejects an empty launch attempt id before it touches any claim', async () => {

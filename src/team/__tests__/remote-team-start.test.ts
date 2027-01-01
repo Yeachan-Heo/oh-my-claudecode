@@ -35,6 +35,7 @@ const mocks = vi.hoisted(() => ({
 
 const launchMocks = vi.hoisted(() => ({
   withWorkerLaunchAttemptFence: vi.fn(async (_attempt: unknown, fn: () => Promise<unknown>) => ({ ok: true as const, value: await fn() })),
+  retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async (_attempt: unknown, _reason: string, cleanup: () => Promise<boolean>) => cleanup()),
 }));
 
 const FIXTURE_TMUX_SERVER_IDENTITY = {
@@ -47,7 +48,11 @@ const FIXTURE_TMUX_SERVER_IDENTITY = {
 
 vi.mock('../worker-launch-ack.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../worker-launch-ack.js')>();
-  return { ...actual, withWorkerLaunchAttemptFence: launchMocks.withWorkerLaunchAttemptFence };
+  return {
+    ...actual,
+    withWorkerLaunchAttemptFence: launchMocks.withWorkerLaunchAttemptFence,
+    retireAndCleanupCurrentWorkerLaunchAttempt: launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt,
+  };
 });
 
 vi.mock('../../cli/tmux-utils.js', () => ({
@@ -357,7 +362,7 @@ describe('team start with a remote worker', () => {
     expect(config.workers[0]).toMatchObject({ remote: { host: 'build' } });
   });
 
-  it('keeps a team without remote workers as it was: no probe, no host copy, and a local panel', async () => {
+  it('keeps a team without remote workers as it was: an empty probe list, no host copy, and a local panel', async () => {
     const { startTeamV2 } = await import('../runtime-v2.js');
 
     const runtime = await startTeamV2({
@@ -370,7 +375,7 @@ describe('team start with a remote worker', () => {
     });
 
     expect(runtime.startupFailures ?? []).toEqual([]);
-    expect(mocks.probeRemoteWorkers).not.toHaveBeenCalled();
+    expect(mocks.probeRemoteWorkers).toHaveBeenCalledWith(cwd, []);
     expect(mocks.prepareRemoteWorker).not.toHaveBeenCalled();
     const launch = mocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as { launchArgs: string[] };
     expect(launch.launchArgs).not.toContain('remote-attach');
