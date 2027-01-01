@@ -459,14 +459,18 @@ import {
   type WorkerProviderError,
 } from "./worker-provider-error.js";
 import { readCodexWorkerLimit, type CodexUsageLimit } from "./codex-usage-limit.js";
-import { adoptionLeaseMs, readRemoteLink, type RemoteLinkRecord } from "./remote-link.js";
+import { adoptionLeaseMs, readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from "./remote-link.js";
 import {
   buildRemoteLaunchDescriptor,
   finalizeRemoteWorker,
   isRemoteLaunch,
+  readRemoteSpec,
   remoteSpecPath,
   writeRemoteSpec,
 } from "./remote-launch.js";
+import { fetchRemoteBranch } from "./remote-branch.js";
+import { HOST_JSON_MAX_BYTES } from "./remote-sync-wire.js";
+import { transfer, type TransferReply } from "./remote-transfer.js";
 import {
   prepareRemoteWorker,
   probeRemoteWorkers,
@@ -4964,11 +4968,13 @@ export async function buildRecoveryPaneContext(
  * otherwise the host provider binary.
  */
 function currentLaunchBinaryPath(
-  descriptor: { provider: CliAgentType; binary: string; args: readonly string[] },
+  descriptor: WorkerLaunchDescriptor,
   teamName: string,
   workerName: string,
   leaderCwd: string,
 ): string {
+  // The panel of a remote worker runs the node of this process, which is the binary a fresh descriptor names.
+  if (isRemoteLaunch(descriptor, teamName, workerName, leaderCwd)) return process.execPath;
   const runtime = containerRuntimeOfDescriptor(
     descriptor,
     containerNameFor(teamName, workerName, leaderCwd),
@@ -6735,6 +6741,207 @@ export async function executeRecoverDeadWorkerV2Owner(
   }
 }
 
+/** The way the recovery of a remote worker goes: a live agent is reattached, a dead one is replaced. */
+interface RemoteRecoveryChoice {
+  mode: "reattach" | "replace";
+  /** The launch attempt the host reported for the worker, or null when it reported none. */
+  host_attempt_id: string | null;
+}
+
+type RemoteRecoveryDecision =
+  | { ok: true; choice: RemoteRecoveryChoice }
+  | { ok: false; message: string };
+
+const REMOTE_STATE_TIMEOUT_MS = 15_000;
+const REMOTE_SYNC_TIMEOUT_MS = 60_000;
+
+/** The state of a remote worker on its host, read into the fields the recovery decides on. */
+interface RemoteWorkerHostState {
+  alive: boolean;
+  drained: boolean;
+  run: number;
+  head: string;
+  launchAttemptId: string | null;
+}
+
+function remoteHostOf(cwd: string, remote: NonNullable<WorkerInfo["remote"]>): SshHost | undefined {
+  return loadSshHosts(cwd).find((entry) => entry.name === remote.host);
+}
+
+/**
+ * The state a remote worker's host reports. Every answer that is not a state (no reply, a refused request, a changed peer) leaves
+ * the liveness of the worker unknown.
+ */
+async function readRemoteWorkerHostState(
+  cwd: string,
+  remote: NonNullable<WorkerInfo["remote"]>,
+): Promise<{ ok: true; state: RemoteWorkerHostState } | { ok: false; message: string }> {
+  let reply: TransferReply;
+  try {
+    const host = remoteHostOf(cwd, remote);
+    if (host === undefined) return { ok: false, message: `no ssh host named ${remote.host} is in the registry` };
+    reply = await transfer(
+      host,
+      { op: "worker_state", worker_id: remote.worker_id },
+      { maxBytes: HOST_JSON_MAX_BYTES, timeoutMs: REMOTE_STATE_TIMEOUT_MS },
+    );
+  } catch (error) {
+    return {
+      ok: false,
+      message: `${remote.host} did not answer for the worker: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  const { event, code, alive, drained, run, head, launch_attempt_id: launchAttemptId } = reply;
+  if (event !== "state" || typeof alive !== "boolean" || typeof drained !== "boolean") {
+    const reason = event === "error" && typeof code === "string" ? code : event;
+    return { ok: false, message: `${remote.host} did not report the state of the worker: ${reason}` };
+  }
+  return {
+    ok: true,
+    state: {
+      alive,
+      drained,
+      run: typeof run === "number" ? run : 0,
+      head: typeof head === "string" ? head : "",
+      launchAttemptId: typeof launchAttemptId === "string" ? launchAttemptId : null,
+    },
+  };
+}
+
+/**
+ * Brings what a dead remote agent finished to the leader: its copy is synced until drained, then the head it reports is fetched.
+ * Returns the reason it could not, or null when the leader holds that head.
+ */
+async function drainDeadRemoteWorker(
+  input: RecoverDeadWorkerOwnerInput,
+  leaderCwd: string,
+  worker: WorkerInfo,
+  remote: NonNullable<WorkerInfo["remote"]>,
+  state: RemoteWorkerHostState,
+): Promise<string | null> {
+  try {
+    const specPath = remoteSpecPath(leaderCwd, input.teamName, worker.name);
+    // remote-bridge.ts reaches this module through the runtime, so it is loaded when the sync runs.
+    const { syncRemoteWorker } = await import("./remote-bridge.js");
+    if (state.run > 0) {
+      await syncRemoteWorker(specPath, { cwd: leaderCwd, untilDrained: true, timeoutMs: REMOTE_SYNC_TIMEOUT_MS });
+    }
+    // The head is read after the sync, so a commit the agent made before it died is the one fetched.
+    const after = await readRemoteWorkerHostState(leaderCwd, remote);
+    if (!after.ok) return after.message;
+    if (after.state.head === "") return null;
+    const host = remoteHostOf(leaderCwd, remote);
+    if (host === undefined) return `no ssh host named ${remote.host} is in the registry`;
+    const link = await readRemoteLink(input.teamName, worker.name, leaderCwd);
+    if (link === null) return `the leader has no link record of ${worker.name}`;
+    if (worker.worktree_path === undefined || worker.worktree_branch === undefined) {
+      return `${worker.name} has no worktree in the leader`;
+    }
+    const result = await fetchRemoteBranch(
+      {
+        host,
+        workerId: remote.worker_id,
+        repo: readRemoteSpec(specPath).repo,
+        worktree: worker.worktree_path,
+        branch: worker.worktree_branch,
+        fetchedHead: link.fetched_head,
+        saveFetchedHead: (saved) =>
+          writeRemoteLink(input.teamName, worker.name, leaderCwd, { ...link, fetched_head: saved }),
+      },
+      after.state.head,
+    );
+    if (result.error?.code === "remote_result_not_fetched" || result.error?.code === "remote_branch_switched") {
+      return result.error.message;
+    }
+    return null;
+  } catch (error) {
+    return `${worker.name} on ${remote.host} could not be brought to the leader: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
+async function readRemoteRecoveryChoice(path: string): Promise<RemoteRecoveryChoice | null> {
+  let raw: string;
+  try {
+    raw = await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new Error("invalid_persisted_state");
+  }
+  if (typeof value !== "object" || value === null) throw new Error("invalid_persisted_state");
+  const { mode, host_attempt_id: hostAttemptId } = value as Record<string, unknown>;
+  const modeKnown = mode === "reattach" || mode === "replace";
+  const idKnown = hostAttemptId === null || typeof hostAttemptId === "string";
+  if (!modeKnown || !idKnown || (mode === "reattach" && typeof hostAttemptId !== "string")) {
+    throw new Error("invalid_persisted_state");
+  }
+  return { mode: mode as RemoteRecoveryChoice["mode"], host_attempt_id: hostAttemptId as string | null };
+}
+
+/**
+ * Writes the choice once, into the recovery's attempt directory. A choice that another writer already wrote is the one kept.
+ */
+async function saveRemoteRecoveryChoice(path: string, choice: RemoteRecoveryChoice): Promise<RemoteRecoveryChoice> {
+  await mkdir(join(path, ".."), { recursive: true });
+  const candidate = `${path}.candidate.${process.pid}.${randomUUID()}`;
+  const handle = await open(candidate, "wx", 0o600);
+  try {
+    await handle.writeFile(JSON.stringify(choice, null, 2), "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await link(candidate, path);
+    return choice;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const saved = await readRemoteRecoveryChoice(path);
+    if (saved === null) throw new Error("invalid_persisted_state");
+    return saved;
+  } finally {
+    await unlink(candidate).catch(() => undefined);
+  }
+}
+
+/**
+ * Chooses the way the recovery of a remote worker goes, from what its host reports. A live agent is reattached. A dead one is replaced,
+ * after what it finished is brought to the leader. A host that does not confirm its state, or a sync that fails, leaves the choice open:
+ * nothing is written to the team. The choice is kept once; a retry of the same recovery reads it and does not ask the host again.
+ */
+async function chooseRemoteRecoveryMode(
+  input: RecoverDeadWorkerOwnerInput,
+  recoveryId: string,
+  leaderCwd: string,
+  worker: WorkerInfo,
+  remote: NonNullable<WorkerInfo["remote"]>,
+): Promise<RemoteRecoveryDecision> {
+  const path = absPath(input.cwd, TeamPaths.recoveryRemoteMode(input.teamName, recoveryId));
+  const saved = await readRemoteRecoveryChoice(path);
+  if (saved !== null) return { ok: true, choice: saved };
+  const probed = await readRemoteWorkerHostState(leaderCwd, remote);
+  if (!probed.ok) return { ok: false, message: probed.message };
+  const { state } = probed;
+  if (state.alive) {
+    if (state.launchAttemptId === null) {
+      return { ok: false, message: `${remote.host} reports a live ${worker.name} without its launch attempt` };
+    }
+    const choice = await saveRemoteRecoveryChoice(path, { mode: "reattach", host_attempt_id: state.launchAttemptId });
+    return { ok: true, choice };
+  }
+  if (!state.drained) {
+    const drainFailure = await drainDeadRemoteWorker(input, leaderCwd, worker, remote, state);
+    if (drainFailure !== null) return { ok: false, message: drainFailure };
+  }
+  const choice = await saveRemoteRecoveryChoice(path, { mode: "replace", host_attempt_id: state.launchAttemptId });
+  return { ok: true, choice };
+}
+
 async function runRecoverDeadWorkerV2OwnerAttempt(
   input: RecoverDeadWorkerOwnerInput,
 ): Promise<RecoverDeadWorkerV2Result> {
@@ -6798,6 +7005,28 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         recoveryId,
         "invalid_persisted_state",
         "team_instance_mismatch",
+      );
+    }
+    const remoteWorker = beforeOwner.config.workers.find(
+      (candidate) => candidate.name === input.workerName,
+    );
+    if (remoteWorker?.remote !== undefined) {
+      // The host decides the way before any team state changes, so an unconfirmed host leaves the team as it was.
+      const decision = await chooseRemoteRecoveryMode(
+        input,
+        recoveryId,
+        beforeOwner.config.leader_cwd ?? input.cwd,
+        remoteWorker,
+        remoteWorker.remote,
+      );
+      if (!decision.ok)
+        return recoveryError(input, recoveryId, "worker_liveness_unknown", decision.message);
+      // Reattach and replace are not built yet: the recovery of a remote worker ends here, with its way recorded.
+      return recoveryError(
+        input,
+        recoveryId,
+        "launch_descriptor_unresolvable",
+        `Recovery of a remote worker is not available in this version; its recorded way is ${decision.choice.mode}.`,
       );
     }
     const instance = createTeamInstanceBinding({
@@ -6911,6 +7140,18 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       );
       if (worker.worker_cli !== launchDescriptor.provider)
         throw new Error("provider mismatch");
+      if (worker.remote !== undefined) {
+        // The panel of a remote worker runs the node of this process. A fresh descriptor names it, so a node or OMC update since the start
+        // does not block the recovery.
+        const leaderCwd = owner.config.leader_cwd ?? input.cwd;
+        if (!isRemoteLaunch(launchDescriptor, input.teamName, worker.name, leaderCwd))
+          throw new Error("remote launch mismatch");
+        launchDescriptor = buildRemoteLaunchDescriptor(
+          launchDescriptor.provider,
+          launchDescriptor.model,
+          remoteSpecPath(leaderCwd, input.teamName, worker.name),
+        );
+      }
       assertHostRecordedLaunch(launchDescriptor, input.teamName, worker.name, input.cwd);
     } catch {
       return finalizeBoundRecoveryOwnerTerminal(
@@ -8443,6 +8684,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 recovery_id: sagaInput.recoveryId,
                 replacement_generation: sagaInput.replacementGeneration,
                 operational_state: "active" as const,
+                ...(candidate.remote !== undefined
+                  ? { launch_descriptor: launchDescriptor }
+                  : {}),
                 ...(pending.startupContext
                   ? {
                       launch_attempt_id:
