@@ -17,7 +17,7 @@ const NO_FILE = '000000';
 export const GITLINK_MODE = '160000';
 
 /** A symlink names its target path in its blob content. */
-const SYMLINK_MODE = '120000';
+export const SYMLINK_MODE = '120000';
 
 /** What merging a change again does: nothing, alter something without a conflict, or only conflict. */
 export type RemergeResult = 'same' | 'altered' | 'conflict';
