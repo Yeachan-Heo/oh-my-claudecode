@@ -9,11 +9,13 @@ import {
   appendLogUnsafe,
   deletePageUnsafe,
   getWikiDir,
+  type GlobalWiki,
   listPages,
   readPage,
   resolvePageReference,
   updateIndexUnsafe,
   withWikiLock,
+  type WikiRoot,
 } from '../../hooks/wiki/storage.js';
 import { historyEnabled, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { claimsEnabled } from '../../hooks/wiki/claims.js';
@@ -36,6 +38,8 @@ import { memoryEgress } from '../../lib/external-policy.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
+import { globalWikiOf } from '../../features/memory/global.js';
+import { memoryStatus, type MemoryStatus } from '../../features/memory/status.js';
 import { stripAnsi } from '../../utils/string-width.js';
 
 /** Longest title or file name printed on one line. */
@@ -88,6 +92,19 @@ export function commandMemoryRoot(unswitched: () => string, logger: LoggerLike =
   return null;
 }
 
+/**
+ * The global library of the working directory, for `--global`. A location that cannot name one project prints its reason and
+ * gives null, so the command reads nothing.
+ */
+export function commandGlobalWiki(logger: LoggerLike = console): GlobalWiki | null {
+  try {
+    return globalWikiOf(process.cwd());
+  } catch (error) {
+    logger.error(`Memory location refused: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
 const KINDS: MemoryKind[] = ['wiki', 'note', 'directive', 'notepad'];
 
 /**
@@ -100,7 +117,46 @@ function embedderBlockedByPolicy(root: string): boolean {
   return URL.canParse(url);
 }
 
-/** `omc memory status`: the switch, the index file, the document counts and the vector state. */
+/**
+ * The lines `omc memory status` adds after its first lines: the switches, the places, the counts and the gaps with their
+ * effect. Names and paths go through terminalText, since an entry file name comes from the wiki.
+ */
+function memoryStatusLines(status: MemoryStatus): string[] {
+  const lines: string[] = ['switches:'];
+  for (const sw of status.switches) {
+    const value = typeof sw.value === 'boolean' ? (sw.value ? 'on' : 'off') : sw.value;
+    lines.push(`  ${sw.variable}: ${value}`);
+  }
+  const { places, counts } = status;
+  lines.push('places:');
+  lines.push(`  wiki: ${places.wiki === null ? 'no memory location' : terminalText(places.wiki)}`);
+  lines.push(`  index: ${places.index === null ? 'no memory location' : terminalText(places.index)} (${status.indexPresent ? 'present' : 'absent'})`);
+  lines.push(`  approvals: ${terminalText(places.approvals)}`);
+  lines.push(`  projects: ${terminalText(places.projects)}`);
+  lines.push(`  global library: ${terminalText(places.globalWiki)}`);
+  if (places.sharedLegacy !== null) lines.push(`  ~/.omc, not read as project memory: ${terminalText(places.sharedLegacy)}`);
+  lines.push('counts:');
+  lines.push(`  wiki pages: ${counts.wikiPages ?? 'unknown'}`);
+  lines.push(`  projects: ${counts.projects ?? 'unreadable'}, with consent: ${counts.consentedProjects ?? 'unknown'}`);
+  if (counts.waitingForConsent === null) {
+    lines.push('  waiting for consent: unknown');
+  } else {
+    lines.push(`  waiting for consent: ${counts.waitingForConsent.length}`);
+    for (const id of counts.waitingForConsent) lines.push(`    ${terminalText(id)}`);
+  }
+  if (status.gaps.length === 0) {
+    lines.push('missing: none');
+  } else {
+    lines.push('missing:');
+    for (const gap of status.gaps) {
+      lines.push(`  ${gap.id}: ${terminalText(gap.detail)}`);
+      lines.push(`    effect: ${gap.effect}`);
+    }
+  }
+  return lines;
+}
+
+/** `omc memory status`: the switch, the index file, the document counts and the vector state, then the memory status. */
 export async function memoryStatusCommand(root: string, logger: LoggerLike = console): Promise<number> {
   const dbPath = memoryIndexPath(root);
   const vectors = memoryVectorState(root, memoryEgress(process.cwd(), root));
@@ -108,6 +164,8 @@ export async function memoryStatusCommand(root: string, logger: LoggerLike = con
   logger.log(`index: ${dbPath} (${existsSync(dbPath) ? 'present' : 'absent'})`);
   logger.log(`searched root: ${root}`);
   logger.log(`scope: ${memoryScopes().join(', ')}`);
+  for (const line of memoryStatusLines(memoryStatus(root, process.env))) logger.log(line);
+  // The vector line stays last: it is the line the status output ends with.
   logger.log(`vectors: ${vectors.state === 'off'
     ? (embedderBlockedByPolicy(root) ? 'off (security.disableExternalLLM blocks the remote embedder)' : 'off')
     : vectors.state === 'unavailable' ? 'unavailable (better-sqlite3 or FTS5 is missing; run omc memory diagnose)'
@@ -254,11 +312,11 @@ export async function memoryForgetCommand(
 }
 
 /**
- * `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]`: the stored versions of a page;
- * with a time, the verdict and coverage of the version that answers it. Needs OMC_WIKI_HISTORY=1.
+ * `omc memory history <slug> [--as-of <time>] [--known-as-of <time>] [--global]`: the stored versions of a page; with a time, the
+ * verdict and coverage of the version that answers it. `root` is the project root or the global library. Needs OMC_WIKI_HISTORY=1.
  */
 export async function memoryHistoryCommand(
-  root: string,
+  root: WikiRoot,
   slug: string,
   options: { asOf?: string; knownAsOf?: string },
   logger: LoggerLike = console,

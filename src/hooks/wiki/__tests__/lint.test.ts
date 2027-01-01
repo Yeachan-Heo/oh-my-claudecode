@@ -337,6 +337,68 @@ describe('Wiki Lint', () => {
     });
   });
 
+  describe('graph checks with a wildcard domain or range', () => {
+    const EVIDENCE = 'Login is rate limited per account';
+    let previousGraph: string | undefined;
+
+    beforeEach(() => {
+      previousGraph = process.env.OMC_WIKI_GRAPH;
+      process.env.OMC_WIKI_GRAPH = '1';
+      fs.writeFileSync(path.join(getWikiDir(tempDir), 'SCHEMA.md'), [
+        '# Wiki Schema',
+        '',
+        '## Relations',
+        '',
+        '| Relation | From (tag) | To (tag) | Notes |',
+        '|---|---|---|---|',
+        '| MENTIONS | * | * | any page |',
+        '| LINKS_TO | person | * | any target |',
+        '| CONTRIBUTED_TO | person | service | |',
+        '',
+      ].join('\n'));
+    });
+
+    afterEach(() => {
+      if (previousGraph === undefined) delete process.env.OMC_WIKI_GRAPH;
+      else process.env.OMC_WIKI_GRAPH = previousGraph;
+    });
+
+    /** Alice states the relation with the evidence in her content; billing is untagged. */
+    function writeAliceWith(rel: string, tags: string[]): void {
+      const alice = makePage('alice.md', { title: 'Alice', tags, content: `\n# Alice\n\n${EVIDENCE}.\n` });
+      writePage(tempDir, {
+        ...alice,
+        frontmatter: {
+          ...alice.frontmatter,
+          relations: [{ rel, to: 'billing.md', source: 'raw/x.md', evidence: EVIDENCE }],
+        },
+      });
+      writePage(tempDir, makePage('billing.md', { title: 'Billing' }));
+    }
+
+    it('accepts a relation whose domain and range are *', () => {
+      writeAliceWith('MENTIONS', []);
+
+      const invalid = lintWiki(tempDir).issues.filter(issue => issue.type === 'relation-invalid');
+      expect(invalid).toEqual([]);
+    });
+
+    it('accepts a relation whose range is * when the domain tag is held', () => {
+      writeAliceWith('LINKS_TO', ['person']);
+
+      const invalid = lintWiki(tempDir).issues.filter(issue => issue.type === 'relation-invalid');
+      expect(invalid).toEqual([]);
+    });
+
+    it('still refuses a typed domain that the page lacks', () => {
+      writeAliceWith('CONTRIBUTED_TO', []);
+
+      const invalid = lintWiki(tempDir).issues.filter(issue => issue.type === 'relation-invalid');
+      expect(invalid).toHaveLength(1);
+      expect(invalid[0].message).toContain('lacks tag person');
+    });
+  });
+
   describe('stats summary', () => {
     it('should provide complete stats', () => {
       writePage(tempDir, makePage('page.md', { title: 'Page' }));

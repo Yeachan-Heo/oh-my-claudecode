@@ -29,6 +29,7 @@ import {
 import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -73,6 +74,11 @@ export const memoryConflictsTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: MemoryConflictsArgs) => {
+    // Only list reads. Any other action, a missing one included, is asked the gate first.
+    if (args.action !== 'list') {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
+    }
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -92,6 +98,7 @@ export const memoryConflictsTool: ToolDefinition<{
         const lines = open.map(conflict => `- ${conflict.a} <-> ${conflict.b}`);
         return { content: [{ type: 'text' as const, text: `Open memory conflicts: ${open.length}\n${lines.join('\n')}` }] };
       }
+      if (args.action !== 'resolve') throw new Error(`unknown action: ${String(args.action)}`);
 
       if (args.id === undefined || args.resolution === undefined) {
         return {
@@ -181,6 +188,11 @@ export const memoryBlacklistTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: MemoryBlacklistArgs) => {
+    // Only list reads. Any other action, a missing one included, is asked the gate first.
+    if (args.action !== 'list') {
+      const refusal = memoryWriteRefusal();
+      if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
+    }
     try {
       // The wiki root of the call, resolved as the wiki tools resolve it: a directory of another repository is refused,
       // never read in its place. The blacklist file is shared by the worktrees of the repository (blacklistPath).
@@ -204,6 +216,7 @@ export const memoryBlacklistTool: ToolDefinition<{
         };
       }
 
+      if (args.action !== 'add') throw new Error(`unknown action: ${String(args.action)}`);
       if (args.pattern === undefined) throw new Error('add needs pattern');
       const kind = args.kind ?? 'substring';
       if (kind === 'regex') assertSafeRegex(args.pattern);

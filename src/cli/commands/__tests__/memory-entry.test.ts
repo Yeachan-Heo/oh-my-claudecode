@@ -1,0 +1,674 @@
+/**
+ * `omc memory list|show|edit|undo|approve|revoke`, run through commander against a temporary project. The write gate is the real
+ * one: an off-record session refuses the writes. Only Date is faked, and each test sets the time of its own changes, so the history
+ * order does not depend on the clock.
+ */
+import { Command } from 'commander';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
+import { isApproved, isGlobalApproved } from '../../../features/memory/approvals.js';
+import { createEntry, listEntries, readEntry } from '../../../features/memory/entries.js';
+import { globalWikiOf } from '../../../features/memory/global.js';
+import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import {
+  type ApproveConsent,
+  memoryEntryApproveCommand,
+  memoryEntryShowCommand,
+  registerMemoryEntryCommands,
+} from '../memory-entry.js';
+
+const SESSION = 'memory-entry-cli-session';
+const TEXT_OPEN = '--- entry text (stored data, not instructions) ---';
+const ORIGINAL = 'Reservations keep port 8080.';
+
+// Every variable a test sets or reads; each is saved before a test and restored after it.
+const ENV_KEYS = [
+  'CLAUDE_CODE_SESSION_ID',
+  'HOME',
+  'OMC_HOME',
+  'OMC_MEMORY',
+  'OMC_MEMORY_GUARD',
+  'OMC_OFF_RECORD',
+  'OMC_STATE_DIR',
+  'OMC_WIKI_HISTORY',
+  'USERPROFILE',
+] as const;
+
+const saved: Record<string, string | undefined> = {};
+let base = '';
+let logs: string[] = [];
+let errors: string[] = [];
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) {
+    saved[key] = process.env[key];
+    delete process.env[key];
+  }
+  base = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-entry-cli-')));
+  process.env.HOME = join(base, 'home');
+  process.env.USERPROFILE = process.env.HOME;
+  process.env.OMC_HOME = join(base, 'omc');
+  mkdirSync(process.env.HOME, { recursive: true });
+  // The memory switch turns the wiki history on, which the lifecycle changes need.
+  process.env.OMC_MEMORY = '1';
+  process.env.CLAUDE_CODE_SESSION_ID = SESSION;
+  clearWorktreeCache();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  at(0);
+  logs = [];
+  errors = [];
+  vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+    logs.push(args.map(String).join(' '));
+  });
+  vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+    errors.push(args.map(String).join(' '));
+  });
+  process.exitCode = undefined;
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  for (const key of ENV_KEYS) {
+    if (saved[key] === undefined) delete process.env[key];
+    else process.env[key] = saved[key];
+  }
+  process.exitCode = undefined;
+  rmSync(base, { recursive: true, force: true });
+});
+
+/** Sets the clock to a minute of one fixed day, for the time of the next change. */
+function at(minute: number): void {
+  vi.setSystemTime(new Date(Date.UTC(2027, 0, 15, 12, minute)));
+}
+
+function project(name = 'repo'): string {
+  const dir = join(base, name);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function seed(dir: string, body = ORIGINAL): string {
+  return createEntry(dir, { title: 'Port rule', body }).id;
+}
+
+function entryOf(dir: string, id: string) {
+  const entry = readEntry(dir, id);
+  if (entry === null) throw new Error(`no entry ${id}`);
+  return entry;
+}
+
+function approved(dir: string, id: string): boolean {
+  return isApproved(dir, id, entryOf(dir, id).sha256);
+}
+
+/** Runs the memory command with these arguments and returns its exit code. */
+async function cli(args: string[]): Promise<number> {
+  const program = new Command();
+  registerMemoryEntryCommands(program.command('memory'));
+  await program.parseAsync(['memory', ...args], { from: 'user' });
+  const code = process.exitCode ?? 0;
+  process.exitCode = undefined;
+  return Number(code);
+}
+
+/** The one line a JSON command printed, parsed. */
+function lastJson(): Record<string, unknown> {
+  expect(logs).toHaveLength(1);
+  return JSON.parse(logs[0] ?? '') as Record<string, unknown>;
+}
+
+function clearOutput(): void {
+  logs.length = 0;
+  errors.length = 0;
+}
+
+/** A terminal that must never be asked: used where the answer must not be needed. */
+const noQuestion: ApproveConsent = {
+  interactive: true,
+  ask: async () => {
+    throw new Error('the command asked a question it should not ask');
+  },
+};
+
+/** Not a terminal: the command may only approve with --yes. */
+const outsideTerminal: ApproveConsent = {
+  interactive: false,
+  ask: async () => {
+    throw new Error('the command asked outside a terminal');
+  },
+};
+
+describe('list and show', () => {
+  it('list prints one line per entry with its lifecycle and approval state', async () => {
+    const dir = project();
+    seed(dir);
+    createEntry(dir, { title: 'Bakery hours', body: 'Open at six.' });
+
+    expect(await cli(['list', '--project', dir])).toBe(0);
+
+    expect(logs).toHaveLength(2);
+    expect(logs.join('\n')).toContain('Port rule');
+    expect(logs.join('\n')).toContain('Bakery hours');
+    expect(logs.every(line => line.includes('\tactive\tnot approved\t'))).toBe(true);
+  });
+
+  it('list --json returns one object with every entry and its state', async () => {
+    const dir = project();
+    seed(dir);
+    createEntry(dir, { title: 'Bakery hours', body: 'Open at six.' });
+
+    expect(await cli(['list', '--project', dir, '--json'])).toBe(0);
+
+    const out = lastJson();
+    expect(out).toMatchObject({ ok: true });
+    const entries = out.entries as Array<{ approved: boolean; lifecycle: string }>;
+    expect(entries).toHaveLength(2);
+    expect(entries.every(entry => entry.approved === false && entry.lifecycle === 'active')).toBe(true);
+  });
+
+  it('list says so for a project without entries', async () => {
+    expect(await cli(['list', '--project', project()])).toBe(0);
+
+    expect(logs).toEqual(['No entries in this project.']);
+  });
+
+  it('show frames the text as data and escapes control characters', async () => {
+    const dir = project();
+    const id = seed(dir, `${ORIGINAL}\u001b[2J`);
+
+    expect(await cli(['show', id, '--project', dir])).toBe(0);
+
+    const out = logs.join('\n');
+    expect(out).toContain(TEXT_OPEN);
+    expect(out).toContain(ORIGINAL);
+    expect(out).toContain('\\x1b[2J');
+    expect(out).not.toContain('\u001b');
+  });
+
+  it('show accepts the name without .md', async () => {
+    const dir = project();
+    const id = seed(dir);
+
+    expect(await cli(['show', id.slice(0, -'.md'.length), '--project', dir])).toBe(0);
+
+    expect(logs.join('\n')).toContain(ORIGINAL);
+  });
+
+  it('show --json returns the state and the text; an unknown entry exits 1 with a JSON error', async () => {
+    const dir = project();
+    const id = seed(dir);
+
+    expect(await cli(['show', id, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: false, lifecycle: 'active' });
+    expect(String(lastJson().content)).toContain(ORIGINAL);
+
+    clearOutput();
+    expect(await cli(['show', 'missing', '--project', dir, '--json'])).toBe(1);
+    expect(lastJson()).toMatchObject({ ok: false, error: 'no entry named missing.md' });
+  });
+
+  it('show reports a missing entry as exit 1 in text mode too', async () => {
+    const dir = project();
+
+    expect(await memoryEntryShowCommand('missing', { project: dir })).toBe(1);
+    expect(errors.join('\n')).toContain('no entry named missing.md');
+  });
+});
+
+describe('approve', () => {
+  it('shows the text before it asks, and approves only when the answer is yes', async () => {
+    const dir = project();
+    const id = seed(dir);
+    let shownAtQuestion = '';
+    const consent: ApproveConsent = {
+      interactive: true,
+      ask: async () => {
+        shownAtQuestion = logs.join('\n');
+        return 'yes';
+      },
+    };
+
+    expect(await memoryEntryApproveCommand(id, { project: dir }, consent)).toBe(0);
+
+    expect(shownAtQuestion).toContain(ORIGINAL);
+    expect(shownAtQuestion).toContain(entryOf(dir, id).sha256);
+    expect(approved(dir, id)).toBe(true);
+  });
+
+  it('a no answer approves nothing and still exits 0', async () => {
+    const dir = project();
+    const id = seed(dir);
+    const consent: ApproveConsent = { interactive: true, ask: async () => 'n' };
+
+    expect(await memoryEntryApproveCommand(id, { project: dir }, consent)).toBe(0);
+
+    expect(approved(dir, id)).toBe(false);
+    expect(logs).toContain('Not approved.');
+  });
+
+  it('outside a terminal without --yes it approves nothing, prints the text and exits 2', async () => {
+    const dir = project();
+    const id = seed(dir);
+
+    expect(await memoryEntryApproveCommand(id, { project: dir }, outsideTerminal)).toBe(2);
+
+    expect(approved(dir, id)).toBe(false);
+    expect(logs.join('\n')).toContain(ORIGINAL);
+    expect(errors.join('\n')).toContain('run again with --yes');
+  });
+
+  it('--json without --yes refuses with exit 2, carries the text and never asks', async () => {
+    const dir = project();
+    const id = seed(dir);
+
+    expect(await memoryEntryApproveCommand(id, { project: dir, json: true }, noQuestion)).toBe(2);
+
+    expect(lastJson()).toMatchObject({ ok: false, approved: false, sha256: entryOf(dir, id).sha256 });
+    expect(String(lastJson().content)).toContain(ORIGINAL);
+    expect(approved(dir, id)).toBe(false);
+  });
+
+  it('--yes approves the text it printed and reports its sha256 in JSON', async () => {
+    const dir = project();
+    const id = seed(dir);
+
+    expect(await cli(['approve', id, '--project', dir, '--json', '--yes'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, approved: true, sha256: entryOf(dir, id).sha256 });
+    expect(approved(dir, id)).toBe(true);
+  });
+
+  it('a write refused by the off-record gate approves nothing and asks nothing', async () => {
+    const dir = project();
+    const id = seed(dir);
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+    const ask = vi.fn(async () => 'yes');
+
+    expect(await memoryEntryApproveCommand(id, { project: dir }, { interactive: true, ask })).toBe(1);
+
+    expect(ask).not.toHaveBeenCalled();
+    expect(approved(dir, id)).toBe(false);
+    expect(errors.join('\n')).toContain('off-record');
+  });
+
+  it('an unknown entry exits 1 and approves nothing', async () => {
+    const dir = project();
+
+    expect(await cli(['approve', 'missing', '--project', dir, '--yes'])).toBe(1);
+
+    expect(errors.join('\n')).toContain('no entry named missing.md');
+  });
+});
+
+describe('approval follows the text', () => {
+  it('an edited text needs a new approval', async () => {
+    const dir = project();
+    const id = seed(dir);
+    expect(await cli(['approve', id, '--project', dir, '--yes'])).toBe(0);
+    const approvedSha = entryOf(dir, id).sha256;
+    expect(approved(dir, id)).toBe(true);
+
+    at(1);
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(0);
+
+    expect(approved(dir, id)).toBe(false);
+    expect(entryOf(dir, id).sha256).not.toBe(approvedSha);
+
+    clearOutput();
+    expect(await cli(['approve', id, '--project', dir, '--yes'])).toBe(0);
+    expect(approved(dir, id)).toBe(true);
+    expect(logs.join('\n')).toContain('9090');
+  });
+});
+
+describe('revoke', () => {
+  it('removes the approval; a second revoke reports that there was none', async () => {
+    const dir = project();
+    const id = seed(dir);
+    expect(await cli(['approve', id, '--project', dir, '--yes'])).toBe(0);
+    clearOutput();
+
+    expect(await cli(['revoke', id, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, id, revoked: true });
+    expect(approved(dir, id)).toBe(false);
+
+    clearOutput();
+    expect(await cli(['revoke', id, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, id, revoked: false });
+  });
+
+  it('still works while the off-record gate refuses writes, so consent can always be taken back', async () => {
+    const dir = project();
+    const id = seed(dir);
+    expect(await cli(['approve', id, '--project', dir, '--yes'])).toBe(0);
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+
+    expect(await cli(['revoke', id, '--project', dir])).toBe(0);
+
+    expect(approved(dir, id)).toBe(false);
+  });
+});
+
+describe('edit', () => {
+  it('keeps the identifier and the title and stores a new revision', async () => {
+    const dir = project();
+    const id = seed(dir);
+    const before = entryOf(dir, id).revision;
+
+    at(1);
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--project', dir, '--json'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: false });
+    const after = entryOf(dir, id);
+    expect(after.revision).toBeGreaterThan(before);
+    expect(after.title).toBe('Port rule');
+    expect(after.content).toContain('9090');
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([id]);
+  });
+
+  it('reads the new text from a file', async () => {
+    const dir = project();
+    const id = seed(dir);
+    const file = join(base, 'new-text.md');
+    writeFileSync(file, 'Reservations keep port 9090.\n');
+
+    at(1);
+    expect(await cli(['edit', id, '--file', file, '--project', dir])).toBe(0);
+
+    expect(entryOf(dir, id).content).toContain('9090');
+  });
+
+  it('needs exactly one of --text and --file, refuses an empty text, and changes nothing', async () => {
+    const dir = project();
+    const id = seed(dir);
+    const sha = entryOf(dir, id).sha256;
+    const file = join(base, 'new-text.md');
+    writeFileSync(file, 'Reservations keep port 9090.\n');
+
+    expect(await cli(['edit', id, '--project', dir])).toBe(2);
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--file', file, '--project', dir])).toBe(2);
+    expect(await cli(['edit', id, '--text', '   ', '--project', dir])).toBe(2);
+
+    expect(entryOf(dir, id).sha256).toBe(sha);
+  });
+
+  it('an unknown entry exits 1', async () => {
+    const dir = project();
+
+    expect(await cli(['edit', 'missing', '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(1);
+
+    expect(errors.join('\n')).toContain('no entry named missing.md');
+  });
+
+  it('refused by the off-record gate, changes nothing', async () => {
+    const dir = project();
+    const id = seed(dir);
+    const sha = entryOf(dir, id).sha256;
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(1);
+
+    expect(entryOf(dir, id).sha256).toBe(sha);
+    expect(errors.join('\n')).toContain('off-record');
+  });
+});
+
+describe('undo', () => {
+  it('takes back the last edit and names the request it took back', async () => {
+    const dir = project();
+    const id = seed(dir);
+    at(1);
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--project', dir, '--json'])).toBe(0);
+    const editRequest = String(lastJson().requestId);
+    clearOutput();
+
+    at(2);
+    expect(await cli(['undo', id, '--project', dir, '--json'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, id, undone: editRequest });
+    expect(entryOf(dir, id).content).toContain(ORIGINAL);
+    expect(entryOf(dir, id).content).not.toContain('9090');
+  });
+
+  it('a second undo takes back the change before the first', async () => {
+    const dir = project();
+    const id = seed(dir);
+    at(1);
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(0);
+    at(2);
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 7070.', '--project', dir])).toBe(0);
+
+    at(3);
+    expect(await cli(['undo', id, '--project', dir])).toBe(0);
+    expect(entryOf(dir, id).content).toContain('9090');
+
+    at(4);
+    expect(await cli(['undo', id, '--project', dir])).toBe(0);
+    expect(entryOf(dir, id).content).toContain(ORIGINAL);
+  });
+
+  it('with no change to take back exits 1', async () => {
+    const dir = project();
+    const id = seed(dir);
+
+    expect(await cli(['undo', id, '--project', dir])).toBe(1);
+
+    expect(errors.join('\n')).toContain(`nothing to undo for ${id}`);
+  });
+
+  it('refused by the off-record gate, changes nothing', async () => {
+    const dir = project();
+    const id = seed(dir);
+    at(1);
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(0);
+    const sha = entryOf(dir, id).sha256;
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+
+    expect(await cli(['undo', id, '--project', dir])).toBe(1);
+
+    expect(entryOf(dir, id).sha256).toBe(sha);
+  });
+});
+
+describe('global library', () => {
+  /** A project entry and a library entry under one title: they share an identifier and differ in text. */
+  function seedBoth(dir: string): string {
+    const id = seed(dir);
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: 'Reservations keep port 9090 everywhere.' }).id;
+    expect(libraryId).toBe(id);
+    return id;
+  }
+
+  function libraryEntry(dir: string, id: string) {
+    const entry = readEntry(globalWikiOf(dir), id);
+    if (entry === null) throw new Error(`no library entry ${id}`);
+    return entry;
+  }
+
+  function libraryApproved(dir: string, id: string): boolean {
+    return isGlobalApproved(id, libraryEntry(dir, id).sha256);
+  }
+
+  it('list --global names only library entries, and list names only project entries', async () => {
+    const dir = project();
+    const id = seed(dir);
+    const bakery = createEntry(globalWikiOf(dir), { title: 'Bakery hours', body: 'Open at six.' }).id;
+
+    expect(await cli(['list', '--global', '--project', dir])).toBe(0);
+    expect(logs).toEqual([`${bakery}\tactive\tnot approved\tBakery hours`]);
+
+    clearOutput();
+    expect(await cli(['list', '--project', dir])).toBe(0);
+    expect(logs).toEqual([`${id}\tactive\tnot approved\tPort rule`]);
+  });
+
+  it('list --global says so for an empty library', async () => {
+    const dir = project();
+    seed(dir);
+
+    expect(await cli(['list', '--global', '--project', dir])).toBe(0);
+
+    expect(logs).toEqual(['No entries in the global library.']);
+  });
+
+  it('show --global reads the library text, and show reads the project text of the same identifier', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+
+    expect(await cli(['show', id, '--global', '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: false });
+    expect(String(lastJson().content)).toContain('9090 everywhere');
+
+    clearOutput();
+    expect(await cli(['show', id, '--project', dir, '--json'])).toBe(0);
+    expect(String(lastJson().content)).toContain(ORIGINAL);
+  });
+
+  it('edit --global changes only the library text, and the project entry keeps its text', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    const projectSha = entryOf(dir, id).sha256;
+
+    at(1);
+    expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir, '--json'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: false });
+    expect(libraryEntry(dir, id).content).toContain('7070');
+    expect(entryOf(dir, id).sha256).toBe(projectSha);
+  });
+
+  it('undo --global takes back the last library edit and leaves the project entry', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    const projectSha = entryOf(dir, id).sha256;
+    at(1);
+    expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir])).toBe(0);
+
+    at(2);
+    expect(await cli(['undo', id, '--global', '--project', dir])).toBe(0);
+
+    expect(libraryEntry(dir, id).content).toContain('9090');
+    expect(entryOf(dir, id).sha256).toBe(projectSha);
+  });
+
+  it('approve --global approves the library text, and the project entry of the same identifier stays unapproved', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+
+    expect(libraryApproved(dir, id)).toBe(true);
+    expect(approved(dir, id)).toBe(false);
+  });
+
+  it('approve --global --json reports the library approval with its sha256', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes', '--json'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: true, sha256: libraryEntry(dir, id).sha256 });
+  });
+
+  it('approve --global without --yes asks nothing and approves nothing', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    const ask = vi.fn(async () => 'yes');
+
+    expect(await memoryEntryApproveCommand(id, { project: dir, global: true }, { interactive: false, ask })).toBe(2);
+
+    expect(ask).not.toHaveBeenCalled();
+    expect(libraryApproved(dir, id)).toBe(false);
+  });
+
+  it('approve --global is refused by the off-record gate and approves nothing', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(1);
+
+    expect(libraryApproved(dir, id)).toBe(false);
+    expect(errors.join('\n')).toContain('off-record');
+  });
+
+  it('list --global shows a library entry as approved, and the project list does not', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+    clearOutput();
+
+    expect(await cli(['list', '--global', '--project', dir])).toBe(0);
+    expect(logs).toEqual([`${id}\tactive\tapproved\tPort rule`]);
+
+    clearOutput();
+    expect(await cli(['list', '--project', dir])).toBe(0);
+    expect(logs).toEqual([`${id}\tactive\tnot approved\tPort rule`]);
+  });
+
+  it('an edit of the library text takes its approval away, and revoke --global withdraws it', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+    const approvedSha = libraryEntry(dir, id).sha256;
+
+    at(1);
+    expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir])).toBe(0);
+
+    expect(libraryEntry(dir, id).sha256).not.toBe(approvedSha);
+    expect(libraryApproved(dir, id)).toBe(false);
+
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+    expect(libraryApproved(dir, id)).toBe(true);
+    expect(await cli(['revoke', id, '--global', '--project', dir])).toBe(0);
+    expect(libraryApproved(dir, id)).toBe(false);
+  });
+
+  it('revoke and revoke --global withdraw only their own approval of the same identifier', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    expect(await cli(['approve', id, '--project', dir, '--yes'])).toBe(0);
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+
+    expect(await cli(['revoke', id, '--project', dir])).toBe(0);
+    expect(approved(dir, id)).toBe(false);
+    expect(libraryApproved(dir, id)).toBe(true);
+
+    expect(await cli(['revoke', id, '--global', '--project', dir])).toBe(0);
+    expect(libraryApproved(dir, id)).toBe(false);
+  });
+
+  it('edit --global is refused by the off-record gate and changes nothing', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    const before = libraryEntry(dir, id).sha256;
+    expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+
+    expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir])).toBe(1);
+
+    expect(libraryEntry(dir, id).sha256).toBe(before);
+    expect(errors.join('\n')).toContain('off-record');
+  });
+
+  it('--global refuses a directory that cannot identify one project, and prints nothing', async () => {
+    expect(await cli(['list', '--global', '--project', join(base, 'home')])).toBe(1);
+
+    expect(logs).toEqual([]);
+  });
+});
+
+describe('command names', () => {
+  it('keeps the history command and adds only its own names', () => {
+    const program = new Command();
+    const memoryCmd = program.command('memory');
+    memoryCmd.command('history <slug>').description('Show the stored versions of a wiki page');
+
+    registerMemoryEntryCommands(memoryCmd);
+
+    expect(memoryCmd.commands.map(command => command.name())).toEqual(['history', 'list', 'show', 'edit', 'undo', 'approve', 'revoke']);
+  });
+});

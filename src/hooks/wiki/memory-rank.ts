@@ -61,6 +61,12 @@ const DIACRITICS = /([\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Scri
  * characters). A one-letter Latin, Greek or Cyrillic word is a preposition or an article, and it finds only noise.
  */
 const KEPT_SINGLE_CHAR = /^(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{L}$/u;
+/** A run of hiragana alone is mostly a particle or an inflection, so it is not taken for a word (see cjkWordsOf). */
+const HIRAGANA_ONLY = /^[\u3040-\u309F]+$/u;
+/** A katakana letter or the long vowel mark. */
+const KATAKANA = /[\u30A1-\u30FA\u30FC-\u30FF]/u;
+/** Two katakana are often a part of a longer loanword (see holdsWord). */
+const KATAKANA_PAIR = /^[\u30A1-\u30FA\u30FC-\u30FF]{2}$/u;
 
 export type MemoryRankScope = 'project' | 'team' | 'global';
 /** Notes and the notepad are working entries: their order score falls with age. Wiki pages never lose score with age. */
@@ -104,6 +110,11 @@ export interface MemoryRankQuery {
   today: string;
   /** Answer for this date, YYYY-MM-DD: the entries in force on it. Without it, the answer is for `today`. */
   asOf?: string;
+  /**
+   * Similarity from which an entry is a hit on its own, without a word match. Without it a vector never admits an entry. The
+   * caller passes it only for a model with a calibrated threshold.
+   */
+  meaningMin?: number;
 }
 
 export interface MemoryRankReason {
@@ -118,6 +129,8 @@ export interface MemoryRankReason {
 export interface MemoryRankHit {
   candidate: MemoryRankCandidate;
   group: MemoryRankGroup;
+  /** Admitted by the query words (see rankMemory), not by the similarity alone. Such a hit comes first in its group. */
+  byWords: boolean;
   /** Order score from 0 to 1, after age. It orders the hits; the word share decides which entries are returned. */
   score: number;
   reason: MemoryRankReason;
@@ -191,16 +204,47 @@ function queryTermsOf(text: string): QueryTerm[] {
 
 /**
  * A term that may admit an entry. A single kana, syllable or ideograph is a word part too common to admit an entry on
- * its own: it adds to the total of the query, never to an entry's share.
+ * its own: it adds to the total of the query, never to an entry's share. It does not count against an entry that holds the
+ * whole word it is from (see heldCharsOf).
  */
 function admits(term: string): boolean {
   return Array.from(term).length > 1 || !CJK_CHAR.test(term);
 }
 
+/** The CJK words of a query: its CJK runs of two or more characters, each once, without the runs of hiragana alone. */
+function cjkWordsOf(text: string): string[] {
+  const runs = text.match(TOKEN_RUN) ?? [];
+  return [...new Set(runs)].filter(run => run.length > 1 && CJK_CHAR.test(run) && !HIRAGANA_ONLY.test(run));
+}
+
+/**
+ * Whether a text holds a CJK word whole, as a substring (the match of query.ts). A word of two katakana must not be a part of a
+ * longer katakana word, so that a piece of a loanword does not match it.
+ */
+function holdsWord(text: string, word: string): boolean {
+  if (!KATAKANA_PAIR.test(word)) return text.includes(word);
+  for (let at = text.indexOf(word); at !== -1; at = text.indexOf(word, at + 1)) {
+    if (!KATAKANA.test(text.charAt(at - 1)) && !KATAKANA.test(text.charAt(at + word.length))) return true;
+  }
+  return false;
+}
+
+/** The characters of the CJK query words that an entry holds whole in its title, an alias, a tag or its body. */
+function heldCharsOf(candidate: MemoryRankCandidate, words: readonly string[]): Set<string> {
+  const chars = new Set<string>();
+  if (words.length === 0) return chars;
+  const texts = [candidate.title, ...candidate.aliases, ...candidate.tags, candidate.body];
+  for (const word of words) {
+    if (texts.some(text => holdsWord(text, word))) for (const char of word) chars.add(char);
+  }
+  return chars;
+}
+
 /**
  * Weight of a query word: 1 + ln((N + 1) / n) / ln(N + 1), where n is the number of entries of the current project, team
- * and library that have the word, and N is the number of those entries. A word that no entry has counts as one entry, so
- * it weighs as the rarest word does. Every weight lies between 1 and 2. With no entry to weigh against, N counts as one.
+ * and library that have the word, and N is the number of those entries that set the weights (see rankMemory). A word that
+ * no entry has counts as one entry, so it weighs as the rarest word does. Every weight lies between 1 and 2. With no entry
+ * to weigh against, N counts as one.
  */
 function wordWeight(count: number, weighing: number): number {
   const pool = Math.max(weighing, 1);
@@ -355,14 +399,15 @@ function headFieldOf(weight: number, texts: readonly string[], query: QueryWords
 const NO_HEAD_WORDS: ReadonlySet<string> = new Set<string>();
 
 /**
- * The fields of an entry, its dedupe key, and the trigrams of all its words, collected once for the entry. The key is its
- * body words, or its id when the body is empty: an empty body is never a duplicate of another entry.
+ * The fields of an entry, its dedupe key, and the trigrams of all its words, collected once for the entry. The key is the
+ * body words of a Claude Code note or a wiki page, so that a note and a page with the same text share it. It is null for
+ * any other kind and for an empty body.
  */
 function fieldsOf(
   candidate: MemoryRankCandidate,
   query: QueryWords,
   cache: Map<string, Set<string>>,
-): { fields: Field[]; key: string; grams: Set<string> } {
+): { fields: Field[]; key: string | null; grams: Set<string> } {
   const body = searchTokens(candidate.body);
   const fields: Field[] = [
     headFieldOf(TITLE_WEIGHT, [candidate.title], query),
@@ -374,7 +419,9 @@ function fieldsOf(
   for (const field of fields) {
     for (const word of field.words) for (const gram of gramSetOf(word, cache)) grams.add(gram);
   }
-  return { fields, key: body.length === 0 ? `id:${candidate.id}` : `body:${body.join(' ')}`, grams };
+  const shared = candidate.kind === 'claude' || candidate.kind === 'wiki';
+  const key = shared && body.length > 0 ? body.join(' ') : null;
+  return { fields, key, grams };
 }
 
 /**
@@ -410,24 +457,10 @@ function compareText(a: string, b: string): number {
 function compareHits(a: MemoryRankHit, b: MemoryRankHit): number {
   return (
     GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group) ||
+    Number(b.byWords) - Number(a.byWords) ||
     b.score - a.score ||
     (b.reason.meaning ?? -1) - (a.reason.meaning ?? -1) ||
     compareText(a.candidate.id, b.candidate.id)
-  );
-}
-
-/** The wiki copy of a shared text wins over the Claude Code copy, within the same group. */
-function preference(hit: MemoryRankHit): number {
-  return hit.candidate.kind === 'wiki' ? 0 : 1;
-}
-
-/**
- * Which copy of a shared text is kept: the group decides first, so the current project's copy beats a copy from
- * another project; then the wiki copy; then the usual order.
- */
-function copyOrder(a: MemoryRankHit, b: MemoryRankHit): number {
-  return (
-    GROUP_ORDER.indexOf(a.group) - GROUP_ORDER.indexOf(b.group) || preference(a) - preference(b) || compareHits(a, b)
   );
 }
 
@@ -435,20 +468,31 @@ function copyOrder(a: MemoryRankHit, b: MemoryRankHit): number {
 interface Row {
   candidate: MemoryRankCandidate;
   group: MemoryRankGroup;
-  key: string;
+  key: string | null;
   matches: TermMatch[];
 }
 
+/** Whether the similarity admits an entry on its own: a meaningMin is given and the entry's similarity reaches it. */
+function meaningAdmits(candidate: MemoryRankCandidate, meaningMin: number | undefined): boolean {
+  return meaningMin !== undefined && candidate.meaning !== undefined && candidate.meaning >= meaningMin;
+}
+
 /**
- * Ranks the candidates for a query. Returns the hits in group order, then by score, meaning and id. Returns nothing
- * for a query with no words.
+ * Ranks the candidates for a query. Returns the hits in group order, then hits admitted by the words before hits admitted
+ * by the similarity alone, then by score, meaning and id. Returns nothing for a query with no words.
  *
  * Which entries are returned is decided by the word share: the weight of the query terms an entry matches, divided by
  * the weight of all query terms, including those no entry has. A term weighs by wordWeight, counting only the entries of
- * the current project, team and library, so another project's entries never change it. A term none of them has weighs as
+ * the current project, team and library. An entry that no query word matches and that only its similarity admits does not
+ * count, so neither another project's entries nor such an entry change it. A term none of them has weighs as
  * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
- * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). The field weights and the age
- * only order the hits. A replaced entry is returned only for a date before its replacement.
+ * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). An entry with no word match is
+ * returned when its similarity reaches `meaningMin`, and it is then ordered by that similarity. The field weights and the age
+ * only order the hits. A replaced entry is returned only for a date before its replacement. The single characters of a CJK query
+ * word do not count against an entry that holds the whole word: its bigrams already stand for it.
+ *
+ * A Claude Code note is not returned when a returned wiki page has the same text. Two wiki pages with the same text, or two
+ * notes, are both returned.
  */
 export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRankCandidate[]): MemoryRankHit[] {
   const terms = queryTermsOf(query.text);
@@ -476,6 +520,7 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
   let weighing = 0;
   for (const row of rows) {
     if (!WEIGHING_GROUPS.includes(row.group)) continue;
+    if (row.matches.length === 0 && meaningAdmits(row.candidate, query.meaningMin)) continue;
     weighing++;
     for (const match of row.matches) docs.set(match.term, (docs.get(match.term) ?? 0) + 1);
   }
@@ -487,7 +532,8 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
     total += weight;
   }
 
-  const pairs: Array<{ hit: MemoryRankHit; key: string }> = [];
+  const cjkWords = cjkWordsOf(query.text);
+  const pairs: Array<{ hit: MemoryRankHit; key: string | null }> = [];
   for (const row of rows) {
     let matched = 0;
     let ordered = 0;
@@ -503,38 +549,39 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
       ordered += weight * match.value;
       (match.exact ? words : fragments).push(match.term);
     }
-    const share = matched / total;
-    const admitted = row.group === 'other' ? share >= OTHER_PROJECT_WORD_SHARE_MIN : head || share >= WORD_SHARE_MIN;
-    if (!admitted) continue;
+    let counted = total;
+    for (const char of heldCharsOf(row.candidate, cjkWords)) counted -= weights.get(char) ?? 0;
+    const share = matched / counted;
+    const wordAdmitted = row.group === 'other' ? share >= OTHER_PROJECT_WORD_SHARE_MIN : head || share >= WORD_SHARE_MIN;
+    const meaningAdmitted = meaningAdmits(row.candidate, query.meaningMin);
+    if (!wordAdmitted && !meaningAdmitted) continue;
+    const base = wordAdmitted ? ordered / (TITLE_WEIGHT * total) : (row.candidate.meaning ?? 0);
     pairs.push({
       key: row.key,
       hit: {
         candidate: row.candidate,
         group: row.group,
-        score: (ordered / (TITLE_WEIGHT * total)) * ageFactor(row.candidate, at),
+        byWords: wordAdmitted,
+        score: base * ageFactor(row.candidate, at),
         reason: { words, fragments, meaning: row.candidate.meaning ?? null },
       },
     });
   }
 
-  pairs.sort((a, b) => copyOrder(a.hit, b.hit));
-  const seen = new Set<string>();
-  const unique: MemoryRankHit[] = [];
-  for (const { hit, key } of pairs) {
-    if (seen.has(key)) continue;
-    seen.add(key);
-    unique.push(hit);
-  }
-
-  unique.sort(compareHits);
-  const result: MemoryRankHit[] = [];
+  pairs.sort((a, b) => compareHits(a.hit, b.hit));
+  const kept: Array<{ hit: MemoryRankHit; key: string | null }> = [];
   let otherCount = 0;
-  for (const hit of unique) {
-    if (hit.group === 'other') {
+  for (const pair of pairs) {
+    if (pair.hit.group === 'other') {
       otherCount++;
       if (otherCount > OTHER_PROJECT_LIMIT) continue;
     }
-    result.push(hit);
+    kept.push(pair);
   }
-  return result;
+  // The wiki page is the copy kept of a text that a returned wiki page and a Claude Code note share.
+  const wikiKeys = new Set<string>();
+  for (const { hit, key } of kept) if (hit.candidate.kind === 'wiki' && key !== null) wikiKeys.add(key);
+  return kept
+    .filter(({ hit, key }) => !(hit.candidate.kind === 'claude' && key !== null && wikiKeys.has(key)))
+    .map(({ hit }) => hit);
 }

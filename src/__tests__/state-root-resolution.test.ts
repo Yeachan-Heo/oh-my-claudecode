@@ -700,21 +700,20 @@ describe('OMC_STATE_DIR state-root resolution (issue #2532)', () => {
 });
 
 /**
- * Regression tests for issue #4033: the inline state-root fallbacks in
- * scripts/lib/state-root.{mjs,cjs}
- * classify "not a git repository" by matching git's English stderr. Without
- * LC_ALL=C on the spawn, a non-English shell makes probeGitRoot() throw
- * instead of returning null, and every caller that awaits it dies silently.
+ * Regression tests for issue #4033: the inline state-root fallback in
+ * scripts/lib/state-root.mjs classifies "not a git repository" by matching
+ * git's English stderr. Without LC_ALL=C on the spawn, a non-English shell makes
+ * probeGitRoot() throw instead of returning null, and every caller that awaits
+ * it dies silently. state-root.cjs runs no git itself; it delegates to the .mjs.
  *
  * The locale is exercised through a fake `git` on PATH rather than a real
  * system locale, so the test reproduces the failure on any host regardless of
  * which locales happen to be installed.
  */
 describe('state-root inline fallback — locale independence (#4033)', () => {
-  const STATE_ROOT_COPIES = [
-    join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs'),
-    join(REPO_ROOT, 'scripts', 'lib', 'state-root.cjs'),
-  ];
+  const STATE_ROOT_MJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
+  const STATE_ROOT_CJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.cjs');
+  const STATE_ROOT_COPIES = [STATE_ROOT_MJS, STATE_ROOT_CJS];
 
   let shimDir: string;
   let workDir: string;
@@ -747,13 +746,19 @@ describe('state-root inline fallback — locale independence (#4033)', () => {
     rmSync(workDir, { recursive: true, force: true });
   });
 
-  it.each(STATE_ROOT_COPIES)('%s forces LC_ALL=C on every git spawn', (copy) => {
-    const source = readFileSync(copy, 'utf-8');
+  it('state-root.mjs forces LC_ALL=C on every git spawn', () => {
+    const source = readFileSync(STATE_ROOT_MJS, 'utf-8');
     const spawns = source.match(/execFileSync\('git',/g) ?? [];
     expect(spawns.length).toBeGreaterThan(0);
     // every spawn carries the env; none may be added later without it
     expect((source.match(/env: gitEnv\(\)/g) ?? []).length).toBe(spawns.length);
     expect(source).toContain("LC_ALL: 'C'");
+  });
+
+  it('state-root.cjs runs no git itself and answers with the result of state-root.mjs', () => {
+    const source = readFileSync(STATE_ROOT_CJS, 'utf-8');
+    expect(source).not.toMatch(/child_process|execFileSync|execSync|spawnSync|spawn\(/);
+    expect(source).toContain("'state-root.mjs'");
   });
 
   it.each(STATE_ROOT_COPIES)('%s resolves a non-git dir under a localized git', (copy) => {
@@ -875,8 +880,10 @@ describe('team state anchored at the repository root', () => {
     const plugin = join(tempDir, 'plugin');
     const anchor = join(tempDir, 'dist-anchor');
     mkdirSync(join(plugin, 'dist', 'lib'), { recursive: true });
+    // The anchor comes from getWorktreeRoot (no OMC_STATE_DIR) or getGitTopLevel (with it), whichever state-root.mjs reads.
     writeFileSync(join(plugin, 'dist', 'lib', 'worktree-paths.js'), [
-      `exports.resolveSessionStateAnchor = () => ${JSON.stringify(anchor)};`,
+      `exports.getWorktreeRoot = () => ${JSON.stringify(anchor)};`,
+      `exports.getGitTopLevel = () => ${JSON.stringify(anchor)};`,
       "exports.getOmcRoot = (root) => require('node:path').join(root, 'omc-via-dist');",
       '',
     ].join('\n'));
@@ -892,8 +899,8 @@ describe('team state anchored at the repository root', () => {
 
 /**
  * OMC_STATE_TMP_ROOTS_SENSITIVE=1 makes subdirectories of /tmp and /private/tmp sensitive for a workspace marker
- * (isSensitiveStateLocation in src/lib/worktree-paths.ts). The hook copies state-root.mjs and state-root.cjs read the switch
- * the same way, so a hook that runs without a built dist picks the state root the CLI picks.
+ * (isSensitiveStateLocation in src/lib/worktree-paths.ts). The hook copy state-root.mjs reads the switch, and state-root.cjs
+ * delegates to it, so a hook that runs without a built dist picks the state root the CLI picks.
  */
 describe.skipIf(process.platform === 'win32')('state root with OMC_STATE_TMP_ROOTS_SENSITIVE', () => {
   const STATE_ROOT_MJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
@@ -971,5 +978,61 @@ describe.skipIf(process.platform === 'win32')('state root with OMC_STATE_TMP_ROO
       mjs: join(tempDir, '.omc'),
       cjs: join(tempDir, '.omc'),
     });
+  });
+});
+
+/**
+ * The $HOME stop of the workspace walk (findWorkspaceRoot in scripts/lib/state-root.mjs): the walk ends at $HOME before a marker
+ * there is read, and $HOME is compared as the canonical resolver compares it, with the case and slash kind ignored on Windows.
+ */
+describe.skipIf(process.platform === 'win32')('workspace walk stops at $HOME', () => {
+  const STATE_ROOT_MJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
+  const FIND_PROGRAM = `const { findWorkspaceRoot } = await import(${JSON.stringify(STATE_ROOT_MJS)});\nconsole.log(findWorkspaceRoot(process.argv[1]) ?? '');`;
+  // The platform is reported as Windows, so the case-folded $HOME comparison runs on this host's filesystem.
+  const WINDOWS_FIND_PROGRAM = `Object.defineProperty(process, 'platform', { value: 'win32' });\n${FIND_PROGRAM}`;
+  let tempDir: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+
+  beforeEach(() => {
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-home-stop-')));
+  });
+
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  const findFrom = (program: string, start: string, home: string): string => {
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    return execFileSync(NODE, ['--input-type=module', '-e', program, start], {
+      encoding: 'utf-8',
+      env: buildHookEnv(),
+      timeout: 15000,
+    }).trim();
+  };
+
+  it('keeps a workspace below HOME as the workspace root', () => {
+    const home = join(tempDir, 'home');
+    const workspace = join(home, 'work');
+    const repo = join(workspace, 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(workspace, '.omc-workspace'), '{}');
+    expect(findFrom(FIND_PROGRAM, repo, home)).toBe(workspace);
+  });
+
+  it('does not take a marker in HOME as an anchor when HOME is spelled in another case on Windows', () => {
+    const home = join(tempDir, 'home');
+    const repo = join(home, 'code', 'repo');
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(home, '.omc-workspace'), '{}');
+    // Only 'home' exists on disk, so the real path of the HOME spelled 'HOME' is that spelling and only the folded compare can match it.
+    expect(findFrom(WINDOWS_FIND_PROGRAM, repo, join(tempDir, 'HOME'))).toBe('');
   });
 });

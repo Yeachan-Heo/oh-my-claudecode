@@ -66,7 +66,7 @@ export interface TakeoverTeamResult {
    * is needed next.
    */
   next_step: TakeoverNextStep | null;
-  /** The window the team made for the old leader, when it is still open after the takeover. Never closed by the takeover. */
+  /** The window (or detached session) where the old leader's pane is now, also after that pane was moved, when the team made it and it is still open. Never closed by the takeover. */
   former_window_kept?: string;
 }
 

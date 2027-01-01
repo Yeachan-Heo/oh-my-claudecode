@@ -45,7 +45,8 @@ const mocks = vi.hoisted(() => {
     endWorkerLaunchOfEarlierBoot: vi.fn(async (attempt: { attempt_id: string }) => state.endResult.get(attempt.attempt_id) ?? true),
     retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async () => state.retire),
     isProcessIdentityDead: vi.fn((owner: { pid: number }) => owner.pid === 999_999),
-    currentProcessStartIdentity: vi.fn(() => 'linux:4242'),
+    currentProcessStartIdentity: vi.fn(() => (process.platform === 'darwin' ? 'darwin:4242:1'
+      : process.platform === 'win32' ? 'win32:4242' : 'linux:4242')),
   };
 });
 

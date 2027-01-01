@@ -149,7 +149,7 @@ const ALLOWED: readonly Allowed[] = [
   {
     path: 'scripts/lib/memory-session-launch.mjs',
     kind: 'child_process',
-    reason: 'Starts the detached CLI of this machine for the memory backup and the watch import; it sends nothing itself.',
+    reason: 'Starts the detached CLI of this machine for the memory backup and the watch import, and asks local git for the common directory and the origin of the checkout; it sends nothing itself.',
   },
   {
     path: 'scripts/probe-memory-publish.mjs',
@@ -165,6 +165,11 @@ const ALLOWED: readonly Allowed[] = [
     path: 'src/cli/commands/memory-auto.ts',
     kind: 'child_process',
     reason: 'Starts the local auto-memory script for `omc memory auto`; its model calls go through the background-model egress.',
+  },
+  {
+    path: 'src/cli/commands/memory-share.ts',
+    kind: 'child_process',
+    reason: 'Local git check-ignore on the file name of the copied entry, to say which rule ignores it; no memory text is passed.',
   },
   {
     path: 'src/features/memory-bundle/claude-auto.ts',
@@ -215,6 +220,11 @@ const ALLOWED: readonly Allowed[] = [
     path: 'src/lib/memory-guard/blacklist.ts',
     kind: 'child_process',
     reason: 'Local git rev-parse for the common directory; no memory text.',
+  },
+  {
+    path: 'src/tools/recall-tools.ts',
+    kind: 'child_process',
+    reason: 'Local git symbolic-ref for the branch of a linked worktree, and rev-parse for its git and common directories; no memory text.',
   },
 ];
 

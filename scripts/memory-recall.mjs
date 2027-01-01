@@ -3,7 +3,7 @@
 /**
  * Memory recall hook (OMC_MEMORY_RECALL=on|shadow, or OMC_MEMORY=1 while OMC_MEMORY_RECALL is unset; default off).
  *   UserPromptSubmit  injects the approved memory that answers a question about the past, framed as untrusted data when OMC_UNTRUSTED_ENVELOPE is on.
- *   PreCompact        prints the list of items injected in this session, as instructions for the summary.
+ *   PreCompact        prints the list of items injected in this session, as instructions for the summary, and the save reminder (OMC_MEMORY=1).
  *   PostCompact       clears the dedupe state, so the next turn may inject the items again (with the switch on or shadow).
  *
  * Runs the bridge bundle dist/hooks/memory-recall-bridge.cjs. Without it, or on any error, a prompt turn answers
@@ -108,6 +108,8 @@ async function promptTurn(bridge, data) {
   if (bridge.recallWorkerGuard(process.env)) return console.log(SILENT);
   // Off-record: nothing of this turn leaves the process, the search and the judge included.
   if (await isOffRecordEgress({ directory: cwd, sessionId, prompt })) return console.log(SILENT);
+  // A remember request in the prompt makes its mark, the approval of the next save in this session (OMC_MEMORY=1 only).
+  bridge.recordRememberRequest({ cwd, sessionId, prompt });
   // The skip token of the utility hook (memory-utility-posttool) turns off the owner-correction record as well.
   if (process.env.OMC_MEMORY_UTILITY === '1' && !skipHooks.includes('memory-utility-posttool')) {
     loadUtilityBridge()?.recordOwnerCorrectionEvent({ cwd, sessionId, prompt });
@@ -144,7 +146,8 @@ async function main() {
   const target = targetOf(data);
   if (event === 'PreCompact') {
     const list = await bridge.recallPreCompact(target);
-    if (list) process.stdout.write(`${await compactionText(list)}\n`);
+    const lines = [list ? await compactionText(list) : null, bridge.recallSaveReminder(target)].filter(Boolean);
+    if (lines.length > 0) process.stdout.write(`${lines.join('\n')}\n`);
     return undefined;
   }
   if (event === 'PostCompact') {

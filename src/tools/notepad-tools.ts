@@ -23,6 +23,7 @@ import {
 import { guardLine, judgeMemoryWrite } from '../lib/memory-guard/guard.js';
 import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { guardWikiRoot } from './wiki-root.js';
 import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
@@ -139,6 +140,8 @@ export const notepadWritePriorityTool: ToolDefinition<{
   },
   handler: async (args) => {
     const { content, workingDirectory } = args;
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
 
     try {
       const root = notepadRootOf(workingDirectory);
@@ -195,6 +198,8 @@ export const notepadWriteWorkingTool: ToolDefinition<{
   },
   handler: async (args) => {
     const { content, workingDirectory } = args;
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
 
     try {
       const root = notepadRootOf(workingDirectory);
@@ -246,6 +251,8 @@ export const notepadWriteManualTool: ToolDefinition<{
   },
   handler: async (args) => {
     const { content, workingDirectory } = args;
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
 
     try {
       const root = notepadRootOf(workingDirectory);
@@ -297,6 +304,8 @@ export const notepadPruneTool: ToolDefinition<{
   },
   handler: async (args) => {
     const { daysOld = DEFAULT_CONFIG.workingMemoryDays, workingDirectory } = args;
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
 
     try {
       const root = notepadRootOf(workingDirectory);

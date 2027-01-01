@@ -22,8 +22,9 @@ import {
   appendLogUnsafe,
   resolvePageFilename,
   extractWikiLinkNames,
+  rawLinesOf,
 } from './storage.js';
-import { addRelations, checkRelations, readGraphSchema } from './relations.js';
+import { addRelations, checkRelations, readGraphSchema, unreadableRelationsReason } from './relations.js';
 import { mergeStoredSources, recordFileSources, unhashedFilePaths } from './wiki-evidence.js';
 
 /**
@@ -66,6 +67,7 @@ export function ingestKnowledge(root: string, input: WikiIngestInput): WikiInges
       ? mergePage(existing, input, links, now, merged?.sources ?? recorded.sources)
       : createPage(slug, input, links, now, recorded.sources);
     recordRelations(root, page, input, result);
+    if (existing) noticeReplacedLists(existing, page, result);
     writePageUnsafe(root, page, { op: 'ingest' });
     if (existing) result.updated.push(slug);
     else result.created.push(slug);
@@ -97,13 +99,11 @@ function recordRelations(root: string, page: WikiPage, input: WikiIngestInput, r
     result.notice = 'graph mode off';
     return;
   }
-  // A relations line that is not valid JSON is kept as raw text. Writing the new list next to it would leave two
-  // relations lines, and the next read would take the broken one, so the accepted relations would be lost.
-  if (page.frontmatter.extra?.some(line => /^relations\s*:/.test(line))) {
-    const reason = 'relations line in page is not valid JSON; fix it by hand';
+  const unreadable = unreadableRelationsReason(page);
+  if (unreadable) {
     result.rejectedRelations = [
       ...(result.rejectedRelations ?? []),
-      ...input.relations.map(relation => ({ rel: relation.rel, to: relation.to, reason })),
+      ...input.relations.map(relation => ({ rel: relation.rel, to: relation.to, reason: unreadable })),
     ];
     return;
   }
@@ -157,8 +157,8 @@ function normalizeAliases(aliases: readonly string[]): string[] {
  * - Content: append as new timestamped section
  */
 function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], now: string, sources: string[]): WikiPage {
-  const mergedTags = [...new Set([...existing.frontmatter.tags, ...input.tags])];
-  const mergedLinks = [...new Set([...existing.frontmatter.links, ...links])];
+  const mergedTags = keepOwnWhenEmpty([...new Set([...existing.frontmatter.tags, ...input.tags])], existing.frontmatter.tags);
+  const mergedLinks = keepOwnWhenEmpty([...new Set([...existing.frontmatter.links, ...links])], existing.frontmatter.links);
   const mergedAliases = normalizeAliases([...(existing.frontmatter.aliases ?? []), ...(input.aliases ?? [])]);
 
   const confidenceRank = { high: 3, medium: 2, low: 1 };
@@ -177,13 +177,37 @@ function mergePage(existing: WikiPage, input: WikiIngestInput, links: string[], 
       ...existing.frontmatter,
       tags: mergedTags,
       updated: now,
-      sources,
+      sources: keepOwnWhenEmpty(sources, existing.frontmatter.sources),
       links: mergedLinks,
       confidence: mergedConfidence,
       ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
     },
     content: appendedContent,
   };
+}
+
+/**
+ * The merged list, or the page's own array when both are empty. An unreadable list is an empty array that the page keeps
+ * its raw lines under, and only the same array lets those lines through the next write.
+ */
+function keepOwnWhenEmpty(merged: string[], own: string[]): string[] {
+  return merged.length === 0 && own.length === 0 ? own : merged;
+}
+
+/** The list fields of a page that an ingest may set, so an unreadable line of one of them is replaced. */
+const REPLACEABLE_LIST_KEYS = ['tags', 'sources', 'links', 'aliases'] as const;
+
+/**
+ * Sets the result's warning when the merge replaces an unreadable list with readable items. The raw lines of such a list are
+ * not kept in the page after the write, so the warning lists them, as JSON so that each line stays on one line.
+ */
+function noticeReplacedLists(existing: WikiPage, merged: WikiPage, result: WikiIngestResult): void {
+  const extra = existing.frontmatter.extra ?? [];
+  const replaced = REPLACEABLE_LIST_KEYS.filter(key =>
+    extra.some(line => new RegExp(`^${key}\\s*:`).test(line)) && (merged.frontmatter[key]?.length ?? 0) > 0);
+  if (replaced.length === 0) return;
+  const removed = replaced.flatMap(key => rawLinesOf(extra, key));
+  result.warning = `unreadable ${replaced.join(', ')} replaced by this ingest; the raw lines below are no longer in the page: ${JSON.stringify(removed)}`;
 }
 
 /** Get the filenames of the [[wiki-link]] references in content. */

@@ -192,6 +192,7 @@ async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike, cwd: 
     cwd,
   );
   const result = ingestKnowledge(root, { title, content: row.text, tags, category: 'reference', sources: [row.session] });
+  if (result.warning) logger.error(`Warning: ${result.updated[0]}: ${result.warning}`);
   // The page is written at this point. A failure to save its guard flag must not keep the row: a retry would append the text again.
   try {
     await settleWikiWrite(root, root, result.created[0] ?? result.updated[0], decision);

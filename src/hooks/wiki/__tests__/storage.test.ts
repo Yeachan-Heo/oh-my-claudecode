@@ -526,6 +526,34 @@ body`);
       expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - a: [']);
     });
 
+    it('reads an empty aliases, links or merged_from key as an empty list, and keeps no raw line of it', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+aliases:
+links:
+merged_from:
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed!.frontmatter.aliases ?? []).toEqual([]);
+      expect(parsed!.frontmatter.links).toEqual([]);
+      expect(parsed!.frontmatter.merged_from ?? []).toEqual([]);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+    });
+
+    it('reads an empty key in a CRLF page as an empty list, and writes no empty key line back', () => {
+      const raw = ['---', 'title: T', 'aliases:', 'links:', 'created: 2025-01-01T00:00:00.000Z', 'updated: 2025-01-01T00:00:00.000Z', '---', 'body'].join('\r\n');
+      const parsed = parseFrontmatter(raw);
+
+      expect(parsed!.frontmatter.links).toEqual([]);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+      const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+      expect(written).not.toMatch(/^(aliases|links|merged_from):$/m);
+      expect(parseFrontmatter(written)!.frontmatter.extra).toBeUndefined();
+    });
+
     it('reads a quoted " #" item and a comment line in a block list, and writes the items', () => {
       const parsed = parseFrontmatter(`---
 title: T
@@ -653,6 +681,33 @@ updated: 2025-01-01T00:00:00.000Z
       const again = parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content }));
       expect(again!.frontmatter.tags).toEqual(['a']);
       expect(again!.frontmatter.relations).toEqual(parsed!.frontmatter.relations);
+    });
+
+    it('keeps an unreadable relations line through a write when a readable relations line follows it', () => {
+      const raw = [
+        '---',
+        'title: "Alice"',
+        'tags: [a]',
+        'relations: [not json',
+        'relations: [{"rel":"fixes","to":"billing.md","source":"s1","evidence":"Alice fixed billing."}]',
+        'created: 2025-01-01T00:00:00.000Z',
+        'updated: 2025-01-01T00:00:00.000Z',
+        '---',
+        '# Alice',
+      ].join('\n');
+
+      const parsed = parseFrontmatter(raw);
+      expect(parsed).not.toBeNull();
+      expect(parsed!.frontmatter.relations).toBeUndefined();
+      expect(parsed!.frontmatter.extra).toEqual([
+        'relations: [not json',
+        'relations: [{"rel":"fixes","to":"billing.md","source":"s1","evidence":"Alice fixed billing."}]',
+      ]);
+
+      const written = serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+      expect(written.match(/^relations:/gm)).toHaveLength(2);
+      expect(written).toContain('\nrelations: [not json\n');
+      expect(parseFrontmatter(written)!.frontmatter.extra).toEqual(parsed!.frontmatter.extra);
     });
 
     it('should return null for missing --- delimiters', () => {

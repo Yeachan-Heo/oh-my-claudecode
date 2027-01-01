@@ -67,6 +67,14 @@ export function liveRelations(root: string): GraphEdge[] {
   return buildGraph(root, readAllPages(root), false).edges;
 }
 
+/**
+ * The live relations one step from a page, in either direction: the edges that start or end at it. Edges to a
+ * missing, withdrawn or superseded page are not returned. Needs no graph switch. `id` is the page filename.
+ */
+export function neighborsOf(root: string, id: string): GraphEdge[] {
+  return liveRelations(root).filter(edge => edge.from === id || edge.to === id);
+}
+
 /** The source of an evidence list: the first readable evidence's attribution, path or reference. */
 function evidenceSource(root: string, evidenceIds: string[]): string {
   for (const id of evidenceIds) {

@@ -30,7 +30,7 @@ const loadedByRequirement = new Map();
 const TEST_SWITCHES = ['OMC_TEST_SQLITE_NO_FTS5', 'OMC_TEST_BETTER_SQLITE3_LOAD_FAILURE', 'OMC_TEST_NODE_SQLITE_LOAD_FAILURE'];
 
 /**
- * The engine of this process: `Database` is the constructor (`new Database(path)`), or null; `engine` names it
+ * The engine of this process: `Database` is the constructor (`new Database(path, { readonly })`), or null; `engine` names it
  * ('better-sqlite3' or 'node:sqlite'), or is null; `reason` is the text for the user when better-sqlite3 does not work (a
  * missing binding or a build without FTS5), otherwise null. When `Database` is null, `reason` says why the stores are off.
  * With `requireFts5: false` (the semantic index) the FTS5 probe is skipped, so a better-sqlite3 build without FTS5 is accepted.
@@ -113,8 +113,9 @@ function nodeSqliteConstructor() {
     throw new Error('simulated node:sqlite load failure');
   }
   const { DatabaseSync } = require('node:sqlite');
-  return function openNodeSqlite(file) {
-    const raw = new DatabaseSync(file);
+  // `readonly` is better-sqlite3's option name; node:sqlite calls it `readOnly`. Both open the file read-only at the engine level.
+  return function openNodeSqlite(file, { readonly = false } = {}) {
+    const raw = new DatabaseSync(file, { readOnly: readonly });
     // better-sqlite3 waits up to 5 s for a lock by default; node:sqlite does not, so the same wait is set before any other pragma.
     raw.exec('PRAGMA busy_timeout = 5000');
     return new NodeSqliteDatabase(raw);
@@ -124,6 +125,7 @@ function nodeSqliteConstructor() {
 // The better-sqlite3 surface the stores use, over node:sqlite. Transactions nest as savepoints, as they do in better-sqlite3.
 class NodeSqliteDatabase {
   #raw;
+  #closed = false;
   #depth = 0;
 
   constructor(raw) {
@@ -153,8 +155,12 @@ class NodeSqliteDatabase {
     });
   }
 
+  // As better-sqlite3 does: closing a closed database is a no-op. node:sqlite throws on the second close. The flag is set only
+  // after node:sqlite has closed the file, so a close that threw is retried by the next call.
   close() {
+    if (this.#closed) return;
     this.#raw.close();
+    this.#closed = true;
   }
 
   #transaction(begin, fn, args) {

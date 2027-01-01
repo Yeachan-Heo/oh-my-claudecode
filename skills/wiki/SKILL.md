@@ -64,7 +64,7 @@ Use `[[page-name]]` wiki-link syntax to create cross-references between pages.
 
 ## Hard Constraints
 - NO vector embeddings — query uses keyword + tag matching only
-- Wiki pages are git-ignored by default (`.omc/wiki/` is project-local)
+- Wiki pages are git-ignored by default (`.omc/wiki/` is project-local). Pages in `.omc/wiki-shared/` stay trackable after setup's git exclude block, so a team can commit them; `.omc/wiki/` stays ignored.
 
 ## Graph Mode
 

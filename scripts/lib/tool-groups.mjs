@@ -1,7 +1,7 @@
 /* global process */
 // Tool groups of the standalone MCP server: the names used in OMC_DISABLE_TOOLS (every group) and in OMC_ENABLE_TOOLS
-// (the opt-in groups), mapped to the categories the registry tags tools with. Dependency-free, so the TypeScript
-// registry and the hooks read the same rules.
+// (the opt-in groups), mapped to the categories the registry tags tools with. OMC_ONLY_TOOLS names a group of tool
+// names instead (ONLY_TOOLS_GROUPS). Dependency-free, so the TypeScript registry and the hooks read the same rules.
 
 // Name -> category. Aliases map to the same category as their canonical name.
 const DISABLE_TOOLS_GROUP_MAP = {
@@ -141,6 +141,11 @@ const OPT_IN_GROUPS = [
   'music',
 ];
 
+// Groups that OMC_ONLY_TOOLS can name. A group lists tool names, not categories: the server lists only these tools.
+const ONLY_TOOLS_GROUPS = {
+  memory: ['memory_save', 'memory_entry', 'recall_search'],
+};
+
 function parseGroupList(value) {
   const groups = new Set();
   const unknown = [];
@@ -196,4 +201,28 @@ function isToolGroupEnabled(category, enableEnv, disableEnv) {
   return !parseGroupList(disableEnv).groups.has(category);
 }
 
-export { DEFAULT_ON_GROUPS, DISABLE_TOOLS_GROUP_MAP, OPT_IN_GROUPS, parseDisabledGroups, parseEnabledGroups, isToolGroupEnabled };
+/**
+ * The group named in OMC_ONLY_TOOLS, or undefined when the value is unset or blank. An unknown name throws, so a
+ * server started with a misspelt group stops instead of listing every tool.
+ * @param {string | undefined} value the value of OMC_ONLY_TOOLS
+ * @returns {string | undefined}
+ */
+function parseOnlyTools(value) {
+  if (!value || !value.trim()) return undefined;
+  const name = value.trim().toLowerCase();
+  if (!Object.hasOwn(ONLY_TOOLS_GROUPS, name)) {
+    throw new Error(`OMC_ONLY_TOOLS names an unknown group: ${name} (known: ${Object.keys(ONLY_TOOLS_GROUPS).join(', ')})`);
+  }
+  return name;
+}
+
+export {
+  DEFAULT_ON_GROUPS,
+  DISABLE_TOOLS_GROUP_MAP,
+  OPT_IN_GROUPS,
+  ONLY_TOOLS_GROUPS,
+  parseDisabledGroups,
+  parseEnabledGroups,
+  parseOnlyTools,
+  isToolGroupEnabled,
+};
