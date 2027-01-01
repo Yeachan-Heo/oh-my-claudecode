@@ -614,7 +614,8 @@ const keepsSubmodule = (repoRoot: string, commit: string, { from, to }: { from: 
 
 /**
  * Whether `tip` still has a file of this commit where no line can show it: one that the commit added and the leader does not have, or an
- * opaque one that it changed and the worker changed again without taking the version before or the leader's in between. A submodule counts too.
+ * opaque one that it changed and the worker changed again without taking the version before or the leader's in between. A worker that has one of
+ * these versions now has nothing of the commit, also without a commit that gave it back, as after a rebase. A submodule counts too.
  */
 export function keepsOpaqueFileOf(repoRoot: string, commit: string, leaderSha: string, tip: string): boolean {
   const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit)).filter(([, { to }]) => to.mode === GITLINK_MODE || isFile(to));
@@ -628,7 +629,7 @@ export function keepsOpaqueFileOf(repoRoot: string, commit: string, leaderSha: s
     return names.some((name) => {
       const mine = entryAt(repoRoot, tip, name);
       const others = [from.sha, entryAt(repoRoot, leaderSha, path)?.sha, entryAt(repoRoot, leaderSha, name)?.sha].filter((sha) => sha !== undefined);
-      return isFile(mine) && isStillOpaque(repoRoot, to, mine) && linesSince(repoRoot, commit, path, new Map(), tip, name) !== undefined
+      return isFile(mine) && !others.includes(mine.sha) && isStillOpaque(repoRoot, to, mine) && linesSince(repoRoot, commit, path, new Map(), tip, name) !== undefined
         && !tookBack(repoRoot, commit, tip, name, others);
     });
   });
