@@ -44,7 +44,7 @@ const RESUME_OFFER = 'Resume this conversation?\n❯ 1. Resume\n  2. Start a new
 const OTHER_OFFER = 'Resume this conversation?\n  1. Resume\n❯ 2. Start a new conversation\n';
 const READY = 'done\n❯ ';
 
-// Fake tmux: each call appends its argv, tab-separated, as one NUL-terminated record of the log: an argument may hold newlines, as the prompt of a resumed leader does. The pane is the file in OMC_PANE_SCREEN; a
+// Fake tmux: each call appends its argv, tab-separated, as one NUL-terminated record of the log: an argument may hold newlines. The pane is the file in OMC_PANE_SCREEN; a
 // send-keys copies the file in OMC_PANE_AFTER over it, and a capture of a pane that OMC_PANE_GONE marks as gone fails.
 const FAKE_TMUX = [
   '#!/bin/sh',
@@ -236,6 +236,20 @@ describe('omc recover auto: interrupted teams', () => {
     expect(lines).toContain('Team "api": 3 of 3 workers are back.');
     // The leader may be a session candidate too; the team resumed it, so no session line names it.
     expect(lines.filter((line) => line.startsWith(LEADER))).toEqual([]);
+  });
+
+  it('starts the resumed leader with a prompt that has no CR or LF, since a Windows tmux command cannot carry one', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    runningSession(f, LEADER);
+    team(f, 'api', LEADER);
+    useFake(f, READY);
+
+    await runAuto(f);
+
+    expect(newSessions(f)).toHaveLength(1);
+    for (const arg of newSessions(f)[0] ?? []) expect(arg).not.toMatch(/[\r\n]/);
+    expect((newSessions(f)[0] ?? []).join(' ')).toContain('omc team wake api --report --wait 100');
   });
 
   it('brings a team back when its leader ended the turn two hours before the restart and a helper worked to the end', async () => {

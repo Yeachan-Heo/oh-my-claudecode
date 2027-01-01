@@ -631,9 +631,8 @@ const LEADER_NOT_RESUMED = 'leader_not_resumed';
 function leaderPrompt(team: string): string {
   return [
     `The computer restarted. OMC is reopening the workers of team "${team}". Do not start replacements.`,
-    `Run: omc team wake ${team} --report --wait 100`,
-    'Repeat it until the list is complete, then continue leading the team.',
-  ].join('\n');
+    `Run "omc team wake ${team} --report --wait 100". Repeat it until the list is complete, then continue leading the team.`,
+  ].join(' ');
 }
 
 /** The launch variables a resumed leader gets: those of the first Claude helper, for the names this process does not set itself. */
