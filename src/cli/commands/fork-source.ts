@@ -29,6 +29,11 @@ const SHA_PATTERN = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
 // teleport gives each pull request's push remote this name. Fetches must not go through it.
 const PULL_REQUEST_PUSH_REMOTE = /^omc-pr-\d+$/;
 
+/** Git fails a fetch that needs a username or password instead of asking for it on the terminal. */
+export function noPromptEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+}
+
 /** The remote that already fetches from `target`, or null. Pull request push remotes are skipped. */
 export function matchingGitHubRemote(target: string, remotes: string): string | null {
   for (const line of remotes.split(/\r?\n/)) {
@@ -133,7 +138,7 @@ export function resolveForkSource(repoRoot: string, owner: string, repo: string)
  * Without `base`, the remote's default branch is used. Throws when the branch cannot be fetched.
  */
 export function resolveBaseCommit(repoRoot: string, remote: string, base?: string): ForkBase {
-  const options = { cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true, timeout: 30000 } as const;
+  const options = { cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true, timeout: 30000, env: noPromptEnv() } as const;
 
   let name = base;
   if (name === undefined) {

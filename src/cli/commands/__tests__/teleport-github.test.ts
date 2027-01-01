@@ -400,15 +400,32 @@ describe('teleport GitHub PR worktrees', () => {
       expect(result.warnings).toEqual(['Branch feat/search already exists and was reused; it may start from an older base.']);
     });
 
-    it('fails without creating anything when the source cannot be fetched', async () => {
+    it('reuses an existing branch without looking up its base, so an unreachable source does not block it', async () => {
+      git('branch', 'feat/search');
+      const head = git('rev-parse', 'HEAD');
       rmSync(upstream, { recursive: true });
 
       const result = await teleportCommand('search', { worktreePath, json: true });
 
-      expect(result).toEqual({
-        success: false,
-        error: 'Could not fetch the default branch from parent/repo. No worktree was created.',
+      expect(result).toMatchObject({
+        success: true,
+        branch: 'feat/search',
+        base: null,
+        baseRepository: null,
+        warnings: ['Branch feat/search already exists and was reused; it may start from an older base.'],
       });
+      expect(git('-C', result.worktreePath!, 'rev-parse', 'HEAD')).toBe(head);
+    });
+
+    it('fails without creating anything when the source cannot be fetched, and says why and how to start from origin', async () => {
+      rmSync(upstream, { recursive: true });
+
+      const result = await teleportCommand('search', { worktreePath, json: true });
+
+      expect(result.success).toBe(false);
+      expect(result.error).toMatch(
+        /^Could not fetch the default branch from parent\/repo: fatal: .+ does not appear to be a git repository\. No worktree was created\. To start from origin instead, use --base origin\/main, or run git config omc\.baseRemote origin to keep it for this project\.$/,
+      );
       expect(existsSync(join(worktreePath, 'feat/repo-search'))).toBe(false);
       expect(git('branch', '--list', 'feat/search')).toBe('');
     });

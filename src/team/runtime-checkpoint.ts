@@ -14,7 +14,7 @@ import type { TaskRecoveryCheckpoint, TeamTaskV2 } from './types.js';
 
 export type RuntimeCheckpointReason = 'worker_stopped' | 'usage_limit';
 
-export type RuntimeCheckpointError = 'malformed' | 'ambiguous' | 'claim_conflict' | 'invalid_checkpoint' | 'publication_conflict';
+export type RuntimeCheckpointError = 'malformed' | 'ambiguous' | 'claim_conflict' | 'invalid_checkpoint' | 'publication_conflict' | 'unexpected_error';
 
 export type RuntimeCheckpointTaskResult =
   | { taskId: string; ok: true; action: 'kept'; sequence: number; path: string }
@@ -55,16 +55,18 @@ async function newestValidCheckpoint(files: CheckpointFile[]): Promise<TaskRecov
   return null;
 }
 
-/** Keeps the previous checkpoint's payload only when the nested publication still fits the checkpoint size limit. */
+/**
+ * Keeps the previous checkpoint's payload only when the nested publication still fits the checkpoint size limit.
+ * A dropped payload is marked with previous_payload_omitted so the loss stays visible in the checkpoint itself.
+ */
 function runtimeCheckpointPayload(reason: RuntimeCheckpointReason, previous: TaskRecoveryCheckpoint | null): { payload: unknown; previousPayloadIncluded: boolean } {
   const base = { source: 'omc-runtime', reason, note: RUNTIME_CHECKPOINT_NOTE, last_status: {} };
-  if (previous) {
-    const withPrevious = { ...base, previous_payload: previous.resume_payload };
-    if (Buffer.byteLength(JSON.stringify(withPrevious)) <= MAX_TASK_RECOVERY_CHECKPOINT_BYTES) {
-      return { payload: withPrevious, previousPayloadIncluded: true };
-    }
+  if (!previous) return { payload: { ...base, previous_payload: null }, previousPayloadIncluded: false };
+  const withPrevious = { ...base, previous_payload: previous.resume_payload };
+  if (Buffer.byteLength(JSON.stringify(withPrevious)) <= MAX_TASK_RECOVERY_CHECKPOINT_BYTES) {
+    return { payload: withPrevious, previousPayloadIncluded: true };
   }
-  return { payload: { ...base, previous_payload: null }, previousPayloadIncluded: false };
+  return { payload: { ...base, previous_payload: null, previous_payload_omitted: true }, previousPayloadIncluded: false };
 }
 
 async function ensureTaskCheckpoint(
@@ -123,7 +125,11 @@ export async function ensureRuntimeCheckpoints(
     .filter((task) => task.status === 'in_progress' && task.owner === workerName);
   const results: RuntimeCheckpointTaskResult[] = [];
   for (const task of tasks) {
-    results.push(await ensureTaskCheckpoint(teamName, workerName, task, cwd, reason));
+    try {
+      results.push(await ensureTaskCheckpoint(teamName, workerName, task, cwd, reason));
+    } catch {
+      results.push({ taskId: task.id, ok: false, error: 'unexpected_error' });
+    }
   }
   return results;
 }

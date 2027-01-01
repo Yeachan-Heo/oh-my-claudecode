@@ -13,8 +13,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, delimiter, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { removeTaskFolder } from '../../task-folder/index.js';
 import {
   formatWorktreeReport,
@@ -68,6 +69,24 @@ afterEach(() => {
 
 function git(dir: string, ...args: string[]): string {
   return execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', env: GIT_ENV, stdio: 'pipe' }).trim();
+}
+
+/** Puts a git first on PATH that rejects `patch-id --verbatim`, as a git older than the flag does. Returns the undo. */
+function useGitWithoutVerbatimPatchId(): () => void {
+  const real = (process.env.PATH ?? '').split(delimiter).map((dir) => join(dir, 'git')).find((file) => existsSync(file));
+  if (real === undefined) throw new Error('no git on PATH');
+  const bin = join(root, 'old-git-bin');
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, 'git'),
+    `#!/bin/sh\ncase "$*" in\n  *patch-id*--verbatim*) echo 'error: unknown option verbatim' >&2; exit 129 ;;\nesac\nexec '${real}' "$@"\n`,
+    { mode: 0o755 },
+  );
+  const path = process.env.PATH ?? '';
+  process.env.PATH = `${bin}${delimiter}${path}`;
+  return () => {
+    process.env.PATH = path;
+  };
 }
 
 /** A path quoted the way the report writes its commands on this platform. */
@@ -235,6 +254,26 @@ describe('worktree report verdicts', () => {
     const result = report(repo);
     expect(entryAt(result, feature).reason).toBe('merged');
     expect(entryAt(result, feature).verdict).toBe('removable');
+  });
+
+  it.skipIf(process.platform === 'win32')('says a copy rebased onto the base cannot be checked when git has no patch-id --verbatim', () => {
+    const repo = makeRepo('app');
+    const copy = branchCopy(repo, 'rebased', 'feat/rebased');
+    commitIn(copy, 'a.txt', 'one\n', 'change');
+    ageCopy(copy);
+    // The base gets the same change as its own commit, as a rebase or a squash merge leaves it.
+    commitIn(repo, 'a.txt', 'one\n', 'same change on base');
+    expect(entryAt(report(repo), copy).reason).toBe('merged');
+
+    const restore = useGitWithoutVerbatimPatchId();
+    try {
+      const entry = entryAt(report(repo), copy);
+      expect(entry.verdict).toBe('keep');
+      expect(entry.reason).toBe('merge_unchecked');
+      expect(entry.detail).toContain('cannot be checked');
+    } finally {
+      restore();
+    }
   });
 
   it('does not count a commit as merged when the base has the same change with other indentation', () => {
@@ -687,6 +726,38 @@ describe('worktree report task folders', () => {
     expect(entry.detail).toBe('another copy in this folder could not be checked: frontend');
   });
 
+  it('keeps the other copies when git no longer lists a copy of the task folder that is still on disk', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    const adminDir = resolve(task.copies[0], git(task.copies[0], 'rev-parse', '--git-dir'));
+    rmSync(adminDir, { recursive: true, force: true });
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    expect(result.report.entries.map((entry) => entry.path)).toEqual([task.copies[1]]);
+    const entry = entryAt(result, task.copies[1]);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('grouped');
+    expect(entry.detail).toBe('another copy in this folder could not be checked: frontend');
+    expect(entry.commands).toEqual([]);
+    expect(formatWorktreeReport(result)).not.toContain('omc worktree remove');
+    expect(existsSync(task.copies[0])).toBe(true);
+  });
+
+  it('lets the other copies go when the copy that git no longer lists is gone from disk', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const task = taskFolder('login', [frontend, backend]);
+    const adminDir = resolve(task.copies[0], git(task.copies[0], 'rev-parse', '--git-dir'));
+    rmSync(adminDir, { recursive: true, force: true });
+    rmSync(task.copies[0], { recursive: true, force: true });
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    const entry = entryAt(result, task.copies[1]);
+    expect(entry.verdict).toBe('removable');
+    expect(entry.commands).toEqual([`omc worktree remove ${quoted(task.folder)}`]);
+  });
+
   it('keeps clean copies as in_use when a process works in their task folder, not in either copy', () => {
     const frontend = makeRepo('frontend');
     const backend = makeRepo('backend');
@@ -828,6 +899,72 @@ describe('worktree report team worker folders', () => {
       expect(entryAt(result, copy).verdict).toBe('keep');
       expect(entryAt(result, copy).reason).toBe('unreadable');
     }
+  });
+});
+
+describe('worktree report workspace state', () => {
+  // A workspace marker counts only outside the temp directory (isSensitiveStateLocation), so the home directory of this run
+  // is a fresh folder in the real home directory, and HOME and USERPROFILE point at it.
+  let home: string;
+
+  beforeEach(() => {
+    home = realpathSync.native(mkdtempSync(join(homedir(), 'worktree-report-home-')));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('OMC_HOME', '');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '');
+    rmSync(root, { recursive: true, force: true });
+    root = join(home, 'Documents', 'ws');
+    write(join(root, '.omc-workspace'), '{}\n');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  /** A copy of `repo` in worker-1 of the team state under `omc`, on the main commit and made to look unused. */
+  function workerCopy(omc: string, repo: string): string {
+    const folder = join(omc, 'team', 't1', 'worktrees', 'worker-1');
+    const copy = join(folder, basename(repo));
+    mkdirSync(folder, { recursive: true });
+    git(repo, 'worktree', 'add', '-q', '--detach', copy, 'main');
+    ageCopy(copy);
+    return copy;
+  }
+
+  it('keeps the copies of a team whose state is under the home directory, though the workspace has its own root', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    // A team started outside any workspace marker keeps its state under the home directory's root.
+    const omc = getOmcRoot(home);
+    write(join(omc, 'state', 'team', 't1', 'config.json'), '{}\n');
+    const copies = [workerCopy(omc, frontend), workerCopy(omc, backend)];
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root, idleDays: 0 });
+    for (const copy of copies) {
+      const entry = entryAt(result, copy);
+      expect(entry.verdict).toBe('keep');
+      expect(entry.reason).toBe('team_active');
+      expect(entry.detail).toBe('belongs to team t1; use: omc team shutdown t1');
+    }
+  });
+
+  it('keeps a worker folder copy whose repository name starts with a dot when that copy has a change', () => {
+    const backend = makeRepo('backend');
+    const dotted = makeRepo('.github');
+    const omc = getOmcRoot(root);
+    const copy = workerCopy(omc, backend);
+    const dottedCopy = workerCopy(omc, dotted);
+    write(join(dottedCopy, 'draft.txt'), 'draft\n');
+
+    const result = runWorktreeReport({ repos: [backend], cwd: root, idleDays: 0 });
+    expect(result.report.entries.map((entry) => entry.path)).toEqual([copy]);
+    const entry = entryAt(result, copy);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('grouped');
+    expect(entry.detail).toBe('another copy in this folder must stay: .github');
   });
 });
 

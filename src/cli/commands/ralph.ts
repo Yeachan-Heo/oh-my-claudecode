@@ -597,13 +597,22 @@ function baselinePassed(entry: CommandBaseline | undefined): boolean {
 }
 
 /**
- * Whether a related run settles its command. A run that found no test, or could not run, does not: the full command runs instead.
- * A timeout settles it, because the time limit stays the limit of the related run.
+ * Whether a related run settles its command. Only a run whose related tests passed does: a failure, a run that found no test, or a run
+ * that could not run leaves the decision to the full command. A timeout settles it, because the time limit stays the limit of the related run.
  */
 function relatedRunSettles(result: CommandBaseline, output: string): boolean {
   if (result.timedOut) return true;
   if (result.unrunnable || result.exitCode === undefined) return false;
-  return judgeRelated(result.exitCode, output) !== 'run-full';
+  return judgeRelated(result.exitCode, output) === 'passed';
+}
+
+/** The related-tests command of a shared package check. A git error that makes it throw means no related form, so the full command runs. */
+function relatedCommandOf(directory: string, script: string, head: string | undefined): string | null {
+  try {
+    return relatedTestCommand(directory, script, head);
+  } catch {
+    return null;
+  }
 }
 
 /** The run point of `directory` in the repository at `root`. Null when there is no root, so no key can be made. */
@@ -1143,7 +1152,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     const baselineHead = options.writeBaseline ? currentTreeBinding(directory, TREE_BINDING_BUDGET_MS).head : null;
     // Non-package commands that exited 0 earlier in this run, in order: a build may change ignored files that a check reads.
     const earlier: string[] = [];
-    // Once a command that is not a package check fails, or its result comes from the own cache, the rest of the run leaves the shared memory alone.
+    // Once a command that is not a package check fails, or its result comes from the own cache, the rest of the run writes no shared pass. A failed package check still forgets the passes it would have reused.
     let sharedOpen = shareMemory;
     for (const command of commands) {
       const script = packageCheckOf(command, directory);
@@ -1159,15 +1168,20 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       const startPoint = tree === null ? null : sharedRunPoint(sharedRoot, directory);
       // The related run replaces the full command only for a shared package check that the baseline passed.
       const related = relatedMode && script !== null && baselinePassed(gateBaseline?.commands[command])
-        ? relatedTestCommand(directory, script, gateBaseline?.head)
+        ? relatedCommandOf(directory, script, gateBaseline?.head)
         : null;
       const relatedArgv = related === null ? null : related.split(' ');
       const fullArgv = script === null ? null : ['npm', 'run', script];
-      const readArgv = relatedArgv ?? fullArgv;
-      if (sharedReuse && tree !== null && readArgv !== null && readPass(sharedPassKey(sharedRoot, directory, readArgv, tree, earlier, startPoint)) !== null) {
+      // The full command's pass is read first, then the related one's, as omc check reads them.
+      const reusedArgv = sharedReuse && tree !== null
+        ? [fullArgv, relatedArgv].find((argv): argv is string[] => argv !== null && readPass(sharedPassKey(sharedRoot, directory, argv, tree, earlier, startPoint)) !== null)
+        : undefined;
+      if (reusedArgv !== undefined) {
         current[command] = { signatures: [], exitCode: 0 };
         reusedCommands.push(command);
         sharedCommands.push(command);
+        // A reused pass of the related tests is reported as related, as the run that wrote it was.
+        if (reusedArgv === relatedArgv) relatedCommands.push(command);
         continue;
       }
       const startedAt = Date.now();
@@ -1190,23 +1204,26 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
       if (script === null) {
         if (result.exitCode === 0) earlier.push(command);
         else sharedOpen = false;
-      } else if (tree !== null && ranArgv !== null) {
+      } else if (shareMemory && ranArgv !== null) {
         if (result.exitCode === 0) {
           // The pass is written only when the run left the tree and the state it reads as they were.
-          const endPoint = treeId(directory) === tree ? sharedRunPoint(sharedRoot, directory) : null;
+          const endPoint = tree !== null && treeId(directory) === tree ? sharedRunPoint(sharedRoot, directory) : null;
           if (startPoint !== null && endPoint !== null && endPoint.state === startPoint.state) {
             writePass(sharedPassKey(sharedRoot, directory, ranArgv, tree, earlier, endPoint, startPoint), durationMs);
           }
         } else {
-          // A failed run removes the passes of the state it started from and of the state it left.
+          // A failed run removes the passes of the state it started from and of the state it left, both with the earlier commands
+          // and without them: omc check reads the pass of a run that had none.
           const endTree = treeId(directory);
           const endPoint = endTree === null ? null : sharedRunPoint(sharedRoot, directory);
-          for (const key of [
-            sharedPassKey(sharedRoot, directory, ranArgv, tree, earlier, startPoint),
-            sharedPassKey(sharedRoot, directory, ranArgv, endTree, earlier, endPoint),
-            sharedPassKey(sharedRoot, directory, ranArgv, endTree, earlier, endPoint, startPoint),
-          ]) {
-            forgetPass(key);
+          for (const names of [earlier, []]) {
+            for (const key of [
+              sharedPassKey(sharedRoot, directory, ranArgv, tree, names, startPoint),
+              sharedPassKey(sharedRoot, directory, ranArgv, endTree, names, endPoint),
+              sharedPassKey(sharedRoot, directory, ranArgv, endTree, names, endPoint, startPoint),
+            ]) {
+              forgetPass(key);
+            }
           }
         }
       }

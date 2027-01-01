@@ -2,9 +2,9 @@
  * The publish queue: entries on disk, the drain with its retries, and the hooks that queue a stored page or note.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
@@ -55,10 +55,14 @@ function fakeSink(name: PublishEntry['sinks'][number], results: PublishResult[] 
 const noSleep = async (_ms: number): Promise<void> => {};
 
 beforeEach(() => {
-  project = mkdtempSync(join(tmpdir(), 'omc-publish-queue-'));
+  project = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-publish-queue-')));
   // A git repository gives each fixture its own state root; a plain directory shares one with every other plain directory.
   execFileSync('git', ['init', '-q', project]);
-  // The secret store is read on every publish: keep it inside the fixture, not in the developer's own OMC home.
+  // The home directory and the secret store are read on publish: keep both inside the fixture, not in the developer's own home.
+  const home = join(project, 'home');
+  mkdirSync(home);
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('USERPROFILE', home);
   vi.stubEnv('OMC_HOME', join(project, 'omc-home'));
   vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
   vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', '/unused/vault');
@@ -93,6 +97,27 @@ describe('publish queue hooks', () => {
     vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', `other,${project}`);
     enqueuePublish(project, [entry('a.md')]);
     expect(existsSync(publishQueueDir(project))).toBe(false);
+  });
+
+  it('skips a linked worktree of an excluded project, and queues it while the project is not excluded', () => {
+    const identity = { GIT_AUTHOR_NAME: 'omc', GIT_AUTHOR_EMAIL: 'omc@example.invalid', GIT_COMMITTER_NAME: 'omc', GIT_COMMITTER_EMAIL: 'omc@example.invalid' };
+    execFileSync('git', ['-C', project, 'commit', '-q', '--allow-empty', '-m', 'init'], { env: { ...process.env, ...identity } });
+    const linkedBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-publish-linked-')));
+    try {
+      const worktree = join(linkedBase, 'feature');
+      execFileSync('git', ['-C', project, 'worktree', 'add', '-q', '-b', 'omc-publish-feature', worktree], { env: { ...process.env, ...identity } });
+
+      // The exclusion names the main repository; the worktree has its own name and path.
+      vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', basename(project));
+      enqueuePublish(worktree, [entry('a.md', { project: worktree })]);
+      expect(existsSync(publishQueueDir(worktree))).toBe(false);
+
+      vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', 'other');
+      enqueuePublish(worktree, [entry('a.md', { project: worktree })]);
+      expect(listPublishQueue(worktree)).toHaveLength(1);
+    } finally {
+      rmSync(linkedBase, { recursive: true, force: true });
+    }
   });
 
   it('queues a new project note and not a note that was already saved', async () => {

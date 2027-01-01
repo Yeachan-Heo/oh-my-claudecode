@@ -11,13 +11,14 @@
 
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { constants, existsSync, readFileSync, unlinkSync, statSync, fstatSync, openSync, readSync, closeSync, mkdirSync } from 'fs';
+import { constants, existsSync, readdirSync, readFileSync, unlinkSync, statSync, fstatSync, openSync, readSync, closeSync, mkdirSync } from 'fs';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from 'path';
 import { getHardMaxIterations } from '../../lib/security-config.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcConfigCandidates } from '../../utils/paths.js';
 import { resolveToWorktreeRoot, resolveSessionStatePaths, getOmcRoot } from '../../lib/worktree-paths.js';
+import { isProcessIdentityDead, isValidProcessStartIdentity } from '../../team/team-owner-epoch.js';
 import { tokenizeBash, wordValue } from '../../../scripts/lib/shell-parse.mjs';
 import {
   captureModeStateCleanup,
@@ -426,6 +427,47 @@ function isStaleState(state: unknown): boolean {
   }
 
   return Date.now() - mostRecent > STALE_STATE_THRESHOLD_MS;
+}
+
+function readJsonRecord(path: string): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(readFileSync(path, 'utf-8'));
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * True while an `omc team wait` run that this session leads is alive. The wait records its process in the wait-state.json of its
+ * team and removes the record when it exits, so a live process there means the leader is still waiting on the team.
+ */
+function hasLiveTeamWaitOfSession(workingDir: string, sessionId: string | undefined): boolean {
+  if (!sessionId) return false;
+  const teamRoot = join(getOmcRoot(workingDir), 'state', 'team');
+  try {
+    for (const name of readdirSync(teamRoot)) {
+      const teamDir = join(teamRoot, name);
+      const leader = readJsonRecord(join(teamDir, 'manifest.json'))?.leader as { session_id?: unknown } | undefined;
+      if (leader?.session_id !== sessionId) continue;
+      const waiter = readJsonRecord(join(teamDir, 'wait-state.json'))?.waiter as { pid?: unknown; process_started_at?: unknown } | undefined;
+      if (
+        waiter && typeof waiter.pid === 'number' && Number.isSafeInteger(waiter.pid)
+        && isValidProcessStartIdentity(waiter.process_started_at)
+        && !isProcessIdentityDead({ pid: waiter.pid, process_started_at: waiter.process_started_at })
+      ) {
+        return true;
+      }
+    }
+  } catch {
+    // No team root or an unreadable file: no wait is known to be alive.
+  }
+  return false;
+}
+
+/** isStaleState, except that a state is not dead while an `omc team wait` of its session is still running. */
+function isStaleModeState(state: unknown, workingDir: string, sessionId: string | undefined): boolean {
+  return isStaleState(state) && !hasLiveTeamWaitOfSession(workingDir, sessionId);
 }
 
 function parseTimestamp(value: unknown): number | null {
@@ -1922,7 +1964,7 @@ async function checkRalphLoop(
     ? resolveSessionStatePaths('ralph', sessionId, workingDir).sessionScoped
     : resolveSessionStatePaths('ralph', undefined, workingDir).legacy;
 
-  if (!state || !state.active || isStaleState(state)) {
+  if (!state || !state.active || isStaleModeState(state, workingDir, sessionId)) {
     return null;
   }
 
@@ -1958,7 +2000,7 @@ async function checkRalphLoop(
   // Check team pipeline state coordination
   // When team mode is active alongside ralph, respect team phase transitions
   const teamState = readTeamPipelineState(workingDir, sessionId);
-  if (teamState && teamState.active !== undefined && !isStaleState(teamState)) {
+  if (teamState && teamState.active !== undefined && !isStaleModeState(teamState, workingDir, sessionId)) {
     const teamPhase: TeamPipelinePhase = teamState.phase;
 
     // If team pipeline reached a terminal state, ralph should also complete

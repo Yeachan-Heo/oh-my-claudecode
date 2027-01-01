@@ -954,9 +954,11 @@ async function completionRefusalFor(
     const agentsIsOverlay = isInstalledRootAgentsOverlay(cwd, teamName, ownerName, wtPath);
     let commitError: string | undefined;
     if (blocked === undefined && autoMerge) {
+      // AGENTS.md is never committed, as the commit cadence hook does not commit it: a worker edit to it would carry the overlay
+      // block into the commit. Such an edit stays uncommitted and is reported as a change below.
       commitError = autoCommitWorkerWorktree(
         wtPath,
-        agentsIsOverlay ? ['AGENTS.md', CLAUDE_HOOK_SETTINGS_PATH] : [CLAUDE_HOOK_SETTINGS_PATH],
+        ['AGENTS.md', CLAUDE_HOOK_SETTINGS_PATH],
         COMPLETION_COMMIT_MESSAGE,
       );
     }

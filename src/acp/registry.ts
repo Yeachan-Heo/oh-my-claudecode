@@ -8,6 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { EMPTY_LOCK_GRACE_MS } from '../lib/mode-state-io.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { getProcessStartIdentitySync } from '../platform/process-utils.js';
 import { AcpError } from './jsonrpc.js';
@@ -63,9 +64,6 @@ interface ClaimOwner {
 /** Errno codes of a file system without hard links (exFAT, network shares; libuv reports FAT and exFAT as EISDIR): the claim is created with flag wx there instead. */
 const NO_HARD_LINK_CODES = ['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EINVAL', 'EISDIR'];
 
-/** A claim that is still empty after this pause has no live writer: a writer on a file system without hard links writes it at once. */
-const EMPTY_CLAIM_PAUSE_MS = 100;
-
 /**
  * Publishes the staged owner at the claim path, failing with EEXIST when the claim is held: a hard link, which makes the claim appear
  * complete at once. On a file system without hard links the claim is created with flag wx and the owner is written into it.
@@ -119,7 +117,9 @@ export function claimSessionTurn(cwd: string, id: string): () => void {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
         let content = readClaim();
         if (content === '') {
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, EMPTY_CLAIM_PAUSE_MS);
+          // A claim still empty after the grace has no live writer. On a file system without hard links a writer can take a
+          // while to write its owner.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, EMPTY_LOCK_GRACE_MS);
           content = readClaim();
         }
         if (content === null) continue;

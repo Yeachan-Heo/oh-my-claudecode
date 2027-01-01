@@ -4,6 +4,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ReplyListenerDaemonConfig, ReplyListenerState } from "../reply-listener.js";
 import type { SessionMapping } from "../session-registry.js";
+import type { ChatTaskKey } from "../chat-tasks.js";
+import type { InboundMessage } from "../inbound-router.js";
+
+// The tmux panes that are listed, and the directory each pane reports.
+const tmuxState = vi.hoisted(() => ({
+  panes: [] as Array<{ id: string; server: string }>,
+  dirs: {} as Record<string, string>,
+}));
 
 // One fake Telegram host: the Bot API answers from `updates` and `files`, and every request is recorded.
 const telegram = vi.hoisted(() => ({
@@ -60,7 +68,8 @@ vi.mock("https", async () => {
 const mockSendToPane = vi.fn((_paneId: string, _text: string, _enter: boolean) => true);
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  providerRunningInPane: vi.fn(() => true),
+  providerRunningInPaneAsync: vi.fn(async (): Promise<boolean | null> => true),
+  listTmuxPanesStrict: () => tmuxState.panes,
   capturePaneContent: () => "Claude Code session output\n" + "─".repeat(40) + "\n❯ \n" + "─".repeat(40) + "\n",
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
   sendToPaneOutcome: (paneId: string, text: string, enter: boolean) =>
@@ -68,7 +77,9 @@ vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal
 }));
 
 // The pane's directory is the project: a route saves its files there. Other tmux calls answer nothing, so no socket lock is taken.
-const mockTmuxExec = vi.fn((args: string[], _options?: unknown) => (args.includes("#{pane_current_path}") ? project : ""));
+const mockTmuxExec = vi.fn((args: string[], _options?: unknown) =>
+  args.includes("#{pane_current_path}") ? (tmuxState.dirs[args[args.indexOf("-t") + 1]] ?? project) : "",
+);
 vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../cli/tmux-utils.js")>()),
   tmuxExec: (args: string[], options?: unknown) => mockTmuxExec(args, options),
@@ -77,11 +88,19 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
 type ReplyModule = typeof import("../reply-listener.js");
 type RegistryModule = typeof import("../session-registry.js");
 type RouterModule = typeof import("../inbound-router.js");
+type ChatTasksModule = typeof import("../chat-tasks.js");
+type QueueModule = typeof import("../ingress-queue.js");
+type ChannelStateModule = typeof import("../channel-state.js");
+type DurableInboundModule = typeof import("../platforms/durable-inbound.js");
 
 let base: string;
 let reply: ReplyModule;
 let registry: RegistryModule;
 let router: RouterModule;
+let chatTasks: ChatTasksModule;
+let queueModule: QueueModule;
+let channelState: ChannelStateModule;
+let durable: DurableInboundModule;
 let saved: Record<string, string | undefined>;
 
 const TG_USER = "42";
@@ -96,6 +115,8 @@ const SAVED_KEYS = [
   "OMC_CHANNEL_MEDIA",
   "OMC_REPLY_ROUTES",
   "OMC_CHANNELS_OPS",
+  "OMC_CHAT_SESSIONS",
+  "OMC_TELEGRAM_ALLOWED_USERS",
 ] as const;
 // A PNG, a PDF-free MP4 and an unknown file, each starting with the bytes its type needs.
 const PNG_FILE = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("PNG-BYTES")]);
@@ -268,7 +289,7 @@ const UNROUTED_REFUSAL = "File not taken: reply to a message from OMC, or set up
 const SLACK_USER = "U0123456789";
 const SLACK_BOT_USER = "UBOTUSER01";
 /** The Slack Web API: each posted message and each auth.test read is recorded; other methods answer ok. */
-const slack = { posts: [] as Array<{ channel: string; text: string }>, authReads: 0 };
+const slack = { posts: [] as Array<{ channel: string; text: string }>, authReads: 0, fileDelayMs: 0 };
 
 // The Slack Socket Mode socket is the transport: a fake that the test drives frame by frame.
 class FakeWebSocket {
@@ -308,6 +329,11 @@ function stubSlackApi(): void {
     "fetch",
     vi.fn(async (input: string | URL, init?: RequestInit) => {
       const url = String(input);
+      if (url.startsWith("https://files.slack.com/")) {
+        // A download that takes slack.fileDelayMs, so a message sent after it can arrive first.
+        await new Promise((resolve) => setTimeout(resolve, slack.fileDelayMs));
+        return new Response(PNG_FILE, { status: 200 });
+      }
       if (url === "https://slack.com/api/chat.postMessage") {
         slack.posts.push(JSON.parse(String(init?.body)) as { channel: string; text: string });
         return json({ ok: true, ts: "1700000099.000001" });
@@ -325,14 +351,19 @@ function stubSlackApi(): void {
  * Runs the daemon's poll loop with one Slack channel on the fake socket, hands it the events in order, runs `check`, then
  * shuts the loop down through its SIGTERM handler.
  */
-async function withSlackLoop(channelId: string, events: unknown[], check: () => Promise<void>): Promise<void> {
+async function withSlackLoop(
+  channelId: string,
+  events: unknown[],
+  check: () => Promise<void>,
+  routes: Array<Record<string, unknown>> = [],
+): Promise<void> {
   writeFileSync(
     join(base, "claude", ".omc-config.json"),
     JSON.stringify({
       notifications: {
         enabled: true,
         "slack-bot": { enabled: true, appToken: "xapp-test", botToken: "xoxb-test", channelId },
-        reply: { enabled: true, authorizedSlackUserIds: [SLACK_USER], pollIntervalMs: 10 },
+        reply: { enabled: true, authorizedSlackUserIds: [SLACK_USER], pollIntervalMs: 10, routes },
       },
     }),
   );
@@ -388,13 +419,23 @@ beforeAll(async () => {
   reply = await import("../reply-listener.js");
   registry = await import("../session-registry.js");
   router = await import("../inbound-router.js");
+  chatTasks = await import("../chat-tasks.js");
+  queueModule = await import("../ingress-queue.js");
+  channelState = await import("../channel-state.js");
+  durable = await import("../platforms/durable-inbound.js");
 });
 
 beforeEach(() => {
   delete process.env.OMC_REPLY_ROUTES;
   delete process.env.OMC_CHANNELS_OPS;
+  delete process.env.OMC_CHAT_SESSIONS;
+  delete process.env.OMC_TELEGRAM_ALLOWED_USERS;
   process.env.OMC_CHANNEL_MEDIA = "1";
   mockSendToPane.mockClear();
+  tmuxState.panes = [];
+  tmuxState.dirs = {};
+  slack.fileDelayMs = 0;
+  reply.resetRoutingForTests();
   telegram.updates = [];
   telegram.files = {};
   telegram.calls = [];
@@ -409,6 +450,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -756,5 +798,237 @@ describe("a file that no route or reply takes is refused when the bot is address
       await vi.waitFor(() => expect(slackRefusals()).toEqual([UNROUTED_REFUSAL]), { timeout: 10_000 });
       expect(slack.authReads).toBe(1);
     });
+  });
+});
+
+describe("a Slack route keeps the order of its messages", () => {
+  it("routes a file before a text that came after it, though the file is still downloading", async () => {
+    process.env.OMC_REPLY_ROUTES = "1";
+    slack.fileDelayMs = 300;
+    const route = { platform: "slack-bot", chat: "CH2", allowFrom: [SLACK_USER], target: { pane: "%7" }, activation: "always" };
+    const file = { id: "F9", name: "shot.png", mimetype: "image/png", size: 9, url_private_download: "https://files.slack.com/files-pri/T1-F9/shot.png" };
+    const events = [
+      { type: "message", subtype: "file_share", channel: "CH2", user: SLACK_USER, ts: "1700000009.000900", text: "look at this", files: [file] },
+      { type: "message", channel: "CH2", user: SLACK_USER, ts: "1700000009.000901", text: "then this" },
+    ];
+
+    await withSlackLoop(
+      "CH2",
+      events,
+      async () => {
+        await vi.waitFor(() => expect(sentTexts().join("\n")).toContain("then this"), { timeout: 10_000 });
+        const sent = sentTexts().join("\n");
+        expect(sent).toContain("look at this");
+        expect(sent.indexOf("look at this")).toBeLessThan(sent.indexOf("then this"));
+      },
+      [route],
+    );
+  });
+});
+
+// A queued or an in-memory routed message that fails is retried by its own limits. The clock is faked (Date only) so a
+// retry's delay passes at once, and the chat tasks live in the sandbox store.
+describe("a routed message that failed keeps the recipient of its first attempt", () => {
+  const CHAT_KEY: ChatTaskKey = { channel: "telegram", chatId: "-100", senderId: TG_USER };
+  const T0 = Date.UTC(2027, 0, 1, 12, 0, 0);
+  const NOT_DELIVERED = "Your reply was not delivered to the agent. Send it again when the agent is idle.";
+  const NO_LONGER_ACTIVE = "Task a is no longer active. Nothing was sent. Start it again with /session new a.";
+  const STOPPED = "Your text was not delivered to the agent: it came before /stop, so it was dropped.";
+  const PANE_ROUTE = { target: { pane: "%7" }, activation: "always" };
+
+  function config(): ReplyListenerDaemonConfig {
+    return telegramConfig(telegramRoutes([PANE_ROUTE]));
+  }
+
+  function newLimiter() {
+    return new reply.RateLimiter(60);
+  }
+
+  function telegramMessage(messageId: number, text: string): InboundMessage {
+    return { platform: "telegram", chat: "-100", senderId: TG_USER, sender: "Ana", messageId: String(messageId), text };
+  }
+
+  /** Puts a message into the durable queue, as a webhook or an adapter does. */
+  function enqueueMessage(message: InboundMessage): void {
+    const queue = queueModule.openIngressQueue(channelState.ingressQueuePath());
+    queue.enqueue("telegram", { kind: durable.ADAPTER_INBOUND_KIND, message }, Date.now());
+    queue.close();
+  }
+
+  /** Ends the rows that are still pending, so a row of an earlier test does not run in this one. */
+  function clearQueue(): void {
+    const queue = queueModule.openIngressQueue(channelState.ingressQueuePath());
+    for (const row of queue.due(Number.MAX_SAFE_INTEGER, 1000)) queue.markDone(row.id);
+    queue.close();
+  }
+
+  function queueCounts(): Record<string, number> {
+    const queue = queueModule.openIngressQueue(channelState.ingressQueuePath());
+    try {
+      return { ...queue.countByState() };
+    } finally {
+      queue.close();
+    }
+  }
+
+  /** Sets the tasks of the sender: "a" on pane %9 and "b" on pane %10, with `selected` selected. */
+  function setTasks(selected: string): void {
+    chatTasks.updateChatTasks(CHAT_KEY, (record) => {
+      record.tasks = [];
+      record.selected = undefined;
+      chatTasks.addChatTask(record, { name: "a", paneId: "%9", server: "1:1", state: "active" });
+      chatTasks.addChatTask(record, { name: "b", paneId: "%10", server: "1:1", state: "active" });
+      chatTasks.selectChatTask(record, selected);
+    });
+  }
+
+  function closeTask(name: string): void {
+    chatTasks.updateChatTasks(CHAT_KEY, (record) => {
+      chatTasks.closeChatTask(record, name);
+    });
+  }
+
+  function selectTask(name: string): void {
+    chatTasks.updateChatTasks(CHAT_KEY, (record) => {
+      chatTasks.selectChatTask(record, name);
+    });
+  }
+
+  /** The texts the listener sent to the Telegram chat. */
+  function telegramTexts(): string[] {
+    return telegram.calls
+      .filter((call) => call.path.includes("/sendMessage"))
+      .map((call) => (JSON.parse(call.body) as { text: string }).text);
+  }
+
+  beforeEach(() => {
+    process.env.OMC_REPLY_ROUTES = "1";
+    process.env.OMC_CHAT_SESSIONS = "1";
+    process.env.OMC_TELEGRAM_ALLOWED_USERS = TG_USER;
+    tmuxState.panes = [
+      { id: "%9", server: "1:1" },
+      { id: "%10", server: "1:1" },
+    ];
+    clearQueue();
+    setTasks("a");
+  });
+
+  it("retries a queued message at the task it was first typed into, after the sender selected another task", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    enqueueMessage(telegramMessage(501, "first"));
+
+    await reply.drainIngressQueue(config(), daemonState(), newLimiter());
+    mockSendToPane.mockReturnValueOnce(false);
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+    expect(mockSendToPane).toHaveBeenCalledTimes(1);
+    expect(mockSendToPane.mock.calls[0][0]).toBe("%9");
+
+    reply.routeInbound(telegramMessage(502, "/session use b"), config(), null);
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+    expect(chatTasks.findChatTaskRecord(chatTasks.readChatTasks(), CHAT_KEY)?.selected).toBe("b");
+
+    vi.setSystemTime(T0 + 1_000);
+    await reply.drainIngressQueue(config(), daemonState(), newLimiter());
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+    expect(mockSendToPane).toHaveBeenLastCalledWith("%9", expect.stringContaining("first"), true);
+    expect(queueCounts().pending).toBe(0);
+  });
+
+  it("refuses a queued message whose task has ended since its first attempt, and types it into no pane", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    enqueueMessage(telegramMessage(511, "ended"));
+
+    await reply.drainIngressQueue(config(), daemonState(), newLimiter());
+    mockSendToPane.mockReturnValueOnce(false);
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+    const typedSoFar = mockSendToPane.mock.calls.length;
+
+    closeTask("a");
+    vi.setSystemTime(T0 + 1_000);
+    await reply.drainIngressQueue(config(), daemonState(), newLimiter());
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+
+    expect(mockSendToPane).toHaveBeenCalledTimes(typedSoFar);
+    expect(telegramTexts()).toContain(NO_LONGER_ACTIVE);
+    expect(queueCounts().pending).toBe(0);
+  });
+
+  it("tells the sender once that its queued message was not delivered after the last attempt", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    enqueueMessage(telegramMessage(521, "never"));
+
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      await reply.drainIngressQueue(config(), daemonState(), newLimiter());
+      mockSendToPane.mockReturnValueOnce(false);
+      await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+      vi.setSystemTime(Date.now() + 60_000);
+    }
+
+    expect(mockSendToPane).toHaveBeenCalledTimes(5);
+    expect(queueCounts().dead).toBe(1);
+    expect(telegramTexts().filter((text) => text === NOT_DELIVERED)).toHaveLength(1);
+  });
+
+  it("retries a message without a queue row at the task it was first typed into", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    reply.routeInbound(telegramMessage(531, "plain"), config(), null);
+
+    mockSendToPane.mockReturnValueOnce(false);
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+    expect(mockSendToPane.mock.calls[0][0]).toBe("%9");
+
+    selectTask("b");
+    vi.setSystemTime(T0 + 60_000);
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+    expect(mockSendToPane).toHaveBeenLastCalledWith("%9", expect.stringContaining("plain"), true);
+  });
+
+  it("does not type the text sent before /stop, and tells its sender that it was dropped", async () => {
+    delete process.env.OMC_CHAT_SESSIONS;
+    reply.routeInbound(telegramMessage(541, "before stop"), config(), null);
+    reply.routeInbound(telegramMessage(542, "/stop"), config(), null);
+
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+
+    expect(sentTexts().join("\n")).not.toContain("before stop");
+    expect(telegramTexts()).toContain(STOPPED);
+  });
+});
+
+describe("the files of a message go to the project of its selected task", () => {
+  it("saves a photo in the project of the selected task rather than in that of the route's session", async () => {
+    process.env.OMC_REPLY_ROUTES = "1";
+    process.env.OMC_CHAT_SESSIONS = "1";
+    const taskProject = join(base, "task-project");
+    mkdirSync(taskProject, { recursive: true });
+    tmuxState.dirs["%9"] = taskProject;
+    tmuxState.panes = [{ id: "%9", server: "1:1" }];
+    chatTasks.updateChatTasks({ channel: "telegram", chatId: "-100", senderId: TG_USER }, (record) => {
+      record.tasks = [];
+      record.selected = undefined;
+      chatTasks.addChatTask(record, { name: "a", paneId: "%9", server: "1:1", state: "active" });
+      chatTasks.selectChatTask(record, "a");
+    });
+    registry.registerMessage({
+      platform: "telegram",
+      messageId: "9502",
+      sessionId: "route-session",
+      tmuxPaneId: "%42",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+      projectPath: project,
+    } satisfies SessionMapping);
+    telegram.files["files/F502"] = PNG_FILE;
+    telegram.updates = [tgUpdate(502, { caption: "zobacz", photo: photoSizes("PH502", "F502") })];
+
+    await pollTelegramOnce(telegramConfig(telegramRoutes([{ target: { session: "route-session" }, activation: "always" }])), daemonState());
+
+    expect(existsSync(join(taskProject, ".omc", "inbox", "502", "PH502.jpg"))).toBe(true);
+    expect(existsSync(join(project, ".omc", "inbox", "502", "PH502.jpg"))).toBe(false);
   });
 });

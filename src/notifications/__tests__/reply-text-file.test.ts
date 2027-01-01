@@ -25,7 +25,7 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
 }));
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  providerRunningInPane: vi.fn(() => true),
+  providerRunningInPaneAsync: vi.fn(async (): Promise<boolean | null> => true),
   capturePaneContent: vi.fn(() => FRAMED),
   sendToPane: vi.fn((_paneId: string, _text: string, _pressEnter?: boolean) => true),
   sendToPaneOutcome: vi.fn(() => "delivered"),
@@ -42,7 +42,7 @@ import {
   type ReplyListenerState,
 } from "../reply-listener.js";
 import { replyTextFileEnabled, saveReplyText } from "../reply-text-file.js";
-import { capturePaneContent, providerRunningInPane, sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
+import { capturePaneContent, providerRunningInPaneAsync, sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { tmuxExec } from "../../cli/tmux-utils.js";
 
 const PANE = "%7";
@@ -110,7 +110,7 @@ describe("reply text file", () => {
     vi.mocked(sendToPane).mockClear();
     vi.mocked(tmuxExec).mockClear().mockImplementation(() => "");
     vi.mocked(capturePaneContent).mockImplementation(() => FRAMED);
-    vi.mocked(providerRunningInPane).mockReturnValue(true);
+    vi.mocked(providerRunningInPaneAsync).mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -199,7 +199,7 @@ describe("reply text file", () => {
   });
 
   it("types nothing and writes no file when the pane runs a shell", async () => {
-    vi.mocked(providerRunningInPane).mockReturnValue(false);
+    vi.mocked(providerRunningInPaneAsync).mockResolvedValue(false);
 
     expect(await injectReply(PANE, "first\nsecond", "telegram", configWith(), mappingWith())).toBe(false);
 

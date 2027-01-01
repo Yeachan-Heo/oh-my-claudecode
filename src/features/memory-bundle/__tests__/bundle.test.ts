@@ -17,6 +17,22 @@ import { importMemoryBundle } from '../import.js';
 import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
+// While a suffix is set, unlinking a path that ends with it fails as the system refuses it. Every other call runs as it is.
+const refused = vi.hoisted(() => ({ suffix: null as string | null }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    unlinkSync: (...args: Parameters<typeof actual.unlinkSync>) => {
+      if (refused.suffix !== null && String(args[0]).endsWith(refused.suffix)) {
+        throw Object.assign(new Error('EPERM: operation not permitted, unlink'), { code: 'EPERM' });
+      }
+      return actual.unlinkSync(...args);
+    },
+  };
+});
+
 const CONCEPT_DIRS = ['notes', 'directives', 'wiki', 'skills'];
 
 /** Whether the file system of `dir` is case-insensitive: a name in other case finds the file. */
@@ -827,6 +843,36 @@ describe('omc memory export, lint and import', () => {
 
   const journalOf = (root: string): Array<{ kind: string; id: string }> =>
     Object.values(JSON.parse(readFileSync(join(getOmcRoot(root), 'state', 'memory-import', 'bundles.json'), 'utf8')) as Record<string, Array<{ kind: string; id: string }>>).flat();
+
+  it('keeps a skill the system refuses to remove on a prune, warns with the reason, and removes it on a later prune', async () => {
+    await fixtureProject(src);
+    writeText(join(src, '.omc', 'skills', 'deploy.md'), '# deploy\n');
+    const bundle = join(target, 'B');
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+    const dest = tempDir('omc-bundle-refused-unlink-');
+    expect(await memoryImportCommand(bundle, { project: dest })).toBe(0);
+    rmSync(join(src, '.omc', 'skills', 'deploy.md'));
+    expect(await memoryExportCommand({ project: src, out: bundle })).toBe(0);
+
+    const deploy = join('.omc', 'skills', 'deploy.md');
+    refused.suffix = deploy;
+    try {
+      logged.length = 0;
+      errored.length = 0;
+      expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(1);
+      expect(logged.join('\n')).toContain('removed 0');
+      expect(errored.join('\n')).toContain('skill .omc/skills/deploy.md was not removed: EPERM: operation not permitted, unlink');
+      expect(readFileSync(join(dest, deploy), 'utf8')).toBe('# deploy\n');
+      expect(journalOf(dest).filter((entry) => entry.kind === 'skill')).toHaveLength(2);
+    } finally {
+      refused.suffix = null;
+    }
+
+    logged.length = 0;
+    expect(await memoryImportCommand(bundle, { project: dest, prune: true })).toBe(0);
+    expect(logged.join('\n')).toContain('removed 1');
+    expect(existsSync(join(dest, deploy))).toBe(false);
+  });
 
   it('does not overwrite a wiki page whose frontmatter is broken, warns, and keeps its bytes through a later prune import', async () => {
     await fixtureProject(src);

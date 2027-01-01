@@ -163,9 +163,11 @@ async function readTableAt(d: Deps): Promise<Table> {
 }
 
 /**
- * CPU seconds the tree of `root` used between two reads. A process of the first read that is gone from the tree cannot be measured,
- * and neither can a process new to the second read that is older than the window; both give null. A process that started in the
- * window counts its whole CPU time. Null too when a CPU time is missing or went backwards.
+ * CPU seconds the tree of `root` used between two reads. A root that the second read does not list, a process of the first read that
+ * is gone from the tree, and a process new to the second read that is older than the window cannot be measured; each gives null. A
+ * process that started in the window counts its whole CPU time. Null too when a CPU time is missing or went backwards.
+ * A child that started and ended inside the window is not in either read; its CPU time reaches the tree through the childCpuSeconds
+ * of the member that reaped it, so that gain is counted too. Where the host reports no child time it counts as 0.
  */
 function treeCpuSeconds(
   before: ReadonlyMap<number, ProcessRow>,
@@ -178,6 +180,8 @@ function treeCpuSeconds(
   const secondTree = assignTrees(after, [{ key: TREE_KEY, pid: root }]).get(TREE_KEY) ?? [];
   const inFirst = new Set(firstTree);
   const inSecond = new Set(secondTree);
+  // An empty tree is no measurement: a root gone from both reads must not count as an idle tree.
+  if (!inSecond.has(root)) return null;
   if (firstTree.some((pid) => !inSecond.has(pid))) return null;
   const elapsedSeconds = elapsedMs / 1000;
   let seconds = 0;
@@ -186,14 +190,15 @@ function treeCpuSeconds(
     if (second === undefined || second.cpuSeconds === null) return null;
     if (!inFirst.has(pid)) {
       if (second.ageSeconds > elapsedSeconds) return null;
-      seconds += second.cpuSeconds;
+      seconds += second.cpuSeconds + (second.childCpuSeconds ?? 0);
       continue;
     }
     const first = before.get(pid);
     if (first === undefined || first.cpuSeconds === null) return null;
     const gain = second.cpuSeconds - first.cpuSeconds;
-    if (gain < 0) return null;
-    seconds += gain;
+    const childGain = (second.childCpuSeconds ?? 0) - (first.childCpuSeconds ?? 0);
+    if (gain < 0 || childGain < 0) return null;
+    seconds += gain + childGain;
   }
   return seconds;
 }

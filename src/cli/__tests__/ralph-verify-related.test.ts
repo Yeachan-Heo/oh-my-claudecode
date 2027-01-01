@@ -24,6 +24,8 @@ const IDENTITY = {
   GIT_COMMITTER_EMAIL: 'test@example.com',
 };
 const tempRoots: string[] = [];
+/** Writes the marker that makes the fake Vitest fail. It sits under `.omc/`, which git ignores and a pass key does not name. */
+const FAIL_MARKER_COMMAND = `node -e "require('fs').writeFileSync('.omc/fail-marker', '')"`;
 
 beforeAll(() => {
   for (const key of SCRUBBED) delete process.env[key];
@@ -54,17 +56,22 @@ function commitAll(directory: string, message: string): string {
 
 /**
  * The Vitest that the test scripts run. It appends its arguments to `log`. A `--changed` run finds no test when FAKE_VITEST_NO_RELATED=1,
- * as Vitest does for a change that no test imports. Otherwise it fails while index.js says BROKEN and passes.
+ * as Vitest does for a change that no test imports. A `--changed` run with FAKE_VITEST_COVERAGE_FAIL=1 passes its tests and still exits 1 on
+ * the coverage threshold. Otherwise it fails while index.js says BROKEN or `.omc/fail-marker` exists, and passes.
  */
 function fakeVitestSource(log: string): string {
   return [
-    "import { appendFileSync, readFileSync } from 'node:fs';",
+    "import { appendFileSync, existsSync, readFileSync } from 'node:fs';",
     'const args = process.argv.slice(2);',
     `appendFileSync(${JSON.stringify(log)}, args.join(' ') + '\\n');`,
     "if (args.includes('--changed') && process.env.FAKE_VITEST_NO_RELATED === '1') {",
     "  console.log('No test files found, exiting with code 1');",
     '  process.exitCode = 1;',
-    "} else if (readFileSync('index.js', 'utf8').includes('BROKEN')) {",
+    "} else if (args.includes('--changed') && process.env.FAKE_VITEST_COVERAGE_FAIL === '1') {",
+    "  console.log('Tests  1 passed (1)');",
+    "  console.log('ERROR: Coverage for lines (90%) does not meet global threshold (95%)');",
+    '  process.exitCode = 1;',
+    "} else if (readFileSync('index.js', 'utf8').includes('BROKEN') || existsSync('.omc/fail-marker')) {",
     "  console.log('FAIL index.js');",
     '  process.exitCode = 1;',
     '} else {',
@@ -117,8 +124,8 @@ function runs(log: string): string[] {
 const relatedRuns = (log: string): string[] => runs(log).filter((line) => line.includes('--changed'));
 const fullRuns = (log: string): string[] => runs(log).filter((line) => !line.includes('--changed'));
 
-/** A PRD of the session with one story, complete or not. */
-function writePrd(directory: string, complete: boolean): void {
+/** A PRD of the session with one story, complete or not, and the feedback commands it declares when given. */
+function writePrd(directory: string, complete: boolean, feedbackCommands?: string[]): void {
   const acceptanceCriteria = ['the change is verified'];
   const revision = getStoryGoverningCriteriaRevision({ acceptanceCriteria, criterionAmendments: undefined });
   const prdDir = join(directory, '.omc', 'state', 'sessions', SESSION);
@@ -127,6 +134,7 @@ function writePrd(directory: string, complete: boolean): void {
     project: 'verify-related',
     branchName: 'main',
     description: 'verify related fixture',
+    ...(feedbackCommands ? { feedbackCommands } : {}),
     userStories: [{
       id: 'US-1',
       title: 'Story 1',
@@ -187,6 +195,7 @@ describe('omc ralph verify runs only the related tests of a shared package check
   beforeEach(() => {
     vi.stubEnv('OMC_HOME', tempDir('omc-ralph-verify-related-home-'));
     vi.stubEnv('OMC_RALPH_VERIFY_REUSE', '1');
+    vi.stubEnv('OMC_CHECK_REUSE', '1');
     vi.stubEnv('OMC_RALPH_VERIFY_RELATED', '1');
   });
 
@@ -218,6 +227,22 @@ describe('omc ralph verify runs only the related tests of a shared package check
     expect(run.code).toBe(1);
     expect(run.output).toContain('NEW failure');
     expect(relatedRuns(log)).toHaveLength(2);
+  }, PACKAGE_TEST_TIMEOUT_MS);
+
+  it('runs the full command when a related run fails only on the coverage threshold', () => {
+    vi.stubEnv('FAKE_VITEST_COVERAGE_FAIL', '1');
+    const { directory, log } = workspace();
+    writePrd(directory, false);
+    recordBaseline(directory);
+    changeIndex(directory, 'const value = 2;\n');
+
+    const run = capture(() => ralphVerify({ session: SESSION }, directory, NOW));
+    expect(run.code).toBe(0);
+    expect(run.output).not.toContain('NEW failure');
+    expect(relatedRuns(log)).toHaveLength(2);
+    // Two full runs for the baseline, then two full runs after the related runs failed.
+    expect(fullRuns(log)).toHaveLength(4);
+    expect(run.output).not.toContain('ran only the tests related to the change');
   }, PACKAGE_TEST_TIMEOUT_MS);
 
   it('runs the full command when the related run finds no test', () => {
@@ -313,8 +338,8 @@ describe('omc ralph verify runs only the related tests of a shared package check
     expect(relatedRuns(log)).toHaveLength(2);
     const cachePath = join(directory, '.omc', 'state', 'sessions', SESSION, VERIFY_CACHE_FILENAME);
     const cache = existsSync(cachePath) ? (JSON.parse(readFileSync(cachePath, 'utf8')) as Record<string, unknown>) : {};
-    expect(cache['npm run test']).toBeUndefined();
-    expect(cache['npm run test:run']).toBeUndefined();
+    // The cache names each entry by its directory and command, so the entries of this directory are what to look at.
+    expect(Object.keys(cache).filter((key) => key.startsWith(`${directory}\n`))).toEqual([]);
   }, PACKAGE_TEST_TIMEOUT_MS);
 
   it('does not let a related pass stand in for omc check --full', async () => {
@@ -341,5 +366,36 @@ describe('omc ralph verify runs only the related tests of a shared package check
     expect(run.code).toBe(0);
     expect(relatedRuns(log)).toEqual([]);
     expect(run.output).not.toContain('ran only the tests related to the change');
+  }, PACKAGE_TEST_TIMEOUT_MS);
+
+  it('lists a reused related pass in relatedCommands of the JSON report', () => {
+    const { directory, log } = workspace();
+    writePrd(directory, false);
+    recordBaseline(directory);
+    changeIndex(directory, 'const value = 2;\n');
+    expect(capture(() => ralphVerify({ session: SESSION }, directory, NOW)).code).toBe(0);
+    expect(relatedRuns(log)).toHaveLength(2);
+
+    const second = capture(() => ralphVerify({ session: SESSION, json: true }, directory, NOW));
+    expect(second.code).toBe(0);
+    expect(relatedRuns(log)).toHaveLength(2);
+    const report = JSON.parse(second.output.split('\n').find((line) => line.startsWith('{')) ?? 'null') as { relatedCommands: string[] } | null;
+    expect(report?.relatedCommands).toEqual(['npm run test', 'npm run test:run']);
+  }, PACKAGE_TEST_TIMEOUT_MS);
+
+  it('forgets the pass without earlier commands when a run fails, so omc check does not reuse it', async () => {
+    delete process.env.OMC_RALPH_VERIFY_RELATED;
+    const { directory, log } = workspace();
+    writePrd(directory, false);
+    recordBaseline(directory);
+    writePrd(directory, false, [FAIL_MARKER_COMMAND, 'npm run test', 'npm run test:run']);
+
+    const run = capture(() => ralphVerify({ session: SESSION }, directory, NOW));
+    expect(run.code).toBe(1);
+    expect(run.output).toContain('NEW failure');
+    const before = fullRuns(log).length;
+
+    await runChecks({ cwd: directory, full: true, fresh: false, timeoutMs: 600_000 }, () => {});
+    expect(fullRuns(log).length).toBeGreaterThan(before);
   }, PACKAGE_TEST_TIMEOUT_MS);
 });

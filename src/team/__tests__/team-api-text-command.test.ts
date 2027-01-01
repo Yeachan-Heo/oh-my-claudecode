@@ -127,6 +127,10 @@ const TEXT_FORM_CASES: Array<[string, string]> = [
   ['--json twice', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --text-stdin body --json --json <<'OMC_TEXT'`, 'hello')],
   ['--input with --json', withBody(`${OMC} team api send-message --input '${TEXT_INPUT}' --json <<'OMC_TEXT'`, 'hello')],
   ['a text line equal to the marker', withBody(TEXT_HEAD(TEXT_INPUT), 'hello\nOMC_TEXT\nworld')],
+  ['a non-object JSON array written without spaces', withBody(TEXT_HEAD('[1]'), 'hello')],
+  ['a non-object JSON string written without spaces', withBody(TEXT_HEAD('"demo"'), 'hello')],
+  ['a non-object JSON null', withBody(TEXT_HEAD('null'), 'hello')],
+  ['an operation name with a shell character', withBody(`${OMC} team api x;sh --input '${TEXT_INPUT}' --text-stdin body <<'OMC_TEXT'`, 'hello')],
 ];
 
 const JSON_FORM_CASES: Array<[string, string]> = [
@@ -139,6 +143,9 @@ const JSON_FORM_CASES: Array<[string, string]> = [
   ['non-object JSON written with spaces', withBody(JSON_HEAD, '[ 1 ]')],
   ['--json before --input -', `${OMC} team api send-message --json --input - <<'OMC_TEXT'\n{"a":1}\nOMC_TEXT`],
   ['--input with a value and --json', `${OMC} team api send-message --input '{"a":1}' --json <<'OMC_TEXT'\n{"a":1}\nOMC_TEXT`],
+  ['a non-object JSON array written without spaces', withBody(JSON_HEAD, '[1]')],
+  ['a non-object JSON null', withBody(JSON_HEAD, 'null')],
+  ['an operation name with a shell character', `${OMC} team api x;sh --input - --json <<'OMC_TEXT'\n{"a":1}\nOMC_TEXT`],
 ];
 
 const MUTATIONS: Array<[string, (command: string) => string]> = [

@@ -34,6 +34,22 @@ vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
   };
 });
 
+// Runs once before the next lifecycle lock of a wait write, so a test can change the wait file between its read and its write.
+const lockHooks = vi.hoisted(() => ({ beforeLock: undefined as (() => void) | undefined }));
+
+vi.mock('../team-instance.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../team-instance.js')>();
+  return {
+    ...actual,
+    withTeamInstanceLifecycleLock: <T>(cwd: string, teamName: string, fn: () => Promise<T> | T): Promise<T> => {
+      const hook = lockHooks.beforeLock;
+      lockHooks.beforeLock = undefined;
+      hook?.();
+      return actual.withTeamInstanceLifecycleLock(cwd, teamName, fn);
+    },
+  };
+});
+
 const redriveMocks = vi.hoisted(() => ({
   redriveMailboxNotifications: vi.fn(async () => ({ attempted: 0, notified: 0 })),
 }));
@@ -373,7 +389,7 @@ describe('team wait: provider errors', () => {
   });
 
   it('does not report team_idle while a reported provider-error worker still has an open task', async () => {
-    seedWaitState({ reported: { 'provider_error:worker-1:rate_limit': iso(T0) } });
+    seedWaitState({ reported: { [`provider_error:worker-1:rate_limit:${iso(T0)}`]: iso(T0) } });
     const snap = snapshotOf(
       [worker('worker-1', { paneState: 'idle', providerFailure: providerError('rate_limit') }), worker('worker-2', { paneState: 'idle' })],
       [task('1', 'in_progress', 'worker-1'), task('2', 'completed', 'worker-2')],
@@ -692,7 +708,7 @@ describe('team wait: leader questions', () => {
       questions: [{ worker: 'worker-1', message_id: 'q1', new: false }],
     });
     if (!second.ok) throw new Error(second.error.message);
-    expect(second.next).toMatch(/ Also answer the open questions listed in this result\.$/);
+    expect(second.next).toMatch(/^Also answer the open questions listed in this result\. Recover the worker with .+ again in the background\.$/);
   });
 
   it('ends all_tasks_finished with the open question listed and the answer note', async () => {
@@ -704,7 +720,7 @@ describe('team wait: leader questions', () => {
 
     expect(result).toMatchObject({ ok: true, reason: 'all_tasks_finished', questions: [{ message_id: 'q1', new: true }] });
     if (!result.ok) throw new Error(result.error.message);
-    expect(result.next).toMatch(/ Also answer the open questions listed in this result\.$/);
+    expect(result.next).toMatch(/^Also answer the open questions listed in this result\. Review the results and any failed tasks, then run: .+ team shutdown demo$/);
   });
 
   it('ends with worker_provider_error before question, and still lists the open question', async () => {
@@ -820,7 +836,7 @@ describe('team wait: leader questions', () => {
 
     expect(result).toMatchObject({ ok: true, reason: 'question', workers: [{ worker: 'worker-2', kind: 'blocked', new: true }] });
     if (!result.ok) throw new Error(result.error.message);
-    expect(result.next).toMatch(/ Also check the workers listed in this result\.$/);
+    expect(result.next).toMatch(/^Also check the workers listed in this result\. Answer the question with .+, then run .+ again in the background\.$/);
   });
 
   it('leaves out the check note when only the asking worker is listed', async () => {
@@ -931,6 +947,79 @@ describe('team wait: leader questions', () => {
 });
 
 describe('team wait: takeover and state', () => {
+  // A live identity is needed for a waiter that another wait must not take over; null means an unknown identity, which counts as dead.
+  const live = currentProcessStartIdentity(process.pid);
+
+  afterEach(() => {
+    lockHooks.beforeLock = undefined;
+  });
+
+  it.skipIf(live === null)('does not take over a dead waiter when a live wait takes the file before the takeover write', async () => {
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+    seedWaitState({ waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null } });
+    lockHooks.beforeLock = () => seedWaitState({ waiter: { token: 'newer-wait', pid: process.pid, process_started_at: live } });
+
+    const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'], timeoutMinutes: 1 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(readWaitStateFile().waiter).toMatchObject({ token: 'newer-wait' });
+  });
+
+  it('keeps the reported that another writer put in the file between the read and the takeover', async () => {
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+    seedWaitState({ waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null } });
+    lockHooks.beforeLock = () => seedWaitState({
+      waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null },
+      reported: { 'blocked:worker-1:needs an answer': iso(T0) },
+    });
+    const seen: Array<Record<string, string>> = [];
+
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      workers: ['worker-1'],
+      timeoutMinutes: 1,
+      onSleep: () => seen.push(readWaitStateFile().reported),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+    expect(seen[0]).toEqual({ 'blocked:worker-1:needs an answer': iso(T0) });
+  });
+
+  it.skipIf(live === null)('takes over the live waiter seen at startup when the startup write failed', async () => {
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+    seedWaitState({ waiter: { token: 'old-wait', pid: process.pid, process_started_at: live } });
+    writeFaults.failNext = 1;
+    const seen: unknown[] = [];
+
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      workers: ['worker-1'],
+      timeoutMinutes: 1,
+      onSleep: () => seen.push(readWaitStateFile().waiter),
+    });
+
+    expect(writeFaults.failNext).toBe(0);
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(seen[0]).toMatchObject({ pid: process.pid });
+    expect(seen[0]).not.toMatchObject({ token: 'old-wait' });
+  });
+
+  it.skipIf(live === null)('ends with its reported merged into the file, and leaves a live waiter of another token in place', async () => {
+    lockHooks.beforeLock = () => seedWaitState({ waiter: { token: 'newer-wait', pid: process.pid, process_started_at: live } });
+    const blocked = snapshotOf(
+      [worker('worker-1', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => blocked, workers: ['worker-1'] });
+
+    expect(result).toMatchObject({ ok: true, reason: 'worker_blocked' });
+    expect(readWaitStateFile()).toMatchObject({
+      waiter: { token: 'newer-wait' },
+      reported: { 'blocked:worker-1:needs an answer': iso(T0) },
+    });
+  });
+
   it('does not report superseded when the first takeover fails over a dead waiter', async () => {
     seedWaitState({ waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null } });
     const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
@@ -1151,6 +1240,20 @@ describe('team wait: monitor failures, state and errors', () => {
     expect(result).toMatchObject({ ok: true, reason: 'timeout' });
     expect(readWaitStateFile().waiter).toBeUndefined();
     expect(readWaitStateFile().reported).toEqual({});
+  });
+
+  it('does not bring back a reported key that its last round dropped, when the wait ends in that round', async () => {
+    seedWaitState({ reported: { 'silent:worker-1': iso(T0 - 3 * 60 * MINUTE) } });
+    const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+    const blocked = snapshotOf(
+      [worker('worker-1', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, { snapshot: (at) => (at === T0 ? busy : blocked), workers: ['worker-1'] });
+
+    expect(result).toMatchObject({ ok: true, reason: 'worker_blocked', waited_ms: TEAM_WAIT_POLL_MS });
+    expect(readWaitStateFile().reported).toEqual({ 'blocked:worker-1:needs an answer': iso(T0 + TEAM_WAIT_POLL_MS) });
   });
 
   it('reports team_not_found when the team has no config', async () => {

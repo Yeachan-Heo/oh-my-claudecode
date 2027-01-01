@@ -65,7 +65,9 @@ export function stableAgentPath(env) {
       symlinkSync(agent, path);
     }
     return path;
-  } catch {
+  } catch (error) {
+    // Another process may create the link between the check and symlinkSync; accept that link.
+    if (error.code === 'EEXIST' && isLink(path)) return path;
     return null;
   }
 }

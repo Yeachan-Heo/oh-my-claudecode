@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 function row(pid: number, ppid: number, cpuSeconds: number | null = 0): ProcessRow {
-  return { pid, ppid, rssKb: 100, cpuSeconds, ageSeconds: 0, command: `p${pid}` };
+  return { pid, ppid, rssKb: 100, cpuSeconds, childCpuSeconds: null, ageSeconds: 0, command: `p${pid}` };
 }
 
 function table(...rows: ProcessRow[]): Map<number, ProcessRow> {
@@ -29,13 +29,23 @@ function fakeRun(stdout: string): PsRun {
   return async () => ({ stdout });
 }
 
-/** A /proc/<pid>/stat file with the given utime and stime, in clock ticks. */
-function writeProcStat(procRoot: string, pid: number, ppid: number, utime: number, stime: number): void {
+/** A /proc/<pid>/stat file with the given utime, stime, cutime and cstime, in clock ticks. */
+function writeProcStat(
+  procRoot: string,
+  pid: number,
+  ppid: number,
+  utime: number,
+  stime: number,
+  cutime = 0,
+  cstime = 0,
+): void {
   const fields = Array<string>(50).fill('0');
   fields[0] = 'S';
   fields[1] = String(ppid);
   fields[11] = String(utime);
   fields[12] = String(stime);
+  fields[13] = String(cutime);
+  fields[14] = String(cstime);
   fields[19] = '1000';
   mkdirSync(join(procRoot, String(pid)), { recursive: true });
   writeFileSync(join(procRoot, String(pid), 'stat'), `${pid} (claude) ${fields.join(' ')}\n`);
@@ -157,6 +167,7 @@ describe('readProcessTable', () => {
       ppid: 1,
       rssKb: 2048,
       cpuSeconds: 1.5,
+      childCpuSeconds: null,
       ageSeconds: 184,
       command: 'Google Chrome Helper',
     });
@@ -177,6 +188,16 @@ describe('readProcessTable', () => {
     const t = await readProcessTable({ run: fakeRun(stdout), platform: 'linux', procRoot });
     expect(t?.get(5)?.cpuSeconds).toBe(2);
     expect(t?.get(6)?.cpuSeconds).toBeNull();
+  });
+
+  it('reads the CPU time of reaped children (cutime and cstime) from /proc on Linux', async () => {
+    const procRoot = mkdtempSync(join(tmpdir(), 'omc-process-table-'));
+    roots.push(procRoot);
+    writeProcStat(procRoot, 5, 1, 150, 50, 300, 100);
+    const stdout = '5 1 300 0:02 00:10 node\n6 1 300 0:02 00:10 gone\n';
+    const t = await readProcessTable({ run: fakeRun(stdout), platform: 'linux', procRoot });
+    expect(t?.get(5)?.childCpuSeconds).toBe(4);
+    expect(t?.get(6)?.childCpuSeconds).toBeNull();
   });
 
   it('returns null for a line that does not parse, for a bad age, and for no rows', async () => {

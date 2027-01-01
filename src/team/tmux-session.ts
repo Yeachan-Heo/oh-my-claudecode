@@ -4574,6 +4574,30 @@ function inputTextWaits(
 }
 
 /**
+ * Whether the pane shows that an earlier Enter sent `typed`: the provider is working on a turn, or the text is in the history
+ * above the field. `unknown` when the pane cannot be read, so nothing is known.
+ */
+async function submittedEvidence(
+  paneId: string,
+  identity: TmuxServerIdentity,
+  serverIdentityDependencies: TmuxServerIdentityDependencies | undefined,
+  typed: string,
+): Promise<"sent" | "none" | "unknown"> {
+  const observation = await capturePaneObservation(paneId, {
+    operation: "submitted-evidence",
+    tmuxServerIdentity: identity,
+    serverIdentityDependencies,
+  });
+  if (!observation.ok) return "unknown";
+  if (
+    paneHasActiveTask(observation.captured) ||
+    paneTailContainsLiteralLine(observation.captured, typed)
+  )
+    return "sent";
+  return "none";
+}
+
+/**
  * Presses Enter for the text `typed` on the input line, at most INPUT_SUBMIT_ATTEMPTS times. Each round checks
  * the pane first. The text counts as submitted when it leaves the field.
  */
@@ -4676,14 +4700,13 @@ async function typeAndSubmitSteps(
       const addition = protectDraft ? humanAdditionHash(field, text) : undefined;
       return addition === undefined ? { kind: "held" } : { kind: "held", draftSha256: addition };
     }
+    // Our text left the field after an earlier send. It is typed again only when the pane shows no sign that Enter sent it
+    // and the field is empty: an unreadable field, or someone else's text in it, could take the typed text too.
     if (recordHash === typedHash) {
-      // An unreadable field may still hold our text: Enter could submit something else.
-      if (field.kind === "unknown") return { kind: "held" };
-      // The text left the field without Enter from OMC: it was submitted.
-      setTypedHash(identity, paneId, undefined);
-      return { kind: "submitted" };
+      const evidence = await submittedEvidence(paneId, identity, serverIdentityDependencies, text);
+      if (evidence === "sent") return { kind: "submitted" };
+      if (evidence === "unknown" || field.kind !== "empty") return { kind: "held" };
     }
-    // No trace of our text in this pane: type it as usual.
   }
   // Residue: an earlier OMC text still sits in the field. Enter clears it before our text is typed.
   if (
@@ -4831,11 +4854,11 @@ async function paneShowsShell(
   if (process.platform === "win32") return false;
   try {
     // Lazy import: tmux-detector imports this module, so a static import would form a cycle.
-    const { providerRunningInPane } = await import(
+    const { providerRunningInPaneAsync } = await import(
       "../features/rate-limit-wait/tmux-detector.js"
     );
     return (
-      providerRunningInPane(paneId, tmuxServerIdentity.socket_path) === false
+      (await providerRunningInPaneAsync(paneId, tmuxServerIdentity.socket_path)) === false
     );
   } catch {
     return false;
@@ -5578,6 +5601,7 @@ export async function waitForStartupPaneReady(
 async function startupPaneSubmitBlockReason(
   context: StartupPaneContext,
   attemptAlreadyFenced: boolean,
+  resumeChoice?: boolean,
 ): Promise<
   | Extract<StartupPaneReadyResult, { ok: false }>["reason"]
   | "claude_startup_dialog_pending"
@@ -5599,9 +5623,10 @@ async function startupPaneSubmitBlockReason(
       : {}),
   });
   if (!observation.ok || !observation.captured.trim()) return "capture_failed";
+  // Enter answers a resume offer that is still on screen, so the offer is read here as it is in the startup wait.
   const startupDialog =
     context.provider === "claude"
-      ? detectClaudeStartupDialog(observation.captured)
+      ? detectClaudeStartupDialog(observation.captured, { resumeChoice })
       : null;
   if (startupDialog === "claude_bypass_permissions")
     return "claude_bypass_permissions_consent_required";
@@ -5623,13 +5648,19 @@ async function startupPaneSubmitBlockReason(
 export async function deliverStartupInbox(
   context: StartupPaneContext,
   message: string,
-  options: { attemptAlreadyFenced?: boolean; resumeChoice?: boolean } = {},
+  options: {
+    attemptAlreadyFenced?: boolean;
+    resumeChoice?: boolean;
+    /** Wait for the pane's first prompt this long; default is the startup wait of OMC_TEAM_READY_TIMEOUT_MS. */
+    readyTimeoutMs?: number;
+  } = {},
 ): Promise<
   { ok: true; kind: "attempted_unconfirmed" } | { ok: false; reason: string }
 > {
   if (message.length > 200) return { ok: false, reason: "message_too_long" };
+  const readyTimeoutMs = options.readyTimeoutMs ?? resolveStartupReadyTimeoutMs(process.env);
   const ready = await waitForStartupPaneReady(context, {
-    timeoutMs: resolveStartupReadyTimeoutMs(process.env),
+    timeoutMs: readyTimeoutMs,
     attemptAlreadyFenced: options.attemptAlreadyFenced,
     resumeChoice: options.resumeChoice,
   });
@@ -5638,12 +5669,13 @@ export async function deliverStartupInbox(
     let preInputBlockReason = await startupPaneSubmitBlockReason(
       context,
       options.attemptAlreadyFenced ?? false,
+      options.resumeChoice,
     );
     // A first-run dialog can draw after the wait saw the input prompt. Nothing
     // is typed yet, so the wait handles it like any startup dialog, once.
     if (preInputBlockReason === "claude_startup_dialog_pending") {
       const answered = await waitForStartupPaneReady(context, {
-        timeoutMs: resolveStartupReadyTimeoutMs(process.env),
+        timeoutMs: readyTimeoutMs,
         attemptAlreadyFenced: options.attemptAlreadyFenced,
         resumeChoice: options.resumeChoice,
       });
@@ -5651,6 +5683,7 @@ export async function deliverStartupInbox(
       preInputBlockReason = await startupPaneSubmitBlockReason(
         context,
         options.attemptAlreadyFenced ?? false,
+        options.resumeChoice,
       );
     }
     if (preInputBlockReason === "claude_startup_dialog_pending")
@@ -5666,6 +5699,7 @@ export async function deliverStartupInbox(
       const submitBlockReason = await startupPaneSubmitBlockReason(
         context,
         options.attemptAlreadyFenced ?? false,
+        options.resumeChoice,
       );
       // The trigger is typed: Enter would now answer the dialog, not submit it.
       if (submitBlockReason === "claude_startup_dialog_pending")
@@ -5762,7 +5796,7 @@ export async function probeStartupPaneActivity(
 export async function retryStartupInboxSubmit(
   context: StartupPaneContext,
   message: string,
-  options: { attemptAlreadyFenced?: boolean } = {},
+  options: { attemptAlreadyFenced?: boolean; resumeChoice?: boolean } = {},
 ): Promise<StartupInboxResubmitOutcome> {
   if (!(await startupContextIsActive(context, options.attemptAlreadyFenced)))
     return "unavailable";
@@ -5781,7 +5815,7 @@ export async function retryStartupInboxSubmit(
   if (
     !observation.ok ||
     (context.provider === "claude" &&
-      detectClaudeStartupDialog(observation.captured)) ||
+      detectClaudeStartupDialog(observation.captured, { resumeChoice: options.resumeChoice })) ||
     detectPaneTrustPromptKind(observation.captured, context.provider)
   )
     return "unavailable";
@@ -6596,9 +6630,17 @@ export async function observeTeamSessionTargetPresence(args: {
         window.index === target.windowIndex,
     );
     if (matches.length > 1) return { kind: "unknown" };
-    return matches.length === 0
-      ? { kind: "absent" }
-      : { kind: "present_unowned" };
+    // Renumbering or moving a window changes its index while the leader pane lives on, so an empty index proves
+    // nothing: the recorded leader pane decides.
+    if (matches.length === 0) {
+      const leader = await getTmuxPaneLivenessFromInventory(
+        args.leaderPaneId,
+        args.tmuxServerIdentity,
+      );
+      if (leader === "unknown") return { kind: "unknown" };
+      return leader === "alive" ? { kind: "present_unowned" } : { kind: "absent" };
+    }
+    return { kind: "present_unowned" };
   }
 
   const sessionTarget = normalizeDetachedSessionTarget(args.sessionName);

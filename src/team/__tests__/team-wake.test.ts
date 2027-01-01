@@ -503,6 +503,16 @@ describe('wakeTeam', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('a helper still on its pane and not parked is left out of the report of a wake, which counts only parked helpers', async () => {
+    writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { pane_id: '%5' })]));
+
+    const result = await wakeTeam(teamName, cwd);
+
+    expect(calls.map((call) => call.workerName)).toEqual(['worker-1']);
+    expect(result.code).toBe(0);
+    expect(result.report?.workers.map((entry) => entry.name)).toEqual(['worker-1']);
+  });
+
   it('a joined request that fails gets at most one fresh attempt after it, two starts in all', async () => {
     writeConfig(baseConfig([worker('worker-1', 1, { parked: parked() }), worker('worker-2', 2, { parked: parked() })]));
     state.pending = { workerName: 'worker-1', requestId: 'waiting-request', resumeConversation: true, afterAttempt: false, endsOnAttempt: true };

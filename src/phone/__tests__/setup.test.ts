@@ -17,15 +17,18 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
+import { getRuntimePackageVersion } from '../../lib/version.js';
 import { readPhoneConfig, type PhoneConfig } from '../config.js';
 import { callActive } from '../process.js';
 import { phonePaths } from '../paths.js';
 import { ensurePythonEnv, writeRuntimeFile, type CommandResult, type RunCommand } from '../python-env.js';
+import { removePhone } from '../remove.js';
 import { readSecrets, writeSecrets } from '../secrets.js';
 import { askStream, runSetup, type SetupIo } from '../setup.js';
 import type { SessionDriver } from '../session-driver.js';
 
-vi.mock('../process.js', () => ({
+vi.mock('../process.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../process.js')>()),
   callActive: vi.fn(() => false),
   voiceRunning: vi.fn(() => false),
   startVoice: vi.fn(async () => ({ pid: 1, alreadyRunning: false })),
@@ -39,6 +42,8 @@ const TWILIO_NUMBER = '+48600300400';
 const ENV_KEYS = [
   'OMC_PHONE',
   'OMC_HOME',
+  'HOME',
+  'USERPROFILE',
   'CLAUDE_CONFIG_DIR',
   'XDG_RUNTIME_DIR',
   'OMC_TWILIO_AUTH_TOKEN',
@@ -166,7 +171,7 @@ describe('phone install files', () => {
   let saved: string | undefined;
 
   beforeEach(() => {
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'phone-files-')));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'phone-files-')));
     saved = process.env.OMC_HOME;
     process.env.OMC_HOME = root;
   });
@@ -237,7 +242,7 @@ describe('phone setup', () => {
 
   beforeEach(() => {
     saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
-    root = realpathSync(mkdtempSync(join(tmpdir(), 'phone-setup-')));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'phone-setup-')));
     workDir = join(root, 'work');
     mkdirSync(workDir);
     mkdirSync(join(root, 'claude'));
@@ -246,6 +251,8 @@ describe('phone setup', () => {
     Object.assign(process.env, {
       OMC_PHONE: '1',
       OMC_HOME: root,
+      HOME: root,
+      USERPROFILE: root,
       CLAUDE_CONFIG_DIR: join(root, 'claude'),
       OMC_TWILIO_AUTH_TOKEN: 'twilio-test-token-0001',
       LIVEKIT_URL: 'wss://lk.example.test',
@@ -491,13 +498,51 @@ describe('phone setup', () => {
     expect(phoneHasNothingWritten()).toBe(true);
   });
 
-  it('a first install whose trunks cannot be removed names what to delete in the Twilio console', async () => {
+  it('a first install whose trunks cannot be removed keeps the phone files for omc phone remove, and says so', async () => {
     trust();
     const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS), { trunkCode: 1, trunkStderr: 'LiveKit refused the request', removeCode: 1 });
     expect(await runSetup(io, fakeDriver())).toBe(1);
     expect(io.printed.join('\n')).toContain('Removing the trunks failed (LiveKit refused the request).');
+    expect(io.printed.join('\n')).toContain('omc phone remove deletes the trunks');
     expect(io.printed.join('\n')).toContain('named omc-phone');
-    expect(phoneHasNothingWritten()).toBe(true);
+    // The runtime file names the trunk for remove; the keys and the venv it needs to delete the trunk stay with it.
+    expect(JSON.parse(readFileSync(stateFile('runtime.json'), 'utf8'))).not.toHaveProperty('trunkId');
+    expect(existsSync(stateFile('secrets.env'))).toBe(true);
+    expect(existsSync(join(phonePaths(getRuntimePackageVersion()).versionDir as string, 'venv', 'bin', 'python'))).toBe(true);
+    expect(readPhoneConfig().trunkId).toBeUndefined();
+  });
+
+  it('refuses a new setup while the trunk of a failed first install is not removed, and runs nothing', async () => {
+    trust();
+    const failed = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS), { trunkCode: 1, trunkStderr: 'LiveKit refused the request', removeCode: 1 });
+    expect(await runSetup(failed, fakeDriver())).toBe(1);
+    const runtimeBefore = readFileSync(stateFile('runtime.json'), 'utf8');
+
+    const again = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
+    expect(await runSetup(again, fakeDriver())).toBe(1);
+    expect(again.printed.join('\n')).toContain('Run omc phone remove, then setup again.');
+    expect(again.asked).toEqual([]);
+    expect(again.commands).toEqual([]);
+    expect(again.trunkEnvs).toHaveLength(0);
+    expect(readFileSync(stateFile('runtime.json'), 'utf8')).toBe(runtimeBefore);
+    expect(existsSync(stateFile('secrets.env'))).toBe(true);
+    expect(readPhoneConfig().trunkId).toBeUndefined();
+  });
+
+  it('after omc phone remove deletes that trunk, setup runs as a first install again', async () => {
+    trust();
+    const failed = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS), { trunkCode: 1, trunkStderr: 'LiveKit refused the request', removeCode: 1 });
+    expect(await runSetup(failed, fakeDriver())).toBe(1);
+
+    const removal = new FakeIo([], { removeCode: 0 });
+    expect(await removePhone({ io: removal, driver: fakeDriver() })).toBe(0);
+    expect(removal.removals).toHaveLength(1);
+    expect(existsSync(stateFile('runtime.json'))).toBe(false);
+
+    const again = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
+    expect(await runSetup(again, fakeDriver())).toBe(0);
+    expect(again.asked).toContain('Twilio Account SID (starts with AC)');
+    expect(readPhoneConfig().trunkId).toBe('ST_testtrunk1');
   });
 
   it('refuses while another write holds the lock on calls.json, and changes nothing', async () => {

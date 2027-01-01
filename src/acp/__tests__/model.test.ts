@@ -37,6 +37,25 @@ describe('omc acp --model', () => {
     expect(logOf(log)).not.toMatch(/^set_model /m);
   });
 
+  it('sends a model[effort] name to session/set_model first, even when the agent offers a model config option', async () => {
+    const { cwd, log } = projectWithAlias(['--model-option', '--set-model', '--effort-model']);
+
+    expect(await run(cwd, 'provider/model[high]')).toEqual(['pong']);
+    expect(logOf(log)).toMatch(/^set_model provider\/model\[high\]$/m);
+    expect(logOf(log)).not.toMatch(/^config /m);
+  });
+
+  it('reports a model[effort] name the model config option refuses, when session/set_model is missing, before the prompt', async () => {
+    const { cwd, log } = projectWithAlias(['--model-option']);
+
+    const failure = await failureOf(run(cwd, 'provider/model[high]'));
+    expect(failure).toMatchObject({ code: 'ACP_MODEL_UNSUPPORTED' });
+    expect(failure?.message).toContain('"provider/model[high]"');
+    expect(failure?.message).toContain('not a config option value');
+    expect(logOf(log)).toMatch(/^config model provider\/model\[high\]$/m);
+    expect(logOf(log)).not.toContain('prompt ping');
+  });
+
   it('uses the config option, not session/set_model, when the agent offers both', async () => {
     const { cwd, log } = projectWithAlias(['--model-option', '--set-model']);
 

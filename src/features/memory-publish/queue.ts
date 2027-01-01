@@ -10,6 +10,7 @@ import { basename, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
 import { writeOrigin } from '../../lib/write-origin.js';
+import { repoOf } from '../../../scripts/lib/auto-check-config.mjs';
 import { startPublishDrain } from './drainer.js';
 import { allowedSinks, outwardEntry } from './guard.js';
 
@@ -48,11 +49,14 @@ export interface PublishEntry {
   notionPage?: string;
 }
 
-/** Whether publishing is on for a project: `OMC_MEMORY_PUBLISH=1` and the project is not in `OMC_MEMORY_PUBLISH_EXCLUDE` (a path or a name). */
+/**
+ * Whether publishing is on for a project: `OMC_MEMORY_PUBLISH=1` and neither the project nor its main repository is in
+ * `OMC_MEMORY_PUBLISH_EXCLUDE` (a path or a name). A linked worktree is excluded with the repository it belongs to.
+ */
 export function publishEnabled(project: string, env: NodeJS.ProcessEnv = process.env): boolean {
   if (env.OMC_MEMORY_PUBLISH !== '1') return false;
   const excluded = (env.OMC_MEMORY_PUBLISH_EXCLUDE ?? '').split(',').map(part => part.trim()).filter(Boolean);
-  return !excluded.includes(project) && !excluded.includes(basename(project));
+  return ![project, repoOf(project).key].some(path => excluded.includes(path) || excluded.includes(basename(path)));
 }
 
 /** The sinks whose own switch is on. */

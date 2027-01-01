@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { homedir } from 'os';
 import {
   ensureWorkerWorkspaceCopies,
@@ -66,6 +66,9 @@ describe('worker folder with one copy per repository of a workspace', () => {
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
   let previousStateDir: string | undefined;
+  let previousGitConfigGlobal: string | undefined;
+  let previousGitConfigSystem: string | undefined;
+  let previousGitCeilingDirectories: string | undefined;
 
   function repos(): WorkspaceRepo[] {
     return [
@@ -78,12 +81,19 @@ describe('worker folder with one copy per repository of a workspace', () => {
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousStateDir = process.env.OMC_STATE_DIR;
+    previousGitConfigGlobal = process.env.GIT_CONFIG_GLOBAL;
+    previousGitConfigSystem = process.env.GIT_CONFIG_SYSTEM;
+    previousGitCeilingDirectories = process.env.GIT_CEILING_DIRECTORIES;
     // A folder of its own under the home, not under the temp folder: OMC treats the temp folder as a sensitive location and
     // would ignore the workspace marker. HOME and USERPROFILE point at the same folder, so state without a workspace anchor
     // stays inside it and is removed with it.
     base = realpathSync.native(mkdtempSync(join(homedir(), 'git-worktree-workspace-')));
     process.env.HOME = base;
     process.env.USERPROFILE = base;
+    // Git reads no host or global configuration, and stops at the home folder when it walks up from the workspace.
+    process.env.GIT_CONFIG_GLOBAL = join(base, 'gitconfig');
+    process.env.GIT_CONFIG_SYSTEM = join(base, 'gitconfig-system');
+    process.env.GIT_CEILING_DIRECTORIES = dirname(base);
     delete process.env.OMC_STATE_DIR;
     ws = join(base, 'ws');
     mkdirSync(ws);
@@ -99,6 +109,12 @@ describe('worker folder with one copy per repository of a workspace', () => {
     else process.env.USERPROFILE = previousUserProfile;
     if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
     else process.env.OMC_STATE_DIR = previousStateDir;
+    if (previousGitConfigGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+    else process.env.GIT_CONFIG_GLOBAL = previousGitConfigGlobal;
+    if (previousGitConfigSystem === undefined) delete process.env.GIT_CONFIG_SYSTEM;
+    else process.env.GIT_CONFIG_SYSTEM = previousGitConfigSystem;
+    if (previousGitCeilingDirectories === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = previousGitCeilingDirectories;
     rmSync(base, { recursive: true, force: true });
   });
 

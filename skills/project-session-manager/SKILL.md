@@ -450,23 +450,29 @@ Parse `{{ARGUMENTS}}` to determine:
      worktree_root="$(psm_get_worktree_root)" || return 1
      worktree_path="$worktree_root/$project_alias/issue-$issue_number"
      cd "$local_path" || return 1
-     # The commit to start from and the base it came from: remote|base|sha. Its notes go to stderr.
-     local source_line source_rc=0 source_base source_sha
-     source_line=$(psm_base_source "$local_path" "${base:-}") || source_rc=$?
-     if [[ "$source_rc" -ne 0 ]]; then
-       printf '%s\n' "$source_line"
-       return 1
-     fi
-     IFS='|' read -r _ source_base source_sha <<< "$source_line"
      # PSM's own files must not make the new worktree dirty: kill and cleanup keep a dirty worktree.
      psm_exclude_psm_files "$local_path" || return 1
-     # -b creates the branch at that commit in the new worktree and leaves the local checkout alone.
-     git worktree add -b "$branch_name" "$worktree_path" "$source_sha" || return 1
-     # psm.sh fix reads this base back when it registers the session.
-     git config "branch.${branch_name}.psmBase" "$source_base" || {
-       echo "error|Could not record the base of ${branch_name}; delete $worktree_path by hand"
-       return 1
-     }
+     # An existing branch is used as it is, so its base is neither looked up nor recorded.
+     local source_base=""
+     if ! git show-ref --verify --quiet "refs/heads/$branch_name"; then
+       # The commit to start from and the base it came from: remote|base|sha. Its notes go to stderr.
+       local source_line source_rc=0 source_sha
+       source_line=$(psm_base_source "$local_path" "${base:-}") || source_rc=$?
+       if [[ "$source_rc" -ne 0 ]]; then
+         printf '%s\n' "$source_line"
+         return 1
+       fi
+       IFS='|' read -r _ source_base source_sha <<< "$source_line"
+       # Create the branch at that commit; the worktree below checks it out and leaves the local checkout alone.
+       git branch --no-track "$branch_name" "$source_sha" || return 1
+       # psm.sh fix reads this base back when it registers the session.
+       git config "branch.${branch_name}.psmBase" "$source_base" || {
+         git branch -D "$branch_name" >/dev/null 2>&1 || true
+         echo "error|Could not record the base of ${branch_name}"
+         return 1
+       }
+     fi
+     git worktree add "$worktree_path" "$branch_name" || return 1
      # The issue title and URL are stored as data in the metadata; the prompt in step 4 never repeats them.
      psm_write_worktree_file "$worktree_path" .psm-session.json \
        jq -n \
@@ -474,7 +480,7 @@ Parse `{{ARGUMENTS}}` to determine:
          --arg project "$project_alias" \
          --arg ref "issue-$issue_number" \
          --arg branch "$branch_name" \
-         --arg base "$source_base" \
+         --arg base "${source_base:-${base:-main}}" \
          --arg created_at "$(date -Iseconds)" \
          --arg tmux_session "psm_${project_alias}_issue-$issue_number" \
          --arg worktree_path "$worktree_path" \
@@ -560,21 +566,26 @@ Parse `{{ARGUMENTS}}` to determine:
      worktree_root="$(psm_get_worktree_root)" || return 1
      worktree_path="$worktree_root/$project_alias/feat-$feature_name"
      cd "$local_path" || return 1
-     # The commit to start from and the base it came from: remote|base|sha. Its notes go to stderr.
-     local source_line source_rc=0 source_base source_sha
-     source_line=$(psm_base_source "$local_path" "${base:-}") || source_rc=$?
-     if [[ "$source_rc" -ne 0 ]]; then
-       printf '%s\n' "$source_line"
-       return 1
+     # An existing branch is used as it is, so its base is neither looked up nor recorded.
+     if ! git show-ref --verify --quiet "refs/heads/$branch_name"; then
+       # The commit to start from and the base it came from: remote|base|sha. Its notes go to stderr.
+       local source_line source_rc=0 source_base source_sha
+       source_line=$(psm_base_source "$local_path" "${base:-}") || source_rc=$?
+       if [[ "$source_rc" -ne 0 ]]; then
+         printf '%s\n' "$source_line"
+         return 1
+       fi
+       IFS='|' read -r _ source_base source_sha <<< "$source_line"
+       # Create the branch at that commit; the worktree below checks it out and leaves the local checkout alone.
+       git branch --no-track "$branch_name" "$source_sha" || return 1
+       # psm-feature-send reads this base back when it registers the session.
+       git config "branch.${branch_name}.psmBase" "$source_base" || {
+         git branch -D "$branch_name" >/dev/null 2>&1 || true
+         echo "error|Could not record the base of ${branch_name}"
+         return 1
+       }
      fi
-     IFS='|' read -r _ source_base source_sha <<< "$source_line"
-     # -b creates the branch at that commit in the new worktree and leaves the local checkout alone.
-     git worktree add -b "$branch_name" "$worktree_path" "$source_sha" || return 1
-     # psm-feature-send reads this base back when it registers the session.
-     git config "branch.${branch_name}.psmBase" "$source_base" || {
-       echo "error|Could not record the base of ${branch_name}"
-       return 1
-     }
+     git worktree add "$worktree_path" "$branch_name" || return 1
    }
 
    psm_feature_branch
@@ -809,7 +820,7 @@ omc teleport remove --force feat/my-repo-my-feature
 |------|-------------|---------|
 | `--worktree` | Create worktree (default, kept for compatibility) | `true` |
 | `--path <path>` | Custom worktree root directory | `~/Workspace/omc-worktrees/` |
-| `--base <branch>` | Base branch to create from | `main` |
+| `--base <branch>` | Base branch to create from. `origin/<branch>` starts from origin's branch and skips the fork source search. An existing branch is reused as it is, with no base. | The fork source's default branch when there is one, else `main` |
 | `--json` | Output as JSON | `false` |
 
 ### Worktree Layout

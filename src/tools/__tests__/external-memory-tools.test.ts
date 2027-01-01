@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { buildAllTools, buildListToolsResponse } from '../../mcp/tool-registry.js';
+import { externalMemoryToolsFor } from '../external-memory-tools.js';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { clearSecurityConfigCache, getSecurityConfig } from '../../lib/security-config.js';
 import {
@@ -24,7 +25,7 @@ let dir: string;
 let service: FakeService | null = null;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'external-tools-'));
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'external-tools-')));
 });
 
 afterEach(async () => {
@@ -305,11 +306,21 @@ describe('disableExternalLLM and the external memory tools', () => {
   }
 
   beforeEach(() => {
-    project = mkdtempSync(join(tmpdir(), 'external-tools-project-'));
+    project = realpathSync.native(mkdtempSync(join(tmpdir(), 'external-tools-project-')));
     // The user config and the process environment must not decide these cases: a fresh config home and no OMC_SECURITY.
-    savedEnv = { HOME: process.env.HOME, XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, OMC_SECURITY: process.env.OMC_SECURITY };
+    savedEnv = {
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+      APPDATA: process.env.APPDATA,
+      OMC_HOME: process.env.OMC_HOME,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+      OMC_SECURITY: process.env.OMC_SECURITY,
+    };
     mkdirSync(join(dir, 'home'), { recursive: true });
     process.env.HOME = join(dir, 'home');
+    process.env.USERPROFILE = join(dir, 'home');
+    process.env.APPDATA = join(dir, 'appdata');
+    process.env.OMC_HOME = join(dir, 'omc-home');
     process.env.XDG_CONFIG_HOME = join(dir, 'xdg');
     delete process.env.OMC_SECURITY;
     clearSecurityConfigCache();
@@ -413,6 +424,49 @@ describe('disableExternalLLM and the external memory tools', () => {
 
     expect(result.isError).toBe(true);
     expect(textOf(result)).toContain('disableExternalLLM');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('applies the user config under win32, which names it by APPDATA', () => {
+    const appData = join(dir, 'appdata');
+    const env = { ...envWith(REMOTE), APPDATA: appData };
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      expect(externalMemoryToolsFor(env).map(tool => tool.name)).toEqual(EXTERNAL_TOOLS);
+
+      mkdirSync(join(appData, 'claude-omc'), { recursive: true });
+      writeFileSync(join(appData, 'claude-omc', 'config.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+      expect(externalMemoryToolsFor(env)).toEqual([]);
+    } finally {
+      if (platform) Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('refuses get and forget once delete is off in the file, with no request', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(record('alpha')));
+    const env = writeProviderFiles(dir, REMOTE, { ...FULL });
+    const tools = buildAllTools(env);
+    writeProviderFiles(dir, REMOTE, { autoRecall: false, delete: false });
+
+    for (const name of ['external_memory_get', 'external_memory_forget']) {
+      const tool = tools.find(candidate => candidate.name === name);
+      if (!tool) throw new Error(`${name} is not registered`);
+      const result = await tool.handler(name === 'external_memory_get' ? { memoryId: MEMORY_ID } : { memoryId: MEMORY_ID, expectedContent: 'alpha' });
+      expect(result.isError).toBe(true);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('refuses the search once autoRecall is set in the file, with no request', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ results: [] })));
+    const env = writeProviderFiles(dir, REMOTE, { autoRecall: false });
+    const search = buildAllTools(env).find(candidate => candidate.name === 'external_memory_search');
+    if (!search) throw new Error('external_memory_search is not registered without autoRecall');
+
+    writeProviderFiles(dir, REMOTE, {});
+    const refused = await search.handler({ query: 'deploy' });
+    expect(refused.isError).toBe(true);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 

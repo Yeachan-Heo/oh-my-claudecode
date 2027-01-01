@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hostBootNow } from '../host-boot.js';
-import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import {
   currentLeaderProcess,
   describeTeamLeader,
@@ -34,6 +35,8 @@ vi.mock('../team-owner-epoch.js', async (importOriginal) => {
     ...actual,
     currentStrictProcessStartIdentity: (pid?: number) =>
       identityMock.override ? identityMock.override(pid) : actual.currentStrictProcessStartIdentity(pid),
+    currentProcessStartIdentity: (pid?: number, timeoutMs?: number) =>
+      identityMock.override ? identityMock.override(pid) : actual.currentProcessStartIdentity(pid, timeoutMs),
   };
 });
 
@@ -102,6 +105,11 @@ describe('describeTeamLeader, rules applied in order with substituted readers', 
     expect(startIdentity).toHaveBeenCalledTimes(1);
   });
 
+  it('rule 1 with a leader record that has a boot id: unknown, not dead, when this boot id cannot be read', () => {
+    const config = { host_boot: { ...NOW_BOOT, boot_id: 'boot-old' }, leader_process: LEADER };
+    expect(describeTeamLeader(config, readers({ bootId: () => null }))).toEqual({ state: 'unknown', reason: 'unreadable' });
+  });
+
   it('rule 1 comes before rule 2: an earlier boot without a leader record is dead too', () => {
     const config = { host_boot: { ...NOW_BOOT, boot_id: 'boot-old' } };
     expect(describeTeamLeader(config, readers())).toEqual({ state: 'dead', reason: 'previous_boot' });
@@ -114,6 +122,13 @@ describe('describeTeamLeader, rules applied in order with substituted readers', 
   it('rule 3: a known boot id that differs from this boot is unknown, not dead', () => {
     const config = { host_boot: NOW_BOOT, leader_process: { ...LEADER, boot_id: 'boot-b' } };
     expect(describeTeamLeader(config, readers())).toEqual({ state: 'unknown', reason: 'foreign_host' });
+  });
+
+  it('rule 3 with a leader record that has a boot id: unknown, not judged by its end, when this boot id cannot be read', () => {
+    expect(describeTeamLeader(TEAM, readers({ bootId: () => null, processEnded: () => true }))).toEqual({
+      state: 'unknown',
+      reason: 'unreadable',
+    });
   });
 
   it('rule 3 is skipped when the record has no boot id', () => {
@@ -142,6 +157,22 @@ describe('describeTeamLeader, rules applied in order with substituted readers', 
   it('machine id: a leader record from another machine is unknown when its pid does not exist', () => {
     const config = { host_boot: NOW_BOOT, leader_process: { ...LEADER, machine_id: 'machine-2' } };
     expect(describeTeamLeader(config, readers({ processEnded: () => true }))).toEqual({ state: 'unknown', reason: 'foreign_host' });
+  });
+
+  it('machine id: a record with neither a machine id nor a boot id is unknown when its process has ended, not dead', () => {
+    const config = { host_boot: NOW_BOOT, leader_process: { ...LEADER, machine_id: null, boot_id: null } };
+    expect(describeTeamLeader(config, readers({ startIdentity: () => null, processEnded: () => true }))).toEqual({
+      state: 'unknown',
+      reason: 'unreadable',
+    });
+  });
+
+  it('machine id: a record without a machine id is judged by its boot id, which names this machine', () => {
+    const config = { host_boot: NOW_BOOT, leader_process: { ...LEADER, machine_id: null } };
+    expect(describeTeamLeader(config, readers({ startIdentity: () => null, processEnded: () => true }))).toEqual({
+      state: 'dead',
+      reason: 'process_ended',
+    });
   });
 
   it('machine id: the same machine id is judged as usual', () => {
@@ -224,8 +255,7 @@ describe('leaderProcessOf', () => {
     expect(leaderProcessOf(process.pid)).toMatchObject({ pid: process.pid, start_identity: currentStrictProcessStartIdentity() });
   });
 
-  // The mock replaces the identity read on Linux and macOS only; Windows reads its identity through its own bounded probe.
-  describe.skipIf(process.platform === 'win32')('a start identity that is missing or malformed', () => {
+  describe('a start identity that is missing or malformed', () => {
     afterEach(() => {
       identityMock.override = null;
     });
@@ -243,6 +273,32 @@ describe('leaderProcessOf', () => {
 
   it.skipIf(process.platform !== 'linux')('records the machine id that host-boot records for this host', () => {
     expect(leaderProcessOf(process.pid)?.machine_id).toBe(hostBootNow().machine_id);
+  });
+});
+
+describe('the start identity read by the default readers', () => {
+  afterEach(() => {
+    identityMock.override = null;
+  });
+
+  it('is not read for a pid that has ended, so the leader is not judged alive by it', () => {
+    // spawnSync waits for the child to exit, so its pid has ended when it returns.
+    const endedPid = spawnSync(process.execPath, ['-e', '']).pid;
+    const probe = vi.fn(() => LEADER.start_identity);
+    identityMock.override = probe;
+    const now = hostBootNow();
+    const config = {
+      host_boot: now,
+      leader_process: {
+        pid: endedPid,
+        start_identity: LEADER.start_identity,
+        boot_id: null,
+        pid_namespace: null,
+        machine_id: now.machine_id,
+      },
+    };
+    expect(describeTeamLeader(config).state).not.toBe('alive');
+    expect(probe).not.toHaveBeenCalled();
   });
 });
 
@@ -305,10 +361,22 @@ describe('currentLeaderProcess', () => {
     expect(currentLeaderProcess()).toBeUndefined();
   });
 
-  it.skipIf(process.platform !== 'linux')('a valid OMC_SESSION_OWNER_PID is used and the ancestors are not searched', () => {
+  it.skipIf(process.platform !== 'linux')('an inherited valid OMC_SESSION_OWNER_PID is used when no claude host is among the ancestors', () => {
+    vi.stubEnv('OMC_SESSION_OWNER_PID', String(process.pid));
+    hostMock.override = () => null;
+    expect(currentLeaderProcess()?.pid).toBe(process.pid);
+  });
+
+  it.skipIf(process.platform !== 'linux')('the claude host among the ancestors wins over an inherited OMC_SESSION_OWNER_PID', () => {
+    vi.stubEnv('OMC_SESSION_OWNER_PID', String(process.pid));
+    hostMock.override = () => ({ pid: process.ppid, start: 'Tue Dec 22 09:00:00 2026' });
+    expect(currentLeaderProcess()?.pid).toBe(process.ppid);
+  });
+
+  it.skipIf(process.platform !== 'linux')('an inherited valid OMC_SESSION_OWNER_PID is used when the ancestor chain cannot be read', () => {
     vi.stubEnv('OMC_SESSION_OWNER_PID', String(process.pid));
     hostMock.override = () => {
-      throw new Error('the ancestors must not be searched');
+      throw new Error('process chain broken');
     };
     expect(currentLeaderProcess()?.pid).toBe(process.pid);
   });

@@ -6,14 +6,14 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { applyChangesWith, loadPanelWith, withoutOldSessionValues } from '../../features/feature-panel/panel.js';
 import { recordedEnv, type RecordedEnv } from '../../features/service/environment.js';
 import { serviceInstalled, serviceStatePath, serviceStatus, servicesDir } from '../../features/service/status.js';
 import { renderUnit, type ServiceName, UNIT_MARKER } from '../../features/service/units.js';
-import { endTask, installTask, queryTaskXml, taskPath, uninstallTask } from '../../features/service/windows-task.js';
+import { endTask, installTask, queryTaskXml, runSchtasks, taskPath, uninstallTask } from '../../features/service/windows-task.js';
 import type { NotificationPayload } from '../../notifications/types.js';
 import { getPackageDir } from '../../utils/package-dir.js';
 import { getPluginCacheBase } from '../../utils/paths.js';
@@ -89,12 +89,6 @@ const SWITCHES: Partial<Record<ServiceName, { variable: string; on: string }>> =
  * false, after printing why, when settings.json does not hold `1` afterwards, so that no unit is written.
  */
 async function enableSwitch(name: ServiceName, { variable, on }: { variable: string; on: string }): Promise<boolean> {
-  if (name === 'recover' && commandDeps().env.OMC_RECOVER === '0') {
-    console.error(
-      'Session recording is still off here, so recover will find nothing. OMC_RECOVER=0 is set in this shell: unset it, then install again.',
-    );
-    return false;
-  }
   const base = withoutOldSessionValues(commandDeps()).deps;
   const env = { ...base.env };
   delete env[variable];
@@ -177,7 +171,10 @@ function deactivate(name: ServiceName, platform: UnitPlatform): void {
   }
 }
 
-/** The unit file or Windows task of a service when one exists and omc service did not write it: its path or task name. */
+/**
+ * The unit file or Windows task of a service when one exists and omc service did not write it: its path or task name.
+ * Throws when the Windows task cannot be read, so the caller stops before it changes anything.
+ */
 function foreignUnitOf(name: ServiceName, platform: Platform): string | null {
   if (platform === 'win32') {
     const xml = queryTaskXml(name);
@@ -207,6 +204,38 @@ function eventWatchOffIn(settings: Record<string, unknown>): boolean {
   return settings.OMC_EVENT_WATCH !== undefined && settings.OMC_EVENT_WATCH !== '1';
 }
 
+/** Asks the service manager for an answer. It throws when the manager cannot be reached, so install stops before it stops a daemon. */
+function checkServiceManager(platform: Platform): void {
+  if (platform === 'win32') {
+    runSchtasks(['/Query']);
+  } else if (platform === 'linux') {
+    run('systemctl', ['--user', 'show-environment']);
+  } else {
+    run('launchctl', ['print', `gui/${process.getuid?.() ?? 0}`]);
+  }
+}
+
+/** The node binary the services run: the PATH entry that links to the running one, so a Homebrew upgrade to a new version directory keeps the unit valid. */
+function stableNodePath(): string {
+  const running = process.execPath;
+  let real: string;
+  try {
+    real = realpathSync.native(running);
+  } catch {
+    return running;
+  }
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    const candidate = join(dir, basename(running));
+    try {
+      if (realpathSync.native(candidate) === real) return candidate;
+    } catch {
+      // Not in this directory.
+    }
+  }
+  return running;
+}
+
 async function installServices(names: ServiceName[], childArgs: string[]): Promise<number> {
   const platform = currentPlatform();
   if (platform === null) {
@@ -220,11 +249,23 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
   }
   // Every name is checked before anything is stopped, written or switched on, so a refusal changes nothing.
   for (const name of names) {
-    const foreign = foreignUnitOf(name, platform);
+    let foreign: string | null;
+    try {
+      foreign = foreignUnitOf(name, platform);
+    } catch (error) {
+      const where = platform === 'win32' ? taskPath(name) : unitPathOf(name, platform);
+      console.error(`cannot read ${where}: ${(error as Error).message}. Nothing was changed.`);
+      return 1;
+    }
     if (foreign !== null) {
       console.error(`${foreign} was not written by omc service. Nothing was changed: move it aside, then install again.`);
       return 2;
     }
+  }
+  const source = join(getPackageDir(), 'scripts', 'service-launch.mjs');
+  if (!existsSync(source)) {
+    console.error(`cannot find the service launcher: ${source}. Nothing was changed.`);
+    return 1;
   }
   const launcher = join(servicesDir(), 'launch.mjs');
   const before = settingsForInstall();
@@ -240,6 +281,19 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
     console.error('event-watch is turned off in settings.json. Nothing was changed. Run: omc features enable event-watch');
     return 2;
   }
+  // In a Claude Code session the shell value may come from settings.json, so it is not a refusal there; the check below decides.
+  if (names.includes('recover') && process.env.CLAUDECODE !== '1' && commandDeps().env.OMC_RECOVER === '0') {
+    console.error(
+      'Session recording is still off here, so recover will find nothing. OMC_RECOVER=0 is set in this shell: unset it, then install again.',
+    );
+    return 2;
+  }
+  try {
+    checkServiceManager(platform);
+  } catch (error) {
+    console.error(`cannot reach the service manager: ${(error as Error).message}. Nothing was changed.`);
+    return 1;
+  }
   for (const name of names) {
     const switchOf = SWITCHES[name];
     if (switchOf !== undefined && !(await enableSwitch(name, switchOf))) return 2;
@@ -248,12 +302,8 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
   const after = settingsForInstall();
   if (after === null) return 2;
   const plans = plansFor(names, launcher, after.env);
+  const node = stableNodePath();
 
-  const source = join(getPackageDir(), 'scripts', 'service-launch.mjs');
-  if (!existsSync(source)) {
-    console.error(`cannot find the service launcher: ${source}`);
-    return 1;
-  }
   const dir = servicesDir();
   mkdirSync(dir, { recursive: true });
   copyFileSync(source, launcher);
@@ -281,7 +331,7 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
         installTask({
           name,
           dir,
-          node: process.execPath,
+          node,
           launcher,
           args: name === 'event-watch' ? childArgs : [],
           env: env.values,
@@ -297,7 +347,7 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
     const unit = renderUnit({
       name,
       platform,
-      node: process.execPath,
+      node,
       launcher,
       env: env.values,
       args: name === 'event-watch' ? childArgs : [],
@@ -333,6 +383,17 @@ function uninstallServices(names: ServiceName[]): number {
   if (platform === null) {
     console.error(UNSUPPORTED);
     return 1;
+  }
+  // Every task is read before one is removed, so a failed read changes nothing.
+  if (platform === 'win32') {
+    for (const name of names) {
+      try {
+        queryTaskXml(name);
+      } catch (error) {
+        console.error(`cannot read ${taskPath(name)}: ${(error as Error).message}. Nothing was changed.`);
+        return 1;
+      }
+    }
   }
   for (const name of names) {
     if (platform === 'win32') {

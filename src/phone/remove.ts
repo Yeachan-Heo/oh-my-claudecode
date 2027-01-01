@@ -2,7 +2,7 @@
  * `omc phone remove`: ends the call and the session, deletes the Twilio and LiveKit trunks, then the files of the phone.
  * The steps run in that order, and a failed step stops the rest. The settings stay in place, so a second remove can
  * finish the job, and the message names the step that failed. The phone object of calls.json goes with the files; every
- * other key of calls.json stays. The trunks are deleted only when setup made one, and with the account of the phone.
+ * other key of calls.json stays. The trunks are deleted only when setup may have made one, and with the account of the phone.
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { atomicWriteJsonSync, userFileWriteTarget } from '../lib/atomic-write.js';
@@ -44,8 +44,10 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
     return fail(io, `The session did not stop (${errorName(error)}). The settings are kept; run omc phone remove again.`);
   }
 
-  // Only a trunk that setup made is named in the settings: the account of the phone is the one it was made in.
-  if (config.trunkId !== undefined) {
+  // Setup writes runtime.json before it creates the trunk, and names the trunk in calls.json only after that. A run that
+  // stopped in between has a trunk that only the runtime file shows. The account of the phone is the one it was made in.
+  const trunks = config.trunkId !== undefined || existsSync(phonePaths().runtimeFile);
+  if (trunks) {
     const failure = await removeTrunks(io);
     if (failure !== null) return fail(io, failure);
   }
@@ -55,7 +57,11 @@ export async function removePhone({ io, driver }: RemoveOptions): Promise<number
   } catch (error) {
     return fail(io, `Deleting the files failed (${errorName(error)}). Run omc phone remove again.`);
   }
-  io.print('The phone is removed: the call and the session are ended, the trunks and the files are deleted.');
+  io.print(
+    trunks
+      ? 'The phone is removed: the call and the session are ended, the trunks and the files are deleted.'
+      : 'The phone is removed: the call and the session are ended, and the files are deleted.',
+  );
   return 0;
 }
 
@@ -81,29 +87,38 @@ function installedDirOrNull(): string | null {
   }
 }
 
-/** Deletes the state directory and the bridge inbox, then the phone object of calls.json. */
+/**
+ * Deletes the state directory and the bridge inbox, then the phone object of calls.json. The lock the feature panel takes
+ * on calls.json comes first: when it is refused, nothing is deleted and the next remove finds every file.
+ */
 function deleteFiles(): void {
   const paths = phonePaths();
-  rmSync(paths.bridgeDir, { recursive: true, force: true });
-  rmSync(paths.root, { recursive: true, force: true });
-  removePhoneObject();
-}
-
-/** Removes the phone object of calls.json under the lock the feature panel takes, so a write of the panel is not lost. */
-function removePhoneObject(): void {
+  const deleteState = (): void => {
+    rmSync(paths.bridgeDir, { recursive: true, force: true });
+    rmSync(paths.root, { recursive: true, force: true });
+  };
   // A link stays: the lock and the write go to the file the link names, as writePhoneConfig takes them.
   const file = userFileWriteTarget(callsConfigPath());
-  if (!existsSync(file)) return;
+  if (!existsSync(file)) {
+    deleteState();
+    return;
+  }
   withFileLockSync(
     lockPathFor(file),
     () => {
-      const top = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
-      if (!('phone' in top)) return;
-      delete top.phone;
-      atomicWriteJsonSync(file, top);
+      deleteState();
+      removePhoneObject(file);
     },
     { timeoutMs: CALLS_LOCK_TIMEOUT_MS },
   );
+}
+
+/** Removes the phone object of calls.json. Runs under the lock the feature panel takes, so a write of the panel is not lost. */
+function removePhoneObject(file: string): void {
+  const top = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+  if (!('phone' in top)) return;
+  delete top.phone;
+  atomicWriteJsonSync(file, top);
 }
 
 function fail(io: SetupIo, message: string): number {

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { Command } from 'commander';
 import {
@@ -12,7 +12,7 @@ import {
 } from '../../features/event-watch/daemon.js';
 import { createEventsState, readRepoEvents } from '../../features/event-rules/github-events.js';
 import { peekMessages, sessionListening } from '../../features/event-rules/inbox.js';
-import { RUN_OPEN_LIMIT_MS, type RuleRow, type RuleRun, type RuleState, createJournal, foldRows, runsToday } from '../../features/event-rules/journal.js';
+import { RUN_OPEN_LIMIT_MS, type RuleRow, type RuleRun, type RuleState, createJournal, foldRows, ruleRunsFile, runsToday } from '../../features/event-rules/journal.js';
 import { mismatch } from '../../features/event-rules/match.js';
 import { type RuleStatus, ruleStatusFile } from '../../features/event-rules/repo-status.js';
 import { ruleRunOutputFile } from '../../features/event-rules/run.js';
@@ -29,6 +29,7 @@ import type { EventRule, RepoEvent, RuleEvent } from '../../features/event-rules
 import { githubRepoOf } from '../../features/memory-bundle/git-transport.js';
 import { type GhRunner, runGh } from '../../features/pr-watch/gh.js';
 import { terminalText } from '../../lib/terminal-text.js';
+import { validateSessionId } from '../../lib/worktree-paths.js';
 import { resolveWakeClaude } from './cron-wake.js';
 import { checkGh } from './event-watch.js';
 
@@ -311,6 +312,7 @@ function sessionTargetOf(options: AddOptions, env: NodeJS.ProcessEnv): NewRule['
       ? `--session current needs ${SESSION_ENV}, which Claude Code sets`
       : '--session needs a session id or current');
   }
+  validateSessionId(sessionId);
   return { kind: 'session', sessionId };
 }
 
@@ -319,6 +321,7 @@ function newTargetOf(options: AddOptions, deps: EventRulesDeps): NewRule['target
   const access = accessOf(options.access);
   if (access === 'edit') requireGitForEdit();
   const cwd = resolve(options.cwd ?? process.cwd());
+  if (!isDirectory(cwd)) throw new Error(`--cwd is not a directory: ${cwd}`);
   const claude = (deps.claude ?? resolveWakeClaude)();
   if (claude === null) throw new Error(CLAUDE_MISSING);
   const target: Extract<NewRule['target'], { kind: 'new' }> = {
@@ -352,6 +355,14 @@ function requireGitForEdit(): void {
   const minor = Number(match[2]);
   if (major < 2 || (major === 2 && minor < 31)) {
     throw new Error(`git ${printed.replace('git version ', '')} is older than 2.31: an edit session cannot turn git hooks off`);
+  }
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
   }
 }
 
@@ -449,11 +460,11 @@ function listCommand(file: string, platform: NodeJS.Platform): number {
     console.log('No event rules yet. Add one with: omc event-rules add <name> --repo <owner/repo> --on <event> --prompt <text> --new --max-usd <n>');
     return 0;
   }
-  const todayRuns = runsToday(foldRows(journalRows()), Date.now());
+  const todayRuns = runsTodayOf();
   const repoErrors = readRepoStatus();
   const watcher = runningDaemon();
   for (const rule of rules) {
-    console.log(listLine(rule, todayRuns.get(rule.id) ?? 0));
+    console.log(listLine(rule, todayRuns === undefined ? 'unknown' : String(todayRuns.get(rule.id) ?? 0)));
     if (!rule.enabled) continue;
     if (rule.target.kind === 'session') {
       for (const line of sessionWaitingLines(rule.target.sessionId)) console.log(line);
@@ -488,7 +499,7 @@ function sessionWaitingLines(sessionId: string): string[] {
   return lines;
 }
 
-function listLine(rule: EventRule, runsToday: number): string {
+function listLine(rule: EventRule, runsToday: string): string {
   const parts = [rule.name, rule.enabled ? 'on' : 'off', rule.repo, rule.on, filterText(rule.filter), targetText(rule.target), `runs today ${runsToday}`];
   return parts.map((part) => terminalText(part)).join('  ');
 }
@@ -508,6 +519,18 @@ function readRepoStatus(): RuleStatus['repos'] {
 /** The rows of the run journal. This command only reads, so a write failure of the watcher is not its to report. */
 function journalRows(): RuleRow[] {
   return createJournal({ log: (line) => console.error(line) }).rows();
+}
+
+/**
+ * The runs of each rule today. Undefined when the run journal cannot be read: the rules are still listed, and the error is printed once.
+ */
+function runsTodayOf(): Map<string, number> | undefined {
+  try {
+    return runsToday(foldRows(journalRows()), Date.now());
+  } catch (error) {
+    console.error(`cannot read ${ruleRunsFile()}: ${messageOf(error)}; no rule session starts until it can be read`);
+    return undefined;
+  }
 }
 
 /** Turns a rule on, then makes sure a background watcher runs event rules. Refuses a PR that is merged. */
@@ -543,11 +566,20 @@ async function enableCommand(name: string, file: string, deps: EventRulesDeps): 
  * Once no rule is on, a rules-only watcher has nothing to run: it is stopped, or, while one of its rule sessions runs,
  * the command that stops it is printed. A session that an earlier watcher left open and this one took over counts too:
  * stopping this watcher would leave its claude without anyone to end it. A watcher that also runs the watchers is left alone.
+ * When the run journal cannot be read, no session can be ruled out: the watcher stays and the stop command is printed for later.
  */
 function stopIdleRulesWatcher(file: string, platform: NodeJS.Platform): void {
   const watcher = runningDaemon();
   if (watcher?.rules !== 'only' || listRules(file).rules.some((rule) => rule.enabled)) return;
-  if (ruleSessionRunning()) {
+  let running: boolean;
+  try {
+    running = ruleSessionRunning();
+  } catch (error) {
+    console.error(`the rules-only watcher (pid ${watcher.pid}) stays: cannot read ${ruleRunsFile()} to rule out a running rule session (${messageOf(error)})`);
+    console.error(`once no session runs, ${watchHintOf('stop', platform)}`);
+    return;
+  }
+  if (running) {
     console.log(`the rules-only watcher (pid ${watcher.pid}) stays while its rule session runs; then ${watchHintOf('stop', platform)}`);
     return;
   }

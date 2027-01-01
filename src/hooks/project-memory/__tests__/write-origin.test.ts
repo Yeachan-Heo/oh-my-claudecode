@@ -71,6 +71,7 @@ beforeEach(async () => {
   vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
   vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', '/unused/vault');
   vi.stubEnv('OMC_MEMORY_PUBLISH_GBRAIN', '1');
+  vi.stubEnv('OMC_MEMORY_PUBLISH_NOTION', '');
   vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', '');
   vi.stubEnv('CLAUDE_CODE_SESSION_ID', '');
   vi.stubEnv('OMC_SECURITY', '');

@@ -195,6 +195,18 @@ function hostValidDeadProcessStartIdentity(pid: number): string {
   return dead;
 }
 
+/** Owner fields of a fence that name this test process: the fence of a live owner. */
+function liveOwnerFence(): { pid: number; process_started_at: string } {
+  const processStartedAt = currentProcessStartIdentity();
+  if (!processStartedAt) throw new Error('fixture process identity unavailable');
+  return { pid: process.pid, process_started_at: processStartedAt };
+}
+
+/** Owner fields of a fence whose owner is gone: this test pid with another start identity. */
+function deadOwnerFence(): { pid: number; process_started_at: string } {
+  return { pid: process.pid, process_started_at: hostValidDeadProcessStartIdentity(process.pid) };
+}
+
 afterEach(() => {
   vi.clearAllMocks();
   tmuxMocks.setPaneDeadState('0');
@@ -253,8 +265,8 @@ describe('runtime owner team mutation contention', () => {
         { name: 'worker-2', index: 2, ...launchMetadata, pane_id: '%2', replacement_generation: 1 },
       ],
       agent_type: 'claude', created_at: now, tmux_session: `${teamName}:0`, lifecycle_state: 'active', state_revision: 3,
-      active_scale_down: { operation_id: 'scale-down-1', phase: 'draining', pid: 999999,
-        process_started_at: 'linux:1', workers: [{ name: 'worker-2', pane_id: '%2' }],
+      active_scale_down: { operation_id: 'scale-down-1', phase: 'draining', ...liveOwnerFence(),
+        workers: [{ name: 'worker-2', pane_id: '%2' }],
         state_revision: 3, created_at: now, updated_at: now },
     }));
     reserveRecoveryRequest(cwd, 'scale-down-waiting-request', { operation: 'recover-worker',
@@ -560,8 +572,8 @@ describe('runtime owner team mutation contention', () => {
         workers: [{ name: 'worker-1', index: 1, ...launchMetadata, pane_id: '%1', replacement_generation: 1 }],
         agent_type: 'claude', created_at: now, tmux_session: `${teamName}:0`, lifecycle_state: 'active', state_revision: 3,
         active_scale_up: {
-          operation_id: `scale-up-${phase}-1`, phase, pid: 999999,
-          process_started_at: 'linux:1', state_revision: 3, created_at: now, updated_at: now,
+          operation_id: `scale-up-${phase}-1`, phase, ...liveOwnerFence(),
+          state_revision: 3, created_at: now, updated_at: now,
           ...(phase === 'failed' ? { failure_reason: 'test' } : {}),
         },
       }));
@@ -576,6 +588,44 @@ describe('runtime owner team mutation contention', () => {
     },
   );
 
+  it.each([
+    ['draining', 'active_scale_down'],
+    ['reserved', 'active_scale_up'],
+    ['effects', 'active_scale_up'],
+  ] as const)('lets recovery past a scale fence in phase %s whose owner is dead', async (phase, key) => {
+    cwd = mkdtempFixture(`runtime-owner-dead-fence-${phase}-`);
+    const teamName = `dead-fence-${phase}-team`;
+    await reserveFixtureInstance(teamName, cwd);
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    mkdirSync(join(configPath, '..'), { recursive: true });
+    const now = new Date().toISOString();
+    const fence = {
+      operation_id: `dead-${phase}-1`, phase, ...deadOwnerFence(), state_revision: 3, created_at: now, updated_at: now,
+      ...(key === 'active_scale_down' ? { workers: [{ name: 'worker-2', pane_id: '%2' }] } : {}),
+    };
+    writeFileSync(configPath, JSON.stringify({
+      name: teamName, instance_id: TEAM_INSTANCE_ID, worker_count: 2,
+      workers: [
+        { name: 'worker-1', index: 1, ...launchMetadata, pane_id: '%1', replacement_generation: 1 },
+        { name: 'worker-2', index: 2, ...launchMetadata, pane_id: '%2', replacement_generation: 1 },
+      ],
+      agent_type: 'claude', created_at: now, tmux_session: `${teamName}:0`, lifecycle_state: 'active', state_revision: 3,
+      [key]: fence,
+    }));
+    const requestId = `dead-fence-${phase}-request`;
+    const recoveryId = `dead-fence-${phase}-recovery`;
+    reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
+
+    const result = await executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID });
+    expect(result.recoveryId).toBe(recoveryId);
+    if (result.outcome === 'failed') {
+      expect(result.error).not.toBe('team_mutation_busy');
+    } else {
+      expect(['recovered', 'already_running']).toContain(result.outcome);
+    }
+  });
+
   it('does not treat non-committed phase labels as committed even if other fields look durable', async () => {
     cwd = mkdtempFixture('runtime-owner-stale-scale-up-label-');
     const teamName = 'stale-scale-up-label-team';
@@ -589,8 +639,8 @@ describe('runtime owner team mutation contention', () => {
       agent_type: 'claude', created_at: now, tmux_session: `${teamName}:0`, lifecycle_state: 'active', state_revision: 3,
       // Foreign/stale-looking fence without the atomic committed phase proof.
       active_scale_up: {
-        operation_id: 'foreign-op', phase: 'effects', pid: 1,
-        process_started_at: 'linux:foreign', state_revision: 3, created_at: now, updated_at: now,
+        operation_id: 'foreign-op', phase: 'effects', ...liveOwnerFence(),
+        state_revision: 3, created_at: now, updated_at: now,
       },
     }));
     reserveRecoveryRequest(cwd, 'stale-label-request', { operation: 'recover-worker',

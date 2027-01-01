@@ -80,7 +80,12 @@ describe('recordableLaunchEnv', () => {
 
   it('ignores passthrough entries that cannot be variable names', () => {
     const result = recordableLaunchEnv('claude', { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'BAD-NAME,', 'BAD-NAME': 'v' });
-    expect(result).toEqual({ stored: { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'BAD-NAME,' }, namesOnly: [] });
+    expect(result).toEqual({ stored: {}, namesOnly: [] });
+  });
+
+  it('stores the passthrough list as the trimmed variable names it holds, without the entries that cannot be names', () => {
+    const result = recordableLaunchEnv('claude', { OMC_TEAM_WORKER_ENV_PASSTHROUGH: ' AWS_PROFILE , BAD-NAME,ANTHROPIC_MODEL, ' });
+    expect(result).toEqual({ stored: { OMC_TEAM_WORKER_ENV_PASSTHROUGH: 'AWS_PROFILE,ANTHROPIC_MODEL' }, namesOnly: [] });
   });
 
   it('records the gateway header by name only and never its value', () => {

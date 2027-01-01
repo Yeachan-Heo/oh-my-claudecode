@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { once } from 'events';
 import { randomUUID } from 'crypto';
 import { tmpdir } from 'os';
@@ -43,6 +43,8 @@ async function deadPid(): Promise<number> {
 describe('owned process registry', () => {
   let home: string;
   let previousHome: string | undefined;
+  let previousUserHome: string | undefined;
+  let previousUserProfile: string | undefined;
   let previousSwitch: string | undefined;
 
   const registryDir = () => join(home, 'state', 'processes');
@@ -55,10 +57,14 @@ describe('owned process registry', () => {
   }
 
   beforeEach(() => {
-    home = mkdtempSync(join(tmpdir(), 'omc-owned-processes-'));
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-owned-processes-')));
     previousHome = process.env.OMC_HOME;
+    previousUserHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
     previousSwitch = process.env.OMC_PROCESS_REGISTRY;
     process.env.OMC_HOME = home;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
     process.env.OMC_PROCESS_REGISTRY = '1';
   });
 
@@ -68,6 +74,10 @@ describe('owned process registry', () => {
     }
     if (previousHome === undefined) delete process.env.OMC_HOME;
     else process.env.OMC_HOME = previousHome;
+    if (previousUserHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousUserHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
     if (previousSwitch === undefined) delete process.env.OMC_PROCESS_REGISTRY;
     else process.env.OMC_PROCESS_REGISTRY = previousSwitch;
     rmSync(home, { recursive: true, force: true });
@@ -129,7 +139,7 @@ describe('owned process registry', () => {
     }
   });
 
-  // Same pattern as the zombie test in advisor-limit.test.mjs (L21): the parent does not reap the leader, and the synchronous waits
+  // Same pattern as the zombie test in advisor-limit.test.mjs: the parent does not reap the leader, and the synchronous waits
   // below keep the event loop from collecting it, so it stays a zombie with its group id.
   it.skipIf(process.platform !== 'linux')('reads a group whose only member is a zombie as not alive', () => {
     const leader = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
@@ -171,7 +181,7 @@ describe('owned process registry', () => {
 
       expect(groupAlive(pid)).toBe(true);
       unregisterOwned(registration);
-      expect(listOwned().processes).toEqual([expect.objectContaining({ pid, group: true })]);
+      expect(listOwned().processes).toEqual([expect.objectContaining({ pid, group: true, state: 'running' })]);
     } finally {
       try {
         process.kill(-pid, 'SIGKILL');
@@ -179,6 +189,20 @@ describe('owned process registry', () => {
         // The group has already ended.
       }
     }
+  });
+
+  // The leader is a zombie with no thread left, and it is the only member of its group: the process has ended, so the record is gone.
+  it.skipIf(process.platform !== 'linux')('reads a group whose leader is a zombie with no thread and no member as gone', () => {
+    const leader = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+    children.push(leader);
+    const pid = leader.pid as number;
+    expect(registerOwned({ pid, kind: 'test', group: true })).not.toBeNull();
+    expect(listOwned().processes).toEqual([expect.objectContaining({ pid, state: 'running' })]);
+
+    leader.kill('SIGKILL');
+    for (let tries = 100; !isZombie(pid) && tries > 0; tries -= 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    expect(isZombie(pid), 'the leader did not become a zombie').toBe(true);
+    expect(listOwned().processes).toEqual([expect.objectContaining({ pid, state: 'gone' })]);
   });
 
   it.skipIf(process.platform === 'win32')('keeps a group record while its group lives, then removes it at the next registration once the group is gone', async () => {
@@ -206,6 +230,22 @@ describe('owned process registry', () => {
     expect(left.find((p: { pid: number }) => p.pid === unknown.pid)).toMatchObject({ state: 'unknown' });
     expect(left.find((p: { pid: number }) => p.pid === next.pid)).toMatchObject({ state: 'running' });
     expect(unknown.exitCode).toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32')('marks a record whose strict start identity differs as gone, and never ends that process', () => {
+    const child = sleeper();
+    const pid = child.pid as number;
+    writeRecord({
+      pid,
+      processStart: processStartIdentity(pid),
+      strictStart: 'a-strict-identity-no-process-has',
+      parentPid: process.pid,
+      parentStart: processStartIdentity(process.pid),
+    });
+
+    expect(listOwned().processes).toEqual([expect.objectContaining({ pid, state: 'gone' })]);
+    expect(child.exitCode).toBeNull();
+    expect(child.signalCode).toBeNull();
   });
 
   it('marks a record whose pid now belongs to another process as gone, and never ends that process', () => {

@@ -421,6 +421,11 @@ export class ChannelStream {
     this.startedAt = options.startedAt ?? Date.now();
   }
 
+  /** Whether a pass is in progress. A handoff waits for it: the pass may send blocks whose ids are already recorded. */
+  get busy(): boolean {
+    return this.running;
+  }
+
   /** One pass at time `now` (ms): new pointers, new rows, and the sends they are due. Never rejects. */
   async tick(now: number): Promise<void> {
     if (this.running) return;

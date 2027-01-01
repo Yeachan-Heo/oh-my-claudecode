@@ -472,13 +472,14 @@ def proportional(trees: list, env, cfg: SimpleNamespace) -> list:
 # The options that take the next word as their value (the short letters and the long options), the long options that give the
 # command to run, whether a short letter takes the rest of its cluster as the value when any follows (getopt: fish -C'init',
 # fish -p/tmp/profile) or each letter of a cluster the next word (bash -oO a b), and the short letters that give the command
-# that way (fish -c'job'), by the shell names (fish has its own; the others share those of bash: -o, -O, --rcfile, --init-file).
+# that way (fish -c'job'), by the shell names (fish has its own; the others share those of bash: -o, -O, --rcfile, --init-file, and
+# their single-dash forms -rcfile, -init-file).
 SHELL_VALUED = {"fish": ("CDdfop", ("--init-command", "--debug", "--debug-output", "--debug-stack-frames", "--features", "--profile",
                                     "--profile-startup"),
                          ("--command",), True, "c")}
 # the shells whose -s takes the words after the options for positional parameters (their commands come from standard input)
 SHELL_STDIN_OPTION = ("bash", "sh", "dash", "zsh")
-SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file"), (), False, "")
+SHELL_VALUED_DEFAULT = ("oO", ("--rcfile", "--init-file", "-rcfile", "-init-file"), (), False, "")
 
 
 def shell_runs_script(argv: list, terminal: bool, shell: str = "") -> bool:
@@ -504,6 +505,9 @@ def shell_runs_script(argv: list, terminal: bool, shell: str = "") -> bool:
             if a.split("=", 1)[0] in command:
                 return True
             i += 2 if a in long else 1
+            continue
+        if a in long:  # a single-dash long option (bash -rcfile FILE) takes the next word as its value
+            i += 2
             continue
         if a[:1] in ("-", "+") and len(a) > 1:
             if attached:  # the first valued letter takes the rest of the word, or the next word when it ends it

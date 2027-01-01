@@ -84,7 +84,7 @@ export interface LiveRest {
 export interface LiveCall {
   /** The reason, once the session cannot go on. */
   readonly failed: string | undefined;
-  /** Says an owner line. The session writes the line to the record itself, through LiveCallWriter.recordTurn; the manager does not append it. Throws when the session is not connected or is switching. */
+  /** Says an owner line. The session writes the line to the record itself, through LiveCallWriter.recordTurn; the manager does not append it. Throws when the session is not connected or is switching, and when the line was said but its record write failed: the line must not be said again. */
   say(text: string): void;
   /** Synchronous and idempotent: a second call returns an empty rest. */
   close(): LiveRest;
@@ -556,7 +556,7 @@ export class CallManager implements LiveCallWriter {
   }
 
   /**
-   * Moves a live call to classic. One write sets the mode, the fallback and the lines the live session left behind. Then a turn
+   * Moves a live call to classic. One write sets the mode, the fallback, and the lines and timing the live session left behind. Then a turn
    * starts: with the unanswered callee line, or as the opening when the greeting was not spoken, or, when the callee did not hear the last reply, to say it again. Otherwise the call only listens.
    * A call that is not fast, or has ended, is returned unchanged.
    */
@@ -571,6 +571,7 @@ export class CallManager implements LiveCallWriter {
       fallback: { from: record.mode, at, reason: cause },
       silentRounds: 0,
       transcript: [...record.transcript, ...toUtterances(rest.lines, at)],
+      turns: rest.timing === undefined ? record.turns : [...(record.turns ?? []), rest.timing],
     });
     // A reply the callee did not hear is said again: the turn is told so, with the unanswered line or alone.
     const previousHeard = rest.unheard === true ? '' : undefined;

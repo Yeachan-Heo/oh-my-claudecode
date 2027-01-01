@@ -604,6 +604,38 @@ ${ledger(1, OTHER_HEAD)}`);
     expect(callsMatching(calls, '--method POST')).toHaveLength(1);
   });
 
+  it('does not refuse a report that names a deferred finding while the rounds are off', async () => {
+    const calls: Call[] = [];
+    await recordDeferredRound([DEFERRED, PUBLISHED]);
+    delete process.env.OMC_REVIEW_ROUNDS;
+    await writeFile(reportFile, '## Review\n\nToken is not checked in src/a.ts.\n');
+
+    const result = submitReview(submitOptions({ calls }));
+
+    expect(result).toMatchObject({ posted: true });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
+  });
+
+  it('does not refuse a report that contains a deferred short summary only inside a longer word', async () => {
+    const calls: Call[] = [];
+    await recordDeferredRound([{ ...DEFERRED, summary: 'Token', shortSummary: 'Token' }, PUBLISHED]);
+    await writeFile(reportFile, '## Review\n\nTokenizer is stale in src/a.ts.\n');
+
+    const result = submitReview(submitOptions({ calls }));
+
+    expect(result).toMatchObject({ posted: true });
+    expect(callsMatching(calls, '--method POST')).toHaveLength(1);
+  });
+
+  it('refuses a report that names a deferred short summary as a whole word', async () => {
+    const calls: Call[] = [];
+    await recordDeferredRound([{ ...DEFERRED, summary: 'Token', shortSummary: 'Token' }, PUBLISHED]);
+    await writeFile(reportFile, '## Review\n\nA Token, unchecked, in src/a.ts.\n');
+
+    expect(() => submitReview(submitOptions({ calls }))).toThrow(/defers: remove them from the report/);
+    expect(callsMatching(calls, '--method POST')).toHaveLength(0);
+  });
+
   it('fails the posting when the review POST is refused, and dismisses nothing', async () => {
     await expect(run({ hub: hubWith({ postStatus: 1 }) })).rejects.toThrow(/422/);
   });

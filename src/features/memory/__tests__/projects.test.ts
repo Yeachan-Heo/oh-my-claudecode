@@ -470,6 +470,29 @@ describe('project registry', () => {
     expect(resolveProject(first)?.consent).toBe(true);
   });
 
+  it('takes a linked worktree of a --separate-git-dir checkout as a checkout of the same storage', () => {
+    const main = join(base, 'main');
+    const gitDir = join(base, 'elsewhere.git');
+    const worktree = join(base, 'main-feature');
+    mkdirSync(main);
+    git(base, ['init', '-q', '--separate-git-dir', gitDir, main]);
+    git(main, ['remote', 'add', 'origin', 'https://example.com/acme/separate.git']);
+    git(main, ['commit', '--allow-empty', '-q', '-m', 'init']);
+    git(main, ['worktree', 'add', '-q', '-b', 'feature', worktree]);
+
+    const granted = grantProjectConsent(main);
+    const linked = registerProject(worktree);
+
+    expect(borrowsForeignGitDir(worktree)).toBe(false);
+    expect(linked.id).toBe(granted.id);
+    expect(linked.consent).toBe(true);
+    expect(linked.paths.map((checkout) => checkout.path).sort()).toEqual(
+      [realpathSync.native(main), realpathSync.native(worktree)].sort(),
+    );
+    expect(listProjects()).toHaveLength(1);
+    expect(resolveProject(worktree)?.consent).toBe(true);
+  });
+
   it('accepts a container whose bare repository lies inside it, and keeps that repository as its storage', () => {
     const container = join(base, 'container');
     mkdirSync(container);

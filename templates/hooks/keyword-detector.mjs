@@ -2199,26 +2199,18 @@ const PUSH_CHECK_MAX_MS = 5000;
 const PUSH_CHECK_MIN_MS = 1000;
 const PUSH_CHECK_ANSWER_MS = 1500;
 const PUSH_CHECK_NO_TIME = 'Push check: skipped, there was no time left. Run omc doctor push.';
-const PUSH_CHECK_NO_ANSWER = 'Push check: no answer from origin in time, so push access is unknown.';
-const PUSH_CHECK_GH_FAILED = 'Push check: gh is not logged in on github.com, so a pull request cannot be opened. Run gh auth login.';
-const PUSH_CHECK_GUARD = 'Push check: in this mode the git guardrail refuses git push from the agent. Push the branch yourself at the end, or start Claude Code with OMC_GIT_GUARDRAILS=0.';
 
-// The push check texts of one run, empty when the check does not apply. A check that ran shows the guardrail text too, whether the push
-// worked or not, because the guardrail refuses the push from the agent either way. The module loads only with OMC_PUSH_CHECK=1.
+// The push check texts of one run, empty when the check does not apply. The texts are those of scripts/lib/push-check.mjs.
+// The module loads only with OMC_PUSH_CHECK=1.
 async function pushCheckTexts(directory, modes, prompt) {
   if (process.env.OMC_PUSH_CHECK !== '1' || !modes.some(mode => PUSH_CHECK_MODES.has(mode))) return [];
-  const { checkPush, pushFailureText, wantsPr, wantsPush } = await import(pathToFileURL(join(__dirname, 'lib', 'push-check.mjs')).href);
+  const { checkPush, pushCheckWarnings, wantsPr, wantsPush } = await import(pathToFileURL(join(__dirname, 'lib', 'push-check.mjs')).href);
   if (!wantsPush(prompt)) return [];
   const deadline = Number(process.env.OMC_HOOK_DEADLINE_MS);
   const timeoutMs = deadline > 0 ? Math.min(PUSH_CHECK_MAX_MS, deadline - Date.now() - PUSH_CHECK_ANSWER_MS) : PUSH_CHECK_MAX_MS;
   if (timeoutMs < PUSH_CHECK_MIN_MS) return [PUSH_CHECK_NO_TIME];
   const result = await checkPush({ cwd: directory, pr: wantsPr(prompt), env: process.env, timeoutMs });
-  const texts = [];
-  if (result.push === 'failed') texts.push(pushFailureText(result.remote, result.reason));
-  else if (result.push === 'timeout') texts.push(PUSH_CHECK_NO_ANSWER);
-  if (result.gh === 'failed') texts.push(PUSH_CHECK_GH_FAILED);
-  if (result.push !== 'skipped' && process.env.OMC_GIT_GUARDRAILS !== '0') texts.push(PUSH_CHECK_GUARD);
-  return texts;
+  return pushCheckWarnings(result);
 }
 
 // The requires notice and the push check for the runs that start in `modes`: `context` is the text for additionalContext, `systemMessage`

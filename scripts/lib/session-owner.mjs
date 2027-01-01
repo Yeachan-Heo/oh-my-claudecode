@@ -13,6 +13,7 @@ import { dirname } from 'node:path';
 import { atomicWriteFileSync, withStateFileLockSync } from './atomic-write.mjs';
 import { identity } from './cache-occupancy.mjs';
 import { getGlobalOmcStatePath } from './global-state-root.mjs';
+import { hostProcess, processInfo, windowsChainLookup } from './session-recover.mjs';
 
 /**
  * Limit of one identity probe of a foreign owner, in milliseconds. A hook must not wait longer for it. On Windows the identity
@@ -27,13 +28,35 @@ export const SESSION_OWNER_PROBE_MS = sessionOwnerProbeMs();
 const SAFE_SESSION_ID = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
 const MODES = new Set(['observe', 'enforce']);
 
+/** The pid of the claude host among the ancestors of this process, or null. Set once the search succeeds: the ancestors do not change. */
+let ancestorHost;
+
 /**
- * The host PID that owns the session: a valid OMC_SESSION_OWNER_PID (the session-lifetime host the runner
- * passes down), otherwise this process's parent.
+ * The claude host among the ancestors of this process. On Windows the chain is one bounded PowerShell call; elsewhere each ancestor
+ * is one `ps` call. Null when there is no host; null too when the chain cannot be read, and that result is not remembered.
+ */
+function ancestorHostPid() {
+  if (ancestorHost !== undefined) return ancestorHost;
+  try {
+    const lookup = process.platform === 'win32' ? windowsChainLookup(process.ppid, SESSION_OWNER_PROBE_MS) : processInfo;
+    ancestorHost = hostProcess(process.ppid, lookup)?.pid ?? null;
+    return ancestorHost;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The host PID that owns the session: the claude host among the ancestors of this process. A valid OMC_SESSION_OWNER_PID (the
+ * session-lifetime host the runner passes down) is used when no host is found, and it is a configured pid even when the chain is
+ * unreadable. Otherwise this process's parent. On Windows an inherited pid wins without reading the chain: each PowerShell call is too
+ * slow for every hook, so the chain is read only when no pid is set.
  */
 export function resolveHostPid(env = process.env) {
   const configured = Number(env.OMC_SESSION_OWNER_PID);
-  return Number.isSafeInteger(configured) && configured > 1 ? configured : process.ppid;
+  const inherited = Number.isSafeInteger(configured) && configured > 1 ? configured : null;
+  if (process.platform === 'win32' && inherited !== null) return inherited;
+  return ancestorHostPid() ?? inherited ?? process.ppid;
 }
 
 /** The switch OMC_SESSION_OWNERSHIP: 'off' (default), 'observe' or 'enforce'. Team workers never check ownership. */

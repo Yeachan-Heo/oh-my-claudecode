@@ -223,17 +223,33 @@ describe('Wiki Storage', () => {
   });
 
   describe('frontmatter lines the serializer does not write', () => {
-    it('keeps a block-scalar evidence and a nested title under about as raw lines, byte for byte', () => {
-      const extra = ['evidence: |', '  a quoted line', 'about:', '  title: Wrong'];
-      const raw = serializePage(makePage({ frontmatter: { ...makePage().frontmatter, title: 'Right', extra } }));
+    it('keeps a block-scalar evidence and a nested title under about as raw lines, and writes them back', () => {
+      const raw = `---
+title: "Right"
+tags: ["test"]
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+sources: []
+links: []
+category: reference
+confidence: medium
+schemaVersion: 1
+evidence: |
+  a quoted line
+about:
+  title: Wrong
+---
+body`;
 
       const parsed = parseFrontmatter(raw);
       if (parsed === null) throw new Error('frontmatter did not parse');
       expect(parsed.frontmatter.title).toBe('Right');
       expect(parsed.frontmatter.evidence).toBeUndefined();
-      expect(parsed.frontmatter.about).toBeUndefined();
-      expect(parsed.frontmatter.extra).toEqual(extra);
-      expect(serializePage({ filename: 'test-page.md', frontmatter: parsed.frontmatter, content: parsed.content })).toBe(raw);
+      expect(parsed.frontmatter.about).toEqual([]);
+      expect(parsed.frontmatter.extra).toEqual(['evidence: |', '  a quoted line', 'about:', '  title: Wrong']);
+      const written = serializePage({ filename: 'test-page.md', frontmatter: parsed.frontmatter, content: parsed.content });
+      expect(written.endsWith('evidence: |\n  a quoted line\nabout:\n  title: Wrong\n---\nbody')).toBe(true);
+      expect(parseFrontmatter(written)!.frontmatter.extra).toEqual(parsed.frontmatter.extra);
     });
 
     it('reads a block list under about as the list', () => {
@@ -362,34 +378,32 @@ updated: 2025-01-01T00:00:00.000Z
 body`;
       const parsed = parseFrontmatter(raw);
 
-      expect(parsed!.frontmatter.supersedes).toBeUndefined();
-      expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - old.md', 'date created: 2025-01-01']);
+      expect(parsed!.frontmatter.supersedes).toEqual(['old.md']);
+      expect(parsed!.frontmatter.extra).toEqual(['date created: 2025-01-01']);
       const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
-      expect(written.match(/^supersedes:$/gm)).toHaveLength(1);
-      expect(written.match(/^  - old\.md$/gm)).toHaveLength(1);
+      expect(written.match(/^supersedes: \["old\.md"\]$/gm)).toHaveLength(1);
       expect(written.match(/^date created: 2025-01-01$/gm)).toHaveLength(1);
     });
 
-    it('keeps a comment line under a block list through a read and a write', () => {
+    it('reads the items of a block list with a comment line under it', () => {
       const raw = `---
 title: T
 supersedes:
   - old.md
-  # uwaga
+  # note
 created: 2025-01-01T00:00:00.000Z
 updated: 2025-01-01T00:00:00.000Z
 ---
 body`;
       const parsed = parseFrontmatter(raw);
 
-      expect(parsed!.frontmatter.supersedes).toBeUndefined();
-      expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - old.md', '  # uwaga']);
+      expect(parsed!.frontmatter.supersedes).toEqual(['old.md']);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
       const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
-      expect(written.match(/^  # uwaga$/gm)).toHaveLength(1);
-      expect(written.match(/^  - old\.md$/gm)).toHaveLength(1);
+      expect(written.match(/^supersedes: \["old\.md"\]$/gm)).toHaveLength(1);
     });
 
-    it('reads a page as before when the yaml package cannot be loaded', () => {
+    it('keeps the block lists as raw lines when the yaml package cannot be loaded', () => {
       yamlMissing.value = true;
       try {
         const parsed = parseFrontmatter(`---
@@ -409,8 +423,8 @@ body`);
         expect(parsed!.frontmatter.title).toBe('T');
         expect(parsed!.frontmatter.tags).toEqual([]);
         expect(parsed!.frontmatter.sources).toEqual([]);
-        expect(parsed!.frontmatter.supersedes).toBeUndefined();
-        expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - old.md']);
+        expect(parsed!.frontmatter.supersedes).toEqual([]);
+        expect(parsed!.frontmatter.extra).toEqual(['tags:', '  - t1', 'sources:', '  - a.md', 'supersedes:', '  - old.md']);
         expect(parsed!.content).toBe('body');
       } finally {
         yamlMissing.value = false;
@@ -467,8 +481,78 @@ updated: 2025-01-01T00:00:00.000Z
 ---
 body`);
 
-      expect(parsed!.frontmatter.supersedes).toBeUndefined();
+      expect(parsed!.frontmatter.supersedes).toEqual([]);
       expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - a: [']);
+    });
+
+    it('reads a quoted " #" item and a comment line in a block list, and writes the items', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+sources:
+  # the sources
+  - "Issue #12"
+  - a.md
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed!.frontmatter.sources).toEqual(['Issue #12', 'a.md']);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+      const again = parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content }));
+      expect(again!.frontmatter.sources).toEqual(['Issue #12', 'a.md']);
+    });
+
+    it('keeps an unreadable tags list through a write, with no empty tags line beside it', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+tags:
+  - a: [
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+      const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+
+      expect(written.match(/^tags:$/gm)).toHaveLength(1);
+      expect(written.match(/^  - a: \[$/gm)).toHaveLength(1);
+      expect(written).not.toContain('tags: []');
+      expect(parseFrontmatter(written)!.frontmatter.extra).toEqual(['tags:', '  - a: [']);
+    });
+
+    it('writes the list the caller sets in place of an unreadable one', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+sources:
+  - a: [
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+      parsed!.frontmatter.sources = ['b.md'];
+      const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+
+      expect(written).toContain('sources: ["b.md"]');
+      expect(written).not.toContain('  - a: [');
+    });
+
+    it('does not bring back an unreadable list the caller cleared or replaced', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+supersedes:
+  - a: [
+tags:
+  - a: [
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+      const cleared = { ...parsed!.frontmatter, supersedes: undefined, tags: [] as string[] };
+      const written = serializePage({ filename: 'x.md', frontmatter: cleared, content: parsed!.content });
+
+      expect(written).not.toContain('supersedes');
+      expect(written).not.toContain('  - a: [');
+      expect(written.match(/^tags: \[\]$/gm)).toHaveLength(1);
     });
 
     it('writes a page with inline lists and unknown keys back unchanged', () => {

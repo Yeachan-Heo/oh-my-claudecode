@@ -49,7 +49,7 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>(),
-  providerRunningInPane: () => true,
+  providerRunningInPaneAsync: async () => true,
 }));
 
 const RULE = '─'.repeat(40);
@@ -248,6 +248,19 @@ describe('mailbox redrive', () => {
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-1', '%1', 'trust_prompt_pending'), cwd);
 
     const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 10_000 });
+
+    expect(result).toEqual({ attempted: 0, notified: 0 });
+    expect(mailboxMocks.attempt).not.toHaveBeenCalled();
+  });
+
+  it('makes no attempt while a newer entry of the recipient is inside the gap, with no attempt in this process', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(base);
+    await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-1', '%1', 'trust_prompt_pending'), cwd);
+    vi.setSystemTime(base + 20_000);
+    await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-2', '%1', 'trust_prompt_pending'), cwd);
+
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => base + 31_000 });
 
     expect(result).toEqual({ attempted: 0, notified: 0 });
     expect(mailboxMocks.attempt).not.toHaveBeenCalled();

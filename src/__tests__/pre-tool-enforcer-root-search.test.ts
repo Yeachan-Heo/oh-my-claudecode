@@ -750,6 +750,8 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("sh -lc 'grep -r foo ~'"))).toBe('deny');
     expect(verdictOf(bash("bash -o pipefail -c 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash("bash --rcfile /dev/null -c 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("bash -rcfile rc.sh -c 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("bash -init-file rc.sh -c 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash("bash -c -e 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash("bash -c -o pipefail 'find / -name x'"))).toBe('deny');
     expect(verdictOf(bash(`bash -euo pipefail -c 'find "$HOME" -name needle'`, { cwd: projectDir }))).toBe('deny');

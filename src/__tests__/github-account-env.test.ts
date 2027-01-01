@@ -562,6 +562,16 @@ describe('accountPassthrough', () => {
     });
   });
 
+  it('passes APPDATA, where gh on Windows keeps its login', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+
+    expect(accountPassthrough(cwd, { APPDATA: 'C:\\Users\\u\\AppData\\Roaming', GH_TOKEN: 'secret' })).toEqual({
+      APPDATA: 'C:\\Users\\u\\AppData\\Roaming',
+    });
+  });
+
   it('is empty for a project without an account', () => {
     const env = { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/x', XDG_RUNTIME_DIR: '/run/user/1000' };
 
@@ -634,13 +644,16 @@ describe.skipIf(!POSIX)('accountSpawnEnv (posix)', () => {
     expect(existsSync(log)).toBe(false);
   });
 
-  it('an account git cannot read gives {} and no gh call', async () => {
+  it('an account git cannot read gives the unavailable value in both variables, never the default account, with no gh call', async () => {
     const cwd = assignedRepo();
     const { binDir, log } = fakeGhBin();
     const gitBin = fakeBin('git', 'exit 2');
 
     // accountSpawnEnv reads git before its first await, so the PATH of the stand-in is in place for that read.
-    expect(await withPathOnly(gitBin, () => accountSpawnEnv(cwd, ghEnv(binDir), 3000))).toEqual({});
+    expect(await withPathOnly(gitBin, () => accountSpawnEnv(cwd, ghEnv(binDir), 3000))).toEqual({
+      GH_TOKEN: 'omc-account-unavailable',
+      GH_ENTERPRISE_TOKEN: 'omc-account-unavailable',
+    });
     expect(existsSync(log)).toBe(false);
   });
 });

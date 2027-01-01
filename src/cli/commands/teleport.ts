@@ -14,7 +14,7 @@ import { loadConfig } from '../../config/loader.js';
 import { parseRemoteUrl, getProvider } from '../../providers/index.js';
 import type { ProviderName, GitProvider, PRInfo } from '../../providers/types.js';
 import { validateWorktreeRemovalTarget } from '../../lib/worktree-cleanup-safety.js';
-import { githubRepositoryUrl, githubReviewRemote, matchingGitHubRemote, resolveBaseCommit, resolveForkSource } from './fork-source.js';
+import { githubRepositoryUrl, githubReviewRemote, matchingGitHubRemote, noPromptEnv, resolveBaseCommit, resolveForkSource } from './fork-source.js';
 import type { ForkBase, ForkSource, ForkSourceResult } from './fork-source.js';
 import {
   preserveDirtyWorktree,
@@ -38,9 +38,9 @@ export interface TeleportResult {
   worktreePath?: string;
   branch?: string;
   error?: string;
-  /** GitHub origins only: the branch the worktree started from. null for a PR checkout. */
+  /** GitHub origins only: the branch the worktree started from. null for a PR checkout or a reused branch. */
   base?: string | null;
-  /** GitHub origins only: the repository that branch came from. null for a PR checkout. */
+  /** GitHub origins only: the repository that branch came from. null for a PR checkout or a reused branch. */
   baseRepository?: string | null;
   /** GitHub origins only: notes that do not stop the command. */
   warnings?: string[];
@@ -432,6 +432,18 @@ function reusedBranchWarning(branchName: string): string {
   return `Branch ${branchName} already exists and was reused; it may start from an older base.`;
 }
 
+/** Git's reason for a failed fetch: its first `fatal:` or `error:` line, else the first line of the error. */
+function fetchFailureReason(err: unknown): string {
+  if (err instanceof Error && 'code' in err && err.code === 'ETIMEDOUT') return 'git did not finish in time';
+  const text = err instanceof Error ? err.message : String(err);
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('Command failed'));
+  const reason = lines.find((line) => /^(fatal|error):/.test(line)) ?? lines[0] ?? 'git failed';
+  return reason.replace(/\.$/, '');
+}
+
 /** Commits on origin's copy of the source base that the fork source does not have. */
 function commitsOnlyOnOrigin(repoRoot: string, source: ForkSource & ForkBase): number {
   const ref = `refs/remotes/origin/${source.base}`;
@@ -469,7 +481,7 @@ function createWorktree(
 
     if (review) {
       const gitOptions = { cwd: repoRoot, stdio: 'pipe', encoding: 'utf-8', windowsHide: true } as const;
-      const remoteOptions = { ...gitOptions, timeout: 30000 };
+      const remoteOptions = { ...gitOptions, timeout: 30000, env: noPromptEnv() };
       const remote = review.isOrigin ? 'origin'
         : githubReviewRemote(review.target, execFileSync('git', ['remote', '-v'], gitOptions));
       const ref = `refs/pull/${review.number}/head`;
@@ -506,28 +518,25 @@ function createWorktree(
           `origin/${source.base} has ${ahead} commits that ${source.target} does not. To start from it, use --base origin/${source.base}, or run git config omc.baseRemote origin to keep it for this project.`,
         );
       }
-      if (branchExists(repoRoot, branchName)) {
-        notes.push(reusedBranchWarning(branchName));
-        execFileSync('git', ['worktree', 'add', worktreePath, branchName], repoOptions);
-      } else {
-        // -b refuses an existing branch, so only a new branch takes the fork source's commit.
-        execFileSync('git', [
-          'worktree', 'add', '--no-track', '-b', branchName, '--', worktreePath, source.sha,
-        ], repoOptions);
-      }
+      // -b refuses an existing branch; teleportCommand passes a source only for a branch that does not exist yet.
+      execFileSync('git', [
+        'worktree', 'add', '--no-track', '-b', branchName, '--', worktreePath, source.sha,
+      ], repoOptions);
       return { success: true, warnings: notes };
     }
 
-    // Fetch latest from origin
-    execFileSync('git', ['fetch', 'origin', baseBranch], repoOptions);
-
     const warnings: string[] = [];
-    // Create branch from base if it doesn't exist
-    try {
-      execFileSync('git', ['branch', branchName, `origin/${baseBranch}`], repoOptions);
-    } catch {
-      // The branch may already exist, which is kept, with a warning.
-      if (branchExists(repoRoot, branchName)) warnings.push(reusedBranchWarning(branchName));
+    if (branchExists(repoRoot, branchName)) {
+      // An existing branch is reused as it is, so origin is not fetched for it.
+      warnings.push(reusedBranchWarning(branchName));
+    } else {
+      // Fetch latest from origin and create the branch from its base
+      execFileSync('git', ['fetch', 'origin', baseBranch], { ...repoOptions, env: noPromptEnv() });
+      try {
+        execFileSync('git', ['branch', branchName, `origin/${baseBranch}`], repoOptions);
+      } catch {
+        // Without the branch, the worktree add below reports the missing base.
+      }
     }
 
     // Create the worktree
@@ -853,7 +862,7 @@ export async function teleportCommand(
             .replace('{branch}', branchName);
           execFileSync(
             'git', ['fetch', 'origin', refspec],
-            { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000, windowsHide: true },
+            { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000, windowsHide: true, env: noPromptEnv() },
           );
         } catch {
           // Branch might already exist
@@ -864,7 +873,7 @@ export async function teleportCommand(
         try {
           execFileSync(
             'git', ['fetch', 'origin', `${info.branch}:${branchName}`],
-            { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000, windowsHide: true },
+            { cwd: repoRoot, stdio: ['pipe', 'pipe', 'pipe'], timeout: 30000, windowsHide: true, env: noPromptEnv() },
           );
         } catch {
           // Branch might already exist locally
@@ -889,16 +898,19 @@ export async function teleportCommand(
     console.log(chalk.gray(`  Path: ${worktreePath}`));
   }
 
-  // Issues and features start from the fork source's default branch when there is one.
+  // Issues and features start from the fork source's default branch when there is one. An existing branch is reused as
+  // it is, so its base is neither looked up nor reported, and an unreachable source cannot block it.
+  const reusesBranch = !isPR && branchExists(repoRoot, branchName);
   let base = requestedBase || 'main';
   let forkStart: (ForkSource & ForkBase) | undefined;
-  if (!isPR && currentRepo.provider === 'github') {
+  if (!isPR && !reusesBranch && currentRepo.provider === 'github') {
     const source = lookupForkSource();
     if (isForkSource(source)) {
       try {
         forkStart = { ...source, ...resolveBaseCommit(repoRoot, source.remote, requestedBase) };
-      } catch {
-        const error = `Could not fetch ${requestedBase || 'the default branch'} from ${source.target}. No worktree was created.`;
+      } catch (err) {
+        const reason = fetchFailureReason(err);
+        const error = `Could not fetch ${requestedBase || 'the default branch'} from ${source.target}: ${reason}. No worktree was created. To start from origin instead, use --base origin/${base}, or run git config omc.baseRemote origin to keep it for this project.`;
         if (!options.json) {
           console.error(chalk.red(error));
         }
@@ -982,8 +994,8 @@ export async function teleportCommand(
   // GitHub origins also report where the worktree started; other providers keep the same fields.
   const startFields = currentRepo.provider === 'github'
     ? {
-      base: isPR ? null : base,
-      baseRepository: isPR ? null : (forkStart?.target ?? `${owner}/${repo}`),
+      base: isPR || reusesBranch ? null : base,
+      baseRepository: isPR || reusesBranch ? null : (forkStart?.target ?? `${owner}/${repo}`),
       warnings,
     }
     : {};

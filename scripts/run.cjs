@@ -322,10 +322,12 @@ function captureProcessStartIdentity(pid) {
   }
   if (process.platform === 'darwin') {
     try {
+      // lstart carries no zone and is read in the local zone; run ps in UTC and parse the text as UTC, so the identity does not
+      // change across DST transitions (a time in the repeated hour of a fall-back reads the same text twice).
       const { status, stdout } = spawnSync('ps', ['-p', String(pid), '-o', 'lstart='],
-        { env: { ...process.env, LC_ALL: 'C' }, timeout: 2000, windowsHide: true });
+        { env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' }, timeout: 2000, windowsHide: true });
       if (status !== 0) return null;
-      const time = new Date(stdout.trim()).getTime();
+      const time = new Date(`${stdout.trim()} UTC`).getTime();
       return isNaN(time) ? null : `mac:${time}`;
     } catch {
       return null;

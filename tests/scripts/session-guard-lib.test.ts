@@ -334,6 +334,8 @@ describe('carefulLabel', () => {
     'echo ok && rm -rf x',
     'echo $(rm -rf x)',
     'bash -c "rm -rf x"',
+    "bash -rcfile rc.sh -c 'rm -rf x'",
+    "bash -init-file rc.sh -c 'rm -rf x'",
     'git push --force origin main',
     'git push -f origin main',
     'git push --force-with-lease origin main',

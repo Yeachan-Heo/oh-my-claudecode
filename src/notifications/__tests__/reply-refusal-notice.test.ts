@@ -57,7 +57,7 @@ const pane = vi.hoisted(() => ({ content: "" }));
 const mockSendToPane = vi.fn((_paneId: string, _text: string, _enter: boolean) => true);
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  providerRunningInPane: vi.fn(() => true),
+  providerRunningInPaneAsync: vi.fn(async (): Promise<boolean | null> => true),
   capturePaneContent: () => pane.content,
   sendToPane: (paneId: string, text: string, enter: boolean) => mockSendToPane(paneId, text, enter),
 }));

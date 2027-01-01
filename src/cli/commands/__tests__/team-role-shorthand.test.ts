@@ -79,8 +79,18 @@ describe('teamCommand role-only shorthand', () => {
   const workerFolder = '/fake/workspace/worker-1';
   let logSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
+  let gitIsolationDir: string;
 
   beforeEach(() => {
+    // Git reads no host or global configuration here, and stops at the temp folder when it walks up from a test folder.
+    gitIsolationDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-role-git-')));
+    vi.stubEnv('GIT_CONFIG_GLOBAL', join(gitIsolationDir, 'gitconfig'));
+    vi.stubEnv('GIT_CONFIG_SYSTEM', join(gitIsolationDir, 'gitconfig-system'));
+    vi.stubEnv('GIT_CEILING_DIRECTORIES', realpathSync.native(tmpdir()));
+    // Home and OMC state point into the same temporary folder, so no host configuration is read.
+    vi.stubEnv('HOME', join(gitIsolationDir, 'home'));
+    vi.stubEnv('USERPROFILE', join(gitIsolationDir, 'home'));
+    vi.stubEnv('OMC_HOME', join(gitIsolationDir, 'omc-home'));
     runtimeV2Mocks.isRuntimeV2Enabled.mockReturnValue(true);
     runtimeV2Mocks.findActiveTeamsV2.mockResolvedValue([]);
     runtimeV2Mocks.startTeamV2.mockResolvedValue({
@@ -104,6 +114,8 @@ describe('teamCommand role-only shorthand', () => {
 
   afterEach(() => {
     process.chdir(originalCwd);
+    vi.unstubAllEnvs();
+    rmSync(gitIsolationDir, { recursive: true, force: true });
     logSpy.mockRestore();
     errorSpy.mockRestore();
     vi.clearAllMocks();
@@ -387,6 +399,7 @@ describe('teamCommand role-only shorthand', () => {
     expect(stderr).toContain(`The worker folder is ${workerFolder}.`);
     expect(stderr).toContain("Run `claude` once in the repository's main folder");
     expect(stderr).toContain('choose "Yes, I trust this folder"');
+    expect(stderr).toContain("run `claude` once in that submodule's folder");
     expect(stderr).toContain('then run omc team again');
     expect(process.exitCode).toBe(1);
   });
@@ -598,7 +611,8 @@ describe('teamCommand role-only shorthand', () => {
     vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
     vi.stubEnv('OMC_TEST_REQUIRED_KEY', '');
     vi.stubEnv('CLAUDE_CONFIG_DIR', join(cwd, 'claude-config'));
-    const getuid = vi.spyOn(process, 'getuid').mockReturnValue(1000);
+    // process.getuid does not exist on Windows; the spy is only needed where it does.
+    const getuid = typeof process.getuid === 'function' ? vi.spyOn(process, 'getuid').mockReturnValue(1000) : undefined;
     const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
     try {
       const { teamCommand } = await import('../team.js');
@@ -609,7 +623,7 @@ describe('teamCommand role-only shorthand', () => {
       expect(errorSpy.mock.calls.flat().join('\n')).toContain('OMC_TEST_REQUIRED_KEY is not set.');
       expect(process.exitCode).toBe(1);
     } finally {
-      getuid.mockRestore();
+      getuid?.mockRestore();
       cwdSpy.mockRestore();
       vi.unstubAllEnvs();
       rmSync(cwd, { recursive: true, force: true });
@@ -624,7 +638,8 @@ describe('teamCommand role-only shorthand', () => {
     vi.stubEnv('OMC_TEAM_WORKER_PERMISSIONS', '');
     vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
     vi.stubEnv('CLAUDE_CONFIG_DIR', join(cwd, 'claude-config'));
-    const getuid = vi.spyOn(process, 'getuid').mockReturnValue(1000);
+    // process.getuid does not exist on Windows; the spy is only needed where it does.
+    const getuid = typeof process.getuid === 'function' ? vi.spyOn(process, 'getuid').mockReturnValue(1000) : undefined;
     const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
     try {
       const { teamCommand } = await import('../team.js');
@@ -636,7 +651,7 @@ describe('teamCommand role-only shorthand', () => {
       expect(payload.workers).toEqual([expect.objectContaining({ name: 'worker-1', agent_type: 'claude', role: 'executor' })]);
       expect(process.exitCode).toBe(0);
     } finally {
-      getuid.mockRestore();
+      getuid?.mockRestore();
       cwdSpy.mockRestore();
       vi.unstubAllEnvs();
       rmSync(cwd, { recursive: true, force: true });

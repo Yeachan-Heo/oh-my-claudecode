@@ -1345,7 +1345,7 @@ async function main() {
             const { rebindSessionOwnedTeamsOnTransition } = await import(
               pathToFileURL(join(process.env.CLAUDE_PLUGIN_ROOT, 'dist', 'hooks', 'session-end', 'index.js')).href
             );
-            await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source);
+            await rebindSessionOwnedTeamsOnTransition(directory ?? rawDirectory, transitionSessionId, data.source, () => handoverAbandoned);
           })(),
           new Promise((_, reject) => {
             handoverTimer = setTimeout(() => {
@@ -1592,6 +1592,25 @@ ${wishes}
       }
     }
 
+    // Team mail (OMC_TEAM_MAIL_REMINDERS), the same block as scripts/session-start.mjs: the full form when the aggregate budget keeps it
+    // whole, else the short form, else nothing. It is placed above the root AGENTS.md block so a large AGENTS.md cannot push it out of
+    // the aggregate budget. It is marked shown below only when the final context carries it.
+    let teamMailBlock = null;
+    let teamMailText = null;
+    if (topLevelSession && ['startup', 'resume', 'clear'].includes(data.source)) {
+      try {
+        const { teamMailStartBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'team-mail-start.mjs')).href);
+        teamMailBlock = teamMailStartBlock({ omcRoot, sessionId, now: Date.now(), env: process.env });
+      } catch {
+        // A failure of the team mail never breaks session start.
+      }
+    }
+    if (teamMailBlock) {
+      teamMailText = [teamMailBlock.full, teamMailBlock.short]
+        .find((text) => text && buildSessionStartAdditionalContext([...messages, text]).includes(text)) ?? null;
+      if (teamMailText) messages.push(teamMailText);
+    }
+
     // Load root AGENTS.md if it exists (deepinit output - issue #613)
     // This ensures AI-readable directory documentation is available from session start
     const agentsMdPath = join(directory, 'AGENTS.md');
@@ -1615,24 +1634,6 @@ ${agentsContent}
       } catch {
         // Skip if file can't be read
       }
-    }
-
-    // Team mail (OMC_TEAM_MAIL_REMINDERS), the same block as scripts/session-start.mjs: the full form when the aggregate budget keeps it
-    // whole, else the short form, else nothing. It is marked shown below only when the final context carries it.
-    let teamMailBlock = null;
-    let teamMailText = null;
-    if (topLevelSession && ['startup', 'resume', 'clear'].includes(data.source)) {
-      try {
-        const { teamMailStartBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'team-mail-start.mjs')).href);
-        teamMailBlock = teamMailStartBlock({ omcRoot, sessionId, now: Date.now(), env: process.env });
-      } catch {
-        // A failure of the team mail never breaks session start.
-      }
-    }
-    if (teamMailBlock) {
-      teamMailText = [teamMailBlock.full, teamMailBlock.short]
-        .find((text) => text && buildSessionStartAdditionalContext([...messages, text]).includes(text)) ?? null;
-      if (teamMailText) messages.push(teamMailText);
     }
 
     // Opt-in beads hint, kept last so the aggregate budget cuts it before earlier context.

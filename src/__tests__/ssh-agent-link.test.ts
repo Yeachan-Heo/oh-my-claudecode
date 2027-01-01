@@ -6,8 +6,23 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createServer, type Server } from 'node:net';
 import { basename, delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ensureSshAgentEnv, linkDir, refreshAgentLink, stableAgentPath } from '../../scripts/lib/ssh-agent-link.mjs';
+
+// The first lstat of this path reports it missing, which reproduces a race: another process creates the link after the check.
+const hidden = vi.hoisted(() => ({ path: null as string | null }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const lstatSync = ((...args: Parameters<typeof actual.lstatSync>) => {
+    if (hidden.path !== null && String(args[0]) === hidden.path) {
+      hidden.path = null;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    }
+    return actual.lstatSync(...args);
+  }) as typeof actual.lstatSync;
+  return { ...actual, lstatSync };
+});
 
 const TMUX = '/tmp/tmux-1000/default,4242,0';
 const SAVED = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, PATH: process.env.PATH };
@@ -40,6 +55,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  hidden.path = null;
   await Promise.all(servers.splice(0).map(closeServer));
   restore('HOME', SAVED.HOME);
   restore('USERPROFILE', SAVED.USERPROFILE);
@@ -121,6 +137,31 @@ describe.skipIf(process.platform === 'win32')('ssh-agent-link', () => {
     process.env.USERPROFILE = longHome;
     expect(stableAgentPath(sessionEnv(join(root, 'agent-a.sock'), { HOME: longHome, USERPROFILE: longHome }))).toBeNull();
     expect(existsSync(longHome)).toBe(false);
+  });
+
+  it('accepts a link that another process creates between the check and the symlink', async () => {
+    const aPath = join(root, 'agent-a.sock');
+    const a = await listen(aPath);
+    const env = sessionEnv(aPath);
+    const stable = stableAgentPath(env) as string;
+    hidden.path = stable;
+
+    expect(stableAgentPath(env)).toBe(stable);
+    expect(readlinkSync(stable)).toBe(aPath);
+    await closeServer(a);
+  });
+
+  it('returns null when the path taken in the race is not a link', async () => {
+    const aPath = join(root, 'agent-a.sock');
+    const a = await listen(aPath);
+    const env = sessionEnv(aPath);
+    const stable = stableAgentPath(env) as string;
+    rmSync(stable);
+    writeFileSync(stable, '');
+    hidden.path = stable;
+
+    expect(stableAgentPath(env)).toBeNull();
+    await closeServer(a);
   });
 
   it('gives the session file the stable path, and the link points to socket A', async () => {

@@ -30,7 +30,8 @@ interface Located {
 
 const CLAUDE_PROMPT = /^\s*[❯>!](?:[\s\u00a0]|$)/u;
 const RULE = /^\s*[─━]{10,}/u;
-const CLAUDE_CHOICE_FOOTER = /Esc to cancel|Enter to select/iu;
+// A footer is a row of its own, optionally after other `·`-separated hints; draft text that mentions the keys is not one.
+const CLAUDE_CHOICE_FOOTER = /^\s*(?:[^·]*·\s)*(?:esc to cancel|enter to select)(?:\s*·|\s*$)/iu;
 // Codex draws continuation rows indented two columns, so only a flush marker
 // starts the composer.
 const CODEX_PROMPT = /^›(?:\s|$)/u;
@@ -46,7 +47,8 @@ const CODEX_SELECTION_FOOTER = /^\s*(?:press enter to (?:continue|confirm)|enter
 // A hint ends its row or is followed by a gap or a dot: `esc to interrupt the run` is draft text.
 const CODEX_STATUS_HINT = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)/u;
 const CODEX_FOOTER = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
-const CODEX_FOOTER_ANCHOR = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·)/u;
+// The footer's model and effort row, `<model> <effort> · <directory>`, is recognised by its shape, whatever the model is.
+const CODEX_FOOTER_ANCHOR = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|\S+\s+\S+\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
 // Codex closes the composer with a divider drawn flush left. A draft row is indented, so a flush divider is never draft text.
 const CODEX_DIVIDER = /^[─━]{10,}/u;
 const CODEX_MAX_LINES = 6;
@@ -141,8 +143,9 @@ function applySgr(style: Style, params: string): void {
     else if (code === 27) style.inverse = false;
     else if (code === 90) style.gray = true;
     else if (code === 39 || (code >= 30 && code <= 37) || (code >= 91 && code <= 97)) style.gray = false;
-    else if (code === 38 || code === 48) {
-      // Extended colour: 5;n or 2;r;g;b, or the colon forms 38:5:n and 38:2::r:g:b.
+    else if (code === 38 || code === 48 || code === 58) {
+      // Extended colour: 5;n or 2;r;g;b, or the colon forms 38:5:n and 38:2:[colour-space]:r:g:b.
+      // 48 (background) and 58 (underline colour) are skipped whole and never make text grey.
       // Keep subparameter groups whole so typography such as 4:2 is not read as faint.
       const colon = parts.length > 1;
       const mode = colon ? parts[1] : groups[k + 1];
@@ -151,9 +154,9 @@ function applySgr(style: Style, params: string): void {
         if (code === 38) style.gray = index === 8 || (index >= 238 && index <= 250);
         if (!colon) k += 2;
       } else if (mode === '2') {
-        let at = colon ? 2 : k + 2;
+        // The colour-space slot is present in a colon form with six parts (empty or not), and absent with five.
+        const at = colon ? (parts.length >= 6 ? 3 : 2) : k + 2;
         const values = colon ? parts : groups;
-        if (values[at] === '') at += 1;
         if (code === 38) style.gray = isGrey(Number(values[at]), Number(values[at + 1]), Number(values[at + 2]));
         if (!colon) k = at + 2;
       }

@@ -216,7 +216,8 @@ function moveRange({ s, e }, hunks, block) {
 // and the moved blocks are taken back in `current`. A block that a later change cuts through is a conflict ('later'),
 // except a removed block with no added lines under appendAtEnd: all its lines go to the end of the text, in order, even
 // when the same lines are there already. A block that does not fit its text is a 'chain' conflict. When the text already
-// lacks the change, it stays as it is.
+// lacks the change, it stays as it is. When the later changes leave the text as it was right after the change, the change
+// is taken back by its blocks alone.
 // Returns { ok: true, text } or { ok: false, reason }.
 export function undoChange(current, hunks, later = [], { appendAtEnd = false } = {}) {
   let after = current.split('\n');
@@ -226,6 +227,7 @@ export function undoChange(current, hunks, later = [], { appendAtEnd = false } =
   }
   const before = undoBlocks(after, hunks);
   if (before === null) return { ok: false, reason: 'chain' };
+  if (after.join('\n') === current) return { ok: true, text: before.join('\n') };
   if (before.join('\n') === current) return { ok: true, text: current };
   const moved = [];
   const appended = [];

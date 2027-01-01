@@ -104,8 +104,18 @@ jobs:
 
           PUBLISHED_VERSION=0
           if [ "$RELEASED" = true ]; then
-            gh release download "$TAG" --pattern pane-rules.json --dir "$RUNNER_TEMP/published" --clobber
-            PUBLISHED_VERSION=$(node -p "require(process.argv[1]).version" "$RUNNER_TEMP/published/pane-rules.json")
+            # A release can exist without the rules file, for example when an earlier run failed before the upload.
+            # The release lookup response has headers, then a blank line, then the release JSON.
+            HAS_RULES_FILE=$(node -e '
+              const fs = require("fs");
+              const text = fs.readFileSync(process.argv[1], "utf8");
+              const release = JSON.parse(text.slice(text.search(/\r?\n\r?\n/)));
+              console.log(release.assets.some((asset) => asset.name === "pane-rules.json"));
+            ' "$RELEASE_HTTP")
+            if [ "$HAS_RULES_FILE" = true ]; then
+              gh release download "$TAG" --pattern pane-rules.json --dir "$RUNNER_TEMP/published" --clobber
+              PUBLISHED_VERSION=$(node -p "require(process.argv[1]).version" "$RUNNER_TEMP/published/pane-rules.json")
+            fi
           fi
 
           echo "released=$RELEASED" >> "$GITHUB_OUTPUT"

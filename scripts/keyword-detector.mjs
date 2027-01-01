@@ -2857,9 +2857,11 @@ async function attachWorkRefNotice(prompt, sessionId, directory) {
     const pid = resolveHostPid(process.env);
     const fromPrompt = work.refFromPrompt(prompt);
     const fromBranch = work.refFromBranch(checkedOutBranch(directory)?.branch ?? '');
+    // One git call per run, and only when a ref of this prompt or branch has no repository name yet.
+    const repo = fromBranch !== null || (fromPrompt !== null && fromPrompt.repo === null) ? work.repoName(directory) : null;
     const asked = [
-      fromPrompt && { ...fromPrompt, source: 'prompt' },
-      fromBranch && { ...fromBranch, source: 'branch' },
+      fromPrompt && { ...fromPrompt, repo: fromPrompt.repo ?? repo, source: 'prompt' },
+      fromBranch && { ...fromBranch, repo, source: 'branch' },
       ...work.worktreeRefsOf(directory),
     ].filter(Boolean);
     if (asked.length === 0) {

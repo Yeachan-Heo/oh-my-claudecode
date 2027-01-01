@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { getGlobalOmcStatePath } from '../../scripts/lib/global-state-root.mjs';
@@ -61,7 +61,7 @@ function recordRef(sessionId: string, pid: number, number: number, intent: WorkI
 }
 
 beforeEach(() => {
-  home = mkdtempSync(join(tmpdir(), 'omc-work-refs-'));
+  home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-work-refs-')));
   savedOmcHome = process.env.OMC_HOME;
   process.env.OMC_HOME = home;
 });
@@ -97,6 +97,12 @@ describe('refFromPrompt', () => {
     ['zrób #12', { number: 12, repo: null, intent: 'work' }],
     ['co ustaliliśmy w #123?', { number: 123, repo: null, intent: 'mention' }],
     ['fix the thing. Then look at #123', { number: 123, repo: null, intent: 'mention' }],
+    ['nie pracuj nad #45', { number: 45, repo: null, intent: 'mention' }],
+    ["don't fix #12", { number: 12, repo: null, intent: 'mention' }],
+    ['take a look at #123', { number: 123, repo: null, intent: 'mention' }],
+    ['fixes #12', { number: 12, repo: null, intent: 'work' }],
+    ['fix config.json for #12', { number: 12, repo: null, intent: 'work' }],
+    ['see page.html#123', null],
     ['compare #12 and #13', null],
     ['color #112233', null],
     ['step #3', null],
@@ -319,6 +325,20 @@ describe('records of one host process', () => {
 
   // Guard: passes on the code before this change too. A record of the same pid with another start identity is another process,
   // so it does not make a session without a record write one.
+  it('refreshes the record of a pid that another process took since the record was written', () => {
+    const host = livePid();
+    recordRef('alpha', host, 123, 'work');
+    const value = JSON.parse(readFileSync(recordFile('alpha'), 'utf8'));
+    const identity = value.pid_start;
+    value.pid_start = 'start-of-another-process';
+    writeFileSync(recordFile('alpha'), JSON.stringify(value));
+    expect(findWorkRefs({ number: 123 })).toEqual([]);
+
+    expect(touchWorkSession({ sessionId: 'alpha', cwd: join(home, 'alpha'), pid: host })).toBe(true);
+    expect(JSON.parse(readFileSync(recordFile('alpha'), 'utf8')).pid_start).toBe(identity);
+    expect(findWorkRefs({ number: 123 }).map((ref) => ref.sessionId)).toEqual(['alpha']);
+  });
+
   it('writes nothing for a session without a record when the same pid has another start identity', () => {
     const host = livePid();
     recordRef('alpha', host, 123, 'work');
@@ -333,6 +353,20 @@ describe('records of one host process', () => {
   it('writes the new pid of a session that runs in a new process', () => {
     recordRef('alpha', deadPid(), 123, 'work');
     const host = livePid();
+    expect(touchWorkSession({ sessionId: 'alpha', cwd: join(home, 'alpha'), pid: host })).toBe(true);
+    expect(findWorkRefs({ number: 123 }).map((ref) => ref.sessionId)).toEqual(['alpha']);
+  });
+
+  it('keeps a replaced record of a live process past seven days, so its session keeps its numbers on /resume', () => {
+    const host = livePid();
+    recordRef('alpha', host, 123, 'work');
+    recordRef('beta', host, 124, 'work');
+    ageRecord('alpha', Date.now() - 8 * DAY_MS);
+    expect(findWorkRefs({ number: 123 })).toEqual([]);
+
+    recordRef('writer', livePid(), 8, 'mention');
+    expect(existsSync(recordFile('alpha'))).toBe(true);
+
     expect(touchWorkSession({ sessionId: 'alpha', cwd: join(home, 'alpha'), pid: host })).toBe(true);
     expect(findWorkRefs({ number: 123 }).map((ref) => ref.sessionId)).toEqual(['alpha']);
   });

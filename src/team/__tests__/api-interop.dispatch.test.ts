@@ -725,7 +725,7 @@ describe('team api dispatch-aware messaging', () => {
 
     const messageIds = (messages: StoredMessage[]): string[] => messages.map((message) => message.message_id);
     const markSentence = `Mark each report you have handled: ${leaderMarkDeliveredCommand(teamName, '<message_id>')}`;
-    const answerSentence = `Answer each open question: ${leaderAnswerCommand(teamName, '<worker>')}. Reading or marking it does not close it.`;
+    const answerSentence = `Answer each open question. Reading or marking it does not close it:\n${leaderAnswerCommand(teamName, '<worker>')}`;
 
     it('lists a read question until the leader answers it, and leaves out a read report', async () => {
       const question = await sendQuestion('Which branch?');
@@ -775,7 +775,10 @@ describe('team api dispatch-aware messaging', () => {
       expect((await listLeader({ include_delivered: false })).next).toBe(answerSentence);
 
       await sendReport('Tests pass');
-      expect((await listLeader({ include_delivered: false })).next).toBe([markSentence, answerSentence].join('\n'));
+      const next = (await listLeader({ include_delivered: false })).next;
+      expect(next).toBe([markSentence, answerSentence].join('\n'));
+      // The here-document closes on its own line: nothing follows the OMC_TEXT line, so a copied command runs as written.
+      expect(next?.split('\n').at(-1)).toBe('OMC_TEXT');
 
       await executeTeamApiOperation('send-message', {
         team_name: teamName,

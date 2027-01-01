@@ -9,6 +9,7 @@ import { join, relative, sep } from 'path';
 import { allowedOps, isTrustedWorkspace, RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { CLAUDE_HOOK_SETTINGS_PATH, workerWorktreeChangesOutside } from './git-worktree.js';
 import {
+  isWorktreeReady,
   readDelivered,
   readGrantSpec,
   remoteWorkerDir,
@@ -194,8 +195,8 @@ export async function workerStart(input: WorkerStartInput, waitMs = START_WAIT_M
     }
     if (live) return { ...workerState(workerId, grant), reused: true };
 
+    if (!isWorktreeReady(workerId)) throw new RemoteError('worker_not_prepared', 'the worker has no ready worktree; prepare it first');
     const worktree = join(dir, 'worktree');
-    if (!existsSync(worktree)) throw new RemoteError('worker_not_prepared', 'the worker has no worktree; prepare it first');
     rmSync(join(dir, 'exit.json'), { force: true });
     const start: RemoteStart = {
       launch_attempt_id: input.launch_attempt_id,

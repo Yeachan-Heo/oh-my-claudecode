@@ -31,7 +31,7 @@ const PERMISSION_POLICY: Record<AcpWorkerProvider, PermissionPolicyName> = {
 
 export const ACP_WORKER_CANCEL_GRACE_MS = 10_000;
 /** The limit on each step of the start (spawn, initialize, session, model). An npx adapter may download its package first. */
-const ACP_WORKER_START_TIMEOUT_MS = 120_000;
+export const ACP_WORKER_START_TIMEOUT_MS = 120_000;
 const HEARTBEAT_MS = 60_000;
 const WORKING_WRITE_MS = 5_000;
 const QUEUE_LIMIT = 50;

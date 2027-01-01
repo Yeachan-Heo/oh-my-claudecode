@@ -235,8 +235,15 @@ class FastSession implements LiveCall {
     this.speechSeenAfterText = false;
     this.send({ type: 'text', token: text, last: true, interruptible: false });
     this.extendSpeech(text.length);
-    this.manager.recordTurn(this.callId, [{ who: 'owner', text }]);
+    let unrecorded: string | undefined;
+    try {
+      this.manager.recordTurn(this.callId, [{ who: 'owner', text }]);
+    } catch (error) {
+      unrecorded = reason(error);
+    }
     this.refresh();
+    // The line has been said: only its record failed, so the caller must not say it again.
+    if (unrecorded !== undefined) throw new Error(`the line was said but is not recorded: ${unrecorded}`);
   }
 
   /** Stops the call here. The rest is what the manager writes to the record: lines not yet recorded and the callee words without a reply. */

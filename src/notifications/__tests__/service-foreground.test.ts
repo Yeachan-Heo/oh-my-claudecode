@@ -15,8 +15,10 @@ import { runDaemonForeground } from "../../features/rate-limit-wait/daemon.js";
 import { runForeground } from "../../features/event-watch/daemon.js";
 import { eventWatchDaemonFile } from "../../features/event-watch/paths.js";
 import type { WatchOptions } from "../../features/event-watch/loop.js";
+import { getProcessStartIdentitySync } from "../../platform/index.js";
 import {
   claimForegroundListener,
+  createMinimalDaemonEnv,
   runReplyListenerForeground,
   type ReplyListenerState,
 } from "../reply-listener.js";
@@ -137,6 +139,26 @@ describe("claimForegroundListener", () => {
     expect(readJson(PID_FILE)).toEqual({ pid: LIVE_PID, generation: OLD_GENERATION });
   });
 
+  it("takes over a record whose PID now runs another process", () => {
+    writeRunningListener();
+    writeFileSync(STATE_FILE, JSON.stringify({ ...readJson(STATE_FILE), processStartIdentity: "not-the-recorded-start" }));
+
+    expect(claimForegroundListener()).toBeNull();
+
+    expect(readJson(STATE_FILE)).toMatchObject({ isRunning: true, pid: process.pid });
+    expect(readJson(PID_FILE)).toMatchObject({ pid: process.pid });
+  });
+
+  it("is refused while the recorded start identity is the one of the live process", () => {
+    writeRunningListener();
+    const identity = getProcessStartIdentitySync(LIVE_PID);
+    writeFileSync(STATE_FILE, JSON.stringify({ ...readJson(STATE_FILE), processStartIdentity: identity ?? undefined }));
+
+    expect(claimForegroundListener()).toBe("Reply listener daemon is already running");
+
+    expect(readJson(PID_FILE)).toEqual({ pid: LIVE_PID, generation: OLD_GENERATION });
+  });
+
   it("is refused while a start holds the start lock", () => {
     writeStoppedState();
     const held = acquireFileLockSync(START_LOCK, { staleLockMs: 0, incompleteGraceMs: 30_000 });
@@ -199,6 +221,25 @@ describe("wait daemon foreground run", () => {
     await expect(runDaemonForeground()).rejects.toThrow("exit 1");
 
     expect(consoleError).toHaveBeenCalledWith('Daemon is already running. Use "omc wait daemon stop" first.');
+  });
+});
+
+describe("createMinimalDaemonEnv service markers", () => {
+  it("passes none of the service markers, so a listener started from here is not a service run", () => {
+    const names = ["OMC_SERVICE", "OMC_SERVICE_NAME", "OMC_SERVICE_LAUNCHER"] as const;
+    const saved = names.map((name) => [name, process.env[name]] as const);
+    process.env.OMC_SERVICE = "1";
+    process.env.OMC_SERVICE_NAME = "omc";
+    process.env.OMC_SERVICE_LAUNCHER = "/launcher.js";
+    try {
+      const env = createMinimalDaemonEnv();
+      for (const name of names) expect(env).not.toHaveProperty(name);
+    } finally {
+      for (const [name, value] of saved) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   });
 });
 

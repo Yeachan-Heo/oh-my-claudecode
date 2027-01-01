@@ -790,6 +790,7 @@ const features: FeatureEntry[] = [
     needs: [
       { kind: 'program', anyOf: ['docker', 'podman', 'kubectl'] },
       { kind: 'command', run: 'omc graph target add <name> --kind <kind> --image <image>' },
+      { kind: 'command', run: 'omc graph run <descriptor.json> --target <name>' },
     ],
     docs: 'docs/HOOKS.md#graph-run-switches',
   },

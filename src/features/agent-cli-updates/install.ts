@@ -5,10 +5,11 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { acquireFileLockSync, releaseFileLockSync, type FileLockHandle } from '../../lib/file-lock.js';
+import { acquireFileLockSync, releaseFileLockSync } from '../../lib/file-lock.js';
 import { isAutoUpdateDisabled } from '../../lib/security-config.js';
+import { isProcessAlive } from '../../platform/index.js';
 import { probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
 import type { BuiltinAgentType } from '../../team/providers.js';
 import { getOmcConfigDir } from '../../utils/config-dir.js';
@@ -64,7 +65,8 @@ export interface CommandResult {
 export interface AgentCliUpdateDeps {
   platform: NodeJS.Platform;
   probe(agent: BuiltinAgentType): CliProbeResult;
-  check(agents: BuiltinAgentType[]): Promise<void>;
+  /** Refreshes the versions; returns the agents whose version could not be checked. */
+  check(agents: BuiltinAgentType[]): Promise<BuiltinAgentType[]>;
   run(argv: string[]): CommandResult;
   /** Output of `ps -axww -o args=`; undefined when ps fails. */
   readPs(): string | undefined;
@@ -131,18 +133,18 @@ function lockPath(): string {
   return getGlobalOmcStatePath(AGENT_CLI_UPDATE_LOCK);
 }
 
-/** True while `omc update --agents` holds its lock. A lock that cannot be checked counts as not running. */
+/**
+ * True while `omc update --agents` holds its lock, judged by the live owner PID recorded in it. Reads only: taking the lock
+ * here would block a real update. A lock that cannot be read counts as not running.
+ */
 export function agentCliUpdateRunning(): boolean {
-  if (!existsSync(lockPath())) return false;
-  let handle: FileLockHandle | null;
+  let pid: unknown;
   try {
-    handle = acquireFileLockSync(lockPath());
+    pid = (JSON.parse(readFileSync(lockPath(), 'utf8')) as { pid?: unknown } | null)?.pid;
   } catch {
     return false;
   }
-  if (handle === null) return true;
-  releaseFileLockSync(handle);
-  return false;
+  return typeof pid === 'number' && pid > 0 && isProcessAlive(pid);
 }
 
 function normalize(path: string): string {
@@ -180,21 +182,28 @@ function ownUpdate(agent: BuiltinAgentType, installed: string): string[] | undef
   return OWN_UPDATE[agent];
 }
 
-/** The command Windows users paste to update the agent, or undefined when none is known. Nothing is run. */
-function windowsUpdateCommand(agent: BuiltinAgentType, installed: string): string | undefined {
+/**
+ * The command Windows users paste to update the agent, or undefined when none is known. Nothing is run. The npm command is
+ * given only when npm's global package sits beside the program (`node_modules` next to the npm shim); the file is checked, not run.
+ */
+function windowsUpdateCommand(agent: BuiltinAgentType, installed: string, binaryPath: string | undefined): string | undefined {
   const pkg = npmPackageFor(agent, installed);
-  if (pkg !== undefined) return `npm install -g ${pkg}@latest`;
-  if (agent === 'openhands') return 'uv tool upgrade openhands';
+  if (pkg !== undefined && binaryPath !== undefined && existsSync(join(dirname(binaryPath), 'node_modules', ...pkg.split('/'), 'package.json'))) {
+    return `npm install -g ${pkg}@latest`;
+  }
   return ownUpdate(agent, installed)?.join(' ');
 }
 
-/** True when mise, Volta or pnpm installed the program: its file is their shim or their script, so no update command fits. */
+/**
+ * True when mise, Volta or pnpm installed the program: its file is their shim or their script, so no update command fits.
+ * PNPM_HOME counts only when pnpm has a global store there (`global/`): a directory shared with other programs is not pnpm's.
+ */
 function managedByOtherTool(binaryPath: string, realPath: string): boolean {
   const name = normalize(realPath).split('/').pop();
   if (name === 'mise' || name === 'volta-shim') return true;
   const path = normalize(binaryPath);
   const pnpmHome = process.env.PNPM_HOME;
-  if (pnpmHome && path.startsWith(`${normalize(pnpmHome).replace(/\/+$/, '')}/`)) return true;
+  if (pnpmHome && path.startsWith(`${normalize(pnpmHome).replace(/\/+$/, '')}/`) && existsSync(join(pnpmHome, 'global'))) return true;
   return path.includes('/shims/') || path.includes('/.volta/') || path.includes('/pnpm/');
 }
 
@@ -286,18 +295,21 @@ function appendLog(lines: string[]): void {
 export async function updateAgents(options: AgentCliUpdateOptions = {}, deps: AgentCliUpdateDeps = defaultDeps): Promise<AgentCliUpdateResult> {
   if (options.auto && isAutoUpdateDisabled()) return { lines: [], failed: false };
   const targets = manualCheckTargets(readAgentCliUpdateState(), Date.now());
-  await deps.check(targets);
+  const unchecked = (await deps.check(targets)).map((agent) => `${agent}: could not check the newest version`);
   const state = readAgentCliUpdateState();
   const outdated = outdatedAgents(state.agents, targets);
-  if (outdated.length === 0) return { lines: options.auto ? [] : [UP_TO_DATE_LINE], failed: false };
+  if (outdated.length === 0) {
+    if (unchecked.length > 0) return { lines: unchecked, failed: false };
+    return { lines: options.auto ? [] : [UP_TO_DATE_LINE], failed: false };
+  }
 
   if (options.check) {
-    return { lines: outdated.map((item) => `${item.agent}: update available ${item.installed} -> ${item.latest}`), failed: false };
+    return { lines: [...outdated.map((item) => `${item.agent}: update available ${item.installed} -> ${item.latest}`), ...unchecked], failed: false };
   }
 
   const handle = acquireFileLockSync(lockPath());
   if (handle === null) return { lines: options.auto ? [] : [...AGENT_CLI_UPDATING_LINES], failed: false };
-  const lines: string[] = [];
+  const lines: string[] = [...unchecked];
   const versions: Record<string, AgentCliVersions> = {};
   const tried: Record<string, string> = {};
   let failed = false;
@@ -308,8 +320,10 @@ export async function updateAgents(options: AgentCliUpdateOptions = {}, deps: Ag
       const probed = deps.probe(agent);
       if (!probed.found) continue;
       const before = installedVersion(agent, probed) ?? installed;
+      // Already at the newest version since the state was written: nothing to install.
+      if (compareVersions(before, latest) >= 0) continue;
       if (deps.platform === 'win32') {
-        const pasteCommand = windowsUpdateCommand(agent, installed);
+        const pasteCommand = windowsUpdateCommand(agent, before, probed.path);
         lines.push(pasteCommand === undefined
           ? `${agent}: installed by another tool; update it there`
           : `${agent}: run this to update: ${pasteCommand}`);
@@ -321,7 +335,7 @@ export async function updateAgents(options: AgentCliUpdateOptions = {}, deps: Ag
       }
       const binaryPath = probed.path;
       const realPath = deps.realpath(binaryPath);
-      const argv = updatePlan(agent, binaryPath, realPath, installed, npmRoot);
+      const argv = updatePlan(agent, binaryPath, realPath, before, npmRoot);
       if (argv === undefined) {
         lines.push(`${agent}: installed by another tool; update it there`);
         continue;
@@ -361,6 +375,8 @@ export async function updateAgents(options: AgentCliUpdateOptions = {}, deps: Ag
   } finally {
     releaseFileLockSync(handle);
   }
+  // Nothing was updated, skipped or failed: the outdated agents were already current when probed, so say it is up to date.
+  if (lines.length === 0 && !options.auto) lines.push(UP_TO_DATE_LINE);
   if (options.auto) appendLog(lines);
   return { lines, failed };
 }

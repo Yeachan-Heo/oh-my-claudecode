@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
@@ -40,10 +40,19 @@ writeFileSync(SSH_STUB, "process.stderr.write(process.env.DOCTOR_PUSH_TEST_STDER
 const NODE = process.execPath.replace(/\\/g, '/');
 const STUB_COMMAND = `"${NODE}" "${SSH_STUB.replace(/\\/g, '/')}"`;
 
-// The environment of a test: the developer's own, without git, GitHub, OMC and ssh settings, and with an empty global git config.
+// The environment of a test: the developer's own, without git, GitHub, OMC and ssh settings, with an empty global git config,
+// and with the home folders and the OMC home in the shared folder.
 function testEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
   const base = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(GIT_|OMC_|GH_|GITHUB_|SSH_)/.test(name)));
-  return { ...base, GIT_CONFIG_GLOBAL: EMPTY_GLOBAL_CONFIG, GIT_CONFIG_NOSYSTEM: '1', ...extra };
+  return {
+    ...base,
+    GIT_CONFIG_GLOBAL: EMPTY_GLOBAL_CONFIG,
+    GIT_CONFIG_NOSYSTEM: '1',
+    HOME: SHARED,
+    USERPROFILE: SHARED,
+    OMC_HOME: SHARED,
+    ...extra,
+  };
 }
 
 const IDENTITY = {
@@ -105,6 +114,24 @@ exit 0
     PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`,
     DOCTOR_PUSH_TEST_GH_MODE: mode,
   });
+}
+
+// The git that a spawn of 'git' finds on PATH.
+function realGit(): string {
+  for (const dir of (process.env.PATH ?? '').split(delimiter)) {
+    if (dir !== '' && existsSync(join(dir, 'git'))) return join(dir, 'git');
+  }
+  throw new Error('git is not on PATH');
+}
+
+// A PATH with git and without gh. Only git is linked into a folder of its own, since the folder of git may hold gh as well.
+function noGhEnv(): NodeJS.ProcessEnv {
+  const binDir = join(tempDir('no-gh'), 'bin');
+  mkdirSync(binDir);
+  symlinkSync(realGit(), join(binDir, 'git'));
+  // git starts its helpers, such as git-receive-pack for the local push, from its exec path, which a linked git cannot find.
+  const execPath = execFileSync('git', ['--exec-path'], { encoding: 'utf8', env: testEnv() }).trim();
+  return testEnv({ PATH: binDir, GIT_EXEC_PATH: execPath });
 }
 
 // Runs the command and returns its exit code and everything it printed with console.log.
@@ -215,6 +242,21 @@ describe('omc doctor push', () => {
 
     expect(code).toBe(0);
     expect(out).toBe('Push check: ok, git push to origin would work.\nPush check: gh is logged in, so a pull request can be opened.');
+  });
+
+  it.skipIf(!POSIX)('reports gh as missing, not logged out, when gh cannot be started, and exits 1', async () => {
+    const work = githubRepo();
+    const env = noGhEnv();
+
+    const text = await runDoctorPush({ pr: true }, work, env);
+    const json = await runDoctorPush({ pr: true, json: true }, work, env);
+
+    expect(text.code).toBe(1);
+    expect(text.out).toBe(
+      'Push check: ok, git push to origin would work.\nPush check: gh could not be started, so a pull request cannot be opened. Install the GitHub CLI (gh) and check that it runs.',
+    );
+    expect(json.code).toBe(1);
+    expect(JSON.parse(json.out)).toMatchObject({ ok: false, push: 'ok', gh: 'missing', host: 'github.com' });
   });
 
   it.skipIf(!POSIX)('does not ask gh without --pr', async () => {

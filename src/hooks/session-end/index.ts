@@ -374,13 +374,40 @@ export function recordSessionMetrics(directory: string, input: SessionEndInput):
   return metrics;
 }
 
+/** True when `filePath` changed within LAST_START_RETENTION_MS of `nowMs`. A file that cannot be read is not recent. */
+function changedWithinRetention(filePath: string, nowMs: number): boolean {
+  try {
+    return nowMs - fs.statSync(filePath).mtimeMs <= LAST_START_RETENTION_MS;
+  } catch (_error) {
+    return false;
+  }
+}
+
 /**
- * Removes last-start.json of a session whose file is older than LAST_START_RETENTION_MS. Returns 1 when it removed the file.
+ * True when the session is alive: its session-started.json or the transcript that marker names changed within
+ * LAST_START_RETENTION_MS. A live session keeps writing its transcript, so its start record stays past the retention window.
+ */
+function isSessionAlive(sessionDir: string, nowMs: number): boolean {
+  const markerPath = path.join(sessionDir, SESSION_STARTED_MARKER_FILE);
+  if (changedWithinRetention(markerPath, nowMs)) return true;
+  try {
+    const record = JSON.parse(fs.readFileSync(markerPath, 'utf-8')) as { transcript_path?: unknown } | null;
+    const transcript = record?.transcript_path;
+    return typeof transcript === 'string' && transcript.length > 0 && changedWithinRetention(transcript, nowMs);
+  } catch (_error) {
+    return false;
+  }
+}
+
+/**
+ * Removes last-start.json of a session that is not alive and whose file is older than LAST_START_RETENTION_MS.
+ * Returns 1 when it removed the file.
  */
 function pruneStaleLastStart(sessionDir: string, nowMs: number): number {
   const file = path.join(sessionDir, LAST_START_FILE);
   try {
     if (nowMs - fs.statSync(file).mtimeMs <= LAST_START_RETENTION_MS) return 0;
+    if (isSessionAlive(sessionDir, nowMs)) return 0;
     fs.unlinkSync(file);
     return 1;
   } catch (_error) {
@@ -552,7 +579,7 @@ export function cleanupTransientState(directory: string, endingSessionId?: strin
             // for 14 days go in every session.
             if (isEndingSession(sid)) removeSessionReportMetrics(sessionDir);
             pruneReportMetricFiles(sessionDir, Date.now());
-            // The ending session keeps its own start record; other sessions' records expire after 30 days.
+            // The ending session keeps its own start record; other sessions' records expire after 30 days unless the session is alive.
             if (!isEndingSession(sid)) filesRemoved += pruneStaleLastStart(sessionDir, Date.now());
 
             const activePatterns = isEndingSession(sid)
@@ -1062,6 +1089,7 @@ async function handOverMarkedTeams(
   // The marker is released only when every predecessor's teams are handed over. A failed hand-over leaves it whole for the next
   // SessionStart of this host, which repeats the hand-over; a hand-over that moved a team already finds no team to move then.
   const { rebindTeamLeaderSession, addFormerLeaderSession } = await import('../../team/monitor.js');
+  const { teamReadConfig } = await import('../../team/team-ops.js');
   const predecessors = marker.sessions.map((end) => end.session_id);
   const moved: string[] = [];
   let complete = true;
@@ -1076,13 +1104,19 @@ async function handOverMarkedTeams(
     for (const teamName of teamNames) {
       if (isAbandoned()) return moved;
       try {
+        // A live process of another pid holds the team: the leader stays the predecessor, and only the user can take it over.
         if (await rebindTeamLeaderSession(teamName, root, predecessorSessionId, sessionId, readLeader())) moved.push(teamName);
+        else if (extractConfigOwnerSessionId(await teamReadConfig(teamName, root)) === predecessorSessionId) {
+          process.stderr.write(`[omc] team ${teamName}: a live leader process of another pid holds it, so it was not handed over; run omc team takeover ${teamName}\n`);
+        }
       } catch (error) {
         complete = false;
         process.stderr.write(`[omc] team ${teamName}: leader hand-over from session ${predecessorSessionId} failed: ${error instanceof Error ? error.message : String(error)}; the marker stays for the next SessionStart of this host.\n`);
       }
     }
-    // A session that a takeover replaced and that /clear gave a new id keeps its place: the new id joins the former leaders too.
+    // Only /clear: a session that a takeover replaced and that /clear gave a new id keeps its place, so the new id joins the former
+    // leaders too. A /resume replaces no leader; joining a resumed conversation there would refuse its writes to the team.
+    if (source !== 'clear') continue;
     const formerLed = await teamsFormerlyLedBy(root, predecessorSessionId);
     for (const teamName of formerLed.unreadable) {
       complete = false;
@@ -1201,6 +1235,8 @@ export async function cleanupSessionOwnedTeams(
         return;
       }
 
+      // A session resumed while the team was read leads it now: the team is left alone, as the worker's check before the call does.
+      if (sessionResumedAfterJob(directory, sessionId)) return;
       const shutdown = await shutdownTeamV2(teamName, directory, {
         instanceId,
         force: true,

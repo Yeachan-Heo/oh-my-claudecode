@@ -6,6 +6,7 @@
  */
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../config/models.js';
 import { codexModelListed, type CodexModelDiscovery } from '../lib/codex-model-discovery.js';
 import { readCodexAccount } from './codex-account-check.js';
 import { getContract, getWorkerEnv, launchSelection, type CliAgentType } from './model-contract.js';
@@ -14,7 +15,8 @@ import { codexWorkerHome, resolveWorkerPermission } from './worker-permissions.j
 import { cliHomeEnv } from './stage-router.js';
 import { workerRoleOf } from './track-record.js';
 import { parseEnvPassthrough, workerReceivesEnvName } from './worker-launch-ack.js';
-import { WORKER_LAUNCH_ENV_NAME_PATTERN } from './types.js';
+import { resolveWorkerTransport } from './worker-transport.js';
+import { WORKER_LAUNCH_ENV_NAME_PATTERN, type WorkerTransport } from './types.js';
 import { AGENT_CLI_UPDATING_LINES, agentCliUpdateRunning } from '../features/agent-cli-updates/install.js';
 import { collectEvidence, type SettingsSource } from '../policy/evidence.js';
 import { readProjectRequirements } from '../../scripts/lib/project-requirements.mjs';
@@ -34,6 +36,9 @@ export interface PreflightInputWorker {
   agentType: CliAgentType;
   permissionRole?: CanonicalTeamRole;
   cliHome?: CliHome;
+  /** The model and effort the worker's assignment asks for, before the transport decides what reaches its CLI. */
+  model?: string;
+  reasoningEffort?: string;
 }
 
 export interface PreflightInput {
@@ -119,6 +124,8 @@ export function preflightInput(plan: TeamStartupPlan): PreflightInput {
       agentType: assignment.agentType,
       permissionRole: assignment.permissionRole,
       cliHome: assignment.cliHome,
+      model: assignment.model,
+      reasoningEffort: assignment.reasoningEffort,
     })),
     missingBinaries: plan.missingBinaryReasons,
   };
@@ -143,6 +150,7 @@ export function localFindings(input: PreflightInput, host: PreflightHost = {}): 
   const rootBypass = claudeRootBypassFinding(input, env, platform, uid);
   if (rootBypass) findings.push(rootBypass);
   findings.push(...requirementFindings(input, host));
+  findings.push(...acpEffortFindings(input, env));
   if (host.agentCliUpdating ?? agentCliUpdateRunning()) {
     findings.push({
       level: 'warning',
@@ -219,6 +227,54 @@ function skipEntries(env: NodeJS.ProcessEnv): string[] {
     .split(',')
     .map((entry) => entry.trim())
     .filter((entry) => entry.length > 0);
+}
+
+/**
+ * The model and effort a worker's launch passes to its CLI, by its transport. An ACP launch names no model for the built-in Codex
+ * default, as acpLaunchModel in model-contract does, and carries the effort only on a model name.
+ */
+function passedByTransport(
+  agentType: CliAgentType,
+  model: string | undefined,
+  effort: string | undefined,
+  transport: WorkerTransport,
+): { model: string | undefined; effort: string | undefined } {
+  if (transport !== 'acp') return { model, effort };
+  const acpModel = agentType === 'codex' && model === BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel ? undefined : model;
+  return { model: acpModel, effort: acpModel === undefined ? undefined : effort };
+}
+
+/**
+ * The transport a worker's launch uses. An invalid OMC_TEAM_ACP throws at the start, which refuses it; a check reports the native
+ * launch and does not throw.
+ */
+function transportOf(agentType: CliAgentType, env: NodeJS.ProcessEnv, cwd: string): WorkerTransport {
+  try {
+    return resolveWorkerTransport(agentType, env, cwd).transport;
+  } catch {
+    return 'native';
+  }
+}
+
+/**
+ * Warnings for the efforts an ACP launch drops: the role asks for an effort the contract passes, but the worker has no model name to
+ * carry it. The worker still starts, on the agent's own model.
+ */
+function acpEffortFindings(input: PreflightInput, env: NodeJS.ProcessEnv): PreflightFinding[] {
+  return input.workers.flatMap((worker): PreflightFinding[] => {
+    if (worker.reasoningEffort === undefined) return [];
+    if (launchSelection(worker.agentType, worker.model, worker.reasoningEffort).effort === null) return [];
+    const transport = transportOf(worker.agentType, env, input.cwd);
+    if (passedByTransport(worker.agentType, worker.model, worker.reasoningEffort, transport).effort !== undefined) return [];
+    return [
+      {
+        level: 'warning',
+        code: 'acp_effort_not_passed',
+        message: `${worker.name}: the ${worker.agentType} ACP launch passes no effort (${worker.reasoningEffort}) without a model name to carry it.`,
+        fix: `Name a model other than the built-in default for this worker, or leave ${worker.agentType} out of OMC_TEAM_ACP to pass the effort.`,
+      },
+    ];
+  });
 }
 
 function applySkips(findings: PreflightFinding[], env: NodeJS.ProcessEnv): PreflightFinding[] {
@@ -455,6 +511,8 @@ function codexGroupFindings(group: CodexHomeGroup, answer: CodexModelDiscovery):
   const names = group.workers.map((worker) => worker.name).join(', ');
   for (const limit of answer.rateLimits ?? []) {
     if (limit.usedPercent < CODEX_LIMIT_WARN_PERCENT) continue;
+    // A window whose reset time has passed is no longer in force.
+    if (limit.resetsAt !== null && limit.resetsAt * 1000 <= Date.now()) continue;
     const state = limit.usedPercent >= 100 ? 'is used up' : `is ${limit.usedPercent}% used`;
     const reset = limit.resetsAt === null ? '' : ` and resets at ${localStamp(limit.resetsAt)}`;
     findings.push({
@@ -522,9 +580,12 @@ function effortOf(variable: string | undefined | null, roleEffort: string | null
  */
 export function preflightWorkers(config: StartTeamV2Config, plan: TeamStartupPlan, host: PreflightHost = {}): PreflightWorker[] {
   const input = preflightInput(plan);
+  const env = host.env ?? process.env;
   return plan.workerNames.map((worker, index): PreflightWorker => {
     const assignment = plan.startupAssignments.get(worker)!;
-    const selection = launchSelection(assignment.agentType, assignment.model, assignment.reasoningEffort);
+    const transport = transportOf(assignment.agentType, env, input.cwd);
+    const passed = passedByTransport(assignment.agentType, assignment.model, assignment.reasoningEffort, transport);
+    const selection = launchSelection(assignment.agentType, passed.model, passed.effort);
     const variable =
       assignment.agentType === 'claude'
         ? effortLevelVariable(input, input.workers.find((entry) => entry.name === worker)!, host)

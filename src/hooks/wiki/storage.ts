@@ -180,14 +180,19 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
   try {
     const fm = parseSimpleYaml(knownFrontmatterLines(yamlBlock));
     const blockLists = readBlockLists(yamlBlock);
-    const listValue = (key: string, value: string | undefined): string[] => blockLists.get(key) ?? parseYamlArray(value);
+    const unreadable = (key: string): boolean => blockLists.get(key) === null;
+    const listValue = (key: string, value: string | undefined): string[] => {
+      if (unreadable(key)) return unreadableList();
+      return blockLists.get(key) ?? parseYamlArray(value);
+    };
     const relations = parseRelations(fm.relations);
     const aliases = listValue('aliases', fm.aliases);
     const mergedFrom = listValue('merged_from', fm.merged_from);
     const supersedes = listValue('supersedes', fm.supersedes);
     const conflictWith = listValue('conflict_with', fm.conflict_with);
     const aboutLine = singleLineValue(yamlBlock, 'about');
-    const about = blockLists.has('about') || /^\[.*\]$/.test(aboutLine ?? '') ? listValue('about', fm.about) : [];
+    const aboutClaimed = blockLists.has('about') || /^\[.*\]$/.test(aboutLine ?? '');
+    const about = aboutClaimed ? listValue('about', fm.about) : [];
     // evidence, origin and about are claimed only in the forms the serializer writes; other spellings stay raw lines.
     const evidenceLine = singleLineValue(yamlBlock, 'evidence');
     const evidence = fm.evidence && evidenceLine !== undefined && !/^[|>[{]/.test(evidenceLine) ? fm.evidence : undefined;
@@ -202,12 +207,13 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     for (const key of ['superseded_by', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason'] as const) {
       if (!fm[key]) claimed.delete(key);
     }
-    // A supersedes or merged_from key that yields no items keeps its raw lines, so the next write keeps them.
-    if (supersedes.length === 0) claimed.delete('supersedes');
-    if (mergedFrom.length === 0) claimed.delete('merged_from');
+    // A block list this version cannot read keeps its raw lines, so the next write keeps them.
+    for (const key of BLOCK_LIST_KEYS) {
+      if (unreadable(key)) claimed.delete(key);
+    }
+    if (!aboutClaimed) claimed.delete('about');
     if (origin === undefined) claimed.delete('origin');
     if (evidence === undefined) claimed.delete('evidence');
-    if (about.length === 0) claimed.delete('about');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
@@ -220,24 +226,24 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       category: (fm.category || 'reference') as WikiPageFrontmatter['category'],
       confidence: (fm.confidence || 'medium') as WikiPageFrontmatter['confidence'],
       schemaVersion: Number(fm.schemaVersion) || WIKI_SCHEMA_VERSION,
-      ...(aliases.length > 0 ? { aliases } : {}),
+      ...(aliases.length > 0 || unreadable('aliases') ? { aliases } : {}),
       ...(relations && relations.length > 0 ? { relations } : {}),
-      ...(mergedFrom.length > 0 ? { merged_from: mergedFrom } : {}),
+      ...(mergedFrom.length > 0 || unreadable('merged_from') ? { merged_from: mergedFrom } : {}),
       ...(Number.isInteger(revision) && revision > 0 ? { revision } : {}),
       ...(lifecycle ? { lifecycle } : {}),
       ...(fm.superseded_by ? { superseded_by: fm.superseded_by } : {}),
-      ...(supersedes.length > 0 ? { supersedes } : {}),
+      ...(supersedes.length > 0 || unreadable('supersedes') ? { supersedes } : {}),
       ...(fm.valid_from ? { valid_from: fm.valid_from } : {}),
       ...(fm.valid_until ? { valid_until: fm.valid_until } : {}),
       ...(fm.lifecycle_at ? { lifecycle_at: fm.lifecycle_at } : {}),
       ...(fm.lifecycle_reason ? { lifecycle_reason: fm.lifecycle_reason } : {}),
       ...(isYamlTrue(fm.conflicted) ? { conflicted: true } : {}),
-      ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
+      ...(conflictWith.length > 0 || unreadable('conflict_with') ? { conflict_with: conflictWith } : {}),
       ...(isYamlTrue(fm.recall) ? { recall: true } : {}),
       ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
       ...(origin ? { origin } : {}),
       ...(evidence ? { evidence } : {}),
-      ...(about.length > 0 ? { about } : {}),
+      ...(about.length > 0 || unreadable('about') ? { about } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -324,6 +330,10 @@ function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): strin
     if (key !== undefined) {
       inUnknownKey = !claimed.has(key);
       blanks = [];
+    } else if (BLOCK_LIST_BOUNDARY.test(line)) {
+      // A line at the first column that names no known key is a raw line of its own.
+      inUnknownKey = true;
+      blanks = [];
     }
     if (!inUnknownKey) continue;
     if (line.trim() === '') {
@@ -341,51 +351,68 @@ const BLOCK_LIST_KEYS = new Set([
   'tags', 'sources', 'links', 'aliases', 'supersedes', 'merged_from', 'conflict_with', 'about',
 ]);
 
-/** A list item line: indentation, a dash, a space, then text. */
-const BLOCK_LIST_ITEM_LINE = /^[ \t]*-[ \t]+\S/;
+/** A line that ends a block list: text at the first column that is neither a dash item nor a comment. */
+const BLOCK_LIST_BOUNDARY = /^[^\s#-]/;
 
 /**
- * Lists written under their key. A key with an empty value is read with the lines below it, up to the next key in the
- * first column (indented or not). When a key occurs twice, the last occurrence decides, as in parseSimpleYaml.
+ * The empty list a block list this version cannot read gets in memory. Its raw lines stay in `extra`, and a write keeps
+ * them only while the field still holds this same list: a caller that sets or clears the field replaces it.
  */
-function readBlockLists(yamlBlock: string): Map<string, string[]> {
+const unreadableLists = new WeakSet<string[]>();
+
+function unreadableList(): string[] {
+  const list: string[] = [];
+  unreadableLists.add(list);
+  return list;
+}
+
+function standsIn(list: string[] | undefined): boolean {
+  return list !== undefined && list.length === 0 && unreadableLists.has(list);
+}
+
+/**
+ * Lists written under their key. A key with an empty value is read with the lines below it, up to the next line that
+ * ends the block (BLOCK_LIST_BOUNDARY). When a key occurs twice, the last occurrence decides, as in parseSimpleYaml.
+ * A null entry is a block the yaml package cannot read as a list of strings; its raw lines are kept.
+ */
+function readBlockLists(yamlBlock: string): Map<string, string[] | null> {
   const lines = yamlBlock.split('\n');
-  const lists = new Map<string, string[]>();
+  const lists = new Map<string, string[] | null>();
   for (let start = 0; start < lines.length; start++) {
     const key = /^([A-Za-z_][\w-]*)\s*:/.exec(lines[start])?.[1];
     if (key === undefined || !BLOCK_LIST_KEYS.has(key)) continue;
     const value = lines[start].slice(lines[start].indexOf(':') + 1).trim();
     // A comment after the key (`tags: # note`) is not a value: the key is read as empty, and the list below it counts.
-    const items = value === '' || value.startsWith('#') ? readBlockListItems(lines, start, key) : null;
-    if (items) lists.set(key, items);
-    else lists.delete(key);
+    if (value !== '' && !value.startsWith('#')) {
+      lists.delete(key);
+      continue;
+    }
+    lists.set(key, readBlockListItems(lines, start, key));
   }
   return lists;
 }
 
 /**
- * Items of the list under `key`, read from the key line and the lines below it. Returns null unless every non-blank line
- * below the key is a plain list item (no ` #` comment), the YAML parses, and the value is a non-empty list of strings.
+ * Items of the list under `key`, read by the yaml package from the key line and the lines below it up to the line that ends
+ * the block. Comments and quoted ` #` are YAML's own. Returns null when the block is not a list of strings, when it does not
+ * parse, or when the yaml package cannot be loaded; an empty key is an empty list.
  * The failsafe schema keeps every scalar as written, so `007`, `1.10` and `true` stay as text.
- * The yaml package is loaded here, not at import time: a plugin copy without node_modules must still load this module,
- * and then the key is read as before.
+ * The yaml package is loaded here, not at import time: a plugin copy without node_modules must still load this module.
  */
 function readBlockListItems(lines: string[], start: number, key: string): string[] | null {
   let end = start + 1;
-  while (end < lines.length && !/^[A-Za-z_][\w-]*\s*:/.test(lines[end])) end++;
-  const itemLines = lines.slice(start + 1, end);
-  if (itemLines.some(line => line.trim() !== '' && (!BLOCK_LIST_ITEM_LINE.test(line) || line.includes(' #')))) return null;
+  while (end < lines.length && !BLOCK_LIST_BOUNDARY.test(lines[end])) end++;
   let doc: unknown;
   try {
     const yaml = createRequire(import.meta.url)('yaml') as typeof Yaml;
-    doc = yaml.parse([lines[start], ...itemLines].join('\n'), { schema: 'failsafe' });
+    doc = yaml.parse(lines.slice(start, end).join('\n'), { schema: 'failsafe' });
   } catch {
     return null;
   }
   const value = typeof doc === 'object' && doc !== null ? (doc as Record<string, unknown>)[key] : undefined;
+  if (value === undefined || value === null) return [];
   if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) return null;
-  const texts = (value as string[]).filter(Boolean);
-  return texts.length > 0 ? texts : null;
+  return (value as string[]).filter(Boolean);
 }
 
 /** Simple YAML parser for frontmatter (key: value pairs, no nesting). */
@@ -430,6 +457,12 @@ function parseYamlArray(value: string | undefined): string[] {
  */
 export function serializePage(page: WikiPage): string {
   const fm = page.frontmatter;
+  const lists: Array<[string, string[] | undefined]> = [
+    ['tags', fm.tags], ['sources', fm.sources], ['links', fm.links], ['aliases', fm.aliases], ['supersedes', fm.supersedes],
+    ['merged_from', fm.merged_from], ['conflict_with', fm.conflict_with], ['about', fm.about],
+  ];
+  // A list this version could not read is written as its raw lines, in place of the empty default of its key.
+  const standIns = new Set(lists.filter(([, list]) => standsIn(list)).map(([key]) => key));
   const known = [
     `title: "${escapeYamlString(fm.title)}"`,
     `tags: [${fm.tags.map(t => `"${escapeYamlString(t)}"`).join(', ')}]`,
@@ -458,12 +491,15 @@ export function serializePage(page: WikiPage): string {
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
-  ];
-  // A raw line of a key written above from the frontmatter is dropped, so no key is written twice.
-  const written = new Set(known.map(line => line.split(':')[0]));
+  ].filter(line => !standIns.has(line.split(':')[0]));
+  // A raw line of a key written above from the frontmatter is dropped, so no key is written twice. A list the write sets or
+  // clears, other than a stand-in, drops its raw lines too, so a cleared field does not come back.
+  const written = new Set([...known.map(line => line.split(':')[0]), ...lists.map(([key]) => key).filter(key => !standIns.has(key))]);
   let dropping = false;
   const kept = (fm.extra ?? []).filter(line => {
-    if (!/^\s/.test(line)) dropping = written.has(line.split(':')[0]);
+    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
+    if (key !== undefined) dropping = written.has(key);
+    else if (BLOCK_LIST_BOUNDARY.test(line)) dropping = false;
     return !dropping;
   });
   const yaml = [...known, ...kept].join('\n');

@@ -123,7 +123,7 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
 
 vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>(),
-  providerRunningInPane: () => true,
+  providerRunningInPaneAsync: async () => true,
 }));
 
 function requireState(): PaneState {

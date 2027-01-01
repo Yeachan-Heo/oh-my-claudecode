@@ -21,6 +21,7 @@ import {
   profileExecutable,
   refusePersonalProfile,
 } from './browser-profiles.mjs';
+import { processEnded } from './owned-processes.mjs';
 import { compareStartIdentity, recordedStartIdentity } from './state-lock.mjs';
 
 const START_TIMEOUT_MS = 20_000;
@@ -31,7 +32,7 @@ const PROBE_RETRY_MS = 500;
 const EXIT_TIMEOUT_MS = 10_000;
 const KILL_TIMEOUT_MS = 3_000;
 
-/** A process is alive when kill -0 succeeds and it is not a zombie (Linux reports zombies to kill -0). */
+/** A process is alive when kill -0 succeeds and it has not ended (Linux reports zombies to kill -0; see processEnded). */
 export function isAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -39,12 +40,7 @@ export function isAlive(pid) {
   } catch {
     return false;
   }
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
-    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z';
-  } catch {
-    return true;
-  }
+  return !processEnded(pid);
 }
 
 /** The start identity of a process, which changes when its pid is reused (see recordedStartIdentity). Null when unreadable. */

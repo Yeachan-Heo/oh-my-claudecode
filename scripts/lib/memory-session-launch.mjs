@@ -88,8 +88,9 @@ function launchCli(args, { env, spawn }) {
 export function startMemoryBackupInBackground({ projectRoot, memoryOmc, env = process.env, now = Date.now(), spawn = spawnChild }) {
   if (env.OMC_MEMORY_BACKUP !== '1' || env.OMC_HOOK_BACKGROUND_CHILD === '1') return false;
   if (memoryOmc === null) return false;
-  const checkout = checkoutIdentityOf(projectRoot);
-  // A checkout that git cannot name is not snapshotted: its snapshots would land under another checkout's identity.
+  // Without OMC_MEMORY each checkout keeps its own memory, so a checkout git cannot name (a linked worktree moved by mv) is the `.` checkout,
+  // as backup.ts names it. Under OMC_MEMORY=1 the snapshots of every checkout share one folder: such a checkout is not snapshotted.
+  const checkout = checkoutIdentityOf(projectRoot) ?? (memorySwitch('memory', env) ? null : '.');
   if (checkout === null) return false;
   const newest = newestSnapshotTime(memoryOmc, checkout, env);
   if (newest !== null && now - newest < intervalHours(env) * HOUR_MS) return false;

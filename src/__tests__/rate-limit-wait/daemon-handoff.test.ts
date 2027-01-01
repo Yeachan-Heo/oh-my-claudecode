@@ -284,7 +284,7 @@ describe('daemon handoff to newer installed code', () => {
 
     expect(mockSpawn).not.toHaveBeenCalled();
     expect(readFileSync(logFile, 'utf-8')).toContain(
-      `OMC ${running} is installed; exiting with code 75 so the service starts it`,
+      'the OMC_* settings in settings.json changed; exiting with code 75 so the service starts it',
     );
   }, TEST_MS);
 

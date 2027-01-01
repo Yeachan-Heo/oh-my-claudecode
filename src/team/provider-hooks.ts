@@ -38,6 +38,8 @@ interface AppServerHook {
   key: string;
   eventName: string;
   command: string;
+  /** The command Codex runs on Windows, when the hook has one. */
+  commandWindows: string | undefined;
   currentHash: string;
   trustStatus: string;
 }
@@ -116,17 +118,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parseHook(value: unknown): AppServerHook {
   if (!isRecord(value)) throw new Error(BAD_HOOKS_LIST);
-  const { key, eventName, command, currentHash, trustStatus } = value;
+  const { key, eventName, command, commandWindows, currentHash, trustStatus } = value;
   if (
     typeof key !== 'string' ||
     typeof eventName !== 'string' ||
     typeof command !== 'string' ||
+    (commandWindows !== undefined && commandWindows !== null && typeof commandWindows !== 'string') ||
     typeof currentHash !== 'string' ||
     typeof trustStatus !== 'string'
   ) {
     throw new Error(BAD_HOOKS_LIST);
   }
-  return { key, eventName, command, currentHash, trustStatus };
+  return {
+    key,
+    eventName,
+    command,
+    commandWindows: typeof commandWindows === 'string' ? commandWindows : undefined,
+    currentHash,
+    trustStatus,
+  };
 }
 
 /** The hooks of every entry in a `hooks/list` response. */
@@ -144,9 +154,11 @@ async function listHooks(client: AppServerClient): Promise<AppServerHook[]> {
   return parseHooksList(await client.request('hooks/list', { cwds: [homedir()] }));
 }
 
-/** Our hooks are the ones whose command runs the hook script. */
+/** Our hooks are the ones whose command, POSIX or Windows, runs the hook script. */
 function ourHooks(hooks: AppServerHook[], scriptPath: string): AppServerHook[] {
-  return hooks.filter((hook) => hook.command.includes(scriptPath));
+  return hooks.filter(
+    (hook) => hook.command.includes(scriptPath) || (hook.commandWindows ?? '').includes(scriptPath),
+  );
 }
 
 /** Event name without case or separators, so `UserPromptSubmit` and `userPromptSubmit` compare equal. */
@@ -176,8 +188,9 @@ function nodeOnPath(): boolean {
 }
 
 /**
- * Asks Codex to trust our hooks. When Codex does not accept them, hooks.json gets back the bytes it had before the install.
- * The message says whether the trust request reached Codex, because then config.toml may keep trust entries.
+ * Asks Codex to trust our hooks. When Codex does not accept them, hooks.json gets back the bytes it had before the install,
+ * unless it changed since. The message says what happened to hooks.json, and whether the trust request reached Codex,
+ * because then config.toml may keep trust entries.
  */
 async function trustHooks(options: CodexHooksOptions, edit: HookFileEdit, scriptPath: string): Promise<CodexHooksResult> {
   const progress = { batchSent: false };
@@ -206,15 +219,17 @@ async function trustHooks(options: CodexHooksOptions, edit: HookFileEdit, script
     );
     return { ok: true, message: `Codex trusts the OMC status hooks in ${hooksFile(options.codexHome)}.` };
   } catch (error) {
-    restoreHookFile(edit);
+    const restored = restoreHookFile(edit);
     const reason = reasonOf(error);
     if (progress.batchSent) {
+      const file = restored ? 'hooks.json was restored' : 'hooks.json was left as it is';
       return {
         ok: false,
-        message: `Codex did not accept the hooks (${reason}). hooks.json was restored; config.toml may keep unused trust entries for it.`,
+        message: `Codex did not accept the hooks (${reason}). ${file}; config.toml may keep unused trust entries for it.`,
       };
     }
-    return { ok: false, message: `Codex did not accept the hooks (${reason}); nothing was changed.` };
+    const outcome = restored ? 'nothing was changed' : 'hooks.json was left as it is';
+    return { ok: false, message: `Codex did not accept the hooks (${reason}); ${outcome}.` };
   }
 }
 

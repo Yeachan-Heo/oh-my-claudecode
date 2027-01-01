@@ -178,19 +178,12 @@ function insideOf(path, checkout) {
 
 const TRANSCRIPT_HEAD_BYTES = 64 * 1024;
 
-// The working directory a transcript directory was written in: the cwd named by the first entry of its first session file that names one.
-// Only the head of that one file is read. Null when the directory holds no session file or no entry in the head names a cwd.
-function transcriptCwdOf(dir) {
-  let names;
-  try {
-    names = readdirSync(dir).filter((name) => name.endsWith('.jsonl') && !name.startsWith('agent-')).sort();
-  } catch {
-    return null;
-  }
-  if (names.length === 0) return null;
+// The working directory a session was run in: the cwd named by the first entry of its transcript's head that names one.
+// Only the head is read. Null when no entry in the head names a cwd.
+function transcriptCwdOf(file) {
   let fd;
   try {
-    fd = openSync(join(dir, names[0]), 'r');
+    fd = openSync(file, 'r');
     const head = Buffer.alloc(TRANSCRIPT_HEAD_BYTES);
     const bytes = readSync(fd, head, 0, head.length, 0);
     for (const line of head.toString('utf8', 0, bytes).split('\n')) {
@@ -229,40 +222,49 @@ function checkoutOf(directory, fallback) {
   return top ? realPathOf(top) : fallback;
 }
 
-// The transcript directories of the project of `root`, the checkouts they belong to and the working directories of their sessions (`cwds`,
-// each once). Without the switch: the root's own directory, as before. With the switch: the root, every worktree of its repository, and every
-// directory whose name starts with the encoded name of one of them (a session started in a subdirectory, at any depth). A directory is taken
-// only when the cwd its head names lies in one of those checkouts and that cwd belongs to the memory of `root` (memoryProjectRootOf): a
-// neighbour whose name only looks alike, or a nested repository with its own memory, is left out.
+// The transcript directories of the project of `root`, the checkouts they belong to, and `cwdOf` (null without the switch).
+// Without the switch: the root's own directory, as before, and every session in it. With the switch: the root, every worktree of its repository,
+// and every directory whose name starts with the encoded name of one of them (a session started in a subdirectory, at any depth). A session in
+// such a directory is taken only when its own cwd (transcriptCwdOf) lies in a checkout that the directory name belongs to, and that cwd belongs
+// to the memory of `root` (memoryProjectRootOf): a neighbour whose name only looks alike, or a nested repository with its own memory, is left out.
+// The check is per session, not per directory: two projects whose paths encode to one name (`a-b` and `a/b`) share a directory.
 function transcriptSourcesOf(root, env) {
-  if (!memorySwitch('memory', env)) return { checkouts: [root], dirs: [projectTranscriptDir(root)], cwds: [] };
+  if (!memorySwitch('memory', env)) return { checkouts: [root], dirs: [projectTranscriptDir(root)], cwdOf: null };
   const checkouts = [...new Set([root, ...worktreesOf(root)].map(realPathOf))];
   const encoded = checkouts.map(encodedNameOf);
   const memoryRoot = realPathOf(root);
   const base = transcriptsRoot();
-  const found = new Map();
+  const owners = new Map();
   for (const name of existsSync(base) ? readdirSync(base) : []) {
-    const owners = checkouts.filter((_, i) => name === encoded[i] || name.startsWith(`${encoded[i]}-`));
-    if (owners.length === 0) continue;
-    const dir = join(base, name);
-    const cwd = transcriptCwdOf(dir);
-    if (cwd === null) continue;
-    const real = realPathOf(cwd);
-    if (!owners.some((checkout) => insideOf(real, checkout))) continue;
-    const owner = memoryProjectRootOf(real);
-    if (owner === null || realPathOf(owner) !== memoryRoot) continue;
-    found.set(dir, real);
+    const own = checkouts.filter((_, i) => name === encoded[i] || name.startsWith(`${encoded[i]}-`));
+    if (own.length > 0) owners.set(join(base, name), own);
   }
-  return { checkouts, dirs: [...found.keys()], cwds: [...new Set(found.values())] };
+  // Whether a session that ran in a given real cwd belongs to the project: one memory lookup per cwd, not per session.
+  const verdicts = new Map();
+  return {
+    checkouts,
+    dirs: [...owners.keys()],
+    cwdOf: (dir, file) => {
+      const cwd = transcriptCwdOf(file);
+      if (cwd === null) return null;
+      const real = realPathOf(cwd);
+      if (!owners.get(dir).some((checkout) => insideOf(real, checkout))) return null;
+      if (!verdicts.has(real)) {
+        const owner = memoryProjectRootOf(real);
+        verdicts.set(real, owner !== null && realPathOf(owner) === memoryRoot);
+      }
+      return verdicts.get(real) ? real : null;
+    },
+  };
 }
 
-// Sessions of the transcript directories `dirs` that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. Each session names the directory
-// it was found in (`dir`), where its subagent transcripts are. A session found twice keeps its newer transcript. The excluded session is left
-// out, and so is a session that was ever off-record (its trace or, from before the trace, its marker, see off-record-gate.mjs; `on-record`
-// leaves the trace in place): its transcript is never read.
-function idleSessions(dirs, now, excludeSession, env) {
+// Sessions of the transcript directories of `sources` that are idle for MIN_IDLE_MS to MAX_IDLE_MS, newest first. Each session names the
+// directory it was found in (`dir`), where its subagent transcripts are, and with the switch its working directory (`cwd`). A session found
+// twice keeps its newer transcript. The excluded session is left out, and so is a session that was ever off-record (its trace or, from before
+// the trace, its marker, see off-record-gate.mjs; `on-record` leaves the trace in place): its transcript is never read.
+function idleSessions(sources, now, excludeSession, env) {
   const sessions = new Map();
-  for (const dir of dirs.filter((candidate) => existsSync(candidate))) {
+  for (const dir of sources.dirs.filter((candidate) => existsSync(candidate))) {
     for (const name of readdirSync(dir)) {
       // A top-level agent-*.jsonl is a subagent transcript, not a session: it is read with its session (sessionEntries).
       if (!name.endsWith('.jsonl') || name.startsWith('agent-')) continue;
@@ -275,7 +277,10 @@ function idleSessions(dirs, now, excludeSession, env) {
       const idle = now - stat.mtimeMs;
       if (idle < MIN_IDLE_MS || idle > MAX_IDLE_MS) continue;
       const seen = sessions.get(sid);
-      if (!seen || seen.mtimeMs < stat.mtimeMs) sessions.set(sid, { sid, file, dir, mtimeMs: stat.mtimeMs });
+      if (seen && seen.mtimeMs >= stat.mtimeMs) continue;
+      const cwd = sources.cwdOf ? sources.cwdOf(dir, file) : undefined;
+      if (cwd === null) continue;
+      sessions.set(sid, { sid, file, dir, mtimeMs: stat.mtimeMs, cwd });
     }
   }
   return [...sessions.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -479,12 +484,15 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
   const location = await storeLocationOf(project, env);
   if (location === null) return { status: 'refused', reason: MEMORY_REFUSED };
   const { omcRoot, dir, root } = location;
-  // The transcripts come from every checkout of the project (transcriptSourcesOf). One egress object serves every model call of the run:
-  // its directories are the project, and every checkout and session directory the transcripts come from, with their git tops and anchors.
+  // The transcripts come from every checkout of the project (transcriptSourcesOf). The run reads the idle sessions among them, so the egress
+  // covers the checkouts and the working directories of exactly those sessions, with their git tops and anchors. One egress object serves
+  // every model call of the run.
   const sources = transcriptSourcesOf(root, env);
+  const sessions = idleSessions(sources, now, excludeSession, env);
+  const cwds = [...new Set(sessions.map((session) => session.cwd).filter((cwd) => cwd !== undefined))];
   const egress = memoryEgressOf(project, root, {
     env,
-    extraDirs: [...sources.checkouts, ...sources.cwds, ...sources.cwds.flatMap((cwd) => [gitTopOf(cwd), sessionAnchorOf(cwd)])],
+    extraDirs: [...sources.checkouts, ...cwds, ...cwds.flatMap((cwd) => [gitTopOf(cwd), sessionAnchorOf(cwd)])],
   });
   const refusal = backgroundRefusal(env, egress);
   if (refusal) return { status: 'refused', reason: refusal };
@@ -498,7 +506,7 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
       markStartedToday(dir, now);
     }
     const mode = explicitMode(await resolveMode({ cwd: project, env }));
-    return await rebuildStore({ dir, transcriptDirs: sources.dirs, env, now, limit, excludeSession, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, egress });
+    return await rebuildStore({ dir, sessions, env, now, limit, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, egress });
   } finally {
     releaseLease(dir, owner);
   }
@@ -515,12 +523,12 @@ const attemptsOf = (jobs, session) => (jobs[session.sid]?.mtimeMs === session.mt
 // Phase 1 reads at most `limit` sessions that are not in the registry yet, in batches of the backend's batch size. Phase 2 runs
 // when phase 1 wrote an extract, or when the summary is missing or older than the newest extract (a failed summary call is then
 // retried by the next rebuild). A failed claude call, or an endpoint failure that no session of the pass got past, ends the pass.
-async function rebuildStore({ dir, transcriptDirs, env, now, limit, excludeSession, owner, holdFile, mode, egress }) {
+async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, mode, egress }) {
   const jobs = readJobs(dir);
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
   const report = { status: 'ok', extracted: 0, failed: 0, pending: 0, skipped: 0, summary: false, summaryFailed: false, skills: 0, costUsd: 0, unavailable: false };
   const queue = [];
-  for (const session of idleSessions(transcriptDirs, now, excludeSession, env)) {
+  for (const session of sessions) {
     if (report.extracted + report.failed + queue.length >= quota) break;
     if (isDone(jobs[session.sid], session)) continue;
     if (statSync(session.file).size > MAX_TRANSCRIPT_BYTES) {
@@ -688,7 +696,7 @@ async function gaps(project, excludeSession) {
   if (location === null) return refused();
   const { dir, root } = location;
   const jobs = readJobs(dir);
-  for (const session of idleSessions(transcriptSourcesOf(root, process.env).dirs, Date.now(), excludeSession)) {
+  for (const session of idleSessions(transcriptSourcesOf(root, process.env), Date.now(), excludeSession)) {
     if (existsSync(join(dir, 'raw', `${session.sid}.md`))) continue;
     if (jobs[session.sid]?.state === 'skipped') continue;
     process.stdout.write(`${session.sid}\n`);

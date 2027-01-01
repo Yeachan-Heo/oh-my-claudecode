@@ -9,14 +9,16 @@
  * - Text inputs are sanitized to prevent command injection
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { randomBytes } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmuxExec, tmuxSpawn } from '../../cli/tmux-utils.js';
+import { tmuxExec, tmuxExecAsync, tmuxSpawn } from '../../cli/tmux-utils.js';
 import {
   knownChildrenOf,
   readWindowsChildrenSync,
+  readWindowsProcessTable,
   readWindowsProcessTableSync,
   type WindowsProcessTable,
 } from '../../platform/windows-process-table.js';
@@ -31,6 +33,8 @@ import {
   type HerdrAgentLikeInfo,
 } from '../../team/herdr-session.js';
 import { isHerdrPaneId, paneCurrentCommandLooksReady, privateTmuxSocketDirectory, resolveTeamMultiplexer } from '../../team/tmux-session.js';
+
+const execFileAsync = promisify(execFile);
 
 /**
  * Validate tmux pane ID format to prevent command injection
@@ -1098,6 +1102,29 @@ export function providerRunningInPane(paneId: string, socket?: string): boolean 
 }
 
 /**
+ * Async providerRunningInPane: the same answer, read without blocking the event loop. Callers on the event loop use this one.
+ * Without tmux the exec fails, which reads as null, as the sync reader does.
+ */
+export async function providerRunningInPaneAsync(paneId: string, socket?: string): Promise<boolean | null> {
+  if (!isValidPaneId(paneId)) return null;
+  try {
+    const call = tmuxCall(socket, undefined, ['display-message', '-t', paneId, '-p', '#{pane_dead} #{pane_pid} #{pane_current_command}']);
+    if (call === null) return null;
+    const { stdout } = await tmuxExecAsync(call.args, { stripTmux: true, timeout: 3000 });
+    const [dead, panePid, ...commandParts] = stdout.trim().split(/\s+/);
+    if (dead === '1') return false;
+    // A login shell may be reported as "-bash".
+    const command = commandParts.join(' ').replace(/^-+/, '');
+    if (command === '') return null;
+    if (!paneCurrentCommandLooksReady(command)) return true;
+    if (process.platform === 'win32') return windowsShellRunsProviderAsync(panePid);
+    return shellHasForegroundJobAsync(panePid);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Whether tmux says the pane's process has exited (`#{pane_dead}`, set by remain-on-exit). Only an explicit answer counts:
  * a tmux error, a timeout or an unknown pane is 'unknown', never a death.
  */
@@ -1187,8 +1214,19 @@ function windowsProgramIdentity(panePid: number): string | null {
 function windowsShellRunsProvider(shellPid: string): boolean | null {
   if (!/^\d+$/.test(shellPid)) return null;
   const table = readWindowsProcessTableSync();
-  if (table === null) return null;
-  const children = knownChildrenOf(table, Number(shellPid));
+  return table === null ? null : windowsShellVerdict(table, Number(shellPid));
+}
+
+/** Async windowsShellRunsProvider: the same verdict, from a process table read without blocking the event loop. */
+async function windowsShellRunsProviderAsync(shellPid: string): Promise<boolean | null> {
+  if (!/^\d+$/.test(shellPid)) return null;
+  const table = await readWindowsProcessTable();
+  return table === null ? null : windowsShellVerdict(table, Number(shellPid));
+}
+
+/** The verdict on one shell from a process table; see windowsShellRunsProvider. */
+function windowsShellVerdict(table: WindowsProcessTable, shellPid: number): boolean | null {
+  const children = knownChildrenOf(table, shellPid);
   if (children === null) return null;
   return children.length === 1 && windowsTreeRunsProvider(table, children[0].pid);
 }
@@ -1269,14 +1307,18 @@ function windowsShellScript(name: string, commandLine: string): string | null {
  * script. Any child of such a shell counts as its provider, so a background job of the shell counts too.
  */
 function shellRunsCommand(shellPid: string): boolean {
-  const argv = execFileSync('ps', ['-o', 'args=', '-p', shellPid], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 3000,
-  })
-    .trim()
-    .split(/\s+/)
-    .slice(1);
+  return shellArgvRunsCommand(
+    execFileSync('ps', ['-o', 'args=', '-p', shellPid], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }),
+  );
+}
+
+/** Reads a shell's argument list, `ps -o args=` output with the program first; see shellRunsCommand. */
+function shellArgvRunsCommand(psArgs: string): boolean {
+  const argv = psArgs.trim().split(/\s+/).slice(1);
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     // The first operand that is not an option is the script the shell runs.
@@ -1294,13 +1336,19 @@ function shellRunsCommand(shellPid: string): boolean {
 
 /** Whether any process has the shell as its parent. */
 function shellHasChild(shellPid: string): boolean {
-  return execFileSync('ps', ['-A', '-o', 'ppid='], {
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'ignore'],
-    timeout: 3000,
-  })
-    .split('\n')
-    .some((line) => line.trim() === shellPid);
+  return listingHasChild(
+    execFileSync('ps', ['-A', '-o', 'ppid='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    }),
+    shellPid,
+  );
+}
+
+/** Whether a `ps -A -o ppid=` listing has a process whose parent is `shellPid`. */
+function listingHasChild(ppidListing: string, shellPid: string): boolean {
+  return ppidListing.split('\n').some((line) => line.trim() === shellPid);
 }
 
 /** True when a job other than the shell itself holds the terminal of the pane's shell; null when ps cannot tell. */
@@ -1309,22 +1357,54 @@ function shellHasForegroundJob(shellPid: string): boolean | null {
     return null;
   }
   try {
-    const [pgid, tpgid] = execFileSync('ps', ['-o', 'pgid=,tpgid=', '-p', shellPid], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 3000,
-    })
-      .trim()
-      .split(/\s+/);
-    if (!/^\d+$/.test(pgid ?? '') || !/^-?\d+$/.test(tpgid ?? '')) {
-      return null;
-    }
-    // tpgid is -1 when the process has no controlling terminal.
-    if (Number(tpgid) < 0) return null;
-    if (tpgid !== pgid) return true;
+    const groups = parseProcessGroups(
+      execFileSync('ps', ['-o', 'pgid=,tpgid=', '-p', shellPid], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 3000,
+      }),
+    );
+    if (groups === null) return null;
+    if (groups.tpgid !== groups.pgid) return true;
     // A script or `-c` shell runs its child in its own group, so the terminal's group does not show the child.
     return shellRunsCommand(shellPid) && shellHasChild(shellPid);
   } catch {
     return null;
   }
+}
+
+/**
+ * Reads the process group and the terminal's foreground group from `ps -o pgid=,tpgid=`. Null when ps gave no two ids, or when
+ * the process has no controlling terminal (tpgid -1).
+ */
+function parseProcessGroups(output: string): { pgid: string; tpgid: string } | null {
+  const [pgid = '', tpgid = ''] = output.trim().split(/\s+/);
+  if (!/^\d+$/.test(pgid) || !/^-?\d+$/.test(tpgid) || Number(tpgid) < 0) return null;
+  return { pgid, tpgid };
+}
+
+/** Async shellHasForegroundJob: the same answer, read without blocking the event loop. */
+async function shellHasForegroundJobAsync(shellPid: string): Promise<boolean | null> {
+  if (!/^\d+$/.test(shellPid)) return null;
+  try {
+    const { stdout } = await execFileAsync('ps', ['-o', 'pgid=,tpgid=', '-p', shellPid], { encoding: 'utf8', timeout: 3000 });
+    const groups = parseProcessGroups(stdout);
+    if (groups === null) return null;
+    if (groups.tpgid !== groups.pgid) return true;
+    return (await shellRunsCommandAsync(shellPid)) && (await shellHasChildAsync(shellPid));
+  } catch {
+    return null;
+  }
+}
+
+/** Async shellRunsCommand. */
+async function shellRunsCommandAsync(shellPid: string): Promise<boolean> {
+  const { stdout } = await execFileAsync('ps', ['-o', 'args=', '-p', shellPid], { encoding: 'utf8', timeout: 3000 });
+  return shellArgvRunsCommand(stdout);
+}
+
+/** Async shellHasChild. */
+async function shellHasChildAsync(shellPid: string): Promise<boolean> {
+  const { stdout } = await execFileAsync('ps', ['-A', '-o', 'ppid='], { encoding: 'utf8', timeout: 3000 });
+  return listingHasChild(stdout, shellPid);
 }

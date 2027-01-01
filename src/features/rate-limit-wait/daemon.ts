@@ -542,7 +542,8 @@ async function takeServiceCode(state: DaemonState, config: Required<DaemonConfig
     rejectDaemonCode(update.version);
     return false;
   }
-  log(`OMC ${update.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`, config);
+  const why = update.version === RUNNING_VERSION ? 'the OMC_* settings in settings.json changed' : `OMC ${update.version} is installed`;
+  log(`${why}; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`, config);
   writeDaemonState(state, config);
   process.exit(SERVICE_RESTART_EXIT);
   return true;

@@ -56,17 +56,24 @@ function textOrNull(value: unknown): string | null {
 }
 
 /**
- * When the worker last wrote its status, never after `now`; null without a valid time. The heartbeat is left out: workers
- * send one every few minutes, and it stamps last_turn_at even when nothing was done.
+ * When the worker last wrote its status; null without a valid time. The heartbeat is left out: workers send one every few
+ * minutes, and it stamps last_turn_at even when nothing was done. A time after now is kept as written, and
+ * formatWorkerAttention shows it as unknown.
  */
-function lastStatusMs(worker: SnapshotWorker, now: number): number | null {
+function lastStatusMs(worker: SnapshotWorker): number | null {
   const time = Date.parse(textOrNull(worker.status.updated_at) ?? '');
-  return Number.isNaN(time) ? null : Math.min(time, now);
+  return Number.isNaN(time) ? null : time;
 }
 
 /** The provider's reason in parentheses, or nothing when the state gives none. */
 function reasonSuffix(state: ProviderStateRecord): string {
   return state.reason ? ` (${state.reason})` : '';
+}
+
+/** A waiting record older than the silence threshold no longer holds the worker's attention: the screen checks decide again. */
+function waitingIsStale(state: ProviderStateRecord, now: number): boolean {
+  const since = textOrNull(state.updated_at);
+  return since !== null && now - Date.parse(since) > DEFAULT_SILENCE_MS;
 }
 
 function attentionFor(
@@ -96,14 +103,16 @@ function attentionFor(
   }
 
   // Reported with or without an open task: the provider is stuck on a question the leader must answer.
-  if (providerState?.state === 'waiting') {
+  if (providerState?.state === 'waiting' && !waitingIsStale(providerState, now)) {
+    // One turn keeps one key: the record is rewritten while the question stays open, and a new key would end the wait again.
+    const turn = textOrNull(providerState.turn_id) ?? textOrNull(providerState.updated_at) ?? '';
     return {
       worker: worker.name,
       kind: 'waiting',
       reason: `${providerState.provider} is waiting for an answer${reasonSuffix(providerState)}`,
-      since: providerState.updated_at,
+      since: textOrNull(providerState.updated_at),
       task_ids: open,
-      key: `waiting:${worker.name}:${providerState.updated_at}`,
+      key: `waiting:${worker.name}:${turn}`,
     };
   }
 
@@ -118,7 +127,8 @@ function attentionFor(
       reason: `the provider returned ${error}${reset}`,
       since: at,
       task_ids: open,
-      key: `provider_error:${worker.name}:${error}`,
+      // The time is part of the key: a repeated error is a new record, and a new record must end the wait again.
+      key: `provider_error:${worker.name}:${error}:${at}`,
     };
   }
 
@@ -155,8 +165,7 @@ function attentionFor(
       // unchangedSince (the runtime-v2 digest leaves out last_turn_at), so report times
       // are not used here. Other reasons keep the time of the last status write, unless
       // the screen change was observed between two reads and is newer than that write.
-      const lastReport =
-        worker.stallReason === 'stale_or_missing_worker_reports' ? null : lastStatusMs(worker, now);
+      const lastReport = worker.stallReason === 'stale_or_missing_worker_reports' ? null : lastStatusMs(worker);
       return {
         worker: worker.name,
         kind: 'not_reporting',
@@ -254,7 +263,9 @@ function stripTerminalControls(text: string): string {
 export function formatWorkerAttention(entry: WorkerAttention, now: number = Date.now()): string {
   // The time comes from the worker's file and Date.parse() ignores some extra text, so the parsed time is printed.
   const sinceMs = Date.parse(stripTerminalControls(entry.since ?? '').trim());
-  const since = Number.isFinite(sinceMs) ? new Date(sinceMs).toISOString() : 'unknown';
+  // A time after now is not a real report time: it is shown as unknown, like a missing one, with no duration.
+  const known = Number.isFinite(sinceMs) && sinceMs <= now;
+  const since = known ? new Date(sinceMs).toISOString() : 'unknown';
   const parts = [
     'attention',
     `worker=${entry.worker}`,
@@ -262,7 +273,7 @@ export function formatWorkerAttention(entry: WorkerAttention, now: number = Date
     `tasks=${entry.task_ids.length}`,
     `since=${since}`,
   ];
-  if (Number.isFinite(sinceMs)) parts.push(`for=${Math.max(0, Math.floor((now - sinceMs) / MINUTE_MS))}m`);
+  if (known) parts.push(`for=${Math.floor((now - sinceMs) / MINUTE_MS)}m`);
   const reason = stripTerminalControls(entry.reason)
     .replace(/\s/g, ' ')
     .replace(/"/g, "'")

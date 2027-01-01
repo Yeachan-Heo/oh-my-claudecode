@@ -215,6 +215,15 @@ export function windowsProcessInfo(pid, timeout = 8000) {
   return windowsChain(pid, 1, timeout).get(pid) ?? null;
 }
 
+/**
+ * The processInfo-style lookup of the ancestor chain from `startPid`, as hostProcess searches it. On Windows the whole chain is read in ONE
+ * PowerShell call bounded by `timeout`, where a lookup per link would start PowerShell once per link. Throws when PowerShell cannot answer.
+ */
+export function windowsChainLookup(startPid, timeout = 8000) {
+  const table = windowsChain(startPid, HOST_SEARCH_DEPTH, timeout);
+  return (pid) => table.get(pid) ?? null;
+}
+
 /** Epoch seconds of a start time as processInfo prints it (`Tue Dec 22 09:00:00 2026`, UTC). Null for any other text. */
 function startEpochSeconds(text) {
   const match = String(text).match(/^\w{3} (\w{3}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/);

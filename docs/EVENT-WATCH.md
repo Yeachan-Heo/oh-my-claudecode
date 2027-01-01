@@ -109,7 +109,11 @@ A rule runs only when it is on and a watcher runs it:
 - `omc event-watch start`, `omc event-watch start --foreground` and `omc event-watch` with
   no action replace a rules-only watcher. They stop it, wait up to 10 seconds for it to
   exit, and then run the full watcher. They refuse while a rule session runs or its copy
-  is being made; try again once `omc event-rules runs` shows that session as finished.
+  is being made; try again once `omc event-rules runs` shows that session as finished. They
+  also refuse when `rule-runs.jsonl` cannot be read, and name the file and the reason; the
+  rules-only watcher keeps running. Under a service (`OMC_SERVICE=1`), a refusal because a
+  rule session runs exits with code 76 instead of 1, so the service waits 30 seconds and tries
+  again without counting a failure; the other refusals still exit with code 1.
 - When `disable` or `remove` leaves no rule on, a rules-only watcher is stopped. While a
   rule session runs, it stays, and the command that stops it is printed. That includes a
   session an earlier watcher left open, until its time limit passes. A watcher that also runs
@@ -325,8 +329,8 @@ session is not listening when messages wait and no wait runs.
 - A failed, timed out or `unknown` run sends a notice when a notification platform is set:
   `Rule <name> failed for #12: <reason>. Details: omc event-rules runs`. A run stopped
   with the watcher sends none. A run of an earlier watcher that the next watcher times out
-  (`timed out after 60 min`) sends one; a run of an earlier watcher that ends as `stopped`
-  sends none.
+  (`timed out after 60 min`) sends one; a run of an earlier watcher whose session is gone ends as
+  `unknown` and sends one too.
 - When GitHub cannot be read (gh missing, not logged in, or an API error), the watcher
   keeps running. The reason goes to `event-watch/rule-status.json`, and `list` shows it.
 - A watcher started with `--gh` is different: when gh is later logged out or removed, its
@@ -351,7 +355,7 @@ session is not listening when messages wait and no wait runs.
   them open. The next watcher settles them by the table under States and ends. A run whose
   session is still alive counts against the 2 sessions until it is 60 minutes old; then the
   session is killed and the run fails with `timed out after 60 min` and a notice is sent. A
-  run whose session is gone ends as `stopped`. A run that was still copying ends as
+  run whose session is gone ends as `unknown`, and a notice is sent. A run that was still copying ends as
   `cancelled`; its copy and branch stay on disk.
 
 ### States and ends
@@ -386,7 +390,7 @@ first.
 | --- | --- | --- |
 | `copying` | - | `cancelled` |
 | `spawning` | - | `unknown`, `may not have started; it is not run again` |
-| `started` | gone | `stopped` |
+| `started` | gone | `unknown`, and a notice is sent |
 | `started`, under 60 minutes | running or unknown | nothing; the session keeps its place |
 | `started`, 60 minutes or more | running | session killed, `failed`, `timed out after 60 min` |
 | `started`, 60 minutes or more | unknown | no signal; `unknown` with the reason |
@@ -519,8 +523,8 @@ omc service install event-watch -- --git /home/you/src/app --gh owner/app --gh-s
 starts no second process. It cannot see whether the unit is installed. If the service
 is stopped when you enable a rule, `enable` starts a rules-only watcher; starting the
 service then replaces it with the full watcher. If a rule session is running at that
-moment, the service refuses to replace the watcher and exits with code 1; its message
-says so, and the service tries again 10 seconds later.
+moment, the service refuses to replace the watcher and exits with code 76; its message
+says so, and the service waits 30 seconds and tries again without counting a failure.
 
 The service does not start in a repository. Pass `--git` with each repository to watch:
 without it the watcher uses its working directory, and `start` refuses a directory that

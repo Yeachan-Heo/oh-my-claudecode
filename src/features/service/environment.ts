@@ -103,6 +103,13 @@ function settingsDecides(service: ServiceName, key: string): boolean {
   return key !== 'PATH' && (!GITHUB_ENV.includes(key) || service === 'event-watch');
 }
 
+/** The name under which settings.json sets `key`, if it does. A proxy counts in any letter case, as the proxy libraries read it. */
+function settingsNameOf(key: string, settings: Record<string, unknown>): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(settings, key)) return key;
+  if (!PROXY_ENV.includes(key)) return undefined;
+  return Object.keys(settings).find((name) => name.toUpperCase() === key.toUpperCase());
+}
+
 function expandHome(path: string): string {
   if (path === '~') return homedir();
   if (path.startsWith('~/') || path.startsWith('~\\')) return join(homedir(), path.slice(2));
@@ -147,8 +154,9 @@ export function recordedEnv(
   for (const key of candidates) {
     const value = shell[key];
     if (value === undefined || value.trim() === '' || MARKER_ENV.includes(key)) continue;
-    if (settingsDecides(name, key) && Object.prototype.hasOwnProperty.call(settings, key)) {
-      if (settings[key] !== value) overridden.push(key);
+    const decided = settingsNameOf(key, settings);
+    if (settingsDecides(name, key) && decided !== undefined) {
+      if (settings[decided] !== value) overridden.push(key);
       continue;
     }
     if (login.includes(key) || NEVER_COPIED.includes(key)) {

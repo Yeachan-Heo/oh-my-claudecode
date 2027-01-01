@@ -127,7 +127,7 @@ import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
 import { externalWorkerPushGuardEnv, removeTeamStateTree } from "./external-push-guard.js";
 import { accountPassthrough, accountToken, readGithubAccount } from "../../scripts/lib/github-account.mjs";
 import type { CliAgentType, WorkerLaunchConfig } from "./model-contract.js";
-import type { AcpWorkerProvider } from "./acp-worker.js";
+import { ACP_WORKER_START_TIMEOUT_MS, type AcpWorkerProvider } from "./acp-worker.js";
 import { isBuiltinAgentType, type BuiltinAgentType } from "./providers.js";
 import { registerCustomProviders } from "./custom-providers.js";
 import {
@@ -338,7 +338,7 @@ import {
   type RecoveryOwnerBootstrap,
   type RecoverDeadWorkerOwnerInput,
 } from "./runtime-owner-client.js";
-import { scaleUpFenceBlocks } from "./scaling.js";
+import { scaleFenceBlocksTeamMutations, scaleUpFenceBlocks } from "./scaling.js";
 import {
   runRecoverySaga,
   type RecoverySagaDependencies,
@@ -449,6 +449,7 @@ import {
   observeWorkerLaunchProvider,
   retireAndCleanupCurrentWorkerLaunchAttempt,
   withWorkerLaunchAttemptFence,
+  WORKER_LAUNCH_RECORD_UNREADABLE,
   type WorkerLaunchAttempt,
 } from "./worker-launch-ack.js";
 import { getWorkerProviderLiveness } from "./worker-provider-liveness.js";
@@ -2070,11 +2071,24 @@ function isTeamInstanceBoundaryError(error: unknown): boolean {
   );
 }
 
+/**
+ * A worker status whose state, timestamp or task id is not a string cannot be compared or stored. It reads as unknown for that
+ * worker only, the same as a status file that is missing.
+ */
+function stringFieldsOrUnknownStatus(status: WorkerStatus): WorkerStatus {
+  const stringsOnly =
+    typeof status.state === "string" &&
+    typeof status.updated_at === "string" &&
+    (status.current_task_id === undefined ||
+      typeof status.current_task_id === "string");
+  return stringsOnly ? status : { state: "unknown", updated_at: "" };
+}
+
 function isFreshTimestamp(
   value: string | undefined,
   maxAgeMs: number = MONITOR_SIGNAL_STALE_MS,
 ): boolean {
-  if (!value) return false;
+  if (typeof value !== "string" || value === "") return false;
   const parsed = Date.parse(value);
   if (!Number.isFinite(parsed)) return false;
   return Date.now() - parsed <= maxAgeMs;
@@ -3481,7 +3495,12 @@ async function spawnV2Worker(
               const attempted = await deliverStartupInbox(
                 startupContext,
                 triggerMessage,
-                { attemptAlreadyFenced: true },
+                {
+                  attemptAlreadyFenced: true,
+                  ...(opts.launchDescriptor.transport === "acp"
+                    ? { readyTimeoutMs: ACP_WORKER_START_TIMEOUT_MS }
+                    : {}),
+                },
               );
               if (!attempted.ok) {
                 return {
@@ -3714,12 +3733,13 @@ async function decideRecoveryConversation(
       transcript_path: parked.transcript_path,
     });
   }
-  // The hook and the Codex rollout match write the record under the team state root of the leader.
-  const record = await readWorkerConversation(teamName, workerName, leaderCwd);
-  if (!record || record.provider !== provider) return fresh("conversation_not_recorded");
-  if (record.launch_attempt_id !== worker.launch_attempt_id)
-    return fresh("belongs_to_earlier_launch", record.session_id);
-  return reopen(record);
+  // The record of this launch, or for Codex the rollout of it, found and recorded now when the hook never wrote the record.
+  const record = await resolveWorkerConversation({ name: teamName }, worker, leaderCwd);
+  if (record && record.provider === provider) return reopen(record);
+  const earlier = await readWorkerConversation(teamName, workerName, leaderCwd);
+  if (earlier && earlier.provider === provider && earlier.launch_attempt_id !== worker.launch_attempt_id)
+    return fresh("belongs_to_earlier_launch", earlier.session_id);
+  return fresh("conversation_not_recorded");
 }
 
 /**
@@ -4698,6 +4718,14 @@ async function resumeRefusedAdoptedPaneRetirement(
   return cleaned;
 }
 
+function launchRecordUnreadable(error: unknown): boolean {
+  return error instanceof Error && error.message === WORKER_LAUNCH_RECORD_UNREADABLE;
+}
+
+/**
+ * `requireReadableLaunch` is set for a committed pane, which is adopted only with its recorded start: a start that cannot be read now throws
+ * WORKER_LAUNCH_RECORD_UNREADABLE, and the caller retries. Otherwise such a start is read as no start, as a fresh spawn does.
+ */
 export async function buildRecoveryPaneContext(
   input: RecoverDeadWorkerOwnerInput,
   sagaInput: RecoverySagaInput,
@@ -4706,6 +4734,7 @@ export async function buildRecoveryPaneContext(
   ownership: WorkerPaneOwnership,
   paneAttemptId: string,
   instanceId: TeamInstanceId,
+  requireReadableLaunch = false,
 ): Promise<PendingRecoveryPane> {
   const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
   // The team's leader_cwd may be a subdirectory of the recovery cwd: the container name and the worker's state root follow it.
@@ -4713,6 +4742,24 @@ export async function buildRecoveryPaneContext(
   if (!launchProgramUnchanged(descriptor, input.teamName, sagaInput.workerName, leaderCwd))
     throw new Error("provider path changed");
   const agentType = descriptor.provider;
+  // Read before the conversation below is created: a refusal of an unreadable start leaves nothing behind.
+  let startupContext: StartupPaneContext | undefined;
+  if (worker.launch_attempt_id) {
+    const attempt = await loadWorkerLaunchAttempt(
+      {
+        cwd: input.cwd,
+        teamName: input.teamName,
+        instanceId,
+        workerName: sagaInput.workerName,
+        paneId: ownership.paneId,
+        provider: agentType,
+        attemptId: worker.launch_attempt_id,
+        runtimeCliPath: resolveRuntimeCliPath(),
+      },
+      { throwIfUnreadable: requireReadableLaunch },
+    );
+    if (attempt) startupContext = { ownership, attempt, provider: agentType };
+  }
   const workerCwd = worker.working_dir ?? input.cwd;
   const promptMode = usesPromptMode(agentType, descriptor.transport);
   // The start-time environment recorded on the worker fills only the variables this process lacks: a current value wins.
@@ -4814,20 +4861,6 @@ export async function buildRecoveryPaneContext(
     env: providerEnv,
     timeoutMs: 300_000,
   };
-  let startupContext: StartupPaneContext | undefined;
-  if (worker.launch_attempt_id) {
-    const attempt = await loadWorkerLaunchAttempt({
-      cwd: input.cwd,
-      teamName: input.teamName,
-      instanceId,
-      workerName: sagaInput.workerName,
-      paneId: ownership.paneId,
-      provider: agentType,
-      attemptId: worker.launch_attempt_id,
-      runtimeCliPath: resolveRuntimeCliPath(),
-    });
-    if (attempt) startupContext = { ownership, attempt, provider: agentType };
-  }
   return {
     ownership,
     paneAttemptId,
@@ -5906,6 +5939,19 @@ function candidateMatchesBootstrap(
 }
 
 /**
+ * Whether a dead owner's successor must wait: a scale fence, a shutdown or a stopping team must finish first, and a takeover
+ * would leave the recovery it starts to be refused with team_mutation_busy.
+ */
+function deadOwnerTakeoverBlocked(config: TeamConfig): boolean {
+  return (
+    scaleFenceBlocksTeamMutations(config) ||
+    config.shutdown_attempt !== undefined ||
+    config.lifecycle_state === "shutting_down" ||
+    config.lifecycle_state === "stopped"
+  );
+}
+
+/**
  * The config still names the dead predecessor and no recovery is in flight,
  * so a successor may take over without a matching active_recovery.
  */
@@ -5917,6 +5963,7 @@ function isIdleDeadPredecessor(
   const { predecessorPid, predecessorProcessStartedAt } = bootstrap;
   return (
     !config.active_recovery &&
+    !deadOwnerTakeoverBlocked(config) &&
     !!owner &&
     predecessorPid !== null &&
     predecessorProcessStartedAt !== null &&
@@ -5982,7 +6029,11 @@ async function isExactDeadOrphanBootstrapCandidate(
       return false;
     }
     if (candidate.predecessor_epoch === 0) {
-      return !config.runtime_owner_epoch && !config.active_recovery;
+      return (
+        !config.runtime_owner_epoch &&
+        !config.active_recovery &&
+        !deadOwnerTakeoverBlocked(config)
+      );
     }
     const candidatePredecessor =
       candidate.predecessor_epoch === 0
@@ -6155,11 +6206,20 @@ async function hasBootstrapActiveRecoveryEvidence(
       task.recovery_reservation?.recovery_id === active.recovery_id ||
       task.recovery_adoption?.recovery_id === active.recovery_id,
   );
+  // The replacement this recovery approved claims under its own launch attempt: that claim is the successor's, not an untouched one.
+  const successorAttemptId =
+    worker?.recovery_id === active.recovery_id
+      ? worker.launch_attempt_id
+      : undefined;
   const untouchedClaims = tasks.filter(
     (task) =>
       task.status === "in_progress" &&
       task.owner === input.workerName &&
-      !continuations.some((continuation) => continuation.id === task.id),
+      !continuations.some((continuation) => continuation.id === task.id) &&
+      !(
+        successorAttemptId !== undefined &&
+        task.claim?.launch_attempt_id === successorAttemptId
+      ),
   );
   if (continuations.length === 0 && untouchedClaims.length === 0) return true;
   for (const task of continuations) {
@@ -6658,8 +6718,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       input.cwd,
     );
     if (
-      beforeOwner?.config.active_scale_down ||
-      (beforeOwner?.config && scaleUpFenceBlocks(beforeOwner.config)) ||
+      (beforeOwner?.config && scaleFenceBlocksTeamMutations(beforeOwner.config)) ||
       (beforeOwner?.config && teamSleepBlocksRecovery(beforeOwner.config))
     ) {
       return recoveryError(input, recoveryId, "team_mutation_busy");
@@ -6766,8 +6825,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       );
     }
     if (
-      owner.config.active_scale_down ||
-      scaleUpFenceBlocks(owner.config) ||
+      scaleFenceBlocksTeamMutations(owner.config) ||
       teamSleepBlocksRecovery(owner.config)
     )
       return recoveryError(input, recoveryId, "team_mutation_busy");
@@ -6914,8 +6972,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
       const current = await readRevisionedTeamConfig(input.teamName, input.cwd);
       if (
         !current ||
-        current.config.active_scale_down ||
-        scaleUpFenceBlocks(current.config) ||
+        scaleFenceBlocksTeamMutations(current.config) ||
         current.config.active_recovery?.recovery_id !== recoveryId ||
         current.config.active_recovery.owner_epoch !== owner.fence.epoch ||
         current.config.active_recovery.owner_nonce !== owner.fence.nonce
@@ -7605,12 +7662,19 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   adopted.ownership,
                   committedPane.paneAttemptId,
                   instance.instance_id,
+                  true,
                 );
                 if (!pending.startupContext)
-                  return { ok: false, error: "worker_activation_failed" };
+                  return { ok: false, error: "launch_descriptor_unresolvable" };
                 pendingRecoveryPanes.set(sagaInput.recoveryId, pending);
-              } catch {
-                return { ok: false, error: "launch_descriptor_unresolvable" };
+              } catch (error) {
+                // A transient read failure keeps the committed pane untouched: nothing is stopped, and the next run retries.
+                return {
+                  ok: false,
+                  error: launchRecordUnreadable(error)
+                    ? "worker_cleanup_incomplete"
+                    : "launch_descriptor_unresolvable",
+                };
               }
             }
             // Every adopted pane is checked, including one this owner process already holds: its provider was started by
@@ -7753,15 +7817,23 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 ),
               };
             }
-            const resumed = await buildRecoveryPaneContext(
-              input,
-              sagaInput,
-              currentWorker,
-              launchDescriptor,
-              adopted.ownership,
-              context.pane_attempt_id,
-              instance.instance_id,
-            );
+            let resumed: PendingRecoveryPane;
+            try {
+              resumed = await buildRecoveryPaneContext(
+                input,
+                sagaInput,
+                currentWorker,
+                launchDescriptor,
+                adopted.ownership,
+                context.pane_attempt_id,
+                instance.instance_id,
+                true,
+              );
+            } catch (error) {
+              if (launchRecordUnreadable(error))
+                return { ok: false, error: "worker_cleanup_incomplete" };
+              throw error;
+            }
             resumed.startupContext = {
               ownership: adopted.ownership,
               attempt: currentLaunch,
@@ -8978,7 +9050,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               // evidence timed out forever. The pane must still reach its idle
               // prompt (answering a trust dialog) or later notifications never land.
               const ready = await waitForStartupPaneReady(startupContext, {
-                timeoutMs: resolveStartupReadyTimeoutMs(process.env),
+                timeoutMs: pending.transport === "acp" ? ACP_WORKER_START_TIMEOUT_MS : resolveStartupReadyTimeoutMs(process.env),
                 attemptAlreadyFenced: true,
                 ...(resumeChoice ? { resumeChoice: true } : {}),
               });
@@ -9014,6 +9086,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                     {
                       attemptAlreadyFenced: true,
                       ...(resumeChoice ? { resumeChoice: true } : {}),
+                      ...(pending.transport === "acp" ? { readyTimeoutMs: ACP_WORKER_START_TIMEOUT_MS } : {}),
                     },
                   );
                   if (!attempted.ok) {
@@ -9031,7 +9104,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                           retryStartupInboxSubmit(
                             startupContext,
                             triggerMessage,
-                            { attemptAlreadyFenced: true },
+                            {
+                              attemptAlreadyFenced: true,
+                              ...(resumeChoice ? { resumeChoice: true } : {}),
+                            },
                           ),
                   );
                   return settlement.settled
@@ -11650,15 +11726,26 @@ async function processCliWorkerVerdictsUnderLock(
         });
         continue;
       }
-      await appendTeamEvent(
-        sanitized,
-        {
-          type: "team_leader_nudge",
-          worker: "leader-fixed",
-          reason: `cli_worker_verdict_parse_failed:${worker.name}:${reason}`,
-        },
-        cwd,
-      ).catch(logEventFailure);
+      // The unreadable verdict stays in place for review, so the failure is reported once per launch attempt, not every cycle.
+      const parseFailureMarker = `${outputFile}.parse-failed`;
+      const parseFailureKey = `${configInstanceId}:${worker.launch_attempt_id ?? ""}:${reason}`;
+      const reported = await readFile(parseFailureMarker, "utf8").then(
+        (text) => text === `${parseFailureKey}\n`,
+        () => false,
+      );
+      if (!reported) {
+        await appendTeamEvent(
+          sanitized,
+          {
+            type: "team_leader_nudge",
+            worker: "leader-fixed",
+            reason: `cli_worker_verdict_parse_failed:${worker.name}:${reason}`,
+          },
+          cwd,
+        )
+          .then(() => writeAtomic(parseFailureMarker, `${parseFailureKey}\n`))
+          .catch(logEventFailure);
+      }
       results.push({
         workerName: worker.name,
         taskId: null,
@@ -12439,7 +12526,7 @@ export async function monitorTeamV2(
       // A dead provider has no conversation left to find.
       if (providerLiveness !== "dead") startCodexConversationLookup(cwd, sanitized, worker);
       const [status, heartbeat, paneCapture, providerRecord, providerFailure] = await Promise.all([
-        readWorkerStatus(sanitized, worker.name, cwd),
+        readWorkerStatus(sanitized, worker.name, cwd).then(stringFieldsOrUnknownStatus),
         readWorkerHeartbeat(sanitized, worker.name, cwd),
         paneAlive && ownership
           ? captureOwnedTeamPane(ownership)
@@ -13103,8 +13190,8 @@ async function shutdownTeamState(
           `shutdown_blocked:active_recovery:${current.config.active_recovery.recovery_id}`,
         );
       // A failed release is a record of work that stopped: it does not block the shutdown, and its fence leaves the config with the
-      // shutdown (see the save below). A draining or effects attempt of a live owner still blocks; one whose owner is dead is checked
-      // with the same process check scaling.ts uses (isProcessIdentityDead) and does not block.
+      // shutdown (see the save below). A draining, reserved or effects attempt of a live owner still blocks; one whose owner is dead
+      // is checked with the same process check for both scale directions and does not block.
       const scaleDown = current.config.active_scale_down;
       if (
         scaleDown &&
@@ -13116,7 +13203,8 @@ async function shutdownTeamState(
         );
       if (
         current.config.active_scale_up &&
-        current.config.active_scale_up.phase !== "committed"
+        current.config.active_scale_up.phase !== "committed" &&
+        !isProcessIdentityDead(current.config.active_scale_up)
       ) {
         throw new Error(
           `shutdown_blocked:active_scale_up:${current.config.active_scale_up.operation_id}`,

@@ -14,7 +14,7 @@ A switch is on only at exactly `1`, except the Obsidian switch, which is on for 
 | Variable | Effect |
 |---|---|
 | `OMC_MEMORY_PUBLISH=1` | Turns queueing on. Stored wiki pages and new project notes are queued for every sink that is switched on. Without it nothing is queued, and `omc memory publish drain` sends nothing either. |
-| `OMC_MEMORY_PUBLISH_EXCLUDE` | Comma-separated project paths or names that are never queued and never drained. |
+| `OMC_MEMORY_PUBLISH_EXCLUDE` | Comma-separated project paths or names that are never queued and never drained. The main repository counts too: a linked worktree (`git worktree`) is excluded when its main repository is named. |
 | `OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT` | Absolute path of a vault. Setting it switches the Obsidian sink on. |
 | `OMC_MEMORY_PUBLISH_GBRAIN=1` | Switches the gbrain sink on. `OMC_GBRAIN_BIN` (default `gbrain`) and `OMC_GBRAIN_SLUG_PREFIX` (default `omc`) configure it. |
 | `OMC_MEMORY_PUBLISH_NOTION=1` | Switches the Notion sink on. `OMC_NOTION_TOKEN` (an `ntn_` or `secret_` integration token), `OMC_NOTION_DATABASE_ID` (a database id or URL) and `OMC_NOTION_AUTO_CREATE_PROPERTIES` (default `true`) configure it. |

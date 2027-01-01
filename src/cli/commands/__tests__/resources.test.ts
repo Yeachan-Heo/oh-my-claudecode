@@ -15,7 +15,7 @@ const FOOTER = 'Memory is resident size; pages shared by processes are counted m
 const MB = 1024;
 
 function proc(pid: number, ppid: number, rssMb: number): ProcessRow {
-  return { pid, ppid, rssKb: rssMb * MB, cpuSeconds: 0, ageSeconds: 60, command: 'node' };
+  return { pid, ppid, rssKb: rssMb * MB, cpuSeconds: 0, childCpuSeconds: null, ageSeconds: 60, command: 'node' };
 }
 
 function workerAttempt(worker: string): WorkerLaunchAttempt {

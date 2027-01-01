@@ -78,6 +78,8 @@ interface Fake {
   screen?: string;
   /** CPU seconds the worker's provider tree uses per second of wall time. */
   cpuRate?: number;
+  /** CPU seconds the worker's reaped children use per second of wall time. */
+  childRate?: number;
   inProgress?: boolean;
   status?: WorkerStatus['state'];
   launch?: WorkerLaunch;
@@ -89,7 +91,7 @@ interface Fake {
  */
 function world(
   fakes: Record<string, Fake>,
-  options: { table?: boolean; children?: (clock: number) => ProcessRow[] } = {},
+  options: { table?: boolean; children?: (clock: number) => ProcessRow[]; childTime?: boolean } = {},
 ): { deps: AssessDeps; waits: number[] } {
   let clock = 0;
   const waits: number[] = [];
@@ -100,7 +102,17 @@ function world(
     for (const name of names) {
       const pid = rootOf(name);
       const rate = fakes[name]?.cpuRate ?? 0;
-      rows.set(pid, { pid, ppid: 1, rssKb: 1, cpuSeconds: 10 + rate * (clock / 1000), ageSeconds: 100, command: 'provider' });
+      const childRate = fakes[name]?.childRate ?? 0;
+      const childCpuSeconds = options.childTime === false ? null : childRate * (clock / 1000);
+      rows.set(pid, {
+        pid,
+        ppid: 1,
+        rssKb: 1,
+        cpuSeconds: 10 + rate * (clock / 1000),
+        childCpuSeconds,
+        ageSeconds: 100,
+        command: 'provider',
+      });
     }
     for (const row of options.children?.(clock) ?? []) rows.set(row.pid, row);
     return rows;
@@ -354,18 +366,39 @@ describe('assessTeams', () => {
     expect(result.get('instance-alpha')).toBe('unknown');
   });
 
+  it('a provider whose tree is in neither process table read is unknown, never idle', async () => {
+    const { deps } = world({ w1: { screen: IDLE_SCREEN } });
+    const result = await assessTeams([teamOf('instance-alpha', 'alpha', [workerOf('w1')])], {
+      ...deps,
+      readLaunch: async () => ({ state: 'alive', root: 9999 }),
+    });
+    expect(result.get('instance-alpha')).toBe('unknown');
+  });
+
   it('a helper process started inside the window counts its whole CPU time, so a busy one makes the team busy', async () => {
-    const child: ProcessRow = { pid: 2000, ppid: 1000, rssKb: 1, cpuSeconds: 2, ageSeconds: 5, command: 'build' };
+    const child: ProcessRow = { pid: 2000, ppid: 1000, rssKb: 1, cpuSeconds: 2, childCpuSeconds: 0, ageSeconds: 5, command: 'build' };
     const { deps } = world({ w1: { screen: IDLE_SCREEN } }, { children: (clock) => (clock > 0 ? [child] : []) });
     const result = await assessTeams([teamOf('instance-alpha', 'alpha', [workerOf('w1')])], deps);
     expect(result.get('instance-alpha')).toBe('busy');
   });
 
   it('a helper process from the first read that is gone by the second makes the team unknown, never idle', async () => {
-    const child: ProcessRow = { pid: 2000, ppid: 1000, rssKb: 1, cpuSeconds: 0.5, ageSeconds: 100, command: 'build' };
+    const child: ProcessRow = { pid: 2000, ppid: 1000, rssKb: 1, cpuSeconds: 0.5, childCpuSeconds: 0, ageSeconds: 100, command: 'build' };
     const { deps } = world({ w1: { screen: IDLE_SCREEN } }, { children: (clock) => (clock === 0 ? [child] : []) });
     const result = await assessTeams([teamOf('instance-alpha', 'alpha', [workerOf('w1')])], deps);
     expect(result.get('instance-alpha')).toBe('unknown');
+  });
+
+  it('a helper process that started and ended inside the window counts through the CPU time its parent reaped', async () => {
+    const { deps } = world({ w1: { screen: IDLE_SCREEN, childRate: 0.05 } });
+    const result = await assessTeams([teamOf('instance-alpha', 'alpha', [workerOf('w1')])], deps);
+    expect(result.get('instance-alpha')).toBe('busy');
+  });
+
+  it('a host that reports no child CPU time counts reaped children as 0, as before', async () => {
+    const { deps } = world({ w1: { screen: IDLE_SCREEN, childRate: 0.05 } }, { childTime: false });
+    const result = await assessTeams([teamOf('instance-alpha', 'alpha', [workerOf('w1')])], deps);
+    expect(result.get('instance-alpha')).toBe('idle');
   });
 });
 
@@ -419,7 +452,7 @@ function languageServerCpu(rate: number): AssessDeps {
       clock += ms;
     },
     readTable: async () => new Map<number, ProcessRow>([
-      [500, { pid: 500, ppid: 400, rssKb: 1, cpuSeconds: 10 + (rate * clock) / 1000, ageSeconds: 100, command: 'lsp' }],
+      [500, { pid: 500, ppid: 400, rssKb: 1, cpuSeconds: 10 + (rate * clock) / 1000, childCpuSeconds: 0, ageSeconds: 100, command: 'lsp' }],
     ]),
   });
 }

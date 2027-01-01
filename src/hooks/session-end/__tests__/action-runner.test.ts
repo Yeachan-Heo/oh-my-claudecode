@@ -580,10 +580,11 @@ describe('SessionEnd action runner', () => {
       } catch { /* non-Linux */ }
     } else if (process.platform === 'darwin') {
       const cp = nodeRequire('node:child_process');
+      // Same reading as run.cjs: lstart has no zone, so ps runs in UTC and the text is parsed as UTC.
       const result = cp.spawnSync('ps', ['-p', String(pid), '-o', 'lstart='],
-        { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C' } });
+        { encoding: 'utf8', timeout: 2000, windowsHide: true, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
       if (result.status === 0 && result.stdout) {
-        const time = new Date(result.stdout.trim()).getTime();
+        const time = new Date(`${result.stdout.trim()} UTC`).getTime();
         if (!Number.isNaN(time)) identity = `mac:${time}`;
       }
     }

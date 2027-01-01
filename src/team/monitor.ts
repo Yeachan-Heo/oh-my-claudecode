@@ -216,8 +216,8 @@ function isLeaderProcess(value: unknown): boolean {
     && (value.machine_id === undefined || value.machine_id === null || isNonEmptyString(value.machine_id));
 }
 
-/** A takeover keeps at most this many former leader sessions. */
-const FORMER_LEADERS_LIMIT = 10;
+/** A takeover keeps at most this many former leader sessions, newest last. */
+export const FORMER_LEADERS_LIMIT = 100;
 
 function isFormerLeaders(value: unknown): boolean {
   return Array.isArray(value) && value.length <= FORMER_LEADERS_LIMIT
@@ -953,11 +953,10 @@ function leaderRecordMayStillRun(config: TeamConfig): boolean {
 }
 
 /**
- * Whether the record of `config` names another process that may still run. Without a readable process of this hook there is nothing to
- * compare, so the record does not block the write.
+ * Whether the record of `config` names another process that may still run. The comparison uses the pid of the reading, so it holds even when
+ * the reading has no readable process: a live leader of another pid is never taken over.
  */
 function leaderHeldByOtherProcess(config: TeamConfig, reading: LeaderReading): boolean {
-  if (reading.process === undefined) return false;
   return config.leader_process !== undefined && config.leader_process.pid !== reading.pid && leaderRecordMayStillRun(config);
 }
 

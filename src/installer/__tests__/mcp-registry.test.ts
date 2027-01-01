@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
@@ -12,6 +12,7 @@ import {
   getUnifiedMcpRegistryPath,
   getCodexConfigPath,
   inspectUnifiedMcpRegistrySync,
+  replaceClaudeMcpEntry,
   syncCodexConfigToml,
   syncUnifiedMcpRegistryTargets,
 } from '../mcp-registry.js';
@@ -43,7 +44,7 @@ describe('unified MCP registry sync', () => {
   beforeEach(() => {
     originalEnv = { ...process.env };
     originalPlatform = process.platform;
-    testRoot = mkdtempSync(join(tmpdir(), 'omc-mcp-registry-'));
+    testRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-mcp-registry-')));
     claudeDir = join(testRoot, '.claude');
     codexDir = join(testRoot, '.codex');
     omcDir = join(testRoot, '.omc');
@@ -51,6 +52,8 @@ describe('unified MCP registry sync', () => {
     mkdirSync(claudeDir, { recursive: true });
     mkdirSync(codexDir, { recursive: true });
     mkdirSync(omcDir, { recursive: true });
+    process.env.HOME = testRoot;
+    process.env.USERPROFILE = testRoot;
     process.env.CLAUDE_CONFIG_DIR = claudeDir;
     process.env.CLAUDE_MCP_CONFIG_PATH = join(testRoot, '.claude.json');
     process.env.CODEX_HOME = codexDir;
@@ -194,6 +197,26 @@ describe('unified MCP registry sync', () => {
         args: ['-y', '@smithery/cli', 'run', '@acme/plain', '--config', '{}'],
       }),
     });
+  });
+
+  it.skipIf(process.platform === 'win32')('replaces an entry through a symlinked Claude config, keeping the link, the mode and no temporary file', () => {
+    const targetDir = join(testRoot, 'dotfiles');
+    const targetPath = join(targetDir, 'claude.json');
+    const linkPath = getClaudeMcpConfigPath();
+    mkdirSync(targetDir, { recursive: true });
+    writeFileSync(targetPath, JSON.stringify({ mcpServers: { 'acme-plain': { command: 'old' } } }, null, 2));
+    chmodSync(targetPath, 0o640);
+    symlinkSync(targetPath, linkPath);
+    const inodeBefore = statSync(targetPath).ino;
+
+    expect(replaceClaudeMcpEntry('acme-plain', { command: 'old' }, { command: 'new' })).toBe('written');
+
+    expect(lstatSync(linkPath).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(linkPath)).toBe(targetPath);
+    expect(readJsonObject(targetPath)).toEqual({ mcpServers: { 'acme-plain': { command: 'new' } } });
+    expect(statSync(targetPath).mode & 0o777).toBe(0o640);
+    expect(statSync(targetPath).ino).not.toBe(inodeBefore);
+    expect(readdirSync(targetDir)).toEqual(['claude.json']);
   });
 
   it.skipIf(process.platform === 'win32')('leaves an existing Codex config.toml mode alone', () => {

@@ -21,7 +21,7 @@ interface Fixture {
 }
 
 function row(pid: number, ppid: number, rssKb: number): ProcessRow {
-  return { pid, ppid, rssKb, cpuSeconds: 0, ageSeconds: 0, command: `p${pid}` };
+  return { pid, ppid, rssKb, cpuSeconds: 0, childCpuSeconds: null, ageSeconds: 0, command: `p${pid}` };
 }
 
 function table(...rows: ProcessRow[]): ProcessTable {

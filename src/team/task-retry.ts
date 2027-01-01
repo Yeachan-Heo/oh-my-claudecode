@@ -103,6 +103,8 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
   const worker = config.workers.find((entry) => entry.name === workerName);
   if (!worker) return fail('worker_not_found', { worker: workerName });
 
+  // A sleeping team keeps its workers stopped until it is woken, so the retry says so instead of a generic busy.
+  if (config.sleep) return fail('team_asleep', { worker: workerName });
   const blocker = teamMutationBlocker(config);
   if (blocker) return fail(blocker, { worker: workerName });
   const otherTask = (await teamListTasks(teamName, cwd)).find((entry) => (
@@ -228,12 +230,9 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
     }
     stage = 'reopened';
 
-    const current = await teamReadConfig(teamName, cwd);
-    if (!current) return refuseAfterReopen('team_not_found');
-    const currentAssigned = current.workers.find((entry) => entry.name === workerName)?.assigned_tasks ?? [];
     const updated = await updateWorkerLaunch(teamName, cwd, workerName, {
-      launch_descriptor: launch,
-      assigned_tasks: [...new Set([taskId, ...currentAssigned])],
+      launch: { from: descriptor, to: launch },
+      add_assigned_tasks: [taskId],
     });
     if (!updated.ok) return refuseAfterReopen(updated.error);
     stage = 'launch_written';

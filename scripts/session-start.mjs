@@ -1053,6 +1053,20 @@ function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
   }
 }
 
+// The setting of the leftover sweep, written to the sweep's state directory. A detached sweep reads this file before each cycle, so it
+// follows the setting of the session that started it and not the frozen environment it was spawned with. Nothing is written while the
+// setting is off and the file does not exist, that is, while the feature has never been on.
+function syncAbandonedMode(env) {
+  const setting = env.OMC_ABANDONED_CLEANUP;
+  const mode = setting === 'report' || setting === 'stop' ? setting : 'off';
+  const file = getGlobalOmcStatePath('abandoned', 'cleanup-mode');
+  if (!existsSync(file)) {
+    if (mode !== 'off') atomicWriteFileSync(file, `${mode}\n`);
+    return;
+  }
+  if (readFileSync(file, 'utf8').trim() !== mode) atomicWriteFileSync(file, `${mode}\n`);
+}
+
 // Detached sweep of the leftovers of earlier sessions (dist/features/abandoned/sweep.js). The sweep runs for up to 24 hours, so its cwd is
 // the home directory: on Windows a directory that is a process's cwd cannot be removed while the process runs.
 function sweepAbandonedInBackground(pluginRoot) {
@@ -2481,20 +2495,25 @@ function batchCollectMessage(directory) {
 }
 
 // The notes about background daemons that still run code from before the update. Shown at most once per 24 h: the time of the
-// last showing is kept in the global state. A write error throws to the caller, which adds no note.
+// last showing is kept in the global state. The time is written by commit(), only after the output carries the notes; a start that
+// does not deliver them leaves it unchanged, so the next start shows them again.
 const DAEMON_RESTART_NOTICE_MS = 24 * 60 * 60 * 1000;
 function daemonRestartNotes(notes, now = Date.now()) {
-  if (notes.length === 0) return [];
+  if (notes.length === 0) return null;
   const file = getGlobalOmcStatePath('daemon-restart-notice.json');
   try {
     const shownAt = Date.parse(JSON.parse(readFileSync(file, 'utf-8')).shownAt);
-    if (Number.isFinite(shownAt) && now - shownAt >= 0 && now - shownAt < DAEMON_RESTART_NOTICE_MS) return [];
+    if (Number.isFinite(shownAt) && now - shownAt >= 0 && now - shownAt < DAEMON_RESTART_NOTICE_MS) return null;
   } catch {
     // No notice shown yet, or the record is unreadable: show the notes.
   }
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, JSON.stringify({ shownAt: new Date(now).toISOString() }));
-  return notes;
+  return {
+    notes,
+    commit() {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ shownAt: new Date(now).toISOString() }));
+    },
+  };
 }
 
 // Finished media jobs (OMC_ENABLE_TOOLS=media) under one state root, as a start block. The notice is read in a child step, so it is
@@ -3304,20 +3323,14 @@ async function main() {
     }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
-    // Leftovers of earlier sessions (OMC_ABANDONED_CLEANUP=report or stop), for the top-level session only. The messages are taken before
-    // the sweep starts, so the sweep does not change an entry before it is shown. A missing build or an error adds no message.
-    if (
-      (process.env.OMC_ABANDONED_CLEANUP === 'report' || process.env.OMC_ABANDONED_CLEANUP === 'stop')
-      && isTopLevelSession(data)
-      && process.env.OMC_HOOK_BACKGROUND_CHILD !== '1'
-    ) {
+    // The setting of the leftover sweep is written at every top-level start, also when it is off. A file that cannot be written keeps the
+    // mode the sweep read last.
+    if (isTopLevelSession(data) && process.env.OMC_HOOK_BACKGROUND_CHILD !== '1') {
       try {
-        const { takeAbandonedNotices } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'abandoned', 'notice.js')).href);
-        for (const line of takeAbandonedNotices(Date.now())) userMessages.push(cleanBlock(line));
+        syncAbandonedMode(process.env);
       } catch {
-        // The notices are advisory: never break session start on them.
+        // The setting file is best-effort: session start goes on.
       }
-      sweepAbandonedInBackground(getRuntimeBaseDir());
     }
     // Opt-in tool pruning (OMC_TOOLPRUNE=apply): after the project has been quiet, its unused tools go to permissions.deny.
     if (process.env.OMC_TOOLPRUNE === 'apply') {
@@ -3696,6 +3709,7 @@ ${framed}
     } catch {}
 
     // Send session-start notification from an isolated detached process.
+    let daemonRestartClaim = null;
     // Notification transports/custom integrations must never write into this
     // foreground hook's stdout JSON protocol or stderr CI checks.
     try {
@@ -3718,10 +3732,14 @@ ${framed}
             } catch {
               // The announcement is advisory: never break session start on it.
             }
-            try {
-              userMessages.push(...daemonRestartNotes(daemonCode.unversionedDaemons()));
-            } catch {
-              // The notes are advisory: never break session start on them.
+            // A lean worker start shows no notes.
+            if (!leanStart) {
+              try {
+                daemonRestartClaim = daemonRestartNotes(daemonCode.unversionedDaemons());
+                if (daemonRestartClaim) userMessages.push(...daemonRestartClaim.notes);
+              } catch {
+                // The notes are advisory: never break session start on them.
+              }
             }
           }
         }
@@ -3959,13 +3977,13 @@ ${framed}
       messages = [...messages, ...treeDelivered];
     }
 
-    // PR watch events pending for this directory and session (a session that restarts after a PR changed hears about it here).
-    // They are only peeked (prWatchPeek checks ownsWatchEvents: only the user's own session gets them). The block is kept
-    // whole or left out, so the ids confirmed below are exactly the events in the context.
-    const prWatch = await prWatchPeek(data);
-    if (prWatch.text) {
-      indivisibleMessages.add(prWatch.text);
-      messages = [...messages, prWatch.text];
+    // PR watch events and the oldest rule message pending for this directory and session (a session that restarts after a PR changed
+    // hears about it here). They are only peeked (prWatchPeek checks ownsWatchEvents: only the user's own session gets them). Each
+    // block is kept whole or left out on its own, so the ids confirmed below are exactly those of the blocks in the context.
+    const prWatchBlocks = await prWatchPeek(data);
+    for (const block of prWatchBlocks) {
+      indivisibleMessages.add(block.text);
+      messages = [...messages, block.text];
     }
 
     // Onboarding checklist (opt-in OMC_ONBOARDING=1): startup of a top-level session only, fitted last so it never displaces a block
@@ -3991,7 +4009,7 @@ ${framed}
     // The printed context and the fingerprint come from one selection, so the fingerprint records the order that was printed.
     const finalSections = selectSessionStartSections(messages, isStable);
     additionalContext = finalSections.join('\n');
-    const prWatchShown = prWatch.text !== '' && additionalContext.includes(prWatch.text);
+    const prWatchShownIds = prWatchBlocks.filter((block) => additionalContext.includes(block.text)).flatMap((block) => block.ids);
     // The quota packet is recorded as sent only when the final context carries it: a packet cut by the start budget goes out again.
     if (quota && additionalContext.includes(quota.text)) quota.commit();
 
@@ -4020,8 +4038,28 @@ ${framed}
       try { auditBlock.commit(); } catch { /* the pointer repeats next start if it cannot be marked consumed */ }
     }
 
+    // Leftovers of earlier sessions (OMC_ABANDONED_CLEANUP=report or stop), for the top-level session only. They are taken, and the sweep
+    // started, once the final context is built: a team whose team-mail block is in that context is passed over, and the sweep does not
+    // change an entry before it is shown. A missing build or an error adds no message.
+    if (
+      (process.env.OMC_ABANDONED_CLEANUP === 'report' || process.env.OMC_ABANDONED_CLEANUP === 'stop')
+      && isTopLevelSession(data)
+      && process.env.OMC_HOOK_BACKGROUND_CHILD !== '1'
+    ) {
+      try {
+        const { takeAbandonedNotices } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'abandoned', 'notice.js')).href);
+        const mailShown = teamMailBlock && teamMailDelivered.length > 0 && additionalContext.includes(teamMailDelivered[0])
+          ? { teams: teamMailBlock.teams, omcRoot, resolveRoot: resolveOmcStateRoot }
+          : undefined;
+        for (const line of await takeAbandonedNotices(Date.now(), { shownMail: mailShown })) userMessages.push(cleanBlock(line));
+      } catch {
+        // The notices are advisory: never break session start on them.
+      }
+      sweepAbandonedInBackground(getRuntimeBaseDir());
+    }
+
     recordStartFingerprintSafely(omcRoot, sessionId, data.source || null, finalSections);
-    if (prWatchShown) await prWatchConfirm(prWatch.ids);
+    await prWatchConfirm(prWatchShownIds);
 
     if (messages.length > 0 || userMessages.length > 0) {
       const output = {
@@ -4046,6 +4084,9 @@ ${framed}
           mkdirSync(dirname(hudReminderMarker), { recursive: true });
           writeFileSync(hudReminderMarker, hudCheck.reason);
         } catch { /* the reminder repeats next session */ }
+      }
+      if (daemonRestartClaim && daemonRestartClaim.notes.every((note) => output.systemMessage?.includes(note) === true)) {
+        try { daemonRestartClaim.commit(); } catch { /* the notes repeat next start if the mark cannot be written */ }
       }
       // Last: the ack confirms the batch notice only after every marker above is written.
       if (batchNotice) await batchNotice.deliver(output.systemMessage?.includes(batchNotice.line) === true);
