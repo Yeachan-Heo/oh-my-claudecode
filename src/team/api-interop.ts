@@ -81,6 +81,7 @@ import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-w
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { resolveHostBashSessionId } from '../lib/session-id.js';
 import { isFormerLeaderSession, leaderMovedMessage } from './team-takeover.js';
+import { executeRemoteTeamApi } from './remote-api-client.js';
 import { isValidTeamInstanceId, TEAM_MESSAGE_KINDS } from './types.js';
 import type {
   RecoverDeadWorkerV2Result,
@@ -858,6 +859,8 @@ export async function executeTeamApiOperation(
 ): Promise<TeamApiEnvelope> {
   try {
     validateCommonFields(args);
+    const remoteHome = process.env.OMC_TEAM_REMOTE_HOME?.trim();
+    if (remoteHome) return await executeRemoteTeamApi(remoteHome, operation, args);
     const teamNameForCwd = String(args.team_name || '').trim();
     const cwd = teamNameForCwd ? resolveTeamWorkingDirectory(teamNameForCwd, fallbackCwd) : fallbackCwd;
     if (teamNameForCwd && writesAsLeader(operation, args)

@@ -169,6 +169,11 @@ describe('team state from a subdirectory of the repository root', () => {
 });
 
 describe('teamCommand help output', () => {
+  it('does not list the hidden remote-exec command', async () => {
+    const logs = await captureLog(() => teamCommand(['--help']));
+    expect(logs.join('\n')).not.toContain('remote-exec');
+  });
+
   it('says a replaced leader cannot sleep, wake or shut down, and does not promise wake when the server is gone', async () => {
     const logs = await captureLog(() => teamCommand(['--help']));
     expect(logs[0]).toContain('cannot sleep, wake or shut down the team any more');
@@ -1560,15 +1565,26 @@ describe('omc team reserved subcommands', () => {
     await rm(wd, { recursive: true, force: true }).catch(() => {});
   });
 
-  it.each<[string, string[]]>([
-    ['no further arguments', ['remote-exec']],
-    ['a directory argument', ['remote-exec', '/x']],
-    ['a flag after the directory', ['remote-exec', '/x', '--json']],
-    ['an upper-case name', ['REMOTE-EXEC', '/x']],
-  ])('refuses remote-exec with %s, exits 1 and starts no team', async (_label, args) => {
-    await teamCommand(args);
+  it('prints the usage and exits 1 for remote-exec with no directory, and starts no team', async () => {
+    await teamCommand(['remote-exec']);
 
-    expect(errors).toEqual(['Unsupported team command "remote-exec".']);
+    expect(errors).toEqual(['Usage: omc team remote-exec <worker home>']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('prints the usage and exits 1 for remote-exec with an argument after the directory, and starts no team', async () => {
+    await teamCommand(['remote-exec', '/x', '--json']);
+
+    expect(errors).toEqual(['Usage: omc team remote-exec <worker home>']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('refuses a directory that is not a remote worker home, exits 1, and starts no team', async () => {
+    await teamCommand(['remote-exec', '/x']);
+
+    expect(errors).toEqual(['remote-exec needs the home of a remote worker: <root>/remote-workers/<worker_id>']);
     expect(process.exitCode).toBe(1);
     expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
   });
