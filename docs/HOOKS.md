@@ -2505,7 +2505,7 @@ Two variables change how headings and paths are read. Each does nothing unless i
 
 ### Resumption cap (`autopilot.maxIterations`)
 
-**What it does:** limits how many times the Stop hook sends an autopilot run back to work. At the cap the hook stops blocking for autopilot, and the state is kept so the run can be resumed later.
+**What it does:** limits how many times the Stop hook sends an autopilot run back to work. At the cap the hook stops blocking for autopilot, and the state is kept until the next `/oh-my-claudecode:autopilot` of the session replaces it.
 
 **How to enable:** in the project file or the user file:
 
