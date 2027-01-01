@@ -1564,7 +1564,7 @@ omc memory inbox reject <id>
 omc memory recall-log [--tail [count]]
 ```
 
-- `accept` defaults to `--as note`. It exits 1 and keeps the candidate when nothing was written: project memory already holds 20 manual notes (`--as note`; learned notes are dropped first, manual ones never), the directive list is full (20 directives), or the write failed. With `OMC_MEMORY_GUARD=1` the write guard judges the write.
+- `accept` defaults to `--as note`. It exits 1 and keeps the candidate when nothing was written: project memory already holds 20 manual notes (`--as note`; learned notes are dropped first, manual ones never), the list already has 20 active directives of high priority and the text is not one of them, or the write failed. When a list of 20 active directives has some of normal priority, `--as directive` with a text that is not in the list removes the oldest of those and does not say so. With `OMC_MEMORY_GUARD=1` the write guard judges the write.
 - `reject` removes the candidate without writing it anywhere.
 - `recall-log` prints the last shadow rows of the recall hook (`OMC_MEMORY_RECALL=shadow`): the last 20 by default, or `--tail <count>`.
 
