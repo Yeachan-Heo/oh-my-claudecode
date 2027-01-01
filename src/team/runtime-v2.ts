@@ -352,6 +352,8 @@ import {
 import { withProcessIdentityFileLock } from "./process-identity-lock.js";
 import { registerLocalTeam, unregisterLocalTeam } from "./local-teams.js";
 import { admitHostLoadForStart } from "../lib/host-load-gate.js";
+import { loadSshHosts } from "../lib/ssh-hosts.js";
+import { isOffRecordEgress } from "../../scripts/lib/off-record-gate.mjs";
 import {
   claimRefusedForPlanApproval,
   completionMetadataFor,
@@ -2218,6 +2220,11 @@ export interface StartTeamV2Config {
    * branch. See merge-orchestrator.ts.
    */
   autoMerge?: boolean;
+  /**
+   * Hosts of remote workers: entry i is the host of worker-(i+1), undefined for a local worker. `name` is an entry of the
+   * user ssh registry; `workspace` is the absolute worker folder on that host, else the registry entry's `root`.
+   */
+  workerHosts?: Array<{ name: string; workspace?: string } | undefined>;
 }
 
 // ---------------------------------------------------------------------------
@@ -9660,6 +9667,8 @@ export interface TeamStartupPlan {
   /** Repositories each worker folder copies; undefined for a team that copies none. */
   workspaceRepos: WorkspaceRepo[] | undefined;
   workspaceMode: "single" | "worktree";
+  /** Remote workers' hosts by worker index, with each workspace resolved. Absent when every worker is local. */
+  workerHosts?: Array<{ name: string; workspace?: string } | undefined>;
   workerNames: string[];
   dependencyByIndex: Map<number, string[]>;
   /** Trust level per worker; empty when routing state is not loaded. */
@@ -9729,6 +9738,65 @@ function resolveTeamWorkspaceRepos(
   };
 }
 
+/** A remote worker's host, or undefined for a local worker. `workspace` is the worker folder on that host. */
+type WorkerHostSpec = { name: string; workspace?: string } | undefined;
+
+/** The refusal of a team that combines a remote worker with a feature the remote side cannot carry. */
+function remoteWorkersRefused(feature: string): Error {
+  return new Error(`Remote workers cannot be combined with ${feature}.`);
+}
+
+/**
+ * Refuses the features a team with a remote worker cannot carry. Reads config and env only, so the refusal leaves no team state.
+ */
+function assertRemoteWorkersFit(config: StartTeamV2Config, env: NodeJS.ProcessEnv): void {
+  if (config.autoMerge) throw remoteWorkersRefused("auto-merge");
+  if (env.OMC_TEAM_PR_FLOW === "1") throw remoteWorkersRefused("OMC_TEAM_PR_FLOW=1");
+  if (isStackBaseEnabled(env)) throw remoteWorkersRefused("OMC_TEAM_STACK_BASE=1");
+  if (env.OMC_TEAM_RESUME_BRANCH) throw remoteWorkersRefused("OMC_TEAM_RESUME_BRANCH");
+  if (resolveExecutionBackend(env) !== "host") throw remoteWorkersRefused("a container backend");
+  if (config.repos !== undefined) throw remoteWorkersRefused("--repos");
+}
+
+/**
+ * The hosts of the remote workers, by worker index, each with its workspace. Undefined when no worker has a host, so a plan without
+ * hosts stays the plan it was. A host comes from the user ssh registry only. A session switched off-record is refused, as remote_task
+ * refuses it, since the worker would send its task out. Reads the registries and writes nothing.
+ */
+function resolveRemoteWorkerHosts(
+  workerHosts: WorkerHostSpec[] | undefined,
+  workerCount: number,
+  leaderCwd: string,
+  env: NodeJS.ProcessEnv,
+): WorkerHostSpec[] | undefined {
+  if (workerHosts === undefined || workerHosts.every((host) => host === undefined)) return undefined;
+  if (workerHosts.length > workerCount) {
+    throw new Error(`workerHosts lists ${workerHosts.length} workers, but the team has ${workerCount}.`);
+  }
+  const registry = loadSshHosts(leaderCwd);
+  return workerHosts.map((host) => {
+    if (host === undefined) return undefined;
+    if (isOffRecordEgress({ sessionId: env.CLAUDE_CODE_SESSION_ID }, env)) {
+      throw new Error(`This session is off-record, so no worker is started on "${host.name}".`);
+    }
+    const entry = registry.find((candidate) => candidate.name === host.name);
+    if (entry === undefined) throw new Error(`Host "${host.name}" is not in the user ssh registry.`);
+    if (entry.scope !== "user") {
+      throw new Error(
+        `Host "${host.name}" comes from the project registry. Add it to your user registry to run workers on it.`,
+      );
+    }
+    const workspace = host.workspace ?? entry.root;
+    if (workspace === undefined) {
+      throw new Error(`Host "${host.name}" has no workspace: give the worker a path or set "root" in the user registry.`);
+    }
+    if (!workspace.startsWith("/") || workspace.includes("\0")) {
+      throw new Error(`The workspace of host "${host.name}" must be an absolute path on that host.`);
+    }
+    return { name: host.name, workspace };
+  });
+}
+
 /**
  * Resolve every startup decision that precedes the first team side effect:
  * input validation, instance binding, routing snapshot, worktree mode, startup
@@ -9790,6 +9858,8 @@ export function resolveTeamStartupPlan(
   // from. Team identity and state (locks, reservations, state root) stay at
   // instance.cwd, the repository root, and state paths anchor on it themselves.
   const leaderCwd = canonicalTeamCwd(resolve(config.cwd));
+  const remoteHosts = resolveRemoteWorkerHosts(config.workerHosts, config.workerCount, leaderCwd, deps.env);
+  if (remoteHosts !== undefined) assertRemoteWorkersFit(config, deps.env);
 
   // Resolve routing snapshot ONCE at team creation. The snapshot is immutable
   // for the team's lifetime (stickiness per plan AC-10): spawn/scaleUp/restart
@@ -9808,7 +9878,12 @@ export function resolveTeamStartupPlan(
     deps.env,
     worktreeMode,
   );
-  worktreeMode = workspace.worktreeMode;
+  // The workspace marker can name the repositories alone, so the remote check follows the copies' resolution.
+  if (remoteHosts !== undefined && workspace.workspaceRepos !== undefined) {
+    throw remoteWorkersRefused("--repos");
+  }
+  // A remote worker's folder is a named worktree on its host.
+  worktreeMode = remoteHosts !== undefined ? "named" : workspace.worktreeMode;
   const workspaceRepos = workspace.workspaceRepos;
 
   // Team PR flow (OMC_TEAM_PR_FLOW=1): each worker publishes its own named branch as a pull request
@@ -10018,6 +10093,12 @@ export function resolveTeamStartupPlan(
               | undefined,
             fallbackAgent,
           );
+    if (remoteHosts?.[i] !== undefined) {
+      if (!isBuiltinAgentType(resolvedAssignment.agentType)) {
+        throw remoteWorkersRefused("a custom provider");
+      }
+      if (resolvedAssignment.cliHome !== undefined) throw remoteWorkersRefused("a CLI account");
+    }
     const assignment: StartupAssignment = {
       agentType: resolvedAssignment.agentType,
       model:
@@ -10031,7 +10112,8 @@ export function resolveTeamStartupPlan(
         : {}),
     };
     startupAssignments.set(workerName, assignment);
-    effectiveAgentTypes.add(assignment.agentType);
+    // A remote worker's agent runs on its host, so only a local worker's agent needs a local binary and the sandbox check.
+    if (remoteHosts?.[i] === undefined) effectiveAgentTypes.add(assignment.agentType);
   }
   // A sandboxed Codex worker cannot commit or push, so a flow that needs those writes must not start with one.
   // Checked on the effective types, so a Codex worker reached through role routing is refused too.
@@ -10072,6 +10154,7 @@ export function resolveTeamStartupPlan(
     startupAssignments,
     resolvedBinaryPaths,
     missingBinaryReasons,
+    ...(remoteHosts !== undefined ? { workerHosts: remoteHosts } : {}),
   };
 }
 
@@ -10130,6 +10213,11 @@ export async function startTeamV2(
     resolveLeaderBranch,
     routing: await loadTeamRoutingState(resolve(config.cwd)),
   });
+  // Until the remote launch exists, a remote worker stops the start here, before any team state is written.
+  const remoteHost = plan.workerHosts?.find((host) => host !== undefined);
+  if (remoteHost !== undefined) {
+    throw new Error(`Remote workers cannot be started yet, so no worker can run on "${remoteHost.name}".`);
+  }
   if (plan.missingBinaryReasons.length > 0) {
     const missing = plan.missingBinaryReasons
       .map(({ agentType, reason }) => `${agentType}:${reason}`)

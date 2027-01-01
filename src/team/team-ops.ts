@@ -29,6 +29,7 @@ import { workerWorktreeCommitBlock } from './worker-commit-cadence.js';
 import { normalizeTeamManifest, resolveMaxWorkers } from './governance.js';
 import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
+import { atomicWriteJson } from './fs-utils.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
 import { loadCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
 import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
@@ -1028,6 +1029,73 @@ export async function teamTransitionTaskStatus(
     markTaskCompleted: teamMarkTaskCompleted,
     recordOutcome: ({ owner, outcome, durationMs }) => recordTeamTrackRecordOutcome(teamName, cwd, owner, outcome, durationMs),
   });
+}
+
+/** Worker files that name the launch attempt they were written under. */
+const PROVIDER_ATTEMPT_RECORD_FILES = ['provider-session.json', 'provider-failure.json', 'provider-state.json'] as const;
+
+export interface RebindRemoteClaimsResult {
+  /** Ids of the in-progress tasks whose claim moved to the new launch attempt. */
+  tasks: string[];
+  /** Names of the worker's provider records that moved to the new launch attempt. */
+  files: string[];
+}
+
+function isOpenClaimOf(task: TeamTask, workerName: string): boolean {
+  return task.status === 'in_progress' && task.owner === workerName && task.claim?.owner === workerName;
+}
+
+/**
+ * Moves a reattached worker's open claims and provider records to `newAttemptId`. Only the attempts that the worker's
+ * in-progress claims still name are moved, so a record of any other attempt stays as it is. Tokens, leases and versions
+ * are kept. The provider records are rewritten first and the claims second: an interrupted call still finds the old
+ * attempt in the open claims, so running it again finishes the work and a finished call changes nothing.
+ */
+export async function teamRebindRemoteClaims(
+  teamName: string,
+  workerName: string,
+  newAttemptId: string,
+  cwd: string,
+): Promise<RebindRemoteClaimsResult> {
+  if (newAttemptId.trim() === '') throw new Error('invalid_launch_attempt_id');
+  const openTasks = (await teamListTasks(teamName, cwd)).filter((task) => isOpenClaimOf(task, workerName));
+
+  const previousAttemptIds = new Set<string>();
+  for (const task of openTasks) {
+    const attemptId = task.claim?.launch_attempt_id;
+    if (attemptId !== undefined && attemptId !== newAttemptId) previousAttemptIds.add(attemptId);
+  }
+
+  const workerDirPath = absPath(cwd, TeamPaths.workerDir(teamName, workerName));
+  const files: string[] = [];
+  for (const name of PROVIDER_ATTEMPT_RECORD_FILES) {
+    const path = join(workerDirPath, name);
+    const read = await readPersistedJson<unknown>(path);
+    if (read.kind !== 'value' || !isPlainRecord(read.value)) continue;
+    const attemptId = read.value.launch_attempt_id;
+    if (typeof attemptId !== 'string' || !previousAttemptIds.has(attemptId)) continue;
+    atomicWriteJson(path, { ...read.value, launch_attempt_id: newAttemptId });
+    files.push(name);
+  }
+
+  const tasks: string[] = [];
+  for (const task of openTasks) {
+    const lock = await withTaskClaimLock(teamName, task.id, cwd, async () => {
+      const current = await teamReadTask(teamName, task.id, cwd);
+      if (!current || !current.claim || !isOpenClaimOf(current, workerName)) return false;
+      if (current.claim.launch_attempt_id === newAttemptId) return false;
+      const updated: TeamTaskV2 = {
+        ...normalizeTask(current),
+        claim: { ...current.claim, launch_attempt_id: newAttemptId },
+      };
+      await writeAtomic(canonicalTaskFilePath(teamName, task.id, cwd), JSON.stringify(updated, null, 2));
+      return true;
+    });
+    if (!lock.ok) throw new Error(`task_claim_lock_busy:${task.id}`);
+    if (lock.value) tasks.push(task.id);
+  }
+
+  return { tasks, files };
 }
 
 export async function teamReleaseTaskClaim(
