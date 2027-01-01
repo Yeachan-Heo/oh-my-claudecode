@@ -2,13 +2,14 @@
  * Drains the publish queue into the sinks. Each sink runs its own loop over the entries that name it, oldest first. The entry files are
  * rewritten or removed only after every loop has finished, so two loops never edit one file.
  */
-import { rmSync } from 'node:fs';
+import { rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { checkOutwardEntry } from './guard.js';
 import {
   listPublishQueue,
   publishQueueDir,
+  publishExcludedBy,
   readPublishEntry,
   type PublishEntry,
   type PublishSinkName,
@@ -47,7 +48,7 @@ export interface DrainOptions {
   sleep?: (ms: number) => Promise<void>;
   log?: (line: string) => void;
   maxRetries?: number;
-  /** The environment the queue location is read from (see publishQueueDir). */
+  /** The environment of the queue location (see publishQueueDir) and of OMC_MEMORY_PUBLISH_EXCLUDE; process.env by default. */
   env?: NodeJS.ProcessEnv;
 }
 
@@ -68,6 +69,19 @@ export interface DrainReport {
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the exclude list holds back the entries of a project. A folder that is gone cannot be compared with the list, so it is held back too. */
+function heldBack(project: string, env: NodeJS.ProcessEnv): boolean {
+  return publishExcludedBy(project, env) !== undefined || (/[^,\s]/.test(env.OMC_MEMORY_PUBLISH_EXCLUDE ?? '') && !isDirectory(project));
+}
 
 /**
  * Publishes the queued entries with the given sinks. An entry leaves the queue once no sink still names it. Each attempt passes the entry
@@ -113,7 +127,8 @@ export async function drainPublishQueue(project: string, sinks: PublishSink[], o
         Object.assign(entry, patch);
         atomicWriteFileSync(join(dir, name), `${JSON.stringify(entry)}\n`);
       };
-      const outcome = await publishWithRetry(project, sink, entry, maxRetries, sleep, log, progress);
+      const outcome = await publishWithRetry(project, sink, entry, maxRetries, sleep, log, progress, options.env ?? process.env);
+      if (outcome.kind === 'held') continue;
       if (outcome.kind === 'stop') {
         report.stopped[sink.name] = outcome.reason;
         log(`[memory-publish] ${sink.name} stopped: ${outcome.reason}; the remaining entries stay queued`);
@@ -153,8 +168,11 @@ async function publishWithRetry(
   sleep: (ms: number) => Promise<void>,
   log: (line: string) => void,
   progress: PublishProgress,
-): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'hold'; reason: string } | { kind: 'stop'; reason: string }> {
+  env: NodeJS.ProcessEnv,
+): Promise<{ kind: 'done' } | { kind: 'skip' } | { kind: 'held' } | { kind: 'hold'; reason: string } | { kind: 'stop'; reason: string }> {
   for (let attempt = 0; ; attempt++) {
+    // Repositories of one workspace share a queue: an entry of an excluded one stays in it, whichever of them starts the drain.
+    if (heldBack(entry.project, env)) return { kind: 'held' };
     // Asked again on every attempt: a session switched off-record or a store that stops reading while the drain runs holds the sink from
     // its next attempt on, and a source switched off-record skips the entry from then on.
     const check = checkOutwardEntry(project, entry);
