@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { describe, expect, it, vi } from 'vitest';
 
 import { requestOwnerShutdown, retireServiceOwnerGroupUnderLock } from '../runtime-owner-shutdown.js';
 import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
-import { readLinuxProcStat } from '../scale-up-descendants.js';
+import { readLinuxProcStat, SCALE_UP_DESCENDANT_ENV_KEY } from '../scale-up-descendants.js';
 import { createRecoveryOwnerClient } from '../runtime-owner-client.js';
 import { canonicalRecoveryPayloadHash, reserveRecoveryRequest } from '../recovery-request-store.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
@@ -96,6 +98,52 @@ describe('service owner group classification and recovery', () => {
       expect(isProcessIdentityDead(owner)).toBe(retired);
     },
   );
+
+  it.skipIf(process.platform !== 'linux').each([
+    ['retires', 'a failed scale-down', 'active_scale_down', { phase: 'failed' }, 'none', undefined],
+    ['retires', 'a failed scale-down of a live process', 'active_scale_down', { phase: 'failed', live: true }, 'none', undefined],
+    ['retires', 'a scale-down whose process is gone', 'active_scale_down', { phase: 'effects' }, 'none', undefined],
+    ['retires', 'a scale-up whose process is gone', 'active_scale_up', { phase: 'effects' }, 'none', undefined],
+    ['keeps', 'a scale-down that still runs', 'active_scale_down', { phase: 'effects', live: true }, 'none', 'shutdown_request_timeout'],
+    ['keeps', 'a failed scale-down with a child that still runs', 'active_scale_down', { phase: 'failed' }, 'marked', 'shutdown_blocked:active_scale_down:scale-op:scale_down_descendants_alive'],
+    ['keeps', 'a failed scale-up with a child that still runs', 'active_scale_up', { phase: 'failed' }, 'marked', 'shutdown_blocked:active_scale_up:scale-op:scale_up_descendants_alive'],
+  ] as const)('%s a live owner that does not answer a forced shutdown, after %s', async (_result, _name, key, { phase, ...process_ }, child, error) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-silent-owner-'));
+    dirs.push(cwd);
+    seedServiceTeam(cwd);
+    const runtime = await spawnRuntimeOwner(cwd, { OMC_RECOVERY_OWNER_INPUT: JSON.stringify({ instanceId: INSTANCE_ID }) });
+    children.push(runtime);
+    const owner = publishOwnerEpoch(cwd, TEAM, 1, {
+      pid: runtime.pid!,
+      processStartedAt: currentProcessStartIdentity(runtime.pid!)!,
+      serviceOwnerStartedAt: currentStrictProcessStartIdentity(runtime.pid!)!,
+      nonce: 'silent-owner',
+    });
+    writeOwnerIntoConfig(cwd, TEAM, owner);
+    const marker = `silent-owner-${randomUUID()}`;
+    if (child === 'marked') {
+      const hook = spawn(process.execPath, ['-e', "console.log('ready'); setInterval(() => {}, 1000)"], {
+        env: { ...process.env, [SCALE_UP_DESCENDANT_ENV_KEY]: marker }, stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      children.push(hook);
+      await once(hook.stdout!, 'data');
+    }
+    const configPath = absPath(cwd, TeamPaths.config(TEAM));
+    const config = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+    const now = new Date().toISOString();
+    config[key] = {
+      operation_id: 'scale-op', phase, state_revision: config.state_revision, created_at: now, updated_at: now, descendant_marker: marker,
+      ...('live' in process_ ? { pid: process.pid, process_started_at: currentProcessStartIdentity()! } : { pid: 2_147_483_647, process_started_at: 'linux:1' }),
+      ...(key === 'active_scale_down' ? { workers: [] } : {}),
+    };
+    writeFileSync(configPath, JSON.stringify(config));
+
+    const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+    const retirement = retireServiceOwnerGroupUnderLock(binding, owner, false, true);
+    if (error === undefined) await expect(retirement).resolves.toBe(true);
+    else await expect(retirement).rejects.toThrow(error);
+    expect(isProcessIdentityDead(owner)).toBe(error === undefined);
+  });
 
   it.skipIf(process.platform !== 'linux')(
     'treats a different boot id in the strict identity as stopped and sends no signal',

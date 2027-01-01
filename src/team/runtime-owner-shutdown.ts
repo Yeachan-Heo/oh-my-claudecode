@@ -323,17 +323,15 @@ export async function retireServiceOwnerGroupUnderLock(
   // The owner and its group are confirmed gone (or its PID now names another
   // boot/process): stale crash fences do not block cleanup, and no signal is sent.
   if (group.status === 'stopped') return true;
-  const scaleUp = config.active_scale_up;
-  const scaleUpDecision = scaleUp
-    ? decideScaleUpFence(scaleUp, isFenceProcessStopped(scaleUp), force)
-    : { release: false, block: false };
   if (group.leaderAlive) {
     if (config.active_recovery) return 'recovering';
-    if (config.active_scale_down || scaleUpDecision.block) {
-      if (scaleUp && scaleUpDecision.detail) {
-        throw new Error(`shutdown_blocked:active_scale_up:${scaleUp.operation_id}:${scaleUpDecision.detail}`);
-      }
-      throw new Error('shutdown_request_timeout');
+    // The same decisions as in a shutdown that the owner answers: an operation that has stopped does not keep a silent owner.
+    for (const [key, decision] of [
+      ['active_scale_up', decideStoppedScaleUpFence(config, force)],
+      ['active_scale_down', decideStoppedScaleDownFence(config, force)],
+    ] as const) {
+      if (!decision.block) continue;
+      throw new Error(decision.detail ? `shutdown_blocked:${key}:${config[key]?.operation_id ?? 'unknown'}:${decision.detail}` : 'shutdown_request_timeout');
     }
   } else {
     // A dead leader cannot finish its recovery or scale operation; only live
