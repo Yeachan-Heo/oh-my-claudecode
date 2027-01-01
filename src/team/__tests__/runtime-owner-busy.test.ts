@@ -789,7 +789,7 @@ describe('shutdown behind a scale-up fence', () => {
   }
 
   it.each(['reserved', 'effects'] as const)('closes a team whose scale-up in phase %s belongs to a dead owner', async (phase) => {
-    const teamName = `shutdown-scale-up-${phase}-dead-owner`;
+    const teamName = `scale-${phase}-dead`;
     const configPath = await writeTeamWithScaleUp(teamName, { phase, owner: deadOwnerFence() }, true);
 
     await expect(shutdownTeamV2(teamName, cwd, { timeoutMs: 0, force: true }))
@@ -798,7 +798,7 @@ describe('shutdown behind a scale-up fence', () => {
   });
 
   it.each(['effects', 'failed'] as const)('preserves a team whose scale-up in phase %s left a starting worker without a pane, even with force', async (phase) => {
-    const teamName = `shutdown-scale-up-${phase}-unrecorded-pane`;
+    const teamName = `scale-${phase}-pane`;
     const configPath = await writeTeamWithScaleUp(teamName, { phase, owner: deadOwnerFence() }, false,
       { operational_state: 'starting' });
 

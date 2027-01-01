@@ -21,6 +21,8 @@ const WORKER_ID = 'demo-team-w1-0123456789abcdef';
 const GRANT = 'b';
 /** Unique per run: a stop signals every process that carries the launch attempt, so two test files must not share one. */
 const ATTEMPT = `attempt-${randomUUID()}`;
+/** The launch mark the startup trigger ends with: the first 12 characters of the attempt (buildStartupInboxTrigger). */
+const LAUNCH_MARK = `[launch:${ATTEMPT.slice(0, 12)}]`;
 const MESSAGE = '{"team_name":"demo-team","from_worker":"w1","to_worker":"leader-fixed","body":"ACK"}';
 const TMUX_SOCKET = 'omc-remote';
 const GIT_IDENTITY = {
@@ -127,7 +129,7 @@ function paneText(): string {
 
 /** How many times the leader's command was typed into the agent's pane. The command ends with the launch mark of its attempt. */
 function typedCommands(): number {
-  return paneText().split(`[launch:${ATTEMPT}]`).length - 1;
+  return paneText().split(LAUNCH_MARK).length - 1;
 }
 
 /** The exit record of the last agent of the worker, or null while no agent has ended. */

@@ -4,9 +4,11 @@
  * what was started before what. Each test runs with HOME, USERPROFILE and OMC_HOME in a temporary directory.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
+import { teamCommand } from '../../cli/commands/team.js';
 import { userSshHostsPath } from '../../lib/ssh-hosts.js';
 import { runRemoteAttach } from '../remote-attach.js';
 import { readRemoteLink } from '../remote-link.js';
@@ -20,6 +22,7 @@ const ENV_KEYS = [
   'OMC_HOME',
   'PATH',
   'OMC_WORKER_LAUNCH_ATTEMPT_ID',
+  'OMC_TEAM_LEADER_CWD',
   'FAKE_ATTACH_LOG',
   'FAKE_ATTACH_PROBE',
   'FAKE_ATTACH_DRAIN',
@@ -215,6 +218,7 @@ beforeEach(() => {
   process.env.OMC_HOME = base;
   process.env.PATH = `${binDir}${delimiter}${process.env.PATH ?? ''}`;
   delete process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
+  delete process.env.OMC_TEAM_LEADER_CWD;
   delete process.env.FAKE_ATTACH_ALIVE;
   delete process.env.FAKE_ATTACH_DRAIN_ON_SCREEN;
   delete process.env.FAKE_ATTACH_SCREEN_END;
@@ -383,6 +387,44 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       writeFileSync(join(base, 'drain'), '');
       writeFileSync(join(base, 'screen-end'), '');
     }
+  }, TEST_MS);
+});
+
+/** Runs git in `cwd` with a fixed identity, so the test needs no user configuration. */
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', args, {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    },
+    stdio: 'ignore',
+  });
+}
+
+describe.skipIf(SKIP_ON_WINDOWS)('team remote-attach in the worktree of a worker', () => {
+  it('reads the team state of the leader when the panel runs in the worker worktree', async () => {
+    const worktree = join(base, 'worktree');
+    git(base, ['init', '-q']);
+    git(base, ['commit', '-q', '--allow-empty', '-m', 'leader']);
+    git(base, ['worktree', 'add', '-q', worktree]);
+    process.env.OMC_TEAM_LEADER_CWD = base;
+    process.env.FAKE_ATTACH_DRAIN_ON_SCREEN = '1';
+    const previousCwd = process.cwd();
+    const previousExitCode = process.exitCode;
+    process.chdir(worktree);
+    try {
+      await teamCommand(['remote-attach', '--spec', writeSpec()]);
+      expect(process.exitCode).toBe(0);
+    } finally {
+      process.chdir(previousCwd);
+      process.exitCode = previousExitCode;
+    }
+    expect(logLines()).toContain('worker_probe');
+    expect(await readRemoteLink(TEAM, WORKER, base)).not.toBeNull();
   }, TEST_MS);
 });
 

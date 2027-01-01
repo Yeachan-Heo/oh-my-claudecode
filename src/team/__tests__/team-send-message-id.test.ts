@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -24,7 +25,7 @@ const environmentIsolation = await vi.hoisted(async () => {
   return { previous, root };
 });
 
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot } from '../../lib/worktree-paths.js';
 import { readTeamEventsByType } from '../events.js';
 import { listDispatchRequests } from '../dispatch-queue.js';
 import { queueDirectMailboxMessage } from '../mcp-comm.js';
@@ -51,6 +52,14 @@ afterAll(() => {
 
 function teamRoot(cwd: string): string {
   return join(getOmcRoot(cwd), 'state', 'team', teamName);
+}
+
+// Each test gets its own git repository: state of a non-git directory is shared by every test of this file.
+async function createRepo(prefix: string): Promise<string> {
+  const cwd = realpathSync.native(await mkdtemp(join(tmpdir(), prefix)));
+  execFileSync('git', ['init', '-q'], { cwd, stdio: 'pipe' });
+  clearWorktreeCache();
+  return cwd;
 }
 
 async function writeTeamConfig(cwd: string): Promise<void> {
@@ -88,12 +97,13 @@ describe('teamSendMessage with a message id', () => {
   let cwd: string;
 
   beforeEach(async () => {
-    cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-send-message-id-')));
+    cwd = await createRepo('omc-send-message-id-');
     await writeTeamConfig(cwd);
   });
 
   afterEach(async () => {
     await rm(cwd, { recursive: true, force: true });
+    clearWorktreeCache();
   });
 
   it('keeps one message and one event when the same id is sent twice', async () => {
@@ -145,12 +155,13 @@ describe('queueDirectMailboxMessage with a message id', () => {
   let cwd: string;
 
   beforeEach(async () => {
-    cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-send-message-id-queue-')));
+    cwd = await createRepo('omc-send-message-id-queue-');
     await writeTeamConfig(cwd);
   });
 
   afterEach(async () => {
     await rm(cwd, { recursive: true, force: true });
+    clearWorktreeCache();
   });
 
   it('queues and notifies a repeated message id once', async () => {

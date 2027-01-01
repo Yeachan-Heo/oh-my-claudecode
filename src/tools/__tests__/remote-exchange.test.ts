@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import type { SshHost } from '../../lib/ssh-hosts.js';
-import { exchange } from '../remote-tools.js';
+import { exchange } from '../../lib/remote-exchange.js';
 
 // A fake ssh on PATH: it reads the one request line, then prints the body given by the test.
 function writeFakeSsh(dir: string, body: string): void {

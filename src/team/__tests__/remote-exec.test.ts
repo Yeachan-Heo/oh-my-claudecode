@@ -34,8 +34,11 @@ const ID = remoteWorkerId(TEAM, WORKER, 'instance-1');
 const CLI = '/opt/omc/bridge/cli.cjs';
 const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE', 'CODEX_HOME'] as const;
 const FAKE_TIMERS = ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] as const;
-/** A bound for waiting on a child process. It only ends a wait that never completes; no expectation depends on its length. */
-const WAIT_MS = 30_000;
+/**
+ * A bound for one wait on a child process. It only ends a wait that never completes; no expectation depends on its length. It is below the
+ * 30 s test timeout, so one stuck wait names its stage; two waits in a row can together exceed that timeout.
+ */
+const WAIT_MS = 20_000;
 const CORPUS = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames');
 const savedEnv = new Map<string, string | undefined>();
 
@@ -364,6 +367,9 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
     const received = join(root, 'stuck.received');
     const program = agentScript('stuck', stuckAgent(ready, received));
     const running = runRemoteExec(home, optionsFor(program, { contactLimitMs: 2_000, checkMs: 100 }));
+    // The spawn handler sets the contact check and then writes run.json. The agent can set its traps before that handler runs,
+    // and a clock moved that early would never reach the check.
+    await waitFor(() => runRecord() !== null, 'the run record');
     await waitFor(() => existsSync(ready), 'the agent to set its traps');
 
     // The leader is gone after 2 s of fake time. The stop sends SIGTERM once the listing has run; the SIGKILL timer is moved after that.

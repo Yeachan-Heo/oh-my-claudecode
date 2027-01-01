@@ -21,6 +21,8 @@ export interface InstructionRule {
 // `TOKEN` at its end stays readable for redactTokens. Without the dots the first part is consumed all the same, so no text is searched again
 // from the middle and the time stays linear.
 const GITHUB_JWT = /(?<![A-Za-z0-9])ghs_(?:\d+_)?eyJ(?:[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*[A-Za-z0-9-]|[A-Za-z0-9_-]*[A-Za-z0-9-])/g;
+// The same token after maskKeys: a part of it that looks like another key, or its start, can be masked already.
+const MASKED_GITHUB_JWT = new RegExp(`(?:${GITHUB_JWT.source}|ghs_\\*{4})(?:_*(?:\\[REDACTED\\]|\\*{4})(?:[A-Za-z0-9_-]*[A-Za-z0-9-])?)*`, 'g');
 // The GitHub and Slack rules of redactTokens stop inside some tokens: the part of a token that they leave after their mask. A `_` at its
 // end can be Markdown emphasis and stays.
 const UNMASKED_TAIL = /(gh[pos]_|github_pat_|xox[bpae]-|xapp-)\*{4}[A-Za-z0-9_-]*[A-Za-z0-9-]/g;
@@ -34,8 +36,13 @@ const maskKeys = (text: string, keyShapes?: boolean): string => {
 };
 
 // The `_` of Markdown emphasis and the end of a sentence hide the edge of a key from the patterns. An `_` can also be a part of the key, so
-// the opening edges are read in two ways: at the start of a word, and after any other character than a letter, a digit or `_`.
-const OPENING_EDGES = [/(?<![A-Za-z0-9_.-])[_.-]*_(?=[A-Za-z0-9])/g, /(?<![A-Za-z0-9_])_+(?=[A-Za-z0-9])/g];
+// the opening edges are read in three ways: at the start of a word, after any other character than a letter, a digit or `_`, and only before
+// a `Bearer` or `Bot`, whose value can have an `_` of its own at its start (`_Bearer _<value>_`) that must not be set apart from it.
+const OPENING_EDGES = [
+  /(?<![A-Za-z0-9_.-])[_.-]*_(?=[A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9_])_+(?=[A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9_])_+(?=(?:Bearer|Bot)\s)/gi,
+];
 const CLOSING_EDGE = /(?<=[A-Za-z0-9-])(?=[_.]+(?![A-Za-z0-9_.-]))/g;
 
 const RULE_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -59,7 +66,9 @@ export function maskRuleSecrets(text: string): string {
     masked = maskKeys(masked.replace(opening, '$&\0').replace(CLOSING_EDGE, '\0'), false);
     masked = maskKeys(masked.replace(opening, '$&\0'), false);
   }
-  return masked;
+  // No reading finds the token behind a name (`prefix_ghs_eyJ...`), or its rest behind the mask of another key. This comes last, so that a
+  // longer secret around the token is masked as a whole.
+  return masked.replace(MASKED_GITHUB_JWT, 'ghs_****');
 }
 
 /**

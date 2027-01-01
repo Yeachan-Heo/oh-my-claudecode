@@ -1155,7 +1155,12 @@ export function startAdapterInbound(
     // A relay-only daemon runs the relay inbound and no other adapter.
     if (config.relayOnly && adapter.id !== "relay") continue;
     const onMessage: InboundHandler = adapter.durableInbound
-      ? (message) => trackInbound(() => store(bindMessageToAdapter(message, adapter.id)))
+      ? (message) => {
+          // The store writes the row before it returns. A failed write throws to the adapter's caller, so the webhook
+          // answers with an error and the platform retries. Wrapping it in trackInbound would turn the throw into a rejection
+          // nobody awaits.
+          store(bindMessageToAdapter(message, adapter.id));
+        }
       : (message) =>
           // The adapter gets the disposition back: it keeps a waiting entry only for a message a route accepted.
           trackInbound(() => handle(bindMessageToAdapter(message, adapter.id), config, state, rateLimiter)).catch((error) => {
