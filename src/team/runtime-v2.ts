@@ -466,6 +466,7 @@ import {
   finalizeRemoteWorker,
   isRemoteLaunch,
   readRemoteSpec,
+  remotePanelConfigEnv,
   remoteSpecPath,
   writeRemoteSpec,
 } from "./remote-launch.js";
@@ -3409,6 +3410,7 @@ async function spawnV2Worker(
       ? { OMC_TEAM_WORKER_TRANSPORT: "acp" }
       : {}),
     ...containerForwardedEnv(process.env),
+    ...(isRemote ? remotePanelConfigEnv(process.env) : {}),
   };
   Object.assign(
     envVars,
@@ -4941,6 +4943,7 @@ export async function buildRecoveryPaneContext(
       ? { OMC_TEAM_WORKTREE_PATH: worker.worktree_path }
       : {}),
     ...containerForwardedEnv(env),
+    ...(worker.remote !== undefined ? remotePanelConfigEnv(env) : {}),
   };
   Object.assign(
     providerEnv,

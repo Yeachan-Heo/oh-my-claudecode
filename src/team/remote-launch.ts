@@ -24,6 +24,21 @@ export function remoteSpecPath(leaderCwd: string, teamName: string, workerName: 
   return join(absPath(leaderCwd, TeamPaths.workerDir(teamName, workerName)), 'remote.json');
 }
 
+const PANEL_CONFIG_ENV_KEYS = ['OMC_HOME', 'XDG_CONFIG_HOME'] as const;
+
+/**
+ * The leader's variables that choose the OMC config root. The panel of a remote worker starts under a clean environment, so without them
+ * it reads ssh-hosts.json from the default directory. A variable that is unset or empty is not passed.
+ */
+export function remotePanelConfigEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const passed: Record<string, string> = {};
+  for (const key of PANEL_CONFIG_ENV_KEYS) {
+    const value = env[key];
+    if (value !== undefined && value !== '') passed[key] = value;
+  }
+  return passed;
+}
+
 /**
  * The descriptor of the panel of a remote worker: node runs the OMC CLI beside the runtime CLI with `team remote-attach --spec <specPath>`.
  * The runtime CLI builds it too, when it recovers a worker, so the CLI is not taken from the process that builds the descriptor.
