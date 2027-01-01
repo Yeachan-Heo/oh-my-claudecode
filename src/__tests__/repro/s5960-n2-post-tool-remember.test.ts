@@ -113,8 +113,9 @@ async function repoWithPriority(name: string): Promise<{ dir: string; notepad: N
   return { dir, notepad };
 }
 
+// Counts the lines equal to the needle: a needle can be a part of another note's line, so a substring count overcounts.
 function occurrences(text: string, needle: string): number {
-  return text.split(needle).length - 1;
+  return text.split(/\r?\n/).filter((line) => line === needle).length;
 }
 
 describe('[D00875] remember tags of a subagent report', () => {
