@@ -1,5 +1,5 @@
 // Whether a worker still has lines of a dropped leader commit that it copied to another place, judged from its history.
-import { editedMovesOf, followedLinesIn, followLines, hasCall, isStillLine, KEYWORDS, linesSince, topicsOf } from './line-history.js';
+import { editedMovesOf, followedLinesIn, followLines, hasCall, hasName, isEntry, isStillLine, KEYWORDS, linesSince, topicsOf } from './line-history.js';
 import {
   addedByFile, addedLines, changedPaths, entryAt, git, GITLINK_MODE, hasLine, hunksOf, isTelling, pathOfHeader, renamesSince, SYMLINK_MODE,
 } from './undone-change.js';
@@ -13,7 +13,7 @@ const BLOCK_EDGE = /^(?:(?:done|fi|esac|then|begin|end|endif|pass|EOF);?|<\/?[a-
 /** Whether a line says where it came from: it does not import something and has more than keywords or the edge of a block. */
 const canTell = (line: string): boolean => !IMPORT_LINE.test(line) && (isTelling(line)
   ? (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word))
-  : (topicsOf(line).size > 0 || hasCall(line)) && !BLOCK_EDGE.test(line));
+  : (topicsOf(line).size > 0 || hasCall(line) || (isEntry(line) && hasName(line))) && !BLOCK_EDGE.test(line));
 
 /** The targets of all symlinks in a commit. The search for lines leaves links out. */
 const linkTargets = (repoRoot: string, sha: string): Set<string> => {

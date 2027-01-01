@@ -232,6 +232,7 @@ describe('dropped leader lines that the worker changed in several steps', () => 
 
   it.each([
     ['a list entry', '- fast', '- slow'],
+    ['a one-letter YAML list entry', '- x', '- y'],
     ['a text in a list', '"fast",', '"slow",'],
     ['a call', 'run();', 'go();'],
     ['a call with a one-letter name', 'f();', 'enableSlow();'],

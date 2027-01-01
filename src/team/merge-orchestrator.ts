@@ -90,7 +90,7 @@ import {
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
 import { copiesLinesOf, keepsEditedLinesOf } from './copied-lines.js';
 import {
-  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsEmptyFileOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
+  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsLinesOf, keepsOpaqueFileOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
 } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -944,6 +944,18 @@ export async function startMergeOrchestrator(
     return true;
   }
 
+  /** Drops the hold and its carrying history once the worker's work is integrated. */
+  function releaseHeldProvenance(entry: WorkerEntry): void {
+    if (heldWorkers.delete(sanitizeName(entry.workerName))) {
+      unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
+    }
+    const hadCommits = carriedByBranch.get(entry.workerBranch);
+    if (hadCommits) {
+      carriedByBranch.delete(entry.workerBranch);
+      unpinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, Array.from(hadCommits));
+    }
+  }
+
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown',
@@ -962,14 +974,9 @@ export async function startMergeOrchestrator(
     if (status !== 'withdrawn') {
       entry.withdrawnReported = false;
       entry.withdrawnBaseSha = undefined;
-      if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
-        unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
-      }
-      const hadCommits = carriedByBranch.get(entry.workerBranch);
-      if (status !== 'unknown' && hadCommits) {
-        carriedByBranch.delete(entry.workerBranch);
-        unpinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, Array.from(hadCommits));
-      }
+      // Keep the hold and its carrying history until the worker is integrated: an eligible worker can still conflict, and the
+      // leader can drop the restored change again after its reflog expires.
+      if (status === 'integrated' || status === 'inherited') releaseHeldProvenance(entry);
       if (status === 'unknown') {
         // The leader may be merging the tip it was told about while the worker commits more, so keep that tip
         // unless the worker rewrote its branch.
@@ -1333,12 +1340,12 @@ export async function startMergeOrchestrator(
     return Array.from(new Set(tips)).some((tip) => OBJECT_SHA.test(tip) && isAncestor(sha, tip));
   }
 
-  /** Whether the worker still adds an edited line or an empty file of a dropped commit that it had when it was held, although it rewrote its branch since. */
+  /** Whether the worker still adds an edited line or an opaque file of a dropped commit that it had when it was held, although it rewrote its branch since. */
   function keepsEditedWorkOfHeldTip(sha: string, bases: string[], workerBranch: string, { workerSha, leaderSha }: WorkerTips): boolean {
     const saved = loadCarryingTip(config.repoRoot, config.teamName, workerBranch);
     if (saved === undefined || !isAncestor(sha, saved) || isAncestor(sha, workerSha)) return false;
     const tip = carryingTipAt(config.repoRoot, saved, workerSha);
-    return keepsEmptyFileOf(config.repoRoot, sha, leaderSha, tip) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
+    return keepsOpaqueFileOf(config.repoRoot, sha, leaderSha, tip) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
   }
 
   /**
@@ -1974,6 +1981,7 @@ export async function startMergeOrchestrator(
         entry.baseSha = undefined;
         const mergedLeaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
         if (!isAncestor(workerSha, mergedLeaderSha)) return 'worker-base-unknown';
+        releaseHeldProvenance(entry);
         entry.baseSha = workerSha;
         entry.lastCheckedLeaderSha = mergedLeaderSha;
         entry.consecutiveFailures = 0;

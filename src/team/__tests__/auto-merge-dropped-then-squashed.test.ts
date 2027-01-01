@@ -71,6 +71,25 @@ describe('a held worker that squashed its commits with an edited line of the lea
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  it('keeps holding a squashed worker after the leader restores the dropped line, the merge conflicts, and the leader drops it again', async () => {
+    const { cwd, handle } = await startSquashed();
+    const leaderWithoutLine = fixture.getBranchSha(config.leaderBranch);
+    commit(config.repoRoot, 'x.ts', `${restoredText()}enableFast();\n`);
+    await poll(handle);
+    expect(leaderFiles()).not.toContain('newer.txt');
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).not.toContain('enableSlow');
+
+    git(config.repoRoot, 'reset', '--hard', leaderWithoutLine);
+    git(config.repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    commit(cwd, 'another.txt', 'another work\n');
+    await poll(handle);
+
+    expect(leaderFiles()).not.toContain('newer.txt');
+    expect(leaderFiles()).not.toContain('another.txt');
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).not.toContain('enableSlow');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
+  });
+
   it.each([
     ['holds it for a line of a second dropped history after it took out the first one and squashed again', true],
     ['merges it once it took out the lines of both', false],

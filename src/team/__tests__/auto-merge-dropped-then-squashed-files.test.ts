@@ -33,6 +33,7 @@ describe('a held worker that squashed its commits with a file of the leader', ()
     ['a file that it renamed and emptied', { dropped: LINES, name: 'z.ts', kept: '' }],
     ['an empty file that it filled', { dropped: '', kept: 'own text\n' }],
     ['an empty file that it renamed and filled', { dropped: '', name: 'z.ts', kept: 'own text\n' }],
+    ['a nonempty binary file that it changed', { dropped: '\0\u0001\u0002\u0003', kept: '\0\u0001\u0002\u0004' }],
     ['a link that it renamed and changed', { dropped: { link: 'one.txt' }, name: 'z.ts', kept: { link: 'two.txt' } }],
     ['a link that it changed', { dropped: { link: 'one.txt' }, kept: { link: 'two.txt' } }],
   ];

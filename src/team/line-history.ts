@@ -59,7 +59,7 @@ const VALUES = [
 ];
 
 /** A YAML or Markdown list entry, or a value alone in its line as in a JSON array: a text, a number, a bare word, an array or an object. */
-const isEntry = (line: string): boolean => (
+export const isEntry = (line: string): boolean => (
   /^(?:[-*+]|\d+[.)])\s+\S/.test(line)
   || VALUES.some((value) => {
     const found = value.exec(line)?.[0];
@@ -136,7 +136,7 @@ export const hasCall = (line: string): boolean => {
 };
 
 /** Whether a line has a name, also one of a single letter, or calls something. Signs, numbers and keywords alone are in many places by chance. */
-const hasName = (line: string): boolean => (
+export const hasName = (line: string): boolean => (
   (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word)) || hasCall(line)
 );
 
