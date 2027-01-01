@@ -103,6 +103,10 @@ them is caught too. The commands you supply are your own code: they run with you
 clean up. It is read-only and never deletes anything: no `git worktree remove`, no `git worktree prune`, no branch
 deletion, no file removal. It runs only read commands of git (the status check uses `--no-optional-locks`).
 
+The report does not look at files that git ignores. A worktree listed as safe can still hold an ignored `.env` or a local
+database, and `git worktree remove` deletes it without a question. Before you remove a worktree, list such files with
+`git -C <worktree> status --short --ignored --untracked-files=all`.
+
 ```
 node tools/maintenance/worktree_report.mjs [--repo <path>]... [--repos-file <file>] [--main-branch <name>] [--min-age-days <n>] [--exclude <prefix>]... [--git-timeout <seconds>] [--json]
 ```
