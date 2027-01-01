@@ -11,7 +11,7 @@ import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { claimDrain, releaseDrain } from '../../features/memory-publish/drainer.js';
 import { outwardEntry, publishOffRecord } from '../../features/memory-publish/guard.js';
 import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage, type ObsidianPublishResult } from '../../features/memory-publish/obsidian.js';
-import { projectSegment } from '../../features/memory-publish/queue.js';
+import { missingExcludedPaths, projectSegment } from '../../features/memory-publish/queue.js';
 import { runMemoryPublishDrain } from '../../features/memory-publish/run.js';
 import { commandMemoryRoot } from './memory.js';
 
@@ -117,6 +117,9 @@ export interface MemoryPublishDrainOptions {
  * runs for: --project when it is given, else the process directory.
  */
 export async function memoryPublishDrainCommand(options: MemoryPublishDrainOptions): Promise<number> {
+  // A typing error in an excluded path leaves the project it means published.
+  const missing = missingExcludedPaths();
+  if (missing.length > 0) console.error(`warning: OMC_MEMORY_PUBLISH_EXCLUDE names paths that do not exist: ${missing.join(', ')}`);
   const project = publishRootOf(options.project);
   if (project === null) return 1;
   if (!claimDrain(project)) {

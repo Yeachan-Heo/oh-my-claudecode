@@ -628,6 +628,15 @@ const SECRET_PATTERNS = [
   // shapes first, and they take the header only: `ghs_[REDACTED].<payload>.<signature>` is such a token too.
   /ghs_(?:\[REDACTED\]|(?:\d+_)?eyJ[A-Za-z0-9_-]{10,500})(?:\.(?:(?!ghs_(?:\[REDACTED\]|(?:\d+_)?eyJ))[A-Za-z0-9_-]){10,}){2}/g,
   /gh[pousr]_[A-Za-z0-9]{36,}(?:_[A-Za-z0-9]{36,})*/g,
+  // The minimums are those of usual keys, so a placeholder such as `glpat-xxxxxxxxxx` is no hit. GitLab and Google state no length. Slack states
+  // that the secret of a user token from before August 2016 can have 6 or 10 characters, so the shortest of those pass. A newer GitLab token has
+  // parts after dots.
+  /glpat-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*/g,
+  /xox[abceprs]-[A-Za-z0-9_-]{20,}/g,
+  // A lower-case path such as `tests/xoxd-test/fixtures/event.json` is no hit: the first 20 characters of a cookie hold a capital, a digit or a `%`.
+  /xoxd-(?=\S{0,19}[A-Z0-9%])(?:[A-Za-z0-9%+/=_-]|\\+(?:\/|u00(?:2[bBfF]|3[dD]))){20,}/g, // `xoxd-` is a cookie, often percent-encoded; JSON can write its `/` as `\/` or `\u002f`, and JSON in JSON doubles the backslash
+  /xapp-\d-[A-Za-z0-9-]{20,}/g,
+  /AIza[A-Za-z0-9_-]{35,}/g,
   /-----BEGIN [A-Za-z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Za-z ]*PRIVATE KEY-----/g, // PEM keys
   /sk-[A-Za-z0-9_\-]{20,}/g, // keys of the form sk-...
   /AKIA[0-9A-Z]{16}/g, // AWS access key id
