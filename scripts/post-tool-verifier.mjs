@@ -2603,6 +2603,8 @@ async function main() {
           command: commandAsWritten(toolInput?.command),
           filePath: toolInput?.file_path ?? toolInput?.notebook_path,
           input: toolInput?.input,
+          // The text of a shell response, not its JSON form: a passing omc check is the last line of its stdout, which JSON escapes.
+          output: tddResponseText(rawResponse, clippedToolOutput),
           // A Bash or PowerShell check fails by its exit code, as the TDD guard above reads it; an edit fails by its structured result.
           failed: toolName === 'Bash' || toolName === 'PowerShell'
             ? isNonZeroExitWithOutput(clippedToolOutput) || CLAUDE_FAILED_EXIT_LINE.test(clippedToolOutput)

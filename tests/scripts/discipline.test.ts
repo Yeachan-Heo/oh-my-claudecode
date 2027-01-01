@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DISCIPLINE_UNWRITTEN_MESSAGE, evaluateEndGates, requireFinalize, settleEndGate } from '../../scripts/lib/end-gates.mjs';
-import { DISCIPLINE_DIRECTIVE, disciplineOn, isVerifyCommand, recordDisciplineEvent } from '../../scripts/lib/discipline.mjs';
+import { DISCIPLINE_DIRECTIVE, disciplineOn, isVerifyCommand, recordDisciplineEvent, recordDisciplinePass } from '../../scripts/lib/discipline.mjs';
 
 const REPO = join(fileURLToPath(import.meta.url), '..', '..', '..');
 const RUN_CJS = join('scripts', 'run.cjs');
@@ -63,11 +63,11 @@ const POST_EDIT = (env: Record<string, string>) => runHook('post-tool-verifier.m
   tool_response: { success: true },
 }, env);
 
-const POST_BASH = (command: string, env: Record<string, string>) => runHook('post-tool-verifier.mjs', {
+const POST_BASH = (command: string, env: Record<string, string>, stdout = 'ok') => runHook('post-tool-verifier.mjs', {
   hook_event_name: 'PostToolUse',
   tool_name: 'Bash',
   tool_input: { command },
-  tool_response: { stdout: 'ok', stderr: '' },
+  tool_response: { stdout, stderr: '' },
 }, env);
 
 /** The Stop gate for one assistant message, in process. The omc root is the one the hooks wrote into. */
@@ -221,6 +221,96 @@ describe('edits that count', () => {
   });
 });
 
+describe('omc checks and hook checks that count', () => {
+  /** The counts of a state file: a field is set once its event has counted. */
+  const counts = (path: string): Record<string, number> => (existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {});
+
+  /** Records an edit of code, then one shell call; tells whether that call counted as a passing check after the edit. */
+  function countsAfterEdit(command: string, output: string, extra: Record<string, unknown> = {}): boolean {
+    const path = join(mkdtempSync(join(dir, 'count-')), 'discipline.json');
+    recordDisciplineEvent(path, { toolName: 'Edit', filePath: join(ws, 'src', 'a.ts') });
+    recordDisciplineEvent(path, { toolName: 'Bash', command, output, ...extra });
+    return counts(path).lastVerifySeq !== undefined;
+  }
+
+  it.each([
+    ['omc check', 'omc check: 1 changed file since main (abc1234)\n  tests  passed  1.2 s  npx vitest run\nomc check: passed.'],
+    ['omc check', 'omc check: passed. Only checks related to the change ran; the full suite stays in CI.'],
+    ['omc check --full --json', JSON.stringify({ status: 'passed', exitCode: 0, checks: [] })],
+    ['omc check --json', JSON.stringify({ status: 'passed', exitCode: 0, checks: [] }, null, 2)],
+    ['omc check --json', `warning: could not read the cache, using defaults\n${JSON.stringify({ status: 'passed', exitCode: 0, checks: [] }, null, 2)}`],
+    ['omc finalize run', 'test: passed\nlint: passed'],
+    ['omc finalize run', 'test: passed in CI run 42, CI job test, vouched for by bundle ci.json'],
+    ['omc ralph verify', 'ralph verify: all 2 gate command(s) exited 0'],
+  ])('counts the passing run %j with output %j', (command, output) => {
+    expect(countsAfterEdit(command, output)).toBe(true);
+  });
+
+  it.each([
+    ['omc check --help', 'Usage: omc check [options]\n\nRun the lint, type and test checks of the change since its base'],
+    ['omc check', 'No changes since main: nothing was checked.'],
+    ['omc check', 'omc check: 1 changed file since main (abc1234)\nNothing was checked: only documents changed (README.md). Use --full to run every check.'],
+    ['omc check', 'omc check: 2 changed files since main (abc1234)\n  tests  failed   1.0 s  npx vitest run\nomc check: failed.'],
+    ['omc check', 'omc check: unknown.'],
+    ['omc check --json', JSON.stringify({ status: 'failed', exitCode: 1, checks: [] })],
+    ['omc check --json', JSON.stringify({ status: 'passed', exitCode: 1, checks: [] }, null, 2)],
+    ['omc check --json', `${JSON.stringify({ status: 'passed', exitCode: 0, checks: [] })}\n${JSON.stringify({ status: 'failed', exitCode: 1, checks: [] }, null, 2)}`],
+    ['omc check --json', `omc check: passed.\n${JSON.stringify({ status: 'failed', exitCode: 1, checks: [] }, null, 2)}`],
+    ['omc check --json', `${JSON.stringify({ status: 'passed', exitCode: 0, checks: [] }, null, 2)}\nomc check: failed.`],
+    ['omc check', `warning: stale cache\n${JSON.stringify({ status: 'passed', exitCode: 0, checks: [] }, null, 2)}`],
+    ['omc check', ''],
+    ['omc check | tail -1', 'omc check: passed.'],
+    ['omc finalize run', 'omc finalize run: no finalize commands configured; run `omc finalize init` first.'],
+    ['omc finalize run', 'test: passed\nlint: failed (exit 1)'],
+    ['omc finalize run', 'test: timeout'],
+    ['omc finalize check', 'verdict: COMPLETE'],
+    ['omc finalize run --help', 'Usage: omc finalize run [options]'],
+    ['omc ralph verify', 'ralph verify: clean vs baseline'],
+    ['omc ralph verify', 'ralph verify: no feedback commands: declare feedbackCommands in the PRD or add package.json build/lint/test scripts'],
+    ['omc ralph verify --write-baseline', 'ralph verify: baseline recorded at /tmp/baseline.json'],
+    ['omc ralph verify --help', 'Usage: omc ralph verify [options]'],
+  ])('does not count %j with output %j', (command, output) => {
+    expect(countsAfterEdit(command, output)).toBe(false);
+  });
+
+  it('does not count a passing omc check that the hook marked as failed or as run in the background', () => {
+    const output = 'omc check: passed.';
+    expect(countsAfterEdit('omc check', output, { failed: true })).toBe(false);
+    expect(countsAfterEdit('omc check', output, { background: true })).toBe(false);
+  });
+
+  it('a passing check run by a hook counts after the last edit', () => {
+    const path = join(mkdtempSync(join(dir, 'count-')), 'discipline.json');
+    recordDisciplineEvent(path, { toolName: 'Edit', filePath: join(ws, 'src', 'a.ts') });
+    recordDisciplinePass(path);
+    const state = counts(path);
+    expect(state.lastVerifySeq).toBeGreaterThan(state.lastEditSeq);
+  });
+
+  it('releases the discipline gate once a passing omc check follows the last edit', () => {
+    const omcRoot = join(dir, 'omc');
+    const path = join(omcRoot, 'state', 'sessions', SID, 'discipline.json');
+    mkdirSync(join(omcRoot, 'state', 'sessions', SID), { recursive: true });
+    recordDisciplineEvent(path, { toolName: 'Edit', filePath: join(ws, 'src', 'a.ts') });
+    recordDisciplineEvent(path, { toolName: 'Bash', command: 'omc check', output: 'omc check: passed.' });
+    const saved = process.env.OMC_DISCIPLINE;
+    process.env.OMC_DISCIPLINE = '1';
+    try {
+      expect(evaluateEndGates({
+        directory: ws,
+        omcRoot,
+        sessionId: SID,
+        data: { last_assistant_message: 'Done.' },
+        reentry: false,
+        ultragoalActive: false,
+      })).toBeNull();
+    } finally {
+      if (saved === undefined) delete process.env.OMC_DISCIPLINE;
+      else process.env.OMC_DISCIPLINE = saved;
+    }
+  });
+});
+
 describe('the discipline gate in the end gates', () => {
   it('blocks a completion claim, a re-entrant Stop and a message that asks a question, until MAX_BLOCKS_PER_EDIT blocks', () => {
     const omcRoot = join(dir, 'omc');
@@ -322,6 +412,15 @@ describe('Stop gate after PostToolUse counters', () => {
     POST_EDIT(ON);
     POST_BASH('npx vitest run | tail -5', ON);
     expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+  });
+
+  it('a passing omc check run through the hook releases the gate, and a failed one does not', () => {
+    process.env.OMC_DISCIPLINE = '1';
+    POST_EDIT(ON);
+    POST_BASH('omc check', ON, 'omc check: 2 changed files since main (abc1234)\n  tests  failed   1.0 s  npx vitest run\nomc check: failed.\n');
+    expect(stop('Fixed the bug.')).toMatchObject({ decision: 'block' });
+    POST_BASH('omc check', ON, 'omc check: 1 changed file since main (abc1234)\n  tests  passed  1.2 s  npx vitest run\nomc check: passed.\n');
+    expect(stop('Fixed the bug.')).toBeNull();
   });
 
   it('records the counters only while the switch is on', () => {
