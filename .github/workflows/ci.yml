@@ -46,6 +46,7 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         # eslint src peaks near 4 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
         env:
           NODE_OPTIONS: --max-old-space-size=8192
@@ -79,39 +80,45 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
+        id: install
         run: npm ci
 
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
 
+      # These steps also run when the tsc step fails on a type error (it still emits), so one run shows type and test errors together.
       # The agent tests start bridge/cli.cjs, which the tsc step does not build.
       - name: Build the CLI bundle for agent tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node scripts/build-cli.mjs
 
       # The remote team tests start bridge/runtime-cli.cjs, which neither the tsc step nor the CLI bundle builds.
       - name: Build the runtime CLI bundle for remote team tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node scripts/build-runtime-cli.mjs
 
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         timeout-minutes: 5
         run: |
           command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
           tmux -V
 
       - name: Run functional tests (shard ${{ matrix.shard }}/3)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm test -- --run --shard=${{ matrix.shard }}/3
 
       # Runs once, in shard 1, so the tmux smoke test is not run by every shard.
       - name: Run omc team wait tmux smoke test
-        if: matrix.shard == 1
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.shard == 1 }}
         env:
           OMC_TEAM_TMUX_SMOKE: '1'
         run: npx vitest run src/team/__tests__/team-tmux-smoke.test.ts -t "wakes omc team wait"
 
       # Runs once, in shard 1: the benchmark is serialized and must not share the runner pool with another shard.
       - name: Run subagent-lock performance test
-        if: matrix.shard == 1
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.shard == 1 }}
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
   # The release job runs the full suite unsharded on Node 24, while test-shard runs it in three shards on Node 20. Run the
