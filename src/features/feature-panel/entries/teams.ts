@@ -473,14 +473,19 @@ const features: FeatureEntry[] = [
     id: 'team-mail-reminders',
     group: 'teams',
     title: 'Remind Claude of team mail',
-    summary: 'At session start, show team work that waits: unread worker reports and finished results.',
+    summary: 'At session start, show team work that waits, and hold one Stop per open worker question.',
     switch: { kind: 'env', env: 'OMC_TEAM_MAIL_REMINDERS', on: '1', off: '0' },
     whenUnset: { state: 'on' },
     effects: [
       {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A stop is held once for each worker question the leader has not answered.',
+      },
+      {
         kind: 'writes-files',
         when: 'on',
-        text: 'Remembers which finished results it has shown.',
+        text: 'Remembers which finished results it has shown, and the questions already shown.',
       },
     ],
     surface: 'session',

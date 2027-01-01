@@ -1,5 +1,5 @@
-// Background-job gate (OMC_BG_JOBS_GATE=1): the SubagentStop criterion for jobs the agent owns, the main Stop that
-// trusts the host's background_tasks and session_crons, and the stalled-waiter list in the team loop.
+// Background-job gate (OMC_BG_JOBS_GATE=1): the SubagentStop criterion for jobs the agent owns and the main Stop that
+// trusts the host's background_tasks and session_crons.
 // Stop scenarios run scripts/persistent-mode.mjs as a child process, as Claude Code does.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -21,7 +21,6 @@ import type { OwnedTask } from "../hooks/subagent-tracker/owned-jobs.js";
 const SESSION = "sess-bg-jobs-gate";
 const REPORT = "Executor report: the change is in place and the focused tests pass.";
 const EXECUTOR = "oh-my-claudecode:executor";
-const TEAM_REASON = "[TEAM - Phase: team-exec] Team mode active. Continue working. When all team tasks complete, run /oh-my-claudecode:cancel to cleanly exit. If cancel fails, retry with /oh-my-claudecode:cancel --force.";
 const HOOK = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "scripts", "persistent-mode.mjs");
 
 let testDir: string;
@@ -519,53 +518,3 @@ describe("main Stop: another background job leaves the live modes' heartbeat as 
   });
 });
 
-describe("team loop: stalled waiters (OMC_BG_JOBS_GATE=1)", () => {
-  let f: StopFixture;
-
-  beforeEach(() => {
-    f = makeStopFixture();
-    activeTeam(f);
-    const teamDir = join(f.project, ".omc", "state", "team", "alpha");
-    mkdirSync(join(teamDir, "mailbox"), { recursive: true });
-    writeFileSync(
-      join(teamDir, "manifest.json"),
-      JSON.stringify({ name: "alpha", leader: { session_id: SESSION, worker_id: "leader-fixed", role: "leader" } }),
-    );
-    const fourMinutesAgo = new Date(Date.now() - 4 * 60 * 1000).toISOString();
-    writeFileSync(
-      join(teamDir, "mailbox", "leader-fixed.json"),
-      JSON.stringify({
-        worker: "leader-fixed",
-        messages: [
-          {
-            message_id: "m1",
-            from_worker: "worker-2",
-            to_worker: "leader-fixed",
-            body: "Please confirm the schema before I start the migration.",
-            created_at: fourMinutesAgo,
-          },
-        ],
-      }),
-    );
-  });
-
-  afterEach(() => {
-    rmSync(join(f.project, ".."), { recursive: true, force: true });
-  });
-
-  it("names an undelivered sender to the leader with the age of the request", () => {
-    const output = runStop(f, { background_tasks: [], session_crons: [] }, { OMC_BG_JOBS_GATE: "1" });
-
-    expect(output.decision).toBe("block");
-    expect(String(output.reason)).toContain("worker-2");
-    expect(String(output.reason)).toContain("4 min");
-    expect(String(output.reason)).toContain("Please confirm the schema");
-  });
-
-  it("keeps the team reason unchanged when the switch is off", () => {
-    const output = runStop(f, {}, {});
-
-    expect(output.decision).toBe("block");
-    expect(output.reason).toBe(TEAM_REASON);
-  });
-});

@@ -87,7 +87,7 @@ export const guide: GuideFile = {
     'bg-jobs-gate': {
       does: 'An agent does not report success while the tests it started are still running. OMC notes the background commands and agents that each agent starts. If one still runs when the agent stops, the agent is told to read its output or end it.',
       when: 'An agent starts a ten-minute build in the background and reports "build started" as its result.',
-      after: 'It holds agents only together with Send agents back for a missing report, and at most three times. The main session works the other way: while Claude Code lists any background work, OMC modes such as ralph let Claude stop and wait. In a team, Claude is told which teammates wait for it. Needs OMC as a plugin.',
+      after: 'It holds agents only together with Send agents back for a missing report, and at most three times. The main session works the other way: while Claude Code lists any background work, OMC modes such as ralph let Claude stop and wait. Needs OMC as a plugin.',
       with: [
         { feature: 'subagent-stop-gate', why: 'Required for holding agents; without it only the main session is affected.' },
       ],
@@ -196,10 +196,10 @@ export const guide: GuideFile = {
       ],
     },
     'team-mail-reminders': {
-      does: 'When Claude starts after a stop, a /clear or a /resume, it sees one line that names the teams with work waiting for it: worker reports nobody has read, open questions, and finished tasks with results. The line also names the commands that read them.',
+      does: 'When Claude starts after a stop, a /clear or a /resume, it sees one line that names the teams with work waiting: unread reports, open questions and finished results. It names the commands that read them. A worker question the leader has not answered holds Claude\'s Stop once.',
       when: 'A session stopped in the middle of a team run, and the new session would otherwise assign the same work again.',
       example: 'After a crash, the next session starts with a line that names team alpha, where a worker left a report that nobody read.',
-      after: 'Unread reports and open questions stay in the line until their lead marks them handled. A finished result is named once, and comes back only when a newer one finishes. Teams that cannot be read are left out without an error. Set OMC_TEAM_MAIL_REMINDERS=0 to turn the line off.',
+      after: 'Unread reports and questions stay listed until their lead marks them handled. A finished result is named once, until a newer one finishes. Unreadable teams are skipped silently. Each question holds one Stop unless the leader\'s last message is a question. Set OMC_TEAM_MAIL_REMINDERS=0 to turn off the line and held Stop.',
       with: [],
     },
     'herdr-bridge': {

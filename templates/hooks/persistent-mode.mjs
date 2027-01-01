@@ -1611,6 +1611,17 @@ function delegateToBridge(input) {
   return null;
 }
 
+// The open question of a worker that this Stop has not shown yet. Set once the modes may decide the Stop.
+let teamQuestion = null;
+function withTeamQuestion(output) {
+  if (!teamQuestion || (output?.decision !== "block" && output?.continue !== true)) return output;
+  const { text, commit } = teamQuestion;
+  teamQuestion = null;
+  if (!commit()) return output;
+  if (output.decision === "block") return { ...output, reason: [output.reason, text].filter(Boolean).join("\n\n") };
+  return { decision: "block", reason: text, ...(output.systemMessage ? { systemMessage: output.systemMessage } : {}) };
+}
+
 async function main() {
   try {
     if (shouldSkipPersistentModeHook()) {
@@ -1664,8 +1675,16 @@ async function main() {
       return;
     }
 
+    // The team question of this Stop (scripts/lib/stalled-waiters.mjs). A failed load or read releases the Stop.
+    let question = null;
+    try {
+      const { teamQuestionStopReminder } = await import(pathToFileURL(join(__dirname, 'lib', 'stalled-waiters.mjs')).href);
+      question = teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw);
+    } catch { /* never breaks the Stop */ }
+
     if (hasPendingOwnedAsyncWork(stateDir, sessionId)) {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      if (question?.commit()) { console.log(JSON.stringify({ decision: "block", reason: question.text })); return; }
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
@@ -1673,6 +1692,7 @@ async function main() {
     if (waitsOnTeam(data)) {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
       refreshTeamWaitHeartbeats(directory, stateDir, globalStateDir, sessionId, hasValidSessionId);
+      if (question?.commit()) { console.log(JSON.stringify({ decision: "block", reason: question.text })); return; }
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
@@ -1828,6 +1848,7 @@ async function main() {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
       return;
     }
+    teamQuestion = question;
 
     // Priority 1: Ralph Loop (explicit persistence mode)
     // Skip if state is stale (older than 2 hours) - prevents blocking new sessions
@@ -1851,16 +1872,16 @@ async function main() {
           ralph.state.active = false;
           ralph.state.last_checked_at = new Date().toISOString();
           if (!shouldWriteStateBack(ralph.path)) {
-            console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+            console.log(JSON.stringify(withTeamQuestion({ continue: true, suppressOutput: true })));
             return;
           }
           writeJsonFile(ralph.path, ralph.state);
 
           console.log(
-            JSON.stringify({
+            JSON.stringify(withTeamQuestion({
               decision: "block",
               reason: `[RALPH LOOP - HARD LIMIT] Reached hard max iterations (${hardMax}). Mode auto-disabled. Restart with /oh-my-claudecode:ralph if needed.`,
-            }),
+            })),
           );
           return;
         }
@@ -1873,7 +1894,7 @@ async function main() {
         if (work.pending) {
           const delegated = delegateToBridge(data);
           if (delegated) {
-            console.log(JSON.stringify(delegated));
+            console.log(JSON.stringify(withTeamQuestion(delegated)));
             return;
           }
         }
@@ -1885,7 +1906,7 @@ async function main() {
           ralph.state.iteration = iteration + 1;
           ralph.state.last_checked_at = new Date().toISOString();
           if (!shouldWriteStateBack(ralph.path)) {
-            console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+            console.log(JSON.stringify(withTeamQuestion({ continue: true, suppressOutput: true })));
             return;
           }
           writeJsonFile(ralph.path, ralph.state);
@@ -1896,10 +1917,10 @@ async function main() {
           }
 
           console.log(
-            JSON.stringify({
+            JSON.stringify(withTeamQuestion({
               decision: "block",
               reason,
-            }),
+            })),
           );
           return;
         }
@@ -1909,16 +1930,16 @@ async function main() {
         ralph.state.max_iterations = maxIter + 10;
         ralph.state.last_checked_at = new Date().toISOString();
         if (!shouldWriteStateBack(ralph.path)) {
-          console.log(JSON.stringify({ continue: true, suppressOutput: true }));
+          console.log(JSON.stringify(withTeamQuestion({ continue: true, suppressOutput: true })));
           return;
         }
         writeJsonFile(ralph.path, ralph.state);
 
         console.log(
-          JSON.stringify({
+          JSON.stringify(withTeamQuestion({
             decision: "block",
             reason: `[RALPH LOOP - EXTENDED] Max iterations reached; extending to ${ralph.state.max_iterations} and continuing. When FULLY complete (after Architect verification), run /oh-my-claudecode:cancel (or --force).`,
-          }),
+          })),
         );
         return;
       }
@@ -1943,11 +1964,11 @@ async function main() {
       if (sessionMatches) {
         if (hasNamedWorkflowMarkers(autopilot.state) && !isValidNamedWorkflowState(autopilot.state, sessionId)) {
           const transcriptFailure = takeWorkflowTranscriptFailure(sessionId);
-          console.log(JSON.stringify({ continue: false, stopReason: transcriptFailure === 'workflow_transcript_record_too_large' ? '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' : "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
+          console.log(JSON.stringify(withTeamQuestion({ continue: false, stopReason: transcriptFailure === 'workflow_transcript_record_too_large' ? '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' : "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." })));
           return;
         }
         if (hasNamedWorkflowMarkers(autopilot.state) && !isWorkflowRuntimeSupported()) {
-          console.log(JSON.stringify(SAFE_CONTINUE));
+          console.log(JSON.stringify(withTeamQuestion(SAFE_CONTINUE)));
           return;
         }
         const workflowAdvance = advanceWorkflowOnStop(autopilot.state, data, sessionId);
@@ -1955,25 +1976,25 @@ async function main() {
           const commit = commitWorkflowAdvance(autopilot.path, workflowAdvance);
           if (commit.committed) {
             if (workflowAdvance.nextStage) {
-              console.log(JSON.stringify({ decision: "block", reason: workflowAdvance.nextStagePrompt }));
+              console.log(JSON.stringify(withTeamQuestion({ decision: "block", reason: workflowAdvance.nextStagePrompt })));
             } else {
-              console.log(JSON.stringify({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." }));
+              console.log(JSON.stringify(withTeamQuestion({ decision: "block", reason: "[AUTOPILOT WORKFLOW] All selected stages are complete." })));
             }
           } else if (takeWorkflowTranscriptFailure(sessionId) === 'workflow_transcript_record_too_large') {
-            console.log(JSON.stringify({ continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' }));
+            console.log(JSON.stringify(withTeamQuestion({ continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' })));
           } else if (hasNamedWorkflowMarkers(commit.state) && (!isValidWorkflowDescriptor(commit.state.workflow) || !isValidWorkflowTrackingState(commit.state, sessionId))) {
-            console.log(JSON.stringify({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
+            console.log(JSON.stringify(withTeamQuestion({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." })));
           } else {
-            console.log(JSON.stringify(hasNamedWorkflowMarkers(commit.state) ? workflowStopResponse(commit.state) : SAFE_CONTINUE));
+            console.log(JSON.stringify(withTeamQuestion(hasNamedWorkflowMarkers(commit.state) ? workflowStopResponse(commit.state) : SAFE_CONTINUE)));
           }
           return;
         }
         if (takeWorkflowTranscriptFailure(sessionId) === 'workflow_transcript_record_too_large') {
-          console.log(JSON.stringify({ continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' }));
+          console.log(JSON.stringify(withTeamQuestion({ continue: false, stopReason: '[AUTOPILOT WORKFLOW] workflow_transcript_record_too_large. Run /cancel and re-invoke the workflow.' })));
           return;
         }
         if (hasNamedWorkflowMarkers(autopilot.state) && (!isValidWorkflowDescriptor(autopilot.state.workflow) || !isValidWorkflowTrackingState(autopilot.state, sessionId))) {
-          console.log(JSON.stringify({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
+          console.log(JSON.stringify(withTeamQuestion({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." })));
           return;
         }
         if (hasNamedWorkflowMarkers(autopilot.state)) {
@@ -1988,9 +2009,9 @@ async function main() {
           };
           const refresh = refreshNamedWorkflowDispatch(autopilot.path, expected);
           if (refresh.integrityFailed || (hasNamedWorkflowMarkers(refresh.state) && (!isValidWorkflowDescriptor(refresh.state.workflow) || !isValidWorkflowTrackingState(refresh.state, sessionId)))) {
-            console.log(JSON.stringify({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." }));
+            console.log(JSON.stringify(withTeamQuestion({ continue: false, stopReason: "[AUTOPILOT WORKFLOW] workflow_descriptor_integrity_failed. Run /cancel and re-invoke the workflow." })));
           } else {
-            console.log(JSON.stringify(refresh.committed ? workflowStopResponse(refresh.state) : SAFE_CONTINUE));
+            console.log(JSON.stringify(withTeamQuestion(refresh.committed ? workflowStopResponse(refresh.state) : SAFE_CONTINUE)));
           }
           return;
         }
@@ -2024,7 +2045,7 @@ async function main() {
             });
             if (!locked.acquired || !committed) {
               if (!locked.acquired) reportLockFailure('Autopilot state reinforcement');
-              console.log(JSON.stringify(SAFE_CONTINUE));
+              console.log(JSON.stringify(withTeamQuestion(SAFE_CONTINUE)));
               return;
             }
             autopilot.state = reinforced;
@@ -2039,11 +2060,11 @@ async function main() {
             }
 
             console.log(
-              JSON.stringify({
+              JSON.stringify(withTeamQuestion({
                 decision: "block",
                 reason,
                 ...(userCap !== null && newCount === userCap ? { systemMessage: `[AUTOPILOT] Last resumption before autopilot.maxIterations (${userCap}): after this block, a fresh Stop (stop_hook_active false) releases autopilot.` } : {}),
-              }),
+              })),
             );
             return;
           }
@@ -2054,7 +2075,7 @@ async function main() {
     // Priority 2.5: Autoresearch (stateful single-mission runtime)
     const autoresearch = await checkAutoresearch(directory, stateSessionId, data);
     if (autoresearch && autoresearch !== AUTORESEARCH_INACTIVE) {
-      console.log(JSON.stringify(withAutopilotCapNote(autoresearch)));
+      console.log(JSON.stringify(withTeamQuestion(withAutopilotCapNote(autoresearch))));
       return;
     }
 
@@ -2085,10 +2106,10 @@ async function main() {
             }
 
             console.log(
-              JSON.stringify({
+              JSON.stringify(withTeamQuestion({
                 decision: "block",
                 reason,
-              }),
+              })),
             );
             return;
           }
@@ -2117,7 +2138,7 @@ async function main() {
 
         if (count < maxReinforcements) {
           if (getActiveSubagentCount(subagentTrackingPath) > 0) {
-            console.log(JSON.stringify(withAutopilotCapNote({ continue: true, suppressOutput: true })));
+            console.log(JSON.stringify(withTeamQuestion(withAutopilotCapNote({ continue: true, suppressOutput: true }))));
             return;
           }
 
@@ -2128,7 +2149,7 @@ async function main() {
           skillState.state.last_checked_at = new Date().toISOString();
           // Block only once the count is saved: if the write fails, the next Stop would block again past the limit.
           if (!writeJsonFile(skillState.path, skillState.state)) {
-            console.log(JSON.stringify(withAutopilotCapNote({ continue: true, suppressOutput: true })));
+            console.log(JSON.stringify(withTeamQuestion(withAutopilotCapNote({ continue: true, suppressOutput: true }))));
             return;
           }
 
@@ -2139,7 +2160,7 @@ async function main() {
           }
 
           // A block keeps the turn open; continue:false would end it and override the other Stop hooks.
-          console.log(JSON.stringify({ decision: 'block', reason }));
+          console.log(JSON.stringify(withTeamQuestion({ decision: 'block', reason })));
           return;
         } else {
           // Reinforcement limit reached - clear state and allow stop
@@ -2157,7 +2178,7 @@ async function main() {
     // Finalize gate: a completion claim needs valid finalize receipts for HEAD (no-op unless OMC_FINALIZE=1).
     const endGate = settleEndGate(evaluateEndGates({ directory, omcRoot, sessionId: hasValidSessionId ? sessionId : "", data, reentry: false }));
     if (endGate?.decision === "block") {
-      console.log(JSON.stringify(settledBlockOutput(endGate)));
+      console.log(JSON.stringify(withTeamQuestion(settledBlockOutput(endGate))));
       return;
     }
     // Research gate (OMC_RESEARCH_GATE=1): the last check, after every mode, so an open research run keeps the session
@@ -2173,13 +2194,19 @@ async function main() {
       }
     }
     if (researchGate?.decision === "block") {
-      console.log(JSON.stringify({ decision: "block", reason: researchGate.reason }));
+      console.log(JSON.stringify(withTeamQuestion({ decision: "block", reason: researchGate.reason })));
       return;
     }
 
     // OpenClaw stop wake (OMC_OPENCLAW=1 only; not awaited). Reached only when the hook releases the stop.
     if (hasValidSessionId && process.env.OMC_OPENCLAW === '1') {
       import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
+    }
+
+    // A worker's open question is held here, before the release below, so the Stop is not released without it.
+    if (teamQuestion) {
+      const held = withTeamQuestion({ continue: true, ...(autopilotCapNote ? { systemMessage: autopilotCapNote } : {}) });
+      if (held.decision === "block") { console.log(JSON.stringify(held)); return; }
     }
 
     // No blocking needed. A finalize release keeps its system message.
@@ -2189,7 +2216,7 @@ async function main() {
       researchGate?.decision === "release" ? researchGate.systemMessage : undefined,
       autopilotCapNote,
     ].filter(Boolean).join("\n");
-    console.log(JSON.stringify(systemMessage ? { ...release, systemMessage } : release));
+    console.log(JSON.stringify(withTeamQuestion(systemMessage ? { ...release, systemMessage } : release)));
   } catch (error) {
     // On any error, allow stop rather than blocking forever
     // CRITICAL: Use process.stdout.write instead of console.log to avoid
