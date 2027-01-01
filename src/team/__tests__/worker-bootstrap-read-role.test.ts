@@ -26,8 +26,24 @@ function readParams(cwd: string, overrides: Partial<WorkerBootstrapParams> = {})
   };
 }
 
+// The placeholders a worker replaces with values. A checkpoint's numbers and payload are not quoted, so its command reads
+// as a command only once they hold values.
+const PLACEHOLDER_VALUES: Record<string, string> = {
+  '<id>': '1',
+  '<claim_token>': 'claim-token',
+  '<current_task_version>': '1',
+  '<next_sequence>': '1',
+  '<safe_boundary_json>': '{}',
+};
+
+/** Every team API command of the overlay: the inline ones, and the bash blocks with their placeholders filled in. */
 function teamApiCommands(overlay: string): string[] {
-  return [...overlay.matchAll(TEAM_API_COMMAND)].map((match) => match[1]);
+  const inline = [...overlay.matchAll(TEAM_API_COMMAND)].map((match) => match[1]);
+  const blocks = [...overlay.matchAll(/```bash\n([\s\S]*?)\n```/g)]
+    .map((match) => match[1]!)
+    .filter((block) => block.includes('team api'))
+    .map((block) => block.replace(/<(?:id|claim_token|current_task_version|next_sequence|safe_boundary_json)>/g, (placeholder) => PLACEHOLDER_VALUES[placeholder]!));
+  return [...inline, ...blocks];
 }
 
 describe('read-role worker overlay', () => {

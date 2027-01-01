@@ -8,9 +8,16 @@ import {
   generateTriggerMessage,
   generateWorkerOverlay,
   renderRecoveryContinuationInstruction,
+  renderTeamApiTextCommand,
   renderWorkerExitContract,
+  renderWorkerMessageProtocol,
   getWorkerEnv,
 } from '../worker-bootstrap.js';
+
+/** The bodies of the fenced bash blocks of a text, each one as a worker copies it. */
+function bashBlocks(text: string): string[] {
+  return [...text.matchAll(/```bash\n([\s\S]*?)\n```/g)].map(match => match[1]!);
+}
 
 describe('worker-bootstrap', () => {
   const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -392,7 +399,7 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('team api release-task-claim --input');
       expect(overlay).toContain('claim_token');
       expect(overlay).toContain('Delegation compliance evidence');
-      expect(overlay).toContain('\\"result\\":');
+      expect(overlay).toContain('--text-stdin result');
       expect(overlay).toContain('worker protocol forbids nested subagents');
       expect(overlay).not.toContain('Subagent spawn evidence:');
       expect(overlay).not.toContain('explicitly grants an exception');
@@ -423,10 +430,10 @@ describe('worker-bootstrap', () => {
     });
 
     it('renders required task versions in ordinary and adopted checkpoint commands', () => {
-      expect(generateWorkerOverlay(baseParams)).toContain('\\"task_version\\":<current_task_version>');
+      expect(generateWorkerOverlay(baseParams)).toContain('"task_version":<current_task_version>');
       const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
         taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: { cursor: 3 } });
-      expect(recovery).toContain('\\"task_version\\":7');
+      expect(recovery).toContain('"task_version":7');
       expect(recovery).not.toContain('<current_task_version>');
     });
 
@@ -451,6 +458,97 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api transition-task-status');
     });
 
+  });
+
+  describe('free-text team API commands', () => {
+    const SENTENCE = 'never write a line that is only OMC_TEXT inside the text';
+    const SHELL_TEXT = "$(touch pwned) `id` it's \\bfoo";
+    const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+
+    function setPlatform(value: string): void {
+      Object.defineProperty(process, 'platform', { value });
+    }
+
+    beforeEach(() => setPlatform('linux'));
+
+    afterEach(() => {
+      if (realPlatform) Object.defineProperty(process, 'platform', realPlatform);
+    });
+
+    it('keeps the text between the OMC_TEXT lines exactly as given', () => {
+      const command = renderTeamApiTextCommand('codex', {
+        operation: 'send-message',
+        input: { team_name: 'test-team', from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'report' },
+        field: 'body',
+        text: SHELL_TEXT,
+      }, 'ONE-LINE FORM');
+      const lines = command.split('\n');
+      expect(lines).toHaveLength(3);
+      expect(lines[0]).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api send-message --input '\{.*\}' --text-stdin body --json <<'OMC_TEXT'$/);
+      expect(lines[1]).toBe(SHELL_TEXT);
+      expect(lines[2]).toBe('OMC_TEXT');
+    });
+
+    it('gives a Windows worker whose agent is not Claude the one-line command and no here-document rule', () => {
+      setPlatform('win32');
+      const codex = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
+      expect(codex).not.toContain("<<'OMC_TEXT'");
+      expect(codex).not.toContain(SENTENCE);
+      expect(codex).toContain('team api send-message --input "{\\"team_name\\":\\"test-team\\"');
+      const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
+        taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: {}, agentType: 'codex' });
+      expect(recovery).not.toContain("<<'OMC_TEXT'");
+      expect(recovery).toContain('\\"task_version\\":7');
+
+      const claude = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'claude' });
+      expect(claude).toContain("<<'OMC_TEXT'");
+      expect(claude).toContain(SENTENCE);
+    });
+
+    it('states the OMC_TEXT rule once in the overlay and prints each team API command as a bash block at the first column', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude', prFlowBaseBranch: 'main' });
+      expect(overlay.split(SENTENCE)).toHaveLength(2);
+      const blocks = bashBlocks(overlay).filter(block => block.includes('team api'));
+      expect(blocks.length).toBeGreaterThanOrEqual(5);
+      for (const block of blocks) {
+        expect(block.split('\n')[0]).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api /);
+        if (block.includes("<<'OMC_TEXT'")) expect(block.split('\n').at(-1)).toBe('OMC_TEXT');
+      }
+    });
+
+    it('puts the result of a completion on its own lines, with the PR line under the PR flow', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude', prFlowBaseBranch: 'main' });
+      const [complete] = bashBlocks(overlay).filter(block => block.includes('--text-stdin result'));
+      expect(complete!.split('\n').slice(1)).toEqual([
+        'Summary: <what changed>',
+        'Verification: <tests/checks run>',
+        'Subagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session',
+        'PR: <url>',
+        'OMC_TEXT',
+      ]);
+    });
+
+    it('puts the result of a completion on its own lines, without a PR line outside the PR flow', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
+      const [complete] = bashBlocks(overlay).filter(block => block.includes('--text-stdin result'));
+      expect(complete!.split('\n').slice(1)).toEqual([
+        'Summary: <what changed>',
+        'Verification: <tests/checks run>',
+        'Subagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session',
+        'OMC_TEXT',
+      ]);
+      expect(overlay).not.toContain('PR: <url>');
+    });
+
+    it('sends the checkpoint JSON on standard input, with the number and payload placeholders unquoted', () => {
+      const overlay = generateWorkerOverlay(baseParams);
+      expect(overlay).toContain("write-task-checkpoint --input - --json <<'OMC_TEXT'");
+      expect(overlay).toContain('"task_version":<current_task_version>,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}');
+      const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
+        taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: { cursor: 3 } });
+      expect(recovery).toContain("write-task-checkpoint --input - --json <<'OMC_TEXT'");
+      expect(recovery).toContain('"task_version":7,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}');
+    });
   });
 
   describe('check queue instruction', () => {

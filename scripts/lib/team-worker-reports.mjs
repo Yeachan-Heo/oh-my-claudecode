@@ -22,12 +22,15 @@
  * completed task is blocked once per claim, with the commands that report it.
  * The record of that block is <worker dir>/stop-report.json. An ACK message
  * and the provider-error notice sent in the worker's name are not reports.
+ * The commands of a block carry their free text on standard input (--text-stdin)
+ * in a quoted here-document, so the shell never reads that text.
  */
 
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
+import { renderTeamApiText } from './team-api-text-command.mjs';
 
 export const PROVIDER_FAILURE_FILE = 'provider-failure.json';
 /** A repeat of the same error and launch attempt within this window sends no second message. */
@@ -223,8 +226,14 @@ function taskNumber(id) {
   return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
 }
 
-function apiCommand(command, input) {
-  return `omc team api ${command} --input '${JSON.stringify(input)}' --json`;
+/** A team API command whose free text is read from standard input (--text-stdin); the JSON holds the rest. */
+function apiText(operation, input, field, text) {
+  return renderTeamApiText({ prefix: 'omc', operation, input, field, text, jsonOutput: true });
+}
+
+/** A command in a bash block: it starts at the first column, so its here-document closes on its own OMC_TEXT line. */
+function bashBlock(command) {
+  return ['```bash', command, '```'].join('\n');
 }
 
 /** The Stop block text while the claim's lease still runs: finish, fail, ask, or continue. */
@@ -235,9 +244,12 @@ function activeClaimReport(ctx, task, config) {
   const result = `Summary: <what changed>\nVerification: <checks run>\nSubagent skip reason: worker protocol forbids nested subagents${pr}`;
   return [
     `[TEAM WORKER REPORT] Task ${id} is still in progress and you have not reported to the leader. Do one of these now:`,
-    `- Finished: ${apiCommand('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'completed', claim_token: token, result })}`,
-    `- Failed: ${apiCommand('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'failed', claim_token: token, error: '<reason>' })}`,
-    `- Blocked or waiting: ${apiCommand('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'question', body: '<what you need>' })}`,
+    '- Finished:',
+    bashBlock(apiText('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'completed', claim_token: token }, 'result', result)),
+    '- Failed:',
+    bashBlock(apiText('transition-task-status', { team_name: ctx.team, task_id: id, from: 'in_progress', to: 'failed', claim_token: token }, 'error', '<reason>')),
+    '- Blocked or waiting:',
+    bashBlock(apiText('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'question' }, 'body', '<what you need>')),
     '- Not finished: continue the task.',
     'If omc is not on PATH, use the command prefix from your worker instructions.',
   ].join('\n');
@@ -249,7 +261,8 @@ function expiredClaimReport(ctx, task) {
   const body = `Task ${id}: <finished, failed or blocked>. Changes: <what changed>. Checks: <checks run>. My claim expired, so the task still shows in_progress.`;
   return [
     `[TEAM WORKER REPORT] Task ${id} is still in progress and its claim has expired, so you can no longer change its status. Do one of these now:`,
-    `- Finished, failed or blocked: ${apiCommand('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'report', body })}`,
+    '- Finished, failed or blocked:',
+    bashBlock(apiText('send-message', { team_name: ctx.team, from_worker: ctx.worker, to_worker: LEADER_MAILBOX, kind: 'report' }, 'body', body)),
     '- Not finished: continue the task, then send that message.',
     'If omc is not on PATH, use the command prefix from your worker instructions.',
   ].join('\n');

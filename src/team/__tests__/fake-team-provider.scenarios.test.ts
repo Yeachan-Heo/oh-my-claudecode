@@ -147,7 +147,9 @@ beforeEach(async () => {
   const stub = join(root, 'bin', 'omc');
   await writeFile(stub, [
     '#!/bin/sh',
-    `printf '%s %s\\n' "$3" "$5" >> '${callsPath}'`,
+    // `--input -` takes its JSON from standard input, as the checkpoint command does.
+    'if [ "$5" = "-" ]; then input=$(cat); else input="$5"; fi',
+    `printf '%s %s\\n' "$3" "$input" >> '${callsPath}'`,
     'case "$3" in',
     `  claim-task) echo '{"ok":true,"data":{"ok":true,"claimToken":"tok-1"}}' ;;`,
     `  *) echo '{"ok":true,"data":{"ok":true}}' ;;`,
