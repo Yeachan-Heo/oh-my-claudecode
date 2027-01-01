@@ -5,7 +5,7 @@
  * a stand-in that records every notify call.
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { createRequire } from 'module';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -22,6 +22,7 @@ import { platformSwitchName } from '../notifications/platforms/registry.js';
 
 const require = createRequire(import.meta.url);
 const runner = require('../../scripts/run.cjs');
+const workerAlertEnv = require('../../scripts/lib/worker-alert-env.cjs');
 
 const SESSION = '22222222-2222-4222-8222-222222222222';
 const SCRIPT = 'turn-failed-notify.mjs';
@@ -112,12 +113,12 @@ function runScriptDirect(env: NodeJS.ProcessEnv = hookEnv(), payload: Record<str
   });
 }
 
-function notifyCalls(): Array<{ event: string; payload: Record<string, unknown> }> {
+function notifyCalls(): Array<{ event: string; payload: Record<string, unknown>; telegram?: string | null }> {
   return existsSync(markerFile)
     ? readFileSync(markerFile, 'utf8')
         .split('\n')
         .filter(Boolean)
-        .map((line) => JSON.parse(line) as { event: string; payload: Record<string, unknown> })
+        .map((line) => JSON.parse(line) as { event: string; payload: Record<string, unknown>; telegram?: string | null })
     : [];
 }
 
@@ -168,6 +169,16 @@ describe('turn-failed precheck in run.cjs', () => {
     expect(runner.turnFailedPreCheck(target, { OMC_TELEGRAM: '1', OMC_ACCOUNTS_WORKER_ID: 'w-1', CLAUDE_CONFIG_DIR: claudeDir })).toBe(0);
   });
 
+  it('reads the profile and the chat switch from OMC_WORKER_ALERT_ENV', () => {
+    writeConfig({ notifications: { enabled: false }, notificationProfiles: { work: { enabled: true, events: { 'turn-failed': { enabled: true } } } } });
+    const alert = JSON.stringify({ OMC_TELEGRAM: '1', OMC_NOTIFY_PROFILE: 'work' });
+    expect(runner.turnFailedPreCheck(target, { OMC_WORKER_ALERT_ENV: alert, CLAUDE_CONFIG_DIR: claudeDir })).toBeNull();
+  });
+
+  it('exits with a malformed OMC_WORKER_ALERT_ENV and no chat switch', () => {
+    expect(runner.turnFailedPreCheck(target, { OMC_WORKER_ALERT_ENV: '{not json', CLAUDE_CONFIG_DIR: claudeDir })).toBe(0);
+  });
+
   it('lists the five built-in switches and the switch of every built-in adapter, once each', () => {
     const expected = [
       'OMC_TELEGRAM',
@@ -177,7 +188,48 @@ describe('turn-failed precheck in run.cjs', () => {
       'OMC_WEBHOOK',
       ...BUILTIN_PLATFORM_ADAPTERS.map((adapter) => platformSwitchName(adapter.id)),
     ];
-    expect([...runner.TURN_FAILED_PLATFORM_SWITCHES].sort()).toEqual([...new Set(expected)].sort());
+    expect([...workerAlertEnv.CHAT_SWITCHES].sort()).toEqual([...new Set(expected)].sort());
+  });
+});
+
+describe('worker alert environment (scripts/lib/worker-alert-env.cjs)', () => {
+  it('passes the lead switches and settings, never a token or a chat id', () => {
+    const lead = { OMC_TELEGRAM: '1', OMC_TELEGRAM_BOT_TOKEN: 'tok-lead', OMC_TELEGRAM_CHAT_ID: '42', OMC_NOTIFY_PROFILE: 'work' };
+    expect(JSON.parse(workerAlertEnv.leadAlertSettings(lead) as string)).toEqual({ OMC_TELEGRAM: '1', OMC_NOTIFY_PROFILE: 'work' });
+  });
+
+  it('returns undefined with OMC_NOTIFY=0, and keeps the stored lead value when no switch is set', () => {
+    expect(workerAlertEnv.leadAlertSettings({ OMC_TELEGRAM: '1', OMC_NOTIFY: '0' })).toBeUndefined();
+    expect(workerAlertEnv.leadAlertSettings({ OMC_WORKER_ALERT_LEAD: '{"OMC_SLACK":"1"}' })).toBe('{"OMC_SLACK":"1"}');
+    expect(workerAlertEnv.leadAlertSettings({})).toBeUndefined();
+  });
+
+  it('builds the alert variable from the panel, then settings.json, then the lead, with no stream variable', () => {
+    const launch = { OMC_WORKER_ALERT_LEAD: JSON.stringify({ OMC_TELEGRAM: '1', OMC_NOTIFY_PROFILE: 'work' }) };
+    const panel = { OMC_TELEGRAM_BOT_TOKEN: 'tok-panel', OMC_TELEGRAM_CHAT_ID: '1', OMC_SLACK_BOT_TOKEN: 'tok-slack', OMC_CHANNEL_STREAM: '1' };
+    const settings = { OMC_TELEGRAM_BOT_TOKEN: 'tok-settings' };
+    const spawn = workerAlertEnv.workerAlertSpawnEnv(launch, panel, () => settings);
+    expect(JSON.parse(spawn.OMC_WORKER_ALERT_ENV)).toEqual({
+      OMC_TELEGRAM: '1',
+      OMC_NOTIFY_PROFILE: 'work',
+      OMC_TELEGRAM_BOT_TOKEN: 'tok-settings',
+      OMC_TELEGRAM_CHAT_ID: '1',
+      OMC_SLACK_BOT_TOKEN: 'tok-slack',
+    });
+  });
+
+  it('returns nothing and reads no settings without a valid lead value', () => {
+    const read = vi.fn(() => ({ OMC_TELEGRAM_BOT_TOKEN: 'x' }));
+    expect(workerAlertEnv.workerAlertSpawnEnv({}, { OMC_TELEGRAM_BOT_TOKEN: 'x' }, read)).toEqual({});
+    expect(workerAlertEnv.workerAlertSpawnEnv({ OMC_WORKER_ALERT_LEAD: '{bad' }, {}, read)).toEqual({});
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('fills the variables a process lacks from OMC_WORKER_ALERT_ENV, without changing its input, and ignores a malformed value', () => {
+    const input = { OMC_TELEGRAM: '0', OMC_WORKER_ALERT_ENV: JSON.stringify({ OMC_TELEGRAM: '1', OMC_TELEGRAM_BOT_TOKEN: 'tok' }) };
+    expect(workerAlertEnv.withWorkerAlertEnv(input)).toMatchObject({ OMC_TELEGRAM: '0', OMC_TELEGRAM_BOT_TOKEN: 'tok' });
+    expect(input).not.toHaveProperty('OMC_TELEGRAM_BOT_TOKEN');
+    expect(workerAlertEnv.withWorkerAlertEnv({ OMC_WORKER_ALERT_ENV: '{not json' })).toEqual({ OMC_WORKER_ALERT_ENV: '{not json' });
   });
 });
 
@@ -284,5 +336,68 @@ describe('turn-failed-notify.mjs (StopFailure)', () => {
     expect(runStopFailure(hookEnv({ OMC_ACCOUNTS_WORKER_ID: 'w-1' })).status).toBe(0);
     await settle();
     expect(notifyCalls()).toEqual([]);
+  }, 60_000);
+
+  it('ignores a malformed OMC_WORKER_ALERT_ENV: without a chat switch nothing is sent', async () => {
+    const env = hookEnv({ OMC_WORKER_ALERT_ENV: '{not json' });
+    delete env.OMC_TELEGRAM;
+    const run = runScriptDirect(env);
+    expect(run.status).toBe(0);
+    await settle();
+    expect(notifyCalls()).toEqual([]);
+  }, 60_000);
+
+  it('uses the reset time of the payload when the message names none, and passes stream_deferred on', async () => {
+    const payload = { hook_event_name: 'StopFailure', session_id: SESSION, cwd: project, error: 'server_error', stream_deferred: true, reset: '3:45pm' };
+    const run = runScriptDirect(hookEnv(), payload);
+    expect(run.status).toBe(0);
+    await waitForCalls(1, 10_000);
+    expect(notifyCalls()).toHaveLength(1);
+    expect(notifyCalls()[0].payload).toMatchObject({
+      reason: 'Turn stopped: the Claude service failed, try again in a few minutes, resets 3:45pm.',
+      streamDeferred: true,
+    });
+  }, 60_000);
+});
+
+describe('turn-failed-notify.mjs with the chat settings of a team worker', () => {
+  it('sends one alert through the chat switch and token that the worker alert env passes, with no plugin root', async () => {
+    // A copy of scripts/ with a dist stand-in beside it: the hook finds the notification module from its own location.
+    const copy = join(tmp, 'copy');
+    cpSync(join(process.cwd(), 'scripts'), join(copy, 'scripts'), { recursive: true });
+    mkdirSync(join(copy, 'dist', 'notifications'), { recursive: true });
+    writeFileSync(
+      join(copy, 'dist', 'notifications', 'index.js'),
+      `import { appendFileSync } from 'node:fs';\n` +
+        `export async function notify(event, payload) {\n` +
+        `  appendFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ event, payload, telegram: process.env.OMC_TELEGRAM ?? null, token: process.env.OMC_TELEGRAM_BOT_TOKEN ?? null }) + '\n');\n` +
+        `}\n`,
+    );
+    // The lead's environment holds the token; the launch specification gets the switches and settings only, and the worker process
+    // gets the token in OMC_WORKER_ALERT_ENV from the panel it starts in.
+    const token = 'tok-panel-1';
+    const panel = { OMC_TELEGRAM: '1', OMC_TELEGRAM_BOT_TOKEN: token, OMC_TELEGRAM_CHAT_ID: '1' };
+    const launch: NodeJS.ProcessEnv = { OMC_WORKER_ALERT_LEAD: workerAlertEnv.leadAlertSettings(panel) };
+    expect(JSON.stringify(launch)).not.toContain(token);
+    const home = join(tmp, 'home');
+    const env: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH ?? '',
+      HOME: home,
+      USERPROFILE: home,
+      OMC_HOME: omcHome,
+      ...launch,
+      ...workerAlertEnv.workerAlertSpawnEnv(launch, panel, () => ({})),
+    };
+    const run = spawnSync(process.execPath, [join(copy, 'scripts', SCRIPT)], {
+      input: JSON.stringify(stopFailure()),
+      env,
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: true,
+    });
+    expect(run.status).toBe(0);
+    await waitForCalls(1, 10_000);
+    await settle();
+    expect(notifyCalls()).toEqual([expect.objectContaining({ event: 'turn-failed', telegram: '1', token })]);
   }, 60_000);
 });

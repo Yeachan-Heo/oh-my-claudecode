@@ -17,6 +17,7 @@ import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, wri
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { changeText, changesOf, cursorAfter, readJournal, readState, sessionAccount, unseenChanges } from './lib/accounts-view.mjs';
+import { describeTurnFailure } from './lib/turn-failure.mjs';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('./provider/lib/redact.cjs');
@@ -101,6 +102,9 @@ function failureRow(data, env, session, now) {
   };
   const worker = nonEmpty(env.OMC_ACCOUNTS_WORKER_ID);
   if (worker) row.worker_id = worker.slice(0, WORKER_ID_MAX);
+  // The reset time the message names: a run that is not resumed alerts with it (provider-worker.cjs).
+  const { reset } = describeTurnFailure(data);
+  if (reset !== null) row.reset = mask(reset);
   return row;
 }
 

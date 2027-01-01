@@ -20,7 +20,10 @@ import { isHerdrPaneId } from './pane-id.js';
 import { assertWorkerBinaryAttested, isWorkerBinaryAttestation, isWorkerBinaryAttestEnabled, type WorkerBinaryAttestation } from './binary-attestation.js';
 import { gzipSync } from 'node:zlib';
 import { accountSpawnEnv } from '../../scripts/lib/github-account.mjs';
+import { workerAlertSpawnEnv } from '../../scripts/lib/worker-alert-env.cjs';
 import { containerRuntimeOfBinary, resolveExecutionBackend } from './container-launch.js';
+import { getDefaultClaudeConfigDir } from '../utils/config-dir.js';
+import { userSettingsEnv } from '../utils/user-settings-env.js';
 
 const WORKER_LAUNCH_SCHEMA_VERSION = 1 as const;
 
@@ -2279,6 +2282,11 @@ async function waitForBootstrapDecision(spec: WorkerLaunchBootstrapSpec): Promis
   return 'timeout';
 }
 
+/** The string values of a settings env block; the alert reader takes strings only. */
+function stringEnv(env: Record<string, unknown>): Record<string, string> {
+  return Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
+}
+
 function buildBootstrapProviderEnvironment(
   spec: WorkerLaunchBootstrapSpec,
   sourceEnv: NodeJS.ProcessEnv,
@@ -2295,7 +2303,7 @@ function buildBootstrapProviderEnvironment(
 
 /**
  * `extraEnv` joins the provider environment only in the supervisor's payload, after the authority digest is computed from
- * `spec.provider_env`. It carries values that must not reach the spec, such as a GitHub account token.
+ * `spec.provider_env`. It carries values that must not reach the spec, such as a GitHub account token or the alert's chat tokens.
  */
 export function buildWindowsSupervisorInvocation(
   spec: WorkerLaunchBootstrapSpec,
@@ -2640,14 +2648,22 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
   // is injected after authority validation and is stripped by the gate before
   // the actual provider receives its environment.
   const baseProviderEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
-  // The project's GitHub account token goes only to a host provider process: never into spec.provider_env, which is written to
-  // the launch files and sets the authority digest. Empty for a project without an account, and for a container launch.
-  // The provider's own environment (a recovery gate's env holds the keyring addresses gh needs) is what gh reads the token with.
+  // The project's GitHub account token and the worker's chat tokens go only to a host provider process: never into
+  // spec.provider_env, which is written to the launch files and sets the authority digest. Both are empty for a container launch.
+  // The provider's own environment (a recovery gate's env holds the keyring addresses gh needs, and the lead's alert switches)
+  // is what gh reads the token with and what the alert env is built from.
   const provider = launchedProvider(spec);
-  const accountEnv: Record<string, string> = launchRunsInContainer(provider.argv, process.env)
+  const launchEnv = { ...baseProviderEnv, ...provider.env };
+  const inContainer = launchRunsInContainer(provider.argv, process.env);
+  const accountEnv: Record<string, string> = inContainer
     ? {}
-    : await accountSpawnEnv(spec.cwd, { ...baseProviderEnv, ...provider.env }, GITHUB_ACCOUNT_TOKEN_TIMEOUT_MS);
-  const providerEnv = { ...baseProviderEnv, ...accountEnv };
+    : await accountSpawnEnv(spec.cwd, launchEnv, GITHUB_ACCOUNT_TOKEN_TIMEOUT_MS);
+  // The settings.json env is read only when the lead has an alert switch; the worker's Claude reads the same file.
+  const alertEnv: Record<string, string> = inContainer
+    ? {}
+    : workerAlertSpawnEnv(launchEnv, process.env, () => stringEnv(userSettingsEnv(launchEnv.CLAUDE_CONFIG_DIR || getDefaultClaudeConfigDir()).env));
+  const hostOnlyEnv: Record<string, string> = { ...accountEnv, ...alertEnv };
+  const providerEnv = { ...baseProviderEnv, ...hostOnlyEnv };
   const publishBinaryAttestationFailure = async (
     message: string,
     options: { providerSpawned?: boolean; cleanupVerified?: boolean } = {},
@@ -2679,7 +2695,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
         return { outcome: 'superseded' as const };
       }
       const invocation = process.platform === 'win32'
-        ? buildWindowsSupervisorInvocation(spec, process.env, accountEnv)
+        ? buildWindowsSupervisorInvocation(spec, process.env, hostOnlyEnv)
         : await materializeProviderSpawnInvocation(buildProviderSpawnInvocation(spec.provider_argv, process.platform, providerEnv), {
           superviseProcessTree: true,
           completionIdentity: spec,

@@ -759,6 +759,36 @@ describe('model-contract', () => {
       expect(getWorkerEnv('my-team', 'worker-1', 'claude', {})).not.toHaveProperty('OMC_WORKER_LEAN_START');
     });
 
+    it('gives a Claude worker the lead alert settings in OMC_WORKER_ALERT_LEAD, and no token', () => {
+      const lead = {
+        OMC_TELEGRAM: '1',
+        OMC_TELEGRAM_BOT_TOKEN: 'telegram-token',
+        OMC_TELEGRAM_CHAT_ID: '42',
+        OMC_CHANNEL_STREAM: 'blocks',
+      };
+      const workerEnv = getWorkerEnv('my-team', 'worker-1', 'claude', lead);
+      expect(JSON.parse(workerEnv.OMC_WORKER_ALERT_LEAD as string)).toMatchObject({ OMC_TELEGRAM: '1' });
+      expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_ENV');
+      expect(JSON.stringify(workerEnv)).not.toContain('telegram-token');
+    });
+
+    it('gives a Codex worker neither alert variable, even when the lead has a chat switch on', () => {
+      const workerEnv = getWorkerEnv('my-team', 'worker-1', 'codex', { OMC_TELEGRAM: '1', OMC_TELEGRAM_CHAT_ID: '42' });
+      expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_LEAD');
+      expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_ENV');
+    });
+
+    it('gives no alert variable when the lead has no chat switch on, or turns notifications off', () => {
+      const leads = [{}, { OMC_TELEGRAM: '0', OMC_TELEGRAM_CHAT_ID: '42' }, { OMC_TELEGRAM: '1', OMC_NOTIFY: '0' }];
+      for (const lead of leads) {
+        for (const agentType of ['claude', 'codex'] as const) {
+          const workerEnv = getWorkerEnv('my-team', 'worker-1', agentType, lead);
+          expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_LEAD');
+          expect(workerEnv).not.toHaveProperty('OMC_WORKER_ALERT_ENV');
+        }
+      }
+    });
+
     it('without the account pool marker, a Claude worker gets none of the gateway keys, even when the lead carries them (a corporate proxy header stays with the lead)', () => {
       const lead = {
         ANTHROPIC_BASE_URL: 'https://proxy.corp.example/anthropic',

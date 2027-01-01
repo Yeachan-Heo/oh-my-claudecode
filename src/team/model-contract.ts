@@ -8,6 +8,7 @@ import { BUILTIN_EXTERNAL_MODEL_DEFAULTS, isBedrock, isVertexAI, isProviderSpeci
 import { REASONING_EFFORT_BY_PROVIDER } from '../config/loader.js';
 import { isAllowedLoopbackProxyUrl } from '../utils/ssrf-guard.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
+import { CHAT_SWITCHES, leadAlertSettings } from '../../scripts/lib/worker-alert-env.cjs';
 import { isWorkerBinaryAttestation } from './binary-attestation.js';
 import { isDefaultClaudeConfigDirPath } from '../installer/mcp-registry.js';
 import {
@@ -1480,6 +1481,9 @@ export function getWorkerEnv(
     if (workerEnv.CLAUDE_CONFIG_DIR === undefined && typeof leadConfigDir === 'string' && leadConfigDir.length > 0 && !isDefaultClaudeConfigDirPath(leadConfigDir)) {
       workerEnv.CLAUDE_CONFIG_DIR = leadConfigDir;
     }
+    // The failed-turn alert of a Claude worker reads the lead's alert settings from this one variable (scripts/lib/worker-alert-env.cjs).
+    const leadAlert = leadAlertSettings(env);
+    if (leadAlert !== undefined) workerEnv.OMC_WORKER_ALERT_LEAD = leadAlert;
   }
 
   if (agentType === 'openhands') {
@@ -1514,6 +1518,8 @@ export const LAUNCH_ENV_NAMES: readonly string[] = [
   ...ACCOUNT_SESSION_ENV_ALLOWLIST,
   ...LAUNCH_SWITCH_ENV_ALLOWLIST,
   ...UNRECORDED_LAUNCH_ENV_KEYS,
+  ...CHAT_SWITCHES,
+  'OMC_WORKER_ALERT_LEAD',
   'OMC_TEAM_PR_FLOW',
   'OMC_CLAUDE_CONFIG_DIR',
 ];
@@ -1579,6 +1585,12 @@ export function recordableLaunchEnv(
       continue;
     }
     stored[key] = value;
+  }
+  // The lead's alert settings hold no secret (scripts/lib/worker-alert-env.cjs), so a Claude worker gets them back from the record on recovery.
+  const leadAlert = agentType === 'claude' ? leadAlertSettings(env) : undefined;
+  if (leadAlert !== undefined) {
+    if (leadAlert.length > WORKER_LAUNCH_ENV_VALUE_MAX_LENGTH) namesOnly.add('OMC_WORKER_ALERT_LEAD');
+    else stored.OMC_WORKER_ALERT_LEAD = leadAlert;
   }
   // The gateway header is a credential; it is recorded by name only, and only where getWorkerEnv would pass it to the worker.
   if (joinsAccountSession(agentType, env) && hasValue(env.ANTHROPIC_CUSTOM_HEADERS)) namesOnly.add('ANTHROPIC_CUSTOM_HEADERS');

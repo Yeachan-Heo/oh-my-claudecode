@@ -6,6 +6,10 @@
  * only when the gate turnFailedPreCheck (scripts/run.cjs) is open, so a session without it starts no process here. The script checks
  * the same gate first, so a direct run without it writes and sends nothing either.
  *
+ * A Claude team worker gets its chat settings in OMC_WORKER_ALERT_ENV, a JSON object of variable names and string values (see
+ * scripts/lib/worker-alert-env.cjs). The variables this process does not have yet are filled from it, then the variable is removed.
+ * A malformed value is ignored.
+ *
  * Sends nothing for an account worker (OMC_ACCOUNTS_WORKER_ID, whose alert is decided elsewhere), an off-record session or
  * OMC_NOTIFY=0 (both part of the gate). A repeat of the same key within 10 minutes is not sent. The key is OMC_TEAM_NAME, else the
  * session id, then the error code. The sent keys are kept in <global state>/state/turn-failed-notified.json as { key: epoch ms }; a key older than a
@@ -28,6 +32,7 @@ import { describeTurnFailure } from './lib/turn-failure.mjs';
 // run.cjs holds the gate; the script loads it rather than keeping a second copy of the rule.
 const require = createRequire(import.meta.url);
 const { turnFailedPreCheck } = require('./run.cjs');
+const { withWorkerAlertEnv } = require('./lib/worker-alert-env.cjs');
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 
 /** A repeat of the same key inside this window is not sent. */
@@ -71,6 +76,8 @@ export function claimTurnFailedKey(file, key, now) {
 
 /** Sends the turn-failed alert for one StopFailure payload, or nothing. Always returns 0. */
 export async function main(stdin, env = process.env, now = Date.now()) {
+  Object.assign(env, withWorkerAlertEnv(env));
+  delete env.OMC_WORKER_ALERT_ENV;
   if (turnFailedPreCheck(SCRIPT_PATH, env) === 0) return 0;
   let data;
   try {
@@ -83,14 +90,20 @@ export async function main(stdin, env = process.env, now = Date.now()) {
   const sessionId = typeof data.session_id === 'string' ? data.session_id : '';
   if (offRecordMarkedSync(sessionId, env)) return 0;
 
-  const { code, sentence } = describeTurnFailure(data);
+  const described = describeTurnFailure(data);
+  // A reset time the message does not name: the one the payload carries (a run that is not resumed, see provider-worker.cjs).
+  const fallbackReset = typeof data.reset === 'string' ? data.reset.trim() : '';
+  const sentence = described.reset === null && fallbackReset !== ''
+    ? `Turn stopped: ${described.reason}, resets ${fallbackReset}.`
+    : described.sentence;
   const scope = String(env.OMC_TEAM_NAME ?? '').trim() || sessionId;
-  if (!claimTurnFailedKey(sentFile(), `${scope}:${code ?? ''}`, now)) return 0;
+  if (!claimTurnFailedKey(sentFile(), `${scope}:${described.code ?? ''}`, now)) return 0;
   await dispatchNotificationAndHandOver('turn-failed', {
     sessionId,
     projectPath: typeof data.cwd === 'string' ? data.cwd : undefined,
     profileName: env.OMC_NOTIFY_PROFILE,
     reason: sentence,
+    ...(data.stream_deferred === true ? { streamDeferred: true } : {}),
   });
   return 0;
 }

@@ -60,6 +60,8 @@ const POINT = 'team-worker';
 // Resume of a Claude pool worker: the failure rows of the hook are read every FAILURE_POLL_MS while the child runs. A limit benches the
 // account for the next rung of LIMIT_BENCH_MS (the hook carries no reset time), a rejected login for AUTH_REJECTED_BENCH_MS (as the gateway).
 const FAILURE_POLL_MS = 2000;
+// The time limit of the turn-failed alert of a run that is not resumed (the hook ends itself at 4 s).
+const NOT_RESUMED_ALERT_MS = 5000;
 const MAX_RESUMES = 2;
 const LIMIT_BENCH_MS = [5, 15, 60].map((minutes) => minutes * 60_000);
 const AUTH_REJECTED_BENCH_MS = 60 * 60_000;
@@ -626,7 +628,10 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   }
   // The process transport puts the leased token into the child: the gateway keys of this environment would send it through the gateway (or to
   // another address), so the child takes none of them.
-  const childEnv = poolTransport === 'process' ? withoutGatewayEnv(childEnvFor(token)) : childEnvFor(token);
+  const childEnvOf = poolTransport === 'process' ? withoutGatewayEnv(childEnvFor(token)) : childEnvFor(token);
+  // OMC_WORKER_ALERT_ENV is set by the start process of the worker (the lead's chat switches, settings.json and the panel environment). It reaches
+  // this wrapper only: a pool child gets none, and the wrapper sends the alert for it.
+  const childEnv = poolWorker ? withoutVariables(childEnvOf, ['OMC_WORKER_ALERT_ENV']) : childEnvOf;
   // What the wrapper did not carry from the project files, and how many instruction sections it
   // read: in the start row of a provider role, next to the per-file stderr lines above.
   const notCarried = projectRestrictions ? projectRestrictions.skipped.reduce((n, s) => n + s.rules + s.hooks, 0) : 0;
@@ -634,7 +639,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     ...baseRow,
     started_with: { model: onProvider ? (taskModel && taskModel.value) || profile.worker.model : null, effort: onProvider ? profile.worker.effort : null, ...(onProvider && taskModel ? { model_source: taskModel.source } : {}) },
     ...(onProvider ? { project_settings_not_carried: notCarried, project_instructions: instructionRead ? instructionRead.entries.length : 0 } : {}),
-    ...(!onProvider && childEnv !== env ? { provider_env_stripped: true } : {}),
+    ...(!onProvider && childEnvOf !== env ? { provider_env_stripped: true } : {}),
   });
 
   // Session slots of provider workers: taken before `claude` starts (a start over the limit waits up to slotWaitMs or refuses), released after `claude` ends,
@@ -744,11 +749,24 @@ if (!direct && !env.OMC_TEAM_WORKER) {
   let pendingFailure = null;
   let resumes = 0;
   let limitRows = 0;
+  // The turn-failed alert of a run that is not resumed, sent by scripts/turn-failed-notify.mjs on the wrapper environment: the chat settings
+  // of the worker's start come with it (OMC_WORKER_ALERT_ENV). The account id is left out, since the hook sends nothing for an account worker. The hook is awaited: the wrapper
+  // may end right after this decision. A start that fails sends nothing and ends nothing.
+  const notifyNotResumed = (row) => {
+    const alertEnv = { ...env };
+    delete alertEnv.OMC_ACCOUNTS_WORKER_ID;
+    spawnSync(process.execPath, [join(__dirname, '..', 'turn-failed-notify.mjs')], {
+      input: JSON.stringify({ hook_event_name: 'StopFailure', session_id: row.session_id, error: row.error, error_details: row.error_details, reset: row.reset, cwd: gitCwd, stream_deferred: true }),
+      env: alertEnv,
+      stdio: ['pipe', 'ignore', 'ignore'],
+      timeout: NOT_RESUMED_ALERT_MS,
+      windowsHide: true,
+    });
+  };
   // Decides on one failure row of the child. A gateway transport only records the exhausted pool: the gateway rotates the accounts itself.
   // A process transport benches the account of the lease. A limit ends the child (SIGTERM, or the exit it already had) and the run is resumed
   // under another account, up to MAX_RESUMES; a rejected login benches the account and is never resumed.
-  const decide = (row, child) => {
-    if (pendingFailure || interrupted) return;
+  const decideRow = (row, child) => {
     const { error } = row;
     const limit = error === 'rate_limit' || error === 'billing_error';
     if (poolTransport === 'gateway') {
@@ -796,6 +814,16 @@ if (!direct && !env.OMC_TEAM_WORKER) {
     pendingFailure = { row, resume: true, next: next.lease };
     if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
   };
+  // Every row that does not resume the run is alerted once. A row after a decision without a resume changes no pool state: only its alert goes out.
+  const decide = (row, child) => {
+    if (pendingFailure?.resume || interrupted) return;
+    if (pendingFailure) {
+      notifyNotResumed(row);
+      return;
+    }
+    decideRow(row, child);
+    if (!pendingFailure?.resume) notifyNotResumed(row);
+  };
   // The arguments of a resumed run: the options of the first run without its session flags, then --resume <session id> and the resume text
   // as the task (the task of the first run is not repeated).
   const resumeArgs = (args, id) => {
@@ -824,7 +852,7 @@ if (!direct && !env.OMC_TEAM_WORKER) {
       try {
         for (const row of readFailureRows()) {
           decide(row, child);
-          if (pendingFailure) return;
+          if (pendingFailure?.resume) return;
         }
       } catch (e) { reportPoolFault(e); } // a fault does not end the wrapper: the child is still awaited and its exit ends the run
     };

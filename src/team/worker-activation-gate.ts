@@ -121,11 +121,13 @@ export async function runWorkerActivationGate(gate: RecoveryActivationGate): Pro
     delete providerEnv[WORKER_LAUNCH_RECOVERY_GATE_CONTAINED_ENV];
     const invocation = await materializeProviderSpawnInvocation(buildProviderSpawnInvocation(gate.providerArgv, process.platform, providerEnv), {
       superviseProcessTree: true,
+      // The completion identity is bound to the gate's own env only. The process env also carries the account token and the
+      // alert env, which reach the provider but must stay out of the digest written to the wrapper script.
       completionIdentity: buildWorkerLaunchBootstrapSpec(
         launchAttempt,
         gate.providerArgv,
         gate.cwd,
-        { providerEnv },
+        { providerEnv: gate.env },
       ),
     });
     // Revalidate at the actual provider-spawn boundary: the owner's check ran before this gate was
