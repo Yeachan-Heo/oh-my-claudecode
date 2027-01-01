@@ -2,6 +2,7 @@
  * Wiki lifecycle operations (OMC_WIKI_HISTORY=1).
  *
  *   correct    a new page replaces one page, which becomes superseded
+ *   edit       a new version of one page: the file name and the title stay
  *   withdraw   a page stops being served; nothing is removed
  *   supersede  one page replaces up to MAX_SUPERSEDED_PAGES pages
  *   merge      a duplicate page moves to archive/ and its links point to the survivor
@@ -37,13 +38,16 @@ import {
   isPageFilename,
   pageFileExists,
   parseFrontmatter,
+  projectOfWiki,
   readAllPages,
   readPage,
   resolvePageFilename,
   updateIndexUnsafe,
   withWikiLock,
   writePageUnsafe,
+  type WikiRoot,
 } from './storage.js';
+import { unreadableRelationsReason } from './relations.js';
 import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiOrigin, type WikiPage, type WikiPageFrontmatter } from './types.js';
 
 /** Directory of request receipts under the wiki directory; claim writes share it. */
@@ -76,6 +80,7 @@ export type WikiLifecycleInput =
     requestId: string;
     reason: string;
   }
+  | { action: 'edit'; page: string; content: string; expectedRevision: number; requestId: string; reason: string }
   | { action: 'withdraw'; page: string; expectedRevision: number; requestId: string; reason: string }
   | {
     action: 'supersede';
@@ -97,7 +102,7 @@ type ClaimLinks = Partial<Record<(typeof CLAIM_LINK_FIELDS)[number], string>>;
 /** What one operation did to the files. */
 export type WikiLifecycleEffect =
   | { kind: 'write'; filename: string; revisionBefore: number; revisionAfter: number; sha256After: string }
-  | { kind: 'create'; filename: string; sha256After: string }
+  | { kind: 'create'; filename: string; revisionAfter: number; sha256After: string }
   | { kind: 'archive'; filename: string; sha256: string; revision: number }
   /**
    * filename is the merged page; survivor is the page the links name now; before holds the links the merge moved, with the page each named;
@@ -170,22 +175,22 @@ function normalizeRequest(input: WikiLifecycleInput): WikiLifecycleInput {
   }
 }
 
-function receiptPath(root: string, requestId: string): string {
+function receiptPath(root: WikiRoot, requestId: string): string {
   return join(getWikiDir(root), RECEIPTS_DIR, `${requestId}.json`);
 }
 
-function readReceipt(root: string, requestId: string): WikiLifecycleReceipt | null {
+function readReceipt(root: WikiRoot, requestId: string): WikiLifecycleReceipt | null {
   const path = receiptPath(root, requestId);
   if (!existsSync(path)) return null;
   return JSON.parse(readFileSync(path, 'utf-8')) as WikiLifecycleReceipt;
 }
 
-function writeReceipt(root: string, receipt: WikiLifecycleReceipt): void {
+function writeReceipt(root: WikiRoot, receipt: WikiLifecycleReceipt): void {
   mkdirSync(join(getWikiDir(root), RECEIPTS_DIR), { recursive: true });
   atomicWriteFileSync(receiptPath(root, receipt.requestId), `${JSON.stringify(receipt, null, 2)}\n`);
 }
 
-function loadPage(root: string, filename: string): WikiPage {
+function loadPage(root: WikiRoot, filename: string): WikiPage {
   // Reserved names (index.md, log.md, environment.md, SCHEMA.md) are not pages; refuse them before any write.
   if (!isPageFilename(filename)) throw new Error(`${filename} is not a wiki page`);
   const page = readPage(root, filename);
@@ -233,7 +238,7 @@ function requireDecidedAfter(page: WikiPage, decidedAt: string | undefined): voi
 }
 
 /** The file must still hold the bytes the caller read: a change made by hand or by another write is not overwritten. */
-function requireUnchangedFile(root: string, page: WikiPage, expected: string | undefined): void {
+function requireUnchangedFile(root: WikiRoot, page: WikiPage, expected: string | undefined): void {
   if (expected === undefined) return;
   const current = sha256Hex(readFileSync(join(getWikiDir(root), page.filename)));
   if (current !== expected) {
@@ -256,7 +261,7 @@ function supersededPage(page: WikiPage, by: string, at: string, reason: string, 
 }
 
 /** Write a page and record the revision change and the hash of the new bytes. MUST be called inside withWikiLock. */
-function writeTracked(root: string, page: WikiPage, requestId: string, op: string, effects: WikiLifecycleEffect[]): void {
+function writeTracked(root: WikiRoot, page: WikiPage, requestId: string, op: string, effects: WikiLifecycleEffect[]): void {
   writePageUnsafe(root, page, { op, requestId });
   // The write stored the replaced version under the revision one below the new one.
   const revisionAfter = page.frontmatter.revision ?? 1;
@@ -290,13 +295,31 @@ function ownOverrides(original: WikiPage, request: CorrectRequest): OwnFields {
   };
 }
 
-/** Only the own fields that hold a value: an empty one is not written. */
-function ownFieldsOf(fields: Partial<OwnFields>): Partial<OwnFields> {
+/** The raw lines of `about` in a page's extra: its `about` is a scalar or a block this version does not read. */
+function rawAboutLines(extra: string[] | undefined): string[] {
+  const lines = extra ?? [];
+  const start = lines.findIndex(line => /^about\s*:/.test(line));
+  if (start === -1) return [];
+  let end = start + 1;
+  while (end < lines.length && !/^[^\s#-]/.test(lines[end])) end++;
+  return lines.slice(start, end);
+}
+
+/** The raw `about` lines a correct's replacement takes: the replaced page's, when the request leaves `about` out. */
+function replacementAboutLines(original: WikiPage, request: CorrectRequest): string[] {
+  return request.about === undefined ? rawAboutLines(original.frontmatter.extra) : [];
+}
+
+/**
+ * Only the own fields that hold a value: an empty one is not written. An empty `about` is written when raw `about` lines
+ * go with it, because it is the empty list those lines stand in for.
+ */
+function ownFieldsOf(fields: Partial<OwnFields>, rawAbout: string[]): Partial<OwnFields> {
   const { origin, evidence, about, valid_from, valid_until } = fields;
   return {
     ...(origin ? { origin } : {}),
     ...(evidence ? { evidence } : {}),
-    ...(about && about.length > 0 ? { about } : {}),
+    ...(about && (about.length > 0 || rawAbout.length > 0) ? { about } : {}),
     ...(valid_from ? { valid_from } : {}),
     ...(valid_until ? { valid_until } : {}),
   };
@@ -322,11 +345,12 @@ function isInterruptedReplacement(
     && comparableContent(replacement.content) === comparableContent(content)
     && (request.tags === undefined || canonical(request.tags) === canonical(replacement.frontmatter.tags))
     && (request.category === undefined || request.category === replacement.frontmatter.category)
-    && canonical(ownFieldsOf(ownOverrides(original, request))) === canonical(ownFieldsOf(replacement.frontmatter));
+    && canonical(ownFieldsOf(ownOverrides(original, request), replacementAboutLines(original, request)))
+      === canonical(ownFieldsOf(replacement.frontmatter, rawAboutLines(replacement.frontmatter.extra)));
 }
 
 /** True when the page's last write superseded it for this request, so the interrupted correct got that far. */
-function supersededByRequest(root: string, page: WikiPage, by: string, requestId: string): boolean {
+function supersededByRequest(root: WikiRoot, page: WikiPage, by: string, requestId: string): boolean {
   if (page.frontmatter.superseded_by !== by) return false;
   const rows = readHistoryRows(getWikiDir(root), page.filename);
   const last = rows[rows.length - 1];
@@ -338,7 +362,7 @@ function supersededByRequest(root: string, page: WikiPage, by: string, requestId
  * the superseded version is written when it was not yet, and the effects are rebuilt from the files as they stand.
  */
 function finishCorrect(
-  root: string,
+  root: WikiRoot,
   original: WikiPage,
   replacement: WikiPage,
   request: Extract<WikiLifecycleInput, { action: 'correct' }>,
@@ -348,6 +372,7 @@ function finishCorrect(
   const created: WikiLifecycleEffect = {
     kind: 'create',
     filename: replacement.filename,
+    revisionAfter: replacement.frontmatter.revision ?? 1,
     sha256After: sha256Hex(readFileSync(join(getWikiDir(root), replacement.filename))),
   };
   if (isActivePage(original)) {
@@ -377,12 +402,12 @@ function finishCorrect(
  * A repeat of a request that an interruption stopped is completed by finishCorrect.
  */
 function correct(
-  root: string,
+  root: WikiRoot,
   request: Extract<WikiLifecycleInput, { action: 'correct' }>,
   requestId: string,
   effects: WikiLifecycleEffect[],
 ): void {
-  assertNotBlacklisted(root, [request.title, request.content]);
+  assertNotBlacklisted(projectOfWiki(root), [request.title, request.content]);
   const decidedAt = request.decidedAt === undefined ? undefined : checkDecidedAt(request.decidedAt);
   const original = loadPage(root, request.page);
   requireDecidedAfter(original, decidedAt);
@@ -404,6 +429,7 @@ function correct(
   const now = nowIso();
   const relations = (original.frontmatter.relations ?? []).filter(relation => content.includes(relation.evidence));
   const aliases = (original.frontmatter.aliases ?? []).filter(alias => alias !== request.title);
+  const rawAbout = replacementAboutLines(original, request);
   const replacement: WikiPage = {
     filename,
     frontmatter: {
@@ -418,8 +444,9 @@ function correct(
       confidence: original.frontmatter.confidence,
       schemaVersion: WIKI_SCHEMA_VERSION,
       ...(aliases.length > 0 ? { aliases } : {}),
-      ...ownFieldsOf(ownOverrides(original, request)),
+      ...ownFieldsOf(ownOverrides(original, request), rawAbout),
       ...(relations.length > 0 ? { relations } : {}),
+      ...(rawAbout.length > 0 ? { extra: rawAbout } : {}),
       supersedes: [original.filename],
       lifecycle_at: now,
     },
@@ -429,13 +456,40 @@ function correct(
   effects.push({
     kind: 'create',
     filename,
+    revisionAfter: replacement.frontmatter.revision ?? 1,
     sha256After: sha256Hex(readFileSync(join(getWikiDir(root), filename))),
   });
   writeTracked(root, supersededPage(original, filename, now, request.reason, decidedAt), requestId, 'correct', effects);
 }
 
+/**
+ * A new version of the page: the file name, the title and the id stay, and the content is replaced. The replaced version stays
+ * in the history, so undo writes it back.
+ */
+function edit(
+  root: WikiRoot,
+  request: Extract<WikiLifecycleInput, { action: 'edit' }>,
+  requestId: string,
+  effects: WikiLifecycleEffect[],
+): void {
+  assertNotBlacklisted(projectOfWiki(root), [request.content]);
+  const page = loadPage(root, request.page);
+  requireActive(page);
+  requireRevision(page, request.expectedRevision);
+  const content = `\n# ${page.frontmatter.title}\n\n${request.content}\n`;
+  writeTracked(root, {
+    ...page,
+    content,
+    frontmatter: {
+      ...page.frontmatter,
+      links: unique(extractWikiLinkNames(content).map(name => resolvePageFilename(root, name))).filter(link => link !== page.filename),
+      updated: nowIso(),
+    },
+  }, requestId, 'edit', effects);
+}
+
 function withdraw(
-  root: string,
+  root: WikiRoot,
   request: Extract<WikiLifecycleInput, { action: 'withdraw' }>,
   requestId: string,
   effects: WikiLifecycleEffect[],
@@ -455,7 +509,7 @@ function withdraw(
 }
 
 function supersede(
-  root: string,
+  root: WikiRoot,
   request: Extract<WikiLifecycleInput, { action: 'supersede' }>,
   requestId: string,
   effects: WikiLifecycleEffect[],
@@ -497,7 +551,7 @@ function supersede(
  * The page with the links, relations and superseded_by that name the merged page pointed at the survivor, or null when
  * it names the merged page nowhere.
  */
-function redirectLinks(root: string, page: WikiPage, other: WikiPage, survivor: WikiPage): WikiPage | null {
+function redirectLinks(root: WikiRoot, page: WikiPage, other: WikiPage, survivor: WikiPage): WikiPage | null {
   const names = new Set(
     extractWikiLinkNames(page.content).filter(name => resolvePageFilename(root, name) === other.filename),
   );
@@ -509,8 +563,11 @@ function redirectLinks(root: string, page: WikiPage, other: WikiPage, survivor: 
   const renameLinks = (text: string): string => text.replace(/\[\[([^\]]+)\]\]/g, (match: string, inner: string) =>
     names.has(inner.trim()) ? `[[${survivor.frontmatter.title}]]` : match);
   const content = renameLinks(page.content);
-  const links = unique(page.frontmatter.links.map(link => (link === other.filename ? survivor.filename : link)))
-    .filter(link => link !== page.filename);
+  // An empty links list stays the same array, so an unreadable links line the page keeps is kept by this write.
+  const links = page.frontmatter.links.length === 0
+    ? page.frontmatter.links
+    : unique(page.frontmatter.links.map(link => (link === other.filename ? survivor.filename : link)))
+      .filter(link => link !== page.filename);
   // A relation's evidence is a quote of the content, so the links it names are renamed the same way.
   const relations = (page.frontmatter.relations ?? []).map(relation => ({
     ...relation,
@@ -566,7 +623,7 @@ function absorb(
  * content only when the merged page still holds it, so a relation that is already dead stays dead. A link in an added
  * quote or in moved evidence points at the survivor, and the links it names are added to the survivor's links.
  */
-function absorbInto(root: string, survivor: WikiPage, other: WikiPage): WikiPage {
+function absorbInto(root: WikiRoot, survivor: WikiPage, other: WikiPage): WikiPage {
   const renameLinks = (text: string): string => text.replace(/\[\[([^\]]+)\]\]/g, (match: string, inner: string) =>
     resolvePageFilename(root, inner.trim()) === other.filename ? `[[${survivor.frontmatter.title}]]` : match);
   const relations = other.frontmatter.relations ?? [];
@@ -593,8 +650,28 @@ function absorbInto(root: string, survivor: WikiPage, other: WikiPage): WikiPage
   };
 }
 
+/** The list fields the survivor of a merge is written with, so a raw line of one of them this version cannot carry over refuses the merge. */
+const SURVIVOR_LIST_KEYS = ['aliases', 'links', 'merged_from'] as const;
+
+/**
+ * The list fields of the merged page that the survivor takes over: its aliases. Its other raw lines stay in its archived bytes.
+ */
+const MERGED_PAGE_LIST_KEYS = ['aliases'] as const;
+
+/**
+ * The reason a page holds a raw line of one of `keys` that this version does not read, or undefined. Such a line stays in
+ * extra, and a write that sets its field replaces it.
+ */
+function unreadableListReason(page: WikiPage, keys: readonly string[]): string | undefined {
+  const extra = page.frontmatter.extra ?? [];
+  const key = keys.find(name => extra.some(line => new RegExp(`^${name}\\s*:`).test(line)));
+  return key === undefined
+    ? undefined
+    : `${key} line in page is not a list this version reads; write it as ${key}: ["..."] or delete the line`;
+}
+
 function merge(
-  root: string,
+  root: WikiRoot,
   survivorName: string,
   otherName: string,
   expectedRevision: number | undefined,
@@ -607,9 +684,15 @@ function merge(
   requireRevision(survivor, expectedRevision);
   const other = loadPage(root, otherName);
   requireActive(other);
-  assertNotBlacklisted(root, [survivor.content, other.content]);
+  assertNotBlacklisted(projectOfWiki(root), [survivor.content, other.content]);
 
-  // Check everything that can refuse before the first write.
+  // Check everything that can refuse before the first write. A line this version cannot read is not carried over by a write
+  // that sets its field, so a merge whose survivor or merged page holds one is refused.
+  const checked: Array<[WikiPage, readonly string[]]> = [[survivor, SURVIVOR_LIST_KEYS], [other, MERGED_PAGE_LIST_KEYS]];
+  for (const [page, keys] of checked) {
+    const unreadable = unreadableRelationsReason(page) ?? unreadableListReason(page, keys);
+    if (unreadable) throw new Error(`${page.filename}: ${unreadable}; merge refused`);
+  }
   const wikiDir = ensureWikiDir(root);
   const archiveDir = join(wikiDir, ARCHIVE_DIR);
   const from = join(wikiDir, other.filename);
@@ -673,7 +756,7 @@ function merge(
  * stopped after this step, so it is left as it is. A link that names another page was changed by someone else, and the
  * undo refuses. The rest of each record stays as it is.
  */
-function claimsToRestore(root: string, target: WikiLifecycleReceipt, targetId: string): Claim[] {
+function claimsToRestore(root: WikiRoot, target: WikiLifecycleReceipt, targetId: string): Claim[] {
   const moved = new Map<string, Extract<WikiLifecycleEffect, { kind: 'claim' }>>();
   for (const effect of target.effects) {
     if (effect.kind !== 'claim') continue;
@@ -724,6 +807,20 @@ function sameVersion(a: Pick<WikiPage, 'frontmatter' | 'content'>, b: Pick<WikiP
   return withoutVersion(a) === withoutVersion(b) && a.content.trim() === b.content.trim();
 }
 
+/**
+ * True when a page file still holds the version a write or create left: its exact bytes, or that version again with only its
+ * revision and update time changed (a later write or an undo stores the revision and sets the update time). The stored version
+ * must have the bytes the operation left, so a change made by hand before the next write is not taken for it.
+ */
+function holdsLeftVersion(wikiDir: string, filename: string, current: Buffer, left: { revisionAfter: number; sha256After: string }): boolean {
+  if (sha256Hex(current) === left.sha256After) return true;
+  const stored = readSnapshotBytes(wikiDir, filename, left.revisionAfter);
+  if (!stored || sha256Hex(stored) !== left.sha256After) return false;
+  const now = parseFrontmatter(current.toString('utf-8'));
+  const then = parseFrontmatter(stored.toString('utf-8'));
+  return now !== null && then !== null && sameVersion(now, then);
+}
+
 /** True when the last history row of a page was written by this undo request. */
 function wroteByUndo(wikiDir: string, filename: string, undoRequestId: string): boolean {
   const rows = readHistoryRows(wikiDir, filename);
@@ -732,7 +829,7 @@ function wroteByUndo(wikiDir: string, filename: string, undoRequestId: string): 
 }
 
 /** Revert the effects of an earlier operation. Refuses when a page changed since that operation. */
-function undo(root: string, targetId: string, undoRequestId: string): void {
+function undo(root: WikiRoot, targetId: string, undoRequestId: string): void {
   const target = readReceipt(root, targetId);
   if (!target) throw new Error(`no receipt for ${targetId}`);
   // undoneBy is the last write of an undo, after every step. When it names this request, the steps are done and only the
@@ -748,10 +845,10 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
   for (const effect of target.effects) {
     if (effect.kind === 'archive') {
       const archived = join(wikiDir, ARCHIVE_DIR, effect.filename);
-      if (existsSync(archived)) assertNotBlacklisted(root, [readFileSync(archived, 'utf-8')]);
+      if (existsSync(archived)) assertNotBlacklisted(projectOfWiki(root), [readFileSync(archived, 'utf-8')]);
     } else if (effect.kind === 'write') {
       const bytes = readSnapshotBytes(wikiDir, effect.filename, effect.revisionBefore);
-      if (bytes) assertNotBlacklisted(root, [bytes.toString('utf-8')]);
+      if (bytes) assertNotBlacklisted(projectOfWiki(root), [bytes.toString('utf-8')]);
     }
   }
   const steps: Array<() => void> = [];
@@ -801,7 +898,7 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
     if (wroteByUndo(wikiDir, filename, undoRequestId) && (effect.kind === 'create' ? !present : present && sha256Hex(readFileSync(current)) !== effect.sha256After)) {
       continue;
     }
-    if (!present || sha256Hex(readFileSync(current)) !== effect.sha256After) {
+    if (!present || !holdsLeftVersion(wikiDir, filename, readFileSync(current), effect)) {
       throw new Error(`${filename} changed since ${targetId}; undo refused`);
     }
     if (effect.kind === 'create') {
@@ -843,7 +940,7 @@ function undo(root: string, targetId: string, undoRequestId: string): void {
  * Run one lifecycle operation under the wiki lock and return its receipt.
  * A request id used before returns the stored receipt when the request is the same.
  */
-export function runWikiLifecycle(root: string, input: WikiLifecycleInput): WikiLifecycleReceipt {
+export function runWikiLifecycle(root: WikiRoot, input: WikiLifecycleInput): WikiLifecycleReceipt {
   if (!historyEnabled()) throw new Error('wiki lifecycle needs OMC_WIKI_HISTORY=1');
   const request = normalizeRequest(input);
   return withWikiLock(root, () => {
@@ -859,6 +956,9 @@ export function runWikiLifecycle(root: string, input: WikiLifecycleInput): WikiL
     switch (request.action) {
       case 'correct':
         correct(root, request, request.requestId, effects);
+        break;
+      case 'edit':
+        edit(root, request, request.requestId, effects);
         break;
       case 'withdraw':
         withdraw(root, request, request.requestId, effects);

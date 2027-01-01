@@ -18,6 +18,7 @@ import {
   isActivePage,
 } from './storage.js';
 import { pagesAt } from './past-time.js';
+import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
 
 /**
  * Tokenize text for search, with CJK bi-gram support.
@@ -156,13 +157,15 @@ export function queryWiki(
   matches.sort((a, b) => b.score - a.score);
   const limited = matches.slice(0, limit);
 
-  // Log the query operation
-  appendLog(root, {
-    timestamp: new Date().toISOString(),
-    operation: 'query',
-    pagesAffected: limited.map(m => m.page.filename),
-    summary: `Query "${queryText}" → ${limited.length} results (of ${matches.length} total)`,
-  });
+  // Log the query operation; an off-record session writes no log entry, query text included
+  if (memoryWriteRefusal() === null) {
+    appendLog(root, {
+      timestamp: new Date().toISOString(),
+      operation: 'query',
+      pagesAffected: limited.map(m => m.page.filename),
+      summary: `Query "${queryText}" → ${limited.length} results (of ${matches.length} total)`,
+    });
+  }
 
   return limited;
 }

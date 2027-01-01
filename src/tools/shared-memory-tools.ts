@@ -15,6 +15,7 @@
 import { z } from 'zod';
 import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import {
   writeEntry,
   readEntry,
@@ -57,6 +58,8 @@ export const sharedMemoryWriteTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
     try {
       const root = validateWorkingDirectory(args.workingDirectory);
       const entry = writeEntry(args.namespace, args.key, maskForStorage(args.value), args.ttl, root);
@@ -205,6 +208,8 @@ export const sharedMemoryDeleteTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
     try {
       const root = validateWorkingDirectory(args.workingDirectory);
       const deleted = deleteEntry(args.namespace, args.key, root);
@@ -245,6 +250,8 @@ export const sharedMemoryCleanupTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
     try {
       const root = validateWorkingDirectory(args.workingDirectory);
       const result = cleanupExpired(args.namespace, root);

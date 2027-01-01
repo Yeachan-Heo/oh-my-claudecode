@@ -7,6 +7,15 @@ export const DEFAULT_ON_GROUPS: readonly string[];
 /** The groups that are off until OMC_ENABLE_TOOLS names them. */
 export const OPT_IN_GROUPS: readonly string[];
 
+/** A group that OMC_ONLY_TOOLS can name. */
+export type OnlyToolsGroup = 'memory';
+
+/** The tool names of each OMC_ONLY_TOOLS group. A group lists tool names, not categories. */
+export const ONLY_TOOLS_GROUPS: Readonly<Record<OnlyToolsGroup, readonly string[]>>;
+
+/** The group named in OMC_ONLY_TOOLS, or undefined when the value is unset or blank. An unknown name throws. */
+export function parseOnlyTools(value: string | undefined): OnlyToolsGroup | undefined;
+
 /** Categories named in OMC_DISABLE_TOOLS; defaults to process.env.OMC_DISABLE_TOOLS. Unknown names are ignored. */
 export function parseDisabledGroups(envValue?: string): Set<string>;
 

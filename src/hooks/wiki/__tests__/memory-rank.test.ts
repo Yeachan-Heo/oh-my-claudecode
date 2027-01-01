@@ -55,6 +55,62 @@ describe('searchTokens', () => {
   });
 });
 
+describe('rankMemory admits a vector alone only at meaningMin', () => {
+  const release = entry({ id: 'release.md', title: 'Release plan', body: 'Gradual rollout through the gateway.' });
+
+  it('admits an entry with no word match when its similarity reaches meaningMin, ordered by that similarity', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [{ ...release, meaning: 0.94 }]);
+
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['release.md']);
+    expect(hits[0].reason).toEqual({ words: [], fragments: [], meaning: 0.94 });
+    expect(hits[0].score).toBeCloseTo(0.94, 10);
+  });
+
+  it('does not admit an entry whose similarity is below meaningMin', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [{ ...release, meaning: 0.3 }]);
+
+    expect(hits).toEqual([]);
+  });
+
+  it('never admits an entry by its similarity when no meaningMin is given', () => {
+    const hits = rankMemory(query('canary'), [{ ...release, meaning: 1 }]);
+
+    expect(hits).toEqual([]);
+  });
+
+  it('does not admit an entry with no similarity, even with a meaningMin', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [release]);
+
+    expect(hits).toEqual([]);
+  });
+
+  it('orders an entry admitted by its words before an entry the vector admits alone, whatever the similarity', () => {
+    const wordsOnly = entry({ id: 'words.md', title: 'Deploy', body: 'Canary checklist.' });
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [{ ...release, meaning: 0.99 }, wordsOnly]);
+
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['words.md', 'release.md']);
+    expect(hits.map(hit => hit.byWords)).toEqual([true, false]);
+  });
+
+  it('orders two entries the vector admits alone by their similarity', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [
+      { ...release, id: 'far.md', meaning: 0.6 },
+      { ...release, id: 'near.md', meaning: 0.9 },
+    ]);
+
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['near.md', 'far.md']);
+  });
+
+  it('orders two entries the vector admits alone by their age, newer first at the same similarity', () => {
+    const hits = rankMemory(query('canary', { meaningMin: 0.5 }), [
+      entry({ id: 'old.md', kind: 'note', title: 'Release', created: '2026-06-30', meaning: 0.9 }),
+      entry({ id: 'new.md', kind: 'note', title: 'Release', created: '2026-12-01', meaning: 0.9 }),
+    ]);
+
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['new.md', 'old.md']);
+  });
+});
+
 describe('rankMemory matches inflections and typos', () => {
   const rows: Array<[string, string, string, string[], string[]]> = [
     ['Polish inflection', 'rezerwacje', 'Rezerwacja terminu', [], ['rezerwacje']],
@@ -208,23 +264,48 @@ describe('rankMemory groups and projects', () => {
 });
 
 describe('rankMemory duplicates', () => {
-  it('shows a shared text once, from the wiki', () => {
-    const text = 'Używamy PostgreSQL 16 w produkcji.';
+  const text = 'Używamy PostgreSQL 16 w produkcji.';
+
+  it('shows a Claude Code note and a wiki page with the same text once, as the wiki page', () => {
     const hits = rankMemory(query('postgresql'), [
       entry({ id: 'c', kind: 'claude', title: 'Notatka', body: text }),
       entry({ id: 'w', kind: 'wiki', title: 'Baza', body: text }),
     ]);
     expect(hits.map(hit => hit.candidate.id)).toEqual(['w']);
+    expect(hits[0].candidate.kind).toBe('wiki');
   });
 
-  it('keeps the current project copy over a wiki copy from another project', () => {
-    const text = 'Używamy PostgreSQL 16 w produkcji.';
+  it('keeps the wiki page from another project, and drops the Claude Code note of the current project', () => {
     const hits = rankMemory(query('postgresql'), [
       entry({ id: 'c', kind: 'claude', title: 'Notatka', body: text }),
       entry({ id: 'w', kind: 'wiki', project: 'bakery', title: 'Baza', body: text }),
     ]);
-    expect(hits.map(hit => hit.candidate.id)).toEqual(['c']);
-    expect(hits[0].group).toBe('project');
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['w']);
+    expect(hits[0].group).toBe('other');
+  });
+
+  it('keeps two wiki pages with the same text', () => {
+    const hits = rankMemory(query('postgresql'), [
+      entry({ id: 'w2', kind: 'wiki', title: 'Baza', body: text }),
+      entry({ id: 'w1', kind: 'wiki', title: 'Baza', body: text }),
+    ]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['w1', 'w2']);
+  });
+
+  it('keeps two Claude Code notes with the same text', () => {
+    const hits = rankMemory(query('postgresql'), [
+      entry({ id: 'c2', kind: 'claude', title: 'Notatka', body: text }),
+      entry({ id: 'c1', kind: 'claude', title: 'Notatka', body: text }),
+    ]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['c1', 'c2']);
+  });
+
+  it('keeps a Claude Code note and a wiki page whose texts differ', () => {
+    const hits = rankMemory(query('postgresql'), [
+      entry({ id: 'c', kind: 'claude', title: 'Notatka', body: text }),
+      entry({ id: 'w', kind: 'wiki', title: 'Baza', body: 'PostgreSQL 16 działa na dwóch serwerach.' }),
+    ]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['c', 'w']);
   });
 });
 
@@ -336,6 +417,22 @@ describe('rankMemory counts the words no entry has', () => {
     const withForeign = rankMemory(asked, [own, foreign]);
     expect(withForeign.map(hit => hit.candidate.id)).toEqual(['own']);
     expect(withForeign).toEqual(alone);
+  });
+
+  it('keeps a word hit of another project when entries the similarity alone admits are added', () => {
+    const own = [1, 2, 3].map(n => entry({ id: `own${n}.md`, title: 'Obiad', body: 'zupa' }));
+    const foreign = entry({ id: 'foreign.md', project: 'bakery', title: 'Cennik', body: 'kolor rower' });
+    const vectorOnly = [1, 2].map(n => entry({ id: `vector${n}.md`, title: 'Wyjazd', meaning: 0.9 }));
+    const asked = query('kolor rower zupa', { meaningMin: 0.5 });
+
+    expect(rankMemory(asked, [...own, foreign]).map(hit => hit.candidate.id)).toEqual(['foreign.md']);
+    // Three own entries hold 'zupa', so the other project's share is about 0.77, above its 0.75. The two added entries
+    // match no query word, so they must not raise the weight of 'zupa' and push that share below 0.75.
+    expect(rankMemory(asked, [...own, foreign, ...vectorOnly]).map(hit => hit.candidate.id)).toEqual([
+      'vector1.md',
+      'vector2.md',
+      'foreign.md',
+    ]);
   });
 });
 
@@ -464,6 +561,35 @@ describe('rankMemory judges a CJK title by its characters in the question', () =
     expect(rankMemory(long, [entry({ id: 'alias', aliases: ['密码重置'] })])).toEqual([]);
     const hits = rankMemory(query('密码多久要改'), [entry({ id: 'tag', tags: ['密码重置'] })]);
     expect(hits.map(hit => hit.candidate.id)).toEqual(['tag']);
+  });
+});
+
+describe('rankMemory finds a CJK word that an entry holds whole', () => {
+  it.each([
+    ['認証', '認証設定を変更する'],
+    ['배포', '배포를 중지한다'],
+    ['部署', '星期四部署到生产环境'],
+    ['인증서', '인증서를 갱신한다'],
+    ['デプロイ', 'デプロイは木曜日のみ'],
+    ['ログ', 'ログを確認する'],
+  ])('finds %s in the body %s', (text, body) => {
+    const hits = rankMemory(query(text), [entry({ id: 'e', title: 'Notes', body })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('finds a Korean word in a longer title', () => {
+    const hits = rankMemory(query('배포'), [entry({ id: 'e', title: '배포 일정 안내 문서' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it.each([
+    ['one character', '認', '認証設定を変更する'],
+    ['the end of another word with a particle', '設定を', '予定を確認する'],
+    ['a part of a longer katakana word', 'ログ', 'ログインを確認する'],
+    ['a run of hiragana alone', 'API ですか', '明日ですか'],
+    ['a common Korean verb ending', '변경을 합니다', '환경을 합니다'],
+  ])('does not admit an entry by %s', (_label, text, body) => {
+    expect(rankMemory(query(text), [entry({ id: 'e', title: 'Notes', body })])).toEqual([]);
   });
 });
 

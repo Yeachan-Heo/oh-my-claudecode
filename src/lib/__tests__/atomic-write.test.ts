@@ -13,6 +13,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -730,52 +731,76 @@ describe('atomicWriteJson', () => {
   });
 
   it.skipIf(process.platform !== 'linux')('shares the operation deadline with SQLite lock release', async () => {
-    const directory = mkdtempSync(join(tmpdir(), 'atomic-write-lock-shared-deadline-'));
+    const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'atomic-write-lock-shared-deadline-')));
     directories.push(directory);
     const stateDirectory = join(directory, 'state');
     mkdirSync(stateDirectory);
     const lockPath = join(stateDirectory, 'last-tool-error.json.lock');
     const databasePath = join(stateDirectory, '.state-mutation-locks.db');
-    const markerPath = join(directory, 'writer-locked');
+    const readyPath = join(directory, 'holder-ready');
+    const startPath = join(directory, 'holder-start');
+    const lockedPath = join(directory, 'holder-locked');
+    const stopPath = join(directory, 'holder-stop');
+    // The holder loads the database and reports ready before the lock is taken. It begins its write transaction only once
+    // the callback writes startPath, and keeps it until the test writes stopPath, after the release under test has run.
+    // The holder exits on its own after 60 s, so it cannot outlive a failed run.
     const holderScript = `
       import Database from 'better-sqlite3';
-      import { writeFileSync } from 'node:fs';
-      const database = new Database(process.argv[1]);
+      import { existsSync, writeFileSync } from 'node:fs';
+      const [databasePath, readyPath, startPath, lockedPath, stopPath] = process.argv.slice(1);
+      const waitCell = new Int32Array(new SharedArrayBuffer(4));
+      const giveUpAt = Date.now() + 60_000;
+      const database = new Database(databasePath);
       database.pragma('journal_mode = WAL');
       database.exec('CREATE TABLE IF NOT EXISTS state_mutation_locks (lock_key TEXT PRIMARY KEY, version INTEGER NOT NULL, pid INTEGER NOT NULL, process_start TEXT NOT NULL, created_at TEXT NOT NULL, nonce TEXT NOT NULL)');
-      database.exec('BEGIN IMMEDIATE');
-      writeFileSync(process.argv[2], 'locked');
-      setTimeout(() => {
+      writeFileSync(readyPath, 'ready');
+      while (!existsSync(startPath) && !existsSync(stopPath) && Date.now() < giveUpAt) Atomics.wait(waitCell, 0, 0, 2);
+      if (existsSync(startPath) && !existsSync(stopPath)) {
+        database.exec('BEGIN IMMEDIATE');
+        writeFileSync(lockedPath, 'locked');
+        while (!existsSync(stopPath) && Date.now() < giveUpAt) Atomics.wait(waitCell, 0, 0, 2);
         database.exec('ROLLBACK');
-        database.close();
-      }, 900);
+      }
+      database.close();
     `;
-    let holder: ReturnType<typeof spawn> | undefined;
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', holderScript, databasePath, readyPath, startPath, lockedPath, stopPath], {
+      stdio: ['ignore', 'ignore', 'ignore'],
+    });
+    const exited = new Promise<void>(resolve => holder.once('exit', () => resolve()));
     const waitCell = new Int32Array(new SharedArrayBuffer(4));
 
     try {
+      const readyDeadline = Date.now() + 20_000;
+      while (!existsSync(readyPath)) {
+        if (holder.exitCode !== null || holder.signalCode !== null || Date.now() > readyDeadline) {
+          throw new Error('the SQLite lock holder did not load its database');
+        }
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+
+      // The clock starts once the holder is ready, so process start-up and module loading are not measured.
       const startedAt = Date.now();
       const result = withStateFileLockAtPathSync(lockPath, () => {
-        holder = spawn(process.execPath, ['--input-type=module', '-e', holderScript, databasePath, markerPath], {
-          stdio: ['ignore', 'ignore', 'ignore'],
-        });
-        const waitDeadline = Date.now() + 1000;
-        while (!existsSync(markerPath) && Date.now() < waitDeadline) {
-          Atomics.wait(waitCell, 0, 0, 5);
-        }
-        expect(existsSync(markerPath)).toBe(true);
+        writeFileSync(startPath, 'start');
+        const lockedDeadline = Date.now() + 5_000;
+        while (!existsSync(lockedPath) && Date.now() < lockedDeadline) Atomics.wait(waitCell, 0, 0, 2);
+        expect(existsSync(lockedPath)).toBe(true);
         return 'written';
       }, false, 1, 1000, 1000, 300);
       const elapsedMs = Date.now() - startedAt;
 
+      // The holder keeps its transaction until after the release, so only the shared deadline ends the release wait:
+      // a release that waited out its own 1000 ms busy timeout would exceed the bound below.
       expect(result).toEqual({ acquired: false, value: undefined, callbackRan: true });
       expect(getStateFileLockFailureKind()).toBe('contention');
       expect(existsSync(lockPath)).toBe(true);
       expect(elapsedMs).toBeLessThan(600);
     } finally {
-      if (holder && holder.exitCode === null && holder.signalCode === null) {
-        await new Promise<void>(resolve => holder?.once('exit', () => resolve()));
-      }
+      // Written on every path, including a failed check, so the holder always ends and releases the database.
+      writeFileSync(stopPath, 'stop');
+      const killTimer = setTimeout(() => holder.kill('SIGKILL'), 10_000);
+      await exited;
+      clearTimeout(killTimer);
       if (existsSync(lockPath)) {
         const retainedLock = acquireStateFileLockAtPathSync(lockPath, 1, true, false, 100);
         if (retainedLock) releaseStateFileLockSync(retainedLock);

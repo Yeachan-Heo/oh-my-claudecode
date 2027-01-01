@@ -6,7 +6,7 @@
  * their schema and version; this module only opens and reports a clear error when no engine has FTS5.
  */
 
-import { mkdirSync } from 'fs';
+import { existsSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
 import { loadSqliteEngine } from '../../scripts/lib/sqlite-engine.mjs';
 
@@ -25,13 +25,20 @@ export interface FtsDatabase {
   close(): void;
 }
 
+type OpenOptions = { readonly?: boolean; fileMustExist?: boolean };
+
+function engineConstructor(): new (path: string, options?: OpenOptions) => Database {
+  const { Database: DatabaseConstructor, reason } = loadSqliteEngine();
+  if (!DatabaseConstructor) throw new FtsUnavailableError(reason ?? 'no SQLite engine with FTS5 is available');
+  return DatabaseConstructor;
+}
+
 /**
  * Open (creating the directory and file when missing) a database in the given
  * journal mode, WAL by default. Throws FtsUnavailableError when no engine has FTS5.
  */
 export function openFtsDatabase(path: string, journalMode: 'WAL' | 'DELETE' = 'WAL'): FtsDatabase {
-  const { Database: DatabaseConstructor, reason } = loadSqliteEngine();
-  if (!DatabaseConstructor) throw new FtsUnavailableError(reason ?? 'no SQLite engine with FTS5 is available');
+  const DatabaseConstructor = engineConstructor();
   mkdirSync(dirname(path), { recursive: true });
   const db = new DatabaseConstructor(path);
   try {
@@ -40,5 +47,18 @@ export function openFtsDatabase(path: string, journalMode: 'WAL' | 'DELETE' = 'W
     db.close();
     throw error;
   }
+  return { db, close: () => db.close() };
+}
+
+/**
+ * Open an existing database for reading. A missing file is an error: neither the file nor its directory is created, and the
+ * journal mode is not touched. The file is opened read-only by the engine, on both engines, so a write is refused. A WAL index
+ * can still gain its -wal and -shm files while the handle is open, because SQLite creates them for a reader when the directory
+ * is writable.
+ */
+export function openFtsDatabaseReadOnly(path: string): FtsDatabase {
+  const DatabaseConstructor = engineConstructor();
+  if (!existsSync(path)) throw new Error('the index file does not exist');
+  const db = new DatabaseConstructor(path, { readonly: true, fileMustExist: true });
   return { db, close: () => db.close() };
 }

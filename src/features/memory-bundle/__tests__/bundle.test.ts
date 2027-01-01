@@ -10,9 +10,10 @@ import { memoryExportCommand, memoryImportCommand, memoryLintCommand } from '../
 import { buildMemoryBundle, skillPathOf } from '../collect.js';
 import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
-import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
+import { readHistoryRows, readSnapshotBytes, sha256Hex } from '../../../hooks/wiki/history.js';
+import { deletePage, getWikiDir, parseFrontmatter, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { KIND_DIR, parseDocument, renderConcept, sha256 } from '../bundle.js';
+import { elementsOf, KIND_DIR, parseDocument, refreshBundleIndex, renderConcept, rootIndexData, sha256 } from '../bundle.js';
 import { importMemoryBundle } from '../import.js';
 import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
@@ -1533,5 +1534,217 @@ describe('omc memory bundle of a linked worktree under OMC_MEMORY=1', () => {
     expect(existsSync(join(main, '.omc', 'skills', 'review.md'))).toBe(true);
     expect((await importMemoryBundle({ projectRoot: main, files: withoutSkill, prune: true })).removed).toBe(1);
     expect(existsSync(join(main, '.omc', 'skills', 'review.md'))).toBe(false);
+  });
+});
+
+describe('omc memory bundle with the stored versions of wiki pages', () => {
+  let base: string;
+  let home: string;
+
+  const page = (filename: string, content: string) => ({
+    filename,
+    frontmatter: {
+      title: filename, tags: [], created: '2026-12-01T10:00:00.000Z', updated: '2026-12-01T10:00:00.000Z', sources: [], links: [],
+      category: 'reference' as const, confidence: 'high' as const, schemaVersion: 1,
+    },
+    content,
+  });
+
+  /** A fresh repository under `base`; the memory of a project is kept per repository. */
+  const projectAt = (name: string): string => {
+    const path = join(base, name);
+    execFileSync('git', ['init', '-q', path]);
+    return path;
+  };
+
+  /** The stored text of a version of a page, or '' when the version is not stored. */
+  const storedText = (root: string, filename: string, revision: number): string =>
+    readSnapshotBytes(getWikiDir(root), filename, revision)?.toString('utf-8') ?? '';
+
+  const wikiElementOf = (files: Map<string, string>, id: string) =>
+    elementsOf(files).find((element) => element.kind === 'wiki' && element.id === id);
+
+  /** The bundle with the history of the wiki element `id` replaced by `history`; the rest of the bundle is unchanged. */
+  function withHistoryOf(files: Map<string, string>, id: string, history: unknown): Map<string, string> {
+    const element = wikiElementOf(files, id);
+    if (element === undefined) throw new Error(`no wiki element ${id}`);
+    const changed = new Map(files);
+    changed.set(`wiki/${id}.md`, renderConcept({ ...element, meta: { ...element.meta, history } }, 'test-bundle', '2026-12-01T10:00:00.000Z'));
+    return changed;
+  }
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-bundle-history-')));
+    home = join(base, 'home');
+    mkdirSync(home);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('OMC_HOME', join(base, 'omc-home'));
+    vi.stubEnv('OMC_MEMORY', '');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('leaves the history out of a bundle made without the option, and imports its pages as before', async () => {
+    const src = projectAt('src');
+    writePage(src, page('alpha.md', 'v1\n'));
+    writePage(src, page('alpha.md', 'v2\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h' });
+    expect(wikiElementOf(files, 'alpha')?.meta).not.toHaveProperty('history');
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    expect(readPage(dest, 'alpha.md')?.content).toBe('v2\n');
+    expect(readHistoryRows(getWikiDir(dest), 'alpha.md')).toEqual([]);
+  });
+
+  it('gives an empty project the same entries and versions of a page', async () => {
+    const src = projectAt('src');
+    writePage(src, page('alpha.md', 'v1\n'));
+    writePage(src, page('alpha.md', 'v2\n'));
+    writePage(src, page('alpha.md', 'v3\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    const rows = readHistoryRows(getWikiDir(src), 'alpha.md');
+    expect(rows).toHaveLength(2);
+    expect(readHistoryRows(getWikiDir(dest), 'alpha.md')).toEqual(rows);
+    expect(storedText(dest, 'alpha.md', 1)).toContain('v1\n');
+    for (const row of rows) expect(storedText(dest, 'alpha.md', row.revision)).toBe(storedText(src, 'alpha.md', row.revision));
+    expect(readPage(dest, 'alpha.md')?.frontmatter.revision).toBe(readPage(src, 'alpha.md')?.frontmatter.revision);
+  });
+
+  it('carries the marker of a history that the store folded out', async () => {
+    const src = projectAt('src');
+    for (let n = 1; n <= 55; n++) writePage(src, page('alpha.md', `v${n}\n`));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    const rows = readHistoryRows(getWikiDir(src), 'alpha.md');
+    expect(rows[0]?.merged).toBeDefined();
+    expect(readHistoryRows(getWikiDir(dest), 'alpha.md')).toEqual(rows);
+  });
+
+  it('writes no new version on a second import of the same bundle', async () => {
+    const src = projectAt('src');
+    writePage(src, page('alpha.md', 'v1\n'));
+    writePage(src, page('alpha.md', 'v2\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    const once = readHistoryRows(getWikiDir(dest), 'alpha.md');
+    expect(once).toHaveLength(1);
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    expect(readHistoryRows(getWikiDir(dest), 'alpha.md')).toEqual(once);
+  });
+
+  it('masks the secrets of a stored version as it masks the page', async () => {
+    const secret = 'sk-ant-api03-AAAAAAAAAAAAAAAAAAAA';
+    const src = projectAt('src');
+    writePage(src, page('alpha.md', `Key for the demo: ${secret}\n`));
+    writePage(src, page('alpha.md', 'Key rotated\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+    for (const text of files.values()) expect(text).not.toContain(secret);
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    const stored = storedText(dest, 'alpha.md', 1);
+    expect(stored).toContain('Key for the demo:');
+    expect(stored).not.toContain(secret);
+    expect(readHistoryRows(getWikiDir(dest), 'alpha.md')[0]?.sha256).toBe(sha256Hex(stored));
+  });
+
+  it('masks a secret right after a line break in a field of a stored version, as it masks the page', async () => {
+    const token = `ghp_${'1'.repeat(36)}`;
+    const src = projectAt('src');
+    const first = page('alpha.md', 'v1\n');
+    writePage(src, { ...first, frontmatter: { ...first.frontmatter, evidence: `log:\n${token}` } });
+    writePage(src, page('alpha.md', 'v2\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+    for (const text of files.values()) expect(text).not.toContain(token);
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    expect(parseFrontmatter(storedText(dest, 'alpha.md', 1))?.frontmatter.evidence).toBe('log:\nghp_[REDACTED]');
+  });
+
+  it('keeps the bytes of a stored version that holds no secret', async () => {
+    const src = projectAt('src');
+    const first = page('alpha.md', 'v1\n');
+    writePage(src, { ...first, frontmatter: { ...first.frontmatter, evidence: 'log: line one\nline two' } });
+    writePage(src, page('alpha.md', 'v2\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+    const history = wikiElementOf(files, 'alpha')?.meta.history;
+    expect(history).toContainEqual(expect.objectContaining({ revision: 1, text: storedText(src, 'alpha.md', 1) }));
+  });
+
+  it('imports a stored version whose title has an unclosed private tag', async () => {
+    const src = projectAt('src');
+    const first = page('alpha.md', 'v1\n');
+    writePage(src, { ...first, frontmatter: { ...first.frontmatter, title: 'Notes <private>open' } });
+    writePage(src, page('alpha.md', 'v2\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    expect(parseFrontmatter(storedText(dest, 'alpha.md', 1))?.content).toBe('v1\n');
+  });
+
+  it('takes no recall approval into a stored version', async () => {
+    const src = projectAt('src');
+    const approved = page('alpha.md', 'v1\n');
+    writePage(src, { ...approved, frontmatter: { ...approved.frontmatter, recall: true, recall_summary: 'Alpha for the team' } });
+    writePage(src, page('alpha.md', 'v2\n'));
+    expect(storedText(src, 'alpha.md', 1)).toContain('recall');
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+
+    const dest = projectAt('dest');
+    expect((await importMemoryBundle({ projectRoot: dest, files })).code).toBe(0);
+    expect(storedText(dest, 'alpha.md', 1)).not.toBe('');
+    expect(storedText(dest, 'alpha.md', 1)).not.toContain('recall');
+    expect(parseFrontmatter(storedText(dest, 'alpha.md', 1))?.content).toBe('v1\n');
+  });
+
+  it('refuses a bundle whose stored version names a revision outside the history folder, and writes nothing', async () => {
+    const src = projectAt('src');
+    writePage(src, page('alpha.md', 'v1\n'));
+    writePage(src, page('alpha.md', 'v2\n'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'bundle-h', includeHistory: true });
+    const history = wikiElementOf(files, 'alpha')?.meta.history as Array<Record<string, unknown>>;
+    const tampered = withHistoryOf(files, 'alpha', history.map((row) => ({ ...row, revision: '../../escape' })));
+
+    const dest = projectAt('dest');
+    const report = await importMemoryBundle({ projectRoot: dest, files: tampered });
+    expect(report.code).toBe(2);
+    expect(report.refused).toContain('invalid revision');
+    expect(readPage(dest, 'alpha.md')).toBeNull();
+    expect(existsSync(join(getWikiDir(dest), '.history'))).toBe(false);
+  });
+});
+
+describe('omc memory bundle root index with team keys', () => {
+  const KEY = '1'.repeat(64);
+
+  it('writes team_keys to the root index only when the list is not empty, and keeps no key of an earlier index', () => {
+    const files = new Map<string, string>();
+    refreshBundleIndex(files, { bundleId: 'bundle-keys', teamKeys: [KEY] });
+    expect(rootIndexData(files)?.team_keys).toEqual([KEY]);
+
+    refreshBundleIndex(files, { teamKeys: [] });
+    expect(rootIndexData(files)).not.toHaveProperty('team_keys');
+
+    refreshBundleIndex(files, { teamKeys: [KEY] });
+    refreshBundleIndex(files);
+    expect(rootIndexData(files)?.bundle_id).toBe('bundle-keys');
+    expect(rootIndexData(files)).not.toHaveProperty('team_keys');
+    expect(files.get('index.md')).not.toContain(KEY);
   });
 });

@@ -79,8 +79,9 @@ let adapters: Map<string, PlatformAdapter> | undefined;
  */
 function adapterMap(): Map<string, PlatformAdapter> {
   if (adapters === undefined) {
-    adapters = new Map<string, PlatformAdapter>();
-    for (const adapter of BUILTIN_PLATFORM_ADAPTERS) adapters.set(adapter.id, adapter);
+    const filled = new Map<string, PlatformAdapter>();
+    for (const adapter of BUILTIN_PLATFORM_ADAPTERS) filled.set(adapter.id, adapter);
+    adapters = filled;
   }
   return adapters;
 }

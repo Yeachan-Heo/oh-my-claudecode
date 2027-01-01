@@ -3,7 +3,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import type { Command } from 'commander';
 import {
   buildMemoryBundle,
@@ -17,6 +17,7 @@ import {
   previewCodexMemory,
   isConceptPath,
   lintBundle,
+  maskValue,
   memorySyncStatus,
   readBundleDir,
   redact,
@@ -27,9 +28,26 @@ import {
   watchRootsFromEnv,
   writeBundleDir,
 } from '../../features/memory-bundle/index.js';
+import { consentOf, setConsent, type SyncConsent } from '../../features/memory-bundle/sync.js';
+import {
+  formatMemoryJsonl,
+  type MemoryEntry,
+  type MemoryImportPlan,
+  parseMemoryJsonl,
+  planMemoryImport,
+  readMemoryJsonl,
+  writeMemoryJsonl,
+} from '../../features/memory-bundle/jsonl.js';
+import { readAllPages, isPageFilename, pageFileExists, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
+import { WIKI_SCHEMA_VERSION, type WikiPage, type WikiPageFrontmatter } from '../../hooks/wiki/types.js';
+import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { ensureDirSync } from '../../lib/atomic-write.js';
+import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { GBRAIN_IMPORT_DEFAULT_LIMIT, importGbrainPages } from '../../features/memory-bundle/gbrain-import.js';
 import { normalizeGbrainBin, normalizeGbrainPrefix } from '../../features/memory-publish/gbrain.js';
+
+const LOCK_TIMEOUT_MS = 5_000;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -62,16 +80,115 @@ function bundleIdOf(files: Map<string, string>): string | null {
   }
 }
 
+/** The wiki pages as memory entries: the id is the filename without `.md`, and each date is the day of the stored time. */
+function entryOfPage(page: WikiPage): MemoryEntry {
+  const fm = page.frontmatter;
+  const day = (time: string | undefined): string | undefined => time?.slice(0, 10);
+  return storedFormOf({
+    id: page.filename.replace(/\.md$/, ''),
+    origin: fm.origin ?? 'imported',
+    title: fm.title,
+    body: page.content,
+    category: fm.category,
+    created: day(fm.created),
+    updated: day(fm.updated),
+    valid_from: day(fm.valid_from),
+    valid_until: day(fm.valid_until),
+    tags: fm.tags,
+    aliases: fm.aliases,
+    sources: fm.sources,
+    lifecycle: fm.lifecycle,
+    superseded_by: fm.superseded_by?.replace(/\.md$/, ''),
+    supersedes: fm.supersedes?.map((name) => name.replace(/\.md$/, '')),
+    confidence: fm.confidence,
+    recall: fm.recall,
+    recall_summary: fm.recall_summary,
+    evidence: fm.evidence,
+    about: fm.about,
+  });
+}
+
+/** The entry as the wiki stores and reads it back: the page defaults are filled in and empty lists are dropped, so equal content compares equal. */
+function storedFormOf(entry: MemoryEntry): MemoryEntry {
+  const form: MemoryEntry = { ...entry, category: entry.category ?? 'reference', confidence: entry.confidence ?? 'medium' };
+  for (const key of ['tags', 'aliases', 'sources', 'supersedes', 'about'] as const) {
+    if (form[key]?.length === 0) delete form[key];
+  }
+  return form;
+}
+
+/** The wiki page of an imported entry. Its dates are kept; a line without one takes the time of the import. */
+function pageOfEntry(entry: MemoryEntry, now: string): WikiPage {
+  const created = entry.created === undefined ? now : `${entry.created}T00:00:00.000Z`;
+  const updated = entry.updated === undefined ? created : `${entry.updated}T00:00:00.000Z`;
+  const frontmatter: WikiPageFrontmatter = {
+    title: entry.title,
+    tags: entry.tags ?? [],
+    created,
+    updated,
+    sources: entry.sources ?? [],
+    links: [],
+    category: entry.category ?? 'reference',
+    confidence: entry.confidence ?? 'medium',
+    schemaVersion: WIKI_SCHEMA_VERSION,
+    origin: entry.origin,
+    aliases: entry.aliases,
+    lifecycle: entry.lifecycle,
+    superseded_by: entry.superseded_by === undefined ? undefined : `${entry.superseded_by}.md`,
+    supersedes: entry.supersedes?.map((id) => `${id}.md`),
+    valid_from: entry.valid_from,
+    valid_until: entry.valid_until,
+    evidence: entry.evidence,
+    about: entry.about,
+  };
+  return { filename: `${entry.id}.md`, frontmatter, content: entry.body };
+}
+
+/**
+ * `omc memory export --jsonl <file>`: writes the current wiki pages as JSON Lines, one entry per line. A page that cannot be written as an
+ * entry is left out with its reason. An existing file is replaced only when it holds memory entries or nothing.
+ */
+function exportJsonl(file: string, projectRoot: string): number {
+  const path = resolve(file);
+  ensureDirSync(dirname(path));
+  return withFileLockSync(lockPathFor(path), () => {
+    if (readMemoryJsonl(path).bad.length > 0) throw new Error(`${file} holds lines that are not memory entries; give a new file`);
+    const entries: MemoryEntry[] = [];
+    for (const page of readAllPages(projectRoot)) {
+      // The text leaves the project as the bundle export leaves it: private blocks and known credential shapes are masked.
+      const entry = maskValue(entryOfPage(page)) as MemoryEntry;
+      try {
+        formatMemoryJsonl([entry]);
+        entries.push(entry);
+      } catch (error) {
+        console.error(`skipped: ${page.filename}: ${errorMessage(error)}`);
+      }
+    }
+    writeMemoryJsonl(path, entries);
+    console.log(`exported ${entries.length} entries to ${file}`);
+    return 0;
+  }, { timeoutMs: LOCK_TIMEOUT_MS });
+}
+
 export interface MemoryExportOptions {
   project?: string;
   out?: string;
   jsonFile?: string;
+  /** Write the current pages as JSON Lines to this file instead of a bundle. */
+  jsonl?: string;
+  /** Keep the earlier versions of the pages in the bundle (with --out or --json-file). */
+  history?: boolean;
 }
 
-/** `omc memory export --out <dir>` or `--json-file <file>`: writes the memory set as a bundle with a new bundle id. */
+/** `omc memory export --out <dir>`, `--json-file <file>` or `--jsonl <file>`: writes the memory set with a new bundle id, or as JSON Lines. */
 export async function memoryExportCommand(options: MemoryExportOptions): Promise<number> {
   try {
-    if (options.out === undefined && options.jsonFile === undefined) throw new Error('give --out <dir> or --json-file <file>');
+    if (options.jsonl !== undefined) {
+      if (options.out !== undefined || options.jsonFile !== undefined) throw new Error('give --jsonl alone, or --out <dir> or --json-file <file>');
+      if (options.history === true) throw new Error('--history applies to --out and --json-file, not to --jsonl');
+      return exportJsonl(options.jsonl, projectRootOf(options.project));
+    }
+    if (options.out === undefined && options.jsonFile === undefined) throw new Error('give --out <dir>, --json-file <file> or --jsonl <file>');
     // An export keeps the bundle id of the folder or JSON file it writes over, so the journal of the imports of its earlier export applies.
     const out = options.out === undefined ? undefined : resolve(options.out);
     const target = out ?? (options.jsonFile === undefined ? undefined : resolve(options.jsonFile));
@@ -88,7 +205,13 @@ export async function memoryExportCommand(options: MemoryExportOptions): Promise
     }
     const bundleId = priorId ?? randomUUID();
     // The bundle the export writes over is passed, so skills under a skill folder left out now stay in it, as the sync push keeps them.
-    const files = await buildMemoryBundle({ projectRoot: projectRootOf(options.project), bundleId, skipped, previous: existing });
+    const files = await buildMemoryBundle({
+      projectRoot: projectRootOf(options.project),
+      bundleId,
+      skipped,
+      previous: existing,
+      includeHistory: options.history === true,
+    });
     skipped.push(...unreadable.map((entry) => unreadableEntryNote(entry, files)));
     for (const item of skipped) console.error(`skipped: ${item}`);
     if (options.jsonFile !== undefined) {
@@ -169,14 +292,92 @@ export interface MemoryImportFromOptions {
   retry?: boolean;
   /** codex: cancel the condensing job; a later run needs --retry. */
   cancel?: boolean;
-  /** gbrain: send the pages; without it only the preview runs. */
+  /** gbrain, jsonl: write the new pages or entries; without it only the preview runs. */
   apply?: boolean;
+  /** jsonl: the JSON Lines file to import. */
+  file?: string;
   /** gbrain: pages taken in this run (default 50). */
   limit?: number;
   /** gbrain: only pages of this type. */
   type?: string;
   /** gbrain: only pages whose slug starts with this. */
   slugPrefix?: string;
+}
+
+interface JsonlImportOutcome {
+  plan: MemoryImportPlan;
+  /** Entries written as new wiki pages. */
+  written: number;
+  /** Entries that were planned to be written but were refused, with the reason. */
+  refused: string[];
+}
+
+/** The reason a new entry cannot become a wiki page, or null when it can. */
+function refusalOfNewPage(projectRoot: string, entry: MemoryEntry): string | null {
+  const filename = `${entry.id}.md`;
+  if (!isPageFilename(filename)) return 'the name is reserved in the wiki';
+  if (pageFileExists(projectRoot, filename)) return 'a page file of this name exists but cannot be read';
+  return null;
+}
+
+/** A line without a date takes the dates of the stored entry of its id, so a repeat import of it is the same entry and not a conflict. */
+function withStoredDates(incoming: MemoryEntry[], stored: MemoryEntry[]): MemoryEntry[] {
+  const known = new Map(stored.map((item): [string, MemoryEntry] => [item.id, item]));
+  return incoming.map((entry) => {
+    const current = known.get(entry.id);
+    if (current === undefined) return entry;
+    return { ...entry, created: entry.created ?? current.created, updated: entry.updated ?? current.updated };
+  });
+}
+
+/** Plans the entries against the wiki pages as they are now. */
+function planAgainstWiki(projectRoot: string, incoming: MemoryEntry[]): MemoryImportPlan {
+  const stored = readAllPages(projectRoot).map(entryOfPage);
+  return planMemoryImport(withStoredDates(incoming, stored), stored);
+}
+
+/** Plans the entries against the wiki and writes the new ones. Call it under the wiki lock. */
+function applyJsonlPlan(projectRoot: string, incoming: MemoryEntry[]): JsonlImportOutcome {
+  const plan = planAgainstWiki(projectRoot, incoming);
+  const refused = plan.refused.map((item) => `${item.id}: ${item.reason}`);
+  const now = new Date().toISOString();
+  let written = 0;
+  for (const entry of plan.added) {
+    const reason = refusalOfNewPage(projectRoot, entry);
+    if (reason !== null) {
+      refused.push(`${entry.id}: ${reason}`);
+      continue;
+    }
+    try {
+      assertNotBlacklisted(projectRoot, [entry.title, entry.body]);
+      writePageUnsafe(projectRoot, pageOfEntry(entry, now));
+      written++;
+    } catch (error) {
+      refused.push(`${entry.id}: ${errorMessage(error)}`);
+    }
+  }
+  if (written > 0) updateIndexUnsafe(projectRoot);
+  return { plan, written, refused };
+}
+
+/**
+ * `omc memory import --from jsonl <file>`: plans the entries of a JSON Lines file against the wiki. Without --apply nothing is written. With
+ * --apply each new entry becomes a wiki page with origin `imported`, its dates kept and no recall approval. A line that cannot be read is
+ * reported with its number and reason; the other lines still load.
+ */
+function importJsonl(file: string, projectRoot: string, apply: boolean): number {
+  const read = parseMemoryJsonl(readFileSync(resolve(file)));
+  for (const line of read.bad) console.error(`line ${line.line}: ${line.reason}`);
+  const incoming = read.entries.map(storedFormOf);
+  const outcome: JsonlImportOutcome = apply
+    ? withWikiLock(projectRoot, () => applyJsonlPlan(projectRoot, incoming))
+    : { plan: planAgainstWiki(projectRoot, incoming), written: 0, refused: [] };
+  const { plan, refused } = outcome;
+  for (const conflict of plan.conflicts) console.log(`conflict ${conflict.id}: differs in ${conflict.fields.join(', ')}; not written`);
+  for (const item of refused) console.error(`refused ${item}`);
+  const summary = `unchanged ${plan.same.length}, conflicts ${plan.conflicts.length}, refused ${refused.length}`;
+  console.log(apply ? `written ${outcome.written}, ${summary}` : `would write ${plan.added.length}, ${summary}; nothing written`);
+  return read.bad.length > 0 || refused.length > 0 ? 1 : 0;
 }
 
 function parseSectionList(value: string | undefined): number[] | undefined {
@@ -194,6 +395,12 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
   try {
     const projectRoot = projectRootOf(options.project);
     const dryRun = options.dryRun === true;
+    if (from === 'jsonl') {
+      if (options.file === undefined) throw new Error('give the JSON Lines file to import: import --from jsonl <file>');
+      // Refused rather than guessed, as for gbrain: a dry run must not write what it was asked to only report.
+      if (options.apply === true && options.dryRun === true) throw new Error('--apply and --dry-run cannot be given together');
+      return importJsonl(options.file, projectRoot, options.apply === true);
+    }
     if (from === 'claude-auto') {
       const counts = importClaudeAutoMemory({ projectRoot, source: options.source, all: options.all === true, dryRun });
       const ignored = `${counts.ignoredIndex ? ', MEMORY.md ignored' : ''}${counts.refusedSources.length > 0 ? `, ${counts.refusedSources.length} source(s) refused` : ''}`;
@@ -351,15 +558,35 @@ export interface MemorySyncOptions {
   push?: boolean;
   pull?: boolean;
   yes?: boolean;
+  /** The version history of the wiki pages: true keeps the consent to share it for this project, false withdraws it. */
+  history?: boolean;
+  /** The global library: true keeps the consent to share it for this project, false withdraws it. */
+  global?: boolean;
+  /** Takes the entries this device deleted that a folder carries again, instead of holding them. */
+  acceptReturned?: boolean;
   allowProjectRemote?: boolean;
   allowNonPrivate?: boolean;
+}
+
+/**
+ * The consent flags of a sync are kept for the project, then the sync runs with the consents kept. Says what is shared now.
+ */
+function rememberConsent(projectRoot: string, options: MemorySyncOptions): SyncConsent {
+  const change: Partial<SyncConsent> = {};
+  if (options.history !== undefined) change.history = options.history;
+  if (options.global !== undefined) change.global = options.global;
+  if (Object.keys(change).length === 0) return consentOf(projectRoot);
+  const consent = setConsent(projectRoot, change);
+  console.log(`consent kept for this project: history ${consent.history ? 'on' : 'off'}, global library ${consent.global ? 'on' : 'off'}`);
+  return consent;
 }
 
 const SYNC_USAGE = 'memory sync: give exactly one of --dir <folder> or --git <remote>';
 
 /**
  * `omc memory sync --dir <folder> [--push|--pull]` or `omc memory sync --git <remote> [--yes]`. Without a flag both directions run for --dir.
- * Exit 1 for a usage error, 2 when a bundle was rejected, 3 when approval is needed for --git.
+ * Exit 1 for a usage error, 2 when a bundle was rejected, 3 when approval is needed: for --git, or for --dir when a deleted entry came back
+ * and waits for --accept-returned.
  */
 export async function memorySyncCommand(options: MemorySyncOptions): Promise<number> {
   if (options.git !== undefined) {
@@ -374,21 +601,28 @@ export async function memorySyncCommand(options: MemorySyncOptions): Promise<num
     return 1;
   }
   try {
+    const projectRoot = projectRootOf(options.project);
+    rememberConsent(projectRoot, options);
     const both = options.push !== true && options.pull !== true;
     const report = await syncMemory({
-      projectRoot: projectRootOf(options.project),
+      projectRoot,
       dir: options.dir,
       push: both || options.push === true,
       pull: both || options.pull === true,
+      acceptReturned: options.acceptReturned === true,
     });
     for (const pulled of report.pulled) {
       console.log(`pulled ${pulled.device}: ${pulled.written} written, ${pulled.unchanged} unchanged, ${pulled.conflicts} conflicts`);
     }
     for (const warning of report.warnings) console.error(`warning: ${warning}`);
     for (const rejected of report.rejected) console.error(`rejected ${rejected.device}: ${rejected.reason}`);
+    for (const item of report.returned) {
+      console.error(`returned ${item.key} from ${item.device}: deleted on this device, not imported; run the same command with --accept-returned to take it`);
+    }
+    for (const item of report.restored) console.log(`restored ${item.key} from ${item.device}`);
     if (report.pushed > 0) console.log(`pushed ${report.pushed} files`);
     console.log(`changed ${report.changed}`);
-    return report.code;
+    return report.code === 0 && report.returned.length > 0 ? 3 : report.code;
   } catch (error) {
     console.error(`memory sync failed: ${errorMessage(error)}`);
     return 1;
@@ -406,10 +640,13 @@ async function memorySyncGitCommand(options: MemorySyncOptions & { git: string }
   }
   const address = redact(options.git);
   try {
+    const projectRoot = projectRootOf(options.project);
+    rememberConsent(projectRoot, options);
     const report = await syncMemoryGit({
-      projectRoot: projectRootOf(options.project),
+      projectRoot,
       remote: options.git,
       yes: options.yes === true,
+      acceptReturned: options.acceptReturned === true,
       allowProjectRemote: options.allowProjectRemote === true,
       allowNonPrivate: options.allowNonPrivate === true,
     });
@@ -459,9 +696,11 @@ export function memorySyncStatusCommand(options: MemorySyncStatusOptions): numbe
 export function registerMemoryBundleCommands(memoryCmd: Command): void {
   memoryCmd
     .command('export')
-    .description('Write the memory set as a portable bundle (a directory, or one JSON file with --json-file)')
+    .description('Write the memory set as a portable bundle (a directory, or one JSON file with --json-file), or the current pages as JSON Lines with --jsonl')
     .option('--out <dir>', 'Bundle directory to write')
     .option('--json-file <file>', 'Write the bundle as one JSON file instead')
+    .option('--jsonl <file>', 'Write the current pages as JSON Lines, one entry per line (not with --history)')
+    .option('--history', 'Keep the earlier versions of the pages (with --out or --json-file)')
     .option('--project <dir>', 'Project directory (default: the current one)')
     .action(async (options: MemoryExportOptions) => {
       process.exitCode = await memoryExportCommand(options);
@@ -475,6 +714,11 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .option('--push', 'Only write this device bundle (with --dir)')
     .option('--pull', 'Only import the other devices bundles (with --dir)')
     .option('--yes', 'Approve the held devices, skills and directives, and the first push (with --git)')
+    .option('--history', 'Share the version history of the wiki pages; kept for this project (with --dir or --git)')
+    .option('--no-history', 'Stop sharing the version history of the wiki pages; kept for this project')
+    .option('--global', 'Share the global library, as a folder of its own; kept for this project (with --dir or --git)')
+    .option('--no-global', 'Stop sharing the global library; kept for this project')
+    .option('--accept-returned', 'Take the deleted entries that a folder carries again, instead of holding them (with --dir or --git)')
     .option('--allow-project-remote', 'Allow an address that is a remote of this project (with --git)')
     .option('--allow-non-private', 'Allow an address that is public or not confirmed private on GitHub (with --git)')
     .option('--project <dir>', 'Project directory (default: the current one)')
@@ -503,10 +747,10 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
   memoryCmd
     .command('import [target]')
     .description('Import a bundle (a directory or a JSON file), or with --from the host memory (claude-auto, watch)')
-    .option('--from <source>', 'claude-auto, watch, mem0, supermemory or gbrain: import host, provider or gbrain memories as wiki pages')
+    .option('--from <source>', 'claude-auto, watch, mem0, supermemory, gbrain or jsonl: import host, provider, gbrain or JSON Lines memories as wiki pages')
     .option('--source <dir>', 'claude-auto: the auto memory directory to import (under the projects directory or autoMemoryDirectory)')
     .option('--all', 'claude-auto: import the auto memory of every project; gbrain: take in every new page')
-    .option('--apply', 'gbrain: take in the pages (without it only the preview runs)')
+    .option('--apply', 'gbrain, jsonl: take in the new pages or entries (without it only the preview runs)')
     .option('--limit <n>', 'gbrain: pages taken in this run (default 50)')
     .option('--type <type>', 'gbrain: only pages of this type')
     .option('--slug-prefix <prefix>', 'gbrain: only pages whose slug starts with this')
@@ -529,6 +773,7 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .action(async (target: string | undefined, raw: Record<string, unknown>) => {
       const options = {
         ...raw,
+        file: target,
         maxRecords: raw.maxRecords === undefined ? undefined : Number(raw.maxRecords),
         timeoutMs: raw.timeoutMs === undefined ? undefined : Number(raw.timeoutMs),
         maxCalls: raw.maxCalls === undefined ? undefined : /^\d+$/.test(String(raw.maxCalls)) ? Number(raw.maxCalls) : Number.NaN,

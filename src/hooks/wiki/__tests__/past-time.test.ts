@@ -8,10 +8,11 @@ import path from 'path';
 import os from 'os';
 import { writePage } from '../storage.js';
 import { queryWiki } from '../query.js';
-import { copyFileSync, mkdirSync, writeFileSync } from 'fs';
+import { copyFileSync, mkdirSync, realpathSync, writeFileSync } from 'fs';
 import { wikiHistoryTool, wikiListTool, wikiLookupTool, wikiQueryTool, wikiReadIndexTool, wikiReadTool } from '../../../tools/wiki-tools.js';
 import { runWikiLifecycle } from '../lifecycle.js';
-import { WIKI_SCHEMA_VERSION } from '../types.js';
+import { heldDays, worldDayOf } from '../past-time.js';
+import { WIKI_SCHEMA_VERSION, type WikiPage } from '../types.js';
 
 const CREATED = '2026-01-10T09:00:00.000Z';
 const FIRST_WRITE = '2026-01-10T09:00:00.000Z';
@@ -359,5 +360,72 @@ describe('reads at an earlier time (OMC_WIKI_HISTORY=1)', () => {
     const at12 = queryWiki(tempDir, 'alpha', { knownAsOf: '2026-01-12T00:00:00.000Z' });
 
     expect(at12.map(match => match.page.frontmatter.title)).toEqual(['Rate']);
+  });
+});
+
+describe('world-time days of a version', () => {
+  let tempRoot: string;
+
+  beforeEach(async () => {
+    tempRoot = await fsp.mkdtemp(path.join(realpathSync.native(os.tmpdir()), 'past-time-days-'));
+  });
+
+  afterEach(async () => {
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  /** A local noon: its local day is the same in every time zone. */
+  const noon = (day: string): string => {
+    const [year, month, date] = day.split('-').map(Number);
+    return new Date(year, month - 1, date, 12).toISOString();
+  };
+
+  function version(frontmatter: Partial<WikiPage['frontmatter']>): WikiPage {
+    return {
+      filename: 'decision.md',
+      frontmatter: {
+        title: 'Decision',
+        tags: [],
+        created: noon('2026-01-10'),
+        updated: noon('2026-01-10'),
+        sources: [],
+        links: [],
+        category: 'decision',
+        confidence: 'medium',
+        schemaVersion: WIKI_SCHEMA_VERSION,
+        ...frontmatter,
+      },
+      content: '\n# Decision\n\nText.\n',
+    };
+  }
+
+  it('reads a stored date as it is and a timestamp on its local day', () => {
+    expect(worldDayOf('2026-03-10')).toBe('2026-03-10');
+    expect(worldDayOf(noon('2026-03-10'))).toBe('2026-03-10');
+  });
+
+  it('gives no day for text that is not a real date', () => {
+    expect(worldDayOf('2026-02-30')).toBeNull();
+    expect(worldDayOf('soon')).toBeNull();
+  });
+
+  it('holds a version from its valid_from to its valid_until, whatever the replacement day says', () => {
+    const held = heldDays(tempRoot, version({ valid_from: '2026-03-10', valid_until: '2026-04-01' }), noon('2026-03-20'));
+
+    expect(held).toEqual({ from: '2026-03-10', until: '2026-04-01' });
+  });
+
+  it('holds a version with no valid_from from its creation day', () => {
+    expect(heldDays(tempRoot, version({}), null)).toEqual({ from: '2026-01-10', until: null });
+  });
+
+  it('ends a version that is no longer the current file on the day it was replaced', () => {
+    const held = heldDays(tempRoot, version({ valid_from: '2026-03-01' }), noon('2026-03-20'));
+
+    expect(held).toEqual({ from: '2026-03-01', until: '2026-03-20' });
+  });
+
+  it('gives no days when the start of the version cannot be read', () => {
+    expect(heldDays(tempRoot, version({ created: 'not a date' }), null)).toBeNull();
   });
 });

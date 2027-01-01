@@ -11,9 +11,11 @@ import { searchMemoryWiki, memoryIndexEnabled, globalWikiDir } from '../wiki/mem
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { getWikiDir, hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
+import type { WikiOrigin } from '../wiki/types.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
-import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, wordsOf, type Candidate } from './candidates.js';
+import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
 import { rankMemory, type MemoryRankCandidate } from '../wiki/memory-rank.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
@@ -86,6 +88,8 @@ interface FreeHit {
   judgeText: string;
   /** Only a page with `recall: true` may have its text sent to the judge or the reranker or put in the context. */
   recall: boolean;
+  /** Who wrote the page; a page without an origin is the owner's. */
+  origin: WikiOrigin;
   /** Day the page was created, YYYY-MM-DD, for the ranking. */
   created: string;
 }
@@ -190,10 +194,11 @@ function previewAround(content: string, query: string, hitOffset: number): strin
 }
 
 /**
- * A wiki hit as memory-rank.ts reads it: its preview is the text the ranker sees. Its title is the masked title.
+ * A wiki hit as memory-rank.ts reads it: its preview is the text the ranker sees. Its title is the masked title. A hit of the
+ * global library (`global:` id) belongs to no project, as rankCandidateOf gives it.
  */
 function freeRankOf(hit: FreeHit, project: string): MemoryRankCandidate {
-  return { id: hit.id, project, scope: 'project', kind: 'wiki', title: hit.title, aliases: [], tags: [], body: hit.text, created: hit.created };
+  return rankCandidateOf({ id: hit.id, title: hit.title, text: hit.text, sha256: sha256Of(hit.text), kind: 'wiki', created: hit.created }, project);
 }
 
 /**
@@ -215,8 +220,8 @@ function rankedBy<T extends { id: string }>(
 
 /**
  * Wiki search hits that are served: not conflicted, not superseded or withdrawn, and not past their valid_until. The local
- * gate searches the index without vectors or writes, and shows no title of a page the team or an import wrote. `egress` is the
- * memory egress of the prompt, which the search applies to its vectors.
+ * gate searches the index without vectors or writes. `egress` is the memory egress of the prompt, which the search applies to
+ * its vectors. The caller decides from `origin` which titles may be shown.
  */
 async function freeHits(
   root: string,
@@ -249,7 +254,6 @@ async function freeHits(
     // The page is read from its own file: a hit in the global library is not a page of the project wiki.
     const page = readPageFile(match.doc.path, basename(match.doc.path));
     if (!page || page.frontmatter.conflicted || !hasActiveLifecycle(page)) continue;
-    if (local && (page.frontmatter.origin === 'team' || page.frontmatter.origin === 'imported')) continue;
     const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
     if (!Number.isNaN(validUntil) && validUntil <= now) continue;
     const maskedContent = maskMemoryText(page.content, literals);
@@ -261,6 +265,8 @@ async function freeHits(
       text: cpSlice(previewAround(maskedContent, query, match.citation.offset), PREVIEW_CHARS),
       judgeText: cpSlice(previewAround(redactedContent, query, match.citation.offset), PREVIEW_CHARS),
       recall: page.frontmatter.recall === true,
+      // A page without an origin that an import wrote is marked by its imported tag, not taken for the owner's.
+      origin: page.frontmatter.origin ?? (page.frontmatter.tags.includes('imported') ? 'imported' : 'owner'),
       created: dayOf(Date.parse(page.frontmatter.created), now),
     });
   }
@@ -341,7 +347,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const state: RecallState = { ...stored, turn: stored.turn + 1 };
   // Memory utility (OMC_MEMORY_UTILITY=1): an attenuated item is left out of automatic recall, never deleted.
   const attenuated = attenuatedIds(input.utilityRoot, env);
-  const allCandidates = (await loadApprovedCandidates(input.root, now)).map(candidate => ({
+  const allCandidates = (await loadApprovedCandidates(input.root, now, env)).map(candidate => ({
     ...candidate,
     title: mask(candidate.title),
     text: mask(candidate.text),
@@ -350,17 +356,20 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   // compaction already show them, so the hook does not repeat them on every prompt.
   const gate = recallGate(env, externalAutoRecallOn(input.cwd, input.root, env));
   const local = gate === 'local';
+  const memoryOn = memorySwitch('memory', env);
   const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id) && !(local && candidate.kind === 'directive'));
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
   const reminding = reminders(state, byId, mask);
   const pastOK = gate !== 'escalate' || isPastQuestion(words);
   const query = sanitizeQuery(words);
+  // The search and the ranking take the topic of the prompt: the words of a question are not counted against the entries.
+  const topic = topicQueryOf(query);
   const queryWords = wordsOf(query);
   // The local gate ranks with memory-rank.ts, which drops a weak match; the other gates count the words they share.
   const scored = pastOK
     ? local
-      ? rankedBy(candidates, candidate => rankCandidateOf(candidate, input.root), query, input.root, now)
+      ? rankedBy(candidates, candidate => rankCandidateOf(candidate, input.root), topic, input.root, now)
       : candidates
         .map(candidate => ({ item: candidate, score: overlapScore(queryWords, candidate) }))
         .filter(hit => hit.score >= MIN_HIT)
@@ -387,15 +396,21 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const externalSearch = mode === 'on' && pastOK && !local && judgeBudget(input.deadline) > 0
     ? externalRecallText(input.cwd, input.root, query, env, mask).catch(() => null)
     : null;
-  if (pastOK && !strong && !deterministic) {
+  if (pastOK && !strong && !deterministic && topic !== '') {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const found = (await freeHits(input.root, query, now, secrets.literals, local, egress, input.signal))
-      .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
+    const found = (await freeHits(input.root, topic, now, secrets.literals, local, egress, input.signal))
+      .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id))
+      // The local gate and OMC_MEMORY=1 show no title of a page the team or an import wrote.
+      .filter(hit => !(local || memoryOn) || (hit.origin !== 'team' && hit.origin !== 'imported'));
     // The local gate keeps the hits memory-rank.ts scores, best first; the other gates keep the search order.
-    const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), query, input.root, now).map(hit => hit.item) : found;
+    const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), topic, input.root, now).map(hit => hit.item) : found;
     // The judge budget is what is left after the search.
     const timeoutMs = judgeBudget(input.deadline);
-    if (freeFound.length > 0 && timeoutMs > 0) {
+    if (freeFound.length > 0 && timeoutMs > 0 && memoryOn) {
+      // Under OMC_MEMORY=1 no hit is judged or reranked: page text is injected only once approved (loadApprovedCandidates),
+      // so the hits are shown as titles.
+      if (approvedItems.length === 0) pointed = freeFound;
+    } else if (freeFound.length > 0 && timeoutMs > 0) {
       // Only pages with `recall: true` have their text judged or reranked; the other hits are shown as titles.
       const judgeable = freeFound.filter(hit => hit.recall);
       if (judge || !rerank) {
@@ -499,6 +514,7 @@ export async function preCompactText(root: string, sessionId: string): Promise<s
   const secrets = loadSecretLiterals();
   if (secrets.notice) return '';
   const state = readState(root, sessionId);
+  const memoryOn = memorySwitch('memory', process.env);
   let approved: Set<string>;
   try {
     approved = new Set((await loadApprovedCandidates(root, Date.now())).map(candidate => candidate.id));
@@ -506,17 +522,17 @@ export async function preCompactText(root: string, sessionId: string): Promise<s
     return '';
   }
   const entries = Object.entries({ ...state.freeInjected, ...state.injected })
-    .filter(([id]) => servedAtCompaction(root, id, approved))
+    .filter(([id]) => servedAtCompaction(root, id, approved, memoryOn))
     .sort((a, b) => a[1].turn - b[1].turn);
   return precompactBlock(entries.map(([id, record]) => ({ id, preview: maskMemoryText(record.preview, secrets.literals) })));
 }
 
 /**
  * Whether a stored item is still served. A claim, directive or note is served while the approved items have it; a wiki or
- * library page is checked by pageStillServed.
+ * library page is checked by pageStillServed. Under OMC_MEMORY=1 only the approved items are served, pages included.
  */
-function servedAtCompaction(root: string, id: string, approved: ReadonlySet<string>): boolean {
-  if (id.startsWith('claim:') || id.startsWith('directive:') || id.startsWith('note:')) return approved.has(id);
+function servedAtCompaction(root: string, id: string, approved: ReadonlySet<string>, memoryOn: boolean): boolean {
+  if (memoryOn || id.startsWith('claim:') || id.startsWith('directive:') || id.startsWith('note:')) return approved.has(id);
   return pageStillServed(root, id);
 }
 

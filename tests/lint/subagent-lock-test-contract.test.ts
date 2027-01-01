@@ -190,8 +190,8 @@ describe("subagent-lock test contract", () => {
     const shardPerf = extractSteps(shardJob).find(
       (step) => step.run === PERF_COMMAND,
     );
-    expect(shardPerf?.raw, "perf step must run only in shard 1").toMatch(
-      /^        if: matrix\.shard == 1$/m,
+    expect(shardPerf?.raw, "perf step must run only in shard 1, and only after a successful install").toMatch(
+      /^        if: \$\{\{ !cancelled\(\) && steps\.install\.outcome == 'success' && matrix\.shard == 1 \}\}$/m,
     );
     assertWorkflowCommands(ci, "release", FUNCTIONAL_RUN, true);
     // Build reports its own failures early. "Test" is a required check of its own on dev, so failed tests still block a merge there.

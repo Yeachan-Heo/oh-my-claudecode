@@ -19,7 +19,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 
 const ENV_KEYS = [
-  'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
+  'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
 ] as const;
 
 interface Captured {
@@ -211,6 +211,38 @@ describe('omc memory subcommands', () => {
     expect(text).toContain('OMC_MEMORY_INDEX: off');
     expect(text).toContain(join('.omc', 'state', 'index', 'memory.db'));
     expect(text).toContain('vectors: off');
+  });
+
+  it('status adds the switches, places, counts and missing pieces, names waiting entries, and ends with the vector line', async () => {
+    page('deploy-plan.md', []);
+    writePage(root, {
+      filename: 'use-pnpm.md',
+      frontmatter: {
+        title: 'use-pnpm', tags: [], created: '2026-01-02T00:00:00.000Z', updated: '2026-01-02T00:00:00.000Z',
+        sources: [], links: [], category: 'reference', confidence: 'medium', schemaVersion: WIKI_SCHEMA_VERSION,
+        recall: true, recall_summary: 'Use pnpm here.',
+      },
+      content: '\nBody.\n',
+    });
+    // Waiting entries are counted under OMC_MEMORY=1 only: every unapproved page waits, whatever its recall flag.
+    // OMC_MEMORY=1 also turns on the index, so the index switch is set off explicitly.
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_INDEX = '0';
+    process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+    const out = capture();
+
+    await memoryStatusCommand(root, out.logger);
+
+    const text = out.lines.join('\n');
+    expect(text).toContain('switches:');
+    expect(text).toContain('OMC_MEMORY_INDEX: off');
+    expect(text).toContain('wiki pages: 2');
+    expect(text).toContain('waiting for consent: 2');
+    expect(out.lines).toContain('    deploy-plan.md');
+    expect(out.lines).toContain('    use-pnpm.md');
+    expect(text).toContain('missing:');
+    expect(text).toContain('  sqlite: ');
+    expect(out.lines[out.lines.length - 1]).toMatch(/^vectors: /);
   });
 
   it('status names the security switch when a remote embedder is blocked by disableExternalLLM', async () => {

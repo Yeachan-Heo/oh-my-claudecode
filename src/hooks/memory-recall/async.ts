@@ -18,7 +18,7 @@ import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epoch.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
-import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, wordsOf, type Candidate } from './candidates.js';
+import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
 import { recalledBlock, recalledItemsFit, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords } from './gate.js';
 import { appendRecallFailed } from './log.js';
@@ -264,7 +264,7 @@ function localChoice(pool: Candidate[], prompt: string, state: RecallState, root
   if (words === null) return [];
   const byId = new Map(pool.map(candidate => [candidate.id, candidate]));
   const ranked = rankMemory(
-    { text: sanitizeQuery(words), project: root, today: dayOf(now, now) },
+    { text: topicQueryOf(sanitizeQuery(words)), project: root, today: dayOf(now, now) },
     pool.filter(candidate => candidate.kind !== 'directive').map(candidate => rankCandidateOf(candidate, root)),
   );
   return ranked

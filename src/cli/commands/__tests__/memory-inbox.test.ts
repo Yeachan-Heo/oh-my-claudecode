@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
@@ -7,7 +7,7 @@ import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../../ho
 import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
 import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
 import { inboxPathOf, readInbox, type InboxRow } from '../../../hooks/memory-capture/inbox.js';
-import { readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
+import { getWikiDir, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand } from '../memory-inbox.js';
 
@@ -217,5 +217,16 @@ describe('omc memory inbox', () => {
     }
     expect(readPage(project, resolvePageFilename(project, CANDIDATE.text))?.frontmatter.conflicted).toBeFalsy();
     expect(readInbox(project)).toEqual([]);
+  });
+
+  it('logs the unreadable tags that an accept replaces on an existing wiki page', async () => {
+    ingestKnowledge(project, { title: CANDIDATE.text, content: 'Earlier text.', tags: ['memory-inbox'], category: 'reference', sources: [CANDIDATE.session] });
+    const file = join(getWikiDir(project), resolvePageFilename(project, CANDIDATE.text));
+    writeFileSync(file, readFileSync(file, 'utf-8').replace(/^tags: .*$/m, 'tags:\n  key: value'));
+    const { logs, logger } = captureLogger();
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'wiki', workingDirectory: project }, logger)).toBe(0);
+    expect(logs.join('\n')).toMatch(/Warning: \S+: unreadable tags replaced by this ingest/);
+    expect(logs.join('\n')).toContain(JSON.stringify(['tags:', '  key: value']));
   });
 });

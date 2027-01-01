@@ -12,9 +12,14 @@ Use this skill when the user wants to preserve or organize useful knowledge disc
 ## Goal
 Promote durable, reusable knowledge into the right memory surface instead of leaving it buried in chat history.
 
+## Decision memory is off
+
+If `memory_save` is not in your tool list, decision memory is off. Say it once in your reply: `omc features enable memory` turns it on, and a new session applies it. Then follow this skill as usual.
+
 ## Memory surfaces
 - **Claude Code auto memory** — ordinary "remember" requests: a preference, a fact about the project, a one-off instruction
 - **Project memory (OMC)** — only rules that have an expiry or a priority, or when the user explicitly asks for project memory
+- **OMC wiki (`memory_save`)** — decisions and conclusions, only when the `memory_save` tool is available (see below)
 - **CLAUDE.md** — stable team rules; when auto memory is disabled (see above), a remember request goes here
 - **Notepad priority** — short high-signal context for the next turns
 - **Notepad working** — temporary active-session notes
@@ -35,9 +40,25 @@ Promote durable, reusable knowledge into the right memory surface instead of lea
 4. Write or update only the appropriate memory surface.
 5. Call out duplicates or conflicts that should be cleaned up.
 
+## Decisions with memory_save
+
+Use this only when `memory_save` is in your tool list. Without it, use the places above.
+
+1. Save a decision or a conclusion. An incident conclusion has four parts: situation, action, result, conclusion. Set `decided_at` to the day the decision was made.
+2. Before saving, call `memory_save` with `preview: true`. Show the user the place, the text and any similar entries.
+3. If there are similar entries, ask the user which applies:
+   - `replaces: <id>` when the new decision changes the old one;
+   - `keep_both: true` when they are different decisions.
+   Never choose `replaces` from similarity alone.
+4. Save with the same fields and your choice. When you replace, pass `expected_revision` from the preview. On `stale_preview`, the entry changed: show the new preview and ask again.
+5. If `memory_save` refuses (for example, the project is unclear), report the reason. Do not write the fact to another store instead.
+6. Use `scope: "global"` only when the user asks for a rule that holds for every project. Call `memory_save` with `scope: "global"` and `preview: true`, then show the user the place and the text. After the user agrees, repeat the same call with the same `title` and `content`, and the `preview_token` from the preview. Without that token the save is refused. A global entry is not approved by this session, so its result has `approved: false`.
+
+A similar Claude Code note is shown in the preview. Never copy its text. Replacing it records its path and hash; the note itself is not edited.
+
 ## Rules
 - Do not dump everything into one store.
-- Choose the store by kind: ordinary remember requests go to Claude Code auto memory, stable team rules go to CLAUDE.md, and OMC project memory is used only for rules with an expiry or priority, or on an explicit request. Auto memory counts as disabled when this session gives no auto memory store (no auto memory instructions or directory are provided); then use CLAUDE.md.
+- Choose the store by kind: decisions and conclusions go to `memory_save` when it is available; ordinary remember requests go to Claude Code auto memory, stable team rules go to CLAUDE.md, and OMC project memory is used only for rules with an expiry or priority, or on an explicit request. Auto memory counts as disabled when this session gives no auto memory store (no auto memory instructions or directory are provided); then use CLAUDE.md.
 - Prefer notepad for short-lived working context.
 - Keep entries concise and actionable.
 - If something is uncertain, mark it as uncertain rather than storing it as fact.
@@ -54,9 +75,11 @@ Promote durable, reusable knowledge into the right memory surface instead of lea
 - Do not store transient errors that went away on a retry.
 - Do not store attempts that never produced a working method.
 - A single fact is written to exactly one store, never copied into several.
+- An existing Claude Code note is never copied into `memory_save` or any other store.
 
 ## Output
 - What was stored
 - Where it was stored
 - Any duplicates/conflicts found
+- For `memory_save`: the id, and whether it replaced an entry, kept both, or went to the global library
 

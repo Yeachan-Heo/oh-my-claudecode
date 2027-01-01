@@ -86,6 +86,9 @@ vi.mock('node:fs', async (importOriginal) => {
 
 const REMOTE = 'https://example.com/shop-api.git';
 const HISTORY_ON = { OMC_MEMORY_HISTORY: '1' };
+// Team keys of two memories; both have the same length, so neither text is a cut-short copy of the other.
+const KEYS_A = `${JSON.stringify({ keys: ['a'.repeat(64)] })}\n`;
+const KEYS_B = `${JSON.stringify({ keys: ['b'.repeat(64)] })}\n`;
 // Switches and variables the command reads; each test starts without them.
 const CLEARED = [
   'OMC_STATE_DIR',
@@ -521,6 +524,58 @@ describe('omc memory relocate', () => {
     expect(existsSync(join(newState, 'state', 'sessions'))).toBe(false);
     expect(stdoutText()).toContain('were not copied');
     expect(stdoutText()).toContain(oldState);
+  });
+
+  it('copies the team keys file of the wiki with the wiki pages', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    write(join(oldState, 'wiki', '.team-keys.json'), KEYS_A);
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_A);
+    expect(stdoutText()).toContain('copied wiki/.team-keys.json');
+  });
+
+  it('keeps the team keys file the new place has, and names the old one', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    write(join(oldState, 'wiki', '.team-keys.json'), KEYS_A);
+    write(join(newState, 'wiki', '.team-keys.json'), KEYS_B);
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_B);
+    expect(stdoutText()).toContain(
+      `kept the current wiki/.team-keys.json; the old one is at ${join(oldState, 'wiki', '.team-keys.json')}`,
+    );
+  });
+
+  it('writes no team keys file in dry-run, and copies it on the next run', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    write(join(oldState, 'wiki', '.team-keys.json'), KEYS_A);
+
+    expect(await run({ project, from: oldPath, dryRun: true })).toBe(0);
+    expect(existsSync(join(newState, 'wiki', '.team-keys.json'))).toBe(false);
+    expect(stdoutText()).toContain('copied wiki/.team-keys.json');
+    stdout.length = 0;
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_A);
   });
 
   it('records the copies and the merge as one change that --undo takes back, and merges the old history in', async () => {

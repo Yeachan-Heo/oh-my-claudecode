@@ -1,12 +1,13 @@
 /**
  * A project's .omc is kept out of git the first time it is created, so the state written there
  * does not show in `git status`. Rules the user already has are respected, nested .omc
- * directories stay as the user left them, and tracked skills stay visible.
+ * directories stay as the user left them, tracked skills stay visible, and the team wiki
+ * in .omc/wiki-shared stays visible while the private wiki stays ignored.
  * Uses real git repositories and the real helper.
  */
 
-import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync, spawnSync } from 'child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { pathToFileURL } from 'url';
@@ -14,9 +15,11 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
 const HELPER_PATH = join(import.meta.dirname, '../../scripts/lib/omc-git-exclude.mjs');
 const BEGIN = '# BEGIN OMC local artifacts';
+const END = '# END OMC local artifacts';
 
 interface ExcludeModule {
   keepOmcOutOfGitOnCreate(omcRoot: string): void;
+  completeOmcGitExclude(omcRoot: string): void;
 }
 
 function git(cwd: string, args: string[]): string {
@@ -25,11 +28,13 @@ function git(cwd: string, args: string[]): string {
 
 let root: string;
 let keepOmcOutOfGitOnCreate: ExcludeModule['keepOmcOutOfGitOnCreate'];
+let completeOmcGitExclude: ExcludeModule['completeOmcGitExclude'];
 
 beforeAll(async () => {
-  root = mkdtempSync(join(tmpdir(), 'omc-git-exclude-'));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-git-exclude-')));
   const mod: ExcludeModule = await import(pathToFileURL(HELPER_PATH).href);
   keepOmcOutOfGitOnCreate = mod.keepOmcOutOfGitOnCreate;
+  completeOmcGitExclude = mod.completeOmcGitExclude;
 });
 
 afterAll(() => {
@@ -41,6 +46,11 @@ function freshRepo(name: string): { repo: string; exclude: string } {
   mkdirSync(repo, { recursive: true });
   git(repo, ['init', '-q']);
   return { repo, exclude: join(repo, '.git', 'info', 'exclude') };
+}
+
+/** Exit status of `git check-ignore`: 0 when ignored, 1 when not ignored. */
+function checkIgnoreStatus(repo: string, path: string): number | null {
+  return spawnSync('git', ['check-ignore', '-q', '--no-index', '--', path], { cwd: repo, encoding: 'utf8' }).status;
 }
 
 function writeState(repo: string): void {
@@ -151,6 +161,40 @@ describe('keepOmcOutOfGitOnCreate', () => {
     expect(status).not.toContain('.omc/state');
   });
 
+  it('shows the team wiki to git, keeps the private wiki ignored, and adds nothing on restart', () => {
+    const { repo, exclude } = freshRepo('team-wiki');
+    writeFileSync(exclude, `${readFileSync(exclude, 'utf8')}node_modules/\n`);
+
+    keepOmcOutOfGitOnCreate(join(repo, '.omc'));
+    const lines = readFileSync(exclude, 'utf8').split('\n');
+    const begin = lines.indexOf(BEGIN);
+    const end = lines.indexOf(END);
+    expect(lines.slice(begin, end + 1)).toEqual([
+      BEGIN,
+      '!/.omc/',
+      '.omc/*',
+      '!.omc/skills/',
+      '!.omc/skills/**',
+      '!.omc/wiki-shared/',
+      '!.omc/wiki-shared/**',
+      END,
+    ]);
+
+    mkdirSync(join(repo, '.omc', 'wiki-shared'), { recursive: true });
+    mkdirSync(join(repo, '.omc', 'wiki'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'wiki-shared', 'team.md'), '# team');
+    writeFileSync(join(repo, '.omc', 'wiki', 'private.md'), '# private');
+    expect(checkIgnoreStatus(repo, '.omc/wiki-shared/team.md')).toBe(1);
+    expect(checkIgnoreStatus(repo, '.omc/wiki/private.md')).toBe(0);
+
+    // Restart: .omc is removed and created again, and the block must not change.
+    const before = readFileSync(exclude, 'utf8');
+    rmSync(join(repo, '.omc'), { recursive: true, force: true });
+    keepOmcOutOfGitOnCreate(join(repo, '.omc'));
+    expect(readFileSync(exclude, 'utf8')).toBe(before);
+    expect(checkIgnoreStatus(repo, '.omc/wiki-shared/team.md')).toBe(1);
+  });
+
   it('does nothing for a .omc below the top of a repository, or outside git', () => {
     const { repo, exclude } = freshRepo('nested');
     mkdirSync(join(repo, 'sub'), { recursive: true });
@@ -163,5 +207,50 @@ describe('keepOmcOutOfGitOnCreate', () => {
     mkdirSync(plain);
     expect(() => keepOmcOutOfGitOnCreate(join(plain, '.omc'))).not.toThrow();
     expect(existsSync(join(plain, '.git'))).toBe(false);
+  });
+});
+
+/** The block as it was written before the wiki-shared rules existed. */
+const OLD_BLOCK = [BEGIN, '!/.omc/', '.omc/*', '!.omc/skills/', '!.omc/skills/**', END];
+/** The block of this version: the old rules, then the rules that show .omc/wiki-shared to git. */
+const COMPLETED_BLOCK = [
+  BEGIN,
+  '!/.omc/',
+  '.omc/*',
+  '!.omc/skills/',
+  '!.omc/skills/**',
+  '!.omc/wiki-shared/',
+  '!.omc/wiki-shared/**',
+  END,
+];
+
+describe('completing an OMC block written by an older version', () => {
+  it('adds the wiki-shared rules before the end marker and keeps the user lines, when .omc is created again', () => {
+    const { repo, exclude } = freshRepo('old-block-created');
+    writeFileSync(exclude, ['node_modules/', ...OLD_BLOCK, 'my-private/', ''].join('\n'));
+
+    keepOmcOutOfGitOnCreate(join(repo, '.omc'));
+
+    expect(readFileSync(exclude, 'utf8')).toBe(['node_modules/', ...COMPLETED_BLOCK, 'my-private/', ''].join('\n'));
+    writeState(repo);
+    mkdirSync(join(repo, '.omc', 'wiki-shared'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'wiki-shared', 'team.md'), '# team');
+    expect(checkIgnoreStatus(repo, '.omc/wiki-shared/team.md')).toBe(1);
+    expect(checkIgnoreStatus(repo, '.omc/state/session.json')).toBe(0);
+  });
+
+  it('completes the block of a .omc that already exists, as omc memory share does', () => {
+    const { repo, exclude } = freshRepo('old-block-existing');
+    writeFileSync(exclude, ['node_modules/', ...OLD_BLOCK, 'my-private/', ''].join('\n'));
+    writeState(repo);
+    mkdirSync(join(repo, '.omc', 'wiki-shared'), { recursive: true });
+    writeFileSync(join(repo, '.omc', 'wiki-shared', 'team.md'), '# team');
+    expect(checkIgnoreStatus(repo, '.omc/wiki-shared/team.md')).toBe(0);
+
+    completeOmcGitExclude(join(repo, '.omc'));
+
+    expect(readFileSync(exclude, 'utf8')).toBe(['node_modules/', ...COMPLETED_BLOCK, 'my-private/', ''].join('\n'));
+    expect(checkIgnoreStatus(repo, '.omc/wiki-shared/team.md')).toBe(1);
+    expect(checkIgnoreStatus(repo, '.omc/state/session.json')).toBe(0);
   });
 });

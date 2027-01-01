@@ -21,14 +21,43 @@ import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlo
 import { externalAutoRecallOn, runRecall, preCompactText, postCompactClear, type RecallResult } from '../recall.js';
 import { deliverRecallAnswer, recallHandlePath, type RecallHandle, type RecallItem } from '../async.js';
 import { readShadowTail, shadowPath } from '../log.js';
-import { emptyState, readState, writeState, type RecallState } from '../state.js';
-import { loadApprovedCandidates } from '../candidates.js';
+import { DEDUPE_TURNS, emptyState, readState, writeState, type RecallState } from '../state.js';
+import { loadApprovedCandidates, rankCandidateOf, sha256Of, topicQueryOf, type Candidate } from '../candidates.js';
+import { rankMemory } from '../../wiki/memory-rank.js';
+import { approvalStorePath, approveEntry, approveGlobalEntry } from '../../../features/memory/approvals.js';
+import { readEntry } from '../../../features/memory/entries.js';
+import { globalWikiOf } from '../../../features/memory/global.js';
 import { askJudge, endpointAllowed, hintFor, judgeConfigFrom, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits } from '../judge.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
 import { recallForPrompt } from '../bridge.js';
 import { recordFeedback, recordOwnerCorrection } from '../../memory-utility/record.js';
 import { readObservations } from '../../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../../lib/memory-utility/projection.js';
+
+// Counts the consent reads of a call: each resolution of the project and each read of the approvals. The real functions run.
+const consentReads = vi.hoisted(() => ({ project: 0, approvals: 0 }));
+
+vi.mock('../../../features/memory/projects.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../features/memory/projects.js')>();
+  return {
+    ...actual,
+    resolveProject: (directory: string) => {
+      consentReads.project += 1;
+      return actual.resolveProject(directory);
+    },
+  };
+});
+
+vi.mock('../../../features/memory/approvals.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../features/memory/approvals.js')>();
+  return {
+    ...actual,
+    approvedHashesOf: (directory: string) => {
+      consentReads.approvals += 1;
+      return actual.approvedHashesOf(directory);
+    },
+  };
+});
 
 const SESSION = 'session-recall-1';
 const ON = { OMC_MEMORY_RECALL: 'on' };
@@ -67,6 +96,13 @@ function deployPage(): WikiPage {
 }
 
 const PAST_PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
+
+/** Approves a page as memory_save and `omc memory approve` do: with the sha256 of the whole file. */
+function approveAsSaved(filename: string): void {
+  const entry = readEntry(root, filename);
+  if (entry === null) throw new Error(`no entry ${filename}`);
+  approveEntry(root, filename, entry.sha256);
+}
 
 beforeEach(async () => {
   // Projects that write OMC state live under the home directory, not under the system temp directory.
@@ -748,6 +784,191 @@ describe('approved items, reminders and the deadline', () => {
   });
 });
 
+describe('approved items under OMC_MEMORY=1', () => {
+  const MEMORY_ON = { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'on' };
+  const SCHEDULE_PROMPT = 'What is the deploy schedule on Thursday?';
+  const PAST_SCHEDULE_PROMPT = 'Do you remember the deploy schedule on Thursday?';
+  const SUMMARY = 'Deploy schedule: ship on Thursday after 14:00';
+  const CHANGED = 'Deploy schedule: ship on Friday after 16:00';
+  // The ranker does not count an item created after the query day, so these pages are dated well before any test run.
+  const OLD = '2000-01-01T00:00:00.000Z';
+  let savedMemory: string | undefined;
+
+  beforeEach(() => {
+    savedMemory = process.env.OMC_MEMORY;
+    // The approvals, the summary before a compaction and the memory location read the process environment.
+    process.env.OMC_MEMORY = '1';
+  });
+
+  afterEach(() => {
+    if (savedMemory === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = savedMemory;
+  });
+
+  function deploySchedulePage(summary: string): WikiPage {
+    return wikiPage('deploy.md', 'Deploy schedule', 'Schedule notes in full.', { recall: true, recall_summary: summary, created: OLD });
+  }
+
+  // The local gate searches the index that is already built, so the index is refreshed after each write.
+  async function writeSchedule(summary: string): Promise<void> {
+    writePage(root, deploySchedulePage(summary));
+    await refreshIndex(root);
+  }
+
+  function ask(prompt: string, sessionId = SESSION, env: NodeJS.ProcessEnv = MEMORY_ON): Promise<RecallResult> {
+    return runRecall({ root, cwd: root, utilityRoot: root, sessionId, prompt, env, now: Date.now() });
+  }
+
+  it('shows only the title of an unapproved page with recall: true, neither its summary nor its text', async () => {
+    await writeSchedule(SUMMARY);
+    const result = await ask(SCHEDULE_PROMPT);
+    expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+    expect(result.context ?? '').not.toContain('ship on Thursday');
+    expect(result.context ?? '').not.toContain('notes in full');
+  });
+
+  it('sends no page text to the judge and injects none on a gate that searches every prompt', async () => {
+    await writeSchedule(SUMMARY);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    try {
+      const result = await ask(PAST_SCHEDULE_PROMPT, SESSION, {
+        ...MEMORY_ON,
+        OMC_MEMORY_RECALL_GATE: 'escalate',
+        OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge',
+      });
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(result.context ?? '').not.toContain('ship on Thursday');
+      expect(result.context ?? '').not.toContain('notes in full');
+      expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  for (const origin of ['team', 'imported'] as const) {
+    for (const gate of ['local', 'escalate'] as const) {
+      it(`keeps the title of a ${origin} page out of the prompt on the ${gate} gate`, async () => {
+        await writeSchedule(SUMMARY);
+        writePage(root, wikiPage('team.md', 'Team schedule', 'Team notes in full.', { origin, created: OLD }));
+        const env = gate === 'local' ? MEMORY_ON : { ...MEMORY_ON, OMC_MEMORY_RECALL_GATE: 'escalate' };
+        const result = await ask(PAST_SCHEDULE_PROMPT, SESSION, env);
+        // The own page is shown as a title, so the pointer is present and the foreign title is the only thing left out.
+        expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+        expect(result.context ?? '').not.toContain('Team schedule');
+        expect(result.context ?? '').not.toContain('Team notes');
+      });
+    }
+  }
+
+  it('never shows a title or text of another project', async () => {
+    const other = realpathSync.native(await fsp.mkdtemp(path.join(home, 'other-project-')));
+    writePage(other, wikiPage('deploy.md', 'Other schedule', 'Other notes in full.', {
+      recall: true,
+      recall_summary: 'Other project ships on Friday',
+      created: OLD,
+    }));
+    await writeSchedule(SUMMARY);
+    const result = await ask(PAST_SCHEDULE_PROMPT);
+    expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+    expect(result.context ?? '').not.toContain('Other schedule');
+    expect(result.context ?? '').not.toContain('Friday');
+  });
+
+  it('injects the summary of an unapproved page without OMC_MEMORY, as before', async () => {
+    delete process.env.OMC_MEMORY;
+    await writeSchedule(SUMMARY);
+    const result = await ask(PAST_SCHEDULE_PROMPT, SESSION, { OMC_MEMORY_RECALL: 'on' });
+    expect(result.context).toContain(SUMMARY);
+  });
+
+  it('injects an approved summary once within the dedupe window', async () => {
+    await writeSchedule(SUMMARY);
+    approveAsSaved('deploy.md');
+    let injected = 0;
+    for (let turn = 0; turn < DEDUPE_TURNS; turn += 1) {
+      const result = await ask(SCHEDULE_PROMPT);
+      if (result.context?.includes(SUMMARY)) injected += 1;
+    }
+    expect(injected).toBe(1);
+  });
+
+  it('stops injecting a summary that changed after approval, until the new text is approved', async () => {
+    await writeSchedule(SUMMARY);
+    approveAsSaved('deploy.md');
+    expect((await ask(SCHEDULE_PROMPT)).context).toContain(SUMMARY);
+
+    await writeSchedule(CHANGED);
+    // The same session: the item it injected before is reported as no longer in memory, and the new text is not shown.
+    const changed = await ask(SCHEDULE_PROMPT);
+    expect(changed.context).toContain('- wiki:deploy');
+    expect(changed.context ?? '').not.toContain('Friday');
+    const fresh = await ask(SCHEDULE_PROMPT, `${SESSION}-fresh`);
+    expect(fresh.context ?? '').not.toContain('Friday');
+
+    approveAsSaved('deploy.md');
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-approved`)).context).toContain(CHANGED);
+  });
+
+  it('leaves a changed summary out of the summary before a compaction', async () => {
+    await writeSchedule(SUMMARY);
+    approveAsSaved('deploy.md');
+    await ask(SCHEDULE_PROMPT);
+    expect(await preCompactText(root, SESSION)).toContain('wiki:deploy');
+
+    await writeSchedule(CHANGED);
+    const text = await preCompactText(root, SESSION);
+    expect(text).not.toContain('wiki:deploy');
+    expect(text).not.toContain('Thursday');
+  });
+
+  it('shows a page approved as memory_save approves it, with no recall flag and no summary, until its text changes', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy schedule', 'Ship on Thursday after 14:00.', { created: OLD }));
+    await refreshIndex(root);
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-before`)).context ?? '').not.toContain('Ship on Thursday');
+
+    approveAsSaved('deploy.md');
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-approved`)).context).toContain('Ship on Thursday after 14:00.');
+
+    await fsp.appendFile(path.join(getWikiDir(root), 'deploy.md'), '\nShip on Friday instead.\n');
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-changed`)).context ?? '').not.toContain('Ship on Thursday');
+  });
+
+  it('does not offer a page approved only for the sha256 of its summary', async () => {
+    await writeSchedule(SUMMARY);
+    approveEntry(root, 'deploy.md', sha256Of(SUMMARY));
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-summary-digest`)).context ?? '').not.toContain(SUMMARY);
+  });
+
+  it('offers the start of the text of an approved page that has no recall summary', async () => {
+    const body = 'Ship on Thursday after 14:00. '.repeat(20).trim();
+    writePage(root, wikiPage('deploy.md', 'Deploy schedule', body, { created: OLD }));
+    approveAsSaved('deploy.md');
+    const candidate = (await loadApprovedCandidates(root, Date.now())).find(item => item.id === 'wiki:deploy');
+    expect(candidate?.text).toBe(body.slice(0, 220));
+  });
+
+  it('keeps the title of an import out of the prompt when only its imported tag marks it', async () => {
+    writePage(root, wikiPage('import.md', 'Imported schedule', 'Imported notes in full.', { tags: ['imported'], created: OLD }));
+    await writeSchedule(SUMMARY);
+    const result = await ask(SCHEDULE_PROMPT, `${SESSION}-import`);
+    expect(result.context).toContain('[wiki:deploy] Deploy schedule');
+    expect(result.context ?? '').not.toContain('Imported schedule');
+    expect(result.context ?? '').not.toContain('Imported notes');
+  });
+
+  it('offers a library entry once this computer approves it, and a project approval of the same name does not', async () => {
+    const library = globalWikiOf(root);
+    writePage(library, wikiPage('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.', { created: OLD }));
+    const digest = readEntry(library, 'rule.md')?.sha256;
+    if (digest === undefined) throw new Error('no library entry rule.md');
+    approveEntry(root, 'rule.md', digest);
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-project`)).context ?? '').not.toContain('Ship on Thursday everywhere');
+
+    approveGlobalEntry('rule.md', digest);
+    expect((await ask(SCHEDULE_PROMPT, `${SESSION}-library`)).context).toContain('Ship on Thursday everywhere.');
+  });
+});
+
 describe('memory utility effects on recall', () => {
   const UTILITY_ON = { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1' };
 
@@ -1382,6 +1603,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
   function writeLanguagePages(): void {
     for (const [lang, title, text] of LANGUAGES) {
       writePage(root, wikiPage(`${lang}.md`, title, `${title} notes in full.`, { recall: true, recall_summary: text, created: OLD }));
+      approveAsSaved(`${lang}.md`);
     }
   }
 
@@ -1409,6 +1631,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
 
   it('sends no request for an ordinary prompt, even with a judge, a reranker and vectors set', async () => {
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    approveAsSaved('deploy.md');
     process.env.OMC_MEMORY_JUDGE_URL = 'http://127.0.0.1:9/judge';
     process.env.OMC_MEMORY_RERANK_URL = 'http://127.0.0.1:9';
     process.env.OMC_EMBED_URL = 'http://127.0.0.1:9/v1';
@@ -1421,6 +1644,66 @@ describe('local gate (OMC_MEMORY=1)', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('leaves out a claim, a note and a directive under OMC_MEMORY=1, which have no approval yet', async () => {
+    const CLAIM = '33333333-3333-4333-8333-333333333333';
+    const claim = {
+      frontmatter: {
+        format: 1 as const,
+        revision: 1,
+        id: CLAIM,
+        subject: 'deploy.md',
+        claim_kind: 'fact',
+        assertion_origin: 'source' as const,
+        evidence: ['e1'],
+        lifecycle: 'active' as const,
+        recorded_at: '2026-12-01T00:00:00.000Z',
+        updated_at: '2026-12-01T00:00:00.000Z',
+        recall_summary: 'Deploy is on Thursday',
+      },
+      text: 'Deploy is on Thursday.',
+    };
+    const claimsDir = path.join(getWikiDir(root), 'claims');
+    await fsp.mkdir(claimsDir, { recursive: true });
+    await fsp.writeFile(path.join(claimsDir, `${CLAIM}.md`), serializeClaim(claim));
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high' }],
+      customNotes: [{ timestamp: 2, source: 'manual', category: 'inbox', content: 'Deploy notes live in the wiki' }],
+    }));
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    approveAsSaved('deploy.md');
+
+    expect((await loadApprovedCandidates(root, Date.now(), LOCAL)).map(candidate => candidate.id)).toEqual(['wiki:deploy']);
+    // Without OMC_MEMORY the same three items are approved by their own flags, so the fixtures reach the candidates.
+    const without = (await loadApprovedCandidates(root, Date.now(), {})).map(candidate => candidate.id);
+    expect(without).toContain(`claim:${CLAIM}`);
+    expect(without.some(id => id.startsWith('directive:'))).toBe(true);
+    expect(without.some(id => id.startsWith('note:'))).toBe(true);
+  });
+
+  it('resolves the project and reads the approvals once per call, however many pages the wiki holds', async () => {
+    for (let index = 0; index < 20; index += 1) {
+      const filename = `page-${index}.md`;
+      writePage(root, wikiPage(filename, `Page ${index}`, `Page ${index} notes in full.`, { recall: true, recall_summary: `Page ${index} deploy`, created: OLD }));
+      approveAsSaved(filename);
+    }
+    const before = { ...consentReads };
+
+    const candidates = await loadApprovedCandidates(root, Date.now(), LOCAL);
+    expect(candidates).toHaveLength(20);
+    expect(consentReads.project - before.project).toBe(1);
+    expect(consentReads.approvals - before.approvals).toBe(1);
+  });
+
+  it('shows no wiki page when the approvals file is damaged, and the path without OMC_MEMORY still shows its pages', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    approveAsSaved('deploy.md');
+    expect((await loadApprovedCandidates(root, Date.now(), LOCAL)).map(candidate => candidate.id)).toEqual(['wiki:deploy']);
+
+    await fsp.writeFile(approvalStorePath(), '{not json');
+    await expect(loadApprovedCandidates(root, Date.now(), LOCAL)).resolves.toEqual([]);
+    expect((await loadApprovedCandidates(root, Date.now(), {})).map(candidate => candidate.id)).toEqual(['wiki:deploy']);
   });
 
   it('injects nothing for a question unrelated to the memory', async () => {
@@ -1513,6 +1796,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
 
   it('gives no recall for an omc: no-recall turn with OMC_MEMORY=1 alone, and an explicit OMC_OFF_RECORD=0 keeps the recall', async () => {
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy tylko w czwartek po 14:00', created: OLD }));
+    approveAsSaved('deploy.md');
     const question = 'Kiedy robimy deploy na produkcji?';
     const muted = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: `${SESSION}-muted`, prompt: `omc: no-recall ${question}`, env: LOCAL, now: Date.now() });
     expect(muted.context).toBeNull();
@@ -2034,6 +2318,123 @@ describe('wiki hit preview', () => {
     expect(preview).toContain(HIT);
     expect([...preview].length).toBeLessThanOrEqual(220);
     expect(context).toContain('czwartek po 14:00');
+  });
+});
+
+describe('global library candidates in the ranking', () => {
+  const candidateOf = (id: string): Candidate => ({
+    id,
+    title: 'Deploy checklist',
+    text: 'Deploy checklist notes.',
+    sha256: sha256Of(id),
+    kind: 'wiki',
+    created: '2026-12-01',
+  });
+
+  it('ranks a global page as a global entry with no project', () => {
+    expect(rankCandidateOf(candidateOf('global:checklist'), root)).toMatchObject({ project: null, scope: 'global' });
+    expect(rankCandidateOf(candidateOf('wiki:checklist'), root)).toMatchObject({ project: root, scope: 'project' });
+  });
+
+  it('puts a project page before a global page of the same match', () => {
+    const hits = rankMemory(
+      { text: 'deploy checklist', project: root, today: '2026-12-31' },
+      [rankCandidateOf(candidateOf('global:checklist'), root), rankCandidateOf(candidateOf('wiki:checklist'), root)],
+    );
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['wiki:checklist', 'global:checklist']);
+    expect(hits.map(hit => hit.group)).toEqual(['project', 'global']);
+  });
+
+  it('lists a project wiki hit before a global library hit of the same match', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    const savedOmcHome = process.env.OMC_HOME;
+    const savedScope = process.env.OMC_MEMORY_SCOPE;
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_HOME = path.join(home, 'omc');
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    try {
+      // Both pages have the same title and text, so only the scope of each hit decides its place in the pointer block.
+      const checklist = wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.');
+      await fsp.mkdir(globalWikiDir(), { recursive: true });
+      await fsp.writeFile(path.join(globalWikiDir(), 'checklist.md'), serializePage(checklist));
+      writePage(root, checklist);
+      // The local gate searches the index that is already built, so the index is refreshed after the writes.
+      await refreshIndex(root);
+      const result = await runRecall({
+        root, cwd: root, utilityRoot: root, sessionId: SESSION,
+        prompt: 'Which deploy checklist do we run?',
+        env: { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'on' }, now: Date.now(),
+      });
+      const context = result.context ?? '';
+      expect(context).toContain('[global:checklist]');
+      expect(context.indexOf('[wiki:checklist]')).toBeGreaterThanOrEqual(0);
+      expect(context.indexOf('[wiki:checklist]')).toBeLessThan(context.indexOf('[global:checklist]'));
+    } finally {
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+      if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedOmcHome;
+      if (savedScope === undefined) delete process.env.OMC_MEMORY_SCOPE;
+      else process.env.OMC_MEMORY_SCOPE = savedScope;
+    }
+  });
+});
+
+describe('the topic of a prompt', () => {
+  it('keeps the words of the topic in order and drops the words of a question', () => {
+    expect(topicQueryOf(PAST_PROMPT)).toBe('deploy');
+    expect(topicQueryOf('Jaki jest plan deploy na produkcji?')).toBe('plan deploy produkcji');
+  });
+
+  it('keeps whole words with combining marks, names in capitals, and a prompt of stop words alone', () => {
+    expect(topicQueryOf('पर्यटन स्थल')).toBe('पर्यटन स्थल');
+    expect(topicQueryOf('ที่ดี')).toBe('ที่ดี');
+    expect(topicQueryOf('Which region does the NA team use?')).toBe('region does NA team');
+    expect(topicQueryOf('What did we use last time?')).toBe('What did we use last time?');
+    expect(topicQueryOf('jak ustalilismy wczesniej, kiedy robimy deploy?')).toBe('deploy');
+    expect(topicQueryOf(PAST_PROMPT.normalize('NFD'))).toBe('deploy');
+  });
+
+  it.each([
+    ['Kiedy robimy deploy?', 'Deploy staging', 'Deploy produkcja'],
+    ['Wann ist das Deployment?', 'Deployment Staging', 'Deployment Produktion'],
+    ['¿Cuándo es el despliegue?', 'Despliegue staging', 'Despliegue producción'],
+    ['Quand est le déploiement ?', 'Déploiement staging', 'Déploiement production'],
+    ['Dağıtım ne zaman?', 'Dağıtım staging', 'Dağıtım üretim'],
+    ['Когда деплой?', 'Деплой staging', 'Деплой продакшн'],
+    ['متى النشر؟', 'النشر التجريبي', 'النشر النهائي'],
+    ['तैनाती कब है?', 'तैनाती नियम', 'तैनाती योजना'],
+    ['배포 언제?', '배포 절차', '배포 계획'],
+  ])('finds both pages that share the topic word of %s', (prompt, first, second) => {
+    const pages = [first, second].map((title, index): Candidate => ({
+      id: `wiki:p${index}`, title, text: 'x', sha256: sha256Of(title), kind: 'wiki', created: '2026-12-01',
+    }));
+    const hits = rankMemory(
+      { text: topicQueryOf(prompt), project: root, today: '2026-12-31' },
+      pages.map(page => rankCandidateOf(page, root)),
+    );
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['wiki:p0', 'wiki:p1']);
+  });
+
+  it('finds a page of the project with a question about the past, as the question words do not count', async () => {
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    // A second page with the same word: a word on both pages is too common to admit a page by its title alone.
+    writePage(root, wikiPage('plan.md', 'Deploy plan', 'Deploy plan notes in full.'));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    try {
+      const result = await runRecall({
+        root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' }, now: Date.now(),
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(result.context).toContain('Deploy checklist notes in full.');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
   });
 });
 

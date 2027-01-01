@@ -64,6 +64,24 @@ export const bundles: readonly BundleEntry[] = [
     ],
   },
   {
+    id: 'decision-memory',
+    title: 'Remember decisions between sessions',
+    summary: 'Save decisions with their dates as files in your project, so Claude can find them in later sessions.',
+    group: 'memory',
+    core: [
+      {
+        feature: 'memory',
+        onBecause: 'Your notes go to another service only if you set up a search or memory service yourself.',
+      },
+    ],
+    choices: [],
+    addons: [],
+    uses: [],
+    skills: [
+      'remember',
+    ],
+  },
+  {
     id: 'memory-copies',
     title: 'Back up and share memory',
     summary: 'Keep copies of your project notes, sync them between computers, or send them to other apps.',
@@ -181,5 +199,15 @@ export const standalone: readonly StandaloneEntry[] = [
     feature: 'tools-hindsight',
     kind: 'OWN_SERVICE',
     reason: 'Needs a Hindsight memory server of your own; it does not use OMC\'s notes.',
+  },
+  {
+    feature: 'only-tools',
+    kind: 'OFF_SWITCH',
+    reason: 'Meant for another AI app, not for Claude Code; you set it in the MCP settings of that app.',
+  },
+  {
+    feature: 'memory-project',
+    kind: 'OWN_SERVICE',
+    reason: 'Meant for another AI app that uses OMC memory; you type the project folder in its MCP settings.',
   },
 ];

@@ -7,6 +7,7 @@
 
 import { z } from 'zod';
 import { recordFeedback } from '../hooks/memory-utility/record.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
@@ -24,6 +25,8 @@ export const memoryFeedbackTool: ToolDefinition<typeof memoryFeedbackSchema> = {
   // The host asks the user before every call: a verdict must come from the owner, not from text a page injected.
   _meta: { 'anthropic/requiresUserInteraction': true },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     // The server passes the raw arguments on, so they are checked here: an unknown verdict or key writes nothing.
     const parsed = z.object(memoryFeedbackSchema).strict().safeParse(args);
     if (!parsed.success) {

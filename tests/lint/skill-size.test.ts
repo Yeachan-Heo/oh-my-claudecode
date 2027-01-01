@@ -35,6 +35,18 @@ const SKILL_SIZE_ROWS: SkillSizeRow[] = [
     maxLines: 120,
     maxBytes: 9_786,
   },
+  {
+    skill: "remember",
+    path: "skills/remember/SKILL.md",
+    maxLines: 90,
+    maxBytes: 6_000,
+  },
+  {
+    skill: "mem-search",
+    path: "skills/mem-search/SKILL.md",
+    maxLines: 28,
+    maxBytes: 2_700,
+  },
 ];
 
 function countLines(text: string): number {

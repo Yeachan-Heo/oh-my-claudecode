@@ -22,7 +22,7 @@ import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
 import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.js';
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { stopAllResearchRunners } from '../lib/research-runner.js';
-import { allTools, buildAllTools, builtinToolNames, getEnabledTools, type ToolDef } from './tool-registry.js';
+import { builtinToolNames, getEnabledTools, prepareOnlyToolsProcess, standaloneTools, type ToolDef } from './tool-registry.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
@@ -56,7 +56,13 @@ import {
 import type { Sdk2Connection } from './sdk2/server.js';
 
 hardenWindowsExeSearch();
+// Before the tool list is built: with OMC_ONLY_TOOLS and OMC_MEMORY_PROJECT the server starts in that project. Importing the
+// registry does not change the directory.
+prepareOnlyToolsProcess();
 installCrashHandlers('mcp');
+
+// The built-in tools, and the custom tools once main() has loaded them. Built after the start-up above.
+let serverTools: ToolDef[] = standaloneTools();
 
 type StandaloneCallToolHandler = (
   request: CallToolRequest,
@@ -68,7 +74,7 @@ type StandaloneCallToolRequestRegistrar = (
 ) => void;
 
 // Opt-in groups with a registered tool add one index line naming them; the default server sends no instructions.
-const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS));
+const instructions = optInInstructions(getEnabledTools(process.env.OMC_DISABLE_TOOLS, serverTools));
 // The ssh group changes its tool description while the server runs (the host list), so it declares listChanged.
 const sshGroupEnabled = isToolGroupEnabled(
   TOOL_CATEGORIES.SSH,
@@ -109,8 +115,6 @@ if (sessionResources) {
   registerSessionResources(server, sessionProjectRoot(), process.env.CLAUDE_PROJECT_DIR);
 }
 
-// The built-in tools, and the custom tools once main() has loaded them.
-let serverTools: ToolDef[] = allTools;
 // The start-up load of the custom tools, started once the host has initialized the session.
 let customToolsStartup: Promise<void> | undefined;
 
@@ -122,7 +126,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => listStandaloneTools
 
 // Sends the host the new tool list after a change to the custom tools or to the enabled extension servers.
 const notifyToolListChanged = (): void => {
-  serverTools = buildAllTools();
+  // The list keeps the OMC_ONLY_TOOLS group and its project, as the server started with them.
+  serverTools = standaloneTools();
   if (sdk2) {
     sdk2.notifyToolListChanged();
     return;

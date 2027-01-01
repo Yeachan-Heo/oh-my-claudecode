@@ -65,6 +65,32 @@ describe('bundle rules: the repo catalog', () => {
   });
 });
 
+describe('the decision memory bundle', () => {
+  const bundle = repo.bundles.find((item) => item.id === 'decision-memory');
+
+  it('turns on the OMC_MEMORY switch and nothing else', () => {
+    expect(bundle?.core.map((member) => member.feature)).toEqual(['memory']);
+    expect(bundle?.choices).toEqual([]);
+    expect(bundle?.addons).toEqual([]);
+    expect(bundle?.uses).toEqual([]);
+    expect(repo.features.get('memory')?.switch).toEqual({ kind: 'env', env: 'OMC_MEMORY', on: '1', off: '0' });
+  });
+
+  it('is not a starter, and project-recall keeps place 6', () => {
+    expect(bundle).toBeDefined();
+    expect(bundle?.starter).toBeUndefined();
+    expect(repo.bundles.filter((item) => item.starter === 6).map((item) => item.id)).toEqual(['project-recall']);
+  });
+
+  it('says where the files are, how to turn it off and that the files stay', () => {
+    for (const after of [catalog.guides.bundles['decision-memory']?.after, catalog.guides.features.memory?.after]) {
+      expect(after).toContain('.omc/wiki');
+      expect(after).toContain('omc features disable memory');
+      expect(after).toMatch(/the files stay/i);
+    }
+  });
+});
+
 describe('rule 1: a feature has one home', () => {
   it('has no errors on the repo catalog', () => {
     expect(ruleOne(repo)).toEqual([]);

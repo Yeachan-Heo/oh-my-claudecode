@@ -35,6 +35,7 @@ import {
   resolveExpiry,
 } from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { guardWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
@@ -134,6 +135,8 @@ export const projectMemoryWriteTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     const { merge = false, workingDirectory } = args;
     const memory = maskForStorage(args.memory);
 
@@ -217,6 +220,8 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     const { priority = 'normal', ttl, expiresAt, workingDirectory } = args;
     const directive = maskForStorage(args.directive);
     const context = maskForStorage(args.context ?? '');
@@ -305,6 +310,8 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     const { id, workingDirectory } = args;
 
     try {
