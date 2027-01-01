@@ -2,7 +2,7 @@
 // leaves both. On Linux the macOS code runs with `ps` of Linux and a stand-in for the native addon; the macOS job in CI
 // runs it with the real ones.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -245,7 +245,7 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
   });
 
   /** Starts a marked process with a terminal of its own. The process that holds the terminal has no marker. */
-  async function spawnInTerminal(cwd: string, env: NodeJS.ProcessEnv): Promise<number> {
+  async function spawnInTerminal(cwd: string, env: NodeJS.ProcessEnv, program = process.execPath, code = READY_SLEEP): Promise<number> {
     const script = [
       'import json, os, pty, sys',
       'pid, fd = pty.fork()',
@@ -254,7 +254,7 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
       'print(pid, flush=True)',
       'while True: os.read(fd, 100)',
     ].join('\n');
-    const holder = track(spawn('python3', ['-c', script, process.execPath, READY_SLEEP, JSON.stringify(env)], {
+    const holder = track(spawn('python3', ['-c', script, program, code, JSON.stringify(env)], {
       cwd, env: unmarkedEnv(), detached: true, stdio: ['ignore', 'pipe', 'ignore'],
     }));
     const pid = Number(String((await once(holder.stdout!, 'data'))[0]).trim());
@@ -380,10 +380,15 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     else expect(isAlive(other.pid!)).toBe(true);
   });
 
+  const parentOf = (pid: number): number => Number(execFileSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf8' }).trim());
+
   it.each([
-    ['cleared GIT_PREFIX', false],
-    ['kept GIT_PREFIX', true],
-  ] as const)('does not end Git while a helper that it waits for left the team paths and %s', async (_name, keepPrefix) => {
+    ['cleared GIT_PREFIX', 'delete env.GIT_PREFIX;', []],
+    ['kept GIT_PREFIX', '', []],
+    ['cleared its environment', 'for (const name of Object.keys(env)) delete env[name];', []],
+    ['hides its environment', '', ['helper']],
+    ['hides its environment like Git', '', ['helper', 'git']],
+  ] as const)('does not end Git while a helper that it waits for left the team paths and %s', async (_name, change, hides) => {
     const root = tempDir('omc-darwin-git-helper-team-');
     const outside = tempDir('omc-darwin-git-helper-outside-');
     const instanceId = 'darwin-git-helper';
@@ -391,14 +396,15 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     symlinkSync(process.execPath, git);
     const keepAlive = 'setInterval(() => {}, 1000);';
     const helper = `console.log(process.pid); ${keepAlive}`;
-    const runGit = `const env = { ...process.env, GIT_PREFIX: '' }; if (!${keepPrefix}) delete env.GIT_PREFIX;
-      require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(helper)}], { env, detached: true, stdio: ['ignore', 'inherit', 'ignore'] }); ${keepAlive}`;
-    const runOwner = `require('node:child_process').spawn(${JSON.stringify(git)}, ['-e', ${JSON.stringify(runGit)}], { stdio: ['ignore', 'inherit', 'ignore'] }); ${keepAlive}`;
+    const runGit = `const env = { ...process.env, GIT_PREFIX: '' }; ${change}
+      require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(helper)}], { env, cwd: ${JSON.stringify(outside)}, detached: true, stdio: ['ignore', 'inherit', 'ignore'] }); ${keepAlive}`;
+    const runOwner = `require('node:child_process').spawn(${JSON.stringify(git)}, ['-e', ${JSON.stringify(runGit)}], { cwd: ${JSON.stringify(root)}, stdio: ['ignore', 'inherit', 'ignore'] }); ${keepAlive}`;
     const env = markedEnv(instanceId);
     delete env.GIT_PREFIX;
     owner = spawn(process.execPath, ['-e', runOwner], { cwd: outside, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
     hookPid = Number(String((await once(owner.stdout!, 'data'))[0]).trim());
     const pid = owner.pid!;
+    for (const name of hides) native.hiddenEnvironments.add(name === 'helper' ? hookPid : parentOf(hookPid));
     asDarwin();
     const startedAt = strictProcessStartIdentityForPlatform(pid, 'darwin')!;
 
@@ -408,6 +414,41 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     process.kill(hookPid, 'SIGKILL');
     await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 10_000, [root], instanceId)).resolves.toBe('terminated');
     await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 5_000 });
+  });
+
+  it.each([
+    ['an agent below the Git of the owner', 'gpg-agent', true, false, false],
+    ['a helper below the Git of a user that hides its environment outside the team paths', 'helper', false, true, false],
+    ['an editor below the Git of a user in a terminal, which hides its environment in a team path', 'editor', false, true, true],
+    ['a helper below the Git of a user in a team path', 'helper', false, false, true],
+  ] as const)('does not hold cleanup on %s', async (_name, program, marked, hidden, inTeam) => {
+    const root = tempDir('omc-darwin-user-git-team-');
+    const outside = tempDir('omc-darwin-user-git-outside-');
+    const instanceId = 'darwin-user-git';
+    const { pid, startedAt } = await startOwner(true);
+    const git = join(outside, 'git');
+    symlinkSync(process.execPath, git);
+    symlinkSync(process.execPath, join(outside, program));
+    const env = unmarkedEnv();
+    delete env.GIT_PREFIX;
+    // Only the child prints, so Git and the child both run once it is ready.
+    const runGit = `require('node:child_process').spawn(${JSON.stringify(join(outside, program))}, ['-e', ${JSON.stringify(READY_SLEEP)}], {
+      cwd: ${JSON.stringify(outside)}, env: ${JSON.stringify(env)}, stdio: ['ignore', 'inherit', 'ignore'] }); setInterval(() => {}, 1000);`;
+    const cwd = inTeam ? root : outside;
+    const gitPid = program === 'editor'
+      ? await spawnInTerminal(cwd, env, git, runGit)
+      : (await spawnReady(git, ['-e', runGit], cwd, marked ? { ...env, ...markedEnv(instanceId) } : env)).pid!;
+    if (hidden) native.hiddenEnvironments.add(gitPid);
+    const child = Number(execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).split('\n')
+      .map((line) => line.trim().split(/\s+/)).find(([, parent]) => Number(parent) === gitPid)![0]);
+    try {
+      // The marked Git itself is a helper of the owner outside the team paths that Git did not start.
+      expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
+      await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId)).resolves.toBe('already-dead');
+      expect([isAlive(gitPid), isAlive(child)]).toEqual([true, true]);
+    } finally {
+      if (isAlive(child)) process.kill(child, 'SIGKILL');
+    }
   });
 
   it('ends a marked hook after another process got the PID of the owner, and leaves that process alone', async () => {

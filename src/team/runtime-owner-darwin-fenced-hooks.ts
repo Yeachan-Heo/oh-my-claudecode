@@ -172,6 +172,43 @@ function hasMarkedGitAbove(
 }
 
 /**
+ * A process that its own environment does not show to be a hook: the marker is missing or hidden, or it has a terminal. As on Linux, cleanup
+ * waits for it while a Git process of the owner is above it, unless it is an agent: ending Git would remove the only trace of a hook that
+ * cleared its environment. macOS hides the environment of its own Git, also of one that a user runs, so that one counts only in a team path,
+ * and for a process with a terminal only if the terminal can come from a hook.
+ */
+function belowGitState(
+  entry: DarwinProcessEntry, entries: ReadonlyMap<number, DarwinProcessEntry>, inTerminal: boolean, native: NativeProcessReader, context: DarwinFencedHookContext,
+): 'skip' | 'exited' | 'unknown' {
+  const isOwnersGit = ({ pid, uid }: DarwinProcessEntry): boolean => {
+    if (uid !== entry.uid) return false;
+    let environment: NativeProcessEnvironment | 'failed';
+    try {
+      environment = native.processEnvironment(pid);
+    } catch {
+      environment = 'failed';
+    }
+    if (environment === null) return false;
+    if (Array.isArray(environment)) return environment.includes(context.marker) && isGit(readDarwinCommand(pid)?.[0] ?? '');
+    const cwd = native.processCwd(pid);
+    return cwd !== null && context.teamRoots.some((root) => pathIsWithinRoot(cwd, root)) && isGit(readDarwinCommand(pid)?.[0] ?? '')
+      && (!inTerminal || canComeFromHook(entry, entries, native, context));
+  };
+  const seen = new Set<number>([entry.pid]);
+  let current = entries.get(entry.ppid);
+  while (current && current.pid > 1 && !seen.has(current.pid)) {
+    seen.add(current.pid);
+    if (isOwnersGit(current)) {
+      const command = readDarwinCommand(entry.pid);
+      if (command === null) return 'exited';
+      return isAgent(command) ? 'skip' : 'unknown';
+    }
+    current = entries.get(current.ppid);
+  }
+  return 'skip';
+}
+
+/**
  * A marked process that works outside the team paths, judged as on Linux: an agent, or a process that Git did not start, is
  * skipped; one that runs a hook file is a hook; any other one is not ended, but cleanup waits for it.
  */
@@ -220,7 +257,8 @@ function inspectorProcessPids(entries: ReadonlyMap<number, DarwinProcessEntry>):
  * or after the owner are considered. One with a terminal (or an ancestor with one) is never killed: it makes the answer
  * unknown if it has the marker and Git started it, else it is skipped, such as a tmux server of the owner and its panes.
  * A hidden environment is never killed either: inside a team path it makes the answer unknown, elsewhere it is skipped,
- * and so is one in a terminal that does not come from a hook. Nothing in the session of `excludedPid` is considered.
+ * and so is one in a terminal that does not come from a hook. Below a Git process of the owner, a process without a
+ * readable marker makes the answer unknown too. Nothing in the session of `excludedPid` is considered.
  */
 export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, excludedPid?: number): DarwinFencedHooksInspection {
   const native = darwinProcessReader();
@@ -266,6 +304,19 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
       if (environment === null) {
         exited = true;
         continue;
+      }
+      if (inTerminal || !Array.isArray(environment) || !environment.includes(context.marker)) {
+        let below: 'skip' | 'exited' | 'unknown';
+        try {
+          below = belowGitState(entry, listing.entries, inTerminal, native, context);
+        } catch {
+          return { status: 'unknown' };
+        }
+        if (below === 'unknown') return { status: 'unknown' };
+        if (below === 'exited') {
+          exited = true;
+          continue;
+        }
       }
       if (inTerminal && Array.isArray(environment)) {
         // Such a hook can still change refs after it took a terminal.
