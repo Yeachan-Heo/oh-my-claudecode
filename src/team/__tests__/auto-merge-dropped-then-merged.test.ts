@@ -502,4 +502,25 @@ describe('dropped leader commits that a worker still has', () => {
     expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body(true, false).trim());
     expect((await handle.drainAndStop()).unmerged).toEqual([]);
   });
+
+  it('releases a worker that puts its own separator where the leader added and removed another', async () => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const body = (...lines: string[]): string => `top\n${lines.join('\n')}\nbottom\n`;
+    commit(config.repoRoot, 'x.ts', body('middle'));
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', body('========', 'middle'));
+    commit(config.repoRoot, 'x.ts', body('middle'));
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(cwd, 'x.ts', body('--------', 'middle'));
+    git(config.repoRoot, 'reset', '--hard', base);
+    commit(config.repoRoot, 'leader-own.txt', 'unrelated leader work\n');
+    git(cwd, 'merge', '--no-edit', config.leaderBranch);
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('leader-own.txt');
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body('--------', 'middle').trim());
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
 });
