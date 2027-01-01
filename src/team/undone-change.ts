@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { editedLinesOf, editsBinary, editsSpaces, samePlace, wordlessEditsOf, wordsOf } from './line-edits.js';
-import { blobHunksOf, followedLinesIn, hasEditedLineOf, KEYWORDS, followLines, linesSince, parseHunks, setsTheSame, takenBackSince, type Place } from './line-history.js';
+import { blobHunksOf, hasEditedLineOf, linesSince, parseHunks, setsTheSame, takenBackSince, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 
@@ -14,7 +14,7 @@ interface Side { mode: string; sha: string }
 const NO_FILE = '000000';
 
 /** A gitlink names a commit of another repository, not blob content in this one. */
-const GITLINK_MODE = '160000';
+export const GITLINK_MODE = '160000';
 
 /** A symlink names its target path in its blob content. */
 const SYMLINK_MODE = '120000';
@@ -25,12 +25,12 @@ export type RemergeResult = 'same' | 'altered' | 'conflict';
 /** A merge without the merge drivers of the checkout: whether it alters anything, and the paths it leaves in conflict. */
 interface PlainMerge { altered: boolean; conflicts: string[] }
 
-function git(cwd: string, ...args: string[]): Buffer {
+export function git(cwd: string, ...args: string[]): Buffer {
   return execFileSync('git', args, { cwd, stdio: 'pipe', windowsHide: true, maxBuffer: MAX_BUFFER });
 }
 
 /** Paths that differ between two commits, each with its old and new side. Renames are a removal and an addition. */
-function changedPaths(repoRoot: string, from: string, to: string): Map<string, { from: Side; to: Side }> {
+export function changedPaths(repoRoot: string, from: string, to: string): Map<string, { from: Side; to: Side }> {
   const fields = git(
     repoRoot, 'diff-tree', '-r', '-z', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', from, to,
   ).toString('utf-8').split('\0');
@@ -181,14 +181,14 @@ export function remerge(repoRoot: string, base: string, commit: string, ontoSha:
  * The lines a diff adds, without surrounding space, as a list of files with their hunks. Binary files are read as text,
  * and a renamed file adds all its lines. Hunks with at most `gap` unchanged lines between them count as one.
  */
-function addedLines(repoRoot: string, from: string, to: string, gap = 0): string[][][] {
+export function addedLines(repoRoot: string, from: string, to: string, gap = 0): string[][][] {
   return Array.from(addedByFile(repoRoot, from, to, gap).values());
 }
 
 type LinesByFile = Map<string, string[][]>;
 
 /** addedLines() by Git's header line for the file, which is the same in both directions. Blank lines are left out unless `blank` is set. */
-function addedByFile(
+export function addedByFile(
   repoRoot: string, from: string, to: string, gap = 0, paths: string[] = [], blank = false,
 ): Map<string, string[][]> {
   const files = new Map<string, string[][]>();
@@ -212,7 +212,7 @@ function addedByFile(
 
 /** Shorter lines, such as `}` or `return;`, are in many files, so they count only where a change has no longer ones. */
 const TELLING_LINE_LENGTH = 8;
-const isTelling = (line: string): boolean => line.length >= TELLING_LINE_LENGTH;
+export const isTelling = (line: string): boolean => line.length >= TELLING_LINE_LENGTH;
 
 /** So many neighbouring lines show that work was moved. One line, such as `return null;`, can match by chance. */
 const MOVED_RUN_LENGTH = 3;
@@ -237,7 +237,7 @@ function hasPath(repoRoot: string, commit: string, path: string): boolean {
 }
 
 /** The entry of this path in the commit; undefined when it has none. */
-function entryAt(repoRoot: string, commit: string, path: string): Side | undefined {
+export function entryAt(repoRoot: string, commit: string, path: string): Side | undefined {
   const entry = /^(\d+) \w+ ([0-9a-f]+)\t/.exec(git(repoRoot, '--literal-pathspecs', 'ls-tree', '-z', '--full-tree', commit, '--', path).toString('utf-8'));
   return entry ? { mode: entry[1]!, sha: entry[2]! } : undefined;
 }
@@ -248,7 +248,7 @@ function hasFile(repoRoot: string, commit: string, path: string): boolean {
 }
 
 /** Whether a file of this commit has this line, without surrounding space. */
-function hasLine(repoRoot: string, commit: string, line: string): boolean {
+export function hasLine(repoRoot: string, commit: string, line: string): boolean {
   // An argument cannot have a NUL byte, and bytes that are not UTF-8 were replaced. Search for a part without them.
   const part = line.split(/[\0\uFFFD]/).reduce((longest, next) => (next.length > longest.length ? next : longest))
     .slice(0, SEARCH_TEXT_LENGTH).replace(/[\uD800-\uDBFF]$/, '');
@@ -457,7 +457,7 @@ export function keepsLinesOf(repoRoot: string, commit: string, base: string, lea
   });
 }
 
-function hunksOf(repoRoot: string, from: string, to: string, path: string): Place[] {
+export function hunksOf(repoRoot: string, from: string, to: string, path: string): Place[] {
   return parseHunks(git(
     repoRoot, '--literal-pathspecs', 'diff-tree', '-r', '-p', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames', '--no-ext-diff',
     '--no-textconv', '--no-color', from, to, '--', path,
@@ -511,7 +511,7 @@ const MAX_COMPARED_PATHS = 500;
  * With `copied`, the copies of these files count as well, also of a file that did not change in the same commit. Only
  * the paths that can matter are compared: Git would compare each new file with the whole repository.
  */
-function renamesSince(repoRoot: string, commit: string, tip: string, copied?: string[]): Map<string, Set<string>> {
+export function renamesSince(repoRoot: string, commit: string, tip: string, copied?: string[]): Map<string, Set<string>> {
   const renames = new Map<string, Set<string>>();
   let detect = ['-M', '--diff-filter=R'];
   let paths: string[] = [];
@@ -691,98 +691,10 @@ export function movesLinesOf(repoRoot: string, commit: string, base: string, tip
   });
 }
 
-/** Many files import the same, so such a line does not show where it came from. */
-const IMPORT_LINE = /^(?:import|from|use|using|require|#include|export\b.*\bfrom)\b/;
-
 /** The path of the file with this header line of Git in the change `from..to`. */
-function pathOfHeader(repoRoot: string, from: string, to: string, header: string): string | undefined {
+export function pathOfHeader(repoRoot: string, from: string, to: string, header: string): string | undefined {
   const paths = Array.from(changedPaths(repoRoot, from, to).keys());
   // Git quotes a path with special characters in the header.
   return paths.find((path) => header === `diff --git a/${path} b/${path}`)
     ?? paths.find((path) => addedByFile(repoRoot, from, to, 0, [path]).has(header));
-}
-
-/**
- * Whether the change `base..tip` adds a line that the worker copied to another place while it had this commit, also a single one, and also if
- * it edited the line before or the copy later. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
- * same line written after the worker took the removal is its own. The worker can have renamed the file first. A line that the leader still has is not withdrawn. One that the repository
- * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
- */
-export function copiesLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  const canTell = (line: string): boolean => isTelling(line) && !IMPORT_LINE.test(line)
-    && (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word));
-  const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).flatMap((path) => (
-    Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).values(), (hunks) => ({ path, lines: hunks.flat().filter(canTell) }))
-  )).filter(({ lines }) => lines.length > 0);
-  if (files.length === 0) return false;
-  const added = new Set(addedLines(repoRoot, base, tip).flat(2));
-  const withdrawn = new Map<string, boolean>();
-  const isWithdrawn = (line: string): boolean => {
-    if (!withdrawn.has(line)) withdrawn.set(line, !hasLine(repoRoot, `${commit}^`, line) && !hasLine(repoRoot, leaderSha, line));
-    return withdrawn.get(line)!;
-  };
-  const contents = new Map<string, string[]>();
-  const linesOf = (sha: string, path: string): string[] => {
-    const key = `${sha}:${path}`;
-    let content = contents.get(key);
-    if (!content) {
-      const entry = entryAt(repoRoot, sha, path);
-      const text = entry && entry.mode !== GITLINK_MODE ? git(repoRoot, 'cat-file', 'blob', entry.sha).toString('utf-8') : '';
-      content = text.split('\n').map((own) => own.trim());
-      contents.set(key, content);
-    }
-    return content;
-  };
-  // What the lines are in each later commit, where the worker edited them in their file before it copied them.
-  let followed: ReturnType<typeof followLines> | undefined;
-  const editedIn = (sha: string): string[] => {
-    followed ??= followLines(repoRoot, commit, new Map(files.map(({ path, lines }) => {
-      const telling = new Set(lines);
-      return [path, new Map(hunksOf(repoRoot, `${commit}^`, commit, path).flatMap(({ to, text }) => (
-        text.split('\n').filter((line) => line.startsWith('+')).map((line, i) => [to + i, line.slice(1).trim()] as const)
-      )).filter(([, line]) => telling.has(line)))];
-    })), tip);
-    return Array.from(followed.get(sha) ?? []).flatMap(([path, places]) => (
-      Array.from(places, ([place, first]) => ({ line: linesOf(sha, path)[place - 1], first }))
-        .flatMap(({ line, first }) => (line !== undefined && line !== first && canTell(line) ? [line] : []))
-    ));
-  };
-  // The worker can have renamed the file before it copied the line.
-  const names = new Map<string, Map<string, Set<string>>>();
-  const namesIn = (sha: string, path: string): string[] => {
-    if (!names.has(sha)) names.set(sha, renamesSince(repoRoot, commit, sha));
-    return [path, ...(names.get(sha)!.get(path) ?? [])];
-  };
-  // Whether `tip` still has an edited form of one of these lines, which `sha` added to the file.
-  const keepsEdited = (parent: string, sha: string, header: string, copied: Set<string>): boolean => {
-    const path = pathOfHeader(repoRoot, parent, sha, header);
-    if (path === undefined) return false;
-    const lines = new Map<number, string>();
-    for (const { to, text } of hunksOf(repoRoot, parent, sha, path)) {
-      text.split('\n').filter((line) => line.startsWith('+')).forEach((line, i) => {
-        if (copied.has(line.slice(1).trim())) lines.set(to + i, line.slice(1).trim());
-      });
-    }
-    return [path, ...(renamesSince(repoRoot, sha, tip).get(path) ?? [])].some((name) => {
-      const kept = linesSince(repoRoot, sha, path, lines, tip, name);
-      return kept !== undefined && kept.size > 0
-        && followedLinesIn(hunksOf(repoRoot, base, tip, name), kept).some(({ line, first }) => line !== first && isWithdrawn(first));
-    });
-  };
-  return git(repoRoot, 'rev-list', '--parents', '--ancestry-path', `${commit}..${tip}`, `^${leaderSha}`).toString('utf-8').split('\n').filter(Boolean)
-    .some((entry) => {
-      const [sha, ...parents] = entry.split(' ') as [string, ...string[]];
-      // A merge adds only what none of its parents has.
-      const [first, ...others] = parents.map((parent) => addedByFile(repoRoot, parent, sha));
-      return Array.from(first ?? []).some(([target, hunks]) => {
-        const lines = new Set(hunks.flat());
-        const inOthers = others.map((other) => new Set(other.get(target)?.flat()));
-        const copied = new Set(files.flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
-          lines.has(line) && inOthers.every((other) => other.has(line)) && parents.some((parent) => namesIn(parent, path).some((name) => linesOf(parent, name).includes(line)))
-        ))));
-        for (const line of parents.flatMap(editedIn)) if (lines.has(line) && inOthers.every((other) => other.has(line))) copied.add(line);
-        return copied.size > 0
-          && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line)) || keepsEdited(parents[0]!, sha, target, copied));
-      });
-    });
 }
