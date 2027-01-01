@@ -64,6 +64,7 @@ describe('dropped leader work in the history of a worker', () => {
     ['a heading with another word', list(), list('# Fast mode'), [list('# Slow mode')], list('# Slow mode'), []],
     ['a heading that it wrote anew in its place', list(), list('# Fast'), [list('# Slow')], list('# Slow'), []],
     ['a call that it replaced with another one', list(), list('enableFast();'), [list('enableSlow();')], list('enableSlow();'), []],
+    ['a call that it replaced with a tagged-template one', list(), list('enableFast();'), [list('enableSlow`slow`;')], list('enableSlow`slow`;'), []],
     ['a call that it replaced with another one twice', list(), list('enableFast();'), [list('setMode(1);'), list('await useSlow("a", 2);')],
       list('await useSlow("a", 2);'), []],
     ['a call that it replaced with one over several lines', list(), list('enableFast();'), [list('enableSlow(', '  250,', ');')],
@@ -133,6 +134,7 @@ describe('dropped leader work in the history of a worker', () => {
     ['an array in a JSON array', list(), list('  [1, 2],'), [list('  [3, 4],')], list('  [3, 4],'), []],
     ['an object in a JSON array', list(), list('  { "a": 1 },'), [list('  { "b": 2 },')], list('  { "b": 2 },'), []],
     ['an empty file that it filled', undefined, '', ['own text\n'], 'own text\n', []],
+    ['a nonempty file that it emptied', undefined, 'some content\n', [''], '', []],
   ] as Array<[string, string | undefined, string, string[], string | undefined, string[]]>)(
     'holds a worker that still has %s', async (_name, ...args) => {
       expect(await run('data.txt', ...args)).toBe('held');
@@ -173,6 +175,7 @@ describe('dropped leader work in the history of a worker', () => {
     ['wrote two entries of its own after the undo', list(), list('- fast'), [], list(), [list('- slow', '- own')]],
     ['wrote its own final boolean after the undo', list(), list('  true'), [], list(), [list('  false')]],
     ['made its own file after the undo of an empty one', undefined, '', ['own text\n'], undefined, ['own text\n']],
+    ['deleted a nonempty file and made it empty itself after the undo', undefined, 'some content\n', [], undefined, ['']],
   ] as Array<[string, string | undefined, string, string[], string | undefined, Array<string | undefined>]>)(
     'merges a worker that %s', async (_name, ...args) => {
       expect(await run('data.txt', ...args)).toBe('merged');
