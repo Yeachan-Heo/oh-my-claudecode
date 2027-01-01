@@ -27,6 +27,9 @@ const ASK_READ_ONLY_FLAG = '--read-only';
 const ASK_ALLOW_WRITE_FLAG = '--allow-write';
 // The whole prompt comes on stdin, not as an argument: a Windows command line holds 32 767 characters.
 const ASK_PROMPT_STDIN_FLAG = '--prompt-stdin';
+const ASK_OWN_FLAGS: ReadonlySet<string> = new Set([
+  ASK_AGENT_PROMPT_FLAG, ASK_READ_ONLY_FLAG, ASK_ALLOW_WRITE_FLAG, ASK_PROMPT_STDIN_FLAG,
+]);
 // Roles whose advisor runs read-only unless the caller passes --allow-write. Same seven roles as the
 // `readonly` profile. verifier and scientist are not listed: verifier runs tests itself.
 export const ASK_READ_ONLY_ROLES: ReadonlySet<string> = new Set([
@@ -125,6 +128,20 @@ async function resolveAgentPromptContent(role: string, promptsDir: string): Prom
   return content;
 }
 
+/** The prompt text of the arguments after a prompt flag. One of ask's own flags there would be sent as text and have no effect, so it is refused. */
+function promptTextAfter(promptFlag: string, words: readonly string[]): string {
+  // `--agent-prompt=<role>` holds one word, with or without spaces around it; a quoted prompt that only starts like it holds more.
+  const late = words.map((word) => (/^--agent-prompt=\s*\S*\s*$/.test(word) ? ASK_AGENT_PROMPT_FLAG : word))
+    .find((word) => ASK_OWN_FLAGS.has(word));
+  if (late === ASK_PROMPT_STDIN_FLAG) {
+    throw askUsageError(`${late} takes the whole prompt from stdin: use it in the place of ${promptFlag}, not after it. To write ${late} in the prompt, put the whole prompt in quotes.`);
+  }
+  if (late) {
+    throw askUsageError(`Put ${late} before ${promptFlag}: every argument after ${promptFlag} is prompt text. To write ${late} in the prompt, put the whole prompt in quotes.`);
+  }
+  return words.join(' ').trim();
+}
+
 export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
   const [providerRaw, ...rest] = args;
   const provider = (providerRaw || '').toLowerCase();
@@ -180,13 +197,13 @@ export function parseAskArgs(args: readonly string[]): ParsedAskArgs {
     }
 
     if (token === '-p' || token === '--print' || token === '--prompt') {
-      prompt = rest.slice(i + 1).join(' ').trim();
+      prompt = promptTextAfter(token, rest.slice(i + 1));
       break;
     }
 
     if (token.startsWith('-p=') || token.startsWith('--print=') || token.startsWith('--prompt=')) {
       const inlinePrompt = token.split('=').slice(1).join('=').trim();
-      const remainder = rest.slice(i + 1).join(' ').trim();
+      const remainder = promptTextAfter(token.split('=')[0], rest.slice(i + 1));
       prompt = [inlinePrompt, remainder].filter(Boolean).join(' ').trim();
       break;
     }
