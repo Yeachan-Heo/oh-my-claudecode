@@ -436,6 +436,22 @@ describe('omc team wake', () => {
     expect(process.exitCode).toBe(2);
   });
 
+  it('prints each line of a two-line attach text on its own line, so the attach command can be copied', async () => {
+    mocks.readTeamConfig.mockResolvedValue(wakingConfig());
+    const attachLines = [
+      "Attach with: tmux -S '/tmp/tmux-new/default' attach -t 'api:0'",
+      'The leader is not running. In that window run: claude --resume session-1',
+    ];
+    mocks.readWakeReport.mockImplementation(finishedNow([worker('worker-1', 'resumed')], { attach: attachLines.join('\n') }));
+
+    await teamCommand(['wake', 'api']);
+
+    expect(logs).toContain(attachLines[0]);
+    expect(logs).toContain(attachLines[1]);
+    expect(logs.some((line) => line.includes('\\x0a'))).toBe(false);
+    expect(process.exitCode).toBe(0);
+  });
+
   it('leaves out the leader and attach lines when the report has none', async () => {
     mocks.readTeamConfig.mockResolvedValue(wakingConfig());
     mocks.readWakeReport.mockImplementation(finishedNow([worker('worker-1', 'resumed')]));

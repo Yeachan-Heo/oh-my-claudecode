@@ -1566,25 +1566,11 @@ function takeoverRefusalLines(team: string, result: TakeoverTeamResult): string[
   }
 }
 
-/**
- * Printed after a `shutdown` next step. A plain shutdown refuses while tasks are unfinished; --force is the way on, once the user agrees to
- * what it leaves behind.
- */
-function shutdownGateNote(team: string): string[] {
-  return [
-    'Tasks that are pending, blocked, in progress or failed make that shutdown refuse with shutdown_gate_blocked.',
-    `Save the task list before --force: omc team api list-tasks --input '{"team_name":"${team}"}' --json`,
-    `Run omc team shutdown ${team} --force only after the user agrees. It skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; those workers are not checked. After a successful shutdown the team's state is removed, tasks and messages included, unless the result is preserved.`,
-  ];
-}
-
 /** The step a takeover leaves to the user, as the text the output names. Null when there is none. */
 function takeoverNextStepText(team: string, next: TakeoverTeamResult['next_step']): string | null {
   switch (next) {
     case 'wake':
       return `omc team wake ${team}`;
-    case 'shutdown':
-      return `omc team shutdown ${team}`;
     case 'takeover_from_team_server':
       return `run omc team takeover ${team} from a session on the team's tmux server`;
     case 'check_tmux_server':
@@ -1626,7 +1612,6 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
       })),
       next_step: result.next_step,
       next: takeoverNextStepText(parsed.team, result.next_step),
-      next_notes: result.next_step === 'shutdown' ? shutdownGateNote(parsed.team) : [],
     })));
   } else if (result.outcome === 'taken_over') {
     printSafe(`Team "${parsed.team}" is led by this session now.`);
@@ -1641,7 +1626,6 @@ async function handleTeamTakeover(args: string[], cwd: string): Promise<void> {
     }
     const next = takeoverNextStepText(parsed.team, result.next_step);
     if (next !== null) printSafe(`Next: ${next}`);
-    if (result.next_step === 'shutdown') for (const line of shutdownGateNote(parsed.team)) printSafe(line);
     const kept = result.former_window_kept;
     if (kept) printSafe(`Former leader window kept: ${kept}. Close it by hand if nothing else runs in it.`);
   } else if (result.outcome === 'confirm_required') {
@@ -1887,7 +1871,8 @@ function wakeReportLines(report: WakeReport): string[] {
   if (back < report.workers.length) lines.push(`Retry the missing workers with: omc team wake ${report.team}`);
   if (report.error !== null) lines.push(`Error: ${report.error}`);
   if (report.leader === 'waiting' || report.leader === 'unknown') lines.push('The leader may be waiting for an answer.');
-  if (report.attach !== null) lines.push(report.attach);
+  // The attach text has one command per line; printed as one line, the newline would be escaped and the command could not be copied.
+  if (report.attach !== null) lines.push(...report.attach.split('\n'));
   return lines;
 }
 
@@ -1993,11 +1978,21 @@ async function wakeTeamCommand(parsed: TeamWakeArgs, cwd: string): Promise<void>
   }
 }
 
+/**
+ * The socket of the tmux server this session runs on. `wakeRunEnv` keeps `TMUX` only with a host pane, so the socket is read only when a
+ * move into that pane needs it.
+ */
+function hostSocketPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const socket = (env.TMUX ?? '').split(',')[0]?.trim();
+  return socket ? socket : undefined;
+}
+
 /** `omc team wake-run <team-name> [--host-pane <id>]`: the hidden detached process `omc team wake` starts; it runs the wake. */
 async function handleTeamWakeRun(args: string[], cwd: string): Promise<void> {
   const parsed = parseTeamWakeRunArgs(args);
   const { wakeTeam } = await import('../../team/team-wake.js');
-  const result = await wakeTeam(parsed.team, cwd, parsed.hostPane === undefined ? {} : { host: { paneId: parsed.hostPane } });
+  const host = parsed.hostPane === undefined ? undefined : { paneId: parsed.hostPane, socketPath: hostSocketPath() };
+  const result = await wakeTeam(parsed.team, cwd, host === undefined ? {} : { host });
   printSafe(result.message);
   process.exitCode = result.code;
 }

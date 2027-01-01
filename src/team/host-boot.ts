@@ -11,20 +11,30 @@ import type { TeamConfig } from './types.js';
 type HostBoot = NonNullable<TeamConfig['host_boot']>;
 
 const IOPLATFORM_PREFIX = 'ioplatform:';
-const MAC_PROBE_TIMEOUT_MS = 1_000;
+const WINDOWS_BOOT_PREFIX = 'winboot:';
+const PROBE_TIMEOUT_MS = 1_000;
 const BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
 const KERN_BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const WINDOWS_BOOT_ID = /^winboot:\d+$/;
+const WINDOWS_BOOT_COUNTER = /\bBootId\s+REG_(?:DWORD|QWORD)\s+0x([0-9a-f]+)\b/i;
 
 // The IOPlatformUUID of this macOS machine, once a read succeeded. It does not change within a process.
 let ioPlatformMachineId: string | null = null;
 // The boot session UUID of this macOS boot, once a read succeeded. It does not change within a process.
 let darwinBootId: string | null = null;
+// The boot counter of this Windows boot, once a read succeeded. It does not change within a process.
+let windowsBootId: string | null = null;
+
+/** True for a boot id this module can produce: a kernel UUID, or a Windows boot counter `winboot:<number>`. */
+export function isBootId(value: unknown): value is string {
+  return typeof value === 'string' && (KERN_BOOT_ID.test(value) || WINDOWS_BOOT_ID.test(value));
+}
 
 function readIoPlatformMachineId(): string | null {
   try {
     const result = spawnSync('/usr/sbin/ioreg', ['-rd1', '-c', 'IOPlatformExpertDevice'], {
       encoding: 'utf8',
-      timeout: MAC_PROBE_TIMEOUT_MS,
+      timeout: PROBE_TIMEOUT_MS,
       windowsHide: true,
     });
     const found = result.status === 0 ? /"IOPlatformUUID" = "([^"]+)"/.exec(result.stdout ?? '') : null;
@@ -38,7 +48,7 @@ function readDarwinBootId(): string | null {
   try {
     const result = spawnSync('/usr/sbin/sysctl', ['-n', 'kern.bootsessionuuid'], {
       encoding: 'utf8',
-      timeout: MAC_PROBE_TIMEOUT_MS,
+      timeout: PROBE_TIMEOUT_MS,
       windowsHide: true,
     });
     const id = result.status === 0 ? result.stdout?.trim() : '';
@@ -48,7 +58,26 @@ function readDarwinBootId(): string | null {
   }
 }
 
-/** The kernel boot id of this boot: Linux /proc/sys/kernel/random/boot_id, macOS kern.bootsessionuuid; null where unavailable. */
+/** The boot counter of this Windows boot, which the system raises at every successful start; null when reg.exe cannot answer. */
+function readWindowsBootId(): string | null {
+  try {
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+    const result = spawnSync(`${systemRoot}\\System32\\reg.exe`, [
+      'query', 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters', '/v', 'BootId',
+    ], {
+      encoding: 'utf8',
+      timeout: PROBE_TIMEOUT_MS,
+      windowsHide: true,
+    });
+    const hex = result.status === 0 ? WINDOWS_BOOT_COUNTER.exec(result.stdout ?? '')?.[1] : undefined;
+    const counter = hex === undefined ? NaN : parseInt(hex, 16);
+    return Number.isSafeInteger(counter) ? `${WINDOWS_BOOT_PREFIX}${counter}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The boot id of this boot: Linux /proc/sys/kernel/random/boot_id, macOS kern.bootsessionuuid, Windows BootId counter; null where unavailable. */
 export function readBootId(): string | null {
   if (process.platform === 'linux') {
     try {
@@ -59,6 +88,9 @@ export function readBootId(): string | null {
   }
   if (process.platform === 'darwin') {
     return darwinBootId ??= readDarwinBootId();
+  }
+  if (process.platform === 'win32') {
+    return windowsBootId ??= readWindowsBootId();
   }
   return null;
 }

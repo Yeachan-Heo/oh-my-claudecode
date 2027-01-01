@@ -21,11 +21,13 @@ import {
   isWorkerLaunchRetirementPending,
   loadWorkerLaunchAttempt,
   loadCurrentWorkerLaunchAttempt,
+  loadPendingWorkerLaunchAttempt,
   prepareWorkerLaunchAttempt,
   materializeWorkerLaunchTransport,
   runWorkerLaunchBootstrap,
   readAndConsumeWorkerLaunchDescriptor,
   readWorkerLaunchBinaryAttestationFailure,
+  endWorkerLaunchOfEarlierBoot,
   recordWorkerLaunchEndedByReboot,
   retireWorkerLaunchAttempt,
   addToWorkerLaunchFencedCapture,
@@ -1297,6 +1299,168 @@ describe('worker launch acknowledgement', () => {
     await expect(retireAndCleanupCurrentWorkerLaunchAttempt(launchAttempt, 'ended_by_reboot', cleanup)).resolves.toBe(false);
     expect(cleanup).not.toHaveBeenCalled();
     expect(isProcessAlive(process.pid)).toBe(true);
+  });
+
+  it.runIf(process.platform !== 'win32').each<[string, string, string, boolean]>([
+    ['the Windows counters 9 and 10', 'winboot:9', 'winboot:10', true],
+    ['the same Windows counter', 'winboot:9', 'winboot:9', false],
+    ['a kernel UUID and a Windows counter', EARLIER_BOOT_ID, 'winboot:10', false],
+    ['a Windows counter and a kernel UUID', 'winboot:9', CURRENT_BOOT_ID, false],
+  ])('records the previous-boot end for %s', async (_name, recordedBootId, currentBootId, proven) => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const reusedIdentity = String(BigInt((await getProcessStartIdentity(process.pid))!) + 1n);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: reusedIdentity,
+      process_group_id: 999_998, boot_id: recordedBootId, written_at: new Date().toISOString() }), 'utf8');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(currentBootId);
+    try {
+      await expect(recordWorkerLaunchEndedByReboot(launchAttempt)).resolves.toBe(proven);
+    } finally {
+      bootSpy.mockRestore();
+    }
+    expect(isProcessAlive(process.pid)).toBe(true);
+  });
+
+  it('loads the pending pointer of a start with no decision and no provider record', async () => {
+    const launchAttempt = await attempt();
+    await expect(loadPendingWorkerLaunchAttempt({
+      cwd,
+      teamName: launchAttempt.team_name,
+      workerName: launchAttempt.worker_name,
+      instanceId: launchAttempt.instance_id,
+      provider: launchAttempt.provider,
+    })).resolves.toMatchObject({ attempt_id: launchAttempt.attempt_id, pane_id: launchAttempt.pane_id });
+  });
+
+  it('reports a missing pointer as absent', async () => {
+    const launchAttempt = await attempt();
+    await rm(launchAttempt.currentPath);
+    await expect(loadPendingWorkerLaunchAttempt({
+      cwd,
+      teamName: launchAttempt.team_name,
+      workerName: launchAttempt.worker_name,
+      instanceId: launchAttempt.instance_id,
+      provider: launchAttempt.provider,
+    })).resolves.toBe('absent');
+  });
+
+  it('reports a pointer of another instance as invalid', async () => {
+    const launchAttempt = await attempt();
+    const pointer = JSON.parse(await readFile(launchAttempt.currentPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(launchAttempt.currentPath, JSON.stringify({ ...pointer, instance_id: randomUUID() }), 'utf8');
+    await expect(loadPendingWorkerLaunchAttempt({
+      cwd,
+      teamName: launchAttempt.team_name,
+      workerName: launchAttempt.worker_name,
+      instanceId: launchAttempt.instance_id,
+      provider: launchAttempt.provider,
+    })).resolves.toBe('invalid');
+  });
+
+  it('reports a malformed pointer as invalid', async () => {
+    const launchAttempt = await attempt();
+    await writeFile(launchAttempt.currentPath, '{"attempt_id":', 'utf8');
+    await expect(loadPendingWorkerLaunchAttempt({
+      cwd,
+      teamName: launchAttempt.team_name,
+      workerName: launchAttempt.worker_name,
+      instanceId: launchAttempt.instance_id,
+      provider: launchAttempt.provider,
+    })).resolves.toBe('invalid');
+  });
+
+  it.runIf(process.platform !== 'win32')('ends an accepted launch of an earlier boot without signalling its pid, and repeats the end', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const reusedIdentity = String(BigInt((await getProcessStartIdentity(process.pid))!) + 1n);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: reusedIdentity,
+      process_group_id: 999_998, boot_id: EARLIER_BOOT_ID, written_at: new Date().toISOString() }), 'utf8');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(((pid: number, signal?: string | number) => {
+      if (pid < 0 && signal === 0) {
+        const error = new Error('no such process group') as NodeJS.ErrnoException;
+        error.code = 'ESRCH';
+        throw error;
+      }
+      return true;
+    }) as typeof process.kill);
+    try {
+      await expect(endWorkerLaunchOfEarlierBoot(launchAttempt)).resolves.toBe(true);
+      await expect(endWorkerLaunchOfEarlierBoot(launchAttempt)).resolves.toBe(true);
+      expect(killSpy.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
+    } finally {
+      killSpy.mockRestore();
+      bootSpy.mockRestore();
+    }
+    expect(isProcessAlive(process.pid)).toBe(true);
+    await expect(readFile(launchAttempt.currentPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses to end an accepted launch whose provider is still the live process', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const currentIdentity = await getProcessStartIdentity(process.pid);
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: process.pid, process_start_identity: currentIdentity,
+      process_group_id: 999_998, boot_id: EARLIER_BOOT_ID, written_at: new Date().toISOString() }), 'utf8');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
+    try {
+      await expect(endWorkerLaunchOfEarlierBoot(launchAttempt)).resolves.toBe(false);
+    } finally {
+      bootSpy.mockRestore();
+    }
+    expect(isProcessAlive(process.pid)).toBe(true);
+    await expect(readFile(`${launchAttempt.startedPath}.termination-complete`, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(launchAttempt.currentPath, 'utf8')).resolves.toContain(launchAttempt.attempt_id);
+  });
+
+  it.runIf(process.platform !== 'win32')('refuses to revoke a start whose provider record has no proof of an earlier boot', async () => {
+    const launchAttempt = await attempt();
+    const expected = JSON.parse(await readFile(launchAttempt.expectedPath, 'utf8')) as Record<string, unknown>;
+    await writeFile(launchAttempt.startedPath, JSON.stringify({ ...expected,
+      kind: 'worker_launch_provider_started', pid: 999_999_999, process_start_identity: '1',
+      process_group_id: 999_998, boot_id: CURRENT_BOOT_ID, written_at: new Date().toISOString() }), 'utf8');
+    const bootSpy = vi.spyOn(hostBoot, 'readBootId').mockReturnValue(CURRENT_BOOT_ID);
+    try {
+      await expect(endWorkerLaunchOfEarlierBoot(launchAttempt)).resolves.toBe(false);
+    } finally {
+      bootSpy.mockRestore();
+    }
+    await expect(readFile(launchAttempt.decisionPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(launchAttempt.currentPath, 'utf8')).resolves.toContain(launchAttempt.attempt_id);
+  });
+
+  it('refuses to end a start whose provider record is malformed, and keeps the pointer', async () => {
+    const launchAttempt = await attempt();
+    await acceptFixtureAttempt(launchAttempt);
+    await writeFile(launchAttempt.startedPath, '{"kind":', 'utf8');
+    await expect(endWorkerLaunchOfEarlierBoot(launchAttempt)).resolves.toBe(false);
+    await expect(readFile(launchAttempt.currentPath, 'utf8')).resolves.toContain(launchAttempt.attempt_id);
+  });
+
+  it('retires an accepted launch that never started a provider, and leaves a retirement record', async () => {
+    const launchAttempt = await attempt();
+    await acceptFixtureAttempt(launchAttempt);
+    await expect(endWorkerLaunchOfEarlierBoot(launchAttempt)).resolves.toBe(true);
+    await expect(readFile(launchAttempt.currentPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(`${launchAttempt.decisionPath}.retired`, 'utf8')).resolves.toContain('"reason":"previous_boot"');
+  });
+
+  it('revokes and retires a launch that was never accepted and never started a provider', async () => {
+    const launchAttempt = await attempt();
+    await expect(endWorkerLaunchOfEarlierBoot(launchAttempt)).resolves.toBe(true);
+    await expect(readFile(launchAttempt.decisionPath, 'utf8')).resolves.toContain('"decision":"revoked"');
+    await expect(readFile(launchAttempt.currentPath, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(isWorkerLaunchAttemptAccepted(launchAttempt)).resolves.toBe(false);
+  });
+
+  it('ends an accepted launch whose retirement record already exists', async () => {
+    const launchAttempt = await attempt();
+    await acceptFixtureAttempt(launchAttempt);
+    await expect(retireWorkerLaunchAttempt(launchAttempt, 'earlier_step')).resolves.toBe(true);
+    await expect(endWorkerLaunchOfEarlierBoot(launchAttempt)).resolves.toBe(true);
   });
 
   it.runIf(process.platform !== 'win32').each([

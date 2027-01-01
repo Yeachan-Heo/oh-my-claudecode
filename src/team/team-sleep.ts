@@ -9,6 +9,7 @@ import { describeTeamLeader } from './team-leader.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import { isTeamFromEarlierBoot } from './host-boot.js';
 import { teamListTasks } from './team-ops.js';
+import { withSleep } from './team-config-commit.js';
 import { getOwnedWorkerLiveness, killOwnedWorkerPane, type WorkerPaneOwnership } from './tmux-session.js';
 import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider, retireAndCleanupCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
 import { resolveWorkerConversation, type WorkerConversation } from './worker-conversation.js';
@@ -113,13 +114,6 @@ async function confirmIdleWithin(confirm: (config: TeamConfig) => Promise<boolea
   }
 }
 
-function withSleep(config: TeamConfig, sleep: TeamSleepState | undefined): TeamConfig {
-  const next: TeamConfig = { ...config };
-  if (sleep) next.sleep = sleep;
-  else delete next.sleep;
-  return next;
-}
-
 /**
  * The sleep state a refused idle check puts back. A taken-over phase is not restored: when a worker is already parked the team is
  * partly asleep, otherwise nothing was stopped and the team is awake.
@@ -130,7 +124,7 @@ function restoredSleep(config: TeamConfig, previous: TeamSleepState | undefined,
   return config.workers.some((worker) => worker.parked) ? { ...previous, phase: 'partial' } : undefined;
 }
 
-function conversationRecord(conversation: WorkerConversation | null): WorkerParked['conversation'] {
+export function conversationRecord(conversation: WorkerConversation | null): WorkerParked['conversation'] {
   return conversation
     ? { provider: conversation.provider, session_id: conversation.session_id, transcript_path: conversation.transcript_path }
     : null;

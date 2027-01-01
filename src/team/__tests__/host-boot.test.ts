@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isTeamFromEarlierBoot } from '../host-boot.js';
+import { isBootId, isTeamFromEarlierBoot } from '../host-boot.js';
 import { machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import type { TeamConfig } from '../types.js';
 
@@ -62,6 +62,62 @@ describe('isTeamFromEarlierBoot', () => {
 
   it('is false for another IOPlatformUUID', () => {
     expect(isTeamFromEarlierBoot({ host_boot: MAC_HOST }, { ...MAC_HOST, machine_id: 'ioplatform:UUID-2', boot_time: 1_000_600 })).toBe(false);
+  });
+});
+
+describe('isBootId', () => {
+  it.each<[string, unknown, boolean]>([
+    ['a kernel UUID', '11111111-1111-4111-8111-111111111111', true],
+    ['a Windows boot counter', 'winboot:9', true],
+    ['a zero Windows boot counter', 'winboot:0', true],
+    ['a Windows counter without a number', 'winboot:', false],
+    ['a Windows counter with a sign', 'winboot:-1', false],
+    ['a Windows counter in hex', 'winboot:0x9', false],
+    ['an unknown boot id', 'boot-earlier', false],
+    ['a boot id with a leading space', ' winboot:9', false],
+    ['a number', 9, false],
+  ])('accepts only kernel UUIDs and Windows boot counters: %s', (_name, value, ok) => {
+    expect(isBootId(value)).toBe(ok);
+  });
+});
+
+describe('isTeamFromEarlierBoot with Windows boot counters', () => {
+  const WINDOWS_HOST: HostBoot = { machine_id: 'machine-w', hostname: 'host-w', boot_id: 'winboot:9', boot_time: 1_000_000 };
+
+  it('is true for a later Windows boot counter of the same machine and host', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: WINDOWS_HOST }, { ...WINDOWS_HOST, boot_id: 'winboot:10' })).toBe(true);
+  });
+
+  it('is false for the same Windows boot counter, whatever the boot time', () => {
+    expect(isTeamFromEarlierBoot({ host_boot: WINDOWS_HOST }, { ...WINDOWS_HOST, boot_time: 1_000_900 })).toBe(false);
+  });
+});
+
+describe('readBootId on Windows', () => {
+  const REG_OUTPUT = '\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters\r\n'
+    + '    BootId    REG_DWORD    0x9\r\n\r\n';
+
+  it('reads the boot counter from reg.exe as a decimal winboot id, and keeps a successful read', async () => {
+    const spawnSync = vi.fn((..._args: unknown[]) => ({ status: 0, stdout: REG_OUTPUT }));
+    const { readBootId } = await loadHostBootWithIoreg(spawnSync);
+    setPlatform('win32');
+    expect([readBootId(), readBootId()]).toEqual(['winboot:9', 'winboot:9']);
+    expect(spawnSync).toHaveBeenCalledTimes(1);
+    const [command, commandArgs, options] = spawnSync.mock.calls[0] as unknown as [string, string[], Record<string, unknown>];
+    expect(command).toMatch(/System32[\\/]reg\.exe$/);
+    expect(commandArgs).toEqual(expect.arrayContaining(['query', '/v', 'BootId']));
+    expect(options).toMatchObject({ timeout: 1_000, windowsHide: true });
+  });
+
+  it('reads again after a failed read, and ignores output without a numeric counter', async () => {
+    const spawnSync = vi.fn()
+      .mockReturnValueOnce({ status: 1, stdout: '' })
+      .mockReturnValueOnce({ status: 0, stdout: '    BootId    REG_SZ    nine\r\n' })
+      .mockReturnValue({ status: 0, stdout: REG_OUTPUT });
+    const { readBootId } = await loadHostBootWithIoreg(spawnSync);
+    setPlatform('win32');
+    expect([readBootId(), readBootId(), readBootId(), readBootId()]).toEqual([null, null, 'winboot:9', 'winboot:9']);
+    expect(spawnSync).toHaveBeenCalledTimes(3);
   });
 });
 
