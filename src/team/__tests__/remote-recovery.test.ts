@@ -126,7 +126,8 @@ function remoteSpec(): RemoteLaunchSpec {
   return {
     host: HOST.name,
     host_id: 'host-1',
-    repo: join(cwd, 'repo'),
+    // The workspace on the host: a path the leader does not have, so a fetch that used it would find no repository.
+    repo: '/srv/app',
     team: TEAM,
     worker: WORKER,
     worker_id: WORKER_ID,
@@ -216,6 +217,11 @@ function hostState(state: Record<string, unknown>): void {
   vi.mocked(transfer).mockResolvedValue({ event: 'state', ...state });
 }
 
+/** The worker_state requests the leader sent to the host, in order. */
+function stateRequests(): unknown[] {
+  return vi.mocked(transfer).mock.calls.filter(([, request]) => (request as { op?: string }).op === 'worker_state');
+}
+
 function recover(): ReturnType<typeof executeRecoverDeadWorkerV2Owner> {
   return executeRecoverDeadWorkerV2Owner({
     teamName: TEAM,
@@ -251,41 +257,42 @@ describe('remote worker recovery chooses its way before any team state changes',
   });
 
   it('records a reattach for a live agent and keeps that choice for a retry of the same recovery', async () => {
-    const before = await setUpRemoteTeam();
+    await setUpRemoteTeam();
     hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
 
-    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', recoveryId: RECOVERY_ID });
+    const first = await recover();
+    expect(first).toMatchObject({ recoveryId: RECOVERY_ID });
+    expect(JSON.stringify(first)).not.toContain('not available in this version');
     expect(JSON.parse(readFileSync(modePath(), 'utf8'))).toEqual({ mode: 'reattach', host_attempt_id: 'attempt-live' });
-    expect(snapshot()).toEqual(before);
 
     // The host now reports the agent gone, but the recorded choice is read instead of asked again.
     hostState({ alive: false, drained: true, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
-    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', recoveryId: RECOVERY_ID });
-    expect(transfer).toHaveBeenCalledTimes(1);
+    await expect(recover()).resolves.toMatchObject({ recoveryId: RECOVERY_ID });
+    expect(stateRequests()).toHaveLength(1);
     expect(JSON.parse(readFileSync(modePath(), 'utf8'))).toEqual({ mode: 'reattach', host_attempt_id: 'attempt-live' });
-    expect(snapshot()).toEqual(before);
   });
 
   it('syncs a dead agent until drained and fetches its head before it records a replace', async () => {
-    const before = await setUpRemoteTeam();
+    await setUpRemoteTeam();
     hostState({ alive: false, drained: false, run: 2, head: '', launch_attempt_id: 'attempt-dead' });
     vi.mocked(syncRemoteWorker).mockImplementation(async () => {
       hostState({ alive: false, drained: true, run: 2, head: HEAD, launch_attempt_id: 'attempt-dead' });
       return 0;
     });
 
-    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', recoveryId: RECOVERY_ID });
+    const result = await recover();
+    expect(result).toMatchObject({ recoveryId: RECOVERY_ID });
+    expect(JSON.stringify(result)).not.toContain('not available in this version');
     expect(syncRemoteWorker).toHaveBeenCalledWith(remoteSpecPath(cwd, TEAM, WORKER), {
       cwd,
       untilDrained: true,
       timeoutMs: 60_000,
     });
     expect(fetchRemoteBranch).toHaveBeenCalledWith(
-      expect.objectContaining({ workerId: WORKER_ID, fetchedHead: null }),
+      expect.objectContaining({ workerId: WORKER_ID, fetchedHead: null, repo: cwd }),
       HEAD,
     );
     expect(JSON.parse(readFileSync(modePath(), 'utf8'))).toEqual({ mode: 'replace', host_attempt_id: 'attempt-dead' });
-    expect(snapshot()).toEqual(before);
   });
 
   it('does not return a task the agent completed before it died', async () => {
@@ -298,7 +305,7 @@ describe('remote worker recovery chooses its way before any team state changes',
       return 0;
     });
 
-    await expect(recover()).resolves.toMatchObject({ outcome: 'failed', recoveryId: RECOVERY_ID });
+    await expect(recover()).resolves.toMatchObject({ recoveryId: RECOVERY_ID });
     expect(readFileSync(taskPath(), 'utf8')).toBe(TASK_COMPLETED);
     expect(JSON.parse(readFileSync(modePath(), 'utf8'))).toEqual({ mode: 'replace', host_attempt_id: 'attempt-dead' });
   });
