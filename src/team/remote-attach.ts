@@ -8,7 +8,7 @@
  * Until the agent has started, a host that does not answer is asked again within the time limit of the start. When the limit runs out,
  * the link is recorded as ended with the reason.
  */
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { loadSshHosts, sshTargetArgs, type SshHost } from '../lib/ssh-hosts.js';
 import { exchange } from '../lib/remote-exchange.js';
@@ -23,6 +23,10 @@ import type { WorkerInfo } from './types.js';
 /** The exit code of a panel that Ctrl+C ended while no screen was shown. */
 const INTERRUPT_CODE = 130;
 const CTRL_C = 0x03;
+/** The sequences that leave the agent's screen when the panel stops ssh: the alternate screen, the mouse and paste modes, and the hidden cursor. */
+const SCREEN_RESET = '\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n';
+/** How long ssh has to end after the panel stops it, before the panel kills it: ssh may ignore SIGTERM or be stopped. */
+const SCREEN_KILL_MS = 3_000;
 /** The margin the panel keeps under the leader's limits of a remote start, so it records the end before the leader gives up. */
 const LEADER_MARGIN_MS = 10_000;
 
@@ -239,9 +243,11 @@ async function readyHost(
 
 /**
  * Records the link of the worker as ended, keeping the head fetched so far, the held verdicts, and the reason of the end. The held reason and
- * the refused and dropped verdicts belong to a launch attempt, so they are kept only when the previous record is of the same attempt. A panel started by
- * hand (no launch attempt in its environment) that fails while the link of its own attempt is live keeps that record: the agent still runs
- * and its sync still writes the link. A panel OMC started always records the reason, so the leader does not wait for it.
+ * the exit of the run belong to a launch attempt, so they are kept only when the previous record is of the same attempt. The refused and
+ * dropped verdicts follow the attempt the same way, except that a reattach (an expected attempt in the spec) keeps the ones of the link it
+ * finds. A panel started by hand (no launch attempt in its environment) that fails while the link of its own attempt is live keeps that
+ * record: the agent still runs and its sync still writes the link. A panel OMC started always records the reason, so the leader does not wait
+ * for it.
  * The start the host reported for the attempt is kept with them, as the record of its run; an ended link does not prove the agent is live.
  */
 async function markEnded(spec: RemoteLaunchSpec, cwd: string, attempt: string, reason: string): Promise<void> {
@@ -256,6 +262,7 @@ async function markEnded(spec: RemoteLaunchSpec, cwd: string, attempt: string, r
     return;
   }
   const sameAttempt = previous?.launch_attempt_id === attempt;
+  const carriesRefusals = sameAttempt || spec.expect_attempt_id !== undefined;
   await writeRemoteLink(spec.team, spec.worker, cwd, {
     host: spec.host,
     state: 'ended',
@@ -266,8 +273,10 @@ async function markEnded(spec: RemoteLaunchSpec, cwd: string, attempt: string, r
     ...(sameAttempt && previous?.held !== undefined ? { held: previous.held } : {}),
     ...(sameAttempt && previous?.started === true ? { started: true as const } : {}),
     ...(previous?.held_verdicts !== undefined ? { held_verdicts: previous.held_verdicts } : {}),
-    ...(sameAttempt && previous?.rejected_verdicts !== undefined ? { rejected_verdicts: previous.rejected_verdicts } : {}),
-    ...(sameAttempt && previous?.dropped_verdicts !== undefined ? { dropped_verdicts: previous.dropped_verdicts } : {}),
+    ...(carriesRefusals && previous?.rejected_verdicts !== undefined ? { rejected_verdicts: previous.rejected_verdicts } : {}),
+    ...(carriesRefusals && previous?.dropped_verdicts !== undefined ? { dropped_verdicts: previous.dropped_verdicts } : {}),
+    ...(sameAttempt && previous?.run_exit !== undefined ? { run_exit: previous.run_exit } : {}),
+    ...(sameAttempt && previous?.removal_requested === true ? { removal_requested: true as const } : {}),
   });
 }
 
@@ -284,18 +293,45 @@ export function firstOccurrence(): (text: string) => boolean {
   };
 }
 
-/** Shows the agent's terminal through ssh. The session keeps the agent when the terminal leaves. Resolves when ssh has ended. */
-function attachScreen(host: SshHost, workerId: string): Promise<void> {
+/**
+ * Shows the agent's terminal through ssh. The session keeps the agent when the terminal leaves. Resolves when ssh has ended. Once the signal
+ * aborts it, ssh is stopped with SIGTERM and killed if it has not ended within SCREEN_KILL_MS, then it is waited for. A killed ssh leaves
+ * the terminal mode and the remote screen as they were, so the mode is reset with stty and the screen with SCREEN_RESET; the session on
+ * the host goes on.
+ */
+function attachScreen(host: SshHost, workerId: string, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
     const child = spawn('ssh', ['-tt', ...SSH_LIFE_ARGS, ...sshTargetArgs(host), `worker-attach ${workerId}`], {
       stdio: 'inherit',
       windowsHide: true,
+      signal,
     });
+    let killed = false;
+    let kill: ReturnType<typeof setTimeout> | undefined;
+    const force = (): void => {
+      kill = setTimeout(() => {
+        killed = true;
+        child.kill('SIGKILL');
+      }, SCREEN_KILL_MS);
+    };
+    if (signal.aborted) force();
+    else signal.addEventListener('abort', force, { once: true });
+    const finish = (): void => {
+      clearTimeout(kill);
+      signal.removeEventListener('abort', force);
+    };
     child.on('error', (error) => {
-      console.error(error.message);
+      // An abort emits this error as soon as the kill is sent, before ssh has exited: the close is awaited instead.
+      if (signal.aborted && child.pid !== undefined) return;
+      finish();
+      if (!signal.aborted) console.error(error.message);
       resolve();
     });
     child.on('close', () => {
+      finish();
+      // A killed ssh does not restore the terminal mode it set. Without stty, such as on Windows, there is nothing to restore.
+      if (killed && process.stdin.isTTY) spawnSync('stty', ['sane'], { stdio: ['inherit', 'ignore', 'ignore'] });
+      if (signal.aborted && process.stdout.isTTY) process.stdout.write(SCREEN_RESET);
       resolve();
     });
   });
@@ -382,6 +418,10 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
   });
   let wakeLinked = (): void => undefined;
   const showHold = firstOccurrence();
+  // A sync that fails leaves nothing to follow, so the screen is closed with it. The session on the host keeps the agent.
+  const screenStop = new AbortController();
+  // The screen shown now. A failed sync waits for it to end, so the terminal is reset before the panel shows anything.
+  let screen: Promise<void> = Promise.resolve();
   const end = syncRemoteWorker(specPath, {
     cwd,
     launchAttemptId: attempt,
@@ -418,11 +458,13 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
       return { error };
     },
   ).then(async (outcome) => {
-    // A sync that ended normally left its link with the reasons its verdicts were refused or dropped, which the panel shows once here.
-    if ('code' in outcome) {
-      for (const reason of verdictReasons(await readRemoteLink(spec.team, spec.worker, cwd))) {
-        process.stdout.write(`[omc] the verdict of ${spec.worker} was not stored: ${reason}\n`);
-      }
+    if ('error' in outcome) {
+      screenStop.abort();
+      await screen;
+    }
+    // However the sync ended, its link holds the reasons its verdicts were refused or dropped; the panel shows them once here.
+    for (const reason of verdictReasons(await readRemoteLink(spec.team, spec.worker, cwd))) {
+      process.stdout.write(`[omc] the verdict of ${spec.worker} was not stored: ${reason}\n`);
     }
     return outcome;
   });
@@ -465,8 +507,10 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
   if (state.alive !== true) return exitCodeOf(await end);
 
   for (;;) {
+    if (sync.ended) return exitCodeOf(await end);
     const shown = sync.connections;
-    await attachScreen(host, spec.worker_id);
+    screen = attachScreen(host, spec.worker_id, screenStop.signal);
+    await screen;
     if (sync.ended) return exitCodeOf(await end);
     // The link came back while the screen was up, so the screen is shown again at once.
     if (sync.linked && sync.connections !== shown) continue;

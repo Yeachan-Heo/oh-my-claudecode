@@ -122,9 +122,11 @@ async function moveBranch(spec: RemoteBranchSpec, head: string): Promise<RemoteB
     if (local === head) return undefined;
     const ancestor = await runGit(spec.repo, ['merge-base', '--is-ancestor', local, head]);
     if (ancestor.status === 1) {
+      // The name takes the first 12 characters of the commit, so each commit the leader keeps gets a branch of its own.
+      const keepBranch = `${spec.branch}-leader-${local.slice(0, 12)}`;
       return failure(
         'remote_history_rewritten',
-        `Commit ${local} is on ${spec.branch} but not in the history of the host's worker branch, so the branch was not moved. If the host checked out another branch, run git switch omc-remote/${spec.workerId} on the host. If the host holds ${local} and its history was rewritten, run git reset --soft ${local} on the host, then commit the result. If ${local} was committed in the leader's copy of the worker, keep it with git branch ${spec.branch}-leader ${local}, then run git reset --keep ${leaderRefOf(spec.workerId)} on ${spec.branch} in that copy, because that ref holds the host's commits.`,
+        `Commit ${local} is on ${spec.branch} but not in the history of the host's worker branch, so the branch was not moved. If the host checked out another branch, run git switch omc-remote/${spec.workerId} on the host. If the host holds ${local} and its history was rewritten, run git reset --soft ${local} on the host, then commit the result. If ${local} was committed in the leader's copy of the worker, keep it with git branch ${keepBranch} ${local}, then run git reset --keep ${leaderRefOf(spec.workerId)} on ${spec.branch} in that copy, because that ref holds the host's commits.`,
       );
     }
     if (ancestor.status !== 0) throw new Error(ancestor.stderr.trim() || 'git could not compare the worker branch with the head');

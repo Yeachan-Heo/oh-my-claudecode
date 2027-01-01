@@ -33,7 +33,7 @@ const memory: GroupFile = {
         {
           kind: 'sends-data',
           when: 'off',
-          text: 'The omc: off-record command stops working unless OMC_OFF_RECORD=1, so marked sessions send and record as usual. Saved files stay.',
+          text: 'The search index, note reminders, the one search for notes and history, wiki history and the omc: off-record command stop too, unless their own variable keeps them on; marked sessions then send and record as usual. Saved files stay.',
         },
       ],
       surface: 'both',
@@ -141,6 +141,7 @@ const memory: GroupFile = {
       summary: 'Index wiki pages, project notes and the notepad, so that a search puts the best matches first.',
       switch: { kind: 'env', env: 'OMC_MEMORY_INDEX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
+      reader: 'MEMORY_INDEX',
       effects: [
         { kind: 'writes-files', when: 'on', text: 'Writes the index database under the OMC state directory.' },
         {
@@ -239,11 +240,12 @@ const memory: GroupFile = {
         ],
       },
       whenUnset: { state: 'off' },
+      reader: 'MEMORY_RECALL',
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'The prompt text can go to a judge, reranker, embedding or external memory server that you set; the judge and the reranker also get note text. With OMC_MEMORY_INDEX=1 the embedding server gets the indexed notes too.',
+          text: 'The prompt text can go to a judge, reranker, embedding or external memory server that you set; the judge and the reranker also get note text. With the search index on, the embedding server gets the indexed notes too.',
         },
         {
           kind: 'writes-files',
@@ -336,6 +338,7 @@ const memory: GroupFile = {
       summary: 'Give Claude one tool that searches notes, the wiki, saved output and past sessions.',
       switch: { kind: 'env', env: 'OMC_RECALL_SEARCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
+      reader: 'MEMORY_RECALL_SEARCH',
       effects: [],
       surface: 'session',
       needs: [],
@@ -399,6 +402,7 @@ const memory: GroupFile = {
       summary: 'Keep up to 50 earlier versions of each wiki page, and read the wiki as it was on a given date.',
       switch: { kind: 'env', env: 'OMC_WIKI_HISTORY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
+      reader: 'MEMORY_HISTORY',
       effects: [{ kind: 'writes-files', when: 'on', text: 'Writes a snapshot of each page version to a history folder.' }],
       surface: 'both',
       needs: [],
@@ -675,7 +679,7 @@ const memory: GroupFile = {
         kind: 'manual',
         env: 'OMC_ONLY_TOOLS',
         howTo:
-          "Add OMC_ONLY_TOOLS=memory and OMC_MEMORY=1 to the env of the OMC server in the other app's MCP settings, then restart that app. This panel does not read those settings.",
+          "Add OMC_ONLY_TOOLS=memory to the env of the OMC server in the other app's MCP settings, then restart that app. The server turns the memory switch on by itself unless OMC_MEMORY is set. This panel does not read those settings.",
       },
       whenUnset: { state: 'off' },
       effects: [],
@@ -692,7 +696,7 @@ const memory: GroupFile = {
         kind: 'manual',
         env: 'OMC_MEMORY_PROJECT',
         howTo:
-          "Add OMC_MEMORY_PROJECT with the full path of the project folder, OMC_ONLY_TOOLS=memory and OMC_MEMORY=1 to the env of the OMC server in the other app's MCP settings, then restart that app. This panel does not read those settings.",
+          "Add OMC_MEMORY_PROJECT with the full path of the project folder and OMC_ONLY_TOOLS=memory to the env of the OMC server in the other app's MCP settings, then restart that app. This panel does not read those settings.",
       },
       whenUnset: { state: 'off' },
       effects: [

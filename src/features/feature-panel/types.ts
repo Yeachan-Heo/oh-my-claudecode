@@ -40,7 +40,13 @@ export type ReaderName =
   | 'REPLY_ENABLED'
   | 'HOMEASSISTANT'
   | 'HOMEASSISTANT_TOOLS'
-  | 'NOTIFY';
+  | 'NOTIFY'
+  // The memory switches that OMC_MEMORY turns on, one reader each: see MEMORY_READER_OF in readers.ts.
+  | 'MEMORY_INDEX'
+  | 'MEMORY_RECALL'
+  | 'MEMORY_RECALL_SEARCH'
+  | 'MEMORY_HISTORY'
+  | 'MEMORY_OFF_RECORD';
 
 /** A value the panel may print: its name and label come from the registry. */
 export type Mode = { value: string; label: string };

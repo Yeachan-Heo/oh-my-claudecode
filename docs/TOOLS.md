@@ -80,7 +80,7 @@ State tools manage the state of OMC execution modes (autopilot, ralph, team, ult
 └── ultrawork-state.json      # legacy/retired fallback state; never invoke
 ```
 
-When a session ID is provided, the session-scoped path is used; otherwise the legacy path is used as a fallback.
+With a `session_id`, a tool works on the state of that session. Without one, `state_write` writes the legacy path, `state_read` reads the legacy state and the state of every session, and `state_clear` deletes them all.
 
 ### Tools
 
@@ -112,14 +112,13 @@ state_write(mode="ralph", state={
 
 #### `state_clear`
 
-Deletes the state file for a given mode.
+Deletes the state of a given mode.
 
 ```
-state_clear(mode="ralph")
 state_clear(mode="ralph", session_id="abc123")
 ```
 
-When called without a session ID, clears the legacy file.
+Without `session_id` it clears the mode in the legacy file and in every session, so a run of another session loses its state too. Pass your `session_id` to keep the runs of other live sessions. That call still removes a legacy file without an owner, and state that an ended session left active. No call stops the workers of a native team.
 
 #### `state_list_active`
 
@@ -177,7 +176,7 @@ state_write(mode="autopilot", state={
 **Deactivate a mode:**
 
 ```
-state_clear(mode="autopilot")
+state_clear(mode="autopilot", session_id="abc123")
 ```
 
 **Check active modes:**
@@ -211,13 +210,13 @@ notepad_read()
 
 #### `notepad_write_priority`
 
-Saves a note at the highest priority. Restored first during compaction.
+Replaces the whole Priority Context section, which is added to the context at each session start, also after a compaction. To keep what is there, read it with `notepad_read(section="priority")` and write the old and the new text together.
 
 ```
 notepad_write_priority(content="This project uses TypeScript strict mode")
 ```
 
-Use for architecture decisions, critical constraints, and information that must never be forgotten.
+Use for architecture decisions and critical constraints. Keep the section under 500 characters.
 
 #### `notepad_write_working`
 
@@ -953,7 +952,7 @@ Set `OMC_WIKI_CLAIMS=1` when the MCP server starts. A claim is a statement about
 
 With the switch on:
 
-- `wiki_evidence` attaches a file (its sha256 is stored, and the file is copied when it is 1 MiB or less) or a reference (`url`, `session`, `command`, `page`). `get` returns the record with its state: `ok`, `drift` (the file changed after attach), `missing` or `not-hashed`. `reconcile` lists the drifted and missing files; with `dryRun: false` it stores the current hashes.
+- `wiki_evidence` attaches a file (its sha256 is stored, and the file is copied when it is 1 MiB or less) or a reference (`url`, `session`, `command`, `page`). `get` returns the record with its state: `ok`, `drift` (the file changed after attach), `missing` or `not-hashed`. `reconcile` lists the drifted and missing files; with `dryRun: false` it stores the current hash of each drifted file and overwrites its saved copy with the current content (a file that is now over 1 MiB loses its copy), so the content from the time of the attach is gone. Save that copy elsewhere first when you need it.
 - `wiki_claim` runs `add`, `annotate` (`reaffirms`, `updates` or `contradicts`), `correct`, `withdraw` and `get`. Writes need a `requestId` and return a receipt; a repeated request id returns the same receipt. `add` needs at least one evidence id and returns `reuse:<id>` when the subject already has the same statement as an active claim. `annotate` takes its own `assertionOrigin`, author, confidence and dates and inherits none of them; `reaffirms` repeats the statement (omit `text`), `contradicts` needs `text`. `correct` and `annotate` apply the fields they are given.
 - `.omc/wiki/ontology.json` may add claim kinds (`claim_kinds`) and relation types (`relation_types`). While the file exists, `add`, `correct` and `annotate` must pass `expectedOntologyFingerprint`, which `wiki_status` returns. A relation claim's `relation_type` must be a row of the `## Relations` table of `SCHEMA.md` when that table exists.
 - `wiki_claims` searches the live claims (active, and a confirmation only while the claim it annotates is live; a contradiction stays visible after that claim is withdrawn; a confirmation is never a hit of its own) in the modes `auto`, `raw-claim`, `source-evidence`, `find-person` and `route-question`.
@@ -1538,7 +1537,7 @@ Arguments: `snapshot_id` (from `sandbox_snapshot`). Adds a detached worktree wit
 
 #### `sandbox_destroy`
 
-Arguments: `branch_id` (from `sandbox_fork`). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location` and nothing is removed. A branch that contains another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`; destroy or release those first.
+Arguments: `branch_id` (from `sandbox_fork`). Deletes the branch worktree with its unmerged changes and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location` and nothing is removed. A branch that contains another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`; destroy or release those first.
 
 #### `sandbox_release`
 
@@ -2707,9 +2706,9 @@ omc_info(section="tools")
 
 ## Memory Layers (`mem` group)
 
-Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. In a project with its own OMC state directory (a git repository or a workspace) every observation and summary there belongs to the project, also one brought by `omc memory import`. A folder outside git and outside a workspace shares `$OMC_STATE_DIR/non-git` or `~/.omc` with other such folders; there `mem_search`, `mem_timeline` and `mem_get` return an observation or summary only when its session has transcript rows of the same project. `mem_search` filters the 50 best matching sources, so in a shared directory it can return fewer rows than `limit`, or none, although the project has more matches. Without `OMC_STATE_DIR`, a git repository whose root is the home directory itself (a dotfiles repository, for example) keeps its state in `~/.omc`, the folder that the folders outside git share, so the same rule applies there.
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call, or whose session was switched off-record since, are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. In a project with its own OMC state directory (a git repository or a workspace) every observation and summary there belongs to the project, also one brought by `omc memory import`. A folder outside git and outside a workspace shares `$OMC_STATE_DIR/non-git` or `~/.omc` with other such folders; there `mem_search`, `mem_timeline` and `mem_get` return an observation or summary only when its session has transcript rows of the same project. `mem_search` filters the 50 best matching sources, so in a shared directory it can return fewer rows than `limit`, or none, although the project has more matches. Without `OMC_STATE_DIR`, a git repository whose root is the home directory itself (a dotfiles repository, for example) keeps its state in `~/.omc`, the folder that the folders outside git share, so the same rule applies there.
 
-A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
+A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. Rows of a session that was ever switched off-record with `omc: off-record` are left out: they are not indexed, a row indexed before the switch is removed at the next call, and the three tools skip such rows, observation and summary rows included. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
 
 #### `mem_search`
 

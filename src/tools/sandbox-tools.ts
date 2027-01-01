@@ -72,7 +72,7 @@ export const sandboxForkTool = {
 
 export const sandboxDestroyTool = {
   name: 'sandbox_destroy',
-  description: 'Remove a forked branch worktree and release its hold on the snapshot. Repeating it is a no-op.',
+  description: 'Delete a forked branch worktree with its unmerged changes and release its hold on the snapshot. Repeating it is a no-op.',
   annotations: REMOVES,
   schema: BranchArgs.shape,
   handler: async (args: unknown): Promise<ToolResult> => run(() => {

@@ -42,7 +42,8 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
     return `${context.worker} is stopped, but its release is not finished: ${code}. Run the same command again.`;
   }
   if (code.startsWith(REMOTE_STOP_UNVERIFIED_PREFIX)) {
-    return `${context.worker} did not stop on its host, so nothing was started again. `
+    const cause = code.slice(REMOTE_STOP_UNVERIFIED_PREFIX.length);
+    return `${context.worker} did not stop on its host (${cause}), so nothing was started again. `
       + 'Check the connection to the host and the grant, then run the same command again.';
   }
   const kind = code === MISSING_PANE_LIVENESS_CODE || code.startsWith(`${MISSING_PANE_LIVENESS_CODE}:`)

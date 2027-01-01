@@ -115,6 +115,7 @@ export interface MemoryPublishDrainOptions {
 /**
  * With OMC_MEMORY=1 the queue is the memory state of the project. Entries a hook wrote in the directory with the switch off stay in the
  * queue of that directory, which a drain run from another folder does not read. A drain run in that folder, or with --project set to it, names that queue and its count, and the folder to send them from, once.
+ * With the switch off, folders outside git share one queue in ~/.omc, so the command it names sends all of that queue.
  */
 function warnOlderQueue(directory: string, project: string): void {
   if (!memorySwitch('memory', process.env)) return;
@@ -139,7 +140,12 @@ export async function memoryPublishDrainCommand(options: MemoryPublishDrainOptio
   const directory = resolve(options.project ?? process.cwd());
   const project = publishRootOf(options.project);
   if (project === null) return 1;
-  warnOlderQueue(directory, project);
+  try {
+    warnOlderQueue(directory, project);
+  } catch (error) {
+    // The older queue is only a hint: a failure to look for it must not stop the drain of this queue.
+    console.error(`warning: could not look for an older publish queue: ${errorMessage(error)}`);
+  }
   if (!claimDrain(project)) {
     console.log('another publish drain of this project is running');
     return 0;

@@ -22,7 +22,7 @@
  */
 
 import { execFileSync, spawnSync } from "child_process";
-import { readFileSync, existsSync, mkdtempSync, rmSync, writeFileSync, chmodSync, readdirSync, mkdirSync } from "fs";
+import { readFileSync, existsSync, mkdtempSync, rmSync, writeFileSync, chmodSync, readdirSync, mkdirSync, symlinkSync, lstatSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 import { describe, it, expect } from "vitest";
@@ -239,6 +239,36 @@ describe("setup phases drift enforcement (issue #3871)", () => {
       expect(run().status).toBe(1);
       expect(readFileSync(config, "utf8")).toBe('{"unfinished":');
       expect(readdirSync(root)).toEqual([".omc-config.json"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("copies the rule templates without replacing a rule of the project, and reports a failed copy", () => {
+    const block = readPhase("04-welcome.md").match(/Copy with the command below\.[\s\S]*?```bash\n([\s\S]*?)\n```/)![1];
+    const root = mkdtempSync(join(tmpdir(), "setup-rules-"));
+    const rules = join(root, ".claude", "rules");
+    const copy = (plugin: string) =>
+      spawnSync("bash", ["-c", block], { cwd: root, env: { ...process.env, OMC_SETUP_PLUGIN_ROOT: plugin }, encoding: "utf8" });
+    try {
+      mkdirSync(rules, { recursive: true });
+      writeFileSync(join(rules, "testing.md"), "my own rule\n");
+      symlinkSync(join(root, "gone.md"), join(rules, "security.md"));
+      const first = copy(REPO_ROOT);
+      const templates = readdirSync(join(REPO_ROOT, "templates", "rules")).filter((name) => name.endsWith(".md") && name !== "README.md");
+      expect(first.status).toBe(0);
+      expect(first.stdout.trim().split("\n")).toEqual(["Kept the existing .claude/rules/security.md", "Kept the existing .claude/rules/testing.md"]);
+      expect(lstatSync(join(rules, "security.md")).isSymbolicLink()).toBe(true);
+      expect(existsSync(join(root, "gone.md"))).toBe(false);
+      expect(readFileSync(join(rules, "testing.md"), "utf8")).toBe("my own rule\n");
+      expect(readdirSync(rules).sort()).toEqual(templates.sort());
+
+      // A directory in place of the first template cannot be copied; the template after it still is.
+      const plugin = join(root, "plugin");
+      mkdirSync(join(plugin, "templates", "rules", "a.md"), { recursive: true });
+      writeFileSync(join(plugin, "templates", "rules", "b.md"), "b\n");
+      expect(copy(plugin).status).not.toBe(0);
+      expect(existsSync(join(rules, "b.md"))).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

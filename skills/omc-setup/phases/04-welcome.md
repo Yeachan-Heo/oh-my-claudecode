@@ -141,10 +141,20 @@ OMC includes rule templates you can copy to your project's `.claude/rules/` dire
 | `git-workflow.md` | Commit conventions, PR workflow |
 | `karpathy-guidelines.md` | Coding discipline -- think before coding, simplicity, surgical changes |
 
-Copy with:
+Copy with the command below. It keeps a rule file the project already has and names it, and it leaves out the `README.md` of the templates:
 ```bash
 mkdir -p .claude/rules
-cp "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/templates/rules/"*.md .claude/rules/
+failed=0
+for rule in "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/templates/rules/"*.md; do
+  name="${rule##*/}"
+  if [ "$name" = README.md ]; then continue; fi
+  if [ -e ".claude/rules/$name" ] || [ -L ".claude/rules/$name" ]; then
+    echo "Kept the existing .claude/rules/$name"
+  else
+    cp "$rule" ".claude/rules/$name" || failed=1
+  fi
+done
+[ "$failed" = 0 ]
 ```
 
 See `templates/rules/README.md` for details.

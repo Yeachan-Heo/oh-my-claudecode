@@ -2343,14 +2343,16 @@ export function resolveStateWorkingDirectory(workingDirectory?: string): string 
 
 function getGitCommonDir(cwd: string): string | null {
   try {
-    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    // --path-format=absolute is unknown before git 2.31, so the flag is not used here.
+    // Without it git may print a path relative to cwd; resolve it against cwd.
+    const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
       cwd,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       timeout: 5000,
     }).trim();
-    return realpathSync(commonDir);
+    return realpathSync(resolve(cwd, commonDir));
   } catch {
     return null;
   }

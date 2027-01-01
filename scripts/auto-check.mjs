@@ -276,7 +276,8 @@ async function postToolUse(data) {
 }
 
 // The test step on Stop: one run of autoCheck.test for each repository with a code edit since its last run, in its working tree. A
-// failure blocks the Stop with the last 60 lines of output, up to maxFixRounds times in a row; a passing run clears the count.
+// failure blocks the Stop with the last 60 lines of output, up to maxFixRounds times in a row; a passing run clears the count. When
+// every test of the Stop passed, the pass counts for the discipline gate (lib/discipline.mjs).
 // The repositories share one time budget, in the order of their edits. A test starts with the time left. A test that lost its time to
 // the tests before it stays pending for the next Stop, once. A test cut by its own limit, or cut a second time, has an unknown result.
 async function stop(data) {
@@ -291,22 +292,31 @@ async function stop(data) {
   // A tree stays pending only while `repoOf` names it again with the same root and key. A tree that is gone, moved or now another
   // repository, and a tree whose entry has no test command, has nothing to run: it leaves the dirty list.
   const pending = [];
+  // A tree that leaves the list has no test result either: the passes of this Stop do not cover its edits.
+  let dropped = false;
   for (const [root, key] of Object.entries(before.dirty)) {
     const now = existsSync(root) ? repoOf(root) : null;
     const config = now?.root === root && now.key === key ? readAutoCheckConfig(key) : null;
     if (config?.test) pending.push([root, key, config]);
-    else delete before.dirty[root];
+    else {
+      delete before.dirty[root];
+      dropped = true;
+    }
   }
   writeState(statePath, before);
   if (pending.length === 0) return emitContinue();
 
   const notes = [];
   let started = 0;
+  // The discipline gate takes the pass of this Stop only when every test it ran passed and none was left unresolved.
+  let passes = 0;
+  let unresolved = dropped;
   for (const [root, key, config] of pending) {
     const left = deadline - Date.now();
     // Only the first test of a Stop has the whole budget. A later one that finds less than MIN_TEST_MS left lost its time to the tests
     // before it: it stays pending for the next Stop, once. A second loss ends with the result unknown.
     if (started > 0 && left < MIN_TEST_MS) {
+      unresolved = true;
       const state = readState(statePath);
       if (state.deferred[root]) {
         delete state.dirty[root];
@@ -334,6 +344,7 @@ async function stop(data) {
     const state = readState(statePath);
     delete state.deferred[root];
     if (run.unavailable) {
+      unresolved = true;
       if (run.timedOut && lost && !deferredBefore) {
         // Cut after losing time to the tests before it: the tree waits for the next Stop, once.
         state.dirty[root] = key;
@@ -351,8 +362,10 @@ async function stop(data) {
     if (!run.failed) {
       state.testFailures[root] = 0;
       writeState(statePath, state);
+      passes += 1;
       continue;
     }
+    unresolved = true;
     const rounds = (state.testFailures[root] ?? 0) + 1;
     state.testFailures[root] = rounds;
     if (rounds === config.maxFixRounds + 1) {
@@ -364,8 +377,19 @@ async function stop(data) {
     emit({ decision: 'block', reason: headedOutput(header, lastLines(run.output, TEST_OUTPUT_LINES), TEST_REASON_BYTES) });
     return;
   }
+  if (passes > 0 && !unresolved) await countDisciplinePass(cwd, data.session_id || data.sessionId || '');
   if (notes.length > 0) emit({ continue: true, systemMessage: notes.join('\n') });
   else emitContinue();
+}
+
+// A passing test run on Stop is a check for the discipline gate, as a passing Bash check is. The counts are kept only while a mode that
+// reads them is on (lib/discipline.mjs).
+// Loaded only when a Stop has a pass to count, as post-tool-verifier.mjs loads its own counts lazily.
+async function countDisciplinePass(cwd, sessionId) {
+  const discipline = await import('./lib/discipline.mjs');
+  if (!discipline.disciplineOn() && discipline.freshTestMode() === 'off') return;
+  const { writePath } = await resolveSessionStatePathsForHook(cwd, discipline.DISCIPLINE_STATE_NAME, sessionId, { fileName: discipline.DISCIPLINE_STATE_FILE });
+  discipline.recordDisciplinePass(writePath);
 }
 
 // The setup question (skills/omc-setup, Step 2.8) reads the suggested commands and saves the answered ones, in the working directory's repository.

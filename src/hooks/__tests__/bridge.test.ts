@@ -1,4 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { join } from 'path';
+import { tmpdir } from 'os';
+import { execFileSync } from 'child_process';
 import {
   processHook,
   resetSkipHooksCache,
@@ -465,5 +469,54 @@ describe('processHook - Environment Kill-Switches', () => {
         },
       });
     });
+  });
+});
+
+describe('processHook Skill confirmation for ultragoal', () => {
+  it('clears awaiting_confirmation of the invoking session ultragoal state and leaves other sessions alone', async () => {
+    const tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'bridge-ultragoal-confirm-')));
+    try {
+      execFileSync('git', ['init'], { cwd: tempDir, stdio: 'pipe' });
+      const sessionId = 'ultragoal-confirm-session';
+      const otherSessionId = 'ultragoal-confirm-other';
+      const stateDir = join(tempDir, '.omc', 'state');
+      const ownDir = join(stateDir, 'sessions', sessionId);
+      mkdirSync(ownDir, { recursive: true });
+      const ownPath = join(ownDir, 'ultragoal-state.json');
+      // The unscoped state file is shared and may hold the ultragoal state of another session.
+      const sharedPath = join(stateDir, 'ultragoal-state.json');
+      writeFileSync(
+        ownPath,
+        JSON.stringify({
+          active: true,
+          session_id: sessionId,
+          awaiting_confirmation: true,
+          awaiting_confirmation_set_at: new Date().toISOString(),
+        }, null, 2),
+      );
+      const otherText = JSON.stringify({ active: true, session_id: otherSessionId, awaiting_confirmation: true });
+      writeFileSync(sharedPath, otherText);
+
+      const result = await processHook('pre-tool-use', {
+        sessionId,
+        toolName: 'Skill',
+        toolInput: { skill: 'oh-my-claudecode:ultragoal' },
+        directory: tempDir,
+      });
+
+      expect(result.continue).toBe(true);
+
+      const ownState = JSON.parse(readFileSync(ownPath, 'utf-8')) as {
+        active?: boolean;
+        awaiting_confirmation?: boolean;
+        awaiting_confirmation_set_at?: string;
+      };
+      expect(ownState.active).toBe(true);
+      expect(ownState.awaiting_confirmation).toBeUndefined();
+      expect(ownState.awaiting_confirmation_set_at).toBeUndefined();
+      expect(readFileSync(sharedPath, 'utf-8')).toBe(otherText);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

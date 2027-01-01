@@ -1077,6 +1077,13 @@ describe('omc features', () => {
       );
     });
 
+    it('reset previews on as the default when another variable keeps the switch on', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_MEMORY: '1', OMC_MEMORY_INDEX: '0' } }));
+      await run('reset', 'memory-index');
+      expect(exitCodeNow()).toBe(0);
+      expect(output()).toContain('Default after reset: on');
+    });
+
     it('set writes an option, unset removes it, and the other keys stay', async () => {
       const option = envOption();
       writeFileSync(settings, JSON.stringify({ theme: 'dark', env: { OTHER: 'x' } }));

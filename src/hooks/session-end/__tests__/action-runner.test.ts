@@ -690,6 +690,22 @@ describe('SessionEnd action runner', () => {
       }
     });
 
+    it('gives OMC_RECOVER to the team cleanup runner and to no other action', () => {
+      vi.stubEnv('OMC_RECOVER', '1');
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      expect(runnerEnvironment(context(directory, 'team-cleanup'))).toHaveProperty('OMC_RECOVER', '1');
+      for (const name of ['foreground-cleanup', 'wiki-capture', 'python-cleanup', 'reply-cleanup', 'callback', 'notification', 'openclaw', 'spawn-next'] as const) {
+        const ctx = context(directory, 'team-cleanup');
+        ctx.actionName = name;
+        ctx.action.payload = {};
+        expect(runnerEnvironment(ctx)).not.toHaveProperty('OMC_RECOVER');
+      }
+    });
+
     it('forwards the outbox switch and configured webhook signing secret to notification actions only', () => {
       const configDir = mkdtempSync(join(tmpdir(), 'omc-action-config-outbox-'));
       directories.push(configDir);

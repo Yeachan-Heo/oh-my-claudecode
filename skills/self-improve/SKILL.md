@@ -232,7 +232,7 @@ If ALL plans rejected, log and skip to Step 9.
 
 ### Step 7 — Execute
 
-For each approved plan, spawn `oh-my-claudecode:executor`(model=opus) in parallel. The `verification: parent` marker is not used here: each executor owns its worktree and runs only its benchmark; seal checks are done by the orchestrator (Step 8, 4a).
+For each approved plan, spawn `oh-my-claudecode:executor`(model=opus) in parallel. The `verification: parent` marker is not used here: each executor owns its worktree and runs only its benchmark.
 
 **Before spawning**, record `base_sha=$(git -C {repo_path} rev-parse improve/{goal_slug})` in `iteration_state.json`, then create the executor worktree:
 ```
@@ -245,7 +245,7 @@ Pass in each executor's prompt:
 - Benchmark command from settings
 - Sealed files list from settings
 - Data contract schema for Benchmark Result
-- **Override instructions**: Implement the plan faithfully, do not touch sealed files, do NOT run validate.sh (the orchestrator checks seals), run the benchmark command, produce Benchmark Result JSON as output.
+- **Override instructions**: Implement the plan faithfully, do not touch sealed files, do NOT run validate.sh (Step 8 does). Commit your changed files by name on the experiment branch (else lost), then run the benchmark command and return Benchmark Result JSON.
 
 Expected output: Benchmark Result JSON.
 

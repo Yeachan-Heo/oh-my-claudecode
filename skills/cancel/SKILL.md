@@ -38,7 +38,7 @@ concrete id is still read, cancelled, and cleared independently.
 
 Automatically detects and cancels active modes:
 
-- **Autopilot**: Stops the workflow while preserving progress for resume.
+- **Autopilot**: Stops the workflow and keeps its state, spec and plan (see Preserved State for what resumes).
 - **Autoresearch**: Stops the research run; its `.omc/autoresearch/` mission and evaluation artifacts are kept. A cron job that reruns the mission (see `skills/autoresearch/SKILL.md`, Cron_Integration) is not removed by cancel: remove that job separately in the scheduler that holds it.
 - **Ralph**: Stops the persistence loop.
 - **Legacy Ultrawork / UltraQA**: Removes stale upgraded-installation state only;
@@ -302,7 +302,7 @@ failures separately from scoped session failures.
 
 The explicit compatibility set is:
 
-- `.omc/state/{autopilot,ralph,ralph-plan,ralph-verification}-state.json`
+- `.omc/state/{ralph,ralph-plan,ralph-verification}-state.json`
 - `.omc/state/{ultrawork,ultraqa,ultrapilot,pipeline,omc-teams}-state.json`
 - `.omc/state/{ultrapilot-ownership,plan-consensus,ralplan,boulder,hud}.json`
 - `.omc/state/subagent-tracking.json` and `.omc/state/subagent-tracker.lock`
@@ -312,9 +312,15 @@ The explicit compatibility set is:
 - shared legacy Team bridge heartbeats and
   `.omc/state/team-mcp-workers.json`, only after captured owners succeed
 
+Autopilot is not in this set. Never call `state_clear(mode="autopilot")` without a
+`session_id`: it also deletes the paused state of every session, which step 3 keeps
+for resume. When an `autopilot-state.json` of this project still has `active: true` after
+step 3 (in the state root, in the folder of another session or in `~/.omc/state/`), leave it
+in place, count it as unresolved and report its path: the Stop hook can still read it.
+
 These names expand to the following legacy records (and no session-owned
-replacement): `autopilot-state.json`, `ralph-state.json`,
-`ralph-plan-state.json`, `ralph-verification.json`, `ultrawork-state.json`,
+replacement): `ralph-state.json`, `ralph-plan-state.json`,
+`ralph-verification.json`, `ultrawork-state.json`,
 `ultraqa-state.json`, `ultrapilot-state.json`, `ultrapilot-ownership.json`,
 `pipeline-state.json`, `omc-teams-state.json`, `plan-consensus.json`,
 `ralplan-state.json`, `boulder.json`, `hud-state.json`,
@@ -350,8 +356,13 @@ use `--all` to enumerate other sessions and perform the global pass.
 | Team | Handoffs and uncaptured runtime roots preserved; selected state cleared only after its flow |
 | Plan Consensus / Self-Improve | Mode-specific resume/artifact records preserved as documented by the mode |
 
-Autopilot can resume with `/oh-my-claudecode:autopilot`; Ultragoal's durable
-plan and ledger can resume through `/ultragoal`. Ralph and retired state do not
+An Autopilot run with `--workflow` resumes when the same workflow name is given again
+in the same session (`/autopilot --workflow <name> <the same task text>`; another
+text resumes the old task too). Start other work in a new session, and
+in another worktree when this run is to resume later: a new run overwrites its spec and plan. Any other
+Autopilot run starts anew with `/oh-my-claudecode:autopilot <the same task text>` and takes its position from
+the spec and plan files.
+Ultragoal's durable plan and ledger can resume through `/ultragoal`. Ralph and retired state do not
 provide a resume path. Team handoffs remain available for a later scoped
 resume, while shared Swarm and legacy records require explicit authorization.
 

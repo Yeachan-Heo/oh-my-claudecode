@@ -1875,7 +1875,7 @@ sessionCmd
   .option('--since <duration|date>', 'Only include rows since a duration (e.g. 7d, 24h) or absolute date')
   .option('--project <scope>', 'Project scope: current (default) or all')
   .option('--no-subagents', 'Leave out subagent transcripts')
-  .option('--cost', 'Add the cost at list prices (OMC_PRICING_FILE, else the bundled table); not a bill')
+  .option('--cost', 'Add the cost at list prices (the bundled table, with the models of OMC_PRICING_FILE added or replacing theirs); not a bill')
   .option('--json', 'Output usage as JSON')
   .action(async (options) => {
     const code = await sessionUsageCommand({

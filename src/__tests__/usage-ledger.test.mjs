@@ -295,11 +295,22 @@ describe('bundled Anthropic price table', () => {
     expect(costOf(usage('m-unknown', { input: 1 }), ANTHROPIC_PRICING.models)).toBeNull();
   });
 
-  it('uses the OMC_PRICING_FILE map in place of the bundled table when a file is given', () => {
+  it('adds the OMC_PRICING_FILE models to the bundled table: a model the file does not name keeps its bundled price', () => {
     const root = tempRoot();
     const pricing = join(root, 'prices.json');
-    writeFileSync(pricing, JSON.stringify({ 'claude-sonnet-4-6': { input: 1 } }));
+    writeFileSync(pricing, JSON.stringify({ 'claude-sonnet-4-6': { input: 1 }, 'codex-x': { input: 2 } }));
     expect(pricesFor(undefined)).toBe(ANTHROPIC_PRICING.models);
-    expect(costOf(usage('claude-sonnet-4-6', { input: 1_000_000 }), pricesFor(pricing))).toBeCloseTo(1, 10);
+    const prices = pricesFor(pricing);
+    expect(costOf(usage('claude-sonnet-4-6', { input: 1_000_000 }), prices)).toBeCloseTo(1, 10);
+    expect(costOf(usage('codex-x', { input: 1_000_000 }), prices)).toBeCloseTo(2, 10);
+    const opus = usage('claude-opus-4-8', { input: 1_000_000, output: 1_000 });
+    expect(costOf(opus, prices)).toBeCloseTo(costOf(opus, ANTHROPIC_PRICING.models), 10);
+  });
+
+  it('throws on a malformed OMC_PRICING_FILE instead of falling back to the bundled table', () => {
+    const root = tempRoot();
+    const pricing = join(root, 'bad.json');
+    writeFileSync(pricing, '[]');
+    expect(() => pricesFor(pricing)).toThrow(/pricing file must be a JSON object/);
   });
 });

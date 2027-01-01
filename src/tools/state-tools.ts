@@ -1446,7 +1446,7 @@ export const stateWriteTool: ToolDefinition<{
     error: z.string().max(2000).optional().describe('Error message if the mode failed'),
     state: z.record(z.string(), z.unknown()).optional().describe('Additional custom state fields (merged with explicit parameters)'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
-    session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
+    session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool writes the legacy path, which sessions share.'),
   },
   handler: async (args) => {
     const {
@@ -1816,7 +1816,7 @@ export const stateClearTool: ToolDefinition<{
   schema: {
     mode: z.enum(STATE_TOOL_MODES).describe('The mode to clear state for'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
-    session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool operates only within that session. When omitted, the tool aggregates legacy state plus all session-scoped state (may include other sessions).'),
+    session_id: z.string().optional().describe('Session ID for session-scoped state isolation. When provided, the tool keeps the state of other live sessions. When omitted, the tool clears the legacy state and the state of every session, other sessions included.'),
   },
   // Both clear branches resolve a state path per session (the broad branch per session x session).
   // The scope memoizes git probes and project ids for this call only.

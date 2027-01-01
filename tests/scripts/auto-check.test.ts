@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -562,6 +562,88 @@ describe('auto check: test run on Stop', () => {
     runHook(sb, [], edit(file));
     expect(runHook(sb, ['stop'], stop).decision).toBe('block');
     expect(runHook(sb, ['stop'], stop).decision).toBe('block');
+  });
+});
+
+describe('auto check: a passing test run on Stop counts for the discipline gate', () => {
+  const PASS_TEST = ['node', '-e', 'process.exit(0)'];
+  const FAIL_TEST = ['node', '-e', "process.stdout.write('FAIL x');process.exit(1)"];
+  const DISCIPLINE_ON = { OMC_DISCIPLINE: '1' };
+
+  /** A git repository of its own, under a real path, so that its key in the user config is the one the hook computes. */
+  function gitRepo(prefix: string): string {
+    const path = realpathSync.native(tmp(prefix));
+    expect(spawnSync('git', ['init', '-q'], { cwd: path }).status).toBe(0);
+    return path;
+  }
+
+  /** The discipline state that the hooks wrote in the sandbox (the home or the project), or null when none was written. */
+  function disciplineState(sb: Sandbox): Record<string, number> | null {
+    const walk = (path: string): string[] => readdirSync(path, { withFileTypes: true }).flatMap((entry) => {
+      const child = join(path, entry.name);
+      if (entry.isDirectory()) return walk(child);
+      return entry.name === 'discipline.json' ? [child] : [];
+    });
+    const found = [sb.proj, sb.home].flatMap((root) => walk(root));
+    expect(found.length).toBeLessThanOrEqual(1);
+    return found.length === 0 ? null : JSON.parse(readFileSync(found[0], 'utf-8')) as Record<string, number>;
+  }
+
+  it('a Stop whose test passes is a check after the last edit', () => {
+    const sb = sandbox({ test: PASS_TEST });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file), DISCIPLINE_ON);
+    expect(runHook(sb, ['stop'], stop, DISCIPLINE_ON).decision).toBeUndefined();
+    expect(disciplineState(sb)?.lastVerifySeq).toBeGreaterThan(0);
+  });
+
+  it('a Stop whose test fails does not count', () => {
+    const sb = sandbox({ test: FAIL_TEST });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file), DISCIPLINE_ON);
+    expect(runHook(sb, ['stop'], stop, DISCIPLINE_ON).decision).toBe('block');
+    expect(disciplineState(sb)?.lastVerifySeq).toBeUndefined();
+  });
+
+  it('no discipline state is written while discipline mode is off', () => {
+    const sb = sandbox({ test: PASS_TEST });
+    const file = join(sb.proj, 'a.ts');
+    writeFileSync(file, 'export const a = 1;\n');
+    runHook(sb, [], edit(file));
+    runHook(sb, ['stop'], stop);
+    expect(disciplineState(sb)).toBeNull();
+  });
+
+  it('a pass does not count when a repository edited in the same turn has no test command', () => {
+    const passing = gitRepo('ac-pass-');
+    const untested = gitRepo('ac-untested-');
+    const sb = sandbox();
+    userConfig(sb, JSON.stringify({ autoCheck: { repos: { [passing]: { test: PASS_TEST }, [untested]: {} } } }));
+    const passFile = join(passing, 'a.ts');
+    const untestedFile = join(untested, 'a.ts');
+    writeFileSync(passFile, 'export const a = 1;\n');
+    writeFileSync(untestedFile, 'export const b = 1;\n');
+    runHook(sb, [], edit(passFile), DISCIPLINE_ON);
+    runHook(sb, [], edit(untestedFile), DISCIPLINE_ON);
+    expect(runHook(sb, ['stop'], stop, DISCIPLINE_ON).decision).toBeUndefined();
+    expect(disciplineState(sb)?.lastVerifySeq).toBeUndefined();
+  });
+
+  it('a pass in one repository does not count when another repository of the same Stop failed', () => {
+    const passing = gitRepo('ac-pass-');
+    const failing = gitRepo('ac-fail-');
+    const sb = sandbox();
+    userConfig(sb, JSON.stringify({ autoCheck: { repos: { [passing]: { test: PASS_TEST }, [failing]: { test: FAIL_TEST } } } }));
+    const passFile = join(passing, 'a.ts');
+    const failFile = join(failing, 'a.ts');
+    writeFileSync(passFile, 'export const a = 1;\n');
+    writeFileSync(failFile, 'export const b = 1;\n');
+    runHook(sb, [], edit(passFile), DISCIPLINE_ON);
+    runHook(sb, [], edit(failFile), DISCIPLINE_ON);
+    expect(runHook(sb, ['stop'], stop, DISCIPLINE_ON).decision).toBe('block');
+    expect(disciplineState(sb)?.lastVerifySeq).toBeUndefined();
   });
 });
 

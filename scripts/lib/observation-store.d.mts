@@ -70,8 +70,16 @@ export function appendEvent(db: EventsDb, event: ObservationEvent): void;
 /** Observations, newest first. */
 export function observationRows(db: EventsDb, limit?: number): ObservationRow[];
 
-/** Observations whose `files` list has one of `files` as one entry, newest first, at most `limit`. */
-export function observationRowsForFile(db: EventsDb, files: string[], limit: number): ObservationRow[];
+/** Observations, newest first, at most `limit`, without the rows of the sessions that `isOff` names. `isOff` is asked once per session. */
+export function observationRowsOnRecord(db: EventsDb, limit: number, isOff: (session: string) => boolean): ObservationRow[];
+
+/** Observations whose `files` list has one of `files` as one entry, newest first, at most `limit`, without the rows of the sessions that `isOff` names. */
+export function observationRowsForFile(
+  db: EventsDb,
+  files: string[],
+  limit: number,
+  isOff: (session: string) => boolean,
+): ObservationRow[];
 
 /** Summaries, newest first. */
 export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];

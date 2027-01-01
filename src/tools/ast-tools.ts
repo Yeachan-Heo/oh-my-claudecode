@@ -865,7 +865,7 @@ Use meta-variables in both pattern and replacement:
 
 Examples:
 - Pattern: "console.log($MSG)" → Replacement: "logger.info($MSG)"
-- Pattern: "var $NAME = $VALUE" → Replacement: "const $NAME = $VALUE"
+- Pattern: "var $NAME = $VALUE;" → Replacement: "let $NAME = $VALUE;"
 - Pattern: "$OBJ.forEach(($ITEM) => { $$$BODY })" → Replacement: "for (const $ITEM of $OBJ) { $$$BODY }"
 
 Stops after about 20 seconds. A stopped apply (dryRun=false) that found at least one match reports PARTIALLY APPLIED and how many files it left unchanged.

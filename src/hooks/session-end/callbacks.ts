@@ -140,6 +140,8 @@ async function runLegacyCallbacks(metrics: SessionMetrics, options: TriggerStopC
   const skipPlatforms = new Set(options.skipPlatforms ?? []);
   // A quiet team worker sends no chat message from the legacy callbacks either; the file target is local and stays.
   if (teamWorkerQuiet('session-end')) for (const platform of ['telegram', 'discord', 'slack'] as const) skipPlatforms.add(platform);
+  // OMC_NOTIFY=0 (set by `omc --notify false`) silences the chats here as it does in notify(); the file target is not a notification and stays.
+  if (process.env.OMC_NOTIFY === '0') for (const platform of ['telegram', 'discord', 'slack'] as const) skipPlatforms.add(platform);
   const idempotencyKey = options.idempotencyKey ?? `session-end:${metrics.session_id}:legacy-callback`;
   const work: Promise<void>[] = [];
   if (!skipPlatforms.has('file') && callbacks.file?.enabled && callbacks.file.path) work.push(writeToFile(callbacks.file, formatSessionSummary(metrics, callbacks.file.format || 'markdown'), metrics.session_id, idempotencyKey));

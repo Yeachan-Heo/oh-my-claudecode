@@ -918,7 +918,7 @@ const file: GroupFile = {
       summary: 'Autopilot is told to describe what it will build and ask for your yes. Nothing forces it to wait.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterExpansion', on: true, off: false },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it. A named --workflow run ignores this key.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved. After that, as after a cancel, /autopilot starts a new run from the saved files. A named --workflow run ignores this key, and it is the only one that resumes after a cancel.' }],
     },
     {
       kind: 'option',
@@ -928,7 +928,7 @@ const file: GroupFile = {
       summary: 'Autopilot is told to show its plan and ask for your yes before it writes code. Nothing forces it to wait.',
       switch: { kind: 'config', file: 'omc-jsonc', path: 'autopilot.pauseAfterPlanning', on: true, off: false },
       whenUnset: { state: 'off' },
-      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved, and /autopilot resumes it. A named --workflow run ignores this key.' }],
+      effects: [{ kind: 'blocks', when: 'on', text: 'The skill writes paused_at to the autopilot state before the pause; while it holds a valid time, the Stop hook releases the run instead of sending it back with "Autopilot not complete". The skill says a headless run ends with its state saved. After that, as after a cancel, /autopilot starts a new run from the saved files. A named --workflow run ignores this key, and it is the only one that resumes after a cancel.' }],
     },
     {
       kind: 'option',

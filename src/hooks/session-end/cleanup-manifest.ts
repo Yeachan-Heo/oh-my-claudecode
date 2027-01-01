@@ -356,10 +356,13 @@ export function isJobFromEarlierBoot(job: SessionEndJobV1): boolean {
 }
 
 /**
- * Off unless OMC_KEEP_TEAMS_AFTER_RESTART is exactly 1. Then a team a restart left behind is kept. Any other value, or no value, shuts it down as before.
+ * Whether a team a restart left behind is kept. OMC_KEEP_TEAMS_AFTER_RESTART=1 keeps it, and any other set value shuts it down. When the switch is
+ * unset or empty, OMC_RECOVER=1 keeps it, since omc recover resumes that team after the restart.
  */
 export function keepTeamsAfterRestart(): boolean {
-  return process.env.OMC_KEEP_TEAMS_AFTER_RESTART === '1';
+  const value = process.env.OMC_KEEP_TEAMS_AFTER_RESTART;
+  if (value === undefined || value === '') return process.env.OMC_RECOVER === '1';
+  return value === '1';
 }
 
 /** The cleanup actions a resumed session's worker runs again, with the payload of the new end. */

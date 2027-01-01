@@ -222,7 +222,7 @@ export const guide: GuideFile = {
       when: 'Last night\'s run died with the terminal, and this morning you are about to start a second one beside it.',
       after: 'There is no switch: it is always on when OMC is installed as a plugin. It only reports, so a run is continued or cancelled when you ask for it, for example with /oh-my-claudecode:cancel. OMC_STALE_RUN_HOURS=6 changes the two hours to six.',
       with: [
-        { feature: 'recover', why: 'Can open the sessions of such runs again after a restart.' },
+        { feature: 'recover', why: 'Can open such runs again after a restart; with it on, the report names the command.' },
       ],
     },
     wait: {
@@ -248,7 +248,7 @@ export const guide: GuideFile = {
       ],
     },
     recover: {
-      does: 'After a restart or a crash you can list the sessions that were cut off and open them again with omc recover. OMC remembers the folder and the model of each. It lists only sessions that were running ralph, autopilot, team or ultragoal, the OMC modes for long work.',
+      does: 'After a restart or a crash, omc recover lists the sessions that were cut off and opens them again in the same folder. It lists sessions cut off in the middle of an answer, and sessions with an active ralph, autopilot, team or ultragoal run, the OMC modes for long work.',
       when: 'The computer restarted for an update at night, and three runs were in the middle of their work.',
       example: 'omc recover list shows the interrupted sessions. omc recover resume <session-id> opens one again in tmux and tells it to continue. Use omc recover dismiss to drop a session from the list.',
       after: 'Each resumed session uses tokens. Nothing resumes by itself unless you set up omc recover auto to run at login. Sessions started before you turned this on are unknown to it. You need tmux, a program that keeps terminals running. A mode that skips permission prompts comes back only with --allow-bypass.',

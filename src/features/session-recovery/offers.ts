@@ -2,46 +2,27 @@
  * Offers of `omc recover`: the interrupted sessions an operator dismissed, and the resumes reserved or failed. They are kept in
  * <globalRoot>/recover/offers.json and changed under a file lock. An offer belongs to one interruption, the hash of the host pid,
  * host start, boot time and unreadable-host flag of the session record: a later interruption (a new record) is a new offer.
+ * The read side (and the format check) is in offers-read.ts, which loads without zod; this module is the writer.
  */
 
 import { mkdirSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { z } from 'zod';
+import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
 import { isSafeSessionId, type RecoverRecord, recoverRecordPath } from '../../../scripts/lib/session-recover.mjs';
 import { interruptionOfRecord } from './interruption.js';
+import { type Offer, type OfferState, type OfferTarget, OFFER_FIELDS, type OffersFile, offersPath, readOffersFile } from './offers-read.js';
 import { recordProblem } from './record-check.js';
 import type { ProcessLookup } from './scan.js';
 
-export type OfferState = 'dismissed' | 'reserved' | 'failed';
-
-export interface Offer {
-  session_id: string;
-  interruption: string;
-  state: OfferState;
-  at: string;
-  owner_pid: number | null;
-  owner_start: string | null;
-  reason: string | null;
-  /** Set right before tmux starts: from then on the session can run although the owner is gone. */
-  launching?: true;
-}
-
-export interface OfferTarget {
-  sessionId: string;
-  interruption: string;
-}
+export { isDismissed, offerOfInterruption, offersPath, readOffers } from './offers-read.js';
+export type { Offer, OfferState, OfferTarget, OffersRead } from './offers-read.js';
 
 /** A reservation holds this long after it was taken, unless its owner is gone first. */
 export const RESERVATION_MS = 10 * 60_000;
 /** Offers older than this are dropped on the next write. */
 const RETENTION_MS = 30 * 24 * 60 * 60_000;
 const LOCK_OPTIONS = { timeoutMs: 5_000, retryDelayMs: 25 };
-
-export function offersPath(globalRoot: string): string {
-  return join(globalRoot, 'recover', 'offers.json');
-}
 
 export function offersUnreadableMessage(globalRoot: string): string {
   return `${offersPath(globalRoot)} is unreadable; fix or remove it`;
@@ -89,71 +70,6 @@ export function readSessionRecoverRecordStrict(omcRoot: string, sessionId: strin
 /** The interruption the session record of this session names now (see interruptionOfRecord). */
 export function interruptionOf(omcRoot: string, sessionId: string): string {
   return interruptionOfRecord(readSessionRecoverRecord(omcRoot, sessionId));
-}
-
-/**
- * The offers file. A field this code does not know is kept (passthrough) on the file and on each offer, so a later write does not drop
- * it. An `at` that is not a readable date makes the whole file unreadable: nothing is written over it.
- */
-const OfferSchema = z
-  .object({
-    session_id: z.string(),
-    interruption: z.string(),
-    state: z.enum(['dismissed', 'reserved', 'failed']),
-    at: z.string().refine((at) => !Number.isNaN(Date.parse(at))),
-    owner_pid: z.number().nullable(),
-    owner_start: z.string().nullable(),
-    reason: z.string().nullable(),
-    launching: z.literal(true).optional(),
-  })
-  .passthrough();
-
-const OffersFileSchema = z.object({ schema_version: z.literal(1), offers: z.array(OfferSchema) }).passthrough();
-
-/** The fields an offer has in this code; any other field of an offer is one it does not know. */
-const OFFER_FIELDS: ReadonlySet<string> = new Set(Object.keys(OfferSchema.shape));
-
-/** The offers file: its offers, and the fields this code does not know. */
-type OffersFile = { schema_version: 1; offers: Offer[]; [field: string]: unknown };
-
-export type OffersRead = { ok: true; offers: Offer[] } | { ok: false };
-
-type OffersFileRead = { ok: true; file: OffersFile } | { ok: false };
-
-/** The offers file as it is on disk; an empty one only when it is missing (ENOENT). `ok: false` when it cannot be read or does not match OffersFileSchema. */
-function readOffersFile(globalRoot: string): OffersFileRead {
-  const path = offersPath(globalRoot);
-  let raw: string;
-  try {
-    raw = readFileSync(path, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ok: true, file: { schema_version: 1, offers: [] } };
-    // Any other read failure leaves the existing store unreadable rather than reporting it empty: a write must not overwrite it.
-    return { ok: false };
-  }
-  try {
-    const parsed = OffersFileSchema.safeParse(JSON.parse(raw));
-    if (parsed.success) return { ok: true, file: parsed.data };
-  } catch {
-    // Not JSON: reported as unreadable below.
-  }
-  return { ok: false };
-}
-
-/** The offers of the state root; none when the file is missing. `ok: false` when the file exists but is not a valid offers file. */
-export function readOffers(globalRoot: string): OffersRead {
-  const read = readOffersFile(globalRoot);
-  return read.ok ? { ok: true, offers: read.file.offers } : { ok: false };
-}
-
-/** The offer of this interruption of the session, if there is one. */
-export function offerOfInterruption(offers: Offer[], target: OfferTarget): Offer | undefined {
-  return offers.find((offer) => offer.session_id === target.sessionId && offer.interruption === target.interruption);
-}
-
-/** The operator dismissed this interruption. Nothing is dismissed while the offers file cannot be read: the session is listed then. */
-export function isDismissed(offers: OffersRead, target: OfferTarget): boolean {
-  return offers.ok && offerOfInterruption(offers.offers, target)?.state === 'dismissed';
 }
 
 function locked<T>(globalRoot: string, change: () => T): T {

@@ -522,7 +522,7 @@ Notes can be saved using the `notepad_write_priority` tool for persistent notes.
 | Tool | Description |
 |------|-------------|
 | `notepad_read` | Read notepad contents |
-| `notepad_write_priority` | Write high-priority memo (permanent retention) |
+| `notepad_write_priority` | Replace the high-priority memo (kept until the next write) |
 | `notepad_write_working` | Write working memo |
 | `notepad_write_manual` | Write manual memo (deprecated) |
 | `notepad_prune` | Clean up old memos |

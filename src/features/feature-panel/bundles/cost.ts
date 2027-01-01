@@ -112,7 +112,7 @@ export const bundles: readonly BundleEntry[] = [
       {
         feature: 'spend-ceiling',
         without: 'New agents start no matter how much the project has spent in the last day or week.',
-        startsOff: 'It refuses new agents and needs your limit in tokens; one in dollars also needs a price file.',
+        startsOff: 'It refuses new agents and needs your limit in tokens or dollars; dollar prices are built in.',
       },
     ],
     uses: [],

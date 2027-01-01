@@ -328,28 +328,54 @@ export function insertSummary(db, session, ts, summary) {
   return Number(info.lastInsertRowid);
 }
 
+const OBSERVATION_ROWS_SQL = 'SELECT id, session, ts, type, title, narrative, files, concepts FROM observations ORDER BY ts DESC, id DESC';
+
 /** Observations, newest first. */
 export function observationRows(db, limit = 1000) {
-  return db.prepare(
-    'SELECT id, session, ts, type, title, narrative, files, concepts FROM observations ORDER BY ts DESC, id DESC LIMIT ?',
-  ).all(limit);
+  return db.prepare(`${OBSERVATION_ROWS_SQL} LIMIT ?`).all(limit);
 }
 
-// Rows that contain the path as a substring; the exact entries are picked from them. Bounds the work of one lookup.
+/**
+ * Observations, newest first, at most `limit`, without the rows of the sessions that `isOff` names. `isOff` is asked once per
+ * session. The rows are read one at a time and the read stops once `limit` rows are kept, so the store is not read whole.
+ */
+export function observationRowsOnRecord(db, limit, isOff) {
+  const kept = [];
+  if (limit <= 0) return kept;
+  const offBySession = new Map();
+  for (const row of db.prepare(OBSERVATION_ROWS_SQL).iterate()) {
+    if (!offBySession.has(row.session)) offBySession.set(row.session, isOff(row.session));
+    if (offBySession.get(row.session)) continue;
+    kept.push(row);
+    if (kept.length === limit) break;
+  }
+  return kept;
+}
+
+// Rows per spelling that contain the path as a substring, newest first; the exact entries are picked from them.
+// Bounds the work of one lookup.
 const FILE_CANDIDATE_ROWS = 500;
 
 /**
  * Observations whose `files` list has one of `files` as one entry (entries are split on commas and line breaks), newest first, at
- * most `limit`. The observer stores `files` as the model wrote it, so the caller passes every spelling of the file to look for.
+ * most `limit`, without the rows of the sessions that `isOff` names. The observer stores `files` as the model wrote it, so the caller
+ * passes every spelling of the file to look for. `limit` counts the kept rows only: off-record rows never use up the limit.
  */
-export function observationRowsForFile(db, files, limit) {
+export function observationRowsForFile(db, files, limit, isOff) {
   const select = db.prepare(
     'SELECT id, session, ts, type, title, files FROM observations WHERE instr(files, ?) > 0 ORDER BY ts DESC, id DESC LIMIT ?',
   );
   const rows = new Map();
+  const offBySession = new Map();
   for (const file of files) {
-    for (const row of select.all(file, FILE_CANDIDATE_ROWS)) {
-      if (!rows.has(row.id) && row.files.split(/[,\n]/).some((entry) => entry.trim() === file)) rows.set(row.id, row);
+    let kept = 0;
+    for (const row of select.iterate(file, FILE_CANDIDATE_ROWS)) {
+      if (kept === limit) break;
+      if (!row.files.split(/[,\n]/).some((entry) => entry.trim() === file)) continue;
+      if (!offBySession.has(row.session)) offBySession.set(row.session, isOff(row.session));
+      if (offBySession.get(row.session)) continue;
+      rows.set(row.id, row);
+      kept++;
     }
   }
   return [...rows.values()].sort((a, b) => b.ts - a.ts || b.id - a.id).slice(0, limit);

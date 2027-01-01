@@ -62,4 +62,7 @@ function memorySwitch(name, env = process.env) {
 // literals in src/, so the scan of src/ does not see them.
 const SWITCH_VARIABLES = Object.values(SWITCHES).map((spec) => spec.variable);
 
-module.exports = { memorySwitch, SWITCH_VARIABLES };
+// The names of the switches that OMC_MEMORY turns on. The feature panel lists them, so this is the one list of them.
+const UMBRELLA_SWITCHES = Object.keys(SWITCHES).filter((name) => SWITCHES[name].umbrella);
+
+module.exports = { memorySwitch, SWITCH_VARIABLES, UMBRELLA_SWITCHES };

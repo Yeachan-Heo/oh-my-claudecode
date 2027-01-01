@@ -128,7 +128,11 @@ export function millisOf(ts: unknown): number | null;
 /** Price of a model: the exact id, else the id without its -YYYYMMDD snapshot suffix. Null when the model has no price. */
 export function priceOf(model: string | null | undefined, prices: PriceTable | null | undefined): ModelPrice | null;
 
-/** Price table in force: the OMC_PRICING_FILE map when a file is given, else the bundled Anthropic table. */
+/**
+ * Price table in force: the bundled Anthropic table, with the models of OMC_PRICING_FILE added or replaced when a file is
+ * given. A model the file does not name keeps its bundled price. Throws on a malformed file, so a damaged file is never
+ * priced as if it were absent: a caller that catches the error must refuse or warn.
+ */
 export function pricesFor(pricingFile: string | null | undefined): PriceTable;
 
 /** Cost of one row in USD. Null when the model has no price for a bucket that carries tokens. */

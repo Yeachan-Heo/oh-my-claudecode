@@ -53,7 +53,7 @@ export const guide: GuideFile = {
       does: 'You decide how far autopilot goes without you. It describes your idea in detail, plans, writes the code, tests and reviews it. You can limit how often it repeats tests and reviews, leave those steps out, or have it wait for your yes after the description or the plan.',
       when: 'Autopilot should build a feature, but you want to read the plan before it writes any code.',
       example: 'With {"autopilot": {"pauseAfterPlanning": true}} in .claude/omc.jsonc, autopilot makes the plan and then asks you before it goes on.',
-      after: 'Nothing changes until you set a key in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc. Most keys are instructions that Claude can miss. The plugin enforces only maxIterations, 1 to 19: how often it sends autopilot back to work, by default 20 times. After the limit, the run is kept and you can resume it.',
+      after: 'Nothing changes until you set a key in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc. Most keys are instructions that Claude can miss. The plugin enforces only maxIterations, 1 to 19: how often it sends autopilot back to work, by default 20 times. Then it no longer does; the run stays open.',
       with: [
         { feature: 'autopilot-workflows', why: 'Pauses and skipped steps do not apply there: a named workflow has its own stages.' },
       ],
@@ -115,7 +115,7 @@ export const guide: GuideFile = {
   options: {
     'omc-jsonc:autopilot.skipQa': 'For people whose project is tested elsewhere, for example on GitHub. Autopilot saves time, but code that does not build can reach you. A command for Claude that no hook checks; it does not apply to named workflows.',
     'omc-jsonc:autopilot.skipValidation': 'For small changes that you read yourself. It saves the model time of three reviewers, who look at completeness, security and code quality. A command for Claude that no hook checks. Named workflows ignore it.',
-    'omc-jsonc:autopilot.pauseAfterExpansion': 'For vague ideas: you can correct a misunderstanding before planning. With nobody to answer, the run ends and /oh-my-claudecode:autopilot resumes it. With --workflow the pause is skipped; the run says so at start and in the report.',
-    'omc-jsonc:autopilot.pauseAfterPlanning': 'For those who read the plan before files change. With nobody to answer, the run ends there; /oh-my-claudecode:autopilot picks it up. An instruction, not a lock. With --workflow it is skipped; the run says so at start and in the report.',
+    'omc-jsonc:autopilot.pauseAfterExpansion': 'For vague ideas: you can correct a misunderstanding before planning. With nobody to answer, the run ends; a new run can use the saved files. With --workflow the pause is skipped; the run says so at start and in the report.',
+    'omc-jsonc:autopilot.pauseAfterPlanning': 'For those who read the plan before files change. With nobody to answer, the run ends; a new run can use the saved files. An instruction, not a lock. With --workflow it is skipped; the run says so at start and in the report.',
   },
 };

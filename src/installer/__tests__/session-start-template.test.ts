@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, mkdtempSync, mkdirSync, lstatSync, readFileSync, readdirSync, rmSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1105,6 +1105,48 @@ describe('session-start template retired-state handling', () => {
     expect(existsSync(externalDirectoryState)).toBe(true);
     expect(existsSync(fileLink)).toBe(true);
     expect(existsSync(externalFileState)).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('does not write the session start record through linked files', () => {
+    const sessionId = 'session-start-file-link';
+    const sessionDir = join(fakeProject, '.omc', 'state', 'sessions', sessionId);
+    mkdirSync(sessionDir, { recursive: true });
+    const externalMarker = join(tempDir, 'external-marker.json');
+    const externalLastStart = join(tempDir, 'external-last-start.json');
+    writeFileSync(externalMarker, 'preserve marker target');
+    writeFileSync(externalLastStart, 'preserve last-start target');
+    const markerLink = join(sessionDir, 'session-started.json');
+    const lastStartLink = join(sessionDir, 'last-start.json');
+    symlinkSync(externalMarker, markerLink, 'file');
+    symlinkSync(externalLastStart, lastStartLink, 'file');
+
+    runSessionStart({
+      hook_event_name: 'SessionStart',
+      session_id: sessionId,
+      cwd: fakeProject,
+    }, { CLAUDE_PLUGIN_ROOT: '', OMC_STATE_DIR: '' });
+
+    expect(readFileSync(externalMarker, 'utf-8')).toBe('preserve marker target');
+    expect(readFileSync(externalLastStart, 'utf-8')).toBe('preserve last-start target');
+    expect(lstatSync(markerLink).isSymbolicLink()).toBe(true);
+    expect(lstatSync(lastStartLink).isSymbolicLink()).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('does not write the session start record into a linked session directory', () => {
+    const sessionsDir = join(fakeProject, '.omc', 'state', 'sessions');
+    mkdirSync(sessionsDir, { recursive: true });
+    const externalSessionDir = join(tempDir, 'external-session-dir');
+    mkdirSync(externalSessionDir, { recursive: true });
+    symlinkSync(externalSessionDir, join(sessionsDir, 'session-start-dir-link'), 'dir');
+
+    runSessionStart({
+      hook_event_name: 'SessionStart',
+      session_id: 'session-start-dir-link',
+      cwd: fakeProject,
+    }, { CLAUDE_PLUGIN_ROOT: '', OMC_STATE_DIR: '' });
+
+    expect(existsSync(join(externalSessionDir, 'session-started.json'))).toBe(false);
+    expect(existsSync(join(externalSessionDir, 'last-start.json'))).toBe(false);
   });
 
   it('keeps template session-start under budget when only a tiny omission remainder remains', () => {

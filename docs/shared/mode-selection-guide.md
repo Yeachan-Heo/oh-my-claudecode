@@ -102,13 +102,15 @@ These wrap other modes:
 
 ## Cost Control
 
-To limit token spending during execution, set the `OMC_RUN_BUDGET_TOKENS` environment variable:
+To limit token spending during execution, set two environment variables before you start Claude Code:
 
 ```bash
-OMC_RUN_BUDGET_TOKENS=50000 ralph fix all errors
+OMC_RUN_BUDGET_TOKENS=5000000 OMC_BUDGET_ENFORCE=hard claude
 ```
 
-At 90% of budget, Ralph will finish the current story. At 100%, it stops with a resumable budget report.
+Then start the run in the session, for example with `/oh-my-claudecode:ralph fix all errors`. Tokens read from the cache count too, so the total grows fast.
+
+At 90% of the budget Claude is told to finish the current unit. At 100% a hook refuses nearly every tool call, and the run ends with a budget report. `OMC_RUN_BUDGET_TOKENS` alone refuses no tool call: the ralph and autopilot skills only ask Claude to compare its spending with the budget. A limit set with `omc budget usd <amount>` is enforced without `OMC_BUDGET_ENFORCE`. The budget hooks need the plugin.
 
 ## Invalid Combinations
 

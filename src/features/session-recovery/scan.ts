@@ -80,6 +80,11 @@ export interface SessionScan {
 export interface ScanOptions {
   globalRoot?: string;
   bootTime?: number;
+  /**
+   * Only these sessions are judged. Any other session is not read at all: neither its record, its host process nor its transcript.
+   * Unset: every session with an open start or turn is judged.
+   */
+  sessionIds?: readonly string[];
   /** Process lookup for the host check; defaults to `ps` (Get-CimInstance on Windows). Tests inject it. */
   processInfo?: ProcessLookup;
 }
@@ -226,12 +231,17 @@ function sessionDirNames(reader: ScanReader, omcRoot: string): string[] {
 
 /**
  * The sessions of one state root that may be interrupted: an active mode with an open start edge, or a started turn that no Stop
- * ended. A session whose last turn ended and that has no active mode has neither, so it is never listed.
+ * ended. A session whose last turn ended and that has no active mode has neither, so it is never listed. `only`, when set, limits
+ * the answer to its sessions; the state of the others is not read.
  */
-function openSessions(reader: ScanReader, omcRoot: string): string[] {
+function openSessions(reader: ScanReader, omcRoot: string, only: ReadonlySet<string> | undefined): string[] {
+  const wanted = (sessionId: string): boolean => only === undefined || only.has(sessionId);
   const sessions = new Set<string>();
-  for (const open of openStarts(reader, omcRoot)) if (modeStillActive(reader, omcRoot, open)) sessions.add(open.sessionId);
+  for (const open of openStarts(reader, omcRoot)) {
+    if (wanted(open.sessionId) && modeStillActive(reader, omcRoot, open)) sessions.add(open.sessionId);
+  }
   for (const sessionId of sessionDirNames(reader, omcRoot)) {
+    if (!wanted(sessionId)) continue;
     const turn = reader.field(turnStatePath(omcRoot, sessionId), 'state', (value) => value === 'started' || value === 'ended', 'started or ended');
     if (turn === 'started') sessions.add(sessionId);
   }
@@ -242,6 +252,7 @@ function openSessions(reader: ScanReader, omcRoot: string): string[] {
 function judgeSessions(reader: ScanReader, options: ScanOptions): JudgedSession[] {
   const globalRoot = options.globalRoot ?? globalStateRoot();
   const lookup = options.processInfo ?? processInfo;
+  const only = options.sessionIds === undefined ? undefined : new Set(options.sessionIds);
 
   // A session whose host is gone is judged once. A session whose host cannot be read stays open: a later state root may still
   // show its host gone. A state root the index lists again is read once.
@@ -251,7 +262,7 @@ function judgeSessions(reader: ScanReader, options: ScanOptions): JudgedSession[
   for (const { projectRoot, omcRoot } of reader.rows(recoverIndexPath(globalRoot), indexRowProblem)) {
     if (typeof projectRoot !== 'string' || typeof omcRoot !== 'string' || readRoots.has(omcRoot)) continue;
     readRoots.add(omcRoot);
-    for (const sessionId of openSessions(reader, omcRoot)) {
+    for (const sessionId of openSessions(reader, omcRoot, only)) {
       if (gone.has(sessionId)) continue;
       const record = reader.record(recoverRecordPath(omcRoot, sessionId));
       if (!record) continue;
