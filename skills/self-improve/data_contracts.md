@@ -229,7 +229,7 @@ Custom families from harness.md are also valid.
 **Status definitions:**
 - `merged` — a candidate was merged and re-benchmark confirmed improvement
 - `no_improvement` — candidates existed and were tested, but all failed re-benchmark (no merge occurred)
-- `no_winner` — all executors failed or produced non-success status (no candidates to evaluate)
+- `no_winner` — no candidate to evaluate: every executor failed, produced a non-success status or left its branch without a commit
 - `all_rejected` — all plans were rejected by the critic (execution was skipped)
 
 `reason` is required (string) when status is not `merged`, null when `merged`.
