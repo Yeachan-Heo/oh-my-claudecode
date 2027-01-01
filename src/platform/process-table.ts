@@ -14,6 +14,11 @@ export interface ProcessRow {
   rssKb: number;
   /** Total CPU time of the process in seconds, or null when it cannot be read. */
   cpuSeconds: number | null;
+  /**
+   * CPU time of the children the process has already waited for, in seconds. A child that started and ended inside a sampling
+   * window is seen only here, once its parent reaps it. Null where the host reports no such time; see cpuTimesOf.
+   */
+  childCpuSeconds: number | null;
   ageSeconds: number;
   /** Command name as ps prints it; may contain spaces. */
   command: string;
@@ -83,7 +88,7 @@ function parsePsTable(stdout: string, platform: NodeJS.Platform, procRoot: strin
       pid,
       ppid: Number(match[2]),
       rssKb: Number(match[3]),
-      cpuSeconds: cpuSecondsOf(platform, procRoot, pid, match[4]),
+      ...cpuTimesOf(platform, procRoot, pid, match[4]),
       ageSeconds,
       command: match[6] ?? '',
     });
@@ -91,13 +96,23 @@ function parsePsTable(stdout: string, platform: NodeJS.Platform, procRoot: strin
   return table.size > 0 ? table : null;
 }
 
-/** Linux reads the exact ticks from /proc; other hosts use the ps time field. Null when either cannot be read. */
-function cpuSecondsOf(platform: NodeJS.Platform, procRoot: string, pid: number, time: string): number | null {
+/**
+ * CPU seconds of the process and of the children it has already waited for. Linux reads the exact ticks from /proc. Other hosts
+ * use the ps time field for the process only: ps on macOS has no field for reaped children, and Windows has no ps table at all,
+ * so childCpuSeconds is null there and callers count reaped children as 0. Each value is null when it cannot be read.
+ */
+function cpuTimesOf(
+  platform: NodeJS.Platform,
+  procRoot: string,
+  pid: number,
+  time: string,
+): { cpuSeconds: number | null; childCpuSeconds: number | null } {
   if (platform === 'linux') {
     const stat = readStat(procRoot, pid);
-    return stat === null ? null : stat.ticks / USER_HZ;
+    if (stat === null) return { cpuSeconds: null, childCpuSeconds: null };
+    return { cpuSeconds: stat.ticks / USER_HZ, childCpuSeconds: stat.childTicks / USER_HZ };
   }
-  return parsePsDuration(time);
+  return { cpuSeconds: parsePsDuration(time), childCpuSeconds: null };
 }
 
 /**

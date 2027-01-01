@@ -3,7 +3,7 @@ import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
+import { getOmcRoot, resolveSessionStatePaths } from '../../../lib/worktree-paths.js';
 import { hostBootNow } from '../../../team/host-boot.js';
 import { rebindTeamLeaderSession } from '../../../team/monitor.js';
 import type { LeaderReading } from '../../../team/team-leader.js';
@@ -64,6 +64,21 @@ vi.mock('../../../team/monitor.js', async () => {
       if (handoverMocks.failRebind) throw new Error('rebind failed');
       handoverMocks.beforeRebind?.();
       return actual.rebindTeamLeaderSession(...args);
+    },
+  };
+});
+
+const manifestMocks = vi.hoisted(() => ({
+  beforeManifestRead: null as null | (() => void),
+}));
+
+vi.mock('../../../team/team-ops.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/team-ops.js')>();
+  return {
+    ...actual,
+    teamReadManifest: async (...args: Parameters<typeof actual.teamReadManifest>) => {
+      manifestMocks.beforeManifestRead?.();
+      return actual.teamReadManifest(...args);
     },
   };
 });
@@ -170,7 +185,7 @@ function writeTeam(leaderSessionId: string, leaderProcess?: TeamLeaderProcess, t
 }
 
 beforeEach(() => {
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-transition-'));
+  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-transition-')));
   execFileSync('git', ['init', '-q'], { cwd: dir });
   previousOwnerPid = process.env.OMC_SESSION_OWNER_PID;
   process.env.OMC_SESSION_OWNER_PID = String(process.pid);
@@ -354,6 +369,16 @@ describe('team leader handover on /clear and /resume', () => {
     expect(fs.existsSync(markerPath())).toBe(false);
   });
 
+  it('a /resume does not join the resumed session to the former leaders of a team that a takeover replaced', async () => {
+    writeTeam(SUCCESSOR_SESSION, PREVIOUS_PROCESS);
+    patchConfig({ former_leaders: [{ session_id: OLD_SESSION, replaced_at: new Date().toISOString() }] });
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'resume');
+
+    await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'resume')).resolves.toEqual([]);
+    expect(readConfig().former_leaders?.map((entry) => entry.session_id)).toEqual([OLD_SESSION]);
+    expect(fs.existsSync(markerPath())).toBe(false);
+  });
+
   it('a failed hand-over keeps the marker for the next SessionStart of the host', async () => {
     writeTeam(OLD_SESSION);
     recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
@@ -401,7 +426,7 @@ describe('team leader handover on /clear and /resume', () => {
   it('outside git the marker and the team live under the home state anchor, and nothing lands in the directory or the process directory', async () => {
     // beforeEach makes dir a repository; remove its .git so dir is a plain directory.
     fs.rmSync(path.join(dir, '.git'), { recursive: true, force: true });
-    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-home-'));
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-home-')));
     const processMarkerDir = path.join(process.cwd(), '.omc', 'state', 'team-leader-transition');
     const processMarkerDirExisted = fs.existsSync(processMarkerDir);
     const previousHome = process.env.HOME;
@@ -494,11 +519,66 @@ describe('team leader handover on /clear and /resume', () => {
     expect(runtimeMocks.shutdownTeamV2).not.toHaveBeenCalled();
     expect(readConfig().leader_session_id).toBe(OLD_SESSION);
   });
+
+  it('a session resumed in the window of the team manifest read keeps the team: shutdown is not called', async () => {
+    const home = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'omc-team-leader-home-')));
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('OMC_HOME', path.join(home, 'omc-home'));
+    writeTeam(OLD_SESSION);
+    expect(prepareCoreManifest(dir, OLD_SESSION, {})).not.toBeNull();
+    const lastStart = path.join(getOmcRoot(dir), 'state', 'sessions', OLD_SESSION, 'last-start.json');
+    const resumeInManifestRead = vi.fn(() => {
+      fs.mkdirSync(path.dirname(lastStart), { recursive: true });
+      fs.writeFileSync(lastStart, JSON.stringify({ session_id: OLD_SESSION, started_at: new Date(Date.now() + 1_000).toISOString() }));
+    });
+    manifestMocks.beforeManifestRead = resumeInManifestRead;
+    try {
+      await expect(cleanupSessionOwnedTeams(dir, OLD_SESSION)).resolves.toEqual({ attempted: [TEAM], cleaned: [], failed: [] });
+    } finally {
+      manifestMocks.beforeManifestRead = null;
+      vi.unstubAllEnvs();
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+    expect(resumeInManifestRead).toHaveBeenCalledTimes(1);
+    expect(runtimeMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readConfig().leader_session_id).toBe(OLD_SESSION);
+  });
 });
 
 describe('team leader process on /clear and /resume', () => {
   afterEach(() => {
     leaderMocks.reading = null;
+  });
+
+  it.skipIf(currentStrictProcessStartIdentity(process.ppid) === null)('a hand-over held by a live leader of another pid names the team and omc team takeover on stderr', async () => {
+    const otherLeader = liveRecord(process.ppid);
+    writeTeam(OLD_SESSION, otherLeader);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    leaderMocks.reading = () => ({ pid: process.pid, process: liveRecord(process.pid) });
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+      expect(stderr).toHaveBeenCalledWith(expect.stringContaining(`omc team takeover ${TEAM}`));
+    } finally {
+      stderr.mockRestore();
+    }
+    expect(readConfig()).toMatchObject({ leader_session_id: OLD_SESSION, leader_process: otherLeader, state_revision: 1 });
+  });
+
+  it('a hand-over that finds another leader by then says nothing about the team', async () => {
+    writeTeam(OLD_SESSION);
+    recordTeamLeaderTransition(dir, OLD_SESSION, 'clear');
+    handoverMocks.beforeRebind = () => patchConfig({ leader_session_id: SUCCESSOR_SESSION });
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      await expect(rebindSessionOwnedTeamsOnTransition(dir, NEW_SESSION, 'clear')).resolves.toEqual([]);
+      expect(stderr).not.toHaveBeenCalled();
+    } finally {
+      handoverMocks.beforeRebind = null;
+      stderr.mockRestore();
+    }
+    expect(readConfig().leader_session_id).toBe(SUCCESSOR_SESSION);
   });
 
   it('clear records the successor leader process in the same revision as its session id', async () => {

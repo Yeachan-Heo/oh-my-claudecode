@@ -148,7 +148,7 @@ describe('parsePaneRules', () => {
   });
 
   it('accepts the bundled file as complete, and every pattern in it', () => {
-    expect(parsePaneRules(JSON.stringify(bundledPaneRules), { complete: true }).ok).toBe(true);
+    expect(parsePaneRules(JSON.stringify(bundledPaneRules), { complete: true })).toMatchObject({ ok: true, skipped: [] });
   });
 
   it('reports text that is not JSON', () => {
@@ -188,11 +188,24 @@ describe('parsePaneRules', () => {
     );
   });
 
-  it('names a provider that is not built in', () => {
+  it('names a provider that is not built in, in a user file', () => {
     const providers = { mystery: {} };
-    expect(refusal(JSON.stringify({ ...VALID, providers }))).toBe(
+    expect(refusal(JSON.stringify({ ...VALID, providers }), false)).toBe(
       'invalid pane rules at providers.mystery: not a built-in provider',
     );
+  });
+
+  it('skips a provider that is not built in, in a complete file, and keeps the rest of it', () => {
+    const providers = {
+      mystery: { busyLines: [{ source: 'ready', flags: '' }] },
+      cursor: { busyLines: [{ source: 'ctrl\\+c', flags: 'i' }] },
+    };
+    const result = parsePaneRules(JSON.stringify({ ...VALID, providers }), { complete: true });
+    expect(result).toMatchObject({
+      ok: true,
+      skipped: ['mystery'],
+      rules: { version: 1, providers: { cursor: { busyLines: [{ source: 'ctrl\\+c', flags: 'i' }] } } },
+    });
   });
 
   it('names a pattern that is not a regular expression', () => {

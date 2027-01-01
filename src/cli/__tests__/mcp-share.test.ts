@@ -191,6 +191,20 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
     expect(existsSync(sharedPath())).toBe(false);
   });
 
+  it.each([
+    ['plain', '${CLAUDE_PROJECT_DIR}'],
+    ['with a default', '${CLAUDE_PROJECT_DIR:-.}'],
+  ])('refuses a server whose argument uses the project directory variable (%s) and changes no file', async (_form, value) => {
+    writeJson(claudePath(), { mcpServers: { linear: { ...LINEAR, args: ['-y', 'linear-mcp', value] } } });
+    const before = readFileSync(claudePath(), 'utf8');
+
+    expect(await share('linear')).toBe(1);
+
+    expect(errors.join('\n')).toContain('which resolves only in its own project');
+    expect(readFileSync(claudePath(), 'utf8')).toBe(before);
+    expect(existsSync(sharedPath())).toBe(false);
+  });
+
   it('refuses a second share of the same server', async () => {
     writeJson(claudePath(), { mcpServers: { linear: LINEAR } });
     expect(await share('linear')).toBe(0);
@@ -294,6 +308,30 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
 
     expect(errors.join('\n')).toContain('The entry was changed outside omc; it was left as it is.');
     expect(claudeServers().linear).toEqual({ command: 'other' });
+    expect((readJson(sharedPath()).servers as Record<string, Record<string, unknown>>).linear).toBeDefined();
+  });
+
+  it('share reads shared-mcp.json again after the question, so a server shared meanwhile stays shared', async () => {
+    writeJson(claudePath(), { mcpServers: { linear: LINEAR, github: { command: 'npx', args: ['-y', 'github-mcp'], timeout: 30 } } });
+    const confirm = async (): Promise<boolean> => {
+      expect(await runMcpShare('github', { yes: true })).toBe(0);
+      return true;
+    };
+
+    expect(await runMcpShare('linear', {}, { confirm })).toBe(0);
+
+    expect(Object.keys(readJson(sharedPath()).servers as Record<string, unknown>).sort()).toEqual(['github', 'linear']);
+  });
+
+  it('unshare leaves a bridge entry edited outside omc, even when the edit changed no launch field', async () => {
+    writeJson(claudePath(), { mcpServers: { linear: LINEAR } });
+    expect(await share('linear')).toBe(0);
+    writeJson(claudePath(), { mcpServers: { linear: { ...LINEAR_BRIDGE, timeout: 300 } } });
+
+    expect(await runMcpUnshare('linear')).toBe(1);
+
+    expect(errors.join('\n')).toContain('The entry was changed outside omc; it was left as it is.');
+    expect(claudeServers().linear).toEqual({ ...LINEAR_BRIDGE, timeout: 300 });
     expect((readJson(sharedPath()).servers as Record<string, Record<string, unknown>>).linear).toBeDefined();
   });
 

@@ -17,12 +17,16 @@ export async function ruleNotice(text: string, log: (line: string) => void = con
   try {
     const config = getNotificationConfig();
     if (!config || getEnabledPlatforms(config, 'script-message').length === 0) return;
-    await dispatchNotifications(config, 'script-message', {
+    const result = await dispatchNotifications(config, 'script-message', {
       event: 'script-message',
       sessionId: RULE_SESSION_ID,
       message: redactTokens(text),
       timestamp: new Date().toISOString(),
     });
+    if (!result.anySuccess) {
+      const detail = result.results.map((r) => `${r.platform}: ${r.error ?? 'not sent'}`).join('; ');
+      log(`[event-rules] notice not sent by any platform: ${redactTokens(detail || 'no platform was tried')}`);
+    }
   } catch (error) {
     log(`[event-rules] notice not sent: ${error instanceof Error ? error.message : String(error)}`);
   }

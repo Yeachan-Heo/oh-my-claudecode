@@ -1,4 +1,4 @@
-import { hostProcess, machineIdNow, pidNamespaceNow, processInfo, windowsProcessInfo } from '../../scripts/lib/session-recover.mjs';
+import { hostProcess, machineIdNow, pidNamespaceNow, processInfo, windowsChainLookup } from '../../scripts/lib/session-recover.mjs';
 import { resolveHostPid } from '../../scripts/lib/session-owner.mjs';
 import { hostBootNow, isTeamFromEarlierBoot, readBootId } from './host-boot.js';
 import {
@@ -6,6 +6,7 @@ import {
   currentStrictProcessStartIdentity,
   isValidStrictProcessStartIdentity,
   PROCESS_START_PROBE_TIMEOUT_MS,
+  processStartIdentitiesMayMatch,
 } from './team-owner-epoch.js';
 import type { TeamConfig, TeamLeaderProcess } from './types.js';
 
@@ -21,9 +22,17 @@ function strictStartIdentity(pid: number, timeoutMs?: number): string | null {
   return identity !== null && isValidStrictProcessStartIdentity(identity) ? identity : null;
 }
 
-/** The strict start identity of a process, bounded by the hook probe timeout, or null. Never throws. */
+/**
+ * The strict start identity of a process, bounded by the hook probe timeout, or null. A pid that has ended is checked first, so its
+ * identity is never read; on Windows that read starts PowerShell. Never throws.
+ */
 function readStartIdentity(pid: number): string | null {
   try {
+    try {
+      process.kill(pid, 0);
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return null;
+    }
     return strictStartIdentity(pid, PROCESS_START_PROBE_TIMEOUT_MS);
   } catch {
     return null;
@@ -72,22 +81,25 @@ export function readLeaderReading(): LeaderReading {
 }
 
 /**
- * The leader process of a team started from a command. A valid OMC_SESSION_OWNER_PID names it; otherwise it is the claude host among the
- * ancestors of this process. The parent process is not used: when the command runs in a tool's shell, that shell would be recorded as the
- * leader. `timeoutMs` bounds the Windows probes, so a caller with a time budget (the SessionStart hook) passes it. Undefined when there is
- * no host, the chain cannot be read, or the host's start identity cannot be read. Never throws.
+ * The leader process of a team started from a command: the claude host among the ancestors of this process. The parent process is not
+ * used: when the command runs in a tool's shell, that shell would be recorded as the leader. A valid OMC_SESSION_OWNER_PID is inherited
+ * and may name another session's claude, so it is used only when no host is found among the ancestors or the chain cannot be read.
+ * `timeoutMs` bounds the Windows probes, so a caller with a time budget (the SessionStart hook) passes it. Undefined when there is no
+ * leader to name, or the process it names has no readable start identity. Never throws.
  */
 export function currentLeaderProcess(timeoutMs?: number): TeamLeaderProcess | undefined {
   try {
-    // Same rule as resolveHostPid in session-owner.mjs.
+    let host: { pid: number } | null = null;
+    try {
+      // On Windows the chain is read in one PowerShell call, bounded by timeoutMs; one call per link would each start PowerShell.
+      const lookup = process.platform === 'win32' ? windowsChainLookup(process.ppid, timeoutMs) : processInfo;
+      host = hostProcess(process.ppid, lookup);
+    } catch {
+      // An unreadable chain names no host; the inherited pid below is then the only candidate.
+    }
+    if (host) return leaderProcessOf(host.pid, timeoutMs);
     const configured = Number(process.env.OMC_SESSION_OWNER_PID);
-    if (Number.isSafeInteger(configured) && configured > 1) return leaderProcessOf(configured, timeoutMs);
-    // The search reads the process chain; on Windows each link is one PowerShell call, so each one is bounded as well.
-    const lookup = timeoutMs !== undefined && process.platform === 'win32'
-      ? (pid: number) => windowsProcessInfo(pid, timeoutMs)
-      : processInfo;
-    const host = hostProcess(process.ppid, lookup);
-    return host ? leaderProcessOf(host.pid, timeoutMs) : undefined;
+    return Number.isSafeInteger(configured) && configured > 1 ? leaderProcessOf(configured, timeoutMs) : undefined;
   } catch {
     return undefined;
   }
@@ -125,6 +137,11 @@ function leaderProcessEnded(leader: TeamLeaderProcess): boolean {
   return observed !== null && isValidStrictProcessStartIdentity(observed) && observed !== leader.start_identity;
 }
 
+/** Whether an observed start identity may be the recorded one (a second-resolution Darwin token matches its second). */
+function sameStart(recorded: string, observed: string | null): boolean {
+  return observed !== null && processStartIdentitiesMayMatch(recorded, observed);
+}
+
 const DEFAULT_READERS: TeamLeaderReaders = {
   hostBoot: hostBootNow,
   bootId: readBootId,
@@ -144,8 +161,9 @@ const DEFAULT_READERS: TeamLeaderReaders = {
  * A leader record that names another machine is unknown, whatever its pid says. A record of this boot whose strict start identity matches
  * is alive, even when the team itself was started on an earlier boot: the identity names one incarnation, boot included. A team from an
  * earlier boot is otherwise dead, unless its leader record belongs to this boot. A record without a boot id belongs to this boot when its
- * start identity matches; when that identity cannot be read, the result is unknown unless the process is proven ended. Anything that
- * cannot be compared is unknown, never dead.
+ * start identity matches; when that identity cannot be read, the result is unknown unless the process is proven ended. A boot id of the
+ * record that cannot be compared with this boot's is unknown too, and so is a record with neither a machine id nor a boot id (a Mac record
+ * has no machine id): its end cannot be placed on this machine. Anything that cannot be compared is unknown, never dead.
  */
 export function describeTeamLeader(
   config: Pick<TeamConfig, 'host_boot' | 'leader_process'>,
@@ -165,16 +183,18 @@ export function describeTeamLeader(
   const namespace = readers.pidNamespace();
   const sameNamespace = (record: TeamLeaderProcess): boolean =>
     record.pid_namespace === null || namespace === null || record.pid_namespace === namespace;
+  const bootId = readers.bootId();
 
-  if (leader && (leader.boot_id === null || leader.boot_id === readers.bootId()) && sameNamespace(leader)
-    && startNow(leader.pid) === leader.start_identity) {
+  if (leader && (leader.boot_id === null || leader.boot_id === bootId) && sameNamespace(leader)
+    && sameStart(leader.start_identity, startNow(leader.pid))) {
     return { state: 'alive', reason: 'same_process' };
   }
 
   if (isTeamFromEarlierBoot(config, now)) {
     if (!leader) return { state: 'dead', reason: 'previous_boot' };
     if (leader.boot_id !== null) {
-      if (leader.boot_id !== readers.bootId()) return { state: 'dead', reason: 'previous_boot' };
+      if (bootId === null) return { state: 'unknown', reason: 'unreadable' };
+      if (leader.boot_id !== bootId) return { state: 'dead', reason: 'previous_boot' };
     } else {
       const start = startNow(leader.pid);
       if (start === null) {
@@ -182,19 +202,20 @@ export function describeTeamLeader(
         if (!readers.processEnded(leader)) return { state: 'unknown', reason: 'unreadable' };
         return { state: 'dead', reason: 'previous_boot' };
       }
-      if (start !== leader.start_identity) return { state: 'dead', reason: 'previous_boot' };
+      if (!sameStart(leader.start_identity, start)) return { state: 'dead', reason: 'previous_boot' };
     }
   }
 
   if (!leader) return { state: 'unknown', reason: 'no_record' };
 
-  const bootId = readers.bootId();
   if (leader.boot_id !== null && bootId !== null && leader.boot_id !== bootId) return { state: 'unknown', reason: 'foreign_host' };
   if (!sameNamespace(leader)) return { state: 'unknown', reason: 'foreign_host' };
+  if (leader.boot_id !== null && bootId === null) return { state: 'unknown', reason: 'unreadable' };
+  if (typeof leader.machine_id !== 'string' && leader.boot_id === null) return { state: 'unknown', reason: 'unreadable' };
 
   if (readers.processEnded(leader)) return { state: 'dead', reason: 'process_ended' };
 
-  if (startNow(leader.pid) === leader.start_identity) return { state: 'alive', reason: 'same_process' };
+  if (sameStart(leader.start_identity, startNow(leader.pid))) return { state: 'alive', reason: 'same_process' };
   return { state: 'unknown', reason: 'unreadable' };
 }
 

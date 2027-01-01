@@ -519,6 +519,7 @@ describe('scaleUp workspace copies', () => {
     const result = await scaleUp('demo-team', 1, 'codex', TASKS, cwd, SCALE_ENV);
 
     expect(result).toMatchObject({ ok: false, error: expect.stringContaining('workspace_copy_failed: frontend: boom') });
+    expect(result).not.toMatchObject({ error: expect.stringContaining('rollback incomplete') });
     expect(gitWorktreeMocks.removeWorkerWorktree).toHaveBeenCalledTimes(1);
     expect(gitWorktreeMocks.removeWorkerWorktree).toHaveBeenCalledWith('demo-team', 'worker-2', resolve(cwd));
     expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();

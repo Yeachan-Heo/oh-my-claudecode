@@ -15,7 +15,6 @@ import {
   closeSync,
   unlinkSync,
   renameSync,
-  linkSync,
   writeSync,
   readFileSync,
   readdirSync,
@@ -331,7 +330,7 @@ function unlinkStaleLock(lockPath: string): void {
 /**
  * Remove a lock file judged stale only while its content is still the judged payload. The judged file is first renamed aside, so
  * the content that is checked is the content that leaves the lock path. A different payload means a live lock took the path after
- * the judgement: it is linked back and the caller treats the lock as held. A file already gone counts as removed.
+ * the judgement: it is written back and the caller treats the lock as held. A file already gone counts as removed.
  */
 function unlinkIfUnchanged(lockPath: string, judgedPayload: string): boolean {
   const quarantinePath = `${lockPath}.reclaim.${process.pid}.${randomUUID()}`;
@@ -354,9 +353,19 @@ function unlinkIfUnchanged(lockPath: string, judgedPayload: string): boolean {
     try { unlinkSync(quarantinePath); } catch { /* left behind; the lock path is free */ }
     return true;
   }
-  // A live lock took the path after the judgement: restore it. If the path was taken again meanwhile, the moved file stays aside.
+  // A live lock took the path after the judgement: write its content back with an exclusive create, which needs no hard link.
+  // If the path was taken again meanwhile, the create fails and the moved file stays aside.
   try {
-    linkSync(quarantinePath, lockPath);
+    const bytes = readFileSync(quarantinePath);
+    const fd = openSync(lockPath, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+    try {
+      writeSync(fd, bytes);
+    } catch (writeErr) {
+      try { closeSync(fd); } catch { /* already closed */ }
+      try { unlinkSync(lockPath); } catch { /* best effort */ }
+      throw writeErr;
+    }
+    try { closeSync(fd); } catch { /* data is already written */ }
   } catch {
     return false;
   }

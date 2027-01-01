@@ -23,7 +23,7 @@
 
 import { createHash } from "crypto";
 import { spawnSync, type SpawnSyncOptionsWithBufferEncoding } from "child_process";
-import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "fs";
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, type Stats, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "fs";
 import { homedir, hostname, tmpdir } from "os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import { getGlobalOmcStateRoot } from "../../utils/paths.js";
@@ -981,9 +981,17 @@ export function createCheckpoint(cwd: string, label: string, options: Checkpoint
   });
 }
 
-/** Ref namespace of turn aliases: `refs/omc/turns/<session>/<turn>` names the checkpoint that holds the turn's first write. */
+/**
+ * Ref namespace of turn aliases: `refs/omc/turns/<worktree>/<session>/<turn>` names the checkpoint that holds the turn's first write
+ * in that worktree. Refs are shared by every worktree of a repository, so the worktree keeps each one's aliases apart.
+ */
 const TURN_PREFIX = "refs/omc/turns/";
-const TURN_REF = /^refs\/omc\/turns\/([A-Za-z0-9_-]{1,128})\/(\d+)$/;
+const TURN_REF = /^refs\/omc\/turns\/([0-9a-f]{32})\/([A-Za-z0-9_-]{1,128})\/(\d+)$/;
+
+/** The worktree segment of turn aliases: a digest of the worktree's real path, since a ref name cannot hold the path. */
+function turnWorktree(repo: Repo): string {
+  return createHash("sha256").update(realPath(repo.cwd)).digest("hex").slice(0, 32);
+}
 
 function refExists(repo: Repo, ref: string): boolean {
   try {
@@ -1251,7 +1259,7 @@ export function recordTurnPoint(
   const point = newest !== undefined && newest.tree === tree && survivesPruning(listed, newest)
     ? newest.sha
     : snapshotCommit(repo, label, { exclude, tree });
-  const alias = `${TURN_PREFIX}${session}/${turn}`;
+  const alias = `${TURN_PREFIX}${turnWorktree(repo)}/${session}/${turn}`;
   if (!refExists(repo, alias)) git(repo, ["update-ref", alias, point]);
   return point.slice(0, 12);
 }
@@ -1288,9 +1296,9 @@ export function listCheckpoints(cwd: string, options: { shadowFallback?: boolean
 const AUTO_TURN_LABEL = /^auto t(\d+) ([A-Za-z0-9_-]{1,128})\//;
 
 /**
- * Id of the first automatic checkpoint of a turn. Turn numbers count within one session, so the turn is looked up in one
- * session: the given one, or the only session that has that turn. When several sessions have it, the call refuses and
- * lists them.
+ * Id of the first automatic checkpoint of a turn in this worktree. A turn that has its point only in another worktree is refused.
+ * Turn numbers count within one session, so the turn is looked up in one session: the given one, or the only session that has
+ * that turn. When several sessions have it, the call refuses and lists them.
  */
 export function checkpointIdForTurn(
   cwd: string,
@@ -1298,14 +1306,15 @@ export function checkpointIdForTurn(
   options: { shadowFallback?: boolean; session?: string } = {},
 ): string {
   const repo = resolveRepo(cwd, options.shadowFallback === true);
+  const worktree = turnWorktree(repo);
   const turnRefs = git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)%09%(creatordate:unix)%09%(creatordate:iso-strict)%09%(subject)", TURN_PREFIX]);
   const found: { session: string; date: number; entry: CheckpointEntry }[] = [];
   for (const line of turnRefs.split("\n")) {
     const [ref, sha, unix, createdAt, subject = ""] = line.split("\t");
     const match = TURN_REF.exec(ref ?? "");
-    if (!match || Number(match[2]) !== turn) continue;
+    if (!match || match[1] !== worktree || Number(match[3]) !== turn) continue;
     found.push({
-      session: match[1],
+      session: match[2],
       date: Number(unix),
       entry: { id: sha.slice(0, 12), createdAt, label: subject.replace(/^omc checkpoint: /, "") },
     });
@@ -1315,10 +1324,10 @@ export function checkpointIdForTurn(
   const firstOfSession = new Map(found.map((item): [string, CheckpointEntry] => [item.session, item.entry]));
   if (options.session !== undefined) {
     const entry = firstOfSession.get(options.session);
-    if (!entry) throw new CheckpointError(`no automatic checkpoint for turn ${turn} in session ${options.session}`);
+    if (!entry) throw new CheckpointError(`no automatic checkpoint for turn ${turn} in session ${options.session} of this worktree`);
     return entry.id;
   }
-  if (firstOfSession.size === 0) throw new CheckpointError(`no automatic checkpoint for turn ${turn}`);
+  if (firstOfSession.size === 0) throw new CheckpointError(`no automatic checkpoint for turn ${turn} in this worktree`);
   if (firstOfSession.size > 1) {
     const list = [...firstOfSession].map(([session, entry]) => `  ${session}  ${entry.id}  ${entry.createdAt}`).join("\n");
     throw new CheckpointError(
@@ -1435,6 +1444,27 @@ export interface CheckpointChange {
 }
 
 /**
+ * Whether an untracked secret that the point holds differs on disk now. A link is compared by its target, a file by its content, each
+ * hashed without `-w`, so the new content never reaches the object store. A file hashed with its path applies the same clean filters as a
+ * snapshot does.
+ */
+function secretChanged(repo: Repo, sha: string, path: string): boolean {
+  const record = nulRecords(gitBytes(repo, ["ls-tree", "-z", sha, "--", path]))[0];
+  if (record === undefined) return true;
+  const [mode, , blob] = record.subarray(0, record.indexOf(0x09)).toString("latin1").split(" ");
+  const abs = join(repo.cwd, path);
+  const stats = lstatSync(abs, { throwIfNoEntry: false });
+  if (stats === undefined) return true;
+  if (stats.isSymbolicLink()) {
+    if (mode !== "120000") return true;
+    const target = readlinkSync(abs, { encoding: "buffer" });
+    return gitBytes(repo, ["hash-object", "--no-filters", "--stdin"], { input: target }).toString("utf8").trim() !== blob;
+  }
+  if (!stats.isFile() || mode === "120000") return true;
+  return gitBytesGroupKilled(repo, ["hash-object", `--path=${path}`, "--", path]).toString("utf8").trim() !== blob;
+}
+
+/**
  * Paths that differ between a checkpoint and the current worktree, untracked non-ignored files included. Untracked secrets are left
  * out, as in an automatic point, so a diff never writes their content into the object store.
  */
@@ -1451,8 +1481,12 @@ export function diffCheckpoint(cwd: string, checkpointId: string, options: { sha
   const changes: CheckpointChange[] = [];
   for (let index = 0; index + 1 < fields.length; index += 2) {
     const path = fields[index + 1];
-    // The tree above leaves an untracked secret out, so the point's copy of one still on disk would read as deleted. It is not.
-    if (fields[index] === "D" && snapshotSecretPath(path) && lstatSync(join(repo.cwd, path), { throwIfNoEntry: false }) !== undefined) continue;
+    // The tree above leaves an untracked secret out, so the point's copy of one still on disk is not a deletion: it is a change when its
+    // content differs from the point's.
+    if (fields[index] === "D" && snapshotSecretPath(path) && lstatSync(join(repo.cwd, path), { throwIfNoEntry: false }) !== undefined) {
+      if (secretChanged(repo, point.sha, path)) changes.push({ status: "M", path });
+      continue;
+    }
     const status = fields[index] === "A" && leftOut.has(path) ? "O" : fields[index];
     changes.push({ status, path });
   }
@@ -1959,16 +1993,17 @@ export interface RollbackResult {
 }
 
 /**
- * Drop the turn aliases whose checkpoint is gone, then collect the objects that only the removed points held. A shadow
- * repository holds nothing but checkpoints, so its garbage is ours to collect. Objects younger than an hour are kept:
- * another process may have written them and not yet pointed a ref at them (the window between `git add` and `update-ref`).
- * A user's repository is left to its own gc: its objects are not ours to prune.
+ * Drop the turn aliases whose checkpoint is gone, then collect the objects that only the removed points held. Every worktree's
+ * aliases are checked: the checkpoints they name are shared by all of them. An alias of an older layout, with no worktree segment,
+ * names no turn this version reads, so it is dropped too. A shadow repository holds nothing but checkpoints, so its garbage is ours
+ * to collect. Objects younger than an hour are kept: another process may have written them and not yet pointed a ref at them (the
+ * window between `git add` and `update-ref`). A user's repository is left to its own gc: its objects are not ours to prune.
  */
 function dropDanglingAliases(repo: Repo): void {
   const live = new Set(listRefs(repo).map((entry) => entry.sha));
   for (const line of git(repo, ["for-each-ref", "--format=%(refname)%09%(objectname)", TURN_PREFIX]).split("\n")) {
     const [ref, sha] = line.split("\t");
-    if (ref && !live.has(sha)) git(repo, ["update-ref", "-d", ref]);
+    if (ref && (!TURN_REF.test(ref) || !live.has(sha))) git(repo, ["update-ref", "-d", ref]);
   }
   if (repo.shadow) collectShadowGarbage(repo);
 }

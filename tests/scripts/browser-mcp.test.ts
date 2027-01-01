@@ -108,6 +108,10 @@ const server = http.createServer((req, res) => {
   if (req.url === '/json/version') {
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:' + port + '/devtools/browser/fake' }));
+  } else if (req.url === '/fake-popup') {
+    // FAKE_CLICK_POPUP: the page of a click opens a popup. Every DevTools client hears of it before this answer.
+    for (const client of wss.clients) client.send(JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'S2', targetInfo: { targetId: 'P1', type: 'page', url: 'https://popup.test/', openerId: 'T1' } } }));
+    res.end();
   } else {
     res.statusCode = 404;
     res.end();
@@ -225,6 +229,11 @@ if (mode) {
           else answer();
         } else if (name === 'navigate_page') {
           reply({ content: [{ type: 'text', text: 'navigated page ' + args.pageId + ' to ' + args.url }] });
+        } else if (name === 'click' && process.env.FAKE_CLICK_POPUP) {
+          // FAKE_CLICK_POPUP: the click opens a popup of its page, which the fake Chrome reports before it answers the request here.
+          const argv = JSON.parse(fs.readFileSync(path.join(process.env.FAKE_ROOT, 'chrome-argv.json'), 'utf8'));
+          const port = argv.find((arg) => arg.startsWith('--remote-debugging-port=')).split('=')[1];
+          fetch('http://127.0.0.1:' + port + '/fake-popup').then(() => reply({ content: [{ type: 'text', text: name + ' ok' }] }));
         } else {
           reply({ content: [{ type: 'text', text: name + ' ok' }] });
         }
@@ -3648,6 +3657,27 @@ process.stdin.on('end', () => { fs.appendFileSync(rawLog, 'STDIN-ENDED\\n'); pro
     expect(await serverArgs({ OMC_BROWSER_SNAPSHOT_DELTA: '1' })).toEqual({ pageId: 1 });
     expect(await serverArgs({})).toEqual({ pageId: 1, full: true });
     expect(await serverArgs({ OMC_BROWSER_SNAPSHOT_DELTA: '0' })).toEqual({ pageId: 1, full: true });
+  }, 60_000);
+
+  it('adds an Effects list to the answer of an action on a page the session opened, and only while OMC_BROWSER_EFFECTS is 1', async () => {
+    // The answer to a click on the page that new_page opened, for a run with the given environment. The click opens a popup of that page.
+    const clickAnswer = async (extra: Record<string, string>) => {
+      const sb = makeSandbox({ chrome: true });
+      const run = startRelayedRun(sb, { FAKE_MCP_MODE: 'relay', FAKE_CHROME_POPUP: '1', FAKE_CLICK_POPUP: '1', ...extra });
+      try {
+        run.send(newPage(1, { url: 'https://example.com/fx' }));
+        await waitFor(() => run.responses().length === 1);
+        run.send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'click', arguments: { pageId: 2, uid: '1_0' } } });
+        await waitFor(() => run.responses().length === 2);
+        run.end();
+        expect(await run.exited, run.stderr()).toBe(0);
+        return run.responses()[1].result.content[0].text;
+      } finally {
+        run.kill();
+      }
+    };
+    expect(await clickAnswer({ OMC_BROWSER_EFFECTS: '1' })).toBe('click ok\nEffects:\n- Opened a new page: https://popup.test/ (list_pages shows its number)');
+    expect(await clickAnswer({})).toBe('click ok');
   }, 60_000);
 
   it('finds the popups of the session pages and of their popups, and no page with another opener', () => {

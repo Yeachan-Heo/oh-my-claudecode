@@ -559,7 +559,7 @@ out="$(
     psm_create_pr_worktree "${case_dir}/local" demo 1 pr "" 1
 )" || rc=$?
 assert_equals "relative filter: the worktree function fails" "1" "$rc"
-assert_contains "relative filter: the result names the filter key and is the refusal" "error|A git filter (filter.rel.smudge) uses a relative path, or a quote or backslash in a command that starts with env or NAME=value, and would run code from the PR; review refused." "$out"
+assert_contains "relative filter: the result names the filter key and is the refusal" "error|A git filter (filter.rel.smudge) uses a relative path, a quote or backslash in a command that starts with env or NAME=value, or a command substitution (\$( or backtick), and would run code from the PR; review refused." "$out"
 assert_equals "relative filter: no worktree is made" "no" "$(exists "${case_dir}/home/.psm/worktrees/demo/pr-1")"
 assert_equals "relative filter: no PR branch is fetched" "no" "$(branch_exists "${case_dir}/local" psm-pr-1-review)"
 assert_equals "relative filter: the filter does not run" "no" "$(exists "${case_dir}/filter-ran")"
@@ -814,6 +814,23 @@ for filter_cmd in "nice git-lfs smudge -- %f" "timeout 5 sh /abs/clean.sh clean"
         psm_relative_filter "${case_dir}/local"
     ) > "${case_dir}/out" 2>&1 || rc=$?
     assert_equals "wrapper plain filter '${filter_cmd}': no relative filter is found" "1" "$rc"
+done
+
+# A command substitution hides the command it runs from the word split, so the filter is refused whatever its words are.
+i=0
+for filter_cmd in 'x=$(sh smudge.sh)' 'cat $(sh smudge.sh)' 'cat `sh smudge.sh`' 'git-lfs smudge -- $(printf %s %f)'; do
+    i=$((i + 1))
+    case_dir="$(new_case "command-substitution-filter-${i}")"
+    make_pr_repo "$case_dir"
+    git -C "${case_dir}/local" config filter.rel.smudge "$filter_cmd"
+    rc=0
+    out="$(
+        export HOME="${case_dir}/home"
+        source "${SCRIPT_DIR}/../lib/worktree.sh"
+        psm_relative_filter "${case_dir}/local"
+    )" || rc=$?
+    assert_equals "command substitution filter '${filter_cmd}': the filter is refused" "0" "$rc"
+    assert_equals "command substitution filter '${filter_cmd}': the refused key is printed" "filter.rel.smudge" "$out"
 done
 
 echo ""

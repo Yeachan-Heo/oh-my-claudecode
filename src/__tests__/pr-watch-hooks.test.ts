@@ -1,9 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { addMessage, peekMessages } from '../features/event-rules/inbox.js';
 import { addWatch, mutateRecord, readRecord } from '../features/pr-watch/store.js';
 
 // The hook scripts import the compiled store from dist/, so this suite needs `npm run build` first.
@@ -15,6 +16,7 @@ const hook = (name: string): string => join(REPO_ROOT, 'scripts', name);
 const PR = { host: 'github.com', owner: 'acme', repo: 'app', number: 12 };
 const PR_URL = 'https://github.com/acme/app/pull/12';
 const ENVELOPE_END = '[end of untrusted data]';
+const RULE_PROMPT = 'Check the failing build now.';
 
 interface Run { code: number | null; stdout: string; stderr: string; ms: number }
 
@@ -44,6 +46,7 @@ describe('pr-watch hooks, through run.cjs', () => {
   let base: string;
   let proj: string;
   let root: string;
+  let inboxDir: string;
   let env: NodeJS.ProcessEnv;
   let wakePayload: string;
 
@@ -52,11 +55,12 @@ describe('pr-watch hooks, through run.cjs', () => {
   });
 
   beforeEach(() => {
-    base = mkdtempSync(join(tmpdir(), 'pr-watch-hooks-'));
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'pr-watch-hooks-')));
     proj = join(base, 'proj');
     wakePayload = JSON.stringify({ session_id: 's1', cwd: proj });
     const home = join(base, 'home');
     root = join(home, 'state', 'pr-watch');
+    inboxDir = join(home, 'state', 'event-watch');
     mkdirSync(proj, { recursive: true });
     // A real workspace anchor: SessionStart takes its no-workspace path (validateCwd in session-start.mjs) for a directory
     // without a .git or .omc-workspace marker, and that path never peeks the watch events.
@@ -65,6 +69,7 @@ describe('pr-watch hooks, through run.cjs', () => {
     env = {
       PATH: process.env.PATH,
       HOME: home,
+      USERPROFILE: home,
       OMC_HOME: home,
       CLAUDE_PLUGIN_ROOT: REPO_ROOT,
       OMC_PR_WATCH: '1',
@@ -218,6 +223,29 @@ describe('pr-watch hooks, through run.cjs', () => {
     expect(shown.stdout).not.toContain('ci_failure');
     expect(record()?.pending).toHaveLength(1);
     expect(record()?.delivered).toHaveLength(0);
+  }, 60_000);
+
+  it('SessionStart keeps a rule message that fits when the PR events do not, and confirms only the rule message', async () => {
+    setPending([{ key: 'ci_failure:big', summary: `PR #12 big ${'z'.repeat(3000)}` }]);
+    addMessage('s1', { id: 'ci-failed-big', rule: 'nudge', prompt: RULE_PROMPT, event: 'PR #12 ci-failed' }, inboxDir);
+    const payload = JSON.stringify({ session_id: 's1', cwd: proj, hook_event_name: 'SessionStart', source: 'startup' });
+    const shown = await run(hook('session-start.mjs'), { ...env, OMC_EVENT_WATCH: '1', OMC_SESSION_START_CONTEXT_BUDGET: '2000' }, payload, 60_000);
+    expect(shown.stdout).toContain(RULE_PROMPT);
+    expect(shown.stdout).not.toContain('PR #12 big');
+    expect(peekMessages('s1', inboxDir)).toEqual([]);
+    expect(record()?.pending).toHaveLength(1);
+    expect(record()?.delivered).toHaveLength(0);
+  }, 60_000);
+
+  it('SessionStart keeps the PR events that fit when the rule message does not, and leaves the rule message queued', async () => {
+    setPending([{ key: 'ci_failure:small', summary: 'PR #12 small' }]);
+    addMessage('s1', { id: 'ci-failed-long', rule: 'nudge', prompt: 'p'.repeat(2500), event: 'PR #12 ci-failed' }, inboxDir);
+    const payload = JSON.stringify({ session_id: 's1', cwd: proj, hook_event_name: 'SessionStart', source: 'startup' });
+    const shown = await run(hook('session-start.mjs'), { ...env, OMC_EVENT_WATCH: '1', OMC_SESSION_START_CONTEXT_BUDGET: '1500' }, payload, 60_000);
+    expect(shown.stdout).toContain('PR #12 small');
+    expect(record()?.pending).toHaveLength(0);
+    expect(record()?.delivered).toHaveLength(1);
+    expect(peekMessages('s1', inboxDir)).toHaveLength(1);
   }, 60_000);
 
   it('the wake hook exits 2 with the event on stderr and marks it delivered', async () => {

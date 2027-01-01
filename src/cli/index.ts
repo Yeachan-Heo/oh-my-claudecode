@@ -1346,7 +1346,7 @@ Examples:
   });
 
 /**
- * Announces the installed code to the background daemons and returns the notes about daemons still on older code.
+ * Announces the installed code to the background daemons and returns the notes about daemons whose code version is unknown.
  * Does nothing and imports nothing unless OMC_DAEMON_HANDOFF=1. Never throws: an update must not fail on it.
  */
 async function announceInstalledDaemonCode(): Promise<string[]> {

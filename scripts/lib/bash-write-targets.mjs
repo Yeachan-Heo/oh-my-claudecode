@@ -661,24 +661,38 @@ function extraCommand(name, args) {
 
 // The shell texts that unwrapCommand collects for flock and runuser (also): the first finding, else null.
 const writeAlso = (texts, depth) => { for (const t of texts) { const f = shellOf(t, depth); if (f) return f; } return null; };
-// The single-dash long options of a shell: each is one word that takes no value and names no letters of a cluster (-login, -norc).
+// The single-dash long options of a shell: each is one word that takes no value and names no letters of a cluster (-login, -norc). A shell reads
+// them only before its first short option; -rcfile and -init-file take the next word as their value.
 const SHELL_LONG_OPTIONS = new Set(['-login', '-noediting', '-noprofile', '-norc', '-posix', '-restricted', '-verbose', '-version']);
+const SHELL_LONG_VALUE_OPTIONS = new Set(['-init-file', '-rcfile']);
+// The shells whose option names can be glued to o or O in a cluster (zsh -onomatch is -o nomatch): the letters after such an o are the name, not flags.
+const GLUED_OPTION_NAME_SHELLS = new Set(['ksh', 'mksh', 'yash', 'zsh']);
 // The text a shell runs with -c: a cluster -xyz or +xyz holds letters, and a c anywhere in it marks that the next operand is the text. Each o or O in
 // a cluster takes the next word as its value, unless that word starts with - or +: -euox pipefail -c, -oc pipefail, zsh -oerrexit -c (the -c after it).
+// In the shells of GLUED_OPTION_NAME_SHELLS, an o or O with more letters after it ends the cluster: zsh -c -onomatch 'text' reads the text after it.
 // -- or the first operand ends the options. Undefined when no text is given.
-export function shellCommandText(args) {
+export function shellCommandText(args, shell) {
+  const glued = GLUED_OPTION_NAME_SHELLS.has(shell);
   let command = false;
+  let shortSeen = false;
   let i = 0;
   while (i < args.length) {
     const a = args[i];
     if (a === '--') { i++; break; }
     if (a === '--rcfile' || a === '--init-file') { i += 2; continue; }
-    if (a.startsWith('--') || SHELL_LONG_OPTIONS.has(a)) { i++; continue; }
+    if (a.startsWith('--')) { i++; continue; }
+    if (!shortSeen && SHELL_LONG_VALUE_OPTIONS.has(a)) { i += 2; continue; }
+    if (!shortSeen && SHELL_LONG_OPTIONS.has(a)) { i++; continue; }
     if (!/^[-+][A-Za-z]+$/.test(a)) break;
+    shortSeen = true;
     let step = 1;
-    for (const letter of a.slice(1)) {
+    for (let k = 1; k < a.length; k++) {
+      const letter = a[k];
       if (letter === 'c') command = true;
-      if ((letter === 'o' || letter === 'O') && i + step < args.length && !/^[-+]/.test(args[i + step])) step++;
+      if (letter === 'o' || letter === 'O') {
+        if (glued && k + 1 < a.length) break;
+        if (i + step < args.length && !/^[-+]/.test(args[i + step])) step++;
+      }
     }
     i += step;
   }
@@ -875,7 +889,7 @@ function writeCommand(name, args, fed, depth) {
   }
   for (const text of fed) { const found = shellOf(text, depth); if (found && WRITE_SHELLS.has(name)) return found; if (found && name === 'ssh') return found; }
   if (WRITE_SHELLS.has(name)) {
-    const text = shellCommandText(args);
+    const text = shellCommandText(args, name);
     return text !== undefined ? shellOf(text, depth) : null;
   }
   return null;

@@ -1,11 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
+import { teamCommand } from '../../cli/commands/team.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
+import { currentProcessStartIdentity } from '../team-owner-epoch.js';
 import { beginWakeReport, failWakeReport, readWakeReport, wakeReportPath, type WakeReport } from '../team-wake.js';
-import type { TeamConfig, WorkerInfo, WorkerParked } from '../types.js';
+import type { TeamConfig, TeamSleepState, WorkerInfo, WorkerParked } from '../types.js';
 
 const teamName = 'report-team';
 const INSTANCE = '44444444-4444-4444-8444-444444444444';
@@ -79,6 +81,7 @@ function writeStaleReport(): void {
     error: 'old failure',
     leader: 'ready',
     attach: 'Attach with: tmux attach -t old',
+    owner: { pid: 999_999, process_started_at: 'linux:1' },
     workers: [
       {
         name: 'worker-1',
@@ -167,6 +170,30 @@ describe('beginWakeReport', () => {
     expect(report.workers.map((row) => row.name)).toEqual(['worker-1', 'worker-2']);
   });
 
+  it('lists a helper still on its pane after a restart, with no parked record, as not attempted', async () => {
+    mkdirSync(dirname(configPath()), { recursive: true });
+    writeFileSync(configPath(), JSON.stringify(config([
+      worker('worker-1', 1, { parked: parked() }),
+      worker('worker-2', 2, { pane_id: '%7' }),
+      worker('worker-3', 3),
+    ])));
+
+    await beginWakeReport(teamName, cwd, 'restart');
+
+    expect(readReport().workers.map((row) => [row.name, row.outcome])).toEqual([
+      ['worker-1', 'not_attempted'],
+      ['worker-2', 'not_attempted'],
+    ]);
+  });
+
+  it('names this process as the owner of the wake it begins', async () => {
+    writeTeam();
+
+    await beginWakeReport(teamName, cwd, 'restart');
+
+    expect(readReport().owner).toEqual({ pid: process.pid, process_started_at: currentProcessStartIdentity() });
+  });
+
   it('refuses a team that is not active and writes no report', async () => {
     writeTeam();
 
@@ -195,5 +222,58 @@ describe('failWakeReport', () => {
     writeTeam();
 
     expect(() => failWakeReport(teamName, cwd, 'leader_not_resumed')).toThrow('wake_report_missing');
+  });
+});
+
+describe('omc team wake --report while a wake has not claimed the sleep', () => {
+  let logs: string[] = [];
+  let previousExitCode: number | undefined;
+
+  beforeEach(() => {
+    logs = [];
+    previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    process.exitCode = previousExitCode;
+  });
+
+  it('waits for a wake whose owner lives, and does not say it stopped', async () => {
+    writeTeam();
+    await beginWakeReport(teamName, cwd, 'restart');
+
+    await teamCommand(['wake', teamName, '--report', '--wait', '1']);
+
+    expect(logs.some((line) => line.includes('stopped before it finished'))).toBe(false);
+    expect(logs.at(-1)).toContain('Still waking');
+    expect(process.exitCode).toBe(4);
+  });
+
+  it('says the wake stopped when the process that began it is gone', async () => {
+    writeTeam();
+    const owner: TeamSleepState['owner'] = { pid: 999_999, process_started_at: 'linux:1' };
+    const unfinished: WakeReport = {
+      schema_version: 1,
+      team: teamName,
+      reason: 'restart',
+      started_at: NOW,
+      finished_at: null,
+      error: null,
+      leader: null,
+      attach: null,
+      owner,
+      workers: [],
+    };
+    mkdirSync(teamStateRoot(cwd, teamName), { recursive: true });
+    writeFileSync(wakeReportPath(cwd, teamName), JSON.stringify(unfinished));
+
+    await teamCommand(['wake', teamName, '--report', '--wait', '1']);
+
+    expect(logs.at(-1)).toBe(`The wake stopped before it finished. Run omc team wake ${teamName} to continue.`);
+    expect(process.exitCode).toBe(4);
   });
 });

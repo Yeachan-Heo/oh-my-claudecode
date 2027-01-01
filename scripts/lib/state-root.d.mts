@@ -23,6 +23,9 @@ export function projectIdentifierOf(directory: string, env?: Record<string, stri
 /** The project root that holds the .omc of a directory (workspace root, or git top), or null outside both. */
 export function projectRootOf(directory: string): string | null;
 
+/** The .omc root a hook writes to for a project directory: the resolved state root in git or a workspace, else <directory>/.omc, or with OMC_STATE_DIR a folder for this project under it. */
+export function projectOmcRoot(directory: string): Promise<string>;
+
 /** Whether a workspace root is a safe place for the state: not home, a filesystem root, a temp or system directory, nor under a sensitive name. */
 export function isSafeWorkspaceRoot(workspaceRoot: string): boolean;
 

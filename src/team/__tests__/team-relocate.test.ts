@@ -1,12 +1,21 @@
+import { spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { tmuxExec } from '../../cli/tmux-utils.js';
 import { hostBootNow } from '../host-boot.js';
+import { resolveRuntimeCliPath } from '../runtime-owner-client.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { parkTeamAfterRestart, relocateTeam, relocationCause } from '../team-relocate.js';
+import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import type { TeamConfig, TmuxServerIdentity, WorkerInfo, WorkerParked } from '../types.js';
+
+/** A real tmux server is needed by the one test that creates a window with the real session code. */
+const REAL_TMUX = process.platform !== 'win32'
+  && spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0
+  && currentStrictProcessStartIdentity() !== null;
 
 const mocks = vi.hoisted(() => {
   const state = {
@@ -15,7 +24,10 @@ const mocks = vi.hoisted(() => {
     liveness: new Map<string, string>(),
     pending: new Map<string, unknown>(),
     endResult: new Map<string, boolean>(),
+    unreadable: new Set<string>(),
     retire: true,
+    /** Refuses the config write that rebinds the tmux server, as a lost write would. */
+    refuseRebind: false,
   };
   return {
     state,
@@ -29,7 +41,7 @@ const mocks = vi.hoisted(() => {
     loadPendingWorkerLaunchAttempt: vi.fn(async (input: { workerName: string }) =>
       state.pending.get(input.workerName) ?? 'absent'),
     loadWorkerLaunchAttempt: vi.fn(async (input: { attemptId: string; paneId: string }) =>
-      ({ attempt_id: input.attemptId, pane_id: input.paneId })),
+      (state.unreadable.has(input.attemptId) ? null : { attempt_id: input.attemptId, pane_id: input.paneId })),
     endWorkerLaunchOfEarlierBoot: vi.fn(async (attempt: { attempt_id: string }) => state.endResult.get(attempt.attempt_id) ?? true),
     retireAndCleanupCurrentWorkerLaunchAttempt: vi.fn(async () => state.retire),
     isProcessIdentityDead: vi.fn((owner: { pid: number }) => owner.pid === 999_999),
@@ -58,6 +70,17 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
   endWorkerLaunchOfEarlierBoot: mocks.endWorkerLaunchOfEarlierBoot,
   retireAndCleanupCurrentWorkerLaunchAttempt: mocks.retireAndCleanupCurrentWorkerLaunchAttempt,
 }));
+
+vi.mock('../team-config-commit.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../team-config-commit.js')>();
+  const commitRevisioned: typeof actual.commitRevisioned = async (teamName, cwd, plan, options) => {
+    if (options?.hostRebind && mocks.state.refuseRebind) {
+      return { refused: { reason: 'host_rebind_refused', message: 'The config write was refused.' } };
+    }
+    return actual.commitRevisioned(teamName, cwd, plan, options);
+  };
+  return { ...actual, commitRevisioned };
+});
 
 vi.mock('../worker-conversation.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../worker-conversation.js')>()),
@@ -97,6 +120,7 @@ const SESSION = {
 let cwd: string;
 let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
+let previousOmcHome: string | undefined;
 
 const configPath = (): string => absPath(cwd, TeamPaths.config(TEAM));
 const readConfigText = (): string => readFileSync(configPath(), 'utf8');
@@ -170,15 +194,19 @@ beforeEach(() => {
   cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'team-relocate-')));
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
+  previousOmcHome = process.env.OMC_HOME;
   process.env.HOME = cwd;
   process.env.USERPROFILE = cwd;
+  process.env.OMC_HOME = join(cwd, 'omc-home');
   vi.clearAllMocks();
   mocks.state.serverState = 'dead';
   mocks.state.leaderAlive = false;
   mocks.state.liveness.clear();
   mocks.state.pending.clear();
   mocks.state.endResult.clear();
+  mocks.state.unreadable.clear();
   mocks.state.retire = true;
+  mocks.state.refuseRebind = false;
   mocks.createTeamSession.mockReset();
   mocks.createTeamSession.mockResolvedValue(SESSION);
   mocks.captureTmuxServerIdentity.mockReset();
@@ -190,6 +218,8 @@ afterEach(() => {
   else process.env.HOME = previousHome;
   if (previousUserProfile === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = previousUserProfile;
+  if (previousOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = previousOmcHome;
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -208,7 +238,7 @@ describe('relocateTeam', () => {
     expect(stored.tmux_server_identity).toEqual(NEW_SERVER);
     expect(stored.tmux_session).toBe(`${TEAM}:0`);
     expect(stored.leader_pane_id).toBe('%9');
-    expect(stored.host_boot).toEqual(hostBootNow());
+    expect(stored.host_boot).toEqual({ ...hostBootNow(), boot_time: expect.any(Number) });
     if (result.ok) {
       expect(result.attach).toContain(`Attach with: tmux -S '/tmp/tmux-new/default' attach -t '${TEAM}:0'`);
       expect(result.attach).toContain('claude --resume session-1');
@@ -266,17 +296,31 @@ describe('relocateTeam', () => {
     expect(readConfig().workers.every((w) => w.pane_id === undefined && w.parked?.reason === 'restart')).toBe(true);
   });
 
-  it('refuses the whole team when a launch pointer is unreadable, and writes nothing', async () => {
+  it('gives a helper whose launch pointer is unreadable cleanup_pending and moves the others', async () => {
     mocks.state.pending.set('worker-2', 'invalid');
-    writeConfig(baseConfig([running(1), running(2)]));
-    const before = readConfigText();
+    writeConfig(baseConfig([running(1), running(2), running(3)]));
 
     const result = await relocateTeam(input());
 
-    expect(result).toMatchObject({ ok: false, reason: 'worker_launch_invalid' });
-    expect(readConfigText()).toBe(before);
-    expect(mocks.endWorkerLaunchOfEarlierBoot).not.toHaveBeenCalled();
-    expect(mocks.createTeamSession).not.toHaveBeenCalled();
+    expect(result.ok).toBe(true);
+    expect(parkedOf('worker-2')?.cleanup_pending).toBe(true);
+    expect(parkedOf('worker-1')?.cleanup_pending).toBeUndefined();
+    expect(parkedOf('worker-3')?.cleanup_pending).toBeUndefined();
+    expect(mocks.endWorkerLaunchOfEarlierBoot).not.toHaveBeenCalledWith(expect.objectContaining({ attempt_id: 'attempt-worker-2' }));
+    expect(readConfig().tmux_server_identity).toEqual(NEW_SERVER);
+  });
+
+  it('gives a helper whose previous launch record cannot be read cleanup_pending and moves the others', async () => {
+    mocks.state.unreadable.add('attempt-worker-2');
+    writeConfig(baseConfig([running(1), running(2), running(3)]));
+
+    const result = await relocateTeam(input());
+
+    expect(result.ok).toBe(true);
+    expect(parkedOf('worker-2')?.cleanup_pending).toBe(true);
+    expect(parkedOf('worker-1')?.cleanup_pending).toBeUndefined();
+    expect(parkedOf('worker-3')?.cleanup_pending).toBeUndefined();
+    expect(readConfig().tmux_server_identity).toEqual(NEW_SERVER);
   });
 
   it('reports a wake that another live owner is running and writes nothing', async () => {
@@ -300,6 +344,101 @@ describe('relocateTeam', () => {
     expect(result).toMatchObject({ ok: false, reason: 'unsupported_multiplexer' });
     expect(readConfigText()).toBe(before);
     expect(mocks.createTeamSession).not.toHaveBeenCalled();
+  });
+
+  it.each(['cmux:ws', 'herdr:w5'])('refuses a %s team as unsupported before it reads a tmux identity, and writes nothing', async (session) => {
+    const config = baseConfig([running(1)], { tmux_session: session });
+    delete config.tmux_server_identity;
+    writeConfig(config);
+    const before = readConfigText();
+
+    const result = await relocateTeam(input());
+
+    expect(result).toMatchObject({ ok: false, reason: 'unsupported_multiplexer' });
+    expect(readConfigText()).toBe(before);
+    expect(mocks.createTeamSession).not.toHaveBeenCalled();
+  });
+
+  it('removes the pane splits of an interrupted recovery on an earlier boot when one launch record cannot be ended', async () => {
+    mocks.state.endResult.set('attempt-worker-2', false);
+    writeConfig(baseConfig([running(1), running(2)], {
+      runtime_owner_epoch: { epoch: 1, nonce: 'n', pid: 999_999, process_started_at: 'linux:1', created_at: NOW },
+      active_recovery: {
+        request_id: 'interrupted-request', recovery_id: 'rec-1', worker_name: 'worker-1', original_pane_id: '%1',
+        owner_epoch: 1, owner_nonce: 'n', phase: 'active', state_revision: 1, created_at: NOW, updated_at: NOW,
+      },
+    }));
+    const splits = absPath(cwd, TeamPaths.recoveryPaneSplits(TEAM, 'rec-1'));
+    mkdirSync(splits, { recursive: true });
+    writeFileSync(join(splits, 'attempt-worker-1.json'), JSON.stringify({ pane_id: '%1' }));
+
+    const result = await relocateTeam(input());
+
+    expect(result.ok).toBe(true);
+    expect(parkedOf('worker-2')?.cleanup_pending).toBe(true);
+    expect(existsSync(splits)).toBe(false);
+  });
+
+  it('closes the session a move created when the write that rebinds the team is refused', async () => {
+    mocks.state.refuseRebind = true;
+    writeConfig(baseConfig([running(1), running(2)]));
+
+    const result = await relocateTeam(input());
+
+    expect(result).toMatchObject({ ok: false, reason: 'host_rebind_refused' });
+    expect(mocks.killTeamSession).toHaveBeenCalledWith(
+      SESSION.sessionName,
+      SESSION.workerPaneIds,
+      SESSION.leaderPaneId,
+      expect.objectContaining({ tmuxServerIdentity: NEW_SERVER }),
+    );
+    expect(readConfig().tmux_server_identity).toEqual(OLD_SERVER);
+  });
+
+  it.skipIf(!REAL_TMUX)('moves a team into a real tmux session, and a TMUX_PANE of another session does not become its leader', async () => {
+    const tmuxDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'tmux-')));
+    const saved = {
+      TMUX: process.env.TMUX,
+      TMUX_PANE: process.env.TMUX_PANE,
+      TMUX_TMPDIR: process.env.TMUX_TMPDIR,
+      CMUX_SURFACE_ID: process.env.CMUX_SURFACE_ID,
+    };
+    const actualTmux = await vi.importActual<typeof import('../tmux-session.js')>('../tmux-session.js');
+    process.env.TMUX_TMPDIR = tmuxDir;
+    process.env.TMUX_PANE = '%777';
+    delete process.env.TMUX;
+    delete process.env.CMUX_SURFACE_ID;
+    mocks.createTeamSession.mockImplementationOnce(actualTmux.createTeamSession);
+    // The tmux server guard runs this file, so it must exist. The stub exits 0 and stands in for the built runtime.
+    const runtimeStub = join(tmuxDir, 'runtime-cli.cjs');
+    writeFileSync(runtimeStub, '');
+    vi.mocked(resolveRuntimeCliPath).mockReturnValue(runtimeStub);
+    writeConfig(baseConfig([running(1)]));
+    let socket: string | null = null;
+    try {
+      const result = await relocateTeam(input());
+      expect(result.ok).toBe(true);
+      const stored = readConfig();
+      const identity = stored.tmux_server_identity;
+      if (!identity) throw new Error('the moved team has no tmux server identity');
+      socket = identity.socket_path;
+      tmuxExec(['-S', identity.socket_path, 'has-session', '-t', stored.tmux_session], { stripTmux: true, stdio: 'pipe' });
+      expect(stored.leader_pane_id).not.toBe('%777');
+    } finally {
+      vi.mocked(resolveRuntimeCliPath).mockReturnValue('/usr/bin/omc-runtime');
+      if (socket !== null) {
+        try {
+          tmuxExec(['-S', socket, 'kill-server'], { stripTmux: true, stdio: 'ignore' });
+        } catch {
+          // The server is already gone.
+        }
+      }
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      rmSync(tmuxDir, { recursive: true, force: true });
+    }
   });
 
   it('repeats the move from the parked state after the session could not be created', async () => {
@@ -413,5 +552,16 @@ describe('relocationCause', () => {
     expect(await relocationCause(baseConfig([running(1)], { host_boot: sameBoot() }))).toBe('server_dead');
     mocks.state.serverState = 'unknown';
     expect(await relocationCause(baseConfig([running(1)], { host_boot: sameBoot() }))).toMatchObject({ reason: 'tmux_state_unknown' });
+  });
+
+  it('refuses a team with a cleanup pending when its tmux server cannot be read', async () => {
+    const pendingCleanup = worker('worker-1', 1, {
+      launch_attempt_id: 'attempt-worker-1',
+      parked: { pane_id: '%1', reason: 'sleep', interrupted: false, parked_at: NOW, conversation: null, cleanup_pending: true },
+    });
+    mocks.state.serverState = 'matching';
+    expect(await relocationCause(baseConfig([pendingCleanup], { host_boot: sameBoot() }))).toBe('cleanup_pending');
+    mocks.state.serverState = 'unknown';
+    expect(await relocationCause(baseConfig([pendingCleanup], { host_boot: sameBoot() }))).toMatchObject({ reason: 'tmux_state_unknown' });
   });
 });

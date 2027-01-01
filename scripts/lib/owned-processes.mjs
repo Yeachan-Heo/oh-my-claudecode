@@ -136,6 +136,24 @@ function pidExists(pid) {
   }
 }
 
+// Whether a process no longer runs: it is gone, or on Linux a dead (X) process or a zombie (Z) with no thread left. A zombie whose leader
+// thread ended while another thread still runs (num_threads above 1) has not ended. The registry, the browser launcher and
+// `omc doctor processes` use this one definition.
+export function processEnded(pid) {
+  if (!pidExists(pid)) return true;
+  if (process.platform !== 'linux') return false;
+  try {
+    // The command name may contain ') '; the fields follow the last ')'. State is index 0, num_threads (field 20) is index 17.
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    if (fields[0] === 'X') return true;
+    return fields[0] === 'Z' && !(Number(fields[17]) > 1);
+  } catch {
+    // An unreadable stat is not proof of an end: the pid has ended only if it no longer answers signal 0.
+    return !pidExists(pid);
+  }
+}
+
 // Whether a process group still has a member, probed with signal 0. Windows has no such groups here, so the probe is never made there.
 // On Linux a successful probe is checked against /proc: a group whose members are all zombies (or dead) without live threads has ended and reads as not alive.
 // A group that /proc does not show at all keeps the probe's answer: alive.
@@ -183,15 +201,16 @@ function procGroupHasLiveMember(pid) {
 }
 
 // running: the process and the one that registered it are alive. orphan: the process lives on, its registering process is gone,
-// or a group leader has ended while another member of its group lives on. gone: the pid no longer holds that process (it ended, or
-// another process has the pid). unknown: an identity cannot be read now or was not recorded, or the record was written in another PID
-// namespace (or before the namespace field), so neither is confirmed here.
+// or its group leader has ended while another member of its group lives on. gone: the pid no longer holds that process: it ended,
+// another process has the pid (the start time, boot id or strict start identity differs), or a group leader ended and no member of its
+// group is left. unknown: an identity cannot be read now or was not recorded, or the record was written in another PID namespace
+// (or before the namespace field), so neither is confirmed here.
 // Limit: a group record reads as orphan on the group of its pid, not on its own group. When another group leader took that pid, ended,
 // and its group still has members, the record may read as orphan although its own group has none.
 function classify(record) {
   if (foreignNamespace(record)) return 'unknown';
   const current = processStartIdentity(record.pid);
-  if (current === 'absent') return record.group && groupAlive(record.pid) ? 'orphan' : 'gone';
+  if (current === 'absent') return endedState(record);
   if (current === null || record.processStart === null) return 'unknown';
   if (current !== record.processStart) return 'gone';
   // A record written before the boot id was added has none: it reads as null, as a Windows record does. The same pid and start tick under another boot is another process.
@@ -201,10 +220,24 @@ function classify(record) {
     if (bootId === null) return 'unknown';
     if (bootId !== recordedBoot) return 'gone';
   }
+  // The start time above has one-second resolution on macOS (ps lstart), so a pid reused within the same second passes it; the strict identity has microseconds.
+  const strictStart = record.strictStart ?? null;
+  if (strictStart !== null) {
+    const strict = strictStartIdentity(record.pid);
+    if (strict === null) return 'unknown';
+    if (strict !== strictStart) return 'gone';
+  }
+  // A group leader that has ended (a zombie with no thread left) no longer runs: its group decides whether anything is left.
+  if (record.group && processEnded(record.pid)) return endedState(record);
   const parent = processStartIdentity(record.parentPid);
   if (parent === 'absent') return 'orphan';
   if (parent === null || record.parentStart === null) return 'unknown';
   return parent === record.parentStart ? 'running' : 'orphan';
+}
+
+// A record whose leader has ended: its process group may still have members, which makes it an orphan; otherwise nothing is left.
+function endedState(record) {
+  return record.group && groupAlive(record.pid) ? 'orphan' : 'gone';
 }
 
 function registryDir() {

@@ -369,7 +369,7 @@ const file: GroupFile = {
       id: 'voice-call',
       group: 'browser',
       title: 'Phone call service',
-      summary: 'Connect OMC to a phone provider that places calls. For Claude to call, turn on the phone tool too.',
+      summary: 'Connect OMC to a phone provider. For Claude to call, also turn on the Phone call tool for Claude.',
       // src/voice/calls/config.ts reads OMC_VOICE_CALL === '1'; the provider comes from calls.json.
       switch: { kind: 'env', env: 'OMC_VOICE_CALL', on: '1', off: '0' },
       whenUnset: { state: 'off' },

@@ -21,6 +21,8 @@ const CONTROL_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'unt
 const BLOCK_STARTS = new Set(['if', 'while', 'until', 'for', 'case']);
 const BLOCK_ENDS = new Set(['fi', 'done', 'esac']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+// Shell options that take the next word as their value, with one or two dashes. Read as a cluster, -rcfile would look like -c.
+const LONG_VALUE_SHELL_OPTIONS = new Set(['--rcfile', '--init-file', '-rcfile', '-init-file']);
 // These read standard input when they get no path, so a command fed by a pipe does not search the working directory.
 const STDIN_SEARCHERS = new Set(['rg', 'ag', 'ack']);
 // A short option cluster (-r, -rn, -R) or a long one written with its dashes.
@@ -2143,7 +2145,7 @@ function commandTarget(words, src, ctx, stdinInput, shellOptions = {}) {
     const name = commandName(text);
     if (SHELLS.has(name)) {
       // bash -c 'script' (and -lc, -xc...) runs the script as a command line of its own. Options that take a value (-o pipefail,
-      // --rcfile file...) consume the word after them; Bash keeps reading invocation options after -c, before the script word.
+      // --rcfile file, -rcfile file...) consume the word after them; Bash keeps reading invocation options after -c, before the script word.
       if (allowed) return null;
       if (values.slice(i + 1).some((value) => value === null)) return refuseUndecoded();
       // Invocation flags give the launched shell its options: bash -C -c '...' starts with noclobber, -P with physical resolution.
@@ -2162,7 +2164,7 @@ function commandTarget(words, src, ctx, stdinInput, shellOptions = {}) {
           k += 1;
           break;
         }
-        if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || option === '--rcfile' || option === '--init-file') {
+        if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || LONG_VALUE_SHELL_OPTIONS.has(option)) {
           if (option === '-o' || option === '+o') setInvocationOption(values[k + 1], sign);
           k += 2;
           continue;

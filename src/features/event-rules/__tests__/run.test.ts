@@ -1,6 +1,6 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,6 +11,7 @@ import type { GhResult, GhRunner } from '../../pr-watch/gh.js';
 import { prWatchRoot } from '../../pr-watch/store.js';
 import { addMessage, claimMessage, markNoticed, peekMessages } from '../inbox.js';
 import { type RuleRow, ruleRunsFile } from '../journal.js';
+import { groupAlive } from '../processes.js';
 import { createRuleRunner, type RuleRunner, type RuleRunnerOptions } from '../run.js';
 import { type RuleStatus, ruleStatusFile } from '../repo-status.js';
 import { addRule, disableRule, enableRule, type NewRule, removeRule } from '../rules.js';
@@ -31,6 +32,9 @@ const faults = vi.hoisted(() => ({
   identity: false,
   reusedPid: null as number | null,
   reads: 0,
+  unreadable: false,
+  /** Runs once, before the next append of the runs file. */
+  beforeWrite: null as (() => void) | null,
 }));
 
 vi.mock('../../../lib/bounded-jsonl.js', async (importOriginal) => {
@@ -40,10 +44,14 @@ vi.mock('../../../lib/bounded-jsonl.js', async (importOriginal) => {
     appendBoundedJsonl: (...args: Parameters<typeof actual.appendBoundedJsonl>) => {
       const rows = (Array.isArray(args[1]) ? args[1] : [args[1]]) as Array<{ type?: string }>;
       if (faults.writes || rows.some((row) => faults.failTypes.includes(row.type ?? ''))) throw new Error('disk full');
+      const hook = faults.beforeWrite;
+      faults.beforeWrite = null;
+      hook?.();
       return actual.appendBoundedJsonl(...args);
     },
     readJsonlRows: (file: string) => {
       faults.reads += 1;
+      if (faults.unreadable) throw new Error('input/output error');
       return actual.readJsonlRows(file);
     },
   };
@@ -70,7 +78,7 @@ let notices: string[];
 const sleepers: number[] = [];
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'event-rules-run-'));
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'event-rules-run-')));
   file = join(dir, 'rules.json');
   stateDir = join(dir, 'state');
   now = T;
@@ -81,6 +89,8 @@ beforeEach(() => {
   faults.identity = false;
   faults.reusedPid = null;
   faults.reads = 0;
+  faults.unreadable = false;
+  faults.beforeWrite = null;
 });
 
 afterEach(() => {
@@ -360,6 +370,15 @@ function sleeper(): { pid: number; start: string } {
   const pid = child.pid!;
   sleepers.push(pid);
   return { pid, start: getProcessStartIdentitySync(pid)! };
+}
+
+/** A group whose leader has ended while a member still runs: a sleep that a shell started in the background. POSIX only. */
+async function orphanedGroup(): Promise<{ pid: number }> {
+  const shell = spawn('sh', ['-c', 'sleep 30 & exit 0'], { detached: true, stdio: 'ignore' });
+  const pid = shell.pid!;
+  sleepers.push(pid);
+  await new Promise<void>((resolve) => shell.once('exit', () => resolve()));
+  return { pid };
 }
 
 /**
@@ -681,7 +700,7 @@ describe('event rule runs', () => {
     expect(Date.now() - began).toBeLessThan(4_000);
   }, 20_000);
 
-  it.skipIf(!POSIX)('an earlier run whose pid now has another start identity is not signalled, and its row is closed', async () => {
+  it.skipIf(!POSIX)('an earlier run whose pid has another start identity is not signalled, and its row is closed with a notice', async () => {
     const other = sleeper();
     writeRows(leftRun({ run: 'old', at: T - MIN }, { pid: other.pid, start: 'another process' }));
     const runner = runnerWith({ gh: fakeGh({}) });
@@ -689,7 +708,21 @@ describe('event rule runs', () => {
     await runner.close();
 
     expect(processExists(other.pid)).toBe(true);
-    expect(rowsOf('done')).toEqual([expect.objectContaining({ run: 'old', end: 'stopped' })]);
+    expect(rowsOf('done')).toEqual([
+      expect.objectContaining({ run: 'old', end: 'unknown', reason: 'the watcher stopped while the session ran' }),
+    ]);
+    expect(notices).toEqual(['Rule review failed for #12: the watcher stopped while the session ran. Details: omc event-rules runs']);
+  });
+
+  it.skipIf(!POSIX)('an earlier run whose leader ended before a restart is not signalled, though its group has members', async () => {
+    const group = await orphanedGroup();
+    writeRows(leftRun({ run: 'old', at: Date.parse('2000-01-01T00:00:00.000Z') }, { pid: group.pid, start: null }));
+    const runner = runnerWith({ gh: fakeGh({}) });
+    await runner.tick();
+    await runner.close();
+
+    expect(groupAlive(group.pid)).toBe(true);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ run: 'old', end: 'unknown' })]);
   });
 
   it.skipIf(!POSIX)('an earlier run past the time limit is killed, and its row is closed as timed out', async () => {
@@ -723,7 +756,7 @@ describe('event rule runs', () => {
     now += MIN;
     await runner.tick();
     expect(claude.calls).toHaveLength(1);
-    expect(rowsOf('done')).toEqual(expect.arrayContaining([expect.objectContaining({ run: 'old-0', end: 'stopped' })]));
+    expect(rowsOf('done')).toEqual(expect.arrayContaining([expect.objectContaining({ run: 'old-0', end: 'unknown' })]));
     await runner.close();
   }, 20_000);
 
@@ -742,6 +775,45 @@ describe('event rule runs', () => {
     expect(rowsOf('done')).toEqual([expect.objectContaining({ end: 'cancelled', reason: 'stopped' })]);
     expect(git(clone, 'worktree', 'list').split('\n')).toHaveLength(1);
     expect(git(clone, 'branch', '--list', 'omc-event/*')).toBe('');
+  }, 20_000);
+
+  it('a queued event is recorded as waiting before a start, so a stop during that start keeps it', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = fakeClaude();
+    const stopping: { runner?: RuleRunner } = {};
+    const runner = runnerWith({
+      gh: fakeGh({ pulls: [pull(12, T - 5 * MIN), pull(13, T - 5 * MIN)] }),
+      runClaude: (request) => {
+        // The stop lands while the first event starts, with the second one still queued.
+        void stopping.runner?.close();
+        return claude.run(request);
+      },
+    });
+    stopping.runner = runner;
+    await runner.tick();
+    expect(claude.calls).toHaveLength(1);
+    expect(rowsOf('waiting')).toEqual([expect.objectContaining({ subject: '#13' })]);
+    await waitFor(() => rowsOf('done').length > 0, 2_000);
+  });
+
+  it.skipIf(!POSIX)('a run whose spawning row cannot be written starts no claude, removes its copy, and starts once the file works', async () => {
+    const { rule, clone, sha } = editRule('fix');
+    enable(rule, T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN, sha)] }), runClaude: claude.run });
+    faults.failTypes = ['spawning'];
+    await runner.tick();
+    expect(claude.calls).toEqual([]);
+    expect(git(clone, 'worktree', 'list').split('\n')).toHaveLength(1);
+    expect(git(clone, 'branch', '--list', 'omc-event/*')).toBe('');
+    expect(notices).toEqual([expect.stringContaining('paused')]);
+
+    faults.failTypes = [];
+    now += MIN;
+    await runner.tick();
+    await waitFor(() => rowsOf('done').some((row) => row.type === 'done' && row.end === 'ok'), 5_000);
+    await runner.close();
+    expect(claude.calls).toHaveLength(1);
   }, 20_000);
 
   it.skipIf(!POSIX)('a start that fails after the copy removes the copy and its branch', async () => {
@@ -956,6 +1028,33 @@ describe('event rule runs', () => {
     await runner.tick();
     await runner.close();
     expect(claude.calls).toHaveLength(1);
+    expect(notices).toEqual([expect.stringContaining('Rule sessions are paused'), expect.stringContaining('running again')]);
+  });
+
+  it('a runs file fault ends when the waiting rows are written, and the owner is told once', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });
+    // The done row of the run waits: the file refuses it.
+    faults.failTypes = ['done'];
+    await runner.tick();
+    await waitFor(() => logs.some((line) => line.includes('cannot be written')), 5_000);
+    now += MIN;
+    await runner.tick();
+    expect(notices).toEqual([expect.stringContaining('Rule sessions are paused')]);
+
+    // The file works again. The next tick writes the waiting row, with no new event, and tells the owner once.
+    faults.failTypes = [];
+    now += MIN;
+    await runner.tick();
+    expect(notices).toEqual([expect.stringContaining('Rule sessions are paused'), expect.stringContaining('running again')]);
+
+    now += MIN;
+    await runner.tick();
+    await runner.close();
+    expect(notices).toHaveLength(2);
+    expect(claude.calls).toHaveLength(1);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ end: 'ok' })]);
   });
 
   it('a run whose started row could not be written still counts against the daily limit', async () => {
@@ -971,10 +1070,17 @@ describe('event rule runs', () => {
       },
     });
     await runner.tick();
+    // The rows that closed the start wait; the next tick writes them before any start is decided.
+    faults.failTypes = [];
+    now += MIN;
+    await runner.tick();
     await runner.close();
 
     expect(claude.calls).toHaveLength(1);
     expect(logs.some((line) => line.includes('cannot be written'))).toBe(true);
+    expect(rowsOf('started')).toHaveLength(1);
+    expect(rowsOf('copying')).toEqual([expect.objectContaining({ subject: '#12' })]);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ end: 'ok' })]);
   });
 
   it('a rule with the name of a removed rule, on another repository, runs the same event', async () => {
@@ -1009,7 +1115,7 @@ describe('event rule runs', () => {
     now += MIN;
     await runner.tick();
     await runner.close();
-    expect(rowsOf('done')).toEqual([expect.objectContaining({ run: 'old', end: 'stopped' })]);
+    expect(rowsOf('done')).toEqual([expect.objectContaining({ run: 'old', end: 'unknown' })]);
   }, 20_000);
 
   it.skipIf(!POSIX)('close stops a live session whose identity cannot be read', async () => {
@@ -1162,12 +1268,27 @@ describe('event rule runs', () => {
     expect(notices.filter((text) => text.includes('expired'))).toEqual([expect.stringContaining('1 event(s) expired')]);
   });
 
-  it('an event whose session ended is not reported expired when a day passes', async () => {
-    enable(readRule('review', { maxRunsPerDay: 1 }), T - 60 * MIN);
+  it.skipIf(!POSIX)('an event whose session ended is not reported expired when a day passes', async () => {
+    const first = sleeper();
+    const second = sleeper();
+    writeRows([
+      ...leftRun({ run: 'foreign-1', at: T - MIN, ruleId: 'other-1', key: 'a', subject: '#1', watcher: { pid: first.pid, start: first.start } }),
+      ...leftRun({ run: 'foreign-2', at: T - MIN, ruleId: 'other-2', key: 'b', subject: '#2', watcher: { pid: second.pid, start: second.start } }),
+    ]);
+    enable(readRule('review'), T - 60 * MIN);
     const claude = fakeClaude();
     const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });
+    // Two live runs of other watchers fill both session slots, so the event waits and its waiting row is written.
     await runner.tick();
-    await waitFor(() => rowsOf('done').length > 0, 2_000);
+    expect(claude.calls).toEqual([]);
+    expect(rowsOf('waiting')).toEqual([expect.objectContaining({ subject: '#12' })]);
+
+    process.kill(first.pid, 'SIGKILL');
+    process.kill(second.pid, 'SIGKILL');
+    await waitFor(() => !processExists(first.pid) && !processExists(second.pid), 5_000);
+    now += MIN;
+    await runner.tick();
+    await waitFor(() => rowsOf('done').length >= 3, 5_000);
 
     now += 25 * HOUR;
     await runner.tick();
@@ -1291,6 +1412,79 @@ describe('event rule runs', () => {
     expect(rowsOf('done')).toEqual([expect.objectContaining({ end: 'ok' })]);
   });
 
+  it('a runs file that cannot be read while rows wait notices each fault once, not once per tick', async () => {
+    enable(readRule('review', { maxRunsPerDay: 1 }), T - 60 * MIN);
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 10 * MIN), pull(13, T - 5 * MIN)] }), runClaude: fakeClaude().run });
+    // The second event waits for the daily limit: its waiting row is refused, so the row stays pending.
+    faults.failTypes = ['waiting'];
+    await runner.tick();
+    faults.unreadable = true;
+    for (let tick = 0; tick < 5; tick += 1) {
+      now += MIN;
+      await runner.tick();
+    }
+    await runner.close();
+    faults.unreadable = false;
+
+    expect(notices.filter((text) => text.includes('paused'))).toEqual([
+      expect.stringContaining('cannot be written'),
+      expect.stringContaining('cannot be read'),
+    ]);
+  });
+
+  it('a copying row that is declined ends no write fault, so the next refused write notices again', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: fakeClaude().run });
+    const heldRow = (run: string): object => ({
+      type: 'copying',
+      at: iso(now),
+      run,
+      watcher: { pid: process.pid, start: getProcessStartIdentitySync(process.pid) },
+      ruleId: 'held',
+      rule: 'held',
+      key: run,
+      subject: run,
+    });
+    faults.writes = true;
+    await runner.tick();
+    faults.writes = false;
+    // Two open runs appear after the admission and before the copying row: the row is declined and nothing is written.
+    faults.beforeWrite = () => {
+      mkdirSync(stateDir, { recursive: true });
+      for (const run of ['held-1', 'held-2']) appendFileSync(ruleRunsFile(stateDir), `${JSON.stringify(heldRow(run))}\n`);
+    };
+    await runner.tick();
+    // The two runs end, so the event may start again, and its copying row is refused.
+    for (const run of ['held-1', 'held-2']) {
+      appendFileSync(ruleRunsFile(stateDir), `${JSON.stringify({ type: 'done', at: iso(now), run, end: 'cancelled', reason: 'test' })}\n`);
+    }
+    faults.writes = true;
+    await runner.tick();
+    await runner.close();
+
+    expect(notices.filter((text) => text.includes('paused'))).toHaveLength(1);
+  });
+
+  it.skipIf(!POSIX)('a rule disabled during the copy of one queued event copies none of its other queued events', async () => {
+    const { rule, sha } = editRule('fix');
+    enable(rule, T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({
+      gh: fakeGh({ pulls: [pull(12, T - 5 * MIN, sha), pull(13, T - 5 * MIN, sha)] }),
+      runClaude: claude.run,
+    });
+    await withGitShim({ delaySec: 1 }, async () => {
+      const ticking = runner.tick();
+      await waitFor(() => existsSync(join(stateDir, 'worktrees')), 5_000);
+      disableRule('fix', file);
+      await ticking;
+    });
+    await runner.close();
+
+    expect(claude.calls).toEqual([]);
+    expect(rowsOf('copying')).toHaveLength(1);
+  }, 20_000);
+
   it.skipIf(!POSIX)('a rules file that cannot be read after the copy does not stop the session', async () => {
     const { rule, sha } = editRule('fix');
     enable(rule, T - 60 * MIN);
@@ -1409,6 +1603,8 @@ describe('event rule runs', () => {
 describe('event rule inbox', () => {
   const SESSION = 'sess-inbox';
   let savedHome: string | undefined;
+  let savedUserHome: string | undefined;
+  let savedUserProfile: string | undefined;
 
   /** A rule that resumes SESSION for merged pull requests. */
   function sessionRule(name: string): NewRule {
@@ -1425,12 +1621,20 @@ describe('event rule inbox', () => {
 
   beforeEach(() => {
     savedHome = process.env.OMC_HOME;
+    savedUserHome = process.env.HOME;
+    savedUserProfile = process.env.USERPROFILE;
     process.env.OMC_HOME = join(dir, 'omc');
+    process.env.HOME = join(dir, 'home');
+    process.env.USERPROFILE = join(dir, 'home');
   });
 
   afterEach(() => {
     if (savedHome === undefined) delete process.env.OMC_HOME;
     else process.env.OMC_HOME = savedHome;
+    if (savedUserHome === undefined) delete process.env.HOME;
+    else process.env.HOME = savedUserHome;
+    if (savedUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = savedUserProfile;
   });
 
   it('writes a merged pull request to the inbox of its session once, and starts no claude', async () => {

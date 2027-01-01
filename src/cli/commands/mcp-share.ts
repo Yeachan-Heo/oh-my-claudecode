@@ -44,6 +44,8 @@ const BRIDGE_COMMAND = 'omc-mcp-shared';
 const SHARED_FILE = 'shared-mcp.json';
 const NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const VARIABLE_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** ${CLAUDE_PROJECT_DIR}, with or without a ${VAR:-default} fallback; the fallback syntax matches expandVariables. */
+const PROJECT_DIR_REFERENCE = /\$\{CLAUDE_PROJECT_DIR(:-[^}]*)?\}/;
 /** The fields the OMC registry keeps for a server. A Claude copy of a registry server with any other field cannot be shared. */
 const REGISTRY_ENTRY_FIELDS: ReadonlySet<string> = new Set(['command', 'args', 'env', 'headers', 'url', 'type', 'timeout']);
 /** Fields that move to the original entry; the bridge entry keeps every other field. */
@@ -227,7 +229,7 @@ function sourceOf(name: string): ShareSource {
 function checkShareable(name: string, entry: Record<string, unknown>): void {
   if (isBridgeEntry(entry, name)) throw new Error(`"${name}" already starts the shared bridge.`);
   if ('url' in entry || typeof entry.command !== 'string') throw new Error('Only stdio servers can be shared.');
-  if (JSON.stringify(entry).includes('${CLAUDE_PROJECT_DIR}')) {
+  if (PROJECT_DIR_REFERENCE.test(JSON.stringify(entry))) {
     throw new Error(`"${name}" uses \${CLAUDE_PROJECT_DIR}, which resolves only in its own project; it cannot be shared.`);
   }
 }
@@ -275,6 +277,15 @@ async function reportOpenSessions(): Promise<void> {
   console.log(`${stale.length} open session(s) ${verb} the MCP server list from before this change (${ids}); restart ${pronoun} to use it.`);
 }
 
+/** The shared-mcp.json state and the entry share takes from a server; throws when the server cannot be shared now. */
+function shareTarget(name: string): { servers: Record<string, SharedRecord>; source: ShareSource } {
+  const servers = readSharedServers();
+  if (Object.hasOwn(servers, name)) throw new Error(`"${name}" is already shared. Run omc mcp unshare ${name} first.`);
+  const source = sourceOf(name);
+  checkShareable(name, source.entry);
+  return { servers, source };
+}
+
 export async function runMcpShare(name: string, options: McpShareOptions, io: McpShareIo = {}): Promise<number> {
   if (refusedOnWindows()) return 1;
   try {
@@ -283,10 +294,7 @@ export async function runMcpShare(name: string, options: McpShareOptions, io: Mc
     for (const variable of passEnv) {
       if (!VARIABLE_NAME.test(variable)) throw new Error(`"${variable}" is not a variable name, so it cannot be passed.`);
     }
-    const servers = readSharedServers();
-    if (Object.hasOwn(servers, name)) throw new Error(`"${name}" is already shared. Run omc mcp unshare ${name} first.`);
-    const source = sourceOf(name);
-    checkShareable(name, source.entry);
+    shareTarget(name);
     if (findExecutable(BRIDGE_COMMAND, homedir(), process.env.PATH) === null) {
       throw new Error(`${BRIDGE_COMMAND} was not found on PATH.`);
     }
@@ -294,6 +302,8 @@ export async function runMcpShare(name: string, options: McpShareOptions, io: Mc
       console.log('Not shared.');
       return 1;
     }
+    // The question may have stayed open: another omc command can have shared a server or changed the entry meanwhile, so the state is read again.
+    const { servers, source } = shareTarget(name);
 
     const bridge = bridgeOf(name, source.entry);
     const places = SHARED_PLACES.filter((place) => source.original[place] !== undefined);
@@ -326,10 +336,18 @@ function placeLabel(place: SharedPlace, name: string): string {
   return place === 'registry' ? `${name} in the OMC MCP registry` : `${name} in ${getClaudeMcpConfigPath()}`;
 }
 
-/** Whether a place still holds what share left there: the bridge, or the original entry when the share did not reach it. */
-function placeHoldsOurs(place: SharedPlace, name: string, original: Record<string, unknown> | undefined): boolean {
+/** The entry share writes in a place: the bridge built from the entry the server was shared with. */
+function bridgeOfRecord(name: string, record: SharedRecord): Record<string, unknown> {
+  const source = record.original.registry ?? record.original.claude;
+  if (source === undefined) throw new Error(`${sharedFile()} has no original entry for "${name}".`);
+  return bridgeOf(name, source);
+}
+
+/** Whether a place still holds what share left there: the whole bridge, or the original entry when the share did not reach it. */
+function placeHoldsOurs(place: SharedPlace, name: string, record: SharedRecord): boolean {
   const current = place === 'registry' ? getUnifiedMcpRegistryEntry(name) : ownEntry(claudeServers(), name);
-  return isBridgeEntry(current, name) || (original !== undefined && sameJson(current, original));
+  const original = record.original[place];
+  return sameJson(current, bridgeOfRecord(name, record)) || (original !== undefined && sameJson(current, original));
 }
 
 /**
@@ -358,8 +376,8 @@ export async function runMcpUnshare(name: string): Promise<number> {
     checkName(name);
     const servers = readSharedServers();
     const record = recordOf(servers, name);
-    // Nothing is written while a place holds neither its bridge nor its original entry: a change made outside omc stays.
-    const changed = record.places.filter((place) => !placeHoldsOurs(place, name, record.original[place]));
+    // Nothing is written while a place holds neither the whole bridge nor its original entry: a change made outside omc stays.
+    const changed = record.places.filter((place) => !placeHoldsOurs(place, name, record));
     if (changed.length > 0) {
       for (const place of changed) console.error(chalk.red(`${placeLabel(place, name)}: ${CHANGED_OUTSIDE}`));
       return 1;

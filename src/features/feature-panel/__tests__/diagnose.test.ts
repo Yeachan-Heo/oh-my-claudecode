@@ -1453,12 +1453,24 @@ describe('diagnosis of settings and config files', () => {
       expect(findings).toEqual([
         expect.objectContaining({
           status: 'problem',
-          message: 'A settings file cannot be read, so the feature cannot be diagnosed yet.',
+          message: 'Cannot read .claude/settings.json, so the feature cannot be diagnosed yet.',
         }),
       ]);
     } finally {
       writer.kill();
     }
+  });
+
+  it('names the project settings file that is not JSON, and diagnoses nothing else', async () => {
+    mkdirSync(join(project, '.claude'), { recursive: true });
+    writeFileSync(join(project, '.claude', 'settings.json'), '{"env": {');
+    const findings = await diagnoseFeatureWith(depsWith({ registry: registryOf([feature({ id: 'broken-json' })]) }), 'broken-json', ctxWith());
+    expect(findings).toEqual([
+      expect.objectContaining({
+        status: 'problem',
+        message: 'Cannot read .claude/settings.json, so the feature cannot be diagnosed yet.',
+      }),
+    ]);
   });
 
   it.skipIf(process.platform === 'win32' || process.listenerCount('SIGINT') > 0)(

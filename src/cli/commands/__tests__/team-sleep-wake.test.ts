@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   sleepTeam: vi.fn(),
   wakeTeam: vi.fn(),
   readWakeReport: vi.fn(),
+  realignManifestOnMismatch: vi.fn(),
   isProcessIdentityDead: vi.fn(),
   isRuntimeV2Enabled: vi.fn(),
   monitorTeamV2: vi.fn(),
@@ -71,6 +72,11 @@ vi.mock('../../../team/team-wake.js', async (importOriginal) => {
   return { ...actual, wakeTeam: mocks.wakeTeam, readWakeReport: mocks.readWakeReport };
 });
 
+vi.mock('../../../team/team-relocate.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../team/team-relocate.js')>();
+  return { ...actual, realignManifestOnMismatch: mocks.realignManifestOnMismatch };
+});
+
 vi.mock('../../../team/team-owner-epoch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../team/team-owner-epoch.js')>();
   return { ...actual, isProcessIdentityDead: mocks.isProcessIdentityDead };
@@ -101,8 +107,23 @@ vi.mock('../../../team/team-wait.js', async (importOriginal) => {
 });
 
 const INSTANCE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-/** Environment the wake and the pane rules read; each test starts without any of them. */
-const PANE_ENV = ['TMUX', 'TMUX_PANE', 'CMUX_SURFACE_ID', 'CMUX_WORKSPACE_ID', 'CLAUDE_JOB_DIR'];
+/**
+ * Environment the wake, the pane rules and the session lookup read. Each test starts without any of them, and with its home
+ * and OMC state in its own temporary folder.
+ */
+const ISOLATED_ENV = [
+  'TMUX',
+  'TMUX_PANE',
+  'CMUX_SURFACE_ID',
+  'CMUX_WORKSPACE_ID',
+  'CLAUDE_JOB_DIR',
+  'CLAUDE_SESSION_ID',
+  'CLAUDECODE_SESSION_ID',
+  'CLAUDE_CODE_SESSION_ID',
+  'HOME',
+  'USERPROFILE',
+  'OMC_HOME',
+];
 
 let tmp = '';
 let logs: string[] = [];
@@ -174,6 +195,7 @@ function wakeReport(workers: WakeReport['workers'], overrides: Partial<WakeRepor
     error: null,
     leader: null,
     attach: null,
+    owner: { pid: 1, process_started_at: 'owner-start' },
     workers,
     ...overrides,
   };
@@ -185,17 +207,21 @@ function finishedNow(workers: WakeReport['workers'], overrides: Partial<WakeRepo
 }
 
 beforeEach(() => {
-  tmp = mkdtempSync(join(tmpdir(), 'team-sleep-wake-'));
-  mkdirSync(teamStateRoot(tmp, 'api'), { recursive: true });
+  tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'team-sleep-wake-')));
   vi.spyOn(process, 'cwd').mockReturnValue(tmp);
   logs = [];
   errors = [];
   process.exitCode = undefined;
   savedEnv = {};
-  for (const name of PANE_ENV) {
+  for (const name of ISOLATED_ENV) {
     savedEnv[name] = process.env[name];
     delete process.env[name];
   }
+  mkdirSync(join(tmp, 'home'));
+  process.env.HOME = join(tmp, 'home');
+  process.env.USERPROFILE = join(tmp, 'home');
+  process.env.OMC_HOME = join(tmp, 'omc-home');
+  mkdirSync(teamStateRoot(tmp, 'api'), { recursive: true });
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
   vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
   for (const mock of Object.values(mocks)) mock.mockReset();
@@ -210,7 +236,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   process.exitCode = undefined;
-  for (const name of PANE_ENV) {
+  for (const name of ISOLATED_ENV) {
     if (savedEnv[name] === undefined) delete process.env[name];
     else process.env[name] = savedEnv[name];
   }
@@ -577,6 +603,8 @@ describe('omc team wake', () => {
   });
 
   it('a second wake whose wake-run answers "already in progress" takes the report of the first wake', async () => {
+    // The unfinished report is left by a wake whose owner died, so this wake runs and its wake-run answers "already in progress".
+    mocks.isProcessIdentityDead.mockReturnValueOnce(true);
     mocks.spawn.mockImplementation(exitingWakeRun(4));
     mocks.readWakeReport
       .mockReturnValueOnce(wakeReport([worker('worker-1', 'resumed')], {
@@ -598,6 +626,7 @@ describe('omc team wake', () => {
   });
 
   it('--report on a last report that never finished says the wake stopped, exit 4', async () => {
+    mocks.isProcessIdentityDead.mockReturnValue(true);
     mocks.readWakeReport.mockReturnValue(wakeReport([worker('worker-1', 'resumed'), worker('worker-2', 'not_attempted')], { finished_at: null }));
 
     await teamCommand(['wake', 'api', '--report']);
@@ -639,6 +668,24 @@ describe('omc team wake', () => {
 
     const options = mocks.spawn.mock.calls[0]?.[2] as { env: NodeJS.ProcessEnv };
     expect(options.env.CMUX_SURFACE_ID).toBeUndefined();
+  });
+
+  it('realigns a manifest that an interrupted rebind left on another server before it reads the team', async () => {
+    let realigned = false;
+    mocks.realignManifestOnMismatch.mockImplementation(async () => {
+      realigned = true;
+    });
+    mocks.readTeamConfig.mockImplementation(async () => {
+      if (!realigned) throw new Error('tmux_server_identity_mismatch');
+      return config();
+    });
+
+    await teamCommand(['wake', 'api']);
+
+    expect(mocks.realignManifestOnMismatch).toHaveBeenCalledWith('api', tmp);
+    expect(mocks.spawn).toHaveBeenCalledTimes(1);
+    expect(errors).toEqual([]);
+    expect(process.exitCode).toBe(0);
   });
 
   it('prints an unexpected wake failure as a JSON error object with --json, exit 1', async () => {
@@ -684,6 +731,17 @@ describe('omc team wake-run', () => {
 
     expect(mocks.wakeTeam).toHaveBeenCalledWith('api', tmp, { host: { paneId: '%7' } });
     expect(process.exitCode).toBe(4);
+  });
+
+  it('passes the socket of the host tmux server with the host pane', async () => {
+    process.env.TMUX = '/tmp/tmux-1000/default,4242,0';
+    mocks.wakeTeam.mockResolvedValue({ code: 0, reason: null, message: 'Team "api" is awake.', report: null });
+
+    await teamCommand(['wake-run', 'api', '--host-pane', '%7']);
+
+    expect(mocks.wakeTeam).toHaveBeenCalledWith('api', tmp, {
+      host: { paneId: '%7', socketPath: '/tmp/tmux-1000/default' },
+    });
   });
 });
 

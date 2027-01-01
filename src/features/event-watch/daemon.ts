@@ -380,7 +380,8 @@ async function takeServiceCode(observer: Observer): Promise<boolean> {
   }
   if (observer.stopping) return true;
   if (!(await closeObserver(observer))) return false;
-  console.error(`[event-watch] OMC ${update.version} is installed; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
+  const why = update.version === RUNNING_VERSION ? 'the OMC_* settings in settings.json changed' : `OMC ${update.version} is installed`;
+  console.error(`[event-watch] ${why}; exiting with code ${SERVICE_RESTART_EXIT} so the service starts it`);
   // A stop that came while the observer closed ends the service run; it must not exit with the restart code.
   if (observer.stopping) {
     discardHandoffs();
@@ -517,8 +518,8 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
   const stop = new Promise<void>((resolve) => {
     resolveStop = (): void => resolve();
   });
-  // The signal handlers are set before the first tick and stay until close() ends: a stop during the first tick waits
-  // for that tick, and a second signal during close() does not end the process.
+  // The signal handlers are set before the first tick and stay until close() ends, so a second signal during close() does
+  // not end the process.
   const requestStop = (): void => {
     observer.stopping = true;
     resolveStop();
@@ -526,7 +527,6 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
   try {
     process.on('SIGINT', requestStop);
     process.on('SIGTERM', requestStop);
-    await observer.watcher.tick();
     await new Promise<void>((resolve) => {
       let busy = false;
       let lastCodeCheck = 0;
@@ -552,10 +552,10 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
         }
         if (observer.open && !observer.stopping) await observer.watcher.tick();
       };
-      const timer = setInterval(() => {
-        if (busy) return;
+      // A step runs alone: the next one starts when this one has ended, and a failed step ends the run.
+      const launch = (work: () => Promise<void>): void => {
         busy = true;
-        inFlight = step()
+        inFlight = work()
           .catch((error: unknown) => {
             failure = error;
             finish();
@@ -563,8 +563,14 @@ export async function runForeground(options: WatchOptions, deps: WatchDeps = {})
           .finally(() => {
             busy = false;
           });
+      };
+      const timer = setInterval(() => {
+        if (!busy) launch(step);
       }, FOREGROUND_POLL_MS);
       void stop.then(finish);
+      // The first tick is a step like the others: a stop during it closes the subscriptions and the rule runner at once,
+      // and the run waits only for this tick.
+      launch(() => observer.watcher.tick());
     });
     await inFlight;
     await subscriptionsClosed;

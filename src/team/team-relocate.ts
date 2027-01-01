@@ -25,6 +25,7 @@ import { resolveWorkerConversation } from './worker-conversation.js';
 import { canonicalizeTeamConfigWorkers } from './worker-canonicalization.js';
 import {
   endWorkerLaunchOfEarlierBoot,
+  isWorkerLaunchAttemptAccepted,
   loadPendingWorkerLaunchAttempt,
   loadWorkerLaunchAttempt,
   observeWorkerLaunchProvider,
@@ -124,13 +125,13 @@ async function sameServerWithLeader(config: TeamConfig): Promise<boolean> {
  */
 export async function relocationCause(config: TeamConfig): Promise<RelocationCause | Refusal | null> {
   if (isTeamFromEarlierBoot(config)) return 'earlier_boot';
-  if (config.workers.some((worker) => worker.parked?.cleanup_pending)) return 'cleanup_pending';
   const identity = config.tmux_server_identity;
-  if (!identity) return null;
-  const server = await observeTmuxServerIdentity(identity);
+  const server = identity ? await observeTmuxServerIdentity(identity) : null;
   if (server === 'unknown') {
     return { reason: 'tmux_state_unknown', message: `The tmux server of team "${config.name}" cannot be checked.` };
   }
+  if (config.workers.some((worker) => worker.parked?.cleanup_pending)) return 'cleanup_pending';
+  if (!identity) return null;
   if (server === 'dead') return 'server_dead';
   if (await leaderPaneAlive(config, identity)) return null;
   if (!config.workers.some((worker) => worker.pane_id)) return 'no_leader_pane';
@@ -180,8 +181,11 @@ async function readConfigUnchecked(teamName: string, cwd: string): Promise<TeamC
   return canonicalizeTeamConfigWorkers(config);
 }
 
-/** The manifest is re-projected when reading the team reports that it names another tmux server. */
-async function realignManifestOnMismatch(teamName: string, cwd: string): Promise<void> {
+/**
+ * Re-projects the manifest when an interrupted host rebind left it on another tmux server than the config. The read that reports the mismatch
+ * is the one that triggers it; the repair itself changes nothing unless the config's server is dead.
+ */
+export async function realignManifestOnMismatch(teamName: string, cwd: string): Promise<void> {
   try {
     await readTeamConfig(teamName, cwd);
   } catch (error) {
@@ -241,7 +245,7 @@ async function endEarlierLaunch(
     attemptId: worker.launch_attempt_id,
     runtimeCliPath: resolveRuntimeCliPath(),
   }).catch(() => null);
-  return attempt === null || (await endWorkerLaunchOfEarlierBoot(attempt).catch(() => false));
+  return attempt !== null && (await endWorkerLaunchOfEarlierBoot(attempt).catch(() => false));
 }
 
 /** The parked record of one helper after the park write; a helper whose cleanup could not end keeps `cleanup_pending`. */
@@ -276,8 +280,10 @@ function parkWorker(
 /**
  * Parks the helpers of the scope that are running, after proving each one's launch is over: a team of an earlier boot must not have a live
  * helper, and otherwise each running helper must be proven dead. A helper without a pane whose start is pending is closed the same way: its
- * pending start ends on an earlier boot, and within this boot only once that start's process is proven dead. Nothing is written until every
- * helper has been judged, and the manifest is repaired only after that. Writes the parked records and the sleep phase in one config write.
+ * pending start ends on an earlier boot; within this boot a start that was never accepted is revoked and ended, and an accepted one ends only
+ * once its process is proven dead. A helper whose pending pointer cannot be read keeps cleanup_pending and does not block the others. Nothing
+ * is written until every helper has been judged, and the manifest is repaired only after that. Writes the parked records and the sleep phase
+ * in one config write.
  */
 async function parkUnderLock(
   teamName: string,
@@ -299,19 +305,21 @@ async function parkUnderLock(
   // A team of an earlier boot ends the pending start of every judged helper, with or without a pane: a restart can interrupt a helper before its pane is recorded.
   const closing = before.workers.filter((worker) =>
     judged(worker) && (earlier || worker.parked?.cleanup_pending === true));
-  // Within this boot, a helper without a pane may have a start left pending by a window that died; that start ends only once its process is proven dead.
+  // Within this boot, a helper without a pane may have a start left pending by a window that died; an accepted start ends only once its process is proven dead.
   const parkedStarts = before.workers.filter((worker) =>
     judged(worker) && !earlier && worker.pane_id === undefined && worker.parked?.cleanup_pending !== true);
   const running = before.workers.filter((worker) => judged(worker) && worker.pane_id !== undefined);
 
-  // Read-only judgement of every helper first, so a refusal writes nothing.
+  // Read-only judgement of every helper first, so a refusal writes nothing. An unreadable pointer judges only its own helper.
   const pending = new Map<string, WorkerLaunchAttempt | 'absent'>();
+  const unreadable = new Set<string>();
   for (const worker of [...closing, ...parkedStarts]) {
     const provider = providerOf(worker);
     if (!provider) continue;
     const found = await loadPendingWorkerLaunchAttempt({ cwd, teamName, workerName: worker.name, instanceId, provider });
     if (found === 'invalid') {
-      return failure('worker_launch_invalid', `Worker ${worker.name} of team "${teamName}" has an unreadable launch record, so the team is not moved.`);
+      unreadable.add(worker.name);
+      continue;
     }
     pending.set(worker.name, found);
   }
@@ -325,10 +333,14 @@ async function parkUnderLock(
     }
   } else {
     const unprovenStarts: string[] = [];
+    // A start that was never accepted never spawned a provider, so it is revoked and ended below instead of being proven dead.
+    const unaccepted = new Set<string>();
     for (const worker of parkedStarts) {
       const found = pending.get(worker.name);
       if (found === undefined || found === 'absent') continue;
-      if (await observeWorkerLaunchProvider(found) !== 'dead') unprovenStarts.push(worker.name);
+      if (await observeWorkerLaunchProvider(found) === 'dead') continue;
+      if (await isWorkerLaunchAttemptAccepted(found)) unprovenStarts.push(worker.name);
+      else unaccepted.add(worker.name);
     }
     const unproven = [...running.filter((worker) => verdicts.get(worker.name) !== 'dead').map((worker) => worker.name), ...unprovenStarts];
     if (unproven.length > 0) {
@@ -346,7 +358,10 @@ async function parkUnderLock(
     for (const worker of parkedStarts) {
       const found = pending.get(worker.name);
       if (found === undefined || found === 'absent') continue;
-      const retired = await retireAndCleanupCurrentWorkerLaunchAttempt(found, 'restart', async () => true).catch(() => false);
+      // endWorkerLaunchOfEarlierBoot revokes the unaccepted start, then retires it; it refuses any provider record of this boot.
+      const retired = unaccepted.has(worker.name)
+        ? await endWorkerLaunchOfEarlierBoot(found).catch(() => false)
+        : await retireAndCleanupCurrentWorkerLaunchAttempt(found, 'restart', async () => true).catch(() => false);
       if (!retired) {
         return failure('worker_process_not_proven_dead', `Worker ${worker.name} of team "${teamName}" could not be closed, so the team is not moved.`);
       }
@@ -357,9 +372,11 @@ async function parkUnderLock(
 
   const closed = new Map<string, boolean>();
   for (const worker of closing) {
+    if (unreadable.has(worker.name)) continue;
     closed.set(worker.name, await endEarlierLaunch(cwd, teamName, instanceId, worker, pending.get(worker.name)));
   }
-  if (earlier && before.active_recovery && [...closed.values()].every(Boolean)) {
+  for (const name of unreadable) closed.set(name, false);
+  if (earlier && before.active_recovery) {
     await rm(absPath(cwd, TeamPaths.recoveryPaneSplits(teamName, before.active_recovery.recovery_id)), { recursive: true, force: true });
   }
 
@@ -420,13 +437,18 @@ async function closeCreated(created: TeamSession | null): Promise<void> {
   }).catch(() => false);
 }
 
+/** The `Attach with` line naming the tmux window of the team, or null when the team has no tmux server identity. */
+export function attachWithLine(config: TeamConfig): string | null {
+  const identity = config.tmux_server_identity;
+  if (!identity) return null;
+  return `Attach with: tmux -S ${shellQuote(identity.socket_path)} attach -t ${shellQuote(config.tmux_session)}`;
+}
+
 /** The attach lines of the report: the window this move created, and the leader's resume command when the leader is not running. */
 function attachOf(config: TeamConfig, created: TeamSession | null): string | null {
   const lines: string[] = [];
-  const identity = config.tmux_server_identity;
-  if (created && identity) {
-    lines.push(`Attach with: tmux -S ${shellQuote(identity.socket_path)} attach -t ${shellQuote(config.tmux_session)}`);
-  }
+  const attachLine = created ? attachWithLine(config) : null;
+  if (attachLine !== null) lines.push(attachLine);
   if (config.leader_session_id && observeTeamLeader(config) !== 'alive') {
     lines.push(`The leader is not running. In that window run: claude --resume ${config.leader_session_id}`);
   }
@@ -476,6 +498,9 @@ async function relocateUnderLock(input: RelocateTeamInput): Promise<RelocationRe
   const from = before.tmux_server_identity;
   let target: HostTarget | null = null;
   if (!keepsWindow) {
+    if (UNSUPPORTED_TARGET_PREFIXES.some((prefix) => before.tmux_session.startsWith(prefix))) {
+      return failure('unsupported_multiplexer', `Team "${teamName}" runs in ${before.tmux_session}, which cannot be moved to tmux.`);
+    }
     if (!from) return failure('tmux_server_identity_missing', `Team "${teamName}" has no tmux server identity, so it cannot be moved.`);
     if (host) {
       if (UNSUPPORTED_TARGET_PREFIXES.some((prefix) => host.paneId.startsWith(prefix))) {
@@ -534,8 +559,8 @@ async function guarded(run: () => Promise<RelocationResult>): Promise<Relocation
 
 /**
  * Parks the helpers of a team that a restart left without a live process, under the lifecycle lock. `phase` is the sleep phase the team is
- * left in: `waking` while a wake returns it, `asleep` otherwise. Refuses with nothing written when a helper is alive, a helper's process is not
- * proven dead on the same boot, or a launch record cannot be read.
+ * left in: `waking` while a wake returns it, `asleep` otherwise. Refuses with nothing written when a helper is alive or a helper's process is
+ * not proven dead on the same boot. A helper whose launch record cannot be read is parked with cleanup_pending and the others are parked.
  */
 export async function parkTeamAfterRestart(
   teamName: string,

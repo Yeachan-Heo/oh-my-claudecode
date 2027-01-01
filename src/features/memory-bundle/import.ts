@@ -560,7 +560,8 @@ async function localVersions(projectRoot: string, unreadable: string[] = []): Pr
  * Removes the stale elements an import created. An element whose text or metadata changed since that import, or whose key two elements
  * share, is spared. So is one that cannot be read (a skill under an unreadable folder, a wiki page, the project memory) and one whose file
  * is the same file as a file the bundle holds under another name. So is a skill whose location differs from a location the bundle holds only
- * in letter case. Returns how many were removed and the keys that were spared. The project memory is read and written at `memoryRoot`.
+ * in letter case. Returns how many were removed and the keys that were spared, including one the system refused to remove. The project
+ * memory is read and written at `memoryRoot`.
  */
 async function removeStaleElements(
   projectRoot: string,
@@ -609,7 +610,7 @@ async function removeStaleElements(
     }
     if (file !== undefined && presentPaths.some((present) => isSameFile(file, present))) {
       spared.add(key);
-      const label = entry.kind === 'skill' ? String(entry.location) : `wiki page ${entry.id}.md`;
+      const label = entry.kind === 'skill' ? `skill ${String(entry.location)}` : `wiki page ${entry.id}.md`;
       warnings.push(`${label} was not removed: the bundle holds the same file under another name`);
       return false;
     }
@@ -643,13 +644,20 @@ async function removeStaleElements(
     });
   }
   for (const entry of removable) {
-    if (entry.kind === 'wiki' && deletePage(projectRoot, `${entry.id}.md`)) removed++;
-    if (entry.kind === 'skill') {
-      const target = fileOf(projectRoot, entry);
-      if (target !== undefined && existsSync(target)) {
-        unlinkSync(target);
-        removed++;
+    try {
+      if (entry.kind === 'wiki' && deletePage(projectRoot, `${entry.id}.md`)) removed++;
+      if (entry.kind === 'skill') {
+        const target = fileOf(projectRoot, entry);
+        if (target !== undefined && existsSync(target)) {
+          unlinkSync(target);
+          removed++;
+        }
       }
+    } catch (error) {
+      // A file the system refuses to remove stays: it is spared, so the journal still counts it as this import's element.
+      spared.add(keyOf(entry));
+      const label = entry.kind === 'skill' ? `skill ${String(entry.location)}` : `wiki page ${entry.id}.md`;
+      warnings.push(`${label} was not removed: ${(error as Error).message}`);
     }
   }
   return { removed, spared };

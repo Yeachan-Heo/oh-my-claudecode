@@ -2,7 +2,7 @@
 // judges every candidate from fresh reads and records the verdict in the abandoned state. Only `stop` mode acts, and only after
 // the grace period: a team is put to sleep when it is proven idle, a process is stopped when it is proven stoppable. `unknown`,
 // a busy verdict, and a state file that cannot be read never allow an action.
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listOwned, type OwnedProcess } from '../../../scripts/lib/owned-processes.mjs';
@@ -31,6 +31,7 @@ import {
 
 const CLEANUP_ENV = 'OMC_ABANDONED_CLEANUP';
 const GRACE_ENV = 'OMC_ABANDONED_GRACE_MINUTES';
+const MODE_FILE = 'cleanup-mode';
 const DEFAULT_GRACE_MINUTES = 30;
 const MIN_GRACE_MINUTES = 5;
 const MAX_GRACE_MINUTES = 1440;
@@ -64,6 +65,8 @@ export interface SweepDeps {
   wait?: (ms: number) => Promise<void>;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
+  /** The file the session start writes the setting to; the global one by default. */
+  modeFile?: string;
   /** The abandoned state file; the global one by default. */
   stateFile?: string;
   /** The lock that allows one sweep per computer; the global one by default. */
@@ -110,15 +113,38 @@ interface Collected {
   candidates: Candidate[];
 }
 
-/** The settings the environment and the platform give; null when the sweep is off. Windows is `report` only. */
-export function sweepSettings(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): SweepSettings | null {
-  const cleanup = cleanupMode(env[CLEANUP_ENV]);
-  if (cleanup === null) return null;
+/** The file the session start writes the setting to: `report`, `stop` or `off`. Its state directory is the one of the sweep. */
+export function abandonedModeFile(): string {
+  return getGlobalOmcStatePath('abandoned', MODE_FILE);
+}
+
+/**
+ * The settings the file mode, the environment and the platform give; null when the sweep is off. A file mode (read by the sweep from the
+ * mode file) wins over the environment, so a detached sweep follows the setting of the session that started it. Windows is `report` only.
+ */
+export function sweepSettings(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  fileMode: 'report' | 'stop' | 'off' | null = null,
+): SweepSettings | null {
+  const cleanup = fileMode ?? cleanupMode(env[CLEANUP_ENV]);
+  if (cleanup === null || cleanup === 'off') return null;
   return { mode: platform === 'win32' ? 'report' : cleanup, graceMs: graceMinutes(env[GRACE_ENV]) * MINUTE_MS };
 }
 
 function cleanupMode(value: string | undefined): 'report' | 'stop' | null {
   return value === 'report' || value === 'stop' ? value : null;
+}
+
+/** The mode the mode file holds, or null when the file is missing, cannot be read, or holds another word. */
+function readModeFile(file: string): 'report' | 'stop' | 'off' | null {
+  let text: string;
+  try {
+    text = readFileSync(file, 'utf8').trim();
+  } catch {
+    return null;
+  }
+  return text === 'report' || text === 'stop' || text === 'off' ? text : null;
 }
 
 function graceMinutes(value: string | undefined): number {
@@ -138,12 +164,18 @@ function sleepFor(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** The settings read now: the mode file first, then the environment the sweep was started with. */
+function currentSettings(d: Required<SweepDeps>): SweepSettings | null {
+  return sweepSettings(d.env, d.platform, readModeFile(d.modeFile));
+}
+
 function resolveDeps(deps: SweepDeps): Required<SweepDeps> {
   return {
     now: deps.now ?? Date.now,
     wait: deps.wait ?? sleepFor,
     env: deps.env ?? process.env,
     platform: deps.platform ?? process.platform,
+    modeFile: deps.modeFile ?? abandonedModeFile(),
     stateFile: deps.stateFile ?? abandonedStateFile(),
     lockFile: deps.lockFile ?? getGlobalOmcStatePath('abandoned', 'sweep.lock'),
     moduleExists: deps.moduleExists ?? moduleFileExists,
@@ -254,12 +286,13 @@ function entry(c: Candidate, now: number, state: AbandonedState, evidence: strin
 
 /**
  * The result of one sleep attempt, or null when the entry is dropped. The leader is read again right before the sleep: a leader that is
- * no longer dead keeps its team awake, and its waiting entry goes.
+ * no longer dead keeps its team awake, and its waiting entry goes. A leader that cannot be read now keeps the entry as it was, waiting.
  */
 async function sleepEntry(c: TeamCandidate, old: AbandonedItem | undefined, now: number, d: Required<SweepDeps>): Promise<AbandonedItem | null> {
   let result: SleepTeamResult;
   try {
     const leader = await d.assessLeader(c.team.config);
+    if (leader.state === 'unknown') return old ?? entry(c, now, 'waiting', 'leader_unknown');
     if (leader.state !== 'dead') return null;
     result = await d.sleep(c.team.team_name, c.cwd, {
       instanceId: c.instanceId,
@@ -338,13 +371,24 @@ export async function runAbandonedCycle(settings: SweepSettings, deps: SweepDeps
 
   const items = new Map<string, AbandonedItem>();
   for (const item of out.kept) items.set(item.key, item);
-  for (const c of out.candidates) {
+  // Each decision is written as soon as it is made, so a sleep or a stop is kept even when a later step of the cycle fails. The
+  // candidates not judged yet keep their stored entries in that write. A write that cannot take the lock is retried by the final one.
+  const save = (undecided: readonly Candidate[]): void => {
+    const snapshot = new Map(items);
+    for (const c of undecided) {
+      const old = stored.get(c.key);
+      if (old !== undefined) snapshot.set(c.key, old);
+    }
+    updateAbandonedState(() => [...snapshot.values()], now, { file: d.stateFile });
+  };
+  for (const [index, c] of out.candidates.entries()) {
     const old = stored.get(c.key);
     let item: AbandonedItem | null;
     if (!isDue(c)) item = entry(c, now, 'waiting', c.evidence);
     else if (c.kind === 'process') item = await decideProcess(c, settings, now, d);
     else item = await decideTeam(c, old, settings, verdicts, now, d);
     if (item !== null) items.set(item.key, item);
+    save(out.candidates.slice(index + 1));
   }
   const written = updateAbandonedState(() => [...items.values()], now, { file: d.stateFile });
   if (!written.acquired) throw new Error('the abandoned state is locked by another process');
@@ -366,19 +410,20 @@ function nextDelayMs(items: readonly AbandonedItem[], now: number, graceMs: numb
 
 /**
  * Runs the sweep until nothing is pending, the module is gone, or LIFETIME_MS has passed. One sweep runs per computer: a second one
- * finds the lock taken and returns. Does nothing unless OMC_ABANDONED_CLEANUP is `report` or `stop`.
+ * finds the lock taken and returns. Does nothing unless the mode file, or without one OMC_ABANDONED_CLEANUP, is `report` or `stop`.
  */
 export async function runAbandonedSweep(deps: SweepDeps = {}): Promise<void> {
   const d = resolveDeps(deps);
-  const settings = sweepSettings(d.env, d.platform);
-  if (settings === null) return;
+  if (currentSettings(d) === null) return;
   mkdirSync(dirname(d.lockFile), { recursive: true, mode: 0o700 });
   const lock = await acquireFileLock(d.lockFile);
   if (lock === null) return;
   try {
     const started = d.now();
     for (;;) {
-      if (!d.moduleExists() || d.now() - started >= LIFETIME_MS) return;
+      // The setting is read from the mode file before every cycle, so a change of it takes effect at the next one.
+      const settings = currentSettings(d);
+      if (settings === null || !d.moduleExists() || d.now() - started >= LIFETIME_MS) return;
       const items = await runAbandonedCycle(settings, d);
       if (!items.some(isPending)) return;
       await d.wait(nextDelayMs(items, d.now(), settings.graceMs));

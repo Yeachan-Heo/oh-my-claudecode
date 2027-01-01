@@ -47,7 +47,7 @@ vi.mock("../../cli/tmux-utils.js", async (importOriginal) => ({
 
 vi.mock("../../features/rate-limit-wait/tmux-detector.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../features/rate-limit-wait/tmux-detector.js")>()),
-  providerRunningInPane: vi.fn(() => true),
+  providerRunningInPaneAsync: vi.fn(async (): Promise<boolean | null> => true),
   capturePaneContent: mocks.capturePaneContent,
   sendToPane: mocks.sendToPane,
   // Chat routes send through the outcome primitive, which reports through sendToPane: the sends stay counted there.

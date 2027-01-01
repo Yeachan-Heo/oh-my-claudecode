@@ -270,14 +270,14 @@ describe('updateWorkerLaunch', () => {
       config: config({ active_recovery: { phase: 'ready' } as TeamRecoveryAttempt }),
       stateRevision: 4,
     });
-    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: next });
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: descriptor(), to: next } });
     expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
   });
 
   it.each(SLEEP_PHASES)('sleeping team in phase %s is refused before any write or container record', async phase => {
     vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config({ sleep: sleeping(phase) }), stateRevision: 4 });
-    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: containerDescriptor() });
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: descriptor(), to: containerDescriptor() } });
     expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
     expect(recordContainerLaunch).not.toHaveBeenCalled();
@@ -289,7 +289,7 @@ describe('updateWorkerLaunch', () => {
       .mockResolvedValueOnce({ config: config({ state_revision: 5 }), stateRevision: 5 });
     vi.mocked(saveTeamConfigAtRevision).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
 
-    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: next });
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: descriptor(), to: next } });
 
     expect(result).toEqual({ ok: true });
     expect(readRevisionedTeamConfig).toHaveBeenCalledTimes(2);
@@ -303,7 +303,7 @@ describe('updateWorkerLaunch', () => {
   it('three revision races end with stale_state_revision', async () => {
     vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
     vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(false);
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: next }))
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: descriptor(), to: next } }))
       .toEqual({ ok: false, error: 'stale_state_revision' });
     expect(saveTeamConfigAtRevision).toHaveBeenCalledTimes(3);
   });
@@ -313,7 +313,7 @@ describe('updateWorkerLaunch', () => {
     vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config(), stateRevision: 4 });
     vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(true);
 
-    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: containerDesc });
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: descriptor(), to: containerDesc } });
 
     expect(result).toEqual({ ok: true });
     const records = vi.mocked(recordContainerLaunch).mock.calls;
@@ -334,13 +334,27 @@ describe('updateWorkerLaunch', () => {
     });
     vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(true);
 
-    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { assigned_tasks: ['2'] });
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { add_assigned_tasks: ['2'] });
 
     expect(result).toEqual({ ok: true });
     expect(assertHostRecordedLaunch).not.toHaveBeenCalled();
     expect(recordContainerLaunch).not.toHaveBeenCalled();
     const [savedConfig] = vi.mocked(saveTeamConfigAtRevision).mock.calls[0]!;
-    expect(savedConfig.workers[0]!.assigned_tasks).toEqual(['2']);
+    expect(savedConfig.workers[0]!.assigned_tasks).toEqual(['2', '1']);
+  });
+
+  it('keeps an assigned task that another writer added after the first read', async () => {
+    vi.mocked(readRevisionedTeamConfig)
+      .mockResolvedValueOnce({ config: config(), stateRevision: 4 })
+      .mockResolvedValueOnce({
+        config: config({ state_revision: 5, workers: [worker({ assigned_tasks: ['1', '7'] })] }),
+        stateRevision: 5,
+      });
+    vi.mocked(saveTeamConfigAtRevision).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { add_assigned_tasks: ['2'] })).toEqual({ ok: true });
+    const [savedConfig] = vi.mocked(saveTeamConfigAtRevision).mock.calls[1]!;
+    expect(savedConfig.workers[0]!.assigned_tasks).toEqual(['2', '1', '7']);
   });
 });
 
@@ -392,7 +406,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
   it('a false save followed by a true save ends ok with the registry on the new launch alone', async () => {
     vi.mocked(saveTeamConfigAtRevision).mockResolvedValueOnce(false);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW })).toEqual({ ok: true });
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: OLD, to: NEW } })).toEqual({ ok: true });
     expect(saveTeamConfigAtRevision).toHaveBeenCalledTimes(2);
     expect(vi.mocked(recordContainerLaunch).mock.calls.map(call => call[4])).toEqual([OLD, OLD, undefined]);
     expect(registry).toEqual([NEW]);
@@ -402,7 +416,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
   it('three false saves end with stale_state_revision and the registry accepts both the old and the new launch', async () => {
     vi.mocked(saveTeamConfigAtRevision).mockResolvedValue(false);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: OLD, to: NEW } }))
       .toEqual({ ok: false, error: 'stale_state_revision' });
     expect(saveTeamConfigAtRevision).toHaveBeenCalledTimes(3);
     expect(recordContainerLaunch).toHaveBeenCalledTimes(3);
@@ -414,20 +428,31 @@ describe('updateWorkerLaunch against the host launch registry', () => {
   it('a save that throws ends with config_commit_failed and the registry still accepts the old launch', async () => {
     vi.mocked(saveTeamConfigAtRevision).mockRejectedValue(new Error('disk full'));
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: OLD, to: NEW } }))
       .toEqual({ ok: false, error: 'config_commit_failed' });
     expect(recordContainerLaunch).toHaveBeenCalledTimes(1);
     expect(registry).toEqual([NEW, OLD]);
     expect(() => assertHostRecordedLaunch(OLD, TEAM, 'worker-1', CWD)).not.toThrow();
   });
 
-  it('a registry with only the new launch, and the config on the old one, ends ok after a false save', async () => {
+  it('a registry that holds only the new launch, while the config holds the old one, is refused with no write', async () => {
     registry = [NEW];
-    vi.mocked(saveTeamConfigAtRevision).mockResolvedValueOnce(false);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW })).toEqual({ ok: true });
-    expect(recordContainerLaunch).toHaveBeenCalledTimes(1);
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: OLD, to: NEW } }))
+      .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
+    expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(recordContainerLaunch).not.toHaveBeenCalled();
     expect(registry).toEqual([NEW]);
+    expect(stored.config.workers[0]!.launch_descriptor).toEqual(OLD);
+  });
+
+  it('a launch the caller did not read is refused with no write', async () => {
+    configWithWorker(NEW);
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: OLD, to: TAMPERED } }))
+      .toEqual({ ok: false, error: 'stale_state_revision' });
+    expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(recordContainerLaunch).not.toHaveBeenCalled();
     expect(stored.config.workers[0]!.launch_descriptor).toEqual(NEW);
   });
 
@@ -436,7 +461,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
       throw new Error('disk full');
     });
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: OLD, to: NEW } }))
       .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
     expect(stored.config.workers[0]!.launch_descriptor).toEqual(OLD);
@@ -451,7 +476,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
         throw new Error('disk full');
       });
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW })).toEqual({ ok: true });
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: OLD, to: NEW } })).toEqual({ ok: true });
     expect(stored.config.workers[0]!.launch_descriptor).toEqual(NEW);
     expect(registry).toEqual([NEW, OLD]);
   });
@@ -459,7 +484,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
   it('a worker without a current launch records the new launch alone, before and after the config write', async () => {
     configWithWorker(undefined);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW })).toEqual({ ok: true });
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: undefined, to: NEW } })).toEqual({ ok: true });
     expect(vi.mocked(recordContainerLaunch).mock.calls).toEqual([
       [CWD, TEAM, 'worker-1', NEW],
       [CWD, TEAM, 'worker-1', NEW],
@@ -470,7 +495,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
   it('a config launch that the registry does not record, changed to the same launch, is refused with no write', async () => {
     configWithWorker(TAMPERED);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: TAMPERED }))
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: TAMPERED, to: TAMPERED } }))
       .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
     expect(recordContainerLaunch).not.toHaveBeenCalled();
@@ -480,7 +505,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
   it('a config launch that the registry does not record, changed to a launch it does not record either, is refused with no write', async () => {
     configWithWorker(TAMPERED);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: TAMPERED, to: NEW } }))
       .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
     expect(recordContainerLaunch).not.toHaveBeenCalled();
@@ -490,7 +515,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
   it('a host launch in a team with a registry that does not record it is refused with no write', async () => {
     configWithWorker(HOST);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW }))
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: HOST, to: NEW } }))
       .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
     expect(recordContainerLaunch).not.toHaveBeenCalled();
@@ -501,7 +526,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
     registry = undefined;
     configWithWorker(HOST);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: NEW })).toEqual({ ok: true });
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: HOST, to: NEW } })).toEqual({ ok: true });
     expect(vi.mocked(recordContainerLaunch).mock.calls[0]![4]).toEqual(HOST);
     expect(registry).toEqual([NEW]);
   });
@@ -511,7 +536,7 @@ describe('updateWorkerLaunch against the host launch registry', () => {
     registry = [NEW, OLD];
     configWithWorker(OLD);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: THIRD })).toEqual({ ok: true });
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: OLD, to: THIRD } })).toEqual({ ok: true });
     expect(stored.config.workers[0]!.launch_descriptor).toEqual(THIRD);
     expect(registry).toEqual([THIRD]);
   });
@@ -519,9 +544,9 @@ describe('updateWorkerLaunch against the host launch registry', () => {
   it('changing only assigned_tasks writes no launch record and leaves the registry alone', async () => {
     configWithWorker(OLD);
 
-    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { assigned_tasks: ['2'] })).toEqual({ ok: true });
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { add_assigned_tasks: ['2'] })).toEqual({ ok: true });
     expect(recordContainerLaunch).not.toHaveBeenCalled();
     expect(registry).toEqual([OLD]);
-    expect(stored.config.workers[0]!.assigned_tasks).toEqual(['2']);
+    expect(stored.config.workers[0]!.assigned_tasks).toEqual(['2', '1']);
   });
 });

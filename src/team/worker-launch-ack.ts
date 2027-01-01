@@ -358,7 +358,15 @@ export interface MaterializedWorkerLaunchTransport {
   authorityDigest: string;
 }
 
-type JsonReadResult = { kind: 'absent' } | { kind: 'malformed' } | { kind: 'value'; value: unknown };
+/** A record that exists but cannot be read now (an I/O error, a descriptor limit) is not malformed: it may be readable on the next read. */
+type JsonReadResult =
+  | { kind: 'absent' }
+  | { kind: 'malformed' }
+  | { kind: 'unreadable' }
+  | { kind: 'value'; value: unknown };
+
+/** Thrown by loadWorkerLaunchAttempt when its record is unreadable and the caller asked for the refusal. */
+export const WORKER_LAUNCH_RECORD_UNREADABLE = 'worker_launch_record_unreadable' as const;
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -619,10 +627,15 @@ export async function readProviderCompletionExitCode(
 }
 
 async function readJson(path: string): Promise<JsonReadResult> {
+  let text: string;
   try {
-    return { kind: 'value', value: JSON.parse(await readFile(path, 'utf8')) as unknown };
+    text = await readFile(path, 'utf8');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { kind: 'absent' };
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : { kind: 'unreadable' };
+  }
+  try {
+    return { kind: 'value', value: JSON.parse(text) as unknown };
+  } catch {
     return { kind: 'malformed' };
   }
 }
@@ -701,7 +714,7 @@ export async function persistWorkerLaunchFencedCapture(attempt: WorkerLaunchAtte
 export async function addToWorkerLaunchFencedCapture(attempt: WorkerLaunchAttempt, items: unknown[]): Promise<boolean> {
   const earlier = await readJson(`${attempt.decisionPath}.retired.fenced-capture`);
   let held: unknown[] = [];
-  if (earlier.kind === 'malformed') return false;
+  if (earlier.kind === 'malformed' || earlier.kind === 'unreadable') return false;
   if (earlier.kind === 'value') {
     const record = earlier.value as { kind?: unknown; capture?: unknown };
     if (!identityMatches(earlier.value, attempt) || record.kind !== 'worker_launch_fenced_capture' || !Array.isArray(record.capture)) return false;
@@ -815,19 +828,27 @@ export async function prepareWorkerLaunchAttempt(input: {
   return attempt;
 }
 
-export async function loadWorkerLaunchAttempt(input: {
-  cwd: string;
-  teamName: string;
-  workerName: string;
-  instanceId: string;
-  paneId: string;
-  provider: CliAgentType;
-  attemptId: string;
-  runtimeCliPath: string;
-}): Promise<WorkerLaunchAttempt | null> {
+/**
+ * The launch attempt a record names. A missing or malformed record is null. An unreadable one is null too, unless `throwIfUnreadable` is set:
+ * then it throws WORKER_LAUNCH_RECORD_UNREADABLE, so a caller that must not treat the attempt as absent can refuse.
+ */
+export async function loadWorkerLaunchAttempt(
+  input: {
+    cwd: string;
+    teamName: string;
+    workerName: string;
+    instanceId: string;
+    paneId: string;
+    provider: CliAgentType;
+    attemptId: string;
+    runtimeCliPath: string;
+  },
+  options: { throwIfUnreadable?: boolean } = {},
+): Promise<WorkerLaunchAttempt | null> {
   if (!isValidTeamInstanceId(input.instanceId)) return null;
   const expectedPath = absPath(input.cwd, TeamPaths.workerLaunchExpected(input.teamName, input.workerName, input.attemptId));
   const expected = await readJson(expectedPath);
+  if (expected.kind === 'unreadable' && options.throwIfUnreadable) throw new Error(WORKER_LAUNCH_RECORD_UNREADABLE);
   if (expected.kind !== 'value' || !isValidIdentity(expected.value)) return null;
   const identity = expected.value;
   if (identity.attempt_id !== input.attemptId || identity.team_name !== input.teamName
@@ -1079,7 +1100,7 @@ export async function materializeWorkerLaunchTransport(input: {
         throw new Error('worker_launch_attempt_inactive');
       }
       const existingOwner = await readJson(attempt.transportOwnerPath);
-      if (existingOwner.kind === 'malformed'
+      if (existingOwner.kind === 'malformed' || existingOwner.kind === 'unreadable'
         || (existingOwner.kind === 'value' && !transportOwnerMatches(existingOwner.value, attempt, spec.authority_digest))) {
 
         throw new Error('worker_launch_transport_owner_conflict');
@@ -1131,7 +1152,8 @@ async function cleanupWorkerLaunchTransportUnlocked(
 ): Promise<boolean> {
   const owner = await readJson(attempt.transportOwnerPath);
   const proof = await readJson(attempt.transportCleanupCompletePath);
-  if (owner.kind === 'malformed' || proof.kind === 'malformed') return false;
+  if (owner.kind === 'malformed' || owner.kind === 'unreadable'
+    || proof.kind === 'malformed' || proof.kind === 'unreadable') return false;
   if (owner.kind === 'value' && !transportOwnerMatches(owner.value, attempt)) return false;
   if (proof.kind === 'value' && !cleanupProofMatches(proof.value, attempt)) return false;
   const hasTransportFiles = existsSync(attempt.bootstrapDescriptorPath) || existsSync(attempt.wrapperPath);
@@ -1267,7 +1289,8 @@ async function acceptObservedAcknowledgement(
   attempt: WorkerLaunchAttempt,
   read: JsonReadResult,
 ): Promise<WorkerLaunchAcceptance | null> {
-  if (read.kind === 'absent') return null;
+  // An unreadable acknowledgement is not yet one: the wait goes on, and a final read that still fails times out.
+  if (read.kind === 'absent' || read.kind === 'unreadable') return null;
   if (read.kind === 'malformed') return { ok: false, reason: 'ack_malformed' };
   const invalid = acknowledgementResult(read.value, attempt);
   if (invalid) return invalid;
@@ -1351,7 +1374,7 @@ export async function retireWorkerLaunchAttempt(
       const existing = await readJson(retiredPath);
       if (existing.kind === 'value') {
         if (!identityMatches(existing.value as Partial<WorkerLaunchIdentity>, attempt)) return false;
-      } else if (existing.kind === 'malformed') {
+      } else if (existing.kind === 'malformed' || existing.kind === 'unreadable') {
         return false;
       } else {
         await writeExclusiveAtomic(retiredPath, {
@@ -1423,7 +1446,7 @@ export async function retireAndCleanupCurrentWorkerLaunchAttempt(
       const existing = await readJson(retiredPath);
       if (existing.kind === 'value') {
         if (!identityMatches(existing.value as Partial<WorkerLaunchIdentity>, attempt)) return false;
-      } else if (existing.kind === 'malformed') {
+      } else if (existing.kind === 'malformed' || existing.kind === 'unreadable') {
         return false;
       } else {
         await writeExclusiveAtomic(retiredPath, {
@@ -1761,11 +1784,11 @@ export async function observeWorkerLaunchProvider(
     if (!isValidWorkerLaunchAcknowledgement(acknowledgement, attempt)) return 'unknown';
 
     const current = await readJson(attempt.currentPath);
-    if (current.kind === 'malformed'
+    if (current.kind === 'malformed' || current.kind === 'unreadable'
       || (current.kind === 'value' && !identityMatches(current.value, attempt))) return 'unknown';
 
     const decision = await readJson(attempt.decisionPath);
-    if (decision.kind === 'malformed'
+    if (decision.kind === 'malformed' || decision.kind === 'unreadable'
       || (decision.kind === 'value'
         && (!identityMatches(decision.value, attempt)
           || (decision.value as Partial<WorkerLaunchDecision>).kind !== 'worker_launch_decision'))) {
@@ -2051,7 +2074,7 @@ export async function recordWorkerLaunchEndedByReboot(
  */
 export async function endWorkerLaunchOfEarlierBoot(attempt: WorkerLaunchAttempt): Promise<boolean> {
   const started = await readJson(attempt.startedPath);
-  if (started.kind === 'malformed') return false;
+  if (started.kind === 'malformed' || started.kind === 'unreadable') return false;
   const accepted = await isWorkerLaunchAttemptAccepted(attempt);
   if (started.kind === 'value') {
     if (!await recordWorkerLaunchEndedByReboot(attempt)) return false;
@@ -2464,6 +2487,7 @@ async function awaitExternalTerminationCompletion(
       && (completed.value as Record<string, unknown>).authority_digest === spec.authority_digest
       && (completed.value as Record<string, unknown>).containment_nonce === spec.containment_nonce) return true;
     if (completed.kind === 'malformed') return false;
+    // An absent or unreadable completion record is waited for until the deadline: a read that fails now may succeed on the next poll.
     await sleep(10);
   }
   return false;

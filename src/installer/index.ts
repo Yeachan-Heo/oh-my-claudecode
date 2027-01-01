@@ -388,6 +388,8 @@ export const STANDALONE_HOOK_LIB_FILES = [
   'secret-substitute.mjs',
   'session-guard.mjs',
   'session-owner.mjs',
+  'session-recover-host.mjs',
+  'session-recover.mjs',
   'shell-options.mjs',
   'shell-parse.mjs',
   'shell-wrappers.mjs',

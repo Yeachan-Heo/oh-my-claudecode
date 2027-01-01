@@ -2,7 +2,8 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
+import { doctorPushCommand } from '../cli/commands/doctor-push.js';
 import { checkPush, pushCheckWarnings, pushFailureText, wantsPr, wantsPush } from '../../scripts/lib/push-check.mjs';
 import type { PushFailureReason } from '../../scripts/lib/push-check.mjs';
 
@@ -137,7 +138,7 @@ function ghEnv(mode: 'ok' | 'old' | 'refuse' | 'sleep', log: string): NodeJS.Pro
 echo "$*" >> "${log}"
 if [ "$1" = auth ] && [ "$2" = token ]; then printf tok-work; exit 0; fi
 case "$PUSH_CHECK_TEST_GH_MODE" in
-  sleep) sleep 30 ;;
+  sleep) exec sleep 30.731 ;;
   refuse) exit 1 ;;
   old) case "$*" in *--active*) echo "unknown flag: --active" >&2; exit 1 ;; esac ;;
 esac
@@ -150,6 +151,41 @@ exit 0
     PUSH_CHECK_TEST_GH_MODE: mode,
     GIT_ALLOW_PROTOCOL: 'file',
   });
+}
+
+// The `sleep 30.731` processes that ps lists, by the lines it prints. The odd duration is unique to the gh stand-in, so a sleep of
+// another test is never counted.
+function sleepProcesses(): string[] {
+  return execFileSync('ps', ['-eo', 'pid=,args='], { encoding: 'utf8' })
+    .split('\n')
+    .filter((line) => /^\s*\d+ sleep 30\.731$/.test(line));
+}
+
+// The `sleep 30.731` processes that started after the snapshot `before`, once they have had up to 5 s to exit.
+async function sleepsLeftAfter(before: string[]): Promise<string[]> {
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const left = sleepProcesses().filter((line) => !before.includes(line));
+    if (left.length === 0) return left;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return sleepProcesses().filter((line) => !before.includes(line));
+}
+
+// The git program of this machine, found on PATH.
+function realGit(): string {
+  const dir = (process.env.PATH ?? '').split(delimiter).find((entry) => entry !== '' && existsSync(join(entry, 'git')));
+  if (dir === undefined) throw new Error('git is not on PATH');
+  return join(dir, 'git');
+}
+
+// A PATH with git and without gh. The git on it is a shim that runs the real git, so gh cannot be started.
+function noGhEnv(): NodeJS.ProcessEnv {
+  const binDir = join(tempDir('no-gh'), 'bin');
+  mkdirSync(binDir);
+  const shim = join(binDir, 'git');
+  writeFileSync(shim, `#!/bin/sh\nexec "${realGit()}" "$@"\n`);
+  chmodSync(shim, 0o755);
+  return testEnv({ PATH: binDir, GIT_ALLOW_PROTOCOL: 'file' });
 }
 
 // The reason, the sample git error, and the text of each row of the failure table.
@@ -235,6 +271,12 @@ describe('pushCheckWarnings', () => {
     ]);
   });
 
+  it('gives gh its own warning when gh could not be started, not a login warning', () => {
+    expect(pushCheckWarnings({ push: 'ok', gh: 'missing', reason: null, remote: 'origin', host: 'github.com' })).toEqual([
+      'Push check: gh could not be started, so a pull request cannot be opened. Install the GitHub CLI (gh) and check that it runs.',
+    ]);
+  });
+
   it('names the remote of a push that does not answer', () => {
     expect(pushCheckWarnings({ push: 'timeout', gh: 'skipped', reason: null, remote: 'fork', host: null })).toEqual([
       'Push check: no answer from fork in time, so push access is unknown.',
@@ -312,6 +354,19 @@ describe('checkPush on a local bare repository', () => {
     git(['config', `branch.${branch}.remote`, 'c'], work);
 
     expect(await checkPush({ cwd: work, pr: false, env: testEnv(), timeoutMs: 10_000 })).toMatchObject({ push: 'ok', remote: 'b' });
+  });
+
+  it('pushes to a branch setting that holds an address, and does not print the address', async () => {
+    const work = commitRepo();
+    const bare = bareRepo('address');
+    git(['remote', 'add', 'origin', join(tempDir('missing'), 'gone.git')], work);
+    const branch = git(['symbolic-ref', '--short', 'HEAD'], work);
+    git(['config', `branch.${branch}.pushremote`, bare], work);
+
+    const result = await checkPush({ cwd: work, pr: false, env: testEnv(), timeoutMs: 10_000 });
+
+    expect(result).toEqual({ push: 'ok', gh: 'skipped', reason: null, remote: 'the branch remote', host: null });
+    expect(JSON.stringify(result)).not.toContain(bare);
   });
 
   it('pushes to the remote of the branch before origin', async () => {
@@ -489,6 +544,14 @@ describe.skipIf(!POSIX)('checkPush and gh (posix)', () => {
     expect(result).toEqual({ push: 'ok', gh: 'failed', reason: null, remote: 'origin', host: 'github.com' });
   });
 
+  it.skipIf(!POSIX)('reports gh as missing, not logged out, when gh cannot be started', async () => {
+    const work = githubRepo();
+
+    const result = await checkPush({ cwd: work, pr: true, env: noGhEnv(), timeoutMs: 10_000 });
+
+    expect(result).toEqual({ push: 'ok', gh: 'missing', reason: null, remote: 'origin', host: 'github.com' });
+  });
+
   it('asks gh about the GHE host, and names it in the warning when gh is not logged in', async () => {
     const work = githubRepo('https://acme.ghe.com/acme/app.git');
     const ghLog = join(tempDir('gh-log'), 'gh.log');
@@ -506,11 +569,31 @@ describe.skipIf(!POSIX)('checkPush and gh (posix)', () => {
     const work = githubRepo();
     const ghLog = join(tempDir('gh-log'), 'gh.log');
     const started = Date.now();
+    const before = sleepProcesses();
 
     const result = await checkPush({ cwd: work, pr: true, env: ghEnv('sleep', ghLog), timeoutMs: 3_000 });
 
     expect(result).toEqual({ push: 'ok', gh: 'timeout', reason: null, remote: 'origin', host: 'github.com' });
     expect(Date.now() - started).toBeLessThan(8_000);
+    // The stand-in execs sleep, so the sleep is the gh process itself: stopping gh must leave no sleep behind.
+    expect(await sleepsLeftAfter(before)).toEqual([]);
+  });
+
+  it('asks gh about the host an ssh alias reaches, not the alias', async () => {
+    const work = commitRepo();
+    git(['remote', 'add', 'origin', 'git@github-work:acme/app.git'], work);
+    const ghLog = join(tempDir('gh-log'), 'gh.log');
+    const sshBin = join(tempDir('ssh'), 'bin');
+    mkdirSync(sshBin);
+    const ssh = join(sshBin, 'ssh');
+    writeFileSync(ssh, '#!/bin/sh\necho "hostname github.com"\n');
+    chmodSync(ssh, 0o755);
+    const gh = ghEnv('ok', ghLog);
+
+    const result = await checkPush({ cwd: work, pr: true, env: { ...gh, PATH: `${sshBin}${delimiter}${gh.PATH}` }, timeoutMs: 10_000 });
+
+    expect(result).toMatchObject({ gh: 'ok', host: 'github.com' });
+    expect(readFileSync(ghLog, 'utf8')).toBe('auth status --active --hostname github.com\n');
   });
 
   it('does not call gh when no pull request is expected', async () => {
@@ -532,5 +615,26 @@ describe.skipIf(!POSIX)('checkPush and gh (posix)', () => {
 
     expect(result).toMatchObject({ push: 'ok', gh: 'skipped' });
     expect(existsSync(ghLog)).toBe(false);
+  });
+});
+
+describe('doctorPushCommand when gh cannot be started', () => {
+  it.skipIf(!POSIX)('exits 1 with its own gh warning, not the login one, when --pr is given', async () => {
+    const work = githubRepo();
+    const lines: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((line?: unknown) => {
+      lines.push(String(line));
+    });
+    try {
+      const code = await doctorPushCommand({ pr: true }, work, noGhEnv());
+
+      expect(code).toBe(1);
+      expect(lines).toEqual([
+        'Push check: ok, git push to origin would work.',
+        'Push check: gh could not be started, so a pull request cannot be opened. Install the GitHub CLI (gh) and check that it runs.',
+      ]);
+    } finally {
+      log.mockRestore();
+    }
   });
 });

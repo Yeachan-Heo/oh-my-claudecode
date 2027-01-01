@@ -54,6 +54,8 @@ export interface DingtalkAdapterOptions {
 interface ReplyTarget {
   url: string;
   expiresAt: number;
+  /** The sender whose conversation this is; a send checks the allow list for it again. */
+  senderId: string;
 }
 
 interface Frame {
@@ -81,13 +83,18 @@ function dingtalkStatePath(): string {
   return getGlobalOmcStatePath("notify", "dingtalk-state.json");
 }
 
-/** The reply target the reply listener last wrote; a missing or broken file has none. */
+/** The reply target the reply listener last wrote; a missing, broken or sender-less file has none. */
 function readReplyTarget(file: string): ReplyTarget | undefined {
   if (!existsSync(file)) return undefined;
   try {
     const target = (JSON.parse(readFileSync(file, "utf-8")) as { replyTarget?: Partial<ReplyTarget> | null }).replyTarget;
-    if (typeof target?.url === "string" && typeof target.expiresAt === "number") {
-      return { url: target.url, expiresAt: target.expiresAt };
+    if (
+      typeof target?.url === "string" &&
+      typeof target.expiresAt === "number" &&
+      typeof target.senderId === "string" &&
+      target.senderId !== ""
+    ) {
+      return { url: target.url, expiresAt: target.expiresAt, senderId: target.senderId };
     }
   } catch {
     // A broken file has no target.
@@ -142,7 +149,7 @@ function handleFrame(
   socket: SocketLike,
   raw: string,
   onMessage: InboundHandler,
-  setReplyTarget: (target: ReplyTarget, senderId: string) => void,
+  setReplyTarget: (target: ReplyTarget) => void,
   log: (message: string) => void,
 ): void {
   let frame: Frame;
@@ -176,7 +183,7 @@ function handleFrame(
   if (typeof text === "string" && text !== "" && senderId !== "" && conversationId !== "") {
     // Only a one-to-one conversation becomes the reply target ("1" is a single chat): a group's webhook would post to all members.
     if (robot.conversationType === "1" && typeof robot.sessionWebhook === "string" && typeof robot.sessionWebhookExpiredTime === "number") {
-      setReplyTarget({ url: robot.sessionWebhook, expiresAt: robot.sessionWebhookExpiredTime }, senderId);
+      setReplyTarget({ url: robot.sessionWebhook, expiresAt: robot.sessionWebhookExpiredTime, senderId });
     }
     onMessage({
       platform: "dingtalk",
@@ -196,7 +203,7 @@ function runSocket(
   signal: AbortSignal,
   webSocketImpl: SocketConstructor,
   onMessage: InboundHandler,
-  setReplyTarget: (target: ReplyTarget, senderId: string) => void,
+  setReplyTarget: (target: ReplyTarget) => void,
   log: (message: string) => void,
   onOpen: () => void,
 ): Promise<void> {
@@ -230,7 +237,9 @@ export function createDingtalkAdapter(options: DingtalkAdapterOptions = {}): Pla
       const settings = dingtalkSettings(env());
       if (!settings) return failure("OMC_DINGTALK_CLIENT_ID and OMC_DINGTALK_CLIENT_SECRET are not set");
       const target = readReplyTarget(dingtalkStatePath());
-      if (!target || target.expiresAt <= Date.now()) {
+      // The sender may have been removed from the allow list since the target was written.
+      const { senderAllowed } = await import("./inbound.js");
+      if (!target || target.expiresAt <= Date.now() || !senderAllowed("dingtalk", target.senderId, env())) {
         return failure("no DingTalk conversation from an allowed sender has a live sessionWebhook; such a sender must message the robot first");
       }
       try {
@@ -264,8 +273,8 @@ export function createDingtalkAdapter(options: DingtalkAdapterOptions = {}): Pla
       }
       const { senderAllowed } = await import("./inbound.js");
       // Only an allowed sender's conversation becomes the reply target, so notifications never reach a stranger.
-      const setTarget = (target: ReplyTarget, senderId: string) => {
-        if (!senderAllowed("dingtalk", senderId, env())) return;
+      const setTarget = (target: ReplyTarget) => {
+        if (!senderAllowed("dingtalk", target.senderId, env())) return;
         try {
           writeSecureJson(dingtalkStatePath(), { replyTarget: target });
         } catch (error) {

@@ -432,6 +432,15 @@ describe('voice call manager', () => {
       expect(consult.mock.calls[0][0]).toMatchObject({ heard: null, opening: true });
     });
 
+    it('falls back with the timing of the reply the live session left unsaved as a turn of the record', async () => {
+      const timing = { totalMs: 1200, firstTextMs: 5, firstSentMs: 300 };
+      const manager = build('safe-read-only', openFast(fakeLive({ lines: [{ who: 'agent', text: 'Dzień dobry.' }], timing })));
+      await manager.initiate({ to: TO, task: TASK, mode: 'fast' });
+      manager.setState('call-1', 'answered');
+      manager.fallBackToClassic('call-1', 'relay: no answer');
+      expect(manager.get('call-1').turns).toEqual([timing]);
+    });
+
     it('falls back with one turn that says again the reply the callee did not hear', async () => {
       const manager = build('safe-read-only', openFast(fakeLive({ lines: [{ who: 'agent', text: 'Dzień dobry.' }], unheard: true })));
       await manager.initiate({ to: TO, task: TASK, mode: 'fast' });

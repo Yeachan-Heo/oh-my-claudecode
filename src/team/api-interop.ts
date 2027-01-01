@@ -870,7 +870,7 @@ function leaderMailboxNext(
     sentences.push(`Mark each report you have handled: ${leaderMarkDeliveredCommand(teamName, '<message_id>')}`);
   }
   if (messages.some((message) => openIds.has(message.message_id))) {
-    sentences.push(`Answer each open question: ${leaderAnswerCommand(teamName, '<worker>')}. Reading or marking it does not close it.`);
+    sentences.push(`Answer each open question. Reading or marking it does not close it:\n${leaderAnswerCommand(teamName, '<worker>')}`);
   }
   return sentences.length > 0 ? sentences.join('\n') : undefined;
 }

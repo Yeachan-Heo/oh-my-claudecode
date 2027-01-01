@@ -511,6 +511,13 @@ const LIST_STORED = feature('list-stored', 'Stored list value', {
   storedCustom: true,
   howTo: 'Fix it by hand in settings.json.',
 });
+// A list whose value the panel does not know and cannot switch: the screen names the file that holds it.
+const CUSTOM_LIST = feature('custom-list', 'Custom list value', {
+  state: 'custom',
+  source: 'settings',
+  canToggle: false,
+  howTo: 'Fix it by hand in settings.json.',
+});
 const NEEDS_LIST = feature('needs-list', 'Needs the stored list', {
   group: 'messages',
   missing: ['Turn on list-stored first.'],
@@ -540,6 +547,21 @@ const NEEDS_EARLIER = feature('needs-earlier', 'Needs the earlier value', {
   missing: ['Turn on stored first.'],
   gaps: [switchGap('Turn on stored first.', 'stored')],
 });
+// Shows a known state from the shell while settings.json holds a value the panel does not know, and that value needs the channel.
+const STORED_NEEDY = feature('stored-needy', 'Stored needy value', {
+  state: 'off',
+  source: 'shell',
+  storedCustom: true,
+  missing: ['Turn on channel first.'],
+  gaps: [switchGap('Turn on channel first.', 'channel')],
+});
+const NEEDS_NEEDY = feature('needs-needy', 'Needs the needy value', {
+  group: 'messages',
+  missing: ['Turn on stored-needy first.'],
+  gaps: [switchGap('Turn on stored-needy first.', 'stored-needy')],
+});
+// A switch that the shell shows as on, and that nothing in settings.json sets.
+const SHELL_ON = feature('shellon', 'Shell on value', { state: 'on', source: 'shell' });
 const withFeatures = (...extra: FeatureView[]): PanelModel => sample({ features: [...sample().features, ...extra] });
 
 describe('features screen: collecting changes', () => {
@@ -587,6 +609,13 @@ describe('features screen: collecting changes', () => {
     const driver = new Driver(withFeatures(LIST_STORED)).find('list-stored').press(' ');
     expect(driver.text()).toContain('Fix it by hand in settings.json.');
     expect(driver.text()).not.toContain('Replace the value of');
+    expect(driver.state.pending.size).toBe(0);
+  });
+
+  it('names the file to fix for a custom value that cannot be switched here, and asks nothing', () => {
+    const driver = new Driver(withFeatures(CUSTOM_LIST)).find('custom-list').press(' ');
+    expect(driver.text()).toContain('Fix it by hand in settings.json.');
+    expect(driver.text()).not.toContain('Set this one by hand');
     expect(driver.state.pending.size).toBe(0);
   });
 
@@ -639,6 +668,20 @@ describe('features screen: collecting changes', () => {
     driver.press('enter');
     expect(driver.state.view.name).toBe('list');
     expect([...driver.state.pending.keys()]).toEqual(['feature:needs-three', 'feature:shellknown', 'feature:channel']);
+  });
+
+  it('does not propose the needs of a switch whose stored value the user keeps', () => {
+    const driver = new Driver(withFeatures(STORED_NEEDY, NEEDS_NEEDY)).find('needs-needy').press(' ', 'enter');
+    expect(driver.text()).toContain('Replace the value of Stored needy value?');
+    driver.press('enter');
+    expect(driver.state.view.name).toBe('list');
+    expect(driver.text()).not.toContain('Also turn on Channel server');
+    expect([...driver.state.pending.keys()]).toEqual(['feature:needs-needy']);
+  });
+
+  it('saves the state that a switch gets from the shell when the user picks it', () => {
+    const driver = new Driver(withFeatures(SHELL_ON)).find('shellon').press('enter', 'enter', 'enter');
+    expect(driver.state.pending.get('feature:shellon')).toMatchObject({ to: 'on', force: false });
   });
 
   it('takes a replacement the user agreed to earlier into "Also turn on" without asking again', () => {

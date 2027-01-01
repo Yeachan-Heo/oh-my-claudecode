@@ -12,6 +12,7 @@ import { atomicWriteFileSync, fileIdentityOf, sameFileIdentity } from '../../lib
 import { memoryStateRoot } from '../../lib/memory-location.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
 import { writeOrigin } from '../../lib/write-origin.js';
+import { repoOf } from '../../../scripts/lib/auto-check-config.mjs';
 import { startPublishDrain } from './drainer.js';
 import { allowedSinks, outwardEntry } from './guard.js';
 
@@ -114,25 +115,32 @@ function sameName(folder: string, a: string, b: string): boolean {
  * The first entry of `OMC_MEMORY_PUBLISH_EXCLUDE` that matches a project, as the user wrote it, or undefined. It does not look at
  * `OMC_MEMORY_PUBLISH`. A full path matches the folder it leads to, so a symlink on either side matches. A name or a relative path is
  * compared with the end of the project path and never with the current directory, which differs between a hook and the drain. An
- * entry that cannot be compared, such as a path without read permission, counts as a match: in doubt nothing is sent.
+ * entry that cannot be compared, such as a path without read permission, counts as a match: in doubt nothing is sent. A linked worktree is
+ * excluded with the main repository it belongs to.
  */
 export function publishExcludedBy(project: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const entries = (env.OMC_MEMORY_PUBLISH_EXCLUDE ?? '').split(',').map(part => part.trim()).filter(Boolean);
-  return entries.find(entry => {
-    if (entry === project || entry === basename(project)) return true;
-    try {
-      const path = excludePath(entry, env);
-      if (isAbsolute(path)) return samePlace(path, project);
-      const tail = path.split(sep);
-      return [resolve(project), safeRealpath(project, { native: true, strict: true })].some(dir => {
-        const parts = dir.split(sep);
-        const start = parts.length - tail.length;
-        return start > 0 && tail.every((name, i) => sameName(parts.slice(0, start + i).join(sep), name, parts[start + i]));
-      });
-    } catch {
-      return true;
-    }
-  });
+  if (entries.length === 0) return undefined;
+  const { root, key } = repoOf(project);
+  const places = key === root ? [project] : [project, key];
+  return entries.find(entry => places.some(place => excludes(entry, place, env)));
+}
+
+/** Whether one entry of the exclude list stands for this folder. */
+function excludes(entry: string, place: string, env: NodeJS.ProcessEnv): boolean {
+  if (entry === place || entry === basename(place)) return true;
+  try {
+    const path = excludePath(entry, env);
+    if (isAbsolute(path)) return samePlace(path, place);
+    const tail = path.split(sep);
+    return [resolve(place), safeRealpath(place, { native: true, strict: true })].some(dir => {
+      const parts = dir.split(sep);
+      const start = parts.length - tail.length;
+      return start > 0 && tail.every((name, i) => sameName(parts.slice(0, start + i).join(sep), name, parts[start + i]));
+    });
+  } catch {
+    return true;
+  }
 }
 
 /** Whether publishing is on for a project: `OMC_MEMORY_PUBLISH=1` and no entry of `OMC_MEMORY_PUBLISH_EXCLUDE` matches it. */

@@ -7,6 +7,10 @@ import { noPromptDefaults } from './non-interactive-env.mjs';
 
 const PUSH_REF = 'HEAD:refs/heads/omc-push-check';
 const DEFAULT_SSH_COMMAND = 'ssh -o BatchMode=yes';
+// The name shown for a branch setting that holds an address. The address itself may carry a password, so it is never printed.
+const BRANCH_REMOTE_NAME = 'the branch remote';
+// An ssh alias as `ssh -G` takes it; a leading '-' would be read as an option.
+const SSH_ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 // The config keys that choose the remote, and the ssh command. git prints section and variable names in lower case.
 const CONFIG_KEYS = '^(core\\.sshcommand|remote\\.pushdefault|remote\\..+\\.(url|pushurl)|branch\\..+\\.(pushremote|remote))$';
 
@@ -67,12 +71,13 @@ export function pushCheckWarnings(result) {
   else if (result.push === 'timeout') lines.push(`Push check: no answer from ${result.remote ?? 'origin'} in time, so push access is unknown.`);
   // host is set whenever gh ran, so a failed gh always has one.
   if (result.gh === 'failed') lines.push(ghFailedText(result.host));
+  else if (result.gh === 'missing') lines.push('Push check: gh could not be started, so a pull request cannot be opened. Install the GitHub CLI (gh) and check that it runs.');
   else if (result.gh === 'timeout') lines.push('Push check: no answer from gh in time, so pull request access is unknown.');
   return lines;
 }
 
-// Checks one push within timeoutMs for all calls together. Returns { push, gh, reason, remote, host }: push and gh are ok, failed, timeout or skipped;
-// reason names why the push failed and is null otherwise; remote is null when the check is skipped; host is the GitHub host gh was asked about, null when gh was not asked.
+// Checks one push within timeoutMs for all calls together. Returns { push, gh, reason, remote, host }: push is ok, failed, timeout or skipped, and gh is also missing when gh did not start;
+// reason names why the push failed and is null otherwise; remote is the remote's name (BRANCH_REMOTE_NAME for an address in a branch setting), null when the check is skipped; host is the GitHub host gh was asked about, null when gh was not asked.
 // Skipped: no repository, no commit, or no remote. A GitHub account token is fetched first, then the push and gh run in parallel.
 export async function checkPush({ cwd, pr, env, timeoutMs }) {
   const deadline = Date.now() + timeoutMs;
@@ -95,11 +100,9 @@ export async function checkPush({ cwd, pr, env, timeoutMs }) {
   if (config.code !== 0 && config.code !== 1) return skipped();
   const values = parseConfig(config.stdout);
 
-  const remote = chooseRemote(values, branch);
-  if (remote === null) return skipped();
-  const url = first(values, `remote.${remote}.pushurl`) ?? first(values, `remote.${remote}.url`);
-  const host = remoteHost(url);
-  const ghHost = pr && host !== null && isGithubHost(host) ? host : null;
+  const chosen = chooseRemote(values, branch);
+  if (chosen === null) return skipped();
+  const ghHost = pr ? await githubHostOf(chosen.url, quiet) : null;
 
   const account = await accountSpawnEnv(cwd, env, Math.max(0, deadline - Date.now()));
   // The push and gh never wait for a person, whatever OMC_GIT_NO_PROMPTS says: they get the defaults of OMC_GIT_NO_PROMPTS=1.
@@ -110,7 +113,7 @@ export async function checkPush({ cwd, pr, env, timeoutMs }) {
   }
 
   const [push, gh] = await Promise.all([
-    runWithin('git', ['push', '--dry-run', '--no-verify', '--no-recurse-submodules', remote, PUSH_REF], { cwd, env: gitEnv, deadline }),
+    runWithin('git', ['push', '--dry-run', '--no-verify', '--no-recurse-submodules', chosen.target, PUSH_REF], { cwd, env: gitEnv, deadline }),
     ghHost === null ? null : ghStatus(ghHost, { cwd, env: gitEnv, deadline }),
   ]);
 
@@ -119,7 +122,7 @@ export async function checkPush({ cwd, pr, env, timeoutMs }) {
     push: status,
     gh: gh ?? 'skipped',
     reason: status === 'failed' ? failureReason(`${push.stderr}\n${push.stdout}`) : null,
-    remote,
+    remote: chosen.name,
     host: ghHost,
   };
 }
@@ -131,13 +134,15 @@ function runWithin(file, args, { cwd, env, deadline }) {
   return runBounded(file, args, { cwd, env, timeoutMs });
 }
 
-// gh before --active existed rejects the flag; the check then asks again without it.
+// gh before --active existed rejects the flag; the check then asks again without it. A program that did not start, or was stopped by
+// a signal, has no exit code: that is missing, not logged out.
 async function ghStatus(host, options) {
   let result = await runWithin('gh', ['auth', 'status', '--active', '--hostname', host], options);
   if (!result.timedOut && result.code !== 0 && /unknown flag/i.test(result.stderr)) {
     result = await runWithin('gh', ['auth', 'status', '--hostname', host], options);
   }
   if (result.timedOut) return 'timeout';
+  if (result.code === null) return 'missing';
   return result.code === 0 ? 'ok' : 'failed';
 }
 
@@ -163,16 +168,26 @@ function last(values, key) {
   return list === undefined ? undefined : list[list.length - 1];
 }
 
-// The remote git would push to, in order: the branch's pushRemote, remote.pushDefault, the branch's remote, origin.
-// The first name that has a URL wins. Null when none does.
+// The remote git would push to, in order: the branch's pushRemote, remote.pushDefault, the branch's remote, origin. The first name that
+// has a URL wins. A branch setting may hold an address instead of a name (gh pr checkout writes one): git pushes to it, and it is shown
+// as BRANCH_REMOTE_NAME. Null when none applies.
 function chooseRemote(values, branch) {
   const candidates = [
-    branch === null ? undefined : last(values, `branch.${branch}.pushremote`),
-    last(values, 'remote.pushdefault'),
-    branch === null ? undefined : last(values, `branch.${branch}.remote`),
-    'origin',
+    { name: branch === null ? undefined : last(values, `branch.${branch}.pushremote`), fromBranch: true },
+    { name: last(values, 'remote.pushdefault'), fromBranch: false },
+    { name: branch === null ? undefined : last(values, `branch.${branch}.remote`), fromBranch: true },
+    { name: 'origin', fromBranch: false },
   ];
-  return candidates.find((name) => name && (values.has(`remote.${name}.url`) || values.has(`remote.${name}.pushurl`))) ?? null;
+  for (const { name, fromBranch } of candidates) {
+    if (name === undefined || name === '') continue;
+    if (values.has(`remote.${name}.url`) || values.has(`remote.${name}.pushurl`)) {
+      return { name, target: name, url: first(values, `remote.${name}.pushurl`) ?? first(values, `remote.${name}.url`) };
+    }
+    if (fromBranch && (name.includes(':') || name.includes('/'))) {
+      return { name: BRANCH_REMOTE_NAME, target: name, url: name };
+    }
+  }
+  return null;
 }
 
 // The host of a remote address: a URL (https, ssh) or an scp-like address (git@host:path). Null for a local path.
@@ -190,6 +205,20 @@ function remoteHost(url) {
 
 function isGithubHost(host) {
   return host === 'github.com' || host.endsWith('.ghe.com');
+}
+
+// The GitHub host a remote address reaches, or null. An ssh alias (git@github-work:owner/repo) is resolved with `ssh -G`, which reads the
+// ssh config and does not connect. When ssh gives no answer in time, the alias is taken as it is.
+async function githubHostOf(url, options) {
+  const host = remoteHost(url);
+  if (host === null) return null;
+  let target = host;
+  if (!/^https?:\/\//i.test(url) && SSH_ALIAS.test(host)) {
+    const result = await runWithin('ssh', ['-G', host], options);
+    const match = result.code === 0 ? /^hostname (\S+)\s*$/m.exec(result.stdout) : null;
+    if (match !== null) target = match[1].toLowerCase();
+  }
+  return isGithubHost(target) ? target : null;
 }
 
 // The text for a failed gh. github.com has the short command; another host needs its --hostname.

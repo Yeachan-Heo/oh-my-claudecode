@@ -11,11 +11,11 @@ type DaemonCodeModule = typeof import('../daemon-code.js');
 
 const PAST_REJECT_WINDOW_MS = 10 * 60_000 + 1;
 const ONE_MINUTE_MS = 60_000;
-const RATE_LIMIT = 'omc wait still runs the code from before this update. Restart it once: omc wait --stop, then omc wait --start';
-const EVENT_WATCH = 'omc event-watch still runs the code from before this update. Restart it once: OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch start with the same options';
-const EVENT_WATCH_RULES_ONLY = 'omc event-watch still runs the code from before this update. Restart it once: OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch start --rules-only';
-const EVENT_WATCH_RULES_ONLY_WIN32 = 'omc event-watch still runs the code from before this update. Restart it once: in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch stop, then set "OMC_EVENT_WATCH=1" && omc event-watch start --rules-only; in PowerShell: $env:OMC_EVENT_WATCH=\'1\'; omc event-watch stop, then $env:OMC_EVENT_WATCH=\'1\'; omc event-watch start --rules-only';
-const PR_WATCH = 'omc pr-watch daemon still runs the code from before this update. Restart it once: omc pr-watch daemon stop, then omc pr-watch daemon start';
+const RATE_LIMIT = 'omc wait runs code whose version cannot be determined. Check that omc on PATH is the updated one and that OMC_DAEMON_HANDOFF=1 is set in this shell, then restart it once: omc wait --stop, then omc wait --start';
+const EVENT_WATCH = 'omc event-watch runs code whose version cannot be determined. Check that omc on PATH is the updated one and that OMC_DAEMON_HANDOFF=1 is set in this shell, then restart it once: OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch start with the same options';
+const EVENT_WATCH_RULES_ONLY = 'omc event-watch runs code whose version cannot be determined. Check that omc on PATH is the updated one and that OMC_DAEMON_HANDOFF=1 is set in this shell, then restart it once: OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch start --rules-only';
+const EVENT_WATCH_RULES_ONLY_WIN32 = 'omc event-watch runs code whose version cannot be determined. Check that omc on PATH is the updated one and that OMC_DAEMON_HANDOFF=1 is set in this shell, then restart it once: in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch stop, then set "OMC_EVENT_WATCH=1" && omc event-watch start --rules-only; in PowerShell: $env:OMC_EVENT_WATCH=\'1\'; omc event-watch stop, then $env:OMC_EVENT_WATCH=\'1\'; omc event-watch start --rules-only';
+const PR_WATCH = 'omc pr-watch daemon runs code whose version cannot be determined. Check that omc on PATH is the updated one and that OMC_DAEMON_HANDOFF=1 is set in this shell, then restart it once: omc pr-watch daemon stop, then omc pr-watch daemon start';
 const OTHER_VERSION = '0.0.0-other';
 
 let home = '';
@@ -420,6 +420,23 @@ describe('serviceUpdate', () => {
       root: '/srv/omc',
     });
     writeFile(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_TELEGRAM: '1', OMC_RELAY: '0' } }));
+    expect(await fresh.serviceUpdate()).toBeNull();
+    expect(launches()).toBe(1);
+  });
+
+  it('ignores a readable settings.json that has no OMC_* text values after an unreadable start', async () => {
+    const fresh = await serviceModule('{ not json', { version: mod.RUNNING_VERSION, root: '/srv/omc' });
+    writeFile(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { ANTHROPIC_MODEL: 'b' } }));
+    expect(await fresh.serviceUpdate()).toBeNull();
+    expect(launches()).toBe(1);
+  });
+
+  it('ignores a change of an OMC_* value that is not text, as service-launch.mjs does', async () => {
+    const fresh = await serviceModule(JSON.stringify({ env: { OMC_RELAY: '0', OMC_TELEGRAM: 1 } }), {
+      version: mod.RUNNING_VERSION,
+      root: '/srv/omc',
+    });
+    writeFile(join(home, 'claude', 'settings.json'), JSON.stringify({ env: { OMC_RELAY: '0', OMC_TELEGRAM: 2 } }));
     expect(await fresh.serviceUpdate()).toBeNull();
     expect(launches()).toBe(1);
   });

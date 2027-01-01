@@ -134,8 +134,8 @@ export const guide: GuideFile = {
     'memory-history': {
       does: 'Claude Code rewrites its own memory files as it works. OMC keeps a copy of those files and the lines added and removed in each change it notices, including text you deleted on purpose. You can see what went missing and undo one change while keeping the later ones.',
       when: 'Claude shortened its memory file overnight, and a rule you rely on is gone.',
-      example: 'omc memory changes lists each change with its id and session, or writer unknown. omc memory changes --undo <id> takes one back, or refuses and writes nothing if a later change touches the same lines.',
-      after: 'Changes older than 90 days are not shown. They leave the disk at the next Claude Code event with the switch on, at most once a day. omc memory changes --clear deletes this project\'s whole history at once, also with the switch off. If project settings choose the memory folder, nothing is recorded. Needs the OMC plugin.',
+      example: 'omc memory changes lists each change with its id and writer. --undo <id> takes one back, or refuses if a later change touches the same lines; for MEMORY.md, lines with no place go to its end.',
+      after: 'Changes older than 90 days are hidden. In this project they leave the disk at the next Claude Code event with the switch on, at most once a day. --clear deletes this project\'s history, also with the switch off. If project settings pick the memory folder, nothing is recorded. Needs the OMC plugin.',
       with: [
         { feature: 'memory-backup', why: 'Copies the project notes OMC keeps; this history covers Claude Code\'s memory files.' },
       ],

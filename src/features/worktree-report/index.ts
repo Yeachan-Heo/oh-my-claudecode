@@ -14,6 +14,7 @@ import { processCwds } from '../../lib/process-cwd.js';
 import { shellQuote, submoduleBlocker } from '../../lib/worktree-cleanup-safety.js';
 import { strayFolderEntries } from '../../lib/workspace-copies.js';
 import {
+  findWorkspaceRoot,
   getOmcRoot,
   getProjectOmcDir,
   OmcPaths,
@@ -26,7 +27,7 @@ export type WorktreeVerdict = 'keep' | 'removable';
 export type WorktreeReason =
   | 'locked' | 'current' | 'in_use' | 'team_active' | 'contains_worktree'
   | 'unreadable' | 'operation_in_progress' | 'dirty' | 'submodules' | 'no_base'
-  | 'only_copy_commits' | 'not_merged' | 'recent' | 'local_files'
+  | 'only_copy_commits' | 'not_merged' | 'merge_unchecked' | 'recent' | 'local_files'
   | 'missing' | 'merged' | 'grouped';
 
 export interface WorktreeReportEntry {
@@ -204,11 +205,12 @@ function isDirectory(path: string): boolean {
   }
 }
 
-/** Names of the child directories, without symlinks, dot directories and node_modules. */
-function listDirs(dir: string): string[] {
+/** Names of the child directories, without symlinks and node_modules; dot directories only when `dotDirs` is set. */
+function listDirs(dir: string, { dotDirs = false }: { dotDirs?: boolean } = {}): string[] {
   try {
     return readdirSync(dir, { withFileTypes: true })
-      .filter((child: Dirent) => child.isDirectory() && child.name !== 'node_modules' && !child.name.startsWith('.'))
+      .filter((child: Dirent) => child.isDirectory() && child.name !== 'node_modules')
+      .filter((child) => dotDirs || !child.name.startsWith('.'))
       .map((child) => child.name);
   } catch {
     return [];
@@ -290,7 +292,26 @@ interface RepoInfo {
   main: string;
   copies: ListedWorktree[];
   base: BaseRef | null;
-  omcRoot: string;
+  /** Candidate OMC roots for this repository's copies; see `omcRootCandidates`. */
+  omcRoots: string[];
+}
+
+/**
+ * The OMC roots a team's copies of `main` may sit under: the repository's own root, the root of its workspace marker, and
+ * the home directory's root. A team started from a directory that is neither in git nor under a workspace marker keeps its
+ * state under the home directory's root.
+ */
+function omcRootCandidates(main: string): string[] {
+  const roots = [getOmcRoot(main)];
+  const workspace = findWorkspaceRoot(main);
+  if (workspace !== null) roots.push(getOmcRoot(workspace));
+  roots.push(getOmcRoot(homedir()));
+  return [...new Set(roots)];
+}
+
+/** The candidate root whose team folders hold `path`; the first candidate when none does. */
+function omcRootOf(repo: RepoInfo, path: string): string {
+  return repo.omcRoots.find((root) => teamParts(path, root) !== null) ?? repo.omcRoots[0];
 }
 
 /** Groups the starting points by their main worktree; a starting point that is not a repository is skipped. */
@@ -315,7 +336,7 @@ function collectRepos(points: readonly string[], options: WorktreeReportOptions,
     main,
     copies,
     base: resolveBase(main, options.base),
-    omcRoot: getOmcRoot(main),
+    omcRoots: omcRootCandidates(main),
   }));
 }
 
@@ -479,7 +500,7 @@ function readWorkerFolder(folder: string, team: string, omcRoot: string): TaskSt
       return 'unreadable';
     }
   }
-  const copies = listDirs(folder)
+  const copies = listDirs(folder, { dotDirs: true })
     .map((name) => resolve(folder, name))
     .filter((path) => existsSync(join(path, '.git')))
     .map((path) => ({ path, repoRoot: path }));
@@ -527,8 +548,8 @@ function folderBlocker(task: TaskFolder): { reason: WorktreeReason; detail: stri
 }
 
 /**
- * Why the removable copies of a group folder stay: another copy must stay, a sibling could not be read, or a task folder
- * holds files that removing it would lose.
+ * Why the removable copies of a group folder stay: another copy must stay, a copy on disk could not be checked (its
+ * repository cannot be read, or git does not list it), or a task folder holds files that removing it would lose.
  */
 function groupBlocker(
   task: TaskFolder,
@@ -541,7 +562,7 @@ function groupBlocker(
   }
   const unseen = task.copies.find(
     (ref) =>
-      unreadableRoots.has(ref.repoRoot) &&
+      (unreadableRoots.has(ref.repoRoot) || existsSync(ref.path)) &&
       !members.some((member) => realOrResolve(member.copy.path) === realOrResolve(ref.path)),
   );
   if (unseen !== undefined) {
@@ -598,7 +619,7 @@ function decideCopy(copy: ListedWorktree, repo: RepoInfo, shared: Shared, state:
   if (shared.processCwds.some((cwd) => within(scope, cwd))) {
     return keep('in_use', `a running process works in this ${where}`);
   }
-  const team = teamOwner(copy.path, repo.omcRoot);
+  const team = teamOwner(copy.path, omcRootOf(repo, copy.path));
   if (team !== null) {
     return keep(
       'team_active',
@@ -740,6 +761,13 @@ function notMerged(copy: ListedWorktree, main: string): Decision {
   if (!onlyCopy.ok || onlyCopy.stdout.trim() !== '') {
     return keep('only_copy_commits', 'not merged; commits exist only in this copy');
   }
+  // Rebased and squashed merges are matched by patch id; without `patch-id --verbatim` they are not checked, so no verdict.
+  if (!patchIdsSupported(main)) {
+    return keep(
+      'merge_unchecked',
+      'not merged by history; this git has no patch-id --verbatim, so a rebased or squashed merge cannot be checked',
+    );
+  }
   const detail = copy.branch === null
     ? 'not merged; commits are also on another branch or tag'
     : `not merged; commits stay on branch ${copy.branch} if you remove this copy`;
@@ -807,6 +835,11 @@ interface PatchId {
   id: string;
   /** The commit the patch belongs to; all zeros for a diff with no commit. */
   commit: string;
+}
+
+/** Whether this git accepts `patch-id --verbatim`. An old git rejects the flag. */
+function patchIdsSupported(main: string): boolean {
+  return gitRun(main, ['patch-id', '--verbatim'], '').ok;
 }
 
 /**
@@ -910,7 +943,7 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
   const siblingRoots = new Set<string>();
   for (const repo of selected) {
     for (const copy of repo.copies) {
-      const task = taskOfCopy(copy.path, repo.omcRoot, tasks);
+      const task = taskOfCopy(copy.path, omcRootOf(repo, copy.path), tasks);
       if (task === null || task === 'unreadable') continue;
       for (const ref of task.copies) {
         if (!selectedKeys.has(realOrResolve(ref.repoRoot))) siblingRoots.add(ref.repoRoot);
@@ -934,7 +967,7 @@ export function runWorktreeReport(options: WorktreeReportOptions = {}): Worktree
   const records: CopyRecord[] = repos.flatMap((repo) =>
     repo.copies.map((copy) => {
       const state: CopyState = { lastUsed: null };
-      const task = taskOfCopy(copy.path, repo.omcRoot, tasks);
+      const task = taskOfCopy(copy.path, omcRootOf(repo, copy.path), tasks);
       return { repo, copy, state, task, decision: decideCopy(copy, repo, shared, state, task) };
     }),
   );

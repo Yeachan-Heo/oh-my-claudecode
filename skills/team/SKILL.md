@@ -376,11 +376,11 @@ When all real tasks (non-internal) are completed or failed:
      "content": "All work complete, shutting down team"
    }
    ```
-4. **Await responses** -- Each teammate responds with `shutdown_response(approve: true)` and terminates
-5. **Clean up** -- After the graceful shutdown pass, follow the Team flow in
+5. **Await responses** -- Each teammate responds with `shutdown_response(approve: true)` and terminates
+6. **Clean up** -- After the graceful shutdown pass, follow the Team flow in
    `skills/cancel/SKILL.md` for the selected session and any linked Ralph;
    native Claude Code 2.1.178+ has no `TeamDelete`.
-6. **Report summary** -- Present results to the user
+7. **Report summary** -- Present results to the user
 
 ## Agent Preamble
 

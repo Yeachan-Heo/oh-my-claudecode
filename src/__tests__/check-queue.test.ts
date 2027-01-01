@@ -153,12 +153,12 @@ function omcShim(): string {
 
 // Runs the call the way the Bash tool does: `sh -c` evals the call and then runs the `< /dev/null` and `pwd -P` that the tool adds, so the
 // command line of that shell holds `eval '<call>' < /dev/null && pwd -P`. `evalText` is what the eval runs where it differs from the call; `quoted`
-// false writes the eval argument without quotes.
-function runCallShell(call: string, evalText = call, quoted = true): { status: string; reason?: string } {
+// false writes the eval argument without quotes. `shell` is the shell that runs it; `set -o pipefail` needs bash, not every sh.
+function runCallShell(call: string, evalText = call, quoted = true, shell = '/bin/sh'): { status: string; reason?: string } {
   const argument = quoted ? shQuote(evalText) : evalText;
   const script = `eval ${argument} < /dev/null && pwd -P >| ${shQuote(join(home, 'pwd'))}`;
   const env = { ...process.env, PATH: `${omcShim()}${delimiter}${process.env.PATH ?? ''}` };
-  const result = spawnSync('/bin/sh', ['-c', script], { encoding: 'utf8', env });
+  const result = spawnSync(shell, ['-c', script], { encoding: 'utf8', env });
   return JSON.parse(result.stdout);
 }
 
@@ -274,6 +274,25 @@ describe('acquireCheckSlot', () => {
     expect(runCallShell('omc queue run -- npm test && true')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
     writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: 'omc queue run -- npm test && true' });
     expect(runCallShell('omc queue run -- npm test')).toEqual({ status: 'bypassed', reason: 'wait limit reached' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('runs at once for a call that the tail intercept rule rewrote with set -o pipefail in front', () => {
+    // The queue digests the call before the intercept rule adds "set -o pipefail; ", so the eval text of the run carries that prefix.
+    const call = 'omc queue run -- npm test | tail -20';
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: call });
+    expect(runCallShell(call, `set -o pipefail; ${call}`, true, '/bin/bash')).toEqual({ status: 'bypassed', reason: 'held by this session' });
+  });
+
+  it.skipIf(process.platform !== 'linux')('makes a rewritten call wait when the prefixed command is another command, or has text after the call', () => {
+    writeToolHoldingTicket({ pid: process.pid, start: linuxStart(process.pid), command: 'omc queue run -- npm test | tail -20' });
+    expect(runCallShell('omc queue run -- npm build | tail -20', 'set -o pipefail; omc queue run -- npm build | tail -20', true, '/bin/bash')).toEqual({
+      status: 'bypassed',
+      reason: 'wait limit reached',
+    });
+    expect(runCallShell('omc queue run -- npm test | tail -20 && true', 'set -o pipefail; omc queue run -- npm test | tail -20 && true', true, '/bin/bash')).toEqual({
+      status: 'bypassed',
+      reason: 'wait limit reached',
+    });
   });
 
   it.skipIf(process.platform !== 'linux')('takes the command of a call with an apostrophe, as the Bash tool writes the apostrophe in eval', () => {

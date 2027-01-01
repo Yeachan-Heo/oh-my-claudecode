@@ -120,14 +120,15 @@ async function claimRuleText(data) {
 }
 
 /**
- * The events pending for this directory and session, for SessionStart. Nothing is claimed here: the caller confirms the ids
- * of this text once the text is part of the final context. What a claim would take within INBOX_BYTES is offered, in order.
+ * The blocks pending for this directory and session, for SessionStart: the PR events, then the oldest rule message. Each block
+ * has its own ids and is kept or left out whole, so the caller confirms the ids of a block only when its text is in the final
+ * context. What a claim would take within INBOX_BYTES is offered, in order. Nothing is claimed here; a block with nothing pending is
+ * not returned.
  */
 export async function prWatchPeek(data) {
-  if (!ownsWatchEvents(data)) return { ids: [], text: '' };
-  const pr = await peekPrEvents(data);
-  const rule = await peekRuleText(data);
-  return { ids: [...pr.ids, ...rule.ids], text: `${pr.text}${rule.text}` };
+  if (!ownsWatchEvents(data)) return [];
+  const blocks = [await peekPrEvents(data), await peekRuleText(data)];
+  return blocks.filter((block) => block.text !== '');
 }
 
 async function peekPrEvents(data) {

@@ -129,6 +129,7 @@ import {
   type TeamWorktreeMode,
 } from "./git-worktree.js";
 import { externalWorkerPushGuardEnv } from "./external-push-guard.js";
+import { hasProcessEnded } from "../platform/process-utils.js";
 import { accountPassthrough } from "../../scripts/lib/github-account.mjs";
 import {
   currentProcessStartIdentity,
@@ -296,6 +297,14 @@ export interface ScaleReleaseResult extends ScaleDownResult {
 export interface ScaleError {
   ok: false;
   error: string;
+  /** Set when a release fails while returning tasks: the ids it returned to the queue before the failure (possibly none). */
+  returnedTaskIds?: string[];
+}
+
+/** The task ids a failed task return reports as already returned, from the `returnedTaskIds` its error carries. */
+function returnedTaskIdsOf(error: unknown): string[] | undefined {
+  if (!(error instanceof Error) || !("returnedTaskIds" in error) || !Array.isArray(error.returnedTaskIds)) return undefined;
+  return error.returnedTaskIds.map(String);
 }
 
 /**
@@ -458,6 +467,37 @@ export function scaleUpFenceBlocks(config: TeamConfig): boolean {
   return true;
 }
 
+/**
+ * Whether an active_scale_down fence of a live owner blocks team mutations. A failed fence is a record of work that stopped; a
+ * dead owner's fence is reconciled by the operation that reclaims it.
+ */
+function liveScaleDownFenceBlocks(config: TeamConfig): boolean {
+  const scaleDown = config.active_scale_down;
+  return scaleDown !== undefined && scaleDown.phase !== "failed" && !isProcessIdentityDead(scaleDown);
+}
+
+/** Whether an active_scale_up fence of a live owner blocks team mutations. */
+function liveScaleUpFenceBlocks(config: TeamConfig): boolean {
+  const scaleUp = config.active_scale_up;
+  return scaleUp !== undefined && scaleUpFenceBlocks(config) && !isProcessIdentityDead(scaleUp);
+}
+
+/**
+ * Whether a scale fence blocks team mutations. Only a fence whose owner process is alive blocks. Sleep and takeover use this
+ * same condition as the recovery gate in runtime-v2.ts.
+ */
+export function scaleFenceBlocksTeamMutations(config: TeamConfig): boolean {
+  return liveScaleDownFenceBlocks(config) || liveScaleUpFenceBlocks(config);
+}
+
+/**
+ * Whether every descendant that a pane tree termination named has ended. A descendant still running is a survivor: the pane tree
+ * is not gone, so the caller must not treat the worker as stopped and remove its state.
+ */
+export function paneTreesEnded(results: readonly PaneTreeTermination[]): boolean {
+  return results.every((result) => result.survivors.every((pid) => hasProcessEnded(pid)));
+}
+
 // ── Scale Up ──────────────────────────────────────────────────────────────────
 
 /**
@@ -517,8 +557,12 @@ export async function scaleUpOwned(
       if (!config.instance_id)
         return { ok: false, error: "team_instance_authority_missing" };
       let originalInstanceId = config.instance_id;
+      // A worker launched with OMC_GIT_NO_PROMPTS=1 keeps the flag on its record. A worker added from a shell without the flag gets it
+      // too, as a recovered worker does: the shell's own value wins.
+      if (env.OMC_GIT_NO_PROMPTS === undefined && config.workers.some((worker) => worker.launch_env?.OMC_GIT_NO_PROMPTS === "1"))
+        env = { ...env, OMC_GIT_NO_PROMPTS: "1" };
       // A sleeping team is not mutated: no reservation, worktree, or pane is created for it.
-      if (config.active_recovery || config.active_scale_down || config.sleep)
+      if (config.active_recovery || scaleFenceBlocksTeamMutations(config) || config.sleep)
         return { ok: false, error: "team_mutation_busy" };
       if (
         config.lifecycle_state === "shutting_down" ||
@@ -526,6 +570,9 @@ export async function scaleUpOwned(
       ) {
         return { ok: false, error: "team_mutation_busy" };
       }
+      // A multi-repository team starts only on the host: a copy per repository cannot run in a container. Refused before any reservation.
+      if (config.workspace_repos !== undefined && resolveExecutionBackend(env) !== "host")
+        return { ok: false, error: "workspace_repos_unsupported" };
 
       const maxWorkers = config.max_workers ?? 20;
       const currentCount = config.workers.length;
@@ -572,7 +619,14 @@ export async function scaleUpOwned(
             options,
           );
         } catch {
-          return false;
+          // A write can land before the call throws: the stored state decides, not the error.
+          const stored = await readRevisionedTeamConfig(sanitized, leaderCwd).catch(() => null);
+          return (
+            stored !== null &&
+            stored.stateRevision === next.state_revision &&
+            JSON.stringify(stored.config.active_scale_up ?? null) ===
+              JSON.stringify(next.active_scale_up ?? null)
+          );
         }
       };
       const rebaseScaleUpConfig = (
@@ -629,7 +683,7 @@ export async function scaleUpOwned(
               originalInstanceId.toLowerCase()
           )
             return null;
-          if (latest.config.active_recovery || latest.config.active_scale_down)
+          if (latest.config.active_recovery || liveScaleDownFenceBlocks(latest.config))
             return null;
           const fence = scaleUpAttempt(latest.config);
           if (
@@ -677,7 +731,7 @@ export async function scaleUpOwned(
             if (
               !current ||
               current.config.active_recovery ||
-              current.config.active_scale_down ||
+              scaleFenceBlocksTeamMutations(current.config) ||
               current.config.sleep ||
               current.config.lifecycle_state === "shutting_down" ||
               current.config.lifecycle_state === "stopped"
@@ -826,7 +880,7 @@ export async function scaleUpOwned(
               reservation.process_started_at !== processStartedAt ||
               reservation.phase !== "reserved" ||
               current.config.active_recovery ||
-              current.config.active_scale_down ||
+              liveScaleDownFenceBlocks(current.config) ||
               current.config.sleep ||
               current.config.lifecycle_state === "shutting_down" ||
               current.config.lifecycle_state === "stopped"
@@ -1090,7 +1144,7 @@ export async function scaleUpOwned(
                   () => "unknown" as const,
                 )) === "dead"
               )
-                return true;
+                return paneTreesEnded(results);
               if (!ownership) return false;
               for (let attempt = 0; attempt < 2; attempt++) {
                 const killed = await killOwnedWorkerPane(ownership).catch(() => null);
@@ -1100,7 +1154,7 @@ export async function scaleUpOwned(
                     () => "unknown" as const,
                   )) === "dead"
                 )
-                  return true;
+                  return paneTreesEnded(results);
               }
               return false;
             } finally {
@@ -2214,7 +2268,7 @@ export async function scaleDownOwned(
         return { ok: false, error: "team_instance_authority_missing" };
       let originalInstanceId = loadedConfig.instance_id;
       // A sleeping team is not mutated: no drain request, pane, or worktree is touched for it.
-      if (loadedConfig.active_recovery || scaleUpFenceBlocks(loadedConfig) || loadedConfig.sleep)
+      if (loadedConfig.active_recovery || scaleFenceBlocksTeamMutations(loadedConfig) || loadedConfig.sleep)
         return { ok: false, error: "team_mutation_busy" };
       let config = loadedConfig;
 
@@ -2351,7 +2405,7 @@ export async function scaleDownOwned(
             if (
               !current ||
               current.config.active_recovery ||
-              scaleUpFenceBlocks(current.config) ||
+              scaleFenceBlocksTeamMutations(current.config) ||
               current.config.sleep ||
               current.config.lifecycle_state === "shutting_down" ||
               current.config.lifecycle_state === "stopped"
@@ -2392,6 +2446,11 @@ export async function scaleDownOwned(
                 // Effects of a dead owner are resumed like a failed attempt: each of them is checked again before it is repeated.
                 resumeFailed = existingScaleDown;
               } else if (existingScaleDown.phase === "draining" && ownerDead) {
+                // A release replaces the drain of a dead owner only for the worker it names: the other workers of that drain stay unreleased.
+                const unfinished = options.release
+                  ? existingScaleDown.workers.find((worker) => !selectedNames.includes(worker.name))
+                  : undefined;
+                if (unfinished) throw new Error(`release_unfinished:${unfinished.name}`);
                 // fall through to new reservation over dead draining
               } else {
                 throw new Error("team_mutation_busy");
@@ -2701,7 +2760,7 @@ export async function scaleDownOwned(
             !current ||
             reservation?.operation_id !== operationId ||
             current.config.active_recovery ||
-            scaleUpFenceBlocks(current.config) ||
+            liveScaleUpFenceBlocks(current.config) ||
             reservation.phase !== "draining" ||
             reservation.pid !== process.pid ||
             reservation.process_started_at !== currentProcessStartIdentity() ||
@@ -3086,7 +3145,7 @@ export async function scaleDownOwned(
                 // For Herdr, agent death (liveness=dead) does not prove pane removal;
                 // we must call killOwnedWorkerPane to actually close the pane.
                 // For tmux, dead panes are safe to skip unless we need membership proof.
-                if (lastLiveness === "dead" && paneOwnership?.provider !== "herdr") return true;
+                if (lastLiveness === "dead" && paneOwnership?.provider !== "herdr") return paneTreesEnded(results);
                 if (!paneOwnership) {
                   // Can't get ownership; try to verify workspace membership directly
                   const stillBelongs = await workerPaneBelongsToOwnedProviderTarget({
@@ -3098,7 +3157,7 @@ export async function scaleDownOwned(
                       : {}),
                   });
                   // If pane doesn't belong to workspace, cleanup succeeded
-                  return !stillBelongs;
+                  return !stillBelongs && paneTreesEnded(results);
                 }
                 // Ownership exists; attempt to kill the pane
                 for (
@@ -3109,10 +3168,10 @@ export async function scaleDownOwned(
                   const killed = await killOwnedWorkerPane(paneOwnership);
                   if (killed) results.push(killed);
                   lastLiveness = await getOwnedWorkerLiveness(paneOwnership);
-                  if (lastLiveness === "dead") return true;
+                  if (lastLiveness === "dead") return paneTreesEnded(results);
                   // A closed cmux surface reads as unknown, never dead: a release returns here and takes the provider's death from the launch
                   // record after the retirement (below). The surface is not closed a second time.
-                  if (options.release && paneOwnership.provider === "cmux" && lastLiveness === "unknown") return true;
+                  if (options.release && paneOwnership.provider === "cmux" && lastLiveness === "unknown") return paneTreesEnded(results);
                 }
                 paneCleanupError =
                   lastLiveness === "alive"
@@ -3160,7 +3219,8 @@ export async function scaleDownOwned(
         await markScaleDownFailed(
           "scale_down_instance_authority_lost_before_worktree_cleanup",
         );
-        return { ok: false, error: "team_mutation_busy" };
+        // The providers were retired above, so a release must not report that nothing was stopped.
+        return { ok: false, error: options.release ? "release_interrupted_after_stop" : "team_mutation_busy" };
       }
       const liveness = await Promise.all(
         paneWorkers.map(async (w) => {
@@ -3248,7 +3308,8 @@ export async function scaleDownOwned(
           const taskId = error instanceof Error && "taskId" in error ? String(error.taskId) : "unknown";
           const reason = `task_release_failed:${taskId}`;
           await markScaleDownFailed(reason);
-          return { ok: false, error: reason };
+          const returned = returnedTaskIdsOf(error);
+          return { ok: false, error: reason, ...(returned ? { returnedTaskIds: returned } : {}) };
         }
         const keptWorktree = keptWorktrees.find((kept) => kept.worker === released.name);
         let releaseRecordPath: string;
@@ -3288,7 +3349,7 @@ export async function scaleDownOwned(
             reservation.pid !== process.pid ||
             reservation.process_started_at !== currentProcessStartIdentity() ||
             current.config.active_recovery ||
-            scaleUpFenceBlocks(current.config)
+            liveScaleUpFenceBlocks(current.config)
           )
             return false;
           try {
@@ -3367,15 +3428,22 @@ export async function scaleDownOwned(
         };
       }
 
-      await teamAppendEvent(
-        sanitized,
-        {
-          type: "team_leader_nudge",
-          worker: "leader-fixed",
-          reason: `scale_down: removed ${removedNames.length} worker(s) [${removedNames.join(", ")}], new count=${config.worker_count}`,
-        },
-        leaderCwd,
-      );
+      // The config already dropped the workers: an event that cannot be written is reported, not returned as a failed release.
+      try {
+        await teamAppendEvent(
+          sanitized,
+          {
+            type: "team_leader_nudge",
+            worker: "leader-fixed",
+            reason: `scale_down: removed ${removedNames.length} worker(s) [${removedNames.join(", ")}], new count=${config.worker_count}`,
+          },
+          leaderCwd,
+        );
+      } catch (err) {
+        process.stderr.write(
+          `[team/scaling] scale-down event not recorded: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
 
       return {
         ok: true,

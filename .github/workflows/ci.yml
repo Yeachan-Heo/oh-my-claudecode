@@ -211,7 +211,7 @@ jobs:
           echo "CHROME_PATH=/usr/bin/google-chrome" >> "$GITHUB_ENV"
 
       - name: Run browser launcher suites
-        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
+        run: npx vitest run tests/scripts/browser-mcp.test.ts tests/scripts/browser-relay-tab-guard.test.ts src/__tests__/browser-effects.test.mjs src/__tests__/browser-relay-effects.test.mjs tests/scripts/firefox-hub-client.test.ts tests/scripts/firefox-hub-bundle.test.ts
 
   test-windows:
     name: Test (Windows path suite)

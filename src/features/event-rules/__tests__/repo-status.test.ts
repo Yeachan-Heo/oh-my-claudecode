@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -19,7 +19,7 @@ const log = (line: string): void => {
 };
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), 'repo-status-'));
+  dir = mkdtempSync(join(realpathSync.native(tmpdir()), 'repo-status-'));
   file = join(dir, 'rule-status.json');
   lines = [];
 });
@@ -60,8 +60,7 @@ describe('createRepoStatus', () => {
     expect(() => status.readFailed(REPO, 'gh is not logged in', NOW)).not.toThrow();
     expect(status.lastReadMs(REPO)).toBe(NOW);
     expect(() => status.keepOnly(new Set())).not.toThrow();
-    expect(lines.length).toBeGreaterThan(0);
-    expect(lines[0]).toContain('cannot write');
+    expect(lines).toContainEqual(expect.stringContaining('cannot write'));
   });
 
   it('writes two reads within 10 minutes once, and writes when asked', () => {
@@ -101,11 +100,25 @@ describe('createRepoStatus', () => {
     expect(restarted.lastReadMs(REPO)).toBe(NOW);
   });
 
-  it('treats an unreadable status file as no record', () => {
+  it('treats an unparsable status file as no record, and logs why', () => {
     writeFileSync(file, '{not json');
     const status = createRepoStatus(file, log);
     expect(status.lastReadMs(REPO)).toBeUndefined();
+    expect(lines).toEqual([`[event-rules] ignoring ${file}: not valid JSON`]);
     expect(() => status.readOk(REPO, NOW, true)).not.toThrow();
+  });
+
+  it('treats a status file that is not a JSON object as no record, and logs why', () => {
+    writeFileSync(file, '[]');
+    const status = createRepoStatus(file, log);
+    expect(status.lastReadMs(REPO)).toBeUndefined();
+    expect(lines).toEqual([expect.stringContaining('not a JSON object')]);
+  });
+
+  it('treats a missing status file as no record, without a log line', () => {
+    const status = createRepoStatus(file, log);
+    expect(status.lastReadMs(REPO)).toBeUndefined();
+    expect(lines).toEqual([]);
   });
 
   it('forgets the repositories that are not kept', () => {

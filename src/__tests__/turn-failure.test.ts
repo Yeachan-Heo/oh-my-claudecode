@@ -69,6 +69,15 @@ describe('describeTurnFailure: rate limits', () => {
       describeTurnFailure({ error: 'rate_limit', last_assistant_message: 'rate limited', error_details: 'session limit, resets at 9am' }),
     ).toMatchObject({ reset: '9am', sentence: 'Turn stopped: session limit reached, resets 9am.' });
   });
+
+  it('gives no reset when a rate limit names no time', () => {
+    expect(describeTurnFailure({ error: 'rate_limit', last_assistant_message: "You've hit your session limit · resets soon" })).toEqual({
+      code: 'rate_limit',
+      reason: 'session limit reached',
+      reset: null,
+      sentence: 'Turn stopped: session limit reached.',
+    });
+  });
 });
 
 describe('describeTurnFailure: the code table', () => {
@@ -90,6 +99,16 @@ describe('describeTurnFailure: the code table', () => {
       reason,
       reset: null,
       sentence: `Turn stopped: ${reason}.`,
+    });
+  });
+
+  it('does not take a reset from a server error where "reset" is a word of the error text', () => {
+    const message = 'API Error: 503 upstream connect error or disconnect/reset before headers. reset reason: connection termination';
+    expect(describeTurnFailure({ error: 'server_error', last_assistant_message: message })).toEqual({
+      code: 'server_error',
+      reason: 'the Claude service failed, try again in a few minutes',
+      reset: null,
+      sentence: 'Turn stopped: the Claude service failed, try again in a few minutes.',
     });
   });
 

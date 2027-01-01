@@ -17,7 +17,8 @@ import {
 // Fake `codex app-server`: one JSON object per line on stdin and stdout. Its hooks come from $CODEX_HOME/hooks.json and its
 // trust state from STUB_TRUST, so trust survives from one process to the next. STUB_LOG gets one line per request.
 // STUB_MODE: accept (default), silent-list (never answers hooks/list), silent-write (never answers config/batchWrite),
-// reject-trust (answers config/batchWrite but stores nothing).
+// reject-trust (answers config/batchWrite but stores nothing), reject-trust-edit (reject-trust, and hooks.json gets a
+// user edit while the batch is handled).
 const STUB = String.raw`#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
@@ -38,7 +39,7 @@ function listed() {
         const key = event + '#' + groupIndex;
         const currentHash = createHash('sha256').update(JSON.stringify([event, hook.command])).digest('hex');
         const trustStatus = trust[key] === currentHash ? 'trusted' : 'untrusted';
-        hooks.push({ key, eventName: event, command: hook.command, currentHash, trustStatus });
+        hooks.push({ key, eventName: event, command: hook.command, commandWindows: hook.commandWindows, currentHash, trustStatus });
       }
     });
   }
@@ -56,12 +57,16 @@ function handle(message) {
   if (message.method === 'config/batchWrite') {
     log('batch ' + JSON.stringify(message.params));
     if (mode === 'silent-write') return;
-    if (mode !== 'reject-trust') {
+    if (mode !== 'reject-trust' && mode !== 'reject-trust-edit') {
       const trust = readTrust();
       for (const edit of message.params.edits) {
         for (const [key, state] of Object.entries(edit.value)) trust[key] = state.trusted_hash;
       }
       fs.writeFileSync(trustFile, JSON.stringify(trust));
+    }
+    if (mode === 'reject-trust-edit') {
+      const doc = JSON.parse(fs.readFileSync(hookFile, 'utf8'));
+      fs.writeFileSync(hookFile, JSON.stringify({ ...doc, model: 'edited' }, null, 2) + '\n');
     }
     return send({ id: message.id, result: {} });
   }
@@ -207,6 +212,19 @@ describe('installCodexHooks', () => {
     expect(readFileSync(hooksPath(), 'utf8')).toBe(original);
   });
 
+  it.skipIf(isWindows)('leaves hooks.json as the user changed it when Codex still reports the hooks as untrusted', async () => {
+    writeFileSync(hooksPath(), userHooksFile());
+    process.env.STUB_MODE = 'reject-trust-edit';
+
+    const result = await installCodexHooks(options());
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain('still untrusted');
+    expect(result.message).toContain('hooks.json was left as it is; config.toml may keep unused trust entries for it.');
+    expect(result.message).not.toContain('was restored');
+    expect(readDocument().model).toBe('edited');
+  });
+
   it.skipIf(isWindows)('removes the hooks.json it created when Codex does not accept the hooks', async () => {
     process.env.STUB_MODE = 'reject-trust';
 
@@ -323,6 +341,27 @@ describe('codexHooksStatus', () => {
     expect((await installCodexHooks(options())).ok).toBe(true);
 
     expect(await codexHooksStatus(options())).toEqual({ ok: true, message: 'trusted' });
+  });
+
+  it.skipIf(isWindows)('recognizes our hook by its Windows command when its POSIX command is another one', async () => {
+    writeFileSync(
+      hooksPath(),
+      `${JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'user-stop-script', commandWindows: `node "${scriptPath()}" codex`, timeout: 3 }] }] } }, null, 2)}\n`,
+    );
+
+    expect(await codexHooksStatus(options())).toEqual({
+      ok: false,
+      message: 'untrusted: UserPromptSubmit, PermissionRequest, PostToolUse, Stop',
+    });
+  });
+
+  it.skipIf(isWindows)('refuses a hook whose Windows command is not text', async () => {
+    writeFileSync(
+      hooksPath(),
+      `${JSON.stringify({ hooks: { Stop: [{ hooks: [{ type: 'command', command: 'user-stop-script', commandWindows: 42, timeout: 3 }] }] } }, null, 2)}\n`,
+    );
+
+    expect(await codexHooksStatus(options())).toEqual({ ok: false, message: 'unexpected hooks/list response from Codex' });
   });
 
   it.skipIf(isWindows)('reports untrusted when Codex no longer trusts the installed hooks', async () => {

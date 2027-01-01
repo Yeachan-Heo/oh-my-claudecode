@@ -22,6 +22,8 @@ import {
   type RemoteWorkerRequestSpec,
 } from './remote-protocol.js';
 import {
+  isWorktreeReady,
+  markWorktreeReady,
   remoteWorkerDir,
   requireGrantSpec,
   requireWorkerCeiling,
@@ -99,9 +101,7 @@ export async function workerPrepare(request: PrepareRequest): Promise<PreparedWo
   const spec = requestSpecOf(request.spec, workerId);
   const digest = specDigest(spec);
   requireWorkerCeiling();
-  if (!isTrustedWorkspace(spec.repo)) {
-    throw new RemoteError('workspace_not_trusted', 'the repository is not on the trusted list of this host');
-  }
+  requireTrustedRepo(spec.repo);
   const repo = realpathSync(spec.repo);
   const top = gitOrNull(repo, ['rev-parse', '--show-toplevel']);
   if (top === null || realpathSync(top.trim()) !== repo) {
@@ -113,8 +113,13 @@ export async function workerPrepare(request: PrepareRequest): Promise<PreparedWo
       throw new RemoteError('worker_conflict', 'this worker was prepared with another spec');
     }
     const dir = remoteWorkerDir(workerId);
-    const reused = existsSync(join(dir, 'worktree'));
-    if (!reused) addWorktree(repo, workerId, grant, spec.base_commit);
+    const reused = isWorktreeReady(workerId);
+    if (!reused) {
+      // A worktree without the ready marker was left by an operation that did not finish; git cannot add over it.
+      rmSync(join(dir, 'worktree'), { recursive: true, force: true });
+      addWorktree(repo, workerId, grant, spec.base_commit);
+      markWorktreeReady(workerId);
+    }
     for (const sub of ['outbox', 'replies']) mkdirSync(join(dir, sub), { recursive: true, mode: DIR_MODE });
     for (const area of ['in', 'out'] as const) mkdirSync(filesDirOf(workerId, spec, area), { recursive: true, mode: DIR_MODE });
     if (stored === null) writeJsonAtomic(join(dir, 'spec.json'), { grant, ...spec, digest });
@@ -157,8 +162,7 @@ async function placeUpload(request: UploadRequest): Promise<StoredUpload> {
       renameSync(request.staged, join(dir, `in-${grant}.bundle`));
     } else {
       const spec = requireGrantSpec(workerId, grant);
-      const filesIn = filesDirOf(workerId, spec, 'in');
-      requireFilesDir(filesIn);
+      const filesIn = requireFilesDir(workerId, spec, 'in');
       const real = resolveInside(filesIn, pathInArea(request.path, spec, 'in'));
       if (existsSync(real) && statSync(real).isDirectory()) throw new RemoteError('not_a_file', 'the path is a directory');
       mkdirSync(dirname(real), { recursive: true, mode: DIR_MODE });
@@ -221,6 +225,7 @@ function addWorktree(repo: string, workerId: string, grant: string, baseCommit: 
 }
 
 function openBundle(workerId: string, spec: StoredWorkerSpec, since: unknown): OpenedDownload {
+  requireTrustedRepo(spec.repo);
   const repo = realpathSync(spec.repo);
   const branch = workerBranch(workerId);
   const headText = gitOrNull(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
@@ -239,9 +244,11 @@ function openBundle(workerId: string, spec: StoredWorkerSpec, since: unknown): O
   const staged = stagingPath();
   try {
     gitOrThrow(repo, ['bundle', 'create', staged, `refs/heads/${branch}`, `^${base}`], 'bundle_failed', 'git could not create the bundle');
+    // The branch may have moved after head was read, so the head is the one the bundle holds.
+    const bundleHead = bundleHeadOf(repo, staged, branch);
     const size = statSync(staged).size;
     if (size > REMOTE_BUNDLE_MAX_BYTES) throw new RemoteError('bundle_too_large', 'the bundle is larger than the host allows');
-    return { file: staged, size, sha256: sha256OfFile(staged), head, done: downloadDone(staged, { workerId, repo, head }) };
+    return { file: staged, size, sha256: sha256OfFile(staged), head: bundleHead, done: downloadDone(staged, { workerId, repo, head: bundleHead }) };
   } catch (error) {
     rmSync(staged, { force: true });
     throw error;
@@ -249,8 +256,7 @@ function openBundle(workerId: string, spec: StoredWorkerSpec, since: unknown): O
 }
 
 function openFile(workerId: string, spec: StoredWorkerSpec, path: unknown): OpenedDownload {
-  const filesOut = filesDirOf(workerId, spec, 'out');
-  requireFilesDir(filesOut);
+  const filesOut = requireFilesDir(workerId, spec, 'out');
   const real = resolveInside(filesOut, pathInArea(path, spec, 'out'));
   if (!existsSync(real)) return { file: null, size: 0, sha256: null, done: downloadDone(null) };
   const stat = statSync(real);
@@ -264,6 +270,16 @@ function openFile(workerId: string, spec: StoredWorkerSpec, path: unknown): Open
     rmSync(staged, { force: true });
     throw error;
   }
+}
+
+/** The head of the branch as the bundle holds it. */
+function bundleHeadOf(repo: string, bundle: string, branch: string): string {
+  const ref = `refs/heads/${branch}`;
+  const listed = gitOrNull(repo, ['bundle', 'list-heads', bundle, ref]);
+  const line = listed?.split('\n').find((entry) => entry.trim().endsWith(` ${ref}`));
+  const head = line?.trim().split(' ')[0];
+  if (head === undefined || !COMMIT_PATTERN.test(head)) throw new RemoteError('bundle_failed', 'git could not read the head of the bundle');
+  return head;
 }
 
 interface BundleKeep {
@@ -296,8 +312,21 @@ function pathInArea(value: unknown, spec: { worker: string }, area: 'in' | 'out'
   return value.slice(prefix.length);
 }
 
-function requireFilesDir(dir: string): void {
+/**
+ * The files directory of an area must be the real directory of the worker under the team state root. A link in its place, or on the way
+ * to it, is refused: the paths beneath it would then leave the area.
+ */
+function requireFilesDir(workerId: string, spec: StoredWorkerSpec, area: 'in' | 'out'): string {
+  const dir = filesDirOf(workerId, spec, area);
   if (!existsSync(dir)) throw new RemoteError('worker_not_prepared', 'worker_prepare has not run for this worker');
+  const expected = join(realpathSync.native(workerStateRoot(workerId, spec.team)), 'workers', spec.worker, 'files', area);
+  if (realpathSync.native(dir) !== expected) throw bad('the files directory of this worker is not a plain directory');
+  return dir;
+}
+
+/** The repository of a spec is touched only when it is on the trusted list of this host. */
+function requireTrustedRepo(repo: string): void {
+  if (!isTrustedWorkspace(repo)) throw new RemoteError('workspace_not_trusted', 'the repository is not on the trusted list of this host');
 }
 
 function bad(message: string): RemoteError {

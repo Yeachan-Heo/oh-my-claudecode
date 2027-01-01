@@ -224,8 +224,8 @@ function commandOf(words) {
   };
 }
 
-// The long options of a shell that take a value as the next word: that value is not the script the shell runs.
-const SHELL_OPTIONS_WITH_VALUE = new Set(['--rcfile', '--init-file']);
+// The long options of a shell that take a value as the next word, with one or two dashes: that value is not the script the shell runs.
+const SHELL_OPTIONS_WITH_VALUE = new Set(['--rcfile', '--init-file', '-rcfile', '-init-file']);
 // The words that name the standard input as the script: a lone -, /dev/stdin, /proc/self/fd/0 and /dev/fd/0.
 const STDIN_SCRIPTS = new Set(['-', '/dev/stdin', '/proc/self/fd/0', '/dev/fd/0']);
 // A word the reader cannot read (an expansion, a substitution, an undecodable word) may be an option, the standard input or no word at all.

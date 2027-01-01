@@ -1,17 +1,26 @@
+import { spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import { tmuxExec } from '../../cli/tmux-utils.js';
 import { hostBootNow } from '../host-boot.js';
+import { resolveRuntimeCliPath } from '../runtime-owner-client.js';
 import { setRuntimeOwnerRecoveryClient, type RuntimeOwnerRecoveryClient } from '../runtime-v2.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { parkTeamAfterRestart, relocateTeam } from '../team-relocate.js';
+import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 import { takeoverTeam } from '../team-takeover.js';
 import { readWakeReport, wakeTeam } from '../team-wake.js';
 import type { RecoverDeadWorkerV2Result, TeamConfig, TmuxServerIdentity, WorkerInfo, WorkerParked } from '../types.js';
 
 type RecoveryInput = Parameters<RuntimeOwnerRecoveryClient['requestRuntimeOwnerRecovery']>[0];
+
+/** A real tmux server is needed by the one test that creates a window with the real session code. */
+const REAL_TMUX = process.platform !== 'win32'
+  && spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0
+  && currentStrictProcessStartIdentity() !== null;
 
 const mocks = vi.hoisted(() => {
   const state = {
@@ -25,6 +34,8 @@ const mocks = vi.hoisted(() => {
     startProof: new Map<string, string>(),
     /** Whether the launch record of an attempt ends, by attempt id; an attempt not listed here ends. */
     endResult: new Map<string, boolean>(),
+    /** Attempts that were accepted, by attempt id; an attempt not listed here was never accepted. */
+    accepted: new Set<string>(),
     tasks: [] as Array<{ id: string; subject: string; owner?: string; status: string; version?: number }>,
     /** A recovery request still waiting for its owner; the owner answers it when it is asked. */
     pendingRecovery: null as null | { workerName: string; requestId: string; resumeConversation: boolean },
@@ -61,6 +72,7 @@ const mocks = vi.hoisted(() => {
       return true;
     }),
     observeWorkerLaunchProvider: vi.fn(async (attempt: { attempt_id: string }) => state.startProof.get(attempt.attempt_id) ?? 'dead'),
+    isWorkerLaunchAttemptAccepted: vi.fn(async (attempt: { attempt_id: string }) => state.accepted.has(attempt.attempt_id)),
   };
 });
 
@@ -85,6 +97,7 @@ vi.mock('../worker-launch-ack.js', async (importOriginal) => ({
   endWorkerLaunchOfEarlierBoot: mocks.endWorkerLaunchOfEarlierBoot,
   retireAndCleanupCurrentWorkerLaunchAttempt: mocks.retireAndCleanupCurrentWorkerLaunchAttempt,
   observeWorkerLaunchProvider: mocks.observeWorkerLaunchProvider,
+  isWorkerLaunchAttemptAccepted: mocks.isWorkerLaunchAttemptAccepted,
 }));
 
 vi.mock('../worker-conversation.js', async (importOriginal) => ({
@@ -148,6 +161,7 @@ let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
 let previousSession: string | undefined;
 let previousPreflight: string | undefined;
+let previousOmcHome: string | undefined;
 
 /** Recovery requests the owner received, in order. */
 const calls: Array<{ workerName: string; requestId: string; resumeConversation?: boolean }> = [];
@@ -246,8 +260,10 @@ beforeEach(() => {
   previousUserProfile = process.env.USERPROFILE;
   previousSession = process.env.CLAUDE_CODE_SESSION_ID;
   previousPreflight = process.env.OMC_TEAM_PREFLIGHT;
+  previousOmcHome = process.env.OMC_HOME;
   process.env.HOME = cwd;
   process.env.USERPROFILE = cwd;
+  process.env.OMC_HOME = join(cwd, 'omc-home');
   delete process.env.CLAUDE_CODE_SESSION_ID;
   delete process.env.OMC_TEAM_PREFLIGHT;
   vi.clearAllMocks();
@@ -257,6 +273,7 @@ beforeEach(() => {
   mocks.state.pending.clear();
   mocks.state.startProof.clear();
   mocks.state.endResult.clear();
+  mocks.state.accepted.clear();
   mocks.state.tasks = [];
   mocks.state.pendingRecovery = null;
   mocks.state.failCheckpointsFor = undefined;
@@ -278,6 +295,8 @@ afterEach(() => {
   else process.env.CLAUDE_CODE_SESSION_ID = previousSession;
   if (previousPreflight === undefined) delete process.env.OMC_TEAM_PREFLIGHT;
   else process.env.OMC_TEAM_PREFLIGHT = previousPreflight;
+  if (previousOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = previousOmcHome;
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -293,9 +312,30 @@ describe('wakeTeam after a restart', () => {
     const stored = readConfig();
     expect(stored.workers.map((entry) => entry.name)).toEqual(['worker-1', 'worker-2', 'worker-3']);
     expect(stored.tmux_server_identity).toEqual(NEW_SERVER);
-    expect(stored.host_boot).toEqual(hostBootNow());
+    expect(stored.host_boot).toEqual({ ...hostBootNow(), boot_time: expect.any(Number) });
     expect(stored.sleep).toBeUndefined();
     expect(readWakeReport(cwd, TEAM)?.attach).toContain(`Attach with: tmux -S '${NEW_SERVER.socket_path}' attach -t '${TEAM}:0'`);
+  });
+
+  it('re-projects a manifest that an interrupted host rebind left on the new server before it reads the team', async () => {
+    writeConfig(baseConfig([running(1), running(2)]));
+    const manifestPath = absPath(cwd, TeamPaths.manifest(TEAM));
+    mkdirSync(join(manifestPath, '..'), { recursive: true });
+    writeFileSync(manifestPath, JSON.stringify({
+      schema_version: 2,
+      name: TEAM,
+      instance_id: INSTANCE,
+      tmux_server_identity: NEW_SERVER,
+      tmux_session: `${TEAM}:0`,
+      leader_pane_id: '%9',
+      workers: [],
+    }));
+
+    const result = await wakeTeam(TEAM, cwd);
+
+    expect(result.code).toBe(0);
+    expect(calls.map((call) => call.workerName)).toEqual(['worker-1', 'worker-2']);
+    expect(readConfig().tmux_server_identity).toEqual(NEW_SERVER);
   });
 
   it('does not signal a helper whose process has this process id when its start identity differs', async () => {
@@ -364,18 +404,21 @@ describe('wakeTeam after a restart', () => {
     expect(calls.map((call) => call.workerName)).toEqual(['worker-1', 'worker-2']);
   });
 
-  it('refuses a team whose launch pointer cannot be read, and writes nothing', async () => {
+  it('keeps a helper whose launch pointer cannot be read parked with cleanup pending, and brings the others back', async () => {
     mocks.state.pending.set('worker-2', 'invalid');
     writeConfig(baseConfig([running(1), running(2)]));
-    const before = readText();
 
     const result = await wakeTeam(TEAM, cwd);
 
-    expect(result).toMatchObject({ code: 2, reason: 'worker_launch_invalid' });
-    expect(readText()).toBe(before);
-    expect(mocks.createTeamSession).not.toHaveBeenCalled();
-    expect(calls).toHaveLength(0);
-    expect(readWakeReport(cwd, TEAM)).toBeNull();
+    expect(result.code).toBe(4);
+    expect(result.report?.workers.find((entry) => entry.name === 'worker-2')).toMatchObject({
+      outcome: 'not_returned',
+      reason: 'worker_cleanup_incomplete',
+    });
+    expect(readConfig().workers.find((entry) => entry.name === 'worker-2')?.parked?.cleanup_pending).toBe(true);
+    expect(mocks.endWorkerLaunchOfEarlierBoot).not.toHaveBeenCalledWith(expect.objectContaining({ attempt_id: 'attempt-worker-2' }));
+    expect(mocks.createTeamSession).toHaveBeenCalledTimes(1);
+    expect(calls.map((call) => call.workerName)).toEqual(['worker-1']);
   });
 
   it('refuses a team of the same boot whose helper is not proven dead, names the helper, and writes nothing', async () => {
@@ -470,6 +513,7 @@ describe('wakeTeam after a restart', () => {
     const second = await wakeTeam(TEAM, cwd);
 
     expect(second.code).toBe(0);
+    expect(second.report?.attach).toContain(`Attach with: tmux -S '${NEW_SERVER.socket_path}' attach -t '${TEAM}:0'`);
     expect(readConfig().workers.find((entry) => entry.name === 'worker-2')?.parked).toBeUndefined();
     expect(mocks.createTeamSession).toHaveBeenCalledTimes(1);
   });
@@ -502,6 +546,52 @@ describe('wakeTeam after a restart', () => {
 
     expect(result.code).toBe(0);
     expect(calls.map((call) => call.workerName)).toEqual(['worker-1', 'worker-2']);
+  });
+
+  it.skipIf(!REAL_TMUX)('brings the team back into a real tmux session, and a TMUX_PANE of another session does not become its leader', async () => {
+    const tmuxDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'tmux-')));
+    const saved = {
+      TMUX: process.env.TMUX,
+      TMUX_PANE: process.env.TMUX_PANE,
+      TMUX_TMPDIR: process.env.TMUX_TMPDIR,
+      CMUX_SURFACE_ID: process.env.CMUX_SURFACE_ID,
+    };
+    const actualTmux = await vi.importActual<typeof import('../tmux-session.js')>('../tmux-session.js');
+    process.env.TMUX_TMPDIR = tmuxDir;
+    process.env.TMUX_PANE = '%777';
+    delete process.env.TMUX;
+    delete process.env.CMUX_SURFACE_ID;
+    mocks.createTeamSession.mockImplementationOnce(actualTmux.createTeamSession);
+    // The tmux server guard runs this file, so it must exist. The stub exits 0 and stands in for the built runtime.
+    const runtimeStub = join(tmuxDir, 'runtime-cli.cjs');
+    writeFileSync(runtimeStub, '');
+    vi.mocked(resolveRuntimeCliPath).mockReturnValue(runtimeStub);
+    writeConfig(baseConfig([running(1), running(2)]));
+    let socket: string | null = null;
+    try {
+      const result = await wakeTeam(TEAM, cwd);
+      expect(result.code).toBe(0);
+      const stored = readConfig();
+      const identity = stored.tmux_server_identity;
+      if (!identity) throw new Error('the woken team has no tmux server identity');
+      socket = identity.socket_path;
+      tmuxExec(['-S', identity.socket_path, 'has-session', '-t', stored.tmux_session], { stripTmux: true, stdio: 'pipe' });
+      expect(stored.leader_pane_id).not.toBe('%777');
+    } finally {
+      vi.mocked(resolveRuntimeCliPath).mockReturnValue('/usr/bin/omc-runtime');
+      if (socket !== null) {
+        try {
+          tmuxExec(['-S', socket, 'kill-server'], { stripTmux: true, stdio: 'ignore' });
+        } catch {
+          // The server is already gone.
+        }
+      }
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      rmSync(tmuxDir, { recursive: true, force: true });
+    }
   });
 
   it('puts the sleep back as it was when the owner fails after the team was moved', async () => {
@@ -596,8 +686,25 @@ describe('a parked helper whose new start was pending when the team was restarte
     expect(calls.map((call) => call.workerName)).toEqual(['worker-1', 'worker-2']);
   });
 
-  it('refuses a team of the same boot whose pending start is not proven dead, names the helper, and writes nothing', async () => {
+  it('ends a start that was never accepted on the same boot, and the helpers come back', async () => {
     pendingStart('worker-2', 'pending-worker-2');
+    mocks.state.startProof.set('pending-worker-2', 'unknown');
+    writeConfig(baseConfig([running(1), parkedWorker(2, '%2')], { host_boot: hostBootNow() }));
+
+    const result = await wakeTeam(TEAM, cwd);
+
+    expect(result.code).toBe(0);
+    expect(mocks.endWorkerLaunchOfEarlierBoot).toHaveBeenCalledWith(expect.objectContaining({ attempt_id: 'pending-worker-2' }));
+    expect(mocks.retireAndCleanupCurrentWorkerLaunchAttempt).not.toHaveBeenCalledWith(
+      expect.objectContaining({ attempt_id: 'pending-worker-2' }), 'restart', expect.any(Function),
+    );
+    expect(mocks.state.pending.has('worker-2')).toBe(false);
+    expect(calls.map((call) => call.workerName)).toEqual(['worker-1', 'worker-2']);
+  });
+
+  it('refuses a team of the same boot whose accepted start is not proven dead, names the helper, and writes nothing', async () => {
+    pendingStart('worker-2', 'pending-worker-2');
+    mocks.state.accepted.add('pending-worker-2');
     mocks.state.startProof.set('pending-worker-2', 'unknown');
     writeConfig(baseConfig([running(1), parkedWorker(2, '%2')], { host_boot: hostBootNow() }));
     const before = readText();

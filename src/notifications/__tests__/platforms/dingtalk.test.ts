@@ -1,9 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getGlobalOmcStatePath } from "../../../utils/paths.js";
 import { createDingtalkAdapter, DINGTALK_ROBOT_TOPIC } from "../../platforms/dingtalk.js";
 import { decideAdapterMessage, senderAllowed, type AdapterInboundContext } from "../../platforms/inbound.js";
+import { writeSecureJson } from "../../platforms/secure-json.js";
 import type { InboundMessage } from "../../inbound-router.js";
 import type { NotificationPayload } from "../../types.js";
 
@@ -22,15 +24,17 @@ const payload: NotificationPayload = {
 
 const SESSION_WEBHOOK = "https://oapi.example/robot/session";
 
-let omcHome = "";
+let testHome = "";
 beforeEach(() => {
-  // The reply target is written under OMC_HOME; each test gets its own directory.
-  omcHome = mkdtempSync(join(homedir(), "omc-dingtalk-test-"));
-  vi.stubEnv("OMC_HOME", omcHome);
+  // Each test gets its own home; the reply target is written under OMC_HOME inside it.
+  testHome = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-dingtalk-test-")));
+  vi.stubEnv("HOME", testHome);
+  vi.stubEnv("USERPROFILE", testHome);
+  vi.stubEnv("OMC_HOME", join(testHome, "omc"));
 });
 afterEach(() => {
   vi.unstubAllEnvs();
-  rmSync(omcHome, { recursive: true, force: true });
+  rmSync(testHome, { recursive: true, force: true });
 });
 
 interface FakeEvent {
@@ -267,6 +271,45 @@ describe("DingTalk Stream adapter", () => {
 
     controller.abort();
     await running;
+  });
+
+  it("refuses to send once the sender is removed from the allow list, without a network request", async () => {
+    sockets.length = 0;
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const listener = createDingtalkAdapter({
+      env,
+      fetchImpl: fakeFetch(calls),
+      webSocketImpl: FakeSocket as never,
+      sleep: async () => {},
+    });
+    const controller = new AbortController();
+    const running = listener.startInbound!(() => {}, controller.signal, () => {});
+    await until(() => sockets.length === 1);
+    sockets[0].emit("message", { data: robotFrame("m7", "hello") });
+    await until(() => sockets[0].sent.length === 1);
+    controller.abort();
+    await running;
+
+    const allowed = await createDingtalkAdapter({ env, fetchImpl: fakeFetch(calls) }).send(payload);
+    expect(allowed).toEqual({ platform: "dingtalk", success: true });
+
+    calls.length = 0;
+    const removed = createDingtalkAdapter({ env: { ...env, OMC_DINGTALK_ALLOWED_USERS: "staff-2" }, fetchImpl: fakeFetch(calls) });
+    const result = await removed.send(payload);
+    expect(result.success).toBe(false);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("treats a reply target saved without its sender as none", async () => {
+    writeSecureJson(getGlobalOmcStatePath("notify", "dingtalk-state.json"), {
+      replyTarget: { url: SESSION_WEBHOOK, expiresAt: Date.now() + 60_000 },
+    });
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const adapter = createDingtalkAdapter({ env, fetchImpl: fakeFetch(calls) });
+    const result = await adapter.send(payload);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("no DingTalk conversation");
+    expect(calls).toHaveLength(0);
   });
 
   it("does not take a group conversation as the reply target, even when an allowed sender writes in it", async () => {

@@ -1,5 +1,5 @@
 import { spawnSync } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { Command } from 'commander';
 import { buildProviderEnv, shouldPipePromptViaStdin } from '../../scripts/lib/provider-args.mjs';
 import { verifyGrounding } from '../../scripts/lib/council/grounding.mjs';
 import { claudeOutputOf, diffSources, dispatch, maskDiff } from '../../scripts/lib/council/runner.mjs';
+import { listOwned, type OwnedProcess } from '../../scripts/lib/owned-processes.mjs';
 import { clearSecurityConfigCache } from '../lib/security-config.js';
 import { councilCommand, councilRunStatus, startCouncilRun, waitCouncilRun } from '../cli/commands/council.js';
 
@@ -470,6 +471,45 @@ describe('council dispatch limit', () => {
       expect(alive(childPid)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it.skipIf(process.platform === 'win32')('records a seat with the deadline of its limit, so an assessment can stop it later', async () => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-council-deadline-')));
+    const savedHome = process.env.OMC_HOME;
+    const savedSwitch = process.env.OMC_PROCESS_REGISTRY;
+    try {
+      const bin = join(home, 'codex');
+      writeFileSync(bin, '#!/bin/sh\nsleep 1\necho answer\nexit 0\n', 'utf8');
+      chmodSync(bin, 0o755);
+      process.env.OMC_HOME = join(home, 'omc');
+      process.env.OMC_PROCESS_REGISTRY = '1';
+      const before = Date.now();
+      const run = dispatch({
+        provider: 'codex',
+        prompt: 'hi',
+        cwd: home,
+        env: { ...process.env, PATH: `${home}${delimiter}${process.env.PATH ?? ''}` },
+        timeoutMs: 60_000,
+      });
+      let seat: OwnedProcess | undefined;
+      const deadline = Date.now() + 5_000;
+      while (!seat && Date.now() < deadline) {
+        seat = listOwned().processes.find((p) => p.kind === 'council');
+        if (!seat) await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(seat).toBeDefined();
+      const result = await run;
+      expect(result.ok).toBe(true);
+      const at = Date.parse(seat?.deadlineAt ?? '');
+      expect(at).toBeGreaterThanOrEqual(before + 60_000);
+      expect(at).toBeLessThanOrEqual(Date.now() + 60_000);
+    } finally {
+      if (savedHome === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedHome;
+      if (savedSwitch === undefined) delete process.env.OMC_PROCESS_REGISTRY;
+      else process.env.OMC_PROCESS_REGISTRY = savedSwitch;
+      rmSync(home, { recursive: true, force: true });
     }
   }, 30_000);
 });

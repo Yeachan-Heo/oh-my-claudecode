@@ -224,8 +224,8 @@ describe('retryTeamTask', () => {
     expect(statusAt).toEqual({ stop: 'failed', config: 'pending' });
     expect(result).toEqual({ ok: true, taskId: '2', worker: WORKER, attempt: 3, model: 'opus' });
     expect(vi.mocked(updateWorkerLaunch).mock.calls[0]?.[3]).toMatchObject({
-      launch_descriptor: { model: 'opus', args: ['--model', 'opus'] },
-      assigned_tasks: ['2', '5'],
+      launch: { from: DESCRIPTOR, to: { model: 'opus', args: ['--model', 'opus'] } },
+      add_assigned_tasks: ['2'],
     });
     expect(await readRetries('2')).toEqual([expect.objectContaining({ worker: WORKER, after_failures: 2, model: 'opus' })]);
   });
@@ -656,6 +656,31 @@ describe('retryTeamTask', () => {
       context: { task: '2', count: 3, failures: ['b', 'c', 'd'] },
     });
     expect(steps).toEqual([]);
+  });
+
+  it('answers team_asleep to a retry of a sleeping team before anything is stopped', async () => {
+    await writeFailedTask();
+    await setConfig({
+      sleep: { phase: 'asleep', reason: 'user', owner: { pid: 1, process_started_at: AT }, requested_at: AT, updated_at: AT },
+    });
+
+    expect(await retry({ model: 'opus' })).toEqual({
+      ok: false,
+      error: 'team_asleep',
+      context: { team: TEAM, task: '2', command: 'retry', worker: WORKER },
+    });
+    expect(steps).toEqual([]);
+    expect(readStatus('2')).toBe('failed');
+    expect(teamCommandErrorText('team_asleep', { team: TEAM })).toBe(
+      `${TEAM} is asleep, so the task was not retried. Wake it with: omc team wake ${TEAM}`,
+    );
+  });
+
+  it.each([
+    ['task_release_failed:3', 'worker-2 is stopped, but its release is not finished: task_release_failed:3. Run the same command again.'],
+    ['release_record_failed:worker-2', 'worker-2 is stopped, but its release is not finished: release_record_failed:worker-2. Run the same command again.'],
+  ])('words the unfinished release %s as the release command does', (code, text) => {
+    expect(teamCommandErrorText(code, { team: TEAM, worker: 'worker-2', command: 'release' })).toBe(text);
   });
 
   it('tells the user to run recover-worker when a worker is busy with another task', () => {

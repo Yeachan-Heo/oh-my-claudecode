@@ -1,3 +1,4 @@
+import { uptime } from 'node:os';
 import { getProcessStartIdentitySync, isProcessAlive, killProcessTreeSync } from '../../platform/process-utils.js';
 
 /** A process by its pid and start identity. `start` is null where the identity was not recorded. */
@@ -33,13 +34,16 @@ export function signalGroup(pid: number, signal: NodeJS.Signals): void {
 }
 
 /**
- * The state of a process. With `group`, a leader that has ended is still `live` while its group has members (POSIX). A live pid
- * whose identity is not recorded or cannot be read is `unknown`: it is never taken for the process.
+ * The state of a process. With `group`, a leader that has ended is still `live` while its group has members (POSIX), unless the
+ * leader was started before the last restart: a group that outlives such a leader may belong to another process. `startedAt` is the
+ * start of the process in ms since the epoch. A live pid whose identity is not recorded or cannot be read is `unknown`: it is never
+ * taken for the process.
  */
-export function processState(id: ProcessId | null, group: boolean): ProcessState {
+export function processState(id: ProcessId | null, group: boolean, startedAt?: number): ProcessState {
   if (id === null) return 'unknown';
   if (!isProcessAlive(id.pid)) {
-    return group && process.platform !== 'win32' && groupAlive(id.pid) ? 'live' : 'dead';
+    if (!group || process.platform === 'win32' || !groupAlive(id.pid)) return 'dead';
+    return startedAt !== undefined && startedAt < Date.now() - uptime() * 1000 ? 'dead' : 'live';
   }
   const start = getProcessStartIdentitySync(id.pid);
   if (id.start === null || start === null) return 'unknown';

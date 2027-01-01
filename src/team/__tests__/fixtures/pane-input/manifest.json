@@ -96,7 +96,7 @@
     ],
     "source": "recorded",
     "origin": "recorded: codex, second message sent during a retried turn",
-    "note": "The first turn was retried against a closed local port (Reconnecting...), and the second message is shown above the empty composer as queued. The working directory is replaced with neutral text of the same width."
+    "note": "The first turn was retried against a closed local port (Reconnecting...). Both sent messages are shown in the conversation above the empty composer; the screen shows no queue. The working directory is replaced with neutral text of the same width."
   },
   {
     "file": "codex/0.178.0/two-lines.txt",

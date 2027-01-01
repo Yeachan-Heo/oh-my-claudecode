@@ -204,7 +204,8 @@ psm_word_is_relative() {
 # when none has. worktree add runs the smudge and process filters on the PR tree (it skips only the hooks), and git status in that worktree
 # runs the clean filter, so a relative command is a file of the PR.
 # A word of the command counts as relative as psm_word_is_relative decides. A command that starts with env or NAME=value and has a quote
-# or a backslash is refused, because the word split cannot see the bounds of its arguments. A word that is an interpreter (sh, bash,
+# or a backslash is refused, because the word split cannot see the bounds of its arguments. A command with a command substitution ($( or
+# a backtick) is refused too, because the word split cannot see what it runs. A word that is an interpreter (sh, bash,
 # dash, zsh, python, python3, python3.*, node, perl, ruby) is also relative when its first argument that is not an option is relative,
 # because the interpreter runs that file. The interpreter may be the first word, or come later behind env, a wrapper such as nice or
 # timeout, or a shell word, so every word is looked at as a possible interpreter. An absolute operand of an option that
@@ -226,6 +227,13 @@ psm_relative_filter() {
         for i in "${!words[@]}"; do
             words[i]="${words[i]//[\"\']/}"
         done
+        # A command substitution runs a command that the word split cannot see, so the filter is refused whatever its words are.
+        case "$value" in
+            *'$('*|*'`'*)
+                printf '%s\n' "$key"
+                return 0
+                ;;
+        esac
         # Word splitting cannot see the bounds of a quoted argument, so a quoted env or NAME=value command is refused rather than parsed.
         head="${words[0]//\\/}"
         if [[ "${head##*/}" == env || "$head" == *=* ]]; then
@@ -612,6 +620,23 @@ psm_symref_branch() {
     return 1
 }
 
+# Prints git's reason for a failed command from its output: the first `fatal:` or `error:` line, else the first line.
+# Usage: psm_git_failure_reason <output>
+psm_git_failure_reason() {
+    local line reason="" first=""
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        [[ -n "$first" ]] || first="$line"
+        if [[ "$line" =~ ^(fatal|error):[[:space:]] ]]; then
+            reason="$line"
+            break
+        fi
+    done <<< "$1"
+    reason="${reason:-$first}"
+    reason="${reason:-git failed}"
+    printf '%s\n' "${reason%.}"
+}
+
 # Chooses the repository and commit that a new branch starts from. Prints remote|base|sha: remote is a remote name or an
 # address, base the branch name in it, sha the commit fetched from it. The order is that of teleport: `omc.baseRemote`
 # (origin pins it), an `upstream` remote on GitHub, then the fork parent from gh, then origin. origin/<branch> and an origin
@@ -624,7 +649,7 @@ psm_base_source() {
     local local_repo="$1"
     local base="${2:-}"
     local remote="" target="" origin_repo="" base_remote="" upstream_repo="" fetch_hint=""
-    local fork_view="" is_fork="" parent="" symref="" refs="" line="" sha="" count=""
+    local fork_view="" is_fork="" parent="" symref="" output="" line="" sha="" count=""
     local repo_re='^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
     local sha_re='^[0-9a-f]{40}([0-9a-f]{24})?$'
     (
@@ -672,8 +697,8 @@ psm_base_source() {
         if [[ "$remote" == origin ]]; then
             if [[ -z "$base" ]]; then
                 # origin's HEAD names no branch (none, detached, or a missing one): main, as before. A failed read is an error.
-                symref=$(git ls-remote --symref -- origin HEAD 2>/dev/null) || {
-                    echo "error|Could not read from origin"
+                symref=$(GIT_TERMINAL_PROMPT=0 git ls-remote --symref -- origin HEAD 2>&1) || {
+                    echo "error|Could not read from origin: $(psm_git_failure_reason "$symref")."
                     exit 1
                 }
                 base=$(psm_symref_branch "$symref") || base=main
@@ -682,12 +707,12 @@ psm_base_source() {
                 echo "error|Invalid base branch name"
                 exit 1
             fi
-            git fetch origin "$base" >/dev/null 2>&1 || {
-                echo "error|Could not fetch ${base} from origin"
+            output=$(GIT_TERMINAL_PROMPT=0 git fetch origin "$base" 2>&1) || {
+                echo "error|Could not fetch ${base} from origin: $(psm_git_failure_reason "$output")."
                 exit 1
             }
             sha=$(git rev-parse --verify --quiet "origin/${base}^{commit}" 2>/dev/null) || {
-                echo "error|Could not fetch ${base} from origin"
+                echo "error|Could not fetch ${base} from origin: origin/${base} does not name a commit."
                 exit 1
             }
             printf 'origin|%s|%s\n' "$base" "$sha"
@@ -695,9 +720,12 @@ psm_base_source() {
         fi
 
         if [[ -z "$base" ]]; then
-            symref=$(git ls-remote --symref -- "$remote" HEAD 2>/dev/null) || symref=""
+            symref=$(GIT_TERMINAL_PROMPT=0 git ls-remote --symref -- "$remote" HEAD 2>&1) || {
+                echo "error|Could not read the default branch of ${remote}: $(psm_git_failure_reason "$symref"). To start from origin, run git config omc.baseRemote origin."
+                exit 1
+            }
             base=$(psm_symref_branch "$symref") || {
-                echo "error|Could not read the default branch of ${remote}. To start from origin, run git config omc.baseRemote origin."
+                echo "error|Could not read the default branch of ${remote}: HEAD of ${remote} does not name a branch. To start from origin, run git config omc.baseRemote origin."
                 exit 1
             }
         fi
@@ -708,18 +736,25 @@ psm_base_source() {
 
         # Same as the pull request path: the exact commit of the branch is fetched, so the remote's refspecs stay untouched.
         fetch_hint="To start from origin, set default_base to origin/${base} in projects.json, or run git config omc.baseRemote origin."
-        refs=$(git ls-remote --refs -- "$remote" "refs/heads/${base}" 2>/dev/null) || refs=""
+        output=$(GIT_TERMINAL_PROMPT=0 git ls-remote --refs -- "$remote" "refs/heads/${base}" 2>&1) || {
+            echo "error|Could not fetch ${base} from ${remote}: $(psm_git_failure_reason "$output"). ${fetch_hint}"
+            exit 1
+        }
         while IFS= read -r line; do
             case "$line" in
                 *$'\t'"refs/heads/${base}") sha="${line%%$'\t'*}" ;;
             esac
-        done <<< "$refs"
-        if [[ ! "$sha" =~ $sha_re ]] || ! git fetch --no-tags --no-write-fetch-head --refmap= -- "$remote" "$sha" >/dev/null 2>&1; then
-            echo "error|Could not fetch ${base} from ${remote}. ${fetch_hint}"
+        done <<< "$output"
+        if [[ ! "$sha" =~ $sha_re ]]; then
+            echo "error|Could not fetch ${base} from ${remote}: refs/heads/${base} was not found on ${remote}. ${fetch_hint}"
             exit 1
         fi
+        output=$(GIT_TERMINAL_PROMPT=0 git fetch --no-tags --no-write-fetch-head --refmap= -- "$remote" "$sha" 2>&1) || {
+            echo "error|Could not fetch ${base} from ${remote}: $(psm_git_failure_reason "$output"). ${fetch_hint}"
+            exit 1
+        }
         if [[ "$(git rev-parse --verify --quiet "${sha}^{commit}" 2>/dev/null)" != "$sha" ]]; then
-            echo "error|Could not fetch ${base} from ${remote}. ${fetch_hint}"
+            echo "error|Could not fetch ${base} from ${remote}: ${sha} does not name a commit. ${fetch_hint}"
             exit 1
         fi
 
@@ -775,7 +810,7 @@ psm_create_pr_worktree() {
     # A relative command would be a file of that tree.
     local relative_key=""
     if relative_key="$(psm_relative_filter "$local_repo")"; then
-        echo "error|A git filter (${relative_key}) uses a relative path, or a quote or backslash in a command that starts with env or NAME=value, and would run code from the PR; review refused."
+        echo "error|A git filter (${relative_key}) uses a relative path, a quote or backslash in a command that starts with env or NAME=value, or a command substitution (\$( or backtick), and would run code from the PR; review refused."
         return 1
     fi
 
@@ -857,22 +892,25 @@ psm_create_issue_worktree() {
         return 1
     }
 
-    # The commit to start from, and the base it came from: remote|base|sha. Its notes go to stderr.
-    local source_line source_rc=0 source_base source_sha
-    source_line=$(psm_base_source "$local_repo" "$base_branch") || source_rc=$?
-    if [[ "$source_rc" -ne 0 ]]; then
-        printf '%s\n' "$source_line"
-        return 1
-    fi
-    IFS='|' read -r _ source_base source_sha <<< "$source_line"
-
-    # Create the branch at that commit. An existing branch is used as it is, as before.
-    if git branch --no-track "$branch_name" "$source_sha" >/dev/null 2>&1; then
-        git config "branch.${branch_name}.psmBase" "$source_base" || {
-            git branch -D "$branch_name" >/dev/null 2>&1 || true
-            echo "error|Could not record the base of ${branch_name}"
+    # An existing branch is used as it is, so its base is neither looked up nor recorded.
+    if ! git show-ref --verify --quiet "refs/heads/${branch_name}"; then
+        # The commit to start from, and the base it came from: remote|base|sha. Its notes go to stderr.
+        local source_line source_rc=0 source_base source_sha
+        source_line=$(psm_base_source "$local_repo" "$base_branch") || source_rc=$?
+        if [[ "$source_rc" -ne 0 ]]; then
+            printf '%s\n' "$source_line"
             return 1
-        }
+        fi
+        IFS='|' read -r _ source_base source_sha <<< "$source_line"
+
+        # Create the branch at that commit.
+        if git branch --no-track "$branch_name" "$source_sha" >/dev/null 2>&1; then
+            git config "branch.${branch_name}.psmBase" "$source_base" || {
+                git branch -D "$branch_name" >/dev/null 2>&1 || true
+                echo "error|Could not record the base of ${branch_name}"
+                return 1
+            }
+        fi
     fi
 
     # Create worktree
@@ -914,22 +952,25 @@ psm_create_feature_worktree() {
         return 1
     }
 
-    # The commit to start from, and the base it came from: remote|base|sha. Its notes go to stderr.
-    local source_line source_rc=0 source_base source_sha
-    source_line=$(psm_base_source "$local_repo" "$base_branch") || source_rc=$?
-    if [[ "$source_rc" -ne 0 ]]; then
-        printf '%s\n' "$source_line"
-        return 1
-    fi
-    IFS='|' read -r _ source_base source_sha <<< "$source_line"
-
-    # Create the branch at that commit. An existing branch is used as it is, as before.
-    if git branch --no-track "$branch_name" "$source_sha" >/dev/null 2>&1; then
-        git config "branch.${branch_name}.psmBase" "$source_base" || {
-            git branch -D "$branch_name" >/dev/null 2>&1 || true
-            echo "error|Could not record the base of ${branch_name}"
+    # An existing branch is used as it is, so its base is neither looked up nor recorded.
+    if ! git show-ref --verify --quiet "refs/heads/${branch_name}"; then
+        # The commit to start from, and the base it came from: remote|base|sha. Its notes go to stderr.
+        local source_line source_rc=0 source_base source_sha
+        source_line=$(psm_base_source "$local_repo" "$base_branch") || source_rc=$?
+        if [[ "$source_rc" -ne 0 ]]; then
+            printf '%s\n' "$source_line"
             return 1
-        }
+        fi
+        IFS='|' read -r _ source_base source_sha <<< "$source_line"
+
+        # Create the branch at that commit.
+        if git branch --no-track "$branch_name" "$source_sha" >/dev/null 2>&1; then
+            git config "branch.${branch_name}.psmBase" "$source_base" || {
+                git branch -D "$branch_name" >/dev/null 2>&1 || true
+                echo "error|Could not record the base of ${branch_name}"
+                return 1
+            }
+        fi
     fi
 
     # Create worktree

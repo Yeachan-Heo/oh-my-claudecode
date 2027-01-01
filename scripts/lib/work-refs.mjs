@@ -39,16 +39,19 @@ export function workRefsOn(env = process.env) {
 }
 
 // Work words, whole words only. Letter boundaries use \p{L}, because \b does not see Polish letters.
-const WORK_WORD = /(?<!\p{L})(?:fix|implement|resolve|solve|close|work\s+on|start|take|continue|finish|address|handle|review|napraw|popraw|zrób|zaimplementuj|rozwiąż|dokończ|kontynuuj|weź|pracuj\s+nad|zajmij\s+się|zrecenzuj)(?!\p{L})/giu;
-const SENTENCE_BREAK = /[.!?;\n]/;
+const WORK_WORD = /(?<!\p{L})(?:fixes|closes|fix|implement|resolve|solve|close|work\s+on|start|continue|finish|address|handle|review|napraw|popraw|zrób|zaimplementuj|rozwiąż|dokończ|kontynuuj|weź|pracuj\s+nad|zajmij\s+się|zrecenzuj)(?!\p{L})/giu;
+// A dot ends a sentence only when a space or the end follows it, so a dot inside a file name (config.json) does not.
+const SENTENCE_BREAK = /[!?;\n]|\.(?!\S)/;
+// A work word right after one of these is a prohibition, not work: 'nie pracuj nad #45' names a number the user leaves alone.
+const NEGATION_BEFORE = /(?<!\p{L})(?:nie|bez|not|never|no|without|don['’]?t|do\s+not)\s*$/iu;
 // https://host/owner/repo/issues/N, /pull/N, GitLab /-/merge_requests/N. Group 1 is the repository, group 2 the number.
 const URL_REF = /https?:\/\/\S*?\/([^\s/]+)(?:\/-)?\/(?:issues|pull|merge_requests)\/(\d{1,6})(?![\p{L}\p{N}])/giu;
 // owner/repo#N. Group 2 is the repository, group 3 the number.
 const SLUG_REF = /(?<![\w.\-/])([\w.-]+)\/([\w.-]+)#(\d{1,6})(?![\p{L}\p{N}])/gu;
 // issue, PR, pull request, MR or zgłoszenie followed by the number, with or without #.
 const KEYWORD_REF = /(?<!\p{L})(?:issue|PR|pull\s+request|MR|zgłoszenie)(?!\p{L})(?:\s+#?|#)(\d{1,6})(?![\p{L}\p{N}])/giu;
-// #N with 2 to 5 digits, not followed by a letter or digit.
-const BARE_REF = /#(\d{2,5})(?![\p{L}\p{N}])/gu;
+// #N with 2 to 5 digits, not followed by a letter or digit, and not glued to a word, a path or an entity (page.html#12, &#333;).
+const BARE_REF = /(?<![\p{L}\p{N}&/])#(\d{2,5})(?![\p{L}\p{N}])/gu;
 const NUMBER_FORMS = [
   { re: URL_REF, number: 2, repo: 1 },
   { re: SLUG_REF, number: 3, repo: 2 },
@@ -62,7 +65,7 @@ function workWordBefore(text, start, floor) {
   const sentence = text.slice(floor, start).split(SENTENCE_BREAK).pop();
   const near = sentence.length - INTENT_WINDOW;
   for (const match of sentence.matchAll(WORK_WORD)) {
-    if (match.index >= near) return true;
+    if (match.index >= near && !NEGATION_BEFORE.test(sentence.slice(0, match.index))) return true;
   }
   return false;
 }
@@ -136,6 +139,7 @@ function originRepoName(directory) {
       timeout: GIT_TIMEOUT_MS,
       stdio: ['ignore', 'pipe', 'ignore'],
       env: { ...process.env, LC_ALL: 'C' },
+      windowsHide: true,
     });
   } catch {
     return null;
@@ -222,9 +226,17 @@ function writeRecord(path, record) {
   atomicWriteFileSync(path, `${JSON.stringify(fields, null, 2)}\n`);
 }
 
+/** The start identity of each pid, read once per pid in this process: a read may start ps or PowerShell. */
+const startIdentities = new Map();
+
+function startIdentityOf(pid) {
+  if (!startIdentities.has(pid)) startIdentities.set(pid, recordedStartIdentity(pid));
+  return startIdentities.get(pid);
+}
+
 /** Writes a session record for host process `pid` now. Its start identity is read here, and its write time is later than every sibling. */
 function writeSessionRecord(path, { sessionId, cwd, pid, refs, notified }) {
-  const pidStart = recordedStartIdentity(pid);
+  const pidStart = startIdentityOf(pid);
   const written_at = nextWrittenAt(readAllRecords(), `${pid}:${pidStart ?? ''}`);
   writeRecord(path, { session_id: sessionId, cwd: resolve(cwd), pid, pid_start: pidStart, written_at, refs, notified });
 }
@@ -248,12 +260,24 @@ function readAllRecords() {
 }
 
 /**
- * A record is live when it is current (see currentRecords) and its host process is alive and is not another process now.
- * A worktree record lives while its directory exists. Reads process state: call it only for records that matter.
+ * True when the host process of a session record is alive and is not another process now. A record without a start identity, or one
+ * whose identity cannot be read now, counts as alive, as compareStartIdentity reads it.
+ */
+function processAlive(record) {
+  if (!pidAlive(record.pid)) return false;
+  const recorded = record.pid_start ?? '';
+  const current = startIdentityOf(record.pid);
+  if (recorded === '' || current === null || current === recorded) return true;
+  return compareStartIdentity(record.pid, recorded) !== 'other';
+}
+
+/**
+ * A record is live when its directory exists (a worktree record) or its host process is alive (a session record). Callers check
+ * currentRecords first, so a superseded session record is not live. Reads process state: call it only for records that matter.
  */
 function isLive(record) {
   if (record.session_id === null) return existsSync(record.cwd);
-  return pidAlive(record.pid) && compareStartIdentity(record.pid, record.pid_start) !== 'other';
+  return processAlive(record);
 }
 
 /** The key of a session record's host process: a process that starts again gets another key. */
@@ -306,17 +330,16 @@ function directoryGone(path) {
 }
 
 /**
- * Removes the record of a teleported worktree whose directory is gone (see directoryGone), and each session record that is not live
- * and was last written more than STALE_MS ago. An unreadable file is left alone.
+ * Removes the record of a teleported worktree whose directory is gone (see directoryGone), and each session record that was last
+ * written more than STALE_MS ago and whose host process is not alive. A replaced record of a live process stays: its session
+ * returns to it by /resume. An unreadable file is left alone.
  */
 function removeStaleRecords() {
   const cutoff = Date.now() - STALE_MS;
-  const records = readAllRecords();
-  const current = currentRecords(records);
-  for (const record of records) {
+  for (const record of readAllRecords()) {
     const stale = record.session_id === null
       ? directoryGone(record.cwd)
-      : Date.parse(record.written_at) < cutoff && !(current.has(record) && isLive(record));
+      : Date.parse(record.written_at) < cutoff && !processAlive(record);
     if (!stale) continue;
     try {
       unlinkSync(record.path);
@@ -349,8 +372,8 @@ export function recordWorkRef({ sessionId, cwd, pid, ref }) {
 }
 
 /**
- * Keeps a session live at a prompt that names no number. Its record is written again only when its host pid or directory changed,
- * or when a newer record of the same host process exists (a return to this session by /resume). A session without a record of its
+ * Keeps a session live at a prompt that names no number. Its record is written again only when its host pid, the start identity of
+ * that pid, or its directory changed, or when a newer record of the same host process exists (a return to this session by /resume). A session without a record of its
  * own (after /clear) gets an empty one when another session record of its host process exists; otherwise it writes nothing.
  * Returns true when it wrote.
  */
@@ -366,7 +389,9 @@ export function touchWorkSession({ sessionId, cwd, pid }) {
     const key = processKey(own);
     const newerSibling = records.some((record) => record.session_id !== null && record.session_id !== sessionId
       && processKey(record) === key && Date.parse(record.written_at) > Date.parse(own.written_at));
-    if (own.pid === pid && own.cwd === dir && !newerSibling) return false;
+    // A pid that another process took since the record was written names another host: the record is written again for this one.
+    const sameHost = own.pid === pid && (own.pid_start ?? '') === (startIdentityOf(pid) ?? '');
+    if (sameHost && own.cwd === dir && !newerSibling) return false;
   }
   writeSessionRecord(path, { sessionId, cwd: dir, pid, refs: own?.refs ?? [], notified: own?.notified ?? [] });
   removeStaleRecords();
@@ -380,7 +405,7 @@ export function touchWorkSession({ sessionId, cwd, pid }) {
 function hasSiblingOfProcess(records, sessionId, pid) {
   const others = records.filter((record) => record.session_id !== null && record.session_id !== sessionId && record.pid === pid);
   if (others.length === 0) return false;
-  const pidStart = recordedStartIdentity(pid) ?? '';
+  const pidStart = startIdentityOf(pid) ?? '';
   return others.some((record) => (record.pid_start ?? '') === pidStart);
 }
 

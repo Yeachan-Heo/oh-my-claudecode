@@ -452,7 +452,8 @@ describe.skipIf(process.platform === 'win32')('captureTerminalCommand --run', ()
   });
 
   it('adds --no-sandbox to chrome when run as root', async () => {
-    vi.spyOn(process, 'getuid').mockReturnValue(0);
+    // process.getuid does not exist on Windows; the spy is only needed where it does. afterEach restores it.
+    if (typeof process.getuid === 'function') vi.spyOn(process, 'getuid').mockReturnValue(0);
     const { out, chromeLog } = installTools('ready\n', 'ready\n');
 
     expect(await captureTerminalCommand({ run: 'echo', dwellMs: 0, out })).toBe(0);

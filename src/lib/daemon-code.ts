@@ -72,19 +72,26 @@ function realOrResolved(path: string): string {
 export const RUNNING_VERSION: string = readPackageVersion(getPackageDir()) ?? UNKNOWN;
 
 /**
- * The OMC_* block of the user's settings.json as JSON, with the names sorted so that a reordered file keeps the same block.
- * Null when the file cannot be read.
+ * The string values of the OMC_* block of the user's settings.json as JSON, with the names sorted so that a reordered file
+ * keeps the same block. Values that are not strings are left out, as service-launch.mjs leaves them out. Null when the file
+ * cannot be read.
  */
 function settingsFingerprint(): string | null {
   const { env, problem } = userSettingsEnv();
   if (problem !== undefined) return null;
-  const block: Record<string, unknown> = {};
-  for (const name of Object.keys(env).filter((key) => key.startsWith('OMC_')).sort()) block[name] = env[name];
+  const block: Record<string, string> = {};
+  for (const name of Object.keys(env).sort()) {
+    const value = env[name];
+    if (name.startsWith('OMC_') && typeof value === 'string') block[name] = value;
+  }
   return JSON.stringify(block);
 }
 
-/** The settings fingerprint when a service run started; null otherwise, so nothing reads settings.json outside a service. */
-const SETTINGS_AT_START: string | null = process.env.OMC_SERVICE === '1' ? (settingsFingerprint() ?? '[]') : null;
+/**
+ * The settings fingerprint when a service run started; null otherwise, so nothing reads settings.json outside a service. An
+ * unreadable file gives the empty block, the form settingsFingerprint gives for a file with no OMC_* text values.
+ */
+const SETTINGS_AT_START: string | null = process.env.OMC_SERVICE === '1' ? (settingsFingerprint() ?? '{}') : null;
 
 /**
  * Where a code root came from. A root in the plugin cache layout <plugins>/cache/<marketplace>/<plugin>/<version>
@@ -356,13 +363,13 @@ function isLiveRecord(record: Record<string, unknown> | null): boolean {
 }
 
 /**
- * The restart note for a live background daemon, or null. A record without a version field runs code from before the
- * handoff existed; it never moves, so it is always named. A record that names a version is never named: with the switch
+ * The restart note for a live background daemon, or null. A record without a version field runs code whose version cannot
+ * be determined; it never moves, so it is always named. A record that names a version is never named: with the switch
  * on, that daemon moves itself to the installed code.
  */
 function restartNote(record: Record<string, unknown> | null, daemon: string, restart: string): string | null {
   if (record === null || record.version !== undefined || !isLiveRecord(record)) return null;
-  return `${daemon} still runs the code from before this update. Restart it once: ${restart}`;
+  return `${daemon} runs code whose version cannot be determined. Check that omc on PATH is the updated one and that OMC_DAEMON_HANDOFF=1 is set in this shell, then restart it once: ${restart}`;
 }
 
 /**
@@ -379,8 +386,8 @@ function eventWatchRestart(rules: unknown, platform: NodeJS.Platform): string {
 }
 
 /**
- * One sentence per live background daemon whose record has no version field, so it still runs code from before the handoff
- * and needs a manual restart; empty when none does. Empty unless OMC_DAEMON_HANDOFF=1.
+ * One sentence per live background daemon whose record has no version field, so its code version is unknown and it needs
+ * a manual restart; empty when none does. Empty unless OMC_DAEMON_HANDOFF=1.
  */
 export function unversionedDaemons(): string[] {
   if (!handoffOn(process.env)) return [];

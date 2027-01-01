@@ -1,12 +1,14 @@
 /**
  * `omc phone setup`: installs the phone on this machine and asks only for what it cannot find. A refusal comes before
  * the first change to disk and to a Twilio account, or the install is rolled back: a refused setup leaves the files and
- * the trunk as they were. Keys come from the environment or are asked for hidden; no key or token is printed.
+ * the trunk as they were. The one exception is a trunk that may exist after its removal failed: then the phone files stay,
+ * so omc phone remove can delete it, and a later setup refuses until that remove has run. Keys come from the environment
+ * or are asked for hidden; no key or token is printed.
  */
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
-import { isAbsolute, dirname } from 'node:path';
+import { isAbsolute, dirname, sep } from 'node:path';
 import { Writable } from 'node:stream';
 import { checkTrust } from '../../scripts/lib/bg-session.mjs';
 import { atomicWriteFileSync, userFileWriteTarget } from '../lib/atomic-write.js';
@@ -39,6 +41,9 @@ import type { DriverContext, SessionDriver } from './session-driver.js';
 export const CLAUDE_MINIMUM = [2, 1, 345] as const;
 /** Languages with a language pack in scripts/phone/lang. en-US is not checked on a real call yet. */
 export const PHONE_LANGUAGES = ['pl-PL', 'en-US'] as const;
+/** The trunks a failed removal can leave behind, by the names twilio_trunk.py gives them, for the operator to delete by hand. */
+export const TRUNKS_BY_HAND =
+  'the SIP trunk and the credential list named omc-phone in the Twilio console, and the outbound trunk named omc-phone-twilio in LiveKit';
 
 const TWILIO_API = 'https://api.twilio.com/2010-04-01';
 const SIP_PASSWORD = 'OMC_PHONE_SIP_PASSWORD';
@@ -85,23 +90,31 @@ function refuse(message: string): never {
  * A symbolic link is recorded by the file it names, so the rollback writes that file and the link stays.
  */
 class Undo {
-  private readonly steps: Array<() => void> = [];
+  private readonly steps: Array<{ path: string; undo: () => void }> = [];
+  private retained: string | undefined;
 
   keep(link: string): void {
     const path = userFileWriteTarget(link);
     if (!existsSync(path)) {
-      this.steps.push(() => rmSync(path, { recursive: true, force: true }));
+      this.steps.push({ path, undo: () => rmSync(path, { recursive: true, force: true }) });
       return;
     }
     if (statSync(path).isDirectory()) return;
     const before = readFileSync(path);
-    this.steps.push(() => atomicWriteFileSync(path, before));
+    this.steps.push({ path, undo: () => atomicWriteFileSync(path, before) });
+  }
+
+  /** Leaves every path under the folder as it is at the rollback: a trunk may exist that only the files there name. */
+  retain(folder: string): void {
+    this.retained = userFileWriteTarget(folder);
   }
 
   rollback(): void {
+    const retained = this.retained;
     for (const step of this.steps.reverse()) {
+      if (retained !== undefined && (step.path === retained || step.path.startsWith(retained + sep))) continue;
       try {
-        step();
+        step.undo();
       } catch {
         // Best effort: the other paths are still put back, and the error text names no secret.
       }
@@ -164,9 +177,21 @@ async function preflight(io: SetupIo): Promise<void> {
     refuse('External models are disabled for OMC. The phone uses OpenAI and Fish Audio, so enable them and run setup again.');
   }
   if (callActive()) refuse('A call is in progress. Run setup after it ends.');
+  if (trunkLeftOver()) {
+    refuse('A trunk from an earlier setup was not removed, and the phone files are kept for it. Run omc phone remove, then setup again.');
+  }
   const python = await findPython(io.run);
   if (!python.ok) refuse(python.hint);
   await checkClaude(io);
+}
+
+/**
+ * True when an earlier first install kept its phone files after the trunk removal failed: runtime.json is there, and
+ * calls.json names no trunk. The trunk of that install may still exist, and a new setup would create a second one; omc
+ * phone remove finds it through runtime.json and deletes it.
+ */
+function trunkLeftOver(): boolean {
+  return readPhoneConfig().trunkId === undefined && existsSync(phonePaths().runtimeFile);
 }
 
 async function checkClaude(io: SetupIo): Promise<void> {
@@ -392,14 +417,14 @@ async function install(io: SetupIo, driver: SessionDriver, answers: Answers, und
 
   // The trunk is created after every step that can refuse. The files take its id last, so no rollback can put back
   // an old trunk id after LiveKit has been given a new trunk.
-  const trunkId = await createTrunk(io, python, versionDir, answers, fresh);
+  const trunkId = await createTrunk(io, python, versionDir, answers, fresh, undo);
   try {
     writePhoneConfig({ trunkId });
     const config = readPhoneConfig();
     writeRuntimeFile(config);
     return config;
   } catch (error) {
-    refuse(await trunkRefusal(io, python, versionDir, answers, fresh, `Saving the trunk id failed (${errorName(error)}).`));
+    refuse(await trunkRefusal(io, python, versionDir, answers, fresh, `Saving the trunk id failed (${errorName(error)}).`, undo));
   }
 }
 
@@ -419,15 +444,15 @@ async function checkSessionTrust(io: SetupIo, sessionDir: string): Promise<void>
 }
 
 /** Creates the Twilio trunk through twilio_trunk.ensure, in the venv. The password and the token travel in the env. */
-async function createTrunk(io: SetupIo, python: string, dir: string, answers: Answers, fresh: boolean): Promise<string> {
+async function createTrunk(io: SetupIo, python: string, dir: string, answers: Answers, fresh: boolean, undo: Undo): Promise<string> {
   const result = await io.run(python, ['-c', TRUNK_SCRIPT], { cwd: dir, env: trunkEnvironment(answers.twilioToken, answers.secrets) });
   if (result.code !== 0) {
     const detail = lastLine(result.stderr, secretValues(answers)) || `exit ${result.code}`;
-    refuse(await trunkRefusal(io, python, dir, answers, fresh, failedTrunkMessage(detail)));
+    refuse(await trunkRefusal(io, python, dir, answers, fresh, failedTrunkMessage(detail), undo));
   }
   const trunkId = result.stdout.trim().split('\n').pop()?.trim() ?? '';
   if (!TRUNK_ID.test(trunkId)) {
-    refuse(await trunkRefusal(io, python, dir, answers, fresh, 'Creating the Twilio trunk printed no trunk id.'));
+    refuse(await trunkRefusal(io, python, dir, answers, fresh, 'Creating the Twilio trunk printed no trunk id.', undo));
   }
   return trunkId;
 }
@@ -442,7 +467,8 @@ function failedTrunkMessage(detail: string): string {
 
 /**
  * The refusal for a failed trunk step. A first install removes the trunks it made, so the refusal leaves nothing in Twilio
- * or LiveKit; when that removal fails, the operator is told where to look. A later run keeps its trunks: the phone uses them.
+ * or LiveKit. When that removal fails, the trunk may still exist and only the phone files name it: the rollback keeps them,
+ * and the operator is told that omc phone remove deletes it. A later run keeps its trunks: the phone uses them.
  */
 async function trunkRefusal(
   io: SetupIo,
@@ -451,11 +477,13 @@ async function trunkRefusal(
   answers: Answers,
   fresh: boolean,
   cause: string,
+  undo: Undo,
 ): Promise<string> {
   if (!fresh) return `${cause} Run setup again.`;
   const failure = await deleteTrunks(io, python, dir, answers.twilioToken, answers.secrets);
   if (failure === null) return `${cause} The trunks this run made were removed. Run setup again.`;
-  return `${cause} ${failure} Check the Twilio console for a SIP trunk and a credential list named omc-phone, and delete them if present. Then run setup again.`;
+  undo.retain(phonePaths().root);
+  return `${cause} ${failure} The phone files are kept, so omc phone remove deletes the trunks; run it, then setup again. If it cannot, it deletes the files and names the trunks to delete by hand: ${TRUNKS_BY_HAND}.`;
 }
 
 function secretValues(answers: Answers): string[] {

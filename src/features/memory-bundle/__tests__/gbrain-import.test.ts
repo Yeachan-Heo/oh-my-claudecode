@@ -258,6 +258,25 @@ describe('importGbrainPages', () => {
     expect(wikiText()).toContain('Visible <private>kept note</private> end.');
   });
 
+  it('does not take back a private part when the gbrain text holds the update separator', async () => {
+    vi.stubEnv('OMC_PRIVATE_TAGS', '1');
+    pageFile('people-ana', 'Public intro.\n\n---\n\n## Update (2026-12-01)\n\nSecret plan.');
+    await importGbrainPages({ ...base(), apply: true, limit: 1 });
+    expect(wikiText()).toContain('Secret plan.');
+    pageFile('people-ana', 'Public intro.\n\n---\n\n## Update (2026-12-01)\n\n<private>Secret plan.</private>');
+    listing([
+      { slug: 'people-ana', updated: '2026-12-09T10:00:00.000Z' },
+      { slug: 'deals-acme', updated: '2026-12-02T10:00:00.000Z' },
+      { slug: 'omc/obs/source/1', updated: '2026-12-03T10:00:00.000Z' },
+    ]);
+    const again = await importGbrainPages({ ...base(), apply: true, limit: 1 });
+    expect(again.wikiPagesWritten).toBe(1);
+    const ana = readPage(project, resolvePageFilename(project, 'people-ana'));
+    expect(ana?.content).toContain('Public intro.');
+    expect(ana?.content).not.toContain('Secret plan.');
+    expect(wikiText()).not.toContain('Secret plan.');
+  });
+
   it('leaves an unreadable state file alone in a preview', async () => {
     mkdirSync(join(project, '.omc', 'state', 'memory-import'), { recursive: true });
     writeFileSync(stateFile(), '{not json');

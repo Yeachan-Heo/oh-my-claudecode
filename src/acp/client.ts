@@ -484,7 +484,8 @@ export class AcpConnection {
   /**
    * Selects the model. When the session offered a model config option, the plain model name goes through
    * session/set_config_option. session/set_model is used when there is no such option, or when the agent answers
-   * METHOD_NOT_FOUND to session/set_config_option. A model the agent rejects is an error; it is not retried with the other method.
+   * METHOD_NOT_FOUND to the first method tried. A name ending in `]` (model[effort]) is a name only session/set_model
+   * accepts, so it goes there first. A model the agent rejects is an error; it is not retried with the other method.
    */
   async setModel(sessionId: string, modelId: string): Promise<void> {
     try {
@@ -492,9 +493,15 @@ export class AcpConnection {
       if (configId === undefined) {
         await this.peer.request('session/set_model', { sessionId, modelId });
       } else {
-        await this.peer.request('session/set_config_option', { sessionId, configId, value: modelId }).catch((error: unknown) => {
+        const viaOption = (): Promise<unknown> =>
+          this.peer.request('session/set_config_option', { sessionId, configId, value: modelId });
+        const viaModel = (): Promise<unknown> => this.peer.request('session/set_model', { sessionId, modelId });
+        const effortFirst = modelId.endsWith(']');
+        const first = effortFirst ? viaModel : viaOption;
+        const second = effortFirst ? viaOption : viaModel;
+        await first().catch((error: unknown) => {
           if (!(error instanceof AcpError) || error.rpcCode !== METHOD_NOT_FOUND) throw error;
-          return this.peer.request('session/set_model', { sessionId, modelId });
+          return second();
         });
       }
     } catch (error) {

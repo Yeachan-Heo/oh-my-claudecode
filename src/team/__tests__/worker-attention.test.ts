@@ -648,8 +648,7 @@ describe('deriveWorkerAttention', () => {
     },
   );
 
-  // Passes on the previous code too: lastStatusMs clamps a future report time to now.
-  it('not_reporting row: a report time in the future is cut to now', () => {
+  it('not_reporting row: a report time in the future is kept as written', () => {
     const snapshot = snapshotOf(
       [
         worker({
@@ -669,7 +668,7 @@ describe('deriveWorkerAttention', () => {
         worker: 'worker-6',
         kind: 'not_reporting',
         reason: 'no meaningful turn progress and pane is idle at prompt',
-        since: new Date(NOW).toISOString(),
+        since: minutesAgo(-30),
         task_ids: ['7'],
         key: 'not_reporting:worker-6:no_meaningful_turn_progress',
       },
@@ -790,7 +789,7 @@ describe('deriveWorkerAttention: provider state', () => {
         reason: 'the provider returned usage_limit_exceeded',
         since: minutesAgo(4),
         task_ids: ['2'],
-        key: 'provider_error:worker-2:usage_limit_exceeded',
+        key: `provider_error:worker-2:usage_limit_exceeded:${minutesAgo(4)}`,
       },
     ]);
   });
@@ -817,7 +816,7 @@ describe('deriveWorkerAttention: provider state', () => {
         reason,
         since: minutesAgo(4),
         task_ids: ['2'],
-        key: 'provider_error:worker-2:rate_limit',
+        key: `provider_error:worker-2:rate_limit:${minutesAgo(4)}`,
       },
     ]);
   });
@@ -835,6 +834,37 @@ describe('deriveWorkerAttention: provider state', () => {
       [task('1', 'in_progress', { owner: 'worker-1' })],
     );
     expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
+  });
+
+  it('waiting row: one turn keeps one key, though its record is rewritten', () => {
+    const first = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', turn_id: 'turn-7', updated_at: minutesAgo(3) }) })],
+      [],
+    );
+    const later = snapshotOf(
+      [worker({ name: 'worker-1', providerState: providerState({ state: 'waiting', turn_id: 'turn-7', updated_at: minutesAgo(1) }) })],
+      [],
+    );
+    expect(deriveWorkerAttention(first, { now: NOW }).map((entry) => entry.key)).toEqual(['waiting:worker-1:turn-7']);
+    expect(deriveWorkerAttention(later, { now: NOW }).map((entry) => entry.key)).toEqual(['waiting:worker-1:turn-7']);
+  });
+
+  it('waiting row: a waiting record older than 30 minutes no longer hides the worker other attention', () => {
+    const stale = (waitingMinutes: number) =>
+      snapshotOf(
+        [
+          worker({
+            name: 'worker-1',
+            status: { state: 'blocked', reason: 'needs an API decision', updated_at: minutesAgo(40) },
+            assignedTasks: ['1'],
+            providerState: providerState({ state: 'waiting', reason: 'permission', updated_at: minutesAgo(waitingMinutes) }),
+          }),
+        ],
+        [task('1', 'in_progress', { owner: 'worker-1' })],
+      );
+
+    expect(deriveWorkerAttention(stale(31), { now: NOW }).map((entry) => entry.kind)).toEqual(['blocked']);
+    expect(deriveWorkerAttention(stale(29), { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
   });
 
   it('a working provider state with a still screen is silent, not not_reporting', () => {
@@ -901,6 +931,11 @@ describe('formatWorkerAttention', () => {
   it('writes since=unknown and no duration when the time is missing', () => {
     const entry: WorkerAttention = { worker: 'w', kind: 'dead', reason: 'gone', since: null, task_ids: ['1'], key: 'dead:w:1' };
     expect(formatWorkerAttention(entry, NOW)).toBe('attention worker=w kind=dead tasks=1 since=unknown reason="gone"');
+  });
+
+  it('writes since=unknown and no duration when the time is after now', () => {
+    const entry: WorkerAttention = { worker: 'w', kind: 'not_reporting', reason: 'stalled', since: minutesAgo(-30), task_ids: ['1'], key: 'k' };
+    expect(formatWorkerAttention(entry, NOW)).toBe('attention worker=w kind=not_reporting tasks=1 since=unknown reason="stalled"');
   });
 
   it('turns whitespace into spaces, double quotes into apostrophes, and cuts the reason at 300 characters', () => {

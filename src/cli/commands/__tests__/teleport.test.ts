@@ -105,7 +105,30 @@ describe('teleportCommand', () => {
     expect(execFileSync).toHaveBeenCalledWith(
       'git',
       ['fetch', 'origin', 'main; touch /tmp/pwned'],
-      { cwd: '/repo', stdio: 'pipe', windowsHide: true },
+      { cwd: '/repo', stdio: 'pipe', windowsHide: true, env: expect.objectContaining({ GIT_TERMINAL_PROMPT: '0' }) },
+    );
+  });
+
+  it('fetches the fork source without waiting for a credentials prompt', async () => {
+    const previous = (execFileSync as ReturnType<typeof vi.fn>).getMockImplementation();
+    (execFileSync as ReturnType<typeof vi.fn>).mockImplementation((command: string, args: string[], options: unknown) => {
+      if (command === 'gh') return '{"isFork":true,"parent":{"name":"repo","owner":{"login":"upstream"}}}';
+      return previous?.(command, args, options);
+    });
+
+    await teleportCommand('#1', { base: 'dev', worktreePath: '/root' });
+
+    const noPrompt = expect.objectContaining({ GIT_TERMINAL_PROMPT: '0' });
+    const source = 'https://github.com/upstream/repo.git';
+    expect(execFileSync).toHaveBeenCalledWith(
+      'git',
+      ['ls-remote', '--refs', '--', source, 'refs/heads/dev'],
+      expect.objectContaining({ env: noPrompt }),
+    );
+    expect(execFileSync).toHaveBeenCalledWith(
+      'git',
+      ['fetch', '--no-tags', '--no-write-fetch-head', '--refmap=', '--', source, 'a'.repeat(40)],
+      expect.objectContaining({ env: noPrompt }),
     );
   });
 

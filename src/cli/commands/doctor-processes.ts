@@ -19,6 +19,7 @@ import { readAbandonedState, type AbandonedItem } from '../../features/abandoned
 import {
   groupAlive,
   listOwned,
+  processEnded,
   processRegistryEnabled,
   unregisterOwned,
   type OwnedProcess,
@@ -27,7 +28,6 @@ import { readProcessTable, type ProcessRow } from '../../platform/process-table.
 import {
   captureOwnedProcessGroup,
   getProcessStartIdentity,
-  hasProcessEnded,
   terminateOwnedProcessGroup,
   terminateOwnedProcessTree,
 } from '../../platform/process-utils.js';
@@ -71,7 +71,7 @@ function stopDeadline(): string {
 /** Waits until the leader has ended and, for a group record, no member of its group is left, or the deadline passes. */
 async function waitForEnd(pid: number, group: boolean): Promise<void> {
   const until = Date.now() + STOP_DEADLINE_MS;
-  while (!hasProcessEnded(pid) || (group && groupAlive(pid))) {
+  while (!processEnded(pid) || (group && groupAlive(pid))) {
     if (Date.now() >= until) return;
     await sleep(ENDED_POLL_MS);
   }
@@ -155,7 +155,7 @@ async function stopTree(record: OwnedProcess, root: number, strict: boolean): Pr
   const stop = await refusalBeforeSignal(record, strict);
   if (stop !== null) return refusal(text, stop);
   const result = await terminatePaneProcessTree({ panePid: 0, pids: kept, startIdentities: identities });
-  if (hasProcessEnded(root)) unregisterOwned({ id: record.id, pid: root, group: record.group });
+  if (processEnded(root)) unregisterOwned({ id: record.id, pid: root, group: record.group });
   if (result.outcome === 'exited') {
     return {
       pid: text,
@@ -195,7 +195,7 @@ export async function stopOwnedRecord(pid: string, options: { strict?: boolean }
     return refusal(pid, `the record is ${record.state}; only an orphan record is stopped`);
   }
   // A leader that has ended with no thread left (a zombie) is not signalled again: the record is dropped instead.
-  if (hasProcessEnded(target)) {
+  if (processEnded(target)) {
     if (record.group && groupAlive(target)) return refusal(pid, GROUP_MEMBERS_KEPT);
     unregisterOwned({ id: record.id, pid: target, group: record.group });
     return { pid, outcome: 'already-ended', reason: 'the process had already ended', ended: true };
@@ -208,7 +208,7 @@ export async function stopOwnedRecord(pid: string, options: { strict?: boolean }
     const captured = captureOwnedProcessGroup(target);
     if (!captured) {
       // The leader has ended and its group still has members: they are not stopped, and the refusal says so.
-      if (hasProcessEnded(target) && groupAlive(target)) {
+      if (processEnded(target) && groupAlive(target)) {
         return refusal(pid, GROUP_MEMBERS_KEPT);
       }
       return refusal(pid, 'the start identity or process group cannot be read now');
@@ -239,8 +239,8 @@ export async function stopOwnedRecord(pid: string, options: { strict?: boolean }
 
   await waitForEnd(target, record.group);
   // unregisterOwned keeps a group record while the group has members, so the record outlives a leader that ended first.
-  if (hasProcessEnded(target)) unregisterOwned({ id: record.id, pid: target, group: record.group });
-  const leaderEnded = hasProcessEnded(target);
+  if (processEnded(target)) unregisterOwned({ id: record.id, pid: target, group: record.group });
+  const leaderEnded = processEnded(target);
   const ended = leaderEnded && !(record.group && groupAlive(target));
   let reason = 'SIGTERM sent; the process has not ended yet';
   if (ended) {

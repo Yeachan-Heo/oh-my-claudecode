@@ -9,6 +9,7 @@ import { join, relative, sep } from 'path';
 import { allowedOps, isTrustedWorkspace, RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { CLAUDE_HOOK_SETTINGS_PATH, workerWorktreeChangesOutside } from './git-worktree.js';
 import {
+  isWorktreeReady,
   readDelivered,
   readGrantSpec,
   remoteWorkerDir,
@@ -26,7 +27,12 @@ import {
   type RemoteWorkerSpec,
   type RemoteWorkerState,
 } from './remote-protocol.js';
-import { observeProcessIdentity, type ProcessIdentityObservation } from './team-owner-epoch.js';
+import {
+  currentStrictProcessStartIdentity,
+  isValidStrictProcessStartIdentity,
+  observeProcessIdentity,
+  type ProcessIdentityObservation,
+} from './team-owner-epoch.js';
 
 /** How long workerStart waits for the agent to record its run or to exit. */
 const START_WAIT_MS = 15_000;
@@ -54,7 +60,12 @@ export interface WorkerStartInput extends RemoteStart {
 }
 
 function agentIdentity(run: RemoteRun): ProcessIdentityObservation {
-  return observeProcessIdentity({ pid: run.pid, process_started_at: run.start_identity });
+  const observed = observeProcessIdentity({ pid: run.pid, process_started_at: run.start_identity });
+  if (observed !== 'unknown' || !isValidStrictProcessStartIdentity(run.start_identity)) return observed;
+  // The pid may now belong to a process this user cannot signal, which the probe reports as unknown. Its start identity still
+  // tells it apart from the agent: a readable identity that differs means the agent is gone.
+  const current = currentStrictProcessStartIdentity(run.pid);
+  return isValidStrictProcessStartIdentity(current) && current !== run.start_identity ? 'dead' : 'unknown';
 }
 
 function isRun(value: unknown): value is RemoteRun {
@@ -197,8 +208,8 @@ export async function workerStart(input: WorkerStartInput, waitMs = START_WAIT_M
     }
     if (live) return { ...workerState(workerId, grant), reused: true };
 
+    if (!isWorktreeReady(workerId)) throw new RemoteError('worker_not_prepared', 'the worker has no ready worktree; prepare it first');
     const worktree = join(dir, 'worktree');
-    if (!existsSync(worktree)) throw new RemoteError('worker_not_prepared', 'the worker has no worktree; prepare it first');
     rmSync(join(dir, 'exit.json'), { force: true });
     const start: RemoteStart = {
       launch_attempt_id: input.launch_attempt_id,
@@ -217,10 +228,13 @@ export async function workerStart(input: WorkerStartInput, waitMs = START_WAIT_M
       throw new RemoteError('agent_unavailable', 'tmux could not start the agent of this worker');
     }
 
+    const recorded = (): boolean => readRun(dir)?.launch_attempt_id === input.launch_attempt_id || existsSync(join(dir, 'exit.json'));
     const deadline = Date.now() + waitMs;
     for (;;) {
-      if (readRun(dir)?.launch_attempt_id === input.launch_attempt_id || existsSync(join(dir, 'exit.json'))) break;
+      if (recorded()) break;
       if (Date.now() >= deadline || !hasSession(workerId)) {
+        // The agent may have recorded its run or its exit after the last check and ended before the session check.
+        if (recorded()) break;
         killSession(workerId);
         throw new RemoteError('agent_unavailable', 'the agent neither recorded its run nor exited');
       }

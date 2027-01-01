@@ -17,7 +17,9 @@ const REASON_BY_CODE = new Map([
   ['max_output_tokens', 'the answer reached the output limit'],
 ]);
 const UNKNOWN_REASON = 'an API error without a known reason';
-const RESET = /\bresets?\s+(?:at\s+)?([A-Za-z0-9:,()\/_+ -]{1,60})/i;
+const RESET = /\bresets?\s+(?:at\s+)?([A-Za-z0-9:,()\/_+ -]{1,60})/gi;
+// A reset time names a clock time, or a day or month, as a limit message gives it.
+const RESET_TIME = /^(?:(?:at|on)\s+)?(?:\d|(?:(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day)?|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*)\b)/i;
 const LIMIT = /\blimit\b/i;
 const LIMIT_KIND = /\b(session|weekly|Opus|Sonnet)\b/i;
 const RATE_LIMIT_TEXT = /\bhit your\b[^\n]*\blimit\b|\busage limit reached\b/i;
@@ -35,12 +37,17 @@ function rateLimitReason(texts) {
   return 'usage limit reached';
 }
 
-/** The first reset time that a message names, trimmed, or null. */
-function resetOf(texts) {
+/**
+ * The first reset time that a message names, trimmed, or null. A reset word counts only in a limit message (or for a rate_limit
+ * code), and only when a clock time or a day follows it: "reset" in an error text is not a reset time.
+ */
+function resetOf(texts, rateLimit) {
   for (const text of texts) {
-    const match = RESET.exec(text);
-    const reset = match ? match[1].trim() : '';
-    if (reset !== '') return reset;
+    if (!rateLimit && !LIMIT.test(text)) continue;
+    for (const match of text.matchAll(RESET)) {
+      const reset = match[1].trim();
+      if (RESET_TIME.test(reset)) return reset;
+    }
   }
   return null;
 }
@@ -53,7 +60,7 @@ export function describeTurnFailure({ error, error_details, last_assistant_messa
   const texts = [last_assistant_message, error_details].filter(isText);
   const code = typeof error === 'string' && error !== '' ? error : null;
   const reason = code === 'rate_limit' ? rateLimitReason(texts) : (REASON_BY_CODE.get(code) ?? UNKNOWN_REASON);
-  const reset = resetOf(texts);
+  const reset = resetOf(texts, code === 'rate_limit');
   const sentence = reset === null ? `Turn stopped: ${reason}.` : `Turn stopped: ${reason}, resets ${reset}.`;
   return { code, reason, reset, sentence };
 }

@@ -795,14 +795,14 @@ function choose(
   const agreed = force || state.pending.get(control.key)?.force === true;
   if (holdsUnknown(control) && !agreed) return askReplace(state, control, to, mode, queue, declined);
   // Picking the state the switch already has is no change, so nothing waits for it. Agreeing to replace a stored unknown value always changes the file.
-  // A switch that is on by default has no variable yet: picking its state writes the variable, as the command `omc features enable` does.
+  // A state from the shell, the project or the default is not written in settings.json yet: picking it writes the variable, as the command `omc features enable` does.
   const unknownStored = control.view.storedCustom === true;
-  const unsetOn = control.view.source === 'default' && control.view.state === 'on';
+  const unwritten = control.view.source === 'shell' || control.view.source === 'project' || control.view.source === 'default';
   const sameAsNow =
     to === control.view.state &&
     modeOfChange(control.view, to, mode) === modeOfChange(control.view, control.view.state, control.view.mode) &&
     !unknownStored &&
-    !unsetOn;
+    !unwritten;
   const changed = sameAsNow ? forget(state, control) : put(state, control, to, mode, agreed);
   return to === 'on' ? propose(changed, queue, declined) : changed;
 }
@@ -854,6 +854,8 @@ function blockedReason(state: ScreenState, control: Control): string | undefined
   const held = heldByHand(control.view);
   if (held !== undefined) return held;
   if (control.view.canToggle) return undefined;
+  // A value the panel does not know and cannot switch names its own instruction, such as the file that holds it.
+  if (control.view.state === 'custom' && control.view.howTo !== undefined) return control.view.howTo;
   if (control.view.howTo === undefined) return control.view.note ?? 'This one cannot be switched from here.';
   return state.view.name === 'details' ? 'Set this one by hand; "By hand" says how.' : 'Set this one by hand; Enter shows how.';
 }

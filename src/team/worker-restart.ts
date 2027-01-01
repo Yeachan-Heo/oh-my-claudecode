@@ -29,12 +29,15 @@ export type WorkerRestartError =
 
 export type WorkerRestartResult = { ok: true } | { ok: false; error: WorkerRestartError };
 
-/** The only worker fields a restart may replace. */
+/** The only worker fields a restart may change. */
 export type WorkerLaunchChange = Partial<{
-  launch_descriptor: WorkerInfo['launch_descriptor'];
   cli_home: CliHome;
-  assigned_tasks: string[];
-}>;
+  /** Task ids added to the assigned tasks that the config holds under the lock. */
+  add_assigned_tasks: string[];
+}> & {
+  /** The new launch, and the launch it replaces as the caller read it (undefined when the worker had none). */
+  launch?: { from: WorkerInfo['launch_descriptor']; to: WorkerLaunchDescriptor };
+};
 
 const STOP_VERIFY_TIMEOUT_MS = 10_000;
 const STOP_VERIFY_INTERVAL_MS = 200;
@@ -162,14 +165,21 @@ function registryAccepts(
   }
 }
 
+/** Whether two launches are the same descriptor. Two missing launches are the same. */
+function sameLaunch(a: WorkerLaunchDescriptor | undefined, b: WorkerLaunchDescriptor | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
 /**
- * Writes the launch fields of one worker under the config revision check, retrying a stale revision.
- * A launch change is refused when the worker has a current launch that the registry does not accept and the registry does not
- * accept the change either. A container change is recorded before each config write: next to the current launch when the
- * registry accepts it, or alone when the worker has no current launch. So a failed or refused config write leaves the
- * current launch accepted. The config write is the only write that changes the config. After it lands, the change is recorded
- * alone, which drops the replaced launch from the registry. A failure of that last record leaves the result ok: the record
- * before the config write already accepts the change.
+ * Writes the launch and the assigned tasks of one worker under the config revision check, retrying a stale revision.
+ * The config and the registry are read under the lock in every attempt. A launch change is refused before anything is recorded
+ * or written: with stale_state_revision when the config no longer holds the launch the caller read, and with
+ * launch_descriptor_unresolvable when the registry does not accept that launch. A container change is recorded before each config
+ * write: next to the current launch, or alone when the worker has none. So a failed or refused config write leaves the current
+ * launch accepted. After the config write lands, the change is recorded alone, which drops the replaced launch from the registry.
+ * A failure of that last record leaves the result ok: the record before the config write already accepts the change.
+ * Assigned tasks are added to the list the config holds in that attempt, so a write made since the caller read is kept.
  */
 async function commitWorkerLaunch(
   teamName: string,
@@ -177,7 +187,7 @@ async function commitWorkerLaunch(
   workerName: string,
   change: WorkerLaunchChange,
 ): Promise<WorkerRestartResult> {
-  const launched = change.launch_descriptor;
+  const launched = change.launch?.to;
   const containerChange = launched && containerRuntimeOfBinary(launched.binary) !== undefined ? launched : undefined;
   for (let attempt = 0; attempt < UPDATE_LAUNCH_ATTEMPTS; attempt += 1) {
     const current = await readRevisionedTeamConfig(teamName, cwd);
@@ -188,12 +198,10 @@ async function commitWorkerLaunch(
     if (!existing) return { ok: false, error: 'worker_not_found' };
     const leaderCwd = current.config.leader_cwd ?? cwd;
 
-    // The config is writable from inside a container, so a launch change is checked against the config read in this attempt.
     const oldDescriptor = existing.launch_descriptor;
-    let currentAccepted = false;
-    if (launched && oldDescriptor) {
-      currentAccepted = registryAccepts(teamName, workerName, leaderCwd, oldDescriptor);
-      if (!currentAccepted && !registryAccepts(teamName, workerName, leaderCwd, launched)) {
+    if (change.launch) {
+      if (!sameLaunch(oldDescriptor, change.launch.from)) return { ok: false, error: 'stale_state_revision' };
+      if (oldDescriptor && !registryAccepts(teamName, workerName, leaderCwd, oldDescriptor)) {
         return { ok: false, error: 'launch_descriptor_unresolvable' };
       }
     }
@@ -201,7 +209,7 @@ async function commitWorkerLaunch(
       try {
         if (oldDescriptor === undefined) {
           recordContainerLaunch(leaderCwd, teamName, workerName, containerChange);
-        } else if (currentAccepted) {
+        } else {
           recordContainerLaunch(leaderCwd, teamName, workerName, containerChange, oldDescriptor);
         }
       } catch {
@@ -209,11 +217,14 @@ async function commitWorkerLaunch(
       }
     }
 
+    const assignedTasks = change.add_assigned_tasks
+      ? [...new Set([...change.add_assigned_tasks, ...existing.assigned_tasks])]
+      : undefined;
     const worker: WorkerInfo = {
       ...existing,
       ...(launched ? { launch_descriptor: launched } : {}),
       ...(change.cli_home ? { cli_home: change.cli_home } : {}),
-      ...(change.assigned_tasks ? { assigned_tasks: change.assigned_tasks } : {}),
+      ...(assignedTasks ? { assigned_tasks: assignedTasks } : {}),
     };
     const next: TeamConfig = {
       ...current.config,
@@ -241,7 +252,7 @@ async function commitWorkerLaunch(
 }
 
 /**
- * Replaces the launch fields of one worker under the team lifecycle lock. Lock timeouts propagate to the caller.
+ * Changes the launch and the assigned tasks of one worker under the team lifecycle lock. Lock timeouts propagate to the caller.
  */
 export async function updateWorkerLaunch(
   teamName: string,

@@ -6,7 +6,8 @@
 // --delay-ms N (first prompt waits N ms, then answers), --mode silent (never answers initialize),
 // --mode crash (writes to stderr and exits during the prompt), --mode refuse (answers with stopReason refusal),
 // --log-keys (with --log: one `keys` line with the *_API_KEY variables of its environment),
-// --model-option (offers a model config option), --set-model (answers session/set_model). Both reject the model "nope".
+// --model-option (offers a model config option, which rejects a model[effort] name with -32602 as the Codex adapter does),
+// --set-model (answers session/set_model). Both reject the model "nope". Without --set-model, session/set_model answers -32601.
 // --effort-model (with --set-model: session/set_model accepts only a model[effort] name; any other name is an internal error, -32603).
 // --mode markdown (a line of agent text in two chunks, then a quote line), --mode control (text with an ESC clear-screen sequence),
 // --mode hang (never answers a prompt and ignores session/cancel), --mode die-at-new (exits without answering session/new).
@@ -146,6 +147,7 @@ function handleRequest(message) {
       if (!configOptions) break;
       record(`config ${params.configId} ${params.value}`);
       if (params.value === 'nope') return fail(-32602, 'unknown model');
+      if (/\[[^\]]+\]$/.test(params.value)) return fail(-32602, 'a model[effort] name is not a config option value');
       reply({ configOptions });
       return;
     case 'session/prompt': {

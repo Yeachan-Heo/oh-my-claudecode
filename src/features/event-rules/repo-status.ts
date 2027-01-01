@@ -1,7 +1,7 @@
 /**
  * The GitHub read status of the event rules, kept in rule-status.json: the reason each repository's last read failed, and when
- * each repository was last read. No method throws. A status file that cannot be written is logged, and the status is kept in
- * memory for the rest of the process.
+ * each repository was last read. No method throws. A status file that cannot be read, parsed or written is logged, and the status
+ * is kept in memory for the rest of the process.
  */
 
 import { readFileSync } from 'node:fs';
@@ -59,34 +59,50 @@ function keepKeys<V>(map: Map<string, V>, keep: ReadonlySet<string>): boolean {
   return removed;
 }
 
-/** The status in `file`. A missing or unreadable file, or an entry of the wrong shape, is no record. */
-function loadStatus(file: string): Loaded {
+/**
+ * The status in `file`. A missing file is no record without a log line. A file that cannot be read or parsed is logged with `log`,
+ * and the status starts empty. An entry of the wrong shape is no record.
+ */
+function loadStatus(file: string, log: (line: string) => void): Loaded {
   const loaded: Loaded = { repos: new Map(), read: new Map() };
+  let text: string;
   try {
-    const parsed = recordOf(JSON.parse(readFileSync(file, 'utf8')));
-    for (const [repo, entry] of Object.entries(recordOf(parsed.repos))) {
-      const value = recordOf(entry);
-      if (typeof value.error === 'string' && typeof value.at === 'string') loaded.repos.set(repo, { error: value.error, at: value.at });
-    }
-    for (const [repo, at] of Object.entries(recordOf(parsed.read))) {
-      if (typeof at === 'string') loaded.read.set(repo, at);
-    }
+    text = readFileSync(file, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') log(`[event-rules] cannot read ${file}: ${messageOf(error)}`);
+    return loaded;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
   } catch {
-    // An unreadable file is no record: the status starts empty.
+    log(`[event-rules] ignoring ${file}: not valid JSON`);
+    return loaded;
+  }
+  if (!isRecord(parsed)) {
+    log(`[event-rules] ignoring ${file}: not a JSON object`);
+    return loaded;
+  }
+  for (const [repo, entry] of Object.entries(recordOf(parsed.repos))) {
+    const value = recordOf(entry);
+    if (typeof value.error === 'string' && typeof value.at === 'string') loaded.repos.set(repo, { error: value.error, at: value.at });
+  }
+  for (const [repo, at] of Object.entries(recordOf(parsed.read))) {
+    if (typeof at === 'string') loaded.read.set(repo, at);
   }
   return loaded;
 }
 
 /**
- * The status of the reads of the repositories in `file`. The file is read on first use, not when this is created. A write that
- * fails is logged with `log`, and the status stays in memory.
+ * The status of the reads of the repositories in `file`. The file is read on first use, not when this is created. A file that
+ * cannot be read or parsed, and a write that fails, are logged with `log`; the status stays in memory.
  */
 export function createRepoStatus(file: string, log: (line: string) => void): RepoStatus {
   let status: Loaded | undefined;
   let lastWriteMs: number | undefined;
 
   function current(): Loaded {
-    status ??= loadStatus(file);
+    status ??= loadStatus(file, log);
     return status;
   }
 

@@ -149,6 +149,29 @@ describe('with OMC_PANE_RULES_UPDATE=1', () => {
     expect(paneHasActiveTask('PUBLISHED-BUSY', CODEX)).toBe(true);
   });
 
+  it('uses the rest of a published file that names a provider this release does not know, and warns once', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const text = JSON.stringify({
+        schema_version: 1,
+        version: 2,
+        shared: BUNDLED_PANE_RULES.shared,
+        providers: {
+          mystery: { busyLines: [{ source: 'MYSTERY-BUSY', flags: '' }] },
+          codex: { busyLines: [{ source: 'PUBLISHED-BUSY', flags: '' }] },
+        },
+      });
+      const fetchImpl = servedBy(() => new Response(text)) as typeof fetch;
+      await expect(refreshPaneRules({ now: NOW, fetchImpl })).resolves.toBe('updated');
+      expect(codexBusy(NOW)).toEqual(['PUBLISHED-BUSY']);
+      expect(activePaneRules(NOW + 10_000).providers.codex?.busyLines.map((rule) => rule.source)).toEqual(['PUBLISHED-BUSY']);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('skip providers.mystery'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('keeps the last good file after a 500, a 404, a bad file and versions that are not higher', async () => {
     const good = rulesText(2, 'PUBLISHED-BUSY');
     await expect(

@@ -1,7 +1,7 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { spawnSync } from 'child_process';
-import { realpathSync } from 'fs';
-import { homedir } from 'os';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { homedir, tmpdir } from 'os';
 import { join, sep } from 'path';
 import { teamStateRoot } from '../state-paths.js';
 import {
@@ -26,10 +26,13 @@ import {
   validateWorkerLaunchDescriptor,
   withLaunchSettings,
   LaunchSettingsError,
+  recordableLaunchEnv,
+  buildAcpWorkerLaunchDescriptor,
 } from '../model-contract.js';
 import { buildContainerRunArgv } from '../container-launch.js';
 import { cliHomeEnv } from '../stage-router.js';
-import type { CliAgentType } from '../model-contract.js';
+import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../../config/models.js';
+import type { CliAgentType, WorkerLaunchConfig } from '../model-contract.js';
 import type { BuiltinAgentType } from '../providers.js';
 import type { WorkerLaunchDescriptor } from '../types.js';
 
@@ -1462,6 +1465,28 @@ describe('worker environment: git and ssh do not wait for a person', () => {
   });
 });
 
+describe('launch record: a recovered worker keeps its config directory and prompt switch', () => {
+  it('records OMC_CLAUDE_CONFIG_DIR for a Claude worker and gives the recovered worker its CLAUDE_CONFIG_DIR', () => {
+    const { stored } = recordableLaunchEnv('claude', { OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work' });
+    expect(stored.OMC_CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+    expect(getWorkerEnv('recover-team', 'worker-1', 'claude', stored).CLAUDE_CONFIG_DIR).toBe('/home/tester/.claude-work');
+  });
+
+  it('does not record OMC_CLAUDE_CONFIG_DIR for a Codex worker', () => {
+    const { stored } = recordableLaunchEnv('codex', { OMC_CLAUDE_CONFIG_DIR: '/home/tester/.claude-work' });
+    expect(stored).not.toHaveProperty('OMC_CLAUDE_CONFIG_DIR');
+  });
+
+  it('records OMC_GIT_NO_PROMPTS only at 1, and a recovered worker without the flag gets the prompt defaults', () => {
+    expect(recordableLaunchEnv('codex', { OMC_GIT_NO_PROMPTS: '1' }).stored).toEqual({ OMC_GIT_NO_PROMPTS: '1' });
+    expect(recordableLaunchEnv('codex', { OMC_GIT_NO_PROMPTS: '0' }).stored).not.toHaveProperty('OMC_GIT_NO_PROMPTS');
+    const { stored } = recordableLaunchEnv('codex', { OMC_GIT_NO_PROMPTS: '1' });
+    const recovered = getWorkerEnv('recover-team', 'worker-1', 'codex', stored);
+    expect(recovered.GIT_TERMINAL_PROMPT).toBe('0');
+    expect(recovered.SSH_ASKPASS_REQUIRE).toBe('force');
+  });
+});
+
 describe('withLaunchSettings', () => {
   // Per built-in program: whether it takes a model from OMC, and the effort option the launch carries for effort 'high'.
   const EXPECTED: Record<BuiltinAgentType, { model: boolean; effort: [string, string] | null }> = {
@@ -1631,5 +1656,109 @@ describe('worker environment: check queue', () => {
     const env = getWorkerEnv('queue-team', 'worker-1', agentType, {});
     expect(env).not.toHaveProperty('OMC_CHECK_QUEUE');
     expect(env).not.toHaveProperty('OMC_CHECK_QUEUE_SLOTS');
+  });
+});
+
+describe('ACP worker launch: reasoning effort', () => {
+  const ENV_NAMES = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_RUNTIME_CLI_PATH'] as const;
+  const saved: Record<string, string | undefined> = {};
+  let root: string;
+
+  beforeEach(async () => {
+    for (const name of ENV_NAMES) saved[name] = process.env[name];
+    // The module mock above replaces realpathSync with a plain function, so the native one comes from the real module.
+    const actualFs = await vi.importActual<typeof import('fs')>('fs');
+    root = actualFs.realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-acp-effort-')));
+    mkdirSync(join(root, 'omc-home'));
+    process.env.HOME = root;
+    process.env.USERPROFILE = root;
+    process.env.OMC_HOME = join(root, 'omc-home');
+    process.env.OMC_RUNTIME_CLI_PATH = '/opt/omc/bridge/runtime-cli.cjs';
+  });
+
+  afterEach(() => {
+    for (const name of ENV_NAMES) {
+      const value = saved[name];
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const workerConfig = (extra: Partial<WorkerLaunchConfig>): WorkerLaunchConfig => ({
+    teamName: 'effort-team',
+    workerName: 'worker-1',
+    cwd: root,
+    ...extra,
+  });
+
+  const hostArgsOf = (args: readonly string[]): string[] => args.slice(0, args.indexOf('--'));
+
+  function refusalOf(run: () => unknown): LaunchSettingsError {
+    try {
+      run();
+    } catch (error) {
+      if (error instanceof LaunchSettingsError) return error;
+      throw error;
+    }
+    throw new Error('expected a LaunchSettingsError');
+  }
+
+  it('passes the effort on the model name the host selects for the session', () => {
+    const descriptor = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5', reasoningEffort: 'high' }), {});
+    expect(hostArgsOf(descriptor.args).slice(-2)).toEqual(['--model', 'gpt-5.5[high]']);
+    expect(descriptor.model).toBe('gpt-5.5');
+  });
+
+  it('keeps the plain model name when no effort is set', () => {
+    const descriptor = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5' }), {});
+    expect(hostArgsOf(descriptor.args).slice(-2)).toEqual(['--model', 'gpt-5.5']);
+  });
+
+  it('refuses an effort the Codex program does not take and names the allowed ones', () => {
+    expect(refusalOf(() => buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5', reasoningEffort: 'bogus' }), {}))).toMatchObject({
+      code: 'invalid_effort',
+      value: 'bogus',
+      provider: 'codex',
+      allowed: 'low, medium, high, xhigh, max, ultra',
+    });
+  });
+
+  it.each([undefined, BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel])('starts without the effort when no model carries it (model %j)', (model) => {
+    const descriptor = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model, reasoningEffort: 'high' }), {});
+    expect(hostArgsOf(descriptor.args)).not.toContain('--model');
+    expect(descriptor.args.join(' ')).not.toMatch(/high|\[/);
+    expect(descriptor.model).toBeNull();
+  });
+
+  it('refuses an invalid effort even when no model is set', () => {
+    expect(refusalOf(() => buildAcpWorkerLaunchDescriptor('codex', workerConfig({ reasoningEffort: 'bogus' }), {}))).toMatchObject({
+      code: 'invalid_effort',
+      value: 'bogus',
+      provider: 'codex',
+    });
+  });
+
+  it('names only the model in a retry that sets one on a launch that skipped the effort', () => {
+    const launch = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ reasoningEffort: 'high' }), {});
+    const retried = withLaunchSettings(launch, { model: 'gpt-5.6' });
+    expect(hostArgsOf(retried.args).slice(-2)).toEqual(['--model', 'gpt-5.6']);
+    expect(retried.model).toBe('gpt-5.6');
+  });
+
+  it('keeps the effort on the host model name when a retry changes only the model', () => {
+    const launch = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'gpt-5.5', reasoningEffort: 'high' }), {});
+    const retried = withLaunchSettings(launch, { model: 'gpt-5.6' });
+    expect(hostArgsOf(retried.args).slice(-2)).toEqual(['--model', 'gpt-5.6[high]']);
+    expect(retried.model).toBe('gpt-5.6');
+  });
+
+  it('ignores the effort for Gemini, as its native launch does', () => {
+    const descriptor = buildAcpWorkerLaunchDescriptor(
+      'gemini',
+      workerConfig({ model: 'm1', reasoningEffort: 'high', resolvedBinaryPath: '/opt/gemini/bin/gemini' }),
+      {},
+    );
+    expect(descriptor.args.join(' ')).not.toMatch(/high|\[/);
   });
 });

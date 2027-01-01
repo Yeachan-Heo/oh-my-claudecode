@@ -11,6 +11,7 @@ import {
   writeHookFile,
   type HookFileEdit,
 } from '../provider-hooks-file.js';
+import { shellQuote } from '../tmux-session.js';
 
 const SCRIPT_NAME = 'provider-state-hook.mjs';
 const BACKUP_NAME = 'hooks.json.omc-backup';
@@ -155,6 +156,23 @@ describe('planHookInstall and writeHookFile', () => {
     expect(stop[1]).toEqual(groupWith(commandFor('new')));
   });
 
+  it('a reinstall keeps a user hook that was added to our group', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeFileSync(path, userHooksFile());
+    install(path, commandFor('old'));
+    const doc = readDocument(path);
+    doc.hooks.Stop[1].hooks.push(USER_GROUP.hooks[0]);
+    writeFileSync(path, `${JSON.stringify(doc, null, 2)}\n`);
+
+    install(path, commandFor('new'));
+
+    expect(readDocument(path).hooks.Stop).toEqual([
+      USER_GROUP,
+      groupWith(commandFor('new')),
+      { hooks: [USER_GROUP.hooks[0]] },
+    ]);
+  });
+
   it('refuses a file that changed after it was planned and writes nothing', () => {
     const path = join(codexHome(), 'hooks.json');
     writeFileSync(path, userHooksFile());
@@ -221,6 +239,39 @@ describe('planHookInstall and writeHookFile', () => {
     expect(readFileSync(path, 'utf8')).toBe(original);
   });
 
+  it('restoring the plan keeps a file that changed after the install', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeFileSync(path, userHooksFile());
+    const edit = install(path, commandFor('ours'));
+    writeFileSync(path, '{"changed":true}\n');
+
+    restoreHookFile(edit);
+
+    expect(readFileSync(path, 'utf8')).toBe('{"changed":true}\n');
+  });
+
+  it('restoring the plan keeps a file that appeared after a first install', () => {
+    const path = join(codexHome(), 'hooks.json');
+    const edit = install(path, commandFor('ours'));
+    writeFileSync(path, '{}\n');
+
+    restoreHookFile(edit);
+
+    expect(readFileSync(path, 'utf8')).toBe('{}\n');
+  });
+
+  it('restoreHookFile reports whether it put the bytes back', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeFileSync(path, userHooksFile());
+    const restorable = install(path, commandFor('ours'));
+    expect(restoreHookFile(restorable)).toBe(true);
+
+    const changed = install(path, commandFor('ours'));
+    writeFileSync(path, '{"changed":true}\n');
+    expect(restoreHookFile(changed)).toBe(false);
+    expect(readFileSync(path, 'utf8')).toBe('{"changed":true}\n');
+  });
+
   it.skipIf(process.platform === 'win32')('writes through a symlink and keeps the link', () => {
     const real = join(root, 'dotfiles', 'hooks.json');
     mkdirSync(join(root, 'dotfiles'), { recursive: true });
@@ -257,6 +308,16 @@ describe('planHookRemoval', () => {
     expect(doc.hooks.Stop).toEqual([USER_GROUP]);
     expect(doc.hooks.UserPromptSubmit).toBeUndefined();
     expect(readFileSync(path, 'utf8')).not.toContain(scriptPathFor());
+  });
+
+  it('removal drops only our hook from a group that also holds a user hook', () => {
+    const path = join(codexHome(), 'hooks.json');
+    const mixed = { matcher: 'Bash', hooks: [{ type: 'command', command: commandFor('ours'), timeout: 3 }, USER_GROUP.hooks[0]] };
+    writeFileSync(path, `${JSON.stringify({ hooks: { Stop: [mixed] } }, null, 2)}\n`);
+
+    writeHookFile(planHookRemoval({ path, scriptPath: scriptPathFor() }));
+
+    expect(readDocument(path).hooks.Stop).toEqual([{ matcher: 'Bash', hooks: [USER_GROUP.hooks[0]] }]);
   });
 
   it('plans no write when the file has no group of ours', () => {
@@ -343,6 +404,37 @@ describe('flat entries (Cursor shape)', () => {
     writeHookFile(planHookRemoval({ path, scriptPath: scriptPathFor() }));
 
     expect(readFlatDocument(path).hooks).toEqual({});
+  });
+});
+
+describe('a script path with an apostrophe', () => {
+  function apostrophePath(): string {
+    return join(root, "O'Brien", SCRIPT_NAME);
+  }
+
+  /** The command as a POSIX install writes it: the script path is shell-quoted, so the raw path is not in it. */
+  function quotedEntries(): Record<string, unknown> {
+    return { Stop: groupWith(`node ${shellQuote(apostrophePath())} ours`) };
+  }
+
+  it('a second install recognises its own entry and leaves the bytes unchanged', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeHookFile(planHookInstall({ path, scriptPath: apostrophePath(), entries: quotedEntries() }));
+    const first = readFileSync(path);
+
+    const again = planHookInstall({ path, scriptPath: apostrophePath(), entries: quotedEntries() });
+
+    expect(again.changed).toBe(false);
+    expect(readFileSync(path).equals(first)).toBe(true);
+  });
+
+  it('removal removes our entry written with the quoted path', () => {
+    const path = join(codexHome(), 'hooks.json');
+    writeHookFile(planHookInstall({ path, scriptPath: apostrophePath(), entries: quotedEntries() }));
+
+    writeHookFile(planHookRemoval({ path, scriptPath: apostrophePath() }));
+
+    expect(readDocument(path).hooks).toEqual({});
   });
 });
 

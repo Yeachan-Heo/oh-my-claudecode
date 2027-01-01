@@ -797,6 +797,29 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     expect(rows[500]).toMatchObject({ event: 'remote_dropped', reason: 'spool_full', count: 1 });
   });
 
+  it('a trim of a full spool drops the envelopes of a refused checkout before the oldest allowed one', async () => {
+    const cwd = tempDir('remote-trim-stopped-');
+    const refused = tempDir('remote-trim-stopped-checkout-');
+    disableExternalLLMFor(refused);
+    const spool = bridge.remoteSpoolPath(cwd);
+    mkdirSync(dirname(spool), { recursive: true });
+    const allowed = Array.from({ length: 499 }, (_, i) => preEnvelope(cwd, `allowed-${i}`));
+    // The refused envelope is the newest one in the spool, so the oldest-first trim would take the first allowed envelope.
+    const stopped = JSON.stringify({ ...JSON.parse(preEnvelope(refused, 'stopped-0')), origin: refused });
+    writeFileSync(spool, `${[...allowed, stopped].join('\n')}\n`);
+    await bridge.captureRemoteEvent({
+      payload: bashPayload(cwd, 'ingest-trim-stopped', 'tu-trim-new', 'echo new'),
+      root: cwd,
+      env: ingestEnv('https://ingest.example.com'),
+      fetchImpl: async () => { throw new TypeError('fetch failed'); },
+    });
+    // The send failed, so nothing left the spool: the trim took the refused envelope and kept every allowed one.
+    expect(spoolLines(cwd).map(line => JSON.parse(line).payload.tool_use_id)).toEqual([
+      ...Array.from({ length: 499 }, (_, i) => `allowed-${i}`),
+      'tu-trim-new',
+    ]);
+  });
+
   it('writes nothing and sends nothing for an off-record session', async () => {
     const { setOffRecord } = await import('../../scripts/lib/off-record-gate.mjs');
     const server = await startServer(() => ({ status: 202, body: '{"accepted":1}' }));
@@ -973,6 +996,48 @@ describe('remote event spool (OMC_MEMORY_REMOTE_INGEST=1)', () => {
     await flushRemoteSpool(cwd, config, Date.now(), egress, Date.now() + 2000, env);
     expect(sent).toEqual([]);
     expect(readFileSync(spool, 'utf-8')).toBe(before);
+  });
+
+  it('adopts the legacy queue of a checkout once, and moves nothing while the legacy spool lock is busy', async () => {
+    // A linked worktree: its own .omc is the legacy queue, while the project memory of the main worktree is another one.
+    const cwd = linkedWorktreeOf(mainWithCommit('remote-legacy-adopt-'));
+    const env = { ...ingestEnv('https://ingest.example.com'), OMC_MEMORY: '1' };
+    const config = loadRemoteIngestConfig(env);
+    // The legacy queue is the one of the checkout without OMC_MEMORY; the queue of the project is the one with it.
+    const legacy = dirname(bridge.remoteSpoolPath(cwd, {}));
+    const legacySpool = join(legacy, 'spool.jsonl');
+    const legacyInbox = join(legacy, 'inbox');
+    mkdirSync(legacyInbox, { recursive: true });
+    writeFileSync(legacySpool, `${preEnvelope(cwd, 'legacy-spool')}\n`);
+    writeFileSync(join(legacyInbox, '000-legacy.jsonl'), `${preEnvelope(cwd, 'legacy-inbox')}\n`);
+    const legacyBefore = readFileSync(legacySpool, 'utf-8');
+    const queue = dirname(bridge.remoteSpoolPath(cwd, env));
+    const sent = [];
+    const fetchImpl = async (_url, init) => {
+      sent.push(...JSON.parse(init.body).batch);
+      return new Response('{"accepted":2}', { status: 202 });
+    };
+    await withOmcMemory(async () => {
+      // A fresh lock of another holder on the legacy spool. The deadline has passed, so the adoption gives up at once and the send
+      // does not start: the legacy entries stay where they are.
+      writeFileSync(`${legacySpool}.lock`, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+      await flushRemoteSpool(cwd, config, Date.now(), memoryEgress(cwd, cwd, { env, fetchImpl }), Date.now(), env);
+      expect(sent).toEqual([]);
+      expect(readFileSync(legacySpool, 'utf-8')).toBe(legacyBefore);
+      expect(readdirSync(legacyInbox)).toEqual(['000-legacy.jsonl']);
+      expect(existsSync(join(queue, 'spool.jsonl'))).toBe(false);
+
+      rmSync(`${legacySpool}.lock`, { force: true });
+      await flushRemoteSpool(cwd, config, Date.now(), memoryEgress(cwd, cwd, { env, fetchImpl }), Date.now() + 2000, env);
+      // Both legacy entries are adopted, sent once, in their order, and the legacy files are gone.
+      expect(sent.map(envelope => envelope.payload.tool_use_id)).toEqual(['legacy-spool', 'legacy-inbox']);
+      expect(existsSync(legacySpool)).toBe(false);
+      expect(readdirSync(legacyInbox)).toEqual([]);
+      expect(spoolLines(cwd)).toEqual([]);
+
+      await flushRemoteSpool(cwd, config, Date.now(), memoryEgress(cwd, cwd, { env, fetchImpl }), Date.now() + 2000, env);
+      expect(sent).toHaveLength(2);
+    });
   });
 
   it('a linked worktree queues nothing and sends nothing while the switch is in its main worktree, and sends once it is lifted', async () => {

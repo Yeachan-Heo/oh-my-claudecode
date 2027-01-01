@@ -21,7 +21,13 @@ import { selectTaskRecoveryCheckpoint } from './task-recovery-checkpoint.js';
 import { commitRevisioned, currentOwner, loadConfig, sameOwner, withSleep, type Planned, type Refusal } from './team-config-commit.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
 import { isProcessIdentityDead } from './team-owner-epoch.js';
-import { relocateTeam, relocationCause, type RelocationResult } from './team-relocate.js';
+import {
+  attachWithLine,
+  realignManifestOnMismatch,
+  relocateTeam,
+  relocationCause,
+  type RelocationResult,
+} from './team-relocate.js';
 import { teamListTasks } from './team-ops.js';
 import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider } from './worker-launch-ack.js';
 import type {
@@ -72,6 +78,8 @@ export interface WakeReport {
   error: string | null;
   leader: WakeLeaderState | null;
   attach: string | null;
+  /** The process that began this wake. While the report is unfinished and this process lives, a reader waits for the wake. */
+  owner: TeamSleepState['owner'];
   workers: WakeReportWorker[];
 }
 
@@ -119,7 +127,8 @@ export function readWakeReport(cwd: string, teamName: string): WakeReport | null
 
 /**
  * Starts a fresh wake report for a team that is about to be returned by a restart. It replaces any report an earlier wake left, finished or not,
- * and lists every parked helper as not attempted, so a reader never takes an old outcome for this one.
+ * and lists every helper that is parked or has a pane as not attempted, so a reader never takes an old outcome for this one. The report
+ * names this process as the owner of the wake it begins.
  */
 export async function beginWakeReport(teamName: string, cwd: string, reason: TeamSleepState['reason']): Promise<void> {
   const current = await loadConfig(teamName, cwd);
@@ -133,7 +142,8 @@ export async function beginWakeReport(teamName: string, cwd: string, reason: Tea
     error: null,
     leader: null,
     attach: null,
-    workers: notAttemptedWorkers(current.config),
+    owner: currentOwner('wake_owner_identity_unavailable'),
+    workers: notAttemptedWorkers(current.config.workers.filter((worker) => !!worker.parked || !!worker.pane_id)),
   };
   atomicWriteJson(wakeReportPath(cwd, teamName), report);
 }
@@ -243,20 +253,18 @@ function writeReport(run: WakeRun): void {
   atomicWriteJson(wakeReportPath(run.cwd, run.teamName), run.report);
 }
 
-/** The report rows every parked helper of a team starts with: not attempted, with the launch variables it still lacks. */
-function notAttemptedWorkers(config: TeamConfig): WakeReportWorker[] {
-  return config.workers
-    .filter((worker) => worker.parked)
-    .map((worker): WakeReportWorker => ({
-      name: worker.name,
-      outcome: 'not_attempted',
-      reason: null,
-      task_id: null,
-      task_subject: null,
-      last_saved: null,
-      last_saved_at: null,
-      missing_env: worker.launch_env_missing_names ?? [],
-    }));
+/** The report rows of the given helpers, all not attempted, with the launch variables each one still lacks. */
+function notAttemptedWorkers(workers: WorkerInfo[]): WakeReportWorker[] {
+  return workers.map((worker): WakeReportWorker => ({
+    name: worker.name,
+    outcome: 'not_attempted',
+    reason: null,
+    task_id: null,
+    task_subject: null,
+    last_saved: null,
+    last_saved_at: null,
+    missing_env: worker.launch_env_missing_names ?? [],
+  }));
 }
 
 const SAVED_TEXT_KEYS = ['summary', 'note'] as const;
@@ -505,6 +513,17 @@ async function restoreSleep(
   return back;
 }
 
+/**
+ * The attach text of this wake, with the `Attach with` line of the previous wake report added while that report names the tmux window the team
+ * still has. A wake that moves nothing has no window line of its own, so it keeps the one of the window it returns helpers into.
+ */
+function withCarriedAttach(attach: string | null, previous: WakeReport | null, config: TeamConfig): string | null {
+  const line = attachWithLine(config);
+  if (line === null || !previous?.attach?.split('\n').includes(line)) return attach;
+  if (attach?.split('\n').includes(line)) return attach;
+  return attach === null ? line : `${line}\n${attach}`;
+}
+
 function resultOf(report: WakeReport): WakeTeamResult {
   const back = report.workers.filter((worker) => worker.outcome === 'resumed' || worker.outcome === 'fresh').length;
   const lines = [
@@ -529,6 +548,8 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
   let previous: TeamSleepState | undefined;
   let relocation: Relocated | null = null;
   try {
+    // An interrupted host rebind leaves the manifest on the new server while the config names the old one; the read below refuses that pair.
+    await realignManifestOnMismatch(teamName, cwd);
     const snapshot = await loadConfig(teamName, cwd);
     if (!snapshot) return refused({ reason: 'team_not_active', message: `Team "${teamName}" is not active.` });
     const config = snapshot.config;
@@ -625,6 +646,7 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
       sleepOwner = claim.owner;
       previous = claim.previous;
     }
+    const priorReport = readWakeReport(cwd, teamName);
     run = {
       teamName,
       cwd,
@@ -638,8 +660,9 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
         finished_at: null,
         error: null,
         leader: options.host?.leader ?? null,
-        attach: options.host?.attach ?? relocation?.attach ?? null,
-        workers: notAttemptedWorkers(claimed.config),
+        attach: withCarriedAttach(options.host?.attach ?? relocation?.attach ?? null, priorReport, claimed.config),
+        owner: claim.owner,
+        workers: notAttemptedWorkers(claimed.config.workers.filter((worker) => worker.parked)),
       },
     };
     writeReport(run);

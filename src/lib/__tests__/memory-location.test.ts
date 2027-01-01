@@ -527,6 +527,7 @@ describe('memory project: table 1A layouts and invariants P1-P4', () => {
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
   let originalPath: string | undefined;
+  let previousCeilings: string | undefined;
 
   beforeEach(() => {
     base = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-project-')));
@@ -534,6 +535,8 @@ describe('memory project: table 1A layouts and invariants P1-P4', () => {
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     originalPath = process.env.PATH;
+    previousCeilings = process.env.GIT_CEILING_DIRECTORIES;
+    delete process.env.GIT_CEILING_DIRECTORIES;
     process.env.HOME = join(base, 'home');
     process.env.USERPROFILE = join(base, 'home');
   });
@@ -544,6 +547,8 @@ describe('memory project: table 1A layouts and invariants P1-P4', () => {
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
+    if (previousCeilings === undefined) delete process.env.GIT_CEILING_DIRECTORIES;
+    else process.env.GIT_CEILING_DIRECTORIES = previousCeilings;
     restorePath();
   });
 
@@ -696,6 +701,22 @@ describe('memory project: table 1A layouts and invariants P1-P4', () => {
     expect(gitCommonDirOf(dirs.src)).toBe(join(dirs.repo, '.git'));
     expect(gitCommonDirOf(dirs.linked)).toBe(join(dirs.repo, '.git'));
     expect(gitCommonDirOf(join(base, 'home'))).toBeNull();
+  });
+
+  it('does not search above a GIT_CEILING_DIRECTORIES entry, but always searches the start directory', () => {
+    const repoDir = repo(join(base, 'repo'));
+    const mid = join(repoDir, 'mid');
+    const sub = join(mid, 'sub');
+    mkdirSync(sub, { recursive: true });
+
+    process.env.GIT_CEILING_DIRECTORIES = mid;
+    expect(memoryProjectOf(sub, null)).toEqual({ state: 'folder', root: sub, identity: '.' });
+    process.env.GIT_CEILING_DIRECTORIES = repoDir;
+    expect(memoryProjectOf(repoDir, null)).toEqual({ state: 'project', root: repoDir, identity: '.' });
+    expect(memoryProjectOf(mid, null)).toEqual({ state: 'folder', root: mid, identity: '.' });
+
+    delete process.env.GIT_CEILING_DIRECTORIES;
+    expect(memoryProjectOf(sub, null)).toEqual({ state: 'project', root: repoDir, identity: '.' });
   });
 });
 

@@ -3,7 +3,7 @@ import { removeWorkerContainer } from './model-contract.js';
 import { ensureRuntimeCheckpoints } from './runtime-checkpoint.js';
 import { configuredPaneOwnership, paneTreeFence } from './runtime-v2.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
-import { scaleUpFenceBlocks } from './scaling.js';
+import { paneTreesEnded, scaleFenceBlocksTeamMutations } from './scaling.js';
 import { currentProcessStartIdentity, isProcessIdentityDead } from './team-owner-epoch.js';
 import { describeTeamLeader } from './team-leader.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
@@ -69,15 +69,13 @@ async function commitRevisioned<T>(
 }
 
 /**
- * A recovery whose owner is alive, a scale-down, or a scale-up that is not committed: each one changes the workers, so the sleep
- * waits for it. A scale-down or a scale-up is refused whatever its owner is, dead or alive; only a recovery whose owner is dead
- * blocks nothing.
+ * A recovery whose owner is alive, or a scale fence whose owner is alive: each one changes the workers, so the sleep waits for it.
+ * A recovery or a scale fence whose owner is dead blocks nothing.
  */
 function teamChangeInProgress(config: TeamConfig): boolean {
   const ownerDead = config.runtime_owner_epoch !== undefined && isProcessIdentityDead(config.runtime_owner_epoch);
   return (config.active_recovery !== undefined && !ownerDead)
-    || config.active_scale_down !== undefined
-    || scaleUpFenceBlocks(config);
+    || scaleFenceBlocksTeamMutations(config);
 }
 
 function currentOwner(): TeamSleepState['owner'] {
@@ -169,11 +167,9 @@ async function stopWorkerPane(
     attempt,
     'team_sleep',
     async () => {
-      try {
-        await fence.terminate();
-      } catch {
-        return false;
-      }
+      // A descendant of the pane that is still running keeps the worker with its pane, whatever the pane itself shows.
+      const terminations = await fence.terminate().catch(() => null);
+      if (!terminations || !paneTreesEnded(terminations)) return false;
       await killOwnedWorkerPane(ownership).catch(() => undefined);
       return (await getOwnedWorkerLiveness(ownership).catch(() => 'unknown' as const)) === 'dead';
     },

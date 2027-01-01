@@ -12,7 +12,6 @@ import { ensureWorkerWorktree, cleanupTeamWorktrees } from '../git-worktree.js';
 import { getWorkerEnv, withPrFlowEnv } from '../model-contract.js';
 import { buildV2TaskInstruction, startTeamV2 } from '../runtime-v2.js';
 import { generateWorkerOverlay } from '../worker-bootstrap.js';
-// @ts-expect-error The PR flow guard is a JS module loaded directly by the tests; it has no declaration file.
 import { prFlowViolation } from '../../../scripts/lib/pr-flow-guard.mjs';
 
 const PR_FLOW = 'OMC_TEAM_PR_FLOW';

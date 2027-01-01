@@ -137,11 +137,13 @@ export function containerForwardedEnv(env: NodeJS.ProcessEnv = process.env): Rec
  * The git and ssh prompt pairs a container worker gets with OMC_GIT_NO_PROMPTS=1, as literal `NAME=value` variables. The values are the
  * fixed ones of NO_PROMPT_PAIRS, never the host's: no host askpass path enters the container and no host git configuration is read.
  * A name the user lists in OMC_TEAM_CONTAINER_ENV keeps its forwarded value, so it is left out here and passed only once.
+ * GIT_ASKPASS is left out too when SSH_ASKPASS is forwarded: git reads GIT_ASKPASS first, so an empty value would hide that program (as in noPromptDefaults).
  */
 export function containerNoPromptEnv(env: NodeJS.ProcessEnv, forwardedNames: readonly string[]): Record<string, string> {
   if (env.OMC_GIT_NO_PROMPTS !== '1') return {};
   const forwarded = new Set(forwardedNames);
-  return Object.fromEntries(NO_PROMPT_PAIRS.filter(([name]) => !forwarded.has(name)));
+  const sshAskpassForwarded = forwarded.has('SSH_ASKPASS') && env.SSH_ASKPASS !== undefined;
+  return Object.fromEntries(NO_PROMPT_PAIRS.filter(([name]) => !forwarded.has(name) && !(name === 'GIT_ASKPASS' && sshAskpassForwarded)));
 }
 
 /**
