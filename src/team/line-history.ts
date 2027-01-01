@@ -232,20 +232,33 @@ function sharedGroups(index: NewLines, line: string): Group[] {
   });
 }
 
-/** The new lines that have more than half of the words of `line`. */
+/** Whether `places`, which ascend, have this one. */
+function hasPlace(places: number[], place: number): boolean {
+  let [low, high] = [0, places.length];
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (places[middle]! < place) low = middle + 1;
+    else high = middle;
+  }
+  return places[low] === place;
+}
+
+/** The new lines that have more than half of the words of `line`. Old lines that differ only in words that no new line has get the same key. */
 function mostlyShared(index: NewLines, line: string): Group {
   const groups = sharedGroups(index, line);
-  return [`most ${groups.map(([key]) => key).sort().join(' ')}`, () => {
-    const found = groups.map(([, places]) => places()).sort((a, b) => a.length - b.length);
-    // Such a line has at least one word of any half, so the half with the rarest words finds it.
-    const half = Math.ceil(found.length / 2);
+  const found = groups.map(([key, places]) => ({ key, places: places() })).filter(({ places }) => places.length > 0)
+    .sort((a, b) => a.places.length - b.places.length);
+  return [`most ${groups.length} ${found.map(({ key }) => key).sort().join(' ')}`, () => {
+    const needed = Math.floor(groups.length / 2) + 1;
+    if (found.length < needed) return [];
+    // Such a line lacks at most `found.length - needed` of these words, so one more than that, the rarest, find it.
+    const rarest = found.length - needed + 1;
     const counts = new Map<number, number>();
-    for (const place of found.slice(0, half).flat()) counts.set(place, (counts.get(place) ?? 0) + 1);
-    for (const places of found.slice(half)) {
-      const has = new Set(places);
-      for (const [place, count] of counts) if (has.has(place)) counts.set(place, count + 1);
+    for (const place of found.slice(0, rarest).flatMap(({ places }) => places)) counts.set(place, (counts.get(place) ?? 0) + 1);
+    for (const { places } of found.slice(rarest)) {
+      for (const [place, count] of counts) if (hasPlace(places, place)) counts.set(place, count + 1);
     }
-    return Array.from(counts).filter(([, count]) => count > groups.length / 2).map(([place]) => place);
+    return Array.from(counts).filter(([, count]) => count >= needed).map(([place]) => place);
   }];
 }
 
