@@ -13,6 +13,7 @@ import {
   TEAM_API_OPERATIONS,
   resolveTeamApiOperation,
   executeTeamApiOperation,
+  type TeamApiEnvelope,
   type TeamApiOperation,
 } from '../../team/api-interop.js';
 import { teamApiNextStep } from '../../team/api-next-step.js';
@@ -2736,7 +2737,7 @@ async function handleTeamApi(args: string[], cwd: string): Promise<void> {
     parsedApi = await parseTeamApiArgs(args);
   } catch (error) {
     // A known operation keeps its name, so the next step names the operation the caller asked for.
-    const failedOperation = resolveTeamApiOperation(args[0] || '') ?? 'unknown';
+    const failedOperation: TeamApiEnvelope['operation'] = resolveTeamApiOperation(args[0] || '') ?? 'unknown';
     const parseFailure = {
       ok: false as const,
       operation: failedOperation,

@@ -227,7 +227,7 @@ describe('failWakeReport', () => {
 
 describe('omc team wake --report while a wake has not claimed the sleep', () => {
   let logs: string[] = [];
-  let previousExitCode: number | undefined;
+  let previousExitCode: typeof process.exitCode;
 
   beforeEach(() => {
     logs = [];

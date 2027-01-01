@@ -59,7 +59,7 @@ function moveBytes(host: SshHost, request: Record<string, unknown>, options: Tra
   const sink = options.sink;
   return new Promise<TransferReply>((resolve, reject) => {
     const child = spawn('ssh', [...SSH_LIFE_ARGS, ...sshTargetArgs(host)], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
-    let head = Buffer.alloc(0);
+    let head: Buffer = Buffer.alloc(0);
     let reply: TransferReply | undefined;
     let file: DownloadFile | undefined;
     let stderr = '';

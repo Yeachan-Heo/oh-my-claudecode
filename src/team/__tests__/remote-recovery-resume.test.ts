@@ -146,6 +146,11 @@ describe('updateWorkerLaunch of a remote worker in a team with a container worke
     return { schema_version: 1, provider: 'codex', model: null, binary: '/usr/bin/docker', args };
   }
 
+  /** The launch the config holds for a worker: the launch a change names as the one it replaces. */
+  function storedLaunchOf(name: string): WorkerInfo['launch_descriptor'] {
+    return stored.workers.find((worker) => worker.name === name)?.launch_descriptor;
+  }
+
   function workerOf(name: string, launch: WorkerLaunchDescriptor, remote?: WorkerInfo['remote']): WorkerInfo {
     return {
       name,
@@ -199,7 +204,7 @@ describe('updateWorkerLaunch of a remote worker in a team with a container worke
   it('accepts a new panel of the remote worker, which the container launch record does not name', async () => {
     const next = panel('/usr/local/bin/node');
 
-    expect(await updateWorkerLaunch(TEAM, cwd, WORKER, { launch_descriptor: next })).toEqual({ ok: true });
+    expect(await updateWorkerLaunch(TEAM, cwd, WORKER, { launch: { from: storedLaunchOf(WORKER), to: next } })).toEqual({ ok: true });
     const saved = vi.mocked(saveTeamConfigAtRevision).mock.calls[0]![0];
     expect(saved.workers.find((worker) => worker.name === WORKER)!.launch_descriptor).toEqual(next);
   });
@@ -211,7 +216,7 @@ describe('updateWorkerLaunch of a remote worker in a team with a container worke
     ]);
 
     expect(await updateWorkerLaunch(TEAM, cwd, CONTAINER_WORKER, {
-      launch_descriptor: container(['run', '--privileged', 'other-worker']),
+      launch: { from: storedLaunchOf(CONTAINER_WORKER), to: container(['run', '--privileged', 'other-worker']) },
     })).toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
   });
@@ -223,7 +228,7 @@ describe('updateWorkerLaunch of a remote worker in a team with a container worke
     ]);
 
     expect(await updateWorkerLaunch(TEAM, cwd, WORKER, {
-      launch_descriptor: panel('/usr/local/bin/node', remoteSpecPath(cwd, TEAM, 'worker-4')),
+      launch: { from: storedLaunchOf(WORKER), to: panel('/usr/local/bin/node', remoteSpecPath(cwd, TEAM, 'worker-4')) },
     })).toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
   });

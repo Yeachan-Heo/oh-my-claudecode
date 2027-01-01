@@ -16,8 +16,8 @@ import { writeRemoteLink } from '../remote-link.js';
 import { remoteWorkerId, type RemoteLaunchSpec } from '../remote-protocol.js';
 import { transfer, type TransferReply } from '../remote-transfer.js';
 import { disposeTeamInstanceUnderLock, reserveTeamInstance } from '../team-instance.js';
-import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
-import type { WorkerInfo } from '../types.js';
+import { absPath, canonicalTeamStatePath, canonicalTeamStateRoot, TeamPaths, teamStateRoot, teamWorkspaceHash } from '../state-paths.js';
+import type { TeamInstanceBinding, TeamInstanceCleanupResult, WorkerInfo } from '../types.js';
 import { loadSshHosts, type SshHost } from '../../lib/ssh-hosts.js';
 
 const tmux = vi.hoisted(() => ({
@@ -321,7 +321,40 @@ describe('shutdownTeamV2 with a remote worker', () => {
 });
 
 describe('rollbackStartedNativeWorktreeStartup with a remote worker', () => {
-  function rollbackArgs(worker: WorkerInfo) {
+  function instanceOf(): TeamInstanceBinding {
+    return {
+      instance_id: TEAM_INSTANCE_ID,
+      team_name: TEAM,
+      cwd,
+      workspace_hash: teamWorkspaceHash(cwd, TEAM),
+      state_root: canonicalTeamStateRoot(cwd, TEAM),
+    };
+  }
+
+  function cleanupOf(instance: TeamInstanceBinding): TeamInstanceCleanupResult {
+    const { workspace_hash: workspaceHash, instance_id: instanceId } = instance;
+    return {
+      outcome: 'cleaned',
+      binding: instance,
+      receipt: {
+        schema_version: 1,
+        kind: 'team-instance-cleanup',
+        instance_id: instanceId,
+        team_name: instance.team_name,
+        cwd: instance.cwd,
+        workspace_hash: workspaceHash,
+        state_root: instance.state_root,
+        detached_root: canonicalTeamStatePath(cwd, TeamPaths.teamInstanceDetachedRoot(workspaceHash, TEAM, instanceId)),
+        receipt_path: canonicalTeamStatePath(cwd, TeamPaths.teamInstanceCleanupReceipt(workspaceHash, TEAM, instanceId)),
+        phase: 'completed',
+        authorization: { protocol: 'caller-owned-final-state-v1', providers: 'disposed', panes: 'disposed', worktrees: 'disposed' },
+        created_at: '2027-01-01T00:00:00.000Z',
+        updated_at: '2027-01-01T00:00:00.000Z',
+      },
+    };
+  }
+
+  function rollbackArgs(worker: WorkerInfo, instance: TeamInstanceBinding) {
     return {
       teamName: TEAM,
       cwd,
@@ -335,17 +368,18 @@ describe('rollbackStartedNativeWorktreeStartup with a remote worker', () => {
         descriptor: worker.launch_descriptor!,
         worker,
       }],
-      instance: {} as never,
+      instance,
     };
   }
 
   it('finishes the copy of the failed start on the host before it disposes the team state', async () => {
     const worker = remoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`);
     const root = await activateTeam(worker);
-    vi.mocked(disposeTeamInstanceUnderLock).mockResolvedValueOnce(undefined);
+    const instance = instanceOf();
+    vi.mocked(disposeTeamInstanceUnderLock).mockResolvedValueOnce(cleanupOf(instance));
     const { rollbackStartedNativeWorktreeStartup } = await import('../runtime-v2.js');
 
-    await expect(rollbackStartedNativeWorktreeStartup(rollbackArgs(worker))).resolves.toBeUndefined();
+    await expect(rollbackStartedNativeWorktreeStartup(rollbackArgs(worker, instance))).resolves.toBeUndefined();
 
     expect(steps).toEqual(['keep', 'state', 'sync', 'state', 'fetch', `remove:${NEW_HEAD}`]);
     expect(vi.mocked(disposeTeamInstanceUnderLock)).toHaveBeenCalledTimes(1);
@@ -358,7 +392,7 @@ describe('rollbackStartedNativeWorktreeStartup with a remote worker', () => {
     hostAnswers.reachable = false;
     const { rollbackStartedNativeWorktreeStartup } = await import('../runtime-v2.js');
 
-    await expect(rollbackStartedNativeWorktreeStartup(rollbackArgs(worker))).rejects.toThrow('worker_cleanup_incomplete');
+    await expect(rollbackStartedNativeWorktreeStartup(rollbackArgs(worker, instanceOf()))).rejects.toThrow('worker_cleanup_incomplete');
 
     expect(steps).not.toContain('remove:' + NEW_HEAD);
     expect(vi.mocked(disposeTeamInstanceUnderLock)).not.toHaveBeenCalled();
