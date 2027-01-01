@@ -284,9 +284,9 @@ const PLAIN_READING = 1;
 const SEEN_READING = 2;
 
 // The shells whose o and O take the next word as their value, wherever they stand in the cluster (see clusterEnd).
-const NEXT_WORD_OPTION_SHELLS = new Set(['sh', 'bash']);
+const NEXT_WORD_OPTION_SHELLS = new Set(['sh', 'bash', 'dash']);
 
-// The index of the word after one option cluster at index. In bash and sh each o or O takes the next word as its value, so -oe pipefail and
+// The index of the word after one option cluster at index. In bash, sh and dash each o or O takes the next word as its value, so -oe pipefail and
 // -oc pipefail take one word each. In the other shells an o or O with letters after it takes the rest of the word, and one that is the last
 // letter takes the next word.
 function clusterEnd(value, index, name) {

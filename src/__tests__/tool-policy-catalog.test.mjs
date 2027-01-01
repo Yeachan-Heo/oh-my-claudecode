@@ -615,6 +615,8 @@ describe('tool policy hook: review fixes', () => {
     expect(decisionOf(callTool('Bash', { command: "sh -c - 'rm -rf x'" }))).toBe('deny');
     expect(decisionOf(callTool('Bash', { command: "bash -c -oe pipefail 'ls -la'" }))).toBe('allow');
     expect(decisionOf(callTool('Bash', { command: "bash -c - 'ls -la'" }))).toBe('allow');
+    expect(decisionOf(callTool('Bash', { command: "dash -oc errexit 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "dash -oc errexit 'ls -la'" }))).toBe('allow');
   });
 
   it('reads the -c text after the long options -debug and -debugger', () => {

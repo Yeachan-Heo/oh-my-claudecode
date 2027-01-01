@@ -23,6 +23,8 @@ import type { WorkerInfo } from './types.js';
 /** The exit code of a panel that Ctrl+C ended while no screen was shown. */
 const INTERRUPT_CODE = 130;
 const CTRL_C = 0x03;
+/** The sequences that leave the agent's screen when the panel stops ssh: the alternate screen, the mouse and paste modes, and the hidden cursor. */
+const SCREEN_RESET = '\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n';
 /** The margin the panel keeps under the leader's limits of a remote start, so it records the end before the leader gives up. */
 const LEADER_MARGIN_MS = 10_000;
 
@@ -287,8 +289,9 @@ export function firstOccurrence(): (text: string) => boolean {
 }
 
 /**
- * Shows the agent's terminal through ssh. The session keeps the agent when the terminal leaves. Resolves when ssh has ended, or once the
- * signal aborts it: the ssh process is then killed, and the session on the host goes on.
+ * Shows the agent's terminal through ssh. The session keeps the agent when the terminal leaves. Resolves when ssh has ended. Once the signal
+ * aborts it, the ssh process is killed and waited for, then the terminal is reset, since a killed ssh leaves the remote screen as it was;
+ * the session on the host goes on.
  */
 function attachScreen(host: SshHost, workerId: string, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -298,10 +301,13 @@ function attachScreen(host: SshHost, workerId: string, signal: AbortSignal): Pro
       signal,
     });
     child.on('error', (error) => {
+      // An abort emits this error as soon as the kill is sent, before ssh has exited: the close is awaited instead.
+      if (signal.aborted && child.pid !== undefined) return;
       if (!signal.aborted) console.error(error.message);
       resolve();
     });
     child.on('close', () => {
+      if (signal.aborted && process.stdout.isTTY) process.stdout.write(SCREEN_RESET);
       resolve();
     });
   });
@@ -388,6 +394,10 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
   });
   let wakeLinked = (): void => undefined;
   const showHold = firstOccurrence();
+  // A sync that fails leaves nothing to follow, so the screen is closed with it. The session on the host keeps the agent.
+  const screenStop = new AbortController();
+  // The screen shown now. A failed sync waits for it to end, so the terminal is reset before the panel shows anything.
+  let screen: Promise<void> = Promise.resolve();
   const end = syncRemoteWorker(specPath, {
     cwd,
     launchAttemptId: attempt,
@@ -424,16 +434,15 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
       return { error };
     },
   ).then(async (outcome) => {
+    if ('error' in outcome) {
+      screenStop.abort();
+      await screen;
+    }
     // However the sync ended, its link holds the reasons its verdicts were refused or dropped; the panel shows them once here.
     for (const reason of verdictReasons(await readRemoteLink(spec.team, spec.worker, cwd))) {
       process.stdout.write(`[omc] the verdict of ${spec.worker} was not stored: ${reason}\n`);
     }
     return outcome;
-  });
-  // A sync that fails leaves nothing to follow, so the screen is closed with it. The session on the host keeps the agent.
-  const screenStop = new AbortController();
-  void end.then((outcome) => {
-    if ('error' in outcome) screenStop.abort();
   });
 
   let state: HostReply;
@@ -476,7 +485,8 @@ async function attach(specPath: string, cwd: string, limits: RemoteAttachLimits)
   for (;;) {
     if (sync.ended) return exitCodeOf(await end);
     const shown = sync.connections;
-    await attachScreen(host, spec.worker_id, screenStop.signal);
+    screen = attachScreen(host, spec.worker_id, screenStop.signal);
+    await screen;
     if (sync.ended) return exitCodeOf(await end);
     // The link came back while the screen was up, so the screen is shown again at once.
     if (sync.linked && sync.connections !== shown) continue;

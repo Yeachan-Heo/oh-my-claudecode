@@ -11,10 +11,18 @@ import { delimiter, dirname, join } from 'path';
 import { teamCommand } from '../../cli/commands/team.js';
 import { userSshHostsPath } from '../../lib/ssh-hosts.js';
 import { firstOccurrence, REMOTE_ATTACH_LIMITS, type RemoteAttachLimits, runRemoteAttach } from '../remote-attach.js';
+import type * as Bridge from '../remote-bridge.js';
+import { syncRemoteWorker } from '../remote-bridge.js';
 import { readRemoteLink, type RemoteLinkRecord, writeRemoteLink } from '../remote-link.js';
 import { remoteWorkerId } from '../remote-protocol.js';
 import { REMOTE_START_LIMITS, remoteEvidenceFailureReason, waitForRemoteStart } from '../runtime-v2.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
+
+// The real sync runs, but a test can make it report a held verdict before it starts.
+vi.mock('../remote-bridge.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof Bridge>();
+  return { ...actual, syncRemoteWorker: vi.fn(actual.syncRemoteWorker) };
+});
 
 const SKIP_ON_WINDOWS = process.platform === 'win32';
 const ENV_KEYS = [
@@ -62,23 +70,34 @@ let base = '';
 const saved = new Map<string, string | undefined>();
 
 /**
- * The fake ssh. A call with -tt is the screen: it logs `screen` and ends. Any other call reads its request line, then logs the operation.
+ * The fake ssh. A call with -tt is the screen: it logs `screen` and ends, and logs `screen_stopped` when the panel kills it. Any other call
+ * reads its request line, then logs the operation. Both kinds end once the test's directory is gone, so a failed assertion leaves none running.
  * worker_sync sends its first state with no run, stores each file line on its last part, and sends a drained state once the drain file
  * exists; it logs `input_ended` when the leader closes its input.
  */
 const FAKE_SSH = [
   '#!/usr/bin/env node',
   "const fs = require('fs');",
+  "const path = require('path');",
   'const env = process.env;',
   'function log(text) {',
   "  fs.appendFileSync(env.FAKE_ATTACH_LOG, text + '\\n');",
   '}',
+  '// The test removes its directory when it ends, so a fake left running by a failed assertion ends here.',
+  'function testOver() {',
+  '  return !fs.existsSync(path.dirname(env.FAKE_ATTACH_LOG));',
+  '}',
   "if (process.argv.includes('-tt')) {",
+  "  process.on('SIGTERM', () => {",
+  "    log('screen_stopped');",
+  '    process.exit(0);',
+  '  });',
   "  log('screen');",
   "  if (env.FAKE_ATTACH_DRAIN_ON_SCREEN === '1') fs.writeFileSync(env.FAKE_ATTACH_DRAIN, '');",
   "  if (env.FAKE_ATTACH_SCREEN_END === undefined) setTimeout(() => process.exit(0), 50);",
   '  else {',
   '    const timer = setInterval(() => {',
+  '      if (testOver()) process.exit(1);',
   '      if (!fs.existsSync(env.FAKE_ATTACH_SCREEN_END)) return;',
   '      clearInterval(timer);',
   "      fs.rmSync(env.FAKE_ATTACH_SCREEN_END);",
@@ -139,6 +158,7 @@ const FAKE_SSH = [
   "      else send(state({ run: 0, alive: false, drained: false }));",
   "      log('state_sent');",
   '      const timer = setInterval(() => {',
+  '        if (testOver()) process.exit(1);',
   "        if (env.FAKE_ATTACH_DROP !== undefined && fs.existsSync(env.FAKE_ATTACH_DROP)) {",
   '          fs.rmSync(env.FAKE_ATTACH_DROP);',
   '          process.exit(1);',
@@ -191,6 +211,23 @@ async function untilLogHas(text: string): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error(`the fake host did not log ${text}`);
+}
+
+/** Ends the panel of a test, also when an assertion failed first: the fake host drains its run, the screen ends, and the panel is awaited. */
+async function finishRun(run: Promise<number>): Promise<void> {
+  writeFileSync(join(base, 'drain'), '');
+  writeFileSync(join(base, 'screen-end'), '');
+  await run;
+}
+
+/** Makes the test's stdout a terminal for the panel. The returned function restores the property it changed. */
+function fakeStdoutTerminal(): () => void {
+  const descriptor = Object.getOwnPropertyDescriptor(process.stdout, 'isTTY');
+  Object.defineProperty(process.stdout, 'isTTY', { value: true, configurable: true });
+  return () => {
+    if (descriptor === undefined) Reflect.deleteProperty(process.stdout, 'isTTY');
+    else Object.defineProperty(process.stdout, 'isTTY', descriptor);
+  };
 }
 
 /** Makes the test's stdin a terminal for the panel. The returned function restores the stdin properties it changed. */
@@ -456,7 +493,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     try {
       await untilLogHas('screen');
     } finally {
-      writeFileSync(join(base, 'drain'), '');
+      await finishRun(run);
     }
 
     expect(await run).toBe(3);
@@ -471,7 +508,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     try {
       await untilLogHas('worker_start');
     } finally {
-      writeFileSync(join(base, 'drain'), '');
+      await finishRun(run);
     }
 
     expect(await run).toBe(3);
@@ -498,7 +535,12 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     process.env.FAKE_ATTACH_DRAIN_ON_SCREEN = '1';
 
     const run = runRemoteAttach(writeSpec(), base, QUICK_LIMITS);
-    await until(() => logLines().filter((line) => line === 'worker_probe').length >= 2);
+    try {
+      await until(() => logLines().filter((line) => line === 'worker_probe').length >= 2);
+    } catch (error) {
+      await finishRun(run);
+      throw error;
+    }
     rmSync(join(base, 'down'));
 
     expect(await run).toBe(0);
@@ -619,7 +661,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
         held_verdicts: verdicts,
       });
     } finally {
-      writeFileSync(join(base, 'drain'), '');
+      await finishRun(run);
     }
     expect(await run).toBe(0);
   }, TEST_MS);
@@ -774,7 +816,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       expect(await run).toBe(1);
     } finally {
       spy.mockRestore();
-      writeFileSync(join(base, 'drain'), '');
+      await finishRun(run);
     }
     expect(written.join('')).toContain(
       `[omc] the verdict of ${WORKER} was not stored: out/verdict.json: the host drained without sending its bytes\n`,
@@ -869,7 +911,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       writeFileSync(join(base, 'fatal'), '');
       expect(await run).toBe(1);
     } finally {
-      writeFileSync(join(base, 'drain'), '');
+      await finishRun(run);
     }
     await untilLinkEnded();
     expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({
@@ -899,7 +941,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     try {
       await untilLogHas('worker_start');
     } finally {
-      writeFileSync(join(base, 'drain'), '');
+      await finishRun(run);
     }
 
     expect(await run).toBe(3);
@@ -939,8 +981,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       await untilLogHas('sync_stopped');
     } finally {
       restoreTerminal();
-      writeFileSync(join(base, 'drain'), '');
-      writeFileSync(join(base, 'screen-end'), '');
+      await finishRun(run);
     }
   }, TEST_MS);
 
@@ -976,8 +1017,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       expect(await run).toBe(0);
     } finally {
       spy.mockRestore();
-      writeFileSync(join(base, 'drain'), '');
-      writeFileSync(join(base, 'screen-end'), '');
+      await finishRun(run);
     }
   }, TEST_MS);
 
@@ -991,14 +1031,78 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       writeFileSync(join(base, 'fatal'), '');
       expect(await run).toBe(1);
     } finally {
-      writeFileSync(join(base, 'screen-end'), '');
-      writeFileSync(join(base, 'drain'), '');
+      await finishRun(run);
     }
     await untilLinkEnded();
     expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({
       state: 'ended',
       last_error: 'the host has no such worker',
     });
+  }, TEST_MS);
+
+  it('waits for the screen to end, resets the terminal, and only then shows the error and the refused verdicts', async () => {
+    process.env.FAKE_ATTACH_SCREEN_END = join(base, 'screen-end');
+    process.env.FAKE_ATTACH_FATAL = join(base, 'fatal');
+    await writeRemoteLink(TEAM, WORKER, base, {
+      host: 'build',
+      state: 'reconnecting',
+      since: new Date().toISOString(),
+      launch_attempt_id: ATTEMPT,
+      fetched_head: null,
+      last_error: null,
+      dropped_verdicts: [{ path: 'out/verdict.json', sha256: 'e'.repeat(64), reason: 'the host drained without sending its bytes' }],
+    });
+    const restoreTerminal = fakeStdoutTerminal();
+    const output: string[] = [];
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      output.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write);
+    // Whether the panel's ssh had ended at each error the panel printed.
+    const sshEndedAtError: boolean[] = [];
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {
+      sshEndedAtError.push(logLines().includes('screen_stopped'));
+    });
+    const run = runRemoteAttach(writeSpec(), base, QUICK_LIMITS);
+    try {
+      await untilLogHas('screen');
+      writeFileSync(join(base, 'fatal'), '');
+      expect(await run).toBe(1);
+    } finally {
+      errors.mockRestore();
+      spy.mockRestore();
+      restoreTerminal();
+      await finishRun(run);
+    }
+
+    expect(sshEndedAtError).toEqual([true]);
+    const reset = output.findIndex((text) => text.includes('\x1b[?1049l'));
+    expect(reset).toBeGreaterThan(-1);
+    expect(output.findIndex((text) => text.includes('was not stored'))).toBeGreaterThan(reset);
+  }, TEST_MS);
+
+  it('shows a held reason once when the sync reports it again', async () => {
+    process.env.FAKE_ATTACH_DRAIN_ON_SCREEN = '1';
+    const { syncRemoteWorker: realSync } = await vi.importActual<typeof Bridge>('../remote-bridge.js');
+    vi.mocked(syncRemoteWorker).mockImplementationOnce((specPath, options) => {
+      options.onHeld?.('the branch is held');
+      options.onHeld?.('the branch is held');
+      return realSync(specPath, options);
+    });
+    const output: string[] = [];
+    const spy = vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
+      output.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write);
+    try {
+      expect(await runRemoteAttach(writeSpec(), base, QUICK_LIMITS)).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(output.filter((text) => text.includes(' is held: '))).toEqual([
+      `[omc] the verdict of ${WORKER} is held: the branch is held\n`,
+    ]);
   }, TEST_MS);
 
   it('shows a lost link at once, and shows the screen again once the link is back', async () => {
@@ -1030,8 +1134,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       expect(await run).toBe(0);
     } finally {
       spy.mockRestore();
-      writeFileSync(join(base, 'drain'), '');
-      writeFileSync(join(base, 'screen-end'), '');
+      await finishRun(run);
     }
   }, TEST_MS);
 });

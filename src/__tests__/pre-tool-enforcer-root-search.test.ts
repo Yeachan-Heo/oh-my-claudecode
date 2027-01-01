@@ -770,6 +770,19 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash('bash "$DIR/run.sh" "$ARG"'))).toBe('allow');
   });
 
+  it('does not skip a double-quoted expansion after -c, which is the script', () => {
+    expect(verdictOf(bash('bash -c "$CMD" find', { cwd: homeDir }))).toBe('allow');
+    expect(verdictOf(bash("bash -c $FLAGS 'find /'"))).toBe('deny');
+  });
+
+  it('reads the -o value of bash, sh and dash wherever o stands in the cluster', () => {
+    expect(verdictOf(bash("bash -oc pipefail 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("sh -oc pipefail 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("dash -oc errexit 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("bash -oe pipefail -c 'find / -name x'"))).toBe('deny');
+    expect(verdictOf(bash("bash -oc pipefail 'find . -name needle'", { cwd: projectDir }))).toBe('allow');
+  });
+
   it('takes --rcfile and --init-file as a value in every shell, and -rcfile as a value only in bash and sh before a short option', () => {
     expect(verdictOf(bash("zsh --rcfile /dev/null -c 'find /'"))).toBe('deny');
     expect(verdictOf(bash("dash --init-file rc.sh -c 'find /'"))).toBe('deny');
