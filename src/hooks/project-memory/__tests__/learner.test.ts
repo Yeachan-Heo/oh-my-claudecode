@@ -2,7 +2,7 @@
  * Tests for Project Memory Learner
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
@@ -315,6 +315,26 @@ describe('Project Memory Learner', () => {
       expect(updated?.customNotes).toHaveLength(20);
       expect(updated?.customNotes[0]).toMatchObject({ source: 'manual', content: 'Requires Docker' });
       expect(updated?.customNotes[19]).toMatchObject({ source: 'manual', content: 'Second manual' });
+    });
+
+    it('should refuse a manual note that would drop a manual note, and keep every note', async () => {
+      const manual = Array.from({ length: 20 }, (_, n) => ({ timestamp: 1000 + n, source: 'manual' as const, category: 'deploy', content: `manual ${n}` }));
+      const memory = createBasicMemory();
+      memory.customNotes = manual;
+      await saveProjectMemory(tempDir, memory);
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      let refusals: unknown[][] = [];
+      try {
+        await addCustomNote(tempDir, 'deploy', 'Twenty-first manual');
+        refusals = consoleError.mock.calls;
+      } finally {
+        consoleError.mockRestore();
+      }
+
+      const updated = await loadProjectMemory(tempDir);
+      expect(updated?.customNotes).toEqual(manual);
+      expect(refusals).toEqual([['Error adding custom note:', expect.any(Error)]]);
     });
 
     it('should add manual custom note', async () => {

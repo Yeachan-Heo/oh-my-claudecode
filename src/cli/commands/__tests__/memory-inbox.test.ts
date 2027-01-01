@@ -108,6 +108,31 @@ describe('omc memory inbox', () => {
     expect(logs.join('\n')).toContain(CANDIDATE.id);
   });
 
+  it('accept as a note drops the oldest learned note, never a manual one, to stay within the limit', async () => {
+    const manual = Array.from({ length: 19 }, (_, n) => ({ timestamp: 1000 + n, source: 'manual' as const, category: 'deploy', content: `manual ${n}` }));
+    const learned = { timestamp: 500, source: 'learned' as const, category: 'runtime', content: 'Node.js v20.10.0' };
+    await saveProjectMemory(project, { ...createMemory(project), customNotes: [...manual, learned] });
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, captureLogger().logger)).toBe(0);
+
+    const contents = (await loadProjectMemory(project))?.customNotes.map(note => note.content);
+    expect(contents).toEqual([...manual.map(note => note.content), CANDIDATE.text]);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('refuses to accept a note when the list holds 20 manual notes, and keeps every note and the candidate', async () => {
+    const manual = Array.from({ length: 20 }, (_, n) => ({ timestamp: 1000 + n, source: 'manual' as const, category: 'deploy', content: `manual ${n}` }));
+    await saveProjectMemory(project, { ...createMemory(project), customNotes: manual });
+
+    const { logs, logger } = captureLogger();
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, logger)).toBe(1);
+
+    expect((await loadProjectMemory(project))?.customNotes).toEqual(manual);
+    expect(readInbox(project)).toEqual([CANDIDATE]);
+    expect(logs.join('\n')).toContain(`Error accepting ${CANDIDATE.id}`);
+    expect(logs.join('\n')).toContain('remove one from customNotes');
+  });
+
   it('accept as a directive adds the directive to project memory', async () => {
     const exitCode = await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'directive', workingDirectory: project }, captureLogger().logger);
 

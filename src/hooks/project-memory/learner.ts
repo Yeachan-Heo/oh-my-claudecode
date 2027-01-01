@@ -123,13 +123,13 @@ export async function learnFromToolOutput(
             const exists = memory.customNotes.some(
               n => n.category === hint.category && n.content === hint.content
             );
-            if (!exists) {
-              memory.customNotes.push(hint);
+            if (exists) continue;
+            const notes = appendCustomNote(memory.customNotes, hint);
+            if (notes !== null) {
+              memory.customNotes = notes;
               updated = true;
             }
           }
-
-          memory.customNotes = keepRecentCustomNotes(memory.customNotes);
         }
 
         // Save if updated
@@ -156,23 +156,28 @@ function toolOutputText(output: unknown): string {
   return [stdout, stderr].filter((part): part is string => typeof part === 'string').join('\n');
 }
 
+/** The number of custom notes project memory keeps. */
 const CUSTOM_NOTE_LIMIT = 20;
 
+/** The refusal shown when a write would have to drop a manual note, which is never dropped silently. */
+export const CUSTOM_NOTES_FULL_ADVICE =
+  `project memory already holds ${CUSTOM_NOTE_LIMIT} manual notes; remove one from customNotes in .omc/project-memory.json and try again`;
+
 /**
- * Keeps the newest custom notes up to the limit. Learned notes go first, so a manual
- * note is dropped only when no learned note is left to drop.
+ * Appends a note and keeps the list within the limit by dropping the oldest learned notes first. A manual note is never
+ * dropped: returns null when the list would still be over the limit, and the caller then refuses the write.
  */
-function keepRecentCustomNotes(notes: CustomNote[]): CustomNote[] {
-  let excess = notes.length - CUSTOM_NOTE_LIMIT;
-  if (excess <= 0) return notes;
-  const kept = notes.filter((note) => {
-    if (excess > 0 && note.source === 'learned') {
+export function appendCustomNote(notes: CustomNote[], note: CustomNote): CustomNote[] | null {
+  const all = [...notes, note];
+  let excess = all.length - CUSTOM_NOTE_LIMIT;
+  const kept = all.filter((item) => {
+    if (excess > 0 && item.source === 'learned') {
       excess -= 1;
       return false;
     }
     return true;
   });
-  return kept.slice(-CUSTOM_NOTE_LIMIT);
+  return excess > 0 ? null : kept;
 }
 
 /**
@@ -264,16 +269,14 @@ export async function addCustomNote(
           return;
         }
 
-        memory.customNotes = Array.isArray(memory.customNotes) ? memory.customNotes : [];
-
-        memory.customNotes.push({
+        const notes = appendCustomNote(Array.isArray(memory.customNotes) ? memory.customNotes : [], {
           timestamp: Date.now(),
           source: 'manual',
           category,
           content,
         });
-
-        memory.customNotes = keepRecentCustomNotes(memory.customNotes);
+        if (notes === null) throw new Error(CUSTOM_NOTES_FULL_ADVICE);
+        memory.customNotes = notes;
 
         await saveProjectMemory(projectRoot, memory);
       } catch (error) {

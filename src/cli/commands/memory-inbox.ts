@@ -6,6 +6,7 @@
 
 import { readInbox, withInboxLock, writeInbox, type InboxRow } from '../../hooks/memory-capture/inbox.js';
 import { addDirective } from '../../hooks/project-memory/directive-detector.js';
+import { appendCustomNote, CUSTOM_NOTES_FULL_ADVICE } from '../../hooks/project-memory/learner.js';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { resolvePageFilename } from '../../hooks/wiki/index.js';
@@ -144,7 +145,10 @@ async function acceptNote(root: string, row: InboxRow, cwd: string): Promise<voi
   await withProjectMemoryLock(root, async () => {
     const memory = await requireMemory(root);
     const note: CustomNote = { timestamp: Date.now(), source: 'manual', category: 'inbox', content: row.text };
-    memory.customNotes = [...(Array.isArray(memory.customNotes) ? memory.customNotes : []), note].slice(-20);
+    const notes = appendCustomNote(Array.isArray(memory.customNotes) ? memory.customNotes : [], note);
+    // Refused before any write: the candidate stays in the inbox, and no manual note is dropped to make room.
+    if (notes === null) throw new Error(CUSTOM_NOTES_FULL_ADVICE);
+    memory.customNotes = notes;
     const id = `note:${note.timestamp}`;
     const decision = await judgeMemoryWrite(root, root, inputOf(note), memory, id, cwd);
     settleMemoryWrite(root, memory, id, decision);
