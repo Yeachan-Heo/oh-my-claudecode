@@ -160,6 +160,13 @@ interface RetiredBaseEvidence {
   leaderLog?: string;
   /** Scratch merge retired before this rebase: its publication must be checked before any base is restored. */
   mergeRetired?: MergeFence;
+  /** The leader when this rebase was first seen. Absent when its reflog file cannot be identified, so that it proves nothing. */
+  seenLeader?: SeenLeader;
+}
+
+interface SeenLeader {
+  leaderSha: string;
+  leaderLog: string;
 }
 
 type MergeFence = Pick<RetiredBaseEvidence, 'originalSha' | 'ontoSha' | 'leaderLog'>;
@@ -282,6 +289,9 @@ function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
     && typeof fence.originalSha === 'string' && OBJECT_SHA.test(fence.originalSha)
     && typeof fence.ontoSha === 'string' && OBJECT_SHA.test(fence.ontoSha)
     && (fence.leaderLog === undefined || typeof fence.leaderLog === 'string'));
+  const seen = candidate.seenLeader as { leaderSha?: unknown; leaderLog?: unknown } | undefined;
+  const seenOk = seen === undefined || (seen !== null && typeof seen === 'object' && !Array.isArray(seen)
+    && typeof seen.leaderSha === 'string' && OBJECT_SHA.test(seen.leaderSha) && typeof seen.leaderLog === 'string');
   return typeof candidate.baseSha === 'string' && OBJECT_SHA.test(candidate.baseSha)
     && typeof candidate.originalSha === 'string' && OBJECT_SHA.test(candidate.originalSha)
     && typeof candidate.ontoSha === 'string' && OBJECT_SHA.test(candidate.ontoSha)
@@ -290,7 +300,8 @@ function isRetiredBaseEvidence(value: unknown): value is RetiredBaseEvidence {
     && (candidate.completed === undefined || typeof candidate.completed === 'boolean')
     && (candidate.leaderLog === undefined || typeof candidate.leaderLog === 'string')
     && (candidate.target === undefined || (typeof candidate.target === 'string' && OBJECT_SHA.test(candidate.target)))
-    && fenceOk;
+    && fenceOk
+    && seenOk;
 }
 
 const liveServiceOwners = new Map<string, { generation: number; attemptId: string }>();
@@ -1336,6 +1347,12 @@ export async function startMergeOrchestrator(
     return processGate(entry, deadline).run;
   }
 
+  /** The leader to save with a rebase. `leaderLog` is its reflog file when the original worker tip was first seen. */
+  function seenLeaderOf(leaderSha: string, leaderLog: string | undefined): { seenLeader?: SeenLeader } {
+    const log = leaderLog ?? leaderReflogFileId(config.repoRoot, leaderBranchName);
+    return log !== NO_FILE && isSameReflogFile(log, log) ? { seenLeader: { leaderSha, leaderLog: log } } : {};
+  }
+
   /**
    * Adopts a rebase that Git has paused in a worker worktree and this process did not start: one left across a
    * hand-off, or one the worker started itself. Its resolution then sets the base as for a rebase this process
@@ -1386,6 +1403,8 @@ export async function startMergeOrchestrator(
         kind: 'rebase',
         ...(onto ? { observed: true } : {}),
         ...(target ? { target } : {}),
+        ...(earlier?.evidence?.seenLeader ? { seenLeader: earlier.evidence.seenLeader }
+          : leaderSha ? seenLeaderOf(leaderSha, entry.observedLeaderLog) : {}),
       }
       : undefined;
     let rebaseEvidence = evidence;
@@ -2261,6 +2280,7 @@ export async function startMergeOrchestrator(
       /** The leader tip and reflog file seen with `originalSha`, when no rebase was seen. */
       leaderSha?: string;
       leaderLog?: string;
+      seenLeader?: SeenLeader;
     },
     workerSha: string,
     leaderSha: string,
@@ -2279,9 +2299,10 @@ export async function startMergeOrchestrator(
     }
     // Work can have been published and removed again without a trace once Git has rewritten the leader's reflog. A worker
     // that only added commits still holds that work, so its older base proves nothing then.
-    const publicationHidden = evidence.leaderLog !== undefined && !options?.skipPublicationCheck
+    const leaderThen = { leaderSha: evidence.leaderSha ?? evidence.seenLeader?.leaderSha, leaderLog: evidence.leaderLog ?? evidence.seenLeader?.leaderLog };
+    const publicationHidden = leaderThen.leaderLog !== undefined && !options?.skipPublicationCheck
       && !isAncestor(evidence.originalSha, leaderSha)
-      && !isSameReflogFile(evidence.leaderLog, leaderReflogFileId(config.repoRoot, leaderBranchName));
+      && !isSameReflogFile(leaderThen.leaderLog, leaderReflogFileId(config.repoRoot, leaderBranchName));
     const entries = readReflog(worktreePath);
     if (!entries) return { unproven: true };
     if (entries.length === 0) {
@@ -2306,6 +2327,7 @@ export async function startMergeOrchestrator(
           ? { base: baseSha }
           : {};
       }
+      if (publicationHidden) return { unproven: true };
       const kept = unchanged || (target !== undefined && isAncestor(originalSha, workerSha)
         && (gitObjectMissing(config.repoRoot, target)
           || ((!isAncestor(target, workerSha) || isAncestor(target, originalSha))
@@ -2358,7 +2380,8 @@ export async function startMergeOrchestrator(
       if (plain?.rewound) return baseOfOwnRewrite();
       if (!plain?.base || !plain.landed) return { unproven: true };
       // A reset can leave removed published work staged, and the next commit then has it again.
-      const { originalSha, leaderSha: savedLeaderSha, leaderLog } = evidence;
+      const { originalSha } = evidence;
+      const { leaderSha: savedLeaderSha, leaderLog } = leaderThen;
       if (savedLeaderSha && !options?.skipPublicationCheck && !isAncestor(originalSha, leaderSha)
         && hasWorkAgain(originalSha, plain.base, workerSha)
         && (publicationHidden
@@ -2374,7 +2397,8 @@ export async function startMergeOrchestrator(
     if (landed) {
       // The rebase can have copied work that was published and then removed from the leader. Only commits made on the
       // landed target after the rebase can be new, and only if they do not have that work again.
-      const { originalSha, leaderSha: savedLeaderSha, leaderLog } = evidence;
+      const { originalSha } = evidence;
+      const { leaderSha: savedLeaderSha, leaderLog } = leaderThen;
       if (savedLeaderSha && !options?.skipPublicationCheck && !isAncestor(originalSha, leaderSha)) {
         const at = entries.map((entry) => entry.newSha).lastIndexOf(landed);
         const onlyNew = at >= 0 && entries.slice(at + 1).every(isPlainCommitEntry)
@@ -2850,7 +2874,7 @@ export async function startMergeOrchestrator(
         other.retiredBase = baseBeforeRebase
           ? {
             baseSha: baseBeforeRebase, originalSha: tips.workerSha, ontoSha: tips.leaderSha, kind: 'rebase',
-            target: tips.leaderSha,
+            target: tips.leaderSha, ...seenLeaderOf(tips.leaderSha, undefined),
           }
           : retiredBeforeRebase;
         if (config.instanceId) {
@@ -2912,6 +2936,7 @@ export async function startMergeOrchestrator(
                     baseSha: pendingBase, originalSha: tips.workerSha, ontoSha: candidateOnto, kind: 'rebase',
                     observed: true, target: candidateOnto,
                     ...(fence ? { mergeRetired: fence } : {}),
+                    ...(saved?.seenLeader ? { seenLeader: saved.seenLeader } : {}),
                   };
                   other.retiredBase = next;
                   other.rebase.evidence = next;
@@ -3455,6 +3480,7 @@ export async function startMergeOrchestrator(
           ...(recorded?.target ? { target: recorded.target } : {}),
           ...(rebase.onto ? { observedOnto: rebase.onto } : {}),
           ...(recorded?.mergeRetired ? { mergeRetired: recorded.mergeRetired } : {}),
+          ...(recorded?.seenLeader ? { seenLeader: recorded.seenLeader } : {}),
         },
         workerSha,
         leaderSha,
@@ -3472,11 +3498,13 @@ export async function startMergeOrchestrator(
       const saved = entry.retiredBase;
       const baseSha = rebase.baseSha ?? saved?.baseSha;
       const fence = saved?.mergeRetired ?? rebase.evidence?.mergeRetired;
+      const seenLeader = saved?.seenLeader ?? rebase.evidence?.seenLeader;
       const kept: RetiredBaseEvidence | undefined = baseSha && rebase.onto
         ? {
           baseSha, originalSha: rebase.originalSha, ontoSha: rebase.onto, kind: 'rebase', observed: true,
           target: rebase.onto,
           ...(fence ? { mergeRetired: fence } : {}),
+          ...(seenLeader ? { seenLeader } : {}),
         }
         : saved ?? rebase.evidence;
       if (kept && (!saved || saved.originalSha === rebase.originalSha)) {
