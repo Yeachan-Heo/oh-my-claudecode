@@ -265,6 +265,25 @@ const file: GroupFile = {
       docs: 'docs/REFERENCE.md',
     },
     {
+      id: 'mcp-list-record',
+      group: 'browser',
+      title: 'Record MCP servers at session start',
+      summary: 'Save the MCP servers each session starts with, so omc mcp stale finds sessions whose list has changed.',
+      // scripts/session-start.mjs records the list only when OMC_MCP_LIST_RECORD === '1'; src/cli/commands/mcp-stale.ts reads it.
+      switch: { kind: 'env', env: 'OMC_MCP_LIST_RECORD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes one file per session under the OMC state folder with the names and fingerprints of its MCP servers, never their values.',
+        },
+      ],
+      surface: 'both',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'mcp-health',
       group: 'browser',
       title: 'Check MCP servers at session start',
@@ -845,6 +864,23 @@ const file: GroupFile = {
           kind: 'sends-data',
           when: 'on',
           text: 'The reply text is turned into speech and sent to the Telegram chat.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_BROWSER_SNAPSHOT_DELTA',
+      feature: 'browser',
+      title: 'Page snapshots show only what changed',
+      summary: 'After the first read of a page, a snapshot lists only what changed. Native Chrome profile only.',
+      // scripts/browser-mcp.mjs snapshotMemoryFor reads OMC_BROWSER_SNAPSHOT_DELTA === '1' and gives the relay its memory.
+      switch: { kind: 'env', env: 'OMC_BROWSER_SNAPSHOT_DELTA', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Claude sees only the changed lines of a repeated page snapshot.',
         },
       ],
     },

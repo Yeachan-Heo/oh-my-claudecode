@@ -117,9 +117,10 @@ const file: GroupFile = {
       id: 'wishlist',
       group: 'planning',
       title: 'Keep questions and ideas for you',
-      summary: 'Let Claude leave questions and ideas in a project list that you read later, and keep working.',
+      summary: 'Let Claude leave questions and ideas for you, keep working, and list the open questions when a session starts.',
       switch: { kind: 'env', env: 'OMC_WISHLIST', on: '1', off: '0' },
       whenUnset: { state: 'off' },
+      whatsNew: { since: '5.31.0', decision: 'required' },
       effects: [
         {
           kind: 'writes-files',

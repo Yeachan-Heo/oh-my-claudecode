@@ -248,6 +248,83 @@ describe('team wait: dead workers', () => {
   });
 });
 
+describe('team wait: tasks blocked after failures', () => {
+  // A failed task that reached the default limit of 3 and is not handed out again.
+  function blockedTask(id: string, owner = 'worker-1'): TeamTask {
+    const failures = [1, 2, 3].map((n) => ({ at: iso(T0), worker: owner, reason: `attempt ${n} failed`, source: 'worker' as const }));
+    return { ...task(id, 'failed', owner), failure_record: { count: 3, total: 3, failures, retries: [] } };
+  }
+
+  it('ends all_tasks_finished with the override next when the blocked task is the last one terminal', async () => {
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([worker('worker-1')], [task('1', 'completed', 'worker-1'), blockedTask('2')]),
+      workers: ['worker-1'],
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'all_tasks_finished' });
+    if (!result.ok) throw new Error(result.error.message);
+    expect(result.next).toContain('Task 2 reached the failure limit');
+    expect(result.next).toContain('--override');
+    expect(result.next).toContain('Shut down only after that decision');
+    expect(result.next).not.toContain('team shutdown');
+  });
+
+  it('uses the plural in all_tasks_finished when several blocked tasks are the last ones terminal', async () => {
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([worker('worker-1')], [task('1', 'completed', 'worker-1'), blockedTask('2'), blockedTask('3')]),
+      workers: ['worker-1'],
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'all_tasks_finished' });
+    if (!result.ok) throw new Error(result.error.message);
+    expect(result.next).toContain('Tasks 2, 3 reached the failure limit');
+    expect(result.next).toContain('retry them with --override or drop them');
+    expect(result.next).not.toContain('team shutdown');
+  });
+
+  it('ends task_blocked_after_failures while another task is still in progress', async () => {
+    const items = [blockedTask('1'), task('2', 'in_progress', 'worker-2')];
+    const result = await runWait(cwd, { snapshot: () => snapshotOf([worker('worker-1'), worker('worker-2')], items) });
+
+    expect(result).toMatchObject({ ok: true, reason: 'task_blocked_after_failures', waited_ms: 0 });
+    if (!result.ok) throw new Error(result.error.message);
+    expect(result.next).toContain('Decide on task 1: ');
+    expect(result.next).toContain('--override or drop it');
+  });
+
+  it('uses the plural in task_blocked_after_failures when several tasks are blocked', async () => {
+    const items = [blockedTask('1'), blockedTask('2'), task('3', 'in_progress', 'worker-2')];
+    const result = await runWait(cwd, { snapshot: () => snapshotOf([worker('worker-1'), worker('worker-2')], items) });
+
+    expect(result).toMatchObject({ ok: true, reason: 'task_blocked_after_failures' });
+    if (!result.ok) throw new Error(result.error.message);
+    expect(result.next).toContain('Decide on tasks 1, 2: ');
+    expect(result.next).toContain('retry them with --override or drop them');
+  });
+
+  it('does not end again with task_blocked_after_failures for the same blocked task', async () => {
+    const items = [blockedTask('1'), task('2', 'in_progress', 'worker-2')];
+    const busy = snapshotOf([worker('worker-1'), worker('worker-2')], items);
+
+    const first = await runWait(cwd, { snapshot: () => busy, timeoutMinutes: 1 });
+    expect(first).toMatchObject({ ok: true, reason: 'task_blocked_after_failures' });
+
+    const second = await runWait(cwd, { snapshot: () => busy, timeoutMinutes: 1 });
+    expect(second).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('does not block a wait when the failure limit is 0', async () => {
+    const items = [blockedTask('1'), task('2', 'in_progress', 'worker-2')];
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([worker('worker-1'), worker('worker-2')], items),
+      config: () => config(['worker-1', 'worker-2'], { task_failure_limit: 0 }),
+      timeoutMinutes: 1,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+});
+
 describe('team wait: provider errors', () => {
   const providerError = (error: string): NonNullable<SnapshotWorker['providerFailure']> => ({
     error,

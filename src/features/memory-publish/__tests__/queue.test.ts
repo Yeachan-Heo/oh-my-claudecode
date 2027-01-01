@@ -507,7 +507,7 @@ describe('drainPublishQueue', () => {
     const sink = fakeSink('obsidian', [{ kind: 'retry', reason: 'busy' }]);
     const report = await drainPublishQueue(project, [sink], { sleep: async () => { env.OMC_MEMORY_PUBLISH_EXCLUDE = project; }, log: () => {}, env });
     expect(sink.calls).toEqual(['a.md']);
-    expect(report).toEqual({ published: 0, skipped: 0, stopped: {} });
+    expect(report).toEqual({ published: 0, skipped: 0, stopped: {}, held: [] });
     expect(listPublishQueue(project)).toHaveLength(1);
   });
 

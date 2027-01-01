@@ -7,7 +7,7 @@ const REPO_ROOT = join(__dirname, '..', '..');
 const CHILD_PROCESS_METHODS = new Set(['exec', 'execSync', 'execFile', 'execFileSync', 'spawn', 'spawnSync']);
 const INSTALLED_HOOK_TEMPLATE_ROOT = 'templates/hooks';
 // Hook library modules that no hooks.json entry or installed template names, so the scripts/ pattern cannot reach them.
-const HOOK_LIBRARY_SOURCES = ['scripts/lib/patch-targets.mjs'];
+const HOOK_LIBRARY_SOURCES = ['scripts/lib/github-account.mjs', 'scripts/lib/patch-targets.mjs'];
 
 interface ProductionSource {
   path: string;

@@ -14,6 +14,22 @@ vi.mock('../tmux-session.js', async importOriginal => ({
   ...await importOriginal<typeof import('../tmux-session.js')>(),
   getOwnedWorkerLiveness: vi.fn(async () => 'dead' as const),
 }));
+
+const sendProbe = vi.hoisted(() => ({
+  beforeSend: undefined as undefined | (() => Promise<void>),
+}));
+
+vi.mock('../api-interop.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../api-interop.js')>();
+  return {
+    ...actual,
+    executeTeamApiOperation: async (...args: Parameters<typeof actual.executeTeamApiOperation>) => {
+      if (args[0] === 'send-message') await sendProbe.beforeSend?.();
+      return actual.executeTeamApiOperation(...args);
+    },
+  };
+});
+
 import { processCliWorkerVerdicts } from '../runtime-v2.js';
 
 /**
@@ -22,7 +38,10 @@ import { processCliWorkerVerdicts } from '../runtime-v2.js';
  * handler to confirm the task transitions correctly + verdict metadata persists.
  */
 describe('critic CLI worker integration (AC-7)', () => {
-  async function runCriticVerdict(verdict: 'approve' | 'reject') {
+  async function runCriticVerdict(
+    verdict: 'approve' | 'reject',
+    scenario: { priorFailures?: number; otherTaskInProgress?: boolean } = {},
+  ) {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-critic-integration-'));
     vi.stubEnv('HOME', cwd);
     vi.stubEnv('USERPROFILE', cwd);
@@ -58,7 +77,7 @@ describe('critic CLI worker integration (AC-7)', () => {
                 index: 1,
                 role: 'critic',
                 worker_cli: 'codex',
-                assigned_tasks: ['1'],
+                assigned_tasks: scenario.otherTaskInProgress ? ['1', '2'] : ['1'],
                 pane_id: '%dead',
                 working_dir: cwd,
                 output_file: outputFile,
@@ -81,6 +100,13 @@ describe('critic CLI worker integration (AC-7)', () => {
         'utf-8',
       );
 
+      const earlierFailure = {
+        at: '2026-12-30T10:00:00.000Z',
+        worker: 'worker-critic',
+        reason: 'cli_worker_verdict:reject:earlier review',
+        source: 'verdict',
+      };
+      const priorFailures = scenario.priorFailures ?? 0;
       const taskPath = join(teamRoot, 'tasks', 'task-1.json');
       writeFileSync(
         taskPath,
@@ -93,12 +119,40 @@ describe('critic CLI worker integration (AC-7)', () => {
             owner: 'worker-critic',
             role: 'critic',
             created_at: new Date().toISOString(),
+            ...(priorFailures > 0
+              ? {
+                  failure_record: {
+                    count: priorFailures,
+                    total: priorFailures,
+                    failures: Array.from({ length: priorFailures }, () => earlierFailure),
+                  },
+                }
+              : {}),
           },
           null,
           2,
         ),
         'utf-8',
       );
+      const otherTaskPath = join(teamRoot, 'tasks', 'task-2.json');
+      if (scenario.otherTaskInProgress) {
+        writeFileSync(
+          otherTaskPath,
+          JSON.stringify(
+            {
+              id: '2',
+              subject: 'second integration task',
+              description: 'still in progress',
+              status: 'in_progress',
+              owner: 'worker-critic',
+              created_at: new Date().toISOString(),
+            },
+            null,
+            2,
+          ),
+          'utf-8',
+        );
+      }
 
       // Simulate critic worker writing verdict before exit
       writeFileSync(
@@ -116,12 +170,30 @@ describe('critic CLI worker integration (AC-7)', () => {
         await activateTeamInstanceUnderLock(instance);
       });
 
+      // A send to the leader must find the team lock free: the notice goes out after the verdict pass released it.
+      const sendLockFree: boolean[] = [];
+      sendProbe.beforeSend = () => withTeamInstanceLifecycleLock(cwd, teamName, () => undefined, 0)
+        .then(() => { sendLockFree.push(true); }, () => { sendLockFree.push(false); });
+
       const { readTeamConfig } = await import('../monitor.js');
       expect((await readTeamConfig(teamName, cwd))?.workers[0]?.output_file).toBe(outputFile);
       const results = await processCliWorkerVerdicts(teamName, cwd, instance.instance_id);
       const finalTask = JSON.parse(readFileSync(taskPath, 'utf-8'));
-      return { results, finalTask, processed: existsSync(outputFile + '.processed') };
+      const otherTask = scenario.otherTaskInProgress ? JSON.parse(readFileSync(otherTaskPath, 'utf-8')) : null;
+      const leaderMailboxPath = absPath(cwd, TeamPaths.mailbox(teamName, 'leader-fixed'));
+      const leaderMessages = existsSync(leaderMailboxPath)
+        ? (JSON.parse(readFileSync(leaderMailboxPath, 'utf-8')) as { messages: Array<{ body: string }> }).messages
+        : [];
+      return {
+        results,
+        finalTask,
+        otherTask,
+        leaderMessages,
+        sendLockFree,
+        processed: existsSync(outputFile + '.processed'),
+      };
     } finally {
+      sendProbe.beforeSend = undefined;
       vi.unstubAllEnvs();
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -147,5 +219,21 @@ describe('critic CLI worker integration (AC-7)', () => {
     expect(finalTask.status).toBe('failed');
     expect(finalTask.failure_record.count).toBe(1);
     expect(finalTask.failure_record.failures[0].source).toBe('verdict');
+  });
+
+  it('a third rejecting verdict while another task is in progress sends the leader one message after the team lock is released', async () => {
+    const { results, finalTask, otherTask, leaderMessages, sendLockFree } = await runCriticVerdict('reject', {
+      priorFailures: 2,
+      otherTaskInProgress: true,
+    });
+    expect(results).toHaveLength(1);
+    expect(results[0].status).toBe('failed');
+
+    expect(finalTask.status).toBe('failed');
+    expect(finalTask.failure_record.count).toBe(3);
+    expect(otherTask.status).toBe('in_progress');
+    expect(sendLockFree).toEqual([true]);
+    expect(leaderMessages).toHaveLength(1);
+    expect(leaderMessages[0].body).toContain('Task 1 failed 3 times');
   });
 });

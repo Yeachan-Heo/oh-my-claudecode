@@ -20,4 +20,12 @@ export const WHATS_NEW_MANIFEST = Object.freeze([
     decision: 'required',
     requires: 'telegram-token',
   }),
+  Object.freeze({
+    id: 'OMC_WISHLIST',
+    env: 'OMC_WISHLIST',
+    value: '1',
+    since: '5.31.0',
+    summary: 'Let Claude leave questions and ideas for you, keep working, and list the open questions when a session starts.',
+    decision: 'required',
+  }),
 ]);

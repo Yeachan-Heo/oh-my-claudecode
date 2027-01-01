@@ -1677,6 +1677,21 @@ async function main() {
       return;
     }
 
+    // A team worker that ends its turn with a claimed task still in progress and no report to the leader is sent back once
+    // (lib/team-worker-reports.mjs). It runs only when OMC_TEAM_WORKER is set and OMC_TEAM_WORKER_REPORTS is exactly 1; the
+    // library is imported only then. Fail-open: a failed import or read releases the Stop.
+    if (process.env.OMC_TEAM_WORKER && process.env.OMC_TEAM_WORKER_REPORTS === "1") {
+      let report = null;
+      try {
+        const { workerStopReport } = await import(pathToFileURL(join(__dirname, 'lib', 'team-worker-reports.mjs')).href);
+        report = workerStopReport(data, process.env);
+      } catch { /* never breaks the Stop */ }
+      if (report) {
+        console.log(JSON.stringify({ decision: "block", reason: report }));
+        return;
+      }
+    }
+
     // Read all mode states (session-scoped when sessionId provided)
     const ralph = readStateFileWithSession(
       stateDir,

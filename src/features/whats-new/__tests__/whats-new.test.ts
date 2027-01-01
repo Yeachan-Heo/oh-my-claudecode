@@ -134,8 +134,9 @@ describe('whats-new consent', () => {
     rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
   });
 
-  // The session notice reads the shipped manifest, whose only switch is OMC_REPLY_ENABLED. That switch is offered only
-  // with the telegram token, so these tests write one and leave that switch as the only undecided one.
+  // The session notice reads the shipped manifest, whose switches are OMC_REPLY_ENABLED and OMC_WISHLIST. OMC_REPLY_ENABLED
+  // is offered only with the telegram token, so these tests write one, answer every other switch off, and leave that switch
+  // as the only undecided one.
   function leaveOnlyReplyEnabledUndecided(): void {
     writeFileSync(
       join(config, '.omc-config.json'),
@@ -745,7 +746,7 @@ describe('whats-new consent', () => {
       expect(additionalContextOf(off.stdout)).not.toContain('wait for a decision');
       writeLedger(join(home, 'omc', 'state', 'features-ledger.json'), {
         seenVersion: CURRENT,
-        answered: { OMC_REPLY_ENABLED: 'off' },
+        answered: { OMC_REPLY_ENABLED: 'off', OMC_WISHLIST: 'off' },
       });
       const answered = run({});
       expect(additionalContextOf(answered.stdout)).not.toContain('wait for a decision');
@@ -761,7 +762,7 @@ describe('whats-new consent', () => {
           },
         }),
       );
-      writeLedger(join(home, 'omc', 'state', 'features-ledger.json'), { seenVersion: CURRENT, answered: {} });
+      writeLedger(join(home, 'omc', 'state', 'features-ledger.json'), { seenVersion: CURRENT, answered: { OMC_WISHLIST: 'off' } });
       const profiled = run({ OMC_NOTIFY_PROFILE: 'work' });
       expect(additionalContextOf(profiled.stdout)).toContain('1 new switch waits for a decision');
       writeFileSync(
@@ -795,11 +796,14 @@ describe('whats-new consent', () => {
         USERPROFILE: root,
         CLAUDE_CONFIG_DIR: join(root, '.claude'),
         OMC_HOME: join(root, 'omc'),
-        // The only manifest entry left, OMC_REPLY_ENABLED, is offered only once a Telegram token is present.
+        // OMC_WISHLIST is answered off in the ledger written below, so the one switch left, OMC_REPLY_ENABLED, is offered
+        // only once a Telegram token is present.
         OMC_TELEGRAM_BOT_TOKEN: '123:abc',
         OMC_TELEGRAM_CHAT_ID: '42',
       };
       delete env.NODE_PATH;
+      mkdirSync(join(root, 'omc', 'state'), { recursive: true });
+      writeLedger(join(root, 'omc', 'state', 'features-ledger.json'), { seenVersion: '0.0.0', answered: { OMC_WISHLIST: 'off' } });
       const result = spawnSync(
         process.execPath,
         [

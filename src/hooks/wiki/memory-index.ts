@@ -4,7 +4,8 @@
  * OMC_EMBED_URL set, it also keeps one vector per text. An off-record session (docs/JEV.md) uses keyword search only:
  * it sends no text to the embedding provider.
  *
- * The index is read only when OMC_MEMORY_INDEX=1. It is rebuilt when the source
+ * The index is read only when the index switch is on (memorySwitch('index'): OMC_MEMORY_INDEX=1, or OMC_MEMORY=1 with it unset).
+ * It is rebuilt when the source
  * files change (name, size and mtime of each file), into a temporary file that
  * then replaces the old one. Vectors are filled on every open, so a missing vector
  * is retried, not only at a rebuild. Nothing runs in the background, and reads
@@ -15,6 +16,8 @@ import { createHash, randomBytes } from 'crypto';
 import { existsSync, readFileSync, readdirSync, renameSync, rmdirSync, rmSync, statSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { legacyProjectMemoryPath, resolveMemoryLocation } from '../../lib/memory-location.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { getLegacyOmcDir } from '../../utils/paths.js';
 import { FtsUnavailableError, openFtsDatabase, type FtsDatabase } from '../../lib/fts-store.js';
 import {
@@ -23,18 +26,19 @@ import {
   readEmbedConfig,
   type EmbedConfig,
 } from '../../lib/embed-client.js';
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
-import { getNotepadPath, readNotepad } from '../notepad/index.js';
+import { getNotepadPath } from '../notepad/index.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
-import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
+import { getMemoryPath, loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { historyEnabled } from './history.js';
 import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import type { WikiPage } from './types.js';
 
-/** Bump when the table layout changes; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 7;
+/** Bump when the table layout or the search tokens change; a stored index with another version is rebuilt. */
+export const MEMORY_INDEX_SCHEMA_VERSION = 9;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -149,6 +153,22 @@ export interface MemoryWikiOptions {
   scopes?: MemoryScope[];
   /** Cancels index builds, vector filling and query embedding when the caller gives up. */
   signal?: AbortSignal;
+  /**
+   * No request to the vector service: no query embedding, and no vector filling when the index is built. The search makes no
+   * network request at all.
+   */
+  localOnly?: boolean;
+  /**
+   * Builds, refreshes and writes nothing. The index on disk is searched as it is; with no index the result is empty.
+   */
+  readOnly?: boolean;
+  /**
+   * The egress of the search (memoryEgress in lib/external-policy). Without it no vector is requested. Under a forbidden egress
+   * no remote embedding endpoint is called; a literal loopback endpoint still is.
+   */
+  egress?: MemoryEgress;
+  /** The clock of the search, in epoch milliseconds: freshness and directive expiry are read at this time. Default: now. */
+  now?: number;
   limit: number;
   /**
    * Masks the page text before the preview window and the citation are cut out of it, so a secret that the cut would
@@ -176,8 +196,8 @@ export interface MemoryVectorState {
   configuredModel: string | null;
 }
 
-export function memoryVectorState(root: string): MemoryVectorState {
-  const config = configuredEmbedding(root);
+export function memoryVectorState(root: string, egress?: MemoryEgress): MemoryVectorState {
+  const config = configuredEmbedding(egress);
   const dbPath = memoryIndexPath(root);
   if (!config) return { state: 'off', model: null, configuredModel: null };
   if (!existsSync(dbPath)) return { state: 'empty', model: null, configuredModel: config.model };
@@ -216,7 +236,7 @@ export function memoryVectorState(root: string): MemoryVectorState {
  * the directory is removed too when the probe created it and nothing else is in it.
  */
 export function memoryIndexProbe(root: string): { ok: true } | { ok: false; reason: string } {
-  const indexDir = join(getOmcRoot(root), 'state', 'index');
+  const indexDir = join(memoryOmcRoot(root), 'state', 'index');
   const probePath = join(indexDir, '.probe.db');
   const created = !existsSync(indexDir);
   try {
@@ -247,9 +267,9 @@ function warnOnce(key: string, message: string): void {
   console.warn(message);
 }
 
-/** True when the switch OMC_MEMORY_INDEX=1 is set. */
+/** True when the index switch is on: OMC_MEMORY_INDEX=1, or OMC_MEMORY=1 while OMC_MEMORY_INDEX is unset. */
 export function memoryIndexEnabled(): boolean {
-  return process.env.OMC_MEMORY_INDEX === '1';
+  return memorySwitch('index', process.env);
 }
 
 /**
@@ -272,23 +292,43 @@ export function globalWikiDir(): string {
   return join(home, 'global-memory', 'wiki');
 }
 
+/**
+ * The .omc directory that holds the memory of root: the memory location under OMC_MEMORY=1, as the wiki uses (wikiOmcRoot in
+ * storage.ts), and getOmcRoot otherwise. A directory with no memory location throws under OMC_MEMORY=1.
+ */
+function memoryOmcRoot(root: string): string {
+  if (!memorySwitch('memory', process.env)) return getOmcRoot(root);
+  const location = resolveMemoryLocation(root, process.env);
+  if (!location.ok) throw new Error(`Memory location refused: ${location.reason}`);
+  return location.omcRoot;
+}
+
 /** Path of the derived database for a project root. */
 export function memoryIndexPath(root: string): string {
-  return join(getOmcRoot(root), 'state', 'index', 'memory.db');
+  return join(memoryOmcRoot(root), 'state', 'index', 'memory.db');
 }
 
 /**
- * Fold text for indexing and matching: lowercase, diacritics removed, `ł` mapped to `l`.
- * Combining marks are dropped.
+ * A Latin, Greek, Cyrillic, Arabic or Hebrew letter with the combining marks after it: foldText removes the marks, the
+ * diacritics (Arabic hamza and madda included).
+ */
+const DIACRITICS = /([\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Hebrew}])\p{M}+/gu;
+
+/**
+ * Fold text for indexing and matching: lowercase, `ł` mapped to `l`, and the diacritics of Latin, Greek, Cyrillic, Arabic
+ * and Hebrew letters removed (NFD first). Marks of other scripts (Devanagari vowel signs, Thai tone marks, Tamil vowel signs)
+ * are part of their word and stay.
  */
 export function foldText(text: string): string {
-  return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/ł/g, 'l');
+  return text.toLowerCase().normalize('NFD').replace(DIACRITICS, '$1').replace(/ł/g, 'l');
 }
 
 /** A CJK ideograph, kana or Hangul syllable: the ranges query.ts tokenize splits into bigrams. */
 const CJK_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/u;
-/** A run of CJK characters, or a run of letters and digits that holds no CJK character. */
-const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{N}])+/gu;
+/** A run of CJK characters, or a run of letters, marks and digits that holds no CJK character. */
+const TOKEN_RUN = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]+|(?:(?![\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF])[\p{L}\p{M}\p{N}])+/gu;
+/** A word of a run with no CJK character: a letter or digit, then letters, marks and digits. */
+const WORD_TOKEN = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
 
 /**
  * Search tokens of raw text with the UTF-16 index where each starts. A letter and digit run is folded. A CJK run
@@ -306,7 +346,7 @@ function tokenSpans(text: string): Array<{ token: string; start: number }> {
         if (i + 1 < run.length) spans.push({ token: run.slice(i, i + 2), start: start + i });
       }
     } else {
-      for (const token of foldText(run).match(/[\p{L}\p{N}]+/gu) ?? []) spans.push({ token, start });
+      for (const token of foldText(run).match(WORD_TOKEN) ?? []) spans.push({ token, start });
     }
   }
   return spans;
@@ -361,9 +401,14 @@ function wikiDoc(dir: string, page: WikiPage, scope: MemoryScope): MemoryDoc {
 }
 
 function notepadDoc(root: string): MemoryDoc[] {
-  const text = readNotepad(root);
-  if (text === null) return [];
   const path = getNotepadPath(root);
+  if (!existsSync(path)) return [];
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf-8');
+  } catch {
+    return [];
+  }
   return [{
     key: 'notepad:main',
     id: 'notepad:main',
@@ -417,6 +462,7 @@ export function publicMemoryItemId(seenIds: Set<string>, kind: 'note' | 'directi
 
 /** Notes and directives of the project memory file. */
 async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
+  if (!projectMemoryIsOwn(root)) return [];
   const memory = await loadProjectMemory(root);
   if (!memory) return [];
   const path = readableMemoryPath(root);
@@ -525,12 +571,23 @@ function pageFilesIn(dir: string): string[] {
   return existsSync(dir) ? regularPageNames(dir).map(name => join(dir, name)) : [];
 }
 
+/**
+ * Whether the project memory file that loadProjectMemory reads is this project's own. Under OMC_MEMORY=1 it is the project's
+ * file or the file a folder outside git kept before OMC_MEMORY (legacyProjectMemoryPath). It is not when readableMemoryPath
+ * falls back to the shared ~/.omc/project-memory.json: that file is another project's memory.
+ */
+function projectMemoryIsOwn(root: string): boolean {
+  if (!memorySwitch('memory', process.env)) return true;
+  const readable = readableMemoryPath(root);
+  return readable === getMemoryPath(root) || readable === legacyProjectMemoryPath(root);
+}
+
 /** Files whose change makes the index stale: both wiki directories, the project memory and the notepad. */
 function sourceFiles(root: string): string[] {
   return [
     ...pageFilesIn(getWikiDir(root)),
     ...pageFilesIn(globalWikiDir()),
-    readableMemoryPath(root),
+    ...(projectMemoryIsOwn(root) ? [readableMemoryPath(root)] : []),
     getNotepadPath(root),
   ].filter(file => existsSync(file));
 }
@@ -713,14 +770,14 @@ function decodeVector(blob: Buffer): Float32Array {
 }
 
 /**
- * The embedding configuration, or null when vectors are off: in an off-record session, and for a bad configuration (one warning).
- * Every embedding request goes through here, so the off-record gate covers the index build and both query paths.
- * `root` is the project whose security configuration applies.
+ * The embedding configuration, or null when vectors are off: without an egress (no vector is requested), in an off-record
+ * session, and for a bad configuration (one warning). Every embedding request goes through here, so the off-record gate covers
+ * the index build and both query paths.
  */
-function configuredEmbedding(root: string): EmbedConfig | null {
-  if (isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) return null;
+function configuredEmbedding(egress: MemoryEgress | undefined): EmbedConfig | null {
+  if (!egress || isOffRecordEgress({ sessionId: process.env.CLAUDE_CODE_SESSION_ID })) return null;
   try {
-    return readEmbedConfig(process.env, root);
+    return readEmbedConfig(process.env, egress);
   } catch (error) {
     warnOnce('embed-config', `[omc] vector search is off: ${error instanceof Error ? error.message : String(error)}`);
     return null;
@@ -735,8 +792,8 @@ function configuredEmbedding(root: string): EmbedConfig | null {
  * differs from the stored one (latched in the meta table by the first request that shows it). This rule follows
  * openclaw docs/concepts/memory-builtin.md (MIT).
  */
-async function fillVectors(db: FtsDatabase['db'], root: string, signal?: AbortSignal): Promise<void> {
-  const config = configuredEmbedding(root);
+async function fillVectors(db: FtsDatabase['db'], egress: MemoryEgress | undefined, signal?: AbortSignal): Promise<void> {
+  const config = configuredEmbedding(egress);
   if (!config || signal?.aborted) return;
   const storedModel = metaValue(db, 'embed_model');
   if (storedModel !== null && storedModel !== config.model) return;
@@ -887,7 +944,14 @@ function removeStaleTempFiles(dbPath: string): void {
  * vectors. When the old file cannot be replaced (another process has it open, as on Windows), the old
  * index stays in use, with one warning.
  */
-async function buildIndex(root: string, fingerprint: string, force: boolean, signal?: AbortSignal): Promise<void> {
+async function buildIndex(
+  root: string,
+  fingerprint: string,
+  force: boolean,
+  localOnly: boolean,
+  egress: MemoryEgress | undefined,
+  signal?: AbortSignal,
+): Promise<void> {
   const dbPath = memoryIndexPath(root);
   const docs = await collectMemoryDocs(root);
   removeStaleTempFiles(dbPath);
@@ -913,7 +977,7 @@ async function buildIndex(root: string, fingerprint: string, force: boolean, sig
       for (const statement of SCHEMA_STATEMENTS) db.exec(statement);
       insertDocs(db, docs);
       db.exec('DELETE FROM vectors WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents); DELETE FROM rejected WHERE text_sha256 NOT IN (SELECT text_sha256 FROM documents);');
-      await fillVectors(db, root, signal);
+      if (!localOnly) await fillVectors(db, egress, signal);
       setMeta(db, 'fingerprint', fingerprint);
       db.pragma(`user_version = ${MEMORY_INDEX_SCHEMA_VERSION}`);
     } finally {
@@ -935,25 +999,52 @@ async function buildIndex(root: string, fingerprint: string, force: boolean, sig
 /**
  * Open the index for a root, rebuilding it first when the sources changed or
  * `force` is set, and fill any vectors still missing. Throws FtsUnavailableError
- * when better-sqlite3 or FTS5 is missing.
+ * when better-sqlite3 or FTS5 is missing. With `localOnly` no vector is requested, neither filled nor, in a build, stored. Without
+ * `egress` no vector is requested either; with it, the egress decides whether the remote endpoint may be called (see readEmbedConfig).
  */
-export async function openMemoryIndex(root: string, options: { force?: boolean; signal?: AbortSignal } = {}): Promise<FtsDatabase> {
+export async function openMemoryIndex(
+  root: string,
+  options: { force?: boolean; signal?: AbortSignal; localOnly?: boolean; egress?: MemoryEgress } = {},
+): Promise<FtsDatabase> {
   const dbPath = memoryIndexPath(root);
   const fingerprint = fingerprintOf(root);
+  const egress = options.egress;
   if (!options.force) {
     const state = readState(dbPath);
     if (state && state.version === MEMORY_INDEX_SCHEMA_VERSION && state.fingerprint === fingerprint) {
       const store = openIndexDatabase(dbPath);
-      try {
-        await fillVectors(store.db, root, options.signal);
-      } catch (error) {
-        store.close();
-        throw error;
+      if (!options.localOnly) {
+        try {
+          await fillVectors(store.db, egress, options.signal);
+        } catch (error) {
+          store.close();
+          throw error;
+        }
       }
       return store;
     }
   }
-  await buildIndex(root, fingerprint, options.force === true, options.signal);
+  await buildIndex(root, fingerprint, options.force === true, options.localOnly === true, egress, options.signal);
+  return openIndexDatabase(dbPath);
+}
+
+/**
+ * Build or refresh the index of a project root and fill its missing vectors. The refresh child of scripts/lib/memory-refresh.mjs
+ * calls it through the bridge; a failure throws, and the bridge keeps the index in place. `egress` is the egress of the refresh:
+ * no vector request is made without one, and none to a remote endpoint under a forbidden one.
+ */
+export async function refreshIndex(root: string, egress?: MemoryEgress): Promise<void> {
+  (await openMemoryIndex(root, { egress })).close();
+}
+
+/**
+ * The index of a root as it is on disk: no build, no refresh and no write, whatever its sources. Null when there is no index of
+ * this schema version. Its fingerprint is not compared, so an index older than its sources is searched as it is.
+ */
+function existingIndex(root: string): FtsDatabase | null {
+  const dbPath = memoryIndexPath(root);
+  const state = readState(dbPath);
+  if (!state || state.version !== MEMORY_INDEX_SCHEMA_VERSION) return null;
   return openIndexDatabase(dbPath);
 }
 
@@ -1133,9 +1224,16 @@ interface QueryVector {
 /**
  * Embed the query for vector search. Paused when the stored model or dimension
  * differs from the configured one; a failed request gives no vector, with one warning.
+ * With `readOnly` the index is not written: a size that differs from the stored one is reported as paused but not latched.
  */
-async function embedQuery(db: FtsDatabase['db'], root: string, queryText: string, signal?: AbortSignal): Promise<QueryVector> {
-  const config = configuredEmbedding(root);
+async function embedQuery(
+  db: FtsDatabase['db'],
+  egress: MemoryEgress | undefined,
+  queryText: string,
+  signal?: AbortSignal,
+  readOnly = false,
+): Promise<QueryVector> {
+  const config = configuredEmbedding(egress);
   if (!config) return { vector: null, paused: false, model: null };
   if (signal?.aborted) return { vector: null, paused: false, model: config.model };
   const storedModel = metaValue(db, 'embed_model');
@@ -1154,7 +1252,7 @@ async function embedQuery(db: FtsDatabase['db'], root: string, queryText: string
   }
   const storedDim = metaValue(db, 'embed_dim');
   if (storedDim !== null && Number(storedDim) !== vector.length) {
-    setMeta(db, DIM_PAUSED_KEY, String(vector.length));
+    if (!readOnly) setMeta(db, DIM_PAUSED_KEY, String(vector.length));
     return { vector: null, paused: true, model: config.model };
   }
   return { vector: Float32Array.from(vector), paused: false, model: config.model };
@@ -1213,6 +1311,11 @@ function vectorsFor(
   return result;
 }
 
+/** The result of a search over nothing: no index, or no memory location to index. */
+function emptySearch(): MemoryWikiSearch {
+  return { matches: [], vectorPaused: false, searched: 0 };
+}
+
 /**
  * Search wiki pages through the index. Returns null when the index cannot be
  * used (no SQLite engine with FTS5); the caller then keeps the
@@ -1225,24 +1328,32 @@ export async function searchMemoryWiki(
   options: MemoryWikiOptions,
 ): Promise<MemoryWikiSearch | null> {
   if (options.signal?.aborted) return null;
-  let store: FtsDatabase;
+  // Under OMC_MEMORY=1 a directory with no memory location (a home directory, a filesystem root) has no memory to search.
+  if (memorySwitch('memory', process.env) && !resolveMemoryLocation(root, process.env).ok) return emptySearch();
+  let opened: FtsDatabase | null;
   try {
-    store = await openMemoryIndex(root, { signal: options.signal });
+    opened = options.readOnly
+      ? existingIndex(root)
+      : await openMemoryIndex(root, { signal: options.signal, localOnly: options.localOnly, egress: options.egress });
   } catch (error) {
     // Any failure to open or build the index falls back to keyword search; the reason is logged once.
     const missing = error instanceof FtsUnavailableError;
     warnOnce(missing ? 'unavailable' : 'index-open', `[omc] memory index unavailable, using keyword search: ${errorText(error)}`);
     return null;
   }
+  if (opened === null) return emptySearch();
+  const store = opened;
   try {
     if (options.signal?.aborted) return null;
     const queryTokens = tokensOf(queryText);
     const match = matchExpression(queryTokens, options.mode ?? 'any');
     const poolSize = Math.max(options.limit * 5, CANDIDATE_MINIMUM);
-    const query = await embedQuery(store.db, root, queryText, options.signal);
+    const query: QueryVector = options.localOnly
+      ? { vector: null, paused: false, model: null }
+      : await embedQuery(store.db, options.egress, queryText, options.signal, options.readOnly === true);
     if (options.signal?.aborted) return null;
 
-    const now = Date.now();
+    const now = options.now ?? Date.now();
     const filter: SearchFilter = {
       kinds: options.kinds && options.kinds.length > 0 ? options.kinds : ['wiki'],
       scopes: options.scopes ?? memoryScopes(),

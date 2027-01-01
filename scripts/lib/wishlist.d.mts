@@ -132,3 +132,7 @@ export declare function claimOpenAskStopList(omcRoot: string, sessionId: string)
 export declare function plainAskText(text: string): string;
 export declare function askAnswerText(due: AskDelivery): string;
 export declare function askStopText(named: AskRecord[]): string;
+/** The shell command that answers an open ask from its project, with the `<text>` placeholder for the answer. */
+export declare function askAnswerCommand(project: string, askId: string, platform?: string): string;
+/** The text a session start shows for the open questions of an omc root; '' when none is open. */
+export declare function askStartText(omcRoot: string, project: string, now?: Date): string;

@@ -42,6 +42,11 @@ describe('createPrWatchDaemonEnv', () => {
     expect(env).not.toHaveProperty('NoDefaultCurrentDirectoryInExePath');
   });
 
+  it('keeps OMC_DAEMON_HANDOFF, so a successor can hand off again', () => {
+    const env = onPlatform('linux', () => createPrWatchDaemonEnv({ ...SOURCE, OMC_DAEMON_HANDOFF: '1' }));
+    expect(env.OMC_DAEMON_HANDOFF).toBe('1');
+  });
+
   it('keeps the Windows exe-search guard in the child environment', () => {
     const env = onPlatform('win32', () => createPrWatchDaemonEnv(SOURCE));
     expect(env.NoDefaultCurrentDirectoryInExePath).toBe('1');
@@ -56,7 +61,10 @@ describe('daemon pid file', () => {
     try {
       expect(held).not.toBeNull();
       const result = startPrWatchDaemon(root, {}, { modulePath: join(root, 'missing.js') });
-      expect(result).toEqual({ success: false, message: 'pr-watch daemon is being started by another process' });
+      expect(result).toEqual({
+        success: false,
+        message: `pr-watch daemon is being started by another process (lock: ${join(root, 'daemon.lock')})`,
+      });
       expect(existsSync(join(root, 'daemon.pid'))).toBe(false);
     } finally {
       if (held) releaseFileLockSync(held);

@@ -182,6 +182,13 @@ export const guide: GuideFile = {
         { feature: 'team-pr-flow', why: 'Its limit on pushing does not reach into a container.' },
       ],
     },
+    'agent-cli-updates': {
+      does: 'At most once a day, OMC looks up the newest version of each agent program a team used in the last 30 days, such as Codex or Gemini, and compares it with the installed one; an agent the last check did not cover is checked at once. The status line names what is behind.',
+      when: 'You start teams with Codex or Gemini and want to hear about a newer release without checking each program by hand.',
+      example: 'Codex 0.180.0 is published and 0.177.0 is installed, so the status line shows: codex 0.180.0 (installed 0.177.0).',
+      after: 'Nothing updates itself; you update each program with its own command. The check runs after a team or session start, at most once a day, and at once for an agent the last check did not cover. A program no longer installed drops off the list. An unreadable source keeps the last answer. Claude Code is not checked here.',
+      with: [],
+    },
   },
   options: {
     OMC_HOST_LOAD_GATE_DISABLED: 'For a start that must go through although the check is set to refuse. Set OMC_HOST_LOAD_GATE_DISABLED=1 in your terminal; any value counts, even 0. Remove it afterwards, or no later start is checked.',
@@ -195,10 +202,10 @@ export const guide: GuideFile = {
     OMC_TEAM_SERVER_DISABLE_AUTOSTART: 'Only for people who once added the old team MCP server to their settings by hand. The server no longer starts, so Claude loses its team tools. The command omc team does not need it.',
     OMC_TEAM_PHASE_STRICT_FAILURES: 'For people or scripts that watch the state of a team. When no work is left and a task has failed for good, the team counts as failed even if other tasks succeeded. Off, it can go on showing that it is working or fixing.',
     OMC_TEAM_STRICT_MANIFEST_READ: 'For people who look for the cause of damaged team files. OMC keeps two files about each team. With this on, commands for the team stop with an error when manifest.json is damaged. Off, OMC goes on if config.json is sound.',
-    OMC_TEAM_TASK_FAILURE_LIMIT: 'For teams that repeat a failing task. Set 1 to 100 before omc team starts: claim-task refuses a task after that many failures, until omc team retry --override "<reason>". 0 turns it off. Unset or invalid: claim-task is never refused.',
+    OMC_TEAM_TASK_FAILURE_LIMIT: 'For teams that repeat a failing task. Set 1 to 100 before omc team starts: that many failures stop retry, wait, status, the leader message and claim-task. 0 turns all off. Unset: 3 failures stop all of these except claim-task.',
     OMC_TEAM_WORKER_PERMISSIONS: 'guarded gives Claude and Codex workers fixed limits and refuses the rest without asking; team.workerAllow in your config allows Claude more. probe uses your own permission rules, if you have any. Other programs keep full rights.',
     OMC_TEAM_WORKER_NOTIFY: 'On by default: each team worker sends its own start, idle, stop and end notices. Off, the leader passes OMC_TEAM_WORKER_NOTIFY=0 to its workers and they stay quiet on those four. Questions and approval requests still reach you.',
-    OMC_TEAM_WORKER_REPORTS: 'Off by default. Set it to 1 to learn that a usage limit or login problem stopped a Claude worker. The leader gets one message; omc team status and omc team wait show the error. Nothing is restarted. Needs OMC installed as a plugin.',
+    OMC_TEAM_WORKER_REPORTS: 'Off by default. Set it to 1 to learn that a usage limit or login problem stopped a Claude worker. The leader gets one message (plugin only). A Claude worker that ends its turn on an open task without reporting is reminded once.',
     OMC_TEAM_CONTAINER_MASK_GIT: 'For work you do not trust. Workers in containers cannot change git\'s folder or the hooks in it, scripts git runs here. Hooks kept in the project (.husky) stay writable. They cannot commit, so do not use it with pull requests or auto-merge.',
   },
 };

@@ -26,7 +26,7 @@ The token is never written to a log.
 ## What never leaves
 
 - Every published title, body, tag and source has the stored secrets, `<private>` blocks and secret shapes masked first.
-- Nothing is queued for an off-record session (`OMC_OFF_RECORD=1`), the current one or one that a page names as its source. Queueing and
+- Nothing is queued for an off-record session (`OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` while `OMC_OFF_RECORD` is unset), the current one or one that a page names as its source. Queueing and
   `omc memory publish obsidian` also hold an item back when the secret store cannot be read, when its title holds a secret, and, with
   `OMC_PUBLIC_BOUNDARY=1`, when the public boundary rules refuse it or cannot be read.
 - A drain refuses an item in one of two ways:
@@ -36,12 +36,19 @@ The token is never written to a log.
     item and logs the reason. Once no sink still names the item, it leaves the queue. A skipped Notion entry whose queue file names a page
     logs that page: `pending` means its create call was in flight, so the page under the key may exist in Notion. The drain does not
     archive it; it stays in Notion until removed there.
-- With the security policy `disableExternalLLM` only the Obsidian vault receives entries.
+- With the security switch `disableExternalLLM` only the Obsidian vault receives entries. The switch is read from the project file
+  `.claude/omc.jsonc` of three directories: the one an item was written from, the one a drain runs from (`--project` when given, otherwise the
+  current directory), and the root of the project memory. Each of them also counts with its git worktree root. An item the switch holds is not
+  skipped: it stays in the queue, the drain goes on with the other items, and a later drain sends it once the switch is off. A later item of the
+  same page waits behind a held one, so a page is never written out of order. An item queued before its directory was recorded counts from the
+  project root.
 
 ## How entries move
 
-A stored wiki page or a new project note becomes one file in `<omc state>/memory-publish/queue/`. Saving the memory does not depend on
-publishing: a missing `customNotes` array or a failed queue write does not stop the save.
+A stored wiki page or a new project note becomes one file in `<omc state>/memory-publish/queue/`. With `OMC_MEMORY=1` that state is the
+memory state of the project: one queue per project, shared by its linked worktrees, and a folder outside git has its own. The file keeps the
+directory it was written from as `cwd`. Saving the memory does not depend on publishing: a missing `customNotes` array or a failed queue write
+does not stop the save. A memory location that is refused is a failed queue write: it is logged, and the save still happens.
 
 A detached drain process publishes the queue to each sink. It gets the environment that `childEnv` builds from the process that started
 it, and it writes its stderr to `<omc state>/memory-publish/drain.log`. Its role is the lock file `<omc state>/memory-publish/drain.pid`,
@@ -64,7 +71,8 @@ to that call is lost after Notion made the page (a timeout, a 502 or a 504), the
 creates the page again, so no page cut to its first batch is taken as done.
 
 Run the drain yourself with `omc memory publish drain`. It honours `OMC_MEMORY_PUBLISH` and `OMC_MEMORY_PUBLISH_EXCLUDE`: with publishing
-off it prints `published 0, skipped 0` and sends nothing.
+off it prints `published 0, skipped 0` and sends nothing. An item the security switch holds is printed as `<sink> held <key>: <reason>`, and
+the command still exits 0; a sink that stops exits 1.
 
 ## Obsidian
 

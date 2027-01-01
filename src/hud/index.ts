@@ -45,6 +45,7 @@ import { isHudDebugOn } from "./debug.js";
 import { alignHudOutput, render } from "./render.js";
 import { resolveCostForecastSettings, updateCostForecast } from "./cost-forecast.js";
 import { detectApiKeySource } from "./elements/api-key-source.js";
+import { readCheckQueueWait } from "./elements/check-queue.js";
 import { refreshMissionBoardState } from "./mission-board.js";
 import { sanitizeOutput } from "./sanitize.js";
 import { estimatePayloadFromTranscriptPath } from "./payload-estimate.js";
@@ -57,7 +58,8 @@ import type {
 } from "./types.js";
 import { getRuntimePackageVersion } from "../lib/version.js";
 import { compareVersions } from "../features/auto-update.js";
-import { resolveOmcUpdateState } from "./elements/update-hint.js";
+import { isAgentCliUpdateCheckEnabled, resolveOmcUpdateState } from "./elements/update-hint.js";
+import { readAgentCliUpdateState } from "../features/agent-cli-updates/state.js";
 import { OMC_HUD_UNBUILT_VERSION_ENV } from "../lib/env-vars.js";
 import {
   resolveSessionStatePaths,
@@ -584,6 +586,10 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
         cachedLatestVersion,
         process.env[OMC_HUD_UNBUILT_VERSION_ENV],
       ));
+    // Read only; the file is written by the check, which runs only when OMC_AGENT_CLI_UPDATE_CHECK=1.
+    const agentCliUpdates = isAgentCliUpdateCheckEnabled(process.env)
+      ? readAgentCliUpdateState()
+      : null;
 
     // Session summary: read cached state and trigger background regeneration if needed
     let sessionSummary: SessionSummaryState | null = null;
@@ -616,6 +622,8 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
     const attentionOn = config.elements.attention === true;
     if (attentionOn && process.env.OMC_ATTENTION === "1") spawnAttentionRefresh(cwd);
     const attention = attentionOn ? readAttentionForHud(process.env, cwd) : null;
+    // The queue place is read only when the element is on; readCheckQueueWait itself reads nothing while no queue folder exists.
+    const checkQueue = config.elements.checkQueue && stdin.session_id ? await readCheckQueueWait(stdin.session_id) : null;
     const contextPercent = getContextPercent(stdin);
     const payloadEstimate = estimatePayloadFromTranscriptPath(resolvedTranscriptPath);
 
@@ -675,6 +683,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       omcUpdateSource,
       claudeCodeVersion,
       claudeCodeUpdateAvailable,
+      agentCliUpdates,
       toolCallCount: transcriptData.toolCallCount,
       agentCallCount: transcriptData.agentCallCount,
       skillCallCount: transcriptData.skillCallCount,
@@ -698,6 +707,7 @@ async function mainImpl(watchMode = false, skipInit = false): Promise<void> {
       accountSession: accountsDir !== null,
       accountPool: accountsDir && config.elements.accountPool !== false ? accountPoolView(accountsDir, stdin.session_id ?? null, Date.now()) : null,
       attention,
+      checkQueue,
       payloadEstimate,
       sessionId: stdin.session_id,
     };

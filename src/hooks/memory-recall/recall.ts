@@ -13,18 +13,26 @@ import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { getWikiDir, hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
-import { loadApprovedCandidates, overlapScore, sha256Of, wordsOf, type Candidate } from './candidates.js';
+import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, wordsOf, type Candidate } from './candidates.js';
+import { rankMemory, type MemoryRankCandidate } from '../wiki/memory-rank.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
   hintFor, judgeConfigFrom, JUDGE_TIMEOUT_MS, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits,
   type JudgeConfig, type JudgeFailure,
 } from './judge.js';
 import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
-import { externalRecallText } from './external.js';
+import { autoRecallServiceOf, externalRecallText } from './external.js';
+import { memoryEgress } from '../../lib/external-policy.js';
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 
 export interface RecallInput {
+  /**
+   * The hook payload's working directory. The external switch reads it and its worktree root, so a linked worktree or a
+   * subdirectory is judged by its own project file as well as by the memory root.
+   */
+  cwd: string;
   /** Project root: the directory whose .omc/ holds the wiki and the session state. */
   root: string;
   /** Memory utility root (resolveMemoryUtilityRoot): where the utility observations and their effects are. */
@@ -78,6 +86,8 @@ interface FreeHit {
   judgeText: string;
   /** Only a page with `recall: true` may have its text sent to the judge or the reranker or put in the context. */
   recall: boolean;
+  /** Day the page was created, YYYY-MM-DD, for the ranking. */
+  created: string;
 }
 
 /** A reminder about a changed item, and the update of its record that the reminder makes once it is shown. */
@@ -93,14 +103,25 @@ export function attenuatedIds(root: string, env: NodeJS.ProcessEnv = process.env
   );
 }
 
+/**
+ * Whether an external memory service is configured with autoRecall (OMC_MEMORY_EXTERNAL_CONFIG) and may be searched for the
+ * prompt in `cwd` (see autoRecallServiceOf). Only the configuration files are read, so nothing is sent by the check.
+ */
+export function externalAutoRecallOn(cwd: string, root: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  return autoRecallServiceOf(cwd, root, env) !== null;
+}
+
 export function dedupedRecently(state: RecallState, id: string): boolean {
   const record = state.injected[id];
   return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
 }
 
+/** A wiki hit injected, or shown as a title, within the dedupe window. A title is not injected content, so it is kept apart. */
 function dedupedFreeRecently(state: RecallState, id: string): boolean {
   const record = state.freeInjected[id];
-  return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
+  if (record !== undefined && state.turn - record.turn < DEDUPE_TURNS) return true;
+  const pointedTurn = state.pointed[id];
+  return pointedTurn !== undefined && state.turn - pointedTurn < DEDUPE_TURNS;
 }
 
 /**
@@ -168,13 +189,57 @@ function previewAround(content: string, query: string, hitOffset: number): strin
   return `${start > 0 ? '…' : ''}${body}${end < content.length ? '…' : ''}`;
 }
 
-/** Wiki search hits that are served: not conflicted, not superseded or withdrawn, and not past their valid_until. */
-async function freeHits(root: string, query: string, now: number, literals: readonly string[], signal?: AbortSignal): Promise<FreeHit[]> {
+/**
+ * A wiki hit as memory-rank.ts reads it: its preview is the text the ranker sees. Its title is the masked title.
+ */
+function freeRankOf(hit: FreeHit, project: string): MemoryRankCandidate {
+  return { id: hit.id, project, scope: 'project', kind: 'wiki', title: hit.title, aliases: [], tags: [], body: hit.text, created: hit.created };
+}
+
+/**
+ * The items memory-rank.ts keeps for the query, best first, each with its score. Items it drops are not returned.
+ */
+function rankedBy<T extends { id: string }>(
+  items: T[],
+  toRank: (item: T) => MemoryRankCandidate,
+  query: string,
+  project: string,
+  now: number,
+): Array<{ item: T; score: number }> {
+  const byId = new Map(items.map(item => [item.id, item]));
+  return rankMemory({ text: query, project, today: dayOf(now, now) }, items.map(toRank)).flatMap(hit => {
+    const item = byId.get(hit.candidate.id);
+    return item ? [{ item, score: hit.score }] : [];
+  });
+}
+
+/**
+ * Wiki search hits that are served: not conflicted, not superseded or withdrawn, and not past their valid_until. The local
+ * gate searches the index without vectors or writes, and shows no title of a page the team or an import wrote. `egress` is the
+ * memory egress of the prompt, which the search applies to its vectors.
+ */
+async function freeHits(
+  root: string,
+  query: string,
+  now: number,
+  literals: readonly string[],
+  local: boolean,
+  egress: MemoryEgress,
+  signal?: AbortSignal,
+): Promise<FreeHit[]> {
   if (!memoryIndexEnabled()) return [];
   let search: Awaited<ReturnType<typeof searchMemoryWiki>>;
   try {
     // The search masks each preview before its window is cut, so a secret cut at the window start is still masked.
-    search = await searchMemoryWiki(root, query, { limit: SEARCH_LIMIT, kinds: ['wiki'], signal, mask: redactSecrets });
+    search = await searchMemoryWiki(root, query, {
+      limit: SEARCH_LIMIT,
+      kinds: ['wiki'],
+      signal,
+      mask: redactSecrets,
+      localOnly: local,
+      egress,
+      ...(local ? { readOnly: true, now } : {}),
+    });
   } catch {
     return [];
   }
@@ -184,6 +249,7 @@ async function freeHits(root: string, query: string, now: number, literals: read
     // The page is read from its own file: a hit in the global library is not a page of the project wiki.
     const page = readPageFile(match.doc.path, basename(match.doc.path));
     if (!page || page.frontmatter.conflicted || !hasActiveLifecycle(page)) continue;
+    if (local && (page.frontmatter.origin === 'team' || page.frontmatter.origin === 'imported')) continue;
     const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
     if (!Number.isNaN(validUntil) && validUntil <= now) continue;
     const maskedContent = maskMemoryText(page.content, literals);
@@ -195,9 +261,25 @@ async function freeHits(root: string, query: string, now: number, literals: read
       text: cpSlice(previewAround(maskedContent, query, match.citation.offset), PREVIEW_CHARS),
       judgeText: cpSlice(previewAround(redactedContent, query, match.citation.offset), PREVIEW_CHARS),
       recall: page.frontmatter.recall === true,
+      created: dayOf(Date.parse(page.frontmatter.created), now),
     });
   }
   return hits;
+}
+
+function pointerItemsOf(hits: FreeHit[], mask: (text: string) => string): PointerItem[] {
+  return hits.map(hit => ({ id: mask(hit.id), title: hit.title }));
+}
+
+/**
+ * The hits whose titles the pointer block writes: the shortest prefix of `hits` that already gives the whole block, none
+ * when the block is empty. The block cuts its list where the byte limit ends, so the rest is not shown and not recorded.
+ */
+function pointedHits(hits: FreeHit[], mask: (text: string) => string): FreeHit[] {
+  const block = pointerBlock(pointerItemsOf(hits, mask));
+  if (block === '') return [];
+  const count = hits.findIndex((_, index) => pointerBlock(pointerItemsOf(hits.slice(0, index + 1), mask)) === block);
+  return hits.slice(0, count + 1);
 }
 
 /**
@@ -264,41 +346,53 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
     title: mask(candidate.title),
     text: mask(candidate.text),
   }));
-  const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id));
+  // The local gate (the default with OMC_MEMORY=1) gives no directive: the session start and the summary before a
+  // compaction already show them, so the hook does not repeat them on every prompt.
+  const gate = recallGate(env, externalAutoRecallOn(input.cwd, input.root, env));
+  const local = gate === 'local';
+  const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id) && !(local && candidate.kind === 'directive'));
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
   const reminding = reminders(state, byId, mask);
-  const pastOK = recallGate(env) === 'always' || isPastQuestion(words);
+  const pastOK = gate !== 'escalate' || isPastQuestion(words);
   const query = sanitizeQuery(words);
   const queryWords = wordsOf(query);
+  // The local gate ranks with memory-rank.ts, which drops a weak match; the other gates count the words they share.
   const scored = pastOK
-    ? candidates
-      .map(candidate => ({ candidate, score: overlapScore(queryWords, candidate) }))
-      .filter(hit => hit.score >= MIN_HIT)
-      .sort((a, b) => b.score - a.score)
+    ? local
+      ? rankedBy(candidates, candidate => rankCandidateOf(candidate, input.root), query, input.root, now)
+      : candidates
+        .map(candidate => ({ item: candidate, score: overlapScore(queryWords, candidate) }))
+        .filter(hit => hit.score >= MIN_HIT)
+        .sort((a, b) => b.score - a.score)
     : [];
   // Dedupe before the cut: an item recalled in the last turns does not take one of the three places.
-  const hits = scored.filter(hit => !dedupedRecently(state, hit.candidate.id)).slice(0, MAX_ITEMS);
-  const approvedItems: MemoryItem[] = hits.map(hit => ({ id: hit.candidate.id, text: hit.candidate.text }));
+  const hits = scored.filter(hit => !dedupedRecently(state, hit.item.id)).slice(0, MAX_ITEMS);
+  const approvedItems: MemoryItem[] = hits.map(hit => ({ id: hit.item.id, text: hit.item.text }));
   const approvedIds = new Set(approvedItems.map(item => item.id));
 
-  const judge = deterministic ? null : judgeConfigFrom(env, input.root);
-  const rerank = deterministic ? null : rerankConfigFrom(env, input.root);
+  // The local gate sends nothing beyond this machine: no judge, reranker, vectors or external service.
+  // Every request below goes through the egress: under disableExternalLLM it admits only a literal loopback address.
+  const egress = memoryEgress(input.cwd, input.root);
+  const judge = deterministic || local ? null : judgeConfigFrom(env, egress);
+  const rerank = deterministic || local ? null : rerankConfigFrom(env, egress);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
-  const strong = hits.some(hit => hit.score >= STRONG_HIT);
+  const strong = !local && hits.some(hit => hit.score >= STRONG_HIT);
   let freeItems: MemoryItem[] = [];
   let summarized: FreeHit[] = [];
   let verdicts: Array<{ id: string; verdict: string }> = [];
-  let pointers: PointerItem[] = [];
+  let pointed: FreeHit[] = [];
   // The external service is searched once per eligible prompt, and only where it injects (the on mode). It starts
   // beside the wiki step, so the judge and the search share the hook's time instead of adding to each other.
-  const externalSearch = mode === 'on' && pastOK && judgeBudget(input.deadline) > 0
-    ? externalRecallText(input.root, query, env, mask).catch(() => null)
+  const externalSearch = mode === 'on' && pastOK && !local && judgeBudget(input.deadline) > 0
+    ? externalRecallText(input.cwd, input.root, query, env, mask).catch(() => null)
     : null;
   if (pastOK && !strong && !deterministic) {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const freeFound = (await freeHits(input.root, query, now, secrets.literals, input.signal))
+    const found = (await freeHits(input.root, query, now, secrets.literals, local, egress, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
+    // The local gate keeps the hits memory-rank.ts scores, best first; the other gates keep the search order.
+    const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), query, input.root, now).map(hit => hit.item) : found;
     // The judge budget is what is left after the search.
     const timeoutMs = judgeBudget(input.deadline);
     if (freeFound.length > 0 && timeoutMs > 0) {
@@ -311,7 +405,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
           verdicts = judged.verdicts;
           summarized = judged.summarized;
         }
-        if (!judge && approvedItems.length === 0) pointers = freeFound.map(hit => ({ id: mask(hit.id), title: hit.title }));
+        if (!judge && approvedItems.length === 0) pointed = freeFound;
       } else if (judgeable.length > 0) {
         const scores = await rerankScores(rerank, query, judgeable.map(hit => hit.judgeText), timeoutMs);
         if (scores.ok) {
@@ -329,7 +423,9 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const shown = recalledItemsFit(items);
   const shownReminders = keepChangesFit(reminding, reminder => reminder.change);
   const changesText = changesBlock(shownReminders.map(reminder => reminder.change));
-  const itemsBlock = shown.length > 0 ? recalledBlock(shown) : pointerBlock(pointers);
+  // The titles are shown only when no item is, and only those that fit the pointer block.
+  const pointedShown = shown.length === 0 ? pointedHits(pointed, mask) : [];
+  const itemsBlock = shown.length > 0 ? recalledBlock(shown) : pointerBlock(pointerItemsOf(pointedShown, mask));
   const seenBefore = state.seen;
   const seenReadyBefore = state.seenReady;
 
@@ -369,6 +465,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
       state.freeInjected[hit.id] = { turn: state.turn, sha256: sha256Of(hit.text), preview: cpSlice(hit.text, PREVIEW_CHARS) };
     }
   }
+  for (const hit of pointedShown) state.pointed[hit.id] = state.turn;
   state.seen = Object.fromEntries(candidates.map(candidate => [candidate.id, candidate.sha256]));
   state.seenReady = true;
   writeState(input.root, input.sessionId, state);

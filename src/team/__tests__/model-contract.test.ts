@@ -1617,3 +1617,19 @@ describe('worker environment: team worker reports', () => {
     }
   });
 });
+
+describe('worker environment: check queue', () => {
+  const AGENT_TYPES = ['claude', 'codex'] as const;
+
+  it.each(AGENT_TYPES)('gives the %s worker the leader check queue switch and slot count', (agentType) => {
+    const env = getWorkerEnv('queue-team', 'worker-1', agentType, { OMC_CHECK_QUEUE: '1', OMC_CHECK_QUEUE_SLOTS: '2' });
+    expect(env.OMC_CHECK_QUEUE).toBe('1');
+    expect(env.OMC_CHECK_QUEUE_SLOTS).toBe('2');
+  });
+
+  it.each(AGENT_TYPES)('leaves both out of the %s worker when the leader sets neither', (agentType) => {
+    const env = getWorkerEnv('queue-team', 'worker-1', agentType, {});
+    expect(env).not.toHaveProperty('OMC_CHECK_QUEUE');
+    expect(env).not.toHaveProperty('OMC_CHECK_QUEUE_SLOTS');
+  });
+});

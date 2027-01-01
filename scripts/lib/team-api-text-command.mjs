@@ -18,7 +18,7 @@ export function renderTeamApiJsonStdin({ prefix, operation, json }) {
 }
 
 // The only prefixes OMC renders for a team API command: `omc`, or the plugin bridge when omc is not on PATH
-// (formatOmcCliInvocation in src/utils/omc-cli-rendering.ts, omcPrefix in scripts/lib/stalled-waiters.mjs).
+// (formatOmcCliInvocation in src/utils/omc-cli-rendering.ts, omcPrefix in scripts/lib/team-mail.mjs).
 const TEXT_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api ([a-z-]+) --input '([^']*)' --text-stdin ([a-z_]+)( --json)? <<'OMC_TEXT'$/;
 const JSON_FORM = /^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api ([a-z-]+) --input - --json <<'OMC_TEXT'$/;
 

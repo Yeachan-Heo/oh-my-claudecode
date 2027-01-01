@@ -69,7 +69,8 @@ function readSessionMeta(path: string): { id: string; cwd: string; startedAt?: s
   }
 }
 
-function rolloutFiles(directory: string): string[] {
+/** Rollout files under `directory`, in all its subdirectories; `pattern` matches their names. A missing directory has none. */
+export function rolloutFiles(directory: string, pattern: RegExp = /^rollout-.*\.jsonl$/): string[] {
   const files: string[] = [];
   let entries;
   try {
@@ -79,8 +80,8 @@ function rolloutFiles(directory: string): string[] {
   }
   for (const entry of entries) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) files.push(...rolloutFiles(path));
-    else if (entry.isFile() && /^rollout-.*\.jsonl$/.test(entry.name)) files.push(path);
+    if (entry.isDirectory()) files.push(...rolloutFiles(path, pattern));
+    else if (entry.isFile() && pattern.test(entry.name)) files.push(path);
   }
   return files;
 }

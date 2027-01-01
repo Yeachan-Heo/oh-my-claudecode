@@ -5,7 +5,7 @@
  */
 
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
-import { resolveAnchoredProjectMemoryRoot, resolveMemoryUtilityRoot } from '../project-memory/root.js';
+import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../project-memory/root.js';
 import { recordOwnerCorrection, recordPostTool, type PostToolEvent } from './record.js';
 import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
 
@@ -18,7 +18,9 @@ export async function recordPostToolEvent(input: PostToolInput): Promise<void> {
   if (!utilityEnabled() || offRecordMarkedSync(input.sessionId)) return;
   try {
     const { cwd, ...event } = input;
-    await recordPostTool(resolveMemoryUtilityRoot(cwd), resolveAnchoredProjectMemoryRoot(cwd), event);
+    const session = resolveSessionMemoryRoot(cwd);
+    if (!session.ok) return;
+    await recordPostTool(resolveMemoryUtilityRoot(cwd), session.root, event);
   } catch {
     // Fail-open: a failed observation never changes the tool result.
   }
@@ -27,7 +29,9 @@ export async function recordPostToolEvent(input: PostToolInput): Promise<void> {
 export function recordOwnerCorrectionEvent(input: { cwd: string; sessionId: string; prompt: string }): void {
   if (!utilityEnabled() || offRecordMarkedSync(input.sessionId)) return;
   try {
-    recordOwnerCorrection(resolveMemoryUtilityRoot(input.cwd), resolveAnchoredProjectMemoryRoot(input.cwd), { sessionId: input.sessionId, prompt: input.prompt });
+    const session = resolveSessionMemoryRoot(input.cwd);
+    if (!session.ok) return;
+    recordOwnerCorrection(resolveMemoryUtilityRoot(input.cwd), session.root, { sessionId: input.sessionId, prompt: input.prompt });
   } catch {
     // Fail-open: a failed observation never changes the prompt.
   }

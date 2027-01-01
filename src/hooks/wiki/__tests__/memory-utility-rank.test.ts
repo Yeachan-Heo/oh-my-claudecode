@@ -77,6 +77,7 @@ describe('memory utility in wiki_query, wiki_lint and recall', () => {
     expect(files(result.content[0].text)).toEqual(['b.md', 'a.md']);
 
     const recall = await runRecall({
+      cwd: root,
       root,
       utilityRoot: root,
       sessionId: 'session-utility-rank-1',
@@ -100,6 +101,7 @@ describe('memory utility in wiki_query, wiki_lint and recall', () => {
     expect(after).toEqual(before);
     expect(lintWiki(root).issues.filter(issue => issue.type === 'low-utility')).toEqual([]);
     const recall = await runRecall({
+      cwd: root,
       root,
       utilityRoot: root,
       sessionId: 'session-utility-rank-2',
@@ -118,12 +120,12 @@ describe('memory utility in wiki_query, wiki_lint and recall', () => {
     const prompt = 'jak ustaliliśmy wcześniej, kiedy robimy rollback?';
 
     const on = await runRecall({
-      root, utilityRoot: root, sessionId: 'session-utility-rank-3', prompt, env: { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1' }, now: Date.now(),
+      cwd: root, root, utilityRoot: root, sessionId: 'session-utility-rank-3', prompt, env: { OMC_MEMORY_RECALL: 'on', OMC_MEMORY_UTILITY: '1' }, now: Date.now(),
     });
     expect(on.context ?? '').not.toContain('[wiki:c]');
 
     const off = await runRecall({
-      root, utilityRoot: root, sessionId: 'session-utility-rank-4', prompt, env: { OMC_MEMORY_RECALL: 'on' }, now: Date.now(),
+      cwd: root, root, utilityRoot: root, sessionId: 'session-utility-rank-4', prompt, env: { OMC_MEMORY_RECALL: 'on' }, now: Date.now(),
     });
     expect(off.context).toContain('[wiki:c]');
   });

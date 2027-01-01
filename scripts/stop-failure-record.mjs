@@ -88,7 +88,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
-import { recordProviderFailure } from './lib/team-worker-reports.mjs';
+import { providerErrorNoticeStart, recordProviderFailure } from './lib/team-worker-reports.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 
 /** Error codes per class: transient, configuration, task-content. Anything else is unknown. */
@@ -293,7 +293,7 @@ async function reportWorkerProviderFailure(data, env, cwd) {
       team_name: report.team,
       from_worker: report.worker,
       to_worker: 'leader-fixed',
-      body: `Worker ${report.worker} stopped on a provider error: ${report.error}. Its open tasks are not finished.`,
+      body: `${providerErrorNoticeStart(report.worker)}${report.error}. Its open tasks are not finished.`,
     }, env.OMC_TEAM_LEADER_CWD || data.cwd || cwd);
   } catch {
     // fail-open: the team report never changes the hook's exit code or output

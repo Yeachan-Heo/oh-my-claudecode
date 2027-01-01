@@ -19,7 +19,7 @@ import { secretLiteralParts } from '../../../scripts/lib/secret-mask.mjs';
 import { highConfidenceSecretParts } from '../../../scripts/lib/jev-mask.mjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { resolveAnchoredProjectMemoryRoot } from '../project-memory/root.js';
+import { resolveSessionMemoryRoot } from '../project-memory/root.js';
 import { appendInboxRows, candidateIdOf, normalizedText, readInbox, withInboxLock, type InboxRow } from './inbox.js';
 import { redactSecrets } from '../memory-recall/gate.js';
 import { captureTriggerPatterns } from './triggers.js';
@@ -119,7 +119,7 @@ function writeState(path: string, state: CaptureState): void {
 
 /**
  * Captures the candidates of the new turns of one session. Returns the number written; 0 when the switch is off,
- * the session id is not a plain identifier, the transcript is missing, or this turn is not one of every N.
+ * the session id is not a plain identifier, the transcript is missing, the memory location is refused, or this turn is not one of every N.
  */
 export async function captureMemoryCandidates(input: CaptureInput): Promise<CaptureResult> {
   if (!memoryCaptureEnabled() || !SESSION_ID.test(input.sessionId) || !input.transcriptPath) return { added: 0 };
@@ -129,7 +129,9 @@ export async function captureMemoryCandidates(input: CaptureInput): Promise<Capt
   const secrets = loadSecretLiterals();
   if (secrets.notice) return { added: 0 };
 
-  const root = resolveAnchoredProjectMemoryRoot(input.cwd);
+  const session = resolveSessionMemoryRoot(input.cwd);
+  if (!session.ok) return { added: 0 };
+  const root = session.root;
   const everyTurns = captureEveryTurns();
   return withInboxLock(root, () => {
     const statePaths = resolveSessionStatePaths('memory-capture', input.sessionId, root, { fileName: 'memory-capture.json' });

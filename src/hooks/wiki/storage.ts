@@ -19,7 +19,9 @@ import { createRequire } from 'module';
 import { join, resolve, sep } from 'path';
 import type * as Yaml from 'yaml';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { enqueuePublish } from '../../features/memory-publish/queue.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
@@ -28,6 +30,7 @@ import {
   type WikiPageFrontmatter,
   type WikiLifecycle,
   type WikiLogEntry,
+  type WikiOrigin,
   type WikiRelation,
   WIKI_SCHEMA_VERSION,
 } from './types.js';
@@ -83,30 +86,43 @@ export function isSameFile(first: string, second: string): boolean {
 // Path helpers
 // ============================================================================
 
+/**
+ * The .omc directory that holds the wiki of root. With OMC_MEMORY=1 it is the memory location, which refuses a home
+ * directory and a filesystem root by throwing; otherwise it is getOmcRoot.
+ */
+function wikiOmcRoot(root: string): string {
+  if (!memorySwitch('memory', process.env)) return getOmcRoot(root);
+  const location = resolveMemoryLocation(root, process.env);
+  if (!location.ok) throw new Error(`Memory location refused: ${location.reason}`);
+  return location.omcRoot;
+}
+
 /** Get the wiki directory path. */
 export function getWikiDir(root: string): string {
-  return join(getOmcRoot(root), WIKI_DIR);
+  return join(wikiOmcRoot(root), WIKI_DIR);
+}
+
+/** Make sure <omcRoot>/.gitignore ignores the wiki/ directory. Existing lines are kept; a second call adds nothing. */
+export function ensureWikiGitignore(omcRoot: string): void {
+  const gitignorePath = join(omcRoot, '.gitignore');
+  if (!existsSync(gitignorePath)) {
+    atomicWriteFileSync(gitignorePath, 'wiki/\n');
+    return;
+  }
+  const content = readFileSync(gitignorePath, 'utf-8');
+  if (!content.includes('wiki/')) {
+    atomicWriteFileSync(gitignorePath, content.trimEnd() + '\nwiki/\n');
+  }
 }
 
 /** Ensure wiki directory exists and is git-ignored. */
 export function ensureWikiDir(root: string): string {
-  const wikiDir = getWikiDir(root);
+  const omcRoot = wikiOmcRoot(root);
+  const wikiDir = join(omcRoot, WIKI_DIR);
   if (!existsSync(wikiDir)) {
     mkdirSync(wikiDir, { recursive: true });
   }
-
-  // Ensure .omc/.gitignore includes wiki/
-  const omcRoot = getOmcRoot(root);
-  const gitignorePath = join(omcRoot, '.gitignore');
-  if (existsSync(gitignorePath)) {
-    const content = readFileSync(gitignorePath, 'utf-8');
-    if (!content.includes('wiki/')) {
-      atomicWriteFileSync(gitignorePath, content.trimEnd() + '\nwiki/\n');
-    }
-  } else {
-    atomicWriteFileSync(gitignorePath, 'wiki/\n');
-  }
-
+  ensureWikiGitignore(omcRoot);
   return wikiDir;
 }
 
@@ -170,6 +186,12 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     const mergedFrom = listValue('merged_from', fm.merged_from);
     const supersedes = listValue('supersedes', fm.supersedes);
     const conflictWith = listValue('conflict_with', fm.conflict_with);
+    const aboutLine = singleLineValue(yamlBlock, 'about');
+    const about = blockLists.has('about') || /^\[.*\]$/.test(aboutLine ?? '') ? listValue('about', fm.about) : [];
+    // evidence, origin and about are claimed only in the forms the serializer writes; other spellings stay raw lines.
+    const evidenceLine = singleLineValue(yamlBlock, 'evidence');
+    const evidence = fm.evidence && evidenceLine !== undefined && !/^[|>[{]/.test(evidenceLine) ? fm.evidence : undefined;
+    const origin = singleLineValue(yamlBlock, 'origin') === undefined ? undefined : ORIGIN_VALUES.find(value => value === fm.origin);
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -183,6 +205,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     // A supersedes or merged_from key that yields no items keeps its raw lines, so the next write keeps them.
     if (supersedes.length === 0) claimed.delete('supersedes');
     if (mergedFrom.length === 0) claimed.delete('merged_from');
+    if (origin === undefined) claimed.delete('origin');
+    if (evidence === undefined) claimed.delete('evidence');
+    if (about.length === 0) claimed.delete('about');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
@@ -210,6 +235,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(conflictWith.length > 0 ? { conflict_with: conflictWith } : {}),
       ...(isYamlTrue(fm.recall) ? { recall: true } : {}),
       ...(fm.recall_summary ? { recall_summary: fm.recall_summary } : {}),
+      ...(origin ? { origin } : {}),
+      ...(evidence ? { evidence } : {}),
+      ...(about.length > 0 ? { about } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -223,10 +251,11 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
   'aliases', 'relations', 'merged_from',
   'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
-  'conflicted', 'conflict_with', 'recall', 'recall_summary',
+  'conflicted', 'conflict_with', 'recall', 'recall_summary', 'origin', 'evidence', 'about',
 ]);
 
 const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
+const ORIGIN_VALUES: readonly WikiOrigin[] = ['owner', 'agent', 'imported', 'team'];
 
 /**
  * Parse the relations line: one JSON array, which is also valid YAML flow style.
@@ -248,23 +277,38 @@ function isWikiRelation(value: unknown): value is WikiRelation {
   return ['rel', 'to', 'source', 'evidence'].every(key => typeof record[key] === 'string');
 }
 
+/** The top-level key a frontmatter line names, or undefined for a nested or unnamed line. */
+function topLevelKey(line: string): string | undefined {
+  return /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
+}
+
 /**
- * The lines parseSimpleYaml reads as known keys. Nested lines under an unknown key are kept as raw text in `extra`,
- * and nested lines under `relations` are never read as keys either, so a nested `title:` cannot override the real one.
+ * The lines parseSimpleYaml reads: the top-level lines of known keys. Nested lines are never read as keys, so a nested
+ * `title:` under `about` or `evidence` cannot override the real title. Lists are read from the whole block by readBlockLists.
  */
 function knownFrontmatterLines(yamlBlock: string): string {
-  const lines: string[] = [];
-  let owner: string | undefined;
-  for (const line of yamlBlock.split('\n')) {
-    const key = /^([A-Za-z_][\w-]*)\s*:/.exec(line)?.[1];
-    if (key !== undefined) {
-      owner = key;
-      if (KNOWN_FRONTMATTER_KEYS.has(key)) lines.push(line);
-    } else if (owner === undefined || (KNOWN_FRONTMATTER_KEYS.has(owner) && owner !== 'relations')) {
-      lines.push(line);
-    }
+  return yamlBlock.split('\n')
+    .filter(line => {
+      const key = topLevelKey(line);
+      return key !== undefined && KNOWN_FRONTMATTER_KEYS.has(key);
+    })
+    .join('\n');
+}
+
+/**
+ * The raw value written on the last top-level line of `key`, when nothing indented sits below that line. Undefined when
+ * the key is absent or has nested lines (a block scalar, a block list, a nested map).
+ */
+function singleLineValue(yamlBlock: string, key: string): string | undefined {
+  const lines = yamlBlock.split('\n');
+  const index = lines.map(topLevelKey).lastIndexOf(key);
+  if (index === -1) return undefined;
+  for (let next = index + 1; next < lines.length; next++) {
+    if (lines[next].trim() === '') continue;
+    if (/^\s/.test(lines[next])) return undefined;
+    break;
   }
-  return lines.join('\n');
+  return lines[index].slice(lines[index].indexOf(':') + 1).trim();
 }
 
 /**
@@ -294,7 +338,7 @@ function unknownFrontmatterLines(yamlBlock: string, claimed: Set<string>): strin
 
 /** Keys whose list may be written as "- item" lines under the key, not only as one flow line. */
 const BLOCK_LIST_KEYS = new Set([
-  'tags', 'sources', 'links', 'aliases', 'supersedes', 'merged_from', 'conflict_with',
+  'tags', 'sources', 'links', 'aliases', 'supersedes', 'merged_from', 'conflict_with', 'about',
 ]);
 
 /** A list item line: indentation, a dash, a space, then text. */
@@ -408,6 +452,9 @@ export function serializePage(page: WikiPage): string {
     ...(fm.conflict_with?.length ? [`conflict_with: [${fm.conflict_with.map(c => `"${escapeYamlString(c)}"`).join(', ')}]`] : []),
     ...(fm.recall ? ['recall: true'] : []),
     ...(fm.recall_summary ? [`recall_summary: "${escapeYamlString(fm.recall_summary)}"`] : []),
+    ...(fm.origin ? [`origin: ${fm.origin}`] : []),
+    ...(fm.evidence ? [`evidence: "${escapeYamlString(fm.evidence)}"`] : []),
+    ...(fm.about?.length ? [`about: [${fm.about.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
@@ -451,7 +498,10 @@ function safeWikiPath(wikiDir: string, filename: string): string | null {
 
 /** Read a single wiki page by filename. Returns null if not found or unparseable. */
 export function readPage(root: string, filename: string): WikiPage | null {
-  const wikiDir = getWikiDir(root);
+  return readPageInDir(getWikiDir(root), filename);
+}
+
+function readPageInDir(wikiDir: string, filename: string): WikiPage | null {
   if (isSchemaFile(wikiDir, filename)) return null;
   const filePath = safeWikiPath(wikiDir, filename);
   if (!filePath) return null;
@@ -615,10 +665,9 @@ export function updateIndexUnsafe(root: string): void {
   atomicWriteFileSync(join(wikiDir, INDEX_FILE), renderIndex(active, new Date().toISOString()));
 }
 
-/** True for a page that is served by default: not superseded and not withdrawn. */
+/** True for a page that is served by default: not superseded and not withdrawn, whatever the history switch says. */
 export function isActivePage(page: WikiPage): boolean {
-  // Without the history switch a page is always served; lifecycle values only count with it on.
-  return !historyEnabled() || hasActiveLifecycle(page);
+  return hasActiveLifecycle(page);
 }
 
 /** False for a superseded or withdrawn page, whatever the history switch says. */
@@ -814,7 +863,12 @@ function findPageFilename(title: string, getPage: PageLookup): string {
  * hash ("page-569e44af.md"). Such a page keeps its name as long as it has this title.
  */
 export function resolvePageFilename(root: string, title: string): string {
-  return findPageFilename(title, filename => readPage(root, filename));
+  return resolvePageFilenameInDir(getWikiDir(root), title);
+}
+
+/** The same as resolvePageFilename, for the wiki directory itself (the folder that holds index.md). */
+export function resolvePageFilenameInDir(wikiDir: string, title: string): string {
+  return findPageFilename(title, filename => readPageInDir(wikiDir, filename));
 }
 
 /**

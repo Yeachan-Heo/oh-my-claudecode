@@ -8,6 +8,7 @@
  * (GET /api/hooks/context, `{"context": ""}` for no memory).
  */
 
+import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
 import type { ClaudeMemConfig } from './config.js';
 import { EXTERNAL_NOTICE, MAX_RESPONSE_BYTES } from './provider.js';
 
@@ -32,13 +33,14 @@ function cutBytes(text: string, maxBytes: number): string {
 
 /**
  * The context text of the service for one scope, at most CONTEXT_BYTES, or null when the service is not reached, answers
- * with an error, or has no memory for the scope. `fetchImpl` is the test seam; the global fetch by default.
+ * with an error, has no memory for the scope, or `egress` refuses the request. The request is refused under disableExternalLLM
+ * at every address, a literal loopback one included.
  */
 export async function claudeMemContext(
   config: ClaudeMemConfig,
   env: NodeJS.ProcessEnv,
   input: { scope: ClaudeMemScope; query?: string },
-  fetchImpl: typeof fetch = fetch,
+  egress: MemoryEgress,
 ): Promise<string | null> {
   const token = (env[config.tokenEnv] ?? '').trim();
   if (token === '') return null;
@@ -51,12 +53,12 @@ export async function claudeMemContext(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), config.timeoutMs);
   try {
-    const response = await fetchImpl(url, {
+    const response = await egress.fetch(url.href, {
       method: 'GET',
       headers: { accept: 'application/json', authorization: `Bearer ${token}`, 'x-cmem-platform': 'claude' },
       redirect: 'error',
       signal: controller.signal,
-    });
+    }, 'refuse');
     if (!response.ok) return null;
     const text = await response.text();
     if (Buffer.byteLength(text, 'utf8') > MAX_RESPONSE_BYTES) return null;

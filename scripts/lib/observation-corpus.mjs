@@ -1,8 +1,9 @@
 /**
  * Observation corpora for the knowledge agent. A corpus is a filtered set of observations saved as JSON under
- * `<omcRoot>/corpora/<name>.json`. Priming sends it to one persisted claude session in `<omcRoot>/corpora/<name>/`; questions
- * resume that session. The model call is injected (`runModel`), so tests fake it. Persistence is on for these sessions only: the
- * corpus transcript lives in its own directory, not in the project's session list.
+ * `<omcRoot>/corpora/<name>.json`, where `omcRoot` is the root the corpora live in. The observations are read from `eventsRoot`, the
+ * state root that holds events.db; the two differ under OMC_MEMORY=1. Priming sends the corpus to one persisted claude session in
+ * `<omcRoot>/corpora/<name>/`; questions resume that session. The model call is injected (`runModel`), so tests fake it.
+ * Persistence is on for these sessions only: the corpus transcript lives in its own directory, not in the project's session list.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -85,15 +86,15 @@ function selectRows(rows, filters) {
 }
 
 /**
- * Writes the corpus file of `name` from the observations of the project. Returns { name, count, file }. Throws when the
+ * Writes the corpus file of `name` under `omcRoot` from the observations in `eventsRoot`. Returns { name, count, file }. Throws when the
  * observation store is unavailable or the name is not a slug.
  */
-export function buildCorpus({ omcRoot, name, filters = {} }) {
+export function buildCorpus({ omcRoot, eventsRoot, name, filters = {} }) {
   checkCorpusName(name);
   const reason = observationStoreUnavailableReason();
   if (reason) throw new Error(reason);
   const normalized = normalizeFilters(filters);
-  const db = openEvents(omcRoot, { create: false });
+  const db = openEvents(eventsRoot, { create: false });
   let rows = [];
   if (db) {
     try {
@@ -227,10 +228,10 @@ function savedFilters(omcRoot, name) {
  * Builds the corpus again and primes a new session for it. Without any filter the corpus keeps the filters it was built with.
  * Returns { name, count, file, sessionId }.
  */
-export async function rebuildCorpus({ omcRoot, name, filters = {}, runModel = defaultCorpusRun }) {
+export async function rebuildCorpus({ omcRoot, eventsRoot, name, filters = {}, runModel = defaultCorpusRun }) {
   checkCorpusName(name);
   const hasFilter = Object.values(filters).some((value) => value !== undefined);
-  const built = buildCorpus({ omcRoot, name, filters: hasFilter ? filters : (savedFilters(omcRoot, name) ?? filters) });
+  const built = buildCorpus({ omcRoot, eventsRoot, name, filters: hasFilter ? filters : (savedFilters(omcRoot, name) ?? filters) });
   const primed = await primeCorpus({ omcRoot, name, runModel });
   return { ...built, sessionId: primed.sessionId };
 }

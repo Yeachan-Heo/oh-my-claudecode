@@ -4,6 +4,8 @@
  * the two stay byte-identical for the same tool list.
  */
 
+import { resolve } from 'node:path';
+import { withWriteOrigin } from '../lib/write-origin.js';
 import { buildListToolsResponse, getEnabledTools, type ToolDef } from './tool-registry.js';
 
 export const PYTHON_TOOL_NAME = 'python_repl';
@@ -16,6 +18,12 @@ export type StandaloneToolResult = {
 /** The `tools/list` payload for the given tool list. */
 export function listStandaloneTools(tools: ToolDef[]): { tools: ReturnType<typeof buildListToolsResponse>['tools'] } {
   return buildListToolsResponse(undefined, tools);
+}
+
+/** The `workingDirectory` argument of a call when it is a non-empty string; the directory the call writes from. */
+function workingDirectoryOf(args: unknown): string | undefined {
+  const workingDirectory = typeof args === 'object' && args !== null ? (args as { workingDirectory?: unknown }).workingDirectory : undefined;
+  return typeof workingDirectory === 'string' && workingDirectory.length > 0 ? workingDirectory : undefined;
 }
 
 /** Runs one enabled tool. An unknown name, or a tool that throws, is an error result rather than a protocol error. */
@@ -37,7 +45,9 @@ export async function callStandaloneTool(
     // Only a task's call carries a signal, and only python_repl runs as a task. The LSP handlers take their output context
     // in the second position, so it is passed only with a signal: an empty options object would replace their default.
     const input = (args ?? {}) as unknown;
-    const result = options.signal ? await tool.handler(input, options) : await tool.handler(input);
+    const call = () => (options.signal ? tool.handler(input, options) : tool.handler(input));
+    const workingDirectory = workingDirectoryOf(input);
+    const result = await (workingDirectory === undefined ? call() : withWriteOrigin(resolve(workingDirectory), call));
     return {
       content: result.content,
       isError: result.isError ?? false,

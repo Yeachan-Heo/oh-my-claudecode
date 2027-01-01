@@ -49,12 +49,14 @@ teams that cannot be read
 - The `also waiting for you` items come from every directory of the listed sessions and teams, not only the current one. An ultragoal goal of a directory with another omc root gets `cd <dir> && omc ultragoal status` as its action, so the command runs in the directory of the goal. A mission takes the action of its session.
 - Team workers are read from their team state; a worker that is parked by a sleep is `idle` and one stopped by a restart is `waiting` until `omc team wake <team>`.
 - A session that has finished (`done`, `failed` or `stopped`) and has no process id, with its last entry older than 24 hours or unreadable, is not listed; it is counted in `N finished sessions not shown`.
-- A session switched off-record is listed with no last answer. The hidden flag `--exclude-off-record` leaves it out and counts it in `N off-record not shown`.
+- A session switched off-record is listed with no last answer. The hidden flag `--exclude-off-record` leaves it out, with the questions it asked, and counts it in `N off-record not shown`.
 - Lists are capped: at most 200 rows, 200 items, 200 questions, and 200 unreadable teams, with the idle rows cut first; texts are cut to 500 characters. What is cut is counted as `N more not shown`.
 - When `claude agents` gives no list, the first line says so, and the team workers are still listed.
 - Agents of other vendors that run outside OMC panels are not listed.
 - `--all` has no effect with `--agents`: every host session is listed.
-- `omc attention --agents --json` prints the overview: `schema_version`, `generated_at`, `host`, `rows`, `items`, `asks`, `unreadable_teams`, `hidden_finished`, `hidden_off_record`, and `omitted` (the counts cut per list). `asks` is empty and each row's `refs` is empty in this version.
+- `omc attention --agents --json` prints the overview: `schema_version`, `generated_at`, `host`, `rows`, `items`, `asks`, `unreadable_teams`, `hidden_finished`, `hidden_off_record`, and `omitted` (the counts cut per list).
+- `asks` lists the open questions only with `OMC_WISHLIST=1` (see TOOLS.md, Wish List). A question of a project whose directory no longer exists is left out, and nothing is deleted. A question of a session switched off-record is left out with `--exclude-off-record`.
+- `refs` on a session row lists the issue and pull request numbers that the session works on, from its prompts and its branch name. They are recorded only with `OMC_WORK_REFS=1` (see HOOKS.md, Work refs). A team worker row has no `refs`.
 
 ## Reply
 

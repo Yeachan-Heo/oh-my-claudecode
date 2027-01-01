@@ -4,15 +4,24 @@
  * and `memory publish obsidian` (every page, in batches, into the project folder). The gbrain command is a fake shell script.
  */
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { getWikiDir, listPages } from '../../../hooks/wiki/storage.js';
-import { listPublishQueue, projectSegment, publishEnabled, publishQueueDir } from '../../../features/memory-publish/queue.js';
+import { enqueuePublish, listPublishQueue, projectSegment, publishEnabled, publishQueueDir, readPublishEntry, type PublishEntry } from '../../../features/memory-publish/queue.js';
+import { allTools } from '../../../mcp/tool-registry.js';
+import { callStandaloneTool } from '../../../mcp/standalone-handlers.js';
+import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 import { memoryImportFromCommand } from '../memory-bundle.js';
 import { memoryPublishDrainCommand, memoryPublishObsidianCommand } from '../memory-publish.js';
+
+// The drain process is replaced by a fake: a test must never start a real drain.
+vi.mock('../../../features/memory-publish/drainer.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../../../features/memory-publish/drainer.js')>()),
+  startPublishDrain: () => {},
+}));
 
 const FAKE_GBRAIN = `#!/bin/sh
 printf '%s\\n' "$*" >> "$GBRAIN_LOG"
@@ -30,6 +39,9 @@ case "$1" in
   *) exit 2 ;;
 esac
 `;
+
+// The gbrain fake is a `#!/bin/sh` script, so the tests that run it are skipped where /bin/sh is not available.
+const onWindows = process.platform === 'win32';
 
 let root: string;
 let project: string;
@@ -50,6 +62,22 @@ function calls(): string[] {
   return existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean) : [];
 }
 
+/** The switch of the external services for one directory: security.disableExternalLLM in its project file. */
+function holdExternalServices(dir: string): void {
+  mkdirSync(join(dir, '.claude'), { recursive: true });
+  writeFileSync(join(dir, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+}
+
+/** A wiki page as the stores hand it to the queue. */
+function wikiEntry(key = 'auth.md'): Omit<PublishEntry, 'sinks'> {
+  return { project, key, kind: 'wiki', title: key, body: 'Token rules.', tags: [], sources: [], created: new Date().toISOString() };
+}
+
+/** The lines the publish drain printed on stdout. */
+function logged(): string[] {
+  return vi.mocked(console.log).mock.calls.map(call => String(call[0]));
+}
+
 /** Writes one entry of the publish queue, as the stores do when publishing is on. */
 function queueEntry(): void {
   const dir = publishQueueDir(project);
@@ -68,7 +96,7 @@ function queueEntry(): void {
 }
 
 beforeEach(() => {
-  root = mkdtempSync(join(tmpdir(), 'omc-memory-cli-'));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-memory-cli-')));
   project = join(root, 'project');
   mkdirSync(project);
   // A git repository gives the project its own state root, as in the other memory tests.
@@ -82,14 +110,20 @@ beforeEach(() => {
   vi.stubEnv('GBRAIN_LOG', log);
   vi.stubEnv('GBRAIN_DIR', fakeDir);
   vi.stubEnv('HOME', root);
+  vi.stubEnv('USERPROFILE', root);
   vi.stubEnv('OMC_GBRAIN_BIN', bin);
+  vi.stubEnv('CLAUDE_PROJECT_DIR', '');
+  vi.stubEnv('OMC_SECURITY', '');
+  clearSecurityConfigCache();
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  clearSecurityConfigCache();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -104,7 +138,7 @@ describe('memory import --from gbrain', () => {
     expect(calls()).toEqual([]);
   });
 
-  it('takes in every page with --all and returns 0', async () => {
+  it.skipIf(onWindows)('takes in every page with --all and returns 0', async () => {
     listing(['people-ana', 'deals-acme']);
     writeFileSync(join(fakeDir, 'people-ana.json'), JSON.stringify({ slug: 'people-ana', title: 'Ana', compiled_truth: 'Ana runs the team.' }));
     writeFileSync(join(fakeDir, 'deals-acme.json'), JSON.stringify({ slug: 'deals-acme', title: 'Acme', compiled_truth: 'Acme deal.' }));
@@ -113,7 +147,7 @@ describe('memory import --from gbrain', () => {
     expect(listPages(project)).toHaveLength(2);
   });
 
-  it('exits 1 when gbrain keeps failing to read pages', async () => {
+  it.skipIf(onWindows)('exits 1 when gbrain keeps failing to read pages', async () => {
     listing(['missing-a', 'missing-b', 'missing-c', 'missing-d', 'missing-e', 'missing-f']);
     const code = await memoryImportFromCommand('gbrain', { project, env: process.env, apply: true, all: true });
     expect(code).toBe(1);
@@ -146,12 +180,206 @@ describe('memory publish drain', () => {
     expect(listPublishQueue(project)).toHaveLength(1);
   });
 
-  it('sends the queued entry to gbrain when publishing is on for the project', async () => {
+  it.skipIf(onWindows)('sends the queued entry to gbrain when publishing is on for the project', async () => {
     vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
     const code = await memoryPublishDrainCommand({ project });
     expect(code).toBe(0);
     expect(calls().some(line => line.startsWith('put '))).toBe(true);
     expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it.skipIf(onWindows)('sends the entry of --project, not of the process cwd', async () => {
+    const elsewhere = join(root, 'elsewhere');
+    mkdirSync(elsewhere);
+    vi.spyOn(process, 'cwd').mockReturnValue(elsewhere);
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
+    const code = await memoryPublishDrainCommand({ project });
+    expect(code).toBe(0);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it('holds an entry queued without a directory by the switch of the project root', async () => {
+    // The entry of the beforeEach of this block has no directory: it counts from the project root.
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
+    holdExternalServices(project);
+    expect(await memoryPublishDrainCommand({ project })).toBe(0);
+    expect(logged()).toContain('published 0, skipped 0');
+    expect(logged()).toContain('gbrain held auth.md: security.disableExternalLLM is set: no gbrain command is started');
+    expect(calls()).toEqual([]);
+    expect(listPublishQueue(project)).toHaveLength(1);
+  });
+
+  it('refuses a home directory under OMC_MEMORY=1: exit 1 with the reason, and creates no state', async () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
+    const code = await memoryPublishDrainCommand({ project: root });
+    expect(code).toBe(1);
+    expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain('Memory location refused:');
+    expect(calls()).toEqual([]);
+    expect(existsSync(join(root, '.omc'))).toBe(false);
+  });
+});
+
+describe('memory publish from a linked worktree under OMC_MEMORY=1', () => {
+  let worktree: string;
+  let fetchMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
+    vi.stubEnv('OMC_MEMORY_PUBLISH_GBRAIN', '1');
+    // Notion is reached only through the global fetch, so a call to it shows here.
+    fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    // The worktree shares the memory of the project: its memory root is the project root.
+    execFileSync('git', ['-C', project, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    worktree = join(root, 'worktree');
+    execFileSync('git', ['-C', project, 'worktree', 'add', '-q', '--detach', worktree]);
+  });
+
+  it('a write from the worktree with the switch queues nothing for gbrain or Notion, and a drain there sends nothing', async () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_NOTION', '1');
+    vi.stubEnv('OMC_NOTION_TOKEN', 'secret_testtoken');
+    vi.stubEnv('OMC_NOTION_DATABASE_ID', '0123456789abcdef0123456789abcdef');
+    holdExternalServices(worktree);
+    enqueuePublish(project, [wikiEntry()], process.env, worktree);
+    expect(listPublishQueue(project)).toEqual([]);
+    expect(await memoryPublishDrainCommand({ project: worktree })).toBe(0);
+    expect(calls()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps an entry queued from the main checkout while the drain runs in the worktree with the switch', async () => {
+    enqueuePublish(project, [wikiEntry()], process.env, project);
+    expect(listPublishQueue(project)).toHaveLength(1);
+    holdExternalServices(worktree);
+    expect(await memoryPublishDrainCommand({ project: worktree })).toBe(0);
+    expect(logged()).toContain('published 0, skipped 0');
+    expect(logged()).toContain('gbrain held auth.md: security.disableExternalLLM is set: no gbrain command is started');
+    expect(calls()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(listPublishQueue(project)).toHaveLength(1);
+  });
+
+  it.skipIf(onWindows)('sends that entry to gbrain when the drain runs in the main checkout, which holds no switch', async () => {
+    // The switch is in the worktree only: it decides for the entries written there and for the drains run there.
+    enqueuePublish(project, [wikiEntry()], process.env, project);
+    holdExternalServices(worktree);
+    expect(await memoryPublishDrainCommand({ project })).toBe(0);
+    expect(calls().some(line => line.startsWith('put '))).toBe(true);
+    expect(listPublishQueue(project)).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('holds an entry queued from the worktree before its switch was written, when the drain runs in the main checkout', async () => {
+    enqueuePublish(project, [wikiEntry()], process.env, worktree);
+    expect(listPublishQueue(project)).toHaveLength(1);
+    holdExternalServices(worktree);
+    expect(await memoryPublishDrainCommand({ project })).toBe(0);
+    expect(logged()).toContain('gbrain held auth.md: security.disableExternalLLM is set: no gbrain command is started');
+    expect(logged()).not.toContain('gbrain stopped');
+    expect(calls()).toEqual([]);
+    expect(listPublishQueue(project)).toHaveLength(1);
+  });
+
+  it('sends to the Obsidian vault from the worktree that holds the switch', async () => {
+    const vault = join(root, 'vault');
+    mkdirSync(join(vault, '.obsidian'), { recursive: true });
+    vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', vault);
+    holdExternalServices(worktree);
+    enqueuePublish(project, [wikiEntry()], process.env, worktree);
+    expect(listPublishQueue(project)).toHaveLength(1);
+    expect(await memoryPublishDrainCommand({ project: worktree })).toBe(0);
+    expect(String(vi.mocked(console.log).mock.calls.at(-1)?.[0])).toBe('published 1, skipped 0');
+    expect(listPublishQueue(project)).toEqual([]);
+    expect(calls()).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(onWindows)('sends a write from the worktree to gbrain when no switch applies', async () => {
+    enqueuePublish(project, [wikiEntry()], process.env, worktree);
+    expect(listPublishQueue(project)).toHaveLength(1);
+    expect(await memoryPublishDrainCommand({ project: worktree })).toBe(0);
+    expect(calls().some(line => line.startsWith('put '))).toBe(true);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
+  it.skipIf(onWindows)('a held entry at the head of the queue does not stop the entries behind it', async () => {
+    // Queued from the worktree before its switch was written: it is held once the switch is there.
+    enqueuePublish(project, [wikiEntry('auth.md')], process.env, worktree);
+    holdExternalServices(worktree);
+    enqueuePublish(project, [wikiEntry('billing.md')], process.env, project);
+    expect(listPublishQueue(project)).toHaveLength(2);
+
+    expect(await memoryPublishDrainCommand({ project })).toBe(0);
+
+    const puts = calls().filter(line => line.startsWith('put ') && line.includes('/obs/'));
+    expect(puts).toHaveLength(1);
+    expect(puts[0]).toContain('billing');
+    expect(logged()).toContain('gbrain held auth.md: security.disableExternalLLM is set: no gbrain command is started');
+    const remaining = listPublishQueue(project).map(name => readPublishEntry(publishQueueDir(project), name));
+    expect(remaining.map(entry => entry?.key)).toEqual(['auth.md']);
+    expect(remaining[0]?.sinks).toEqual(['gbrain']);
+  });
+
+  it.skipIf(onWindows)('a later entry of a held page waits behind it, and the other pages are still sent', async () => {
+    enqueuePublish(project, [wikiEntry('auth.md')], process.env, worktree);
+    holdExternalServices(worktree);
+    enqueuePublish(project, [wikiEntry('auth.md')], process.env, project);
+    enqueuePublish(project, [wikiEntry('billing.md')], process.env, project);
+    expect(listPublishQueue(project)).toHaveLength(3);
+
+    expect(await memoryPublishDrainCommand({ project })).toBe(0);
+
+    expect(logged()).toContain('gbrain held auth.md: an earlier entry of auth.md is held');
+    const puts = calls().filter(line => line.startsWith('put ') && line.includes('/obs/'));
+    expect(puts).toHaveLength(1);
+    expect(puts[0]).toContain('billing');
+    expect(listPublishQueue(project)).toHaveLength(2);
+  });
+  /** The entries of the project queue, oldest first. */
+  function queuedEntries(): PublishEntry[] {
+    return listPublishQueue(project)
+      .map(name => readPublishEntry(publishQueueDir(project), name))
+      .filter((entry): entry is PublishEntry => entry !== null);
+  }
+
+  /** A wiki page through wiki_add and a project note through project_memory_write, each called with the worktree as its directory. */
+  async function writeFromWorktree(): Promise<void> {
+    const page = await callStandaloneTool(allTools, 'wiki_add', { title: 'Auth', content: 'Token rules.', workingDirectory: worktree });
+    expect(page.isError).toBe(false);
+    const note = await callStandaloneTool(allTools, 'project_memory_write', {
+      memory: { customNotes: [{ timestamp: Date.now(), source: 'manual', category: 'decision', content: 'Use cookies.' }] },
+      workingDirectory: worktree,
+    });
+    expect(note.isError).toBe(false);
+  }
+
+  it('a wiki page and a project note written through the tool handlers from the worktree queue for Obsidian only, under its switch', async () => {
+    mkdirSync(join(root, 'vault', '.obsidian'), { recursive: true });
+    vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', join(root, 'vault'));
+    holdExternalServices(worktree);
+    // The process runs in the main checkout: the origin of each entry must come from the tool call, not from the process.
+    vi.spyOn(process, 'cwd').mockReturnValue(project);
+
+    await writeFromWorktree();
+
+    const entries = queuedEntries();
+    expect(entries.map(entry => entry.kind)).toEqual(['wiki', 'note']);
+    for (const entry of entries) {
+      expect(entry.sinks).toEqual(['obsidian']);
+      expect(realpathSync.native(String(entry.cwd))).toBe(realpathSync.native(worktree));
+    }
+  });
+
+  it('the same writes from the worktree without its switch queue for gbrain as well as Obsidian', async () => {
+    mkdirSync(join(root, 'vault', '.obsidian'), { recursive: true });
+    vi.stubEnv('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT', join(root, 'vault'));
+    vi.spyOn(process, 'cwd').mockReturnValue(project);
+
+    await writeFromWorktree();
+
+    expect(queuedEntries().map(entry => entry.sinks)).toEqual([['obsidian', 'gbrain'], ['obsidian', 'gbrain']]);
   });
 });
 
@@ -237,5 +465,14 @@ describe('memory publish obsidian', () => {
     const named = await memoryPublishObsidianCommand({ vault, source: 'laptop', project, pages: 'broken.md' });
     expect(named).toBe(1);
     expect(String(vi.mocked(console.error).mock.calls.at(-1)?.[0])).toContain('no readable wiki page broken.md');
+  });
+
+  it('refuses a home directory under OMC_MEMORY=1: exit 1 with the reason, and writes no vault folder or state', async () => {
+    vi.stubEnv('OMC_MEMORY', '1');
+    const code = await memoryPublishObsidianCommand({ vault, source: 'laptop', project: root });
+    expect(code).toBe(1);
+    expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain('Memory location refused:');
+    expect(existsSync(join(vault, 'OMC'))).toBe(false);
+    expect(existsSync(join(root, '.omc'))).toBe(false);
   });
 });

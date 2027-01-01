@@ -3,7 +3,8 @@
  * delete.enabled), their bounds, the exact-match check before any DELETE, and the host approval flag in tools/list.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -385,12 +386,14 @@ describe('disableExternalLLM and the external memory tools', () => {
 
   it('refuses a call made under the switch of the user config, with no request', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(record('alpha')));
-    const env = envWith(REMOTE);
+    // The user config home is named in the environment the tools are built from, on every platform (XDG on POSIX, APPDATA on Windows).
+    const configHome = join(dir, 'xdg');
+    const env = { ...envWith(REMOTE), XDG_CONFIG_HOME: configHome, APPDATA: configHome };
     const tool = buildAllTools(env).find(candidate => candidate.name === 'external_memory_get');
     if (!tool) throw new Error('external_memory_get is not registered without the switch');
 
-    mkdirSync(join(dir, 'xdg', 'claude-omc'), { recursive: true });
-    writeFileSync(join(dir, 'xdg', 'claude-omc', 'config.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    mkdirSync(join(configHome, 'claude-omc'), { recursive: true });
+    writeFileSync(join(configHome, 'claude-omc', 'config.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
     const result = await tool.handler({ memoryId: MEMORY_ID });
 
     expect(result.isError).toBe(true);
@@ -404,7 +407,8 @@ describe('disableExternalLLM and the external memory tools', () => {
     const tool = buildAllTools(env).find(candidate => candidate.name === 'external_memory_get');
     if (!tool) throw new Error('external_memory_get is not registered without the switch');
 
-    process.env.OMC_SECURITY = 'strict';
+    // The tool reads the switch from the environment it was built from, which is the live process environment in production.
+    env.OMC_SECURITY = 'strict';
     const result = await tool.handler({ memoryId: MEMORY_ID });
 
     expect(result.isError).toBe(true);
@@ -438,5 +442,61 @@ describe('disableExternalLLM and the external memory tools', () => {
     expect(result.isError).toBeUndefined();
     expect(JSON.parse(textOf(result)).status).toBe('found');
     expect(fetchSpy).toHaveBeenCalled();
+  });
+
+  describe('in a linked worktree under OMC_MEMORY=1', () => {
+    let parent: string;
+    let main: string;
+    let checkout: string;
+
+    const git = (cwd: string, args: string[]) => execFileSync('git', [
+      '-c', 'user.name=test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', ...args,
+    ], { cwd, stdio: 'ignore' });
+
+    /** The session runs in the linked worktree; the environment names the worktree as the project directory. */
+    const envInWorktree = (): NodeJS.ProcessEnv => ({ ...writeProviderFiles(dir, REMOTE, { ...FULL }), CLAUDE_PROJECT_DIR: checkout, OMC_MEMORY: '1' });
+
+    beforeEach(() => {
+      parent = realpathSync.native(mkdtempSync(join(tmpdir(), 'external-tools-wt-')));
+      main = join(parent, 'main');
+      checkout = join(parent, 'checkout');
+      mkdirSync(main);
+      git(main, ['init', '-q']);
+      git(main, ['commit', '-q', '--allow-empty', '-m', 'init']);
+      git(main, ['worktree', 'add', '-q', '--detach', checkout]);
+      vi.stubEnv('OMC_MEMORY', '1');
+      vi.spyOn(process, 'cwd').mockReturnValue(checkout);
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      rmSync(parent, { recursive: true, force: true });
+    });
+
+    it('registers no external memory tool while the switch is in its main worktree, and sends no request', () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+      expect(externalNames(envInWorktree())).toEqual(EXTERNAL_TOOLS);
+      switchOn(main);
+      expect(externalNames(envInWorktree())).toEqual([]);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    it('refuses a call while the switch is in its main worktree, and calls the service once the switch is lifted', async () => {
+      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ results: [{ id: MEMORY_ID, memory: 'alpha', user_id: SCOPE_USER }] })));
+      const tool = buildAllTools(envInWorktree()).find(candidate => candidate.name === 'external_memory_search');
+      if (!tool) throw new Error('external_memory_search is not registered without the switch');
+
+      switchOn(main);
+      const refused = await tool.handler({ query: 'deploy' });
+      expect(refused.isError).toBe(true);
+      expect(textOf(refused)).toContain('disableExternalLLM');
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      rmSync(join(main, '.claude'), { recursive: true, force: true });
+      const allowed = await tool.handler({ query: 'deploy' });
+      expect(allowed.isError).toBeUndefined();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    });
   });
 });

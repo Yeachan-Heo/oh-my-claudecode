@@ -1,0 +1,40 @@
+ 
+  [38;2;99;168;248m>_ [1m[39mOpenAI Codex[0;2m (v0.178.0)
+[0m     [2m/example/workdir/codex-test-session/demo-dirs
+[0m 
+[38;2;238;238;238m[48;2;68;68;68m                                                                                                                        
+[1;2m› [0m[38;2;238;238;238m[48;2;68;68;68mfirst ask                                                                                                             
+                                                                                                                        
+[1;2m› [0m[38;2;238;238;238m[48;2;68;68;68msecond message                                                                                                        
+                                                                                                                        
+[39m[49m 
+ 
+                                                            
+                                                                     
+                                                                        
+                                                                         
+                                                                          
+                                                                          
+                                                                           
+                                                                            
+                                                                            
+                                                                             
+                                                                            
+                                                                            
+                                                                           
+                                                                        
+                                                                      
+                                                                     
+                                                                   
+ 
+ 
+                                 
+ 
+[1m[38;2;128;128;128m•[0m [2mReconnecting... waiting for network[0m [2m(14s • [0;1mesc[0;2m to interrupt)[0m                               
+[2m  └ Connection failed: error sending request
+[0m 
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[1m[39m›[0m [2mAsk Codex to do anything[0m                                                                                              
+[38;2;128;128;128m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;2;246;226;183mgpt-5.1-codex default[39m · [38;2;171;223;167m/example/workdir/codex-test-session/demo-dirs[39m · [38;2;137;220;235mfirst ask[39m                                     
+  [1m←[0m for agents · [1m?[0m for shortcuts                                                               ⚠ [38;2;196;167;103m1 warning[39m · [1mf2[0m to view

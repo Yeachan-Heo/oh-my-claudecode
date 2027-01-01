@@ -4,6 +4,9 @@
  */
 import type { Command } from 'commander';
 import { getOmcRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { memoryOmcRootOf } from '../../features/memory-bundle/collect.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import {
   buildCorpus,
   listCorpora,
@@ -32,6 +35,12 @@ interface CorpusCommandOptions {
   project?: string;
 }
 
+// The two roots of a corpus action: `eventsRoot` holds events.db (the state root of the worktree), `omcRoot` holds the corpora.
+interface CorpusRoots {
+  eventsRoot: string;
+  omcRoot: string;
+}
+
 function splitList(value: string | undefined): string[] | undefined {
   return value === undefined ? undefined : value.split(',').map((item) => item.trim()).filter(Boolean);
 }
@@ -48,8 +57,10 @@ function filtersOf(options: FilterOptions): CorpusFilters {
   };
 }
 
-// Runs one corpus action in the project store. Prints the error and sets the exit code instead of throwing.
-async function run(options: CorpusCommandOptions, action: (omcRoot: string) => Promise<void> | void): Promise<void> {
+// Runs one corpus action. Prints the error and sets the exit code instead of throwing. Under OMC_MEMORY=1 a directory whose memory
+// location is refused gets no corpus, as the memory tools refuse it. The corpora live in that memory location (so a linked worktree
+// shares them with its repository); the events stay in the state root of the worktree.
+async function run(options: CorpusCommandOptions, action: (roots: CorpusRoots) => Promise<void> | void): Promise<void> {
   if (!observationsOn(process.env)) {
     console.error('observation corpora are off: set OMC_OBSERVATIONS=1');
     process.exitCode = 2;
@@ -61,8 +72,17 @@ async function run(options: CorpusCommandOptions, action: (omcRoot: string) => P
     process.exitCode = 1;
     return;
   }
+  const directory = options.project ?? process.cwd();
+  const memory = resolveSessionMemoryRoot(directory);
+  if (!memory.ok) {
+    console.error(`Memory location refused: ${memory.reason}`);
+    process.exitCode = 1;
+    return;
+  }
   try {
-    await action(getOmcRoot(resolveToWorktreeRoot(options.project ?? process.cwd())));
+    const eventsRoot = getOmcRoot(resolveToWorktreeRoot(directory));
+    const omcRoot = memorySwitch('memory', process.env) ? memoryOmcRootOf(directory) : eventsRoot;
+    await action({ eventsRoot, omcRoot });
   } catch (error) {
     console.error((error as Error).message);
     process.exitCode = 1;
@@ -86,14 +106,14 @@ export function registerMemoryCorpusCommand(memoryCmd: Command): void {
     .option('--date-start <date>', 'Keep observations at or after this date (a bare YYYY-MM-DD is UTC midnight)')
     .option('--date-end <date>', 'Keep observations at or before this date (a bare YYYY-MM-DD covers the whole day, UTC)')
     .option('--limit <n>', 'Observations kept, 1 to 500 (default 50)')
-    .action((options: FilterOptions & CorpusCommandOptions & { name: string }) => run(options, (omcRoot) => {
-      const built = buildCorpus({ omcRoot, name: options.name, filters: filtersOf(options) });
+    .action((options: FilterOptions & CorpusCommandOptions & { name: string }) => run(options, ({ eventsRoot, omcRoot }) => {
+      const built = buildCorpus({ omcRoot, eventsRoot, name: options.name, filters: filtersOf(options) });
       console.log(`corpus ${built.name}: ${built.count} observations`);
     }));
 
   withProject(corpus.command('list'))
     .description('List the corpora of this project with their row count and primed state')
-    .action((options: CorpusCommandOptions) => run(options, (omcRoot) => {
+    .action((options: CorpusCommandOptions) => run(options, ({ omcRoot }) => {
       const limit = observerMaxCalls({ OMC_OBSERVER_MAX_CALLS: process.env.OMC_OBSERVER_MAX_CALLS });
       console.log(`observer calls per session: ${limit}`);
       for (const row of listCorpora(omcRoot)) {
@@ -103,14 +123,14 @@ export function registerMemoryCorpusCommand(memoryCmd: Command): void {
 
   withProject(corpus.command('prime <name>'))
     .description('Prime the corpus into a persisted session (one model call)')
-    .action((name: string, options: CorpusCommandOptions) => run(options, async (omcRoot) => {
+    .action((name: string, options: CorpusCommandOptions) => run(options, async ({ omcRoot }) => {
       const { sessionId } = await primeCorpus({ omcRoot, name });
       console.log(`corpus ${name} primed (session ${sessionId})`);
     }));
 
   withProject(corpus.command('query <name> <question...>'))
     .description('Ask a question of a primed corpus')
-    .action((name: string, question: string[], options: CorpusCommandOptions) => run(options, async (omcRoot) => {
+    .action((name: string, question: string[], options: CorpusCommandOptions) => run(options, async ({ omcRoot }) => {
       const { answer } = await queryCorpus({ omcRoot, name, question: question.join(' ') });
       console.log(answer);
     }));
@@ -124,14 +144,14 @@ export function registerMemoryCorpusCommand(memoryCmd: Command): void {
     .option('--date-start <date>', 'Keep observations at or after this date (a bare YYYY-MM-DD is UTC midnight)')
     .option('--date-end <date>', 'Keep observations at or before this date (a bare YYYY-MM-DD covers the whole day, UTC)')
     .option('--limit <n>', 'Observations kept, 1 to 500 (default 50)')
-    .action((name: string, options: FilterOptions & CorpusCommandOptions) => run(options, async (omcRoot) => {
-      const built = await rebuildCorpus({ omcRoot, name, filters: filtersOf(options) });
+    .action((name: string, options: FilterOptions & CorpusCommandOptions) => run(options, async ({ eventsRoot, omcRoot }) => {
+      const built = await rebuildCorpus({ omcRoot, eventsRoot, name, filters: filtersOf(options) });
       console.log(`corpus ${name}: ${built.count} observations, primed (session ${built.sessionId})`);
     }));
 
   withProject(corpus.command('reprime <name>'))
     .description('Prime the corpus again into a new session')
-    .action((name: string, options: CorpusCommandOptions) => run(options, async (omcRoot) => {
+    .action((name: string, options: CorpusCommandOptions) => run(options, async ({ omcRoot }) => {
       const { sessionId } = await primeCorpus({ omcRoot, name });
       console.log(`corpus ${name} primed again (session ${sessionId})`);
     }));
