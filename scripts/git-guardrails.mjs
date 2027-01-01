@@ -1782,21 +1782,6 @@ function shellCommandInfo(tokens) {
   return read;
 }
 
-// A shell text that is one plain word: no quoting, expansion, assignment, separator or whitespace. Repeating such a text runs the same plain command
-// again, so the labels, assignments and config writes it yields are already read once. A directory word stays, since two runs move twice.
-const PLAIN_WORD_TEXT = /^[A-Za-z0-9_@%:,./-]+$/;
-function uniqueTexts(texts) {
-  const seen = new Set();
-  const unique = [];
-  for (const text of texts) {
-    if (seen.has(text)) {
-      if (PLAIN_WORD_TEXT.test(text) && !DIRECTORY_WORDS.has(text)) continue;
-    } else seen.add(text);
-    unique.push(text);
-  }
-  return unique;
-}
-
 function readShellCommand(tokens, budget) {
   const command = commandStart(tokens);
   if (!command) return { text: null, trap: false };
@@ -1815,8 +1800,7 @@ function readShellCommand(tokens, budget) {
     // Under xargs a shell with no script in any reading runs the input: its script, or the files it names (xargs sh, xargs bash -x, xargs bash file).
     if (command.xargs && !readings.some((reading) => reading.scripted)) texts.push(INPUT_TEXT);
   }
-  const unique = uniqueTexts(texts);
-  return { text: unique.length > 0 ? unique.join('\n') : null, trap };
+  return { text: texts.length > 0 ? texts.join('\n') : null, trap };
 }
 
 // The long options the verdict tests, per subcommand. git takes any unique prefix of a long option (reset --har, clean --f, branch --forc), so a
