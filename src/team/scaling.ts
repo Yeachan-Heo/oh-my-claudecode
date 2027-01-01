@@ -60,6 +60,7 @@ import {
   type WorkerStatus,
 } from "./team-ops.js";
 import { recordRetiredWorker } from "./team-history.js";
+import { finalizeRemoteWorker, type RemoteFinalizeResult } from "./remote-launch.js";
 import {
   isValidTmuxServerIdentity,
   type TeamConfig,
@@ -521,6 +522,10 @@ export async function scaleUpOwned(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<ScaleUpResult | ScaleError> {
   assertScalingEnabled(env);
+  // A remote worker is placed on its host when the team starts; a running team takes only local workers.
+  if (agentType.includes("@")) {
+    return { ok: false, error: "Remote workers can be added only when the team starts." };
+  }
   registerTeamCustomProviders(cwd);
   const cliAgentType = asCliAgentType(agentType);
 
@@ -3256,6 +3261,29 @@ export async function scaleDownOwned(
 
       // Container names are keyed on the team's leader_cwd, as at team start and scale-up.
       const workCwd = config.leader_cwd ?? leaderCwd;
+      // A remote worker's copy on its host is finalized before any local copy goes. All remote workers are finalized first, so a host
+      // that does not confirm leaves every worker of the scale down in the config and no local copy removed.
+      for (const w of targetWorkers) {
+        if (!w.remote) continue;
+        const remote = w.remote;
+        let finalized: RemoteFinalizeResult;
+        try {
+          finalized = await finalizeRemoteWorker(w, { teamName: sanitized, cwd: leaderCwd });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const reason = message.startsWith("worker_remote_cleanup_failed")
+            ? message
+            : `worker_remote_cleanup_failed:${w.name}: ${message}`;
+          await markScaleDownFailed(reason);
+          return { ok: false, error: reason };
+        }
+        for (const warning of finalized.warnings) {
+          process.stderr.write(`${w.name} @${remote.host}: ${warning}\n`);
+        }
+        if (finalized.outcome === "kept") {
+          process.stderr.write(`Unsaved work was kept on ${remote.host}: ${finalized.path ?? finalized.reason ?? "path not reported"}\n`);
+        }
+      }
       for (const w of targetWorkers) {
         if (w.launch_descriptor && isContainerLaunch(w.launch_descriptor, sanitized, w.name, workCwd)) {
           try {

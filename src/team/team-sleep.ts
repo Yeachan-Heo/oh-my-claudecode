@@ -1,5 +1,6 @@
 import { migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { removeWorkerContainer } from './model-contract.js';
+import { parkRemoteWorker } from './remote-launch.js';
 import { ensureRuntimeCheckpoints } from './runtime-checkpoint.js';
 import { configuredPaneOwnership, paneTreeFence } from './runtime-v2.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
@@ -11,7 +12,7 @@ import { isTeamFromEarlierBoot } from './host-boot.js';
 import { teamListTasks } from './team-ops.js';
 import { withSleep } from './team-config-commit.js';
 import { getOwnedWorkerLiveness, killOwnedWorkerPane, type WorkerPaneOwnership } from './tmux-session.js';
-import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider, retireAndCleanupCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
+import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider, retireAndCleanupCurrentWorkerLaunchAttempt, type WorkerLaunchAttempt } from './worker-launch-ack.js';
 import { resolveWorkerConversation, type WorkerConversation } from './worker-conversation.js';
 import type { TeamConfig, TeamInstanceId, TeamSleepState, WorkerInfo, WorkerParked } from './types.js';
 
@@ -19,6 +20,10 @@ import type { TeamConfig, TeamInstanceId, TeamSleepState, WorkerInfo, WorkerPark
 const SAVE_RETRIES = 5;
 /** How long the owner's idle check may take before the sleep is refused as not idle. */
 const CONFIRM_IDLE_TIMEOUT_MS = 8_000;
+/** How long a remote worker's bridge may take to end on its own after its agent is parked on the host. */
+const REMOTE_SYNC_END_TIMEOUT_MS = 60_000;
+/** How often the launch provider of a remote worker is observed while its bridge ends. */
+const REMOTE_SYNC_POLL_MS = 500;
 
 export interface SleepTeamOptions {
   instanceId: TeamInstanceId;
@@ -27,6 +32,8 @@ export interface SleepTeamOptions {
   expectedLeader?: { session_id: string; process: TeamConfig['leader_process'] };
   /** Read-only idle check run under the lifecycle lock; false, a throw or a timeout refuses the sleep. */
   confirmIdle?: (config: TeamConfig) => Promise<boolean>;
+  /** Longest wait for a remote worker's sync to end after its agent is parked. Defaults to 60 seconds. */
+  remoteSyncEndTimeoutMs?: number;
 }
 
 export interface SleepTeamResult {
@@ -128,11 +135,41 @@ export function conversationRecord(conversation: WorkerConversation | null): Wor
     : null;
 }
 
+const sleepFor = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Parks a remote worker's agent on its host, then waits for its launch provider to end: the bridge ends once the host has drained the run.
+ * The pane outlives the provider (it is a shell), so the pane is not the signal. False when the host does not confirm the park, when it
+ * reports the agent as missing (nothing was stopped), or when the provider is still running at the deadline.
+ */
+async function parkRemoteWorkerAndWait(
+  config: TeamConfig,
+  worker: WorkerInfo,
+  attempt: WorkerLaunchAttempt,
+  cwd: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  let parked: { missing: boolean };
+  try {
+    parked = await parkRemoteWorker(worker, { teamName: config.name, cwd });
+  } catch {
+    return false;
+  }
+  if (parked.missing) return false;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await observeWorkerLaunchProvider(attempt, deadline) === 'dead') return true;
+    const left = deadline - Date.now();
+    if (left <= 0) return false;
+    await sleepFor(Math.min(REMOTE_SYNC_POLL_MS, left));
+  }
+}
+
 /**
  * Stops one worker's pane under the launch the worker recorded. Returns the parked record only with proof the provider is dead; any
  * doubt (missing ownership or launch, a failed checkpoint, a failed cleanup, a provider still alive or unknown) returns null and the
  * worker keeps its pane. The launch is read by its recorded identity, not as the current launch: a provider that has already exited
- * has no current launch left to read.
+ * has no current launch left to read. A remote worker is parked on its host first, and its pane is stopped only after its bridge ended.
  */
 async function stopWorkerPane(
   config: TeamConfig,
@@ -141,6 +178,7 @@ async function stopWorkerPane(
   paneId: string,
   cwd: string,
   conversation: WorkerParked['conversation'],
+  remoteSyncEndTimeoutMs: number,
 ): Promise<WorkerParked | null> {
   const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
   const ownership: WorkerPaneOwnership | null = configuredPaneOwnership(config, worker);
@@ -162,6 +200,7 @@ async function stopWorkerPane(
     ?? tasks.some((task) => task.owner === worker.name && task.status === 'in_progress');
   const checkpoints = await ensureRuntimeCheckpoints(config.name, worker.name, cwd, 'worker_stopped');
   if (checkpoints.some((result) => !result.ok)) return null;
+  if (worker.remote && !(await parkRemoteWorkerAndWait(config, worker, attempt, cwd, remoteSyncEndTimeoutMs))) return null;
   const fence = paneTreeFence(ownership);
   const cleaned = await retireAndCleanupCurrentWorkerLaunchAttempt(
     attempt,
@@ -188,7 +227,13 @@ async function stopWorkerPane(
   };
 }
 
-async function stopWorker(config: TeamConfig, instanceId: TeamInstanceId, worker: WorkerInfo, cwd: string): Promise<WorkerStop> {
+async function stopWorker(
+  config: TeamConfig,
+  instanceId: TeamInstanceId,
+  worker: WorkerInfo,
+  cwd: string,
+  remoteSyncEndTimeoutMs: number,
+): Promise<WorkerStop> {
   // A parked worker without its pane is stopped already, unless its earlier cleanup is still pending.
   if (worker.parked && !worker.pane_id) {
     return { name: worker.name, stopped: !worker.parked.cleanup_pending, resumable: worker.parked.conversation !== null, park: null };
@@ -203,7 +248,7 @@ async function stopWorker(config: TeamConfig, instanceId: TeamInstanceId, worker
   // A worker that was never launched has neither a pane nor a launch attempt: nothing runs for it, so it is stopped already.
   if (!worker.pane_id && !worker.launch_attempt_id) return { name: worker.name, stopped: true, resumable, park: null };
   if (!worker.pane_id) return { name: worker.name, stopped: false, resumable, park: null };
-  const park = await stopWorkerPane(config, instanceId, worker, worker.pane_id, cwd, conversation).catch(() => null);
+  const park = await stopWorkerPane(config, instanceId, worker, worker.pane_id, cwd, conversation, remoteSyncEndTimeoutMs).catch(() => null);
   return { name: worker.name, stopped: park !== null, resumable, park };
 }
 
@@ -252,8 +297,9 @@ export async function sleepTeam(teamName: string, cwd: string, options: SleepTea
   });
   if ('refused' in entered) return { outcome: 'refused', reason: entered.refused, workers: [] };
 
+  const remoteSyncEndTimeoutMs = options.remoteSyncEndTimeoutMs ?? REMOTE_SYNC_END_TIMEOUT_MS;
   const stops = await Promise.all(
-    entered.config.workers.map((worker) => stopWorker(entered.config, options.instanceId, worker, cwd)),
+    entered.config.workers.map((worker) => stopWorker(entered.config, options.instanceId, worker, cwd, remoteSyncEndTimeoutMs)),
   );
   const stopsByName = new Map(stops.map((stop) => [stop.name, stop]));
 

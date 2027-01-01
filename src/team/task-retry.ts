@@ -63,7 +63,8 @@ function refused(
 }
 
 /**
- * Runs a failed task again on the same task number, optionally on another model or reasoning effort.
+ * Runs a failed task again on the same task number, optionally on another model or reasoning effort. A remote worker
+ * keeps its model and reasoning effort, so a retry of one refuses them.
  * The worker is stopped, the task is reopened, the launch is rewritten and the worker is started again.
  * The whole retry runs under one lock of the team, so a second retry is refused before anything is stopped.
  * A refusal before the stop leaves the worker running. From the stop on, the worker is started again on its current
@@ -127,6 +128,10 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
     return fail('task_not_failed', { worker: workerName, status: task.status });
   }
 
+  // A remote worker's model and effort are part of its spec on the host, which a retry does not rewrite. Refused before any stop.
+  if (worker.remote && (input.model !== undefined || input.reasoningEffort !== undefined)) {
+    return fail('remote_launch_settings_fixed', { worker: workerName });
+  }
   const descriptor = worker.launch_descriptor;
   if (!descriptor) return fail('launch_descriptor_unresolvable', { worker: workerName });
   // A team's own provider resolves only once its team.customProviders are registered.

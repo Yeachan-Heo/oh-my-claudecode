@@ -885,6 +885,106 @@ describe('deriveWorkerAttention: provider state', () => {
   });
 });
 
+describe('deriveWorkerAttention: remote link', () => {
+  type RemoteLink = NonNullable<SnapshotWorker['remoteLink']>;
+  const link = (state: RemoteLink['state'], since: string): RemoteLink => ({
+    host: 'build',
+    state,
+    since,
+    launch_attempt_id: 'attempt-1',
+    fetched_head: null,
+    last_error: null,
+  });
+
+  it('gives no entry for a reconnecting link before it has been down for ten minutes', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], remoteLink: link('reconnecting', minutesAgo(9)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('gives one remote_disconnected entry once the link has been down for ten minutes', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], remoteLink: link('reconnecting', minutesAgo(10)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'remote_disconnected',
+        reason: 'the remote link to build has been down for 10m',
+        since: minutesAgo(10),
+        task_ids: ['1'],
+        key: 'remote_disconnected:worker-1',
+      },
+    ]);
+  });
+
+  it('gives no silent entry for a reconnecting link with a screen still for forty minutes', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-1', assignedTasks: ['1'], unchangedSince: minutesAgo(40), remoteLink: link('reconnecting', minutesAgo(5)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('gives no not_reporting entry for a reconnecting link, even with a stall reason', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-1',
+          assignedTasks: ['1'],
+          unchangedSince: minutesAgo(40),
+          stallReason: 'no_work_start_evidence',
+          remoteLink: link('reconnecting', minutesAgo(5)),
+        }),
+      ],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('a dead worker with a reconnecting link gives the dead entry', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-1',
+          liveness: 'dead',
+          providerLiveness: 'dead',
+          assignedTasks: ['1'],
+          remoteLink: link('reconnecting', minutesAgo(20)),
+        }),
+      ],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['dead']);
+  });
+
+  it('the silence clock starts when a connected link came back, not at the last screen change', () => {
+    const fresh = snapshotOf(
+      [worker({ name: 'worker-1', unchangedSince: minutesAgo(40), assignedTasks: ['1'], remoteLink: link('connected', minutesAgo(5)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(fresh, { now: NOW })).toEqual([]);
+
+    const long = snapshotOf(
+      [worker({ name: 'worker-1', unchangedSince: minutesAgo(40), assignedTasks: ['1'], remoteLink: link('connected', minutesAgo(31)) })],
+      [task('1', 'in_progress', { owner: 'worker-1' })],
+    );
+    expect(deriveWorkerAttention(long, { now: NOW })).toEqual([
+      {
+        worker: 'worker-1',
+        kind: 'silent',
+        reason: 'no change on screen for 31m',
+        since: minutesAgo(31),
+        task_ids: ['1'],
+        key: 'silent:worker-1',
+      },
+    ]);
+  });
+});
+
 describe('isWorkerDead', () => {
   it('needs provider death, or pane death without a provider that is still alive', () => {
     expect(isWorkerDead(worker({ name: 'w', liveness: 'dead', providerLiveness: 'alive' }))).toBe(false);

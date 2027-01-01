@@ -117,6 +117,19 @@ function agentLaunches(): string[] {
   return existsSync(agentLog()) ? readFileSync(agentLog(), 'utf8').split('\n').filter((text) => text !== '') : [];
 }
 
+/** The text of the worker's pane: its whole history, with wrapped lines joined. */
+function paneText(): string {
+  return execFileSync('tmux', ['-L', TMUX_SOCKET, 'capture-pane', '-p', '-J', '-S', '-', '-t', `=${WORKER_ID}:`], {
+    env: hostEnv(),
+    encoding: 'utf8',
+  });
+}
+
+/** How many times the leader's command was typed into the agent's pane. The command ends with the launch mark of its attempt. */
+function typedCommands(): number {
+  return paneText().split(`[launch:${ATTEMPT}]`).length - 1;
+}
+
 /** The exit record of the last agent of the worker, or null while no agent has ended. */
 function exitRecord(): Record<string, unknown> | null {
   const file = join(workerDir(), 'exit.json');
@@ -180,6 +193,8 @@ function shellQuote(text: string): string {
 function writeFakeAgent(): void {
   const script = [
     '#!/bin/sh',
+    // The idle prompt the host waits for before it types the leader's command.
+    "printf '%s\\n' '❯ '",
     `omc team api send-message --input ${shellQuote(MESSAGE)} --json >> ${shellQuote(join(root, 'api.log'))} 2>&1 &`,
     'sender=$!',
     'sleep 3600 &',
@@ -296,6 +311,22 @@ describe.skipIf(!TMUX_AGENT)('remote worker with an agent in tmux', () => {
 
     await waitUntil(async () => agentLaunches().length > 0);
     expect(agentLaunches()).toEqual([ATTEMPT]);
+    // The one agent receives the leader's command once.
+    await waitUntil(async () => typedCommands() > 0);
+    expect(typedCommands()).toBe(1);
+  }, 120_000);
+
+  it('types the leader command once, and marks the run started, though the connection of the start has closed', async () => {
+    await prepareWorker();
+    const started = await serve(GRANT, line({ op: 'worker_start', worker_id: WORKER_ID, launch_attempt_id: ATTEMPT }));
+    expect(eventsOf(started.out)).toEqual([expect.objectContaining({ event: 'state', alive: true, run: 1 })]);
+
+    // Nothing the leader sends after the start types the command: the host does it from the agent's own screen.
+    await waitUntil(async () => {
+      const state = await serve(GRANT, line({ op: 'worker_state', worker_id: WORKER_ID }));
+      return eventsOf(state.out)[0]?.started === true;
+    });
+    expect(typedCommands()).toBe(1);
   }, 120_000);
 
   it('stops the agent when its grant is revoked, and refuses the next start', async () => {

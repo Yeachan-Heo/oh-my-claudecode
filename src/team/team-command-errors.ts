@@ -81,6 +81,8 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
       return `${context.team} is shutting down.`;
     case 'worker_liveness_unknown':
       return `Cannot tell whether ${context.worker} is still running, so it was not restarted. Check its pane.`;
+    case 'remote_launch_settings_fixed':
+      return `The model and effort of remote worker ${context.worker} cannot be changed. Start a new team to use another model or effort.`;
     case MISSING_PANE_LIVENESS_CODE:
       return `${context.worker} has no recorded pane and its stop is not proven, so it was not released. It may still be running. `
         + `Check it with: omc team status ${context.team}.`;

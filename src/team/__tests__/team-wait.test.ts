@@ -946,6 +946,50 @@ describe('team wait: leader questions', () => {
   });
 });
 
+describe('team wait: remote links', () => {
+  const link = (state: 'connected' | 'reconnecting', since: number): NonNullable<SnapshotWorker['remoteLink']> => ({
+    host: 'build',
+    state,
+    since: iso(since),
+    launch_attempt_id: 'attempt-1',
+    fetched_head: null,
+    last_error: null,
+  });
+
+  it('keeps a reconnecting worker quiet for nine minutes and reports worker_remote_disconnected at ten', async () => {
+    const snap = snapshotOf([worker('worker-1', { remoteLink: link('reconnecting', T0) })], [task('1', 'in_progress', 'worker-1')]);
+
+    const quiet = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'], timeoutMinutes: 9 });
+    expect(quiet).toMatchObject({ ok: true, reason: 'timeout', workers: [] });
+
+    const reported = await runWait(cwd, { snapshot: () => snap, workers: ['worker-1'] });
+    expect(reported).toMatchObject({
+      ok: true,
+      reason: 'worker_remote_disconnected',
+      waited_ms: 10 * MINUTE,
+      workers: [{ worker: 'worker-1', kind: 'remote_disconnected', task_ids: ['1'], new: true }],
+    });
+  });
+
+  it('keeps one remote_disconnected entry and no silent or team_idle end for forty minutes of reconnecting', async () => {
+    seedWaitState({ reported: { 'remote_disconnected:worker-1': iso(T0 + 10 * MINUTE) } });
+    // The idle pane of the reconnecting worker must not count as free, and its still screen must not count as silence.
+    const snap = snapshotOf(
+      [worker('worker-1', { remoteLink: link('reconnecting', T0), paneState: 'idle' }), worker('worker-2', { paneState: 'idle' })],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => snap, timeoutMinutes: 40 });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'timeout',
+      waited_ms: 40 * MINUTE,
+      workers: [{ worker: 'worker-1', kind: 'remote_disconnected', new: false }],
+    });
+  });
+});
+
 describe('team wait: takeover and state', () => {
   // A live identity is needed for a waiter that another wait must not take over; null means an unknown identity, which counts as dead.
   const live = currentProcessStartIdentity(process.pid);

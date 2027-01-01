@@ -7,6 +7,7 @@ import {
   assertNoPreflightProblems,
   formatPreflight,
   localFindings,
+  preflightInput,
   preflightWorkers,
   runTeamStartPreflight,
   TeamPreflightError,
@@ -328,13 +329,18 @@ interface LaunchWorker {
  * A plan of the given workers from the real plan resolver. Each assignment then takes the agent, role, model and effort the test
  * names: the routing that would set them is not what these tests check.
  */
-function launchPlan(dir: string, workers: LaunchWorker[]): { config: StartTeamV2Config; plan: TeamStartupPlan } {
+function launchPlan(
+  dir: string,
+  workers: LaunchWorker[],
+  workerHosts?: StartTeamV2Config['workerHosts'],
+): { config: StartTeamV2Config; plan: TeamStartupPlan } {
   const config: StartTeamV2Config = {
     teamName: 'team',
     workerCount: workers.length,
     agentTypes: workers.map((worker) => worker.agentType),
     tasks: [{ subject: 'Work', description: 'Work.' }],
     cwd: dir,
+    ...(workerHosts === undefined ? {} : { workerHosts }),
   };
   const base = resolveTeamStartupPlan(config, {
     pluginConfig: {},
@@ -356,8 +362,13 @@ function launchPlan(dir: string, workers: LaunchWorker[]): { config: StartTeamV2
   return { config, plan: { ...base, startupAssignments } };
 }
 
-function launchWorkers(dir: string, workers: LaunchWorker[], env: NodeJS.ProcessEnv): PreflightWorker[] {
-  const { config, plan } = launchPlan(dir, workers);
+function launchWorkers(
+  dir: string,
+  workers: LaunchWorker[],
+  env: NodeJS.ProcessEnv,
+  workerHosts?: StartTeamV2Config['workerHosts'],
+): PreflightWorker[] {
+  const { config, plan } = launchPlan(dir, workers, workerHosts);
   return preflightWorkers(config, plan, { env, platform: 'linux', uid: 1000 });
 }
 
@@ -586,6 +597,91 @@ describe('start preflight: effort of a Claude worker by backend', () => {
     ]);
     expect(formatPreflight(2, [], env, workers)).toContain('  worker-1: claude critic, model default of the CLI, effort unknown, because OMC_TEAM_EXECUTION_BACKEND is invalid');
     expect(JSON.stringify(workers)).not.toContain('low');
+  });
+});
+
+describe('start preflight: remote workers', () => {
+  // The plan resolver checks the host against the user registry under OMC_HOME, so the tests name one host there.
+  let omcHome: string;
+  beforeEach(() => {
+    omcHome = tempDir('omc-start-preflight-home-');
+    writeFileSync(join(omcHome, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com', root: '/srv/app' }]));
+    vi.stubEnv('OMC_HOME', omcHome);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('leaves the remote worker out of the local input, and gives an all-remote team an empty input', () => {
+    const dir = project({});
+    const mixed = launchPlan(dir, [
+      { agentType: 'claude', role: 'executor' },
+      { agentType: 'codex', role: 'executor', model: 'gpt-5.5', reasoningEffort: 'high' },
+    ], [undefined, { name: 'build', workspace: '/srv/app' }]);
+    expect(preflightInput(mixed.plan).workers.map((worker) => worker.name)).toEqual(['worker-1']);
+
+    const allRemote = launchPlan(dir, [{ agentType: 'codex', role: 'executor' }], [{ name: 'build', workspace: '/srv/app' }]);
+    expect(preflightInput(allRemote.plan).workers).toEqual([]);
+  });
+
+  it('lists every worker, the remote one with its host, and counts all of them in the header', () => {
+    const dir = project({});
+    const env = hostEnv(dir);
+    const { config, plan } = launchPlan(dir, [
+      { agentType: 'claude', role: 'executor' },
+      { agentType: 'codex', role: 'executor', model: 'gpt-5.5', reasoningEffort: 'high' },
+    ], [undefined, { name: 'build', workspace: '/srv/app' }]);
+    const workers = preflightWorkers(config, plan, { env, platform: 'linux', uid: 1000 });
+    expect(workers).toHaveLength(2);
+    expect(workers[0]).not.toHaveProperty('host');
+    expect(workers[1]).toEqual({
+      name: 'worker-2',
+      agent_type: 'codex',
+      role: 'executor',
+      model: 'gpt-5.5',
+      effort: 'high',
+      effort_source: 'role',
+      host: 'build',
+    });
+    expect(formatPreflight(1, [], env, workers)).toBe(
+      'Team check: 2 workers, ok\n  worker-1: claude executor, model default of the CLI, effort default of the CLI\n  worker-2: codex executor @build, model gpt-5.5, effort high',
+    );
+  });
+
+  it('gives a remote Claude worker its role effort, and not the leader level or the Claude settings level', () => {
+    const dir = project({ 'config/settings.json': JSON.stringify({ env: { CLAUDE_CODE_EFFORT_LEVEL: 'max' } }) });
+    const env = hostEnv(dir, { CLAUDE_CODE_EFFORT_LEVEL: 'low' });
+    const remote = launchWorkers(dir, [{ agentType: 'claude', role: 'critic', reasoningEffort: 'high' }], env, [{ name: 'build' }]);
+    expect(remote[0]).toMatchObject({ effort: 'high', effort_source: 'role', host: 'build' });
+    // The same worker on this host still takes the leader level.
+    expect(launchWorkers(dir, [{ agentType: 'claude', role: 'critic', reasoningEffort: 'high' }], env)[0]).toMatchObject({
+      effort: 'max',
+      effort_source: 'CLAUDE_CODE_EFFORT_LEVEL',
+    });
+  });
+
+  it('gives a remote worker no effort when its role passes none', () => {
+    const dir = project({});
+    const env = hostEnv(dir, { CLAUDE_CODE_EFFORT_LEVEL: 'low' });
+    expect(launchWorkers(dir, [{ agentType: 'claude', role: 'critic' }], env, [{ name: 'build' }])[0]).toMatchObject({
+      effort: null,
+      effort_source: null,
+      host: 'build',
+    });
+  });
+
+  it('does not ask the Codex account for a remote Codex worker', async () => {
+    codexAccount.readCodexAccount.mockReset();
+    const dir = project({});
+    const { config, plan } = launchPlan(dir, [{ agentType: 'codex', role: 'executor', model: 'gpt-9', reasoningEffort: 'high' }], [{ name: 'build' }]);
+    const selections = preflightWorkers(config, plan, { env: {}, platform: 'linux', uid: 1000 });
+    const { findings } = await runTeamStartPreflight(
+      preflightInput(plan),
+      { env: { PATH: '', OMC_CODEX_DISCOVERY: '1' }, platform: 'linux', uid: 1000, agentCliUpdating: false },
+      { selections, binaries: new Map<CliAgentType, string>([['codex', '/fake/bin/codex']]) },
+    );
+    expect(codexAccount.readCodexAccount).not.toHaveBeenCalled();
+    expect(findings).toEqual([]);
   });
 });
 

@@ -2177,17 +2177,130 @@ A request names its operation with `"op"`; a request without it is a `task`. An 
 
 ### Remote team workers
 
-A remote team worker is an agent that runs on another host, in a git worktree of a repository there. The host side of the worker operations is in this OMC build. The leader side is not: no `omc team` command sends these operations, and no syntax for addressing a worker on another host is defined here. `worker_start` runs the agent through `omc team remote-exec <worker home>`, a hidden command of the OMC CLI that `omc team --help` does not list.
+A remote team worker is an agent that runs on another host that runs OMC, in a git worktree of a repository there. The leader is the computer that runs `omc team`. It starts the worker, sends it the task and the messages, and takes back its commits and files. The host decides what runs: its grant, its trusted workspaces and its ceiling (see [Grants on the host](#grants-on-the-host)).
+
+`worker_start` runs the agent through `omc team remote-exec <worker home>`, a hidden command of the OMC CLI that `omc team --help` does not list.
+
+#### Host preparation
+
+On the host, as the account that runs the agents, in this order:
+
+1. Install OMC, `tmux`, `git`, and each agent the workers use.
+2. Clone the project. Its repository root must be a git repository on the host. The host must have one of the leader's last 500 commits, or the start is refused with `repo_unrelated`; the leader sends the commits after that one in a bundle.
+3. Add the absolute path of the clone to `remote-workspaces.json` in the OMC config root.
+4. Set `remote-ceiling.json` to `{"permission_mode": "bypassPermissions"}`. Only the owner of the host changes this file.
+5. Run `omc remote grant NAME --worker --pubkey FILE` and put the printed line in `authorized_keys`.
+6. Run `omc remote allow NAME worker`.
+
+On the leader, add the host to the user registry. `--root` is the workspace used when the worker spec gives no path:
+
+```bash
+omc ssh add build build.example.com --root /srv/app
+```
+
+A host that is only in the project registry is refused.
+
+#### Starting a team with remote workers
+
+```bash
+omc team 1:claude,1:codex@build "fix the login tests"
+omc team 1:claude,1:codex@build:/srv/app "fix the login tests"
+```
+
+A worker segment is `N:agent-type[:role]`, then optionally `@host`, then optionally `:/absolute/path` on that host. `2@build` starts two workers of the default agent on `build`. Without a path the worker uses the `--root` of the host's user registry entry; a host with neither is refused. A path cannot contain a comma or a space. A segment with an `@` that does not have this form is an error, never task text, so `1@build:` and `1:codex@` are refused. Each remote worker runs on one host, and different workers of a team may use different hosts.
+
+Before the team state is created, the leader:
+
+1. asks each host for its state with `worker_probe`, sending the leader's last 500 commits so the host can find the base commit;
+2. sends the leader's commits after the base as a bundle, unless the host already has `HEAD`, and prepares the worker's copy there on branch `omc-remote/<worker_id>`;
+3. writes `remote.json` (mode 0600) in the worker folder and starts the worker's panel, `omc team remote-attach --spec <remote.json>`.
+
+The panel starts the agent on the host once the sync link is up. The leader waits up to 60 seconds for the link to show the new start. Otherwise the start fails with `startup_ack_timeout`, or with `worker_startup_not_ready:remote_agent_ended` when the agent has already ended.
+
+The start is refused before the team state is created for these:
+
+- `Host "ghost" is not in the user ssh registry.`
+- `Host "api" comes from the project registry. Add it to your user registry to run workers on it.`
+- `Host "bare" has no workspace: give the worker a path or set "root" in the user registry.`
+- `The workspace of host "build" must be an absolute path on that host.`
+- `This session is off-record, so no worker is started on "build".`
+- `Remote workers cannot be combined with <feature>.` where the feature is `auto-merge`, `OMC_TEAM_PR_FLOW=1`, `OMC_TEAM_STACK_BASE=1`, `OMC_TEAM_RESUME_BRANCH`, `a container backend`, `--repos`, `a custom provider` or `a CLI account`.
+
+A remote worker's model and effort are fixed. `omc team retry` with `--model` or `--effort` on it is refused with `remote_launch_settings_fixed`. A plain retry first stops the worker's agent on the host, then starts a new one in the same copy.
+
+#### Files
+
+The leader sends the files under the worker's `files/in` folder to the host, and the host sends its `files/out` files back to the leader. A file is at most 64 MiB, and a folder holds at most 200 entries. Entries beyond that, and names that are not safe paths, are not sent. Each file that is not sent or is refused is listed in the worker's `remote.log` and `remote-link.json`, and the copy on the host keeps it.
+
+#### Connection loss
+
+A lost link does not stop the agent. While the link is down, the panel drops the keys typed into it, and it opens a new connection after a pause that grows. A file that the leader has not confirmed is sent again on the next connection. A verdict is stored only after its commits are in the leader's repository. Ctrl+C while the link is down stops the panel's sync, with exit code 130.
+
+#### Recovery
+
+When a worker's agent or panel is lost, `omc team api recover-worker` first asks the host for the worker's state, within 15 seconds:
+
+- No answer, or the host refuses the question: the leader records `worker_liveness_unknown` and changes nothing, including the task files. Run recovery again when the host answers.
+- The agent is still alive on the host: the leader reattaches to it. Its in-progress tasks keep their claim tokens and leases, and nothing new starts.
+- The agent is gone: the leader replaces it. A new agent starts in the same copy, and its tasks get a new claim token. When the host has not drained the worker, the leader first syncs the copy and fetches its branch, so a task that the old agent finished is not given out again.
+
+The choice is recorded once in `<recovery_id>.remote-mode.json`, so running recovery again takes the same path. A conversation is resumed through `resume_session_id` in `remote.json`. Replacing the agent keeps the copy and its commits on the host.
+
+#### The 24-hour limit
+
+If the leader has not contacted the host for 24 hours, the host stops the agent, writes the exit reason `leader_gone`, and keeps the copy. See [Leader contact and the 24-hour limit](#leader-contact-and-the-24-hour-limit) for what counts as contact.
+
+#### Sleep and wake
+
+`omc team sleep <team>` parks each remote worker first: its agent stops on the host, and the copy and its branch stay there. The leader then waits up to 60 seconds for the sync to end on its own before it stops the panel. If the host does not answer, or the sync does not end in that time, the worker is not stopped and its pane stays. The command then exits with code 4 (partly asleep).
+
+`omc team wake <team>` starts the agent again on the host, in the same copy. The local start check does not apply to a remote worker's agent, which runs on its host, so a missing local agent binary does not block the wake.
+
+#### Shutdown and the copy on the host
+
+`omc team shutdown <team>` handles the remote workers one at a time. For each worker it stops the agent on the host, fetches the worker's commits, verdict and files to the leader, and then removes the copy on the host. The copy is kept instead when the host finds unsaved work:
+
+- `dirty`: the copy has uncommitted changes.
+- `not_fetched`: the copy has a commit that the leader has not fetched.
+- `undelivered`: the worker is not drained, so a file or message is not yet confirmed.
+- `files_not_sent`: a file under `files/out` was refused by the leader.
+
+A kept copy is reported with `Unsaved work was kept on build: <path>`. `--force` does not change this. If the host does not answer, shutdown fails with `worker_remote_cleanup_failed:<worker>: <message>` and keeps the team state, so running shutdown again after the host is back retries the cleanup. With `--force` the shutdown goes on and prints `Remote worker <id> on <host> may still run. On that host run: omc remote revoke <grant>`. When the leader's session ended, the team state is kept even with `--force`. A local copy with unmerged commits still gives `worktrees_preserved`, as before.
+
+What stays on the host after shutdown:
+
+- A removed copy leaves nothing of the worker on the host. Its commits are in the leader's repository, on the worker's branch and under `refs/omc/remote/<worker_id>`.
+- A kept copy stays as it is: `remote-workers/<worker_id>/` (spec, git worktree and team state) with its branch `omc-remote/<worker_id>` and its ref `refs/omc/remote/<worker_id>` in the host's repository.
+- The grant, the trusted workspaces and the keys are not changed by shutdown.
+
+To get the work of a kept copy, fix the cause and run `omc team shutdown <team>` again: the leader fetches the copy and removes it once no unsaved work is left. To read the work on the host, `git -C <worktree of the copy> log` shows its commits, and `git -C <repository> log refs/omc/remote/<worker_id>` shows the commits the leader has fetched. If the leader reports `remote_branch_switched`, the host's worker branch does not hold the worker's commits. Run `git switch omc-remote/<worker_id>` on the host, then run the same command again.
+
+#### Errors
+
+Errors and warnings on the leader. Host-side errors are listed in [Protocol](#protocol).
+
+- `worker_liveness_unknown`: recovery could not reach the host. Nothing changed.
+- `worker_remote_cleanup_failed`: a worker could not be fetched or stopped. The team state is kept.
+- `worker_stop_unverified`: a worker could not be parked on the host before a retry or a sleep. The task is not changed.
+- `remote_launch_settings_fixed`: `omc team retry` was given `--model` or `--effort` for a remote worker.
+- `startup_ack_timeout`, `worker_startup_not_ready:remote_agent_ended`: the start did not connect within 60 seconds, or the agent ended.
+- `remote_result_not_fetched`: the leader could not fetch the worker's head. The command stops.
+- `remote_branch_switched`: see above.
+- `remote_history_rewritten`, `remote_merge_failed`: not fatal. The commits stay in `refs/omc/remote/<worker_id>`, and the link records the message.
+- `repo_unrelated`: the host's clone has none of the leader's last 500 commits. Fetch the project on the host first.
+
+#### Limits
+
+- A remote worker is set when the team starts. Remote workers cannot be added to a running team.
+- A team has one repository. Each remote worker has one copy of it on its host.
+- Remote workers cannot be combined with the features listed under starting a team.
+- A local team works as before, with the same state and commands.
 
 #### Consent
 
 `worker` is off by default. A grant has it only after `omc remote allow NAME worker`, and `omc remote deny NAME worker` takes it away. With it, `worker_start` runs the worker's agent in a tmux session on socket `omc-remote`, named after the worker id, in the worker's worktree. The agent runs as the account that runs the runner and gets the files and permissions of that account. The host does not pass a permission mode to the agent. It starts an agent only when `remote-ceiling.json` is `bypassPermissions`.
 
-To enable it on the host:
-
-1. Set `remote-ceiling.json` to `{"permission_mode": "bypassPermissions"}`. Only the owner of the host changes this file.
-2. Run `omc remote allow NAME worker`.
-3. Run `omc remote grant NAME --worker --pubkey FILE` and put the printed line in `authorized_keys`. Its `restrict,pty` lets the same key run `worker-attach <worker_id>`, which attaches the terminal to the worker's tmux session and detaches other clients of it. It needs a terminal on the connection and the `worker` permission.
+Enable it on the host with steps 4 to 6 of [Host preparation](#host-preparation). The key line's `restrict,pty` lets the same key run `worker-attach <worker_id>`, which attaches the terminal to the worker's tmux session and detaches other clients of it. It needs a terminal on the connection and the `worker` permission.
 
 To disable it, run `omc remote deny NAME worker`, or `omc remote revoke NAME`, which also removes `overview` and stops the live runs of the grant, worker agents among them. `deny` does not end a worker agent that is already running; end one with `tmux -L omc-remote kill-session -t '=<worker_id>'`, which ends its session and the agent in it. Removing the key line stops new connections. Setting `remote-ceiling.json` back to `default` makes `worker_probe`, `worker_prepare` and `worker_start` refuse with `worker_needs_bypass_ceiling`.
 
@@ -2288,12 +2401,6 @@ The agent of a remote worker runs `omc team api <operation>`, as a local worker 
 
 Errors: `request_too_large` (the request is over 256 KiB of JSON; nothing is written), `worker_not_prepared` (the worker home has no outbox; prepare the worker first), and `leader_unreachable`.
 
-### Not in place
-
-- No `omc team` command sends a worker operation, and this build defines no syntax for addressing a remote worker.
-- Nothing in this build writes `replies/<id>.json`, so every message stays in the outbox and every read ends with `leader_unreachable` (see [Team API on a worker](#team-api-on-a-worker)).
-- `worker_sync` is not served. A grant with `worker` gets `unsupported_op` for it; a grant without `worker` gets `op_not_allowed`.
-- Nothing in this build writes `delivered.json`, so a worker with a status file, a verdict or a file under `files/out` stays undrained.
 
 ---
 

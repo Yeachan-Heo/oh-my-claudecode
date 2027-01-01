@@ -5,7 +5,14 @@ type SnapshotWorker = TeamSnapshotV2['workers'][number];
 type SnapshotTasks = TeamSnapshotV2['tasks'];
 type SnapshotTask = SnapshotTasks['items'][number];
 
-export type WorkerAttentionKind = 'dead' | 'waiting' | 'provider_error' | 'blocked' | 'not_reporting' | 'silent';
+export type WorkerAttentionKind =
+  | 'dead'
+  | 'waiting'
+  | 'provider_error'
+  | 'blocked'
+  | 'remote_disconnected'
+  | 'not_reporting'
+  | 'silent';
 
 export interface WorkerAttention {
   worker: string;
@@ -22,6 +29,7 @@ export const STALL_GRACE_MS = 3 * 60_000;
 const MINUTE_MS = 60_000;
 const REASON_MAX_LENGTH = 300;
 const OPEN_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', 'in_progress']);
+const REMOTE_DISCONNECTED_MS = 10 * MINUTE_MS;
 
 /** A worker stopped on purpose by a sleep or a parked record is not dead, whatever its provider reports. */
 export function isWorkerDead(worker: SnapshotWorker): boolean {
@@ -63,6 +71,18 @@ function textOrNull(value: unknown): string | null {
 function lastStatusMs(worker: SnapshotWorker): number | null {
   const time = Date.parse(textOrNull(worker.status.updated_at) ?? '');
   return Number.isNaN(time) ? null : time;
+}
+
+/**
+ * When the silence clock of a worker starts, in ms: its last screen change, or the start of a connected remote link
+ * when that is later (the link came back after a reconnect). NaN without a valid screen time.
+ */
+export function silenceStartMs(worker: SnapshotWorker): number {
+  const unchanged = Date.parse(textOrNull(worker.unchangedSince) ?? '');
+  if (Number.isNaN(unchanged)) return Number.NaN;
+  const link = worker.remoteLink;
+  const linked = link?.state === 'connected' ? Date.parse(link.since) : Number.NaN;
+  return Number.isNaN(linked) ? unchanged : Math.max(unchanged, linked);
 }
 
 /** The provider's reason in parentheses, or nothing when the state gives none. */
@@ -158,7 +178,21 @@ function attentionFor(
     };
   }
 
-  if (worker.stallReason && unchangedSince !== null) {
+  // A worker whose remote link is down keeps working on its host, so the link is the problem here, not a stall or silence.
+  const link = worker.remoteLink;
+  if (link?.state === 'reconnecting' && open.length > 0 && now - Date.parse(link.since) >= REMOTE_DISCONNECTED_MS) {
+    const downMs = now - Date.parse(link.since);
+    return {
+      worker: worker.name,
+      kind: 'remote_disconnected',
+      reason: `the remote link to ${link.host} has been down for ${Math.floor(downMs / MINUTE_MS)}m`,
+      since: link.since,
+      task_ids: open,
+      key: `remote_disconnected:${worker.name}`,
+    };
+  }
+
+  if (worker.stallReason && unchangedSince !== null && link?.state !== 'reconnecting') {
     const taskIds = worker.stallReason === 'missing_dependency' ? open : workable;
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
       // Stale reports use the screen clock: a heartbeat-only refresh does not move
@@ -180,12 +214,20 @@ function attentionFor(
     }
   }
 
-  if (worker.liveness === 'alive' && !worker.stallReason && silenceMs > 0 && idleMs >= silenceMs && workable.length > 0) {
+  const silentSince = silenceStartMs(worker);
+  if (
+    worker.liveness === 'alive' &&
+    !worker.stallReason &&
+    link?.state !== 'reconnecting' &&
+    silenceMs > 0 &&
+    now - silentSince >= silenceMs &&
+    workable.length > 0
+  ) {
     return {
       worker: worker.name,
       kind: 'silent',
-      reason: `no change on screen for ${Math.floor(idleMs / MINUTE_MS)}m`,
-      since: unchangedSince,
+      reason: `no change on screen for ${Math.floor((now - silentSince) / MINUTE_MS)}m`,
+      since: new Date(silentSince).toISOString(),
       task_ids: workable,
       key: `silent:${worker.name}`,
     };
@@ -194,7 +236,7 @@ function attentionFor(
   return null;
 }
 
-/** At most one entry per worker, chosen in the order dead, waiting, provider_error, blocked, not_reporting, silent. */
+/** At most one entry per worker, chosen in the order dead, waiting, provider_error, blocked, remote_disconnected, not_reporting, silent. */
 export function deriveWorkerAttention(
   snapshot: Pick<TeamSnapshotV2, 'workers' | 'tasks'>,
   options: { now?: number; silenceMs?: number; stallGraceMs?: number } = {},

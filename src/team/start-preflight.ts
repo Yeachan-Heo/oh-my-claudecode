@@ -68,6 +68,8 @@ export interface PreflightWorker {
   effort: string | null;
   /** 'unknown' when OMC_TEAM_EXECUTION_BACKEND is invalid: the start refuses that, so the check cannot tell what the worker gets. */
   effort_source: 'role' | 'CLAUDE_CODE_EFFORT_LEVEL' | 'unknown' | null;
+  /** The remote host the worker runs on. Absent for a local worker. */
+  host?: string;
 }
 
 /** Warnings from the Codex account. They never block the start. */
@@ -114,21 +116,35 @@ export function preflightEnabled(env: NodeJS.ProcessEnv): boolean {
   return env.OMC_TEAM_PREFLIGHT === '1';
 }
 
+/** The workers of the plan that run on this host. A remote worker is left out: its checks run on its own host. */
 export function preflightInput(plan: TeamStartupPlan): PreflightInput {
+  const remote = remoteHostNames(plan);
   return {
     teamName: plan.sanitizedTeamName,
     cwd: plan.leaderCwd,
     worktrees: plan.workspaceMode === 'worktree',
-    workers: [...plan.startupAssignments].map(([name, assignment]) => ({
-      name,
-      agentType: assignment.agentType,
-      permissionRole: assignment.permissionRole,
-      cliHome: assignment.cliHome,
-      model: assignment.model,
-      reasoningEffort: assignment.reasoningEffort,
-    })),
+    workers: [...plan.startupAssignments]
+      .filter(([name]) => !remote.has(name))
+      .map(([name, assignment]) => ({
+        name,
+        agentType: assignment.agentType,
+        permissionRole: assignment.permissionRole,
+        cliHome: assignment.cliHome,
+        model: assignment.model,
+        reasoningEffort: assignment.reasoningEffort,
+      })),
     missingBinaries: plan.missingBinaryReasons,
   };
+}
+
+/** The host of each remote worker of the plan, by worker name. A local worker has no entry. */
+function remoteHostNames(plan: TeamStartupPlan): Map<string, string> {
+  const hosts = new Map<string, string>();
+  plan.workerNames.forEach((worker, index) => {
+    const remote = plan.workerHosts?.[index];
+    if (remote !== undefined) hosts.set(worker, remote.name);
+  });
+  return hosts;
 }
 
 /**
@@ -481,7 +497,8 @@ interface CodexHomeGroup {
 function codexHomeGroups(input: PreflightInput, env: NodeJS.ProcessEnv, selections: PreflightWorker[]): CodexHomeGroup[] {
   const groups = new Map<string, CodexHomeGroup>();
   for (const selection of selections) {
-    if (selection.agent_type !== 'codex') continue;
+    // A remote worker's account is on its host, so the leader does not ask for it.
+    if (selection.agent_type !== 'codex' || selection.host !== undefined) continue;
     const cliHome = input.workers.find((worker) => worker.name === selection.name)?.cliHome;
     const home = codexWorkerHome(env, cliHome);
     if ('unknown' in home) continue;
@@ -581,13 +598,17 @@ function effortOf(variable: string | undefined | null, roleEffort: string | null
 export function preflightWorkers(config: StartTeamV2Config, plan: TeamStartupPlan, host: PreflightHost = {}): PreflightWorker[] {
   const input = preflightInput(plan);
   const env = host.env ?? process.env;
+  const remote = remoteHostNames(plan);
   return plan.workerNames.map((worker, index): PreflightWorker => {
     const assignment = plan.startupAssignments.get(worker)!;
-    const transport = transportOf(assignment.agentType, env, input.cwd);
+    const workerHost = remote.get(worker);
+    // The leader's transport setting does not reach another host: a remote worker starts natively there.
+    const transport = workerHost === undefined ? transportOf(assignment.agentType, env, input.cwd) : 'native';
     const passed = passedByTransport(assignment.agentType, assignment.model, assignment.reasoningEffort, transport);
     const selection = launchSelection(assignment.agentType, passed.model, passed.effort);
+    // A remote worker's effort comes from its role only: the leader's level and Claude settings do not reach its host.
     const variable =
-      assignment.agentType === 'claude'
+      assignment.agentType === 'claude' && workerHost === undefined
         ? effortLevelVariable(input, input.workers.find((entry) => entry.name === worker)!, host)
         : undefined;
     return {
@@ -596,12 +617,14 @@ export function preflightWorkers(config: StartTeamV2Config, plan: TeamStartupPla
       role: workerRoleOf(assignment.role, config.workerRoles?.[index], assignment.agentType),
       model: selection.model,
       ...effortOf(variable, selection.effort),
+      ...(workerHost === undefined ? {} : { host: workerHost }),
     };
   });
 }
 
 function workerLine(worker: PreflightWorker): string {
-  return `  ${worker.name}: ${worker.agent_type} ${worker.role}, model ${worker.model ?? 'default of the CLI'}, effort ${effortText(worker)}`;
+  const where = worker.host === undefined ? '' : ` @${worker.host}`;
+  return `  ${worker.name}: ${worker.agent_type} ${worker.role}${where}, model ${worker.model ?? 'default of the CLI'}, effort ${effortText(worker)}`;
 }
 
 function effortText(worker: PreflightWorker): string {
@@ -618,7 +641,8 @@ function plural(count: number, word: string): string {
 
 /**
  * Header, one line per worker when `workers` is given, then problems and warnings. Without findings the header reads
- * `Team check: N workers, ok`.
+ * `Team check: N workers, ok`. N is the length of `workers` when it is given, because that list holds the remote workers
+ * too, which the local input leaves out. Without it, N is `workerCount`.
  */
 export function formatPreflight(
   workerCount: number,
@@ -626,12 +650,13 @@ export function formatPreflight(
   env: NodeJS.ProcessEnv,
   workers: PreflightWorker[] = [],
 ): string {
+  const total = workers.length > 0 ? workers.length : workerCount;
   const problems = findings.filter((finding) => finding.level === 'problem');
   const warnings = findings.filter((finding) => finding.level === 'warning');
-  const counts = [plural(workerCount, 'worker')];
+  const counts = [plural(total, 'worker')];
   if (problems.length > 0) counts.push(plural(problems.length, 'problem'));
   if (warnings.length > 0) counts.push(plural(warnings.length, 'warning'));
-  const header = findings.length === 0 ? `Team check: ${plural(workerCount, 'worker')}, ok` : `Team check: ${counts.join(', ')}`;
+  const header = findings.length === 0 ? `Team check: ${plural(total, 'worker')}, ok` : `Team check: ${counts.join(', ')}`;
   const lines = [header, ...workers.map(workerLine)];
   for (const finding of [...problems, ...warnings]) {
     lines.push(`${finding.level}: ${finding.message}`, `  fix: ${finding.fix}`);

@@ -9,7 +9,7 @@ import { existsSync, readdirSync, realpathSync, rmdirSync, rmSync } from 'fs';
 import { join } from 'path';
 import { GRANT_PATTERN, RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { unlockExternalPushGuards } from './external-push-guard.js';
-import { fileVersion, isWirePath } from './remote-files.js';
+import { fileVersion } from './remote-files.js';
 import { stopWorkerProcess, workerDrained, workerState } from './remote-host-run.js';
 import {
   readDelivered,
@@ -95,7 +95,7 @@ function filesNotSent(workerId: string, spec: StoredWorkerSpec): boolean {
   const stateRoot = workerStateRoot(workerId, spec.team);
   const prefix = `workers/${spec.worker}/files/out/`;
   for (const [path, entry] of Object.entries(readDelivered(workerId))) {
-    if (!path.startsWith(prefix) || !isWirePath(path)) continue;
+    if (!path.startsWith(prefix)) continue;
     if (entry.rejected === undefined || entry.sha256 === null) continue;
     if (fileVersion(join(stateRoot, path)) === entry.sha256) return true;
   }

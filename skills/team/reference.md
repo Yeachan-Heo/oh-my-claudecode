@@ -324,6 +324,7 @@ Tasks are tagged with an execution mode during decomposition:
 ### Explicit CLI worker syntax
 
 - `/team N:codex "<task>"`, `N:gemini`, and `N:antigravity` start the CLI workers with `omc team N:<agent> "<task>"`, for example `omc team 2:codex "review architecture"`.
+- `@host` after an agent (`2:codex@build`, or `2:codex@build:/srv/app` for the repo path) runs those workers over SSH on a host from the user ssh registry; `omc team` reads it. Setup and limits: `docs/TOOLS.md`, section `Remote team workers`.
 - How CLI workers run in tmux panes and their startup evidence timeouts are in [reference.md](reference.md).
 - After the start command, wait with `omc team wait <team-name>` in the background and end your turn; see [CLI workers](SKILL.md#cli-workers-omc-team).
 

@@ -5422,16 +5422,108 @@ const CLAUDE_TRUST_DOWN_RESEND_MS = 1_000;
 // How long the wait reads the screen after Enter answered "Resume this conversation?".
 const CLAUDE_RESUME_CHOICE_GRACE_MS = 5_000;
 
+/** Startup commands longer than this are refused before the screen is touched. */
+const STARTUP_COMMAND_MAX_LENGTH = 200;
+
+export type StartupScreenBlockReason =
+  | "attempt_inactive"
+  | "provider_exited"
+  | "copy_mode_unknown"
+  | "copy_mode"
+  | "capture_failed";
+
+export type StartupScreenRead =
+  | { ok: true; captured: string }
+  | { ok: false; reason: StartupScreenBlockReason };
+
+/**
+ * The screen a startup command is read from and typed into. `read` answers
+ * with the screen text, or with the reason the screen must not be used.
+ * `operation` only labels the capture for diagnostics.
+ */
+export interface StartupScreen {
+  provider: CliAgentType;
+  label: string;
+  read(operation: string): Promise<StartupScreenRead>;
+  type(text: string): Promise<void>;
+  key(key: "Enter" | "Down"): Promise<void>;
+}
+
+export interface StartupScreenWaitOptions {
+  timeoutMs?: number;
+  pollIntervalMs?: number;
+  resumeChoice?: boolean;
+}
+
+function startupOwnershipMismatch(context: StartupPaneContext): boolean {
+  return (
+    context.ownership.paneId !== context.attempt.pane_id ||
+    context.provider !== context.attempt.provider
+  );
+}
+
+/**
+ * The startup screen of a local worker pane. It keeps the attempt fence and
+ * the copy-mode and capture checks that local startup has always made.
+ */
+function localStartupScreen(
+  context: StartupPaneContext,
+  attemptAlreadyFenced: boolean,
+): StartupScreen {
+  const { ownership } = context;
+  return {
+    provider: context.provider,
+    label: `pane=${safePaneDiagnosticToken(ownership.paneId)} attempt=${context.attempt.attempt_id.slice(0, 12)}`,
+    async read(operation) {
+      if (!(await startupContextIsActive(context, attemptAlreadyFenced)))
+        return { ok: false, reason: "attempt_inactive" };
+      if (await startupProviderExited(context))
+        return { ok: false, reason: "provider_exited" };
+      const copyMode = await paneCopyModeObservation(
+        ownership.paneId,
+        ownership.tmuxServerIdentity,
+      );
+      if (copyMode === null) return { ok: false, reason: "copy_mode_unknown" };
+      if (copyMode) return { ok: false, reason: "copy_mode" };
+      const observation = await capturePaneObservation(ownership.paneId, {
+        operation,
+        ...(ownership.provider === "tmux"
+          ? { tmuxServerIdentity: ownership.tmuxServerIdentity }
+          : {}),
+      });
+      if (!observation.ok) return { ok: false, reason: "capture_failed" };
+      return { ok: true, captured: observation.captured };
+    },
+    async type(text) {
+      await sendLiteralPaneText(ownership.paneId, text, ownership.tmuxServerIdentity);
+    },
+    async key(key) {
+      await sendTeamPaneKey(ownership.paneId, key, ownership.tmuxServerIdentity);
+    },
+  };
+}
+
 export async function waitForStartupPaneReady(
   context: StartupPaneContext,
   opts: WaitForStartupPaneReadyOptions = {},
 ): Promise<StartupPaneReadyResult> {
-  if (
-    context.ownership.paneId !== context.attempt.pane_id ||
-    context.provider !== context.attempt.provider
-  ) {
+  if (startupOwnershipMismatch(context)) {
     return { ok: false, reason: "ownership_mismatch" };
   }
+  return waitForStartupScreen(
+    localStartupScreen(context, opts.attemptAlreadyFenced ?? false),
+    opts,
+  );
+}
+
+/**
+ * Waits until the startup screen is ready for the startup command, answering
+ * the startup dialogs that may come first. Nothing is typed here.
+ */
+export async function waitForStartupScreen(
+  screen: StartupScreen,
+  opts: StartupScreenWaitOptions = {},
+): Promise<StartupPaneReadyResult> {
   const timeoutMs =
     Number.isFinite(opts.timeoutMs) && (opts.timeoutMs ?? 0) > 0
       ? Number(opts.timeoutMs)
@@ -5453,29 +5545,14 @@ export async function waitForStartupPaneReady(
 
   while (Date.now() < deadline || readAfterTrustAnswer || resumeGraceOpen) {
     readAfterTrustAnswer = false;
-    if (!(await startupContextIsActive(context, opts.attemptAlreadyFenced)))
-      return { ok: false, reason: "attempt_inactive" };
-    if (await startupProviderExited(context))
-      return { ok: false, reason: "provider_exited" };
-    const copyMode = await paneCopyModeObservation(
-      context.ownership.paneId,
-      context.ownership.tmuxServerIdentity,
-    );
-    if (copyMode === null) return { ok: false, reason: "copy_mode_unknown" };
-    if (copyMode) return { ok: false, reason: "copy_mode" };
-    const observation = await capturePaneObservation(context.ownership.paneId, {
-      operation: "startup-readiness",
-      ...(context.ownership.provider === "tmux"
-        ? { tmuxServerIdentity: context.ownership.tmuxServerIdentity }
-        : {}),
-    });
-    if (!observation.ok) return { ok: false, reason: "capture_failed" };
-    const captured = observation.captured;
+    const read = await screen.read("startup-readiness");
+    if (!read.ok) return { ok: false, reason: read.reason };
+    const captured = read.captured;
     const selector =
-      (context.provider === "claude"
+      (screen.provider === "claude"
         ? detectClaudeStartupDialog(captured, { resumeChoice: opts.resumeChoice })
         : null) ??
-      detectPaneTrustPromptKind(captured, context.provider);
+      detectPaneTrustPromptKind(captured, screen.provider);
     if (selector === "claude_resume_choice") {
       // The same conversation is what the user asked for, so "Resume" gets one
       // Enter. Any other option gets no key. A window still drawn when the
@@ -5488,11 +5565,7 @@ export async function waitForStartupPaneReady(
       )
         return { ok: false, reason: "claude_resume_choice_pending" };
       if (resumeEnterAt === null) {
-        await sendTeamPaneKey(
-          context.ownership.paneId,
-          "Enter",
-          context.ownership.tmuxServerIdentity,
-        );
+        await screen.key("Enter");
         resumeEnterAt = Date.now();
         resumeGraceOpen = true;
       }
@@ -5536,10 +5609,10 @@ export async function waitForStartupPaneReady(
       const claudeDialog = selector === "claude_fullscreen_renderer";
       const providerSupportsSelector =
         selector === "codex_hooks"
-          ? context.provider === "codex"
+          ? screen.provider === "codex"
           : claudeDialog
-            ? context.provider === "claude"
-            : context.provider === "codex" || context.provider === "claude";
+            ? screen.provider === "claude"
+            : screen.provider === "codex" || screen.provider === "claude";
       if (!providerSupportsSelector)
         return { ok: false, reason: "selector_unsupported" };
       if (handledSelectors.has(selector))
@@ -5559,83 +5632,54 @@ export async function waitForStartupPaneReady(
             focus === "first" &&
             Date.now() - claudeTrustDownSentAt >= CLAUDE_TRUST_DOWN_RESEND_MS
           ) {
-            await sendTeamPaneKey(
-              context.ownership.paneId,
-              "Down",
-              context.ownership.tmuxServerIdentity,
-            );
+            await screen.key("Down");
             claudeTrustDownSentAt = Date.now();
           }
           await sleep(pollIntervalMs);
           continue;
         }
       } else {
-        await sendLiteralPaneText(
-          context.ownership.paneId,
-          selector === "directory" ? "1" : "3",
-          context.ownership.tmuxServerIdentity,
-        );
+        await screen.type(selector === "directory" ? "1" : "3");
       }
-      await sendTeamPaneKey(
-        context.ownership.paneId,
-        "Enter",
-        context.ownership.tmuxServerIdentity,
-      );
+      await screen.key("Enter");
       handledSelectors.add(selector);
       readAfterTrustAnswer = claudeDialog;
       await sleep(pollIntervalMs);
       continue;
     }
-    if (paneHasActiveTask(captured, context.provider))
+    if (paneHasActiveTask(captured, screen.provider))
       return { ok: false, reason: "pane_busy" };
-    if (paneLooksReady(captured, context.provider)) return { ok: true };
+    if (paneLooksReady(captured, screen.provider)) return { ok: true };
     await sleep(pollIntervalMs);
   }
   console.warn(
-    `[tmux-session] waitForStartupPaneReady: pane ${safePaneDiagnosticToken(context.ownership.paneId)} ` +
+    `[tmux-session] waitForStartupScreen: ${screen.label} ` +
       `timed out after ${timeoutMs}ms; ${describeStartupReadyTimeout(process.env, timeoutMs)}`,
   );
   return { ok: false, reason: "readiness_timeout" };
 }
 
-async function startupPaneSubmitBlockReason(
-  context: StartupPaneContext,
-  attemptAlreadyFenced: boolean,
-  resumeChoice?: boolean,
-): Promise<
+type StartupSubmitBlockReason =
   | Extract<StartupPaneReadyResult, { ok: false }>["reason"]
-  | "claude_startup_dialog_pending"
-  | undefined
-> {
-  if (!(await startupContextIsActive(context, attemptAlreadyFenced)))
-    return "attempt_inactive";
-  if (await startupProviderExited(context)) return "provider_exited";
-  const copyMode = await paneCopyModeObservation(
-    context.ownership.paneId,
-    context.ownership.tmuxServerIdentity,
-  );
-  if (copyMode === null) return "copy_mode_unknown";
-  if (copyMode) return "copy_mode";
-  const observation = await capturePaneObservation(context.ownership.paneId, {
-    operation: "startup-submit",
-    ...(context.ownership.provider === "tmux"
-      ? { tmuxServerIdentity: context.ownership.tmuxServerIdentity }
-      : {}),
-  });
-  if (!observation.ok || !observation.captured.trim()) return "capture_failed";
+  | "claude_startup_dialog_pending";
+
+async function screenBlockReason(
+  screen: StartupScreen,
+  resumeChoice?: boolean,
+): Promise<StartupSubmitBlockReason | undefined> {
+  const read = await screen.read("startup-submit");
+  if (!read.ok) return read.reason;
+  if (!read.captured.trim()) return "capture_failed";
   // Enter answers a resume offer that is still on screen, so the offer is read here as it is in the startup wait.
   const startupDialog =
-    context.provider === "claude"
-      ? detectClaudeStartupDialog(observation.captured, { resumeChoice })
+    screen.provider === "claude"
+      ? detectClaudeStartupDialog(read.captured, { resumeChoice })
       : null;
   if (startupDialog === "claude_bypass_permissions")
     return "claude_bypass_permissions_consent_required";
   if (startupDialog === "claude_onboarding") return "claude_onboarding_required";
   if (startupDialog) return "claude_startup_dialog_pending";
-  const selector = detectPaneTrustPromptKind(
-    observation.captured,
-    context.provider,
-  );
+  const selector = detectPaneTrustPromptKind(read.captured, screen.provider);
   if (selector === "codex_directory") return "codex_workspace_untrusted";
   if (selector === "codex_resume_picker") return "codex_resume_picker_active";
   if (selector === "cursor_workspace_trust")
@@ -5657,66 +5701,66 @@ export async function deliverStartupInbox(
 ): Promise<
   { ok: true; kind: "attempted_unconfirmed" } | { ok: false; reason: string }
 > {
-  if (message.length > 200) return { ok: false, reason: "message_too_long" };
+  if (message.length > STARTUP_COMMAND_MAX_LENGTH)
+    return { ok: false, reason: "message_too_long" };
+  if (startupOwnershipMismatch(context))
+    return { ok: false, reason: "ownership_mismatch" };
+  return typeStartupCommand(
+    localStartupScreen(context, options.attemptAlreadyFenced ?? false),
+    message,
+    { resumeChoice: options.resumeChoice, readyTimeoutMs: options.readyTimeoutMs },
+  );
+}
+
+/**
+ * Types the startup command into a ready screen and submits it with Enter. The
+ * command is typed once; Enter is sent at most twice.
+ */
+export async function typeStartupCommand(
+  screen: StartupScreen,
+  message: string,
+  options: { resumeChoice?: boolean; readyTimeoutMs?: number } = {},
+): Promise<
+  { ok: true; kind: "attempted_unconfirmed" } | { ok: false; reason: string }
+> {
+  if (message.length > STARTUP_COMMAND_MAX_LENGTH)
+    return { ok: false, reason: "message_too_long" };
   const readyTimeoutMs = options.readyTimeoutMs ?? resolveStartupReadyTimeoutMs(process.env);
-  const ready = await waitForStartupPaneReady(context, {
+  const ready = await waitForStartupScreen(screen, {
     timeoutMs: readyTimeoutMs,
-    attemptAlreadyFenced: options.attemptAlreadyFenced,
     resumeChoice: options.resumeChoice,
   });
   if (!ready.ok) return { ok: false, reason: ready.reason };
   try {
-    let preInputBlockReason = await startupPaneSubmitBlockReason(
-      context,
-      options.attemptAlreadyFenced ?? false,
-      options.resumeChoice,
-    );
+    let preInputBlockReason = await screenBlockReason(screen, options.resumeChoice);
     // A first-run dialog can draw after the wait saw the input prompt. Nothing
     // is typed yet, so the wait handles it like any startup dialog, once.
     if (preInputBlockReason === "claude_startup_dialog_pending") {
-      const answered = await waitForStartupPaneReady(context, {
+      const answered = await waitForStartupScreen(screen, {
         timeoutMs: readyTimeoutMs,
-        attemptAlreadyFenced: options.attemptAlreadyFenced,
         resumeChoice: options.resumeChoice,
       });
       if (!answered.ok) return { ok: false, reason: answered.reason };
-      preInputBlockReason = await startupPaneSubmitBlockReason(
-        context,
-        options.attemptAlreadyFenced ?? false,
-        options.resumeChoice,
-      );
+      preInputBlockReason = await screenBlockReason(screen, options.resumeChoice);
     }
     if (preInputBlockReason === "claude_startup_dialog_pending")
       return { ok: false, reason: "selector_persistent" };
     if (preInputBlockReason) return { ok: false, reason: preInputBlockReason };
-    await sendLiteralPaneText(
-      context.ownership.paneId,
-      message,
-      context.ownership.tmuxServerIdentity,
-    );
+    await screen.type(message);
     await sleep(100);
     for (let submitIndex = 0; submitIndex < 2; submitIndex++) {
-      const submitBlockReason = await startupPaneSubmitBlockReason(
-        context,
-        options.attemptAlreadyFenced ?? false,
-        options.resumeChoice,
-      );
+      const submitBlockReason = await screenBlockReason(screen, options.resumeChoice);
       // The trigger is typed: Enter would now answer the dialog, not submit it.
       if (submitBlockReason === "claude_startup_dialog_pending")
         return { ok: false, reason: "selector_persistent" };
       if (submitBlockReason) return { ok: false, reason: submitBlockReason };
-      await sendTeamPaneKey(
-        context.ownership.paneId,
-        "Enter",
-        context.ownership.tmuxServerIdentity,
-      );
+      await screen.key("Enter");
       if (submitIndex === 0) await sleep(120);
     }
     return { ok: true, kind: "attempted_unconfirmed" };
   } catch (error) {
     logWorkerSpawnDiagnostic(
-      `startup inbox attempt failed pane=${safePaneDiagnosticToken(context.ownership.paneId)} ` +
-        `attempt=${context.attempt.attempt_id.slice(0, 12)} error=${JSON.stringify(redactBoundedDiagnostic(error))}`,
+      `startup inbox attempt failed ${screen.label} error=${JSON.stringify(redactBoundedDiagnostic(error))}`,
     );
     return { ok: false, reason: "startup_send_failed" };
   }
@@ -5798,37 +5842,36 @@ export async function retryStartupInboxSubmit(
   message: string,
   options: { attemptAlreadyFenced?: boolean; resumeChoice?: boolean } = {},
 ): Promise<StartupInboxResubmitOutcome> {
-  if (!(await startupContextIsActive(context, options.attemptAlreadyFenced)))
-    return "unavailable";
-  if (await startupProviderExited(context)) return "unavailable";
-  const copyMode = await paneCopyModeObservation(
-    context.ownership.paneId,
-    context.ownership.tmuxServerIdentity,
+  return resubmitStartupCommand(
+    localStartupScreen(context, options.attemptAlreadyFenced ?? false),
+    message,
+    { resumeChoice: options.resumeChoice },
   );
-  if (copyMode !== false) return "unavailable";
-  const observation = await capturePaneObservation(context.ownership.paneId, {
-    operation: "startup-submit-retry",
-    ...(context.ownership.provider === "tmux"
-      ? { tmuxServerIdentity: context.ownership.tmuxServerIdentity }
-      : {}),
-  });
+}
+
+/**
+ * Presses Enter again when the typed startup command still sits unsent on the
+ * screen. Never types text.
+ */
+export async function resubmitStartupCommand(
+  screen: StartupScreen,
+  message: string,
+  options: { resumeChoice?: boolean } = {},
+): Promise<StartupInboxResubmitOutcome> {
+  const read = await screen.read("startup-submit-retry");
+  if (!read.ok) return "unavailable";
   if (
-    !observation.ok ||
-    (context.provider === "claude" &&
-      detectClaudeStartupDialog(observation.captured, { resumeChoice: options.resumeChoice })) ||
-    detectPaneTrustPromptKind(observation.captured, context.provider)
+    (screen.provider === "claude" &&
+      detectClaudeStartupDialog(read.captured, { resumeChoice: options.resumeChoice })) ||
+    detectPaneTrustPromptKind(read.captured, screen.provider)
   )
     return "unavailable";
-  if (paneHasActiveTask(observation.captured, context.provider))
+  if (paneHasActiveTask(read.captured, screen.provider))
     return "pane_busy";
-  if (!paneTailContainsLiteralLine(observation.captured, message))
+  if (!paneTailContainsLiteralLine(read.captured, message))
     return "unavailable";
   try {
-    await sendTeamPaneKey(
-      context.ownership.paneId,
-      "Enter",
-      context.ownership.tmuxServerIdentity,
-    );
+    await screen.key("Enter");
     return "resubmitted";
   } catch {
     return "unavailable";

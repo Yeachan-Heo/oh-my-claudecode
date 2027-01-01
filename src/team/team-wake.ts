@@ -182,6 +182,8 @@ function preflightRefusal(config: TeamConfig, cwd: string, parked: WorkerInfo[])
   const missingBinaries: PreflightInput['missingBinaries'] = [];
   const findings = new Map<string, PreflightFinding>();
   for (const worker of parked) {
+    // A remote worker's agent runs on its host, so this machine's start check does not apply to it.
+    if (worker.remote) continue;
     const agentType = worker.worker_cli;
     if (agentType === undefined) {
       return { reason: 'worker_cli_unknown', message: `Worker ${worker.name} of team "${config.name}" has no recorded CLI, so its launch cannot be checked.` };

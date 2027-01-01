@@ -43,6 +43,7 @@ import { loadAcpConfig } from '../acp/config.js';
 import { AcpError } from '../acp/jsonrpc.js';
 import type { AcpWorkerProvider } from './acp-worker.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
+import { REMOTE_ATTACH_ARGS } from './remote-protocol.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -802,6 +803,11 @@ export function hostLaunchBinary(providerBinary: string, env: NodeJS.ProcessEnv 
   return backend === 'host' ? providerBinary : resolveContainerRuntimeBinary(backend);
 }
 
+/** Whether an argv is the panel of a remote worker: the OMC CLI path, then REMOTE_ATTACH_ARGS, then the spec file. */
+function isRemoteAttachArgv(argv: readonly string[]): boolean {
+  return argv.length === REMOTE_ATTACH_ARGS.length + 2 && REMOTE_ATTACH_ARGS.every((arg, index) => argv[index + 1] === arg);
+}
+
 export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDescriptor {
   const descriptor = value as Partial<WorkerLaunchDescriptor> | null;
   if (!descriptor || descriptor.schema_version !== 1
@@ -832,8 +838,10 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     throw new Error(`Worker launch descriptor binary '${descriptor.binary}' is in an untrusted location`);
   }
   // The cursor flags belong to a host launch's argv. A container's argv carries them after the image, where the
-  // provider runs, so they are kept in place there.
-  const args = descriptor.provider === 'cursor' && containerRuntimeOfBinary(descriptor.binary) === undefined
+  // provider runs, so they are kept in place there. A remote worker's panel runs the OMC CLI, not the provider, so it gets none.
+  const args = descriptor.provider === 'cursor'
+    && containerRuntimeOfBinary(descriptor.binary) === undefined
+    && !isRemoteAttachArgv(descriptor.args)
     ? [
         '--force',
         '--trust',

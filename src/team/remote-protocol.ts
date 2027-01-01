@@ -11,6 +11,8 @@ export const REMOTE_FILE_MAX_BYTES = 64 * 1024 * 1024;
 export const REMOTE_BUNDLE_MAX_BYTES = 512 * 1024 * 1024;
 /** A remote worker id is <team>-<worker>-<16 hex digits>, at most 128 characters. It names a directory and a tmux session. */
 export const REMOTE_WORKER_ID_PATTERN = /^(?=.{1,128}$)[a-z0-9][a-z0-9-]*-[0-9a-f]{16}$/;
+/** The arguments of a remote worker's panel after the OMC CLI path: `team remote-attach --spec <remote.json>`. */
+export const REMOTE_ATTACH_ARGS: readonly string[] = ['team', 'remote-attach', '--spec'];
 
 /** What the host needs to start one remote worker. The spec file of the worker holds it. */
 export interface RemoteWorkerSpec {
@@ -26,6 +28,24 @@ export interface RemoteWorkerSpec {
   initial_prompt?: string;
 }
 
+/** The remote.json of one worker: what the leader's bridge needs to attach to it and keep it in sync. */
+export interface RemoteLaunchSpec {
+  host: string;
+  host_id: string;
+  repo: string;
+  team: string;
+  worker: string;
+  worker_id: string;
+  agent: CliAgentType;
+  model: string | null;
+  effort: string | null;
+  role: string | null;
+  base_commit: string;
+  initial_prompt?: string;
+  resume_session_id?: string;
+  expect_attempt_id?: string;
+}
+
 /** The record of one start of the remote worker process. */
 export interface RemoteRun {
   pid: number;
@@ -34,6 +54,8 @@ export interface RemoteRun {
   launch_attempt_id: string;
   started_at: string;
   fresh?: boolean;
+  /** True once the agent has passed its startup screens and received the leader's command. */
+  started?: true;
 }
 
 /** The answer to worker_state. */
@@ -47,6 +69,7 @@ export interface RemoteWorkerState {
   dirty?: boolean;
   missing?: true;
   reused?: true;
+  started?: true;
   exit?: { code: number | null; reason: string };
 }
 
@@ -75,7 +98,8 @@ const HOST_STATUS_FILES = new Set([
   'provider-failure.json',
   'provider-state.json',
 ]);
-const VERDICT_FILE = /^verdict-[^/]*-[^/]*\.json$/;
+/** The name of a verdict file, verdict-<task>-<attempt>.json, or the plain verdict.json that a worker may write. */
+export const VERDICT_FILE = /^verdict(?:-[^/]*-[^/]*)?\.json$/;
 const FILES_OUT = 'files/out/';
 
 /**
