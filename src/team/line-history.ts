@@ -105,6 +105,17 @@ const isCall = (line: string): boolean => {
   return name !== undefined && !KEYWORDS.has(name);
 };
 
+/** A call split over several lines, such as `enableSlow(`, `250,` and `);`: where it starts and how many lines it has. */
+function linesOfCall(to: string[]): { at: number; count: number } | undefined {
+  for (let at = 0; at + 1 < to.length; at += 1) {
+    if (!/^(?:await\s+)?[\p{L}_$][\p{L}\p{N}_$.:]*\s*\(/u.test(to[at]!) || isCall(to[at]!)) continue;
+    for (let end = at + 1; end < to.length; end += 1) {
+      if (isCall(to.slice(at, end + 1).join(' '))) return { at, count: end - at + 1 };
+    }
+  }
+  return undefined;
+}
+
 /** A line that gives something a name or imports one. Another line of the same form then names another thing. */
 const isNaming = (line: string): boolean => (
   definedIn(line) !== undefined
@@ -151,8 +162,11 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         const same = to[at] !== undefined && isSame(to[at]!, before) ? at : to.findIndex((next) => isSame(next, before));
         if (same >= 0) places = [hunk.to + same];
         else if (name) places = to.flatMap((next, i) => (next.includes(name) ? [hunk.to + i] : []));
-        else if (!isEntry(text)) places = to.flatMap((next, i) => (isText(next) ? [hunk.to + i] : []));
-        else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
+        else if (!isEntry(text)) {
+          places = to.flatMap((next, i) => (isText(next) ? [hunk.to + i] : []));
+          const call = places.length === 0 && (isCall(before) || isCall(text)) ? linesOfCall(to) : undefined;
+          if (call) places = Array.from({ length: call.count }, (_, i) => hunk.to + call.at + i);
+        } else places = to.flatMap((next, i) => (isEdit(next) ? [hunk.to + i] : []));
         if (places.length === 0 && before.length >= TELLING_LENGTH) {
           const added = hunks.flatMap((other) => linesWith(other, '+').map((next, i) => ({ next, place: other.to + i })));
           const equal = added.filter(({ next }) => next === before);
