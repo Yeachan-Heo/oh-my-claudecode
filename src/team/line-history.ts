@@ -111,13 +111,13 @@ const withoutComments = (line: string): string => line.replace(/\/\*.*?\*\/\s*/g
 const METHOD = /^(?:\p{L}+\s+)*[\p{L}_$#][\p{L}\p{N}_$]*\s*\([^()]*\)[^()=|&?]*\{/u;
 /** The head of a control-flow statement, such as `if (ready) {`, which has the shape of a method but is not a declaration. */
 const CONTROL = /^(?:else\s+)?(?:if|for|while|switch|catch|foreach|with)\s*\(|^for\s+await\s*\(/u;
-/** A name with its opening bracket. In a text a space is between them, so that counts only for the first word. */
-const CALLED = /(?:^([\p{L}_$][\p{L}\p{N}_$.]*)\s+|([\p{L}_$][\p{L}\p{N}_$]*)(?:\?\.|!)?(?:<[^()]*>)?)\(/gu;
+/** A name with its opening bracket, also after type arguments, which can be function types. In a text a space is between them, so that counts only for the first word. */
+const CALLED = /(?:^([\p{L}_$][\p{L}\p{N}_$.]*)\s+|([\p{L}_$][\p{L}\p{N}_$]*)(?:\?\.|!)?(?:<(?:[^()]|\((?:[^()]|\([^()]*\))*\))*>)?)\(/gu;
 /** A name right before a backtick, except one that ends a text of several lines, such as `end` and a semicolon. */
-const TAGGED = /([\p{L}_$][\p{L}\p{N}_$]*)(?:\[(?:[^[\]]|\[[^[\]]*\])*\])*(?:<[^()]*>)?`(?![;,)\]}]+\s*$)/gu;
+const TAGGED = /([\p{L}_$][\p{L}\p{N}_$]*)(?:\[(?:[^[\]]|\[[^[\]]*\])*\])*(?:<(?:[^()]|\((?:[^()]|\([^()]*\))*\))*>)?`(?![;,)\]}]+\s*$)/gu;
 
 /** A call through an element, such as `handlers["slow"]();`. A Markdown link has no name right before its brackets. */
-const ELEMENT_CALL = /[\p{L}\p{N}_$)](?:(?:\?\.|!)?\[(?:[^[\]]|\[[^[\]]*\])*\])+(?:\?\.|!)?(?:<[^()]*>)?\(/u;
+const ELEMENT_CALL = /[\p{L}\p{N}_$)](?:(?:\?\.|!)?\[(?:[^[\]]|\[[^[\]]*\])*\])+(?:\?\.|!)?(?:<(?:[^()]|\((?:[^()]|\([^()]*\))*\))*>)?\(/u;
 /** A call of an expression, such as `(slow ?? fast)();`, an import as a call, or `new Slow;`. */
 const OTHER_CALL = /^(?:(?:await|return|void|yield|new)\s+|[!;])*\(.*\)(?:\?\.|!)?\(|\bimport\(|^(?:(?:await|return|void|throw)\s+)*new\s+[\p{L}_$][\p{L}\p{N}_$.]*\s*;/u;
 

@@ -223,10 +223,25 @@ export function pinCarriedCommits(cwd: string, teamName: string, workerBranch: s
 /** Best effort: a record that stays can only hold a branch of the same name that adds lines of these commits. */
 export function unpinCarriedCommits(cwd: string, teamName: string, workerBranch: string, shas: string[]): void {
   try {
+    if (loadCarryingTip(cwd, teamName, workerBranch)) updateCarriedCommits(cwd, [`delete ${carryingTipRef(cwd, teamName, workerBranch)}\n`]);
     updateCarriedCommits(cwd, shas.map((sha) => `delete ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha}\n`));
   } catch {
     // Left in place.
   }
+}
+
+function carryingTipRef(cwd: string, teamName: string, workerBranch: string): string {
+  return `${mergedTipRefPrefix(cwd, teamName)}carrying/${workerBranch}`;
+}
+
+/** The last tip of a held worker branch whose history has the dropped commits recorded for it. Throws when Git cannot list it. */
+export function loadCarryingTip(cwd: string, teamName: string, workerBranch: string): string | undefined {
+  return gitOutput(cwd, 'for-each-ref', '--format=%(objectname)', carryingTipRef(cwd, teamName, workerBranch)).trim() || undefined;
+}
+
+/** Records that tip. Throws when Git refuses. */
+export function pinCarryingTip(cwd: string, teamName: string, workerBranch: string, workerSha: string): void {
+  updateCarriedCommits(cwd, [`update ${carryingTipRef(cwd, teamName, workerBranch)} ${workerSha}\n`]);
 }
 
 function updateCarriedCommits(cwd: string, commands: string[]): void {
