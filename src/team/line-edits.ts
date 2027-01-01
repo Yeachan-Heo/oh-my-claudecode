@@ -47,40 +47,91 @@ export function editedLinesOf(mine: Place, theirs: Place, known: Set<string>): s
   const own = new Set(lines);
   const dropped = added(theirs).filter((line) => !own.has(line));
   if (dropped.length === 0) return [];
-  // Looked up by word, because comparing each pair takes too long for a large rewrite.
-  const byWord = new Map<string, string[]>();
-  const names = new Map<string, string[]>();
-  const values = new Map<string, string>();
-  for (const line of own) {
-    for (const word of wordsOf(line)) {
-      const others = byWord.get(word);
-      if (others) others.push(line);
-      else byWord.set(word, [line]);
-    }
-    names.set(line, namesOf(line));
-    values.set(line, withoutValues(line));
-  }
-  const byFirstName = new Map<string, string[]>();
-  for (const [line, [first]] of names) {
-    if (first === undefined) continue;
-    const others = byFirstName.get(first);
-    if (others) others.push(line);
-    else byFirstName.set(first, [line]);
-  }
-  return dropped.filter((line) => {
-    // A line still names the same things if it has all the names, the first one first: a new line only uses it, as `size = limit`.
-    const ownNames = namesOf(line);
-    if (ownNames.length > 0 && (byFirstName.get(ownNames[0]!) ?? []).some((other) => ownNames.every((name) => names.get(other)!.includes(name)))) return true;
+  // Looked up by word, name and value, because comparing each pair takes too long for a large rewrite. The shared-word test
+  // only depends on a line's words, so lines with the same words share one entry. Buckets of common tokens (`const`) are
+  // avoided: the value test uses the union of words for a value, and the shared-word test starts from its rarer side.
+  const byWord = new Map<string, number[]>();
+  const wordSets: Array<Set<string>> = [];
+  const wordSetIds = new Map<string, number>();
+  const byName = new Map<string, number[]>();
+  const ownNames: Array<Set<string>> = [];
+  const ownFirst: Array<string | undefined> = [];
+  const valueWords = new Map<string, Set<string>>();
+  for (const [index, line] of Array.from(own).entries()) {
     const words = wordsOf(line);
-    const value = withoutValues(line);
-    const shared = new Map<string, { count: number; isNew: boolean }>();
-    for (const word of words) {
-      for (const other of byWord.get(word) ?? []) {
-        const { count, isNew } = shared.get(other) ?? { count: 0, isNew: false };
-        shared.set(other, { count: count + 1, isNew: isNew || !known.has(word) });
+    const key = Array.from(words).sort().join('\0');
+    let id = wordSetIds.get(key);
+    if (id === undefined) {
+      id = wordSets.length;
+      wordSets.push(words);
+      wordSetIds.set(key, id);
+      for (const word of words) {
+        const others = byWord.get(word);
+        if (others) others.push(id);
+        else byWord.set(word, [id]);
       }
     }
-    return Array.from(shared).some(([other, { count, isNew }]) => values.get(other) === value || (isNew && count * 2 > words.size));
+    const lineNames = namesOf(line);
+    const names = new Set(lineNames);
+    ownNames.push(names);
+    ownFirst.push(lineNames[0]);
+    for (const name of names) {
+      const others = byName.get(name);
+      if (others) others.push(index);
+      else byName.set(name, [index]);
+    }
+    const value = withoutValues(line);
+    let valueSet = valueWords.get(value);
+    if (!valueSet) {
+      valueSet = new Set();
+      valueWords.set(value, valueSet);
+    }
+    for (const word of words) valueSet.add(word);
+  }
+  const seen = new Int32Array(wordSets.length);
+  let stamp = 0;
+  const bucketSize = (word: string): number => byWord.get(word)?.length ?? 0;
+  const totalBucketSize = (buckets: number[][]): number => buckets.reduce((total, bucket) => total + bucket.length, 0);
+  return dropped.filter((line) => {
+    // A line still names the same things if it has all the names, the first one first: a new line only uses it, as `size = limit`.
+    const names = namesOf(line);
+    if (names.length > 0) {
+      let rarest: number[] | undefined;
+      for (const name of names) {
+        const bucket = byName.get(name) ?? [];
+        if (rarest === undefined || bucket.length < rarest.length) rarest = bucket;
+        if (bucket.length === 0) break;
+      }
+      if (rarest?.some((index) => ownFirst[index] === names[0] && names.every((name) => ownNames[index]!.has(name)))) return true;
+    }
+    const words = wordsOf(line);
+    const value = withoutValues(line);
+    const valueSet = valueWords.get(value);
+    if (valueSet && Array.from(words).some((word) => valueSet.has(word))) return true;
+    const newWords = Array.from(words).filter((word) => !known.has(word));
+    if (newWords.length === 0) return false;
+    // More than half of a line's words must be shared, so every match shares one of the rarest words: at most
+    // ceil(words.size / 2) words can be missed. A match also has to share one of the words the leader does not have.
+    const needed = Math.floor(words.size / 2) + 1;
+    const rare = Array.from(words).sort((a, b) => bucketSize(a) - bucketSize(b)).slice(0, words.size - needed + 1);
+    const newBuckets = newWords.map((word) => byWord.get(word) ?? []);
+    const rareBuckets = rare.map((word) => byWord.get(word) ?? []);
+    const fromNew = totalBucketSize(newBuckets) <= totalBucketSize(rareBuckets);
+    const buckets = fromNew ? newBuckets : rareBuckets;
+    const required = fromNew ? rare : newWords;
+    stamp += 1;
+    for (const bucket of buckets) {
+      for (const id of bucket) {
+        if (seen[id] === stamp) continue;
+        seen[id] = stamp;
+        const candidate = wordSets[id]!;
+        if (!required.some((word) => candidate.has(word))) continue;
+        let shared = 0;
+        for (const word of words) if (candidate.has(word)) shared += 1;
+        if (shared >= needed) return true;
+      }
+    }
+    return false;
   });
 }
 
