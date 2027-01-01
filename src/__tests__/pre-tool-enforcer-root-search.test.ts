@@ -762,6 +762,14 @@ describe('root search guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(bash("OMC_ALLOW_ROOT_SEARCH=1 bash -c 'find / -name x'"))).toBe('allow');
   });
 
+  it('reads the script word after an expanded option, and takes -rcfile as a value only in bash before a short option', () => {
+    expect(verdictOf(bash("bash $X -c 'find /'"))).toBe('deny');
+    expect(verdictOf(bash("bash -x -rcfile 'find /'"))).toBe('deny');
+    expect(verdictOf(bash("zsh -rcfile 'find /'"))).toBe('deny');
+    expect(verdictOf(bash('bash "$DIR/run.sh" "$ARG"'))).toBe('allow');
+    expect(verdictOf(bash("bash -rcfile rc.sh 'find /'"))).toBe('allow');
+  });
+
   it('does not unwrap command -v or -V as an executed search', () => {
     expect(verdictOf(bash('command -v rg', { cwd: homeDir }))).toBe('allow');
     expect(verdictOf(bash('command -V rg', { cwd: homeDir }))).toBe('allow');

@@ -598,6 +598,21 @@ describe('tool policy hook: review fixes', () => {
     expect(decisionOf(callTool('Bash', { command: "bash $X -c 'ls -la'" }))).toBe('allow');
   });
 
+  it('reads the -c text after the options and -- that follow -c', () => {
+    writeUser({ enabledPolicies: ['block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: "bash -c -- 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -c -e 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -c -o pipefail 'rm -rf x'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -c -e 'ls -la'" }))).toBe('allow');
+  });
+
+  it('reads the -c text after the long options -debug and -debugger', () => {
+    writeUser({ enabledPolicies: ['block-rm-rf'] });
+    expect(decisionOf(callTool('Bash', { command: "bash -debug -rcfile x -c 'rm -rf y'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -debugger -c 'rm -rf y'" }))).toBe('deny');
+    expect(decisionOf(callTool('Bash', { command: "bash -debug -c 'ls -la'" }))).toBe('allow');
+  });
+
   it('allows a shell whose text holds no denied command after a single-dash long option', () => {
     writeUser({ enabledPolicies: ['block-rm-rf'] });
     expect(decisionOf(callTool('Bash', { command: "bash -rcfile rc.sh -c 'ls -la'" }))).toBe('allow');

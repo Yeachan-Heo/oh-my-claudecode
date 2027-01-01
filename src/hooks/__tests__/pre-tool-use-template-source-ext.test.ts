@@ -374,20 +374,59 @@ describe('pre-tool-use template ultragoal confirmation', () => {
       const ownPath = join(ownDir, 'ultragoal-state.json');
       const otherDir = join(dirname(ownDir), other);
       const otherPath = join(otherDir, 'ultragoal-state.json');
-      const homePath = join(env.HOME, '.omc', 'state', 'ultragoal-state.json');
+      // The shared state file sits beside the sessions directory and may hold the state of another session.
+      const sharedPath = join(dirname(dirname(ownDir)), 'ultragoal-state.json');
       mkdirSync(otherDir, { recursive: true });
-      mkdirSync(dirname(homePath), { recursive: true });
       writeFileSync(ownPath, JSON.stringify({ active: true, session_id: own, awaiting_confirmation: true }));
       const otherText = JSON.stringify({ active: true, session_id: other, awaiting_confirmation: true });
-      const homeText = JSON.stringify({ active: true, awaiting_confirmation: true });
+      const sharedText = JSON.stringify({ active: true, session_id: other, awaiting_confirmation: true });
       writeFileSync(otherPath, otherText);
-      writeFileSync(homePath, homeText);
+      writeFileSync(sharedPath, sharedText);
 
       invokeSkill('ultragoal', project, env, own);
 
       expect(JSON.parse(readFileSync(ownPath, 'utf-8'))).toEqual({ active: true, session_id: own });
       expect(readFileSync(otherPath, 'utf-8')).toBe(otherText);
-      expect(readFileSync(homePath, 'utf-8')).toBe(homeText);
+      expect(readFileSync(sharedPath, 'utf-8')).toBe(sharedText);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['ralph', 'oh-my-claudecode:ralph', 'omc:ralph'])('clears awaiting_confirmation for the OMC form %s', (skill) => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      const own = 'ralph-confirm-forms';
+      // The first call creates the session's state directory, where its skill-active record sits.
+      invokeSkill('plan', project, env, own);
+      const [record] = skillStateFiles(root);
+      const ownPath = join(dirname(record), 'ralph-state.json');
+      writeFileSync(ownPath, JSON.stringify({ active: true, session_id: own, awaiting_confirmation: true }));
+
+      invokeSkill(skill, project, env, own);
+
+      expect(JSON.parse(readFileSync(ownPath, 'utf-8'))).toEqual({ active: true, session_id: own });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['inna-wtyczka:ralph', 'inna-wtyczka:ultragoal'])('leaves state alone for the foreign plugin skill %s', (skill) => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      const own = 'foreign-skill-confirm';
+      // The first call creates the session's state directory and its own skill-active record.
+      invokeSkill('plan', project, env, own);
+      const records = skillStateFiles(root);
+      expect(records).toHaveLength(1);
+      const ownPath = join(dirname(records[0]), 'ralph-state.json');
+      const ownText = JSON.stringify({ active: true, session_id: own, awaiting_confirmation: true });
+      writeFileSync(ownPath, ownText);
+
+      invokeSkill(skill, project, env, own);
+
+      expect(readFileSync(ownPath, 'utf-8')).toBe(ownText);
+      expect(skillStateFiles(root)).toEqual(records);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

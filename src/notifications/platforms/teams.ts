@@ -249,7 +249,10 @@ export interface TeamsRouteOptions {
   log?: (line: string) => void;
 }
 
-/** Keeps a conversation reference. A failed write is a server failure, not a malformed activity, so Teams retries it. */
+/**
+ * Keeps a conversation reference. A failed write is a server failure, not a malformed activity: the webhook answers 500,
+ * and Teams may send the activity again.
+ */
 function rememberReference(store: TeamsReferenceStore, chat: string, reference: TeamsReference): void {
   try {
     store.remember(chat, reference);

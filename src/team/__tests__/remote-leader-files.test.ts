@@ -313,6 +313,19 @@ describe('leaderFilesFor', () => {
     expect(result.files.map((file) => file.path)).not.toContain(`workers/${WORKER}/files/in/big.bin`);
     expect(result.problems).toEqual([`workers/${WORKER}/files/in/big.bin: larger than 64 MiB, not sent`]);
   });
+
+  it.skipIf(process.platform === 'darwin')('sends the first of two names equal under Unicode normalization and reports the second as a problem', () => {
+    seedLeaderState();
+    const folder = `workers/${WORKER}/files/in/forms`;
+    put(`${folder}/e\u0301.txt`, 'decomposed');
+    put(`${folder}/\u00e9.txt`, 'composed');
+
+    const result = sent(false);
+    const inFolder = result.files.map((file) => file.path).filter((path) => path.startsWith(`${folder}/`));
+
+    expect(inFolder).toEqual([`${folder}/e\u0301.txt`]);
+    expect(result.problems).toEqual([`${folder}/\u00e9.txt: the same name as ${folder}/e\u0301.txt in another Unicode form, not sent`]);
+  });
 });
 
 describe('leaderFileMissing', () => {

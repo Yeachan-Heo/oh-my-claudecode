@@ -150,6 +150,9 @@ export function replaceOption(spec, a, next) {
   return undefined;
 }
 
+// A word that a shell expands at its start: its value may be an option. A word expanded later (scripts/*.sh) names a path that starts as written.
+const EXPANDED_OPTION = /^[$`*?[{]/;
+
 // The options of the shells the guard reads (readShellOptions). script: the letter whose value is the shell text (-c). init: the letter whose value fish
 // runs before its script (fish -C), or null. textRest: the rest of a script or init word is its text too (fish -cTEXT, -CTEXT). value: the letters that take
 // a value: the rest of their word, or the next word when the rest is empty. valueRest: the letters whose value is only the rest of their word (csh -DFOO,
@@ -160,8 +163,11 @@ export function replaceOption(spec, a, next) {
 // reads every -c and -C up to the first word that is not an option); the POSIX shells stop at the script. None of these lists is checked on a live shell.
 export const POSIX_SHELL_OPTIONS = {
   script: 'c', init: null, textRest: false, value: 'oO', valueRest: '', readings: [true], optionsAfterScript: false,
-  scriptLong: ['--command'], initLong: [], valueLong: ['--rcfile', '--init-file', '-rcfile', '-init-file'],
+  scriptLong: ['--command'], initLong: [], valueLong: ['--rcfile', '--init-file'],
 };
+// bash, sh and rbash (bash in restricted mode): -rcfile and -init-file take the next word as their value, but only before the first short option
+// (bash -rcfile FILE -c TEXT). After one, the same word is a cluster of letters (bash -x -rcfile FILE).
+export const BASH_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, valueLong: [...POSIX_SHELL_OPTIONS.valueLong, '-rcfile', '-init-file'] };
 export const BOTH_FORMS_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, readings: [true, false] };
 // csh and tcsh: -o and -O are no value letters; -D takes the rest of its word (tcsh -DFOO -c TEXT), and no next word.
 export const CSH_SHELL_OPTIONS = { ...POSIX_SHELL_OPTIONS, value: '', valueRest: 'D', readings: [false], valueLong: [] };
@@ -173,6 +179,7 @@ export const FISH_SHELL_OPTIONS = {
   valueLong: ['--debug', '--debug-output', '--debug-stack-frames', '--features', '--profile', '--profile-startup'],
 };
 export const SHELL_OPTIONS = new Map([
+  ['bash', BASH_SHELL_OPTIONS], ['sh', BASH_SHELL_OPTIONS], ['rbash', BASH_SHELL_OPTIONS],
   ['ash', BOTH_FORMS_SHELL_OPTIONS], ['ksh', BOTH_FORMS_SHELL_OPTIONS], ['mksh', BOTH_FORMS_SHELL_OPTIONS], ['zsh', BOTH_FORMS_SHELL_OPTIONS],
   ['yash', BOTH_FORMS_SHELL_OPTIONS], ['csh', CSH_SHELL_OPTIONS], ['tcsh', CSH_SHELL_OPTIONS], ['fish', FISH_SHELL_OPTIONS],
 ]);
@@ -205,6 +212,7 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
   let stdinOption = false; // -s: read the commands from stdin even when operands follow
   let stdinOperand = false; // an explicit /dev/stdin or /dev/fd/0 script operand reads stdin
   let descriptor = null; // a /dev/fd/N or /proc/self/fd/N script operand: N, whose content is supplied by a redirection of the command
+  let shortSeen = false; // a short option cluster was read: a single-dash long option after it is not an option of the shell
   const charge = (length) => {
     if (budget.remaining < 0) return false;
     if (length > budget.remaining || budget.texts <= 0) {
@@ -251,8 +259,9 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
       }
       break;
     }
-    if (option[0] === '-' && option.length > 2 && !option.startsWith('--') && spec.valueLong.includes(option)) {
-      // A single-dash long option (bash -rcfile FILE -c TEXT) takes the next word as its value, not the letters of a cluster.
+    if (!shortSeen && option[0] === '-' && option.length > 2 && !option.startsWith('--') && spec.valueLong.includes(option)) {
+      // A single-dash long option (bash -rcfile FILE -c TEXT) takes the next word as its value, not the letters of a cluster, and only before
+      // the first short option: after one (bash -x -rcfile FILE) the same word is a cluster.
       if (tokens[index + 1]?.includes(UNDECODED)) {
         texts.push(UNDECODED);
         scripted = true;
@@ -288,10 +297,14 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
       continue;
     }
     if (option[0] !== '-' && option[0] !== '+') {
-      // A word that is no option: the script file, or an argument of it; after a -c it is the script.
+      // A word that is no option: the script file, or an argument of it; after a -c it is the script. A word that the shell expands at its start may
+      // hold an option (bash $X -c TEXT runs TEXT when $X is -e), so it is read as a possible option and the options go on after it.
       if (afterScript) {
         addScript(option, index + 1 < tokens.length);
         scripted = true;
+      } else if (EXPANDED_OPTION.test(option)) {
+        operand = true;
+        continue;
       } else {
         const fd = descriptorNumber(option);
         if (fd === '0') {
@@ -305,6 +318,7 @@ export function readShellOptions(command, tokens, spec, nextValue, budget = { re
     }
     // A short option cluster. The script letter takes the rest of its word as text too where the shell does (fish), otherwise the next word is the
     // script (bash -lc TEXT); a value letter follows nextValue.
+    shortSeen = true;
     let scriptNext = false; // the script is the next word after the values of this cluster
     let ended = false; // a letter took the rest of the cluster as its value
     const letters = option.slice(1);

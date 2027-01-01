@@ -346,9 +346,9 @@ describe('retryTeamTask on a remote worker', () => {
     expect(steps).toEqual(['kill', 'config', 'start']);
   });
 
-  it('tells the user that the host did not confirm a remote stop, and that nothing was started again', () => {
+  it('tells the user that the host did not confirm a remote stop, names the cause, and that nothing was started again', () => {
     expect(teamCommandErrorText('worker_remote_stop_unverified:worker_missing', { worker: WORKER })).toBe(
-      'worker-1 did not stop on its host, so nothing was started again. Check the connection to the host and the grant, then run the same command again.',
+      'worker-1 did not stop on its host (worker_missing), so nothing was started again. Check the connection to the host and the grant, then run the same command again.',
     );
   });
 

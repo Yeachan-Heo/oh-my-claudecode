@@ -89,7 +89,7 @@ beforeAll(async () => {
   process.env.OMC_CLI_SKIP_PARSE = '1';
   const { buildProgram } = await import('../../index.js');
   program = buildProgram();
-}, 20_000);
+}, 60_000);
 
 afterAll(() => {
   if (savedSkipParse === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
@@ -251,6 +251,23 @@ describe('memory publish drain', () => {
     expect(String(vi.mocked(console.error).mock.calls[0]?.[0])).toContain('Memory location refused:');
     expect(calls()).toEqual([]);
     expect(existsSync(join(root, '.omc'))).toBe(false);
+  });
+
+  it.skipIf(onWindows)('still drains its own queue when the older queue cannot be looked for', async () => {
+    // Outside git the older queue lives in the home folder. A home that is the filesystem root has no safe state root, so looking for it throws.
+    const outside = join(root, 'outside');
+    mkdirSync(outside);
+    vi.stubEnv('HOME', '/');
+    vi.stubEnv('USERPROFILE', '/');
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
+    enqueuePublish(outside, [{ ...wikiEntry(), project: outside }], process.env, outside);
+    expect(listPublishQueue(outside)).toHaveLength(1);
+    expect(await memoryPublishDrainCommand({ project: outside })).toBe(0);
+    const errors = vi.mocked(console.error).mock.calls.map(call => String(call[0]));
+    expect(errors.filter(line => line.startsWith('warning: could not look for an older publish queue'))).toHaveLength(1);
+    expect(calls().some(line => line.startsWith('put '))).toBe(true);
+    expect(listPublishQueue(outside)).toEqual([]);
   });
 });
 

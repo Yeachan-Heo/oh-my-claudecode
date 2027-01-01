@@ -1096,6 +1096,11 @@ function assertWorkspaceCopiesClean(wtPath: string, copies: WorkspaceCopy[]): vo
   }
   const stray = strayFolderEntries(wtPath, [...copies.map((copy) => copy.name), 'AGENTS.md', WORKSPACE_MARKER, '.omc']);
   if (stray.length > 0) throw codedError('worktree_dirty', `preserving ${wtPath}: unexpected entries ${stray.join(', ')}`);
+  // The folder is not a repository, so its settings file is never tracked: only OMC's own leftover may be removed with it.
+  const folderSettings = join(wtPath, CLAUDE_HOOK_SETTINGS_PATH);
+  if (lstatSync(folderSettings, { throwIfNoEntry: false }) && !isOmcHookSettingsLeftover(folderSettings)) {
+    throw codedError('worktree_dirty', `preserving ${folderSettings}: it holds settings other than the OMC hook`);
+  }
   const omc = omcLocalEntries(join(wtPath, '.omc'));
   if (omc.length > 0) throw codedError('worktree_dirty', `preserving ${wtPath}: ${omc.join(', ')}`);
 }
@@ -1214,8 +1219,9 @@ const AUTO_COMMIT_HOOK_MATCHER = 'Write|Edit|MultiEdit';
 const AUTO_COMMIT_HOOK_MARKER = 'auto-commit by worker ';
 
 /**
- * Whether a settings file holds nothing but the auto-commit hook: a `hooks` object whose only entry is PostToolUse, and whose
- * groups hold only auto-commit hooks. Any other key, or a hook of the worker's own, keeps the file. A symlink is never leftover.
+ * Whether a settings file holds nothing but the auto-commit hook or an empty object: `{}`, or a `hooks` object whose only entry is
+ * PostToolUse, and whose groups hold only auto-commit hooks. Any other key, or a hook of the worker's own, keeps the file. A symlink is
+ * never leftover.
  */
 function isOmcHookSettingsLeftover(settingsPath: string): boolean {
   let parsed: unknown;
@@ -1225,7 +1231,10 @@ function isOmcHookSettingsLeftover(settingsPath: string): boolean {
   } catch {
     return false;
   }
-  if (!isJsonObject(parsed) || Object.keys(parsed).join(',') !== 'hooks') return false;
+  if (!isJsonObject(parsed)) return false;
+  const keys = Object.keys(parsed);
+  if (keys.length === 0) return true;
+  if (keys.join(',') !== 'hooks') return false;
   const hooks = parsed.hooks;
   return isJsonObject(hooks)
     && Object.keys(hooks).join(',') === 'PostToolUse'
@@ -1400,7 +1409,9 @@ function removeWorkspaceCopies(
 
   const omc = omcLocalEntries(join(wtPath, '.omc'));
   if (omc.length > 0) throw codedError('worktree_dirty', `preserving ${wtPath}: ${omc.join(', ')}`);
-  for (const path of [join(wtPath, '.omc'), join(wtPath, CLAUDE_HOOK_SETTINGS_PATH), join(wtPath, WORKSPACE_MARKER)]) {
+  const folderSettings = join(wtPath, CLAUDE_HOOK_SETTINGS_PATH);
+  if (isOmcHookSettingsLeftover(folderSettings)) rmSync(folderSettings, { force: true });
+  for (const path of [join(wtPath, '.omc'), join(wtPath, WORKSPACE_MARKER)]) {
     rmSync(path, { recursive: true, force: true });
   }
   removeEmptyDirectory(join(wtPath, '.claude'));

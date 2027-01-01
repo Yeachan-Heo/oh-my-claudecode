@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createHash } from 'crypto';
 import { mkdirSync, rmSync, existsSync, mkdtempSync, writeFileSync, symlinkSync, realpathSync } from 'fs';
 import { execFileSync, execSync, spawnSync } from 'child_process';
-import { dirname, join, basename, resolve } from 'path';
+import { delimiter, dirname, join, basename, resolve } from 'path';
 import { homedir, tmpdir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import {
@@ -331,6 +331,103 @@ describe('worktree-paths', () => {
         rmSync(parentDir, { recursive: true, force: true });
         rmSync(subDir, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe.skipIf(process.platform === 'win32')('linked worktrees on git without --path-format=absolute', () => {
+    const GIT_IDENTITY_ENV = {
+      GIT_AUTHOR_NAME: 'test',
+      GIT_AUTHOR_EMAIL: 'test@test.com',
+      GIT_COMMITTER_NAME: 'test',
+      GIT_COMMITTER_EMAIL: 'test@test.com',
+    };
+    let originalCwd: string;
+    let root: string;
+    let primaryDir: string;
+    let linkedDir: string;
+    let restoreGit: (() => void) | null = null;
+
+    /** Puts a git wrapper first on PATH that fails --path-format=absolute as git before 2.31 does; other calls reach the real git. */
+    function useGitWithoutPathFormat(): void {
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+      const binDir = join(root, 'old-git-bin');
+      mkdirSync(binDir);
+      writeFileSync(
+        join(binDir, 'git'),
+        [
+          '#!/bin/sh',
+          'for arg in "$@"; do',
+          '  if [ "$arg" = "--path-format=absolute" ]; then',
+          '    echo "unknown option: --path-format=absolute" >&2',
+          '    exit 0',
+          '  fi',
+          'done',
+          `exec "${realGit}" "$@"`,
+          '',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${binDir}${delimiter}${previousPath ?? ''}`;
+      restoreGit = () => {
+        if (previousPath === undefined) delete process.env.PATH;
+        else process.env.PATH = previousPath;
+      };
+    }
+
+    beforeEach(() => {
+      originalCwd = process.cwd();
+      root = realpathSync.native(mkdtempSync(join(tmpdir(), 'worktree-paths-old-git-')));
+      const primary = join(root, 'primary');
+      const linked = join(root, 'linked');
+      mkdirSync(join(primary, 'sub'), { recursive: true });
+      const env = { ...process.env, ...GIT_IDENTITY_ENV };
+      execFileSync('git', ['init', '-q'], { cwd: primary, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'init'], { cwd: primary, stdio: 'pipe', env });
+      execFileSync('git', ['worktree', 'add', '-q', '-b', 'linked-branch', linked], { cwd: primary, stdio: 'pipe', env });
+      primaryDir = realpathSync.native(primary);
+      linkedDir = realpathSync.native(linked);
+      clearWorktreeCache();
+      process.chdir(linkedDir);
+    });
+
+    afterEach(() => {
+      restoreGit?.();
+      restoreGit = null;
+      process.chdir(originalCwd);
+      clearWorktreeCache();
+      rmSync(root, { recursive: true, force: true });
+    });
+
+    it('accepts a linked worktree of the same repository on current git', () => {
+      expect(canonicalTestPath(validateWorkingDirectoryOrLinkedWorktree(primaryDir))).toBe(canonicalTestPath(primaryDir));
+    });
+
+    it('accepts a linked worktree of the same repository when git lacks --path-format', () => {
+      useGitWithoutPathFormat();
+      expect(canonicalTestPath(validateWorkingDirectoryOrLinkedWorktree(primaryDir))).toBe(canonicalTestPath(primaryDir));
+    });
+
+    it('resolves a subdirectory of the repository to the repository root without --path-format', () => {
+      useGitWithoutPathFormat();
+      expect(canonicalTestPath(validateWorkingDirectoryOrLinkedWorktree(join(primaryDir, 'sub')))).toBe(
+        canonicalTestPath(primaryDir),
+      );
+    });
+
+    it.skipIf(!canSymlink)('accepts the repository through a symlink without --path-format', () => {
+      const link = join(root, 'primary-link');
+      symlinkSync(primaryDir, link, 'dir');
+      useGitWithoutPathFormat();
+      expect(canonicalTestPath(validateWorkingDirectoryOrLinkedWorktree(link))).toBe(canonicalTestPath(primaryDir));
+    });
+
+    it('still rejects a repository that is not linked to the trusted one without --path-format', () => {
+      const foreign = join(root, 'foreign');
+      mkdirSync(foreign);
+      execFileSync('git', ['init', '-q'], { cwd: foreign, stdio: 'pipe' });
+      useGitWithoutPathFormat();
+      expect(() => validateWorkingDirectoryOrLinkedWorktree(foreign)).toThrow(ForeignWorkingDirectoryError);
     });
   });
 

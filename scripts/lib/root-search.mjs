@@ -21,13 +21,22 @@ const CONTROL_WORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'unt
 const BLOCK_STARTS = new Set(['if', 'while', 'until', 'for', 'case']);
 const BLOCK_ENDS = new Set(['fi', 'done', 'esac']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
-// Shell options that take the next word as their value, with one or two dashes. Read as a cluster, -rcfile would look like -c.
+// Options that take the next word as their value in bash and sh, with one or two dashes. Read as a cluster, -rcfile would look like -c.
 const LONG_VALUE_SHELL_OPTIONS = new Set(['--rcfile', '--init-file', '-rcfile', '-init-file']);
+// Words with no literal text ($X, "$X", ${X}): they may expand to any word, an option included.
+const LITERAL_PART_KINDS = new Set(['lit', 'single', 'ansi']);
 // These read standard input when they get no path, so a command fed by a pipe does not search the working directory.
 const STDIN_SEARCHERS = new Set(['rg', 'ag', 'ack']);
 // A short option cluster (-r, -rn, -R) or a long one written with its dashes.
 const isShortCluster = (text) => /^-[^-]/.test(text);
 const isOption = (text) => text.startsWith('-') && text !== '-';
+function isExpansionWord(word) {
+  if (word.parts.length === 0) return false;
+  return word.parts.every((part) => {
+    if (part.kind !== 'double') return !LITERAL_PART_KINDS.has(part.kind);
+    return part.parts.length > 0 && part.parts.every((inner) => inner.kind !== 'lit');
+  });
+}
 const commandName = (text) => text.split(/[\\/]/).pop().toLowerCase();
 // A tilde prefix the guard cannot resolve (~-, ~user...): rejecting it is safer than reading the literal path.
 const unknownTilde = (prefix) => ({ unknownTilde: prefix });
@@ -2156,7 +2165,15 @@ function commandTarget(words, src, ctx, stdinInput, shellOptions = {}) {
       };
       let k = i + 1;
       let runsScript = false;
+      let shortOptionSeen = false;
       while (k < values.length) {
+        // An expansion in option position may be -c, so it counts as one: the word after the options is then read as the script.
+        if (isExpansionWord(words[k])) {
+          runsScript = true;
+          shortOptionSeen = true;
+          k += 1;
+          continue;
+        }
         const option = values[k];
         if (!option.startsWith('-') && !option.startsWith('+')) break;
         const sign = option[0];
@@ -2164,7 +2181,10 @@ function commandTarget(words, src, ctx, stdinInput, shellOptions = {}) {
           k += 1;
           break;
         }
-        if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || LONG_VALUE_SHELL_OPTIONS.has(option)) {
+        // -rcfile and -init-file take a value only in bash and sh, before the first short option. Elsewhere they are read as clusters.
+        const valueOption = LONG_VALUE_SHELL_OPTIONS.has(option) && (name === 'bash' || name === 'sh') && !shortOptionSeen;
+        if (!valueOption && option[1] !== '-') shortOptionSeen = true;
+        if (option === '-o' || option === '+o' || option === '-O' || option === '+O' || valueOption) {
           if (option === '-o' || option === '+o') setInvocationOption(values[k + 1], sign);
           k += 2;
           continue;

@@ -10,7 +10,7 @@ import { existsSync, readFileSync, readdirSync, rmSync, mkdirSync, writeFileSync
 import { fork, spawn } from 'child_process';
 import { performance } from 'node:perf_hooks';
 import { loadRecallBridge } from './lib/recall-bridge.mjs';
-import { join, dirname, basename, resolve, relative, isAbsolute } from 'path';
+import { join, dirname, basename, resolve, relative, isAbsolute, sep } from 'path';
 import { homedir } from 'os';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -680,17 +680,35 @@ function sessionStartedMarkerPath(omcRoot, sessionId) {
   return join(sessionStateDir(omcRoot, sessionId), SESSION_STARTED_MARKER_FILE);
 }
 
+// True when a component below base, down to filePath itself, is a symbolic link. The base is not checked: it may be a link.
+function pathHasSymbolicLink(base, filePath) {
+  let current = base;
+  for (const part of relative(base, filePath).split(sep).filter(Boolean)) {
+    current = join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      // A missing component is not a link.
+    }
+  }
+  return false;
+}
+
 function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath) {
   if (!sessionId || !SAFE_SESSION_ID_PATTERN.test(sessionId)) return;
   try {
+    const stateDir = join(omcRoot, 'state');
     const dir = sessionStateDir(omcRoot, sessionId);
+    const markerPath = sessionStartedMarkerPath(omcRoot, sessionId);
+    // A link on the way to either file is never written through.
+    if (pathHasSymbolicLink(stateDir, markerPath) || pathHasSymbolicLink(stateDir, join(dir, LAST_START_FILE))) return;
     mkdirSync(dir, { recursive: true });
     const tmuxPane = process.env.TMUX_PANE ?? '';
     const tmuxSocket = tmuxSocketFromEnv(process.env.TMUX);
     const startedAt = new Date().toISOString();
     atomicWriteFileSync(join(dir, LAST_START_FILE), JSON.stringify({ session_id: sessionId, started_at: startedAt }));
-    writeFileSync(
-      sessionStartedMarkerPath(omcRoot, sessionId),
+    atomicWriteFileSync(
+      markerPath,
       JSON.stringify({
         session_id: sessionId,
         started_at: startedAt,
@@ -706,7 +724,6 @@ function writeSessionStartedMarker(omcRoot, directory, sessionId, transcriptPath
         // A pane id repeats across tmux servers, so the pane is recorded with the server socket it lives on.
         ...(TMUX_PANE_PATTERN.test(tmuxPane) && tmuxSocket ? { tmux_pane: tmuxPane, tmux_socket: tmuxSocket } : {}),
       }, null, 2),
-      { encoding: 'utf-8', mode: 0o600 },
     );
   } catch {
     // Best-effort only; SessionStart must remain non-blocking.
@@ -822,7 +839,9 @@ function cleanupMissionStateForSession(omcRoot, sessionId) {
   if (parsed.missions.length !== before) {
     parsed.updatedAt = new Date().toISOString();
     try {
-      writeFileSync(missionStatePath, JSON.stringify(parsed, null, 2));
+      // A link at the file is never written through.
+      if (pathHasSymbolicLink(join(omcRoot, 'state'), missionStatePath)) return;
+      atomicWriteFileSync(missionStatePath, JSON.stringify(parsed, null, 2));
     } catch {
       // Best-effort only.
     }
@@ -879,9 +898,9 @@ function reconcileAbandonedSessionStarts(omcRoot, currentSessionId) {
     // Leave the record SessionEnd leaves, so the stale-state sweep can tell this session ended.
     try {
       const endedPath = join(omcRoot, 'sessions', `${sessionId}.json`);
-      if (!existsSync(endedPath) && SAFE_SESSION_ID_PATTERN.test(sessionId)) {
+      if (!existsSync(endedPath) && SAFE_SESSION_ID_PATTERN.test(sessionId) && !pathHasSymbolicLink(omcRoot, endedPath)) {
         mkdirSync(join(omcRoot, 'sessions'), { recursive: true });
-        writeFileSync(endedPath, JSON.stringify({ session_id: sessionId, ended_at: new Date().toISOString(), reason: 'abandoned' }));
+        atomicWriteFileSync(endedPath, JSON.stringify({ session_id: sessionId, ended_at: new Date().toISOString(), reason: 'abandoned' }));
       }
     } catch {
       // Best-effort: without the record the sweep keeps these files as unknown.

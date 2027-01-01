@@ -78,7 +78,9 @@ With `OMC_MEMORY=1` a drain reads the queue of the project memory only. An entry
 was written from: for a linked worktree that is the worktree's own `.omc`, which the drain of the project does not read. When that queue is not empty,
 a drain run in that folder, or with `--project` set to it, prints its folder, the number of entries and the command to send them:
 `OMC_MEMORY=0 omc memory publish drain`, run in that folder. A drain run from another folder, such as the main checkout, does not read that queue
-and does not name it. The value must be `0`, not empty: a shell value, even an empty one, stops the `omc memory` commands from reading
+and does not name it. With the switch off, folders outside git share one queue in `~/.omc`, so the printed command sends all of that queue,
+not only the entries of its own folder. If the older queue cannot be looked for (for example when the home folder is the filesystem root),
+the drain prints one `warning:` line and still drains its own queue. The value must be `0`, not empty: a shell value, even an empty one, stops the `omc memory` commands from reading
 `OMC_MEMORY` from settings.json, and an empty value leaves the switch off. In Windows PowerShell 5.1 and PowerShell 7.4 or earlier `$env:OMC_MEMORY = ''` removes the variable. From PowerShell 7.5 (.NET 9) it
 stays set with an empty value, which leaves the switch off, so use `0` instead. Set `0` for the session first:
 `$env:OMC_MEMORY = '0'; omc memory publish drain`, then remove it with `Remove-Item Env:OMC_MEMORY`, so that later drains take the value from settings.json.

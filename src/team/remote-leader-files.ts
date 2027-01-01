@@ -202,8 +202,7 @@ function storeHostFile(input: HostFileInput): void {
  * Refuses a file under files/out that would add an entry to a directory which already holds the limit. A new file counts only the entries
  * that are not directories, as the host counts them; a new directory counts every entry. A directory that the file needs and that does not
  * exist yet is an entry of the directory above it, and everything below it is new and empty, so the walk stops there. A name that lstat
- * finds only under another letter case, or in another Unicode form on macOS, is refused, since the file would be stored over the one that
- * is there.
+ * finds only under another letter case is refused, since the file would be stored over the one that is there.
  */
 function refuseIfOutFull(directory: string, names: readonly string[]): void {
   const [name, ...rest] = names;
@@ -223,9 +222,9 @@ function refuseIfOutFull(directory: string, names: readonly string[]): void {
 }
 
 /**
- * Refuses a name that lstat found only because the system ignores letter case, or, on macOS, the Unicode form of the name. The directory
- * must hold the name itself. Only macOS treats two Unicode forms of one name as the same file, so only there is a name in another form
- * accepted. The refusal names the entry the leader holds.
+ * Refuses a name that lstat found only because the system ignores letter case. The directory must hold the name itself. Only macOS treats
+ * two Unicode forms of one name as the same file, so only there is a name in another form accepted. The refusal names the entry the
+ * leader holds.
  */
 function refuseIfNameDiffers(directory: string, child: string, name: string): void {
   const entries = readdirSync(directory);
@@ -527,12 +526,21 @@ function collectFilesIn(directory: string, prefix: string, files: LeaderFile[], 
   if (names.length > REMOTE_DIR_MAX_ENTRIES) {
     problems.push(`${prefix}: ${names.length - REMOTE_DIR_MAX_ENTRIES} entries over the ${REMOTE_DIR_MAX_ENTRIES} limit, not sent`);
   }
+  const firstByForm = new Map<string, string>();
   for (const name of names.slice(0, REMOTE_DIR_MAX_ENTRIES)) {
     const path = `${prefix}/${name}`;
     if (!isWirePath(path)) {
       problems.push(`${path}: the name cannot be sent, not sent`);
       continue;
     }
+    // Names equal under Unicode normalization would be stored over each other on a host such as macOS, so only the first in sorted order is sent.
+    const form = name.normalize('NFC');
+    const first = firstByForm.get(form);
+    if (first !== undefined) {
+      problems.push(`${path}: the same name as ${prefix}/${first} in another Unicode form, not sent`);
+      continue;
+    }
+    firstByForm.set(form, name);
     const entry = join(directory, name);
     const entryStat = lstatSync(entry);
     if (entryStat.isDirectory()) {

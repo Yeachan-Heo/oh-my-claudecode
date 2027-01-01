@@ -100,7 +100,7 @@ interface Harness {
 
 async function serve(
   store: TeamsReferenceStore,
-  options: { requireMention?: boolean; allowed?: (senderId: string) => boolean } = {},
+  options: { requireMention?: boolean; allowed?: (senderId: string) => boolean; homeChannel?: string } = {},
 ): Promise<Harness> {
   const received: InboundMessage[] = [];
   const channel = await startWebhookChannel({
@@ -111,6 +111,7 @@ async function serve(
       store,
       requireMention: options.requireMention,
       allowed: options.allowed ?? (() => true),
+      homeChannel: options.homeChannel,
     }),
     host: "127.0.0.1",
     port: 0,
@@ -208,6 +209,17 @@ describe("teams inbound", () => {
     const store = new TeamsReferenceStore(join(dir, "gate-ref.json"));
     const harness = await serve(store, { allowed: () => false });
     expect((await post(harness.port, directActivity(), signToken(validClaims()))).status).toBe(200);
+    expect(harness.received).toHaveLength(0);
+    expect(store.get("a:dm-1")).toBeUndefined();
+  });
+
+  it("answers 500 when a refused sender's home reference cannot be saved", async () => {
+    const store = new TeamsReferenceStore(join(dir, "gate-fail.json"));
+    vi.spyOn(store, "remember").mockImplementation(() => {
+      throw new Error("disk full");
+    });
+    const harness = await serve(store, { allowed: () => false, homeChannel: "a:dm-1" });
+    expect((await post(harness.port, directActivity(), signToken(validClaims()))).status).toBe(500);
     expect(harness.received).toHaveLength(0);
     expect(store.get("a:dm-1")).toBeUndefined();
   });
