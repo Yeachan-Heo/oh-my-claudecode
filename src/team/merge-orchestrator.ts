@@ -82,6 +82,7 @@ import {
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
+import { keepsRemovalOf } from './kept-removals.js';
 import {
   carryingTipAt, loadCarriedCommits, loadCarryingTip, loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinCarriedCommits,
   pinCarryingTip, pinDroppedLeaderCommits, pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinCarriedCommits, unpinHeldWorker,
@@ -1345,12 +1346,16 @@ export async function startMergeOrchestrator(
     return Array.from(new Set(tips)).some((tip) => OBJECT_SHA.test(tip) && isAncestor(sha, tip));
   }
 
-  /** Whether the worker still adds an edited line or a file without telling lines of a dropped commit that it had when it was held, although it rewrote its branch since. */
+  /**
+   * Whether the worker still has a part of a dropped commit that it had when it was held, although it rewrote its branch since: an edited line,
+   * a file without telling lines, or the removal of a line.
+   */
   function keepsEditedWorkOfHeldTip(sha: string, bases: string[], workerBranch: string, { workerSha, leaderSha }: WorkerTips): boolean {
     const saved = loadCarryingTip(config.repoRoot, config.teamName, workerBranch);
     if (saved === undefined || !isAncestor(sha, saved) || isAncestor(sha, workerSha)) return false;
     const tip = carryingTipAt(config.repoRoot, saved, workerSha);
-    return keepsOpaqueFileOf(config.repoRoot, sha, leaderSha, tip) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
+    return keepsOpaqueFileOf(config.repoRoot, sha, leaderSha, tip) || keepsRemovalOf(config.repoRoot, sha, tip, bases, leaderSha)
+      || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
   }
 
   /**

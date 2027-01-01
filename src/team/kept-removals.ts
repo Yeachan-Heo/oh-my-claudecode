@@ -1,0 +1,57 @@
+import { blobHunksOf } from './line-history.js';
+import { JOINED_HISTORY, changedPaths, entryAt, git, renamesSince } from './undone-change.js';
+
+/** What a held worker had when it was recorded, and in each of its commits after it rewrote its branch, the last one first. */
+function statesOf(repoRoot: string, tip: string): string[] {
+  const states = [tip];
+  for (const line of git(repoRoot, 'log', '--first-parent', '--no-show-signature', '--format=%P%x00%s', tip).toString('utf-8').split('\n')) {
+    const [parents, subject] = line.split('\0');
+    const saved = parents!.split(' ')[0];
+    if (subject !== JOINED_HISTORY || !saved) break;
+    states.push(saved);
+  }
+  return states;
+}
+
+/** The numbers of the lines of one file version that another does not have. */
+function lacked(repoRoot: string, from: string, to: string): Set<number> {
+  const lines = new Set<number>();
+  for (const { start, end } of blobHunksOf(repoRoot, from, to)) for (let line = start; line < end; line += 1) lines.add(line);
+  return lines;
+}
+
+/**
+ * Whether merging the worker into the leader would remove a line or a file that this commit removed, and the worker never had it back since
+ * it was held. `tip` is the one of carryingTipAt(), so a worker that took the line back and then removed it in a commit of its own is not
+ * held for it. A worker that removed the whole file did not keep the removal of a line in it.
+ */
+export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, bases: string[], leaderSha: string): boolean {
+  const changes = Array.from(changedPaths(repoRoot, `${commit}^`, commit)).filter(([, { from }]) => from.mode.startsWith('100'));
+  if (changes.length === 0 || bases.length === 0) return false;
+  const states = statesOf(repoRoot, tip);
+  let renames: Map<string, Set<string>> | undefined;
+  return changes.some(([path, { from, to }]) => {
+    const others = [leaderSha, ...bases].map((sha) => entryAt(repoRoot, sha, path));
+    if (others.some((entry) => !entry?.mode.startsWith('100'))) return false;
+    if (!to.mode.startsWith('100')) {
+      return states.every((state) => entryAt(repoRoot, state, path) === undefined)
+        // A worker that has the file under a new name did not keep its removal.
+        && (renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path) === undefined;
+    }
+    const left = lacked(repoRoot, from.sha, to.sha);
+    for (const entry of others) for (const line of lacked(repoRoot, from.sha, entry!.sha)) left.delete(line);
+    if (left.size === 0) return false;
+    const names = [path, ...((renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path) ?? [])];
+    const seen = new Set<string>();
+    for (const state of states) {
+      const entry = names.map((name) => entryAt(repoRoot, state, name)).find((found) => found?.mode.startsWith('100'));
+      if (!entry) return false;
+      if (seen.has(entry.sha)) continue;
+      seen.add(entry.sha);
+      const gone = lacked(repoRoot, from.sha, entry.sha);
+      for (const line of left) if (!gone.has(line)) left.delete(line);
+      if (left.size === 0) return false;
+    }
+    return true;
+  });
+}
