@@ -334,6 +334,7 @@ function gitOutput(cwd: string, ...args: string[]): string {
     encoding: 'utf-8',
     stdio: 'pipe',
     windowsHide: true,
+    maxBuffer: PATCH_BUFFER_SIZE,
   }).trim();
 }
 
