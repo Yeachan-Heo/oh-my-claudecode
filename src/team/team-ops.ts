@@ -1047,20 +1047,23 @@ function isOpenClaimOf(task: TeamTask, workerName: string): boolean {
 
 /**
  * Moves a reattached worker's open claims and provider records to `newAttemptId`. Only the attempts that the worker's
- * in-progress claims still name are moved, so a record of any other attempt stays as it is. Tokens, leases and versions
- * are kept. The provider records are rewritten first and the claims second: an interrupted call still finds the old
- * attempt in the open claims, so running it again finishes the work and a finished call changes nothing.
+ * in-progress claims still name, and `previousAttemptId` (the launch attempt the worker had before the reattach), are moved,
+ * so a record of any other attempt stays as it is. Tokens, leases and versions are kept. The provider records are rewritten
+ * first and the claims second: an interrupted call still finds the old attempt in the open claims, so running it again
+ * finishes the work and a finished call changes nothing.
  */
 export async function teamRebindRemoteClaims(
   teamName: string,
   workerName: string,
   newAttemptId: string,
   cwd: string,
+  previousAttemptId: string | undefined,
 ): Promise<RebindRemoteClaimsResult> {
   if (newAttemptId.trim() === '') throw new Error('invalid_launch_attempt_id');
   const openTasks = (await teamListTasks(teamName, cwd)).filter((task) => isOpenClaimOf(task, workerName));
 
   const previousAttemptIds = new Set<string>();
+  if (previousAttemptId !== undefined && previousAttemptId !== newAttemptId) previousAttemptIds.add(previousAttemptId);
   for (const task of openTasks) {
     const attemptId = task.claim?.launch_attempt_id;
     if (attemptId !== undefined && attemptId !== newAttemptId) previousAttemptIds.add(attemptId);

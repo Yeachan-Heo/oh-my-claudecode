@@ -3,7 +3,7 @@ import { containerRuntimeOfBinary } from './container-launch.js';
 import { assertHostRecordedLaunch, recordContainerLaunch } from './container-launch-record.js';
 import { removeWorkerContainer } from './model-contract.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
-import { parkRemoteWorker } from './remote-launch.js';
+import { isRemoteLaunch, parkRemoteWorker } from './remote-launch.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
 import type { TeamConfig, WorkerInfo, WorkerLaunchDescriptor } from './types.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
@@ -168,6 +168,8 @@ function registryAccepts(
   leaderCwd: string,
   descriptor: WorkerLaunchDescriptor,
 ): boolean {
+  // The panel of a remote worker has no container launch record. Its recovery accepts it by its spec path, and so does this check.
+  if (isRemoteLaunch(descriptor, teamName, workerName, leaderCwd)) return true;
   try {
     assertHostRecordedLaunch(descriptor, teamName, workerName, leaderCwd);
     return true;

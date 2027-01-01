@@ -8802,6 +8802,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         const pending = pendingRecoveryPanes.get(sagaInput.recoveryId);
         if (!pending?.startupContext)
           throw new Error("worker_activation_failed");
+        // The launch attempt the worker had before this write. A reattach moves the records of that attempt to the new one.
+        const previousAttemptId = current.config.workers.find(
+          (candidate) => candidate.name === sagaInput.workerName,
+        )?.launch_attempt_id;
         const nextWorkers = current.config.workers.map((candidate) =>
           candidate.name === sagaInput.workerName
             ? {
@@ -8869,6 +8873,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             sagaInput.workerName,
             pending.startupContext.attempt.attempt_id,
             input.cwd,
+            previousAttemptId,
           );
         }
         await clearRecoveryPaneSplit(
