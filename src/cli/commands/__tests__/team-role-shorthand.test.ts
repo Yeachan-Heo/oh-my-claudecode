@@ -304,7 +304,7 @@ describe('teamCommand role-only shorthand', () => {
       teamName: 'fix-the-bug',
       sessionName: 'team-session',
       instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      config: { worker_count: 1 },
+      config: { worker_count: 1, workers: [{ name: 'worker-1', working_dir: workerFolder }] },
       startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:claude_bypass_permissions_consent_required' }],
     });
     const { teamCommand } = await import('../team.js');
@@ -323,7 +323,7 @@ describe('teamCommand role-only shorthand', () => {
       teamName: 'fix-the-bug',
       sessionName: 'team-session',
       instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      config: { worker_count: 1 },
+      config: { worker_count: 1, workers: [{ name: 'worker-1', working_dir: workerFolder }] },
       startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:claude_onboarding_required' }],
     });
     const { teamCommand } = await import('../team.js');

@@ -7,7 +7,7 @@ import { hostname } from 'os';
 import { z } from 'zod';
 import { loadSshHosts, type SshHost } from '../../lib/ssh-hosts.js';
 import { terminalText } from '../../lib/terminal-text.js';
-import { addReplyPart, exchange, type ReplyParts } from '../../tools/remote-tools.js';
+import { addReplyPart, exchange, type RemoteEvent, type ReplyParts } from '../../lib/remote-exchange.js';
 import { clipOverview, renderOverviewText, type Overview } from './overview.js';
 
 export type MachineStatus = 'ok' | 'unreachable' | 'timeout' | 'not_allowed' | 'outdated' | 'not_a_runner' | 'failed';
@@ -27,9 +27,6 @@ const OVERVIEW_MAX_BYTES = 4 * 1024 * 1024;
 /** Exit status of ssh itself for a connection or authentication failure. */
 const SSH_CONNECT_FAILED = 255;
 const CODE_PATTERN = /^[a-z0-9_]{1,64}$/;
-
-/** One event of the remote runner, as exchange passes it on. */
-type RemoteEvent = { event: string; [key: string]: unknown };
 
 const nullableText = z.string().nullable();
 

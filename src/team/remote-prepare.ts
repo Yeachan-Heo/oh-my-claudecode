@@ -9,7 +9,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import type { SshHost } from '../lib/ssh-hosts.js';
-import { exchange } from '../tools/remote-tools.js';
+import { exchange } from '../lib/remote-exchange.js';
 import type { CliAgentType } from './model-contract.js';
 import { sha256OfFile } from './remote-files.js';
 import { REMOTE_BUNDLE_MAX_BYTES, type RemoteLaunchSpec } from './remote-protocol.js';

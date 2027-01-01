@@ -15,6 +15,7 @@ import { buildRemoteLaunchDescriptor, remoteSpecPath, writeRemoteSpec } from '..
 import { writeRemoteLink } from '../remote-link.js';
 import { remoteWorkerId, type RemoteLaunchSpec } from '../remote-protocol.js';
 import { transfer, type TransferReply } from '../remote-transfer.js';
+import { shutdownTeamV2 } from '../runtime-v2.js';
 import { disposeTeamInstanceUnderLock, reserveTeamInstance } from '../team-instance.js';
 import { absPath, canonicalTeamStatePath, canonicalTeamStateRoot, TeamPaths, teamStateRoot, teamWorkspaceHash } from '../state-paths.js';
 import type { TeamInstanceBinding, TeamInstanceCleanupResult, WorkerInfo } from '../types.js';
@@ -44,10 +45,8 @@ vi.mock('../remote-branch.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../remote-branch.js')>()),
   fetchRemoteBranch: vi.fn(),
 }));
-vi.mock('../remote-bridge.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../remote-bridge.js')>()),
-  syncRemoteWorker: vi.fn(),
-}));
+// Only syncRemoteWorker is used from the bridge, so the real module is not loaded under this mock.
+vi.mock('../remote-bridge.js', () => ({ syncRemoteWorker: vi.fn() }));
 vi.mock('../../lib/ssh-hosts.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../lib/ssh-hosts.js')>()),
   loadSshHosts: vi.fn(),
@@ -211,7 +210,6 @@ function writeTeamConfig(worker: WorkerInfo): string {
 }
 
 async function shutdown(options: { force?: boolean; closedBy?: 'leader-session-ended' } = {}) {
-  const { shutdownTeamV2 } = await import('../runtime-v2.js');
   return shutdownTeamV2(TEAM, cwd, { timeoutMs: 0, ...options });
 }
 
