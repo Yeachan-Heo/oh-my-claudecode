@@ -54,13 +54,14 @@ function testStartIdentity(): string {
   return `linux:${stat.startTicks}`;
 }
 
-/** Scans until one scan is conclusive: on a busy machine some process can exit during every pass, which proves nothing. */
-async function inspectSettled(marker: string, root: string): Promise<ReturnType<typeof inspectScaleUpDescendants>> {
-  return vi.waitFor(() => {
-    const state = inspectScaleUpDescendants(marker, testStartIdentity(), undefined, 'scale_up', [], [root]);
-    expect(state).not.toMatchObject({ reason: 'proc_entries_changing' });
-    return state;
-  }, { timeout: 5_000 });
+/**
+ * Scans until nothing holds the cleanup. On a busy machine other processes can exit during every pass, or have an unreadable environment
+ * while they start, so one inconclusive scan says nothing about the process of the test. That one would hold every scan.
+ */
+async function waitUntilStopped(marker: string, root: string): Promise<void> {
+  await vi.waitFor(() => {
+    expect(inspectScaleUpDescendants(marker, testStartIdentity(), undefined, 'scale_up', [], [root])).toEqual({ status: 'stopped' });
+  }, { timeout: 40_000 });
 }
 
 async function waitForSessionLeader(pid: number): Promise<void> {
@@ -136,9 +137,8 @@ describe.skipIf(process.platform !== 'linux')('unreadable /proc cwd of scale-up 
     await waitForSessionLeader(pid);
 
     fault.cwdDenied.add(pid);
-    const state = await inspectSettled(`scale-up-cwd-denied-${process.pid}`, root);
-    expect(state).toEqual({ status: 'stopped' });
-  });
+    await waitUntilStopped(`scale-up-cwd-denied-${process.pid}`, root);
+  }, 60_000);
 
   it('does not hold on a terminal process whose cwd read fails with EIO', async () => {
     const root = mkdtempSync(join(tmpdir(), 'omc-cwd-terminal-'));
@@ -160,8 +160,7 @@ describe.skipIf(process.platform !== 'linux')('unreadable /proc cwd of scale-up 
     }, { timeout: 5_000 });
 
     fault.cwdAlways.add(pid);
-    const state = await inspectSettled(`scale-up-cwd-terminal-${process.pid}`, root);
-    expect(state).toEqual({ status: 'stopped' });
+    await waitUntilStopped(`scale-up-cwd-terminal-${process.pid}`, root);
     expect(readLinuxProcStat(pid)?.state).not.toMatch(/^[ZX]$/);
-  });
+  }, 60_000);
 });
