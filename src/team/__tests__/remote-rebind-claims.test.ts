@@ -172,7 +172,7 @@ describe('teamRebindRemoteClaims', () => {
     const claimed = await claimTask(cwd, 'worker-1', OLD_ATTEMPT);
     const before = await readTask(cwd, claimed.id);
 
-    const result = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd);
+    const result = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd, OLD_ATTEMPT);
     const after = await readTask(cwd, claimed.id);
 
     expect(result.tasks).toEqual([claimed.id]);
@@ -195,7 +195,7 @@ describe('teamRebindRemoteClaims', () => {
     const otherWorkerBefore = await readFile(taskPath(cwd, otherWorker.id), 'utf8');
     const finishedBefore = await readFile(taskPath(cwd, finished.id), 'utf8');
 
-    const result = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd);
+    const result = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd, OLD_ATTEMPT);
 
     expect(result.tasks).toEqual([own.id]);
     expect(await readFile(taskPath(cwd, otherWorker.id), 'utf8')).toBe(otherWorkerBefore);
@@ -206,11 +206,11 @@ describe('teamRebindRemoteClaims', () => {
   it('changes nothing when it runs a second time', async () => {
     const claimed = await claimTask(cwd, 'worker-1', OLD_ATTEMPT);
     await writeWorkerRecord(cwd, 'worker-1', 'provider-session.json', providerSession(OLD_ATTEMPT));
-    await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd);
+    await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd, OLD_ATTEMPT);
     const taskAfterFirst = await readFile(taskPath(cwd, claimed.id), 'utf8');
     const sessionAfterFirst = await readWorkerText(cwd, 'worker-1', 'provider-session.json');
 
-    const second = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd);
+    const second = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd, OLD_ATTEMPT);
 
     expect(second).toEqual({ tasks: [], files: [] });
     expect(await readFile(taskPath(cwd, claimed.id), 'utf8')).toBe(taskAfterFirst);
@@ -219,7 +219,7 @@ describe('teamRebindRemoteClaims', () => {
 
   it('lets a completion with the token from before the reattach through and records the new attempt', async () => {
     const claimed = await claimTask(cwd, 'worker-1', OLD_ATTEMPT);
-    await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd);
+    await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd, OLD_ATTEMPT);
 
     const done = await teamTransitionTaskStatus(teamName, claimed.id, 'in_progress', 'completed', claimed.token, cwd, {
       result: 'finished after the reattach',
@@ -237,7 +237,7 @@ describe('teamRebindRemoteClaims', () => {
     const failureText = await writeWorkerRecord(cwd, 'worker-1', 'provider-failure.json', providerFailure(OTHER_ATTEMPT));
     const otherWorkerText = await writeWorkerRecord(cwd, 'worker-2', 'provider-session.json', providerSession(OLD_ATTEMPT));
 
-    const result = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd);
+    const result = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd, OLD_ATTEMPT);
 
     expect(result.files).toEqual(['provider-session.json', 'provider-state.json']);
     expect(await readWorkerRecord(cwd, 'worker-1', 'provider-session.json')).toEqual({
@@ -259,7 +259,7 @@ describe('teamRebindRemoteClaims', () => {
     const moved = await readTask(cwd, first.id);
     await writeTask(cwd, { ...moved, claim: { ...moved.claim!, launch_attempt_id: NEW_ATTEMPT } });
 
-    const result = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd);
+    const result = await teamRebindRemoteClaims(teamName, 'worker-1', NEW_ATTEMPT, cwd, OLD_ATTEMPT);
 
     expect(result).toEqual({ tasks: [second.id], files: [] });
     expect((await readTask(cwd, second.id)).claim).toMatchObject({ token: expect.any(String), launch_attempt_id: NEW_ATTEMPT });
@@ -270,7 +270,7 @@ describe('teamRebindRemoteClaims', () => {
     const claimed = await claimTask(cwd, 'worker-1', OLD_ATTEMPT);
     const before = await readFile(taskPath(cwd, claimed.id), 'utf8');
 
-    await expect(teamRebindRemoteClaims(teamName, 'worker-1', '  ', cwd)).rejects.toThrow('invalid_launch_attempt_id');
+    await expect(teamRebindRemoteClaims(teamName, 'worker-1', '  ', cwd, OLD_ATTEMPT)).rejects.toThrow('invalid_launch_attempt_id');
     expect(await readFile(taskPath(cwd, claimed.id), 'utf8')).toBe(before);
   });
 });
