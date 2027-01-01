@@ -10,7 +10,7 @@ import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { getWikiDir, listPages } from '../../../hooks/wiki/storage.js';
-import { listPublishQueue, projectSegment, publishQueueDir } from '../../../features/memory-publish/queue.js';
+import { listPublishQueue, projectSegment, publishEnabled, publishQueueDir } from '../../../features/memory-publish/queue.js';
 import { memoryImportFromCommand } from '../memory-bundle.js';
 import { memoryPublishDrainCommand, memoryPublishObsidianCommand } from '../memory-publish.js';
 
@@ -152,6 +152,29 @@ describe('memory publish drain', () => {
     expect(code).toBe(0);
     expect(calls().some(line => line.startsWith('put '))).toBe(true);
     expect(listPublishQueue(project)).toEqual([]);
+  });
+});
+
+describe('the warning about excluded paths that do not exist', () => {
+  const warnings = (): string[] => vi.mocked(console.error).mock.calls.map(call => String(call[0])).filter(line => line.startsWith('warning:'));
+
+  it('is one line of drain that names each such path, and no name entry; obsidian does not check the list', async () => {
+    const missing = join(root, 'no-such-project');
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', `some-name, work/other, ${missing}, ${root}, ~/no-such-omc-project/`);
+    const expected = `warning: OMC_MEMORY_PUBLISH_EXCLUDE names paths that do not exist: ${missing}, ~/no-such-omc-project/`;
+    await memoryPublishObsidianCommand({ vault: root, source: 'laptop', project });
+    expect(warnings()).toEqual([]);
+    await memoryPublishDrainCommand({ project });
+    expect(warnings()).toEqual([expected]);
+  });
+
+  it('is not printed when every path exists, and never by publishEnabled', async () => {
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', `some-name, ${root}`);
+    await memoryPublishDrainCommand({ project });
+    vi.stubEnv('OMC_MEMORY_PUBLISH', '1');
+    vi.stubEnv('OMC_MEMORY_PUBLISH_EXCLUDE', join(root, 'no-such-project'));
+    expect(publishEnabled(project)).toBe(true);
+    expect(warnings()).toEqual([]);
   });
 });
 

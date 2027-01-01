@@ -9,7 +9,7 @@ import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { claimDrain, releaseDrain } from '../../features/memory-publish/drainer.js';
 import { outwardEntry, publishOffRecord } from '../../features/memory-publish/guard.js';
 import { OBSIDIAN_MAX_PAGES, publishObsidianPages, type ObsidianPage, type ObsidianPublishResult } from '../../features/memory-publish/obsidian.js';
-import { projectSegment } from '../../features/memory-publish/queue.js';
+import { missingExcludedPaths, projectSegment } from '../../features/memory-publish/queue.js';
 import { runMemoryPublishDrain } from '../../features/memory-publish/run.js';
 
 function errorMessage(error: unknown): string {
@@ -103,6 +103,9 @@ export interface MemoryPublishDrainOptions {
 
 /** `omc memory publish drain`: drains the queue of the project now, in this process. */
 export async function memoryPublishDrainCommand(options: MemoryPublishDrainOptions): Promise<number> {
+  // A typing error in an excluded path leaves the project it means published.
+  const missing = missingExcludedPaths();
+  if (missing.length > 0) console.error(`warning: OMC_MEMORY_PUBLISH_EXCLUDE names paths that do not exist: ${missing.join(', ')}`);
   const project = projectRootOf(options.project);
   if (!claimDrain(project)) {
     console.log('another publish drain of this project is running');

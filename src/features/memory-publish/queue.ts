@@ -44,6 +44,11 @@ export interface PublishEntry {
   notionPage?: string;
 }
 
+/** The entries of `OMC_MEMORY_PUBLISH_EXCLUDE`, as the user wrote them. */
+function excludeEntries(env: NodeJS.ProcessEnv): string[] {
+  return (env.OMC_MEMORY_PUBLISH_EXCLUDE ?? '').split(',').map(part => part.trim()).filter(Boolean);
+}
+
 /**
  * The path an exclude entry stands for: absolute for a full path or a leading `~`, else the last parts of a project path, without a
  * leading `./` or `../` and without a trailing separator. A name is the shortest case: `foo`, `foo/` and `./foo` all give `foo`.
@@ -111,8 +116,7 @@ function sameName(folder: string, a: string, b: string): boolean {
  * entry that cannot be compared, such as a path without read permission, counts as a match: in doubt nothing is sent.
  */
 export function publishExcludedBy(project: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const entries = (env.OMC_MEMORY_PUBLISH_EXCLUDE ?? '').split(',').map(part => part.trim()).filter(Boolean);
-  return entries.find(entry => {
+  return excludeEntries(env).find(entry => {
     if (entry === project || entry === basename(project)) return true;
     try {
       const path = excludePath(entry, env);
@@ -125,6 +129,18 @@ export function publishExcludedBy(project: string, env: NodeJS.ProcessEnv = proc
       });
     } catch {
       return true;
+    }
+  });
+}
+
+/** The full-path entries of `OMC_MEMORY_PUBLISH_EXCLUDE` with nothing at their path. A name or a relative entry has no path to look at. */
+export function missingExcludedPaths(env: NodeJS.ProcessEnv = process.env): string[] {
+  return excludeEntries(env).filter(entry => {
+    const path = excludePath(entry, env);
+    try {
+      return isAbsolute(path) && statIfAny(statSync, path) === undefined;
+    } catch {
+      return false; // It is there but cannot be read, and publishExcludedBy counts it as a match.
     }
   });
 }
