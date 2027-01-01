@@ -127,7 +127,7 @@ const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TA
  * Whether a line calls something, in whatever form: `await enableFast();`, `ready && enableFast(); // now`, or `return enableFast(` of a call
  * that goes on below. The head of a function or method names something instead.
  */
-const hasCall = (line: string): boolean => {
+export const hasCall = (line: string): boolean => {
   const code = assignedIn(line.replace(COMMENT, ''));
   if (isNaming(code) || (METHOD.test(code) && !CONTROL.test(code))) return false;
   return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!));
@@ -267,7 +267,7 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         else if (before !== '' && areWordless(from) && areWordless(to)) found = to.flatMap((next, i) => (next !== '' ? [i] : []));
         else found = similarLines(fresh, before, text);
         places = Array.from(found, (i) => hunk.to + i);
-        if (places.length === 0 && (before.length >= TELLING_LENGTH || isEntry(before) || SEPARATOR.test(before) || topicsOf(before).size > 0)) {
+        if (places.length === 0 && (before.length >= TELLING_LENGTH || isEntry(before) || SEPARATOR.test(before) || hasName(before))) {
           added ??= indexLines(hunks.flatMap((other) => indexOf(other).to.map((next, i): [number, string] => [other.to + i, next])));
           places = added.equal.get(before) ?? [];
           if (places.length === 0 && !isEntry(text) && !name) {
