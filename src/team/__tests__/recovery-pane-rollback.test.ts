@@ -1173,6 +1173,11 @@ describe('recovery pane rollback evidence', () => {
       });
       expect(readFileSync(providerObservedPath, 'utf8')).toContain('Recovery completed for this idle worker.');
       expect(readFileSync(providerObservedPath, 'utf8')).not.toContain('STALE PRE-RECOVERY INBOX');
+      // A recovered worker without a task still gets the message protocol, and its prompt-mode poll names the answer.
+      const observedInbox = readFileSync(providerObservedPath, 'utf8');
+      expect(observedInbox.split('## Message Protocol')).toHaveLength(2);
+      expect(observedInbox.split('If you do not know something you need to do the task right')).toHaveLength(2);
+      expect(observedInbox).toContain('"include_delivered":false');
       const followupRequestId = 'idle-gemini-followup-request';
       const followupRecoveryId = 'idle-gemini-followup-recovery';
       reserveRecoveryRequest(cwd, followupRequestId, {

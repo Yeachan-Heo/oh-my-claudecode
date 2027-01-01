@@ -1731,6 +1731,34 @@ describe('runtime v2 startup inbox dispatch', () => {
     }
   });
 
+  it.each([
+    ['claude', false],
+    ['gemini', true],
+  ] as const)('gives a %s task instruction the question protocol once, with the wait its agent takes', async (agentType, promptMode) => {
+    const { buildV2TaskInstruction } = await import('../runtime-v2.js');
+    const instruction = buildV2TaskInstruction(
+      'dispatch-team',
+      'worker-1',
+      { subject: 'Protocol', description: 'Verify the question protocol.' },
+      '1',
+      agentType,
+    );
+    const count = (part: string): number => instruction.split(part).length - 1;
+    expect(count('If you do not know something you need to do the task right, send the leader a question and wait for the answer; do not guess:')).toBe(1);
+    expect(count('The answer is a message from leader-fixed that is newer than your question.')).toBe(1);
+    expect(count('Waiting for the answer to a question you sent is the one exception.')).toBe(1);
+    expect(count(promptMode
+      ? 'Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:'
+      : 'Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.')).toBe(1);
+    expect(count(promptMode
+      ? 'Then end your turn without exiting and without transitioning the task.'
+      : 'Then run this command every 30 seconds until the answer arrives')).toBe(0);
+    // The one-line form of a Windows worker whose agent is not Claude escapes its quotes; the here-document form does not.
+    expect(instruction).toMatch(/"kind\\?":\\?"question\\?"/);
+    expect(instruction).toContain('mailbox-mark-delivered --input "{\\"team_name\\":\\"dispatch-team\\",\\"worker\\":\\"worker-1\\"');
+    if (promptMode) expect(instruction).toContain('"include_delivered":false');
+  });
+
   it('does not publish a corrupt canonical task when startup publication is interrupted', async () => {
     cwd = await mkdtempFixture('omc-runtime-v2-atomic-task-publication-');
     const taskPath = absPath(cwd, TeamPaths.taskFile('dispatch-team', '1'));
@@ -5014,6 +5042,8 @@ describe('runtime v2 startup inbox dispatch', () => {
     expect(result).toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
     const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf8');
     expect(inbox).toContain('Task ID: 1');
+    expect(inbox.split('## Message Protocol')).toHaveLength(2);
+    expect(inbox.split('If you do not know something you need to do the task right')).toHaveLength(2);
     expect(inbox).toContain('## Previous attempts');
     expect(inbox).toContain('- worker-1: tests red');
     expect(mocks.deliverStartupInbox).toHaveBeenCalledTimes(1);

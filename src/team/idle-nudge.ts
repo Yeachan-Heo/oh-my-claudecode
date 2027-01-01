@@ -9,6 +9,8 @@
  * dialog, active task or startup status line is on screen), and the pane also
  * looks ready the way the checks that send keys read it.
  *
+ * A worker with an open question to the leader is waiting for the answer, so it is not nudged.
+ *
  * @see https://github.com/anthropics/oh-my-claudecode/issues/1047
  */
 
@@ -77,6 +79,11 @@ export interface NudgeAuthority {
    */
   getProviderState?: (paneId: string) => Promise<ProviderStateRecord | null>;
   /**
+   * Whether the worker in one persisted worker pane has an open question to the leader.
+   * Such a worker is waiting for the answer, so it is not nudged. Absent means not waiting.
+   */
+  isWaitingForLeader?: (paneId: string) => Promise<boolean>;
+  /**
    * Perform final authority validation and transport while holding the
    * original instance lifecycle lock. Returning false means no delivery was
    * proven and must not increment counters.
@@ -135,6 +142,18 @@ export async function readNudgeProviderState(
     return (await authority.getProviderState?.(paneId)) ?? null;
   } catch {
     return null;
+  }
+}
+
+/** Reads whether a pane's worker is waiting for the leader. A read that throws counts as not waiting. */
+export async function readWaitingForLeader(
+  authority: Pick<NudgeAuthority, 'isWaitingForLeader'>,
+  paneId: string,
+): Promise<boolean> {
+  try {
+    return (await authority.isWaitingForLeader?.(paneId)) === true;
+  } catch {
+    return false;
   }
 }
 
@@ -277,6 +296,12 @@ export class NudgeTracker {
 
       if (!idle) {
         // Pane is active — reset idle tracking
+        state.firstIdleAt = null;
+        continue;
+      }
+
+      // Idle, but waiting for the leader to answer a question: not a nudge target
+      if (await readWaitingForLeader(authority, paneId)) {
         state.firstIdleAt = null;
         continue;
       }

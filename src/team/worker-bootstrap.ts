@@ -3,7 +3,7 @@ import { join, dirname } from 'path';
 import { sanitizePromptContent } from '../agents/prompt-helpers.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import { renderTeamApiJsonStdin, renderTeamApiText } from '../../scripts/lib/team-api-text-command.mjs';
-import type { CliAgentType } from './model-contract.js';
+import { isPromptModeAgent, type CliAgentType } from './model-contract.js';
 import { sanitizeName, shellQuote } from './tmux-session.js';
 import { validateResolvedPath } from './fs-utils.js';
 import { teamStateRoot } from './state-paths.js';
@@ -178,21 +178,56 @@ function renderCheckpointCommand(agentType: CliAgentType, json: Record<string, u
 }
 
 /**
- * The message protocol of a worker: how it reports to the leader. Free text goes between the OMC_TEXT lines, which the
- * shell does not expand. A Windows worker whose agent is not Claude gets the one-line command and no here-document rule.
+ * The command that sends the leader a message of the given kind. The text goes in the here-document, or in the one-line
+ * command a Windows worker whose agent is not Claude gets.
+ */
+function renderLeaderMessageCommand(
+  agentType: CliAgentType,
+  params: { teamName: string; workerName: string; kind: 'report' | 'question'; text: string },
+): string {
+  const { teamName, workerName, kind, text } = params;
+  return renderTeamApiTextCommand(agentType, {
+    operation: 'send-message',
+    input: { team_name: teamName, from_worker: workerName, to_worker: 'leader-fixed', kind },
+    field: 'body',
+    text,
+  }, formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"${kind}\\",\\"body\\":\\"${text}\\"}" --json`));
+}
+
+/**
+ * The message protocol of a worker: how it reports to the leader and asks it a question. Free text goes between the OMC_TEXT
+ * lines, which the shell does not expand. A Windows worker whose agent is not Claude gets the one-line command and no
+ * here-document rule. A prompt-mode worker polls its mailbox for the answer; any other worker ends its turn and waits.
  */
 export function renderWorkerMessageProtocol(params: { teamName: string; workerName: string; agentType: CliAgentType }): string {
   const { teamName, workerName, agentType } = params;
-  const report = renderTeamApiTextCommand(agentType, {
-    operation: 'send-message',
-    input: { team_name: teamName, from_worker: workerName, to_worker: 'leader-fixed', kind: 'report' },
-    field: 'body',
-    text: '<message>',
-  }, formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"report\\",\\"body\\":\\"<message>\\"}" --json`));
+  const report = renderLeaderMessageCommand(agentType, { teamName, workerName, kind: 'report', text: '<message>' });
+  const question = renderLeaderMessageCommand(agentType, { teamName, workerName, kind: 'question', text: '<question>' });
+  const mailboxListCommand = formatOmcCliInvocation(`team api mailbox-list --input "{\\"team_name\\":\\"${teamName}\\",\\"worker\\":\\"${workerName}\\"}" --json`);
+  const mailboxDeliveredCommand = formatOmcCliInvocation(`team api mailbox-mark-delivered --input "{\\"team_name\\":\\"${teamName}\\",\\"worker\\":\\"${workerName}\\",\\"message_id\\":\\"<id>\\"}" --json`);
+  const answerPollCommand = formatOmcCliInvocation(`team api mailbox-list --input '${JSON.stringify({ team_name: teamName, worker: workerName, include_delivered: false })}' --json`);
   const ruleLines = usesHeredocForm(agentType)
     ? ["Put free text and code only between the OMC_TEXT lines, exactly as it is; do not escape it. Keep 'OMC_TEXT' quoted, and never write a line that is only OMC_TEXT inside the text."]
     : [];
-  return ['## Message Protocol', 'Send messages via CLI API.', ...ruleLines, '', 'To the leader, run:', bashBlock(report)].join('\n');
+  const answerLines = isPromptModeAgent(agentType)
+    ? ['Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:', bashBlock(answerPollCommand)]
+    : ['Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.'];
+  return [
+    '## Message Protocol',
+    'Send messages via CLI API.',
+    ...ruleLines,
+    '',
+    'To the leader, run:',
+    bashBlock(report),
+    '',
+    'If you do not know something you need to do the task right, send the leader a question and wait for the answer; do not guess:',
+    bashBlock(question),
+    'The answer is a message from leader-fixed that is newer than your question.',
+    ...answerLines,
+    '',
+    `- Check mailbox: \`${mailboxListCommand}\``,
+    `- Mark delivered: \`${mailboxDeliveredCommand}\``,
+  ].join('\n');
 }
 
 export interface RecoveryContinuationInstruction {
@@ -377,8 +412,6 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const readTaskCommand = formatOmcCliInvocation(`team api read-task --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\"}" --json`);
   const releaseClaimCommand = formatOmcCliInvocation(`team api release-task-claim --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"claim_token\\":\\"<claim_token>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
   const renewClaimCommand = formatOmcCliInvocation(`team api renew-task-claim --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"claim_token\\":\\"<claim_token>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
-  const mailboxListCommand = formatOmcCliInvocation(`team api mailbox-list --input "{\\"team_name\\":\\"${teamName}\\",\\"worker\\":\\"${workerName}\\"}" --json`);
-  const mailboxDeliveredCommand = formatOmcCliInvocation(`team api mailbox-mark-delivered --input "{\\"team_name\\":\\"${teamName}\\",\\"worker\\":\\"${workerName}\\",\\"message_id\\":\\"<id>\\"}" --json`);
   const checkpointOneLine = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\",\\"claim_token\\":\\"<claim_token>\\",\\"task_version\\":<current_task_version>,\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
   const checkpointTaskCommand = renderCheckpointCommand(agentType, {
     team_name: teamName,
@@ -484,7 +517,7 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
       bashBlock(failTaskCommand),
       persistentCursor
         ? `${transitionStep + 1}. **Stay in the session**: ${renderWorkerExitContract(agentType, false)}`
-        : `${transitionStep + 1}. **Keep going after replies**: ACK/progress messages are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit.`,
+        : `${transitionStep + 1}. **Keep going after replies**: ACK/progress messages are not a stop signal. Keep executing your assigned or next feasible work until the task is actually complete or failed, then transition and exit. Waiting for the answer to a question you sent is the one exception.`,
     ].join('\n');
 
   return `# Team Worker Protocol
@@ -549,8 +582,6 @@ ${cursorReviewer
   \`${renewClaimCommand}\`
 
 ${renderWorkerMessageProtocol({ teamName, workerName, agentType })}
-- Check mailbox: \`${mailboxListCommand}\`
-- Mark delivered: \`${mailboxDeliveredCommand}\`
 
 ## Shutdown Protocol
 When you see a shutdown request in your inbox:

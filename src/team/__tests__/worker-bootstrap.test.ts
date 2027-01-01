@@ -549,6 +549,61 @@ describe('worker-bootstrap', () => {
       expect(recovery).toContain("write-task-checkpoint --input - --json <<'OMC_TEXT'");
       expect(recovery).toContain('"task_version":7,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}');
     });
+
+    describe('questions to the leader', () => {
+      const FIRST = 'If you do not know something you need to do the task right, send the leader a question and wait for the answer; do not guess:';
+      const ANSWER = 'The answer is a message from leader-fixed that is newer than your question.';
+      const INTERACTIVE = 'Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.';
+      const POLL = 'Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:';
+      const EXCEPTION = 'Waiting for the answer to a question you sent is the one exception.';
+      const count = (text: string, part: string): number => text.split(part).length - 1;
+
+      it.each([
+        ['claude', false],
+        ['codex', false],
+        ['gemini', true],
+      ] as const)('gives a %s worker the question sentence once, with the wait its agent takes', (agentType, promptMode) => {
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType });
+        const overlay = generateWorkerOverlay({ ...baseParams, agentType });
+        for (const text of [protocol, overlay]) {
+          expect(count(text, FIRST)).toBe(1);
+          expect(count(text, ANSWER)).toBe(1);
+          expect(count(text, POLL)).toBe(promptMode ? 1 : 0);
+          expect(count(text, INTERACTIVE)).toBe(promptMode ? 0 : 1);
+        }
+        expect(count(overlay, EXCEPTION)).toBe(1);
+      });
+
+      it('sends the question as a message of kind question in the here-document form', () => {
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'claude' });
+        const [question] = bashBlocks(protocol).filter(block => block.includes('"kind":"question"'));
+        expect(question!.split('\n')).toEqual([
+          expect.stringMatching(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api send-message --input '\{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"question"\}' --text-stdin body --json <<'OMC_TEXT'$/),
+          '<question>',
+          'OMC_TEXT',
+        ]);
+      });
+
+      it('gives a Windows worker whose agent is not Claude the one-line question', () => {
+        setPlatform('win32');
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
+        expect(protocol).not.toContain("<<'OMC_TEXT'");
+        expect(protocol).toContain('team api send-message --input "{\\"team_name\\":\\"test-team\\",\\"from_worker\\":\\"worker-1\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"question\\",\\"body\\":\\"<question>\\"}" --json');
+      });
+
+      it('names the mailbox in the poll of a prompt-mode worker, with delivered messages left out', () => {
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
+        const [poll] = bashBlocks(protocol).filter(block => block.includes('"include_delivered":false'));
+        expect(poll!).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api mailbox-list --input '\{"team_name":"test-team","worker":"worker-1","include_delivered":false\}' --json$/);
+      });
+
+      it('keeps the mailbox commands once in the overlay, taken from the protocol', () => {
+        const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
+        expect(count(overlay, '- Check mailbox:')).toBe(1);
+        expect(count(overlay, '- Mark delivered:')).toBe(1);
+        expect(overlay).toContain('team api mailbox-mark-delivered --input "{\\"team_name\\":\\"test-team\\",\\"worker\\":\\"worker-1\\",\\"message_id\\":\\"<id>\\"}" --json');
+      });
+    });
   });
 
   describe('check queue instruction', () => {
