@@ -2301,9 +2301,7 @@ export async function startMergeOrchestrator(
     const leaderThen = { leaderSha: evidence.leaderSha ?? evidence.seenLeader?.leaderSha, leaderLog: evidence.leaderLog ?? evidence.seenLeader?.leaderLog };
     const publicationHidden = leaderThen.leaderLog !== undefined && !options?.skipPublicationCheck
       && !isAncestor(evidence.originalSha, leaderSha)
-      // Without a reflog, during a rebase as well as now, nothing shows a publication either.
-      && ((evidence.leaderLog === undefined && leaderThen.leaderLog === NO_FILE)
-        || canHideUpdates(config.repoRoot, leaderBranchName, leaderThen.leaderLog));
+      && canHideUpdates(config.repoRoot, leaderBranchName, leaderThen.leaderLog);
     const entries = readReflog(worktreePath);
     if (!entries) return { unproven: true };
     if (entries.length === 0) {

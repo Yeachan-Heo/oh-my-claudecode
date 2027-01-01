@@ -73,7 +73,7 @@ describe('saved worker bases after a publication that the leader reflog no longe
     execFileSync('git', args, { cwd, encoding: 'utf-8', stdio: 'pipe', env: { ...process.env, GIT_EDITOR: 'true' } }).trim()
   );
 
-  async function handOver(probe: Probe, change: Change, log: Log, published: boolean, expires: 'before' | 'after' = 'before', hasLeaderLog: boolean | 'never' = true) {
+  async function handOver(probe: Probe, change: Change, log: Log, published: boolean, expires: 'before' | 'after' = 'before', hasLeaderLog: boolean | 'never' | 'overridden' = true) {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -110,9 +110,11 @@ describe('saved worker bases after a publication that the leader reflog no longe
       git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${fixture.leaderBranch}`);
     };
     if (published) {
-      git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'publish worker', worker.branch);
-      git(repoRoot, 'reset', '-q', '--hard', leader);
-      if (expires === 'before' && hasLeaderLog !== 'never') expire();
+      // Only these commands keep no reflog; the configuration of the repository does not show it.
+      const options = hasLeaderLog === 'overridden' ? ['-c', 'core.logAllRefUpdates=false'] : [];
+      git(repoRoot, ...options, 'merge', '-q', '--no-ff', '-m', 'publish worker', worker.branch);
+      git(repoRoot, ...options, 'reset', '-q', '--hard', leader);
+      if (expires === 'before' && typeof hasLeaderLog === 'boolean') expire();
     }
     if (change === 'append') {
       await fixture.commitFile(worker.name, 'later.txt', 'later\n');
@@ -179,9 +181,16 @@ describe('saved worker bases after a publication that the leader reflog no longe
     }, 30_000,
   );
 
+  it.each(['append', 'amend', 'nothing', 'aborts a rebase', 'finishes a rebase'] as Change[])(
+    'holds removed work when the commands that moved the leader kept no reflog (worker then: %s)', async (change) => {
+      expect(await handOver('works', change, 'complete', true, 'before', 'overridden')).toEqual({ reasons: ['worker-base-unknown'], onLeader: false });
+    }, 30_000,
+  );
+
+  // It looks the same as the case above.
   it.each(['append', 'nothing', 'aborts a rebase'] as Change[])(
-    'merges work that was never published when the leader has no reflog (worker then: %s)', async (change) => {
-      expect(await handOver('works', change, 'complete', false, 'before', false)).toEqual({ reasons: [], onLeader: true });
+    'also holds work that was never published when the leader has no reflog (worker then: %s)', async (change) => {
+      expect(await handOver('works', change, 'complete', false, 'before', false)).toEqual({ reasons: ['worker-base-unknown'], onLeader: false });
     }, 30_000,
   );
 
