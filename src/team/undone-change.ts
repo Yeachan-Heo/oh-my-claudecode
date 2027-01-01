@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { editedLinesOf, editsBinary, editsSpaces, samePlace, wordlessEditsOf, wordsOf } from './line-edits.js';
-import { blobHunksOf, followedLinesIn, hasEditedLineOf, KEYWORDS, linesSince, parseHunks, setsTheSame, takenBackSince, type Place } from './line-history.js';
+import { blobHunksOf, followedLinesIn, hasEditedLineOf, KEYWORDS, followLines, linesSince, parseHunks, setsTheSame, takenBackSince, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
 
@@ -487,10 +487,12 @@ function editsHunksOf(
   const leaderText = leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '';
   const known = wordsOf(leaderText);
   const isTakenBack = since ? takenBackSince(repoRoot, since, tip, leaderText) : (): boolean => false;
-  const similar = (own: Place, theirs: Place): string[] => [...wordlessEditsOf(own, theirs), ...editedLinesOf(own, theirs, known)];
+  const similar = (own: Place, theirs: Place): string[] => [
+    ...(editsSpaces(own, theirs) ? [''] : []), ...wordlessEditsOf(own, theirs), ...editedLinesOf(own, theirs, known),
+  ];
   // New work can be where the commits had only added lines, or where the worker took the leader's lines back, so its place alone says nothing.
   return pairs.some(([own, theirs]) => (theirs.start < theirs.end && !isTakenBack(theirs))
-    || editsBinary(own, theirs) || editsSpaces(own, theirs)
+    || editsBinary(own, theirs)
     || (since === undefined && (similar(own, theirs).length > 0 || setsTheSame(own, theirs))))
     || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs, mine, hunks, similar));
 }
@@ -696,7 +698,7 @@ function pathOfHeader(repoRoot: string, from: string, to: string, header: string
 
 /**
  * Whether the change `base..tip` adds a line that the worker copied to another place while it had this commit, also a single one, and also if
- * it edited the copy later. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
+ * it edited the line before or the copy later. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
  * same line written after the worker took the removal is its own. The worker can have renamed the file first. A line that the leader still has is not withdrawn. One that the repository
  * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
  */
@@ -713,17 +715,31 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
     if (!withdrawn.has(line)) withdrawn.set(line, !hasLine(repoRoot, `${commit}^`, line) && !hasLine(repoRoot, leaderSha, line));
     return withdrawn.get(line)!;
   };
-  const contents = new Map<string, Set<string>>();
-  const has = (sha: string, path: string, line: string): boolean => {
+  const contents = new Map<string, string[]>();
+  const linesOf = (sha: string, path: string): string[] => {
     const key = `${sha}:${path}`;
     let content = contents.get(key);
     if (!content) {
       const entry = entryAt(repoRoot, sha, path);
       const text = entry && entry.mode !== GITLINK_MODE ? git(repoRoot, 'cat-file', 'blob', entry.sha).toString('utf-8') : '';
-      content = new Set(text.split('\n').map((own) => own.trim()));
+      content = text.split('\n').map((own) => own.trim());
       contents.set(key, content);
     }
-    return content.has(line);
+    return content;
+  };
+  // What the lines are in each later commit, where the worker edited them in their file before it copied them.
+  let followed: ReturnType<typeof followLines> | undefined;
+  const editedIn = (sha: string): string[] => {
+    followed ??= followLines(repoRoot, commit, new Map(files.map(({ path, lines }) => {
+      const telling = new Set(lines);
+      return [path, new Map(hunksOf(repoRoot, `${commit}^`, commit, path).flatMap(({ to, text }) => (
+        text.split('\n').filter((line) => line.startsWith('+')).map((line, i) => [to + i, line.slice(1).trim()] as const)
+      )).filter(([, line]) => telling.has(line)))];
+    })), tip);
+    return Array.from(followed.get(sha) ?? []).flatMap(([path, places]) => (
+      Array.from(places, ([place, first]) => ({ line: linesOf(sha, path)[place - 1], first }))
+        .flatMap(({ line, first }) => (line !== undefined && line !== first && canTell(line) ? [line] : []))
+    ));
   };
   // The worker can have renamed the file before it copied the line.
   const names = new Map<string, Map<string, Set<string>>>();
@@ -756,8 +772,9 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
         const lines = new Set(hunks.flat());
         const inOthers = others.map((other) => new Set(other.get(target)?.flat()));
         const copied = new Set(files.flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
-          lines.has(line) && inOthers.every((other) => other.has(line)) && parents.some((parent) => namesIn(parent, path).some((name) => has(parent, name, line)))
+          lines.has(line) && inOthers.every((other) => other.has(line)) && parents.some((parent) => namesIn(parent, path).some((name) => linesOf(parent, name).includes(line)))
         ))));
+        for (const line of parents.flatMap(editedIn)) if (lines.has(line) && inOthers.every((other) => other.has(line))) copied.add(line);
         return copied.size > 0
           && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line)) || keepsEdited(parents[0]!, sha, target, copied));
       });

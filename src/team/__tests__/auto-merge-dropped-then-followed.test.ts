@@ -1,0 +1,104 @@
+// The leader drops lines and their removal. The worker had changed, moved or copied one of them before it took the removal.
+import { describe, expect, it } from 'vitest';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { commit, config, fixture, git, leaderFiles, poll, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
+
+const far = Array.from({ length: 24 }, (_, i) => `const value${i} = ${i};`);
+const text = (...lines: string[]): string => `${lines.join('\n')}\n`;
+type Files = Record<string, string>;
+
+describe('dropped leader lines that the worker changed in several steps', () => {
+  useDroppedCommitFixture();
+
+  /**
+   * The leader makes x.ts from `before` into `dropped`, undoes that, and is reset. The worker has the change, commits each of `edits`,
+   * merges the undo with x.ts as `kept`, and commits each of `later`.
+   */
+  async function run({ before, dropped, edits, kept, later = [] }: { before: string; dropped: string; edits: Files[]; kept: string; later?: Files[] }): Promise<string> {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const commitAll = (files: Files): void => { for (const [path, content] of Object.entries(files)) commit(cwd, path, content); };
+    commit(config.repoRoot, 'x.ts', before);
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    commit(config.repoRoot, 'x.ts', dropped);
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    commit(config.repoRoot, 'x.ts', before);
+    edits.forEach(commitAll);
+    try {
+      git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    } catch {
+      // A conflict: the worker resolves it below.
+    }
+    writeFileSync(join(cwd, 'x.ts'), kept);
+    git(cwd, 'add', '-A', '.');
+    git(cwd, 'commit', '--allow-empty', '-m', 'Merge the leader');
+    later.forEach(commitAll);
+    commit(cwd, 'newer.txt', 'newer work\n');
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+    const merged = leaderFiles().includes('newer.txt');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(merged ? 0 : 1);
+    return merged ? 'merged' : 'held';
+  }
+
+  const block = (second: string): string => text('first();', 'const leaderFirst = items[0];', second, 'const leaderThird = items[9];', 'last();');
+  const plain = text('first();', 'last();');
+  const list = (...entries: string[]): string => text('const modes = [', ...entries, '];');
+  const yaml = (...blank: string[]): string => text('text: |', '  first', ...blank, '  second');
+  const own = (line: string): string => text('export function own(items: number[]) {', `  ${line}`, '}');
+
+  it.each([
+    ['edited a line and then copied it to another file', {
+      before: plain, dropped: block('const leaderSecond = items[1];'), kept: plain,
+      edits: [{ 'x.ts': block('const leaderSecond = items[2];') }, { 'own.ts': own('const leaderSecond = items[2];') }],
+    }],
+    ['edited a line twice, copied it and edited the copy', {
+      before: plain, dropped: block('const leaderSecond = items[1];'), kept: plain,
+      edits: [{ 'x.ts': block('const leaderSecond = items[2];') }, { 'x.ts': block('const leaderSecond = items[3];') },
+        { 'own.ts': own('const leaderSecond = items[3];') }, { 'own.ts': own('const leaderSecond = items[4];') }],
+    }],
+    ['moved a separator to another place and then changed it', {
+      before: text('first', ...far, 'last'), dropped: text('first', '===', ...far, 'last'), kept: text('first', ...far, '---', 'last'),
+      edits: [{ 'x.ts': text('first', ...far, '===', 'last') }, { 'x.ts': text('first', ...far, '---', 'last') }],
+    }],
+    ['changed the spaces of a line of only spaces and then the next line', {
+      before: yaml(), dropped: yaml('  '), kept: text('text: |', '  first', '    ', '  edited'),
+      edits: [{ 'x.ts': yaml('    ') }, { 'x.ts': text('text: |', '  first', '    ', '  edited') }],
+    }],
+    ['replaced an entry with a call', {
+      before: list('  "safe",'), dropped: list('  "safe",', '  "fast",'), kept: list('  "safe",', '  slowMode(),'),
+      edits: [{ 'x.ts': list('  "safe",', '  slowMode(),') }],
+    }],
+    ['replaced the last entry with a call without a comma', {
+      before: list(), dropped: list('  "fast"'), kept: list('  slowMode()'), edits: [{ 'x.ts': list('  slowMode()') }],
+    }],
+    ['replaced an entry with a call and then with another one', {
+      before: list('  "safe",'), dropped: list('  "safe",', '  "fast",'), kept: list('  "safe",', '  other.mode(1),'),
+      edits: [{ 'x.ts': list('  "safe",', '  slowMode(),') }, { 'x.ts': list('  "safe",', '  other.mode(1),') }],
+    }],
+  ] as Array<[string, Parameters<typeof run>[0]]>)('holds a worker that %s', async (_name, steps) => {
+    expect(await run(steps)).toBe('held');
+  });
+
+  it.each([
+    ['a line like the edited one in another file', {
+      before: plain, dropped: block('const leaderSecond = items[1];'), kept: plain,
+      edits: [{ 'x.ts': block('const leaderSecond = items[2];') }], later: [{ 'own.ts': own('const leaderSecond = items[2];') }],
+    }],
+    ['a separator in another place', {
+      before: text('first', ...far, 'last'), dropped: text('first', '===', ...far, 'last'), kept: text('first', ...far, 'last'),
+      edits: [{ 'own.txt': 'own\n' }], later: [{ 'x.ts': text('first', ...far, '===', 'last') }, { 'x.ts': text('first', ...far, '---', 'last') }],
+    }],
+    ['a line with other spaces', {
+      before: yaml(), dropped: yaml('  '), kept: yaml(), edits: [{ 'own.txt': 'own\n' }], later: [{ 'x.ts': yaml('    ') }],
+    }],
+    ['a call in the list', {
+      before: list('  "safe",'), dropped: list('  "safe",', '  "fast",'), kept: list('  "safe",'),
+      edits: [{ 'own.txt': 'own\n' }], later: [{ 'x.ts': list('  "safe",', '  slowMode(),') }],
+    }],
+  ] as Array<[string, Parameters<typeof run>[0]]>)('releases a worker that took the removal and then wrote %s', async (_name, steps) => {
+    expect(await run(steps)).toBe('merged');
+  });
+});

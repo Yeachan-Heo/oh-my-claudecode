@@ -386,8 +386,9 @@ describe('dropped leader commits that a worker still has', () => {
     const base = fixture.getBranchSha(config.leaderBranch);
     const handle = await start(base);
     commit(config.repoRoot, 'x.yml', body('text: |', '  ', '  second'));
+    if (!released) git(cwd, 'merge', '--ff-only', config.leaderBranch);
     commit(config.repoRoot, 'x.yml', body('text: |', '  second'));
-    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    git(cwd, 'merge', ...(released ? ['--ff-only'] : ['--no-commit', '--no-ff']), config.leaderBranch);
     commit(cwd, 'x.yml', body('text: |', own, '  second edited'));
     git(config.repoRoot, 'reset', '--hard', base);
     await poll(handle);

@@ -91,6 +91,9 @@ const markerOf = (line: string): string => /^[^\p{L}\p{N}\s"'`_$]*/u.exec(line)!
 /** Whether all of these lines have only signs, such as `=====`, and at least one is not blank. */
 export const areWordless = (lines: string[]): boolean => lines.some((line) => line !== '') && !lines.some((line) => /[\p{L}\p{N}_$\0]/u.test(line));
 
+/** A line of at least three equal signs, such as `===`. Other short lines without words, such as `}`, are in many places by chance. */
+const SEPARATOR = /^([^\p{L}\p{N}\s])\1{2,}$/u;
+
 /** What a line assigns: `enableFast();` of `const handle = enableFast();`. */
 const assignedIn = (line: string): string => line.replace(/^(?:(?:const|let|var)\s+)?[^=()"'`]+=(?![=>])\s*/, '');
 
@@ -210,6 +213,7 @@ function similarLines(index: NewLines, before: string, text: string): Set<number
 /**
  * Where these lines are after the hunks. A line stays where its hunk has it again, or an edited form of it:
  * - For an entry, nothing shows which new one is the edited one and which was added next to it or edited from another, so each counts.
+ *   Without a new entry, an expression in the list can be the edited one, such as `slowMode(),`: a line with a comma, or the one in its place.
  * - A setting such as `mode: fast` stays where a new line has its name, also in a comment.
  * - Any other line stays where a new one shares a word with it, or has the same marker or form, such as another heading or call.
  * - A line without words, such as `=====`, stays where its hunk has only such lines on both sides.
@@ -239,11 +243,14 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         let found: Iterable<number>;
         if (same !== undefined) found = [same];
         else if (name) found = to.flatMap((next, i) => (next.includes(name) ? [i] : []));
-        else if (isEntry(text)) found = entries.get(settingOf(before)) ?? [];
+        else if (isEntry(text)) {
+          found = entries.get(settingOf(before))
+            ?? to.flatMap((next, i) => (next.replace(COMMENT, '') !== '' && ((before.endsWith(',') && next.endsWith(',')) || (from.length === to.length && i === at)) ? [i] : []));
+        }
         else if (before !== '' && areWordless(from) && areWordless(to)) found = to.flatMap((next, i) => (next !== '' ? [i] : []));
         else found = similarLines(fresh, before, text);
         places = Array.from(found, (i) => hunk.to + i);
-        if (places.length === 0 && (before.length >= TELLING_LENGTH || isEntry(before) || topicsOf(before).size > 0)) {
+        if (places.length === 0 && (before.length >= TELLING_LENGTH || isEntry(before) || SEPARATOR.test(before) || topicsOf(before).size > 0)) {
           added ??= indexLines(hunks.flatMap((other) => indexOf(other).to.map((next, i): [number, string] => [other.to + i, next])));
           places = added.equal.get(before) ?? [];
           if (places.length === 0 && !isEntry(text) && !name) {
@@ -312,45 +319,52 @@ function newNamesOf(repoRoot: string, parent: string, sha: string, path: string,
 }
 
 /**
- * Where these lines of the file `path` in `commit` are in the file `name` of `tip`. Each step of the history is compared with each
- * parent, so a line that a merge kept from one side counts. Undefined when the history does not have the file all the way: one that
- * was deleted and made again is another file.
+ * Where these lines of files of `commit` are in each later commit of the history of `tip`, by commit and file. Each step is compared with
+ * each parent, so a line that a merge kept from one side counts. A file that was deleted and made again is another file. The caller can
+ * know that `name` is the file, also where it is a copy.
  */
-export function linesSince(repoRoot: string, commit: string, path: string, lines: Lines, tip: string, name: string): Lines | undefined {
+export function followLines(
+  repoRoot: string, commit: string, starts: ReadonlyMap<string, Lines>, tip: string, name?: string,
+): Map<string, Map<string, Lines>> {
   const steps = run(repoRoot, ['rev-list', '--topo-order', '--reverse', '--parents', `${commit}..${tip}`]).split('\n').filter(Boolean)
     .map((line) => line.split(' ') as [string, ...string[]]);
-  const blobs = blobsOf(repoRoot, [commit, ...steps.map(([sha]) => sha)], Array.from(new Set([path, name])));
+  const known = Array.from(new Set([...starts.keys(), ...(name === undefined ? [] : [name])]));
+  const blobs = blobsOf(repoRoot, [commit, ...steps.map(([sha]) => sha)], known);
   const blobAt = (sha: string, file: string): string | undefined => {
     const key = `${sha}:${file}`;
-    if (!blobs.has(key) && file !== path && file !== name) {
+    if (!blobs.has(key) && !known.includes(file)) {
       for (const [found, blob] of blobsOf(repoRoot, [sha], [file])) blobs.set(found, blob);
     }
     return blobs.get(key);
   };
   const added = addedFilesOf(repoRoot, steps.map(([sha]) => sha));
-  const states = new Map<string, Map<string, Lines>>([[commit, new Map([[path, lines]])]]);
+  const states = new Map<string, Map<string, Lines>>([[commit, new Map(starts)]]);
   for (const [sha, ...parents] of steps) {
     const files = new Map<string, Lines>();
     for (const parent of parents) {
-      for (const [file, known] of states.get(parent) ?? []) {
+      for (const [file, places] of states.get(parent) ?? []) {
         const from = blobAt(parent, file);
         if (!from) continue;
         // A copy can be all that is left of the file later, also under yet another name.
         const targets = new Set(newNamesOf(repoRoot, parent, sha, file, added.get(sha) ?? []));
         if (blobAt(sha, file)) targets.add(file);
-        // The caller knows that `name` is the file, also where it is a copy.
-        if (blobAt(sha, name) && !blobAt(parent, name)) targets.add(name);
+        if (name !== undefined && blobAt(sha, name) && !blobAt(parent, name)) targets.add(name);
         for (const target of targets) {
           const to = blobAt(sha, target);
           if (!to) continue;
-          const moved = from === to || known.size === 0 ? known : moveLines(known, blobHunksOf(repoRoot, from, to));
+          const moved = from === to || places.size === 0 ? places : moveLines(places, blobHunksOf(repoRoot, from, to));
           files.set(target, new Map([...(files.get(target) ?? []), ...moved]));
         }
       }
     }
     if (files.size > 0) states.set(sha, files);
   }
-  return states.get(tip)?.get(name);
+  return states;
+}
+
+/** Where these lines of the file `path` in `commit` are in the file `name` of `tip`. Undefined when the history does not have the file all the way. */
+export function linesSince(repoRoot: string, commit: string, path: string, lines: Lines, tip: string, name: string): Lines | undefined {
+  return followLines(repoRoot, commit, new Map([[path, lines]]), tip, name).get(tip)?.get(name);
 }
 
 /**
@@ -427,8 +441,10 @@ export function hasEditedLineOf(
   const lines = new Map<number, string>();
   for (const theirs of dropped) {
     const replaced = new Set(linesWith(theirs, '-').map(withoutComma));
+    const raw = Array.from(theirs.text.matchAll(/^\+(.*)$/gm), ([, line]) => line!);
     linesWith(theirs, '+').forEach((line, i) => {
-      if ((line !== '' || name !== path) && !replaced.has(withoutComma(line))) lines.set(theirs.to + i, line);
+      // A line of only spaces can be content, but an empty one says nothing.
+      if ((line !== '' || name !== path || raw[i] !== '') && !replaced.has(withoutComma(line))) lines.set(theirs.to + i, line);
     });
   }
   if (lines.size === 0) return false;
