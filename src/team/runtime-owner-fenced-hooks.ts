@@ -311,6 +311,10 @@ export function classifyFencedOwnerHook(
       const owner = linuxProcEntryOwner(pid);
       if (owner === 'gone') return { status: 'exited' };
       if (owner === 'other') return { status: 'skip' };
+      // A hook can have emptied its environment and taken a terminal while Git still waits for it.
+      const unmarked = unmarkedState(pid, context.marker);
+      if (unmarked === 'blocking') return { status: 'inconclusive', blocking: true };
+      if (unmarked === 'exited') return { status: 'exited' };
       if (hookTerminalMembership(pid) === 'terminal') return { status: 'skip' };
       // An empty environment can be a transient read during exec and does not prove the marker absent.
       return { status: 'inconclusive' };

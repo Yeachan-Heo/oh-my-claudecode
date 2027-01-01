@@ -102,6 +102,8 @@ describe.skipIf(process.platform !== 'linux')('owner Git hooks outside the team 
     ['a foreground hook helper that cleared the marker outside the team paths', 'outside', 'everything'],
     ['a foreground hook helper that removed GIT_PREFIX outside the team paths', 'outside', 'GIT_PREFIX'],
     ['a foreground hook helper that removed GIT_PREFIX and has its own terminal', 'terminal inside', 'GIT_PREFIX'],
+    ['a foreground hook helper that cleared the marker and has its own terminal', 'terminal inside', 'everything'],
+    ['a foreground hook helper that has no environment and its own terminal', 'terminal inside', 'PATH too'],
   ])('keeps %s inconclusive', async (_name, place, cleared) => {
     const root = tempDir('omc-helper-root-');
     const outside = place === 'outside' ? tempDir('omc-helper-outside-') : root;
@@ -113,7 +115,7 @@ cleared = '${cleared}'
 if len(sys.argv) == 1:
     os.setsid()
     if cleared != 'nothing':
-        kept = {k: v for k, v in os.environ.items() if k == 'PATH' or cleared != 'everything' and k != cleared}
+        kept = {k: v for k, v in os.environ.items() if cleared != 'PATH too' and (k == 'PATH' or cleared != 'everything' and k != cleared)}
         os.execve(sys.executable, [sys.executable, __file__, 'again'], kept)
 if '${place}' == 'terminal inside':
     opened = os.openpty()
