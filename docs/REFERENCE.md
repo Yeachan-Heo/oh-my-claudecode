@@ -315,6 +315,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_TASK_EVENTS_HEARTBEAT_MS` | `20000` | Heartbeat interval of the task events stream in milliseconds. |
 | `OMC_TEAM_ALLOW_KILL_CURRENT_SESSION` | `0` | Set to `1` to let a team cleanup end the tmux session you work in. |
 | `OMC_TEAM_AUTO_INTERRUPT_RETRY` | `1` | Set to `0` to turn off resending a message that stayed unsent after a busy pane became ready. |
+| `OMC_TEAM_MAIL_REMINDERS` | `1` | Set to `0` to turn off the `[TEAM MAIL]` line at session start, which lists team work waiting in the project (unread reports, open questions, finished results). |
 | `OMC_TEAM_MAIL_RETRY` | `0` | Set to `1` to send again a team message that a worker pane did not take, when the cause can clear, such as a trust prompt. A message that may already have reached the pane is never sent twice. Any other value, or unset, turns it off. |
 | `OMC_TEAM_LEADER_STALE_MS` | `120000` | Staleness threshold of the team leader in milliseconds. Accepted: 10000 to 600000; other values use the default. Read only by functions the npm package exports; no OMC command or hook calls them. |
 | `OMC_TEAM_LEADER_NUDGE_COOLDOWN_MS` | `60000` | Minimum time between two team leader nudges in milliseconds. Accepted: 5000 to 600000. Read only by functions the npm package exports; no OMC command or hook calls them. |

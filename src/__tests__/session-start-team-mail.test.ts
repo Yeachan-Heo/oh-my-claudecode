@@ -1,0 +1,240 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const REPO = join(__dirname, '..', '..');
+const SCRIPT_HOOK = join(REPO, 'scripts', 'session-start.mjs');
+const TEMPLATE_HOOK = join(REPO, 'templates', 'hooks', 'session-start.mjs');
+const SESSION = 'team-mail-own-session';
+const OTHER_SESSION = 'team-mail-other-session';
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+interface Team {
+  name: string;
+  leaderSession: string;
+  messages?: Record<string, unknown>[];
+  tasks?: Record<string, unknown>[];
+  mailboxRaw?: string;
+}
+
+function ago(ms: number): string {
+  return new Date(Date.now() - ms).toISOString();
+}
+
+function report(messageId: string, createdAt: string): Record<string, unknown> {
+  return { message_id: messageId, from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'report', body: 'Finished the task.', created_at: createdAt };
+}
+
+function ack(messageId: string, createdAt: string): Record<string, unknown> {
+  return { message_id: messageId, from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'ACK: received.', created_at: createdAt };
+}
+
+function finishedTask(id: string, completedAt: string): Record<string, unknown> {
+  return { id, status: 'completed', owner: 'worker-1', result: `Result of task ${id}.`, completed_at: completedAt };
+}
+
+/** Writes a team under <project>/.omc/state/team/<name>, as the team runtime lays it out. */
+function writeTeam(project: string, team: Team): void {
+  const dir = join(project, '.omc', 'state', 'team', team.name);
+  mkdirSync(join(dir, 'mailbox'), { recursive: true });
+  mkdirSync(join(dir, 'tasks'), { recursive: true });
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({
+    name: team.name,
+    workers: [{ name: 'worker-1' }],
+    leader_session_id: team.leaderSession,
+  }));
+  writeFileSync(
+    join(dir, 'mailbox', 'leader-fixed.json'),
+    team.mailboxRaw ?? JSON.stringify({ worker: 'leader-fixed', messages: team.messages ?? [] }),
+  );
+  for (const task of team.tasks ?? []) {
+    writeFileSync(join(dir, 'tasks', `task-${String(task.id)}.json`), JSON.stringify(task));
+  }
+}
+
+function addTask(project: string, team: string, task: Record<string, unknown>): void {
+  writeFileSync(join(project, '.omc', 'state', 'team', team, 'tasks', `task-${String(task.id)}.json`), JSON.stringify(task));
+}
+
+/** The additionalContext a SessionStart run prints; '' when it printed none. */
+function runHook(hook: string, project: string, env: NodeJS.ProcessEnv, source: string, sessionId = SESSION): string {
+  const result = spawnSync(process.execPath, [hook], {
+    cwd: project,
+    env,
+    input: JSON.stringify({ hook_event_name: 'SessionStart', session_id: sessionId, cwd: project, source }),
+    encoding: 'utf8',
+    timeout: 60_000,
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.status).toBe(0);
+  const lines = result.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  const output = JSON.parse(lines[lines.length - 1] ?? '{}') as { continue?: boolean; hookSpecificOutput?: { additionalContext?: string } };
+  expect(output.continue).toBe(true);
+  return output.hookSpecificOutput?.additionalContext ?? '';
+}
+
+describe.each(['script', 'template'] as const)('%s team mail at session start', (kind) => {
+  let root: string;
+  let project: string;
+  let hook: string;
+  let installRoot = '';
+
+  beforeAll(() => {
+    if (kind === 'template') {
+      // The standalone template runs beside the helper modules it imports from its lib directory, as an installed copy does.
+      installRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-mail-install-')));
+      mkdirSync(join(installRoot, 'hooks'), { recursive: true });
+      cpSync(TEMPLATE_HOOK, join(installRoot, 'hooks', 'session-start.mjs'));
+      cpSync(join(REPO, 'scripts', 'lib'), join(installRoot, 'hooks', 'lib'), { recursive: true });
+    }
+  });
+
+  afterAll(() => {
+    if (installRoot) rmSync(installRoot, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-mail-')));
+    project = join(root, 'project');
+    mkdirSync(project, { recursive: true });
+    const init = spawnSync('git', ['init', '-q'], { cwd: project, encoding: 'utf8' });
+    expect(init.status).toBe(0);
+    hook = kind === 'template' ? join(installRoot, 'hooks', 'session-start.mjs') : SCRIPT_HOOK;
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  /** Environment of the hook: HOME and USERPROFILE point at the trial directory; the update registry is a closed local port. */
+  function hookEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+    return {
+      PATH: process.env.PATH ?? '',
+      HOME: root,
+      USERPROFILE: root,
+      XDG_STATE_HOME: join(root, 'state'),
+      CLAUDE_CONFIG_DIR: join(root, '.claude'),
+      OMC_UPDATE_REGISTRY_BASE: 'http://127.0.0.1:9',
+      OMC_TEST_TOOL_FAILURE_STABILIZATION_MS: '0',
+      NODE_ENV: 'test',
+      ...extra,
+    };
+  }
+
+  it('shows the unread reports of another session\'s team and ignores its ACK', () => {
+    writeTeam(project, {
+      name: 'alpha',
+      leaderSession: OTHER_SESSION,
+      messages: [
+        report('r-1', ago(HOUR)),
+        report('r-2', ago(HOUR)),
+        ack('a-1', ago(HOUR)),
+      ],
+    });
+
+    const context = runHook(hook, project, hookEnv(), 'startup');
+    expect(context).toContain('[TEAM MAIL]');
+    expect(context).toContain('2 unread reports');
+    expect(context).toContain('led by another session');
+  });
+
+  it('shows finished results of another session\'s team once, and again after a newer result', () => {
+    writeTeam(project, {
+      name: 'beta',
+      leaderSession: OTHER_SESSION,
+      tasks: [finishedTask('1', ago(2 * HOUR)), finishedTask('2', ago(2 * HOUR))],
+    });
+
+    const first = runHook(hook, project, hookEnv(), 'startup');
+    expect(first).toContain('[TEAM MAIL]');
+    expect(first).toContain('2 finished tasks');
+
+    const second = runHook(hook, project, hookEnv(), 'startup');
+    expect(second).not.toContain('[TEAM MAIL]');
+
+    addTask(project, 'beta', finishedTask('3', ago(40 * MINUTE)));
+    const third = runHook(hook, project, hookEnv(), 'startup');
+    expect(third).toContain('[TEAM MAIL]');
+    expect(third).toContain('beta (1 finished task with results');
+  });
+
+  it.each(['resume', 'clear'])('shows finished results of this session\'s own team on %s, without the other-session suffix, once', (source) => {
+    writeTeam(project, {
+      name: 'gamma',
+      leaderSession: SESSION,
+      tasks: [finishedTask('1', ago(HOUR)), finishedTask('2', ago(HOUR))],
+    });
+
+    const first = runHook(hook, project, hookEnv(), source);
+    expect(first).toContain('[TEAM MAIL]');
+    expect(first).toContain('2 finished tasks');
+    expect(first).not.toContain('led by another session');
+
+    const second = runHook(hook, project, hookEnv(), source);
+    expect(second).not.toContain('[TEAM MAIL]');
+  });
+
+  it('shows nothing for another session\'s team whose oldest item is five minutes old', () => {
+    writeTeam(project, {
+      name: 'epsilon',
+      leaderSession: OTHER_SESSION,
+      messages: [report('r-1', ago(5 * MINUTE))],
+    });
+
+    const context = runHook(hook, project, hookEnv(), 'startup');
+    expect(context).not.toContain('[TEAM MAIL]');
+  });
+
+  it('shows nothing for an ACK alone or a report older than 14 days', () => {
+    writeTeam(project, {
+      name: 'zeta',
+      leaderSession: OTHER_SESSION,
+      messages: [ack('a-1', ago(HOUR))],
+    });
+    writeTeam(project, {
+      name: 'eta',
+      leaderSession: OTHER_SESSION,
+      messages: [report('r-old', ago(15 * DAY))],
+    });
+
+    const context = runHook(hook, project, hookEnv(), 'startup');
+    expect(context).not.toContain('[TEAM MAIL]');
+  });
+
+  it('shows nothing with OMC_TEAM_MAIL_REMINDERS=0', () => {
+    writeTeam(project, {
+      name: 'theta',
+      leaderSession: OTHER_SESSION,
+      messages: [report('r-1', ago(HOUR))],
+    });
+
+    const context = runHook(hook, project, hookEnv({ OMC_TEAM_MAIL_REMINDERS: '0' }), 'startup');
+    expect(context).not.toContain('[TEAM MAIL]');
+  });
+
+  it('shows nothing in a team worker session', () => {
+    writeTeam(project, {
+      name: 'iota',
+      leaderSession: OTHER_SESSION,
+      messages: [report('r-1', ago(HOUR))],
+    });
+
+    const context = runHook(hook, project, hookEnv({ OMC_TEAM_WORKER: 't/worker-1' }), 'startup');
+    expect(context).not.toContain('[TEAM MAIL]');
+  });
+
+  it('exits cleanly and leaves out a team whose mailbox is broken', () => {
+    writeTeam(project, {
+      name: 'kappa',
+      leaderSession: OTHER_SESSION,
+      mailboxRaw: '{ this is not json',
+    });
+
+    const context = runHook(hook, project, hookEnv(), 'startup');
+    expect(context).not.toContain('[TEAM MAIL]');
+  });
+});

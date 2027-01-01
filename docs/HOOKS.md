@@ -313,6 +313,8 @@ Lean team worker start (`OMC_WORKER_LEAN_START=1`, with `OMC_TEAM_WORKER` set): 
 
 Native-first line (`OMC_NATIVE_FIRST=1`): a top-level session (not a subagent, team worker or headless run) gets one line that asks for `/init`, `/code-review` or `/security-review` for a plain request when available, and for OMC when the user names OMC, another model or a stricter review. It is one more start message, so the context budget can cut it. Both switches are read by the plugin's `session-start.mjs` only; the standalone hook template does not have them.
 
+Team mail line (`OMC_TEAM_MAIL_REMINDERS`, on by default; `0` turns it off): a top-level session (not a subagent, team worker or headless run) gets one `[TEAM MAIL]` line at its start, `/resume` or `/clear` when team work is waiting in the project. A team is listed for an unread worker report or an open question from the last 14 days, or a finished task with a result from the last 14 days. A team led by another session is listed only when its oldest item is more than 30 minutes old; a team led by this session has no such limit. A finished result is shown once: the hook keeps the newest finish time it showed per team, so the line returns only for a result that finished later. Reading the line or a report marks nothing as handled. A worker session gets no line. The standalone hook template shows the same line.
+
 ### PreToolUse
 
 Fires immediately before Claude uses a tool.

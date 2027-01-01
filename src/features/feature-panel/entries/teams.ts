@@ -470,6 +470,24 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md#team-history',
   },
   {
+    id: 'team-mail-reminders',
+    group: 'teams',
+    title: 'Remind Claude of team mail',
+    summary: 'At session start, show team work that waits: unread worker reports and finished results.',
+    switch: { kind: 'env', env: 'OMC_TEAM_MAIL_REMINDERS', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Remembers which finished results it has shown.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/HOOKS.md',
+  },
+  {
     id: 'team-custom-providers',
     group: 'teams',
     title: 'Use other AI programs in teams',

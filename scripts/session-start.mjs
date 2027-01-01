@@ -22,6 +22,7 @@ import { memoryOmcRoot, memoryProjectRootOf } from './lib/memory-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+import { teamMailStartBlock } from './lib/team-mail-start.mjs';
 // onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
 import { loadOnboardingBlock } from './lib/onboarding.mjs';
 // memory mode: the chosen mode is named in the observation index (opt-in OMC_MEMORY_MODE or the project file)
@@ -2471,6 +2472,16 @@ function mediaGroupEnabled() {
   return isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS);
 }
 
+// The team-mail block of a top-level start, resume or clear. It reads OMC_TEAM_MAIL_REMINDERS itself; a failure adds nothing.
+async function teamMailStart(directory, data) {
+  if (!isTopLevelSession(data) || !['startup', 'resume', 'clear'].includes(data.source)) return null;
+  try {
+    return teamMailStartBlock({ omcRoot: await resolveOmcStateRoot(directory), sessionId: data.session_id || data.sessionId || '', now: Date.now(), env: process.env });
+  } catch {
+    return null;
+  }
+}
+
 async function mediaStartBlock(stateRoot) {
   if (!mediaGroupEnabled()) return null;
   const step = await settledStep(runAbsorbedStep('media', { stateRoot }));
@@ -2924,6 +2935,8 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
+      // The team mail line is fitted before the media notice, as in the workspace path.
+      const teamMailBlock = await teamMailStart(rawDirectory, data);
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
       // The notepad of a directory outside a workspace is read only under OMC_MEMORY=1, from its memory location; without the switch none is.
@@ -2933,10 +2946,12 @@ async function main() {
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
-      const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
-      const noWorkspaceSections = [...beforeMedia, ...mediaDelivered, ...afterMedia];
+      const teamMailDelivered = teamMailBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [teamMailBlock], resolveSessionStartContextBudget()) : [];
+      const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...teamMailDelivered, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
+      const noWorkspaceSections = [...beforeMedia, ...teamMailDelivered, ...mediaDelivered, ...afterMedia];
       const noWorkspaceIsStable = startStableFirstPredicate(unscopedOmcRoot);
       const additionalContext = buildSessionStartAdditionalContext(noWorkspaceSections, noWorkspaceIsStable);
+      if (teamMailDelivered.length > 0) commitDeliveredStartBlocks([teamMailBlock], teamMailDelivered, additionalContext);
       if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
       recordStartFingerprintSafely(
         unscopedOmcRoot,
@@ -3833,6 +3848,15 @@ ${framed}
       }
     }
 
+    // Teams with mail or finished results (OMC_TEAM_MAIL_REMINDERS): fitted before the media notice. It is marked shown below only when
+    // the final context carries it, so a block cut by the budget repeats at the next start.
+    const teamMailBlock = await teamMailStart(directory, data);
+    const teamMailDelivered = teamMailBlock ? fitStartBlocks(messages, [teamMailBlock], resolveSessionStartContextBudget()) : [];
+    if (teamMailDelivered.length > 0) {
+      messages = [...messages, ...teamMailDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+    }
+
     // Finished media jobs (OMC_ENABLE_TOOLS=media): a child step reads the notice. Its jobs are marked delivered below only once the
     // notice is in the final context; otherwise the next start reports them again. Without the media group nothing is forked.
     const mediaBlock = isTopLevelSession(data) ? await mediaStartBlock(omcRoot) : null;
@@ -3926,6 +3950,9 @@ ${framed}
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
+    }
+    if (teamMailDelivered.length > 0) {
+      commitDeliveredStartBlocks([teamMailBlock], teamMailDelivered, additionalContext);
     }
     if (mediaDelivered.length > 0) {
       commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
