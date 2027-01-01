@@ -127,9 +127,15 @@ describe('omc memory sync', () => {
     expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
     expect(readPage(b, 'imported.md')?.frontmatter.imported_from).toEqual(IMPORTED_FROM);
 
+    // The first sync of B that pushes publishes its device folder, so that sync writes its files. The sync after it changes nothing on either side.
+    expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     logged.length = 0;
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     expect(logged.join('\n')).toContain('changed 0');
+    logged.length = 0;
+    expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
+    expect(logged.join('\n')).toContain('changed 0');
+    expect(readPage(a, 'imported.md')?.frontmatter.imported_from).toEqual(IMPORTED_FROM);
   });
 
   it('masks a secret in the imported_from record before a sync carries it to another device', async () => {

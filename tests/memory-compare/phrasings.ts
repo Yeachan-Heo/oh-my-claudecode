@@ -183,7 +183,7 @@ export function parseAnswer(reply: string, expected: number): string[][] {
  */
 export function absoluteCommand(command: string, baseDir: string): string {
   return command.replace(/\S+/g, word => {
-    if (!/[\\/]/.test(word) || !existsSync(resolve(baseDir, word))) return word;
+    if (!existsSync(resolve(baseDir, word))) return word;
     return `"${resolve(baseDir, word)}"`;
   });
 }

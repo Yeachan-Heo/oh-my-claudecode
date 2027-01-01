@@ -2151,7 +2151,11 @@ describe('memory index: search tokens, tag case, project memory entries and fall
     mkdirSync(dirname(indexDir), { recursive: true });
     writeFileSync(indexDir, 'a file where the index directory belongs');
 
-    const result = await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    // A warning is printed once per process under its key, and an earlier test in this file has already logged this one.
+    // A fresh module graph starts with no warning logged, so this search prints it.
+    vi.resetModules();
+    const { wikiQueryIndexTool: freshQueryIndexTool } = await import('../../../tools/wiki-tools.js');
+    const result = await freshQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
 
     expect(titles(result.content[0].text)).toEqual(['Rollout']);
     expect(warn.mock.calls.some(call => String(call[0]).includes('memory index unavailable'))).toBe(true);
