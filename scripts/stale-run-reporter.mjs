@@ -18,39 +18,108 @@
 
 import { realpathSync } from 'fs';
 import { fileURLToPath } from 'url';
+import { spawn } from 'child_process';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { findStaleRuns } from './lib/run-reaper.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
 
+// The time the resume check may take. It runs in its own process, which is killed at this budget: a synchronous scan cannot be
+// interrupted from this process, and the advisory's own step budget is shorter than a slow scan. Past the budget, or on any failure,
+// no session is named as resumable and the advisory keeps its text.
+const RESUMABLE_BUDGET_MS = 600;
+// The argument that makes this file run the resume check instead of the hook.
+const RESUME_CHECK_ARG = '--resume-check';
+
 // Session ids that `omc recover list` shows as resumable: the scanned interrupted sessions, without the ones the operator dismissed
 // and without a degraded history (`omc recover resume` refuses those). Read only with OMC_RECOVER=1, and only when a stale entry names
-// a session. The modules come from the built product; a failure of any kind leaves the set empty, so the advisory keeps its text.
+// a session. The scan judges only those sessions.
 async function resumableSessionIds(sessionIds) {
-  const resumable = new Set();
-  if (sessionIds.length === 0) return resumable;
+  if (sessionIds.length === 0) return new Set();
+  let task;
   try {
     const { recoverEnabled, readMachineId, globalStateRoot } = await import('./lib/session-recover.mjs');
-    if (!recoverEnabled()) return resumable;
+    if (!recoverEnabled()) return new Set();
     // `omc recover list` refuses without a machine id; so does this advisory.
     readMachineId();
-    const { scanSessions } = await import(new URL('../dist/features/session-recovery/scan.js', import.meta.url).href);
-    const { readOffers, isDismissed } = await import(new URL('../dist/features/session-recovery/offers.js', import.meta.url).href);
     const bootOverride = Number(process.env.OMC_RECOVER_BOOT_TIME);
-    const scan = scanSessions({
+    task = {
+      sessionIds,
       globalRoot: globalStateRoot(),
-      ...(Number.isFinite(bootOverride) && bootOverride > 0 ? { bootTime: bootOverride } : {}),
-    });
-    const offers = readOffers(globalStateRoot());
-    for (const candidate of scan.candidates) {
-      if (!sessionIds.includes(candidate.sessionId) || candidate.kind === 'degraded_history') continue;
-      if (isDismissed(offers, { sessionId: candidate.sessionId, interruption: candidate.interruption })) continue;
-      resumable.add(candidate.sessionId);
-    }
+      bootTime: Number.isFinite(bootOverride) && bootOverride > 0 ? bootOverride : undefined,
+      windowsLookup: process.platform === 'win32',
+    };
   } catch {
-    // The advisory keeps its text when the recovery state cannot be read.
+    return new Set();
   }
-  return resumable;
+  return new Set((await scanWithinBudget(task, RESUMABLE_BUDGET_MS)) ?? []);
+}
+
+// Runs one resume check in a child process and gives its answer, or null when it fails or does not answer within the budget.
+function scanWithinBudget(task, budgetMs) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), RESUME_CHECK_ARG], {
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    let output = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve(null);
+    }, budgetMs);
+    child.stdout.on('data', (chunk) => {
+      output += String(chunk);
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) return resolve(null);
+      try {
+        resolve(JSON.parse(output));
+      } catch {
+        resolve(null);
+      }
+    });
+    child.stdin.end(JSON.stringify(task));
+  });
+}
+
+// The resume check, run in its own process: the scan of the named sessions, and the offers that dismiss them. It reads only the built
+// product, whose offers module loads without zod.
+async function runResumeCheck() {
+  const task = JSON.parse(await readStdin(RESUMABLE_BUDGET_MS));
+  process.stdout.write(JSON.stringify(await resumableSessionIdsOf(task)));
+}
+
+async function resumableSessionIdsOf({ sessionIds, globalRoot, bootTime, windowsLookup }) {
+  const { scanSessions } = await import(new URL('../dist/features/session-recovery/scan.js', import.meta.url).href);
+  const { readOffers, isDismissed } = await import(new URL('../dist/features/session-recovery/offers-read.js', import.meta.url).href);
+  const scan = scanSessions({
+    globalRoot,
+    sessionIds,
+    ...(bootTime === undefined ? {} : { bootTime }),
+    ...(windowsLookup ? { processInfo: windowsProcessLookup } : {}),
+  });
+  const offers = readOffers(globalRoot);
+  return scan.candidates
+    .filter((candidate) => candidate.kind !== 'degraded_history'
+      && !isDismissed(offers, { sessionId: candidate.sessionId, interruption: candidate.interruption }))
+    .map((candidate) => candidate.sessionId);
+}
+
+// Windows: the process table is not read here, since that starts PowerShell. A pid that does not exist is gone; a pid that exists has
+// no start time this reader can read, so its record stays unknown and the session is not named.
+function windowsProcessLookup(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error?.code === 'ESRCH') return null;
+    throw error;
+  }
+  throw new Error('the start time of a live process is not read without PowerShell');
 }
 
 // Advisory text for the stale runs under stateRoot, or null when there are none.
@@ -156,4 +225,8 @@ async function main() {
   }));
 }
 
-if (isCliEntry()) await main();
+if (process.argv[2] === RESUME_CHECK_ARG) {
+  await runResumeCheck();
+} else if (isCliEntry()) {
+  await main();
+}

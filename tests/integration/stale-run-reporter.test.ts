@@ -1,6 +1,8 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,8 +12,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { delimiter, join } from 'node:path';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { bootTimeNow, readMachineId } from '../../scripts/lib/session-recover.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 
@@ -66,9 +68,10 @@ interface RunResult {
 function runReporter(
   payload: Record<string, unknown>,
   extraEnv?: Record<string, string>,
+  hookScript = script,
 ): Promise<RunResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn('node', [script], {
+    const child = spawn('node', [hookScript], {
       cwd: (payload.cwd as string) ?? root,
       env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -409,6 +412,10 @@ describe('stale-run reporter hook', () => {
 });
 
 describe('stale-run reporter and omc recover', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   const SID = 'sess-recover-1';
   // No process has this pid, so the recorded claude host is gone.
   const DEAD_PID = 2147483640;
@@ -424,8 +431,10 @@ describe('stale-run reporter and omc recover', () => {
   async function seedInterruptedSession(
     dir: string,
     globalRoot: string,
-    options: { transcript?: boolean } = {},
+    options: { transcript?: boolean; hostPid?: number } = {},
   ): Promise<number> {
+    // The hook reads the state root from OMC_STATE_DIR, so the state this test writes must be under the same root.
+    vi.stubEnv('OMC_STATE_DIR', globalRoot);
     const omcRoot = await resolveOmcStateRoot(dir);
     const sessionDir = join(omcRoot, 'state', 'sessions', SID);
     mkdirSync(sessionDir, { recursive: true });
@@ -438,7 +447,7 @@ describe('stale-run reporter and omc recover', () => {
     writeFileSync(join(sessionDir, 'recover.json'), JSON.stringify({
       machineId: readMachineId(),
       hostname: hostname(),
-      hostPid: DEAD_PID,
+      hostPid: options.hostPid ?? DEAD_PID,
       hostStart: HOST_START,
       hostUnreadable: false,
       bootTime,
@@ -458,6 +467,50 @@ describe('stale-run reporter and omc recover', () => {
   function recoverEnv(globalRoot: string, recover = '1'): Record<string, string> {
     return { OMC_RECOVER: recover, OMC_STATE_DIR: globalRoot };
   }
+
+  it('names the resume command from a copy of the plugin that has no node_modules', async () => {
+    const dir = fixture();
+    const globalRoot = globalRootFixture();
+    await seedInterruptedSession(dir, globalRoot);
+    // Only the scripts and the built recovery modules are copied, so zod cannot be resolved from the copy.
+    const plugin = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-stale-plugin-')));
+    fixtures.push(plugin);
+    mkdirSync(join(plugin, 'scripts'));
+    cpSync(script, join(plugin, 'scripts', 'stale-run-reporter.mjs'));
+    cpSync(join(root, 'scripts', 'lib'), join(plugin, 'scripts', 'lib'), { recursive: true });
+    cpSync(join(root, 'dist', 'features', 'session-recovery'), join(plugin, 'dist', 'features', 'session-recovery'), { recursive: true });
+    cpSync(join(root, 'package.json'), join(plugin, 'package.json'));
+    const result = await runReporter(
+      { cwd: dir },
+      recoverEnv(globalRoot),
+      join(plugin, 'scripts', 'stale-run-reporter.mjs'),
+    );
+    const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
+    expect(ctx).toContain(`  resume it with: omc recover resume ${SID}`);
+  });
+
+  it.skipIf(process.platform === 'win32')('keeps the stale text without the resume command when the resume check runs past its budget', async () => {
+    const dir = fixture();
+    const globalRoot = globalRootFixture();
+    // The host of the session is this test process, so the check asks the process table, and a `ps` that does not answer makes it slow.
+    await seedInterruptedSession(dir, globalRoot, { hostPid: process.pid });
+    const bin = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-stale-ps-')));
+    fixtures.push(bin);
+    writeFileSync(join(bin, 'ps'), '#!/bin/sh\nsleep 5\n');
+    chmodSync(join(bin, 'ps'), 0o755);
+    const started = Date.now();
+    const result = await runReporter(
+      { cwd: dir },
+      { ...recoverEnv(globalRoot), PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` },
+    );
+    const elapsed = Date.now() - started;
+    const ctx = result.parsed.hookSpecificOutput?.additionalContext ?? '';
+    expect(result.parsed.continue).toBe(true);
+    expect(ctx).toContain('[STALE RUN]');
+    expect(ctx).not.toContain('omc recover resume');
+    // Without a budget the check waits for `ps` (3 s); with one the advisory returns well before that.
+    expect(elapsed).toBeLessThan(2500);
+  });
 
   it('names the resume command for a stale run whose session omc recover lists', async () => {
     const dir = fixture();
