@@ -47,7 +47,7 @@ export function linuxProcEntryOwner(pid: number): 'current' | 'other' | 'gone' |
   }
 }
 
-/** PIDs of this process and its ancestors; never a hook left behind by the owner. */
+/** PIDs of this process and its ancestors. They are never ended: a hook can run the shutdown itself. */
 export function inspectorProcessPids(): Set<number> {
   const pids = new Set<number>([process.pid]);
   try {
@@ -245,7 +245,8 @@ function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | '
 
 /**
  * Classifies a non-member process as a fenced owner hook. Inside the team paths its name and command line are not trusted;
- * outside of them the command line is needed to tell a hook from an agent.
+ * outside of them the command line is needed to tell a hook from an agent. An ancestor of this process is not ended, but one that is
+ * a hook or Git of the owner can go on after the shutdown, so cleanup waits for it.
  */
 export function classifyFencedOwnerHook(
   pid: number,
@@ -253,12 +254,27 @@ export function classifyFencedOwnerHook(
   context: FencedOwnerHookContext,
   inspectorPids: ReadonlySet<number>,
 ): HookClassification {
+  if (pid === process.pid) return { status: 'skip' };
+  const found = classifyHookProcess(pid, stat, context);
+  if (found.status !== 'hook' || !inspectorPids.has(pid)) return found;
+  if (found.member.startedByGit) return { status: 'inconclusive', blocking: true };
+  try {
+    const program = readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8').split('\0')[0] ?? '';
+    return isGit(program) ? { status: 'inconclusive', blocking: true } : { status: 'skip' };
+  } catch (error) {
+    return procErrorRead(error).kind === 'gone' ? { status: 'exited' } : { status: 'inconclusive' };
+  }
+}
+
+function classifyHookProcess(
+  pid: number, stat: NonNullable<ReturnType<typeof readLinuxProcStat>>, context: FencedOwnerHookContext,
+): HookClassification {
   // Rule for unreadable entries: only a vanished process, a process proven to belong to another user
   // (denied status under hidepid), a terminal descendant, or a cwd permanently denied by EACCES/EPERM
   // with nothing tying it to the team may be skipped. Every other read failure is inconclusive: retry
   // it in the next scan pass, and fail closed as unknown when it stays unreadable; a transient EIO
   // is never proof that the process is unrelated.
-  if (pid <= 1 || inspectorPids.has(pid) || stat.startTicks < context.ownerStartTicks) return { status: 'skip' };
+  if (pid <= 1 || stat.startTicks < context.ownerStartTicks) return { status: 'skip' };
   const cwd = readLinuxProcCwd(pid);
   if (cwd.kind !== 'ok') {
     if (cwd.kind === 'denied') {
@@ -352,29 +368,6 @@ export function classifyFencedOwnerHook(
       pid, session: current.session, startTicks: current.startTicks, hookMarker: context.marker, startedByGit,
     },
   };
-}
-
-export interface HookScanExclusion {
-  pids: ReadonlySet<number>;
-  processGroups: ReadonlySet<number>;
-  sessions: ReadonlySet<number>;
-}
-
-export function hookScanExclusion(replacementPid: number, replacementStat: ReturnType<typeof readLinuxProcStat>): HookScanExclusion {
-  const processGroups = new Set<number>();
-  const sessions = new Set<number>();
-  if (replacementStat) {
-    if (replacementStat.pgid > 1) processGroups.add(replacementStat.pgid);
-    if (replacementStat.session > 1) sessions.add(replacementStat.session);
-  }
-  return { pids: new Set([replacementPid]), processGroups, sessions };
-}
-
-export function isExcludedHookCandidate(stat: NonNullable<ReturnType<typeof readLinuxProcStat>>, pid: number, exclusion?: HookScanExclusion): boolean {
-  if (!exclusion) return false;
-  return exclusion.pids.has(pid)
-    || exclusion.processGroups.has(stat.pgid)
-    || exclusion.sessions.has(stat.session);
 }
 
 export function linuxFencedHookContextFor(

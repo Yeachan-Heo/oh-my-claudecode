@@ -472,6 +472,38 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     expect(isAlive(other.pid!)).toBe(true);
   });
 
+  it.each([
+    ['waits for a hook that runs the shutdown itself, and never ends it', 'shutdown'],
+    ['finds and ends a hook whose child got the PID of the owner, and that child', 'reuse'],
+  ])('%s', async (_name, kind) => {
+    const root = tempDir('omc-darwin-hook-child-');
+    const instanceId = 'darwin-hook-child';
+    const { pid, startedAt } = await startOwner(true);
+    const hook = track(spawn(process.execPath, ['-e', `
+      console.log(require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }).pid);
+      setInterval(() => {}, 1000);
+    `], { cwd: root, env: { ...markedEnv(instanceId), GIT_PREFIX: '' }, detached: true, stdio: ['ignore', 'pipe', 'ignore'] }));
+    const child = Number(String((await once(hook.stdout!, 'data'))[0]).trim());
+    const own = Object.getOwnPropertyDescriptor(process, 'pid')!;
+    try {
+      if (kind === 'shutdown') {
+        Object.defineProperty(process, 'pid', { ...own, value: child });
+        expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'unknown' });
+        await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId)).resolves.toBe('unknown');
+        expect(isAlive(hook.pid!)).toBe(true);
+      } else {
+        expect(inspectServiceOwnerGroup(child, startedAt, startedAt, [root], instanceId)).toMatchObject({
+          status: 'ours-running', pids: expect.arrayContaining([hook.pid]),
+        });
+        await expect(terminateServiceOwnerProcessGroup(child, startedAt, startedAt, 10_000, [root], instanceId)).resolves.toBe('terminated');
+        await vi.waitFor(() => expect([isAlive(hook.pid!), isAlive(child)]).toEqual([false, false]), { timeout: 5_000 });
+      }
+    } finally {
+      Object.defineProperty(process, 'pid', own);
+      if (isAlive(child)) process.kill(child, 'SIGKILL');
+    }
+  });
+
   it('reports unknown and never kills a hidden-environment process inside the team paths', async () => {
     const root = tempDir('omc-darwin-fenced-hidden-');
     const instanceId = 'darwin-fenced-hidden';

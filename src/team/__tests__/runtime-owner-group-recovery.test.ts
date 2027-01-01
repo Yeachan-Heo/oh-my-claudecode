@@ -140,20 +140,22 @@ describe('service owner group classification and recovery', () => {
 
     const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
     // On a busy machine the scan for children can answer that processes changed all the time. Nothing was signalled then, so it is asked again.
-    const retire = async (attempts: number): Promise<unknown> => {
+    const until = Date.now() + 60_000;
+    const retire = async (): Promise<unknown> => {
       try {
         return await retireServiceOwnerGroupUnderLock(binding, owner, false, true);
       } catch (failure) {
-        if (attempts <= 1 || !String(failure).includes('proc_entries_changing')) throw failure;
+        if (Date.now() > until || !String(failure).includes('proc_entries_changing')) throw failure;
         expect(isProcessIdentityDead(owner)).toBe(false);
-        return retire(attempts - 1);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return retire();
       }
     };
-    const retirement = retire(20);
+    const retirement = retire();
     if (error === undefined) await expect(retirement).resolves.toBe(true);
     else await expect(retirement).rejects.toThrow(error);
     expect(isProcessIdentityDead(owner)).toBe(error === undefined);
-  });
+  }, 90_000);
 
   it.skipIf(process.platform !== 'linux')(
     'treats a different boot id in the strict identity as stopped and sends no signal',

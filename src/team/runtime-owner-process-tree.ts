@@ -11,9 +11,6 @@ import {
   inspectorProcessPids,
   terminalAncestorPids,
   classifyFencedOwnerHook,
-  type HookScanExclusion,
-  hookScanExclusion,
-  isExcludedHookCandidate,
   linuxFencedHookContextFor,
   killOwnerFencedHooks,
 } from './runtime-owner-fenced-hooks.js';
@@ -79,7 +76,7 @@ function scanLinuxOwnerGroup(
   settled: Set<string>,
   scanState: { ownUnreadable: boolean },
   fencedHooks?: FencedOwnerHookContext,
-  hookExclusion?: HookScanExclusion,
+  replacementPid?: number,
 ): OwnerGroupInspection | null {
   let entries: string[];
   try {
@@ -120,8 +117,15 @@ function scanLinuxOwnerGroup(
       continue;
     }
     const live = stat !== null && stat.state !== 'Z' && stat.state !== 'X';
-    if (stat && live && isExcludedHookCandidate(stat, pid, hookExclusion)) {
-      settled.add(entry);
+    // Linux gives out no PID that is still the ID of a session, so everything in a session with the reused PID is newer than the owner.
+    // Another session of the replacement can be older and can belong to a hook that started it.
+    if (stat && live && replacementPid !== undefined && stat.session === replacementPid) {
+      const found = pid === replacementPid && fencedHooks ? classifyFencedOwnerHook(pid, stat, fencedHooks, inspectorPids!) : undefined;
+      if (found?.status === 'inconclusive' || (found?.status === 'hook' && found.member.startedByGit)) {
+        // A hook can have started the replacement. It is never ended, but cleanup waits for it.
+        inconclusive = true;
+        scanState.ownUnreadable = true;
+      } else settled.add(entry);
       continue;
     }
     if (fencedHooks && stat && live && stat.tty !== 0) terminalPids.push(pid);
@@ -189,12 +193,12 @@ function scanLinuxOwnerGroup(
 
 function inspectLinuxFencedHooksOnly(
   fencedHooks: FencedOwnerHookContext,
-  exclusion: HookScanExclusion,
+  replacementPid: number,
 ): OwnerGroupInspection {
   const settled = new Set<string>();
   const scanState = { ownUnreadable: false };
   for (let pass = 0; pass < OWNER_SCAN_PASSES; pass += 1) {
-    const state = scanLinuxOwnerGroup(null, settled, scanState, fencedHooks, exclusion);
+    const state = scanLinuxOwnerGroup(null, settled, scanState, fencedHooks, replacementPid);
     if (state !== null) return state;
   }
   return scanState.ownUnreadable ? { status: 'unknown' } : { status: 'stopped' };
@@ -277,16 +281,15 @@ function inspectOwnerGroup(groupId: number, fencedHooks?: FencedOwnerHookContext
 
 /**
  * A reused owner PID proves the old group and session are gone, but a marked hook that left the session can survive.
- * Inspect only those marked hooks, excluding the replacement PID and its own group and session. No group or session
- * signal or member may ever name the replacement.
+ * Inspect only those marked hooks, excluding the session of the replacement if it leads one. No signal may ever go to a
+ * group or session with the reused PID.
  */
 function inspectReusedLinuxOwner(
   pid: number,
-  replacementStat: ReturnType<typeof readLinuxProcStat>,
   fencedHooks: FencedOwnerHookContext | undefined,
 ): DetailedOwnerGroupState {
   if (!fencedHooks) return { status: 'stopped' };
-  const hooks = inspectLinuxFencedHooksOnly(fencedHooks, hookScanExclusion(pid, replacementStat));
+  const hooks = inspectLinuxFencedHooksOnly(fencedHooks, pid);
   if (hooks.status === 'unknown') return { status: 'unknown' };
   if (hooks.status === 'stopped') return { status: 'stopped' };
   const pids = uniquePids(hooks.members.map(member => member.pid));
@@ -358,15 +361,7 @@ function inspectServiceOwnerTree(
         : null;
       const bootId = readLinuxBootId();
       if (strictMatch && bootId && strictMatch[1] !== bootId) return { status: 'stopped' };
-      let ownStat: ReturnType<typeof readLinuxProcStat> = null;
-      try {
-        ownStat = readLinuxProcStat(pid);
-      } catch {
-        // An unreadable own stat still excludes this PID from hook classification.
-      }
-      return inspectReusedLinuxOwner(
-        pid, ownStat, linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId),
-      );
+      return inspectReusedLinuxOwner(pid, linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId));
     }
     return { status: 'stopped' };
   }
@@ -408,7 +403,7 @@ function inspectServiceOwnerTree(
             return { status: 'unknown' };
           }
           if (currentStat) {
-            if (currentStat.startTicks !== strict.ticks) return inspectReusedLinuxOwner(pid, currentStat, fencedHooks);
+            if (currentStat.startTicks !== strict.ticks) return inspectReusedLinuxOwner(pid, fencedHooks);
             return { status: 'unknown' };
           }
           leaderStat = null;
@@ -421,7 +416,7 @@ function inspectServiceOwnerTree(
         if (!isValidProcessStartIdentity(processStartedAt, 'linux')) {
           return { status: 'unknown', pids: terminal ? undefined : [pid] };
         }
-        if (`linux:${leaderStat.startTicks}` !== processStartedAt) return inspectReusedLinuxOwner(pid, leaderStat, fencedHooks);
+        if (`linux:${leaderStat.startTicks}` !== processStartedAt) return inspectReusedLinuxOwner(pid, fencedHooks);
         if (!terminal) return { status: 'unknown', pids: [pid] };
       }
     }

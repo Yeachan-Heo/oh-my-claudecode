@@ -243,7 +243,7 @@ function terminalAncestorPids(entries: ReadonlyMap<number, DarwinProcessEntry>):
   return ancestors;
 }
 
-/** PIDs of this process and its ancestors; never a hook left behind by the owner. */
+/** PIDs of this process and its ancestors. They are never ended: a hook can run the shutdown itself. */
 function inspectorProcessPids(entries: ReadonlyMap<number, DarwinProcessEntry>): Set<number> {
   const pids = new Set<number>([process.pid]);
   const seen = new Set<number>([process.pid]);
@@ -278,11 +278,14 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
     const members: OwnerGroupMember[] = [];
     let exited = false;
     for (const entry of listing.entries.values()) {
-      if (entry.pid <= 1 || entry.pid === listing.psPid || inspectorPids.has(entry.pid) || settled.has(entry.pid)) continue;
+      if (entry.pid <= 1 || entry.pid === listing.psPid || entry.pid === process.pid || settled.has(entry.pid)) continue;
       if (entry.stat.startsWith('Z') || entry.stat.startsWith('X')) continue;
       if (entry.uid !== uid) continue;
-      if (excludedPid !== undefined && (entry.pid === excludedPid || entry.pgid === excludedPid
-        || native.processSession?.(entry.pid) === excludedPid)) continue;
+      if (excludedPid !== undefined) {
+        // A process with the reused PID of the owner can be in the session of an older hook that started it.
+        const session = native.processSession?.(entry.pid);
+        if (session === undefined ? entry.pid === excludedPid || entry.pgid === excludedPid : session === excludedPid) continue;
+      }
       const inTerminal = hasTerminalOrTerminalAncestor(entry, listing.entries);
       let started: ProcessStart | null;
       try {
@@ -321,6 +324,18 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
           exited = true;
           continue;
         }
+      }
+      if (inspectorPids.has(entry.pid)) {
+        // A hook or Git of the owner that runs this shutdown can go on after it, so cleanup waits for it.
+        try {
+          if (Array.isArray(environment) && environment.includes(context.marker)
+            && (isMarkedHook(environment, context.marker) || hasMarkedGitAbove(entry, listing.entries, context.marker, native)
+              || isGit(readDarwinCommand(entry.pid)?.[0] ?? ''))) return { status: 'unknown' };
+        } catch {
+          return { status: 'unknown' };
+        }
+        settled.add(entry.pid);
+        continue;
       }
       if (inTerminal && Array.isArray(environment)) {
         // Such a hook can still change refs after it took a terminal.

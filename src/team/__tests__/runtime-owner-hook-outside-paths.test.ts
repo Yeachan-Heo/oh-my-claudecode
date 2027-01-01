@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 // must fence cleanup, also when it runs another program by now. Agents that Git starts, such as gpg-agent, look the same except for
 // their command, and must not.
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -169,6 +170,70 @@ while True:
         // already gone
       }
     }
+  }, 20_000);
+
+  /** Starts a marked process in a session of its own, with a child. */
+  async function startWithChild(program: string, root: string, env: NodeJS.ProcessEnv, childHas: 'no environment' | 'its environment', detached = false): Promise<[number, number]> {
+    const child = spawn(program, ['-e', `
+      const child = require('node:child_process').spawn(${JSON.stringify(process.execPath)}, ['-e', 'setInterval(() => {}, 1000)'], {
+        stdio: 'ignore', detached: ${detached}, ${childHas === 'no environment' ? 'env: {}' : ''}
+      });
+      console.log(child.pid);
+      setInterval(() => {}, 1000);
+    `], { cwd: root, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    pids.push(child.pid!);
+    const childPid = Number(String((await once(child.stdout!, 'data'))[0]).trim());
+    pids.push(childPid);
+    await expect.poll(() => readLinuxProcStat(childPid)?.session).toBe(detached ? childPid : child.pid);
+    return [child.pid!, childPid];
+  }
+  const markedEnv = (isHook: boolean): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
+    delete env.GIT_PREFIX;
+    return isHook ? { ...env, GIT_PREFIX: '' } : env;
+  };
+
+  it.each([
+    ['waits for a hook', 'node', true, 'unknown', 'unknown'],
+    ['waits for a Git process of the owner', 'git', false, 'unknown', 'unknown'],
+    ['does not wait for another program of the owner', 'node', false, 'stopped', 'already-dead'],
+  ] as const)('%s that runs the shutdown itself, and never ends it', async (_name, program, isHook, status, result) => {
+    const root = tempDir('omc-hook-runs-shutdown-');
+    const file = join(tempDir('omc-hook-program-'), program);
+    symlinkSync(process.execPath, file);
+    const [parent, child] = await startWithChild(file, root, markedEnv(isHook), 'no environment');
+    const [ownerPid, started, strictStarted, roots, instance] = owner(root);
+    const own = Object.getOwnPropertyDescriptor(process, 'pid')!;
+    Object.defineProperty(process, 'pid', { ...own, value: child });
+    try {
+      expect(inspectServiceOwnerGroup(ownerPid, started, strictStarted, roots, instance).status).toBe(status);
+      await expect(terminateServiceOwnerProcessGroup(ownerPid, started, strictStarted, 1_000, roots, instance)).resolves.toBe(result);
+    } finally {
+      Object.defineProperty(process, 'pid', own);
+    }
+    expect(readLinuxProcStat(parent)?.state).toMatch(/^[^ZX]$/);
+  }, 20_000);
+
+  it('finds and ends a hook whose child got the PID of the owner', async () => {
+    const root = tempDir('omc-hook-child-reuse-');
+    const [hook, child] = await startWithChild(process.execPath, root, markedEnv(true), 'its environment');
+    const [, started, strictStarted, roots, instance] = owner(root);
+    expect(inspectServiceOwnerGroup(child, started, strictStarted, roots, instance)).toMatchObject({
+      status: 'ours-running', pids: expect.arrayContaining([hook]),
+    });
+    await expect(terminateServiceOwnerProcessGroup(child, started, strictStarted, 5_000, roots, instance)).resolves.toBe('terminated');
+    await expect.poll(() => readLinuxProcStat(hook)?.state ?? 'X').toMatch(/^[ZX]$/);
+  }, 20_000);
+
+  it('waits for a child of a hook that got the PID of the owner and has its own session, and never ends it', async () => {
+    const root = tempDir('omc-hook-session-reuse-');
+    const [hook, child] = await startWithChild(process.execPath, root, markedEnv(true), 'its environment', true);
+    process.kill(hook, 'SIGKILL');
+    await expect.poll(() => readLinuxProcStat(hook)?.state ?? 'X').toMatch(/^[ZX]$/);
+    const [, started, strictStarted, roots, instance] = owner(root);
+    expect(inspectServiceOwnerGroup(child, started, strictStarted, roots, instance).status).toBe('unknown');
+    await expect(terminateServiceOwnerProcessGroup(child, started, strictStarted, 1_000, roots, instance)).resolves.toBe('unknown');
+    expect(readLinuxProcStat(child)?.state).toMatch(/^[^ZX]$/);
   }, 20_000);
 
   it.each([
