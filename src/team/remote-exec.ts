@@ -1,0 +1,382 @@
+/**
+ * `omc team remote-exec <worker home>`: the process a remote worker runs in its tmux session on this host. It takes a run slot of
+ * the worker's grant, starts the agent in the worker's worktree, records the run, and keeps the agent while the leader keeps
+ * contacting the host. It always ends by writing the exit record and then freeing the slot.
+ */
+import { type ChildProcess, spawn } from 'child_process';
+import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'fs';
+import { homedir } from 'os';
+import { basename, dirname, isAbsolute, join } from 'path';
+import { acquireSlot, allowedOps, RemoteError, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
+import { assignTrees, type ProcessRow, readProcessTable } from '../platform/process-table.js';
+import { getPromptModeArgs } from './model-contract.js';
+import { buildRemoteAgentLaunch, type RemoteAgentLaunch, type RemoteAgentLaunchDeps } from './remote-exec-launch.js';
+import { readJsonObjectOrNull, writeJsonAtomic } from './remote-files.js';
+import { STOP_GRACE_MS } from './remote-host-run.js';
+import {
+  remoteWorkerDir,
+  requireGrantSpec,
+  requireWorkerCeiling,
+  type StoredWorkerSpec,
+  workerStateRoot,
+} from './remote-host-store.js';
+import { REMOTE_CONTACT_LIMIT_MS, REMOTE_WORKER_ID_PATTERN, type RemoteRun, type RemoteStart } from './remote-protocol.js';
+import { currentStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
+import { findCodexWorkerConversation, type WorkerConversation } from './worker-conversation.js';
+
+/** How often the leader's contact is checked. */
+const CONTACT_CHECK_MS = 60_000;
+/** While no Codex rollout of the run is found, it is looked for this often. */
+const CODEX_POLL_MS = 30_000;
+/** Rollouts are matched from this long before the run started: the start record and the rollout clock may differ. */
+const CODEX_START_SLACK_MS = 5_000;
+/**
+ * A stopped agent, and its descendants that are still running, get SIGKILL after this long. The host signals the process group once
+ * STOP_GRACE_MS has passed, so this is shorter: the exit record is written before the group is signalled.
+ */
+const KILL_AFTER_MS = STOP_GRACE_MS - 2_000;
+/** After the agent has ended, its descendants that are still running are checked this often. */
+const SETTLE_POLL_MS = 100;
+const DIR_MODE = 0o700;
+
+export interface RemoteExecOptions {
+  /** How long the leader may go without contacting the host before the agent is stopped. Defaults to 24 hours. */
+  contactLimitMs?: number;
+  /** How often the contact is checked. Defaults to a minute. */
+  checkMs?: number;
+  /** The host services of the launch. The defaults are the real ones; tests replace them. */
+  deps?: Partial<RemoteAgentLaunchDeps>;
+  /** The OMC CLI that the `omc` command of the worker runs. Defaults to the CLI that runs this process. */
+  cli?: string;
+}
+
+/** The text of the `omc` command of a worker: the CLI, run by the node that runs this process, with the arguments it is given. */
+export function omcCommandScript(node: string, cli: string): string {
+  const quote = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`;
+  return `#!/bin/sh\nexec ${quote(node)} ${quote(cli)} "$@"\n`;
+}
+
+/** The root of the remote runner and the worker id of a worker home, `<root>/remote-workers/<worker_id>`. */
+function workerOfHome(home: string): { root: string; workerId: string } {
+  const workerId = basename(home);
+  const workers = dirname(home);
+  if (!isAbsolute(home) || basename(workers) !== 'remote-workers' || !REMOTE_WORKER_ID_PATTERN.test(workerId)) {
+    throw new Error('remote-exec needs the home of a remote worker: <root>/remote-workers/<worker_id>');
+  }
+  return { root: dirname(workers), workerId };
+}
+
+function startOf(dir: string): RemoteStart {
+  const record = readJsonObjectOrNull(join(dir, 'start.json'), 'worker_state_invalid');
+  if (record === null || typeof record.launch_attempt_id !== 'string') {
+    throw new RemoteError('worker_state_invalid', 'start.json does not hold a launch attempt');
+  }
+  const resume = record.resume_session_id;
+  return {
+    launch_attempt_id: record.launch_attempt_id,
+    ...(typeof resume === 'string' ? { resume_session_id: resume } : {}),
+  };
+}
+
+function recordExit(dir: string, code: number | null, reason: string): void {
+  writeJsonAtomic(join(dir, 'exit.json'), { code, reason });
+}
+
+/** The last contact of the leader: the mtime of the contact file, or the start of the run while there is none. */
+function lastContactMs(dir: string, startedMs: number): number {
+  const path = join(dir, 'contact');
+  return existsSync(path) ? statSync(path).mtimeMs : startedMs;
+}
+
+/** Writes run.json for a new run: this process is the run, and its run number is one above the previous run's. */
+function writeRunRecord(dir: string, record: { identity: string; launchAttemptId: string; startedMs: number; fresh: boolean }): void {
+  const previous = readJsonObjectOrNull(join(dir, 'run.json'), 'worker_state_invalid');
+  const previousRun: unknown = previous === null ? 0 : previous.run;
+  if (!Number.isSafeInteger(previousRun)) throw new RemoteError('worker_state_invalid', 'run.json does not hold a run number');
+  const run: RemoteRun = {
+    pid: process.pid,
+    start_identity: record.identity,
+    run: (previousRun as number) + 1,
+    launch_attempt_id: record.launchAttemptId,
+    started_at: new Date(record.startedMs).toISOString(),
+    fresh: record.fresh,
+  };
+  writeJsonAtomic(join(dir, 'run.json'), run);
+}
+
+/** Records the Codex rollout of the run as the worker's conversation, once it is found. Returns whether it was found. */
+function recordCodexConversation(
+  workerId: string,
+  spec: StoredWorkerSpec,
+  launch: RemoteAgentLaunch,
+  start: RemoteStart,
+  startedMs: number,
+): boolean {
+  const codexHome = launch.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+  const found = findCodexWorkerConversation({
+    codexHome,
+    workerCwd: launch.cwd,
+    launchAttemptId: start.launch_attempt_id,
+    startedAfterMs: startedMs - CODEX_START_SLACK_MS,
+    exclusiveCwd: true,
+  });
+  if (found === null) return false;
+  const record: WorkerConversation = {
+    schema_version: 1,
+    provider: 'codex',
+    session_id: found.sessionId,
+    transcript_path: found.transcriptPath,
+    cwd: launch.cwd,
+    launch_attempt_id: start.launch_attempt_id,
+    host_pid: null,
+    source: 'rollout',
+    recorded_at: new Date().toISOString(),
+  };
+  const workerDir = join(workerStateRoot(workerId, spec.team), 'workers', spec.worker);
+  mkdirSync(workerDir, { recursive: true, mode: DIR_MODE });
+  writeJsonAtomic(join(workerDir, 'provider-session.json'), record);
+  return true;
+}
+
+/** A process together with the start identity it had when it was listed: only that incarnation is ever signalled. */
+interface ProcessRef {
+  pid: number;
+  process_started_at: string;
+}
+
+/**
+ * The descendants of the agent, each with its start identity. A process is listed only when a second read of the process table still
+ * puts it under the agent, so a pid reused between the reads is not taken for a descendant. Empty when the table cannot be read.
+ */
+async function agentDescendants(agentPid: number): Promise<ProcessRef[]> {
+  const descendantPids = (table: ReadonlyMap<number, ProcessRow>): number[] =>
+    (assignTrees(table, [{ key: 'agent', pid: agentPid }]).get('agent') ?? []).filter((pid) => pid !== agentPid);
+  const first = await readProcessTable();
+  if (first === null) return [];
+  const listed = descendantPids(first).flatMap((pid) => {
+    const identity = currentStrictProcessStartIdentity(pid);
+    return identity === null ? [] : [{ pid, process_started_at: identity }];
+  });
+  const second = await readProcessTable();
+  if (second === null) return [];
+  const still = new Set(descendantPids(second));
+  return listed.filter((ref) => still.has(ref.pid));
+}
+
+/** Signals a process only while it still has the identity it was listed with. A process that has already ended is not an error. */
+function signalSame(ref: ProcessRef, signal: NodeJS.Signals): void {
+  if (observeProcessIdentity(ref) !== 'matching') return;
+  try {
+    process.kill(ref.pid, signal);
+  } catch {
+    // It ended between the identity check and the signal.
+  }
+}
+
+/**
+ * Runs the agent until it ends, or until it is stopped: by SIGTERM or SIGHUP from its session or from a revoke, or because the
+ * leader has not contacted the host for contactLimitMs. A stop sends SIGTERM to the agent and its descendants, and SIGKILL to those
+ * still running after KILL_AFTER_MS. Resolves once the exit record is written.
+ */
+function superviseAgent(
+  dir: string,
+  workerId: string,
+  spec: StoredWorkerSpec,
+  start: RemoteStart,
+  launch: RemoteAgentLaunch,
+  identity: string,
+  options: RemoteExecOptions,
+): Promise<void> {
+  const contactLimitMs = options.contactLimitMs ?? REMOTE_CONTACT_LIMIT_MS;
+  const checkMs = options.checkMs ?? CONTACT_CHECK_MS;
+  return new Promise<void>((resolve, reject) => {
+    const intervals = new Set<NodeJS.Timeout>();
+    let killTimer: NodeJS.Timeout | undefined;
+    let spawned = false;
+    let exited = false;
+    let exitCode: number | null = null;
+    let finished = false;
+    let stopReason: string | undefined;
+    let terminating = false;
+    let collected = false;
+    let killed = false;
+    let descendants: ProcessRef[] = [];
+
+    const onSignal = (): void => stop('terminated');
+    const removeSignalListeners = (): void => {
+      process.off('SIGTERM', onSignal);
+      process.off('SIGHUP', onSignal);
+    };
+    // Registered before the spawn, so a stop that arrives while the agent starts is not lost.
+    process.on('SIGTERM', onSignal);
+    process.on('SIGHUP', onSignal);
+
+    let child: ChildProcess;
+    try {
+      child = spawn(launch.binary, launch.args, { cwd: launch.cwd, env: launch.env, stdio: 'inherit' });
+    } catch (error) {
+      removeSignalListeners();
+      reject(new RemoteError('agent_unavailable', error instanceof Error ? error.message : String(error)));
+      return;
+    }
+
+    /** Still-running descendants from the listing at the stop. The agent itself is not one of them. */
+    const survivors = (): ProcessRef[] => descendants.filter((ref) => observeProcessIdentity(ref) === 'matching');
+
+    /** Ends the run once the agent has ended and, after a stop, its descendants are gone or were killed. */
+    const finishIfDone = (): void => {
+      if (finished || !exited) return;
+      if (stopReason !== undefined && !killed && (!collected || survivors().length > 0)) return;
+      finished = true;
+      for (const timer of intervals) clearInterval(timer);
+      if (killTimer !== undefined) clearTimeout(killTimer);
+      removeSignalListeners();
+      recordExit(dir, exitCode, stopReason ?? 'agent_exited');
+      resolve();
+    };
+
+    const killAll = (): void => {
+      killTimer = undefined;
+      killed = true;
+      if (!exited) child.kill('SIGKILL');
+      for (const ref of descendants) signalSame(ref, 'SIGKILL');
+      finishIfDone();
+    };
+
+    /**
+     * Lists the descendants before any signal is sent: once the agent has ended, its children are no longer under it. SIGTERM goes
+     * to the agent and to each listed descendant, and SIGKILL follows after KILL_AFTER_MS whatever the agent does.
+     */
+    const terminate = (): void => {
+      const agentPid = child.pid;
+      if (terminating || agentPid === undefined) return;
+      terminating = true;
+      killTimer = setTimeout(killAll, KILL_AFTER_MS);
+      void agentDescendants(agentPid).then((found) => {
+        collected = true;
+        descendants = found;
+        if (!exited && !killed) child.kill('SIGTERM');
+        for (const ref of found) signalSame(ref, killed ? 'SIGKILL' : 'SIGTERM');
+        finishIfDone();
+      });
+    };
+
+    const stop = (reason: string): void => {
+      if (stopReason !== undefined) return;
+      stopReason = reason;
+      if (spawned) terminate();
+    };
+
+    child.once('error', (error) => {
+      if (spawned) {
+        console.error(error.message);
+        return;
+      }
+      removeSignalListeners();
+      reject(new RemoteError('agent_unavailable', error.message));
+    });
+
+    child.once('spawn', () => {
+      spawned = true;
+      const startedMs = Date.now();
+      intervals.add(setInterval(() => {
+        if (stopReason === undefined && Date.now() - lastContactMs(dir, startedMs) > contactLimitMs) stop('leader_gone');
+      }, checkMs));
+      if (spec.agent === 'codex') {
+        const poll: NodeJS.Timeout = setInterval(() => {
+          try {
+            if (recordCodexConversation(workerId, spec, launch, start, startedMs)) clearInterval(poll);
+          } catch (error) {
+            console.error(error instanceof Error ? error.message : String(error));
+          }
+        }, CODEX_POLL_MS);
+        intervals.add(poll);
+      }
+      try {
+        writeRunRecord(dir, { identity, launchAttemptId: start.launch_attempt_id, startedMs, fresh: launch.fresh });
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        stop('start_failed');
+      }
+      if (stopReason !== undefined) terminate();
+    });
+
+    child.once('exit', (code) => {
+      exited = true;
+      exitCode = code;
+      finishIfDone();
+      if (!finished) intervals.add(setInterval(finishIfDone, SETTLE_POLL_MS));
+    });
+  });
+}
+
+/** Starts the agent of a run that holds its slot. Every outcome is recorded by the exit record, or by the error it throws. */
+async function runAgent(
+  dir: string,
+  workerId: string,
+  spec: StoredWorkerSpec,
+  start: RemoteStart,
+  env: NodeJS.ProcessEnv,
+  options: RemoteExecOptions,
+): Promise<void> {
+  if (!allowedOps(spec.grant).includes('worker')) {
+    throw new RemoteError('op_not_allowed', `grant ${spec.grant} may not run worker operations`);
+  }
+  requireWorkerCeiling();
+  if (spec.initial_prompt && getPromptModeArgs(spec.agent, spec.initial_prompt).length === 0) {
+    throw new RemoteError('initial_prompt_unsupported', `agent ${spec.agent} has no prompt mode, so the initial prompt of the worker cannot be given`);
+  }
+  const cli = options.cli ?? process.argv[1];
+  if (cli === undefined) throw new Error('the path of the OMC CLI is unknown');
+
+  let launch: RemoteAgentLaunch;
+  try {
+    launch = buildRemoteAgentLaunch({ home: dir, spec, start, env, deps: options.deps });
+  } catch (error) {
+    throw new RemoteError('agent_unavailable', error instanceof Error ? error.message : String(error));
+  }
+  const identity = currentStrictProcessStartIdentity(process.pid);
+  if (identity === null) {
+    throw new RemoteError('identity_unreadable', 'the start identity of this process cannot be read, so the run cannot be recorded');
+  }
+
+  const bin = join(dir, 'bin');
+  mkdirSync(bin, { recursive: true, mode: DIR_MODE });
+  const command = join(bin, 'omc');
+  writeFileSync(command, omcCommandScript(process.execPath, cli), { mode: 0o700 });
+  chmodSync(command, 0o700);
+
+  await superviseAgent(dir, workerId, spec, start, launch, identity, options);
+}
+
+/**
+ * Runs the remote worker whose home is given: takes a run slot of its grant, runs the agent, and writes the exit record. A start that
+ * cannot run writes the reason in the exit record instead of the agent. The slot is freed last, after the exit record.
+ */
+export async function runRemoteExec(home: string, options: RemoteExecOptions = {}): Promise<void> {
+  const { root, workerId } = workerOfHome(home);
+  // The agent keeps the environment of its caller. This process points its own state at the home's root, and restores it after.
+  const agentEnv: NodeJS.ProcessEnv = { ...process.env };
+  const inheritedOmcHome = process.env.OMC_HOME;
+  process.env.OMC_HOME = root;
+  const dir = remoteWorkerDir(workerId);
+  let slot: string | undefined;
+  try {
+    const stored = readJsonObjectOrNull(join(dir, 'spec.json'), 'worker_state_invalid');
+    if (stored === null || typeof stored.grant !== 'string') {
+      throw new RemoteError('worker_not_found', 'the worker home has no spec');
+    }
+    const spec = requireGrantSpec(workerId, stored.grant);
+    const start = startOf(dir);
+    slot = acquireSlot(spec.grant, { pid: process.pid, id: workerId, started: new Date().toISOString(), workspace: spec.repo });
+    if (slot === undefined) throw new RemoteError('grant_limit', 'every run slot of the grant is held');
+    await runAgent(dir, workerId, spec, start, agentEnv, options);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    recordExit(dir, 1, error instanceof RemoteError ? error.code : 'start_failed');
+  } finally {
+    releaseSlot(slot, workerId);
+    if (inheritedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = inheritedOmcHome;
+  }
+}
