@@ -81,6 +81,10 @@ describe('dropped leader commits', () => {
     ['copied one line of it and edited it later', BLOCK[2], undefined, '  const leaderSecond = items[2];', false],
     ['copied one line of it, edited it and renamed the file', BLOCK[2], '  const leaderSecond = items[2];', undefined, false, 'renamed.ts'],
     ['copied one line of it to a file with quotes in its name and edited it', BLOCK[2], '  const leaderSecond = items[2];', undefined, false, undefined, 'my "own".ts'],
+    ['copied one line of it to another function in the file', BLOCK[2], undefined, undefined, false, undefined, 'x.ts'],
+    ['copied one line of it to another function in the file and edited it later', BLOCK[2], undefined, '  const leaderSecond = items[2];', false, undefined, 'x.ts'],
+    ['copied one line of it to another function in the file and took it out again', BLOCK[2], undefined, '  return 1;', true, undefined, 'x.ts'],
+    ['wrote the same line itself in the file after it took the removal', undefined, undefined, BLOCK[2], true, undefined, 'x.ts'],
     ['wrote a similar line itself after it took the removal', undefined, undefined, '  const leaderSecond = items[2];', true],
     ['copied only an import of it', "import { leaderTool } from './leader-tool.js';", undefined, undefined, true],
     ['copied only a line with keywords of it', '  return undefined;', undefined, undefined, true],
@@ -88,7 +92,7 @@ describe('dropped leader commits', () => {
   ] as Array<[string, string | undefined, string | undefined, string | undefined, boolean, string?, string?]>)(
     'when the leader removes a block that it added, handles a worker that %s', async (_name, copied, merged, later, expected, renamed, file = 'own.ts') => {
       const cwd = fixture.workers[0]!.worktreePath;
-      const own = (line: string): string => `export function own(items) {\n${line}\n}\n`;
+      const own = (line: string, rest = restoredText()): string => `export function own(items) {\n${line}\n}\n${file === 'x.ts' ? rest : ''}`;
       commit(config.repoRoot, 'x.ts', restoredText());
       git(cwd, 'reset', '--hard', config.leaderBranch);
       const base = fixture.getBranchSha(config.leaderBranch);
@@ -96,7 +100,7 @@ describe('dropped leader commits', () => {
       commit(config.repoRoot, 'x.ts', `${restoredText()}import { leaderTool } from './leader-tool.js';\n${BLOCK.join('\n')}\n  return undefined;\n`);
       git(cwd, 'merge', '--ff-only', config.leaderBranch);
       commit(config.repoRoot, 'x.ts', restoredText());
-      commit(cwd, file, own(copied ?? '  return 0;'));
+      commit(cwd, file, own(copied ?? '  return 0;', git(cwd, 'show', 'HEAD:x.ts') + '\n'));
       git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
       if (merged) writeFileSync(join(cwd, file), own(merged));
       git(cwd, 'add', '-A', '.');

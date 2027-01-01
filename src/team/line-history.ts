@@ -117,7 +117,7 @@ const hasCall = (line: string): boolean => {
 /** A line with its words left out: lines such as `<Fast />` and `<Slow />` have the same form. */
 const formOf = (line: string): string => line.replace(/[\p{L}\p{N}_$]+/gu, 'x');
 
-/** A shorter line, such as `return;`, can be anywhere, so an equal one in another place says nothing. */
+/** A shorter line can be anywhere, such as `return;`, so an equal one in another place says nothing unless the line names something or is an entry. */
 const TELLING_LENGTH = 8;
 
 /** New lines by what they can share with an earlier one, so that not every pair of lines has to be compared. */
@@ -238,7 +238,7 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         else if (isEntry(text)) found = entries.get(settingOf(before)) ?? [];
         else found = similarLines(fresh, before, text);
         places = Array.from(found, (i) => hunk.to + i);
-        if (places.length === 0 && before.length >= TELLING_LENGTH) {
+        if (places.length === 0 && (before.length >= TELLING_LENGTH || isEntry(before) || topicsOf(before).size > 0)) {
           added ??= indexLines(hunks.flatMap((other) => indexOf(other).to.map((next, i): [number, string] => [other.to + i, next])));
           places = added.equal.get(before) ?? [];
           if (places.length === 0 && !isEntry(text) && !name) {

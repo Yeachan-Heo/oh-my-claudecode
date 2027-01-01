@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { editedLinesOf, editsSpaces, editsWordless, samePlace, wordsOf } from './line-edits.js';
 import { blobHunksOf, followedLinesIn, hasEditedLineOf, KEYWORDS, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
@@ -425,24 +426,29 @@ function inheritedLines(repoRoot: string, commit: string, tip: string): Map<stri
 /**
  * Whether merging `tip` into the leader would add a line that this commit added, in the same place. One line is enough:
  * the worker can have kept a part of the commit where a later commit removed all of it. Lines without a letter or digit,
- * such as `}`, count beside others only if the worker has them from the commit and they are not there by chance, and blank ones
- * if the worker has them from the commit. The
- * same text in new code of the worker says nothing.
- * movesLinesOf() finds lines in other places, where one line can match by chance.
+ * such as `}`, count beside others only if the worker has them from the commit and they are not there by chance. Blame
+ * says whether a line that the leader also has elsewhere is the worker's or the commit's. The same text in new code of the
+ * worker says nothing. movesLinesOf() finds lines in other places, where one line can match by chance.
  */
 export function keepsLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
   const [added, notInLeader, own] = [[base, tip], [leaderSha, tip], [`${commit}^`, commit]]
     .map(([from, to]) => addedByFile(repoRoot, from!, to!, 0, [], true)) as [LinesByFile, LinesByFile, LinesByFile];
   const word = (line: string): boolean => /[\p{L}\p{N}]/u.test(line);
   let inherited: Map<string, Set<string>> | undefined;
-  // Where the commit also added lines that the leader has nowhere, the worker's new code can match a common one by chance.
-  // A blank line has no text that could match: blame alone tells whether the worker has it from the commit.
+  // Blame alone tells whether the worker has the retained line from the commit, even when the leader also has the same line elsewhere.
   const isFromCommit = (file: string, line: string): boolean => (
     (inherited ??= inheritedLines(repoRoot, commit, tip)).get(file)?.has(line) === true
   );
-  const isInherited = (file: string, line: string, others: string[]): boolean => (
-    (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other))) && isFromCommit(file, line)
-  );
+  // Beside it the worker only edited lines that the leader has, and added none: the line is not part of new code.
+  const isBesideEdits = (file: string, line: string, dropped: string[]): boolean => {
+    const path = pathOfHeader(repoRoot, leaderSha, tip, file);
+    return path !== undefined && hunksOf(repoRoot, leaderSha, tip, path).some(({ start, end, text }) => {
+      const lines = text.split('\n').filter((other) => other.startsWith('+')).map((other) => other.slice(1).trim());
+      return lines.includes(line) && lines.filter((other) => !dropped.includes(other)).length <= end - start;
+    });
+  };
+  const isInherited = (file: string, line: string, others: string[]): boolean => isFromCommit(file, line)
+    && (line === '' || others.every((other) => other === '' || hasLine(repoRoot, leaderSha, other)) || isBesideEdits(file, line, others));
   return keptLines(repoRoot, `${commit}^`, commit, tip, true).some(([file, line]) => {
     const lines = own.get(file)?.flat() ?? [];
     if (line !== '' && !word(line) && lines.some(word) && !isFromCommit(file, line)) return false;
@@ -463,109 +469,6 @@ function entryHunksOf(repoRoot: string, from: Side, to: Side): Place[] {
   if (from.mode !== GITLINK_MODE && to.mode !== GITLINK_MODE) return blobHunksOf(repoRoot, from.sha, to.sha);
   if (from.mode !== GITLINK_MODE || to.mode !== GITLINK_MODE || from.sha === to.sha) return [];
   return [{ start: 1, end: 2, to: 1, added: 1, text: `\n-Subproject commit ${from.sha}\n+Subproject commit ${to.sha}\n` }];
-}
-
-/**
- * Whether the worker changed what the dropped commits had changed. Lines right next to each other are not the same place,
- * unless the commits had more lines there: what the worker has there can be an edit of a line which they had added.
- */
-function samePlace(mine: Place, theirs: Place): boolean {
-  if (mine.start < theirs.end && theirs.start < mine.end) return true;
-  const touches = mine.start <= theirs.end && theirs.start <= mine.end;
-  const grows = (place: Place): boolean => place.added > place.end - place.start;
-  return touches && (theirs.start === theirs.end || (grows(mine) && grows(theirs)));
-}
-
-const wordsOf = (text: string): Set<string> => new Set(text.match(/[\p{L}\p{N}_$]+/gu));
-
-/** What stands before a name that is a number or quoted text, such as a JSON property, instead of before a value. */
-const NAME_START = /(?:^(?:-\s*)*|[{,]\s*|\bcase\s+)$/;
-
-/**
- * The line without its numbers, quoted texts, and switches such as `true` or `off` that are the whole value of a setting: what is
- * left of `const limit = 100;` when only the value may differ. Signs, a leading
- * point and an exponent belong to the number, as in `-250`, `.5` and `1e-5`. A quoted property name stays, because `"timeout": 3` and
- * `"retries": 3` are different settings. A backslash escapes the next character, unless the text would then have no end, as in `'C:\'`. `return true;` stays too, because such lines are common in unrelated work.
- */
-const withoutValues = (line: string): string => line.replace(
-  /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|"[^"]*"|'[^']*'|`[^`]*`|(?<![\p{L}\p{N}_$])[-+]?\.?\d[\p{L}\p{N}_.]*(?:(?<=[\d.]e)[-+]\d+)?|(?<=[:=]\s*)(?:true|false|yes|no|on|off|null)(?=\s*(?:[,;)}\]#]|\/[/*]|$)))(\s*:)?/giu,
-  (text: string, _value: string, colon: string | undefined, at: number) => (
-    colon === undefined ? '#' : NAME_START.test(line.slice(0, at)) ? text : `#${colon}`
-  ),
-);
-
-/** The names in a line, in order, without its comments, numbers and quoted texts: `limit` for `const limit = 100; // max`. */
-const namesOf = (line: string): string[] => Array.from(new Set(line
-  .replace(/"[^"]*"|'[^']*'|`[^`]*`/g, ' ').replace(/\/\*.*?\*\/|\/\/.*$|\s#\s.*$/g, ' ')
-  .match(/[\p{L}\p{N}_$]+/gu))).filter((word) => !/^\d/.test(word) && !KEYWORDS.has(word));
-
-/**
- * The lines that `theirs` adds and `mine` has in an edited form. Lines that share a word and differ only in a value are one,
- * such as `timeout: 100` and `timeout: 250`. So is one that still names the same things, the first one first,
- * such as `const limit = 250; // max`. Otherwise more than half of the words must be the same, and one of them must not be
- * in the leader's file, which can have common words such as `const` too. Equal lines are not edited.
- */
-function editedLinesOf(mine: Place, theirs: Place, known: Set<string>): string[] {
-  const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
-  const lines = added(mine);
-  const own = new Set(lines);
-  const dropped = added(theirs).filter((line) => !own.has(line));
-  if (dropped.length === 0) return [];
-  // Looked up by word, because comparing each pair takes too long for a large rewrite.
-  const byWord = new Map<string, string[]>();
-  const names = new Map<string, string[]>();
-  const values = new Map<string, string>();
-  for (const line of own) {
-    for (const word of wordsOf(line)) {
-      const others = byWord.get(word);
-      if (others) others.push(line);
-      else byWord.set(word, [line]);
-    }
-    names.set(line, namesOf(line));
-    values.set(line, withoutValues(line));
-  }
-  const byFirstName = new Map<string, string[]>();
-  for (const [line, [first]] of names) {
-    if (first === undefined) continue;
-    const others = byFirstName.get(first);
-    if (others) others.push(line);
-    else byFirstName.set(first, [line]);
-  }
-  return dropped.filter((line) => {
-    // A line still names the same things if it has all the names, the first one first: a new line only uses it, as `size = limit`.
-    const ownNames = namesOf(line);
-    if (ownNames.length > 0 && (byFirstName.get(ownNames[0]!) ?? []).some((other) => ownNames.every((name) => names.get(other)!.includes(name)))) return true;
-    const words = wordsOf(line);
-    const value = withoutValues(line);
-    const shared = new Map<string, { count: number; isNew: boolean }>();
-    for (const word of words) {
-      for (const other of byWord.get(word) ?? []) {
-        const { count, isNew } = shared.get(other) ?? { count: 0, isNew: false };
-        shared.set(other, { count: count + 1, isNew: isNew || !known.has(word) });
-      }
-    }
-    return Array.from(shared).some(([other, { count, isNew }]) => values.get(other) === value || (isNew && count * 2 > words.size));
-  });
-}
-
-/** Whether both add binary content, or both only signs such as `=====`, but not the same: it has no words to compare. */
-function editsWordless(mine: Place, theirs: Place): boolean {
-  const added = ({ text }: Place): string => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim()).join('\n').trim();
-  const [own, dropped] = [added(mine), added(theirs)];
-  if (own === dropped) return false;
-  return [own, dropped].every((text) => text.includes('\0')) || [own, dropped].every((text) => text !== '' && wordsOf(text).size === 0);
-}
-
-/**
- * Whether `theirs` adds a line of only spaces, and `mine` has one with other spaces: they are content in a YAML block, for example. A
- * line without any space does not count on either side, because the worker's own blank lines look the same.
- */
-function editsSpaces(mine: Place, theirs: Place): boolean {
-  const added = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!);
-  const [own, dropped] = [added(mine), added(theirs)];
-  const spaces = (line: string): boolean => /^\s+$/.test(line);
-  return dropped.some(spaces)
-    && own.some((line) => spaces(line) && !dropped.includes(line));
 }
 
 /**
@@ -790,8 +693,8 @@ function pathOfHeader(repoRoot: string, from: string, to: string, header: string
 }
 
 /**
- * Whether the change `base..tip` adds a line that the worker copied to another file while it had this commit, also a single one, and also if
- * it edited the copy later. The history shows it: a commit of the worker adds the line to that file while the file of this commit has it. The
+ * Whether the change `base..tip` adds a line that the worker copied to another place while it had this commit, also a single one, and also if
+ * it edited the copy later. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
  * same line written after the worker took the removal is its own. A line that the leader still has is not withdrawn. One that the repository
  * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
  */
@@ -799,7 +702,7 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
   const canTell = (line: string): boolean => isTelling(line) && !IMPORT_LINE.test(line)
     && (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word));
   const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).flatMap((path) => (
-    Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]), ([header, hunks]) => ({ path, header, lines: hunks.flat().filter(canTell) }))
+    Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).values(), (hunks) => ({ path, lines: hunks.flat().filter(canTell) }))
   )).filter(({ lines }) => lines.length > 0);
   if (files.length === 0) return false;
   const added = new Set(addedLines(repoRoot, base, tip).flat(2));
@@ -844,7 +747,7 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
       return Array.from(first ?? []).some(([target, hunks]) => {
         const lines = new Set(hunks.flat());
         const inOthers = others.map((other) => new Set(other.get(target)?.flat()));
-        const copied = new Set(files.filter(({ header }) => header !== target).flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
+        const copied = new Set(files.flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
           lines.has(line) && inOthers.every((other) => other.has(line)) && parents.some((parent) => has(parent, path, line))
         ))));
         return copied.size > 0
