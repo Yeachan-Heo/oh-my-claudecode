@@ -72,10 +72,30 @@ When a worker worktree is removed, its links are removed first, so the leader pa
 
 `omc team shutdown --force` skips the task-status gate and graceful waits. It does not bypass instance ownership checks or worker/provider cleanup verification. If cleanup cannot be verified, shutdown returns a non-cleaned result and preserves the worktrees and team state. CLI errors include the outcome and reason/detail; preserved outcomes include affected worker names. Some failures also emit details on stderr. Resolve the worker/provider state and retry shutdown, or have an operator or janitor inspect and clean up the retained paths.
 
+## Several repositories
+
+`omc team --repos backend,frontend "<task>"` gives each worker one copy of each named repository. It works in a folder with an `.omc-workspace` marker that is not a git repository itself (see [Multi-repo workspaces](REFERENCE.md#multi-repo-workspaces-with-omc-workspace)). The names are folder names under that marker folder. Each copy is a folder named after its repository, inside the worker's folder (`working_dir` in `omc team status --json`). The flag is off by default.
+
+- `--repos` turns worktree mode on as `named` when it is disabled.
+- Without the flag, the marker's `repos` list gives the names, but only when worker copies are on and the folder is outside git. Otherwise the list is ignored.
+- Every name is checked before any team state is written. `omc team --dry-run --repos ...` prints the same refusals.
+- `--repos` with no value prints `Usage: omc team --repos <dir,dir> [N:agent-type[:role]] "<task description>"`.
+
+A refused start writes nothing and exits non-zero. Each refusal starts with its code:
+
+| Code | When | Message |
+| --- | --- | --- |
+| `workspace_marker_required` | `--repos` is given and no `.omc-workspace` marker is found from the folder upwards (the search stops at the home folder) | `--repos needs a parent folder with an .omc-workspace file` |
+| `workspace_repos_required` | Worker copies are on, the folder is outside git and holds a marker, but neither the flag nor the marker names repositories | `use --repos backend,frontend or add "repos" to .omc-workspace` |
+| `workspace_repos_unsupported` | `--repos` is combined with auto-merge (`--auto-merge` or `OMC_TEAMS_AUTO_MERGE=1`), `OMC_TEAM_PR_FLOW=1`, `OMC_TEAM_RESUME_BRANCH`, `OMC_TEAM_STACK_BASE=1`, or a container backend | `--repos cannot be combined with <name>`, where `<name>` is the first of them found |
+
+A name that is not a git repository with a commit, that lies outside the marker folder, or that is listed twice is refused by the workspace repository checks (`workspace_repo_not_git`, `workspace_repo_outside`, `workspace_repo_duplicate`).
+
 ## Folder trust
 
 - Claude Code asks whether to trust a folder when a worker starts in one it has not trusted. A worktree uses the trust of the repository's main checkout, so the question appears only when that checkout is untrusted; `git worktree list` shows the main checkout first. A separate nested repository, such as a submodule, needs its own trust. The start then fails with `claude_directory_consent_required`, and `omc team` prints how to trust the main checkout.
 - Codex asks the same kind of question about the folder a worker starts in. The start then fails with `codex_workspace_untrusted`, and `omc team` prints how to trust the folder. Whether trust of the main checkout also covers a worktree for Codex is not verified; the printed hint names both folders.
+- Both trust hints also name the worker folder that the failing worker started in (`The worker folder is <path>.`), in the stderr text and in the `hints` array of `--json` output.
 - OMC never answers the Claude question (`claude_directory_consent_required`) or the newer Codex question (`codex_workspace_untrusted`), because trusting a folder enables its settings and hooks.
 - One exception: the older Codex folder dialog (`Do you trust the contents of this directory?` with `› 1. Yes, continue`) is answered by OMC with `Yes, continue`, both when a worker starts and when a message is sent to a pane that shows it.
 

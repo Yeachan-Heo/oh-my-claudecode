@@ -76,6 +76,7 @@ vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
 
 describe('teamCommand role-only shorthand', () => {
   const originalCwd = process.cwd();
+  const workerFolder = '/fake/workspace/worker-1';
   let logSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
 
@@ -373,7 +374,7 @@ describe('teamCommand role-only shorthand', () => {
       teamName: 'fix-the-bug',
       sessionName: 'team-session',
       instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      config: { worker_count: 1 },
+      config: { worker_count: 1, workers: [{ name: 'worker-1', working_dir: workerFolder }] },
       startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:claude_directory_consent_required' }],
     });
     const { teamCommand } = await import('../team.js');
@@ -383,6 +384,7 @@ describe('teamCommand role-only shorthand', () => {
     const stderr = errorSpy.mock.calls.flat().join('\n');
     expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_notify_failed:claude_directory_consent_required');
     expect(stderr).toContain('git worktree list');
+    expect(stderr).toContain(`The worker folder is ${workerFolder}.`);
     expect(stderr).toContain("Run `claude` once in the repository's main folder");
     expect(stderr).toContain('choose "Yes, I trust this folder"');
     expect(stderr).toContain('then run omc team again');
@@ -394,7 +396,7 @@ describe('teamCommand role-only shorthand', () => {
       teamName: 'fix-the-bug',
       sessionName: 'team-session',
       instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      config: { worker_count: 1 },
+      config: { worker_count: 1, workers: [{ name: 'worker-1', working_dir: workerFolder }] },
       startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:codex_workspace_untrusted' }],
     });
     const { teamCommand } = await import('../team.js');
@@ -403,6 +405,7 @@ describe('teamCommand role-only shorthand', () => {
 
     const stderr = errorSpy.mock.calls.flat().join('\n');
     expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_notify_failed:codex_workspace_untrusted');
+    expect(stderr).toContain(`The worker folder is ${workerFolder}.`);
     expect(stderr).toContain('Run `codex` once in the project folder');
     expect(stderr).toContain('git worktree list');
     expect(stderr).toContain('then run omc team again');
@@ -415,7 +418,7 @@ describe('teamCommand role-only shorthand', () => {
       teamName: 'fix-the-bug',
       sessionName: 'team-session',
       instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      config: { worker_count: 1 },
+      config: { worker_count: 1, workers: [{ name: 'worker-1', working_dir: workerFolder }] },
       startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:codex_workspace_untrusted' }],
     });
     const { teamCommand } = await import('../team.js');
@@ -423,7 +426,9 @@ describe('teamCommand role-only shorthand', () => {
     await teamCommand(['1:codex:executor', 'reply with exactly: PONG', '--json']);
 
     const withHint = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
-    expect(withHint.hints).toEqual([expect.stringContaining('Run `codex` once in the project folder')]);
+    expect(withHint.hints).toEqual([
+      expect.stringContaining(`The worker folder is ${workerFolder}. Run \`codex\` once in the project folder`),
+    ]);
     expect(process.exitCode).toBe(1);
 
     logSpy.mockClear();

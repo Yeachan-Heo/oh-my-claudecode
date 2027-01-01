@@ -75,7 +75,7 @@ function printProviderErrorHints(codes: Array<string | undefined>): void {
 }
 
 const TEAM_HELP = `
-Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] [--dry-run] "<task description>"
+Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decompose] [--dry-run] [--repos <dir,dir>] "<task description>"
        omc team [N:agent-type[:role]] --task "<task description>"
        omc team status <team-name>
        omc team read <team-name> <worker> [--cursor <value>] [--limit <1-200>] [--json]
@@ -146,6 +146,9 @@ Release one worker (the other workers keep running):
 
 Startup preview:
   --dry-run            Print the startup preview as JSON (trust, roles, task assignments, future gates); starts nothing.
+
+Repositories (opt-in):
+  --repos <dir,dir>  In an .omc-workspace folder, give each worker a copy of each repository.
 
 Runtime safety:
   Instance-bound team startup and shutdown require runtime v2. Setting
@@ -391,6 +394,8 @@ export interface ParsedTeamArgs {
   noDecompose: boolean;
   /** Print the startup preview without starting workers or writing team state. */
   dryRun: boolean;
+  /** Folder names of the repositories each worker gets a copy of. Set only when --repos is given. */
+  repos?: string[];
 }
 
 interface NormalizedWorkerSpecSegment {
@@ -516,6 +521,8 @@ function normalizeWorkerSpecSegment(
   return { count, agentType: defaultAgentType, role: token };
 }
 
+const TEAM_REPOS_USAGE = 'Usage: omc team --repos <dir,dir> [N:agent-type[:role]] "<task description>"';
+
 /** @internal Exported for testing */
 export function parseTeamArgs(
   tokens: string[],
@@ -532,6 +539,7 @@ export function parseTeamArgs(
   let noDecompose = false;
   let dryRun = false;
   let taskFromFlag: string | undefined;
+  let repos: string[] | undefined;
   const normalizedDefaultAgentType = isKnownProvider(defaultAgentType)
     ? defaultAgentType
     : DEFAULT_TEAM_CLI_AGENT_TYPE;
@@ -555,6 +563,12 @@ export function parseTeamArgs(
         throw new Error('Usage: omc team [N:agent-type[:role]] --task "<task description>"');
       }
       taskFromFlag = args[++index];
+    } else if (arg === '--repos') {
+      const value = args[index + 1];
+      if (repos !== undefined || value === undefined || value.startsWith('--')) throw new Error(TEAM_REPOS_USAGE);
+      repos = value.split(',').map((name) => name.trim()).filter((name) => name !== '');
+      if (repos.length === 0) throw new Error(TEAM_REPOS_USAGE);
+      index++;
     } else {
       filteredArgs.push(arg);
     }
@@ -656,7 +670,10 @@ export function parseTeamArgs(
   }
 
   const teamName = slugifyTask(task);
-  return { workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow, autoMerge, explicitWorkerSpec, noDecompose, dryRun };
+  return {
+    workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow, autoMerge, explicitWorkerSpec, noDecompose, dryRun,
+    ...(repos !== undefined ? { repos } : {}),
+  };
 }
 
 export interface TeamLaunchTask {
@@ -963,6 +980,7 @@ async function startupPlanOf(parsed: ParsedTeamArgs, tasks: TeamLaunchTask[], wo
     cwd,
     workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
     ...(parsed.autoMerge ? { autoMerge: true } : {}),
+    ...(parsed.repos !== undefined ? { repos: parsed.repos } : {}),
   };
   const plan = resolveTeamStartupPlan(config, {
     pluginConfig: loadConfig(),
@@ -984,8 +1002,21 @@ function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string
   return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
 }
 
+// The folders the failing workers start in, named in a trust hint so the user knows which folder to trust.
+function workerFolderSentence(
+  failures: Array<{ worker: string }>,
+  workers: ReadonlyArray<{ name: string; working_dir?: string }>,
+): string {
+  const folders = [...new Set(failures.map((failure) => workers.find((worker) => worker.name === failure.worker)?.working_dir))]
+    .filter((folder): folder is string => folder !== undefined);
+  return folders.length > 0 ? `The worker folder is ${folders.join(', ')}. ` : '';
+}
+
 // Each hint answers a trust or first-run question that omc team does not answer for the user.
-function startupFailureHints(failures: Array<{ reason: string }>): string[] {
+function startupFailureHints(
+  failures: Array<{ worker: string; reason: string }>,
+  workers: ReadonlyArray<{ name: string; working_dir?: string }>,
+): string[] {
   const hints: string[] = [];
   if (failures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
     hints.push(
@@ -995,16 +1026,20 @@ function startupFailureHints(failures: Array<{ reason: string }>): string[] {
       + 'exit Claude Code, then run omc team again.',
     );
   }
-  if (failures.some(failure => /claude_directory_consent_required$/.test(failure.reason))) {
+  const claudeTrustFailures = failures.filter(failure => /claude_directory_consent_required$/.test(failure.reason));
+  if (claudeTrustFailures.length > 0) {
     hints.push(
       'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+      + workerFolderSentence(claudeTrustFailures, workers)
       + 'Run `claude` once in the repository\'s main folder (a worktree uses the trust of the main checkout; `git worktree list` shows it first), '
       + 'choose "Yes, I trust this folder", exit Claude Code, then run omc team again.',
     );
   }
-  if (failures.some(failure => /codex_workspace_untrusted$/.test(failure.reason))) {
+  const codexTrustFailures = failures.filter(failure => /codex_workspace_untrusted$/.test(failure.reason));
+  if (codexTrustFailures.length > 0) {
     hints.push(
       'Codex asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
+      + workerFolderSentence(codexTrustFailures, workers)
       + 'Run `codex` once in the project folder (with worktrees on, also in the worker worktree listed by `git worktree list`), '
       + 'choose to trust it, exit Codex, then run omc team again.',
     );
@@ -1146,6 +1181,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
       ...rolePromptOptions,
       ...(parsed.autoMerge ? { autoMerge: true } : {}),
+      ...(parsed.repos !== undefined ? { repos: parsed.repos } : {}),
     });
   } catch (error) {
     // Only this start's reservation: a parallel start of the same team name may be running.
@@ -1187,7 +1223,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
 
   const uniqueTypes = [...new Set(parsed.agentTypes)].join(',');
   const startupFailures = runtime.startupFailures ?? [];
-  const hints = startupFailureHints(startupFailures);
+  const hints = startupFailureHints(startupFailures, runtime.config.workers);
   const ok = startupFailures.length === 0 && autoMergeError === undefined;
   if (!ok) process.exitCode = 1;
   const snapshot = await monitorTeamV2(runtime.teamName, cwd, runtime.instanceId);

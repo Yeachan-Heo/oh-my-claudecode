@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -569,5 +570,72 @@ describe("external worker push guard", () => {
     expect(pushed.stderr).toContain("origin has several push URLs; the worker push guard allows exactly one.");
     expect(remoteRefs(other)).toBe("");
     expect(remoteRefs(f.origin)).toBe("");
+  });
+
+  describe("refuseEverywhere", () => {
+    // The folder is a repository (the team repository) and holds a nested repository, backend, with its own origin.
+    function nestedFixture() {
+      const root = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-push-guard-")));
+      roots.push(root);
+      const origin = join(root, "backend-origin.git");
+      const workspace = join(root, "ws");
+      const backend = join(workspace, "backend");
+      git(root, ["init", "-q", "--bare", origin]);
+      git(root, ["init", "-q", workspace]);
+      git(workspace, ["commit", "-q", "--allow-empty", "-m", "init"]);
+      git(root, ["init", "-q", backend]);
+      git(backend, ["commit", "-q", "--allow-empty", "-m", "init"]);
+      git(backend, ["remote", "add", "origin", origin]);
+      return { root, origin, workspace, backend, guardDir: join(root, "guard") };
+    }
+
+    it("refuses a push from the nested repository when the option is set", () => {
+      const f = nestedFixture();
+      const env = {
+        ...BASE_ENV,
+        ...installExternalPushGuard({
+          worktree: f.workspace,
+          guardDir: f.guardDir,
+          inherited: {},
+          refuseEverywhere: true,
+        }),
+      };
+      const pushed = git(f.backend, ["push", "origin", "HEAD:refs/heads/feature"], env);
+      expect(pushed.status).not.toBe(0);
+      expect(pushed.stderr).toContain("may not push");
+      expect(remoteRefs(f.origin)).toBe("");
+    });
+
+    it("lets the same push through without the option, since the guard names only the folder's own repository", () => {
+      const f = nestedFixture();
+      const env = {
+        ...BASE_ENV,
+        ...installExternalPushGuard({ worktree: f.workspace, guardDir: f.guardDir, inherited: {} }),
+      };
+      const pushed = git(f.backend, ["push", "origin", "HEAD:refs/heads/feature"], env);
+      expect(pushed.status, pushed.stderr).toBe(0);
+      expect(remoteRefs(f.origin)).toBe("refs/heads/feature\n");
+    });
+
+    it("passes the option from the worker environment to the guard", () => {
+      const f = nestedFixture();
+      const env = {
+        ...BASE_ENV,
+        ...externalWorkerPushGuardEnv({
+          agentType: "codex",
+          cwd: f.workspace,
+          teamName: "team-push",
+          workerName: "w1",
+          worktree: f.workspace,
+          prFlow: false,
+          inherited: {},
+          refuseEverywhere: true,
+        }),
+      };
+      const pushed = git(f.backend, ["push", "origin", "HEAD:refs/heads/feature"], env);
+      expect(pushed.status).not.toBe(0);
+      expect(pushed.stderr).toContain("may not push");
+      expect(remoteRefs(f.origin)).toBe("");
+    });
   });
 });

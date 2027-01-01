@@ -12,7 +12,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { removeTaskFolder } from '../../task-folder/index.js';
@@ -711,6 +711,122 @@ describe('worktree report task folders', () => {
       expect(entryAt(result, copy).verdict).toBe('keep');
       expect(entryAt(result, copy).reason).toBe('current');
       expect(entryAt(result, copy).detail).toBe('the current directory is inside this task folder');
+    }
+  });
+});
+
+describe('worktree report team worker folders', () => {
+  // A workspace marker counts only outside the temp directory (isSensitiveStateLocation), so this workspace lives in the
+  // home directory of the run, as the multi-repository team tests do.
+  beforeEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = realpathSync.native(mkdtempSync(join(homedir(), 'worktree-report-workers-')));
+    write(join(root, '.omc-workspace'), '{}\n');
+  });
+
+  const workerFolder = (): string => join(root, '.omc', 'team', 't1', 'worktrees', 'worker-1');
+
+  function writeTeamRecord(content: string): void {
+    write(join(root, '.omc', 'state', 'team', 't1', 'worktrees.json'), content);
+  }
+
+  /** A copy of `repo` in the worker folder, on the main commit and made to look unused. */
+  function workerCopy(repo: string): string {
+    const copy = join(workerFolder(), basename(repo));
+    mkdirSync(workerFolder(), { recursive: true });
+    git(repo, 'worktree', 'add', '-q', '--detach', copy, 'main');
+    ageCopy(copy);
+    return copy;
+  }
+
+  it('keeps both copies as in_use when a process works in the worker folder, not in either copy', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const copies = [workerCopy(frontend), workerCopy(backend)];
+    processState.cwds = [workerFolder()];
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root, idleDays: 0 });
+    for (const copy of copies) {
+      const entry = entryAt(result, copy);
+      expect(entry.verdict).toBe('keep');
+      expect(entry.reason).toBe('in_use');
+      expect(entry.detail).toBe('a running process works in this worker folder');
+      expect(entry.groupFolder).toBe(workerFolder());
+    }
+  });
+
+  it('keeps both copies as team_active when the team record is an empty list and no process works in them', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const copies = [workerCopy(frontend), workerCopy(backend)];
+    writeTeamRecord('[]\n');
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    for (const copy of copies) {
+      expect(entryAt(result, copy).verdict).toBe('keep');
+      expect(entryAt(result, copy).reason).toBe('team_active');
+    }
+  });
+
+  it('keeps the other copies of the worker folder when one of them has a change, even from another repository', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const copies = [workerCopy(frontend), workerCopy(backend)];
+    write(join(copies[0], 'draft.txt'), 'draft\n');
+
+    const result = runWorktreeReport({ repos: [backend], cwd: root });
+    expect(result.report.entries.map((entry) => entry.path)).toEqual([copies[1]]);
+    const entry = entryAt(result, copies[1]);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('grouped');
+    expect(entry.detail).toBe('another copy in this folder must stay: frontend');
+    expect(entry.commands).toEqual([]);
+    expect(entry.groupFolder).toBe(workerFolder());
+  });
+
+  it('keeps a copy with no directory when another copy of its worker folder must stay', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const copies = [workerCopy(frontend), workerCopy(backend)];
+    rmSync(copies[1], { recursive: true, force: true });
+    write(join(copies[0], 'draft.txt'), 'draft\n');
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    const entry = entryAt(result, copies[1]);
+    expect(entry.verdict).toBe('keep');
+    expect(entry.reason).toBe('grouped');
+    expect(entry.detail).toBe('another copy in this folder must stay: frontend');
+    expect(entry.groupFolder).toBe(workerFolder());
+  });
+
+  it('gives each clean, merged copy its own git command, and no task folder command', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const copies = [workerCopy(frontend), workerCopy(backend)];
+    write(join(workerFolder(), 'notes.md'), 'notes\n');
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    expect(entryAt(result, copies[0]).verdict).toBe('removable');
+    expect(entryAt(result, copies[0]).commands).toEqual([
+      `git -C ${quoted(frontend)} worktree remove ${quoted(copies[0])}`,
+    ]);
+    expect(entryAt(result, copies[1]).verdict).toBe('removable');
+    expect(entryAt(result, copies[1]).commands).toEqual([
+      `git -C ${quoted(backend)} worktree remove ${quoted(copies[1])}`,
+    ]);
+    expect(formatWorktreeReport(result)).not.toContain('omc worktree remove');
+  });
+
+  it('keeps both copies as unreadable when the team record does not parse', () => {
+    const frontend = makeRepo('frontend');
+    const backend = makeRepo('backend');
+    const copies = [workerCopy(frontend), workerCopy(backend)];
+    writeTeamRecord('{"members": ');
+
+    const result = runWorktreeReport({ repos: [frontend, backend], cwd: root });
+    for (const copy of copies) {
+      expect(entryAt(result, copy).verdict).toBe('keep');
+      expect(entryAt(result, copy).reason).toBe('unreadable');
     }
   });
 });

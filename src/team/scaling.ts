@@ -120,6 +120,7 @@ import {
   shouldInjectContract,
 } from "./cli-worker-contract.js";
 import {
+  ensureWorkerWorkspaceCopies,
   ensureWorkerWorktree,
   installWorktreeRootAgents,
   prepareWorkerWorktreeForRemoval,
@@ -912,6 +913,11 @@ export async function scaleUpOwned(
       const teamStateRoot =
         config.team_state_root ?? resolveTeamStateRoot(leaderCwd, sanitized);
       const worktreeMode: TeamWorktreeMode = config.worktree_mode ?? "disabled";
+      // A multi-repository team gives each worker a copy of every repository of the workspace.
+      const workspaceRepos = config.workspace_repos?.map((repo) => ({
+        name: repo.name,
+        repoRoot: repo.repo_root,
+      }));
       // Packages are linked only on request (team.ops.linkNodeModules) and on the host backend, where the leader checkout is visible.
       // The config is read only when both hold, so a disabled or container scale-up never depends on it.
       let linkPackages = false;
@@ -946,17 +952,18 @@ export async function scaleUpOwned(
       const pendingPanes = new Map<string, string>();
       const paneOwnerships = new Map<string, WorkerPaneOwnership>();
 
+      // The worktree and its metadata were made under leader_cwd (workCwd), so they are removed there too.
       const cleanupScaledWorkerWorktree = (
         workerName: string,
         created: boolean,
       ): void => {
         if (created) {
-          removeWorkerWorktree(sanitized, workerName, leaderCwd);
+          removeWorkerWorktree(sanitized, workerName, workCwd);
         } else {
           const restored = restoreWorktreeRootAgents(
             sanitized,
             workerName,
-            leaderCwd,
+            workCwd,
           );
           if (restored.reason === "agents_dirty") {
             throw new Error(
@@ -1555,8 +1562,9 @@ export async function scaleUpOwned(
           await mkdir(workerDirPath, { recursive: true });
           let worktree: ReturnType<typeof ensureWorkerWorktree> = null;
           if (worktreeMode !== "disabled") {
+            // The folder is made under the team's leader_cwd, as ensureWorkerWorktree and ensureWorkerWorkspaceCopies make it.
             const worktreePath = join(
-              teamOmcRoot(leaderCwd),
+              teamOmcRoot(workCwd),
               "team",
               sanitized,
               "worktrees",
@@ -1570,11 +1578,16 @@ export async function scaleUpOwned(
               path: worktreePath,
             };
             pendingWorktrees.push(pending);
-            worktree = ensureWorkerWorktree(sanitized, workerName, workCwd, {
-              mode: worktreeMode,
-              requireCleanLeader: true,
-              ...(linkPackages ? { linkNodeModules: true } : {}),
-            });
+            worktree = workspaceRepos !== undefined
+              ? ensureWorkerWorkspaceCopies(sanitized, workerName, workCwd, workspaceRepos, {
+                mode: worktreeMode,
+                ...(linkPackages ? { linkNodeModules: true } : {}),
+              })
+              : ensureWorkerWorktree(sanitized, workerName, workCwd, {
+                mode: worktreeMode,
+                requireCleanLeader: true,
+                ...(linkPackages ? { linkNodeModules: true } : {}),
+              });
             if (worktree) {
               pending.created = worktree.created;
               pending.path = worktree.path;
@@ -1762,6 +1775,7 @@ export async function scaleUpOwned(
               worktree: workerCwd,
               prFlow: extraEnv.OMC_TEAM_PR_FLOW === "1",
               inherited: extraEnv,
+              refuseEverywhere: workspaceRepos !== undefined,
             });
           } catch (error) {
             return await rollbackScaleUp(
@@ -1793,6 +1807,9 @@ export async function scaleUpOwned(
                 ? { reviewerRole: true }
                 : {}),
               readOnlyRole: isReadOnlyTeamWorker(workerAgentType, permissionRole),
+              ...(config.workspace_repos !== undefined
+                ? { workspaceRepoNames: config.workspace_repos.map((repo) => repo.name) }
+                : {}),
               // packagesNotLinked is set only when linking was requested, so no extra gate is needed.
               ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
             };

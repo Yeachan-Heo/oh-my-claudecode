@@ -40,6 +40,11 @@ export interface WorkerBootstrapParams {
    * The overlay then tells the worker to install dependencies before it trusts test results.
    */
   packagesNotLinked?: boolean;
+  /**
+   * Names of the repositories of a multi-repository team. Each is a folder that holds one copy of that repository in the
+   * worker folder. The overlay lists them before the mandatory workflow; an absent or empty list adds nothing.
+   */
+  workspaceRepoNames?: string[];
 }
 
 const DEFAULT_INSTRUCTION_STATE_ROOT = '.omc/state';
@@ -363,8 +368,11 @@ function agentTypeGuidance(agentType: CliAgentType, reviewerRole = false): strin
  * Does NOT mutate the project AGENTS.md.
  */
 export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
-  const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch, packagesNotLinked } = params;
+  const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch, packagesNotLinked, workspaceRepoNames } = params;
   const instructionStateRoot = params.instructionStateRoot ?? DEFAULT_INSTRUCTION_STATE_ROOT;
+  const workspaceRepoNote = workspaceRepoNames !== undefined && workspaceRepoNames.length > 0
+    ? `## Repositories\nThis folder holds one copy of each repository of the team: ${workspaceRepoNames.map((name) => `${sanitizePromptContent(name)}/`).join(', ')}. Make changes in the copy of the repository the task names, and run git commands inside that copy, not in the folder itself.\n\n`
+    : '';
 
   // Sanitize all task content before embedding
   const sanitizedTasks = tasks.map(t => ({
@@ -527,7 +535,7 @@ You are a **team worker**, not the team leader. Operate strictly within worker p
 ## FIRST ACTION REQUIRED
 ${firstAction}
 
-${packagesNotLinked === true ? `${PACKAGES_NOT_LINKED_NOTE}\n\n` : ''}## MANDATORY WORKFLOW — Follow These Steps In Order
+${packagesNotLinked === true ? `${PACKAGES_NOT_LINKED_NOTE}\n\n` : ''}${workspaceRepoNote}## MANDATORY WORKFLOW — Follow These Steps In Order
 ${mandatoryWorkflow}
 
 ## Recovery-safe Boundaries
