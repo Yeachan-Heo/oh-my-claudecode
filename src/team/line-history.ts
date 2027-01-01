@@ -77,7 +77,7 @@ export const KEYWORDS = new Set((
 type Lines = ReadonlyMap<number, string>;
 
 /** The words of a line that say what it is about, in lower case. */
-const topicsOf = (line: string): Set<string> => new Set((line.match(/[\p{L}\p{N}_$]{2,}/gu) ?? [])
+export const topicsOf = (line: string): Set<string> => new Set((line.match(/[\p{L}\p{N}_$]{2,}/gu) ?? [])
   .filter((word) => !/^\d/.test(word) && !KEYWORDS.has(word)).map((word) => word.toLowerCase()));
 
 /** The name that a line gives a value, in lower case: `limit` for `const limit: number = 100;`. */
@@ -133,6 +133,11 @@ const hasCall = (line: string): boolean => {
   return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!));
 };
 
+/** Whether a line has a name, also one of a single letter, or calls something. Signs, numbers and keywords alone are in many places by chance. */
+const hasName = (line: string): boolean => (
+  (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word)) || hasCall(line)
+);
+
 /** A line with its words left out: lines such as `<Fast />` and `<Slow />` have the same form. */
 const formOf = (line: string): string => line.replace(/[\p{L}\p{N}_$]+/gu, 'x');
 
@@ -170,10 +175,9 @@ function indexLines(lines: ReadonlyArray<readonly [number, string]>): NewLines {
   const index: NewLines = { equal: new Map(), topics: new Map(), defined: new Map(), markers: new Map(), forms: new Map(), calls: [] };
   for (const [place, line] of lines) {
     addTo(index.equal, line, place);
-    const topics = topicsOf(line);
-    // A line without words is similar to none.
-    if (topics.size === 0) continue;
-    for (const word of topics) addTo(index.topics, word, place);
+    // A line without a name is similar to none.
+    if (!hasName(line)) continue;
+    for (const word of topicsOf(line)) addTo(index.topics, word, place);
     index.defined.set(place, definedIn(line));
     addTo(index.markers, markerOf(line), place);
     if (!isNaming(line)) addTo(index.forms, formOf(line), place);
@@ -213,7 +217,7 @@ function sharedCounts(index: NewLines, line: string): Map<number, number> {
 /** The new lines that share a word with `before` or `text`, the same line in the first commit, or have the marker or form of `before`. */
 function similarLines(index: NewLines, before: string, text: string): Set<number> {
   const places = new Set<number>();
-  if ([before, text].every((line) => topicsOf(line).size === 0)) return places;
+  if (![before, text].some(hasName)) return places;
   const add = (found: Iterable<number> = []): void => { for (const place of found) places.add(place); };
   for (const line of new Set([before, text])) add(sharedCounts(index, line).keys());
   if (markerOf(before) !== '') add(index.markers.get(markerOf(before)));

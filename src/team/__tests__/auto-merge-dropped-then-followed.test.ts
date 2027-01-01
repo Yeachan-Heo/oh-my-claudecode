@@ -1,5 +1,6 @@
 // The leader drops lines and their removal. The worker had changed, moved or copied one of them before it took the removal.
 import { describe, expect, it } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { commit, config, fixture, git, leaderFiles, poll, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
@@ -219,5 +220,69 @@ describe('dropped leader lines that the worker changed in several steps', () => 
     expect(await run({
       before: plain, dropped: text('first();', 'enableFast();', 'last();'), kept: edited, edits: [{ 'x.ts': edited }],
     })).toBe(result);
+  });
+
+  it.each([
+    ['a list entry', '- fast', '- slow'],
+    ['a text in a list', '"fast",', '"slow",'],
+    ['a call', 'run();', 'go();'],
+    ['a setting', 'fast: 1', 'fast: 2'],
+    ['a heading', '# Fast', '# Slow'],
+  ])('holds a worker that copied %s of a few characters and edited the copy', async (_name, line, edited) => {
+    expect(await run({
+      before: plain, dropped: text('first();', line, 'other one', 'last();'), kept: plain,
+      edits: [{ 'own.txt': text('own one', line, 'own two') }, { 'own.txt': text('own one', edited, 'own two') }],
+    })).toBe('held');
+  });
+
+  it.each(['done', 'end', '</ul>', '<ul>', 'return 1'])('releases a worker that has `%s` in a file of its own', async (line) => {
+    expect(await run({
+      before: plain, dropped: text('first();', line, 'other one', 'last();'), kept: plain, edits: [{ 'own.txt': text('own one', line, 'own two') }],
+    })).toBe('merged');
+  });
+
+  it.each([
+    ['enableFast();', 'f();', 'held'],
+    ['enableFast();', 'g(1);', 'held'],
+    ['f();', 'enableSlow();', 'held'],
+    ['f();', 'g(1);', 'held'],
+    ['# Fast', '# B', 'held'],
+    ['enableFast();', 'return 1;', 'merged'],
+    ['enableFast();', '}', 'merged'],
+  ])('when the leader drops `%s` and the worker has `%s` in its place, the worker is %s', async (line, other, result) => {
+    const edited = text('first();', other, 'last();');
+    expect(await run({ before: plain, dropped: text('first();', line, 'last();'), kept: edited, edits: [{ 'x.ts': edited }] })).toBe(result);
+  });
+
+  it.skipIf(process.platform === 'win32').each([
+    ['merges', 'restored', 'lib/v1', 'lib/v2'],
+    ['merges', 'restored', 'library/first', 'library/second'],
+    ['holds', 'dropped', 'lib/v1', 'lib/v2'],
+    ['holds', 'dropped', 'library/first', 'library/second'],
+  ])('%s a worker that copied a symlink with its %s target, when that was changed from `%s` to `%s` and back', async (result, _which, before, dropped) => {
+    const cwd = fixture.workers[0]!.worktreePath;
+    const merges = result === 'merges';
+    const point = (repo: string, path: string, target: string): void => {
+      const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], { cwd: repo, input: target, encoding: 'utf-8', stdio: 'pipe' }).trim();
+      git(repo, 'update-index', '--add', '--cacheinfo', `120000,${blob},${path}`);
+      git(repo, 'commit', '-m', `Point ${path} to ${target}`);
+      git(repo, 'reset', '--hard');
+    };
+    point(config.repoRoot, 'current', before);
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    point(config.repoRoot, 'current', dropped);
+    if (merges) point(config.repoRoot, 'current', before);
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    point(cwd, 'copy', merges ? before : dropped);
+    if (!merges) {
+      point(config.repoRoot, 'current', before);
+      git(cwd, 'merge', '--no-edit', config.leaderBranch);
+    }
+    git(config.repoRoot, 'reset', '--hard', base);
+    await poll(handle);
+    expect(leaderFiles().includes('copy')).toBe(merges);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(merges ? 0 : 1);
   });
 });

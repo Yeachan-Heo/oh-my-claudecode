@@ -1,11 +1,21 @@
 // Whether a worker still has lines of a dropped leader commit that it copied to another place, judged from its history.
-import { followedLinesIn, followLines, isStillLine, KEYWORDS, linesSince } from './line-history.js';
+import { followedLinesIn, followLines, isStillLine, KEYWORDS, linesSince, topicsOf } from './line-history.js';
 import {
-  addedByFile, addedLines, changedPaths, entryAt, git, GITLINK_MODE, hasLine, hunksOf, isTelling, pathOfHeader, renamesSince,
+  addedByFile, addedLines, changedPaths, entryAt, git, GITLINK_MODE, hasLine, hunksOf, isTelling, pathOfHeader, renamesSince, SYMLINK_MODE,
 } from './undone-change.js';
 
 /** Many files import the same, so such a line does not show where it came from. */
 const IMPORT_LINE = /^(?:import|from|use|using|require|#include|export\b.*\bfrom)\b/;
+
+/** A short line that only opens or closes a block, such as `done` or `</ul>`. Many files have the same. */
+const BLOCK_EDGE = /^(?:(?:done|fi|esac|then|begin|end|endif|pass|EOF);?|<\/?[a-z][a-z0-9]*>)$/;
+
+/** The targets of all symlinks in a commit. The search for lines leaves links out. */
+const linkTargets = (repoRoot: string, sha: string): Set<string> => {
+  const links = git(repoRoot, 'ls-tree', '-r', '-z', '--full-tree', sha).toString('utf-8').split('\0').filter((entry) => entry.startsWith(`${SYMLINK_MODE} `));
+  const blobs = new Set(links.map((entry) => entry.slice(0, entry.indexOf('\t')).split(' ')[2]!));
+  return new Set(Array.from(blobs, (blob) => git(repoRoot, 'cat-file', 'blob', blob).toString('utf-8').trim()));
+};
 
 /**
  * Whether the change `base..tip` adds a line that the worker copied to another place while it had this commit, also a single one, and also if
@@ -14,16 +24,21 @@ const IMPORT_LINE = /^(?:import|from|use|using|require|#include|export\b.*\bfrom
  * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
  */
 export function copiesLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
-  const canTell = (line: string): boolean => isTelling(line) && !IMPORT_LINE.test(line)
-    && (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word));
+  const canTell = (line: string): boolean => !IMPORT_LINE.test(line) && (isTelling(line)
+    ? (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word))
+    : topicsOf(line).size > 0 && !BLOCK_EDGE.test(line));
   const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).flatMap((path) => (
     Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]).values(), (hunks) => ({ path, lines: hunks.flat().filter(canTell) }))
   )).filter(({ lines }) => lines.length > 0);
   if (files.length === 0) return false;
   const added = new Set(addedLines(repoRoot, base, tip).flat(2));
   const withdrawn = new Map<string, boolean>();
+  let targets: Array<Set<string>> | undefined;
+  const isLinked = (line: string): boolean => (
+    (targets ??= [`${commit}^`, leaderSha].map((sha) => linkTargets(repoRoot, sha))).some((found) => found.has(line))
+  );
   const isWithdrawn = (line: string): boolean => {
-    if (!withdrawn.has(line)) withdrawn.set(line, !hasLine(repoRoot, `${commit}^`, line) && !hasLine(repoRoot, leaderSha, line));
+    if (!withdrawn.has(line)) withdrawn.set(line, !hasLine(repoRoot, `${commit}^`, line) && !hasLine(repoRoot, leaderSha, line) && !isLinked(line));
     return withdrawn.get(line)!;
   };
   const contents = new Map<string, string[]>();
