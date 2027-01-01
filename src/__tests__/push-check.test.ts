@@ -33,7 +33,7 @@ writeFileSync(
   [
     "import { appendFileSync } from 'node:fs';",
     'const env = process.env;',
-    "appendFileSync(env.PUSH_CHECK_TEST_LOG, JSON.stringify({ sshCommand: env.GIT_SSH_COMMAND ?? null, terminalPrompt: env.GIT_TERMINAL_PROMPT ?? null, lcAll: env.LC_ALL ?? null, ghToken: env.GH_TOKEN ?? null }) + '\\n');",
+    "appendFileSync(env.PUSH_CHECK_TEST_LOG, JSON.stringify({ sshCommand: env.GIT_SSH_COMMAND ?? null, terminalPrompt: env.GIT_TERMINAL_PROMPT ?? null, gcmInteractive: env.GCM_INTERACTIVE ?? null, gitAskpass: env.GIT_ASKPASS ?? null, sshAskpass: env.SSH_ASKPASS ?? null, sshAskpassRequire: env.SSH_ASKPASS_REQUIRE ?? null, lcAll: env.LC_ALL ?? null, ghToken: env.GH_TOKEN ?? null }) + '\\n');",
     "if (env.PUSH_CHECK_TEST_SLEEP === '1') await new Promise((done) => setTimeout(done, 15000));",
     "process.stderr.write(env.PUSH_CHECK_TEST_STDERR ?? '');",
     'process.exit(255);',
@@ -121,7 +121,8 @@ function logFile(): string {
 }
 
 function sshEnv(log: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
-  return testEnv({ GIT_SSH_COMMAND: STUB_COMMAND, PUSH_CHECK_TEST_LOG: log, ...extra });
+  // GIT_SSH_VARIANT=ssh stops git from running the stand-in once more with -G to find out which ssh it is.
+  return testEnv({ GIT_SSH_COMMAND: STUB_COMMAND, GIT_SSH_VARIANT: 'ssh', PUSH_CHECK_TEST_LOG: log, ...extra });
 }
 
 // A gh stand-in on PATH. It logs its arguments and prints a token for `auth token`. PUSH_CHECK_TEST_GH_MODE picks how `auth status` behaves:
@@ -405,6 +406,22 @@ describe.skipIf(!POSIX)('checkPush with a push that fails or runs past its limit
     expect(stubRuns(log)).toEqual([expect.objectContaining({ sshCommand: STUB_COMMAND })]);
   });
 
+  it('turns the git and ssh prompts off in the push without OMC_GIT_NO_PROMPTS', async () => {
+    const work = commitRepo();
+    git(['remote', 'add', 'origin', SSH_URL], work);
+    const log = logFile();
+
+    await checkPush({ cwd: work, pr: false, env: sshEnv(log), timeoutMs: 10_000 });
+
+    expect(stubRuns(log)[0]).toMatchObject({
+      terminalPrompt: '0',
+      gcmInteractive: 'never',
+      gitAskpass: '',
+      sshAskpass: '',
+      sshAskpassRequire: 'force',
+    });
+  });
+
   it('gives the push the git prompt defaults of OMC_GIT_NO_PROMPTS and LC_ALL=C', async () => {
     const work = commitRepo();
     git(['remote', 'add', 'origin', SSH_URL], work);
@@ -426,7 +443,14 @@ describe.skipIf(!POSIX)('checkPush with a push that fails or runs past its limit
     const result = await checkPush({
       cwd: work,
       pr: false,
-      env: { ...ghEnv('ok', ghLog), GIT_SSH_COMMAND: STUB_COMMAND, PUSH_CHECK_TEST_LOG: log, PUSH_CHECK_TEST_STDERR: 'Permission to acme/app.git denied.' },
+      env: {
+        ...ghEnv('ok', ghLog),
+        GIT_ALLOW_PROTOCOL: 'ssh:file',
+        GIT_SSH_COMMAND: STUB_COMMAND,
+        GIT_SSH_VARIANT: 'ssh',
+        PUSH_CHECK_TEST_LOG: log,
+        PUSH_CHECK_TEST_STDERR: 'Permission to acme/app.git denied.',
+      },
       timeoutMs: 10_000,
     });
 

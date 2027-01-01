@@ -102,7 +102,8 @@ export async function checkPush({ cwd, pr, env, timeoutMs }) {
   const ghHost = pr && host !== null && isGithubHost(host) ? host : null;
 
   const account = await accountSpawnEnv(cwd, env, Math.max(0, deadline - Date.now()));
-  const gitEnv = { ...env, ...Object.fromEntries(noPromptDefaults(env)), ...account, LC_ALL: 'C' };
+  // The push and gh never wait for a person, whatever OMC_GIT_NO_PROMPTS says: they get the defaults of OMC_GIT_NO_PROMPTS=1.
+  const gitEnv = { ...env, ...Object.fromEntries(noPromptDefaults({ ...env, OMC_GIT_NO_PROMPTS: '1' })), ...account, LC_ALL: 'C' };
   // A user's own ssh command stays as it is; otherwise ssh never waits for a passphrase or a host key answer.
   if (env.GIT_SSH_COMMAND === undefined && env.GIT_SSH === undefined && !values.has('core.sshcommand')) {
     gitEnv.GIT_SSH_COMMAND = DEFAULT_SSH_COMMAND;

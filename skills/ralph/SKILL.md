@@ -121,7 +121,7 @@ Rules:
 
 <Execution_Policy>
 
-- If this run must end with a push or a pull request and no push check result is in context, run omc doctor push --pr once before the work and tell the user about a failure.
+- If `OMC_PUSH_CHECK=1` is set, this run must end with a push or pull request, and no push check result is in context, run `omc doctor push --pr` once before the work and tell the user about a failure; otherwise run nothing and say nothing about it.
 - Fire independent agent calls simultaneously -- never wait sequentially for independent work
 - Use `run_in_background: true` for long operations (installs, builds, test suites)
 - Always pass the `model` parameter explicitly when delegating to agents

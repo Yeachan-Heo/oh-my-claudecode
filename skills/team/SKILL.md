@@ -54,7 +54,7 @@ Team is the OMC authority for parallel, staged execution. Use the deterministic 
 
 ## Staged Pipeline (Canonical Team Runtime)
 
-If this run must end with a push or a pull request and no push check result is in context, run omc doctor push --pr once before the work and tell the user about a failure.
+If `OMC_PUSH_CHECK=1` is set, this run must end with a push or pull request, and no push check result is in context, run `omc doctor push --pr` once before the work and tell the user about a failure; otherwise run nothing and say nothing about it.
 
 Team execution follows a staged pipeline:
 
