@@ -19,7 +19,7 @@ import { readTeamConfig } from '../team/monitor.js';
 import { readRemoteLink } from '../team/remote-link.js';
 import { OmcPaths } from '../lib/worktree-paths.js';
 import { absPath, TeamPaths, teamStateRoot } from '../team/state-paths.js';
-import { observeProcessIdentity } from '../team/team-owner-epoch.js';
+import { currentProcessStartIdentity } from '../team/team-owner-epoch.js';
 import { teamListTasks } from '../team/team-ops.js';
 import { privateTmuxSocketDirectory } from '../team/tmux-session.js';
 import type { TeamTask } from '../team/types.js';
@@ -1207,8 +1207,9 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     for (const name of teamNamesInState(f.leaderRepo)) {
       const config = await readTeamConfig(name, f.leaderRepo).catch(() => null);
       // The recovery owner runs without the test's directory in its arguments, so it is stopped by the identity the config records.
+      // The owner epoch records the plain start identity; this process is never signalled.
       const owner = config?.runtime_owner_epoch;
-      if (owner && observeProcessIdentity(owner) === 'matching') {
+      if (owner && owner.pid !== process.pid && currentProcessStartIdentity(owner.pid) === owner.process_started_at) {
         try {
           process.kill(owner.pid, 'SIGKILL');
         } catch {

@@ -159,8 +159,10 @@ process.stdin.resume();
 draw();
 `;
 
-// The login shell of the panes: it runs the command with the PATH of the test, without a login profile.
-const FAKE_SHELL = '#!/bin/sh\nexec /bin/sh -c "$2"\n';
+// The login shell of the panes: it runs the command with the PATH of the test, without a login profile. It is bash: bash replaces
+// itself with a single command it runs, so a pane's process is the command itself. dash, the /bin/sh of Debian and Ubuntu, keeps
+// a `sh -c` process that waits for the command, which, above an interactive shell, makes the restart skip the pane.
+const FAKE_SHELL = '#!/bin/sh\nexec /bin/bash -c "$2"\n';
 
 /** Variables a developer's shell may carry into the test: they would change what the fake session sees. */
 const AMBIENT_PREFIXES = ['ANTHROPIC_', 'AWS_', 'CLAUDE_', 'GOOGLE_', 'OMC_'];
@@ -193,6 +195,8 @@ function testEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
     FAKE_CLAUDE_STATE: state,
   });
   delete env.TMUX;
+  // bash reads BASH_ENV when it runs the pane's -c script: a value from the developer's shell would change what the pane runs.
+  delete env.BASH_ENV;
   delete env.CLAUDE_CODE_SESSION_ID;
   return env;
 }
@@ -471,6 +475,19 @@ describe.skipIf(!REAL_TMUX)('omc mcp stale --restart', () => {
   it('restarts an idle session with its conversation and keeps --model opus', async () => {
     startPane(`claude --session-id ${SESSION} --model opus`);
     const results = await restart([candidateFor(await claudeReady(SESSION, pane))]);
+
+    expect(results[0]).toMatchObject({ session_id: SESSION, outcome: 'restarted' });
+    expect(readFileSync(join(state, 'args'), 'utf8').trim()).toBe(`--model opus --resume ${SESSION}`);
+  }, 60_000);
+
+  it('restarts a session run by a script that sets a trap and ends with claude, with the shell still above claude', async () => {
+    startPane(`trap : TERM; claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+    // The trap is meant to keep the shell as the pane's process above claude, so the restart must accept the script by its last command.
+    const panePid = Number(tmux(['display-message', '-p', '-t', pane, '#{pane_pid}']));
+    expect(panePid).not.toBe(pid);
+
+    const results = await restart([candidateFor(pid)]);
 
     expect(results[0]).toMatchObject({ session_id: SESSION, outcome: 'restarted' });
     expect(readFileSync(join(state, 'args'), 'utf8').trim()).toBe(`--model opus --resume ${SESSION}`);

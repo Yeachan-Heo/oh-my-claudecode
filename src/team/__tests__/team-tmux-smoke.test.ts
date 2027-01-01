@@ -14,7 +14,7 @@ import { listDispatchRequests } from '../dispatch-queue.js';
 import { readTeamConfig } from '../monitor.js';
 import { readProviderState } from '../provider-state.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
-import { observeProcessIdentity } from '../team-owner-epoch.js';
+import { currentProcessStartIdentity, observeProcessIdentity } from '../team-owner-epoch.js';
 import type { TeamEvent } from '../types.js';
 import { createTeamSession, observeTmuxServerIdentity, paneHasActiveTask, paneLooksReady, TeamSessionCreationError } from '../tmux-session.js';
 import { absPath, TeamPaths } from '../state-paths.js';
@@ -285,7 +285,8 @@ describe.skipIf(!SMOKE_ENABLED)('team tmux smoke: fake claude worker lifecycle',
     if (ownerTeam) {
       const owner = (await readTeamConfig(ownerTeam.teamName, ownerTeam.cwd).catch(() => null))?.runtime_owner_epoch;
       ownerTeam = null;
-      if (owner && observeProcessIdentity({ pid: owner.pid, process_started_at: owner.process_started_at }) === 'matching') {
+      // The owner epoch records the plain start identity, and a team started in this process is owned by this process, which is never signalled.
+      if (owner && owner.pid !== process.pid && currentProcessStartIdentity(owner.pid) === owner.process_started_at) {
         try { process.kill(owner.pid, 'SIGKILL'); } catch { /* exited concurrently */ }
         await waitFor('recovery owner to exit', () => isProcessAlive(owner.pid), alive => !alive, 5_000)
           .catch(() => leftovers.push(`recovery owner pid ${owner.pid} still alive`));

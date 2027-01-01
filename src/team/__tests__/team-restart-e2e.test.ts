@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, openSync, realpathSync } from 'node:fs';
-import { access, chmod, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, chmod, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
@@ -13,7 +13,7 @@ import { executeTeamApiOperation } from '../api-interop.js';
 import { ensureRuntimeCheckpoints } from '../runtime-checkpoint.js';
 import { readTeamConfig } from '../monitor.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
-import { observeProcessIdentity } from '../team-owner-epoch.js';
+import { currentProcessStartIdentity, observeProcessIdentity } from '../team-owner-epoch.js';
 import { readWakeReport } from '../team-wake.js';
 import { observeTmuxServerIdentity, privateTmuxSocketDirectory } from '../tmux-session.js';
 import { findPendingRecovery } from '../runtime-owner-client.js';
@@ -43,6 +43,8 @@ const WORKER_ONE = 'worker-1';
 const WORKER_TWO = 'worker-2';
 const START_TIMEOUT_MS = 180_000;
 const KILL_TIMEOUT_MS = 60_000;
+// A reboot takes longer than the 30 s stale-lock age, so the locks the killed processes left are aged past it before the restart.
+const REBOOT_LOCK_AGE_MS = 60_000;
 const WAKE_BUDGET_MS = 420_000;
 const BUILD_TIMEOUT_MS = 300_000;
 // Above the longest chain of waits one test can make: START 180 s, KILL 60 s, two wakes of 420 s and a second KILL 60 s (1140 s).
@@ -139,6 +141,12 @@ function killProcess(pid: number, group = false): void {
 function exited(child: ChildProcess): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise(resolveExit => child.once('exit', () => resolveExit()));
+}
+
+// Whether the live process of the pid carries the plain start identity that a record holds. The owner epoch, the sleep owner and the wake
+// report write that form, which observeProcessIdentity does not read; observeProcessIdentity reads only the strict form.
+function runsWithRecordedIdentity(record: { pid: number; process_started_at: string }): boolean {
+  return currentProcessStartIdentity(record.pid) === record.process_started_at;
 }
 
 // One field of a live process as ps reports it; the caller uses the pid only after it has shown the pid is its own process.
@@ -460,8 +468,9 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     }
     // A recorded owner that is not this test's own process is signalled by its pid alone, and only while its identity matches.
     const recordedOwner = config.runtime_owner_epoch;
-    if (recordedOwner && recordedOwner.pid !== process.pid && observeProcessIdentity(recordedOwner) === 'matching') {
+    if (recordedOwner && recordedOwner.pid !== process.pid && runsWithRecordedIdentity(recordedOwner)) {
       killProcess(recordedOwner.pid);
+      await waitFor(`recorded owner ${recordedOwner.pid} to exit`, () => isProcessAlive(recordedOwner.pid), alive => !alive, KILL_TIMEOUT_MS, diagnostics);
     }
 
     // Each worker's launch program goes first, then its process group, which holds the wrapper and the provider.
@@ -516,6 +525,18 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
       const started = await readJson(path);
       expect(typeof started.boot_id, `${path} has no boot id to change`).toBe('string');
       await writeJson(path, { ...started, boot_id: bootId });
+    }
+    await ageTeamLocks();
+  }
+
+  // Sets the mtime of every lock under the team's state back by REBOOT_LOCK_AGE_MS. A lock whose owner is still alive stays held, since the
+  // stale check also asks whether its owner is dead; a lock whose owner was killed is then reclaimed at once, as after a real reboot.
+  async function ageTeamLocks(): Promise<void> {
+    const root = teamStateRoot(cwd, teamName);
+    const past = new Date(Date.now() - REBOOT_LOCK_AGE_MS);
+    for (const entry of await readdir(root, { recursive: true })) {
+      if (!entry.endsWith('.lock')) continue;
+      await utimes(join(root, entry), past, past);
     }
   }
 
@@ -736,7 +757,7 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     owner = null;
     // The recorded owner of this team may be a recovery owner that is not this test's child. It is signalled by its pid only while its recorded identity matches.
     const recordedOwner = cwd !== '' && teamName !== '' ? (await readTeamConfig(teamName, cwd).catch(() => null))?.runtime_owner_epoch : undefined;
-    if (recordedOwner && recordedOwner.pid !== process.pid && observeProcessIdentity(recordedOwner) === 'matching') {
+    if (recordedOwner && recordedOwner.pid !== process.pid && runsWithRecordedIdentity(recordedOwner)) {
       killProcess(recordedOwner.pid);
       await waitFor(`recovery owner ${recordedOwner.pid} to exit`, () => isProcessAlive(recordedOwner.pid), alive => !alive, 5_000)
         .catch(() => leftovers.push(`recovery owner pid ${recordedOwner.pid} still alive after SIGKILL`));
@@ -745,7 +766,7 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     const unfinishedRunner = cwd !== '' && teamName !== '' ? readWakeReport(cwd, teamName)?.owner : undefined;
     if (unfinishedRunner) wakeRuns.push(unfinishedRunner);
     for (const run of wakeRuns.splice(0)) {
-      if (observeProcessIdentity(run) !== 'matching') continue;
+      if (!runsWithRecordedIdentity(run)) continue;
       killProcess(run.pid);
       await waitFor(`wake-run ${run.pid} to exit`, () => isProcessAlive(run.pid), alive => !alive, 5_000)
         .catch(() => leftovers.push(`wake-run pid ${run.pid} still alive after SIGKILL`));
@@ -981,7 +1002,7 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
       diagnostics,
     );
     const runner = trackWakeRun();
-    expect(observeProcessIdentity(runner), 'the wake-run is not the process its report names').toBe('matching');
+    expect(runsWithRecordedIdentity(runner), 'the wake-run is not the process its report names').toBe(true);
     killProcess(runner.pid);
     await waitFor(`wake-run ${runner.pid} to exit`, () => isProcessAlive(runner.pid), alive => !alive, KILL_TIMEOUT_MS, diagnostics);
     expect((await again.done).code, 'the wake command of a killed wake-run exited with a code other than 4').toBe(4);
@@ -1033,7 +1054,7 @@ describe.skipIf(!SMOKE_ENABLED)('team restart e2e: fake claude workers through a
     expect(requestId, 'the active recovery has no request id').toEqual(expect.any(String));
     // The epoch is saved before the active record and the new start exist, so it is already in the config when it is read here.
     const executor = (await requireConfig()).runtime_owner_epoch;
-    if (!executor || executor.pid === process.pid || observeProcessIdentity(executor) !== 'matching') {
+    if (!executor || executor.pid === process.pid || !runsWithRecordedIdentity(executor)) {
       throw new Error('the recorded owner of the team is not a live process of its own');
     }
     process.kill(executor.pid, 'SIGSTOP');

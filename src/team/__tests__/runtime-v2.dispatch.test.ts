@@ -609,6 +609,24 @@ describe('runtime v2 startup inbox dispatch', () => {
     ]);
   }
 
+  // Waits for the recovery in real time. The fake clock moves only while the product has an armed timer, and by at most maxFakeMs
+  // in total, so a slow real read cannot end the wait early and the product's own deadlines keep their place in the test.
+  async function settleRecoveryOnFakeClock(recovery: Promise<unknown>, maxRealMs = 20_000, maxFakeMs = 2_000): Promise<void> {
+    let settled = false;
+    const markSettled = (): void => { settled = true; };
+    void recovery.then(markSettled, markSettled);
+    const deadline = performance.now() + maxRealMs;
+    let fakeMs = 0;
+    while (!settled && performance.now() < deadline) {
+      await new Promise<void>(resolve => { realSetTimeout(resolve, 20); });
+      if (!settled && fakeMs < maxFakeMs && vi.getTimerCount() > 0) {
+        await vi.advanceTimersByTimeAsync(250);
+        fakeMs += 250;
+      }
+    }
+    if (!settled) throw new Error(`recovery still pending after ${maxRealMs}ms`);
+  }
+
   async function runThroughClaudeFinalStartupRecheck<T>(start: () => Promise<T>): Promise<T> {
     const deliveryGate = deferred<void>();
     const finalRecheckGate = deferred<void>();
@@ -4017,8 +4035,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'before-dispatch probe');
       await vi.advanceTimersByTimeAsync(1_500);
       await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'before-dispatch evidence');
-      await flushRealIo();
-      await vi.advanceTimersByTimeAsync(250);
+      await settleRecoveryOnFakeClock(recoveryPromise);
       await expect(recoveryPromise).resolves.toMatchObject({ outcome: 'recovered', oldPaneId: '%91', newPaneId: '%2' });
     }
 
@@ -5058,8 +5075,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'before-dispatch probe');
       await vi.advanceTimersByTimeAsync(1_500);
       await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'before-dispatch evidence');
-      await flushRealIo();
-      await vi.advanceTimersByTimeAsync(250);
+      await settleRecoveryOnFakeClock(recoveryPromise);
 
       const result = await recoveryPromise;
       expect(result).toMatchObject({
@@ -5135,8 +5151,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'acp recovery probe');
     await vi.advanceTimersByTimeAsync(1_500);
     await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'acp recovery evidence');
-    await flushRealIo();
-    await vi.advanceTimersByTimeAsync(250);
+    await settleRecoveryOnFakeClock(recoveryPromise);
 
     await expect(recoveryPromise).resolves.toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
     const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf-8');
@@ -5182,8 +5197,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     await awaitGateOrRecoveryFailure(probeGate.promise, recoveryPromise, 'acp retried recovery probe');
     await vi.advanceTimersByTimeAsync(1_500);
     await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'acp retried recovery evidence');
-    await flushRealIo();
-    await vi.advanceTimersByTimeAsync(250);
+    await settleRecoveryOnFakeClock(recoveryPromise);
 
     await expect(recoveryPromise).resolves.toMatchObject({ outcome: 'recovered', committed: true, newPaneId: '%2' });
     const inbox = await readFile(absPath(cwd, TeamPaths.inbox(fixture.teamName, 'worker-1')), 'utf-8');
@@ -5982,8 +5996,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     await awaitGateOrRecoveryFailure(probeGate.promise, recovery, 'grok recovery probe');
     await vi.advanceTimersByTimeAsync(1_500);
     await awaitGateOrRecoveryFailure(evidenceGate.promise, recovery, 'grok recovery evidence');
-    await flushRealIo();
-    await vi.advanceTimersByTimeAsync(250);
+    await settleRecoveryOnFakeClock(recovery);
 
     const result = await recovery;
     expect(result).toMatchObject({ outcome: 'recovered', committed: true, oldPaneId: '%91', newPaneId: '%2' });
@@ -6320,8 +6333,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       if (mode === 'current') {
         await vi.advanceTimersByTimeAsync(1_500);
         await awaitGateOrRecoveryFailure(evidenceGate.promise, recoveryPromise, 'checkpoint evidence');
-        await flushRealIo();
-        await vi.advanceTimersByTimeAsync(250);
+        await settleRecoveryOnFakeClock(recoveryPromise);
       } else {
         await vi.advanceTimersByTimeAsync(2_000);
       }
