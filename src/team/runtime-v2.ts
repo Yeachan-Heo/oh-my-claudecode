@@ -457,6 +457,7 @@ import {
   type WorkerProviderError,
 } from "./worker-provider-error.js";
 import { readCodexWorkerLimit, type CodexUsageLimit } from "./codex-usage-limit.js";
+import { adoptionLeaseMs, readRemoteLink, type RemoteLinkRecord } from "./remote-link.js";
 import { isProcessIdentityLive } from "../platform/process-utils.js";
 import {
   activateTeamInstanceUnderLock,
@@ -1609,6 +1610,8 @@ export interface TeamSnapshotV2 {
     providerState?: ProviderStateRecord;
     /** Set only when the worker recorded a provider error for its current attempt and its pane is not busy. */
     providerFailure?: WorkerProviderError;
+    /** The link to the worker's remote host, when the worker has its link record. */
+    remoteLink?: RemoteLinkRecord;
     status: WorkerStatus;
     heartbeat: WorkerHeartbeat | null;
     assignedTasks: string[];
@@ -8443,6 +8446,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
               sagaInput.workerName,
               proof,
               startupAttemptId,
+              adoptionLeaseMs(pending.worker),
             );
           },
         );
@@ -12438,7 +12442,7 @@ export async function monitorTeamV2(
       const paneAlive = liveness === "alive";
       // A dead provider has no conversation left to find.
       if (providerLiveness !== "dead") startCodexConversationLookup(cwd, sanitized, worker);
-      const [status, heartbeat, paneCapture, providerRecord, providerFailure] = await Promise.all([
+      const [status, heartbeat, paneCapture, providerRecord, providerFailure, remoteLink] = await Promise.all([
         readWorkerStatus(sanitized, worker.name, cwd),
         readWorkerHeartbeat(sanitized, worker.name, cwd),
         paneAlive && ownership
@@ -12446,6 +12450,7 @@ export async function monitorTeamV2(
           : Promise.resolve(""),
         readProviderState(sanitized, worker.name, cwd, worker.launch_attempt_id),
         readWorkerProviderError(sanitized, cwd, worker),
+        readRemoteLink(sanitized, worker.name, cwd),
       ]);
       // A Codex worker stopped at its limit records nothing; its rollout does. Read it only where a busy pane cannot mean the work resumed.
       const providerName = worker.launch_descriptor?.provider ?? worker.worker_cli;
@@ -12467,6 +12472,7 @@ export async function monitorTeamV2(
         paneCapture,
         providerRecord,
         providerFailure,
+        remoteLink,
         codexLimit,
       };
     }),
@@ -12483,6 +12489,7 @@ export async function monitorTeamV2(
     paneCapture,
     providerRecord,
     providerFailure,
+    remoteLink,
     codexLimit,
   } of workerSignals) {
     const currentTask = status.current_task_id
@@ -12592,11 +12599,14 @@ export async function monitorTeamV2(
           )
         : null;
     if (providerState) entry.providerState = providerState;
+    if (remoteLink) entry.remoteLink = remoteLink;
     const paneSuggestsIdle = providerState
       ? providerState.state === "idle" && !paneSignals.busy
       : alive &&
         providerLiveness !== "dead" &&
         (paneState.kind === "idle" || paneWaitsAtTrust);
+    // A worker whose remote link is reconnecting keeps working on its host; its silence here is the link, not a stall.
+    const idleStallSignal = paneSuggestsIdle && remoteLink?.state !== "reconnecting";
     // A provider that waits for an answer, or whose last turn failed, gets its own recommendation.
     const providerReasonSuffix = providerState?.reason
       ? ` (${providerState.reason})`
@@ -12685,21 +12695,21 @@ export async function monitorTeamV2(
       : [];
 
     let stallReason: WorkerStallReason | null = null;
-    if (paneSuggestsIdle && missingDependencyIds.length > 0) {
+    if (idleStallSignal && missingDependencyIds.length > 0) {
       stallReason = "missing_dependency";
     } else if (
-      paneSuggestsIdle &&
+      idleStallSignal &&
       expectedTaskId !== "" &&
       !hasWorkStartEvidence
     ) {
       stallReason = "no_work_start_evidence";
     } else if (
-      paneSuggestsIdle &&
+      idleStallSignal &&
       expectedTaskId !== "" &&
       (!statusFresh || !heartbeatFresh)
     ) {
       stallReason = "stale_or_missing_worker_reports";
-    } else if (paneSuggestsIdle && turnsWithoutProgress > 5) {
+    } else if (idleStallSignal && turnsWithoutProgress > 5) {
       stallReason = "no_meaningful_turn_progress";
     }
 

@@ -1320,10 +1320,17 @@ async function describeUnreadMailForStatus(teamName: string, cwd: string, now: n
   }
 }
 
+/** The local clock time of an ISO time, as HH:MM. */
+function localClockOf(iso: string): string {
+  const date = new Date(iso);
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+}
+
 async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled } = await import('../../team/runtime-v2.js');
   if (isRuntimeV2Enabled()) {
     const { monitorTeamV2, describeAutoMergeService } = await import('../../team/runtime-v2.js');
+    const { readRemoteLink } = await import('../../team/remote-link.js');
     const { buildTeamLeaderGuidanceInput, deriveTeamLeaderGuidance } = await import('../../team/leader-nudge-guidance.js');
     const { readTeamEventsByType } = await import('../../team/events.js');
     const { deriveWorkerAttention, formatWorkerAttention } = await import('../../team/worker-attention.js');
@@ -1359,6 +1366,8 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
       if (providerState) {
         console.log(`provider_state worker=${worker.name} state=${providerState.state} source=${providerState.source} reason=${providerState.reason ?? 'n/a'} updated_at=${providerState.updated_at}`);
       }
+      const link = await readRemoteLink(teamName, worker.name, cwd);
+      if (link !== null) console.log(`${worker.name} @${link.host}: ${link.state} since ${localClockOf(link.since)}`);
     }
     console.log(`tasks: total=${snapshot.tasks.total} pending=${snapshot.tasks.pending} blocked=${snapshot.tasks.blocked} in_progress=${snapshot.tasks.in_progress} completed=${snapshot.tasks.completed} failed=${snapshot.tasks.failed}`);
     for (const line of renderTaskFailureLines(snapshot.tasks.items, failureLimit, teamName, workerNames)) {
@@ -1825,6 +1834,7 @@ async function refuseFormerLeader(team: string, cwd: string, json: boolean): Pro
 const TEAM_WAKE_USAGE = 'Usage: omc team wake <team-name> [--wait <seconds>] [--report] [--json]';
 const TEAM_WAKE_RUN_USAGE = 'Usage: omc team wake-run <team-name> [--host-pane <id>]';
 const TEAM_REMOTE_EXEC_USAGE = 'Usage: omc team remote-exec <worker home>';
+const TEAM_REMOTE_ATTACH_USAGE = 'Usage: omc team remote-attach --spec <file>';
 /** Longest wait for the report, and the default wait. */
 const TEAM_WAKE_MAX_WAIT_SECONDS = 100;
 const TEAM_WAKE_POLL_MS = 500;
@@ -2153,6 +2163,19 @@ async function handleTeamRemoteExec(args: string[]): Promise<void> {
   }
   const { runRemoteExec } = await import('../../team/remote-exec.js');
   await runRemoteExec(home);
+}
+
+/** `omc team remote-attach --spec <file>`: hidden, the panel program of a remote worker. It ends the process with the code of the run. */
+async function handleTeamRemoteAttach(args: string[], cwd: string): Promise<void> {
+  const [flag, specPath, ...rest] = args;
+  if (flag !== '--spec' || specPath === undefined || rest.length > 0) {
+    console.error(TEAM_REMOTE_ATTACH_USAGE);
+    process.exitCode = 1;
+    return;
+  }
+  const { runRemoteAttach } = await import('../../team/remote-attach.js');
+  // The sync may run after the screen has ended; the process ends once it has, so the code is set and the process is not forced to end.
+  process.exitCode = await runRemoteAttach(specPath, cwd);
 }
 
 /** `omc team wake-run <team-name> [--host-pane <id>]`: the hidden detached process `omc team wake` starts; it runs the wake. */
@@ -2857,6 +2880,17 @@ export async function teamCommand(args: string[]): Promise<void> {
   if (subcommand === 'remote-exec') {
     try {
       await handleTeamRemoteExec(args.slice(1));
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  // omc team remote-attach --spec <file>: hidden, the panel program of a remote worker
+  if (subcommand === 'remote-attach') {
+    try {
+      await handleTeamRemoteAttach(args.slice(1), cwd);
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;

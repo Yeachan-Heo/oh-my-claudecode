@@ -1,0 +1,162 @@
+/**
+ * Brings the commits of a remote worker into the leader. The worker's branch on the host is held in refs/omc/remote/<worker_id>,
+ * and the leader's worker branch moves to it only by a fast-forward. Every git call runs without prompts and without hooks,
+ * so no hook that a commit of the worker could add runs here.
+ */
+import { execFile } from 'child_process';
+import { mkdtemp, rm } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import type { SshHost } from '../lib/ssh-hosts.js';
+import { REMOTE_BUNDLE_MAX_BYTES, REMOTE_WORKER_ID_PATTERN } from './remote-protocol.js';
+import { transfer } from './remote-transfer.js';
+
+const COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const BUNDLE_TIMEOUT_MS = 10 * 60 * 1000;
+/** The hooks path of every git call here. No file is found there, so no hook of the repository runs. */
+const NO_HOOKS_PATH = '/dev/null';
+
+export interface RemoteBranchSpec {
+  /** The host the remote worker runs on. */
+  host: SshHost;
+  /** The id of the remote worker. Its branch on the host is omc-remote/<worker_id>. */
+  workerId: string;
+  /** The leader's repository, where the worker branch and refs/omc/remote/<worker_id> live. */
+  repo: string;
+  /** The leader's copy of the worker, with the worker branch checked out. */
+  worktree: string;
+  /** The leader's worker branch, omc-team/<team>/<worker>. */
+  branch: string;
+  /** The head fetched last time, or null before the first fetch. The bundle asks for the commits after it. */
+  fetchedHead: string | null;
+  /** Stores the head once refs/omc/remote/<worker_id> holds it. */
+  saveFetchedHead: (head: string) => Promise<void>;
+}
+
+export type RemoteBranchErrorCode = 'remote_result_not_fetched' | 'remote_history_rewritten' | 'remote_merge_failed';
+
+export interface RemoteBranchError {
+  code: RemoteBranchErrorCode;
+  message: string;
+}
+
+export interface RemoteBranchResult {
+  /** The head the leader holds: the new one, or the previous one when the host's head could not be fetched. */
+  fetched_head: string | null;
+  /** Why the worker branch does not hold the new head. Absent when it does. */
+  error?: RemoteBranchError;
+}
+
+interface GitRun {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Fetches the worker's `head` from the host and moves the leader's worker branch to it. A commit the leader already has is
+ * taken without the host. The branch moves only by a fast-forward; a head that does not continue the branch is reported.
+ */
+export async function fetchRemoteBranch(spec: RemoteBranchSpec, head: string): Promise<RemoteBranchResult> {
+  try {
+    await holdCommit(spec, head);
+  } catch (error) {
+    return { fetched_head: spec.fetchedHead, error: failure('remote_result_not_fetched', messageOf(error)) };
+  }
+  await spec.saveFetchedHead(head);
+  const error = await moveBranch(spec, head);
+  return error === undefined ? { fetched_head: head } : { fetched_head: head, error };
+}
+
+/** Puts the commit into refs/omc/remote/<worker_id>: by the ref when the repository has the commit, else from a bundle of the host. */
+async function holdCommit(spec: RemoteBranchSpec, head: string): Promise<void> {
+  if (!REMOTE_WORKER_ID_PATTERN.test(spec.workerId)) throw new Error('the worker id is not a remote worker id');
+  if (!COMMIT_PATTERN.test(head)) throw new Error('the host sent no valid head');
+  const leaderRef = leaderRefOf(spec.workerId);
+  if ((await runGit(spec.repo, ['cat-file', '-e', `${head}^{commit}`])).status === 0) {
+    await gitText(spec.repo, ['update-ref', leaderRef, head]);
+    return;
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'omc-remote-branch-'));
+  try {
+    const bundle = join(dir, 'worker.bundle');
+    const request: Record<string, unknown> = { op: 'worker_get', worker_id: spec.workerId, kind: 'bundle' };
+    if (spec.fetchedHead !== null) request.since = spec.fetchedHead;
+    const reply = await transfer(spec.host, request, { sink: bundle, maxBytes: REMOTE_BUNDLE_MAX_BYTES, timeoutMs: BUNDLE_TIMEOUT_MS });
+    if (reply.event === 'error') throw new Error(`the host could not send the bundle: ${String(reply.code)}`);
+    if (reply.event !== 'file' || reply.missing === true) throw new Error('the host has no bundle for this worker');
+    await gitText(spec.repo, ['fetch', '--no-tags', bundle, `+${hostBranchRef(spec.workerId)}:${leaderRef}`]);
+    const fetched = (await gitText(spec.repo, ['rev-parse', '--verify', `${leaderRef}^{commit}`])).trim();
+    if (fetched !== head) throw new Error('the bundle does not hold the head the host reported');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Moves the worker branch to the head when that is a fast-forward. Reports a history that does not continue the branch. */
+async function moveBranch(spec: RemoteBranchSpec, head: string): Promise<RemoteBranchError | undefined> {
+  try {
+    const local = (await gitText(spec.repo, ['rev-parse', '--verify', `refs/heads/${spec.branch}^{commit}`])).trim();
+    if (local === head) return undefined;
+    const ancestor = await runGit(spec.repo, ['merge-base', '--is-ancestor', local, head]);
+    if (ancestor.status === 1) {
+      return failure(
+        'remote_history_rewritten',
+        `Commit ${local} was already sent to the leader and is no longer in your branch. Run git reset --soft ${local}, commit the result, then run the same command again.`,
+      );
+    }
+    if (ancestor.status !== 0) throw new Error(ancestor.stderr.trim() || 'git could not compare the worker branch with the head');
+    await gitText(spec.worktree, ['merge', '--ff-only', head]);
+    return undefined;
+  } catch (error) {
+    return failure('remote_merge_failed', messageOf(error));
+  }
+}
+
+/** The ref of the worker's branch on the host, as the host's bundle names it. */
+function hostBranchRef(workerId: string): string {
+  return `refs/heads/omc-remote/${workerId}`;
+}
+
+/** The ref that keeps the worker's commits on the leader, outside every branch. */
+function leaderRefOf(workerId: string): string {
+  return `refs/omc/remote/${workerId}`;
+}
+
+function failure(code: RemoteBranchErrorCode, message: string): RemoteBranchError {
+  return { code, message };
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Runs git with no prompt and no hooks, and resolves with its exit status. Rejects only when git cannot be started. */
+function runGit(cwd: string, args: readonly string[]): Promise<GitRun> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'git',
+      ['-c', `core.hooksPath=${NO_HOOKS_PATH}`, ...args],
+      { cwd, encoding: 'utf8', windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } },
+      (error, stdout, stderr) => {
+        if (error === null) {
+          resolve({ status: 0, stdout, stderr });
+          return;
+        }
+        const code: unknown = error.code;
+        if (typeof code !== 'number') {
+          reject(error);
+          return;
+        }
+        resolve({ status: code, stdout, stderr });
+      },
+    );
+  });
+}
+
+/** The output of a git call that must succeed. A failure carries the text git wrote to stderr. */
+async function gitText(cwd: string, args: readonly string[]): Promise<string> {
+  const run = await runGit(cwd, args);
+  if (run.status !== 0) throw new Error(run.stderr.trim() || `git ${args[0] ?? ''} exited with status ${run.status}`);
+  return run.stdout;
+}

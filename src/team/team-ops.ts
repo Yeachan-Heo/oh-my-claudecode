@@ -1089,8 +1089,12 @@ export async function teamRenewTaskClaim(
   claimToken: string,
   workerName: string,
   cwd: string,
+  leaseMs?: number,
 ): Promise<RenewTaskClaimResult> {
-  return renewTaskClaimImpl(taskId, claimToken, workerName, claimExtensionDeps(teamName, cwd));
+  return renewTaskClaimImpl(taskId, claimToken, workerName, {
+    ...claimExtensionDeps(teamName, cwd),
+    ...(leaseMs === undefined ? {} : { leaseMs }),
+  });
 }
 
 /**
@@ -1106,13 +1110,14 @@ export async function teamExtendClaimForQuestion(teamName: string, workerName: s
   }
 }
 
-function recoveryTransitionDeps(teamName: string, cwd: string, launchAttemptId?: string) {
+function recoveryTransitionDeps(teamName: string, cwd: string, launchAttemptId?: string, leaseMs?: number) {
   return {
     teamName, cwd, readTask: teamReadTask,
     readTeamConfig: teamReadConfig as (tn: string, c: string) => Promise<{ workers: Array<{ name: string }> } | null>,
     withTaskClaimLock, normalizeTask, isTerminalTaskStatus: isTerminalTeamTaskStatus,
     taskFilePath: (tn: string, tid: string, c: string) => canonicalTaskFilePath(tn, tid, c), writeAtomic,
     ...(launchAttemptId ? { launchAttemptId } : {}),
+    ...(leaseMs === undefined ? {} : { leaseMs }),
     readRecoverySidecar: async (tn: string, recoveryId: string, tid: string, c: string): Promise<TaskRecoveryRequeueSidecar | null | 'malformed'> => {
       const path = absPath(c, TeamPaths.taskRecoverySidecar(tn, recoveryId, tid));
       if (!existsSync(path)) return null;
@@ -1140,8 +1145,8 @@ export async function teamReleaseRecoveryReservation(teamName: string, cwd: stri
 }
 
 /** Runtime-owner-only continuation adoption; call before provider launch. */
-export async function teamAdoptRecoveryReservations(teamName: string, cwd: string, taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, launchAttemptId?: string): Promise<TaskRecoveryAdoptionResult[]> {
-  return adoptRecoveryReservationsImpl(taskIds, workerName, proof, recoveryTransitionDeps(teamName, cwd, launchAttemptId));
+export async function teamAdoptRecoveryReservations(teamName: string, cwd: string, taskIds: string[], workerName: string, proof: TaskRecoveryAdoptionProof, launchAttemptId?: string, leaseMs?: number): Promise<TaskRecoveryAdoptionResult[]> {
+  return adoptRecoveryReservationsImpl(taskIds, workerName, proof, recoveryTransitionDeps(teamName, cwd, launchAttemptId, leaseMs));
 }
 
 /** Hands a released worker's in_progress, pending and blocked tasks back to the queue; throws when a task's claim lock cannot be taken. */
@@ -1385,18 +1390,37 @@ async function writeMailbox(teamName: string, workerName: string, mailbox: TeamM
   await writeAtomic(p, JSON.stringify(mailbox, null, 2));
 }
 
+const MESSAGE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Appends one message to the recipient's mailbox. A `messageId` makes the send idempotent: a message that already
+ * has that id with the same sender, recipient, body and kind is returned without a second append or event, and any
+ * other message with that id is refused as `message_id_conflict`.
+ */
 export async function teamSendMessage(
   teamName: string,
   fromWorker: string,
   toWorker: string,
   body: string,
   cwd: string,
-  options: { kind?: TeamMessageKind } = {},
+  options: { kind?: TeamMessageKind; messageId?: string } = {},
 ): Promise<TeamMailboxMessage> {
+  if (options.messageId !== undefined && !MESSAGE_ID_PATTERN.test(options.messageId)) {
+    throw new Error('invalid_message_id');
+  }
   return withMailboxLock(teamName, toWorker, cwd, async () => {
     const mailbox = await readMailbox(teamName, toWorker, cwd, { failClosed: true });
+    if (options.messageId !== undefined) {
+      const existing = mailbox.messages.find((entry) => entry.message_id === options.messageId);
+      if (existing) {
+        if (existing.from_worker !== fromWorker || existing.to_worker !== toWorker || existing.body !== body || existing.kind !== options.kind) {
+          throw new Error('message_id_conflict');
+        }
+        return existing;
+      }
+    }
     const message: TeamMailboxMessage = {
-      message_id: randomUUID(),
+      message_id: options.messageId ?? randomUUID(),
       from_worker: fromWorker,
       to_worker: toWorker,
       body,

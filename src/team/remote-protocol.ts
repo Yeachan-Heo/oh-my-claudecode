@@ -26,6 +26,24 @@ export interface RemoteWorkerSpec {
   initial_prompt?: string;
 }
 
+/** The remote.json of one worker: what the leader's bridge needs to attach to it and keep it in sync. */
+export interface RemoteLaunchSpec {
+  host: string;
+  host_id: string;
+  repo: string;
+  team: string;
+  worker: string;
+  worker_id: string;
+  agent: CliAgentType;
+  model: string | null;
+  effort: string | null;
+  role: string | null;
+  base_commit: string;
+  initial_prompt?: string;
+  resume_session_id?: string;
+  expect_attempt_id?: string;
+}
+
 /** The record of one start of the remote worker process. */
 export interface RemoteRun {
   pid: number;
@@ -75,7 +93,8 @@ const HOST_STATUS_FILES = new Set([
   'provider-failure.json',
   'provider-state.json',
 ]);
-const VERDICT_FILE = /^verdict-[^/]*-[^/]*\.json$/;
+/** The name of a verdict file, verdict-<task>-<attempt>.json, or the plain verdict.json that a worker may write. */
+export const VERDICT_FILE = /^verdict(?:-[^/]*-[^/]*)?\.json$/;
 const FILES_OUT = 'files/out/';
 
 /**

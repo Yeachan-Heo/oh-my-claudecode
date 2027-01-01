@@ -1,0 +1,464 @@
+/**
+ * The leader's side of a remote worker's files: what the leader sends the host for one worker, and how it accepts the files the host
+ * sends back. Paths are relative to the team state root, with `/` between names. A refused host file leaves the leader's copy as it
+ * was, and the answer names why.
+ */
+import { randomUUID } from 'crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync, type Stats } from 'fs';
+import { dirname, join } from 'path';
+import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
+import { parseCliWorkerVerdict } from './cli-worker-contract.js';
+import { isWirePath, resolveInside, writeJsonAtomic } from './remote-files.js';
+import { isRemoteHostFile, REMOTE_FILE_MAX_BYTES } from './remote-protocol.js';
+import { HOST_JSON_MAX_BYTES, PROVIDER_STATE_MAX_BYTES } from './remote-sync-wire.js';
+
+/** The most entries one directory under files/in or files/out holds. */
+export const REMOTE_DIR_MAX_ENTRIES = 200;
+
+const LEADER_FIXED_MAILBOX = 'mailbox/leader-fixed.json';
+const FIRST_SYNC_FILES = ['.ready', 'status.json', 'heartbeat.json', 'shutdown-ack.json'] as const;
+const TIME_FIELDS = ['updated_at', 'at', 'recorded_at', 'last_turn_at'] as const;
+const PROVIDER_STATE_MAX_FUTURE_MS = 60_000;
+const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+const PROVIDER_ERROR_CODE = /^[a-z_]{1,64}$/;
+const STATUS_STATES: ReadonlySet<unknown> = new Set(['idle', 'working', 'blocked', 'done', 'failed', 'draining', 'unknown']);
+const PROVIDER_STATE_KINDS: ReadonlySet<unknown> = new Set(['working', 'waiting', 'idle', 'failed']);
+const PROVIDER_STATE_SOURCES: ReadonlySet<unknown> = new Set(['hook', 'rollout', 'acp']);
+const SHUTDOWN_STATUSES: ReadonlySet<unknown> = new Set(['accept', 'reject']);
+
+type HostFileKind =
+  | 'ready'
+  | 'status'
+  | 'heartbeat'
+  | 'shutdown-ack'
+  | 'verdict'
+  | 'provider-session'
+  | 'provider-failure'
+  | 'provider-state'
+  | 'out';
+
+/** The kinds whose file must name the host's launch attempt, and the kinds that name it only when the file has the field. */
+const LAUNCH_REQUIRED: ReadonlySet<HostFileKind> = new Set<HostFileKind>(['provider-session', 'provider-failure', 'provider-state']);
+const LAUNCH_OPTIONAL: ReadonlySet<HostFileKind> = new Set<HostFileKind>(['status', 'verdict']);
+
+const HOST_JSON_KINDS: ReadonlyMap<string, HostFileKind> = new Map<string, HostFileKind>([
+  ['status.json', 'status'],
+  ['heartbeat.json', 'heartbeat'],
+  ['shutdown-ack.json', 'shutdown-ack'],
+  ['provider-session.json', 'provider-session'],
+  ['provider-failure.json', 'provider-failure'],
+  ['provider-state.json', 'provider-state'],
+]);
+
+/** One file the leader sends: its wire path and its bytes. */
+export interface LeaderFile {
+  path: string;
+  bytes: Buffer;
+}
+
+/** The leader's paths in instruction files, and the host's paths for the same places. */
+export interface RemoteTextRewrite {
+  /** The leader's team state root, written as $OMC_TEAM_STATE_ROOT on the host. */
+  localStateRoot: string;
+  /** The leader's copy of the repository, and its path on the host. */
+  localRepo: string;
+  remoteRepo: string;
+  /** The omc command prefix the leader's instructions use, and the one the host runs. */
+  localCliPrefix: string;
+  remoteCliPrefix: string;
+}
+
+export interface LeaderFilesInput {
+  /** The team state root on the leader. */
+  teamRoot: string;
+  worker: string;
+  /** WorkerInfo.assigned_tasks of the worker. */
+  assignedTasks: readonly string[];
+  /** True only for the first sync of a worker start, which also sends the start files. */
+  firstSync: boolean;
+  rewrite: RemoteTextRewrite;
+}
+
+export interface LeaderFiles {
+  files: LeaderFile[];
+  /** Why some files are not sent, for the worker's remote.log and remote-link.json. */
+  problems: string[];
+}
+
+export interface HostFileInput {
+  /** The team state root on the leader. */
+  teamRoot: string;
+  worker: string;
+  /** The wire path of the file, relative to the team state root. */
+  path: string;
+  bytes: Buffer;
+  /** The last state line of the host: its clock, and the launch attempt it reports. */
+  hostState: { now: string; launch_attempt_id?: string };
+  /** The launch attempt of the current panel. It replaces the host's launch attempt in the files that carry one. */
+  panelLaunchAttemptId: string;
+  /** The leader's clock, in milliseconds since the epoch. */
+  nowMs: number;
+}
+
+/** The answer to a file from the host. `rejected` names why it was refused; without it the file is stored. */
+export interface HostFileAnswer {
+  rejected?: string;
+}
+
+/**
+ * The files the leader sends the host for one worker, read from the leader's state now. The start files go out only on the first
+ * sync. A task goes out when the worker owns it or is assigned to it, and a claim held by another worker loses its token. The
+ * worker's own messages go out as a copy of leader-fixed.json. inbox.md and AGENTS.md get the host's paths.
+ */
+export function leaderFilesFor(input: LeaderFilesInput): LeaderFiles {
+  const { teamRoot, worker, rewrite } = input;
+  const workerDir = `workers/${worker}`;
+  const files: LeaderFile[] = [];
+  const problems: string[] = [];
+
+  addRegular(files, teamRoot, 'config.json');
+  addRegular(files, teamRoot, 'manifest.json');
+  addRegular(files, teamRoot, `mailbox/${worker}.json`);
+  addLeaderFixed(files, problems, teamRoot, worker);
+  addTasks(files, problems, teamRoot, worker, input.assignedTasks);
+
+  const inbox = readRegular(join(teamRoot, workerDir, 'inbox.md'));
+  if (inbox !== null) {
+    const rewritten = rewriteText(inbox.toString('utf8'), rewrite);
+    files.push({ path: `${workerDir}/inbox.md`, bytes: Buffer.from(`Read $OMC_TEAM_STATE_ROOT/${workerDir}/AGENTS.md first.\n${rewritten}`) });
+  }
+  addText(files, teamRoot, `${workerDir}/AGENTS.md`, rewrite);
+  addRegular(files, teamRoot, `${workerDir}/shutdown-request.json`);
+  collectFilesIn(join(teamRoot, workerDir, 'files', 'in'), `${workerDir}/files/in`, files, problems);
+
+  if (input.firstSync) {
+    for (const name of FIRST_SYNC_FILES) addRegular(files, teamRoot, `${workerDir}/${name}`);
+  }
+  return { files, problems };
+}
+
+/**
+ * Stores one file the host sent. Only the paths the host may send for this worker are accepted, and JSON is checked against the
+ * shape its reader accepts. Launch attempts are checked and replaced by the panel's, and clock fields move by the difference between
+ * the two clocks. Nothing is written unless the file passes every check.
+ */
+export function acceptHostFile(input: HostFileInput): HostFileAnswer {
+  try {
+    storeHostFile(input);
+    return {};
+  } catch (error) {
+    if (error instanceof RemoteError) return { rejected: error.message };
+    throw error;
+  }
+}
+
+function storeHostFile(input: HostFileInput): void {
+  const { teamRoot, worker, path, bytes } = input;
+  if (!isRemoteHostFile(worker, path)) refuse('the host may not send this path for the worker');
+  const kind = hostFileKind(worker, path);
+  const target = resolveInside(teamRoot, path);
+
+  if (kind === 'out') {
+    if (bytes.length > REMOTE_FILE_MAX_BYTES) refuse('the file is larger than 64 MiB');
+    if (!existsSync(target) && entryCount(dirname(target)) >= REMOTE_DIR_MAX_ENTRIES) refuse('the directory already holds 200 entries');
+    mkdirSync(dirname(target), { recursive: true });
+    writeBytesAtomic(target, bytes);
+    return;
+  }
+  if (kind === 'ready') {
+    if (bytes.length > HOST_JSON_MAX_BYTES) refuse('the file is larger than 64 KiB');
+    mkdirSync(dirname(target), { recursive: true });
+    writeBytesAtomic(target, bytes);
+    return;
+  }
+
+  const record = parseHostJson(bytes, kind);
+  const hostMs = Date.parse(input.hostState.now);
+  if (!Number.isFinite(hostMs)) refuse('the host state has no readable clock');
+  checkLaunchAttempt(kind, record, input.hostState.launch_attempt_id, input.panelLaunchAttemptId);
+  moveClock(record, input.nowMs - hostMs);
+  if (kind === 'provider-session') record.transcript_path = null;
+  if (kind === 'provider-state') delete record.transcript_path;
+
+  checkShape(kind, record, jsonText(record), input.nowMs);
+  mkdirSync(dirname(target), { recursive: true });
+  writeJsonAtomic(target, record);
+}
+
+function hostFileKind(worker: string, path: string): HostFileKind {
+  const rest = path.slice(`workers/${worker}/`.length);
+  if (rest.startsWith('files/out/')) return 'out';
+  if (rest === '.ready') return 'ready';
+  // isRemoteHostFile admits nothing else, so what is left is a verdict file.
+  return HOST_JSON_KINDS.get(rest) ?? 'verdict';
+}
+
+function parseHostJson(bytes: Buffer, kind: HostFileKind): Record<string, unknown> {
+  const max = kind === 'provider-state' ? PROVIDER_STATE_MAX_BYTES : HOST_JSON_MAX_BYTES;
+  if (bytes.length > max) refuse(`the file is larger than ${max} bytes`);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString('utf8'));
+  } catch {
+    refuse('the file is not valid JSON');
+  }
+  if (!isRecord(parsed)) refuse('the file is not a JSON object');
+  return parsed;
+}
+
+/**
+ * A file of a kind that carries a launch attempt must name the host's launch, and is written with the panel's. A status file or a
+ * verdict carries one only sometimes, so it is checked only when the field is there. A missing field is never added.
+ */
+function checkLaunchAttempt(
+  kind: HostFileKind,
+  record: Record<string, unknown>,
+  hostLaunchAttemptId: string | undefined,
+  panelLaunchAttemptId: string,
+): void {
+  if (!LAUNCH_REQUIRED.has(kind) && !(LAUNCH_OPTIONAL.has(kind) && 'launch_attempt_id' in record)) return;
+  const value = record.launch_attempt_id;
+  if (typeof value !== 'string' || value !== hostLaunchAttemptId) {
+    refuse('launch_attempt_id is not the launch attempt the host reports');
+  }
+  record.launch_attempt_id = panelLaunchAttemptId;
+}
+
+/** Moves the clock fields by the difference between the leader's clock and the host's. Missing and empty fields stay as they are. */
+function moveClock(record: Record<string, unknown>, offsetMs: number): void {
+  if (offsetMs === 0) return;
+  for (const key of TIME_FIELDS) {
+    const value = record[key];
+    if (typeof value !== 'string' || value === '') continue;
+    const ms = Date.parse(value);
+    if (Number.isFinite(ms)) record[key] = new Date(ms + offsetMs).toISOString();
+  }
+}
+
+/**
+ * The shape each reader accepts. The readers of provider-state, provider-session, shutdown-ack and provider-failure are private or
+ * read a path, so their rules are kept here. The verdict is checked by parseCliWorkerVerdict.
+ */
+function checkShape(kind: HostFileKind, record: Record<string, unknown>, text: string, nowMs: number): void {
+  switch (kind) {
+    case 'status':
+      if (!STATUS_STATES.has(record.state)) refuse('status.json has no known state');
+      if (record.updated_at !== undefined && typeof record.updated_at !== 'string') refuse('status.json has a bad updated_at');
+      return;
+    case 'heartbeat':
+      if (typeof record.last_turn_at !== 'string') refuse('heartbeat.json has no last_turn_at');
+      return;
+    case 'shutdown-ack':
+      if (!SHUTDOWN_STATUSES.has(record.status)) refuse('shutdown-ack.json has no accept or reject status');
+      if (record.reason !== undefined && typeof record.reason !== 'string') refuse('shutdown-ack.json has a bad reason');
+      if (record.updated_at !== undefined && !isTimestamp(record.updated_at)) refuse('shutdown-ack.json has a bad updated_at');
+      return;
+    case 'verdict':
+      try {
+        parseCliWorkerVerdict(text);
+      } catch (error) {
+        refuse(error instanceof Error ? error.message : 'the verdict is not valid');
+      }
+      return;
+    case 'provider-session':
+      if (!isProviderSession(record)) refuse('provider-session.json has the wrong shape');
+      return;
+    case 'provider-failure':
+      if (!isProviderFailure(record)) refuse('provider-failure.json has the wrong shape');
+      return;
+    case 'provider-state':
+      if (!isProviderState(record, nowMs)) refuse('provider-state.json has the wrong shape');
+      return;
+    case 'ready':
+    case 'out':
+      return;
+  }
+}
+
+function isProviderSession(record: Record<string, unknown>): boolean {
+  return record.schema_version === 1
+    && (record.provider === 'claude' || record.provider === 'codex')
+    && typeof record.session_id === 'string' && SESSION_ID_PATTERN.test(record.session_id)
+    && (record.transcript_path === null || typeof record.transcript_path === 'string')
+    && typeof record.cwd === 'string'
+    && (record.launch_attempt_id === null || typeof record.launch_attempt_id === 'string')
+    && (record.host_pid === null || typeof record.host_pid === 'number')
+    && (record.source === 'hook' || record.source === 'rollout')
+    && typeof record.recorded_at === 'string';
+}
+
+function isProviderFailure(record: Record<string, unknown>): boolean {
+  return record.schema_version === 1
+    && typeof record.error === 'string' && PROVIDER_ERROR_CODE.test(record.error)
+    && isTimestamp(record.at)
+    && (record.launch_attempt_id === null || typeof record.launch_attempt_id === 'string');
+}
+
+function isProviderState(record: Record<string, unknown>, nowMs: number): boolean {
+  if (record.schema_version !== 1 || typeof record.provider !== 'string') return false;
+  if (!PROVIDER_STATE_SOURCES.has(record.source) || !PROVIDER_STATE_KINDS.has(record.state)) return false;
+  if (typeof record.updated_at !== 'string') return false;
+  const updatedMs = Date.parse(record.updated_at);
+  return Number.isFinite(updatedMs) && updatedMs <= nowMs + PROVIDER_STATE_MAX_FUTURE_MS;
+}
+
+function isTimestamp(value: unknown): boolean {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value));
+}
+
+/** Writes bytes through a temporary file in the same directory, so a reader sees the old file or the new one, never half. */
+function writeBytesAtomic(path: string, bytes: Buffer): void {
+  const staging = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(staging, bytes, { mode: 0o600 });
+    renameSync(staging, path);
+  } catch (error) {
+    rmSync(staging, { force: true });
+    throw error;
+  }
+}
+
+function entryCount(directory: string): number {
+  return existsSync(directory) ? readdirSync(directory).length : 0;
+}
+
+function refuse(message: string): never {
+  throw new RemoteError('rejected', message);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function jsonText(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+/** The stat of a path without following a link, or null when nothing is there. */
+function lstatOrNull(path: string): Stats | null {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw error;
+  }
+}
+
+/** The bytes of a regular file, or null when it is missing or is not a regular file. A link is never followed. */
+function readRegular(path: string): Buffer | null {
+  const stat = lstatOrNull(path);
+  return stat !== null && stat.isFile() ? readFileSync(path) : null;
+}
+
+function addRegular(files: LeaderFile[], teamRoot: string, path: string): void {
+  const bytes = readRegular(join(teamRoot, path));
+  if (bytes !== null) files.push({ path, bytes });
+}
+
+function addText(files: LeaderFile[], teamRoot: string, path: string, rewrite: RemoteTextRewrite): void {
+  const bytes = readRegular(join(teamRoot, path));
+  if (bytes !== null) files.push({ path, bytes: Buffer.from(rewriteText(bytes.toString('utf8'), rewrite)) });
+}
+
+/** The leader's copy of the mailbox with only the messages the worker sent. The rest of the file is kept. */
+function addLeaderFixed(files: LeaderFile[], problems: string[], teamRoot: string, worker: string): void {
+  const bytes = readRegular(join(teamRoot, LEADER_FIXED_MAILBOX));
+  if (bytes === null) return;
+  const parsed = parseJsonOrNull(bytes);
+  if (!isRecord(parsed) || !Array.isArray(parsed.messages)) {
+    problems.push(`${LEADER_FIXED_MAILBOX}: not a mailbox, not sent`);
+    return;
+  }
+  const messages = parsed.messages.filter((message) => isRecord(message) && message.from_worker === worker);
+  files.push({ path: LEADER_FIXED_MAILBOX, bytes: Buffer.from(jsonText({ ...parsed, messages })) });
+}
+
+/**
+ * The tasks of the worker: those it owns and those it is assigned to. A claim held by another worker loses its token, which the
+ * worker must not see.
+ */
+function addTasks(files: LeaderFile[], problems: string[], teamRoot: string, worker: string, assignedTasks: readonly string[]): void {
+  const directory = join(teamRoot, 'tasks');
+  if (!existsSync(directory)) return;
+  for (const name of readdirSync(directory).sort()) {
+    if (!name.endsWith('.json')) continue;
+    const bytes = readRegular(join(directory, name));
+    if (bytes === null) continue;
+    const task = parseJsonOrNull(bytes);
+    if (!isRecord(task)) {
+      problems.push(`tasks/${name}: not a task, not sent`);
+      continue;
+    }
+    const assigned = typeof task.id === 'string' && assignedTasks.includes(task.id);
+    if (task.owner !== worker && !assigned) continue;
+    const claim = task.claim;
+    if (isRecord(claim) && claim.owner !== worker) delete claim.token;
+    files.push({ path: `tasks/${name}`, bytes: Buffer.from(jsonText(task)) });
+  }
+}
+
+/** The regular files under a directory. A directory holds at most REMOTE_DIR_MAX_ENTRIES entries, and a file at most 64 MiB. */
+function collectFilesIn(directory: string, prefix: string, files: LeaderFile[], problems: string[]): void {
+  const stat = lstatOrNull(directory);
+  if (stat === null || !stat.isDirectory()) return;
+  const names = readdirSync(directory).sort();
+  if (names.length > REMOTE_DIR_MAX_ENTRIES) {
+    problems.push(`${prefix}: ${names.length - REMOTE_DIR_MAX_ENTRIES} entries over the ${REMOTE_DIR_MAX_ENTRIES} limit, not sent`);
+  }
+  for (const name of names.slice(0, REMOTE_DIR_MAX_ENTRIES)) {
+    const path = `${prefix}/${name}`;
+    if (!isWirePath(path)) {
+      problems.push(`${path}: the name cannot be sent, not sent`);
+      continue;
+    }
+    const entry = join(directory, name);
+    const entryStat = lstatSync(entry);
+    if (entryStat.isDirectory()) {
+      collectFilesIn(entry, path, files, problems);
+    } else if (entryStat.isFile()) {
+      if (entryStat.size > REMOTE_FILE_MAX_BYTES) {
+        problems.push(`${path}: larger than 64 MiB, not sent`);
+      } else {
+        files.push({ path, bytes: readFileSync(entry) });
+      }
+    }
+  }
+}
+
+function parseJsonOrNull(bytes: Buffer): unknown {
+  try {
+    return JSON.parse(bytes.toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The leader's paths in a text file, replaced by the host's. The state root and the repository are plain paths. The omc prefix is
+ * matched as a whole word, so it does not change `.omc` or a longer name that contains it.
+ */
+function rewriteText(text: string, rewrite: RemoteTextRewrite): string {
+  const withState = replaceLiteral(text, rewrite.localStateRoot, '$OMC_TEAM_STATE_ROOT');
+  const withRepo = replaceLiteral(withState, rewrite.localRepo, rewrite.remoteRepo);
+  return replaceWord(withRepo, rewrite.localCliPrefix, rewrite.remoteCliPrefix);
+}
+
+function replaceLiteral(text: string, from: string, to: string): string {
+  return from === '' ? text : text.split(from).join(to);
+}
+
+function replaceWord(text: string, word: string, to: string): string {
+  if (word === '') return text;
+  const isPartOfName = (char: string | undefined): boolean => char !== undefined && /[\w./\\-]/.test(char);
+  let out = '';
+  let from = 0;
+  for (;;) {
+    const at = text.indexOf(word, from);
+    if (at === -1) return out + text.slice(from);
+    const end = at + word.length;
+    out += text.slice(from, at);
+    out += isPartOfName(text[at - 1]) || isPartOfName(text[end]) ? word : to;
+    from = end;
+  }
+}
