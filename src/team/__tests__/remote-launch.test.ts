@@ -8,7 +8,14 @@ import { tmpdir } from 'os';
 import { dirname, join, relative } from 'path';
 import { assertHostRecordedLaunch } from '../container-launch-record.js';
 import { validateWorkerLaunchDescriptor } from '../model-contract.js';
-import { buildRemoteLaunchDescriptor, isRemoteLaunch, readRemoteSpec, remoteSpecPath, writeRemoteSpec } from '../remote-launch.js';
+import {
+  buildRemoteLaunchDescriptor,
+  isRemoteLaunch,
+  readRemoteSpec,
+  remotePanelConfigEnv,
+  remoteSpecPath,
+  writeRemoteSpec,
+} from '../remote-launch.js';
 import { remoteWorkerId, type RemoteLaunchSpec } from '../remote-protocol.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 import type { WorkerLaunchDescriptor } from '../types.js';
@@ -115,6 +122,33 @@ describe('remoteSpecPath', () => {
   it('puts remote.json in the worker directory of the team state', () => {
     expect(specPathOf(WORKER)).toBe(join(teamStateRoot(leader, TEAM), 'workers', WORKER, 'remote.json'));
     expect(specPathOf(WORKER)).toBe(join(absPath(leader, TeamPaths.workerDir(TEAM, WORKER)), 'remote.json'));
+  });
+});
+
+describe('remotePanelConfigEnv', () => {
+  it('passes OMC_HOME and XDG_CONFIG_HOME of the leader when both are set', () => {
+    expect(remotePanelConfigEnv({ OMC_HOME: '/leader/omc', XDG_CONFIG_HOME: '/leader/config' })).toEqual({
+      OMC_HOME: '/leader/omc',
+      XDG_CONFIG_HOME: '/leader/config',
+    });
+  });
+
+  it('passes nothing when neither variable is set', () => {
+    expect(remotePanelConfigEnv({ PATH: '/usr/bin' })).toEqual({});
+  });
+
+  it('passes only the variable that is set', () => {
+    expect(remotePanelConfigEnv({ OMC_HOME: '/leader/omc' })).toEqual({ OMC_HOME: '/leader/omc' });
+    expect(remotePanelConfigEnv({ XDG_CONFIG_HOME: '/leader/config' })).toEqual({ XDG_CONFIG_HOME: '/leader/config' });
+  });
+
+  it('does not pass an empty value', () => {
+    expect(remotePanelConfigEnv({ OMC_HOME: '', XDG_CONFIG_HOME: '' })).toEqual({});
+    expect(remotePanelConfigEnv({ OMC_HOME: '', XDG_CONFIG_HOME: '/leader/config' })).toEqual({ XDG_CONFIG_HOME: '/leader/config' });
+  });
+
+  it('reads the environment it is given, not the process environment', () => {
+    expect(remotePanelConfigEnv({})).toEqual({});
   });
 });
 
