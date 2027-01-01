@@ -13771,6 +13771,9 @@ async function shutdownTeamState(
   // requests are out, and the trees are held here, signalled in step 4 and written with the fence, which stops before it terminates a
   // provider when it cannot write them and the switch requires it.
   config = await revalidateShutdownFence();
+  // closeWorker reads this const, not `config`: a closure does not keep the narrowed type of a let. `config` is reassigned only by
+  // rollbackShutdownForRetry, which runs after every worker is closed, so this is the config closeWorker would read.
+  const closingConfig: TeamConfig = config;
   // 4. Force kill remaining tmux panes
   const recordedWorkerPaneIds = config.workers
     .map((w) => w.pane_id)
@@ -13780,7 +13783,7 @@ async function shutdownTeamState(
   // Each worker is closed on its own (closeWorker): an error in one does not stop the others. The outcomes are read in config.workers order
   // below, so the lists of workers that were not closed do not depend on which worker finished first.
   type WorkerCloseOutcome = { name: string; providerFailed: boolean; pane: "alive" | "unknown" | null };
-  const closeWorker = async (worker: (typeof config.workers)[number]): Promise<WorkerCloseOutcome> => {
+  const closeWorker = async (worker: (typeof closingConfig.workers)[number]): Promise<WorkerCloseOutcome> => {
     const outcome: WorkerCloseOutcome = { name: worker.name, providerFailed: false, pane: null };
     // A stopped worker is counted as stopped with or without --force; its old pane is not touched.
     if (isStoppedParkedWorker(worker)) return outcome;
@@ -13797,7 +13800,7 @@ async function shutdownTeamState(
     }
     if (!worker.launch_attempt_id) {
       if (worker.proven_unspawned_pane === true) {
-        const ownership = configuredPaneOwnership(config, worker);
+        const ownership = configuredPaneOwnership(closingConfig, worker);
         if (ownership && (await cleanupProvenUnspawnedPane(ownership))) return outcome;
       }
       // Provider termination cannot be proven without its exact launch
@@ -13807,18 +13810,18 @@ async function shutdownTeamState(
       return outcome;
     }
     const provider = worker.launch_descriptor?.provider ?? worker.worker_cli;
-    if (!provider || !config.tmux_session) {
+    if (!provider || !closingConfig.tmux_session) {
       outcome.providerFailed = true;
       return outcome;
     }
-    const initialOwnership = configuredPaneOwnership(config, worker);
+    const initialOwnership = configuredPaneOwnership(closingConfig, worker);
     const initialPaneLiveness = initialOwnership
       ? await getOwnedWorkerLiveness(initialOwnership)
       : "unknown";
     let paneOwnership: WorkerPaneOwnership | null = null;
     if (initialPaneLiveness !== "dead") {
       const ownership = await adoptWorkerPaneOwnership(
-        workerPaneOwnershipInput(config, worker.name, worker.pane_id),
+        workerPaneOwnershipInput(closingConfig, worker.name, worker.pane_id),
       );
       if (!ownership.ok) {
         // Issue #4261: When ownership cannot be verified (pane doesn't exist),

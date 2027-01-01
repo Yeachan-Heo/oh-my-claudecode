@@ -231,6 +231,7 @@ export const bundles: readonly BundleEntry[] = [
       },
       {
         feature: 'abandoned-cleanup',
+        mode: 'stop',
         without: 'Teams and programs left by a session that ended stay open until you find them yourself.',
         startsOff: 'It can stop idle teams and programs by itself once the grace time passes.',
       },

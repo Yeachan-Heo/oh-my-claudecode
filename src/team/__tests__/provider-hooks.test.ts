@@ -518,7 +518,7 @@ describe('installCursorHooks and removeCursorHooks', () => {
     const ran = join(root, 'ran.log');
     writeFileSync(join(root, 'scripts', SCRIPT_NAME), MARKER_SCRIPT);
     installCursorHooks({ cursorHome: cursorHome() });
-    const env = { ...process.env, STUB_RAN: ran };
+    const env: NodeJS.ProcessEnv = { ...process.env, STUB_RAN: ran };
     delete env.OMC_TEAM_WORKER;
 
     for (const event of CURSOR_EVENTS) {

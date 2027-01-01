@@ -37,6 +37,7 @@ interface RunnerExports {
   budgetGuardPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   checkQueuePreCheck(targetPath: string, env: Record<string, string | undefined>, platform: NodeJS.Platform): number | null;
   checkQueueReleasePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  turnFailedPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
   memoryHookPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }

@@ -1614,6 +1614,13 @@ describe('git-guardrails hook', () => {
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
   });
+  it('blocks a push behind a long tail of -c clusters', async () => {
+    const command = `bash ${Array(130000).fill('-cc').join(' ')} 'git push origin main'`;
+    const result = await runHook(command, enabled);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain('blocked "git push"');
+  });
+
 
   it('bounds the script text accumulated by a long option scan', async () => {
     const huge = `bash ${Array(15).fill(`-${'c'.repeat(8500)}`).join(' ')} 'echo ok'`;

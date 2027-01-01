@@ -2654,6 +2654,10 @@
       "class": "public"
     },
     {
+      "name": "OMC_TEAM_NAME",
+      "class": "public"
+    },
+    {
       "name": "OMC_TEAM_NO_RC",
       "class": "internal"
     },

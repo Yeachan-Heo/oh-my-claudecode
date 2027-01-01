@@ -1081,6 +1081,7 @@ const group: GroupFile = {
     { kind: 'value', name: 'OMC_SESSION_START_CONTEXT_BUDGET', feature: 'session-start-context' },
     { kind: 'value', name: 'OMC_STALE_RUN_HOURS', feature: 'stale-run-watchdog' },
     { kind: 'value', name: 'OMC_SMITHERY_API_KEY', feature: 'mcp-registry' },
+    { kind: 'value', name: 'OMC_SSH_BIN', feature: 'tools-ssh' },
   ],
   internal: [
     {

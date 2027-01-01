@@ -79,14 +79,14 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function userHome(env) {
+function userHomeDir(env) {
   if (process.platform === 'win32') return env.USERPROFILE || env.HOME || homedir();
   return env.HOME || homedir();
 }
 
 /** Service files always live in <home>/.omc/services, whatever OMC_STATE_DIR says: the unit, status and hooks find them there. */
 function servicesDirOf(env) {
-  return join(userHome(env), '.omc', 'services');
+  return join(userHomeDir(env), '.omc', 'services');
 }
 
 /** The file where the daemons announce the code to run; it lives in the OMC state root of the config (src/lib/daemon-code.ts). */
@@ -94,13 +94,13 @@ function daemonCodeFileOf(env) {
   const explicit = env.OMC_HOME?.trim();
   if (explicit) return join(explicit, 'state', 'daemon-code.json');
   if (process.platform === 'win32' || process.platform === 'darwin') {
-    return join(userHome(env), '.omc', 'state', 'daemon-code.json');
+    return join(userHomeDir(env), '.omc', 'state', 'daemon-code.json');
   }
-  return join(env.XDG_STATE_HOME || join(userHome(env), '.local', 'state'), 'omc', 'daemon-code.json');
+  return join(env.XDG_STATE_HOME || join(userHomeDir(env), '.local', 'state'), 'omc', 'daemon-code.json');
 }
 
 function configDirOf(env) {
-  return env.CLAUDE_CONFIG_DIR?.trim() || env.OMC_CLAUDE_CONFIG_DIR?.trim() || join(userHome(env), '.claude');
+  return env.CLAUDE_CONFIG_DIR?.trim() || env.OMC_CLAUDE_CONFIG_DIR?.trim() || join(userHomeDir(env), '.claude');
 }
 
 function pluginBaseOf(env) {

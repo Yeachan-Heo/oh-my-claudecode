@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { mkdtempSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
@@ -51,8 +51,8 @@ function releaseResult(overrides: Partial<ScaleReleaseResult>): ScaleReleaseResu
 }
 
 describe('teamCommand release', () => {
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
   let isolationDir: string;
 
   const printed = () => logSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');

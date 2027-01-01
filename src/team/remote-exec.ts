@@ -107,23 +107,27 @@ function writeRunRecord(dir: string, record: { identity: string; launchAttemptId
   writeJsonAtomic(join(dir, 'run.json'), run);
 }
 
-/** Records the Codex rollout of the run as the worker's conversation, once it is found. Returns whether it was found. */
-function recordCodexConversation(
+/**
+ * Records the Codex rollout of the run as the worker's conversation, once it is found. Resolves whether it was found. Nothing is written
+ * once `stillRunning` is false: a search that ends after the run has ended must not record the conversation of a later run.
+ */
+async function recordCodexConversation(
   workerId: string,
   spec: StoredWorkerSpec,
   launch: RemoteAgentLaunch,
   start: RemoteStart,
   startedMs: number,
-): boolean {
+  stillRunning: () => boolean,
+): Promise<boolean> {
   const codexHome = launch.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
-  const found = findCodexWorkerConversation({
+  const found = await findCodexWorkerConversation({
     codexHome,
     workerCwd: launch.cwd,
     launchAttemptId: start.launch_attempt_id,
     startedAfterMs: startedMs - CODEX_START_SLACK_MS,
     exclusiveCwd: true,
   });
-  if (found === null) return false;
+  if (found === null || !stillRunning()) return false;
   const record: WorkerConversation = {
     schema_version: 1,
     provider: 'codex',
@@ -333,12 +337,21 @@ function superviseAgent(
         if (stopReason === undefined && Date.now() - lastContactMs(dir, startedMs) > contactLimitMs) stop('leader_gone');
       }, checkMs));
       if (spec.agent === 'codex') {
+        // A search is started only once the previous one has ended, so slow searches do not pile up.
+        let searching = false;
         const poll: NodeJS.Timeout = setInterval(() => {
-          try {
-            if (recordCodexConversation(workerId, spec, launch, start, startedMs)) clearInterval(poll);
-          } catch (error) {
-            console.error(error instanceof Error ? error.message : String(error));
-          }
+          if (searching) return;
+          searching = true;
+          void recordCodexConversation(workerId, spec, launch, start, startedMs, () => !finished)
+            .then((recorded) => {
+              if (recorded) clearInterval(poll);
+            })
+            .catch((error: unknown) => {
+              console.error(error instanceof Error ? error.message : String(error));
+            })
+            .finally(() => {
+              searching = false;
+            });
         }, CODEX_POLL_MS);
         intervals.add(poll);
       }
