@@ -6,9 +6,8 @@
  * is masked; only the Bot word stays readable there. The header rule runs first, because the masking rules would take the
  * scheme word of `Authorization: Bot <token>` and leave the token behind.
  *
- * The Bearer value is masked before the token rules run, with the rule of `maskSecrets`: a value that holds a GitHub JWT
- * would otherwise have its JWT replaced first, and the Bearer rule of `maskSecrets` would stop at the asterisks and leave
- * the rest of the value readable.
+ * A Bearer value that holds a GitHub JWT has asterisks in it after the token rules, and the Bearer rule of `maskSecrets` stops at them. The
+ * rest of such a value is masked at the end: before, it would take names and scheme words by which the rules find the next value.
  *
  * The Jev long-string rule also masks any identifier of 32 or more letters and digits in the text, UUIDs and 32-character
  * hashes included. That is the wide profile's deliberate trade-off: a credential is never left readable in a transcript.
@@ -19,7 +18,9 @@ import { redactTokens } from '../../notifications/redact.js';
 import { stripAnsi } from '../../utils/string-width.js';
 
 const MARKER = /\*\*\*/g;
-const BEARER_VALUE_RULE = /(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}/gi;
+const GITHUB_JWT_START = /ghs_(?:\d+_)?eyJ/;
+/** A Bearer value that is masked in part. */
+const MASKED_BEARER_VALUE = /(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]*\*{3}[A-Za-z0-9._~+/=*-]*/gi;
 
 function markerCount(text: string): number {
   return text.match(MARKER)?.length ?? 0;
@@ -31,8 +32,8 @@ function markerCount(text: string): number {
  */
 export function redactImportedText(text: string): { value: string; redactions: number } {
   const visible = stripAnsi(text);
-  const outer = visible.replace(BEARER_VALUE_RULE, '$1***');
-  const masked = maskSecrets(redactTokens(outer, { prose: true }), { keepGitHashes: true });
+  const rules = maskSecrets(redactTokens(visible, { prose: true }), { keepGitHashes: true });
+  const masked = GITHUB_JWT_START.test(visible) ? rules.replace(MASKED_BEARER_VALUE, '$1***') : rules;
   return { value: masked, redactions: Math.max(0, markerCount(masked) - markerCount(visible)) };
 }
 

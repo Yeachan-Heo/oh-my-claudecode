@@ -970,6 +970,11 @@ describe('session import: redaction of conversation text', () => {
       const jwt = `ghs_eyJ${'a'.repeat(33)}.eyJ${'b'.repeat(40)}.${'c'.repeat(20)}-_${'d'.repeat(20)}`;
       expect(redactImportedText(`Bearer _${jwt}/canary-credential-1234567`).value).toBe('Bearer ***');
       expect(redactImportedText(`Authorization: Bearer _${jwt}/canary-credential-1234567`).value).toBe('Authorization: Bearer ***');
+      // A name or a scheme word at the end of the value still masks what it names.
+      for (const next of ['-password: ', '-Bearer ', '/Authorization: Bot ']) {
+        expect(redactImportedText(`Bearer ${jwt}${next}canary-next-1234`).value).not.toContain('canary');
+      }
+      expect(redactImportedText('Bearer _abcdefgh_password: canary-next-1234').value).toBe('Bearer ***: ***');
     } finally {
       vi.unstubAllEnvs();
     }
