@@ -508,6 +508,34 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
   });
 
   it.each([
+    ['waits for a helper of a hook', 'helper', true, 'unknown', 'unknown'],
+    ['waits for a helper of a hook outside the team paths', 'helper', false, 'unknown', 'unknown'],
+    ['does not wait for an agent that a hook started', 'gpg-agent', true, 'stopped', 'already-dead'],
+  ])('%s that got the PID of the owner and has its own session, and never ends it', async (_name, program, inTeam, status, result) => {
+    const root = tempDir('omc-darwin-session-reuse-');
+    const outside = tempDir('omc-darwin-session-reuse-outside-');
+    const instanceId = 'darwin-session-reuse';
+    const { startedAt } = await startOwner(true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const file = join(root, program);
+    symlinkSync(process.execPath, file);
+    const helper = await spawnReady(file, ['-e', READY_SLEEP], inTeam ? root : outside, { ...markedEnv(instanceId), GIT_PREFIX: '' });
+    expect(inspectServiceOwnerGroup(helper.pid!, startedAt, startedAt, [root], instanceId)).toEqual({ status });
+    await expect(terminateServiceOwnerProcessGroup(helper.pid!, startedAt, startedAt, 1_000, [root], instanceId)).resolves.toBe(result);
+    expect(isAlive(helper.pid!)).toBe(true);
+  });
+
+  it('ends a running owner that was itself started by a Git hook', async () => {
+    const root = tempDir('omc-darwin-owner-in-hook-');
+    const instanceId = 'darwin-owner-in-hook';
+    const started = await spawnNodeCandidate(root, { ...markedEnv(instanceId), GIT_PREFIX: '' });
+    asDarwin();
+    const startedAt = strictProcessStartIdentityForPlatform(started.pid!, 'darwin')!;
+    await expect(terminateServiceOwnerProcessGroup(started.pid!, startedAt, startedAt, 5_000, [root], instanceId)).resolves.toBe('terminated');
+    await vi.waitFor(() => expect(isAlive(started.pid!)).toBe(false), { timeout: 5_000 });
+  });
+
+  it.each([
     ['waits for a hook that runs the shutdown itself, and never ends it', 'shutdown'],
     ['finds and ends a hook whose child got the PID of the owner, and that child', 'reuse'],
   ])('%s', async (_name, kind) => {

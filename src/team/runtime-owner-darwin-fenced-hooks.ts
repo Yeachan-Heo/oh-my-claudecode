@@ -262,9 +262,10 @@ function inspectorProcessPids(entries: ReadonlyMap<number, DarwinProcessEntry>):
  * unknown if it has the marker and Git started it, else it is skipped, such as a tmux server of the owner and its panes.
  * A hidden environment is never killed either: inside a team path it makes the answer unknown, elsewhere it is skipped,
  * and so is one in a terminal that does not come from a hook. Below a Git process of the owner, a process without a
- * readable marker makes the answer unknown too. Nothing in the session of `excludedPid` is considered.
+ * readable marker makes the answer unknown too. Nothing in the session of `excludedPid` is considered. The exception is that process itself
+ * if it got the PID after the owner ended (`pidReused`): a hook can have started it. It is never ended, but cleanup waits for it.
  */
-export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, excludedPid?: number): DarwinFencedHooksInspection {
+export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, excludedPid?: number, pidReused = false): DarwinFencedHooksInspection {
   const native = darwinProcessReader();
   if (!native) return { status: 'unknown' };
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
@@ -293,10 +294,14 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
         else settled.add(entry.pid);
         continue;
       }
+      let isReplacement = false;
       if (excludedPid !== undefined) {
         // A process with the reused PID of the owner can be in the session of an older hook that started it.
         const session = native.processSession?.(entry.pid);
-        if (session === undefined ? entry.pid === excludedPid || entry.pgid === excludedPid : session === excludedPid) continue;
+        if (session === undefined ? entry.pid === excludedPid || entry.pgid === excludedPid : session === excludedPid) {
+          if (!pidReused || entry.pid !== excludedPid) continue;
+          isReplacement = true;
+        }
       }
       const inTerminal = hasTerminalOrTerminalAncestor(entry, listing.entries);
       let started: ProcessStart | null;
@@ -400,6 +405,16 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
         if (!validStart(rechecked)) return { status: 'unknown' };
         if (rechecked.seconds !== started.seconds || rechecked.microseconds !== started.microseconds) {
           exited = true;
+          continue;
+        }
+        if (isReplacement) {
+          try {
+            if (isMarkedHook(environment, context.marker)
+              || hasMarkedGitAbove(entry, listing.entries, context.marker, native)) return { status: 'unknown' };
+          } catch {
+            return { status: 'unknown' };
+          }
+          settled.add(entry.pid);
           continue;
         }
         members.push({

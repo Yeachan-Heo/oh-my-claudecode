@@ -302,7 +302,7 @@ function inspectReusedLinuxOwner(
 /** The marked hooks of a macOS owner whose group and session are gone. `reusedPid` is the PID of the owner if another process has it now. */
 function inspectDarwinHooksOnly(fencedHooks: DarwinFencedHookContext | undefined, reusedPid?: number): DetailedOwnerGroupState {
   if (!fencedHooks) return { status: 'stopped' };
-  const hooks = inspectDarwinFencedHooks(fencedHooks, reusedPid);
+  const hooks = inspectDarwinFencedHooks(fencedHooks, reusedPid, reusedPid !== undefined);
   if (hooks.status !== 'alive') return { status: hooks.status };
   return {
     status: 'ours-running', pids: uniquePids(hooks.members.map(member => member.pid)), leaderAlive: false, members: hooks.members,
