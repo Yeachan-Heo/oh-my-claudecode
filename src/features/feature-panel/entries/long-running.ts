@@ -138,6 +138,24 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md',
   },
   {
+    id: 'ralph-verify-related',
+    group: 'long-running',
+    title: 'Related tests only while stories remain',
+    summary: 'While Ralph stories remain, run only tests related to your change; all commands run in full at the end.',
+    switch: { kind: 'env', env: 'OMC_RALPH_VERIFY_RELATED', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'While stories remain, a verify command runs only the tests related to the change, so a break in an untested part shows up at the end.',
+      },
+    ],
+    surface: 'cli',
+    needs: [{ kind: 'feature', anyOf: ['ralph-verify-reuse'] }],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
     id: 'check-reuse',
     group: 'long-running',
     title: 'Reuse passed omc check runs',

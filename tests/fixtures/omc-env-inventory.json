@@ -1970,6 +1970,10 @@
       "class": "internal"
     },
     {
+      "name": "OMC_RALPH_VERIFY_RELATED",
+      "class": "public"
+    },
+    {
       "name": "OMC_RALPH_VERIFY_REUSE",
       "class": "internal"
     },

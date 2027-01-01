@@ -11,7 +11,7 @@ export const guide: GuideFile = {
     'ralph-runs': {
       does: 'Claude works on a task in new sessions until your checks pass. You start it with omc ralph loop. In each round one session does the work and a second one reviews it. When the reviewer accepts, OMC runs the check commands from your task file, and all of them must succeed.',
       when: 'A task is too long for one conversation, and your tests can tell whether it is done.',
-      after: 'Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. Off at first: Check Ralph\'s claims before it ends, Skip repeated Ralph checks, and Your settings in unattended runs.',
+      after: 'Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. Off at first: Check Ralph\'s claims before it ends, Skip repeated Ralph checks, Related tests only while stories remain, and Your settings in unattended runs.',
       youNeed: 'The claude program, and a file prd.json in the project with the task and its check commands (feedbackCommands). Without these commands the loop does not start.',
     },
     'graph-flows': {
@@ -105,6 +105,12 @@ export const guide: GuideFile = {
       example: 'omc ralph verify says "reused the remembered result" and names the command. omc ralph verify --fresh runs everything anyway.',
       after: 'The saved result can be wrong if a test depends on something git does not track, such as an ignored file, a server or the date. A saved failure is reused too. Once all parts of the task are marked done, every check runs for real. It does not speed up omc ralph loop. Needs a project in git.',
       with: [],
+    },
+    'ralph-verify-related': {
+      does: 'While Ralph stories remain, omc ralph verify runs only the tests that relate to the change since the baseline. Once every story is complete, it runs each command in full, as before.',
+      when: 'A long Ralph task runs its whole test suite after each story, and most of those tests never touch the code you changed.',
+      after: 'A break in code that no related test covers shows up only at the end. A baseline that is missing, failing or no longer an ancestor of HEAD runs every command in full.',
+      with: [{ feature: 'ralph-verify-reuse', why: 'Needs it on: without it this switch does nothing.' }],
     },
     'check-reuse': {
       does: 'omc check runs the lint, type and test checks of your change. When a command passed on the same files within the last 24 hours, omc check reports it as reused and does not start it again. A failure is never stored.',
