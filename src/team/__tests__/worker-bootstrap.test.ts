@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
 import type { CustomProviderName } from '../providers.js';
 import {
   generateLeaderMailboxTriggerMessage,
@@ -499,6 +500,42 @@ describe('worker-bootstrap', () => {
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
       expect(overlay).not.toContain(sentence);
       expect(overlay).not.toContain('queue run -- <command>');
+    });
+  });
+
+  describe('verify reuse instruction', () => {
+    const originalReuse = process.env.OMC_RALPH_VERIFY_REUSE;
+    const sentence = 'Before you report success, run';
+
+    afterEach(() => {
+      if (originalReuse === undefined) {
+        delete process.env.OMC_RALPH_VERIFY_REUSE;
+      } else {
+        process.env.OMC_RALPH_VERIFY_REUSE = originalReuse;
+      }
+    });
+
+    it('tells a non-reviewer worker to run omc check before reporting success when OMC_RALPH_VERIFY_REUSE is 1', () => {
+      process.env.OMC_RALPH_VERIFY_REUSE = '1';
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
+      expect(overlay).toContain(`${sentence} \`${formatOmcCliInvocation('check')}\` if you work in your own worktree.`);
+      expect(overlay).toContain('In a shared tree run only the tests of the files you changed, because the check would also judge the work of others.');
+    });
+
+    it.each([undefined, '0'])('leaves the sentence out when OMC_RALPH_VERIFY_REUSE is %s', (value) => {
+      if (value === undefined) {
+        delete process.env.OMC_RALPH_VERIFY_REUSE;
+      } else {
+        process.env.OMC_RALPH_VERIFY_REUSE = value;
+      }
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
+      expect(overlay).not.toContain(sentence);
+    });
+
+    it('leaves the sentence out of a trusted reviewer even when OMC_RALPH_VERIFY_REUSE is 1', () => {
+      process.env.OMC_RALPH_VERIFY_REUSE = '1';
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor', reviewerRole: true });
+      expect(overlay).not.toContain(sentence);
     });
   });
 
