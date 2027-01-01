@@ -20,6 +20,7 @@ import {
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
 import {
   darwinFencedHookContextFor,
+  type DarwinFencedHookContext,
   inspectDarwinFencedHooks,
   killOwnerDarwinFencedHooks,
 } from './runtime-owner-darwin-fenced-hooks.js';
@@ -295,6 +296,17 @@ function inspectReusedLinuxOwner(
   return { status: 'ours-running', pids, leaderAlive: false, members: hooks.members, pidReused: true };
 }
 
+/** The marked hooks of a macOS owner whose group and session are gone. `reusedPid` is the PID of the owner if another process has it now. */
+function inspectDarwinHooksOnly(fencedHooks: DarwinFencedHookContext | undefined, reusedPid?: number): DetailedOwnerGroupState {
+  if (!fencedHooks) return { status: 'stopped' };
+  const hooks = inspectDarwinFencedHooks(fencedHooks, reusedPid);
+  if (hooks.status !== 'alive') return { status: hooks.status };
+  return {
+    status: 'ours-running', pids: uniquePids(hooks.members.map(member => member.pid)), leaderAlive: false, members: hooks.members,
+    ...(reusedPid === undefined ? {} : { pidReused: true }),
+  };
+}
+
 function inspectServiceOwnerTree(
   pid: number,
   processStartedAt: string,
@@ -448,11 +460,12 @@ function inspectServiceOwnerTree(
       if (observed === 'dead') {
         try {
           process.kill(pid, 0);
-          return { status: 'stopped' };
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return { status: 'unknown' };
           alive = 'gone';
         }
+        // A hook that left the group and the session of the owner can still run. The process that has the PID now is not ours.
+        if (alive === 'alive') return inspectDarwinHooksOnly(darwinFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId), pid);
       }
       if (alive === 'alive') {
         const leader = inspectDarwinLeader(pid);
@@ -474,12 +487,8 @@ function inspectServiceOwnerTree(
     }
     const fencedHooks = darwinFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
     if (!fencedHooks) return { status: 'stopped' };
-    const hooks = inspectDarwinFencedHooks(fencedHooks);
-    if (hooks.status === 'unknown') return { status: 'unknown' };
-    if (hooks.status === 'stopped') return { status: 'stopped' };
-    const pids = uniquePids(hooks.members.map(member => member.pid));
-    if (!strictValid) return { status: 'unknown', pids };
-    return { status: 'ours-running', pids, leaderAlive: false, members: hooks.members };
+    const hooks = inspectDarwinHooksOnly(fencedHooks);
+    return strictValid || hooks.status !== 'ours-running' ? hooks : { status: 'unknown', pids: hooks.pids };
   }
 
   return { status: 'unknown' };

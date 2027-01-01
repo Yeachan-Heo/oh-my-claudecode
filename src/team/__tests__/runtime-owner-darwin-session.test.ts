@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -275,6 +275,84 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status });
     await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId)).resolves.toBe(result);
     expect(isAlive(hook)).toBe(true);
+  });
+
+  /** Starts a process that holds a terminal of its own, as an orphan or as a child of this process. Its environment is hidden. */
+  async function spawnHiddenInTerminal(cwd: string, orphan: boolean): Promise<{ pid: number; parent: number }> {
+    const script = [
+      'import fcntl, os, sys, termios, time',
+      'if sys.argv[1] == "orphan" and os.fork() > 0: os._exit(0)',
+      'if os.getpid() != os.getsid(0): os.setsid()',
+      'leader, terminal = os.openpty()',
+      'fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)',
+      'time.sleep(0.3)',
+      'print(os.getpid(), os.getppid(), flush=True)',
+      'time.sleep(60)',
+    ].join('\n');
+    const child = track(spawn('python3', ['-c', script, orphan ? 'orphan' : 'child'], {
+      cwd, env: unmarkedEnv(), detached: true, stdio: ['ignore', 'pipe', 'ignore'],
+    }));
+    const [pid, parent] = String((await once(child.stdout!, 'data'))[0]).trim().split(' ').map(Number) as [number, number];
+    native.hiddenEnvironments.add(pid);
+    return { pid, parent };
+  }
+
+  it.each([
+    ['reports unknown for a hidden process with a terminal that lost its parent', true, 'unknown', 'unknown'],
+    ['does not hold cleanup on a hidden process in a terminal that a user opened', false, 'stopped', 'already-dead'],
+  ] as const)('%s, inside the team paths', async (_name, orphan, status, result) => {
+    const root = tempDir('omc-darwin-hidden-terminal-');
+    const instanceId = 'darwin-hidden-terminal';
+    const { pid, startedAt } = await startOwner(true);
+    const hidden = await spawnHiddenInTerminal(root, orphan);
+    try {
+      // On Linux a subreaper, such as the user manager of systemd, can take the orphan instead of PID 1.
+      if (orphan && hidden.parent !== 1 && !native.isMac) return;
+      expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status });
+      await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId)).resolves.toBe(result);
+      expect(isAlive(hidden.pid)).toBe(true);
+    } finally {
+      if (isAlive(hidden.pid)) process.kill(hidden.pid, 'SIGKILL');
+    }
+  });
+
+  it.each([
+    ['gpg-agent', true, 'stopped', 'already-dead'],
+    ['ssh-agent', true, 'stopped', 'already-dead'],
+    ['watchman', true, 'stopped', 'already-dead'],
+    ['git-credential-cache--daemon', true, 'stopped', 'already-dead'],
+    ['helper', true, 'unknown', 'unknown'],
+    ['helper', false, 'stopped', 'already-dead'],
+    ['post-checkout', true, 'ours-running', 'terminated'],
+  ] as const)('judges a marked %s outside the team paths as on Linux, with GIT_PREFIX: %s', async (program, fromGit, status, result) => {
+    const root = tempDir('omc-darwin-agent-team-');
+    const outside = tempDir('omc-darwin-agent-outside-');
+    const instanceId = `darwin-agent-${program}`;
+    const { pid, startedAt } = await startOwner(true);
+    const env = markedEnv(instanceId);
+    delete env.GIT_PREFIX;
+    symlinkSync(process.execPath, join(outside, program));
+    const other = await spawnReady(join(outside, program), ['-e', READY_SLEEP], outside, fromGit ? { ...env, GIT_PREFIX: '' } : env);
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId).status).toBe(status);
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 10_000, [root], instanceId)).resolves.toBe(result);
+    if (result === 'terminated') await vi.waitFor(() => expect(isAlive(other.pid!)).toBe(false), { timeout: 5_000 });
+    else expect(isAlive(other.pid!)).toBe(true);
+  });
+
+  it('ends a marked hook after another process got the PID of the owner, and leaves that process alone', async () => {
+    const root = tempDir('omc-darwin-reused-pid-');
+    const instanceId = 'darwin-reused-pid';
+    const { startedAt } = await startOwner(true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const other = await spawnNodeCandidate(root, markedEnv(instanceId));
+    expect(inspectServiceOwnerGroup(other.pid!, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
+    const hook = await spawnNodeCandidate(root, markedEnv(instanceId));
+    expect(inspectServiceOwnerGroup(other.pid!, startedAt, startedAt, [root], instanceId)).toEqual({
+      status: 'ours-running', pids: [hook.pid], leaderAlive: false,
+    });
+    await expect(terminateServiceOwnerProcessGroup(other.pid!, startedAt, startedAt, 10_000, [root], instanceId)).resolves.toBe('terminated');
+    await vi.waitFor(() => expect(isAlive(hook.pid!)).toBe(false), { timeout: 5_000 });
+    expect(isAlive(other.pid!)).toBe(true);
   });
 
   it('reports unknown and never kills a hidden-environment process inside the team paths', async () => {

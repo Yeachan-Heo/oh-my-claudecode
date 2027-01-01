@@ -1,3 +1,4 @@
+import { TEAM_CLOSED_BY } from './team-history.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
@@ -447,6 +448,7 @@ export async function processOwnerShutdown(
     const result = await shutdown(teamName, cwd, {
       instanceId, force: options.force === true, ralph: options.ralph === true,
       timeoutMs: Number.isFinite(options.timeoutMs) ? options.timeoutMs : undefined,
+      closedBy: TEAM_CLOSED_BY.find((reason) => reason === options.closedBy),
     });
     reply = { id, deadline, result };
   } catch (error) {

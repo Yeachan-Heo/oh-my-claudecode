@@ -1,0 +1,78 @@
+// An owner saves the worker's work. With no owner running, the worker throws it away with a hard reset onto the leader and commits new work.
+// That must merge, also when the old or the new work is a diff of more than 1 MiB. Work that the leader removed must not come back.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
+import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../merge-orchestrator.js';
+
+describe('large work after a reset', () => {
+  let fixture: GitFixture;
+  let active: OrchestratorHandle | undefined;
+  afterEach(async () => {
+    try { await active?.drainAndStop(); } finally { active = undefined; vi.unstubAllEnvs(); await fixture?.cleanup(); }
+  });
+  const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, {
+    cwd, encoding: 'utf-8', stdio: 'pipe', maxBuffer: 1024 * 1024 * 1024, env: { ...process.env, GIT_EDITOR: 'true' },
+  }).trim();
+  /** About `mib` MiB of lines that occur only in this text. */
+  const text = (name: string, mib: number): string => Array.from({ length: Math.max(1, Math.round(mib * 16384)) }, (_, i) => `${name} line ${i} `.padEnd(63, '.')).join('\n') + '\n';
+  const rows = [
+    { old: 1.2, own: 0, leaderDid: 'removed', then: 'new work' },
+    { old: 0, own: 1.2, leaderDid: 'removed', then: 'new work' },
+    { old: 1.2, own: 1.2, leaderDid: 'removed', then: 'old work again' },
+    { old: 1.2, own: 1.2, leaderDid: 'never published', then: 'new work' },
+  ] as const;
+
+  it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then', async ({ old, own, leaderDid, then }) => {
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_STATE_DIR', undefined);
+    vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
+    vi.stubEnv('OMC_DISABLE_MULTIREPO', '1');
+    const teamName = `big-diff-${randomUUID().slice(0, 12)}`;
+    fixture = await createGitFixture({ workerCount: 1, teamName });
+    const repoRoot = realpathSync(fixture.repoRoot);
+    const { leaderBranch } = fixture;
+    git(repoRoot, 'checkout', '-q', leaderBranch);
+    appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    const base = fixture.getBranchSha(leaderBranch);
+    const worker = fixture.workers[0]!;
+    const cwd = worker.worktreePath;
+    const saved = await fixture.commitFile(worker.name, 'worker.txt', text('removed', old));
+    writeFileSync(join(repoRoot, 'leader.txt'), 'leader\n');
+    git(repoRoot, 'add', 'leader.txt');
+    git(repoRoot, 'commit', '-qm', 'leader');
+    const leader = fixture.getBranchSha(leaderBranch);
+    const config: OrchestratorConfig = {
+      teamName, instanceId: randomUUID(), repoRoot, leaderBranch, cwd: repoRoot, pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+    };
+    const first = active = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
+    await first.registerWorker(worker.name, base);
+    await first.drainAndStop();
+    active = undefined;
+    const published = leaderDid === 'removed';
+    if (published) {
+      git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'publish worker', worker.branch);
+      git(repoRoot, 'reset', '-q', '--hard', leader);
+    }
+    git(cwd, 'reset', '-q', '--hard', leaderBranch);
+    if (then === 'old work again') git(cwd, 'checkout', '-q', saved, '--', 'worker.txt');
+    writeFileSync(join(cwd, 'own.txt'), text('own', own));
+    git(cwd, 'add', '-A');
+    git(cwd, 'commit', '-qm', 'after the reset');
+
+    const next = active = await startMergeOrchestrator(config);
+    await next.registerWorker(worker.name, base);
+    for (let i = 0; i < 5; i += 1) await next.pollOnce();
+    const { unmerged } = await next.drainAndStop();
+    active = undefined;
+    const has = (path: string): boolean => spawnSync('git', ['cat-file', '-e', `${leaderBranch}:${path}`], { cwd: repoRoot }).status === 0;
+    const merged = has('own.txt');
+    const removedBack = published && has('worker.txt');
+    expect(removedBack).toBe(false);
+    expect(merged).toBe(then === 'new work');
+    expect(unmerged).toHaveLength(merged ? 0 : 1);
+  }, 120_000);
+});

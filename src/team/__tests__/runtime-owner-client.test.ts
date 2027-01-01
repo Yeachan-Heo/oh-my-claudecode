@@ -1358,15 +1358,16 @@ it('relays gate failures and preserved work to the shutdown caller without retir
     const owner = publishOwnerEpoch(cwd, teamName, 1);
     const shutdown = vi.fn().mockRejectedValueOnce(new Error('shutdown_gate_blocked'))
       .mockResolvedValueOnce({ outcome: 'preserved', reason: 'worktrees_preserved', workers: ['worker-1'] });
-    const wait = requestOwnerShutdown(binding, owner, {});
+    const wait = requestOwnerShutdown(binding, owner, { closedBy: 'not a reason' as never });
     await processOwnerShutdown(teamName, cwd, '44444444-4444-4444-8444-444444444444', shutdown, owner);
     expect(shutdown).not.toHaveBeenCalled();
     expect(await processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner)).toBe(false);
     await expect(wait()).rejects.toThrow('shutdown_gate_blocked');
-    const retry = requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 0 });
+    expect(shutdown.mock.lastCall![2].closedBy).toBeUndefined();
+    const retry = requestOwnerShutdown(binding, owner, { force: true, timeoutMs: 0, closedBy: 'command' });
     expect(await processOwnerShutdown(teamName, cwd, INSTANCE_ID, shutdown, owner)).toBe(false);
     expect(shutdown).toHaveBeenLastCalledWith(teamName, cwd, expect.objectContaining({
-      instanceId: INSTANCE_ID, force: true, timeoutMs: 0,
+      instanceId: INSTANCE_ID, force: true, timeoutMs: 0, closedBy: 'command',
     }));
     await expect(retry()).resolves.toEqual({ outcome: 'preserved', reason: 'worktrees_preserved', workers: ['worker-1'] });
   } finally {

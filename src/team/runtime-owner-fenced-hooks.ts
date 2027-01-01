@@ -143,7 +143,7 @@ function hookTerminalMembership(pid: number): 'terminal' | 'not-terminal' | 'inc
 }
 
 /** The hooks Git runs in a repository with a checkout. */
-const GIT_HOOK_NAMES: ReadonlySet<string> = new Set([
+export const GIT_HOOK_NAMES: ReadonlySet<string> = new Set([
   'applypatch-msg', 'pre-applypatch', 'post-applypatch', 'pre-commit', 'pre-merge-commit', 'prepare-commit-msg', 'commit-msg',
   'post-commit', 'pre-rebase', 'post-checkout', 'post-merge', 'pre-push', 'reference-transaction', 'pre-auto-gc', 'post-rewrite',
   'sendemail-validate', 'fsmonitor-watchman', 'post-index-change',
@@ -155,14 +155,14 @@ const AGENT_NAMES: ReadonlySet<string> = new Set([
 ]);
 const GIT_AGENT_COMMANDS: ReadonlySet<string> = new Set(['credential-cache--daemon', 'fsmonitor--daemon']);
 
-function isAgent(command: string[]): boolean {
+export function isAgent(command: string[]): boolean {
   const name = basename(command[0] ?? '');
   // A shared SSH connection renames itself to `ssh: <socket> [mux]`.
   return AGENT_NAMES.has(name) || (name === 'git' && GIT_AGENT_COMMANDS.has(command[1] ?? '')) || /^ssh: .*\[mux\]/.test(command[0] ?? '');
 }
 
 /** Whether this command is Git itself. */
-const isGit = (command: string): boolean => /^git(?:-|$)/.test(basename(command));
+export const isGit = (command: string): boolean => /^git(?:-|$)/.test(basename(command));
 
 /**
  * Whether a living Git process with the owner's marker is above this one. Git then waits for it, or for a process that started it, so

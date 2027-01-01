@@ -1,11 +1,12 @@
 // macOS Git hooks of a detached owner that called setsid() left its process group and session: how a scan finds them
 // by environment marker, team path, start time and terminal ancestry, and how they are ended.
 import { spawnSync } from 'node:child_process';
+import { basename } from 'node:path';
 
 import { getNativeContainedFs, type NativeContainedFs, type NativeProcessEnvironment } from '../graph/runtime/native-contained-fs.js';
 import { normalizeProcessRoots, pathIsWithinRoot, RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from './scale-up-descendants.js';
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
-import type { OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
+import { GIT_HOOK_NAMES, isAgent, isGit, type OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
 
 /** Passes after the first are short. A member would have to exit behind each of them to stay unseen. */
 const OWNER_DARWIN_SCAN_PASSES = 25;
@@ -22,7 +23,7 @@ export type DarwinFencedHooksInspection =
   | { status: 'alive'; members: OwnerGroupMember[] }
   | { status: 'unknown' };
 
-type NativeProcessReader = Pick<NativeContainedFs, 'processStartTime' | 'processEnvironment' | 'processCwd'>;
+type NativeProcessReader = Pick<NativeContainedFs, 'processStartTime' | 'processEnvironment' | 'processCwd' | 'processSession'>;
 
 interface DarwinProcessEntry {
   pid: number;
@@ -108,6 +109,85 @@ function hasTerminalOrTerminalAncestor(entry: DarwinProcessEntry, entries: Reado
   return false;
 }
 
+/**
+ * Whether a process with a terminal and a hidden environment, which works in a team path, can come from a hook of the owner. A shell that
+ * a user opened, or a pane of tmux, looks the same but has a parent outside the team: the terminal program or the tmux server.
+ */
+function canComeFromHook(
+  entry: DarwinProcessEntry, entries: ReadonlyMap<number, DarwinProcessEntry>, native: NativeProcessReader, context: DarwinFencedHookContext,
+): boolean {
+  let top = entry;
+  const seen = new Set<number>([entry.pid]);
+  while (top.ppid > 1 && !seen.has(top.ppid)) {
+    const parent = entries.get(top.ppid);
+    if (!parent) return true; // it ended since the parent of this process was read
+    seen.add(parent.pid);
+    top = parent;
+  }
+  if (top === entry) return true;
+  if (top.uid !== entry.uid) return false;
+  try {
+    const started = native.processStartTime(top.pid);
+    if (started === null) return true;
+    if (validStart(started) && startedBeforeOwner(started, context)) return false;
+    const environment = native.processEnvironment(top.pid);
+    if (environment === null) return true;
+    if (Array.isArray(environment)) return isMarkedHook(environment, context.marker);
+    const cwd = native.processCwd(top.pid);
+    return cwd === null || context.teamRoots.some((root) => pathIsWithinRoot(cwd, root));
+  } catch {
+    return true;
+  }
+}
+
+/** Git gives its hooks GIT_PREFIX. A tmux server that the owner started has the marker, but not that. */
+function isMarkedHook(environment: readonly string[], marker: string): boolean {
+  return environment.includes(marker) && environment.some((variable) => variable.startsWith('GIT_PREFIX='));
+}
+
+/** The command line of a process, split at spaces because `ps` does not show where an argument ends. Null if it has ended. */
+function readDarwinCommand(pid: number): string[] | null {
+  const shown = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'args='], {
+    encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
+  });
+  if (shown.error) throw shown.error;
+  const command = shown.stdout.trim();
+  return shown.status === 0 && command ? command.split(/\s+/) : null;
+}
+
+/** Whether a living Git process with the owner's marker is above this one. */
+function hasMarkedGitAbove(
+  entry: DarwinProcessEntry, entries: ReadonlyMap<number, DarwinProcessEntry>, marker: string, native: NativeProcessReader,
+): boolean {
+  const seen = new Set<number>([entry.pid]);
+  let current = entries.get(entry.ppid);
+  while (current && current.pid > 1 && !seen.has(current.pid)) {
+    seen.add(current.pid);
+    const environment = native.processEnvironment(current.pid);
+    if (environment !== null && (!Array.isArray(environment) || environment.includes(marker))
+      && isGit(readDarwinCommand(current.pid)?.[0] ?? '')) return true;
+    current = entries.get(current.ppid);
+  }
+  return false;
+}
+
+/**
+ * A marked process that works outside the team paths, judged as on Linux: an agent, or a process that Git did not start, is
+ * skipped; one that runs a hook file is a hook; any other one is not ended, but cleanup waits for it.
+ */
+function outsideMarkedState(
+  entry: DarwinProcessEntry, entries: ReadonlyMap<number, DarwinProcessEntry>, environment: readonly string[], marker: string,
+  native: NativeProcessReader,
+): 'hook' | 'skip' | 'exited' | 'unknown' {
+  const command = readDarwinCommand(entry.pid);
+  if (command === null) return 'exited';
+  if (isAgent(command)) return 'skip';
+  if (!environment.some((variable) => variable.startsWith('GIT_PREFIX='))) {
+    return hasMarkedGitAbove(entry, entries, marker, native) ? 'unknown' : 'skip';
+  }
+  return command.some((argument) => GIT_HOOK_NAMES.has(basename(argument))) ? 'hook' : 'unknown';
+}
+
 /** PIDs of this process and its ancestors; never a hook left behind by the owner. */
 function inspectorProcessPids(entries: ReadonlyMap<number, DarwinProcessEntry>): Set<number> {
   const pids = new Set<number>([process.pid]);
@@ -125,9 +205,10 @@ function inspectorProcessPids(entries: ReadonlyMap<number, DarwinProcessEntry>):
  * Find marked hooks of the owner that left its process group and session. Only processes of this user that started at
  * or after the owner are considered. One with a terminal (or an ancestor with one) is never killed: it makes the answer
  * unknown if it has the marker and Git started it, else it is skipped, such as a tmux server of the owner and its panes.
- * A hidden environment is never killed either: inside a team path it makes the answer unknown, elsewhere it is skipped.
+ * A hidden environment is never killed either: inside a team path it makes the answer unknown, elsewhere it is skipped,
+ * and so is one in a terminal that does not come from a hook. Nothing in the session of `excludedPid` is considered.
  */
-export function inspectDarwinFencedHooks(context: DarwinFencedHookContext): DarwinFencedHooksInspection {
+export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, excludedPid?: number): DarwinFencedHooksInspection {
   const native = darwinProcessReader();
   if (!native) return { status: 'unknown' };
   const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
@@ -143,6 +224,8 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext): Darw
       if (entry.pid <= 1 || entry.pid === listing.psPid || inspectorPids.has(entry.pid) || settled.has(entry.pid)) continue;
       if (entry.stat.startsWith('Z') || entry.stat.startsWith('X')) continue;
       if (entry.uid !== uid) continue;
+      if (excludedPid !== undefined && (entry.pid === excludedPid || entry.pgid === excludedPid
+        || native.processSession?.(entry.pid) === excludedPid)) continue;
       const inTerminal = hasTerminalOrTerminalAncestor(entry, listing.entries);
       let started: ProcessStart | null;
       try {
@@ -169,15 +252,33 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext): Darw
         exited = true;
         continue;
       }
-      if (inTerminal) {
-        // Git gives its hooks GIT_PREFIX. Such a hook can still change refs after it took a terminal.
-        if (Array.isArray(environment) && environment.includes(context.marker)
-          && environment.some((variable) => variable.startsWith('GIT_PREFIX='))) return { status: 'unknown' };
+      if (inTerminal && Array.isArray(environment)) {
+        // Such a hook can still change refs after it took a terminal.
+        if (isMarkedHook(environment, context.marker)) return { status: 'unknown' };
         settled.add(entry.pid);
         continue;
       }
       if (Array.isArray(environment)) {
         if (!environment.includes(context.marker)) {
+          settled.add(entry.pid);
+          continue;
+        }
+        let outside: 'hook' | 'skip' | 'exited' | 'unknown';
+        try {
+          const cwd = native.processCwd(entry.pid);
+          if (cwd === null) outside = 'exited';
+          else if (typeof cwd !== 'string') outside = 'unknown';
+          else if (context.teamRoots.some((root) => pathIsWithinRoot(cwd, root))) outside = 'hook';
+          else outside = outsideMarkedState(entry, listing.entries, environment, context.marker, native);
+        } catch {
+          return { status: 'unknown' };
+        }
+        if (outside === 'unknown') return { status: 'unknown' };
+        if (outside === 'exited') {
+          exited = true;
+          continue;
+        }
+        if (outside === 'skip') {
           settled.add(entry.pid);
           continue;
         }
@@ -216,7 +317,8 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext): Darw
         continue;
       }
       if (typeof cwd !== 'string') return { status: 'unknown' };
-      if (context.teamRoots.some((root) => pathIsWithinRoot(cwd, root))) return { status: 'unknown' };
+      if (context.teamRoots.some((root) => pathIsWithinRoot(cwd, root))
+        && (!inTerminal || canComeFromHook(entry, listing.entries, native, context))) return { status: 'unknown' };
       settled.add(entry.pid);
     }
     if (members.length > 0) return { status: 'alive', members };
