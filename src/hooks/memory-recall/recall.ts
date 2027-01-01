@@ -417,8 +417,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
   // Under OMC_MEMORY=1 the stored ids are read only when a recorded item is missing from the approved items.
-  const stored = memoryOn && Object.keys(state.injected).some(id => !byId.has(id)) ? await storedIdsOf(input.root, now) : null;
-  const reminding = reminders(state, byId, mask, stored);
+  const storedIds = memoryOn && Object.keys(state.injected).some(id => !byId.has(id)) ? await storedIdsOf(input.root, now) : null;
+  const reminding = reminders(state, byId, mask, storedIds);
   const pastOK = gate !== 'escalate' || isPastQuestion(words);
   const query = sanitizeQuery(words);
   // The search and the ranking take the topic of the prompt: the words of a question are not counted against the entries.
