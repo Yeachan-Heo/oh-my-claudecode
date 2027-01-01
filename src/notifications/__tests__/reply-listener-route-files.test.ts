@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ReplyListenerDaemonConfig, ReplyListenerState } from "../reply-listener.js";
@@ -12,6 +12,8 @@ const telegram = vi.hoisted(() => ({
   calls: [] as Array<{ path: string; body: string }>,
   // When set, a sendMessage request fails: the listener must go on.
   failSends: false,
+  // When set, the getMe request fails: the bot account cannot be read.
+  meFails: false,
 }));
 
 // The Discord REST host and CDN: the channel messages, the posted replies and the files by URL.
@@ -43,7 +45,7 @@ vi.mock("https", async () => {
             return;
           }
           const res = new EventEmitter() as EventEmitter & { statusCode?: number; resume(): void };
-          res.statusCode = 200;
+          res.statusCode = telegram.meFails && options.path.includes("/getMe") ? 500 : 200;
           res.resume = () => {};
           callback(res);
           res.emit("data", telegramAnswer(options.path));
@@ -261,6 +263,114 @@ function telegramFileRequests(): string[] {
 }
 
 const UNKNOWN_REFUSAL = "File not taken: this type is not supported. Send an image, MP4, PDF, text or Office file.";
+const UNROUTED_REFUSAL = "File not taken: reply to a message from OMC, or set up a chat route.";
+
+const SLACK_USER = "U0123456789";
+const SLACK_BOT_USER = "UBOTUSER01";
+/** The Slack Web API: each posted message and each auth.test read is recorded; other methods answer ok. */
+const slack = { posts: [] as Array<{ channel: string; text: string }>, authReads: 0 };
+
+// The Slack Socket Mode socket is the transport: a fake that the test drives frame by frame.
+class FakeWebSocket {
+  static readonly OPEN = 1;
+  static instances: FakeWebSocket[] = [];
+  readyState = 1;
+  readonly sent: string[] = [];
+  private readonly listeners = new Map<string, Array<(event: unknown) => void>>();
+
+  constructor(readonly url: string) {
+    FakeWebSocket.instances.push(this);
+  }
+
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  }
+
+  removeEventListener(type: string, listener: (event: unknown) => void): void {
+    this.listeners.set(type, (this.listeners.get(type) ?? []).filter((item) => item !== listener));
+  }
+
+  send(data: string): void {
+    this.sent.push(data);
+  }
+
+  close(): void {
+    this.readyState = 3;
+  }
+
+  emit(type: string, event: unknown = {}): void {
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+}
+
+function stubSlackApi(): void {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "https://slack.com/api/chat.postMessage") {
+        slack.posts.push(JSON.parse(String(init?.body)) as { channel: string; text: string });
+        return json({ ok: true, ts: "1700000099.000001" });
+      }
+      if (url === "https://slack.com/api/auth.test") {
+        slack.authReads++;
+        return json({ ok: true, user_id: SLACK_BOT_USER });
+      }
+      return json({ ok: true, url: "wss://slack.test/socket" });
+    }),
+  );
+}
+
+/**
+ * Runs the daemon's poll loop with one Slack channel on the fake socket, hands it the events in order, runs `check`, then
+ * shuts the loop down through its SIGTERM handler.
+ */
+async function withSlackLoop(channelId: string, events: unknown[], check: () => Promise<void>): Promise<void> {
+  writeFileSync(
+    join(base, "claude", ".omc-config.json"),
+    JSON.stringify({
+      notifications: {
+        enabled: true,
+        "slack-bot": { enabled: true, appToken: "xapp-test", botToken: "xoxb-test", channelId },
+        reply: { enabled: true, authorizedSlackUserIds: [SLACK_USER], pollIntervalMs: 10 },
+      },
+    }),
+  );
+  stubSlackApi();
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  FakeWebSocket.instances.length = 0;
+  slack.posts.length = 0;
+  slack.authReads = 0;
+  const onSpy = vi.spyOn(process, "on");
+  const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+
+  const loop = reply.pollLoop();
+  try {
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1), { timeout: 10_000 });
+    const socket = FakeWebSocket.instances[0];
+    socket.emit("open");
+    socket.emit("message", { data: JSON.stringify({ type: "hello" }) });
+    events.forEach((event, index) =>
+      socket.emit("message", { data: JSON.stringify({ type: "events_api", envelope_id: `E${index}`, payload: { event } }) }),
+    );
+    await check();
+  } finally {
+    await vi.waitFor(() => expect(onSpy.mock.calls.some(([signal]) => signal === "SIGTERM")).toBe(true), { timeout: 10_000 });
+    const shutdown = onSpy.mock.calls.find(([signal]) => signal === "SIGTERM")?.[1] as (() => void) | undefined;
+    shutdown?.();
+    await loop;
+    for (const [signal, listener] of onSpy.mock.calls) {
+      if (signal === "SIGTERM" || signal === "SIGINT") process.removeListener(signal, listener as () => void);
+    }
+    onSpy.mockRestore();
+    exitSpy.mockRestore();
+  }
+}
+
+/** The refusals among the texts posted to Slack. */
+function slackRefusals(): string[] {
+  return slack.posts.map((post) => post.text).filter((text) => text.startsWith("File not taken"));
+}
 
 beforeAll(async () => {
   base = realpathSync.native(mkdtempSync(join(homedir(), "omc-route-files-")));
@@ -289,6 +399,7 @@ beforeEach(() => {
   telegram.files = {};
   telegram.calls = [];
   telegram.failSends = false;
+  telegram.meFails = false;
   discord.messages = [];
   discord.posts = [];
   discord.fileRequests = [];
@@ -525,5 +636,125 @@ describe("a Discord file on a chat route is saved to the project inbox", () => {
 
     expect(discordRefusals()).toEqual([UNKNOWN_REFUSAL]);
     expect(sentTexts()[0]).toContain("[attachment: type not recognized]");
+  });
+});
+
+describe("a file that no route or reply takes is refused when the bot is addressed", () => {
+  const TG_PHOTO_CAPTION_MENTION = [{ type: "mention", offset: 0, length: 7 }];
+
+  it("refuses a photo sent in a private chat with the bot", async () => {
+    telegram.updates = [
+      tgUpdate(601, { chat: { id: 42, type: "private" }, from: { id: 42, first_name: "Ana" }, photo: photoSizes("PH601", "F601") }),
+    ];
+    const state = daemonState();
+
+    await pollTelegramOnce({ ...telegramConfig(), telegramChatId: "42" }, state);
+
+    expect(telegramRefusals()).toEqual([UNROUTED_REFUSAL]);
+    expect(sentTexts()).toEqual([]);
+    expect(state.telegramLastUpdateId).toBe(601);
+  });
+
+  it("refuses a photo in a group whose caption names the bot", async () => {
+    telegram.updates = [
+      tgUpdate(602, { caption: "@omcbot zobacz", caption_entities: TG_PHOTO_CAPTION_MENTION, photo: photoSizes("PH602", "F602") }),
+    ];
+
+    await pollTelegramOnce(telegramConfig(), daemonState());
+
+    expect(telegramRefusals()).toEqual([UNROUTED_REFUSAL]);
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it("refuses nothing for a photo in a group that does not name the bot, and downloads nothing", async () => {
+    telegram.updates = [tgUpdate(603, { caption: "zobacz", photo: photoSizes("PH603", "F603") })];
+
+    await pollTelegramOnce(telegramConfig(), daemonState());
+
+    expect(telegramRefusals()).toEqual([]);
+    expect(telegramFileRequests()).toEqual([]);
+    expect(sentTexts()).toEqual([]);
+  });
+
+  it("refuses nothing, and reads no bot account, while OMC_CHANNEL_MEDIA is off", async () => {
+    delete process.env.OMC_CHANNEL_MEDIA;
+    telegram.updates = [
+      tgUpdate(604, { caption: "@omcbot zobacz", caption_entities: TG_PHOTO_CAPTION_MENTION, photo: photoSizes("PH604", "F604") }),
+    ];
+
+    await pollTelegramOnce(telegramConfig(), daemonState());
+
+    expect(telegramRefusals()).toEqual([]);
+    expect(telegram.calls.filter((call) => call.path.includes("/getMe"))).toEqual([]);
+  });
+
+  it("refuses nothing when the bot account cannot be read, and the cursor still moves on", async () => {
+    telegram.meFails = true;
+    telegram.updates = [
+      tgUpdate(605, { caption: "@omcbot zobacz", caption_entities: TG_PHOTO_CAPTION_MENTION, photo: photoSizes("PH605", "F605") }),
+    ];
+    const state = daemonState();
+
+    await pollTelegramOnce(telegramConfig(), state);
+
+    expect(telegramRefusals()).toEqual([]);
+    expect(state.telegramLastUpdateId).toBe(605);
+  });
+
+  it("refuses a Discord photo that mentions the bot", async () => {
+    const url = `${DISCORD_CDN}/A611/shot.png`;
+    const message = discordMessage("1000000000000000611", null, "zobacz", [{ id: "A611", filename: "shot.png", size: 9, url, content_type: "image/png" }]) as Record<string, unknown>;
+    discord.messages = [{ ...message, mentions: [{ id: "BOT1" }] }];
+
+    await reply.pollDiscord(discordConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(discordRefusals()).toEqual([UNROUTED_REFUSAL]);
+    expect(discord.fileRequests).toEqual([]);
+  });
+
+  it("refuses nothing for a Discord photo that does not mention the bot", async () => {
+    const url = `${DISCORD_CDN}/A612/shot.png`;
+    discord.messages = [
+      discordMessage("1000000000000000612", null, "zobacz", [{ id: "A612", filename: "shot.png", size: 9, url, content_type: "image/png" }]),
+    ];
+
+    await reply.pollDiscord(discordConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(discordRefusals()).toEqual([]);
+    expect(discord.fileRequests).toEqual([]);
+  });
+
+  it("refuses a file in a Slack direct message channel once", async () => {
+    const event = {
+      type: "message",
+      subtype: "file_share",
+      channel: "D1",
+      user: SLACK_USER,
+      ts: "1700000007.000700",
+      text: "",
+      files: [{ id: "F7", name: "notes.pdf", mimetype: "application/pdf", size: 10, url_private_download: "https://files.slack.com/files-pri/T1-F7/notes.pdf" }],
+    };
+
+    await withSlackLoop("D1", [event], async () => {
+      await vi.waitFor(() => expect(slackRefusals()).toEqual([UNROUTED_REFUSAL]), { timeout: 10_000 });
+      expect(mockSendToPane).not.toHaveBeenCalled();
+    });
+  });
+
+  it("refuses a file in a Slack channel whose text names the bot, and reads the bot user once", async () => {
+    const event = {
+      type: "message",
+      subtype: "file_share",
+      channel: "CH1",
+      user: SLACK_USER,
+      ts: "1700000008.000800",
+      text: `<@${SLACK_BOT_USER}> zobacz`,
+      files: [{ id: "F8", name: "notes.pdf", mimetype: "application/pdf", size: 10, url_private_download: "https://files.slack.com/files-pri/T1-F8/notes.pdf" }],
+    };
+
+    await withSlackLoop("CH1", [event], async () => {
+      await vi.waitFor(() => expect(slackRefusals()).toEqual([UNROUTED_REFUSAL]), { timeout: 10_000 });
+      expect(slack.authReads).toBe(1);
+    });
   });
 });

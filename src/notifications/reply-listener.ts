@@ -1292,6 +1292,7 @@ async function routeIdentity<T>(platform: string, read: () => Promise<T>): Promi
 export function resetBotIdentitiesForTests(): void {
   telegramBotIdentity = null;
   discordBotUserId = null;
+  slackBotUserId = null;
   identityOutage.clear();
 }
 
@@ -1773,6 +1774,85 @@ async function sendFileRefusal(config: ReplyListenerDaemonConfig, message: Inbou
   } catch (error) {
     log(`WARN: File refusal not sent: ${redactTokens(errorText(error))}`);
   }
+}
+
+/** Said to the sender of a file that no route or reply takes, when the bot is addressed: the message names it or replies to it. */
+const UNROUTED_REFUSAL = "File not taken: reply to a message from OMC, or set up a chat route.";
+
+/**
+ * Refuses the files of a Telegram message that no route or reply takes, when the bot is addressed: the chat is private,
+ * or the message names the bot or replies to its message. The bot account is read only when the poll has none; a failed
+ * read sends nothing. Nothing happens without OMC_CHANNEL_MEDIA=1.
+ */
+async function refuseUnroutedTelegramFiles(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  bot: TelegramBot | null,
+  msg: any,
+  fileCount: number,
+): Promise<void> {
+  if (!channelMediaEnabled() || fileCount === 0 || String(msg.chat.id) !== config.telegramChatId) return;
+  if (msg.from === undefined) return;
+  const privateChat = msg.from.id === msg.chat.id;
+  if (!privateChat && !(config.authorizedTelegramUserIds ?? []).includes(String(msg.from.id))) return;
+  let addressed = privateChat;
+  if (!addressed) {
+    const identity = bot ?? (await routeIdentity("telegram", () => telegramBotAccount(botToken)));
+    if (identity === null) return;
+    const inbound = telegramInbound(msg, identity);
+    addressed = inbound.mentionsBot === true || inbound.replyToBot === true;
+  }
+  if (addressed) {
+    await sendFileRefusal(config, refusalTarget("telegram", config.telegramChatId ?? "", String(msg.message_id)), UNROUTED_REFUSAL);
+  }
+}
+
+/** The parts of a Discord message that the refusal of its files reads. */
+interface DiscordMessageParts {
+  id: string;
+  author: { id: string };
+  attachments?: DiscordAttachment[];
+  mentions?: Array<{ id: string }>;
+  referenced_message?: { author: { id: string } } | null;
+}
+
+/**
+ * Refuses the files of a Discord message that no route or reply takes, when its author is authorized and the message names
+ * the bot or replies to its message. The bot account is read only when the poll has none; a failed read sends nothing.
+ */
+async function refuseUnroutedDiscordFiles(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  botId: string | null,
+  msg: DiscordMessageParts,
+): Promise<void> {
+  if (!channelMediaEnabled() || !config.authorizedDiscordUserIds.includes(msg.author.id)) return;
+  if ((msg.attachments?.length ?? 0) === 0) return;
+  const id = botId ?? (await routeIdentity("discord", () => discordBotAccountId(botToken)));
+  if (id === null) return;
+  const addressed = (msg.mentions ?? []).some((user) => user.id === id) || msg.referenced_message?.author.id === id;
+  if (addressed) {
+    await sendFileRefusal(config, refusalTarget("discord-bot", config.discordChannelId ?? "", msg.id), UNROUTED_REFUSAL);
+  }
+}
+
+/**
+ * Refuses the files of a Slack message that no route or thread takes, when it is in a direct message channel or its text
+ * names the bot. The bot user is read only for a channel message; a failed read sends nothing.
+ */
+async function refuseUnroutedSlackFiles(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  channel: string,
+  event: { ts: string; text: string; files?: SlackFile[] },
+  thread: string | undefined,
+): Promise<void> {
+  if (!channelMediaEnabled() || (event.files?.length ?? 0) === 0) return;
+  if (!channel.startsWith("D")) {
+    const botUserId = await routeIdentity("slack", () => slackBotAccountId(botToken));
+    if (botUserId === null || !event.text.includes(`<@${botUserId}>`)) return;
+  }
+  await sendFileRefusal(config, refusalTarget("slack-bot", channel, event.ts, thread), UNROUTED_REFUSAL);
 }
 
 /** A chat route or a room takes the text only. A message with files says so, so the sender knows they were left out. */
@@ -2855,6 +2935,24 @@ async function discordBotAccountId(token: string): Promise<string> {
   return me.id;
 }
 
+/** The Slack bot's user id, read once with auth.test and kept for the process. A channel message names the bot by it. */
+let slackBotUserId: string | null = null;
+
+async function slackBotAccountId(token: string): Promise<string> {
+  if (slackBotUserId !== null) return slackBotUserId;
+  const response = await fetch("https://slack.com/api/auth.test", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(10000),
+  });
+  const me = (await response.json()) as { ok?: unknown; user_id?: unknown };
+  if (!response.ok || me.ok !== true || typeof me.user_id !== "string") {
+    throw new Error("Slack auth.test returned no bot user id");
+  }
+  slackBotUserId = me.user_id;
+  return me.user_id;
+}
+
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
 
@@ -2974,6 +3072,9 @@ export async function pollDiscord(
         writeDaemonState(state);
         continue;
       }
+
+      // A file no route or reply takes is refused when the message is addressed to the bot. The filters below go on as before.
+      if (!repliedTo) await refuseUnroutedDiscordFiles(config, botToken, botId, msg);
 
       // Filter: message has message_reference (it's a reply)
       if (!msg.message_reference?.message_id) {
@@ -3186,16 +3287,18 @@ export async function pollTelegram(
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
         : null;
-      if (bot !== null && !repliedTo) {
+      if (!repliedTo) {
         // The caption of an album, and the mentions in it, come from the first member that has a caption.
         const captioned = members.map((member) => member.message).find((member) => member.caption !== undefined);
         const routeMsg = captioned === undefined ? msg : { ...msg, caption: captioned.caption, caption_entities: captioned.caption_entities };
         const files = members.flatMap((member) => telegramFiles(member.message, botToken));
-        if (routeInbound(await attachRouteFiles(telegramInbound(routeMsg, bot), files, config, cutoff), config, cutoff)) {
+        if (bot !== null && routeInbound(await attachRouteFiles(telegramInbound(routeMsg, bot), files, config, cutoff), config, cutoff)) {
           state.telegramLastUpdateId = update.update_id;
           writeDaemonState(state);
           continue;
         }
+        // A file no route takes is refused when the bot is addressed. The filters below go on as before.
+        await refuseUnroutedTelegramFiles(config, botToken, bot, routeMsg, files.length);
       }
 
       // Filter: message has reply_to_message
@@ -4852,6 +4955,7 @@ async function pollLoop(): Promise<void> {
               // Discord and Telegram already skip when no match is found.
 
               if (!targetPaneId) {
+                await refuseUnroutedSlackFiles(config, slackBotToken, slackChannelId, event, threadRoot);
                 log("WARN: No target pane found for Slack message, skipping");
                 return;
               }
