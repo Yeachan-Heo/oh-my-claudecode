@@ -2,11 +2,12 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseClaudeCodeTranscript, parseClaudeExport } from '../claude.js';
 import { detectSessionFormat } from '../detect.js';
 import { boundDocumentBody, renderImportDocument } from '../render.js';
 import { queuePendingImport } from '../pending.js';
+import { redactImportedText } from '../redact.js';
 import { importSessionFile, SessionImportError } from '../service.js';
 
 const KEY = 'sk-a1B2c3D4e5F6g7H8i9J0k1L2';
@@ -961,6 +962,17 @@ describe('session import: redaction of conversation text', () => {
     expect(document).toContain('we use the bearer *** scheme');
     expect(document).not.toContain('authentication');
     expect(result.redactions).toBe(1);
+  });
+
+  it.each(['', '1'])('masks a Bearer value that holds a GitHub JWT as a whole (OMC_REDACT_KEY_SHAPES=%s)', (keyShapes) => {
+    vi.stubEnv('OMC_REDACT_KEY_SHAPES', keyShapes);
+    try {
+      const jwt = `ghs_eyJ${'a'.repeat(33)}.eyJ${'b'.repeat(40)}.${'c'.repeat(20)}-_${'d'.repeat(20)}`;
+      expect(redactImportedText(`Bearer _${jwt}/canary-credential-1234567`).value).toBe('Bearer ***');
+      expect(redactImportedText(`Authorization: Bearer _${jwt}/canary-credential-1234567`).value).toBe('Authorization: Bearer ***');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('masks the value of an Authorization header with a Bot scheme', () => {
