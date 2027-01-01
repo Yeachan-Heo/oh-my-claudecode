@@ -702,6 +702,32 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
     expect(link).not.toHaveProperty('dropped_verdicts');
   }, TEST_MS);
 
+  it('keeps the refusals and the dropped verdicts of the attempt a reattach follows in the record of a failed start', async () => {
+    const refused = [{ path: 'out/verdict.json', sha256: 'd'.repeat(64), reason: 'the merge failed' }];
+    const dropped = [{ path: 'out/verdict.json', sha256: 'e'.repeat(64), reason: 'the host drained without sending its bytes' }];
+    await writeRemoteLink(TEAM, WORKER, base, {
+      host: 'build',
+      state: 'ended',
+      since: new Date().toISOString(),
+      launch_attempt_id: 'attempt-1',
+      fetched_head: null,
+      last_error: 'the merge failed',
+      rejected_verdicts: refused,
+      dropped_verdicts: dropped,
+    });
+    process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID = ATTEMPT;
+    process.env.FAKE_ATTACH_PREPARE_ERROR = '1';
+
+    expect(await runRemoteAttach(writeSpec({ expect_attempt_id: 'attempt-3' }), base, QUICK_LIMITS)).toBe(1);
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({
+      state: 'ended',
+      launch_attempt_id: ATTEMPT,
+      rejected_verdicts: refused,
+      dropped_verdicts: dropped,
+      last_error: 'the host refuses to prepare the worker',
+    });
+  }, TEST_MS);
+
   it('keeps the held reason and the refusals of the same attempt in the record of a failed start', async () => {
     const verdicts = [{ path: 'out/verdict.json', sha256: 'b'.repeat(64), head: 'c'.repeat(40) }];
     const refused = [{ path: 'out/verdict.json', sha256: 'd'.repeat(64), reason: 'the merge failed' }];

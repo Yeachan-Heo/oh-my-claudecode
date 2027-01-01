@@ -396,9 +396,10 @@ class RemoteBridge {
     // judged against the head each was held at.
     const inherited = previous?.held_verdicts ?? [];
     for (const entry of inherited) this.held.set(entry.path, { sha256: entry.sha256, head: entry.head });
-    // A refusal belongs to the attempt that made it: another attempt judges the same bytes afresh. The attempt the spec follows keeps its own.
-    const follows = this.spec.expect_attempt_id !== undefined && previous?.launch_attempt_id === this.spec.expect_attempt_id;
-    if (sameAttempt || follows) {
+    // A refusal belongs to the attempt that made it: another attempt judges the same bytes afresh. A spec that names the attempt it follows (a
+    // reattach) keeps the refusals of the link it finds, whichever attempt wrote that link: each panel of a reattach writes its own attempt.
+    const carriesRefusals = sameAttempt || this.spec.expect_attempt_id !== undefined;
+    if (carriesRefusals) {
       for (const entry of previous?.rejected_verdicts ?? []) {
         this.remember(entry.path, { sha256: entry.sha256, reason: entry.reason, ...(entry.head === undefined ? {} : { head: entry.head }) });
       }
@@ -420,6 +421,8 @@ class RemoteBridge {
       ...(this.dropped.size > 0 ? { dropped_verdicts: this.droppedRecords() } : {}),
       // The run that ended in this attempt stays ended for it; another attempt starts without it.
       ...(sameAttempt && previous?.run_exit !== undefined ? { run_exit: previous.run_exit } : {}),
+      // The removal request of this attempt waits for its reply on the link, as the other records of the attempt do.
+      ...(sameAttempt && previous?.removal_requested === true ? { removal_requested: true as const } : {}),
     };
     await this.writeLink();
     this.watchProgress(this.timeoutMs ?? 0);
@@ -725,11 +728,11 @@ class RemoteBridge {
       this.link = { ...this.link, state: 'connected', since: this.nowIso(), last_error: this.standingError() };
       changed = true;
     }
-    if (line.error !== undefined && line.error !== this.link.last_error) {
+    // The host keeps its last error for the whole connection, so only an error that differs from the previous state line is new.
+    if (line.error !== undefined && line.error !== previousError && line.error !== this.link.last_error) {
       this.link = { ...this.link, last_error: line.error };
       changed = true;
     }
-    // The host keeps its last error for the whole connection, so only an error that differs from the previous state line is a new refusal.
     if (line.error !== undefined && line.error !== previousError && this.dropHostRefusal(line.error)) {
       this.link = { ...this.link, dropped_verdicts: this.droppedRecords() };
       changed = true;
@@ -854,8 +857,16 @@ class RemoteBridge {
   private async onVerdict(path: string, bytes: Buffer, sha256: string, state: HostState): Promise<void> {
     this.arrivedVerdicts.add(path);
     // Bytes that arrive are judged afresh, so the host's refusal of the path ends here, whatever the judgment is.
-    if (this.dropped.delete(path)) {
-      this.link = { ...this.link, dropped_verdicts: this.droppedRecords() };
+    const dropped = this.dropped.get(path);
+    if (dropped !== undefined) {
+      this.dropped.delete(path);
+      // The link shows the host's refusal as its last error; once the refusal is gone, the error that still stands replaces it.
+      const refusalShown = this.link.last_error === dropped.reason || this.link.last_error === `${path}: ${dropped.reason}`;
+      this.link = {
+        ...this.link,
+        dropped_verdicts: this.droppedRecords(),
+        ...(refusalShown ? { last_error: this.standingError() } : {}),
+      };
       await this.saveLinkQuietly();
     }
     const refusal = this.rejected.get(path);
@@ -1264,15 +1275,17 @@ class RemoteBridge {
 
   /**
    * Tries each held verdict again, against the host's current state. A verdict whose branch moves now, and whose head the current one
-   * continues, is stored and answered; the others stay held. With no verdict held, a held branch is fetched again, so that its cause goes
-   * once the leader's copy is fixed. Once none is held, a run that has ended ends the sync.
+   * continues, is stored and answered; the others stay held. With no verdict waiting for its bytes, a held branch is fetched again, so that
+   * its cause goes once the leader's copy is fixed. A verdict whose path the host refused does not wait: its bytes are not judged until they
+   * arrive again. Once none is held, a run that has ended ends the sync.
    */
   private async retryHeld(): Promise<void> {
     const gen = this.gen;
     const state = this.state;
     if (state === undefined) return;
     await this.judgeHeld(state);
-    if (gen !== this.gen || this.finished || this.held.size > 0) return;
+    const waiting = [...this.held.keys()].some((path) => !this.dropped.has(path));
+    if (gen !== this.gen || this.finished || waiting) return;
     if (this.link.held !== undefined) {
       await this.fetchHead(state.head);
       if (gen !== this.gen || this.finished) return;

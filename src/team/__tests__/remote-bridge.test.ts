@@ -13,9 +13,9 @@ import { delimiter, dirname, join } from 'path';
 import { userSshHostsPath } from '../../lib/ssh-hosts.js';
 import { getBranchName } from '../git-worktree.js';
 import { fetchRemoteBranch } from '../remote-branch.js';
-import { readRemoteLink } from '../remote-link.js';
+import { readRemoteLink, writeRemoteLink } from '../remote-link.js';
 import { type BridgeClock, type BridgeRetry, syncRemoteWorker } from '../remote-bridge.js';
-import { leaderFileMissing } from '../remote-leader-files.js';
+import { leaderFileMissing, leaderFilesFor } from '../remote-leader-files.js';
 import { remoteWorkerId } from '../remote-protocol.js';
 import { teamListMailbox, teamReadConfig } from '../team-ops.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
@@ -33,9 +33,14 @@ vi.mock('../remote-branch.js', async (importOriginal) => {
   return { ...actual, fetchRemoteBranch: vi.fn(actual.fetchRemoteBranch) };
 });
 
+vi.mock('../remote-link.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../remote-link.js')>();
+  return { ...actual, writeRemoteLink: vi.fn(actual.writeRemoteLink) };
+});
+
 vi.mock('../remote-leader-files.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../remote-leader-files.js')>();
-  return { ...actual, leaderFileMissing: vi.fn(actual.leaderFileMissing) };
+  return { ...actual, leaderFileMissing: vi.fn(actual.leaderFileMissing), leaderFilesFor: vi.fn(actual.leaderFilesFor) };
 });
 
 const SKIP_ON_WINDOWS = process.platform === 'win32';
@@ -85,6 +90,15 @@ const GIT_ENV = {
 
 let base = '';
 const saved = new Map<string, string | undefined>();
+/** The stop signals of the syncs that a test starts with one. afterEach calls abort on the ones still open, before the directory of the test is removed. */
+const stops: AbortController[] = [];
+
+/** A stop signal for a sync of a test. It is registered, so afterEach aborts the sync when the test leaves it open. */
+function stopSignal(): AbortController {
+  const controller = new AbortController();
+  stops.push(controller);
+  return controller;
+}
 
 /**
  * The fake ssh. The first line of a connection names the operation. worker_sync runs the connection given by the script: its host lines,
@@ -263,9 +277,14 @@ function fetchCalls(): number {
   return vi.mocked(fetchRemoteBranch).mock.calls.length;
 }
 
-/** The stored lines the leader has sent for one wire path, in the order they were sent. */
+/** The stored lines the leader has sent for one wire path, in the order they were sent. Only the answers to the host's files are in the log. */
 function storedLines(path: string): Array<Record<string, unknown>> {
   return sentLines().filter((line): line is Record<string, unknown> => line !== 'input_ended' && line.event === 'stored' && line.path === path);
+}
+
+/** The file lines the leader has sent for one wire path, in the order they were sent. The host's answers to them are not in the log. */
+function sentFiles(path: string): Array<Record<string, unknown>> {
+  return sentLines().filter((line): line is Record<string, unknown> => line !== 'input_ended' && line.event === 'file' && line.path === path);
 }
 
 
@@ -564,6 +583,7 @@ beforeEach(() => {
   vi.mocked(teamListMailbox).mockClear();
   vi.mocked(teamReadConfig).mockReset();
   vi.mocked(fetchRemoteBranch).mockReset();
+  vi.mocked(leaderFileMissing).mockReset();
   delete process.env.FAKE_SSH_FILE;
   delete process.env.FAKE_SSH_MISSING_HEAD;
   delete process.env.OMC_TEAM_REMOTE_HOME;
@@ -580,6 +600,7 @@ afterEach(() => {
     else process.env[key] = value;
   }
   saved.clear();
+  for (const controller of stops.splice(0)) controller.abort();
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -691,7 +712,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
   it('refuses a spec whose initial prompt is not text, before any connection', async () => {
     // The signal is already aborted: a spec that is accepted would end at once with aborted, and the test would fail in that case.
-    const abort = new AbortController();
+    const abort = stopSignal();
     abort.abort();
     const onRetry = vi.fn();
     const { clock } = manualClock();
@@ -994,7 +1015,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
   it('closes the connection and its timers when the signal is aborted, and rejects with aborted', async () => {
     hostLines([state({ run: 1, alive: true, drained: false })]);
     const { clock, active, cancelled } = manualClock();
-    const controller = new AbortController();
+    const controller = stopSignal();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
     await until(() => active(PING_MS));
@@ -1218,7 +1239,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true },
     );
     const previousClock = manualClock();
-    const previousAbort = new AbortController();
+    const previousAbort = stopSignal();
     let previousSyncs = 0;
 
     const previous = syncRemoteWorker(writeSpec(), {
@@ -1234,7 +1255,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     await expect(previous).rejects.toMatchObject({ code: 'aborted' });
 
     const { clock, fire, active } = manualClock();
-    const abort = new AbortController();
+    const abort = stopSignal();
     let firstSyncs = 0;
     const run = syncRemoteWorker(writeSpec(), {
       cwd: base,
@@ -1585,7 +1606,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     setWorkerState({ head: workerHead });
     const args = { team_name: TEAM, task_id: '1', from: 'in_progress', to: 'completed', claim_token: TOKEN };
     connections({ lines: [state({ run: 1, alive: true, drained: false, head }), ...apiLines(1, API_ID, 'transition-task-status', args)] });
-    const controller = new AbortController();
+    const controller = stopSignal();
     const { clock, fire } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
@@ -1811,7 +1832,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       echoStored: true,
       exitOnPing: true,
     });
-    const controller = new AbortController();
+    const controller = stopSignal();
     const { clock, fire } = manualClock();
     let firstSyncs = 0;
 
@@ -1824,13 +1845,14 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       controller.abort();
       return actual.teamReadConfig(team, cwd);
     });
+    const scansBefore = vi.mocked(leaderFilesFor).mock.calls.length;
     expect(fire(SCAN_MS)).toBe(true);
 
     await expect(run).rejects.toMatchObject({ code: 'aborted' });
     await vi.waitFor(async () => expect(await messageBodies()).toContain('first'), { timeout: 10_000 });
-    // A held request that is wrongly applied comes after the first one, and no event marks that it did not come. The absence can only be
-    // checked after a pause, so the pause is long enough for the leader's read of the config and the write that would follow it.
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    // A held request that is wrongly applied comes after the first one, and no event marks that it did not come. The scan that drains the requests
+    // reads the leader files only after the drain has ended, so that read marks the end: a request the drain applied is written by then.
+    await until(() => vi.mocked(leaderFilesFor).mock.calls.length > scansBefore);
     expect(await messageBodies()).not.toContain('second');
   });
 
@@ -1847,7 +1869,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
         ...apiLines(1, SEND_ID, 'send-message', mail),
       ],
     });
-    const controller = new AbortController();
+    const controller = stopSignal();
     const { clock, fire, active } = manualClock();
     const onRetry = vi.fn();
     const onHeld = vi.fn();
@@ -2024,7 +2046,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     const heldRecord = { path: verdictPath, sha256: sha256Of(verdict), head: second };
 
     // The first panel stops while the verdict is held: the link keeps it with the head it was held at.
-    const firstAbort = new AbortController();
+    const firstAbort = stopSignal();
     const firstClock = manualClock();
     const onHeldFirst = vi.fn();
     const firstRun = syncRemoteWorker(writeSpec(), { cwd: base, clock: firstClock.clock, signal: firstAbort.signal, onHeld: onHeldFirst, launchAttemptId: ATTEMPT });
@@ -2034,7 +2056,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     await expect(firstRun).rejects.toMatchObject({ code: 'aborted' });
 
     // The panel restarts in the same attempt and the host sends the same bytes: their head no longer continues the held one.
-    const secondAbort = new AbortController();
+    const secondAbort = stopSignal();
     const secondClock = manualClock();
     const onHeldSecond = vi.fn();
     const secondRun = syncRemoteWorker(writeSpec(), { cwd: base, clock: secondClock.clock, signal: secondAbort.signal, onHeld: onHeldSecond, launchAttemptId: ATTEMPT });
@@ -2160,7 +2182,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       },
     );
 
-    const firstAbort = new AbortController();
+    const firstAbort = stopSignal();
     const onHeldFirst = vi.fn();
     const firstRun = syncRemoteWorker(writeSpec(), { cwd: base, clock: manualClock().clock, signal: firstAbort.signal, onHeld: onHeldFirst });
     await until(() => onHeldFirst.mock.calls.length === 1);
@@ -2168,7 +2190,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     await expect(firstRun).rejects.toMatchObject({ code: 'aborted' });
 
     // The host still holds the same bytes under the same path: the new attempt judges them against the head they were held at.
-    const secondAbort = new AbortController();
+    const secondAbort = stopSignal();
     const onHeldSecond = vi.fn();
     const secondRun = syncRemoteWorker(writeSpec(), {
       cwd: base,
@@ -2312,7 +2334,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       },
     );
 
-    const firstAbort = new AbortController();
+    const firstAbort = stopSignal();
     const firstRun = syncRemoteWorker(writeSpec(), { cwd: base, clock: manualClock().clock, untilDrained: true, signal: firstAbort.signal });
     await until(() => storedLines(verdictPath).length === 1);
     firstAbort.abort();
@@ -2332,17 +2354,26 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
   it('keeps the branch hold of a verdict refused for its branch, until a fetch of the branch succeeds', async () => {
     const message = 'the worker works on another branch on the host';
-    vi.mocked(fetchRemoteBranch).mockResolvedValueOnce({ fetched_head: null, error: { code: 'remote_branch_switched', message } });
+    const head = 'c'.repeat(40);
+    vi.mocked(fetchRemoteBranch)
+      .mockResolvedValueOnce({ fetched_head: null, error: { code: 'remote_branch_switched', message } })
+      .mockResolvedValue({ fetched_head: head });
     const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
     const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
-    hostLines([state({ run: 1, alive: true, drained: false, head: 'c'.repeat(40) }), ...fileLines(verdictPath, verdict)]);
-    const controller = new AbortController();
-    const { clock } = manualClock();
+    hostLines([state({ run: 1, alive: true, drained: false, head }), ...fileLines(verdictPath, verdict)]);
+    const controller = stopSignal();
+    const { clock, fire } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
     await until(() => storedLines(verdictPath).length === 1);
     // The refusal names the branch, which still does not take the worker's commits: the hold stays for team wait and the lease renewal.
     expect(linkRecord()).toMatchObject({ state: 'connected', last_error: message, held: message });
+
+    // The lease renewal fetches the branch again, and the fetch succeeds: the hold and its error are over.
+    expect(fire(LEASE_MS)).toBe(true);
+    await until(() => fetchCalls() === 2 && linkRecord()?.held === undefined);
+    expect(linkRecord()).toMatchObject({ state: 'connected', last_error: null });
+    expect(linkRecord()).not.toHaveProperty('held');
 
     controller.abort();
     await expect(run).rejects.toMatchObject({ code: 'aborted' });
@@ -2395,7 +2426,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       },
     );
 
-    const firstAbort = new AbortController();
+    const firstAbort = stopSignal();
     const firstRun = syncRemoteWorker(writeSpec(), { cwd: base, clock: manualClock().clock, signal: firstAbort.signal });
     await until(() => storedLines(verdictPath).length === 1);
     firstAbort.abort();
@@ -2568,7 +2599,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     );
     const { clock, fire, active } = manualClock();
     const onHeld = vi.fn();
-    const controller = new AbortController();
+    const controller = stopSignal();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, onHeld, signal: controller.signal });
     await until(() => onHeld.mock.calls.length === 1);
@@ -2723,7 +2754,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     writeLink({ dropped_verdicts: dropped, run_exit: 'terminated' });
     hostLines([]);
     const { clock } = manualClock();
-    const controller = new AbortController();
+    const controller = stopSignal();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
     await until(() => linkRecord()?.state === 'reconnecting');
@@ -2738,7 +2769,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     writeLink({ launch_attempt_id: 'older-attempt', dropped_verdicts: dropped, run_exit: 'terminated' });
     hostLines([]);
     const { clock } = manualClock();
-    const controller = new AbortController();
+    const controller = stopSignal();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
     await until(() => linkRecord()?.launch_attempt_id === ATTEMPT);
@@ -2782,7 +2813,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       state({ run: 1, alive: true, drained: false, head: second, error: `${verdictPath}: the worker changes were not committed: git failed` }),
       ...fileLines(verdictPath, verdict),
     ]);
-    const controller = new AbortController();
+    const controller = stopSignal();
     const { clock } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
@@ -2811,7 +2842,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       lines: [state({ run: 1, alive: true, drained: false, head: second }), ...fileLines(verdictPath, verdict)],
       exitOnPing: true,
     });
-    const controller = new AbortController();
+    const controller = stopSignal();
     const { clock, fire } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
@@ -2840,7 +2871,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     writeLink({ launch_attempt_id: 'older-attempt', dropped_verdicts: dropped });
     hostLines([]);
     const { clock } = manualClock();
-    const controller = new AbortController();
+    const controller = stopSignal();
 
     const run = syncRemoteWorker(writeSpec({ expect_attempt_id: 'older-attempt' }), { cwd: base, clock, signal: controller.signal });
     await until(() => linkRecord()?.launch_attempt_id === ATTEMPT);
@@ -2870,18 +2901,17 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       return true;
     });
     connections({ lines: [state({ run: 1, alive: true, drained: false })], echoStored: true });
-    const controller = new AbortController();
+    const controller = stopSignal();
     const { clock, fire, active } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
-    await scanUntil(fire, active, () => storedLines(file).length === 1);
+    await scanUntil(fire, active, () => sentFiles(file).length >= 1);
     await scanUntil(fire, active, () => missingChecks >= 1);
     leaderFile(file, 'aa');
     // The scan that sends the new version runs after every scan before it, so the gone lines of those scans are on the wire by then.
-    await scanUntil(fire, active, () => storedLines(file).some((line) => line.sha256 === sha256Of(Buffer.from('aa'))));
+    await scanUntil(fire, active, () => sentFiles(file).some((line) => line.sha256 === sha256Of(Buffer.from('aa'))));
     expect(goneLines()).toEqual([]);
 
-    vi.mocked(leaderFileMissing).mockImplementation(actual.leaderFileMissing);
     controller.abort();
     await expect(run).rejects.toMatchObject({ code: 'aborted' });
   });
@@ -2890,11 +2920,11 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     const file = `workers/${WORKER}/files/in/a.txt`;
     leaderFile(file, 'a');
     connections({ lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, goneRejected: 'the file is in use on the host' });
-    const controller = new AbortController();
+    const controller = stopSignal();
     const { clock, fire, active } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
-    await scanUntil(fire, active, () => storedLines(file).length === 1);
+    await scanUntil(fire, active, () => sentFiles(file).length >= 1);
     rmSync(join(teamStateRoot(base, TEAM), file));
     await scanUntil(fire, active, () => remoteLog().includes('was not removed by the host'));
     expect(remoteLog()).toContain(`${file} was not removed by the host: the file is in use on the host`);
@@ -2921,10 +2951,12 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     await until(() => fetchCalls() === 1);
     expect(fire(PROGRESS_MS)).toBe(true);
     await expect(run).rejects.toMatchObject({ code: 'no_progress' });
+    const writes = vi.mocked(writeRemoteLink).mock.calls.length;
 
     release();
-    // The drained run has no step that reports back after this one, so the absence of a write is checked after a pause.
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // The steps after the fetch wait for nothing on the disk, so one turn of the event loop runs them all: a write they would make is counted.
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(vi.mocked(writeRemoteLink).mock.calls.length).toBe(writes);
     expect(linkRecord()).toMatchObject({ state: 'ended', last_error: 'the sync made no progress for 7000 ms' });
     expect(linkRecord()).not.toHaveProperty('run_exit');
   });
@@ -2948,7 +2980,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       return { fetched_head: head };
     });
     hostLines([state({ run: 1, alive: true, drained: false, head: second }), ...fileLines(verdictPath, verdict)]);
-    const controller = new AbortController();
+    const controller = stopSignal();
     const { clock } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
@@ -2990,6 +3022,187 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     expect(await run).toBe(0);
     expect(existsSync(join(teamStateRoot(base, TEAM), 'workers', WORKER, 'heartbeat.json'))).toBe(true);
+  });
+
+  it('judges a held verdict as soon as its agent has died, on the connection that sent its bytes', async () => {
+    const { second } = setupRepo();
+    vi.mocked(fetchRemoteBranch).mockResolvedValue({ fetched_head: null, error: { code: 'remote_merge_failed', message: 'the merge failed' } });
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    hostLines([
+      state({ run: 1, alive: true, drained: false, head: second }),
+      ...fileLines(verdictPath, verdict),
+      // The agent has died, but the run has not drained: the held verdict is judged now, not at the lease renewal or the drain.
+      state({ run: 1, alive: false, drained: false, head: second }),
+    ]);
+    const controller = stopSignal();
+    const { clock } = manualClock();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
+    await until(() => storedLines(verdictPath).length === 1);
+    expect(storedLines(verdictPath)).toEqual([expect.objectContaining({ sha256: sha256Of(verdict), rejected: 'the merge failed' })]);
+    expect(linkRecord()).toMatchObject({ rejected_verdicts: [{ path: verdictPath, sha256: sha256Of(verdict), reason: 'the merge failed', head: second }] });
+    expect(await readRemoteLink(TEAM, WORKER, base)).not.toHaveProperty('held_verdicts');
+
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ code: 'aborted' });
+  });
+
+  it('keeps no dropped verdict for a repeated host error after the verdict was stored, or for an error that names no verdict', async () => {
+    const { second } = setupRepo();
+    vi.mocked(fetchRemoteBranch).mockResolvedValue({ fetched_head: second });
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    const refusal = `${verdictPath}: the worker changes were not committed before the verdict: git failed`;
+    hostLines([
+      state({ run: 1, alive: true, drained: false, head: second, error: refusal }),
+      ...fileLines(verdictPath, verdict),
+      // The host keeps its last error for the connection: the same error comes again once the verdict is stored.
+      state({ run: 1, alive: true, drained: false, head: second, error: refusal }),
+      state({ run: 1, alive: true, drained: false, head: second, error: 'the agent session: did not answer the nudge' }),
+      state({ run: 1, alive: false, drained: true, head: second, exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(storedLines(verdictPath)).toEqual([expect.objectContaining({ sha256: sha256Of(verdict) })]);
+    expect(storedLines(verdictPath)[0]).not.toHaveProperty('rejected');
+    expect(await readRemoteLink(TEAM, WORKER, base)).not.toHaveProperty('dropped_verdicts');
+  });
+
+  it('records an empty exit reason when the run drains without one', async () => {
+    hostLines([state({ run: 1, alive: false, drained: true })]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(linkRecord()).toMatchObject({ state: 'ended', run_exit: '' });
+  });
+
+  it('keeps no exit reason on the link when a host error ends the sync', async () => {
+    hostLines([{ event: 'error', code: 'bad_request', message: 'the sync request is malformed' }]);
+    const { clock } = manualClock();
+
+    await expect(syncRemoteWorker(writeSpec(), { cwd: base, clock })).rejects.toMatchObject({ code: 'bad_request' });
+    expect(linkRecord()).toMatchObject({ state: 'ended', last_error: 'the sync request is malformed' });
+    expect(linkRecord()).not.toHaveProperty('run_exit');
+  });
+
+  it('records a refusal named by the last state line of a drained run as a dropped verdict', async () => {
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const reason = 'the worker changes were not committed before the verdict: git failed';
+    hostLines([state({ run: 1, alive: false, drained: true, error: `${verdictPath}: ${reason}`, exit: { code: 0, reason: 'agent_exited' } })]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(linkRecord()).toMatchObject({
+      run_exit: 'agent_exited',
+      last_error: `${verdictPath}: ${reason}`,
+      dropped_verdicts: [{ path: verdictPath, sha256: '', reason }],
+    });
+  });
+
+  it('refuses a held verdict that the host sends again after the agent has died and before the run drains', async () => {
+    const { first, second } = setupRepo();
+    // The amended commit has the commit before the held one as its parent, so the held head is not one of its ancestors.
+    const amended = git(base, ['commit-tree', `${second}^{tree}`, '-p', first, '-m', 'amended work']);
+    vi.mocked(fetchRemoteBranch)
+      .mockResolvedValueOnce({ fetched_head: null, error: { code: 'remote_merge_failed', message: 'the merge failed' } })
+      .mockResolvedValueOnce({ fetched_head: amended })
+      .mockResolvedValueOnce({ fetched_head: amended });
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false, head: second }), ...fileLines(verdictPath, verdict)], exitOnPing: true },
+      {
+        lines: [
+          state({ run: 1, alive: false, drained: false, head: amended }),
+          ...fileLines(verdictPath, verdict),
+          state({ run: 1, alive: false, drained: true, head: amended, exit: { code: 0, reason: 'agent_exited' } }),
+        ],
+      },
+    );
+    const { clock, fire, active } = manualClock();
+    const onHeld = vi.fn();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, onHeld });
+    await until(() => onHeld.mock.calls.length === 1);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(storedLines(verdictPath)).toEqual([
+      expect.objectContaining({ event: 'stored', path: verdictPath, sha256: sha256Of(verdict), rejected: expect.stringContaining('history was rewritten') }),
+    ]);
+    expect(onHeld).toHaveBeenCalledTimes(1);
+    expect(await readRemoteLink(TEAM, WORKER, base)).not.toHaveProperty('held_verdicts');
+  });
+
+  it('retries the held branch on the lease renewal when the only verdict that waits has a path the host refused', async () => {
+    const { second } = setupRepo();
+    vi.mocked(fetchRemoteBranch).mockResolvedValue({ fetched_head: null, error: { code: 'remote_merge_failed', message: 'the merge failed' } });
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    hostLines([
+      state({ run: 1, alive: true, drained: false, head: second }),
+      ...fileLines(verdictPath, verdict),
+      state({ run: 1, alive: true, drained: false, head: second, error: `${verdictPath}: the worker changes were not committed: git failed` }),
+    ]);
+    const controller = stopSignal();
+    const { clock, fire } = manualClock();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
+    await until(() => linkRecord()?.held_verdicts !== undefined && linkRecord()?.dropped_verdicts !== undefined);
+    expect(fetchCalls()).toBe(1);
+    expect(fire(LEASE_MS)).toBe(true);
+    await until(() => fetchCalls() === 2);
+
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ code: 'aborted' });
+  });
+
+  it('clears the last error that a host refusal of a verdict left, once the verdict arrives and is stored', async () => {
+    const { second } = setupRepo();
+    vi.mocked(fetchRemoteBranch).mockResolvedValue({ fetched_head: second });
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    const refusal = `${verdictPath}: the worker changes were not committed before the verdict: git failed`;
+    hostLines([
+      state({ run: 1, alive: true, drained: false, head: second, error: refusal }),
+      ...fileLines(verdictPath, verdict),
+      // The host keeps its last error for the connection: the same error comes again once the verdict is stored.
+      state({ run: 1, alive: false, drained: true, head: second, error: refusal, exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    const record = await readRemoteLink(TEAM, WORKER, base);
+    expect(record).toMatchObject({ run_exit: 'agent_exited', last_error: null });
+    expect(record).not.toHaveProperty('dropped_verdicts');
+  });
+
+  it('keeps the refusals and the dropped verdicts of a reattach when the link it finds is of another panel attempt', async () => {
+    const rejected = [{ path: `workers/${WORKER}/verdict-1-${ATTEMPT}.json`, sha256: 'a'.repeat(64), reason: 'the merge failed' }];
+    const dropped = [{ path: `workers/${WORKER}/verdict-2-${ATTEMPT}.json`, sha256: 'b'.repeat(64), reason: 'the host drained without sending its bytes' }];
+    writeLink({ launch_attempt_id: 'panel-1', rejected_verdicts: rejected, dropped_verdicts: dropped });
+    hostLines([]);
+    const { clock } = manualClock();
+    const controller = stopSignal();
+
+    const run = syncRemoteWorker(writeSpec({ expect_attempt_id: 'older-attempt' }), { cwd: base, clock, signal: controller.signal });
+    await until(() => linkRecord()?.launch_attempt_id === ATTEMPT);
+    expect(linkRecord()).toMatchObject({ state: 'reconnecting', rejected_verdicts: rejected, dropped_verdicts: dropped });
+
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ code: 'aborted' });
+  });
+
+  it('keeps the removal request of this attempt on the link until the sync ends', async () => {
+    writeLink({ removal_requested: true });
+    hostLines([state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ state: 'ended', removal_requested: true });
   });
 
   it('reads a link record that has no rejected_verdicts key', async () => {
@@ -3055,7 +3268,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     writeLink({ launch_attempt_id: 'older-attempt', last_error: 'old failure' });
     hostLines([]);
     const { clock } = manualClock();
-    const controller = new AbortController();
+    const controller = stopSignal();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
     await until(() => linkRecord()?.launch_attempt_id === ATTEMPT);
@@ -3069,7 +3282,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     writeLink({ last_error: 'old failure' });
     hostLines([]);
     const { clock } = manualClock();
-    const controller = new AbortController();
+    const controller = stopSignal();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
     await until(() => linkRecord()?.state === 'reconnecting');

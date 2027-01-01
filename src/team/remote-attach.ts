@@ -243,9 +243,11 @@ async function readyHost(
 
 /**
  * Records the link of the worker as ended, keeping the head fetched so far, the held verdicts, and the reason of the end. The held reason and
- * the refused and dropped verdicts belong to a launch attempt, so they are kept only when the previous record is of the same attempt. A panel started by
- * hand (no launch attempt in its environment) that fails while the link of its own attempt is live keeps that record: the agent still runs
- * and its sync still writes the link. A panel OMC started always records the reason, so the leader does not wait for it.
+ * the exit of the run belong to a launch attempt, so they are kept only when the previous record is of the same attempt. The refused and
+ * dropped verdicts follow the attempt the same way, except that a reattach (an expected attempt in the spec) keeps the ones of the link it
+ * finds. A panel started by hand (no launch attempt in its environment) that fails while the link of its own attempt is live keeps that
+ * record: the agent still runs and its sync still writes the link. A panel OMC started always records the reason, so the leader does not wait
+ * for it.
  * The start the host reported for the attempt is kept with them, as the record of its run; an ended link does not prove the agent is live.
  */
 async function markEnded(spec: RemoteLaunchSpec, cwd: string, attempt: string, reason: string): Promise<void> {
@@ -260,6 +262,7 @@ async function markEnded(spec: RemoteLaunchSpec, cwd: string, attempt: string, r
     return;
   }
   const sameAttempt = previous?.launch_attempt_id === attempt;
+  const carriesRefusals = sameAttempt || spec.expect_attempt_id !== undefined;
   await writeRemoteLink(spec.team, spec.worker, cwd, {
     host: spec.host,
     state: 'ended',
@@ -270,8 +273,8 @@ async function markEnded(spec: RemoteLaunchSpec, cwd: string, attempt: string, r
     ...(sameAttempt && previous?.held !== undefined ? { held: previous.held } : {}),
     ...(sameAttempt && previous?.started === true ? { started: true as const } : {}),
     ...(previous?.held_verdicts !== undefined ? { held_verdicts: previous.held_verdicts } : {}),
-    ...(sameAttempt && previous?.rejected_verdicts !== undefined ? { rejected_verdicts: previous.rejected_verdicts } : {}),
-    ...(sameAttempt && previous?.dropped_verdicts !== undefined ? { dropped_verdicts: previous.dropped_verdicts } : {}),
+    ...(carriesRefusals && previous?.rejected_verdicts !== undefined ? { rejected_verdicts: previous.rejected_verdicts } : {}),
+    ...(carriesRefusals && previous?.dropped_verdicts !== undefined ? { dropped_verdicts: previous.dropped_verdicts } : {}),
     ...(sameAttempt && previous?.run_exit !== undefined ? { run_exit: previous.run_exit } : {}),
     ...(sameAttempt && previous?.removal_requested === true ? { removal_requested: true as const } : {}),
   });
