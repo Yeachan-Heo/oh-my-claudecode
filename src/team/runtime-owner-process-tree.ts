@@ -610,10 +610,13 @@ export async function terminateServiceOwnerProcessGroup(
   const deadline = Date.now() + deadlineMs;
   let result: ServiceOwnerGroupTermination = 'already-dead';
   // Without a live process in the owner's group or session, ending the other hooks removes no trace of an unresolved one.
-  if (process.platform === 'linux' && !initial.pidReused
-    && (initial.leaderAlive || initial.members.some(member => member.hookMarker === undefined))) {
-    const fencedHooks = linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
-    while (fencedHooks && hasUnresolvedHook(pid, fencedHooks)) {
+  if (!initial.pidReused && (initial.leaderAlive || initial.members.some(member => member.hookMarker === undefined))) {
+    const linuxHooks = process.platform === 'linux'
+      ? linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId) : undefined;
+    const darwinHooks = process.platform === 'darwin'
+      ? darwinFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId) : undefined;
+    while ((linuxHooks && hasUnresolvedHook(pid, linuxHooks))
+      || (darwinHooks && inspectDarwinFencedHooks(darwinHooks, pid).status === 'unknown')) {
       if (Date.now() >= deadline) return 'unknown';
       await new Promise(resolve => setTimeout(resolve, 50));
     }

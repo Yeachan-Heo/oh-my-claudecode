@@ -380,6 +380,36 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     else expect(isAlive(other.pid!)).toBe(true);
   });
 
+  it.each([
+    ['cleared GIT_PREFIX', false],
+    ['kept GIT_PREFIX', true],
+  ] as const)('does not end Git while a helper that it waits for left the team paths and %s', async (_name, keepPrefix) => {
+    const root = tempDir('omc-darwin-git-helper-team-');
+    const outside = tempDir('omc-darwin-git-helper-outside-');
+    const instanceId = 'darwin-git-helper';
+    const git = join(outside, 'git');
+    symlinkSync(process.execPath, git);
+    const keepAlive = 'setInterval(() => {}, 1000);';
+    const helper = `console.log(process.pid); ${keepAlive}`;
+    const runGit = `const env = { ...process.env, GIT_PREFIX: '' }; if (!${keepPrefix}) delete env.GIT_PREFIX;
+      require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(helper)}], { env, detached: true, stdio: ['ignore', 'inherit', 'ignore'] }); ${keepAlive}`;
+    const runOwner = `require('node:child_process').spawn(${JSON.stringify(git)}, ['-e', ${JSON.stringify(runGit)}], { stdio: ['ignore', 'inherit', 'ignore'] }); ${keepAlive}`;
+    const env = markedEnv(instanceId);
+    delete env.GIT_PREFIX;
+    owner = spawn(process.execPath, ['-e', runOwner], { cwd: outside, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    hookPid = Number(String((await once(owner.stdout!, 'data'))[0]).trim());
+    const pid = owner.pid!;
+    asDarwin();
+    const startedAt = strictProcessStartIdentityForPlatform(pid, 'darwin')!;
+
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_500, [root], instanceId)).resolves.toBe('unknown');
+    expect([isAlive(pid), isAlive(hookPid)]).toEqual([true, true]);
+
+    process.kill(hookPid, 'SIGKILL');
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 10_000, [root], instanceId)).resolves.toBe('terminated');
+    await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 5_000 });
+  });
+
   it('ends a marked hook after another process got the PID of the owner, and leaves that process alone', async () => {
     const root = tempDir('omc-darwin-reused-pid-');
     const instanceId = 'darwin-reused-pid';
