@@ -31,12 +31,14 @@ const CLAUDE_ARGS: readonly string[] = [
 const RUN_TIMEOUT_MS = 10 * 60_000;
 const MAX_REPLY_BYTES = 4 * 1024 * 1024;
 
-/** The reply key of one mail: its Message-ID and a hash of its sender, subject and body. No uid and no push id enter it. */
+/** The reply key of one mail: its Message-ID and a hash of its sender, subject, body and Date. No uid and no push id enter it. */
 export interface ReplyKeyInput {
   messageId: string | undefined;
   sender: string;
   subject: string;
   body: string;
+  /** The Date header as the mail carries it, or empty. It tells apart two mails with the same text and no Message-ID. */
+  date: string;
 }
 
 export interface MailEnvelopeInput {
@@ -64,11 +66,14 @@ export function mailPrompt(envelope: string): string {
 }
 
 /**
- * The key of the saved reply to one mail. It is the Message-ID with a hash of the sender, subject and body, so the polled copy
- * and the pushed copy of one mail share it, while a new mail under an old UID or push id does not.
+ * The key of the saved reply to one mail. It is the Message-ID with a hash of the sender, subject, body and Date, so the polled copy
+ * and the pushed copy of one mail share it, while a new mail under an old UID or push id does not, and neither does a new mail
+ * with the same text and no Message-ID.
  */
 export function replyKey(mail: ReplyKeyInput): string {
-  const content = createHash('sha256').update(JSON.stringify([mail.sender, mail.subject, mail.body.replace(/\r/g, '')])).digest('hex');
+  const content = createHash('sha256')
+    .update(JSON.stringify([mail.sender, mail.subject, mail.body.replace(/\r/g, ''), mail.date]))
+    .digest('hex');
   return `${mail.messageId ?? ''}:${content}`;
 }
 

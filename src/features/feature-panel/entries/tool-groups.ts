@@ -1203,7 +1203,6 @@ const file: GroupFile = {
     { kind: 'value', name: 'OMC_MSGRAPH_PATH', feature: 'channel-msgraph' },
     { kind: 'value', name: 'OMC_MSGRAPH_PORT', feature: 'channel-msgraph' },
     { kind: 'value', name: 'OMC_MSGRAPH_STT_CMD', feature: 'channel-msgraph' },
-    { kind: 'value', name: 'OMC_SSH_BIN', feature: 'tools-ssh' },
     { kind: 'value', name: 'OMC_TTS_API_KEY', feature: 'tools-tts' },
     { kind: 'value', name: 'OMC_TTS_BASE_URL', feature: 'tools-tts' },
     { kind: 'value', name: 'OMC_TTS_CHAIN', feature: 'tools-tts' },

@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +37,7 @@ interface RunnerExports {
   budgetGuardPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   checkQueuePreCheck(targetPath: string, env: Record<string, string | undefined>, platform: NodeJS.Platform): number | null;
   checkQueueReleasePreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
+  turnFailedPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
   resolveHookTimeoutMs(targetPath: string, extraArgs: string[]): { event: string; timeoutMs: number } | null;
   memoryHookPreCheck(targetPath: string, env: Record<string, string | undefined>): number | null;
 }
@@ -90,8 +91,8 @@ const EXPECTED_LINUX: Record<string, number> = {
   PostCompact: 2,
   InstructionsLoaded: 2,
   PostToolBatch: 1, // check-queue-release.mjs, exits in run.cjs without a tool ticket file
-  Stop: 19, // check-queue-release.mjs (1, exits in run.cjs without a tool ticket file); text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
-  StopFailure: 3, // accounts-notice.mjs (1, outside an account session), channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and stop-failure-record.mjs (1, OMC_JEV_STOP_FAILURE unset): each only run.cjs
+  Stop: 19, // check-queue-release.mjs (1, exits in run.cjs without a tool ticket file); text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (2 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (2); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1 or OMC_EVENT_WATCH=1
+  StopFailure: 4, // accounts-notice.mjs (1, outside an account session), channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset), stop-failure-record.mjs (1, OMC_JEV_STOP_FAILURE unset) and turn-failed-notify.mjs (1, no chat switch or no events.turn-failed entry): each only run.cjs
   SessionEnd: 1,
   Interrupt: 4, // pending-ask.mjs runs as a spawned child (2); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and check-queue-release.mjs (1) exit in run.cjs
 };
@@ -112,8 +113,8 @@ const EXPECTED_WINDOWS: Record<string, number> = {
   PostCompact: 3,
   InstructionsLoaded: 3,
   PostToolBatch: 1,
-  Stop: 25, // check-queue-release.mjs (1, exits in run.cjs without a tool ticket file); text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1
-  StopFailure: 3, // the three StopFailure scripts exit in run.cjs with their switches off, one process each (as on Linux)
+  Stop: 25, // check-queue-release.mjs (1, exits in run.cjs without a tool ticket file); text-toolcall-guard.mjs and context-guard-stop.mjs run as Workers; workflow-drift-guard.mjs and auto-commit.mjs run as children so they can be killed on timeout; code-simplifier.mjs is a child only with codeSimplifier enabled in the global config (one process otherwise); budget-guard.mjs is a child only with a positive OMC_RUN_BUDGET_TOKENS, OMC_STOP_PRIMARY=1 or a persistent-mode skip (one process otherwise); auto-check.mjs stop child; stop-dispatch.mjs (3 processes) starts on every Stop, with OMC_STOP_PRIMARY on or off; memory-capture.mjs child (3); pr-watch-wake.mjs is a child on every Stop only with OMC_PR_WATCH=1 or OMC_EVENT_WATCH=1
+  StopFailure: 4, // the four StopFailure scripts exit in run.cjs with their switches off, one process each (as on Linux)
   SessionEnd: 1,
   Interrupt: 5, // pending-ask.mjs runs as a spawned child behind the Windows supervisor (3); channel-stream-hook.mjs (1, OMC_CHANNEL_STREAM unset) and check-queue-release.mjs (1) exit in run.cjs
 };
@@ -138,7 +139,7 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   if (runner.visionBridgePreCheck(targetPath, {}) === 0) return 1;
   // With OMC_OBSERVATIONS unset the observation hooks exit in run.cjs: only the runner process starts.
   if (runner.observationsPreCheck(targetPath, {}) === 0) return 1;
-  // With the pr-watch switch off (no OMC_PR_WATCH=1) run.cjs exits before the pr-watch-wake child starts.
+  // With both switches off (no OMC_PR_WATCH=1 and no OMC_EVENT_WATCH=1) run.cjs exits before the pr-watch-wake child starts.
   if (runner.prWatchWakePreCheck(targetPath, {}) === 0) return 1;
   // With no config.json in OMC_HOME, codeSimplifier stays disabled and the hook exits in run.cjs before its child starts.
   if (runner.codeSimplifierPreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
@@ -148,6 +149,8 @@ function nodeProcessesForHook(hook: HookCommand, platform: NodeJS.Platform): num
   // The check queue hook exits in run.cjs without OMC_CHECK_QUEUE=1, and the release hook without a tool ticket in the queue directory.
   if (runner.checkQueuePreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }, platform) === 0) return 1;
   if (runner.checkQueueReleasePreCheck(targetPath, { OMC_HOME: EMPTY_OMC_HOME }) === 0) return 1;
+  // turn-failed-notify.mjs exits in run.cjs unless a chat switch is 1 and events.turn-failed is enabled; with no switch set it stops there.
+  if (runner.turnFailedPreCheck(targetPath, {}) === 0) return 1;
 
   const resolution: Resolution = { targetPath, trustedPluginRoot: REPO_ROOT };
   if (runner.resolveWorkerTarget(resolution, extraArgs)) return 1;
@@ -233,6 +236,46 @@ describe('hook process budget (hooks/hooks.json through scripts/run.cjs)', () =>
 
       const on = run({ OMC_OBSERVATIONS: '1' });
       expect(on.starts).toContain('observation-capture.mjs');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('starts no pr-watch wake child unless OMC_PR_WATCH=1 or OMC_EVENT_WATCH=1', () => {
+    const target = join(REPO_ROOT, 'scripts', 'pr-watch-wake.mjs');
+    expect(runner.prWatchWakePreCheck(target, {})).toBe(0);
+    expect(runner.prWatchWakePreCheck(target, { OMC_PR_WATCH: '0', OMC_EVENT_WATCH: '0' })).toBe(0);
+    expect(runner.prWatchWakePreCheck(target, { OMC_PR_WATCH: '1' })).toBeNull();
+    expect(runner.prWatchWakePreCheck(target, { OMC_EVENT_WATCH: '1' })).toBeNull();
+    expect(runner.prWatchWakePreCheck(join(REPO_ROOT, 'scripts', 'session-start.mjs'), {})).toBeNull();
+  });
+
+  it('run.cjs starts the pr-watch wake child only with OMC_PR_WATCH=1 or OMC_EVENT_WATCH=1', () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-budget-wake-')));
+    try {
+      // The preload records the script name of each node process, as in the observation test above.
+      const preload = join(root, 'record-starts.cjs');
+      const log = join(root, 'starts.log');
+      writeFileSync(preload, "require('node:fs').appendFileSync(process.env.PRELOAD_LOG, require('node:path').basename(process.argv[1] || '') + '\\n');\n");
+      const payload = JSON.stringify({ session_id: 'budget-wake', cwd: root });
+      const run = (extra: Record<string, string>) => {
+        rmSync(log, { force: true });
+        spawnSync(process.execPath, [join(REPO_ROOT, 'scripts', 'run.cjs'), join(REPO_ROOT, 'scripts', 'pr-watch-wake.mjs')], {
+          cwd: root,
+          input: payload,
+          encoding: 'utf-8',
+          timeout: 30_000,
+          env: { PATH: process.env.PATH ?? '', HOME: root, USERPROFILE: root, CLAUDE_PLUGIN_ROOT: REPO_ROOT, NODE_OPTIONS: `--require ${preload}`, PRELOAD_LOG: log, ...extra },
+        });
+        return existsSync(log) ? readFileSync(log, 'utf-8').split('\n').filter(Boolean) : [];
+      };
+
+      const off = run({});
+      expect(off).toContain('run.cjs');
+      expect(off).not.toContain('pr-watch-wake.mjs');
+
+      const on = run({ OMC_EVENT_WATCH: '1' });
+      expect(on).toContain('pr-watch-wake.mjs');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -654,7 +654,7 @@
           {
             "type": "command",
             "command": "node",
-            "timeout": 3600,
+            "timeout": 43200,
             "asyncRewake": true,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
@@ -708,6 +708,15 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
               "${CLAUDE_PLUGIN_ROOT}/scripts/stop-failure-record.mjs"
+            ]
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "timeout": 5,
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
+              "${CLAUDE_PLUGIN_ROOT}/scripts/turn-failed-notify.mjs"
             ]
           }
         ]

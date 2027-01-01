@@ -9,6 +9,7 @@ import re
 import sys
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from types import SimpleNamespace
 from unittest import mock
@@ -20,6 +21,7 @@ import twilio_trunk  # noqa: E402
 
 OWNER = "+48500100200"
 STRANGER = "+48600300400"
+OTHER = "+48700500600"
 SID = "AC-test-account"
 PASSWORD = "Test-password-1aA1"
 ACCOUNT = f"https://api.twilio.com/2010-04-01/Accounts/{SID}"
@@ -54,6 +56,9 @@ def make_config(**changes) -> config.PhoneConfig:
     return dataclasses.replace(base, **changes)
 
 
+PAGE_SIZE = 2  # small, so that a few resources already fill more than one page
+
+
 def _find(items: list[dict], sid: str) -> dict:
     return next(item for item in items if item["sid"] == sid)
 
@@ -77,20 +82,35 @@ class FakeTwilio:
         assert sid == SID
         self.calls.append((method, url))
         fields = fields or {}
-        if url.startswith(TRUNKS):
-            return self._trunking(method, url[len(TRUNKS) :], fields)
-        assert url.startswith(ACCOUNT), url
-        return self._account(method, url[len(ACCOUNT) :], fields)
+        path, _, query = url.partition("?")
+        params = dict(urllib.parse.parse_qsl(query))
+        if path.startswith(TRUNKS):
+            return self._trunking(method, path[len(TRUNKS) :], fields, params)
+        assert path.startswith(ACCOUNT), path
+        return self._account(method, path[len(ACCOUNT) :], fields, params)
 
-    def _account(self, method: str, path: str, fields: dict) -> dict:
+    def _page(self, items: list[dict], key: str, path: str, trunking: bool, params: dict) -> dict:
+        """One page of a list, with a link to the next page in the form that API uses."""
+        number = int(params.get("Page", "0"))
+        start = number * PAGE_SIZE
+        reply: dict = {key: items[start : start + PAGE_SIZE]}
+        if start + PAGE_SIZE < len(items):
+            query = f"?PageSize={PAGE_SIZE}&Page={number + 1}"
+            if trunking:
+                reply["meta"] = {"next_page_url": f"{TRUNKS}{path}{query}"}
+            else:
+                reply["next_page_uri"] = f"/2010-04-01/Accounts/{SID}{path}{query}"
+        return reply
+
+    def _account(self, method: str, path: str, fields: dict, params: dict) -> dict:
         if path == "/IncomingPhoneNumbers.json":
-            return {"incoming_phone_numbers": self.numbers}
+            return self._page(self.numbers, "incoming_phone_numbers", path, False, params)
         if path == "/SIP/CredentialLists.json":
             if method == "POST":
                 item = {"sid": self._new("CL"), "friendly_name": fields["FriendlyName"]}
                 self.lists.append(item)
                 return item
-            return {"credential_lists": self.lists}
+            return self._page(self.lists, "credential_lists", path, False, params)
         match = re.fullmatch(r"/SIP/CredentialLists/(\w+)\.json", path)
         if match and method == "DELETE":
             self.lists = [x for x in self.lists if x["sid"] != match.group(1)]
@@ -108,7 +128,8 @@ class FakeTwilio:
                 }
                 self.credentials.append(item)
                 return item
-            return {"credentials": [c for c in self.credentials if c["list"] == list_sid]}
+            listed = [c for c in self.credentials if c["list"] == list_sid]
+            return self._page(listed, "credentials", path, False, params)
         match = re.fullmatch(r"/SIP/CredentialLists/(\w+)/Credentials/(\w+)\.json", path)
         if match:
             entry = _find(self.credentials, match.group(2))
@@ -120,7 +141,7 @@ class FakeTwilio:
                 return {}
         raise AssertionError(f"unexpected {method} {path}")
 
-    def _trunking(self, method: str, path: str, fields: dict) -> dict:
+    def _trunking(self, method: str, path: str, fields: dict, params: dict) -> dict:
         if path == "":
             if method == "POST":
                 item = {
@@ -131,7 +152,7 @@ class FakeTwilio:
                 }
                 self.trunks.append(item)
                 return item
-            return {"trunks": self.trunks}
+            return self._page(self.trunks, "trunks", path, True, params)
         match = re.fullmatch(r"/(\w+)", path)
         if match and method == "DELETE":
             self.trunks = [t for t in self.trunks if t["sid"] != match.group(1)]
@@ -143,7 +164,7 @@ class FakeTwilio:
                 trunk["lists"].append(fields["CredentialListSid"])
                 return {}
             attached = [x for x in self.lists if x["sid"] in trunk["lists"]]
-            return {"credential_lists": attached}
+            return self._page(attached, "credential_lists", path, True, params)
         raise AssertionError(f"unexpected {method} {path}")
 
 
@@ -343,6 +364,53 @@ class TrunkTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.twilio.credentials, [])
         self.assertEqual(self.sip.trunks, [])
 
+    async def test_resources_past_the_first_page_are_reused_and_removed(self):
+        # Two resources with other names fill the first page of each list, so this phone's resources land on page 2.
+        self.twilio.numbers = [{"phone_number": OWNER}, {"phone_number": OTHER}, {"phone_number": STRANGER}]
+        self.twilio.lists += [
+            {"sid": "CLa", "friendly_name": "other-a"},
+            {"sid": "CLb", "friendly_name": "other-b"},
+        ]
+        self.twilio.trunks += [
+            {"sid": "TKa", "friendly_name": "other-a", "domain_name": "other-a.pstn.twilio.com", "lists": []},
+            {"sid": "TKb", "friendly_name": "other-b", "domain_name": "other-b.pstn.twilio.com", "lists": []},
+        ]
+        await twilio_trunk.ensure(make_config(), "first-" + PASSWORD)
+        omc_list = next(x["sid"] for x in self.twilio.lists if x["friendly_name"] == twilio_trunk.NAME)
+        omc_trunk = next(t for t in self.twilio.trunks if t["friendly_name"] == twilio_trunk.NAME)
+        # This phone's credential and attached lists now come after two others, so they start on page 2 as well.
+        self.twilio.credentials[:0] = [
+            {"sid": "CRa", "list": omc_list, "username": "other-a", "password": "other-a-pass"},
+            {"sid": "CRb", "list": omc_list, "username": "other-b", "password": "other-b-pass"},
+        ]
+        omc_trunk["lists"][:0] = ["CLa", "CLb"]
+
+        await twilio_trunk.ensure(make_config(), PASSWORD)
+
+        self.assertEqual(self.sip.trunks[0].numbers, [STRANGER])
+        self.assertEqual(
+            [t["friendly_name"] for t in self.twilio.trunks], ["other-a", "other-b", twilio_trunk.NAME]
+        )
+        self.assertEqual(
+            [x["friendly_name"] for x in self.twilio.lists], ["other-a", "other-b", twilio_trunk.NAME]
+        )
+        self.assertEqual(
+            [(c["username"], c["password"]) for c in self.twilio.credentials],
+            [("other-a", "other-a-pass"), ("other-b", "other-b-pass"), (twilio_trunk.NAME, PASSWORD)],
+        )
+        self.assertEqual(omc_trunk["lists"].count(omc_list), 1)
+
+        omc_cred = next(c["sid"] for c in self.twilio.credentials if c["username"] == twilio_trunk.NAME)
+        await twilio_trunk.remove(make_config())
+
+        self.assertEqual([t["friendly_name"] for t in self.twilio.trunks], ["other-a", "other-b"])
+        self.assertEqual([x["friendly_name"] for x in self.twilio.lists], ["other-a", "other-b"])
+        # The fake drops a list's credentials together with the list, so the credential's own DELETE is what is checked.
+        self.assertIn(
+            ("DELETE", f"{ACCOUNT}/SIP/CredentialLists/{omc_list}/Credentials/{omc_cred}.json"),
+            self.twilio.calls,
+        )
+
     async def test_edge_is_used_in_address_only_when_set(self):
         await twilio_trunk.ensure(make_config(twilio_edge="frankfurt"), PASSWORD)
         domain = self.twilio.trunks[0]["domain_name"]
@@ -390,6 +458,55 @@ class TrunkTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(PASSWORD, repr(cm.exception))
         self.assertIn("RuntimeError", str(cm.exception))
         self.assertTrue(cm.exception.__suppress_context__)
+
+
+class ListAllTest(unittest.TestCase):
+    """_list_all with _http replaced: the page links it follows and the limits it keeps."""
+
+    def test_trunking_page_link_is_followed_on_the_same_host(self):
+        pages = [
+            {"trunks": [{"sid": "TK1"}], "meta": {"next_page_url": f"{TRUNKS}?Page=1"}},
+            {"trunks": [{"sid": "TK2"}], "meta": {"next_page_url": None}},
+        ]
+        http = mock.Mock(side_effect=pages)
+
+        with mock.patch.object(twilio_trunk, "_http", http):
+            items = twilio_trunk._list_all(SID, TRUNKS, "trunks")
+
+        self.assertEqual([t["sid"] for t in items], ["TK1", "TK2"])
+        self.assertEqual(http.call_args_list[1].args[2], f"{TRUNKS}?Page=1")
+
+    def test_page_links_must_stay_on_the_host_over_https(self):
+        url = f"{ACCOUNT}/IncomingPhoneNumbers.json"
+        links = (
+            "http://api.twilio.com/2010-04-01/Accounts/AC/IncomingPhoneNumbers.json",
+            "https://evil.example.com/2010-04-01/Accounts/AC/IncomingPhoneNumbers.json",
+            "https://user@api.twilio.com/2010-04-01/Accounts/AC/IncomingPhoneNumbers.json",
+            "//evil.example.com/2010-04-01/Accounts/AC/IncomingPhoneNumbers.json",
+        )
+        for link in links:
+            with self.subTest(link=link):
+                http = mock.Mock(return_value={"incoming_phone_numbers": [], "next_page_uri": link})
+                with mock.patch.object(twilio_trunk, "_http", http):
+                    with self.assertRaises(twilio_trunk.TrunkError):
+                        twilio_trunk._list_all(SID, url, "incoming_phone_numbers")
+                self.assertEqual(http.call_count, 1)
+
+    def test_non_text_page_link_is_refused(self):
+        http = mock.Mock(return_value={"trunks": [], "meta": {"next_page_url": 5}})
+
+        with mock.patch.object(twilio_trunk, "_http", http):
+            with self.assertRaises(twilio_trunk.TrunkError):
+                twilio_trunk._list_all(SID, TRUNKS, "trunks")
+
+    def test_stops_with_an_error_after_max_pages(self):
+        http = mock.Mock(return_value={"trunks": [], "meta": {"next_page_url": f"{TRUNKS}?Page=1"}})
+
+        with mock.patch.object(twilio_trunk, "_http", http):
+            with self.assertRaises(twilio_trunk.TrunkError):
+                twilio_trunk._list_all(SID, TRUNKS, "trunks")
+
+        self.assertEqual(http.call_count, twilio_trunk.MAX_PAGES)
 
 
 class HttpTest(unittest.TestCase):

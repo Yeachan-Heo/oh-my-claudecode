@@ -97,6 +97,32 @@ export function tokenVariable(host) {
   return name === 'github.com' || name.endsWith('.ghe.com') ? 'GH_TOKEN' : 'GH_ENTERPRISE_TOKEN';
 }
 
+// The variables gh needs to reach the keyring of this user. They hold addresses and directories, never tokens.
+const PASSTHROUGH_VARIABLES = ['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'GH_CONFIG_DIR'];
+
+// The variables of this environment that a worker of a project with a GitHub account needs. Empty when the project has no account,
+// or when git could not say: then no gh call is made and nothing is passed on.
+export function accountPassthrough(cwd, env) {
+  const account = readGithubAccount(cwd);
+  if (account === null || account.unreadable) return {};
+  const passed = {};
+  for (const name of PASSTHROUGH_VARIABLES) {
+    if (env[name]) passed[name] = env[name];
+  }
+  return passed;
+}
+
+// The environment that gives a worker the token of the project's GitHub account. Empty when the project has no account or git could
+// not say. An invalid account gets the unavailable value in both token variables, without any gh call. Otherwise the token goes in the
+// variable for its host, or the unavailable value when gh gives no token within timeoutMs. The token is returned, never logged or stored here.
+export async function accountSpawnEnv(cwd, env, timeoutMs) {
+  const account = readGithubAccount(cwd);
+  if (account === null || account.unreadable) return {};
+  if (account.invalid === true) return { GH_TOKEN: UNAVAILABLE, GH_ENTERPRISE_TOKEN: UNAVAILABLE };
+  const token = await accountToken(account, env, timeoutMs);
+  return { [tokenVariable(account.host)]: token ?? UNAVAILABLE };
+}
+
 const POWERSHELL_ON = new Set(['1', 'true', 'yes', 'on']);
 const POWERSHELL_OFF = new Set(['0', 'false', 'no', 'off']);
 

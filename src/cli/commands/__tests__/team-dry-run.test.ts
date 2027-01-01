@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -188,6 +188,20 @@ describe('omc team --dry-run start check', () => {
     const preview = JSON.parse(logs.join('\n'));
     expect(preview.status_projection.ok).toBe(true);
     expect(preview.preflight).toEqual({ findings: [], not_run: [] });
+  });
+
+  it('names the codex_account check as not run for a Codex worker when OMC_CODEX_DISCOVERY is 1', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-dry-codex-account-')));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_CODEX_DISCOVERY', '1');
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    const logs = captureConsoleLog();
+
+    await teamCommand(['1:codex:executor', '--dry-run', '--json', '--task', 'fix sql migration']);
+
+    const preview = JSON.parse(logs.join('\n'));
+    expect(preview.preflight.not_run).toEqual(['codex_account']);
+    expect(readdirSync(process.env.OMC_STATE_DIR!)).toEqual([]);
   });
 });
 

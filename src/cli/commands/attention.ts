@@ -11,6 +11,9 @@ import {
   type AttentionResult,
 } from '../../features/attention/index.js';
 import { attentionItemLines, collectOverview, renderOverviewText } from '../../features/attention/overview.js';
+import { collectMachines, renderMachinesText } from '../../features/attention/machines.js';
+import { loadSshHosts } from '../../lib/ssh-hosts.js';
+import { terminalText } from '../../lib/terminal-text.js';
 import { plainAskText } from '../../../scripts/lib/wishlist.mjs';
 import { loadAllMappings } from '../../notifications/session-registry.js';
 
@@ -21,6 +24,11 @@ export interface AttentionArgs {
   agents?: boolean;
   /** With `agents`: leave out the sessions switched off-record and count them in `hidden_off_record`. */
   excludeOffRecord?: boolean;
+  /**
+   * The computers of the ssh registry to list beside this one, by name; null means every registered computer. Implies
+   * `agents`. Each name is checked against the registry before any connection is made.
+   */
+  hosts?: string[] | null;
   /** Write the HUD cache and print nothing (the HUD runs this in the background). */
   refreshCache?: boolean;
 }
@@ -135,6 +143,24 @@ export async function attentionCommand(
   const repliesOn = env.OMC_ATTENTION === '1';
   const panels = panelSessions();
   const hasPanel = (sessionId: string): boolean => repliesOn && panels.has(sessionId);
+  if (args.hosts !== undefined) {
+    const listed = args.hosts?.map((name) => name.trim()).filter((name) => name !== '') ?? [];
+    const names = listed.length === 0 ? null : [...new Set(listed)];
+    const registry = loadSshHosts().map((host) => host.name);
+    if (names !== null) {
+      const unknown = names.find((name) => !registry.includes(name));
+      if (unknown !== undefined) {
+        const known = registry.length > 0 ? registry.join(', ') : '(none)';
+        return { code: 1, stdout: `No ssh host named ${terminalText(unknown)}. Known: ${known}` };
+      }
+    }
+    const overview = await collectOverview({ cwd, env, hasPanel, excludeOffRecord: args.excludeOffRecord === true });
+    const machines = await collectMachines(names, overview);
+    const stdout = args.json
+      ? JSON.stringify({ schema_version: 1, machines }, null, 2)
+      : renderMachinesText(machines);
+    return { code: 0, stdout };
+  }
   if (args.agents === true) {
     const overview = await collectOverview({ cwd, env, hasPanel, excludeOffRecord: args.excludeOffRecord === true });
     return { code: 0, stdout: args.json ? JSON.stringify(overview, null, 2) : renderOverviewText(overview) };

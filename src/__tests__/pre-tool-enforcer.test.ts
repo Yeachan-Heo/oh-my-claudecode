@@ -228,6 +228,56 @@ describe('pre-tool-enforcer advisory throttling (issue #3163)', () => {
     }
   });
 
+  it('guards a subdirectory of the project with an ultragoal state written for the project root', () => {
+    const sessionId = 'session-3163-subdir';
+    const subdir = join(tempDir, 'src', 'deep');
+    mkdirSync(subdir, { recursive: true });
+    writeJson(join(tempDir, '.omc', 'state', 'sessions', sessionId, 'ultragoal-state.json'), {
+      active: true,
+      session_id: sessionId,
+      project_path: tempDir,
+      objective: 'complete the aggregate ultragoal',
+      last_checked_at: new Date().toISOString(),
+    });
+
+    const output = runPreToolEnforcerWithEnv({
+      tool_name: 'Bash',
+      cwd: subdir,
+      session_id: sessionId,
+      tool_input: { command: 'echo safe' },
+    });
+    const hookSpecificOutput = output.hookSpecificOutput as Record<string, unknown>;
+    expect(hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(hookSpecificOutput.permissionDecisionReason).toContain('[ULTRAGOAL /GOAL REQUIRED]');
+  });
+
+  it('does not guard a subdirectory with an ultragoal state of another project', () => {
+    const sessionId = 'session-3163-other-project';
+    const otherProject = makeGitTemp('pre-tool-enforcer-other-project-');
+    const subdir = join(tempDir, 'src', 'deep');
+    mkdirSync(subdir, { recursive: true });
+    writeJson(join(tempDir, '.omc', 'state', 'sessions', sessionId, 'ultragoal-state.json'), {
+      active: true,
+      session_id: sessionId,
+      project_path: otherProject,
+      objective: 'complete the aggregate ultragoal',
+      last_checked_at: new Date().toISOString(),
+    });
+
+    try {
+      const output = runPreToolEnforcerWithEnv({
+        tool_name: 'Bash',
+        cwd: subdir,
+        session_id: sessionId,
+        tool_input: { command: 'echo safe' },
+      });
+      const hookSpecificOutput = output.hookSpecificOutput as Record<string, unknown> | undefined;
+      expect(hookSpecificOutput?.permissionDecision).not.toBe('deny');
+    } finally {
+      rmSync(otherProject, { recursive: true, force: true });
+    }
+  });
+
   it('uses deterministic cooldown interval boundaries', () => {
     const first = runWithThrottle('Bash', '1000');
     const beforeCooldown = runWithThrottle('Bash', '5999');
@@ -3680,6 +3730,16 @@ describe('pre-tool-enforcer read budget enforcement (issue #4054)', () => {
   function hookOutputOf(output: Record<string, unknown>): Record<string, unknown> {
     return (output.hookSpecificOutput as Record<string, unknown>) || {};
   }
+
+  it('a user config without a context section does not hide the readBudget of the project config', () => {
+    writeJson(join(tempDir, '.test-home', '.claude', '.omc-config.json'), { routing: { forceInherit: false } });
+    writeReadBudgetConfig({ maxLines: 50 });
+    const filePath = writeFileWithLines('big.ts', 400);
+
+    const first = readFullFile(filePath, 'session-rb-user-config');
+    expect(first.continue).toBe(true);
+    expect(String(hookOutputOf(first).additionalContext)).toContain('[OMC READ BUDGET]');
+  });
 
   it('warns on the first unbounded read of an oversized file and denies the next one', () => {
     writeReadBudgetConfig({ maxLines: 50 });

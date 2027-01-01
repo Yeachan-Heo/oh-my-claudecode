@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { announceDaemonCode } from '../../../lib/daemon-code.js';
+import { announceDaemonCode, RUNNING_VERSION } from '../../../lib/daemon-code.js';
 import { createJournal, ruleRunsFile } from '../../event-rules/journal.js';
 import { getGlobalOmcStatePath } from '../../../utils/paths.js';
 import { isProcessAlive, runForeground, runningDaemon, startBackground, stopBackground } from '../daemon.js';
@@ -223,6 +223,12 @@ function closeRuleRun(run: string): void {
   createJournal({ log: () => undefined }).write([{ type: 'done', at: new Date().toISOString(), run, end: 'ok', reason: null }]);
 }
 
+/** The env block of the user's settings.json in a directory of the test home, read by the service check. */
+function writeSettingsEnv(configDir: string, env: Record<string, string>): void {
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env }));
+}
+
 /** Freezes the clock at the real time, so the due checks of the daemon wait for advanceClock instead of real seconds. */
 function freezeClock(): void {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -249,6 +255,19 @@ describe('background daemon handoff to newer installed code', () => {
     return (JSON.parse(readFileSync(file, 'utf8')) as { pid: number }).pid;
   }
 
+  // The service flag and the settings are read when the modules load. The settings file holds OMC_RELAY=1 at that load and
+  // OMC_RELAY=0 when the service check runs, so the run sees a settings change.
+  async function loadServiceRunner(): Promise<typeof import('../daemon.js')> {
+    const configDir = join(home, 'claude');
+    process.env.CLAUDE_CONFIG_DIR = configDir;
+    writeSettingsEnv(configDir, { OMC_RELAY: '1' });
+    process.env.OMC_SERVICE = '1';
+    vi.resetModules();
+    const fresh = await import('../daemon.js');
+    writeSettingsEnv(configDir, { OMC_RELAY: '0' });
+    return fresh;
+  }
+
   beforeEach(() => {
     // realpath: the daemon compares the root it announces with the root it reads back.
     newRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-event-watch-new-')));
@@ -259,6 +278,7 @@ describe('background daemon handoff to newer installed code', () => {
       OMC_SERVICE: process.env.OMC_SERVICE,
       OMC_SERVICE_NAME: process.env.OMC_SERVICE_NAME,
       OMC_SERVICE_LAUNCHER: process.env.OMC_SERVICE_LAUNCHER,
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
     };
     process.env.OMC_DAEMON_HANDOFF = '1';
     delete process.env.OMC_DAEMON_DETACHED;
@@ -636,6 +656,59 @@ describe('background daemon handoff to newer installed code', () => {
     } finally {
       errors.mockRestore();
       rmSync(ruleRunsFile(), { recursive: true, force: true });
+      // Only when the run did not end: a stop ends it, so a failed assertion does not leak a running watch.
+      if (!ended) process.emit('SIGINT');
+    }
+  }, TEST_MS);
+
+  it('exits with code 75 under the service without OMC_DAEMON_HANDOFF=1 when the settings change', async () => {
+    delete process.env.OMC_DAEMON_HANDOFF;
+    const service = await loadServiceRunner();
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    let ended = false;
+    const run = service.runForeground(OPTIONS, DEPS).finally(() => {
+      ended = true;
+    });
+    try {
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(75), { timeout: WAIT_MS });
+      await run;
+      expect(startedPid()).toBeNull();
+      expect(errors).toHaveBeenCalledWith(
+        expect.stringContaining(`OMC ${RUNNING_VERSION} is installed; exiting with code 75`),
+      );
+    } finally {
+      exit.mockRestore();
+      errors.mockRestore();
+      // Only when the run did not end: a stop ends it, so a failed assertion does not leak a running watch.
+      if (!ended) process.emit('SIGINT');
+    }
+  }, TEST_MS);
+
+  it('waits with the settings change while a rule run is open, and exits with code 75 once the run has ended', async () => {
+    delete process.env.OMC_DAEMON_HANDOFF;
+    freezeClock();
+    openRuleRun('run-open');
+    const service = await loadServiceRunner();
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+
+    let ended = false;
+    const run = service.runForeground(OPTIONS, { panes: () => null, rules: countingRules() }).finally(() => {
+      ended = true;
+    });
+    try {
+      // The first code check finds the run open: no exit while it is open.
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(exit).not.toHaveBeenCalled();
+      expect(ended).toBe(false);
+
+      closeRuleRun('run-open');
+      advanceClock(CODE_CHECK_LAPSE_MS);
+      await vi.waitFor(() => expect(exit).toHaveBeenCalledWith(75), { timeout: WAIT_MS });
+      await run;
+    } finally {
+      exit.mockRestore();
       // Only when the run did not end: a stop ends it, so a failed assertion does not leak a running watch.
       if (!ended) process.emit('SIGINT');
     }

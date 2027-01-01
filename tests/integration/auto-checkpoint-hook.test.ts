@@ -517,11 +517,29 @@ describe('automatic checkpoint switch, read-only skip, secrets and undo', () => 
     expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(['auto t2 s1/ag1: fix']);
   });
 
+  it.each([['/bin/cat a.txt'], ['grep "f(" a.txt']])('takes no point for the read-only Bash call %s', async (command) => {
+    const dir = gitRepo();
+    const home = tempDir('omc-auto-home-');
+
+    await userTurn(dir, home, {}, 'look', [{ tool_name: 'Bash', agent_id: 'ag1', tool_input: { command } }]);
+
+    expect(listCheckpoints(dir)).toHaveLength(0);
+  });
+
   it('matches read-only Bash texts: reads and descriptor redirections only', () => {
     expect(bashOnlyReads('cat a.txt')).toBe(true);
     expect(bashOnlyReads('grep -r foo . 2>/dev/null')).toBe(true);
     expect(bashOnlyReads('cat a.txt > x')).toBe(false);
-    expect(bashOnlyReads('grep "f(" a.js')).toBe(false);
+    expect(bashOnlyReads('grep "f(" a.js')).toBe(true);
+    expect(bashOnlyReads("grep 'f(' a.js")).toBe(true);
+    expect(bashOnlyReads('/bin/cat a.txt')).toBe(true);
+    expect(bashOnlyReads('/usr/bin/grep -r foo . 2>/dev/null')).toBe(true);
+    expect(bashOnlyReads('/bin/rm a.txt')).toBe(false);
+    expect(bashOnlyReads('/tmp/cat a.txt')).toBe(false);
+    expect(bashOnlyReads('/usr/local/bin/cat a.txt')).toBe(false);
+    expect(bashOnlyReads('cat "a(" ; (rm a.txt)')).toBe(false);
+    expect(bashOnlyReads('grep "x" ( rm a.txt')).toBe(false);
+    expect(bashOnlyReads('ls *(e:"rm a.txt":)')).toBe(false);
     expect(bashOnlyReads('ls | sh')).toBe(false);
     expect(bashOnlyReads('./ls')).toBe(false);
     expect(bashOnlyReads('cat a.txt | scripts/grep x')).toBe(false);

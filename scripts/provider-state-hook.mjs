@@ -5,17 +5,19 @@
  * Usage: provider-state-hook.mjs <codex|cursor> [event name, for cursor]
  *
  * Codex: the event is the hook_event_name of the hook input on stdin; the table in codexState maps it to a state.
- * Cursor: the event name is the second argument; no state table is defined for it yet, so nothing is written.
+ * Cursor: the event name is the second argument and the table in cursorState maps it to a state; the conversation is conversation_id.
+ * Cursor reads an answer from stdout. Only win32 prints it here, on every path, because a Windows command has no shell after the script
+ * to print it. Elsewhere the shell of the command prints it, so the script stays silent.
  *
  * Writes only when the worker environment names this worker (OMC_TEAM_WORKER, OMC_TEAM_STATE_ROOT, OMC_WORKER_LAUNCH_ATTEMPT_ID),
  * the worker runs this provider, and the event is not from a sub-agent or from another session of the same launch that still
  * holds the record (see takesOver).
  * Never writes the prompt or the reply text.
- * Silent: prints nothing, and always exits 0. It imports only Node modules, because it is copied next to the provider.
+ * Otherwise silent, and always exits 0. It imports only Node modules, because it is copied next to the provider.
  */
 
 import { randomUUID } from 'node:crypto';
-import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 
 const MAX_INPUT_BYTES = 1024 * 1024;
@@ -52,8 +54,25 @@ function codexState(event, input) {
   }
 }
 
+/** The state of a Cursor hook event, or null when the event does not change the state. A stop with status error failed; any stop that is not completed was interrupted. */
+function cursorState(event, input) {
+  switch (event) {
+    case 'beforeSubmitPrompt':
+    case 'preToolUse':
+    case 'postToolUse':
+    case 'postToolUseFailure':
+      return { state: 'working' };
+    case 'stop':
+      if (input.status === 'error') return { state: 'failed', reason: 'provider_error' };
+      if (input.status === undefined || input.status === null || input.status === 'completed') return { state: 'idle' };
+      return { state: 'idle', reason: 'interrupted' };
+    default:
+      return null;
+  }
+}
+
 function stateOf(provider, event, input) {
-  return provider === 'codex' ? codexState(event, input) : null;
+  return provider === 'codex' ? codexState(event, input) : cursorState(event, input);
 }
 
 /** Reads stdin up to MAX_INPUT_BYTES within INPUT_TIMEOUT_MS. Resolves null when the limit, the deadline or an error stops it. */
@@ -82,11 +101,16 @@ function readInput() {
   });
 }
 
-/** The hook input as an object; null when the text is missing, not JSON, or not an object. */
+/**
+ * The hook input as an object; null when the text is missing, has no brace, is not JSON, or is not an object. Cursor on Windows
+ * may prefix the input with a byte order mark, sometimes garbled into latin-1 text, so everything before the first brace is dropped.
+ */
 function parseInput(text) {
   if (text === null) return null;
+  const start = text.indexOf('{');
+  if (start === -1) return null;
   try {
-    const value = JSON.parse(text);
+    const value = JSON.parse(text.slice(start));
     return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : null;
   } catch {
     return null;
@@ -146,11 +170,13 @@ function turnEnded(current) {
 
 /**
  * Whether the event takes the record over from another session of the same launch. A clear always does. A startup, fork or
- * resume does when the record is idle or its turn has ended. A prompt does only over an idle record, so a turn that is still
+ * resume does when the record is idle or its turn has ended. A Codex prompt does only over an idle record. A Cursor prompt takes
+ * over any record that is not working, so a new conversation takes over the record of a finished turn, while a turn that is still
  * working keeps its state.
  */
 function takesOver(event, input, current) {
   if (event === 'UserPromptSubmit') return current?.state === 'idle';
+  if (event === 'beforeSubmitPrompt') return current?.state !== 'working';
   if (event !== 'SessionStart') return false;
   if (input.source === 'clear') return true;
   return ['startup', 'fork', 'resume'].includes(input.source) && current !== null && (current.state === 'idle' || turnEnded(current));
@@ -216,10 +242,14 @@ async function main() {
   const next = stateOf(provider, event, input);
   if (next === null) return;
 
+  // Cursor names the conversation by conversation_id. Without it, or with a record that has no session_id, nested-session protection cannot apply, so the event is accepted.
+  const sessionId = provider === 'cursor' ? (typeof input.conversation_id === 'string' ? input.conversation_id : null) : input.session_id;
+
   // The worker directory must already exist; it is never created here, so a missing one ends the hook silently.
   const file = join(stateRoot, 'workers', workerName, 'provider-state.json');
   const current = readRecord(file);
-  if (ownedByOtherSession(current, launchAttemptId, input.session_id) && !takesOver(event, input, current)) return;
+  const ownershipKnown = provider === 'codex' || (sessionId !== null && typeof current?.session_id === 'string');
+  if (ownershipKnown && ownedByOtherSession(current, launchAttemptId, sessionId) && !takesOver(event, input, current)) return;
 
   const record = {
     schema_version: 1,
@@ -229,13 +259,26 @@ async function main() {
     state: next.state,
     ...(next.reason === undefined ? {} : { reason: next.reason }),
     ...(typeof input.turn_id === 'string' ? { turn_id: input.turn_id } : {}),
-    ...(typeof input.session_id === 'string' ? { session_id: input.session_id } : {}),
+    ...(typeof sessionId === 'string' ? { session_id: sessionId } : {}),
     ...(typeof input.transcript_path === 'string' ? { transcript_path: input.transcript_path } : {}),
     updated_at: new Date().toISOString(),
   };
   await writeRecord(file, record);
 }
 
+/** The answer Cursor reads from stdout: beforeSubmitPrompt continues the prompt, every other event takes an empty object. */
+function writeCursorAnswer() {
+  if (process.argv[2] !== 'cursor' || process.platform !== 'win32') return;
+  try {
+    writeSync(1, process.argv[3] === 'beforeSubmitPrompt' ? '{"continue":true}' : '{}');
+  } catch {
+    // The reader has gone, so there is nobody left to answer.
+  }
+}
+
 main()
   .catch(() => undefined)
-  .finally(() => process.exit(0));
+  .finally(() => {
+    writeCursorAnswer();
+    process.exit(0);
+  });

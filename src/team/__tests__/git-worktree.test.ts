@@ -410,6 +410,7 @@ describe('git-worktree', () => {
 
       expect(result.removed).toEqual([]);
       expect(result.preserved[0]?.reason).toMatch(/worktree_unmerged/);
+      expect(result.preserved[0]?.reason).toContain('git merge omc-team/test-wt/worker1');
       expect(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: info!.path, encoding: 'utf-8' }).trim()).toBe(sha);
     });
 

@@ -231,7 +231,7 @@ Off by default. Ask once per repository; nothing is enabled or saved without an 
 
 On a resumed Phase 2 boundary, skip this step (see the Resume-only boundary at the end of Step 2.4).
 
-Preview first, read-only: run `omc memory gaps` in the project directory. It lists the sessions of the last 30 days (idle for 12 hours to 30 days) that have no memory extract yet. Tell the user how many it lists; the first run reads at most 8 of them.
+Preview first, read-only: run `omc memory gaps` in the project directory. If `omc` is not in `PATH`, run `node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/bridge/cli.cjs" memory gaps` instead. It lists the sessions of the last 30 days (idle for 12 hours to 30 days) that have no memory extract yet. Tell the user how many it lists; the first run reads at most 8 of them.
 
 Use AskUserQuestion, once:
 

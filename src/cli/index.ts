@@ -63,6 +63,7 @@ import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorProcessesCommand } from './commands/doctor-processes.js';
 import { doctorProvidersCommand } from './commands/doctor-providers.js';
+import { doctorPushCommand } from './commands/doctor-push.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorPolicyCommand } from './commands/doctor-policy.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
@@ -128,6 +129,7 @@ import {
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
 import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { recoverAutoCommand, recoverDismissCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
+import { serviceCommand } from './commands/service.js';
 import { queueRunCommand, queueStatusCommand } from './commands/queue.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
@@ -275,6 +277,7 @@ import { mcpCommand } from './commands/mcp-registry.js';
 import { mobileCommand } from './commands/mobile.js';
 import { addMcpCallCommands } from './commands/mcp-call.js';
 import { addMcpStaleCommand } from './commands/mcp-stale.js';
+import { addMcpShareCommand } from './commands/mcp-share.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
@@ -516,6 +519,19 @@ program
   .addHelpText('after', `\n${MODELS_USAGE}`)
   .action(async (args: string[]) => {
     process.exitCode = await modelsCommand(args || []);
+  });
+
+/**
+ * Service command - runs wait, recover, event-watch or the reply listener as user services that restart after a failure
+ */
+program
+  .command('service [args...]')
+  .description('Run wait, recover, event-watch or the reply listener as user services (systemd on Linux, launchd on macOS, Task Scheduler on Windows)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .passThroughOptions()
+  .action(async (args: string[]) => {
+    process.exitCode = await serviceCommand(args || []);
   });
 
 /**
@@ -1195,18 +1211,37 @@ program
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--standalone', 'Force npm update even in plugin context')
   .option('--clean', 'Purge old plugin cache versions immediately (bypass 24h grace period)')
+  .option('--agents', 'Update the agent CLIs that omc team has used and that are not running')
   .addOption(new Option('--background', 'Silent update run by the SessionStart hook; prints nothing').hideHelp())
   .addHelpText('after', `
 Examples:
   $ omc update                   Check and install updates
   $ omc update --check           Only check, don't install
   $ omc update --force           Force reinstall
-  $ omc update --standalone      Force npm update in plugin context`)
+  $ omc update --standalone      Force npm update in plugin context
+  $ omc update --agents          Update the idle agent CLIs (add --check to only list them)`)
   .action(async (options) => {
     if (options.background) {
       // Started detached by the standalone SessionStart hook: prints nothing, and silentAutoUpdate() writes its own log.
       // It repeats the opt-in and security checks and takes the update lock.
       await silentAutoUpdate().catch(() => null);
+      return;
+    }
+    if (options.agents) {
+      const { updateAgents } = await import('../features/agent-cli-updates/install.js');
+      let result: Awaited<ReturnType<typeof updateAgents>>;
+      try {
+        result = await updateAgents({ check: Boolean(options.check) });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(chalk.red(`Update failed: ${message}`));
+        process.exit(1);
+      }
+      for (const line of result.lines) {
+        if (result.failed) console.error(line);
+        else if (!options.quiet) console.log(line);
+      }
+      if (result.failed) process.exit(1);
       return;
     }
     if (!options.quiet) {
@@ -1973,10 +2008,11 @@ const recoverCmd = program
 
 recoverCmd
   .command('list')
-  .description('List sessions with an active mode that a restart or a crash interrupted')
-  .option('--json', 'Output as JSON')
+  .description('List sessions with an active mode, and teams, that a restart or a crash interrupted')
+  .option('--json', 'Output as JSON: the interrupted sessions, or the teams with --teams')
+  .option('--teams', 'With --json, print the interrupted teams instead of the sessions')
   .action(async (options) => {
-    process.exitCode = await recoverListCommand({ json: options.json });
+    process.exitCode = await recoverListCommand({ json: options.json, teams: options.teams });
   });
 
 recoverCmd
@@ -2010,7 +2046,7 @@ recoverCmd
 
 recoverCmd
   .command('auto')
-  .description('Resume every session a boot change interrupted (needs OMC_RECOVER=1)')
+  .description('Resume every session and team a boot change interrupted (needs OMC_RECOVER=1)')
   .action(async () => {
     process.exitCode = await recoverAutoCommand({});
   });
@@ -3171,6 +3207,7 @@ Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor providers                        Show the health of every provider: login, model, cost, version
+  $ omc doctor push                             Check that the branch can be pushed (--pr: gh can open a pull request)
   $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor mcp                              List this project's MCP servers and their status
@@ -3199,6 +3236,20 @@ Examples:
   $ omc doctor providers --json                 Output the table and the fixes as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorProvidersCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('push')
+  .description('Check that this project can push its branch; with --pr, that gh can open a pull request. Pushes nothing; exit 0 only when ok')
+  .option('--pr', 'Also check gh, for a pull request')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor push                              Check that the branch can be pushed
+  $ omc doctor push --pr --json                  Also check gh for a pull request, output as JSON`)
+  .action(async (options, command) => {
+    const exitCode = await doctorPushCommand({ pr: options.pr ?? false, json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
@@ -3969,6 +4020,10 @@ const attention = program
   .option('--json', 'Print the queue as JSON')
   .option('--all', 'Keep the host sessions of every directory (OMC items stay those of this one)')
   .option('--agents', 'Show every Claude session and team worker by directory, with its state')
+  .option(
+    '--hosts [names]',
+    'Also list the agents of other computers of the ssh registry: comma-separated names, or every one with no value (implies --agents)',
+  )
   .addOption(new Option('--exclude-off-record', 'With --agents: leave out the sessions switched off-record and count them').hideHelp())
   .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
   .action(async (options) => {
@@ -3977,6 +4032,7 @@ const attention = program
       json: options.json ?? false,
       all: options.all ?? false,
       agents: options.agents ?? false,
+      hosts: options.hosts === undefined ? undefined : options.hosts === true ? null : String(options.hosts).split(','),
       excludeOffRecord: options.excludeOffRecord ?? false,
       refreshCache: options.refreshCache ?? false,
     });
@@ -4677,6 +4733,7 @@ program.addCommand(egressTunnelCommand());
 const mcp = mcpCommand().description('Find, add, list and call MCP servers');
 addMcpCallCommands(mcp);
 addMcpStaleCommand(mcp);
+addMcpShareCommand(mcp);
 program.addCommand(mcp);
 program.addCommand(instructionsCommand());
 program.addCommand(councilCommand());

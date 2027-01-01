@@ -106,6 +106,15 @@ export function formatSessionStop(payload: NotificationPayload): string {
 }
 
 /**
+ * Format turn-failed notification message.
+ * Sent when a turn ends in a StopFailure and the turn-failed event is enabled.
+ */
+export function formatTurnFailed(payload: NotificationPayload): string {
+  const lines = [`# Turn Failed`, "", payload.reason || "unknown", "", buildFooter(payload, true)];
+  return lines.join("\n");
+}
+
+/**
  * Format session-end notification message.
  * Full summary with duration, agents, modes, and context.
  */
@@ -583,6 +592,8 @@ export function formatNotification(payload: NotificationPayload): string {
       return formatSessionStart(payload);
     case "session-stop":
       return formatSessionStop(payload);
+    case "turn-failed":
+      return formatTurnFailed(payload);
     case "session-end":
       return formatSessionEnd(payload);
     case "session-idle":

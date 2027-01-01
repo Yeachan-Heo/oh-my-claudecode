@@ -59,9 +59,10 @@ const GH_ENV_REFERENCE = /\benv\b/i;
 // that scope, so it is never auto-approved.
 const GH_SEARCH_FLAGS = new Set(['--search', '-S']);
 // A qualifier starts the search or follows whitespace, a quote or an opening parenthesis; it may have a leading `-`.
-const GH_SCOPE_QUALIFIER = /(?:^|[\s"'(])-?(?:repo|org|user):/i;
-// A host/owner/repo path without a scheme, such as github.com/owner/repo/issues/1.
-const GH_HOST_PATH = /^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(?::\d+)?\//;
+const GH_SCOPE_QUALIFIER = /(?:^|[\s"'(])-?(?:repo|org|user|owner):/i;
+// A host path without a scheme, such as github.com/owner/repo/issues/1. The host ends in a label that starts with a
+// letter, or it is an IPv4 address, so a branch such as v1.2/fix is not a host.
+const GH_HOST_PATH = /^(?:(?:[A-Za-z0-9-]+\.)+[A-Za-z][A-Za-z0-9-]*|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?\//;
 
 // Shell metacharacters that enable command chaining and injection
 // See GitHub Issue #146 for full list of dangerous characters

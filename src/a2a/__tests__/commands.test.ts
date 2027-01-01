@@ -309,6 +309,29 @@ describe('omc a2a discover', () => {
     expect(await discoverAgent(ctx(), 'file:///etc/passwd', undefined)).toBe(1);
   });
 
+  it('does not follow a redirect of the card: with --add it writes no file and does not read the target', async () => {
+    let moved = 0;
+    server = createServer((req, res) => {
+      if (req.url === '/moved.json') {
+        moved += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ name: 'Ping', protocolVersion: '1.0' }));
+        return;
+      }
+      res.writeHead(302, { location: '/moved.json' });
+      res.end();
+    });
+    await new Promise<void>((resolve) => server?.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('no port');
+    const url = `http://127.0.0.1:${address.port}/card.json`;
+
+    expect(await discoverAgent(ctx(), url, 'ping')).toBe(1);
+    expect(err.join('\n')).toContain('redirected (HTTP 302)');
+    expect(moved).toBe(0);
+    expect(() => readFileSync(userAgentsFile(userDir))).toThrow();
+  });
+
   it('refuses a data: URL with --add, and writes no file', async () => {
     expect(await discoverAgent(ctx(), 'data:application/json,{"name":"x"}', 'x')).toBe(1);
     expect(err.join('\n')).toContain('must be http or https');

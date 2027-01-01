@@ -11,6 +11,19 @@ import { teamStateRoot } from '../state-paths.js';
 const TEAM = 'read-team';
 const WORKER = 'worker-1';
 const TEAM_API_COMMAND = /`((?:omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api [^`]*)`/g;
+// The overlay prints this placeholder for the allowed surface. It is a pattern, not a command, so it is skipped.
+const TEAM_API_PLACEHOLDER = /^(?:omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api \.\.\. --json$/;
+const TEAM_API_VERBS = [
+  'claim-task',
+  'mailbox-list',
+  'mailbox-mark-delivered',
+  'read-task',
+  'release-task-claim',
+  'renew-task-claim',
+  'send-message',
+  'transition-task-status',
+  'write-task-checkpoint',
+];
 
 const SAVED_ENV = ['PATH', 'CLAUDE_PLUGIN_ROOT'] as const;
 
@@ -26,8 +39,28 @@ function readParams(cwd: string, overrides: Partial<WorkerBootstrapParams> = {})
   };
 }
 
+// The placeholders a worker replaces with values. A checkpoint's numbers and payload are not quoted, so its command reads
+// as a command only once they hold values.
+const PLACEHOLDER_VALUES: Record<string, string> = {
+  '<id>': '1',
+  '<claim_token>': 'claim-token',
+  '<current_task_version>': '1',
+  '<next_sequence>': '1',
+  '<safe_boundary_json>': '{}',
+};
+
+/** Every team API command of the overlay: the inline ones, and the bash blocks with their placeholders filled in. */
 function teamApiCommands(overlay: string): string[] {
-  return [...overlay.matchAll(TEAM_API_COMMAND)].map((match) => match[1]);
+  const inline = [...overlay.matchAll(TEAM_API_COMMAND)].map((match) => match[1]).filter((command) => !TEAM_API_PLACEHOLDER.test(command));
+  const blocks = [...overlay.matchAll(/```bash\n([\s\S]*?)\n```/g)]
+    .map((match) => match[1]!)
+    .filter((block) => block.includes('team api'))
+    .map((block) => block.replace(/<(?:id|claim_token|current_task_version|next_sequence|safe_boundary_json)>/g, (placeholder) => PLACEHOLDER_VALUES[placeholder]!));
+  return [...inline, ...blocks];
+}
+
+function teamApiVerb(command: string): string {
+  return command.match(/ team api (\S+)/)?.[1] ?? '';
 }
 
 describe('read-role worker overlay', () => {
@@ -76,12 +109,14 @@ describe('read-role worker overlay', () => {
     process.env.PATH = '';
     const bridge = teamApiCommands(generateWorkerOverlay(readParams(cwd)));
     expect(bridge.length).toBeGreaterThan(5);
+    expect(bridge.map(teamApiVerb)).toEqual(expect.arrayContaining(TEAM_API_VERBS));
     expect(bridge.every((command) => command.startsWith('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api '))).toBe(true);
     for (const command of bridge) expect(evaluateRoleBash(command, 'readonly', { teamApi: true }).ok).toBe(true);
 
     process.env.PATH = `${omcDir}:${saved.get('PATH') ?? ''}`;
     const omc = teamApiCommands(generateWorkerOverlay(readParams(cwd)));
     expect(omc.length).toBe(bridge.length);
+    expect(omc.map(teamApiVerb)).toEqual(expect.arrayContaining(TEAM_API_VERBS));
     expect(omc.every((command) => command.startsWith('omc team api '))).toBe(true);
     for (const command of omc) expect(evaluateRoleBash(command, 'readonly', { teamApi: true }).ok).toBe(true);
   });

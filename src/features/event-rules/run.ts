@@ -2,7 +2,7 @@
  * The engine of event rules. Each tick reads the repositories of the enabled rules, queues the events that match them, and starts one
  * `claude -p` session per queued event. What may start, and which runs have ended, is decided by the run journal (journal.ts); this
  * module acts on those decisions. tick() never waits for a session to end; close() stops the sessions still running. Only rules that
- * start a new session run here.
+ * start a new session run here; a rule that resumes a session has its events written to the inbox of that session.
  */
 
 import { execFile } from 'node:child_process';
@@ -39,6 +39,7 @@ import {
   START_TRIES,
 } from './journal.js';
 import { createEventsState, type EventsState, readRepoEvents } from './github-events.js';
+import { addMessage, markNoticed, peekMessages, sessionListening } from './inbox.js';
 import { mismatch } from './match.js';
 import { groupAlive, type ProcessId, type ProcessState, processState, signalGroup } from './processes.js';
 import { createRepoStatus, ruleStatusFile, unreadGap } from './repo-status.js';
@@ -61,6 +62,8 @@ const STOP_WAIT_MS = 2_000;
 const EXPIRED_LISTED = 10;
 const OUTPUTS_KEEP = 50;
 const TITLE_MAX = 200;
+/** How long a message waits in the inbox of a session that is not listening before its rule notices it. */
+const NOTICE_WAIT_MS = 2 * 60_000;
 const GIT_TIMEOUT_MS = 120_000;
 const CI_KINDS: ReadonlySet<RuleEvent> = new Set<RuleEvent>(['ci-passed', 'ci-failed']);
 const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
@@ -99,10 +102,15 @@ export interface RuleRunner {
   close(): Promise<void>;
 }
 
-interface Active {
+/** An enabled rule, with the time it was enabled. */
+interface Watch {
   readonly rule: EventRule;
-  readonly target: NewTarget;
   readonly enabledMs: number;
+}
+
+/** An enabled rule that starts a new session. */
+interface Active extends Watch {
+  readonly target: NewTarget;
 }
 
 interface Queued {
@@ -159,6 +167,11 @@ function subjectOf(event: RepoEvent): string {
   if (event.number !== null) return `#${event.number}`;
   if (event.sha !== null) return `${event.kind} ${event.sha.slice(0, 7)}`;
   return event.kind;
+}
+
+/** The text of an event in an inbox message: its subject, kind and title. */
+function eventTextOf(event: RepoEvent): string {
+  return `${subjectOf(event)} ${event.kind}: ${cleanHostText(event.title, TITLE_MAX)}`;
 }
 
 function eventRefOf(item: Queued): EventRef {
@@ -368,7 +381,6 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   const running = new Map<string, Session>();
   /** The process groups of this process's sessions, by leader pid. A group whose leader has ended stays while it has members. */
   const groups = new Map<number, ProcessId>();
-  const announced = new Set<string>();
   /** Runs that are ending: their notices and rows. close() waits for them. */
   const ending = new Set<Promise<void>>();
   /** The runs file fault in force, if any. The owner is told once when a fault begins, and again only when its kind changes. */
@@ -459,19 +471,12 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     }
   }
 
-  /** The enabled rules that start a new session, by rule id. A session rule is named once and not run. */
-  function activeRules(rules: EventRule[]): Map<string, Active> {
-    const active = new Map<string, Active>();
+  /** The enabled rules, by rule id. Both kinds are read; the events of a rule that starts a new session are queued, the others are delivered. */
+  function activeRules(rules: EventRule[]): Map<string, Watch> {
+    const active = new Map<string, Watch>();
     for (const rule of rules) {
       if (!rule.enabled || rule.enabledAt === undefined) continue;
-      if (rule.target.kind !== 'new') {
-        if (!announced.has(rule.name)) {
-          announced.add(rule.name);
-          log(`[event-rules] ${rule.name}: a rule that resumes a session is not run by the watcher`);
-        }
-        continue;
-      }
-      active.set(rule.id, { rule, target: rule.target, enabledMs: Date.parse(rule.enabledAt) });
+      active.set(rule.id, { rule, enabledMs: Date.parse(rule.enabledAt) });
     }
     return active;
   }
@@ -513,12 +518,49 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     log(`[event-rules] ${repo} ${kind}: more events than one read can hold; older ones were skipped`);
   }
 
-  /** One read of a repository, then the events that match its enabled rules are queued. */
-  async function readRepo(repo: string, list: Active[]): Promise<void> {
+  /**
+   * Writes an event that matches a rule which resumes a session to the inbox of that session, then the delivered row. The message id is
+   * the event id, so a repeated write after a failure adds nothing. An event that the journal already holds as delivered is left alone.
+   */
+  function deliver(rule: EventRule, sessionId: string, event: RepoEvent, state: RuleState): void {
+    const ref: EventRef = { ruleId: rule.id, rule: rule.name, key: event.key, subject: subjectOf(event) };
+    if (eventState(state, ref) !== 'free') return;
+    try {
+      addMessage(sessionId, { id: eventId(ref), rule: rule.name, prompt: rule.prompt, event: eventTextOf(event) }, stateDir);
+    } catch (error) {
+      log(`[event-rules] ${rule.name}: cannot write the message for session ${sessionId}: ${messageOf(error)}`);
+      return;
+    }
+    journal.write([{ type: 'delivered', at: iso(clock()), ...ref }]);
+  }
+
+  /**
+   * Sends one notice for each message that waits, unread, in the inbox of a session that is not listening, once it has waited
+   * NOTICE_WAIT_MS. The message is marked first, and only a message that was marked is noticed, so each message gets one notice.
+   */
+  async function noticeWaiting(active: Map<string, Watch>): Promise<void> {
+    for (const { rule } of active.values()) {
+      if (rule.target.kind !== 'session') continue;
+      const sessionId = rule.target.sessionId;
+      try {
+        if (sessionListening(sessionId)) continue;
+        for (const message of peekMessages(sessionId, stateDir)) {
+          if (message.noticedAt !== undefined || clock() - Date.parse(message.addedAt) < NOTICE_WAIT_MS) continue;
+          if (!markNoticed(sessionId, message.id, iso(clock()), stateDir)) continue;
+          await tell(`Rule ${message.rule}: ${message.event}. The session is not listening; it gets this at its next prompt.`);
+        }
+      } catch (error) {
+        log(`[event-rules] ${rule.name}: cannot read the inbox of session ${sessionId}: ${messageOf(error)}`);
+      }
+    }
+  }
+
+  /** One read of a repository, then the events that match its enabled rules are queued, or delivered to a session's inbox. */
+  async function readRepo(repo: string, list: Watch[]): Promise<void> {
     const state = repoStates.get(repo) ?? { events: createEventsState() };
     const readAt = clock();
     const floor = readAt - EVENT_MAX_AGE_MS;
-    const bound = (active: Active): number => Math.max(active.enabledMs, floor);
+    const bound = (watch: Watch): number => Math.max(watch.enabledMs, floor);
     const listSince = state.lastOkMs === undefined ? Math.min(...list.map(bound)) : state.lastOkMs - READ_OVERLAP_MS;
     const ciRules = list.filter((active) => CI_KINDS.has(active.rule.on));
     const ciSince = ciRules.length === 0 ? floor : Math.min(...ciRules.map(bound));
@@ -538,13 +580,20 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       return;
     }
 
-    for (const active of list) {
+    const journalState = list.some((watch) => watch.rule.target.kind === 'session') ? readState() : null;
+    for (const watch of list) {
+      const { rule, enabledMs } = watch;
+      const target = rule.target;
       for (const event of result.events) {
         const at = Date.parse(event.at);
-        if (at < active.enabledMs || at < floor) continue;
-        if (mismatch(active.rule, event) !== null) continue;
-        if (queue.some((item) => item.active.rule.id === active.rule.id && item.event.key === event.key)) continue;
-        queue.push({ active, event });
+        if (at < enabledMs || at < floor) continue;
+        if (mismatch(rule, event) !== null) continue;
+        if (target.kind === 'session') {
+          if (journalState !== null) deliver(rule, target.sessionId, event, journalState);
+          continue;
+        }
+        if (queue.some((item) => item.active.rule.id === rule.id && item.event.key === event.key)) continue;
+        queue.push({ active: { rule, enabledMs, target }, event });
       }
     }
 
@@ -778,7 +827,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
    * Events that waited a day without a session expire: the queued ones, and those a waiting row names. An event expires only while it
    * is free, and only when its rule is still enabled for it. One notice names them; the rows follow.
    */
-  async function expire(state: RuleState, active: Map<string, Active>): Promise<void> {
+  async function expire(state: RuleState, active: Map<string, Watch>): Promise<void> {
     const now = clock();
     const found = new Map<string, { ref: EventRef; eventAt: number }>();
     for (const item of queue) {
@@ -811,7 +860,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
    * Expires the old events, then starts the queued events from the oldest while the journal admits them, then writes the waiting rows of
    * the events that stay queued. Nothing starts while a row waits to be written.
    */
-  async function drain(active: Map<string, Active>): Promise<void> {
+  async function drain(active: Map<string, Watch>): Promise<void> {
     queue.sort((a, b) => Date.parse(a.event.at) - Date.parse(b.event.at) || a.event.key.localeCompare(b.event.key));
     let state = readState();
     if (state === null) return;
@@ -875,7 +924,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       const current = active.get(item.active.rule.id);
       if (current?.enabledMs !== item.active.enabledMs) removeItem(item);
     }
-    const byRepo = new Map<string, Active[]>();
+    const byRepo = new Map<string, Watch[]>();
     for (const entry of active.values()) {
       const list = byRepo.get(entry.rule.repo) ?? [];
       list.push(entry);
@@ -886,6 +935,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       if (closed) return;
       await readRepo(repo, list);
     }
+    if (!closed) await noticeWaiting(active);
     if (!closed) await drain(active);
   }
 

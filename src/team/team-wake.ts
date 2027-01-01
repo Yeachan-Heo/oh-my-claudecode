@@ -4,8 +4,7 @@ import { join } from 'node:path';
 
 import { resolvePreflightBinaryPath } from './cli-detection.js';
 import { atomicWriteJson } from './fs-utils.js';
-import { isTeamFromEarlierBoot } from './host-boot.js';
-import { migrateTeamConfigRevision, readRevisionedTeamConfig, readWorkerStatus, saveTeamConfigAtRevision } from './monitor.js';
+import { readWorkerStatus } from './monitor.js';
 import { ensureRuntimeCheckpoints } from './runtime-checkpoint.js';
 import { findPendingRecovery, resolveRuntimeCliPath } from './runtime-owner-client.js';
 import { recoverDeadWorkerV2 } from './runtime-v2.js';
@@ -19,10 +18,11 @@ import {
 } from './start-preflight.js';
 import { teamStateRoot } from './state-paths.js';
 import { selectTaskRecoveryCheckpoint } from './task-recovery-checkpoint.js';
+import { commitRevisioned, currentOwner, loadConfig, sameOwner, withSleep, type Planned, type Refusal } from './team-config-commit.js';
 import { withTeamInstanceLifecycleLock } from './team-instance.js';
-import { currentProcessStartIdentity, isProcessIdentityDead } from './team-owner-epoch.js';
+import { isProcessIdentityDead } from './team-owner-epoch.js';
+import { relocateTeam, relocationCause, type RelocationResult } from './team-relocate.js';
 import { teamListTasks } from './team-ops.js';
-import { observeTmuxServerIdentity, workerPaneBelongsToOwnedProviderTarget } from './tmux-session.js';
 import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider } from './worker-launch-ack.js';
 import type {
   RecoverDeadWorkerV2Result,
@@ -35,8 +35,6 @@ import type {
   WorkerParked,
 } from './types.js';
 
-/** Retries of a write after a lost revision race, on top of the first attempt. */
-const SAVE_RETRIES = 5;
 /** Timeout of one return attempt: the longest one the recovery accepts. */
 const RETURN_TIMEOUT_MS = 300_000;
 /** Longest last-saved text kept in the report. */
@@ -47,7 +45,8 @@ export type WakeWorkerOutcome = 'resumed' | 'fresh' | 'not_returned' | 'not_atte
 export type WakeLeaderState = 'ready' | 'waiting' | 'unknown';
 
 export interface WakeTeamOptions {
-  host?: { paneId: string; leader?: WakeLeaderState; attach?: string };
+  /** The pane a team that has to move is placed in; `socketPath` names its tmux server. Without `host` the move opens a window of its own. */
+  host?: { paneId: string; socketPath?: string; leader?: WakeLeaderState; attach?: string };
 }
 
 export interface WakeReportWorker {
@@ -84,18 +83,13 @@ export interface WakeTeamResult {
   report: WakeReport | null;
 }
 
-interface Refusal {
-  reason: string;
-  message: string;
-}
-
-/** A plan of one config write: a refusal, a write with what the caller needs back, or no write. */
-type Planned<T> = { refused: Refusal } | { config: TeamConfig; info: T } | { unchanged: T };
-
 type Claim =
   | { kind: 'claimed'; previous: TeamSleepState | undefined; owner: TeamSleepState['owner'] }
   | { kind: 'awake' }
   | { kind: 'in_progress' };
+
+/** A move this wake made before it claimed the team. */
+type Relocated = Extract<RelocationResult, { ok: true }>;
 
 interface WakeRun {
   teamName: string;
@@ -123,53 +117,43 @@ export function readWakeReport(cwd: string, teamName: string): WakeReport | null
   }
 }
 
+/**
+ * Starts a fresh wake report for a team that is about to be returned by a restart. It replaces any report an earlier wake left, finished or not,
+ * and lists every parked helper as not attempted, so a reader never takes an old outcome for this one.
+ */
+export async function beginWakeReport(teamName: string, cwd: string, reason: TeamSleepState['reason']): Promise<void> {
+  const current = await loadConfig(teamName, cwd);
+  if (!current) throw new Error('team_not_active');
+  const report: WakeReport = {
+    schema_version: 1,
+    team: teamName,
+    reason,
+    started_at: new Date().toISOString(),
+    finished_at: null,
+    error: null,
+    leader: null,
+    attach: null,
+    workers: notAttemptedWorkers(current.config),
+  };
+  atomicWriteJson(wakeReportPath(cwd, teamName), report);
+}
+
+/**
+ * Ends the current wake report with an error, so a return that stopped before its wake finished does not read as still running.
+ * Throws when there is no readable report to end.
+ */
+export function failWakeReport(teamName: string, cwd: string, error: string): void {
+  const report = readWakeReport(cwd, teamName);
+  if (!report) throw new Error('wake_report_missing');
+  atomicWriteJson(wakeReportPath(cwd, teamName), { ...report, finished_at: new Date().toISOString(), error });
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 function refused(refusal: Refusal): WakeTeamResult {
   return { code: 2, reason: refusal.reason, message: refusal.message, report: null };
-}
-
-async function loadConfig(teamName: string, cwd: string): Promise<{ config: TeamConfig; stateRevision: number } | null> {
-  return (await readRevisionedTeamConfig(teamName, cwd)) ?? (await migrateTeamConfigRevision(teamName, cwd));
-}
-
-/**
- * Writes the config at the revision it was read at. A lost revision race plans again on the fresh copy, so a change another
- * writer made is kept. A plan may refuse or leave the config unchanged.
- */
-async function commitRevisioned<T>(
-  teamName: string,
-  cwd: string,
-  plan: (config: TeamConfig) => Planned<T>,
-): Promise<Planned<T>> {
-  for (let attempt = 0; attempt <= SAVE_RETRIES; attempt++) {
-    const current = await loadConfig(teamName, cwd);
-    if (!current) return { refused: { reason: 'team_not_active', message: `Team "${teamName}" is not active.` } };
-    const planned = plan(current.config);
-    if (!('config' in planned)) return planned;
-    const next: TeamConfig = { ...planned.config, state_revision: current.stateRevision + 1 };
-    if (await saveTeamConfigAtRevision(next, current.stateRevision, cwd)) return { config: next, info: planned.info };
-  }
-  throw new Error('stale_state_revision');
-}
-
-function currentOwner(): TeamSleepState['owner'] {
-  const processStartedAt = currentProcessStartIdentity();
-  if (!processStartedAt) throw new Error('wake_owner_identity_unavailable');
-  return { pid: process.pid, process_started_at: processStartedAt };
-}
-
-function sameOwner(a: TeamSleepState['owner'], b: TeamSleepState['owner']): boolean {
-  return a.pid === b.pid && a.process_started_at === b.process_started_at;
-}
-
-function withSleep(config: TeamConfig, sleep: TeamSleepState | undefined): TeamConfig {
-  const next: TeamConfig = { ...config };
-  if (sleep) next.sleep = sleep;
-  else delete next.sleep;
-  return next;
 }
 
 /** Whether the owner of the runtime that holds the recovery of this team is known to be gone. */
@@ -224,38 +208,6 @@ function preflightRefusal(config: TeamConfig, cwd: string, parked: WorkerInfo[])
   return { reason: 'preflight_failed', message: `Team "${config.name}" failed its start check.` };
 }
 
-/**
- * Refusals for a team whose host is gone or cannot be checked. Moving a team to a new place is not implemented, so the cases that
- * need it are refused with their reason; nothing is written.
- */
-async function relocationRefusal(config: TeamConfig): Promise<Refusal | null> {
-  const relocate = (cause: string): Refusal => ({
-    reason: 'needs_relocation',
-    message: `Team "${config.name}" ${cause}. Moving a team to a new place is not available yet, so it cannot be woken.`,
-  });
-  if (isTeamFromEarlierBoot(config)) return relocate('was started on an earlier boot of this system');
-  if (config.workers.some((worker) => worker.parked?.cleanup_pending)) return relocate('has a worker whose earlier cleanup is still pending');
-  const identity = config.tmux_server_identity;
-  if (!identity) return null;
-  const server = await observeTmuxServerIdentity(identity);
-  if (server === 'unknown') {
-    return { reason: 'tmux_state_unknown', message: `The tmux server of team "${config.name}" cannot be checked, so the team is not woken.` };
-  }
-  if (server === 'dead') return relocate('has its tmux server gone');
-  const leaderPaneAlive = config.leader_pane_id !== null && (await workerPaneBelongsToOwnedProviderTarget({
-    provider: 'tmux',
-    providerTarget: config.tmux_session,
-    paneId: config.leader_pane_id,
-    tmuxServerIdentity: identity,
-  }));
-  if (leaderPaneAlive) return null;
-  if (!config.workers.some((worker) => worker.pane_id)) return relocate('has no leader pane and no worker pane');
-  return {
-    reason: 'leader_pane_gone',
-    message: `The leader pane of team "${config.name}" is gone. Run omc team takeover ${config.name} first.`,
-  };
-}
-
 /** Parked helpers in return order: the one holding the active recovery first, then the interrupted ones, then by index. */
 function returnOrder(config: TeamConfig): string[] {
   const busy = config.active_recovery?.worker_name;
@@ -289,6 +241,22 @@ async function currentConfig(run: WakeRun): Promise<TeamConfig> {
 
 function writeReport(run: WakeRun): void {
   atomicWriteJson(wakeReportPath(run.cwd, run.teamName), run.report);
+}
+
+/** The report rows every parked helper of a team starts with: not attempted, with the launch variables it still lacks. */
+function notAttemptedWorkers(config: TeamConfig): WakeReportWorker[] {
+  return config.workers
+    .filter((worker) => worker.parked)
+    .map((worker): WakeReportWorker => ({
+      name: worker.name,
+      outcome: 'not_attempted',
+      reason: null,
+      task_id: null,
+      task_subject: null,
+      last_saved: null,
+      last_saved_at: null,
+      missing_env: worker.launch_env_missing_names ?? [],
+    }));
 }
 
 const SAVED_TEXT_KEYS = ['summary', 'note'] as const;
@@ -513,18 +481,24 @@ async function finishWake(run: WakeRun): Promise<void> {
 /**
  * Puts back the sleep a wake that failed before it finished had, when the wake still owns it. A helper parked at the takeover that came
  * back already runs again, so the team is then left partial rather than asleep; a team that had no sleep gets none back. Returns whether
- * such a helper is back.
+ * such a helper is back. A sleep this wake did not write is left alone, because its owner is not `owner`.
  */
-async function restoreSleep(run: WakeRun, previous: TeamSleepState | undefined): Promise<boolean> {
+async function restoreSleep(
+  teamName: string,
+  cwd: string,
+  owner: TeamSleepState['owner'],
+  workers: WakeReportWorker[],
+  previous: TeamSleepState | undefined,
+): Promise<boolean> {
   let back = false;
-  await withTeamInstanceLifecycleLock(run.cwd, run.teamName, () =>
-    commitRevisioned(run.teamName, run.cwd, (config): Planned<null> => {
-      back = run.report.workers.some((worker) => {
+  await withTeamInstanceLifecycleLock(cwd, teamName, () =>
+    commitRevisioned(teamName, cwd, (config): Planned<null> => {
+      back = workers.some((worker) => {
         if (worker.outcome === 'resumed' || worker.outcome === 'fresh') return true;
         const now = config.workers.find((candidate) => candidate.name === worker.name);
         return now !== undefined && !now.parked && !!now.pane_id;
       });
-      if (!config.sleep || !sameOwner(config.sleep.owner, run.owner)) return { unchanged: null };
+      if (!config.sleep || !sameOwner(config.sleep.owner, owner)) return { unchanged: null };
       if (!back || previous === undefined) return { config: withSleep(config, previous), info: null };
       return { config: withSleep(config, { ...config.sleep, phase: 'partial', updated_at: new Date().toISOString() }), info: null };
     }));
@@ -543,13 +517,17 @@ function resultOf(report: WakeReport): WakeTeamResult {
 
 /**
  * Wakes a sleeping team: returns each parked helper to its conversation, one at a time, and writes the outcome of every helper to
- * `wake-report.json`. A second wake while a live owner runs does no work and reports that the wake is in progress. A dead owner's
- * phase is taken over. The sleep is removed at the end, and a helper that is not back stays parked for the next wake.
+ * `wake-report.json`. A team that a restart or a lost tmux server left without its window is moved first (`relocateTeam`). A second wake
+ * while a live owner runs does no work and reports that the wake is in progress. A dead owner's phase is taken over. The sleep is removed
+ * at the end, and a helper that is not back stays parked for the next wake. A failed wake puts back the sleep it found.
  */
 export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamOptions = {}): Promise<WakeTeamResult> {
   const startedAt = new Date().toISOString();
   let run: WakeRun | null = null;
+  // The sleep this wake wrote, and the sleep a failed wake puts back. `sleepOwner` is set once a write of this wake may hold the sleep.
+  let sleepOwner: TeamSleepState['owner'] | undefined;
   let previous: TeamSleepState | undefined;
+  let relocation: Relocated | null = null;
   try {
     const snapshot = await loadConfig(teamName, cwd);
     if (!snapshot) return refused({ reason: 'team_not_active', message: `Team "${teamName}" is not active.` });
@@ -563,16 +541,42 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
       return refused({ reason: 'not_leader', message: `Run omc team takeover ${teamName} first.` });
     }
 
-    const parked = config.workers.filter((worker) => worker.parked);
-    if (parked.length > 0 && preflightEnabled(process.env)) {
-      const problem = preflightRefusal(config, cwd, parked);
+    const cause = await relocationCause(config);
+    if (cause !== null && typeof cause !== 'string') return refused(cause);
+    // A move checks the start of every helper before it writes; a wake without a move checks its parked helpers.
+    const checked = cause === null ? config.workers.filter((worker) => worker.parked) : config.workers;
+    if (checked.length > 0 && preflightEnabled(process.env)) {
+      const problem = preflightRefusal(config, cwd, checked);
       if (problem) return refused(problem);
     }
 
-    const relocation = await relocationRefusal(config);
-    if (relocation) return refused(relocation);
-
     const instanceId = config.instance_id;
+    if (cause !== null) {
+      const now = new Date().toISOString();
+      sleepOwner = currentOwner('wake_owner_identity_unavailable');
+      // The sleep a move puts back when it fails, as a move of a team that had no sleep leaves it asleep.
+      const sleepBefore: TeamSleepState = config.sleep ?? { phase: 'asleep', reason: 'restart', owner: sleepOwner, requested_at: now, updated_at: now };
+      const moved = await relocateTeam({
+        teamName,
+        cwd,
+        instanceId,
+        cause,
+        host: options.host && { paneId: options.host.paneId, socketPath: options.host.socketPath },
+      });
+      if (!moved.ok) {
+        if (moved.reason === 'wake_in_progress') {
+          return { code: 4, reason: 'wake_in_progress', message: moved.message, report: readWakeReport(cwd, teamName) };
+        }
+        // A refused move writes nothing; a sleep it wrote before it failed is put back.
+        await restoreSleep(teamName, cwd, sleepOwner, [], sleepBefore).catch(() => false);
+        return refused({ reason: moved.reason, message: moved.message });
+      }
+      relocation = moved;
+      previous = moved.previous;
+    }
+
+    // The sleep this wake's own move wrote is its own; any other live waking sleep belongs to a wake that is running.
+    const relocated = relocation !== null;
     const claimed = await withTeamInstanceLifecycleLock(cwd, teamName, () =>
       commitRevisioned(teamName, cwd, (current): Planned<Claim> => {
         if (current.instance_id !== instanceId) {
@@ -583,17 +587,18 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
         }
         const sleep = current.sleep;
         const live = sleep !== undefined && !isProcessIdentityDead(sleep.owner);
-        if (sleep?.phase === 'waking' && live) return { unchanged: { kind: 'in_progress' } };
+        const ours = relocated && sleep !== undefined && sameOwner(sleep.owner, currentOwner('wake_owner_identity_unavailable'));
+        if (sleep?.phase === 'waking' && live && !ours) return { unchanged: { kind: 'in_progress' } };
         if (sleep?.phase === 'stopping' && live) {
           return { refused: { reason: 'sleep_in_progress', message: `Team "${teamName}" is going to sleep; wake it when that ends.` } };
         }
         if (!current.workers.some((worker) => worker.parked)) {
           if (!sleep) return { unchanged: { kind: 'awake' } };
-          if (sleep.phase === 'partial' || !live) return { config: withSleep(current, undefined), info: { kind: 'awake' } };
+          if (ours || sleep.phase === 'partial' || !live) return { config: withSleep(current, undefined), info: { kind: 'awake' } };
           return { refused: { reason: 'sleep_in_progress', message: `Team "${teamName}" is going to sleep; wake it when that ends.` } };
         }
         const now = new Date().toISOString();
-        const owner = currentOwner();
+        const owner = currentOwner('wake_owner_identity_unavailable');
         const waking: TeamSleepState = {
           phase: 'waking',
           reason: sleep?.reason ?? 'user',
@@ -604,15 +609,22 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
         return { config: { ...current, sleep: waking }, info: { kind: 'claimed', previous: sleep, owner } };
       }));
 
-    if ('refused' in claimed) return refused(claimed.refused);
+    if ('refused' in claimed) {
+      if (sleepOwner !== undefined) await restoreSleep(teamName, cwd, sleepOwner, [], previous).catch(() => false);
+      return refused(claimed.refused);
+    }
     const claim = 'info' in claimed ? claimed.info : claimed.unchanged;
     if (claim.kind === 'in_progress') {
+      if (sleepOwner !== undefined) await restoreSleep(teamName, cwd, sleepOwner, [], previous).catch(() => false);
       return { code: 4, reason: 'wake_in_progress', message: `Team "${teamName}" is still waking.`, report: readWakeReport(cwd, teamName) };
     }
     if (claim.kind === 'awake') return { code: 0, reason: null, message: `Team "${teamName}" is already awake.`, report: null };
     if (!('config' in claimed)) throw new Error('wake_claim_missing_config');
 
-    previous = claim.previous;
+    if (relocation === null) {
+      sleepOwner = claim.owner;
+      previous = claim.previous;
+    }
     run = {
       teamName,
       cwd,
@@ -626,19 +638,8 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
         finished_at: null,
         error: null,
         leader: options.host?.leader ?? null,
-        attach: options.host?.attach ?? null,
-        workers: claimed.config.workers
-          .filter((worker) => worker.parked)
-          .map((worker) => ({
-            name: worker.name,
-            outcome: 'not_attempted',
-            reason: null,
-            task_id: null,
-            task_subject: null,
-            last_saved: null,
-            last_saved_at: null,
-            missing_env: worker.launch_env_missing_names ?? [],
-          })),
+        attach: options.host?.attach ?? relocation?.attach ?? null,
+        workers: notAttemptedWorkers(claimed.config),
       },
     };
     writeReport(run);
@@ -649,18 +650,19 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
     return resultOf(run.report);
   } catch (error) {
     const message = errorText(error);
-    let back = false;
     if (run) {
       run.report.error = message;
       run.report.finished_at = new Date().toISOString();
       try {
         writeReport(run);
-        back = await restoreSleep(run, previous);
       } catch {
-        // The original failure is reported; a failed restore leaves the waking phase for the next wake to take over.
+        // The failure is reported below; the report keeps the state it was last written in.
       }
     }
-    // A failure after a helper came back leaves the team partial, so the outcome is 4 rather than a refusal.
-    return { code: run && back ? 4 : 2, reason: 'wake_failed', message: `Team "${teamName}" could not be woken: ${message}`, report: run?.report ?? null };
+    // A failed restore leaves the waking phase for the next wake to take over. A helper that came back leaves the team partial, so the outcome is 4.
+    const back = sleepOwner !== undefined
+      ? await restoreSleep(teamName, cwd, sleepOwner, run?.report.workers ?? [], previous).catch(() => false)
+      : false;
+    return { code: back ? 4 : 2, reason: 'wake_failed', message: `Team "${teamName}" could not be woken: ${message}`, report: run?.report ?? null };
   }
 }

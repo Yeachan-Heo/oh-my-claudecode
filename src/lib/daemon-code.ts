@@ -2,10 +2,12 @@
  * Which omc code the background daemons should run. An installed package announces its root here; a running daemon
  * compares that announcement with the code it runs and may hand off to the newer code. Everything here is off unless
  * OMC_DAEMON_HANDOFF=1, so with the variable unset, 0 or any other value the behaviour is the pre-handoff one. Both callers
- * of unversionedDaemons check the switch first, so its restart notes are off too.
+ * of unversionedDaemons check the switch first, so its restart notes are off too. The one exception is a service run
+ * (OMC_SERVICE=1): serviceUpdate also reports this process's own code when the OMC_* block of settings.json changed.
  *
- * Imports: atomicWriteJsonSync from the same layer; compareVersions, getGlobalOmcStatePath and getPackageDir from
- * src/utils (allowed from src/lib); isProcessAlive from src/platform (allowed). None of them loads a higher layer.
+ * Imports: atomicWriteJsonSync from the same layer; compareVersions, getGlobalOmcStatePath, getPackageDir and
+ * userSettingsEnv from src/utils (allowed from src/lib); isProcessAlive from src/platform (allowed). None of them loads a
+ * higher layer.
  */
 import { execFile, type ChildProcess } from 'child_process';
 import { existsSync, readFileSync, realpathSync } from 'fs';
@@ -15,6 +17,7 @@ import { isProcessAlive } from '../platform/process-utils.js';
 import { getPackageDir } from '../utils/package-dir.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { compareVersions } from '../utils/semver-compare.js';
+import { userSettingsEnv } from '../utils/user-settings-env.js';
 import { atomicWriteJsonSync } from './atomic-write.js';
 
 export interface DaemonCode {
@@ -26,6 +29,9 @@ export interface DaemonCode {
 
 /** Exit status of a service-run process that stops so the service starts the newer code. */
 export const SERVICE_RESTART_EXIT = 75;
+
+/** Exit status of a service-run foreground process that finds its daemon already running; the service waits and tries again. */
+export const SERVICE_BUSY_EXIT = 76;
 
 const UNKNOWN = 'unknown';
 const PLUGIN_PREFIX = 'plugin:';
@@ -64,6 +70,21 @@ function realOrResolved(path: string): string {
 
 /** Version of the code this process runs; read once at load. */
 export const RUNNING_VERSION: string = readPackageVersion(getPackageDir()) ?? UNKNOWN;
+
+/**
+ * The OMC_* block of the user's settings.json as JSON, with the names sorted so that a reordered file keeps the same block.
+ * Null when the file cannot be read.
+ */
+function settingsFingerprint(): string | null {
+  const { env, problem } = userSettingsEnv();
+  if (problem !== undefined) return null;
+  const block: Record<string, unknown> = {};
+  for (const name of Object.keys(env).filter((key) => key.startsWith('OMC_')).sort()) block[name] = env[name];
+  return JSON.stringify(block);
+}
+
+/** The settings fingerprint when a service run started; null otherwise, so nothing reads settings.json outside a service. */
+const SETTINGS_AT_START: string | null = process.env.OMC_SERVICE === '1' ? (settingsFingerprint() ?? '[]') : null;
 
 /**
  * Where a code root came from. A root in the plugin cache layout <plugins>/cache/<marketplace>/<plugin>/<version>
@@ -224,11 +245,18 @@ function probeService(launcher: string, name: string): Promise<{ version: string
 
 /**
  * The code the service would run now, when it differs from this process and is not rejected. Only for OMC_SERVICE=1
- * with the launcher named by OMC_SERVICE_LAUNCHER and OMC_SERVICE_NAME; any failure gives null.
+ * with the launcher named by OMC_SERVICE_LAUNCHER and OMC_SERVICE_NAME; any failure gives null. When the OMC_* block of
+ * settings.json changed since this service run started, it gives this process's own version and root, so the service
+ * starts the process again and it reads the new values. That needs no OMC_DAEMON_HANDOFF.
  */
 export async function serviceUpdate(): Promise<{ version: string; root: string } | null> {
   const env = process.env;
-  if (!handoffOn(env) || env.OMC_SERVICE !== '1') return null;
+  if (env.OMC_SERVICE !== '1') return null;
+  const settings = settingsFingerprint();
+  if (SETTINGS_AT_START !== null && settings !== null && settings !== SETTINGS_AT_START) {
+    return { version: RUNNING_VERSION, root: getPackageDir() };
+  }
+  if (!handoffOn(env)) return null;
   const launcher = env.OMC_SERVICE_LAUNCHER;
   const name = env.OMC_SERVICE_NAME;
   if (!launcher || !name) return null;

@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect } from 'vitest';
+import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
+import { installCustomProviders } from '../custom-providers.js';
 import type { CustomProviderName } from '../providers.js';
 import {
   generateLeaderMailboxTriggerMessage,
@@ -7,9 +9,16 @@ import {
   generateTriggerMessage,
   generateWorkerOverlay,
   renderRecoveryContinuationInstruction,
+  renderTeamApiTextCommand,
   renderWorkerExitContract,
+  renderWorkerMessageProtocol,
   getWorkerEnv,
 } from '../worker-bootstrap.js';
+
+/** The bodies of the fenced bash blocks of a text, each one as a worker copies it. */
+function bashBlocks(text: string): string[] {
+  return [...text.matchAll(/```bash\n([\s\S]*?)\n```/g)].map(match => match[1]!);
+}
 
 describe('worker-bootstrap', () => {
   const originalPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
@@ -81,13 +90,37 @@ describe('worker-bootstrap', () => {
       expect(`[OMC_TMUX_INJECT] ${withoutClosing}`.length).toBeLessThanOrEqual(200);
     });
 
-    it('names the relative mailbox path for a repository-root leader and the plain omc read command when the absolute path overflows', () => {
+    it('names the read command for a repository-root leader and keeps it when the absolute path overflows', () => {
       delete process.env.CLAUDE_PLUGIN_ROOT;
       const teamName = 'demo';
-      expect(generateLeaderMailboxTriggerMessage(teamName))
-        .toBe('1 new msg(s). Read .omc/state/team/demo/mailbox/leader-fixed.json, act now, report concrete progress.');
-      expect(generateLeaderMailboxTriggerMessage(teamName, `${longRoot}/demo`))
-        .toBe(`1 new msg(s): run omc team api mailbox-list --input '{"team_name":"demo","worker":"leader-fixed"}' --json, act and report progress.`);
+      const readSentence = `1 new msg(s): run omc team api mailbox-list --input '{"team_name":"demo","worker":"leader-fixed"}' --json, act and report progress.`;
+      expect(generateLeaderMailboxTriggerMessage(teamName)).toBe(readSentence);
+      expect(generateLeaderMailboxTriggerMessage(teamName, `${longRoot}/demo`)).toBe(readSentence);
+    });
+
+    it('names a short absolute mailbox path with the mark-delivered clause', () => {
+      expect(generateLeaderMailboxTriggerMessage('demo', '$OMC_TEAM_STATE_ROOT'))
+        .toBe('1 new msg(s): check $OMC_TEAM_STATE_ROOT/mailbox/leader-fixed.json, act, mark it delivered and report progress.');
+    });
+
+    it('drops the mark-delivered clause before it drops the mailbox path', () => {
+      const root = `/${'r'.repeat(98)}`;
+      const path = `${root}/mailbox/leader-fixed.json`;
+      const marked = `1 new msg(s): check ${path}, act, mark it delivered and report progress.`;
+      const plain = `1 new msg(s): check ${path}, act and report progress.`;
+      expect(`[OMC_TMUX_INJECT] ${marked}`.length).toBeGreaterThan(200);
+      expect(`[OMC_TMUX_INJECT] ${plain}`.length).toBeLessThanOrEqual(200);
+      expect(generateLeaderMailboxTriggerMessage('demo', root)).toBe(plain);
+    });
+
+    it('keeps the bridge-prefixed trigger within the injection limit for every team name length', () => {
+      process.env.CLAUDE_PLUGIN_ROOT = '/plugin-root';
+      process.env.PATH = '';
+      for (let length = 2; length <= 30; length += 1) {
+        const teamName = 'a'.repeat(length);
+        const trigger = generateLeaderMailboxTriggerMessage(teamName, `${longRoot}/${teamName}`);
+        expect(`[OMC_TMUX_INJECT] ${trigger}`.length).toBeLessThanOrEqual(200);
+      }
     });
   });
 
@@ -99,6 +132,13 @@ describe('worker-bootstrap', () => {
       expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2)).toContain('.omc/state/team/test-team/mailbox/worker-1.json');
       expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2)).toContain('act now');
       expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2)).toContain('concrete progress');
+    });
+
+    it('tells a worker to mark a read mailbox message delivered in both trigger forms', () => {
+      expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2))
+        .toBe('2 new msg(s). Read .omc/state/team/test-team/mailbox/worker-1.json, act now, mark it delivered, report concrete progress.');
+      expect(generateMailboxTriggerMessage('test-team', 'worker-1', 2, '$OMC_TEAM_STATE_ROOT'))
+        .toBe('2 new msg(s): check $OMC_TEAM_STATE_ROOT/mailbox/worker-1.json, act, mark it delivered and report progress.');
     });
 
     it('keeps trigger messages under sendToWorker 200-char limit even with long names', () => {
@@ -338,9 +378,15 @@ describe('worker-bootstrap', () => {
       expect(geminiOverlay).toContain('milestone');
     });
     it('names a custom provider in its own guidance header, not the claude one', () => {
-      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'acme-llm' as CustomProviderName });
-      expect(overlay).toContain('### Agent-Type Guidance (acme-llm)');
-      expect(overlay).not.toContain('Agent-Type Guidance (claude)');
+      // A custom provider is known to the team runtime only once its config is registered, as loadConfig does at start.
+      installCustomProviders({ 'acme-llm': { binary: 'acme-llm' } });
+      try {
+        const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'acme-llm' as CustomProviderName });
+        expect(overlay).toContain('### Agent-Type Guidance (acme-llm)');
+        expect(overlay).not.toContain('Agent-Type Guidance (claude)');
+      } finally {
+        installCustomProviders({});
+      }
     });
     it('keeps a cursor executor in session after the task transition', () => {
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor' });
@@ -391,7 +437,7 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('team api release-task-claim --input');
       expect(overlay).toContain('claim_token');
       expect(overlay).toContain('Delegation compliance evidence');
-      expect(overlay).toContain('\\"result\\":');
+      expect(overlay).toContain('--text-stdin result');
       expect(overlay).toContain('worker protocol forbids nested subagents');
       expect(overlay).not.toContain('Subagent spawn evidence:');
       expect(overlay).not.toContain('explicitly grants an exception');
@@ -422,10 +468,10 @@ describe('worker-bootstrap', () => {
     });
 
     it('renders required task versions in ordinary and adopted checkpoint commands', () => {
-      expect(generateWorkerOverlay(baseParams)).toContain('\\"task_version\\":<current_task_version>');
+      expect(generateWorkerOverlay(baseParams)).toContain('"task_version":<current_task_version>');
       const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
         taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: { cursor: 3 } });
-      expect(recovery).toContain('\\"task_version\\":7');
+      expect(recovery).toContain('"task_version":7');
       expect(recovery).not.toContain('<current_task_version>');
     });
 
@@ -450,6 +496,162 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api transition-task-status');
     });
 
+  });
+
+  describe('free-text team API commands', () => {
+    const SENTENCE = 'never write a line that is only OMC_TEXT inside the text';
+    const SHELL_TEXT = "$(touch pwned) `id` it's \\bfoo";
+    const realPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+
+    function setPlatform(value: string): void {
+      Object.defineProperty(process, 'platform', { value });
+    }
+
+    beforeEach(() => setPlatform('linux'));
+
+    afterEach(() => {
+      if (realPlatform) Object.defineProperty(process, 'platform', realPlatform);
+    });
+
+    it('keeps the text between the OMC_TEXT lines exactly as given', () => {
+      const command = renderTeamApiTextCommand('codex', {
+        operation: 'send-message',
+        input: { team_name: 'test-team', from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'report' },
+        field: 'body',
+        text: SHELL_TEXT,
+      }, 'ONE-LINE FORM');
+      const lines = command.split('\n');
+      expect(lines).toHaveLength(3);
+      expect(lines[0]).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api send-message --input '\{.*\}' --text-stdin body --json <<'OMC_TEXT'$/);
+      expect(lines[1]).toBe(SHELL_TEXT);
+      expect(lines[2]).toBe('OMC_TEXT');
+    });
+
+    it('gives a Windows worker whose agent is not Claude the one-line command and no here-document rule', () => {
+      setPlatform('win32');
+      const codex = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
+      expect(codex).not.toContain("<<'OMC_TEXT'");
+      expect(codex).not.toContain(SENTENCE);
+      expect(codex).toContain('team api send-message --input "{\\"team_name\\":\\"test-team\\"');
+      const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
+        taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: {}, agentType: 'codex' });
+      expect(recovery).not.toContain("<<'OMC_TEXT'");
+      expect(recovery).toContain('\\"task_version\\":7');
+
+      const claude = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'claude' });
+      expect(claude).toContain("<<'OMC_TEXT'");
+      expect(claude).toContain(SENTENCE);
+    });
+
+    it('states the OMC_TEXT rule once in the overlay and prints each team API command as a bash block at the first column', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude', prFlowBaseBranch: 'main' });
+      expect(overlay.split(SENTENCE)).toHaveLength(2);
+      const blocks = bashBlocks(overlay).filter(block => block.includes('team api'));
+      expect(blocks.length).toBeGreaterThanOrEqual(5);
+      for (const block of blocks) {
+        expect(block.split('\n')[0]).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api /);
+        if (block.includes("<<'OMC_TEXT'")) expect(block.split('\n').at(-1)).toBe('OMC_TEXT');
+      }
+    });
+
+    it('puts the result of a completion on its own lines, with the PR line under the PR flow', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude', prFlowBaseBranch: 'main' });
+      const [complete] = bashBlocks(overlay).filter(block => block.includes('--text-stdin result'));
+      expect(complete!.split('\n').slice(1)).toEqual([
+        'Summary: <what changed>',
+        'Verification: <tests/checks run>',
+        'Subagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session',
+        'PR: <url>',
+        'OMC_TEXT',
+      ]);
+    });
+
+    it('puts the result of a completion on its own lines, without a PR line outside the PR flow', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
+      const [complete] = bashBlocks(overlay).filter(block => block.includes('--text-stdin result'));
+      expect(complete!.split('\n').slice(1)).toEqual([
+        'Summary: <what changed>',
+        'Verification: <tests/checks run>',
+        'Subagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session',
+        'OMC_TEXT',
+      ]);
+      expect(overlay).not.toContain('PR: <url>');
+    });
+
+    it('sends the checkpoint JSON on standard input, with the number and payload placeholders unquoted', () => {
+      const overlay = generateWorkerOverlay(baseParams);
+      expect(overlay).toContain("write-task-checkpoint --input - --json <<'OMC_TEXT'");
+      expect(overlay).toContain('"task_version":<current_task_version>,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}');
+      const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
+        taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: { cursor: 3 } });
+      expect(recovery).toContain("write-task-checkpoint --input - --json <<'OMC_TEXT'");
+      expect(recovery).toContain('"task_version":7,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}');
+    });
+
+    describe('questions to the leader', () => {
+      const FIRST = 'If you do not know something you need to do the task right, send the leader a question and wait for the answer; do not guess:';
+      const ANSWER = 'The answer is a message from leader-fixed that is newer than your question.';
+      const INTERACTIVE = 'Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.';
+      const POLL = 'Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:';
+      const EXCEPTION = 'Waiting for the answer to a question you sent is the one exception.';
+      const count = (text: string, part: string): number => text.split(part).length - 1;
+
+      it.each([
+        ['claude', false],
+        ['codex', false],
+        ['gemini', true],
+      ] as const)('gives a %s worker the question sentence once, with the wait its agent takes', (agentType, promptMode) => {
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType });
+        const overlay = generateWorkerOverlay({ ...baseParams, agentType });
+        for (const text of [protocol, overlay]) {
+          expect(count(text, FIRST)).toBe(1);
+          expect(count(text, ANSWER)).toBe(1);
+          expect(count(text, POLL)).toBe(promptMode ? 1 : 0);
+          expect(count(text, INTERACTIVE)).toBe(promptMode ? 0 : 1);
+        }
+        expect(count(overlay, EXCEPTION)).toBe(1);
+      });
+
+      it('sends the question as a message of kind question in the here-document form', () => {
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'claude' });
+        const [question] = bashBlocks(protocol).filter(block => block.includes('"kind":"question"'));
+        expect(question!.split('\n')).toEqual([
+          expect.stringMatching(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api send-message --input '\{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"question"\}' --text-stdin body --json <<'OMC_TEXT'$/),
+          '<question>',
+          'OMC_TEXT',
+        ]);
+      });
+
+      it('gives a Windows worker whose agent is not Claude the one-line question', () => {
+        setPlatform('win32');
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
+        expect(protocol).not.toContain("<<'OMC_TEXT'");
+        expect(protocol).toContain('team api send-message --input "{\\"team_name\\":\\"test-team\\",\\"from_worker\\":\\"worker-1\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"question\\",\\"body\\":\\"<question>\\"}" --json');
+      });
+
+      it('names the mailbox in the poll of a prompt-mode worker, with delivered messages left out', () => {
+        const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
+        const [poll] = bashBlocks(protocol).filter(block => block.includes('"include_delivered":false'));
+        expect(poll!).toMatch(/^(omc|node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs) team api mailbox-list --input '\{"team_name":"test-team","worker":"worker-1","include_delivered":false\}' --json$/);
+      });
+
+      it('tells every worker to mark a read message delivered once, in the protocol and the overlay', () => {
+        const sentence = 'After you have read a message, mark it with the mark-delivered command.';
+        for (const agentType of ['claude', 'codex', 'gemini'] as const) {
+          const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType });
+          const overlay = generateWorkerOverlay({ ...baseParams, agentType });
+          expect(count(protocol, sentence)).toBe(1);
+          expect(count(overlay, sentence)).toBe(1);
+        }
+      });
+
+      it('keeps the mailbox commands once in the overlay, taken from the protocol', () => {
+        const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude' });
+        expect(count(overlay, '- Check mailbox:')).toBe(1);
+        expect(count(overlay, '- Mark delivered:')).toBe(1);
+        expect(overlay).toContain('team api mailbox-mark-delivered --input "{\\"team_name\\":\\"test-team\\",\\"worker\\":\\"worker-1\\",\\"message_id\\":\\"<id>\\"}" --json');
+      });
+    });
   });
 
   describe('check queue instruction', () => {
@@ -499,6 +701,56 @@ describe('worker-bootstrap', () => {
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
       expect(overlay).not.toContain(sentence);
       expect(overlay).not.toContain('queue run -- <command>');
+    });
+  });
+
+  describe('verify reuse instruction', () => {
+    const originalReuse = process.env.OMC_RALPH_VERIFY_REUSE;
+    const sentence = 'Before you report success, run';
+
+    afterEach(() => {
+      if (originalReuse === undefined) {
+        delete process.env.OMC_RALPH_VERIFY_REUSE;
+      } else {
+        process.env.OMC_RALPH_VERIFY_REUSE = originalReuse;
+      }
+    });
+
+    it('tells a non-reviewer worker to run omc check before reporting success when OMC_RALPH_VERIFY_REUSE is 1', () => {
+      process.env.OMC_RALPH_VERIFY_REUSE = '1';
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
+      expect(overlay).toContain(`${sentence} \`${formatOmcCliInvocation('check')}\` if you work in your own worktree.`);
+      expect(overlay).toContain('In a shared tree run only the tests of the files you changed, because the check would also judge the work of others.');
+    });
+
+    it.each([undefined, '0'])('leaves the sentence out when OMC_RALPH_VERIFY_REUSE is %s', (value) => {
+      if (value === undefined) {
+        delete process.env.OMC_RALPH_VERIFY_REUSE;
+      } else {
+        process.env.OMC_RALPH_VERIFY_REUSE = value;
+      }
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex' });
+      expect(overlay).not.toContain(sentence);
+    });
+
+    it('leaves the sentence out of a trusted reviewer even when OMC_RALPH_VERIFY_REUSE is 1', () => {
+      process.env.OMC_RALPH_VERIFY_REUSE = '1';
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor', reviewerRole: true });
+      expect(overlay).not.toContain(sentence);
+    });
+  });
+
+  describe('workspace repository names', () => {
+    it('lists each repository folder before the mandatory workflow', () => {
+      const overlay = generateWorkerOverlay({ ...baseParams, workspaceRepoNames: ['api', 'web'] });
+      expect(overlay).toContain('one copy of each repository of the team: api/, web/.');
+      expect(overlay.indexOf('api/, web/')).toBeLessThan(overlay.indexOf('## MANDATORY WORKFLOW'));
+    });
+
+    it('leaves the overlay unchanged when the field is absent', () => {
+      const overlay = generateWorkerOverlay(baseParams);
+      expect(overlay).not.toContain('## Repositories');
+      expect(generateWorkerOverlay({ ...baseParams, workspaceRepoNames: [] })).toBe(overlay);
     });
   });
 

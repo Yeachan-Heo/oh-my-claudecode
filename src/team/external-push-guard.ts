@@ -87,9 +87,14 @@ export function installExternalPushGuard(options: {
   guardDir: string;
   ownBranch?: string;
   inherited: Record<string, string | undefined>;
+  /**
+   * Refuse in every repository, not only in the one that contains `worktree`. A folder that is itself a repository
+   * (a multi-repository team) would otherwise limit the refusal to itself, and its nested repositories would push freely.
+   */
+  refuseEverywhere?: boolean;
 }): Record<string, string> {
   assertGitVersion();
-  const teamRepo = commonDirOf(options.worktree) ?? "";
+  const teamRepo = options.refuseEverywhere === true ? "" : (commonDirOf(options.worktree) ?? "");
   // Every entry the worker will carry, then the guard's own entry last: the guard never drops a user value.
   const pairs: Array<[string, string]> = [
     ...inheritedGitConfig(options.inherited),
@@ -130,6 +135,7 @@ export function externalWorkerPushGuardEnv(args: {
   worktree: string;
   prFlow: boolean;
   inherited: Record<string, string | undefined>;
+  refuseEverywhere?: boolean;
 }): Record<string, string> {
   if (args.agentType === "claude" && !args.prFlow) return {};
   try {
@@ -146,6 +152,7 @@ export function externalWorkerPushGuardEnv(args: {
         args.workerName,
       ),
       inherited: args.inherited,
+      refuseEverywhere: args.refuseEverywhere === true,
       ...(args.prFlow
         ? { ownBranch: `omc-team/${args.teamName}/${args.workerName}` }
         : {}),

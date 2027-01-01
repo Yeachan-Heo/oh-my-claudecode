@@ -2,7 +2,7 @@
  * `omc voice serve`: the voice receiver on its own, so the owner callback answers while no session has voice_call open.
  * It starts the receiver on 127.0.0.1 at the port of calls.json and stays up until SIGINT or SIGTERM. Then it closes the
  * runtime: a waiting owner callback is cancelled, and one being placed is hung up. It refuses to start without
- * OMC_VOICE_CALL=1, without ownerNumber in calls.json, or when the port is taken. Numbers never go to the output.
+ * OMC_VOICE_CALL=1, with the mock provider, without ownerNumber in calls.json, or when the port is taken. Numbers never go to the output.
  */
 import { Command } from 'commander';
 import { secretsEnvironment } from '../../notifications/secrets-helper.js';
@@ -48,7 +48,12 @@ async function serveVoice(options: VoiceServeOptions): Promise<number> {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;
   }
-  if (config.ownerNumber === undefined) {
+  if (config.provider === 'mock') {
+    console.error('omc voice serve: the mock provider does not open a port; set provider in calls.json to a real provider');
+    return 1;
+  }
+  const ownerNumber = config.ownerNumber;
+  if (ownerNumber === undefined) {
     console.error('omc voice serve needs ownerNumber in calls.json: there is no owner to call back');
     return 1;
   }
@@ -60,10 +65,11 @@ async function serveVoice(options: VoiceServeOptions): Promise<number> {
   } catch (error) {
     await runtime?.close().catch(() => undefined);
     const code = (error as NodeJS.ErrnoException).code;
+    const reason = error instanceof Error ? error.message : String(error);
     console.error(
       code === 'EADDRINUSE'
         ? `omc voice serve: port ${config.port} on 127.0.0.1 is already in use`
-        : `omc voice serve: cannot start: ${error instanceof Error ? error.message : String(error)}`,
+        : `omc voice serve: cannot start: ${reason.split(ownerNumber).join('[owner number]')}`,
     );
     return 1;
   }

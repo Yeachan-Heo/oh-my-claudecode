@@ -660,7 +660,15 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['EXA_API_KEY'] }],
+      needs: [
+        {
+          kind: 'any',
+          of: [
+            { kind: 'env', anyOf: ['EXA_API_KEY'] },
+            { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.exa.apiKey' },
+          ],
+        },
+      ],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -883,6 +891,32 @@ const file: GroupFile = {
           text: 'Claude sees only the changed lines of a repeated page snapshot.',
         },
       ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_BROWSER_PAGE_GUARD',
+      feature: 'browser',
+      title: 'Block actions on tabs it did not open',
+      summary: 'Refuse clicks, typing and other actions on pages this session did not open. Native Chrome profile only.',
+      switch: { kind: 'env', env: 'OMC_BROWSER_PAGE_GUARD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Clicks, typing and other actions on a page this session did not open are refused. Reading such a page still works.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_BROWSER_EFFECTS',
+      feature: 'browser',
+      title: 'Show what pages did after an action',
+      summary: 'Action replies list what the pages did: navigation, new pages, downloads and errors. Native Chrome only.',
+      switch: { kind: 'env', env: 'OMC_BROWSER_EFFECTS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [],
     },
     { kind: 'value', name: 'OMC_DISCORD_VOICE_CHANNELS', feature: 'discord-voice' },
     { kind: 'value', name: 'OMC_DISCORD_VOICE_FOLLOW', feature: 'discord-voice' },

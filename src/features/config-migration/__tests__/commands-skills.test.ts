@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -24,17 +25,18 @@ describe('config migration: commands, skills and symlinks', () => {
 
   beforeEach(() => {
     originalEnv = { ...process.env };
-    testRoot = mkdtempSync(join(tmpdir(), 'omc-migrate-files-'));
+    testRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-migrate-files-')));
     codexDir = join(testRoot, '.codex');
     projectDir = join(testRoot, 'project');
     claudeDir = join(testRoot, '.claude');
     mkdirSync(codexDir, { recursive: true });
     mkdirSync(projectDir, { recursive: true });
     process.env.HOME = testRoot;
+    process.env.USERPROFILE = testRoot;
     process.env.CODEX_HOME = codexDir;
     process.env.CLAUDE_CONFIG_DIR = claudeDir;
     process.env.CLAUDE_MCP_CONFIG_PATH = join(testRoot, '.claude.json');
-    process.env.OMC_HOME = join(testRoot, '.omc');
+    process.env.OMC_HOME = join(testRoot, 'omc-state');
     process.env.OMC_MCP_REGISTRY_PATH = join(testRoot, 'registry', 'mcp-registry.json');
   });
 
@@ -151,6 +153,58 @@ describe('config migration: commands, skills and symlinks', () => {
     applyMigrationPlan(plan, { overwrite: true });
 
     expect(lstatSync(join(claudeDir, 'commands', 'review.md')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(dotfile, 'utf-8')).toBe('Mine\n');
+  });
+
+  it('treats a target symbolic link that holds the same bytes as skip-identical and leaves the link alone', () => {
+    const prompt = '---\nname: review\ndescription: Review\n---\n\nBody\n';
+    writeText(join(codexDir, 'prompts', 'review.md'), prompt);
+    const dotfile = join(testRoot, 'dotfiles', 'review.md');
+    writeText(dotfile, prompt);
+    mkdirSync(join(claudeDir, 'commands'), { recursive: true });
+    symlinkSync(dotfile, join(claudeDir, 'commands', 'review.md'));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
+    expect(plan.items.filter(item => item.kind === 'command').map(item => [item.name, item.action])).toEqual([['review', 'skip-identical']]);
+
+    applyMigrationPlan(plan, { overwrite: true });
+    expect(lstatSync(join(claudeDir, 'commands', 'review.md')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(dotfile, 'utf-8')).toBe(prompt);
+  });
+
+  it('writes the missing files of a skill whose SKILL.md is a symbolic link with the same bytes', () => {
+    const skill = '---\nname: deploy\ndescription: Ship\n---\n\n# Deploy\n';
+    writeText(join(codexDir, 'skills', 'deploy', 'SKILL.md'), skill);
+    writeText(join(codexDir, 'skills', 'deploy', 'notes.txt'), 'extra file');
+    const dotfile = join(testRoot, 'dotfiles', 'deploy-SKILL.md');
+    writeText(dotfile, skill);
+    mkdirSync(join(claudeDir, 'skills', 'deploy'), { recursive: true });
+    symlinkSync(dotfile, join(claudeDir, 'skills', 'deploy', 'SKILL.md'));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
+    const deploy = plan.items.find(item => item.kind === 'skill' && item.name === 'deploy');
+    expect(deploy?.action).toBe('add');
+    expect(deploy?.writes?.map(write => write.path)).toEqual([join(claudeDir, 'skills', 'deploy', 'notes.txt')]);
+
+    applyMigrationPlan(plan, { overwrite: false });
+    expect(readFileSync(join(claudeDir, 'skills', 'deploy', 'notes.txt'), 'utf-8')).toBe('extra file');
+    expect(lstatSync(join(claudeDir, 'skills', 'deploy', 'SKILL.md')).isSymbolicLink()).toBe(true);
+    expect(readFileSync(dotfile, 'utf-8')).toBe(skill);
+  });
+
+  it('skips a whole skill when a symbolic link in it holds different bytes', () => {
+    writeText(join(codexDir, 'skills', 'deploy', 'SKILL.md'), '---\nname: deploy\ndescription: Ship\n---\n\n# Deploy\n');
+    writeText(join(codexDir, 'skills', 'deploy', 'notes.txt'), 'extra file');
+    const dotfile = join(testRoot, 'dotfiles', 'deploy-SKILL.md');
+    writeText(dotfile, 'Mine\n');
+    mkdirSync(join(claudeDir, 'skills', 'deploy'), { recursive: true });
+    symlinkSync(dotfile, join(claudeDir, 'skills', 'deploy', 'SKILL.md'));
+
+    const plan = buildMigrationPlan({ from: 'codex', scope: 'user', projectRoot: projectDir });
+    expect(plan.items.find(item => item.kind === 'skill' && item.name === 'deploy')?.action).toBe('skip-symlink');
+
+    applyMigrationPlan(plan, { overwrite: true });
+    expect(existsSync(join(claudeDir, 'skills', 'deploy', 'notes.txt'))).toBe(false);
     expect(readFileSync(dotfile, 'utf-8')).toBe('Mine\n');
   });
 

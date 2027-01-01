@@ -64,14 +64,15 @@ function newestOf(paths: string[]): string | null {
 }
 
 /**
- * The newest rollout of the worker's current conversation, read at its end. Null when the conversation is not a Codex one,
- * its home or rollout cannot be told, or the newest rollout is compressed (`.zst`), which is not read.
+ * The newest rollout of the worker's current conversation, read at its end. Null when the worker runs over ACP, the conversation
+ * is not a Codex one, its home or rollout cannot be told, or the newest rollout is compressed (`.zst`), which is not read.
  */
 export async function readCodexWorkerTail(
   config: Pick<TeamConfig, 'name'>,
   worker: WorkerInfo,
   cwd: string,
 ): Promise<{ path: string; tail: CodexRolloutTail } | null> {
+  if (worker.launch_descriptor?.transport === 'acp') return null;
   const conversation = await resolveWorkerConversation(config, worker, cwd);
   if (conversation === null || conversation.provider !== 'codex') return null;
   const home = codexHomeOfWorker(worker);

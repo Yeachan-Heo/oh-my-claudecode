@@ -64,6 +64,14 @@ function runHook(input: string, env: Record<string, string> = teamEnv(), nodeArg
   return spawnSync(process.execPath, [...nodeArgs, SCRIPT, 'codex'], { input, env, encoding: 'utf8', timeout: 15_000 });
 }
 
+function runCursorHook(event: string, input: string, env: Record<string, string>, nodeArgs: string[] = []) {
+  return spawnSync(process.execPath, [...nodeArgs, SCRIPT, 'cursor', event], { input, env, encoding: 'utf8', timeout: 15_000 });
+}
+
+function cursorInput(extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({ conversation_id: 'conv-1', ...extra });
+}
+
 function eventInput(hookEventName: string, extra: Record<string, unknown> = {}): string {
   return JSON.stringify({ hook_event_name: hookEventName, session_id: 'session-1', turn_id: 'turn-1', ...extra });
 }
@@ -257,6 +265,172 @@ describe('provider state hook', () => {
       expect(existsSync(stateFile())).toBe(false);
       const leftovers = (await readdir(join(teamStateRoot(cwd, TEAM), 'workers', WORKER))).filter((name) => name.endsWith('.tmp'));
       expect(leftovers).toEqual([]);
+    });
+  });
+});
+
+describe('provider state hook for cursor', () => {
+  const cursorEnv = (overrides: Record<string, string | undefined> = {}) => teamEnv({ OMC_WORKER_AGENT_TYPE: 'cursor', ...overrides });
+  const readStateFile = () => JSON.parse(readFileSync(stateFile(), 'utf8'));
+
+  it.each(['beforeSubmitPrompt', 'preToolUse', 'postToolUse', 'postToolUseFailure'])('writes working for %s', (event) => {
+    const run = runCursorHook(event, cursorInput(), cursorEnv());
+
+    expect(run.status).toBe(0);
+    expect(readStateFile()).toMatchObject({
+      schema_version: 1,
+      provider: 'cursor',
+      source: 'hook',
+      launch_attempt_id: ATTEMPT,
+      state: 'working',
+      session_id: 'conv-1',
+    });
+    expect(readStateFile().reason).toBeUndefined();
+  });
+
+  const stopCases: { name: string; extra: Record<string, unknown>; state: string; reason?: string }[] = [
+    { name: 'without status', extra: {}, state: 'idle' },
+    { name: 'completed', extra: { status: 'completed' }, state: 'idle' },
+    { name: 'aborted', extra: { status: 'aborted' }, state: 'idle', reason: 'interrupted' },
+    { name: 'error', extra: { status: 'error' }, state: 'failed', reason: 'provider_error' },
+  ];
+
+  it.each(stopCases)('maps stop $name to $state', ({ extra, state, reason }) => {
+    const run = runCursorHook('stop', cursorInput(extra), cursorEnv());
+
+    expect(run.status).toBe(0);
+    expect(readStateFile().state).toBe(state);
+    expect(readStateFile().reason).toBe(reason);
+  });
+
+  it('writes a failed record that readProviderState accepts after stop with status error', async () => {
+    expect(runCursorHook('stop', cursorInput({ status: 'error' }), cursorEnv()).status).toBe(0);
+
+    await expect(readProviderState(TEAM, WORKER, cwd, ATTEMPT)).resolves.toMatchObject({ state: 'failed', reason: 'provider_error' });
+  });
+
+  it('writes nothing for an event the table does not know', () => {
+    expect(runCursorHook('sessionStart', cursorInput(), cursorEnv()).status).toBe(0);
+
+    expect(existsSync(stateFile())).toBe(false);
+  });
+
+  it('keeps a working record against an event of another conversation', () => {
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput(), cursorEnv()).status).toBe(0);
+    const before = readFileSync(stateFile());
+
+    expect(runCursorHook('stop', cursorInput({ conversation_id: 'conv-2', status: 'completed' }), cursorEnv()).status).toBe(0);
+
+    expect(readFileSync(stateFile()).equals(before)).toBe(true);
+  });
+
+  it.each([
+    { name: 'a byte order mark', prefix: '\uFEFF' },
+    { name: 'a byte order mark garbled into latin-1 text', prefix: '\u00ef\u00bb\u00bf' },
+  ])('writes working when the input starts with $name', ({ prefix }) => {
+    const run = runCursorHook('beforeSubmitPrompt', prefix + cursorInput(), cursorEnv());
+
+    expect(run.status).toBe(0);
+    expect(readStateFile()).toMatchObject({ state: 'working', session_id: 'conv-1' });
+  });
+
+  it.each(['completed', 'error'])('lets a prompt of another conversation take over after a stop with status %s', (status) => {
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput(), cursorEnv()).status).toBe(0);
+    expect(runCursorHook('stop', cursorInput({ status }), cursorEnv()).status).toBe(0);
+
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput({ conversation_id: 'conv-2' }), cursorEnv()).status).toBe(0);
+
+    expect(readStateFile()).toMatchObject({ state: 'working', session_id: 'conv-2' });
+  });
+
+  it('keeps the working record byte for byte against a prompt of another conversation', () => {
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput(), cursorEnv()).status).toBe(0);
+    const before = readFileSync(stateFile());
+
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput({ conversation_id: 'conv-2' }), cursorEnv()).status).toBe(0);
+
+    expect(readFileSync(stateFile()).equals(before)).toBe(true);
+  });
+
+  it('accepts an event of a conversation over a record that has no session_id', async () => {
+    const record = {
+      schema_version: 1,
+      provider: 'cursor',
+      source: 'hook',
+      launch_attempt_id: ATTEMPT,
+      state: 'working',
+      updated_at: new Date().toISOString(),
+    };
+    await writeFile(stateFile(), `${JSON.stringify(record)}\n`);
+
+    expect(runCursorHook('stop', cursorInput({ status: 'completed' }), cursorEnv()).status).toBe(0);
+
+    expect(readStateFile()).toMatchObject({ state: 'idle', session_id: 'conv-1' });
+  });
+
+  it('accepts an event without conversation_id, since nested-session protection cannot apply to it', () => {
+    expect(runCursorHook('beforeSubmitPrompt', cursorInput(), cursorEnv()).status).toBe(0);
+
+    expect(runCursorHook('stop', JSON.stringify({ status: 'completed' }), cursorEnv()).status).toBe(0);
+
+    expect(readStateFile()).toMatchObject({ state: 'idle' });
+    expect(readStateFile().session_id).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === 'win32')('leaves the answer to the shell of the command outside win32', () => {
+    const run = runCursorHook('beforeSubmitPrompt', cursorInput(), cursorEnv());
+
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('');
+  });
+
+  describe('on win32', () => {
+    // Runs the hook as a win32 process with a rename that never fails, so the record is written as on Windows.
+    async function runOnWin32(event: string, input: string, env: Record<string, string> = cursorEnv()) {
+      const preload = join(cwd, 'win32-cursor.mjs');
+      await writeFile(preload, RENAME_PRELOAD);
+      const extra = { RENAME_FAILURES: '0', RENAME_CODE: 'EPERM', RENAME_LOG: join(cwd, 'rename.log') };
+      return runCursorHook(event, input, { ...env, ...extra }, ['--import', pathToFileURL(preload).href]);
+    }
+
+    it('answers beforeSubmitPrompt with continue and writes the working record', async () => {
+      const run = await runOnWin32('beforeSubmitPrompt', cursorInput());
+
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe('{"continue":true}');
+      expect(readStateFile().state).toBe('working');
+    });
+
+    it('answers every other event with an empty object', async () => {
+      const run = await runOnWin32('stop', cursorInput({ status: 'completed' }));
+
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe('{}');
+      expect(readStateFile().state).toBe('idle');
+    });
+
+    it('answers without team variables and writes no file', async () => {
+      const env = cursorEnv({
+        OMC_TEAM_WORKER: undefined,
+        OMC_TEAM_STATE_ROOT: undefined,
+        OMC_WORKER_LAUNCH_ATTEMPT_ID: undefined,
+        OMC_WORKER_AGENT_TYPE: undefined,
+      });
+
+      const run = await runOnWin32('beforeSubmitPrompt', cursorInput(), env);
+
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe('{"continue":true}');
+      expect(run.stderr).toBe('');
+      expect(existsSync(stateFile())).toBe(false);
+    });
+
+    it('answers after the input is not JSON', async () => {
+      const run = await runOnWin32('beforeSubmitPrompt', 'nie json');
+
+      expect(run.status).toBe(0);
+      expect(run.stdout).toBe('{"continue":true}');
+      expect(existsSync(stateFile())).toBe(false);
     });
   });
 });

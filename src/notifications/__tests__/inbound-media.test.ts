@@ -1,8 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AttachmentRefusedError,
+  AttachmentTooLargeError,
   INBOUND_MAX_FILES,
   attachmentPlaceholder,
   discordInboundFiles,
@@ -22,11 +24,12 @@ let dir: string;
 let inbox: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "omc-inbound-media-"));
+  dir = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-inbound-media-")));
   inbox = join(dir, "inbox");
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -359,5 +362,188 @@ describe("slackInboundFiles", () => {
     const init = fetchMock.mock.calls[0][1] as { headers: Record<string, string> };
     expect(init.headers.Authorization).toBe("Bearer xoxb-test");
     expect(readFileSync(join(inbox, "n0.jpg"))).toEqual(JPEG);
+  });
+});
+
+describe("download retries and time limit", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  it("tries a file three times on HTTP 503 and keeps the file of the third try", async () => {
+    let calls = 0;
+    const existedBeforeTry: boolean[] = [];
+    const file: InboundFile = {
+      name: "a.jpg",
+      download: async (dest) => {
+        calls += 1;
+        existedBeforeTry.push(existsSync(dest));
+        if (calls < 3) {
+          writeFileSync(dest, "partial");
+          throw new Error("HTTP 503");
+        }
+        writeFileSync(dest, JPEG);
+      },
+    };
+
+    const promise = renderInboundParts([file], options());
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.advanceTimersByTimeAsync(1500);
+
+    expect(await promise).toEqual([`[attachment: ${join(inbox, "a.jpg")}]`]);
+    expect(existedBeforeTry).toEqual([false, false, false]);
+    expect(readFileSync(join(inbox, "a.jpg"))).toEqual(JPEG);
+  });
+
+  it("waits 500 ms, then 1500 ms, between the tries", async () => {
+    let calls = 0;
+    const file: InboundFile = {
+      name: "a.jpg",
+      download: async () => {
+        calls += 1;
+        throw new Error("HTTP 503");
+      },
+    };
+
+    const promise = renderInboundParts([file], options());
+    await vi.advanceTimersByTimeAsync(499);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls).toBe(3);
+
+    expect(await promise).toEqual(["[attachment: unavailable]"]);
+  });
+
+  it.each(["HTTP 408", "HTTP 429"])("retries %s", async (reason) => {
+    let calls = 0;
+    const file: InboundFile = {
+      name: "a.jpg",
+      download: async (dest) => {
+        calls += 1;
+        if (calls === 1) throw new Error(reason);
+        writeFileSync(dest, JPEG);
+      },
+    };
+
+    const promise = renderInboundParts([file], options());
+    await vi.advanceTimersByTimeAsync(500);
+
+    expect(await promise).toEqual([`[attachment: ${join(inbox, "a.jpg")}]`]);
+    expect(calls).toBe(2);
+  });
+
+  it("does not retry HTTP 404", async () => {
+    const download = vi.fn(async () => {
+      throw new Error("HTTP 404");
+    });
+
+    expect(await renderInboundParts([{ name: "a.jpg", download }], options())).toEqual(["[attachment: unavailable]"]);
+    expect(download).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry a refused download or a file over the limit", async () => {
+    const refused = vi.fn(async () => {
+      throw new AttachmentRefusedError("download host is not allowed");
+    });
+    const tooLarge = vi.fn(async () => {
+      throw new AttachmentTooLargeError();
+    });
+
+    const parts = await renderInboundParts(
+      [
+        { name: "a.jpg", download: refused },
+        { name: "b.zip", download: tooLarge },
+      ],
+      options(),
+    );
+
+    expect(parts).toEqual(["[attachment: unavailable]", "[attachment: skipped: too large (limit 20971520)]"]);
+    expect(refused).toHaveBeenCalledTimes(1);
+    expect(tooLarge).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives a download that ignores its signal up at 120 s, and every later file at once", async () => {
+    const endless = vi.fn(() => new Promise<void>(() => {}));
+    const later = vi.fn(() => new Promise<void>(() => {}));
+    let settled = false;
+    const promise = renderInboundParts(
+      [
+        { name: "a.jpg", download: endless },
+        { name: "b.jpg", download: later },
+      ],
+      options(),
+    ).then((parts) => {
+      settled = true;
+      return parts;
+    });
+
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(await promise).toEqual(["[attachment: unavailable]", "[attachment: unavailable]"]);
+    expect(endless).toHaveBeenCalledTimes(1);
+    expect(later).not.toHaveBeenCalled();
+  });
+
+  it("stops a Discord download at the time limit through the signal it is given", async () => {
+    const fetchMock = vi.fn(
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const files = discordInboundFiles([{ id: "1", filename: "a.jpg", url: "https://cdn.discordapp.com/a.jpg" }]);
+
+    const promise = renderInboundParts(files, options());
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(await promise).toEqual(["[attachment: unavailable]"]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("skipAudio", () => {
+  it("leaves audio out without a download or a transcript", async () => {
+    const download = vi.fn(async () => {});
+    const transcribe = vi.fn(async () => "hello");
+
+    const parts = await renderInboundParts([{ name: "note.ogg", mime: "audio/ogg", download }], {
+      ...options(),
+      skipAudio: true,
+      transcribe,
+    });
+
+    expect(parts).toEqual(["[attachment: omitted]"]);
+    expect(download).not.toHaveBeenCalled();
+    expect(transcribe).not.toHaveBeenCalled();
+  });
+});
+
+describe("document files", () => {
+  it("keeps a UTF-8 text file with Polish and Japanese text, and refuses one with a NUL byte", async () => {
+    const text = Buffer.from("zażółć 日本語\n", "utf8");
+    const parts = await renderInboundParts(
+      [fileOf("notes.txt", text), fileOf("bad.txt", Buffer.from([0x61, 0x00, 0x62]))],
+      options(),
+    );
+
+    expect(parts).toEqual([`[attachment: ${join(inbox, "notes.txt")}]`, "[attachment: type not recognized]"]);
+    expect(readFileSync(join(inbox, "notes.txt"))).toEqual(text);
+    expect(existsSync(join(inbox, "bad.txt"))).toBe(false);
+  });
+
+  it("keeps an Office file that starts with the zip header and refuses a zip file", async () => {
+    const zip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]);
+
+    const parts = await renderInboundParts([fileOf("report.DOCX", zip), fileOf("archive.zip", zip)], options());
+
+    expect(parts).toEqual([`[attachment: ${join(inbox, "report.DOCX")}]`, "[attachment: type not recognized]"]);
+    expect(existsSync(join(inbox, "archive.zip"))).toBe(false);
   });
 });

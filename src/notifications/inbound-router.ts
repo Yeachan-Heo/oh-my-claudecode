@@ -24,6 +24,11 @@ export interface InboundMessage {
   sender: string;
   messageId: string;
   text: string;
+  /**
+   * Saved file parts of the message, such as "[attachment: <path>]". They follow the text of the injection they belong to
+   * and are never cut to the length limit. Set by the reply listener, never by a platform.
+   */
+  attachments?: string[];
   /** The message replies to a message of this bot account; in a conversation this counts as a mention */
   replyToBot?: boolean;
   /** Feishu/Lark: the app that received the message; a route with an appId only takes messages of that app */
@@ -329,7 +334,8 @@ export class InboundBatcher {
     if (message.text.startsWith("/")) {
       // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
       // that was selected when they were sent.
-      const waiting = this.options.slashKeepsOrder?.() ? this.pending.get(key) : undefined;
+      // An urgent command does not wait for the texts before it (see isUrgentCommand).
+      const waiting = this.options.slashKeepsOrder?.() && !isUrgentCommand(message.text) ? this.pending.get(key) : undefined;
       if (waiting) {
         this.pending.delete(key);
         this.immediate.push(waiting);
@@ -363,8 +369,12 @@ export class InboundBatcher {
       out.push(...held.batches);
     }
     for (const batch of this.immediate.splice(0)) {
-      if (blocked.has(batchKey(batch.match, batch.messages[0].senderId))) this.immediate.push(batch);
-      else out.push(toBatch(batch.match, batch.messages, 0));
+      // Held texts of the sender go first, except that an urgent command is not held behind them.
+      if (!isUrgentCommand(batch.messages[0].text) && blocked.has(batchKey(batch.match, batch.messages[0].senderId))) {
+        this.immediate.push(batch);
+      } else {
+        out.push(toBatch(batch.match, batch.messages, 0));
+      }
     }
     for (const [key, batch] of this.pending) {
       if (blocked.has(key) || batch.dueAt > now) continue;
@@ -386,6 +396,14 @@ export class InboundBatcher {
     }
     return true;
   }
+}
+
+/** Commands that act at once and do not wait for the sender's texts: /stop interrupts the session, /approve and /deny decide its approval. */
+const URGENT_COMMAND = /^\/(stop|approve|deny)(@\w+)?(\s|$)/i;
+
+/** Whether a text is one of the commands that act at once (see URGENT_COMMAND). */
+export function isUrgentCommand(text: string): boolean {
+  return URGENT_COMMAND.test(text.trim());
 }
 
 function dedupKey(message: InboundMessage): string {

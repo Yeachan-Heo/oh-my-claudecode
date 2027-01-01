@@ -70,6 +70,7 @@ import {
 } from './mailbox-notification-guard.js';
 import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequestNotified } from './dispatch-queue.js';
 import { generateLeaderMailboxTriggerMessage, generateMailboxTriggerMessage } from './worker-bootstrap.js';
+import { leaderAnswerCommand, leaderMarkDeliveredCommand, listOpenLeaderQuestions, messageKind } from './mailbox-unread.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
 import { retryTeamTask } from './task-retry.js';
 import { notifyTaskBlocked } from './task-failure-notice.js';
@@ -80,6 +81,7 @@ import { inspectTeamWorktreeCleanupSafety, workerWorktreeChanged } from './git-w
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { resolveHostBashSessionId } from '../lib/session-id.js';
 import { isFormerLeaderSession, leaderMovedMessage } from './team-takeover.js';
+import { executeRemoteTeamApi } from './remote-api-client.js';
 import { isValidTeamInstanceId, TEAM_MESSAGE_KINDS } from './types.js';
 import type {
   RecoverDeadWorkerV2Result,
@@ -618,6 +620,23 @@ async function mailboxTriggerForWorker(
   return withLaunchMarker(trigger, worker, conversation);
 }
 
+/** The trigger text for a mailbox notification; the same text is used when a message is sent and when it is redriven. */
+export async function mailboxTriggerFor(
+  teamName: string,
+  config: TeamConfig,
+  toWorker: string,
+  target: WorkerDispatchTarget,
+  cwd: string,
+): Promise<string> {
+  if (toWorker === 'leader-fixed') return generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot);
+  return mailboxTriggerForWorker(
+    teamName,
+    config.workers.find((worker) => worker.name === toWorker),
+    generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
+    cwd,
+  );
+}
+
 function hasExactText(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value === value.trim();
 }
@@ -660,7 +679,7 @@ async function readMailboxGuardWithCanonicalLeaderTarget(
   });
 }
 
-async function notifyMailboxTarget(params: {
+export async function notifyMailboxTarget(params: {
   teamName: string;
   toWorker: string;
   triggerMessage: string;
@@ -680,11 +699,17 @@ async function notifyMailboxTarget(params: {
   });
 }
 
-function findWorkerDispatchTarget(
+export interface WorkerDispatchTarget {
+  paneId?: string;
+  workerIndex?: number;
+  instructionStateRoot?: string;
+}
+
+export function findWorkerDispatchTarget(
   teamName: string,
   toWorker: string,
   cwd: string,
-): Promise<{ paneId?: string; workerIndex?: number; instructionStateRoot?: string }>
+): Promise<WorkerDispatchTarget>
 {
   return teamReadConfig(teamName, cwd).then((config) => {
     if (toWorker === 'leader-fixed') {
@@ -831,6 +856,25 @@ function writesAsLeader(operation: TeamApiOperation, args: Record<string, unknow
   return (operation === 'send-message' || operation === 'broadcast') && String(args.from_worker || '').trim() === 'leader-fixed';
 }
 
+/**
+ * The next steps for the leader's mailbox listing: how to mark a report it has handled, and how to answer an open question.
+ * Nothing when only an ACK is unread. An open question is not a report, so it gets only the answer sentence.
+ */
+function leaderMailboxNext(
+  teamName: string,
+  messages: readonly TeamMailboxMessage[],
+  openIds: ReadonlySet<string>,
+): string | undefined {
+  const sentences: string[] = [];
+  if (messages.some((message) => !message.delivered_at && messageKind(message) !== 'ack' && !openIds.has(message.message_id))) {
+    sentences.push(`Mark each report you have handled: ${leaderMarkDeliveredCommand(teamName, '<message_id>')}`);
+  }
+  if (messages.some((message) => openIds.has(message.message_id))) {
+    sentences.push(`Answer each open question: ${leaderAnswerCommand(teamName, '<worker>')}. Reading or marking it does not close it.`);
+  }
+  return sentences.length > 0 ? sentences.join('\n') : undefined;
+}
+
 export async function executeTeamApiOperation(
   operation: TeamApiOperation,
   args: Record<string, unknown>,
@@ -838,6 +882,8 @@ export async function executeTeamApiOperation(
 ): Promise<TeamApiEnvelope> {
   try {
     validateCommonFields(args);
+    const remoteHome = process.env.OMC_TEAM_REMOTE_HOME?.trim();
+    if (remoteHome) return await executeRemoteTeamApi(remoteHome, operation, args);
     const teamNameForCwd = String(args.team_name || '').trim();
     const cwd = teamNameForCwd ? resolveTeamWorkingDirectory(teamNameForCwd, fallbackCwd) : fallbackCwd;
     if (teamNameForCwd && writesAsLeader(operation, args)
@@ -1007,14 +1053,7 @@ export async function executeTeamApiOperation(
 
         let message: Awaited<ReturnType<typeof sendDirectMessage>> | null = null;
         const target = await findWorkerDispatchTarget(teamName, toWorker, cwd);
-        const triggerMessage = toWorker === 'leader-fixed'
-          ? generateLeaderMailboxTriggerMessage(teamName, target.instructionStateRoot)
-          : await mailboxTriggerForWorker(
-            teamName,
-            config.workers.find((worker) => worker.name === toWorker),
-            generateMailboxTriggerMessage(teamName, toWorker, 1, target.instructionStateRoot),
-            cwd,
-          );
+        const triggerMessage = await mailboxTriggerFor(teamName, config, toWorker, target, cwd);
         const notificationOutcome = await queueDirectMailboxMessage({
           teamName,
           fromWorker,
@@ -1132,8 +1171,15 @@ export async function executeTeamApiOperation(
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name and worker are required' } };
         }
         const all = await listMailboxMessages(teamName, worker, cwd);
-        const messages = includeDelivered ? all : all.filter((m) => !m.delivered_at);
-        return { ok: true, operation, data: { worker, count: messages.length, messages } };
+        if (worker !== 'leader-fixed') {
+          const messages = includeDelivered ? all : all.filter((m) => !m.delivered_at);
+          return { ok: true, operation, data: { worker, count: messages.length, messages } };
+        }
+        // A delivered question stays listed while it is open: the leader has read it but has not answered.
+        const openIds = new Set((await listOpenLeaderQuestions(teamName, cwd)).map((question) => question.messageId));
+        const listed = includeDelivered ? all : all.filter((m) => !m.delivered_at || openIds.has(m.message_id));
+        const next = leaderMailboxNext(teamName, all, openIds);
+        return { ok: true, operation, data: { worker, count: listed.length, messages: listed, ...(next === undefined ? {} : { next }) } };
       }
       case 'mailbox-mark-delivered': {
         const teamName = String(args.team_name || '').trim();

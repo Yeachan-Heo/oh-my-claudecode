@@ -68,6 +68,11 @@ export const bundles: readonly BundleEntry[] = [
         startsOff: 'An old result can hide a failure caused by something git does not track.',
       },
       {
+        feature: 'ralph-verify-related',
+        without: 'Between stories Ralph runs the whole test command every time.',
+        startsOff: 'Between stories only the tests near your change run, so a break elsewhere shows up at the end.',
+      },
+      {
         feature: 'afk-user-settings',
         without: 'Your own hooks and permissions do not apply in unattended sessions.',
         startsOff: 'Whatever your settings allow then happens with nobody watching.',
@@ -223,6 +228,12 @@ export const bundles: readonly BundleEntry[] = [
         feature: 'escalation',
         without: 'Unconfirmed omc escalate problems are not listed at start or sent to chat again.',
         startsOff: 'It sends messages to your chat apps.',
+      },
+      {
+        feature: 'abandoned-cleanup',
+        mode: 'stop',
+        without: 'Teams and programs left by a session that ended stay open until you find them yourself.',
+        startsOff: 'It can stop idle teams and programs by itself once the grace time passes.',
       },
     ],
     uses: [],

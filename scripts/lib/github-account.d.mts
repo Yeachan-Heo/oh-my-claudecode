@@ -28,6 +28,14 @@ export declare function accountToken(
 
 export declare function tokenVariable(host: string): string;
 
+export declare function accountPassthrough(cwd: string, env: NodeJS.ProcessEnv): Record<string, string>;
+
+export declare function accountSpawnEnv(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<Record<string, string>>;
+
 export declare function powershellMayRun(env: NodeJS.ProcessEnv, platform: string): boolean;
 
 export declare function ensureGithubAccountEnv(

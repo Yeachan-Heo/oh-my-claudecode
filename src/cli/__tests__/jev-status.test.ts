@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -134,6 +134,16 @@ describe('the profile in the status', () => {
     const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY }), NOW);
     expect(status.profile).toBeNull();
     expect(renderJevStatus(status)).toMatch(/^Profile: none$/m);
+  });
+
+  it('names the chosen endpoint profile as the one without a key, not TYPESAFE_API_KEY, when the profile has no key set', () => {
+    const file = join(dir, 'endpoints.jsonc');
+    writeFileSync(file, JSON.stringify({ profiles: { fast: { kind: 'jev', baseUrl: ENDPOINT, model: 'm-fast' } } }));
+
+    const status = collectJevStatus(envFor({ OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT_PROFILE: 'fast', OMC_ENDPOINT_PROFILES_FILE: file }), NOW);
+
+    expect(status).toMatchObject({ state: 'off', apiKey: 'missing' });
+    expect(status.reason).toBe('the endpoint profile has no key set in its key slots');
   });
 });
 
@@ -1440,6 +1450,84 @@ describe('a key equal to a JSON property name of the status', () => {
     expect(shownJson({ model: { lastServed: null } }, 'lastServed')).toBe('null');
     expect(shownJson({ items: [{ endpoint: 'x' }] }, 'endpoint')).toBe('null');
     expect(shownJson({ items: [{ endpoint: 'x' }] }, 'unrelated-key-0987')).toBe(JSON.stringify({ items: [{ endpoint: 'x' }] }, null, 2));
+  });
+});
+
+describe('the external LLM switch read from the project outside a session', () => {
+  let home: string;
+  let root: string;
+  let sub: string;
+
+  /** A git project with a subdirectory; the process runs in the subdirectory and the environment has no CLAUDE_PROJECT_DIR. */
+  beforeEach(() => {
+    clearSecurityConfigCache();
+    const real = realpathSync.native(dir);
+    home = join(real, 'home');
+    mkdirSync(home);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    vi.stubEnv('XDG_CONFIG_HOME', join(home, '.config'));
+    vi.stubEnv('APPDATA', join(home, 'AppData'));
+    root = join(real, 'repo');
+    sub = join(root, 'src');
+    mkdirSync(sub, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    vi.spyOn(process, 'cwd').mockReturnValue(sub);
+  });
+
+  afterEach(() => {
+    clearSecurityConfigCache();
+  });
+
+  function writeProjectConfig(content: string): void {
+    mkdirSync(join(root, '.claude'), { recursive: true });
+    writeFileSync(join(root, '.claude', 'omc.jsonc'), content);
+  }
+
+  it('reads the project file of the project root from a subdirectory, and turns Jev off as a session does', () => {
+    writeProjectConfig(JSON.stringify({ security: { disableExternalLLM: true } }));
+
+    const status = collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: ENDPOINT }), NOW);
+
+    expect(status).toMatchObject({ state: 'off', apiKey: 'set' });
+    expect(status.reason).toContain('external LLM use is disabled');
+    expect(JSON.stringify(status)).not.toContain(KEY);
+  });
+
+  it('reads OMC_SECURITY from the env block of the settings file outside a session', () => {
+    const settingsPath = join(home, 'settings.json');
+    writeFileSync(settingsPath, JSON.stringify({ env: { OMC_SECURITY: 'strict' } }));
+
+    const env = jevEnvironment(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: ENDPOINT }), settingsPath).env;
+    const status = collectJevStatus(env, NOW);
+
+    expect(status).toMatchObject({ state: 'off', apiKey: 'set' });
+    expect(status.reason).toContain('external LLM use is disabled');
+  });
+
+  it('names the project config file that cannot be parsed, since its security settings are not applied', () => {
+    writeProjectConfig('{"security": { "disableExternalLLM": true ');
+    const warnings: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    });
+
+    collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: ENDPOINT }), NOW);
+
+    expect(warnings).toContain(`${join(root, '.claude', 'omc.jsonc')} cannot be read as JSON, so the security settings in it are not applied`);
+  });
+
+  it('stays silent about a project config file that parses, and about a project without one', () => {
+    const warnings: string[] = [];
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    });
+
+    collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: ENDPOINT }), NOW);
+    writeProjectConfig(JSON.stringify({ security: { restrictToolPaths: true } }));
+    collectJevStatus(envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: ENDPOINT }), NOW);
+
+    expect(warnings).toEqual([]);
   });
 });
 

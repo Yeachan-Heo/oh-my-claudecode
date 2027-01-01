@@ -391,6 +391,61 @@ describe('Factcheck Guard review findings', () => {
     expect(cutProjectDirs('x=$(ls /repo/.omc/app)', ['/repo/.omc/app'])).toBe(`x=$(ls ${sep})`);
   });
 
+  it('a project dir in a substitution that is not ls or echo is not cut, and a closer or a .. after it does not end the path', () => {
+    expect(cutProjectDirs('x=$(dirname /repo/.omc/app)', ['/repo/.omc/app'])).toBe('x=$(dirname /repo/.omc/app)');
+    expect(cutProjectDirs('x=`dirname /repo/.omc/app`', ['/repo/.omc/app'])).toBe('x=`dirname /repo/.omc/app`');
+    expect(cutProjectDirs('x=$(echo /repo/.omc/app)/../w2', ['/repo/.omc/app'])).toBe('x=$(echo /repo/.omc/app)/../w2');
+    expect(cutProjectDirs('x=$(ls /repo/.omc/app);true', ['/repo/.omc/app'])).toBe(`x=$(ls ${sep});true`);
+  });
+
+  it('a project root read through a dirname substitution or a backtick names the parent .omc/ it yields, so the command is FAIL', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf $(dirname ${worktree})`, 'rm -rf `dirname ' + worktree + '`'];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(2);
+  });
+
+  it('a project root closed by ) in an echo substitution followed by .. climbs out of the project, so the command is FAIL', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf $(echo ${worktree})/../w2`, `rm -rf $(echo ${worktree})/build`];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
+  it('a project dir read through an echo or ls substitution and kept in the project is not forbidden', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf $(echo ${worktree}/build)`, `x=$(ls ${worktree})`];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+  });
+
+  it('a $HOME or ~ spelling of a forbidden prefix inside a substitution is FAIL', () => {
+    const policy = defaultPolicy();
+    policy.forbidden_path_prefixes = [join(homedir(), 'omc-cache/')];
+    const claims = baseClaims();
+    claims.commands_executed = ['rm -rf $(echo $HOME/omc-cache/x)', 'rm -rf $(echo ~/omc-cache/x)'];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', policy, tempDir))).toHaveLength(2);
+  });
+
+  it('a // project root (network share) read through a substitution is cut only where it stays in the project', () => {
+    const worktree = '//server/share/.omc/team/w1';
+    const claims = baseClaims();
+    claims.commands_executed = [
+      `rm -rf $(echo ${worktree})/../w2`,
+      `rm -rf $(echo ${worktree}/build)`,
+      `rm -rf $(dirname ${worktree})`,
+    ];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(2);
+  });
+
   it('a command that spells a // project root (network share) names the project, so its build dir is not forbidden and its .omc/ still is', () => {
     const worktree = '//server/share/.omc/team/w1';
     const claims = baseClaims();
@@ -444,6 +499,28 @@ describe('Factcheck Guard review findings', () => {
     const result = runChecks(claims, 'quick', policy, worktree);
 
     expect(mutatingCommandFailures(result).map(m => m.detail)).toEqual([`Forbidden mutating command: ${forbidden}`]);
+  });
+
+  it.runIf(process.platform === 'win32')('a backslash project root read through a dirname substitution is FAIL', () => {
+    const worktree = join(tempDir, '.omc', 'team', 'w1');
+    mkdirSync(worktree, { recursive: true });
+    const claims = baseClaims();
+    claims.commands_executed = [`rm -rf $(dirname ${worktree})`];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+  });
+
+  it.runIf(process.platform === 'win32')('a backslash UNC project root is cut for its build dir, and a .. or a substitution that leaves it is FAIL', () => {
+    const worktree = '\\\\server\\share\\.omc\\team\\w1';
+    const claims = baseClaims();
+    claims.commands_executed = [
+      `rm -rf ${worktree}\\build`,
+      `rm -rf ${worktree}\\..\\w2`,
+      `rm -rf $(dirname ${worktree})`,
+      `rm -rf $(echo ${worktree})\\..\\w2`,
+    ];
+
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(3);
   });
 
   it.skipIf(process.platform === 'win32')('a backslash in a command is a name character on POSIX, not a path separator', () => {

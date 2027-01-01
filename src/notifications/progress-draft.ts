@@ -12,6 +12,10 @@ export interface ProgressRow {
   arg?: string;
   text?: string;
   error?: string;
+  /** The sentence that says why the turn failed; an error row only. */
+  failure?: string;
+  /** True when the error row is decided elsewhere (a pool worker), so the turn gets no failure sentence. */
+  deferred?: boolean;
   /** The hook cut a field to fit its row; a cut end text is replaced by the transcript's text. */
   cut?: boolean;
 }

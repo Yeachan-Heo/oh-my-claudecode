@@ -183,6 +183,23 @@ describe('ordinary irreversible commands', () => {
     ['delete', 'uv run rm -rf build'],
     ['delete', 'pipenv run rm -rf build'],
     ['delete', 'poetry run rm -rf build'],
+    ['delete', 'uv run --with requests rm -rf build'],
+    ['delete', 'uv --directory app run --python 3.12 rm -rf build'],
+    ['delete', 'uv run --refresh-package x -- rm -rf build'],
+    ['publish', 'npm --tag test publish'],
+    ['publish', 'npm --access public publish'],
+    ['publish', 'npm --tag next --registry https://registry.example.invalid publish'],
+    ['production', 'docker compose -f docker-compose.yml down'],
+    ['production', 'docker-compose -f docker-compose.yml stop web'],
+    ['production', 'docker compose -p app --project-directory /work/app down'],
+    ['production', 'docker compose \\\n  down'],
+    ['message', 'gh pr -R o/r comment 12 --body hi'],
+    ['delete', 'docker exec web rm -rf /data'],
+    ['delete', 'kubectl exec pod-1 -- rm -rf /data'],
+    ['delete', "su -c 'rm -rf /data' root"],
+    ['delete', "bash <<< 'rm -rf /data'"],
+    ['delete', "psql < <(echo 'DROP TABLE users')"],
+    ['delete', 'echo "rm -rf /data" | bash'],
   ])('refuses %s: %s', (kind, command) => {
     expect(classifyIrreversible(bash(command))).toBe(kind);
   });
@@ -221,6 +238,12 @@ describe('ordinary irreversible commands', () => {
     'cargo nextest run publish',
     'pnpm vitest run publish',
     'gh pr view 12',
+    'npm --tag test run build',
+    'npm --tag next test',
+    'uv run --with pytest pytest -q',
+    'uv --directory app run --python 3.12 python3 -c "print(1)"',
+    'docker compose -f docker-compose.yml up -d',
+    'docker run --rm -e MODE=1 alpine echo hi',
   ])('lets through: %s', (command) => {
     expect(classifyIrreversible(bash(command))).toBeNull();
   });
@@ -314,6 +337,36 @@ describe('sandbox code and monitors', () => {
 
   it('refuses a Monitor command that stops a service', () => {
     expect(classifyIrreversible({ toolName: 'Monitor', toolInput: { command: 'systemctl stop nginx' } })).toBe('production');
+  });
+
+  it('refuses a Monitor command that deletes', () => {
+    expect(classifyIrreversible({ toolName: 'Monitor', toolInput: { command: 'rm -rf build' } })).toBe('delete');
+  });
+
+  it('refuses a sandbox_batch command that deletes', () => {
+    const toolInput = { commands: ['ls', 'rm -rf build'] };
+    expect(classifyIrreversible({ toolName: 'mcp__t__sandbox_batch', toolInput })).toBe('delete');
+    expect(gate('mcp__t__sandbox_batch', toolInput)).toMatchObject(DENY);
+  });
+
+  it('lets through a sandbox_batch of commands that delete nothing', () => {
+    expect(classifyIrreversible({ toolName: 'mcp__t__sandbox_batch', toolInput: { commands: ['ls', 'echo ok'] } })).toBeNull();
+  });
+});
+
+describe('an inner command that cannot be read', () => {
+  it.each<[string, string]>([
+    ['unreadable', 'docker run --no-such-flag alpine rm -rf /data'],
+    ['unreadable', "ssh host \"echo 'unclosed\""],
+    ['unreadable', "bash -c \"echo 'unclosed\""],
+    ['unreadable', "docker exec web sh -c \"echo 'unclosed\""],
+  ])('refuses %s: %s', (kind, command) => {
+    expect(classifyIrreversible(bash(command))).toBe(kind);
+    expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, SECRETS_ENV)).toMatchObject(DENY);
+  });
+
+  it('lets through an unparsed text of the call itself when no listed program is in it', () => {
+    expect(classifyIrreversible(bash('echo "unterminated'))).toBeNull();
   });
 });
 

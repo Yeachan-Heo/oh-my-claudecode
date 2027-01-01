@@ -51,6 +51,7 @@ vi.mock('../cleanup-manifest.js', async () => {
 
 import { runSessionEndAction, runnerEnvironment } from '../action-runner.js';
 import { prepareCoreManifest, sessionEndJobsDirectory } from '../cleanup-manifest.js';
+import type { SessionEndActionName } from '../cleanup-manifest.js';
 import { getGlobalOmcStateRoot } from '../../../utils/paths.js';
 
 const directories: string[] = [];
@@ -117,7 +118,7 @@ function runSettleChild(source: string, env: NodeJS.ProcessEnv, home: string): u
   return JSON.parse(readFileSync(record, 'utf8'));
 }
 
-function context(directory: string, actionName: 'foreground-cleanup' | 'callback' | 'notification' | 'openclaw' = 'foreground-cleanup') {
+function context(directory: string, actionName: SessionEndActionName = 'foreground-cleanup') {
   return {
     directory,
     sessionId: 'fast-exit',
@@ -668,6 +669,24 @@ describe('SessionEnd action runner', () => {
         expect(runnerEnvironment(ctx)).not.toHaveProperty('OMC_ATTENTION');
       }
       expect(runnerEnvironment(context(directory, 'foreground-cleanup'))).toHaveProperty('OMC_ATTENTION', '1');
+    });
+
+    it('gives OMC_TEAM_KILL_PANE_TREE 0 and 1 to the team cleanup runner and to no other action', () => {
+      vi.stubEnv('PATH', '/usr/bin');
+
+      const directory = mkdtempSync(join(tmpdir(), 'omc-action-runner-'));
+      directories.push(directory);
+
+      for (const value of ['0', '1']) {
+        vi.stubEnv('OMC_TEAM_KILL_PANE_TREE', value);
+        expect(runnerEnvironment(context(directory, 'team-cleanup'))).toHaveProperty('OMC_TEAM_KILL_PANE_TREE', value);
+        for (const name of ['foreground-cleanup', 'wiki-capture', 'python-cleanup', 'reply-cleanup', 'callback', 'notification', 'openclaw', 'spawn-next'] as const) {
+          const ctx = context(directory, 'team-cleanup');
+          ctx.actionName = name;
+          ctx.action.payload = {};
+          expect(runnerEnvironment(ctx)).not.toHaveProperty('OMC_TEAM_KILL_PANE_TREE');
+        }
+      }
     });
 
     it('forwards the outbox switch and configured webhook signing secret to notification actions only', () => {

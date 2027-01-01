@@ -9,11 +9,14 @@ import { join } from "path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
+  createGatePrompter,
   createHumanAskPrompter,
   createRemoteApprovalGate,
   listPendingApprovals,
   parseDecisionArtifact,
+  readRecordedApprovalDecision,
   writeApprovalDecision,
+  writeGateDecision,
   writeHumanAnswer,
 } from "../../runtime/remote-approval.js";
 import {
@@ -22,7 +25,7 @@ import {
   sha256Hex,
 } from "../../runtime/human-ask-files.js";
 import { resolveRunDirHandle } from "../../runtime/run-dir.js";
-import type { ApprovalRequest, HumanAskRequest } from "../../runtime/types.js";
+import type { ApprovalRequest, GateRequest, HumanAskRequest } from "../../runtime/types.js";
 
 const REQUEST: ApprovalRequest = {
   run_id: "run-1",
@@ -291,6 +294,43 @@ describe("approval decisions: the first decision stands, and approved and denied
     expect(approvalLog(runsRoot)).toEqual([
       expect.objectContaining({ event: "accepted", activation_id: "act-1", decision: "denied" }),
     ]);
+  });
+});
+
+describe("gate activations are decided by omc gate check, not approvals decide", () => {
+  const GATE_REQUEST: GateRequest = {
+    run_id: "run-1",
+    node_id: "gate-1",
+    activation_id: "act-1",
+    title: "Wait for timer",
+    gate: { type: "timer", wait_ms: 60_000 },
+    timeout_ms: 600_000,
+    escalate: false,
+  };
+
+  it("refuses an approved or denied decision for an open gate and writes no decision file", () => {
+    const runsRoot = makeRunsRoot();
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    createGatePrompter({ runsRoot, runId: "run-1" }).open(GATE_REQUEST, Date.now());
+    expect(() => writeApprovalDecision(runsRoot, "run-1", "act-1", "approved", "cli")).toThrow(/omc gate check/);
+    expect(() => writeApprovalDecision(runsRoot, "run-1", "act-1", "denied", "cli")).toThrow(/omc gate check/);
+    expect(existsSync(join(runsRoot, "run-1", "approvals", "decisions", "act-1.json"))).toBe(false);
+  });
+
+  it("still records a plain approval for an activation with no open gate", () => {
+    const runsRoot = makeRunsRoot();
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    writeApprovalDecision(runsRoot, "run-1", "act-2", "approved", "cli");
+    expect(readRecordedApprovalDecision(runsRoot, "run-1", "act-2")).toBe("approved");
+  });
+
+  it("lets writeGateDecision satisfy the gate that the poll then reports", () => {
+    const runsRoot = makeRunsRoot();
+    mkdirSync(join(runsRoot, "run-1"), { recursive: true });
+    const prompter = createGatePrompter({ runsRoot, runId: "run-1" });
+    prompter.open(GATE_REQUEST, Date.now());
+    writeGateDecision(runsRoot, "run-1", "act-1", "cli");
+    expect(prompter.poll(GATE_REQUEST, Date.now())).toBe("satisfied");
   });
 });
 

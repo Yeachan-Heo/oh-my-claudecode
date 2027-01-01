@@ -893,6 +893,43 @@ const group: GroupFile = {
     },
     {
       kind: 'option',
+      name: 'OMC_SSH_AGENT_LINK',
+      feature: 'git-guardrails',
+      title: 'Keep SSH agent after a reconnect',
+      summary: 'Point tmux sessions at a live SSH agent after a reconnect. Read-only workers and containers do not get it.',
+      switch: { kind: 'env', env: 'OMC_SSH_AGENT_LINK', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Keeps one link per tmux session in ~/.omc/run that points at the live SSH agent, and adds SSH_AUTH_SOCK to the session environment file once.',
+        },
+        {
+          kind: 'runs-program',
+          when: 'on',
+          text: 'When the link points at a dead agent, starting a session or a Bash or Monitor call runs tmux show-environment for at most 1 second.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_PUSH_CHECK',
+      feature: 'git-guardrails',
+      title: 'Check that a push would work',
+      summary: 'Before a run that must push or open a pull request, check that git can push. Nothing is pushed.',
+      switch: { kind: 'env', env: 'OMC_PUSH_CHECK', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'git-or-github',
+          when: 'on',
+          text: 'When a run must end with a push or a pull request, git push --dry-run runs once at its start, and gh auth status too for a pull request. Nothing is pushed; a failed check only prints a warning.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
       name: 'OMC_REDACT_KEY_SHAPES',
       feature: 'redact-tool-output',
       title: 'Mask more keys in notifications',
@@ -1044,6 +1081,7 @@ const group: GroupFile = {
     { kind: 'value', name: 'OMC_SESSION_START_CONTEXT_BUDGET', feature: 'session-start-context' },
     { kind: 'value', name: 'OMC_STALE_RUN_HOURS', feature: 'stale-run-watchdog' },
     { kind: 'value', name: 'OMC_SMITHERY_API_KEY', feature: 'mcp-registry' },
+    { kind: 'value', name: 'OMC_SSH_BIN', feature: 'tools-ssh' },
   ],
   internal: [
     {

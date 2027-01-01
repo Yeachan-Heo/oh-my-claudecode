@@ -353,6 +353,34 @@ describe('auto-merge service lifecycle', () => {
     expect(mergeMocks.drainAndStop).not.toHaveBeenCalled();
     expect(JSON.parse(readFileSync(statusPath(dir, 'stall'), 'utf-8'))).toMatchObject({ state: 'ended' });
   });
+
+  it('unregisters a worker removed from the config once, and does not reconcile again while the list is unchanged', async () => {
+    const dir = workdir('shrink');
+    const full = lifecycleConfig('shrink', dir);
+    const shrunk = lifecycleConfig('shrink', dir, { workers: [full.workers[0]!], worker_count: 1 });
+    let current = full;
+    // The loop and each reconcile read the same mock, so the reads per poll show whether a reconcile ran.
+    monitorMocks.readRevisionedTeamConfig.mockImplementation(async () => ({ config: current, stateRevision: 1 }));
+    const readsAtPoll: number[] = [];
+    await expect(runAutoMergeServiceLoop(inputFor('shrink', dir), {
+      pollIntervalMs: 1000,
+      sleep: async () => {
+        readsAtPoll.push(monitorMocks.readRevisionedTeamConfig.mock.calls.length);
+        // worker-2 leaves the config after the first poll; the list then stays the same.
+        if (readsAtPoll.length === 1) current = shrunk;
+        if (readsAtPoll.length === 4) throw new Error('polled');
+      },
+    })).rejects.toThrow('polled');
+
+    expect(mergeMocks.startMergeOrchestrator).toHaveBeenCalledTimes(1);
+    expect(mergeMocks.registerWorker.mock.calls.map(([worker]) => worker)).toEqual(['worker-1', 'worker-2']);
+    expect(mergeMocks.unregisterWorker.mock.calls).toEqual([['worker-2']]);
+    // The poll that sees the removal reconciles: its reads include the reconcile's own read of the lifecycle.
+    expect(readsAtPoll[1]! - readsAtPoll[0]!).toBeGreaterThan(1);
+    // The polls after it, with the same list, read the state only.
+    expect(readsAtPoll[2]! - readsAtPoll[1]!).toBe(1);
+    expect(readsAtPoll[3]! - readsAtPoll[2]!).toBe(1);
+  });
 });
 
 describe('runtime-v2 committed service reconciliation', () => {

@@ -1,23 +1,34 @@
 /* global process */
-// The remote end of remote_task. ssh runs this as the forced command of an authorized key:
-//   command="node .../remote-serve.mjs --grant NAME",restrict
+// The remote end of remote_task and of the remote worker operations. ssh runs this as the forced command of an authorized key:
+//   command="node .../remote-serve.mjs --grant NAME",restrict,pty
 // It reads one JSON request line from stdin, checks the workspace against this host's trusted list, lowers the
 // permission mode to this host's ceiling, takes one of the grant's run slots and runs `claude -p` in the workspace.
-// Its `op` is task (the default) or overview; remote-grants.json in the config root lists what each grant may run.
+// Its `op` is task (the default), overview, or a worker operation (worker_*). task and overview need their permission in
+// remote-grants.json; a worker operation needs the worker permission, and no other permission grants it.
+// A worker operation answers with NDJSON events. Its modules live in dist/team, so the built package is needed for them:
+// remote-host-probe.js (probe), remote-host.js (prepare and files), remote-host-run.js (start and state) and
+// remote-host-stop.js (stop). worker_put reads the bytes after its request line as its body, and writes them to a staged
+// file before the module places them.
+// `worker-attach <worker_id>` in SSH_ORIGINAL_COMMAND attaches a terminal to the worker's tmux session.
+// remote-grants.json in the config root lists what each grant may run.
 // It writes NDJSON events to stdout. The caller keeps stdin open while the run lasts; closing stdin stops the run.
 // Event names and limits follow docs/design/2026-12-02-cross-instance-sub-sessions.md of qwen-code (Apache-2.0).
 
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
+import { createReadStream, createWriteStream, existsSync, rmSync } from 'fs';
 import { homedir } from 'os';
-import { dirname, isAbsolute, join } from 'path';
-import { fileURLToPath } from 'url';
+import { basename, dirname, isAbsolute, join } from 'path';
+import { pipeline } from 'stream/promises';
+import { isatty } from 'tty';
+import { fileURLToPath, pathToFileURL } from 'url';
 import {
   GRANT_PATTERN,
   PERMISSION_MODES,
   REMOTE_OPS,
   REMOTE_SLOT_LIMIT,
   RemoteError,
+  WORKER_OPS,
   acquireSlot,
   allowedOps,
   freeSlots,
@@ -25,11 +36,13 @@ import {
   permissionAtMost,
   readCeiling,
   releaseSlot,
+  remoteRoot,
 } from './lib/remote-runs.mjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 
 hardenWindowsExeSearch();
 
+const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const KEEPALIVE_MS = 15_000;
 const KILL_GRACE_MS = 1_000;
 const MAX_REQUEST_BYTES = 64 * 1024;
@@ -37,6 +50,9 @@ const STDERR_TAIL_CHARS = 2048;
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/;
 const OVERVIEW_TIMEOUT_MS = 8_000;
 const OVERVIEW_MAX_BYTES = 4 * 1024 * 1024;
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+/** The command the leader sends as SSH_ORIGINAL_COMMAND to attach to a worker. */
+const ATTACH_COMMAND_PATTERN = /^worker-attach ([a-z0-9-]{1,128})$/;
 
 function grantFromArgs(args) {
   const index = args.indexOf('--grant');
@@ -61,6 +77,16 @@ let completion;
 let firstTurnSeen = false;
 let stderrTail = '';
 let stdoutBuffer = '';
+// The operation of the request is a worker operation: its caller going away does not cancel it.
+let workerOp = false;
+// worker_put reads the bytes after its request line as its body. Other requests leave them unread.
+let bodyWanted = false;
+// The body of worker_put while its bytes go to their file: take(chunk) writes the next part, abort(error) ends it.
+let body;
+// The bytes after the request line that came before the body's file was open. Stdin is paused until then, so this is one chunk.
+let earlyBody;
+// Set when stdin ends. The end can come before the body's file is open, so takeBody checks it then: a body still short is refused.
+let stdinEnded = false;
 
 // A caller that has gone away must not fail the run's last write.
 process.stdout.on('error', () => {});
@@ -81,6 +107,11 @@ function finish() {
 function fail(code, message) {
   emit({ event: 'error', code, message });
   finish();
+}
+
+function failWith(error) {
+  if (error instanceof RemoteError) fail(error.code, error.message);
+  else fail('internal', error instanceof Error ? error.message : String(error));
 }
 
 function signalChild(signal) {
@@ -243,7 +274,7 @@ function startRun(request) {
  * what it started. Its output goes out in parts like a completion, then `settled`.
  */
 function sendOverview() {
-  const cli = join(dirname(fileURLToPath(import.meta.url)), '..', 'bridge', 'cli.cjs');
+  const cli = join(PACKAGE_ROOT, 'bridge', 'cli.cjs');
   const chunks = [];
   let bytes = 0;
   let failure;
@@ -299,6 +330,216 @@ function sendOverview() {
   });
 }
 
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** The built module of the worker host. A build without it cannot run remote workers. */
+async function loadBuilt(path) {
+  if (!existsSync(path)) {
+    throw new RemoteError('capability_unsupported', `this OMC install has no build (dist/team/${basename(path)}), so it cannot run remote workers`);
+  }
+  return import(pathToFileURL(path).href);
+}
+
+/** The agent of a worker: the OMC CLI of this install, run for the worker's directory. */
+function agentCommandOf(workerId) {
+  return {
+    command: process.execPath,
+    args: [join(PACKAGE_ROOT, 'bridge', 'cli.cjs'), 'team', 'remote-exec', join(remoteRoot(), 'remote-workers', workerId)],
+  };
+}
+
+/** Receives the bytes after a request line. Only the body of worker_put is kept; other requests leave them unread. */
+function receive(chunk) {
+  if (!bodyWanted) return;
+  if (body === undefined) earlyBody = chunk;
+  else body.take(chunk);
+}
+
+/**
+ * Writes the next `size` bytes after the request line to `file`. Stdin is paused while the file takes a write, so the body is never
+ * held whole in memory. Resolves once the file is closed with all of them. Rejects when stdin ends first or the file fails, and the
+ * file is closed before the rejection, so the caller can remove it. Bytes after the body are left unread.
+ */
+function takeBody(size, file) {
+  return new Promise((resolve, reject) => {
+    const sink = createWriteStream(file, { flags: 'wx', mode: 0o600 });
+    let left = size;
+    let failure;
+    const complete = () => {
+      if (body === undefined) return;
+      body = undefined;
+      bodyWanted = false;
+      process.stdin.pause();
+      sink.end();
+    };
+    const take = (chunk) => {
+      if (left === 0 || failure !== undefined) return;
+      const part = chunk.length > left ? chunk.subarray(0, left) : chunk;
+      left -= part.length;
+      if (part.length > 0 && !sink.write(part)) {
+        process.stdin.pause();
+        sink.once('drain', () => {
+          if (left > 0 && failure === undefined) process.stdin.resume();
+        });
+      }
+      if (left === 0) complete();
+    };
+    const abort = (error) => {
+      if (failure !== undefined) return;
+      failure = error;
+      body = undefined;
+      bodyWanted = false;
+      sink.destroy();
+    };
+    sink.on('error', abort);
+    sink.on('close', () => (failure === undefined ? resolve() : reject(failure)));
+    body = { take, abort };
+    if (earlyBody !== undefined) {
+      const chunk = earlyBody;
+      earlyBody = undefined;
+      take(chunk);
+    }
+    if (left === 0) complete();
+    else if (stdinEnded) abort(new RemoteError('bad_request', 'the request ended before its body'));
+    else if (body !== undefined && !sink.writableNeedDrain) process.stdin.resume();
+  });
+}
+
+/**
+ * Runs one worker operation. Each one writes its events, then ends the connection; the agents it starts keep running.
+ * The caller may close stdin meanwhile; the operation still completes.
+ */
+async function runWorkerOp(op, request) {
+  const workerId = request.worker_id;
+  switch (op) {
+    case 'worker_probe': {
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-probe.js'));
+      emit(await host.workerProbe({ ...request, grant }));
+      break;
+    }
+    case 'worker_prepare': {
+      // A spec that names another grant is another grant's worker, so it looks missing.
+      if (isPlainObject(request.spec) && request.spec.grant !== undefined && request.spec.grant !== grant) {
+        throw new RemoteError('worker_not_found', 'the spec names another grant');
+      }
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host.js'));
+      emit(await host.workerPrepare({ grant, worker_id: workerId, spec: request.spec }));
+      break;
+    }
+    case 'worker_put': {
+      const kind = request.kind;
+      if (kind !== 'bundle' && kind !== 'file') throw new RemoteError('bad_request', 'kind must be bundle or file');
+      const protocol = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-protocol.js'));
+      const limit = kind === 'bundle' ? protocol.REMOTE_BUNDLE_MAX_BYTES : protocol.REMOTE_FILE_MAX_BYTES;
+      const { size } = request;
+      if (!Number.isSafeInteger(size) || size < 0) throw new RemoteError('bad_request', 'size must be a number of bytes');
+      if (size > limit) {
+        throw new RemoteError(kind === 'bundle' ? 'bundle_too_large' : 'file_too_large', 'the upload is larger than the host allows');
+      }
+      if (typeof request.sha256 !== 'string' || !SHA256_PATTERN.test(request.sha256)) {
+        throw new RemoteError('bad_request', 'sha256 must be 64 lowercase hex digits');
+      }
+      if (kind === 'file' && typeof request.path !== 'string') throw new RemoteError('bad_request', 'path must be a string');
+      const store = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-store.js'));
+      // A file goes to a prepared worker of this grant. A bundle comes before the spec, so only the worker id is checked first.
+      if (kind === 'file') store.requireGrantSpec(workerId, grant);
+      else store.readGrantSpec(workerId, grant);
+      const staged = store.stagingPath();
+      try {
+        await takeBody(size, staged);
+        const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host.js'));
+        emit(await host.storeUpload({ grant, worker_id: workerId, kind, path: request.path, sha256: request.sha256, staged }));
+      } catch (error) {
+        rmSync(staged, { force: true });
+        throw error;
+      }
+      break;
+    }
+    case 'worker_get': {
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host.js'));
+      const opened = await host.openDownload({
+        grant,
+        worker_id: workerId,
+        kind: request.kind,
+        path: request.path,
+        since: request.since,
+      });
+      // Nothing to send counts as sent: the leader has what there is.
+      let sent = opened.file === null;
+      try {
+        emit({
+          event: 'file',
+          size: opened.size,
+          sha256: opened.sha256,
+          ...(opened.head === undefined ? {} : { head: opened.head }),
+          ...(opened.file === null ? { missing: true } : {}),
+        });
+        if (opened.file !== null) {
+          await pipeline(createReadStream(opened.file), process.stdout, { end: false });
+          sent = true;
+        }
+      } finally {
+        await opened.done(sent);
+      }
+      break;
+    }
+    case 'worker_state': {
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-run.js'));
+      emit(host.workerState(workerId, grant));
+      break;
+    }
+    case 'worker_start': {
+      if (typeof request.launch_attempt_id !== 'string') {
+        throw new RemoteError('bad_request', 'launch_attempt_id must be a string');
+      }
+      for (const field of ['resume_session_id', 'expect_attempt_id']) {
+        if (request[field] !== undefined && typeof request[field] !== 'string') {
+          throw new RemoteError('bad_request', `${field} must be a string`);
+        }
+      }
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-run.js'));
+      emit(await host.workerStart({
+        grant,
+        worker_id: workerId,
+        launch_attempt_id: request.launch_attempt_id,
+        resume_session_id: request.resume_session_id,
+        expect_attempt_id: request.expect_attempt_id,
+        agent: agentCommandOf(workerId),
+      }));
+      break;
+    }
+    case 'worker_stop': {
+      const host = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-stop.js'));
+      emit(await host.workerStop({ grant, worker_id: workerId, mode: request.mode, fetched_head: request.fetched_head }));
+      break;
+    }
+    default:
+      throw new RemoteError('unsupported_op', `this runner does not serve ${op} yet`);
+  }
+  finish();
+}
+
+/** Attaches the terminal to the tmux session of a worker of this grant. The worker keeps running when the terminal leaves. */
+async function attachWorker(workerId) {
+  try {
+    if (!allowedOps(grant).includes('worker')) throw new RemoteError('op_not_allowed', 'the grant does not allow worker operations');
+    const store = await loadBuilt(join(PACKAGE_ROOT, 'dist', 'team', 'remote-host-store.js'));
+    store.requireGrantSpec(workerId, grant);
+    if (!isatty(0) || !isatty(1)) throw new RemoteError('pty_required', 'worker-attach needs a terminal; connect with ssh -t');
+  } catch (error) {
+    process.exitCode = 1;
+    failWith(error);
+    return;
+  }
+  child = spawn('tmux', ['-L', 'omc-remote', 'attach-session', '-d', '-t', `=${workerId}`], { stdio: 'inherit', windowsHide: true });
+  child.on('error', (error) => fail('attach_failed', error.message));
+  child.on('exit', (code) => {
+    process.exitCode = code ?? 1;
+  });
+}
+
 function handleRequest(line) {
   let request;
   try {
@@ -317,38 +558,31 @@ function handleRequest(line) {
     return;
   }
   const op = request.op ?? 'task';
-  if (!REMOTE_OPS.includes(op)) {
+  const worker = WORKER_OPS.has(op);
+  if (!worker && !REMOTE_OPS.includes(op)) {
     fail('unsupported_op', 'this runner does not know the operation');
     return;
   }
   try {
-    if (!allowedOps(grant).includes(op)) {
+    // A worker operation needs the worker permission. The name of the operation never stands in for it.
+    if (!allowedOps(grant).includes(worker ? 'worker' : op)) {
       fail('op_not_allowed', 'the grant does not allow ' + op);
       return;
     }
-    if (op === 'overview') sendOverview();
+    if (worker) {
+      workerOp = true;
+      if (op === 'worker_put') {
+        // Stdin waits until the body has a file to go to.
+        bodyWanted = true;
+        process.stdin.pause();
+      }
+      runWorkerOp(op, request).catch(failWith);
+    } else if (op === 'overview') sendOverview();
     else startRun(request);
   } catch (error) {
-    if (error instanceof RemoteError) fail(error.code, error.message);
-    else fail('internal', error instanceof Error ? error.message : String(error));
+    failWith(error);
   }
 }
-
-process.stdin.setEncoding('utf8');
-let input = '';
-process.stdin.on('data', (chunk) => {
-  if (requestSeen) return;
-  input += chunk;
-  if (Buffer.byteLength(input) > MAX_REQUEST_BYTES) {
-    requestSeen = true;
-    fail('bad_request', 'the request is larger than 64 KB');
-    return;
-  }
-  const newline = input.indexOf('\n');
-  if (newline === -1) return;
-  requestSeen = true;
-  handleRequest(input.slice(0, newline));
-});
 
 // Before the request, the end of stdin is a failed request. After it, the end of stdin is the caller going away.
 function onStdinGone() {
@@ -357,10 +591,46 @@ function onStdinGone() {
     fail('bad_request', 'stdin ended before a request line');
     return;
   }
+  stdinEnded = true;
+  // A body that ends early is refused; its operation closes and removes the file it was writing.
+  if (body !== undefined) {
+    body.abort(new RemoteError('bad_request', 'the request ended before its body'));
+    return;
+  }
+  // A worker operation outlives its caller: the agent it started keeps running, so nothing is cancelled here.
+  if (workerOp) return;
   cancel();
 }
-process.stdin.on('end', onStdinGone);
-process.stdin.on('close', onStdinGone);
-process.stdin.on('error', onStdinGone);
+
+function readRequest() {
+  let head = Buffer.alloc(0);
+  process.stdin.on('data', (chunk) => {
+    if (requestSeen) {
+      receive(chunk);
+      return;
+    }
+    head = Buffer.concat([head, chunk]);
+    const newline = head.indexOf(0x0a);
+    if (newline === -1 ? head.length > MAX_REQUEST_BYTES : newline > MAX_REQUEST_BYTES) {
+      requestSeen = true;
+      fail('bad_request', 'the request is larger than 64 KB');
+      return;
+    }
+    if (newline === -1) return;
+    requestSeen = true;
+    const line = head.subarray(0, newline).toString('utf8');
+    const rest = head.subarray(newline + 1);
+    head = Buffer.alloc(0);
+    handleRequest(line);
+    receive(rest);
+  });
+  process.stdin.on('end', onStdinGone);
+  process.stdin.on('close', onStdinGone);
+  process.stdin.on('error', onStdinGone);
+}
+
+const attach = ATTACH_COMMAND_PATTERN.exec(process.env.SSH_ORIGINAL_COMMAND ?? '');
+if (attach !== null) attachWorker(attach[1]).catch(failWith);
+else readRequest();
 
 process.on('SIGTERM', cancel);

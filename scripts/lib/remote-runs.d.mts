@@ -10,6 +10,12 @@ export const PERMISSION_MODES: readonly string[];
 /** Operations a grant may run: task starts a run, overview reads the attention overview of this host. */
 export const REMOTE_OPS: readonly string[];
 
+/** Request names of the remote worker operations. A grant runs them only with its worker permission, never with task or overview. */
+export const WORKER_OPS: ReadonlySet<string>;
+
+/** The permissions a grant entry may list: the request operations, and worker for the worker operations. */
+export const GRANT_OPS: readonly string[];
+
 /** A failure with the code the remote caller sees, for example workspace_not_trusted or grant_limit. */
 export class RemoteError extends Error {
   readonly code: string;

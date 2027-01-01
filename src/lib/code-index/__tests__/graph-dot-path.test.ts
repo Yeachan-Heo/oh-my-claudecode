@@ -67,4 +67,10 @@ describe('the path "." selects the whole repository', () => {
     expect(seen.map((path) => pathPrefix(path, root))).toEqual([undefined]);
     expect(answer.data.map((item) => item.path)).toContain('uploads/retry.ts');
   });
+
+  it('hybrid search with path "." keeps the lexical hits when the semantic index finds nothing', async () => {
+    const fake = async (): Promise<SemanticSearchResult> => ({ state: 'ok', hits: [] }) as SemanticSearchResult;
+    const answer = await searchCode(root, db, { query: 'retry upload', mode: 'hybrid', limit: 10, path: '.' }, { searchSemantic: fake });
+    expect(answer.data.map((item) => item.path)).toContain('uploads/retry.ts');
+  });
 });

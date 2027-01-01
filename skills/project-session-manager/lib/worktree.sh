@@ -204,9 +204,10 @@ psm_word_is_relative() {
 # when none has. worktree add runs the smudge and process filters on the PR tree (it skips only the hooks), and git status in that worktree
 # runs the clean filter, so a relative command is a file of the PR.
 # A word of the command counts as relative as psm_word_is_relative decides. A command that starts with env or NAME=value and has a quote
-# or a backslash is refused, because the word split cannot see the bounds of its arguments. A command whose first word is an interpreter
-# (sh, bash, dash, zsh, python, python3, python3.*, node, perl, ruby), after any env with its options and NAME=value words, is also relative
-# when its first argument that is not an option is relative, because the interpreter runs that file. An absolute operand of an option that
+# or a backslash is refused, because the word split cannot see the bounds of its arguments. A word that is an interpreter (sh, bash,
+# dash, zsh, python, python3, python3.*, node, perl, ruby) is also relative when its first argument that is not an option is relative,
+# because the interpreter runs that file. The interpreter may be the first word, or come later behind env, a wrapper such as nice or
+# timeout, or a shell word, so every word is looked at as a possible interpreter. An absolute operand of an option that
 # takes one (perl and ruby -I, ruby -r, node -r, --require, --import, python -W, -X, bash --rcfile, --init-file, also as the last letter of
 # a cluster such as perl -wI) is skipped, since it names a directory, a preload or an rcfile,
 # and the script after it is checked. A relative operand is refused: python3 -c 'import json' runs a json.py of the PR, because python3 -c
@@ -214,7 +215,7 @@ psm_word_is_relative() {
 # Usage: psm_relative_filter <local_repo>
 psm_relative_filter() {
     local local_repo="$1"
-    local entry key value word interp arg i first k rest ch consumed_next head
+    local entry key value word interp arg i first k s rest ch consumed_next head
     local -a words=()
     while IFS= read -r -d '' entry; do
         [[ "$entry" == *$'\n'* ]] || continue
@@ -306,22 +307,23 @@ psm_relative_filter() {
                 return 0
             fi
         done
-        (( first < ${#words[@]} )) || continue
-        interp="${words[first]##*/}"
-        case "$interp" in
-            sh|bash|dash|zsh|python|python3|python3.*|node|perl|ruby) ;;
-            *) continue ;;
-        esac
-        for (( k = first + 1; k < ${#words[@]}; k++ )); do
-            arg="${words[k]}"
-            [[ "$arg" == -* ]] && continue
-            if [[ "$arg" != /* && "$arg" != '~'* ]]; then
-                printf '%s\n' "$key"
-                return 0
-            fi
-            # An absolute operand of an option that takes one (perl -I dir, node -r preload.js) is not the script: keep looking.
-            psm_option_takes_operand "$interp" "${words[k - 1]}" && continue
-            break
+        for (( s = first; s < ${#words[@]}; s++ )); do
+            interp="${words[s]##*/}"
+            case "$interp" in
+                sh|bash|dash|zsh|python|python3|python3.*|node|perl|ruby) ;;
+                *) continue ;;
+            esac
+            for (( k = s + 1; k < ${#words[@]}; k++ )); do
+                arg="${words[k]}"
+                [[ "$arg" == -* ]] && continue
+                if [[ "$arg" != /* && "$arg" != '~'* ]]; then
+                    printf '%s\n' "$key"
+                    return 0
+                fi
+                # An absolute operand of an option that takes one (perl -I dir, node -r preload.js) is not the script: keep looking.
+                psm_option_takes_operand "$interp" "${words[k - 1]}" && continue
+                break
+            done
         done
     done < <(git -C "$local_repo" config -z --get-regexp '^filter\..+\.(smudge|clean|process)$' 2>/dev/null)
     return 1
@@ -1004,9 +1006,10 @@ psm_remove_worktree() {
     # says. An ignored path is user work unless PSM wrote it: psm_exclude_psm_files lists those paths in info/exclude.
     # Rebuildable output does not block: node_modules at any depth, and dist, build, coverage, .turbo, .next, .omc at the
     # root. git removes it together with the worktree.
-    # A status that git cannot read is a refusal, not a clean tree. git -C keeps the caller's working directory.
+    # A status that git cannot read is a refusal, not a clean tree. git -C keeps the caller's working directory. git's own
+    # messages stay on stderr, so the cause of a refusal is shown.
     if [[ -d "$worktree_path/.git" ]] || [[ -f "$worktree_path/.git" ]]; then
-        if ! status_out=$(git -C "$worktree_path" status --porcelain --ignored=matching --untracked-files=normal 2>/dev/null); then
+        if ! status_out=$(git -C "$worktree_path" status --porcelain --ignored=matching --untracked-files=normal); then
             echo "error|git status failed in $worktree_path"
             return 1
         fi
@@ -1042,7 +1045,8 @@ psm_remove_worktree() {
     # Validate path is under PSM worktree root before any deletion
     if validate_worktree_path "$worktree_path"; then
         # No --force and no rm -rf: git refuses a locked worktree, and a refusal of git is reported, not overridden.
-        git worktree remove "$worktree_path" 2>/dev/null || {
+        # git's reason stays on stderr next to the error line.
+        git worktree remove "$worktree_path" || {
             echo "error|git worktree remove refused: $worktree_path"
             return 1
         }

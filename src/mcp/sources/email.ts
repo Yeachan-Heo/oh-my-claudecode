@@ -698,6 +698,9 @@ async function saveAttachments(deps: SessionDeps, id: number): Promise<string> {
  */
 function emailSource(ctx: ChannelSourceContext): void {
   const config = readEmailConfig(process.env);
+  if (config.trustFrom) {
+    console.error('[omc-channel] email: OMC_EMAIL_TRUST_FROM=1 turns sender authentication off (From can be forged)');
+  }
   ownAddress = config.address;
   const dir = mailboxDirOf(config.address);
   mailboxDir = dir;

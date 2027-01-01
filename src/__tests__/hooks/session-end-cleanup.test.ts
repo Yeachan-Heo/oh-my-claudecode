@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   utimesSync,
   writeFileSync,
@@ -11,6 +12,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 
 import { cleanupTransientState } from '../../hooks/session-end/index.js';
+import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 describe('cleanupTransientState — session-scoped hud-stdin-cache', () => {
   let tmpRoot: string;
@@ -278,5 +280,81 @@ describe('cleanupTransientState — .tmp sweep spares in-flight publication temp
     expect(existsSync(secondTemp)).toBe(false);
     // At minimum one file was removed (the second temp)
     expect(removed).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('cleanupTransientState — last-start.json of other sessions expires after 30 days', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  let tmpRoot: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+
+  beforeEach(() => {
+    tmpRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-session-end-last-start-')));
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tmpRoot;
+    process.env.USERPROFILE = tmpRoot;
+  });
+
+  afterEach(() => {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  function sessionDirOf(sessionId: string): string {
+    return join(getOmcRoot(tmpRoot), 'state', 'sessions', sessionId);
+  }
+
+  function writeLastStart(sessionId: string, ageDays: number): string {
+    const dir = sessionDirOf(sessionId);
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'last-start.json');
+    writeFileSync(file, '{}');
+    const past = new Date(Date.now() - ageDays * DAY_MS);
+    utimesSync(file, past, past);
+    return file;
+  }
+
+  it('removes the start record of another session older than 30 days, with its empty directory', () => {
+    const file = writeLastStart('session-other', 31);
+
+    const removed = cleanupTransientState(tmpRoot, 'session-ending');
+
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(sessionDirOf('session-other'))).toBe(false);
+    expect(removed).toBeGreaterThanOrEqual(2);
+  });
+
+  it('keeps the start record of another session that is younger than 30 days', () => {
+    const file = writeLastStart('session-other', 29);
+
+    cleanupTransientState(tmpRoot, 'session-ending');
+
+    expect(existsSync(file)).toBe(true);
+    expect(existsSync(sessionDirOf('session-other'))).toBe(true);
+  });
+
+  it('keeps the ending session\'s start record whatever its age', () => {
+    const file = writeLastStart('session-ending', 60);
+
+    cleanupTransientState(tmpRoot, 'session-ending');
+
+    expect(existsSync(file)).toBe(true);
+  });
+
+  it('keeps the directory of another session that has other files left', () => {
+    const file = writeLastStart('session-other', 31);
+    const keep = join(sessionDirOf('session-other'), 'ralph-state.json');
+    writeFileSync(keep, '{"active":true}');
+
+    cleanupTransientState(tmpRoot, 'session-ending');
+
+    expect(existsSync(file)).toBe(false);
+    expect(existsSync(keep)).toBe(true);
+    expect(existsSync(sessionDirOf('session-other'))).toBe(true);
   });
 });

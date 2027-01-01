@@ -118,7 +118,7 @@ const features: FeatureEntry[] = [
     id: 'ralph-verify-reuse',
     group: 'long-running',
     title: 'Skip repeated Ralph checks',
-    summary: 'Do not run a check command again while the commit and the files are the same as last time.',
+    summary: 'Do not run a check again while the commit and the files match last time; shared omc check results count too.',
     switch: { kind: 'env', env: 'OMC_RALPH_VERIFY_REUSE', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -135,6 +135,24 @@ const features: FeatureEntry[] = [
     ],
     surface: 'cli',
     needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'ralph-verify-related',
+    group: 'long-running',
+    title: 'Related tests only while stories remain',
+    summary: 'While Ralph stories remain, run only tests related to your change; all commands run in full at the end.',
+    switch: { kind: 'env', env: 'OMC_RALPH_VERIFY_RELATED', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'While stories remain, a verify command runs only the tests related to the change, so a break in an untested part shows up at the end.',
+      },
+    ],
+    surface: 'cli',
+    needs: [{ kind: 'feature', anyOf: ['ralph-verify-reuse'] }],
     docs: 'docs/REFERENCE.md',
   },
   {
@@ -333,6 +351,44 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md#check-queue',
   },
   {
+    id: 'abandoned-cleanup',
+    group: 'long-running',
+    title: 'Stop teams and programs left behind',
+    summary: 'After a session ends, report its idle teams and programs, or stop them once a grace time passes.',
+    switch: {
+      kind: 'env',
+      env: 'OMC_ABANDONED_CLEANUP',
+      on: 'stop',
+      off: '0',
+      modes: [
+        { value: 'report', label: 'only report them' },
+        { value: 'stop', label: 'stop the idle ones after the grace time' },
+      ],
+    },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Keeps the list of abandoned teams and programs in abandoned/state.json under the OMC state folder.',
+      },
+      {
+        kind: 'blocks',
+        when: 'on',
+        mode: 'stop',
+        text: 'An idle team whose leader is gone is put to sleep, and an orphaned program OMC started is stopped, after the grace time. Reports, tasks and worktrees are kept.',
+      },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'A detached Node process started at session start checks at least every 5 minutes. It ends when nothing is left to watch, or after 24 hours.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
     id: 'report-stuck',
     group: 'long-running',
     title: 'Let an agent report that it is stuck',
@@ -407,7 +463,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'removes-protection',
         when: 'on',
-        text: 'While the host lists background work, the main Stop passes. The team stop block only names the teammates that wait for the leader.',
+        text: 'While the host lists background work, the main Stop passes.',
       },
       {
         kind: 'writes-files',
@@ -869,12 +925,12 @@ const features: FeatureEntry[] = [
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'omc event-watch start and omc event-rules enable run a detached daemon, and an enabled rule starts claude as a background program.',
+        text: 'omc event-watch start and omc event-rules enable run a detached daemon. An enabled rule with --new starts claude as a background program; a rule with --session sends its prompt to that session, whose Stop hook waits in the background for up to 11 hours 59 minutes after each turn.',
       },
       {
         kind: 'costs-money',
         when: 'on',
-        text: 'An enabled rule that starts a new session spends model money on each run, up to its --max-usd limit, and at most --max-runs-per-day runs a day.',
+        text: 'An enabled rule that starts a new session spends model money on each run, up to its --max-usd limit, and at most --max-runs-per-day runs a day. A rule with --session runs its prompt in that session, at the session\'s normal cost.',
       },
       {
         kind: 'sends-data',
@@ -1084,6 +1140,7 @@ const settings: SettingEntry[] = [
   { kind: 'value', name: 'OMC_KEEP_AWAKE_POLL_MS', feature: 'keep-awake' },
   { kind: 'value', name: 'OMC_KEEP_AWAKE_TTL_SEC', feature: 'keep-awake' },
   { kind: 'value', name: 'OMC_CHECK_QUEUE_SLOTS', feature: 'check-queue' },
+  { kind: 'value', name: 'OMC_ABANDONED_GRACE_MINUTES', feature: 'abandoned-cleanup' },
   {
     kind: 'option',
     name: 'OMC_GRAPH_REPAIR_TORN_WAL',
@@ -1172,6 +1229,14 @@ const internal: GroupFile['internal'] = [
   {
     name: 'OMC_SERVICE',
     reason: 'Set by the service file that runs the daemon, not by the user; the daemon asks the service launcher which code it would start.',
+  },
+  {
+    name: 'OMC_SERVICE_NAME',
+    reason: 'Set by the service file together with OMC_SERVICE; the name of the service that runs the daemon. The user does not set it.',
+  },
+  {
+    name: 'OMC_SERVICE_LAUNCHER',
+    reason: 'Set by the service file together with OMC_SERVICE; the path of the program start the daemon asks for its code. The user does not set it.',
   },
   {
     name: 'OMC_CHECK_QUEUE_HELD',

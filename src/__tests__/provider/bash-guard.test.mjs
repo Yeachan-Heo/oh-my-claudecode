@@ -917,6 +917,63 @@ describe.skipIf(process.platform === 'win32')('provider bash guard', () => {
       expect(denied(respond(early)), early).toBe(true);
     }
   });
+  it('(26a-nul) a NUL byte is refused in a plain command and in every worker channel form, since the shell drops it and runs a word the guard does not read', () => {
+    const NUL = '\0';
+    const input = { team_name: 'fix-tmux', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const plain = [`ls${NUL}`, `t${NUL}mux ls`];
+    for (const command of plain) {
+      const r = respond(command);
+      expect(denied(r), JSON.stringify(command)).toBe(true);
+      expect(reasonOf(r)).toMatch(/NUL byte/);
+    }
+    for (const prefix of ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs']) {
+      const inline = `${prefix} team api send-message --input '${js({ ...input, body: 'hello' })}' --json`;
+      const text = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: 'hello' });
+      const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body: 'hello' } });
+      expect(respond(text), text).toBe(null);
+      expect(respond(json), json).toBe(null);
+      for (const command of [
+        inline.replace('hello', `hel${NUL}lo`),
+        text.replace('hello', `t${NUL}mux ls`),
+        json.replace('hello', `hel${NUL}lo`),
+        `${json}${NUL}`,
+      ]) {
+        const r = respond(command);
+        expect(denied(r), JSON.stringify(command)).toBe(true);
+        expect(reasonOf(r)).toMatch(/NUL byte/);
+      }
+    }
+  });
+  it('(26a-verbs) the text and JSON stdin forms are the worker channel only for the verbs a worker is told to call: a leader verb such as broadcast gets no exemption from the text rules under either prefix', () => {
+    const payload = 'tmux pane is healthy';
+    const input = { team_name: 'fix-tmux', from_worker: 'worker-1' };
+    for (const prefix of ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs']) {
+      for (const verb of ['broadcast', 'cleanup', 'write-worker-identity']) {
+        const text = `${prefix} team api ${verb} --input '${js(input)}' --text-stdin body <<'OMC_TEXT'\n${payload}\nOMC_TEXT`;
+        const json = `${prefix} team api ${verb} --input - --json <<'OMC_TEXT'\n${js({ ...input, body: payload })}\nOMC_TEXT`;
+        expect(denied(respond(text)), text).toBe(true);
+        expect(denied(respond(json)), json).toBe(true);
+      }
+      const worker = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: payload });
+      expect(respond(worker), worker).toBe(null);
+    }
+  });
+  it('(26a-spelling) a here-document header with a space before the quoted marker, or a marker line with a trailing CR, is not the worker channel: the body is read as commands', () => {
+    const input = { team_name: 'fix-tmux', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const payload = 'tmux pane is healthy';
+    for (const prefix of ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs']) {
+      const text = renderTeamApiText({ prefix, operation: 'send-message', input, field: 'body', text: payload });
+      const json = renderTeamApiJsonStdin({ prefix, operation: 'send-message', json: { ...input, body: payload } });
+      expect(respond(text), text).toBe(null);
+      expect(respond(json), json).toBe(null);
+      for (const command of [
+        text.replace("<<'OMC_TEXT'", "<< 'OMC_TEXT'"),
+        json.replace("<<'OMC_TEXT'", "<< 'OMC_TEXT'"),
+        text.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\r'),
+        json.replace(/\nOMC_TEXT$/, '\nOMC_TEXT\r'),
+      ]) expect(denied(respond(command)), JSON.stringify(command)).toBe(true);
+    }
+  });
   it('(26a-stdin-report) command-position checks read the command line of a canonical text-stdin report, not its here-document body: lines such as git push or claude pass like the inline and JSON-stdin forms, while credential and token scans still read the body', () => {
     const prefixes = ['omc', 'node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs'];
     const input = { team_name: 'fix-tmux', from_worker: 'worker-1', to_worker: 'leader-fixed' };

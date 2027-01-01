@@ -724,7 +724,7 @@ export interface HudElementConfig {
   showTokens?: boolean;           // Show last-request token usage when enabled (tok:i1.2k/o340)
   enterpriseMode?: boolean;       // Explicit override for enterprise mode (undefined = auto-detect)
   showEnterpriseCost?: boolean;   // Whether to render enterprise billing cost (default: true when enterprise)
-  showCostForecast?: boolean;     // Show the cost forecast for the rest of the run (default: false; OMC_COST_FORECAST=1 also enables it)
+  showCostForecast?: boolean;     // Show the cost forecast for the rest of the run (default: false; OMC_COST_FORECAST=1 also enables it; OMC_COST_FORECAST=0 turns it off even when this is true)
   useBars: boolean;           // Show visual progress bars instead of/alongside percentages
   showCallCounts?: boolean;   // Show tool/agent/skill call counts on the right of the status line (default: true)
   callCountsFormat?: CallCountsFormat; // Controls call count icon rendering: auto (platform default), emoji, or ascii

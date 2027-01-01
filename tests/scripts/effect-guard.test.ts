@@ -142,6 +142,12 @@ describe('effect guard with effect state, wrapped commands and directories that 
     },
   );
 
+  it('reads a journal path only through a system read verb; a ./ program is no read verb', () => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('Bash', { command: '/bin/cat .omc/state/effects/x 2>/dev/null' }, omc, root)).toBeUndefined();
+    expect(evaluateEffectGuard('Bash', { command: './cat .omc/state/effects/x 2>/dev/null' }, omc, root)?.reason).toContain('effect journal record');
+  });
+
   it('allows the removal of an .omc with no effect state, though the project has state', () => {
     const { root, omc } = setup();
     const other = join(dir, 'other', '.omc');

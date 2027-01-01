@@ -481,6 +481,25 @@ setInterval(() => {}, 1000);
     expect(task?.metadata?.failed_attempts).toBeUndefined();
   }, 60_000);
 
+  it('a terminal Ctrl+C that also reaches the verify command ends the run and frees the task', async () => {
+    writeFakeClaude('');
+    // A terminal sends SIGINT to the whole foreground group: the run and the verify command both get it, and the command dies of it.
+    writeFileSync(join(dir, 'group-signal-check'), '#!/bin/sh\nkill -INT "$OMC_TEST_RUN_PID"\nkill -INT $$\n');
+    chmodSync(join(dir, 'group-signal-check'), 0o755);
+    vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('OMC_TEST_RUN_PID', String(process.pid));
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'checked', description: '', verify: 'group-signal-check' });
+
+    expect(await runWith()).toBe(128 + osConstants.signals.SIGINT);
+
+    expect(warned.join('\n')).toContain('stopped by SIGINT; task 1 released');
+    const task = await board.getTask('1');
+    expect(task?.status).toBe('pending');
+    expect(task?.error).toBeUndefined();
+    expect(task?.metadata?.failed_attempts).toBeUndefined();
+  }, 60_000);
+
   it('a task subject with terminal codes is printed without them', async () => {
     writeFakeClaude('');
     await openBoard(dir).addTask({ subject: 'evil\u001b[2Jsubject', description: '' });

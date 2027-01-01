@@ -199,7 +199,7 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
           clearTimeout(timer);
           options.signal?.removeEventListener("abort", endTree);
           removePromptDir();
-          if (!error) {
+          if (!error && !overflowed) {
             if (resumed === undefined) {
               sessions[options.routeKey] = { sessionId, cwd };
               // An exception thrown in this callback would not reject the promise: it would end the whole channel process.
@@ -221,7 +221,7 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
             ? `claude run timed out after ${CLAUDE_TIMEOUT_MS} ms`
             : overflowed
               ? `claude run printed more than ${CLAUDE_MAX_BUFFER} bytes`
-              : `${stderr || stdout || error.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
+              : `${stderr || stdout || error?.message}`.trim().slice(0, ERROR_DETAIL_LIMIT);
           if (resumed !== undefined) {
             delete sessions[options.routeKey];
             try {
@@ -234,7 +234,7 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
           resolveRun({
             ok: false,
             aborted: false,
-            exitCode: !timedOut && !overflowed && typeof error.code === "number" ? error.code : null,
+            exitCode: !timedOut && !overflowed && typeof error?.code === "number" ? error.code : null,
             error: detail,
           });
         },
@@ -245,8 +245,13 @@ export function runHeadlessTurn(options: HeadlessRunOptions): Promise<HeadlessRu
         clearTimeout(timer);
         options.signal?.removeEventListener("abort", endTree);
         void killProcessTree(child.pid, "SIGKILL").then((ended) => {
-          // taskkill failed: end the shell alone, as the only remaining way to stop the run
-          if (!ended) child.kill();
+          // taskkill failed: end the shell alone, as the only remaining way to stop the run. Its children may still hold the
+          // output pipes, so both are destroyed first: the callback above runs only once the streams have closed.
+          if (!ended) {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            child.kill();
+          }
         });
       };
       if (windows) {

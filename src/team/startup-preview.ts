@@ -70,7 +70,8 @@ export function buildTeamStartupPreview(
   plan: TeamStartupPlan,
   host: PreflightHost = {},
 ): TeamStartupPreview {
-  const preflightOn = preflightEnabled(host.env ?? process.env);
+  const env = host.env ?? process.env;
+  const preflightOn = preflightEnabled(env);
   const findings = preflightOn ? localFindings(preflightInput(plan), host) : [];
   const hasProblem = findings.some((finding) => finding.level === 'problem');
   const launchByWorker = new Map<string, PreflightWorker>();
@@ -140,7 +141,9 @@ export function buildTeamStartupPreview(
       worktree_mode: plan.worktreeMode,
       ok: plan.missingBinaryReasons.length === 0 && !hasProblem,
     },
-    ...(preflightOn ? { preflight: { findings, not_run: [] } } : {}),
+    ...(preflightOn
+      ? { preflight: { findings, not_run: env.OMC_CODEX_DISCOVERY === '1' && configuredAgents.some((agent) => agent.agent_type === 'codex') ? ['codex_account'] : [] } }
+      : {}),
     future_gates: [
       'cli_binary_preflight',
       'worker_binary_attestation',

@@ -58,9 +58,10 @@
 //      deletes the sentinel is already inside the trust boundary.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { mkdir, appendFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { dirname, isAbsolute, join } from 'node:path';
 
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
@@ -374,34 +375,41 @@ function computePatchSet(cwd: string, include: string, exclude: string, contextL
   return readPatchSet(cwd, [`--unified=${contextLines}`, include, `^${exclude}`]);
 }
 
+/** Runs Git with its standard output written to `output`, and standard input read from `input` when given. */
+function gitToFile(cwd: string, args: string[], output: string, input?: string): void {
+  const out = openSync(output, 'w');
+  const inFd = input === undefined ? undefined : openSync(input, 'r');
+  try {
+    execFileSync('git', args, { cwd, stdio: [inFd ?? 'ignore', out, 'pipe'], windowsHide: true });
+  } finally {
+    closeSync(out);
+    if (inFd !== undefined) closeSync(inFd);
+  }
+}
+
 function readPatchSet(cwd: string, args: string[]): PatchSet {
-  const diff = execFileSync('git', ['log', ...PATCH_LOG_OPTIONS, ...args], {
-    cwd,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: PATCH_BUFFER_SIZE,
-  });
   const byCommit = new Map<string, string>();
   const ids = new Set<string>();
-  if (!diff.trim()) return { byCommit, ids };
-  const patchIds = execFileSync('git', ['patch-id', '--stable'], {
-    cwd,
-    input: diff,
-    encoding: 'utf-8',
-    stdio: 'pipe',
-    windowsHide: true,
-    maxBuffer: PATCH_BUFFER_SIZE,
-  });
-  for (const line of patchIds.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split(/\s+/);
-    if (parts.length !== 2 || !HEX_SHA.test(parts[0]!) || !HEX_SHA.test(parts[1]!)) {
-      throw new Error('patch_id_parse_failed');
+  // A diff can outgrow any fixed buffer, so Git writes it to a file that patch-id reads from disk.
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-patch-')));
+  try {
+    const diffPath = join(dir, 'diff.patch');
+    const idsPath = join(dir, 'patch-ids.txt');
+    gitToFile(cwd, ['log', ...PATCH_LOG_OPTIONS, ...args], diffPath);
+    if (statSync(diffPath).size === 0) return { byCommit, ids };
+    gitToFile(cwd, ['patch-id', '--stable'], idsPath, diffPath);
+    for (const line of readFileSync(idsPath, 'utf-8').split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const parts = trimmed.split(/\s+/);
+      if (parts.length !== 2 || !HEX_SHA.test(parts[0]!) || !HEX_SHA.test(parts[1]!)) {
+        throw new Error('patch_id_parse_failed');
+      }
+      byCommit.set(parts[1]!, parts[0]!);
+      ids.add(parts[0]!);
     }
-    byCommit.set(parts[1]!, parts[0]!);
-    ids.add(parts[0]!);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
   return { byCommit, ids };
 }
@@ -533,6 +541,37 @@ function leaderWorktreePath(repoRoot: string, leaderBranch: string): string | un
   if (own) return own.path;
   if (holders.length === 1) return holders[0].path;
   throw new Error(`${leaderBranch} is checked out in several worktrees: ${holders.map((h) => h.path).join(', ')}`);
+}
+
+/**
+ * The leader's hooks directory as an absolute path, or undefined when the leader sets no core.hooksPath.
+ * A relative core.hooksPath is relative to the worktree that runs the hook. The merger is a separate worktree
+ * without the leader's untracked hook files, so the merge passes this path instead. The leader worktree also
+ * resolves any symlink in that path. Refusals of the leader branch are left to advanceLeader.
+ */
+function leaderHooksPath(repoRoot: string, leaderBranch: string): string | undefined {
+  let leaderWt: string | undefined;
+  try {
+    leaderWt = leaderWorktreePath(repoRoot, leaderBranch);
+  } catch {
+    return undefined;
+  }
+  const base = leaderWt ?? repoRoot;
+  let configured: string;
+  try {
+    configured = execFileSync('git', ['config', '--type=path', '--get', 'core.hooksPath'], {
+      cwd: base,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+    }).trim();
+  } catch (err) {
+    // Exit status 1: the key is not set. Any other failure stops the merge rather than skipping the hooks.
+    if ((err as { status?: number }).status === 1) return undefined;
+    throw err;
+  }
+  if (!configured) return undefined;
+  return isAbsolute(configured) ? configured : join(base, configured);
 }
 
 /** Outcome of moving the leader branch. Only `advanced` moves it. */
@@ -1108,12 +1147,14 @@ export async function startMergeOrchestrator(
    * `git reset --soft <old base>` or a forced rebase.
    */
   function droppedLeaderCommits(leaderSha: string): string[] {
-    let reflog: string;
-    try {
-      reflog = gitOutput(config.repoRoot, 'reflog', 'show', '--format=%H', `refs/heads/${leaderBranchName}`);
-    } catch {
-      return [];
-    }
+    // A failed read is not an empty reflog: an empty list would let dropped work come back, so the error propagates.
+    const reflog = execFileSync('git', ['reflog', 'show', '--format=%H', `refs/heads/${leaderBranchName}`], {
+      cwd: config.repoRoot,
+      encoding: 'utf-8',
+      stdio: 'pipe',
+      windowsHide: true,
+      maxBuffer: PATCH_BUFFER_SIZE,
+    }).trim();
     const key = `${leaderSha}\n${reflog}`;
     if (droppedLeaderCache?.key === key) return droppedLeaderCache.commits;
     const candidates: string[] = [];
@@ -1623,6 +1664,8 @@ export async function startMergeOrchestrator(
         }
         return 'worker-base-unknown';
       }
+      // The worker can be read again: a later refusal is a new one and is logged again.
+      refusedWorkers.delete(entry.workerName);
       const draining = deadline !== undefined;
       const wtPath = entry.workerWorktreePath;
       let workerSha: string;
@@ -1713,6 +1756,7 @@ export async function startMergeOrchestrator(
         // The merger is detached: the leader sha is the base. The merge commit reaches the leader below.
         const result = mergeWorkerBranch(entry.workerBranch, tips.leaderSha, mergerPath, {
           ...tips,
+          hooksPath: leaderHooksPath(config.repoRoot, leaderBranchName),
           canMerge: () => !isHookPaused(wtPath) && !rebaseStateDir(wtPath) && canProcess(entry, deadline),
         });
         if (!result) {
@@ -1768,14 +1812,19 @@ export async function startMergeOrchestrator(
           entry.consecutiveFailures += 1;
           const key = `${tips.leaderSha}:${workerSha}`;
           if (entry.leaderBlockedKey !== key) {
+            // The key says the notice reached the leader, so it is set only after the inbox write succeeds.
+            try {
+              await appendToLeaderInbox(config.teamName, formatLeaderBlockedMessage({
+                workerName: entry.workerName,
+                workerBranch: entry.workerBranch,
+                leaderBranch: config.leaderBranch,
+                worktreePath: landed.worktreePath,
+                detail: landed.detail,
+              }), config.cwd);
+            } catch {
+              return 'leader-blocked'; // not marked as sent: the next attempt writes it again
+            }
             entry.leaderBlockedKey = key;
-            await appendToLeaderInbox(config.teamName, formatLeaderBlockedMessage({
-              workerName: entry.workerName,
-              workerBranch: entry.workerBranch,
-              leaderBranch: config.leaderBranch,
-              worktreePath: landed.worktreePath,
-              detail: landed.detail,
-            }), config.cwd).catch(() => undefined);
             await logEvent({ type: 'leader_blocked', worker: entry.workerName, reason: landed.detail });
           }
           return 'leader-blocked';
@@ -1929,7 +1978,9 @@ export async function startMergeOrchestrator(
           await applyWithdrawnStatus(entry, status, tips);
         }
       } catch {
-        // A live tip can be reconciled on a later poll or drain when Git is readable.
+        // A live tip can be reconciled on a later poll or drain when Git is readable. Until a poll checks it,
+        // the registration's notice to the leader stays owed.
+        entry.noticeOwed = true;
       }
       workers.set(workerName, entry);
       savedNotices.delete(workerName);

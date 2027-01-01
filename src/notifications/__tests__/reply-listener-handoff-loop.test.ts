@@ -10,12 +10,18 @@ import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { setTimeout as realSleep } from "node:timers/promises";
 import type { DiscordVoiceSession } from "../../meetings/discord-voice.js";
-import { RUNNING_VERSION } from "../../lib/daemon-code.js";
+import { RUNNING_VERSION, SERVICE_BUSY_EXIT } from "../../lib/daemon-code.js";
+import { getPackageDir } from "../../utils/package-dir.js";
 import { sendToPane } from "../../features/rate-limit-wait/tmux-detector.js";
 import { busyChatCount, queueChatTurn } from "../chat-state.js";
 import { parseReplyRoutes, type InboundMessage } from "../inbound-router.js";
 import { registerPlatform } from "../platforms/registry.js";
-import { pollLoop, routeInbound, type ReplyListenerDaemonConfig } from "../reply-listener.js";
+import {
+  pollLoop,
+  routeInbound,
+  runReplyListenerForeground,
+  type ReplyListenerDaemonConfig,
+} from "../reply-listener.js";
 
 // The state paths are fixed when reply-listener.ts is loaded, so the state directory must be set before that.
 const stateHome = await vi.hoisted(async () => {
@@ -422,10 +428,25 @@ describe("the poll loop's handoff to newer code", () => {
     expect(readState()).toMatchObject({ isRunning: false, pid: null });
   });
 
-  it("checks no newer code without OMC_DAEMON_HANDOFF=1", async () => {
+  it("exits with code 75 under the service without OMC_DAEMON_HANDOFF=1 when the settings change", async () => {
     delete process.env.OMC_DAEMON_HANDOFF;
     process.env.OMC_SERVICE = "1";
+    // A settings change makes the service start the same version from the installed package.
+    mocks.serviceUpdate.mockResolvedValue({ version: RUNNING_VERSION, root: getPackageDir() });
 
+    const run = pollLoop();
+    await runUntil(() => vi.mocked(process.exit).mock.calls.length > 0);
+    await run;
+
+    expect(process.exit).toHaveBeenCalledWith(75);
+    expect(mocks.serviceUpdate).toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(readLog()).toContain(`OMC ${RUNNING_VERSION} is installed; exiting with code 75 so the service starts it`);
+    expect(readState()).toMatchObject({ isRunning: false, pid: null });
+  });
+
+  it("checks no newer code without OMC_DAEMON_HANDOFF=1", async () => {
+    delete process.env.OMC_DAEMON_HANDOFF;
     void pollLoop();
     await runUntil(() => readState()?.lastPollAt != null);
     await rounds(3);
@@ -434,5 +455,56 @@ describe("the poll loop's handoff to newer code", () => {
     expect(mocks.serviceUpdate).not.toHaveBeenCalled();
     expect(mocks.loadsInChild).not.toHaveBeenCalled();
     expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+});
+
+describe("the reply listener without a notification config", () => {
+  /** process.exit does not return, so the mock throws to stop the loop where the real exit would. */
+  function exitThrows(): void {
+    vi.mocked(process.exit).mockImplementationOnce(((code?: number) => {
+      throw new Error(`exit ${code}`);
+    }) as never);
+  }
+
+  beforeEach(() => {
+    cfg.reply = null;
+    delete process.env.OMC_SERVICE;
+  });
+
+  it("exits with SERVICE_BUSY_EXIT under the service and waits for a settings change", async () => {
+    process.env.OMC_SERVICE = "1";
+    exitThrows();
+
+    await expect(pollLoop()).rejects.toThrow(`exit ${SERVICE_BUSY_EXIT}`);
+
+    expect(process.exit).toHaveBeenCalledWith(SERVICE_BUSY_EXIT);
+    expect(readLog()).toContain("nothing to listen to, the service waits for a settings change");
+    expect(mocks.spawn).not.toHaveBeenCalled();
+  });
+
+  it("exits with code 1 outside the service", async () => {
+    exitThrows();
+
+    await expect(pollLoop()).rejects.toThrow("exit 1");
+
+    expect(process.exit).toHaveBeenCalledWith(1);
+    expect(readLog()).toContain("ERROR: No notification config found for reply listener, exiting");
+  });
+
+  it("exits with SERVICE_BUSY_EXIT from the foreground run under the service", async () => {
+    process.env.OMC_SERVICE = "1";
+    exitThrows();
+
+    await expect(runReplyListenerForeground()).rejects.toThrow(`exit ${SERVICE_BUSY_EXIT}`);
+
+    expect(process.exit).toHaveBeenCalledWith(SERVICE_BUSY_EXIT);
+  });
+
+  it("exits with code 1 from the foreground run outside the service", async () => {
+    exitThrows();
+
+    await expect(runReplyListenerForeground()).rejects.toThrow("exit 1");
+
+    expect(process.exit).toHaveBeenCalledWith(1);
   });
 });

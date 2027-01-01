@@ -22,6 +22,7 @@ import { memoryOmcRoot, memoryProjectRootOf } from './lib/memory-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
 import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+import { teamMailStartBlock } from './lib/team-mail-start.mjs';
 // onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
 import { loadOnboardingBlock } from './lib/onboarding.mjs';
 // memory mode: the chosen mode is named in the observation index (opt-in OMC_MEMORY_MODE or the project file)
@@ -1022,6 +1023,16 @@ function replaceUnversionedListenerInBackground(pluginRoot) {
   }
 }
 
+// True when the OMC service program owns the reply listener (src/features/service/status.ts). Any failure answers false, so the hook starts it as before.
+async function replyListenerServiceOwned(pluginRoot) {
+  try {
+    const status = await import(pathToFileURL(join(pluginRoot, 'dist', 'features', 'service', 'status.js')).href);
+    return status.serviceOwns('reply-listener') === true;
+  } catch {
+    return false;
+  }
+}
+
 function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
   const workerModuleUrl = pathToFileURL(join(pluginRoot, 'dist', 'hooks', 'session-end', 'worker.js')).href;
   const childSource = `import(${JSON.stringify(workerModuleUrl)})\n`
@@ -1039,6 +1050,29 @@ function reconcileSessionEndJobsInBackground(pluginRoot, directory) {
     child.unref();
   } catch {
     // Reconciliation is best-effort and must not delay SessionStart.
+  }
+}
+
+// Detached sweep of the leftovers of earlier sessions (dist/features/abandoned/sweep.js). The sweep runs for up to 24 hours, so its cwd is
+// the home directory: on Windows a directory that is a process's cwd cannot be removed while the process runs.
+function sweepAbandonedInBackground(pluginRoot) {
+  const sweepModuleUrl = pathToFileURL(join(pluginRoot, 'dist', 'features', 'abandoned', 'sweep.js')).href;
+  const childSource = `import(${JSON.stringify(sweepModuleUrl)})\n`
+    + `  .then(({ runAbandonedSweep }) => runAbandonedSweep())\n`
+    + `  .then(() => process.exit(0), () => process.exit(1));`;
+
+  try {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', childSource], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      cwd: homedir(),
+      env: { ...process.env, OMC_HOOK_BACKGROUND_CHILD: '1' },
+    });
+    child.on('error', () => {});
+    child.unref();
+  } catch {
+    // The sweep is best-effort: the next start runs it again.
   }
 }
 
@@ -2471,6 +2505,22 @@ function mediaGroupEnabled() {
   return isToolGroupEnabled('media', process.env.OMC_ENABLE_TOOLS, process.env.OMC_DISABLE_TOOLS);
 }
 
+// The team-mail block of a top-level start, resume or clear. It reads OMC_TEAM_MAIL_REMINDERS itself; a failure adds nothing.
+async function teamMailStart(directory, data) {
+  if (!isTopLevelSession(data) || !['startup', 'resume', 'clear'].includes(data.source)) return null;
+  try {
+    return teamMailStartBlock({
+      omcRoot: await resolveOmcStateRoot(directory),
+      sessionId: data.session_id || data.sessionId || '',
+      now: Date.now(),
+      env: process.env,
+      leaderModule: join(__dirname, '..', 'dist', 'team', 'team-leader.js'),
+    });
+  } catch {
+    return null;
+  }
+}
+
 async function mediaStartBlock(stateRoot) {
   if (!mediaGroupEnabled()) return null;
   const step = await settledStep(runAbsorbedStep('media', { stateRoot }));
@@ -2774,6 +2824,15 @@ async function main() {
   const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
   try {
     ensureNonInteractiveEnv(process.env.CLAUDE_ENV_FILE);
+    // Opt-in SSH agent link (OMC_SSH_AGENT_LINK=1): the session gets a stable SSH_AUTH_SOCK path. Without the variable the module is not loaded.
+    if (process.env.OMC_SSH_AGENT_LINK === '1') {
+      try {
+        const { ensureSshAgentEnv } = await import(pathToFileURL(join(__dirname, 'lib', 'ssh-agent-link.mjs')).href);
+        await ensureSshAgentEnv(process.env.CLAUDE_ENV_FILE, process.env);
+      } catch {
+        // the agent link is advisory: session start goes on
+      }
+    }
     contextText = await loadContextText();
     envelopeText = await loadEnvelope();
     const input = await readStdin();
@@ -2924,6 +2983,8 @@ async function main() {
       // validateCwd stops before HOME, which can itself be a checkout. Resolve
       // read-only advisory roots inside the workers, without redirecting cleanup.
       const advisories = await absorbedAdvisoryMessages({ directory: rawDirectory }, data.session_id || data.sessionId || '');
+      // The team mail line is fitted before the media notice, as in the workspace path.
+      const teamMailBlock = await teamMailStart(rawDirectory, data);
       // Finished media jobs live under the state root the media tool writes to, the one the workspace path resolves.
       const mediaBlock = isTopLevelSession(data) && mediaGroupEnabled() ? await mediaStartBlock(await resolveOmcStateRoot(rawDirectory)) : null;
       // The notepad of a directory outside a workspace is read only under OMC_MEMORY=1, from its memory location; without the switch none is.
@@ -2933,10 +2994,12 @@ async function main() {
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
-      const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
-      const noWorkspaceSections = [...beforeMedia, ...mediaDelivered, ...afterMedia];
+      const teamMailDelivered = teamMailBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [teamMailBlock], resolveSessionStartContextBudget()) : [];
+      const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...teamMailDelivered, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
+      const noWorkspaceSections = [...beforeMedia, ...teamMailDelivered, ...mediaDelivered, ...afterMedia];
       const noWorkspaceIsStable = startStableFirstPredicate(unscopedOmcRoot);
       const additionalContext = buildSessionStartAdditionalContext(noWorkspaceSections, noWorkspaceIsStable);
+      if (teamMailDelivered.length > 0) commitDeliveredStartBlocks([teamMailBlock], teamMailDelivered, additionalContext);
       if (mediaDelivered.length > 0) commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);
       recordStartFingerprintSafely(
         unscopedOmcRoot,
@@ -3247,6 +3310,21 @@ async function main() {
     }
     reconcileAbandonedSessionStarts(omcRoot, sessionId);
     reconcileSessionEndJobsInBackground(getRuntimeBaseDir(), directory);
+    // Leftovers of earlier sessions (OMC_ABANDONED_CLEANUP=report or stop), for the top-level session only. The messages are taken before
+    // the sweep starts, so the sweep does not change an entry before it is shown. A missing build or an error adds no message.
+    if (
+      (process.env.OMC_ABANDONED_CLEANUP === 'report' || process.env.OMC_ABANDONED_CLEANUP === 'stop')
+      && isTopLevelSession(data)
+      && process.env.OMC_HOOK_BACKGROUND_CHILD !== '1'
+    ) {
+      try {
+        const { takeAbandonedNotices } = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'features', 'abandoned', 'notice.js')).href);
+        for (const line of takeAbandonedNotices(Date.now())) userMessages.push(cleanBlock(line));
+      } catch {
+        // The notices are advisory: never break session start on them.
+      }
+      sweepAbandonedInBackground(getRuntimeBaseDir());
+    }
     // Opt-in tool pruning (OMC_TOOLPRUNE=apply): after the project has been quiet, its unused tools go to permissions.deny.
     if (process.env.OMC_TOOLPRUNE === 'apply') {
       try {
@@ -3658,7 +3736,8 @@ ${framed}
         try {
           const { startReplyListener, buildDaemonConfig } = await import(pathToFileURL(join(pluginRoot, 'dist', 'notifications', 'reply-listener.js')).href);
           const replyConfig = await buildDaemonConfig();
-          if (replyConfig) {
+          // A service that runs the reply listener owns it: the hook does not start a second one while the service is alive or between its children.
+          if (replyConfig && !(await replyListenerServiceOwned(pluginRoot))) {
             // A configured reply needs a visible reason when the listener does not start (no tmux or Herdr, the process could not be created).
             let startFailure = null;
             try {
@@ -3833,6 +3912,15 @@ ${framed}
       }
     }
 
+    // Teams with mail or finished results (OMC_TEAM_MAIL_REMINDERS): fitted before the media notice. It is marked shown below only when
+    // the final context carries it, so a block cut by the budget repeats at the next start.
+    const teamMailBlock = await teamMailStart(directory, data);
+    const teamMailDelivered = teamMailBlock ? fitStartBlocks(messages, [teamMailBlock], resolveSessionStartContextBudget()) : [];
+    if (teamMailDelivered.length > 0) {
+      messages = [...messages, ...teamMailDelivered];
+      additionalContext = buildSessionStartAdditionalContext(messages, isStable);
+    }
+
     // Finished media jobs (OMC_ENABLE_TOOLS=media): a child step reads the notice. Its jobs are marked delivered below only once the
     // notice is in the final context; otherwise the next start reports them again. Without the media group nothing is forked.
     const mediaBlock = isTopLevelSession(data) ? await mediaStartBlock(omcRoot) : null;
@@ -3926,6 +4014,9 @@ ${framed}
     }
     if (overlayDelivered.length > 0) {
       commitDeliveredStartBlocks([overlayBlock], overlayDelivered, additionalContext);
+    }
+    if (teamMailDelivered.length > 0) {
+      commitDeliveredStartBlocks([teamMailBlock], teamMailDelivered, additionalContext);
     }
     if (mediaDelivered.length > 0) {
       commitDeliveredStartBlocks([mediaBlock], mediaDelivered, additionalContext);

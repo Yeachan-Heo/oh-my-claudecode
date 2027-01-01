@@ -169,7 +169,13 @@ export async function runNostrInbound(options: NostrInboundOptions): Promise<voi
   await Promise.all(settings.relays.map((relay) => serve(relay)));
 }
 
-/** Publishes one encrypted direct message to every relay; succeeds when a relay answers OK for it. */
+/** How one relay ended a publish: it answered OK, it refused the event, it took the event and never answered, or it was never reached. */
+type PublishOutcome = "accepted" | "refused" | "unconfirmed" | "unreached";
+
+/**
+ * Publishes one encrypted direct message to every relay; succeeds when a relay answers OK for it. A relay that took the
+ * event and never answered leaves the send uncertain: the result says the message may still have been delivered.
+ */
 export async function sendNostr(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
@@ -192,12 +198,21 @@ export async function sendNostr(
     },
     settings.secretKey,
   );
-  const publish = async (relay: string): Promise<boolean> => {
+  const publish = async (relay: string): Promise<PublishOutcome> => {
     // Closes the connection in any state, also one that is still in its handshake when the time is up.
     const connection = new AbortController();
+    // Set once the event is handed to the socket: from then on a missing OK means the relay may already hold it.
+    let written = false;
+    let settled = false;
     try {
-      return await new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => resolve(false), PUBLISH_TIMEOUT_MS);
+      return await new Promise<PublishOutcome>((resolve) => {
+        const settle = (outcome: PublishOutcome): void => {
+          settled = true;
+          clearTimeout(timer);
+          resolve(outcome);
+        };
+        const unanswered = (): PublishOutcome => (written ? "unconfirmed" : "unreached");
+        const timer = setTimeout(() => settle(unanswered()), PUBLISH_TIMEOUT_MS);
         openWebSocket({
           url: relay,
           connect,
@@ -209,34 +224,37 @@ export async function sendNostr(
             } catch {
               return;
             }
-            if (parts[0] === "OK" && parts[1] === event.id) {
-              clearTimeout(timer);
-              resolve(parts[2] === true);
-            }
+            if (parts[0] === "OK" && parts[1] === event.id) settle(parts[2] === true ? "accepted" : "refused");
           },
-          onClose: () => {
-            clearTimeout(timer);
-            resolve(false);
-          },
+          onClose: () => settle(unanswered()),
         }).then(
           (opened) => {
+            // A publish that already gave up during the handshake sends nothing.
+            if (settled) return;
+            written = true;
             opened.send(JSON.stringify(["EVENT", event]));
           },
-          () => {
-            clearTimeout(timer);
-            resolve(false);
-          },
+          () => settle("unreached"),
         );
       });
     } finally {
       connection.abort();
     }
   };
-  const results = await Promise.all(settings.relays.map((relay) => publish(relay).catch(() => false)));
-  if (!results.some(Boolean)) {
-    return { platform: "nostr", success: false, error: "no relay accepted the message" };
+  const outcomes = await Promise.all(
+    settings.relays.map((relay) => publish(relay).catch((): PublishOutcome => "unreached")),
+  );
+  if (outcomes.includes("accepted")) return { platform: "nostr", success: true };
+  // The result is uncertain, not failed: a repeat of the send could post the same message twice.
+  if (outcomes.includes("unconfirmed")) {
+    return {
+      platform: "nostr",
+      success: false,
+      error: "no relay confirmed the message; it may still have been delivered",
+      retry: { delivered: "unknown" },
+    };
   }
-  return { platform: "nostr", success: true };
+  return { platform: "nostr", success: false, error: "no relay accepted the message" };
 }
 
 export const nostrAdapter: PlatformAdapter = {

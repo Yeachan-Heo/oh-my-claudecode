@@ -26,8 +26,23 @@ export const GRANT_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const PERMISSION_RANK = { plan: 0, default: 1, acceptEdits: 2, bypassPermissions: 3 };
 export const PERMISSION_MODES = Object.keys(PERMISSION_RANK);
 
-/** Operations a grant may run. task starts a run; overview reads the attention overview of this host. */
+/** Request operations. task starts a run; overview reads the attention overview of this host. */
 export const REMOTE_OPS = ['task', 'overview'];
+
+/** Request names of the remote worker operations. A grant runs them only with its worker permission, never with task or overview. */
+export const WORKER_OPS = new Set([
+  'worker_probe',
+  'worker_put',
+  'worker_prepare',
+  'worker_state',
+  'worker_start',
+  'worker_sync',
+  'worker_get',
+  'worker_stop',
+]);
+
+/** The permissions a grant entry may list: the request operations, and worker for the worker operations. */
+export const GRANT_OPS = [...REMOTE_OPS, 'worker'];
 
 /** A failure with the code the remote caller sees, for example workspace_not_trusted or grant_limit. */
 export class RemoteError extends Error {
@@ -81,7 +96,7 @@ function isPlainObject(value) {
 }
 
 function grantsInvalid() {
-  return new RemoteError('grants_invalid', 'remote-grants.json needs an object whose entries are { "ops": [...] } with task or overview in ops');
+  return new RemoteError('grants_invalid', 'remote-grants.json needs an object whose entries are { "ops": [...] } with task, overview or worker in ops');
 }
 
 /** The entries of remote-grants.json. A missing file has none; a malformed one is an error, never a wider grant. */
@@ -89,7 +104,7 @@ function readGrants() {
   const data = readJsonFile(join(remoteRoot(), 'remote-grants.json'), {}, 'grants_invalid');
   if (!isPlainObject(data)) throw grantsInvalid();
   for (const entry of Object.values(data)) {
-    if (!isPlainObject(entry) || !Array.isArray(entry.ops) || !entry.ops.every((op) => REMOTE_OPS.includes(op))) throw grantsInvalid();
+    if (!isPlainObject(entry) || !Array.isArray(entry.ops) || !entry.ops.every((op) => GRANT_OPS.includes(op))) throw grantsInvalid();
   }
   return data;
 }
@@ -128,7 +143,7 @@ export function setGrantOp(grant, op, allowed) {
   return changeGrants(() => {
     const grants = readGrants();
     const current = Object.hasOwn(grants, grant) ? grants[grant].ops : ['task'];
-    const ops = REMOTE_OPS.filter((name) => (name === op ? allowed : current.includes(name)));
+    const ops = GRANT_OPS.filter((name) => (name === op ? allowed : current.includes(name)));
     writeGrants({ ...grants, [grant]: { ops } });
     return ops;
   });

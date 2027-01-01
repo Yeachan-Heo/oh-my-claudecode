@@ -67,6 +67,14 @@ const HEREDOC_MARK = '\uE000';
 const HEREDOC_AT = /<<\uE000(\d+)/y;
 const HEREDOC_END = ' \t\r\n;&|()<>';
 
+// The options of uv that take a value, before or after its subcommand (`uv --directory app run --with x CMD`).
+const UV_VALUE_FLAGS = [
+  '--with', '--with-editable', '--with-requirements', '-p', '--python', '--python-platform', '--project', '--package', '--directory', '--env-file',
+  '--extra', '--group', '--only-group', '--index', '--index-url', '--extra-index-url', '--find-links', '-f', '--constraint', '-c', '--cache-dir',
+  '--config-file', '--color', '--exclude-newer', '--index-strategy', '--keyring-provider', '--link-mode', '--resolution', '--prerelease',
+  '--refresh-package', '--no-binary-package', '--no-build-package',
+];
+
 // The options of a wrapper that take a value (`values`), its operands before the command (`operands`), and its `cluster` of short options
 // that end in u or g, which take one too.
 const WRAPPERS = {
@@ -76,7 +84,7 @@ const WRAPPERS = {
   ionice: { values: ['-c', '-n', '--class', '--classdata'], operands: 0 },
   timeout: { values: ['-s', '-k', '--signal', '--kill-after'], operands: 1 },
   nohup: { values: [], operands: 0 },
-  uv: { values: [], operands: 1 },
+  uv: { values: UV_VALUE_FLAGS, operands: 1 },
   poetry: { values: [], operands: 1 },
   pipenv: { values: [], operands: 1 },
   time: { values: ['-f', '-o', '--format', '--output'], operands: 0 },
@@ -162,12 +170,13 @@ function kubectlKind(args) {
 
 // `publish` among the arguments of a package manager, unless its first word that is no option, no value and no workspace selector is a subcommand.
 const PACKAGE_SUBCOMMANDS = new Set(['test', 'run', 'build', 'bench', 'check', 'add', 'install', 'exec', 'vitest', 'jest', 'nextest']);
-const SELECTOR_FLAGS = new Set(['-w', '--workspace', '--filter', '-F', '-C', '--dir', '--prefix', '-p', '--package']);
+// The options that take a value, so that the word after one is no subcommand: `npm --tag test publish` has publish.
+const PACKAGE_VALUE_FLAGS = new Set(['-w', '--workspace', '--filter', '-F', '-C', '--dir', '--prefix', '-p', '--package', '--tag', '--access', '--otp', '--registry']);
 function publishes(args, program) {
   const words = [];
   for (let i = 0; i < args.length; i++) {
     // pnpm's -w takes no value, and cargo's +toolchain is no subcommand.
-    if ((SELECTOR_FLAGS.has(args[i]) && !(program === 'pnpm' && args[i] === '-w')) || args[i] === 'workspace') i++;
+    if ((PACKAGE_VALUE_FLAGS.has(args[i]) && !(program === 'pnpm' && args[i] === '-w')) || args[i] === 'workspace') i++;
     else if (!args[i].startsWith('-') && args[i] !== 'workspaces' && !(program === 'yarn' && args[i] === 'npm') && !(program === 'cargo' && args[i].startsWith('+'))) words.push(args[i]);
   }
   return args.includes('publish') && !args.includes('--dry-run') && !PACKAGE_SUBCOMMANDS.has(words[0]) ? 'publish' : null;
@@ -400,17 +409,25 @@ function substitutions(text, comments = true) {
 
 const wrapperOf = (program) => (Object.hasOwn(WRAPPERS, program) ? WRAPPERS[program] : null);
 
-// The index after a wrapper's options (with the values of those that take one) and its operands, such as the duration of timeout.
+// The index after a wrapper's options (with the values of those that take one) and its operands, such as the duration of timeout or the
+// subcommand of uv. Options and operands may come in either order (`uv run --with x CMD`); the first word that is neither ends them.
 function skipWrapper(argv, start, wrapper) {
   let at = start;
-  while (at < argv.length && argv[at].startsWith('-')) {
-    if (argv[at] === '--') {
+  let operands = wrapper.operands;
+  let options = true;
+  while (at < argv.length) {
+    const arg = argv[at];
+    if (options && arg === '--') {
+      options = false;
       at++;
-      break;
-    }
-    at += wrapper.values.includes(argv[at]) || (wrapper.cluster && /^-[A-Za-z]*[ug]$/.test(argv[at])) ? 2 : 1;
+    } else if (options && arg.startsWith('-')) {
+      at += wrapper.values.includes(arg) || (wrapper.cluster && /^-[A-Za-z]*[ug]$/.test(arg)) ? 2 : 1;
+    } else if (operands > 0) {
+      operands--;
+      at++;
+    } else break;
   }
-  return at + wrapper.operands;
+  return at;
 }
 
 // The index of the program of a simple command: the first word that is not a shell keyword, a NAME=value word or a wrapper
@@ -479,6 +496,11 @@ const codeOf = (rest) => {
   return at < 0 ? '' : (rest[at + 1] ?? '');
 };
 
+// The text a shell or a remote command runs. A text that does not parse (an unclosed quote) is unreadable, so the gate refuses it.
+function classifyRunText(text, depth, state) {
+  return splitCommands(text) === null ? 'unreadable' : classifyText(text, depth + 1, { ...state, dynamic: true });
+}
+
 // One simple command: the secrets file (its words, its redirection targets, the code of an interpreter), then what the command does.
 // A shell runs its -c text; a wrapper or a remote command runs its text or its argv. Text that is run is read in full.
 function classifyCommand({ argv, files }, depth, state) {
@@ -490,7 +512,7 @@ function classifyCommand({ argv, files }, depth, state) {
   if (file && isInterpreter(program) && namesSecrets(codeOf(rest), file)) return 'secrets';
   if (SHELLS.has(program)) {
     const flag = rest.findIndex((arg) => hasShortFlag(arg, 'c'));
-    return flag >= 0 && rest[flag + 1] !== undefined ? classifyText(rest[flag + 1], depth + 1, { ...state, dynamic: true }) : null;
+    return flag >= 0 && rest[flag + 1] !== undefined ? classifyRunText(rest[flag + 1], depth, state) : null;
   }
   if (program === 'eval') return classifyText(rest.join(' '), depth + 1, { ...state, dynamic: true });
   if (DB_CLIENTS.has(program)) return destructive(program, rest.join(' ')) ? 'delete' : null;
@@ -499,7 +521,8 @@ function classifyCommand({ argv, files }, depth, state) {
   if (kind) return kind;
   const run = runOf(program, rest);
   if (!run) return null;
-  return run.argv ? classifyCommand({ argv: run.argv, files: [] }, depth + 1, state) : classifyText(run.text, depth + 1, { ...state, dynamic: true });
+  if (run.unreadable) return 'unreadable';
+  return run.argv ? classifyCommand({ argv: run.argv, files: [] }, depth + 1, state) : classifyRunText(run.text, depth, state);
 }
 
 // The command that another program runs: ssh and su take a command line, which the remote or the new shell reads; docker exec,
@@ -537,12 +560,12 @@ function dockerExec(args) {
   return { argv: args.slice(at[sub + 1] + 1) };
 }
 
-// The image of docker run (the service of docker compose run) and the command after it. An option in neither list leaves no safe reading.
+// The image of docker run (the service of docker compose run) and the command after it. An option in neither list leaves that command unreadable.
 function runArgv(args) {
   for (let i = 0; i < args.length; i++) {
     if (!args[i].startsWith('-')) return { argv: args.slice(i + 1) };
     if (RUN_VALUE_FLAGS.has(args[i])) i++;
-    else if (!RUN_NO_VALUE.has(args[i]) && !/^-[ditPqT]+$/.test(args[i]) && !args[i].includes('=') && !RUN_VALUE_FLAGS.has(args[i].slice(0, 2))) return null;
+    else if (!RUN_NO_VALUE.has(args[i]) && !/^-[ditPqT]+$/.test(args[i]) && !args[i].includes('=') && !RUN_VALUE_FLAGS.has(args[i].slice(0, 2))) return { unreadable: true };
   }
   return null;
 }
@@ -552,7 +575,7 @@ function runArgv(args) {
 function readerOf(argv) {
   const command = commandOf(argv);
   const run = command && runOf(command.program, command.rest);
-  if (!run) return command;
+  if (!run || run.unreadable) return command;
   if (run.argv) return commandOf(run.argv) ? readerOf(run.argv) : command;
   const pipelines = splitCommands(run.text) ?? [];
   const at = pipelines.findIndex((pipeline) => pipeline.length !== 1 || commandOf(pipeline[0].argv)?.program !== 'cd');
@@ -807,7 +830,8 @@ function codeTexts(toolName, toolInput) {
 /**
  * The kind of an irreversible action (message, payment, delete, production, publish), or null. A shell command (Bash, Monitor,
  * PowerShell) and the bash code of a sandbox call are read in full: every simple command, the bodies of `bash -c`, `eval`,
- * substitutions and here-documents. A command that cannot be parsed counts only when it names a listed program. With `secretsFile`,
+ * substitutions and here-documents. A command that cannot be parsed counts only when it names a listed program; an inner command that a
+ * shell or a remote host runs and that cannot be read is 'unreadable'. With `secretsFile`,
  * a call that opens that file (or names it in python, node or python_repl code) is 'secrets'.
  */
 export function classifyIrreversible({ toolName, toolInput } = {}, secretsFile = null) {

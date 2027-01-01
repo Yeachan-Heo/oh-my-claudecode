@@ -4,7 +4,8 @@
  * The send is recorded in the effect journal before the request leaves (scope `a2a-<agent>-<card url hash>`, key =
  * the caller's idempotency key). A replay with the same key never starts a second task: it reads the stored task with the get
  * method, or resends the same messageId only when the card declares that the agent deduplicates by messageId. A
- * timeout or a lost answer is outcome_unknown, and nothing is resent blindly. The journal keeps hashes only.
+ * timeout or a lost answer is outcome_unknown, and nothing is resent blindly. A 401 or 403 that the retry cannot renew the
+ * credential for is login_error; the first send, if this call made it, is rejected. The journal keeps hashes only.
  *
  * Design source: qwen-code (Apache-2.0), agent service collaboration notes of 2026-09-09: accept record before the
  * send, timeout as unknown outcome, no blind retry, remote completion kept apart from local completion.
@@ -16,7 +17,7 @@ import { join } from 'node:path';
 import { beginEffect, readEffectRecord, sha256Hex, transitionEffect } from '../features/effect-journal/journal.js';
 import type { EffectState } from '../features/effect-journal/types.js';
 import { buildAuthHeaders } from './auth.js';
-import { A2aRefusal, fetchAgentCard, fetchWithAuthRetry, isAllowedEndpoint } from './card.js';
+import { A2aLoginError, A2aRefusal, fetchAgentCard, fetchWithAuthRetry, isAllowedEndpoint } from './card.js';
 import type { A2aAgentEntry } from './registry.js';
 import { a2aVersionHeader, rpcMethods, type RpcMethods } from './rpc.js';
 
@@ -32,7 +33,8 @@ export type DeliverStatus =
   | 'outcome_unknown'
   | 'idempotency_conflict'
   | 'a2a_url_not_https'
-  | 'cross_origin_redirect';
+  | 'cross_origin_redirect'
+  | 'login_error';
 
 export interface DeliverInput {
   agent: A2aAgentEntry;
@@ -170,7 +172,7 @@ export async function cancelDelivery(input: StoredDeliveryInput): Promise<Stored
   try {
     await rpcCall(stored.delivery, stored.delivery.methods.cancel, { id: stored.taskId });
   } catch (error) {
-    if (error instanceof A2aRefusal) return { status: error.code, taskId: stored.taskId };
+    if (error instanceof A2aRefusal || error instanceof A2aLoginError) return { status: error.code, taskId: stored.taskId };
     return { status: 'outcome_unknown', taskId: stored.taskId };
   }
   return readStoredTask(stored.delivery, stored.taskId);
@@ -275,20 +277,19 @@ async function sendMessage(
     envelope = await rpcCall(delivery, delivery.methods.send, messageParams(delivery.methods, text, messageId, contextId), auth);
   } catch (error) {
     if (error instanceof A2aRefusal) return { status: error.code };
+    if (error instanceof A2aLoginError) {
+      // The agent answered 401 or 403 to this send and no renewed credential could be built, so it took nothing. A replay
+      // keeps the record as it is: the peer may have taken the earlier message.
+      if (fresh) markRejected(delivery);
+      return { status: error.code };
+    }
     markOutcomeUnknown(delivery);
     return { status: 'outcome_unknown' };
   }
   if (envelope.error !== undefined) {
     // A replay keeps the outcome unknown: the peer may have taken the earlier message, and this error may be its answer to it.
     if (!fresh) return { status: 'outcome_unknown' };
-    transitionEffect({
-      stateDir: delivery.stateDir,
-      scope: delivery.scope,
-      key: delivery.key,
-      bindingSha256: delivery.bindingSha256,
-      to: 'rejected',
-      receipt: { decision: 'rejected', receipt_id: null, projection: null, source: 'provider' },
-    });
+    markRejected(delivery);
     return { status: 'failed' };
   }
   const task = taskOf(envelope.result);
@@ -304,7 +305,7 @@ async function readStoredTask(delivery: Delivery, taskId: string): Promise<Deliv
   try {
     envelope = await rpcCall(delivery, delivery.methods.get, { id: taskId });
   } catch (error) {
-    if (error instanceof A2aRefusal) return { status: error.code, taskId };
+    if (error instanceof A2aRefusal || error instanceof A2aLoginError) return { status: error.code, taskId };
     return { status: 'outcome_unknown', taskId };
   }
   const task = taskOf(envelope.result);
@@ -355,6 +356,18 @@ function claimIntent(delivery: Delivery): boolean {
 
 function markOutcomeUnknown(delivery: Delivery): void {
   advance(delivery, 'dispatched', 'outcome_unknown');
+}
+
+/** The remote agent refused the message: the record this call dispatched is settled as rejected. */
+function markRejected(delivery: Delivery): void {
+  transitionEffect({
+    stateDir: delivery.stateDir,
+    scope: delivery.scope,
+    key: delivery.key,
+    bindingSha256: delivery.bindingSha256,
+    to: 'rejected',
+    receipt: { decision: 'rejected', receipt_id: null, projection: null, source: 'provider' },
+  });
 }
 
 /**

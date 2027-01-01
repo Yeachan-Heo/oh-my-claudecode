@@ -38,7 +38,7 @@ export interface TakeoverTeamOptions {
 export type PreviousLeaderState = 'none' | 'same' | 'dead' | 'alive' | 'unknown';
 
 /** The step the user takes after a takeover that only recorded the leader. */
-export type TakeoverNextStep = 'wake' | 'shutdown' | 'takeover_from_team_server' | 'check_tmux_server';
+export type TakeoverNextStep = 'wake' | 'takeover_from_team_server' | 'check_tmux_server';
 
 export interface TakeoverTeamResult {
   outcome: 'taken_over' | 'confirm_required' | 'panes_moved_partially' | 'refused';
@@ -56,10 +56,10 @@ export interface TakeoverTeamResult {
   /** Undelivered `leader-fixed` messages, the newest 20 in time order. They are not marked read. */
   messages: TeamMailboxMessage[];
   /**
-   * What to do next after a takeover that recorded the leader without moving panes: `wake` when the team can wake, `shutdown` when its
-   * tmux server is gone, it started on an earlier boot or a helper's earlier cleanup is pending, `check_tmux_server` when the state of
-   * its tmux server cannot be read, `takeover_from_team_server` when it sleeps and its old leader pane is gone. Null when nothing is
-   * needed next.
+   * What to do next after a takeover that recorded the leader without moving panes: `wake` when the team can wake (wake moves a team whose
+   * tmux server is gone, that started on an earlier boot or that has a helper's earlier cleanup pending), `check_tmux_server` when the
+   * state of its tmux server cannot be read, `takeover_from_team_server` when it sleeps and its old leader pane is gone. Null when nothing
+   * is needed next.
    */
   next_step: TakeoverNextStep | null;
   /** The window the team made for the old leader, when it is still open after the takeover. Never closed by the takeover. */
@@ -206,8 +206,9 @@ async function nextStepAfter(
   serverState: 'matching' | 'dead' | 'unknown',
   fromTeamServer: boolean,
 ): Promise<TakeoverNextStep> {
-  if (serverState === 'dead' || isTeamFromEarlierBoot(config)) return 'shutdown';
-  if (config.workers.some((worker) => worker.parked?.cleanup_pending)) return 'shutdown';
+  // wake moves a team whose server is gone, that started on an earlier boot or that has a helper's earlier cleanup pending.
+  if (serverState === 'dead' || isTeamFromEarlierBoot(config)) return 'wake';
+  if (config.workers.some((worker) => worker.parked?.cleanup_pending)) return 'wake';
   // wake refuses an unobservable server only when a server identity is recorded.
   if (serverState === 'unknown' && config.tmux_server_identity) return 'check_tmux_server';
   if (fromTeamServer || serverState === 'unknown') return 'wake';
