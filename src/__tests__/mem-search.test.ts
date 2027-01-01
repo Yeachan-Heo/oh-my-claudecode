@@ -433,19 +433,21 @@ describe('mem-search: off-record sessions', () => {
     closeStore(store);
   });
 
-  it('brings the rows of a session back once its unreadable off-record trace reads again, without a change to the transcript', () => {
+  it('brings every row back once an unreadable off-record trace directory reads again, without a change to the transcripts', () => {
     const store = openMemStore(projectRoot)!;
     withOffRecordSwitch(jevDir, () => {
-      // A file where the trace directory belongs makes the trace unreadable: the session counts as off-record until it is gone.
+      // A file where the trace directory belongs makes every session's trace unreadable: each session counts as off-record until it is gone.
       writeFileSync(join(jevDir, 'off-record-seen'), '');
-      // The three transcripts on record are indexed (7 rows); the session with the unreadable trace adds nothing.
-      expect(indexMemSources(store, projectRoot)).toBe(7);
+      // Nothing is indexed: the transcripts hold four sessions (sess-a 3 rows, sess-b 2, sess-c 2, sess-off 1), all left out.
+      expect(indexMemSources(store, projectRoot)).toBe(0);
       expect(searchMem(store, projectRoot, { query: 'OFFWORD' })).toEqual([]);
-      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toEqual([]);
 
       rmSync(join(jevDir, 'off-record-seen'));
-      expect(indexMemSources(store, projectRoot)).toBe(1);
+      // The 8 rows of the four sessions (3 + 2 + 2 + 1) come back in one pass.
+      expect(indexMemSources(store, projectRoot)).toBe(8);
       expect(searchMem(store, projectRoot, { query: 'OFFWORD' })).toHaveLength(1);
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
     });
     closeStore(store);
   });
