@@ -1,5 +1,5 @@
 // Whether a worker still has lines of a dropped leader commit that it copied to another place, judged from its history.
-import { followedLinesIn, followLines, hasCall, isStillLine, KEYWORDS, linesSince, topicsOf } from './line-history.js';
+import { editedMovesOf, followedLinesIn, followLines, hasCall, isStillLine, KEYWORDS, linesSince, topicsOf } from './line-history.js';
 import {
   addedByFile, addedLines, changedPaths, entryAt, git, GITLINK_MODE, hasLine, hunksOf, isTelling, pathOfHeader, renamesSince, SYMLINK_MODE,
 } from './undone-change.js';
@@ -24,7 +24,7 @@ const linkTargets = (repoRoot: string, sha: string): Set<string> => {
 
 /**
  * Whether the change `base..tip` adds a line that the worker copied to another place while it had this commit, also a single one, and also if
- * it edited the line before or the copy later, or copied the copy again. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
+ * it edited the line before, with the move or in the copy later, or copied the copy again. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
  * same line written after the worker took the removal is its own. The worker can have renamed the file first. A line that the leader still has is not withdrawn. One that the repository
  * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing. With `left`, only
  * these lines count as kept: the worker rewrote its branch after `tip`, and they are what it still adds.
@@ -61,7 +61,7 @@ export function copiesLinesOf(
   };
   // What the lines are in each later commit, where the worker edited them in their file before it copied them.
   let followed: ReturnType<typeof followLines> | undefined;
-  const editedIn = (sha: string): string[] => {
+  const followedIn = (sha: string): Array<{ at: string; path: string; line: string; first: string }> => {
     followed ??= followLines(repoRoot, commit, new Map(files.map(({ path, lines }) => {
       const telling = new Set(lines);
       return [path, new Map(hunksOf(repoRoot, `${commit}^`, commit, path).flatMap(({ to, text }) => (
@@ -70,8 +70,29 @@ export function copiesLinesOf(
     })), tip);
     return Array.from(followed.get(sha) ?? []).flatMap(([path, places]) => (
       Array.from(places, ([place, first]) => ({ line: linesOf(sha, path)[place - 1], first }))
-        .flatMap(({ line, first }) => (line !== undefined && line !== first && canTell(line) ? [line] : []))
+        .flatMap(({ line, first }) => (line !== undefined && canTell(line) ? [{ at: sha, path, line, first }] : []))
     ));
+  };
+  const editedIn = (sha: string): string[] => followedIn(sha).filter(({ line, first }) => line !== first).map(({ line }) => line);
+  const counts = new Map<string, Map<string, number>>();
+  const countsIn = (sha: string, path: string): Map<string, number> => {
+    const key = `${sha}:${path}`;
+    let found = counts.get(key);
+    if (!found) {
+      found = new Map();
+      for (const line of linesOf(sha, path)) found.set(line, (found.get(line) ?? 0) + 1);
+      counts.set(key, found);
+    }
+    return found;
+  };
+  // Which of these lines of its parents a commit took out of their file, and the lines that it added to another file in their place.
+  const takenOut = <L extends { at: string; path: string; line: string }>(sha: string, lines: L[]): L[] => (
+    lines.filter(({ at, path, line }) => (countsIn(sha, path).get(line) ?? 0) < (countsIn(at, path).get(line) ?? 0))
+  );
+  const movedTo = (parent: string, sha: string, header: string, gone: Array<{ path: string; line: string }>, lines: Set<string>): Array<[string, string]> => {
+    if (gone.length === 0) return [];
+    const target = pathOfHeader(repoRoot, parent, sha, header);
+    return Array.from(editedMovesOf(gone.filter(({ path }) => path !== target).map(({ line }) => line), lines)).filter(([line]) => canTell(line));
   };
   // Whether a commit adds the line to a file beside the followed lines that it edited there: a copy made in the commit of the edit.
   const addsCopy = (parent: string, sha: string, header: string, line: string, places: Map<string, ReadonlyMap<number, string>> | undefined): boolean => {
@@ -126,16 +147,21 @@ export function copiesLinesOf(
     return history.some(([later, ...parents]) => {
       const now = new Map<string, string>();
       const same = new Map<string, string>();
+      const before: Array<{ at: string; path: string; line: string }> = [];
       for (const from of [later, ...parents]) {
         for (const [file, left] of places.get(from) ?? []) {
           for (const [place, first] of left) {
             const line = linesOf(from, file)[place - 1];
-            if (line !== undefined && canTell(line) && isStillLine(line, first) && isWithdrawn(line)) (from === later ? same : now).set(line, copied.get(first)!);
+            if (line === undefined || !canTell(line) || !isStillLine(line, first) || !isWithdrawn(line)) continue;
+            (from === later ? same : now).set(line, copied.get(first)!);
+            if (from !== later) before.push({ at: from, path: file, line });
           }
         }
       }
+      const gone = takenOut(later, before);
       return now.size + same.size > 0 && addedIn(later, parents).some(([target, added]) => {
         const again = new Map([
+          ...movedTo(parents[0]!, later, target, gone, added).map(([line, old]) => [line, now.get(old)!] as const),
           ...Array.from(same).filter(([line]) => added.has(line) && addsCopy(parents[0]!, later, target, line, places.get(later))),
           ...Array.from(now).filter(([line]) => added.has(line)),
         ]);
@@ -143,17 +169,21 @@ export function copiesLinesOf(
       });
     });
   };
-  return history.some(([sha, ...parents]) => addedIn(sha, parents).some(([target, lines]) => {
-    const copied = new Set(files.flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
-      lines.has(line) && parents.some((parent) => namesIn(parent, path).some((name) => linesOf(parent, name).includes(line)))
-    ))));
-    for (const line of parents.flatMap(editedIn)) if (lines.has(line)) copied.add(line);
-    for (const line of editedIn(sha)) {
-      if (lines.has(line) && !copied.has(line) && addsCopy(parents[0]!, sha, target, line, followed!.get(sha))) copied.add(line);
-    }
-    return copied.size > 0
-      && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line) && isLeft(line)) || keepsEdited(parents[0]!, sha, target, new Map(Array.from(copied, (line) => [line, line]))));
-  }));
+  return history.some(([sha, ...parents]) => {
+    const gone = takenOut(sha, parents.flatMap(followedIn));
+    return addedIn(sha, parents).some(([target, lines]) => {
+      const copied = new Set(files.flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
+        lines.has(line) && parents.some((parent) => namesIn(parent, path).some((name) => linesOf(parent, name).includes(line)))
+      ))));
+      for (const line of parents.flatMap(editedIn)) if (lines.has(line)) copied.add(line);
+      for (const [line] of movedTo(parents[0]!, sha, target, gone, lines)) copied.add(line);
+      for (const line of editedIn(sha)) {
+        if (lines.has(line) && !copied.has(line) && addsCopy(parents[0]!, sha, target, line, followed!.get(sha))) copied.add(line);
+      }
+      return copied.size > 0
+        && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line) && isLeft(line)) || keepsEdited(parents[0]!, sha, target, new Map(Array.from(copied, (line) => [line, line]))));
+    });
+  });
 }
 
 /**

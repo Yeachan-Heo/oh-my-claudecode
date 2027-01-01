@@ -229,9 +229,28 @@ function carryingTipRef(cwd: string, teamName: string, workerBranch: string): st
   return `${mergedTipRefPrefix(cwd, teamName)}carrying/${workerBranch}`;
 }
 
-/** The last tip of a held worker branch whose history has the dropped commits recorded for it. Throws when Git cannot list it. */
+/** The saved tip of a held worker branch, whose history has the dropped commits recorded for it. Throws when Git cannot list it. */
 export function loadCarryingTip(cwd: string, teamName: string, workerBranch: string): string | undefined {
   return gitOutput(cwd, 'for-each-ref', '--format=%(objectname)', carryingTipRef(cwd, teamName, workerBranch)).trim() || undefined;
+}
+
+/**
+ * The tip whose history leads from the saved tip to what the worker has now. After the worker rewrote its branch, that is a commit with
+ * the worker's files and both as parents. It is always the same one for the same two tips, and no branch gets it.
+ */
+export function carryingTipAt(cwd: string, saved: string | undefined, workerSha: string): string {
+  if (saved === undefined || saved === workerSha) return workerSha;
+  const isIn = (sha: string, tip: string): boolean => gitOutput(cwd, 'rev-list', '--max-count=1', sha, `^${tip}`).trim() === '';
+  if (isIn(saved, workerSha)) return workerSha;
+  const treeOf = (sha: string): string => gitOutput(cwd, 'rev-parse', '--verify', `${sha}^{tree}`).trim();
+  const tree = treeOf(workerSha);
+  if (treeOf(saved) === tree && isIn(workerSha, saved)) return saved;
+  const who = { NAME: 'oh-my-claudecode', EMAIL: 'omc@localhost', DATE: '@0 +0000' };
+  const env = { ...process.env };
+  for (const [key, value] of Object.entries(who)) for (const role of ['AUTHOR', 'COMMITTER']) env[`GIT_${role}_${key}`] = value;
+  return execFileSync('git', ['commit-tree', tree, '-p', saved, '-p', workerSha, '-m', 'History of a held worker'], {
+    cwd, env, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
+  }).trim();
 }
 
 /** Records that tip. Throws when Git refuses. */

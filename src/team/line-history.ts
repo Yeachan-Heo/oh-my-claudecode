@@ -244,6 +244,31 @@ function mostlyShared(index: NewLines, line: string): Group {
   }];
 }
 
+/**
+ * The lines of `added` that can be edited forms of lines that the same commit took out of another file: those with more than half of the
+ * words of one, as for a line that moved within its file. A single word, as in `return items;`, is common, so then the rest must be the same
+ * but for values. Each has the earlier line.
+ */
+export function editedMovesOf(gone: Iterable<string>, added: Iterable<string>): Map<string, string> {
+  const to = Array.from(new Set(added));
+  const moves = new Map<string, string>();
+  let index: NewLines | undefined;
+  const read = new Set<string>();
+  for (const line of new Set(gone)) {
+    if (!hasName(line)) continue;
+    index ??= indexLines(to.map((next, i) => [i, next]));
+    const [key, places] = mostlyShared(index, line);
+    const form = topicsOf(line).size === 1 ? formOf(line) : undefined;
+    if (read.has(`${key} ${form}`)) continue;
+    read.add(`${key} ${form}`);
+    for (const place of places()) {
+      const next = to[place]!;
+      if (next !== line && !moves.has(next) && (form === undefined || formOf(next) === form)) moves.set(next, line);
+    }
+  }
+  return moves;
+}
+
 /** The new lines that share a word with `before` or `text`, the same line in the first commit, or have the marker or form of `before`. */
 function similarLines(index: NewLines, before: string, text: string): Group[] {
   if (![before, text].some(hasName)) return areWordless([before]) ? [[`signs ${signsOf(before)}`, () => index.signs.get(signsOf(before)) ?? []]] : [];

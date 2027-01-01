@@ -83,7 +83,7 @@ import {
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
 import {
-  loadCarriedCommits, loadCarryingTip, loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinCarriedCommits,
+  carryingTipAt, loadCarriedCommits, loadCarryingTip, loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinCarriedCommits,
   pinCarryingTip, pinDroppedLeaderCommits, pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinCarriedCommits, unpinHeldWorker,
   unpinMergedTip,
 } from './merge-tip-refs.js';
@@ -931,10 +931,11 @@ export async function startMergeOrchestrator(
       }
     }
     try {
-      // A rewritten worker keeps the record of the tip before: only its history leads from a dropped line to an edited one.
-      if (commits.length > 0 && commits.every((sha) => isAncestor(sha, workerSha))
-        && loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch) !== workerSha) {
-        pinCarryingTip(config.repoRoot, config.teamName, entry.workerBranch, workerSha);
+      // After a rewrite, only the history of the tip before leads from a dropped line to an edited one, so the record has both.
+      if (commits.length > 0) {
+        const saved = loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch);
+        const tip = carryingTipAt(config.repoRoot, saved, workerSha);
+        if (tip !== saved) pinCarryingTip(config.repoRoot, config.teamName, entry.workerBranch, tip);
       }
     } catch {
       entry.noticeOwed = true;
@@ -1334,9 +1335,9 @@ export async function startMergeOrchestrator(
 
   /** Whether the worker still adds an edited line of a dropped commit that it had when it was held, although it rewrote its branch since. */
   function keepsEditedWorkOfHeldTip(sha: string, bases: string[], workerBranch: string, { workerSha, leaderSha }: WorkerTips): boolean {
-    const heldTip = loadCarryingTip(config.repoRoot, config.teamName, workerBranch);
-    return heldTip !== undefined && isAncestor(sha, heldTip) && !isAncestor(sha, workerSha)
-      && keepsEditedLinesOf(config.repoRoot, sha, heldTip, bases, leaderSha, workerSha);
+    const saved = loadCarryingTip(config.repoRoot, config.teamName, workerBranch);
+    return saved !== undefined && isAncestor(sha, saved) && !isAncestor(sha, workerSha)
+      && keepsEditedLinesOf(config.repoRoot, sha, carryingTipAt(config.repoRoot, saved, workerSha), bases, leaderSha, workerSha);
   }
 
   /**

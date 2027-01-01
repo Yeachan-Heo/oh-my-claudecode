@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { editedMovesOf } from '../line-history.js';
 import { commit, config, fixture, git, leaderFiles, poll, restoredText, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
 
 describe('a dropped line that a worker edited', () => {
@@ -34,6 +35,16 @@ describe('a dropped line that a worker edited', () => {
     ['copied a copy of it in the commit that edited the copy', [
       { 'own.ts': own(LINE) }, { 'own.ts': own(EDITED), 'again.ts': own(EDITED) }, { 'own.ts': own('  return 0;') },
     ], '', false],
+    ['moved it to another file and edited it in the same commit', [{ 'x.ts': restoredText(), 'own.ts': own(EDITED) }], '', false],
+    ['edited it, then moved it and edited it again in one commit', [
+      { 'x.ts': restoredText() + block(EDITED) }, { 'x.ts': restoredText(), 'own.ts': own('  const leaderSecond = items[3];') },
+    ], '', false],
+    ['moved a copy of it to a third file and edited it in the same commit', [
+      { 'own.ts': own(LINE) }, { 'own.ts': own('  return 0;'), 'again.ts': own(EDITED) },
+    ], '', false],
+    ['took it out and only used the same name in another file in the same commit', [{ 'x.ts': restoredText(), 'own.ts': own('  return items.slice(0);') }], '', true],
+    ['moved it, edited it and took the moved line out later', [{ 'x.ts': restoredText(), 'own.ts': own(EDITED) }, { 'own.ts': own('  return 0;') }], '', true],
+    ['took it out and wrote another line in another file in the same commit', [{ 'x.ts': restoredText(), 'own.ts': own('  const ownTotal = items.length;') }], '', true],
     ['only edited it in its place and wrote another line elsewhere', [{ 'x.ts': restoredText() + block(EDITED), 'own.ts': own('  return 0;') }], '', true],
   ] as Array<[string, Array<Record<string, string>>, string, boolean]>)('handles a worker that %s and then took the removal', async (_name, edits, before, expected) => {
     const cwd = fixture.workers[0]!.worktreePath;
@@ -52,6 +63,10 @@ describe('a dropped line that a worker edited', () => {
 
     expect(leaderFiles().includes('newer.txt')).toBe(expected);
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
+  it('takes a line with one word for a moved one only where nothing but values differs', () => {
+    expect(Array.from(editedMovesOf(['retry(1);'], ['retry(2);', 'retry.all(done);', 'stop(1);']))).toEqual([['retry(2);', 'retry(1);']]);
   });
 
   it.each([
