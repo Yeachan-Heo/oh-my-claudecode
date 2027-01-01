@@ -206,6 +206,14 @@ export function unarchiveHistoryUnsafe(wikiDir: string, filename: string, mergeR
 }
 
 /**
+ * Remove every stored version of this name, archived ones included, with its index. Used by a purge that deletes the
+ * entry's content. MUST be called inside withWikiLock.
+ */
+export function removeAllHistoryUnsafe(wikiDir: string, filename: string): void {
+  rmSync(historyDirFor(wikiDir, filename), { recursive: true, force: true });
+}
+
+/**
  * Remove the history of the page that holds this name now. Versions archived under the same name by a merge stay:
  * they are the rows up to and including the last archive row. MUST be called inside withWikiLock.
  */

@@ -12,9 +12,12 @@ import {
   ApprovalError,
   approvalStorePath,
   approveEntry,
+  approveGlobalEntry,
   isApproved,
+  isGlobalApproved,
   removeProjectAndApprovals,
   revokeApproval,
+  revokeGlobalApproval,
 } from '../approvals.js';
 import { grantProjectConsent, listProjects, registerProject, resolveProject } from '../projects.js';
 
@@ -285,4 +288,86 @@ describe('approvals', () => {
 
     for (const entry of entries) expect(isApproved(dir, entry, HASH_A)).toBe(true);
   }, SLOW);
+});
+
+describe('global library approvals', () => {
+  it('approves a library entry without registering any project, in the same store file', () => {
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(true);
+    expect(listProjects()).toEqual([]);
+    const store = JSON.parse(readFileSync(approvalStorePath(), 'utf8')) as { approvals: unknown[] };
+    expect(store.approvals).toHaveLength(1);
+  });
+
+  it('keeps the project approval and the library approval of one identifier apart', () => {
+    const dir = plainDir('alpha');
+    approveEntry(dir, 'deploy.md', HASH_A);
+    approveGlobalEntry('deploy.md', HASH_B);
+
+    expect(isApproved(dir, 'deploy.md', HASH_A)).toBe(true);
+    expect(isApproved(dir, 'deploy.md', HASH_B)).toBe(false);
+    expect(isGlobalApproved('deploy.md', HASH_B)).toBe(true);
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(false);
+  });
+
+  it('does not approve a changed library text, and a new approval replaces the old sha256', () => {
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(isGlobalApproved('deploy.md', HASH_B)).toBe(false);
+    approveGlobalEntry('deploy.md', HASH_B);
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(false);
+    expect(isGlobalApproved('deploy.md', HASH_B)).toBe(true);
+  });
+
+  it('revokes only the library approval of the entry, and a second revoke finds none', () => {
+    const dir = plainDir('alpha');
+    approveEntry(dir, 'deploy.md', HASH_A);
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(revokeGlobalApproval('deploy.md')).toBe(true);
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(false);
+    expect(isApproved(dir, 'deploy.md', HASH_A)).toBe(true);
+    expect(revokeGlobalApproval('deploy.md')).toBe(false);
+  });
+
+  it('revoking a project approval leaves the library approval of the same identifier', () => {
+    const dir = plainDir('alpha');
+    approveEntry(dir, 'deploy.md', HASH_A);
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(revokeApproval(dir, 'deploy.md')).toBe(true);
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(true);
+  });
+
+  it('removing a project keeps the library approvals', () => {
+    const dir = plainDir('alpha');
+    const { id } = registerProject(dir);
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(removeProjectAndApprovals(id)).toBe(true);
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(true);
+  });
+
+  it('refuses an entry name that is not a page file name, or a malformed sha256, and writes nothing', () => {
+    expect(() => approveGlobalEntry('../deploy.md', HASH_A)).toThrow(ApprovalError);
+    expect(() => approveGlobalEntry('deploy.txt', HASH_A)).toThrow(ApprovalError);
+    expect(() => approveGlobalEntry('deploy.md', 'abc')).toThrow(ApprovalError);
+    expect(() => readFileSync(approvalStorePath(), 'utf8')).toThrow();
+  });
+
+  it('grants no library approval from a damaged store, and does not overwrite it', () => {
+    const path = approvalStorePath();
+    mkdirSync(dirname(path), { recursive: true });
+    const damaged = '{"schemaVersion":1,"approvals":[{"storageKey":';
+    writeFileSync(path, damaged);
+
+    expect(() => isGlobalApproved('deploy.md', HASH_A)).toThrow(ApprovalError);
+    expect(() => approveGlobalEntry('deploy.md', HASH_A)).toThrow(ApprovalError);
+    expect(() => revokeGlobalApproval('deploy.md')).toThrow(ApprovalError);
+    expect(readFileSync(path, 'utf8')).toBe(damaged);
+  });
 });

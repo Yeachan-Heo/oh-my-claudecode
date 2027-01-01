@@ -1091,7 +1091,7 @@ const group: GroupFile = {
       group: 'sessions',
       title: 'Separate OMC files per repository',
       summary: 'Each git repository keeps its own OMC files, even below a folder marked with .omc-workspace.',
-      // scripts/lib/state-root.cjs findWorkspaceRoot: OMC_DISABLE_MULTIREPO === "1" returns no workspace root
+      // scripts/lib/state-root.mjs findWorkspaceRoot: OMC_DISABLE_MULTIREPO === "1" returns no workspace root
       switch: { kind: 'env', env: 'OMC_DISABLE_MULTIREPO', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],

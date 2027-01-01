@@ -8,6 +8,12 @@ export const guide: GuideFile = {
       after: 'With OMC_MEMORY=1 each message is searched locally unless an outside service has autoRecall; else trigger words start the lookup. Other languages need Every message in When to search saved notes. Saved rules are marked as background, so Claude may follow them less. Notes stay here unless you add an outside service.',
       youNeed: 'Some saved notes, rules or wiki pages in the project, and OMC installed as a Claude Code plugin.',
     },
+    'decision-memory': {
+      does: 'Claude can look up what you decided, also in a new session. You ask it to save a decision, and it is kept with its date. When you change your mind, the new decision takes the place of the old one, and the old text stays in the history.',
+      when: 'Last month you chose a database for a good reason. Today Claude suggests another one, because it does not know that.',
+      after: 'Decisions are saved as text files in .omc/wiki in the project folder. A search index with a copy of their text is in .omc/state. Each message you write is compared with them on this computer. To turn it off, run omc features disable memory and start a new session. The files stay on your disk.',
+      youNeed: 'OMC installed as a Claude Code plugin, and a project folder; your home folder does not count as one. No extra model or online service is needed.',
+    },
     'memory-copies': {
       does: 'You can keep dated copies of your notes, sync them through git, send them to Obsidian, Notion or gbrain, or make one HTML page. A fifth choice records changes in Claude Code\'s own memory, so you can undo one. A sixth offers to copy memory left under a renamed folder\'s old path.',
       when: 'You work on the same project on a laptop and a desktop, and each of them has different notes.',
@@ -28,11 +34,43 @@ export const guide: GuideFile = {
     },
   },
   features: {
+    memory: {
+      does: 'Claude gets tools to save a decision, find it, correct it and undo a change. With each message you write, OMC looks for matching saved pages. Approved pages give Claude their text; others give only titles. The search tool also covers the notes Claude Code keeps itself.',
+      when: 'On Monday you explained why the shop keeps prices in cents, and on Thursday Claude asks about it again.',
+      example: 'Write: remember: we keep prices in cents to avoid rounding errors. In a new session, ask: how do we store prices? In any language, you can start with omc: remember.',
+      after: 'It works from the next session. Pages and their old versions go to .omc/wiki in the project, or to a folder for all projects if you ask for that. If a similar page exists, nothing is saved until you or Claude choose: replace it or keep both. omc features disable memory turns it off; the files stay.',
+      with: [
+        { feature: 'memory-capture', why: 'Collects lines worth keeping from your messages. You turn it on separately.' },
+        { feature: 'memory-backup', why: 'Makes dated copies of the saved pages, in case you lose one.' },
+        { feature: 'memory-sync-git', why: 'Brings the saved pages to your other computers.' },
+      ],
+    },
+    'only-tools': {
+      does: 'Another AI app sees only three OMC tools: memory_save saves a decision, memory_entry shows or corrects it, and recall_search finds it. All other OMC tools are hidden from that app. The app must support MCP, a common way to give tools to AI apps.',
+      when: 'You use a second AI app on the same project. It should share your saved decisions, but it also gets all the other OMC tools.',
+      example: 'In the other app\'s MCP settings, add OMC_MEMORY=1 and OMC_ONLY_TOOLS=memory to the env of the OMC server. Restart the app, and it lists three OMC tools.',
+      after: 'A misspelled name stops the server, so the app gets no OMC tools. OMC_MEMORY=0 in the same env takes away all three tools, unless OMC_RECALL_SEARCH=1 keeps recall_search. OMC_DISABLE_TOOLS can still hide some of the three. Do not set this in Claude Code\'s settings.json, or Claude loses its other OMC tools too.',
+      with: [
+        { feature: 'memory', why: 'Explains how decisions are saved, found and corrected.' },
+        { feature: 'memory-project', why: 'Chooses the project whose memory the other app uses.' },
+        { feature: 'disable-tools', why: 'Hides only the kinds of tools you name and keeps the rest.' },
+      ],
+    },
+    'memory-project': {
+      does: 'You tell OMC which project\'s decisions another AI app works with. You give the full path of the project folder, and the app saves, reads and searches there. Without this path, OMC goes by the folder in which its server was started, which may be a different project.',
+      when: 'Your other AI app starts in its own folder, so a decision about your shop is refused or lands in the wrong project.',
+      example: 'In the other app\'s MCP settings, add OMC_MEMORY=1, OMC_ONLY_TOOLS=memory and OMC_MEMORY_PROJECT=/home/anna/shop to the env of the OMC server. On Windows, write C:/Users/anna/shop.',
+      after: 'It works only together with OMC_ONLY_TOOLS=memory. The tools return an error if the path is empty, not a full path, missing or a file. Your home folder and the top folder of a disk are refused too. A folder inside a git repository stands for its top folder. For another project, change the path and restart the app.',
+      with: [
+        { feature: 'memory', why: 'Explains how decisions are saved, found and corrected.' },
+        { feature: 'only-tools', why: 'Must be set for the same app, or this path has no effect.' },
+      ],
+    },
     'memory-recall': {
       does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, or on every message with OMC_MEMORY=1, OMC compares your words with the saved notes and rules and with approved wiki pages, and adds up to three matches to your message.',
       when: 'You ask Claude to remember why the team dropped Redis, and the answer is in a note from last month.',
       example: 'You write: remember how we deploy to staging? The saved note about staging goes to Claude with your question.',
-      after: 'A wiki page counts as approved only if recall: true and a recall_summary stand at its top; you add them by hand. By default only trigger words such as remember, last time or pamiętasz start the lookup; OMC_MEMORY=1 makes it every message, locally. Claude Code\'s own memory is not searched. Needs the OMC plugin.',
+      after: 'With OMC_MEMORY=1, a page is approved by omc memory approve <id> until it changes; else it needs recall: true and a recall_summary. Trigger words like remember, last time or pamiętasz start the lookup, unless OMC_MEMORY=1 makes it every message, locally. Claude Code\'s own memory is not searched. Needs the OMC plugin.',
       with: [
         { feature: 'memory-index', why: 'When no approved note matches, Claude gets the titles of other matching wiki pages.' },
         { feature: 'memory-capture', why: 'Helps you save notes, so that there is something to find.' },

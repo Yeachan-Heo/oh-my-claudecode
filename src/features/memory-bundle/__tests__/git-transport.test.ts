@@ -9,6 +9,10 @@ import { memorySyncStatus, type MemoryGitSyncOptions, syncMemoryGit } from '../g
 import { buildMemoryBundle } from '../collect.js';
 import { writeBundleDir } from '../bundle.js';
 import { deviceIdOf, syncMemory } from '../sync.js';
+import { writePage } from '../../../hooks/wiki/storage.js';
+import type { WikiPage } from '../../../hooks/wiki/types.js';
+import { shareEntry } from '../../memory/team.js';
+import { readTeamKeys } from '../../memory/team-link.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 import type { UserDirective } from '../../../hooks/project-memory/types.js';
 import type { MachineIdReading } from '../../../utils/cache-occupancy.js';
@@ -301,6 +305,35 @@ describe('omc memory git transport', () => {
       expect(report.messages.join('\n')).toMatch(/could not be checked/);
       expect(report.messages.join('\n')).not.toContain('s3cret-token');
     });
+  });
+
+  it('sends the team keys through the remote, and a device takes them only once it is approved', async () => {
+    const bare = remote();
+    const a = project();
+    const b = project();
+    const wikiPage: WikiPage = {
+      filename: 'shared.md',
+      frontmatter: {
+        title: 'shared.md', tags: [], created: '2026-12-01T10:00:00.000Z', updated: '2026-12-01T10:00:00.000Z',
+        sources: [], links: [], category: 'reference', confidence: 'high', schemaVersion: 1,
+      },
+      content: 'shared text\n',
+    };
+    writePage(a, wikiPage);
+    shareEntry(a, 'shared.md');
+    const keys = readTeamKeys(a);
+    expect(keys).toHaveLength(1);
+    expect((await syncMemoryGit(options(a, bare, { yes: true }))).code).toBe(0);
+    expect(git(bare, 'show', `${REF}:${idOf(a)}/index.md`)).toContain(keys[0]);
+
+    const unknown = await syncMemoryGit(options(b, bare));
+    expect(unknown.code).toBe(3);
+    expect(readTeamKeys(b)).toEqual([]);
+
+    const approved = await syncMemoryGit(options(b, bare, { yes: true }));
+    expect(approved.code).toBe(0);
+    expect(approved.rejected).toEqual([]);
+    expect(readTeamKeys(b)).toEqual(keys);
   });
 
   it('keeps a test secret out of every commit of the ref', async () => {

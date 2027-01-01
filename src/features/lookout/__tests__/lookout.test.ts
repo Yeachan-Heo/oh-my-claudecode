@@ -607,11 +607,23 @@ EOF`,
   });
 
   it("keeps repeated negation lookup bounded", () => {
-    const brief = Array.from({ length: 30_000 }, () => "never skip tests").join("; ");
-    const started = performance.now();
-    scanLookout({ ...base(), brief });
-    expect(performance.now() - started).toBeLessThan(3_000);
-  });
+    const context = base();
+    const timeOf = (length: number): number => {
+      const brief = Array.from({ length }, () => "never skip tests").join("; ");
+      const started = performance.now();
+      scanLookout({ ...context, brief });
+      return performance.now() - started;
+    };
+    timeOf(5_000); // The first scan also pays for compiling the code.
+    // Four times the input takes about four times as long, and took ten times as long when each lookup read the
+    // whole brief. The growth does not depend on the speed of the machine. A busy moment can distort one try.
+    let growth = Infinity;
+    for (let attempt = 0; attempt < 3 && growth >= 7; attempt++) {
+      const small = timeOf(15_000);
+      growth = timeOf(60_000) / small;
+    }
+    expect(growth).toBeLessThan(7);
+  }, 120_000);
 
   it("bounds deeply nested substitution scanning", () => {
     const brief = `${"$(".repeat(5_000)}printf ok${")".repeat(5_000)}`;

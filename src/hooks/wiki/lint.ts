@@ -26,6 +26,10 @@ import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { historyEnabled } from './history.js';
+import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
+
+/** A domain or range of a relation type that any page may take; the same token relations.ts accepts. */
+const ANY_TAG = '*';
 
 /**
  * Run health checks on the wiki.
@@ -167,13 +171,15 @@ export function lintWiki(root: string, config: WikiConfig = DEFAULT_WIKI_CONFIG)
     claimContradictionCount: issues.filter(i => i.type === 'claim-contradiction').length,
   };
 
-  // Log the lint operation
-  appendLog(root, {
-    timestamp: new Date().toISOString(),
-    operation: 'lint',
-    pagesAffected: [...new Set(issues.map(i => i.page))],
-    summary: `Lint: ${issues.length} issues (${stats.orphanCount} orphan, ${stats.staleCount} stale, ${stats.brokenRefCount} broken, ${stats.contradictionCount} contradictions)`,
-  });
+  // Log the lint operation; an off-record session writes no log entry
+  if (memoryWriteRefusal() === null) {
+    appendLog(root, {
+      timestamp: new Date().toISOString(),
+      operation: 'lint',
+      pagesAffected: [...new Set(issues.map(i => i.page))],
+      summary: `Lint: ${issues.length} issues (${stats.orphanCount} orphan, ${stats.staleCount} stale, ${stats.brokenRefCount} broken, ${stats.contradictionCount} contradictions)`,
+    });
+  }
 
   return { issues, stats };
 }
@@ -213,9 +219,9 @@ function detectGraphIssues(
       const target = pagesByFilename.get(relation.to);
       let problem: string | null = null;
       if (!type) problem = `relation type not in schema: ${relation.rel}`;
-      else if (!page.frontmatter.tags.includes(type.from)) problem = `domain: "${page.frontmatter.title}" lacks tag ${type.from}`;
+      else if (type.from !== ANY_TAG && !page.frontmatter.tags.includes(type.from)) problem = `domain: "${page.frontmatter.title}" lacks tag ${type.from}`;
       else if (!target) problem = `target page not found: ${relation.to}`;
-      else if (!target.frontmatter.tags.includes(type.to)) problem = `range: "${target.frontmatter.title}" lacks tag ${type.to}`;
+      else if (type.to !== ANY_TAG && !target.frontmatter.tags.includes(type.to)) problem = `range: "${target.frontmatter.title}" lacks tag ${type.to}`;
       else if (!relation.evidence || !relation.source) problem = 'missing evidence or source';
 
       if (problem) {

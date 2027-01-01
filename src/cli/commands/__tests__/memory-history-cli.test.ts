@@ -4,10 +4,12 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fsp from 'fs/promises';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
 import path from 'path';
 import os from 'os';
 import { memoryHistoryCommand } from '../memory.js';
-import { writePage } from '../../../hooks/wiki/storage.js';
+import { globalWikiOf } from '../../../features/memory/global.js';
+import { writePage, type GlobalWiki } from '../../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 
 describe('omc memory history', () => {
@@ -17,7 +19,7 @@ describe('omc memory history', () => {
   let previousHistory: string | undefined;
 
   beforeEach(async () => {
-    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'memory-history-cli-'));
+    tempDir = realpathSync.native(await fsp.mkdtemp(path.join(os.homedir(), 'memory-history-cli-')));
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousHistory = process.env.OMC_WIKI_HISTORY;
@@ -224,5 +226,105 @@ describe('omc memory history', () => {
 
     expect(code).toBe(1);
     expect(out.errors.join('\n')).toContain('Not a date: 1');
+  });
+});
+
+describe('omc memory history --global', () => {
+  let base: string;
+  let project: string;
+  let library: GlobalWiki;
+  const saved = new Map<string, string | undefined>();
+
+  beforeEach(() => {
+    for (const key of ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_WIKI_HISTORY']) saved.set(key, process.env[key]);
+    base = realpathSync.native(mkdtempSync(path.join(os.tmpdir(), 'memory-history-global-')));
+    const home = path.join(base, 'home');
+    mkdirSync(home);
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    process.env.OMC_HOME = path.join(base, 'omc-home');
+    process.env.OMC_WIKI_HISTORY = '1';
+    project = path.join(base, 'project');
+    mkdirSync(project);
+    library = globalWikiOf(project);
+  });
+
+  afterEach(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    saved.clear();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  function writeLibraryVersions(): void {
+    for (const [updated, text] of [['2026-01-10T09:00:00.000Z', 'first text'], ['2026-01-20T09:00:00.000Z', 'second text']] as const) {
+      writePage(library, {
+        filename: 'rate.md',
+        frontmatter: {
+          title: 'Rate',
+          tags: [],
+          created: '2026-01-10T09:00:00.000Z',
+          updated,
+          sources: [],
+          links: [],
+          category: 'reference',
+          confidence: 'medium',
+          schemaVersion: WIKI_SCHEMA_VERSION,
+        },
+        content: `\n# Rate\n\n${text}\n`,
+      });
+    }
+  }
+
+  function capture() {
+    const lines: string[] = [];
+    const errors: string[] = [];
+    return {
+      lines,
+      errors,
+      logger: {
+        log: (message?: unknown) => lines.push(String(message)),
+        error: (message?: unknown) => errors.push(String(message)),
+      },
+    };
+  }
+
+  it('lists the stored versions of a page in the global library, newest first', async () => {
+    writeLibraryVersions();
+    const out = capture();
+
+    const code = await memoryHistoryCommand(library, 'rate', {}, out.logger);
+
+    expect(code).toBe(0);
+    const text = out.lines.join('\n');
+    expect(text).toContain('revision 2 (current)');
+    expect(text).toContain('revision 1 recorded 2026-01-10T09:00:00.000Z');
+    expect(text.indexOf('revision 2')).toBeLessThan(text.indexOf('revision 1'));
+  });
+
+  it('prints the text a record time selects from the global library history', async () => {
+    writeLibraryVersions();
+    const out = capture();
+
+    const code = await memoryHistoryCommand(library, 'rate', { knownAsOf: '2026-01-15T00:00:00.000Z' }, out.logger);
+
+    expect(code).toBe(0);
+    const text = out.lines.join('\n');
+    expect(text).toContain('**Verdict:** value | **Revision:** 1');
+    expect(text).toContain('first text');
+    expect(text).not.toContain('second text');
+  });
+
+  it('does not find a library page in the project wiki', async () => {
+    writeLibraryVersions();
+    const out = capture();
+
+    const code = await memoryHistoryCommand(project, 'rate', {}, out.logger);
+
+    expect(code).toBe(1);
+    expect(out.errors.join('\n')).toContain('Wiki page not found: rate.md');
+    expect(out.lines.join('\n')).not.toContain('revision');
   });
 });

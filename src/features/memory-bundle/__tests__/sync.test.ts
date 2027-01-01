@@ -1,16 +1,26 @@
 /**
  * Sub-step f: synchronisation of the memory bundles of several devices through a shared folder.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { hostname } from 'node:os';
-import { join, resolve } from 'node:path';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { memoryDeleteCommand } from '../../../cli/commands/memory-delete.js';
 import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
-import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
+import { deletePage, getWikiDir, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { readHistoryRows } from '../../../hooks/wiki/history.js';
+import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
+import { globalWikiOf } from '../../memory/global.js';
+import { readBundleDir, refreshBundleIndex, rootIndexData, versionOf, writeBundleDir } from '../bundle.js';
+import { maskElement, memoryOmcRootOf, pageElement } from '../collect.js';
+import { importMemoryBundle } from '../import.js';
+import { consentOf, recordDeletion, setConsent, syncMemory } from '../sync.js';
+import { shareEntry, teamCopiesOfEntry } from '../../memory/team.js';
+import { readTeamKeys, TEAM_KEYS_FILE, teamTagOf } from '../../memory/team-link.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 /** The one file whose write fails with a permission error while it is set. A mock, not file modes, so the failure also happens for root. */
@@ -818,5 +828,479 @@ describe('omc memory sync', () => {
     expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
     expect(errored.join('\n')).toContain('push: skipped: skills/.#x.md: unreadable in the earlier bundle, skipped and removed from the bundle');
     expect(readFileSync(join(shared, deviceId, 'skills', 'agents--skills--lint.md'), 'utf8')).toContain('lint v1');
+  });
+});
+
+describe('omc memory sync with the consents, the global library and returned entries', () => {
+  /** A device: its own project, and its own home with the global library under OMC_HOME. Both are real paths. */
+  interface Device {
+    project: string;
+    home: string;
+  }
+
+  let shared: string;
+
+  beforeEach(() => {
+    shared = realpathSync.native(tempDir('omc-sync-consent-shared-'));
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  function deviceNamed(name: string): Device {
+    return {
+      project: realpathSync.native(tempDir(`omc-sync-${name}-`)),
+      home: realpathSync.native(mkdtempSync(join(tmpdir(), `omc-sync-${name}-home-`))),
+    };
+  }
+
+  /** Runs an action as the device: its home, its user profile and its OMC_HOME, so its global library is its own. */
+  function onDevice<T>(device: Device, action: () => T): T {
+    vi.stubEnv('HOME', device.home);
+    vi.stubEnv('USERPROFILE', device.home);
+    vi.stubEnv('OMC_HOME', join(device.home, 'omc'));
+    return action();
+  }
+
+  /** A sync of the device into the shared folder, with its flags. Both directions unless a flag says one. */
+  function sync(device: Device, flags: { push?: boolean; pull?: boolean; history?: boolean; global?: boolean; acceptReturned?: boolean } = {}): Promise<number> {
+    onDevice(device, () => undefined);
+    return memorySyncCommand({ project: device.project, dir: shared, ...flags });
+  }
+
+  function globalPages(device: Device) {
+    return onDevice(device, () => readAllPages(globalWikiOf(device.project)));
+  }
+
+  /** The device folders that hold a global folder in the shared folder. */
+  function globalFolders(): string[] {
+    return readdirSync(shared).filter((name) => !name.startsWith('.') && existsSync(join(shared, name, 'global')));
+  }
+
+  /** The one device folder of the shared folder, for the tests in which a single device pushes. */
+  function onlyFolder(): string {
+    const [folder] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    return join(shared, folder);
+  }
+
+  function approvedPage(filename: string, content: string) {
+    const base = page(filename, content, '2026-12-01T10:00:00.000Z');
+    return { ...base, frontmatter: { ...base.frontmatter, recall: true, recall_summary: content } };
+  }
+
+  it('keeps the global library on a device without the global consent, and shares it only after the consent', async () => {
+    const a = deviceNamed('global-a');
+    const b = deviceNamed('global-b');
+    onDevice(a, () => writePage(globalWikiOf(a.project), page('rule.md', 'global rule\n', '2026-12-01T10:00:00.000Z')));
+
+    expect(await sync(a, { push: true })).toBe(0);
+    expect(globalFolders()).toEqual([]);
+    expect(await sync(b, { pull: true })).toBe(0);
+    expect(globalPages(b)).toEqual([]);
+    expect(onDevice(a, () => consentOf(a.project))).toEqual({ history: false, global: false });
+
+    expect(await sync(a, { push: true, global: true })).toBe(0);
+    expect(globalFolders()).toHaveLength(1);
+    expect(await sync(b, { pull: true, global: true })).toBe(0);
+    expect(globalPages(b).map((entry) => entry.content)).toEqual(['global rule\n']);
+  });
+
+  it('remembers the global consent for the project, and withdrawing it takes the global folder away', async () => {
+    const a = deviceNamed('remember-a');
+    onDevice(a, () => writePage(globalWikiOf(a.project), page('note.md', 'remembered\n', '2026-12-01T10:00:00.000Z')));
+
+    expect(await sync(a, { push: true, global: true })).toBe(0);
+    expect(onDevice(a, () => consentOf(a.project))).toEqual({ history: false, global: true });
+    expect(await sync(a, { push: true })).toBe(0);
+    expect(globalFolders()).toHaveLength(1);
+
+    expect(await sync(a, { push: true, global: false })).toBe(0);
+    expect(globalFolders()).toEqual([]);
+    expect(onDevice(a, () => consentOf(a.project)).global).toBe(false);
+  });
+
+  it('keeps both versions of a global page that both devices changed: the newer one stays, the other is a conflict copy', async () => {
+    const a = deviceNamed('global-conflict-a');
+    const b = deviceNamed('global-conflict-b');
+    onDevice(a, () => writePage(globalWikiOf(a.project), page('rule.md', 'base\n', '2026-12-01T10:00:00.000Z')));
+    expect(await sync(a, { push: true, global: true })).toBe(0);
+    expect(await sync(b, { pull: true, global: true })).toBe(0);
+
+    onDevice(a, () => writePage(globalWikiOf(a.project), page('rule.md', 'A version\n', '2026-12-02T10:00:00.000Z')));
+    expect(await sync(a, { push: true, global: true })).toBe(0);
+    onDevice(b, () => writePage(globalWikiOf(b.project), page('rule.md', 'B version\n', '2026-12-03T10:00:00.000Z')));
+    expect(await sync(b, { pull: true, push: true, global: true })).toBe(0);
+
+    expect(globalPages(b).find((entry) => entry.filename === 'rule.md')?.content).toBe('B version\n');
+    const conflicts = join(memoryOmcRootOf(b.project), 'state', 'memory-sync', 'conflicts');
+    expect(readdirSync(conflicts).map((name) => readFileSync(join(conflicts, name), 'utf8')).join('\n')).toContain('A version');
+  });
+
+  it('sends the wiki history only with the history consent, and takes it only on a device that consents too', async () => {
+    vi.stubEnv('OMC_WIKI_HISTORY', '1');
+    const a = deviceNamed('history-a');
+    const b = deviceNamed('history-b');
+    const historyRowsOf = (device: Device) => onDevice(device, () => readHistoryRows(getWikiDir(device.project), 'h.md'));
+    onDevice(a, () => {
+      writePage(a.project, page('h.md', 'v1\n', '2026-12-01T10:00:00.000Z'));
+      writePage(a.project, page('h.md', 'v2\n', '2026-12-02T10:00:00.000Z'));
+    });
+
+    expect(await sync(a, { push: true })).toBe(0);
+    expect(readFileSync(join(onlyFolder(), 'wiki', 'h.md'), 'utf8')).not.toContain('"history"');
+    expect(await sync(a, { push: true, history: true })).toBe(0);
+    expect(readFileSync(join(onlyFolder(), 'wiki', 'h.md'), 'utf8')).toContain('"history"');
+
+    expect(await sync(b, { pull: true })).toBe(0);
+    expect(historyRowsOf(b)).toEqual([]);
+    expect(onDevice(b, () => readPage(b.project, 'h.md'))?.content).toBe('v2\n');
+
+    onDevice(a, () => writePage(a.project, page('h.md', 'v3\n', '2026-12-03T10:00:00.000Z')));
+    expect(await sync(a, { push: true, history: true })).toBe(0);
+    expect(await sync(b, { pull: true, history: true })).toBe(0);
+    expect(historyRowsOf(b).length).toBeGreaterThan(0);
+  });
+
+  it('holds a deleted page that another device carries again, and takes it only when the user accepts it', async () => {
+    const a = deviceNamed('deleted-a');
+    const b = deviceNamed('deleted-b');
+    onDevice(a, () => writePage(a.project, page('gone.md', 'kept text\n', '2026-12-01T10:00:00.000Z')));
+    expect(await sync(a, { push: true })).toBe(0);
+    expect(await sync(b, { pull: true, push: true })).toBe(0);
+
+    onDevice(a, () => {
+      const live = readPage(a.project, 'gone.md');
+      if (live === null) throw new Error('the page to delete is missing');
+      recordDeletion(a.project, pageElement(live), 'project');
+      deletePage(a.project, 'gone.md');
+    });
+    expect(await sync(a, { pull: true, push: true })).toBe(3);
+    expect(onDevice(a, () => readPage(a.project, 'gone.md'))).toBeNull();
+
+    const markers = onDevice(a, () => readFileSync(join(memoryOmcRootOf(a.project), 'state', 'memory-sync', 'deleted.json'), 'utf8'));
+    expect(markers).toContain('"key": "wiki:gone"');
+    expect(markers).toMatch(/"version": "[0-9a-f]{64}"/);
+    expect(markers).not.toContain('kept text');
+
+    expect(await sync(a, { pull: true, push: true, acceptReturned: true })).toBe(0);
+    expect(onDevice(a, () => readPage(a.project, 'gone.md'))?.content).toBe('kept text\n');
+  });
+
+  it('holds a deleted page that another device carries again with the same text and without the recall approval', async () => {
+    const a = deviceNamed('recall-only-a');
+    const b = deviceNamed('recall-only-b');
+    onDevice(a, () => writePage(a.project, approvedPage('gone.md', 'kept text\n')));
+    expect(await sync(a, { push: true })).toBe(0);
+    expect(await sync(b, { pull: true, push: true })).toBe(0);
+    // The copy of b has no approval: a device never takes one from a folder, so only the text is the same.
+    expect(onDevice(b, () => readPage(b.project, 'gone.md'))?.frontmatter.recall).toBeUndefined();
+
+    onDevice(a, () => {
+      const live = readPage(a.project, 'gone.md');
+      if (live === null) throw new Error('the page to delete is missing');
+      recordDeletion(a.project, pageElement(live), 'project');
+      deletePage(a.project, 'gone.md');
+    });
+    expect(await sync(a, { pull: true, push: true })).toBe(3);
+    expect(onDevice(a, () => readPage(a.project, 'gone.md'))).toBeNull();
+  });
+
+  it('holds a deleted page by a marker written before the approval was left out of the marker', async () => {
+    const a = deviceNamed('old-marker-a');
+    const b = deviceNamed('old-marker-b');
+    onDevice(a, () => writePage(a.project, approvedPage('gone.md', 'kept text\n')));
+    expect(await sync(a, { push: true })).toBe(0);
+    // This device approves its own copy, so its folder carries the approval as well.
+    onDevice(b, () => writePage(b.project, approvedPage('gone.md', 'kept text\n')));
+    expect(await sync(b, { push: true })).toBe(0);
+
+    onDevice(a, () => {
+      const live = readPage(a.project, 'gone.md');
+      if (live === null) throw new Error('the page to delete is missing');
+      // The version an earlier release wrote: the share version with the approval in it.
+      const markers = join(memoryOmcRootOf(a.project), 'state', 'memory-sync', 'deleted.json');
+      mkdirSync(dirname(markers), { recursive: true });
+      writeFileSync(markers, JSON.stringify({ entries: [{ key: 'wiki:gone', version: versionOf(maskElement(pageElement(live))) }] }));
+      deletePage(a.project, 'gone.md');
+    });
+    expect(await sync(a, { pull: true, push: true })).toBe(3);
+    expect(onDevice(a, () => readPage(a.project, 'gone.md'))).toBeNull();
+  });
+
+  it('does not carry a recall approval from one device to another, for a project page or a global page', async () => {
+    const a = deviceNamed('approval-a');
+    const b = deviceNamed('approval-b');
+    onDevice(a, () => {
+      writePage(a.project, approvedPage('approved.md', 'approved text\n'));
+      writePage(globalWikiOf(a.project), approvedPage('approved-global.md', 'global approved\n'));
+    });
+    expect(await sync(a, { push: true, global: true })).toBe(0);
+    expect(await sync(b, { pull: true, global: true })).toBe(0);
+
+    expect(onDevice(b, () => readPage(b.project, 'approved.md'))?.content).toBe('approved text\n');
+    expect(onDevice(b, () => readPage(b.project, 'approved.md'))?.frontmatter.recall).toBeUndefined();
+    expect(globalPages(b).find((entry) => entry.filename === 'approved-global.md')?.content).toBe('global approved\n');
+    expect(globalPages(b).find((entry) => entry.filename === 'approved-global.md')?.frontmatter.recall).toBeUndefined();
+  });
+
+  it('holds a global entry that a deletion in another project of this device removed, when a folder of another device carries it again', async () => {
+    const other = deviceNamed('global-returned-other');
+    onDevice(other, () => writePage(globalWikiOf(other.project), page('gone.md', 'global text\n', '2026-12-01T10:00:00.000Z')));
+    expect(await sync(other, { push: true, global: true })).toBe(0);
+
+    // Two projects of one device: they share one global library, under one OMC_HOME.
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-sync-returned-home-')));
+    const a: Device = { project: realpathSync.native(tempDir('omc-sync-returned-a-')), home };
+    const b: Device = { project: realpathSync.native(tempDir('omc-sync-returned-b-')), home };
+    expect(await sync(a, { pull: true, global: true })).toBe(0);
+    expect(globalPages(b).map((entry) => entry.filename)).toEqual(['gone.md']);
+
+    onDevice(a, () => {
+      const live = readPage(globalWikiOf(a.project), 'gone.md');
+      if (live === null) throw new Error('the global page to delete is missing');
+      recordDeletion(a.project, pageElement(live), 'global');
+      deletePage(globalWikiOf(a.project), 'gone.md');
+    });
+    expect(globalPages(b)).toEqual([]);
+    expect(onDevice(a, () => readFileSync(join(dirname(globalWikiDir()), 'deleted.json'), 'utf8'))).toContain('"key": "global:wiki:gone"');
+
+    onDevice(b, () => setConsent(b.project, { global: true }));
+    const [otherFolder] = readdirSync(shared).filter((name) => !name.startsWith('.'));
+    const report = await onDevice(b, () => syncMemory({ projectRoot: b.project, dir: shared, push: false, pull: true }));
+    expect(report.code).toBe(0);
+    expect(report.returned).toEqual([{ device: otherFolder, key: 'global:wiki:gone' }]);
+    expect(report.restored).toEqual([]);
+    expect(globalPages(b)).toEqual([]);
+  });
+
+  it('keeps a project deletion marker in its project: another project of this device takes the page again', async () => {
+    const other = deviceNamed('project-marker-other');
+    onDevice(other, () => writePage(other.project, page('shared.md', 'shared text\n', '2026-12-01T10:00:00.000Z')));
+    expect(await sync(other, { push: true })).toBe(0);
+
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-sync-project-marker-home-')));
+    const a: Device = { project: realpathSync.native(tempDir('omc-sync-project-marker-a-')), home };
+    const b: Device = { project: realpathSync.native(tempDir('omc-sync-project-marker-b-')), home };
+    expect(await sync(a, { pull: true })).toBe(0);
+    onDevice(a, () => {
+      const live = readPage(a.project, 'shared.md');
+      if (live === null) throw new Error('the page to delete is missing');
+      recordDeletion(a.project, pageElement(live), 'project');
+      deletePage(a.project, 'shared.md');
+    });
+
+    const report = await onDevice(b, () => syncMemory({ projectRoot: b.project, dir: shared, push: false, pull: true }));
+    expect(report.returned).toEqual([]);
+    expect(onDevice(b, () => readPage(b.project, 'shared.md'))?.content).toBe('shared text\n');
+  });
+
+  it('refuses a sync while the global deletion markers cannot be read, and imports no global page', async () => {
+    const other = deviceNamed('markers-corrupt-other');
+    onDevice(other, () => writePage(globalWikiOf(other.project), page('rule.md', 'rule\n', '2026-12-01T10:00:00.000Z')));
+    expect(await sync(other, { push: true, global: true })).toBe(0);
+
+    const b = deviceNamed('markers-corrupt-b');
+    onDevice(b, () => {
+      mkdirSync(dirname(globalWikiDir()), { recursive: true });
+      writeFileSync(join(dirname(globalWikiDir()), 'deleted.json'), '{ not json');
+    });
+    expect(await sync(b, { pull: true, global: true })).toBe(1);
+    expect(globalPages(b)).toEqual([]);
+  });
+});
+
+describe('omc memory sync with the team keys', () => {
+  let shared: string;
+  let logged: string[];
+  let errored: string[];
+
+  beforeEach(() => {
+    shared = realpathSync.native(tempDir('omc-sync-team-shared-'));
+    logged = [];
+    errored = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logged.push(args.map(String).join(' ')); });
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errored.push(args.map(String).join(' ')); });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  /** Syncs each project with the shared folder, both directions. Every run must succeed. */
+  async function syncAll(...projects: string[]): Promise<void> {
+    for (const project of projects) expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
+  }
+
+  /** The device folder of the shared folder: the only one in a test that has one device. */
+  function deviceFolderOf(folder: string): string {
+    const [device] = readdirSync(folder).filter((name) => !name.startsWith('.'));
+    return join(folder, device);
+  }
+
+  /** Copies a team file into the shared folder of a project, the way the repository carries it to another checkout. */
+  function takeTeamFile(from: string, to: string): string {
+    const target = join(to, '.omc', 'wiki-shared', basename(from));
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(from, target);
+    return target;
+  }
+
+  it('carries the team keys with the memory, and a device that pulls them recognises the team copy of another device', async () => {
+    const a = tempDir('omc-sync-team-a-');
+    const b = tempDir('omc-sync-team-b-');
+    writePage(a, page('shared.md', 'shared text\n', '2026-12-01T10:00:00.000Z'));
+    const copy = shareEntry(a, 'shared.md');
+    const keys = readTeamKeys(a);
+    expect(keys).toHaveLength(1);
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+
+    const copied = takeTeamFile(copy.path, b);
+    expect(teamCopiesOfEntry(b, 'shared.md')).toEqual([]);
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(readTeamKeys(b)).toEqual(keys);
+    expect(teamCopiesOfEntry(b, 'shared.md').map((ref) => ref.id)).toEqual([basename(copied)]);
+
+    expect(await memoryDeleteCommand('shared.md', { project: b, yes: true })).toBe(0);
+    expect(teamCopiesOfEntry(b, 'shared.md')).toEqual([]);
+  });
+
+  it('leaves one team copy of an entry that two devices shared, and keeps the first key of each device', async () => {
+    const a = tempDir('omc-sync-team-two-a-');
+    const b = tempDir('omc-sync-team-two-b-');
+    for (const project of [a, b]) writePage(project, page('shared.md', 'shared text\n', '2026-12-01T10:00:00.000Z'));
+    shareEntry(a, 'shared.md');
+    const copyB = shareEntry(b, 'shared.md');
+    expect(readTeamKeys(a)).toHaveLength(1);
+    expect(readTeamKeys(b)).toHaveLength(1);
+    const firstA = readTeamKeys(a)[0];
+    const firstB = readTeamKeys(b)[0];
+
+    await syncAll(a, b, a, b);
+    expect(readTeamKeys(a)[0]).toBe(firstA);
+    expect(readTeamKeys(b)[0]).toBe(firstB);
+    expect(readTeamKeys(a)).toHaveLength(2);
+
+    takeTeamFile(copyB.path, a);
+    expect(teamCopiesOfEntry(a, 'shared.md')).toHaveLength(2);
+    const again = shareEntry(a, 'shared.md');
+    expect(again.removed).toHaveLength(1);
+
+    // The copy kept is the one whose name sorts first, on every device: the same name comes out on both.
+    const [first] = [teamTagOf(firstA, 'shared.md'), teamTagOf(firstB, 'shared.md')].map((tag) => tag.slice(0, 8)).sort();
+    expect(teamCopiesOfEntry(a, 'shared.md').map((ref) => ref.id)).toEqual([expect.stringMatching(new RegExp(`-${first}\\.md$`))]);
+  });
+
+  it('writes no file in a sync of both devices once they hold the same team keys', async () => {
+    const a = tempDir('omc-sync-team-same-a-');
+    const b = tempDir('omc-sync-team-same-b-');
+    writePage(a, page('from-a.md', 'from A\n', '2026-12-01T10:00:00.000Z'));
+    shareEntry(a, 'from-a.md');
+    writePage(b, page('from-b.md', 'from B\n', '2026-12-01T10:00:00.000Z'));
+    shareEntry(b, 'from-b.md');
+
+    await syncAll(a, b, a, b);
+    expect(readTeamKeys(a).slice().sort()).toEqual(readTeamKeys(b).slice().sort());
+    expect(readTeamKeys(a)).toHaveLength(2);
+    for (const project of [a, b]) {
+      logged.length = 0;
+      expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
+      expect(logged.join('\n')).toContain('changed 0');
+    }
+  });
+
+  it('exports the memory to a folder and to a JSON file without any team key', async () => {
+    const a = tempDir('omc-sync-team-export-a-');
+    writePage(a, page('shared.md', 'shared text\n', '2026-12-01T10:00:00.000Z'));
+    shareEntry(a, 'shared.md');
+    const keys = readTeamKeys(a);
+    expect(keys).toHaveLength(1);
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(rootIndexData(readBundleDir(deviceFolderOf(shared)))?.team_keys).toEqual(keys);
+
+    const bundle = join(tempDir('omc-sync-team-export-bundle-'), 'B');
+    expect(await memoryExportCommand({ project: a, out: bundle })).toBe(0);
+    const file = join(tempDir('omc-sync-team-export-json-'), 'B.json');
+    expect(await memoryExportCommand({ project: a, jsonFile: file })).toBe(0);
+    const exported = [...readBundleDir(bundle).values(), readFileSync(file, 'utf8')].join('\n');
+    expect(exported).toContain('shared text');
+    expect(exported).not.toContain('team_keys');
+    for (const key of keys) expect(exported).not.toContain(key);
+  });
+
+  it('imports a device folder with team keys without taking the keys into the project', async () => {
+    const a = tempDir('omc-sync-team-import-a-');
+    writePage(a, page('shared.md', 'shared text\n', '2026-12-01T10:00:00.000Z'));
+    shareEntry(a, 'shared.md');
+    const keys = readTeamKeys(a);
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(rootIndexData(readBundleDir(deviceFolderOf(shared)))?.team_keys).toEqual(keys);
+
+    const c = tempDir('omc-sync-team-import-c-');
+    const report = await importMemoryBundle({ projectRoot: c, files: readBundleDir(deviceFolderOf(shared)) });
+    expect(report.refused).toBeUndefined();
+    expect((await readAllPages(c)).map((entry) => entry.filename)).toEqual(['shared.md']);
+    expect(readTeamKeys(c)).toEqual([]);
+  });
+
+  it('takes no key from a folder it rejects, and takes only the valid keys of an accepted folder', async () => {
+    const a = tempDir('omc-sync-team-reject-a-');
+    writePage(a, page('shared.md', 'shared text\n', '2026-12-01T10:00:00.000Z'));
+    shareEntry(a, 'shared.md');
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    const valid = '1'.repeat(64);
+    const rejectedKey = '2'.repeat(64);
+
+    // A folder of its own, so the keys of device A are not in it.
+    const folder = realpathSync.native(tempDir('omc-sync-team-reject-folder-'));
+    const good = readBundleDir(deviceFolderOf(shared));
+    refreshBundleIndex(good, { teamKeys: ['not-a-key', valid] });
+    writeBundleDir(join(folder, 'device-good'), good);
+
+    // No index of the wiki folder: lint refuses the whole folder.
+    const broken = readBundleDir(deviceFolderOf(shared));
+    refreshBundleIndex(broken, { teamKeys: [rejectedKey] });
+    broken.delete('wiki/index.md');
+    writeBundleDir(join(folder, '000-broken'), broken);
+
+    const d = tempDir('omc-sync-team-reject-d-');
+    expect(await memorySyncCommand({ project: d, dir: folder, pull: true })).toBe(2);
+    expect(errored.join('\n')).toContain('000-broken');
+    expect(readTeamKeys(d)).toEqual([valid]);
+  });
+
+  it('keeps a damaged key file as it is, warns, and still imports the memory of the other devices', async () => {
+    const a = tempDir('omc-sync-team-damaged-a-');
+    writePage(a, page('shared.md', 'shared text\n', '2026-12-01T10:00:00.000Z'));
+    shareEntry(a, 'shared.md');
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+
+    const d = tempDir('omc-sync-team-damaged-d-');
+    const keysFile = join(getWikiDir(d), TEAM_KEYS_FILE);
+    writeText(keysFile, '{ not json');
+    expect(await memorySyncCommand({ project: d, dir: shared, pull: true })).toBe(0);
+    expect(readFileSync(keysFile, 'utf8')).toBe('{ not json');
+    expect(errored.join('\n')).toContain('team keys cannot be read');
+    expect((await readAllPages(d)).map((entry) => entry.filename)).toEqual(['shared.md']);
+  });
+
+  it('pulls a device folder that has no team keys as before, and keeps the keys the device has', async () => {
+    const a = tempDir('omc-sync-team-old-a-');
+    await writeProjectMemory(a, [note('from an earlier device')]);
+    const d = tempDir('omc-sync-team-old-d-');
+    writePage(d, page('shared.md', 'shared text\n', '2026-12-01T10:00:00.000Z'));
+    shareEntry(d, 'shared.md');
+    const own = readTeamKeys(d);
+    expect(own).toHaveLength(1);
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(rootIndexData(readBundleDir(deviceFolderOf(shared)))).not.toHaveProperty('team_keys');
+
+    expect(await memorySyncCommand({ project: d, dir: shared, pull: true })).toBe(0);
+    expect(readTeamKeys(d)).toEqual(own);
+    expect((await loadProjectMemory(d))?.customNotes.map((entry) => entry.content)).toEqual(['from an earlier device']);
   });
 });

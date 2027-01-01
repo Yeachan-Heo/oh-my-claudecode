@@ -49,11 +49,11 @@ export async function memoryBackupRunCommand(scope: MemoryBackupScope = {}): Pro
   }
 }
 
-/** `omc memory backup list`: one line per snapshot with its checkout, `BAD` when its verification fails. */
+/** `omc memory backup list`: one line per snapshot with its checkout, `BAD` when its verification fails, `other project` for another project identifier. */
 export async function memoryBackupListCommand(scope: MemoryBackupScope = {}): Promise<number> {
   try {
     for (const snapshot of listMemoryBackups(projectOf(scope))) {
-      console.log(`${snapshot.name} ${snapshot.bad ? 'BAD' : 'ok'}${snapshot.reason ? ` (${snapshot.reason})` : ''}, checkout ${snapshot.checkout}`);
+      console.log(`${snapshot.name} ${snapshot.bad ? 'BAD' : 'ok'}${snapshot.reason ? ` (${snapshot.reason})` : ''}, checkout ${snapshot.checkout}${snapshot.otherProject ? ', other project' : ''}`);
     }
     return 0;
   } catch (error) {

@@ -14,7 +14,7 @@ import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { readEvidence } from './wiki-evidence.js';
 import { canonical, RECEIPTS_DIR, REQUEST_ID_PATTERN } from './lifecycle.js';
 import { requireClaimKind, requireOntologyFingerprint, requireRelationType } from './ontology.js';
-import { getWikiDir, readPage, withWikiLock } from './storage.js';
+import { getWikiDir, readPage, withWikiLock, type WikiRoot } from './storage.js';
 
 const CLAIMS_DIR = 'claims';
 /** Claim and evidence ids are file names, so they use only letters, digits, dots, dashes and underscores. */
@@ -236,12 +236,12 @@ function toFrontmatter(values: Map<string, unknown>): ClaimFrontmatter | null {
   return fm;
 }
 
-function claimPath(root: string, id: string): string {
+function claimPath(root: WikiRoot, id: string): string {
   return join(getWikiDir(root), CLAIMS_DIR, `${id}.md`);
 }
 
 /** Read one claim by id. Null when it does not exist or its record is not valid. */
-export function readClaim(root: string, id: string): Claim | null {
+export function readClaim(root: WikiRoot, id: string): Claim | null {
   if (!CLAIM_ID_PATTERN.test(id)) return null;
   const path = claimPath(root, id);
   if (!existsSync(path)) return null;
@@ -250,7 +250,7 @@ export function readClaim(root: string, id: string): Claim | null {
 }
 
 /** Every valid claim of a wiki root, sorted by id. Records that do not parse are skipped. */
-export function listClaims(root: string): Claim[] {
+export function listClaims(root: WikiRoot): Claim[] {
   const dir = join(getWikiDir(root), CLAIMS_DIR);
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
@@ -281,7 +281,7 @@ export function listLiveClaims(root: string): Claim[] {
 }
 
 /** Write a claim record. MUST be called inside withWikiLock. */
-export function writeClaimUnsafe(root: string, claim: Claim): void {
+export function writeClaimUnsafe(root: WikiRoot, claim: Claim): void {
   const dir = join(getWikiDir(root), CLAIMS_DIR);
   mkdirSync(dir, { recursive: true });
   atomicWriteFileSync(claimPath(root, claim.frontmatter.id), serializeClaim(claim));

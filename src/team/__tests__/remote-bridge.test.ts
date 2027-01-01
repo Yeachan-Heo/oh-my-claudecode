@@ -948,6 +948,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     expect(fire(PROGRESS_MS)).toBe(true);
 
     await expect(run).rejects.toMatchObject({ code: 'no_progress' });
+    expect(linkRecord()).toMatchObject({ state: 'ended' });
   });
 
   it('reports each lost connection to onRetry before the pause that follows it', async () => {
@@ -969,6 +970,16 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     expect(await run).toBe(0);
     expect(retries).toEqual([{ attempt: 1, delayMs: RETRY_MS, message: expect.stringContaining('ssh ended with exit code 1') }]);
+  });
+
+  it('rejects the sync before any start on the host when the link record cannot be written', async () => {
+    hostLines([state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })]);
+    const { clock } = manualClock();
+    // A directory where the record goes makes every write of the record fail.
+    mkdirSync(join(teamStateRoot(base, TEAM), 'workers', WORKER, 'remote-link.json'));
+
+    await expect(syncRemoteWorker(writeSpec(), { cwd: base, clock })).rejects.toThrow();
+    expect(syncStarts()).toBe(0);
   });
 
   it('closes the connection and its timers when the signal is aborted, and rejects with aborted', async () => {

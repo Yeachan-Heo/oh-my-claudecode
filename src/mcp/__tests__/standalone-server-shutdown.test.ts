@@ -44,8 +44,10 @@ vi.mock('../tool-registry.js', () => ({
   allTools: [],
   buildAllTools: () => [],
   buildListToolsResponse: () => ({ tools: [] }),
-  builtinToolNames: () => [],
+  builtinToolNames: () => new Set<string>(),
   getEnabledTools: () => [],
+  prepareOnlyToolsProcess: () => undefined,
+  standaloneTools: () => [],
 }));
 vi.mock('../../tools/opt-in-tools.js', () => ({ optInInstructions: () => undefined }));
 vi.mock('../../tools/codegraph-tools.js', () => ({ killActiveCodegraphChildren: mocks.killActiveCodegraphChildren }));
@@ -122,7 +124,7 @@ describe('standalone server graceful shutdown', () => {
     mocks.shutdownDebugSessions.mockReturnValue(new Promise(() => undefined));
     const shutdown = await loadShutdown();
     void shutdown('SIGTERM');
-    for (let i = 0; i < 10; i++) await Promise.resolve();
+    for (let i = 0; i < 50; i++) await Promise.resolve();
 
     expect(mocks.cleanupOwnedBridgeSessions).toHaveBeenCalledTimes(1);
     expect(mocks.closeLspOnShutdown).toHaveBeenCalledTimes(1);

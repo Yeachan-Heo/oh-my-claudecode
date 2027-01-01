@@ -9,7 +9,7 @@ import { parseFrontmatter, serializePage } from '../../../hooks/wiki/storage.js'
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { createEntry, listEntries, readEntry, replaceEntry, type EntryRecord, type ReplaceOptions } from '../entries.js';
+import { createEntry, EntryChangedError, listEntries, readEntry, replaceEntry, type EntryRecord, type ReplaceOptions } from '../entries.js';
 
 // Makes the next write to a file whose path ends with `failure.on` throw, once.
 const failure = vi.hoisted(() => ({ on: null as string | null }));
@@ -445,5 +445,89 @@ describe('memory entries', () => {
     replaceEntry(dir, old.id, input, options);
     expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: 'new-night.md', validUntil: '2027-01-14' });
     expect(readEntry(dir, 'new-night.md')).toMatchObject({ lifecycle: 'active', supersedes: [old.id], validFrom: '2027-01-14' });
+  });
+
+  it('records the Claude Code note an entry replaced by its path and hash, and refuses a second entry for the same note text', () => {
+    const dir = project('note-replaced');
+    const notePath = join(base, 'claude', 'user_role.md');
+    const noteHash = sha256Hex('Refunds go to the card.');
+    const first = createEntry(dir, {
+      title: 'Refund card',
+      body: 'Refunds go to the card.',
+      decidedOn: '2027-01-10',
+      replacesNote: { path: notePath, sha256: noteHash },
+    });
+    expect(readEntry(dir, first.id)?.replacedNote).toEqual({ path: notePath, sha256: noteHash });
+
+    const again = { title: 'Refund card again', body: 'Refunds go to the card.', decidedOn: '2027-01-10' };
+    expect(() => createEntry(dir, { ...again, replacesNote: { path: notePath, sha256: noteHash } })).toThrow(EntryChangedError);
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([first.id]);
+  });
+
+  it('refuses a second entry for a note that another entry replaced, also under the same title, as EntryChangedError', () => {
+    const dir = project('note-same-title');
+    const notePath = join(base, 'claude', 'user_role.md');
+    const note = { path: notePath, sha256: sha256Hex('Refunds go to the card.') };
+    const first = createEntry(dir, { title: 'Refund card', body: 'Refunds go to the card.', decidedOn: '2027-01-10', replacesNote: note });
+
+    // The second caller judged the note before the first entry was written, so it names the same title and the same note.
+    expect(() => createEntry(dir, { title: 'Refund card', body: 'Refunds go to the card.', decidedOn: '2027-01-10', replacesNote: note }))
+      .toThrow(EntryChangedError);
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([first.id]);
+  });
+
+  it('replaces a note again once its text has changed', () => {
+    const dir = project('note-changed');
+    const notePath = join(base, 'claude', 'user_role.md');
+    createEntry(dir, {
+      title: 'Refund card',
+      body: 'Refunds go to the card.',
+      decidedOn: '2027-01-10',
+      replacesNote: { path: notePath, sha256: sha256Hex('Refunds go to the card.') },
+    });
+    const changed = createEntry(dir, {
+      title: 'Refund card again',
+      body: 'Refunds go to the card within 30 days.',
+      decidedOn: '2027-01-11',
+      replacesNote: { path: notePath, sha256: sha256Hex('Refunds go to the card within 30 days.') },
+    });
+    expect(readEntry(dir, changed.id)?.replacedNote?.sha256).toBe(sha256Hex('Refunds go to the card within 30 days.'));
+    expect(listEntries(dir)).toHaveLength(2);
+  });
+
+  it('refuses a replacement whose expected revision is stale, and leaves the old entry as it was', () => {
+    const dir = project('stale-revision');
+    const old = createEntry(dir, { title: 'Stale old', body: 'Keep the old text.', decidedOn: '2026-06-01' });
+    const current = readEntry(dir, old.id)!;
+    const stale = { expectedRevision: current.revision + 3, expectedSha256: current.sha256, requestId: 'req-stale-revision' };
+
+    expect(() => replaceEntry(dir, old.id, { title: 'Stale new', body: 'y', decidedOn: '2027-01-14' }, stale)).toThrow(EntryChangedError);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'active', revision: current.revision });
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id]);
+  });
+
+  it('refuses a replacement whose expected file hash is stale, and leaves the old entry as it was', () => {
+    const dir = project('stale-hash');
+    const old = createEntry(dir, { title: 'Hash old', body: 'Keep the old text.', decidedOn: '2026-06-01' });
+    const current = readEntry(dir, old.id)!;
+    const stale = { expectedRevision: current.revision, expectedSha256: 'a'.repeat(64), requestId: 'req-stale-hash' };
+
+    expect(() => replaceEntry(dir, old.id, { title: 'Hash new', body: 'y', decidedOn: '2027-01-14' }, stale)).toThrow(EntryChangedError);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'active', revision: current.revision });
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id]);
+  });
+
+  it('refuses a replacement judged before another replacement of the same entry, as EntryChangedError, and writes nothing', () => {
+    const dir = project('lost-race');
+    const old = createEntry(dir, { title: 'Race old', body: 'Keep the old text.', decidedOn: '2026-06-01' });
+    // Both callers read the entry before either of them writes.
+    const judged = readEntry(dir, old.id);
+    if (judged === null) throw new Error('the entry was not written');
+    const winner = replaceEntry(dir, old.id, { title: 'Race winner', body: 'y', decidedOn: '2027-01-10' }, optionsFor(judged, 'req-race-winner'));
+
+    expect(() => replaceEntry(dir, old.id, { title: 'Race loser', body: 'z', decidedOn: '2027-01-11' }, optionsFor(judged, 'req-race-loser')))
+      .toThrow(EntryChangedError);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: winner.id });
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id, winner.id].sort());
   });
 });

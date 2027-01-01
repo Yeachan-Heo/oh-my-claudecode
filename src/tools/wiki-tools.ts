@@ -24,6 +24,7 @@ import { memoryGuardEnabled } from '../lib/memory-guard/config.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { wikiIdOf } from '../lib/memory-guard/items.js';
 import { memoryEgress } from '../lib/external-policy.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import {
   findMemoryDoc,
@@ -184,6 +185,8 @@ export const wikiIngestTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: WikiIngestToolArgs) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     try {
       if (titleHoldsCredential(args.title)) {
         return {
@@ -244,7 +247,7 @@ export const wikiIngestTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${sourceLines(result)}${formatRelationOutcome(result)}${guardLine(decision)}${settleNote}`,
+          text: `Wiki ingest complete.\n- Created: ${result.created.join(', ') || 'none'}\n- Updated: ${result.updated.join(', ') || 'none'}\n- Total affected: ${result.totalAffected}${sourceLines(result)}${formatRelationOutcome(result)}${formatWarning(result)}${guardLine(decision)}${settleNote}`,
         }],
       };
     } catch (error) {
@@ -281,6 +284,11 @@ function formatRelationOutcome(result: WikiIngestResult): string {
     lines.push(`- Rejected relation ${rejected.rel} -> ${rejected.to}: ${rejected.reason}`);
   }
   return lines.map(line => `\n${line}`).join('');
+}
+
+/** The warning line of an ingest, e.g. the unreadable lists it replaced. Empty when there is no warning. */
+function formatWarning(result: WikiIngestResult): string {
+  return result.warning === undefined ? '' : `\n- Warning: ${result.warning}`;
 }
 
 const wikiRelationArgSchema = z.object({
@@ -568,6 +576,8 @@ export const wikiAddTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: WikiAddArgs) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     try {
       if (titleHoldsCredential(args.title)) {
         return {
@@ -768,11 +778,11 @@ export const wikiAddIndexTool: ToolDefinition<typeof wikiAddIndexSchema> = {
 // ============================================================================
 
 /** A page as wiki_read shows it: a header with the metadata, then the content. */
-/** With the history switch on, a withdrawn page gives its state and no text, and a superseded page names its successor. */
+/** With the history switch on, a withdrawn page gives its state and no text. A superseded page names its successor whatever the switch says. */
 function formatPageText(root: string, page: WikiPage): string {
   const fm = page.frontmatter;
-  const lifecycle = historyEnabled() ? fm.lifecycle : undefined;
-  if (lifecycle === 'withdrawn') {
+  const lifecycle = fm.lifecycle;
+  if (lifecycle === 'withdrawn' && historyEnabled()) {
     return `## ${fm.title}\n**Lifecycle:** withdrawn | **Updated:** ${fm.updated}\n\nThe page is withdrawn and not served. Read an earlier version with knownAsOf.`;
   }
   const links = resolveStoredLinks(page, linked => readPage(root, linked));
@@ -1039,6 +1049,8 @@ export const wikiDeleteTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     try {
       const resolved = resolveWikiRoot(args.workingDirectory);
       if (!resolved.ok) {
@@ -1243,6 +1255,8 @@ export const wikiLifecycleTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: WikiLifecycleArgs) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     try {
       if (!historyEnabled()) {
         return {

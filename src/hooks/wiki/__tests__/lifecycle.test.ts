@@ -17,7 +17,7 @@ import { deletePageUnsafe, listPages, parseFrontmatter, readIndex, readPage, res
 import { readHistoryRows, readSnapshotBytes, sha256Hex } from '../history.js';
 import { ingestKnowledge } from '../ingest.js';
 import { listPageVersions, readPastPage } from '../past-time.js';
-import { WIKI_SCHEMA_VERSION } from '../types.js';
+import { WIKI_SCHEMA_VERSION, type WikiPage } from '../types.js';
 
 const T0 = '2026-01-10T09:00:00.000Z';
 
@@ -252,6 +252,33 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(readPage(tempDir, 'auth-v2.md')?.content).toContain('edited after the correction');
     const receipt = JSON.parse(fs.readFileSync(wikiPath('.receipts/req-correct-undo.json'), 'utf-8'));
     expect(receipt.undoneBy).toBeUndefined();
+  });
+
+  it('undoes a correction after an edit of its replacement was undone, as the page holds what the correction left', () => {
+    seed('auth.md', 'Auth', 'old text');
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-chain',
+      reason: 'fixed the flow',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'edit', page: 'auth-v2.md', content: 'edited text', expectedRevision: 1, requestId: 'req-edit-replacement', reason: 'typo',
+    });
+    runWikiLifecycle(tempDir, {
+      action: 'undo', target: 'req-edit-replacement', requestId: 'req-undo-edit', reason: 'wrong edit',
+    });
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo', target: 'req-correct-chain', requestId: 'req-undo-correct', reason: 'undo the correction',
+    });
+
+    expect(listPages(tempDir)).toEqual(['auth.md']);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).not.toBe('superseded');
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.superseded_by).toBeUndefined();
   });
 
   it('finishes an undo that an interruption stopped after it wrote the original back', () => {
@@ -899,6 +926,199 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
   });
 
+  it('refuses a merge of a page whose relations line it cannot read, and changes neither file', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.', {
+      relations: [{ rel: 'OWNS', to: 'billing.md', source: 'notes.md', evidence: 'Alice owns billing' }],
+    });
+    const text = fs.readFileSync(wikiPath('seu.md'), 'utf-8');
+    fs.writeFileSync(wikiPath('seu.md'), text.replace('\n---\n', '\nrelations: [not json\n---\n'));
+    const survivorBefore = sha256Hex(fs.readFileSync(wikiPath('seu.md')));
+    const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-raw-relations',
+      reason: 'same university',
+    })).toThrow(/seu\.md: relations line in page is not valid JSON; fix it by hand; merge refused/);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('seu.md')))).toBe(survivorBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')))).toBe(otherBefore);
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(false);
+  });
+
+  /** Replaces the line of `key` in a page with `raw`, or adds `raw` to its frontmatter when the page has no such line. */
+  function setKeyLines(filename: string, key: string, raw: string): void {
+    const file = wikiPath(filename);
+    const text = fs.readFileSync(file, 'utf-8');
+    const line = new RegExp(`^${key}: .*$`, 'm');
+    fs.writeFileSync(file, line.test(text) ? text.replace(line, raw) : text.replace('\n---\n', `\n${raw}\n---\n`));
+  }
+
+  /** Puts a raw block under `key` in a page: a mapping where a list is expected, which this version cannot read. */
+  function setUnreadableList(filename: string, key: string): void {
+    setKeyLines(filename, key, `${key}:\n  key: value`);
+  }
+
+  it.each([
+    ['aliases', 'seu.md'],
+    ['aliases', 'southeast-university.md'],
+    ['links', 'seu.md'],
+    ['merged_from', 'seu.md'],
+  ])('refuses a merge of a page whose %s line it cannot read (%s), and changes neither file', (key, unreadablePage) => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    setUnreadableList(unreadablePage, key);
+    const survivorBefore = sha256Hex(fs.readFileSync(wikiPath('seu.md')));
+    const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: `req-merge-raw-${key}-${unreadablePage}`,
+      reason: 'same university',
+    })).toThrow(`${unreadablePage}: ${key} line in page is not a list this version reads; write it as ${key}: ["..."] or delete the line; merge refused`);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('seu.md')))).toBe(survivorBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')))).toBe(otherBefore);
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(false);
+  });
+
+  it('refuses a merge of a merged page whose relations line it cannot read, and changes neither file', () => {
+    // Guard: the merged page is refused on a relations line before the change too.
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.', {
+      relations: [{ rel: 'OWNS', to: 'billing.md', source: 'notes.md', evidence: 'Alice owns billing' }],
+    });
+    setKeyLines('southeast-university.md', 'relations', 'relations: [not json');
+    const survivorBefore = sha256Hex(fs.readFileSync(wikiPath('seu.md')));
+    const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-raw-relations-other',
+      reason: 'same university',
+    })).toThrow(/southeast-university\.md: relations line in page is not valid JSON; fix it by hand; merge refused/);
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('seu.md')))).toBe(survivorBefore);
+    expect(sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')))).toBe(otherBefore);
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(false);
+  });
+
+  it.each(['links', 'merged_from'])('merges when the merged page holds a raw %s line, and archives the page unchanged', key => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    setUnreadableList('southeast-university.md', key);
+    const otherBefore = sha256Hex(fs.readFileSync(wikiPath('southeast-university.md')));
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: `req-merge-other-raw-${key}`,
+      reason: 'same university',
+    });
+
+    expect(sha256Hex(fs.readFileSync(wikiPath('archive/southeast-university.md')))).toBe(otherBefore);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
+  });
+
+  it.each([
+    ['aliases', 'seu.md'],
+    ['aliases', 'southeast-university.md'],
+    ['links', 'seu.md'],
+    ['links', 'southeast-university.md'],
+    ['merged_from', 'seu.md'],
+    ['merged_from', 'southeast-university.md'],
+  ])('merges when the %s key of %s has no value, as an empty list', (key, emptyPage) => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    setKeyLines(emptyPage, key, `${key}:`);
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: `req-merge-empty-${key}-${emptyPage}`,
+      reason: 'same university',
+    });
+
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
+  });
+
+  it('merges pages saved with CRLF line endings and one-line lists', () => {
+    // Guard: readable before the change too; it pins that CRLF and one-line lists are not refused.
+    seed('seu.md', 'seu', 'SEU is a university.', { aliases: ['SEU'] });
+    seed('southeast-university.md', 'Southeast University', 'The same university.', {
+      aliases: ['Southeast'],
+      merged_from: ['old.md'],
+    });
+    for (const filename of ['seu.md', 'southeast-university.md']) {
+      fs.writeFileSync(wikiPath(filename), fs.readFileSync(wikiPath(filename), 'utf-8').replace(/\n/g, '\r\n'));
+    }
+
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-crlf-one-line',
+      reason: 'same university',
+    });
+
+    expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.aliases).toEqual(expect.arrayContaining(['SEU', 'Southeast']));
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
+  });
+
+  it('keeps an unreadable links line of a page that the merge redirects to the survivor', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    seed('ana.md', 'Ana', 'Ana studies at [[Southeast University]].');
+    setUnreadableList('ana.md', 'links');
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-redirect-raw-links',
+      reason: 'same university',
+    });
+
+    const ana = fs.readFileSync(wikiPath('ana.md'), 'utf-8');
+    expect(ana).toContain('Ana studies at [[seu]].');
+    expect(ana).toContain('\nlinks:\n  key: value\n');
+  });
+
+  it('undo of a merge keeps the unreadable links line of a third page', () => {
+    seed('seu.md', 'seu', 'SEU is a university.');
+    seed('southeast-university.md', 'Southeast University', 'The same university.');
+    seed('ana.md', 'Ana', 'Ana studies at [[Southeast University]].');
+    setUnreadableList('ana.md', 'links');
+    const anaBefore = readPage(tempDir, 'ana.md')?.content;
+    runWikiLifecycle(tempDir, {
+      action: 'merge',
+      page: 'seu.md',
+      other: 'southeast-university.md',
+      requestId: 'req-merge-third-links',
+      reason: 'same university',
+    });
+
+    runWikiLifecycle(tempDir, {
+      action: 'undo',
+      target: 'req-merge-third-links',
+      requestId: 'req-undo-third-links',
+      reason: 'merged by mistake',
+    });
+
+    expect(readPage(tempDir, 'ana.md')?.content).toBe(anaBefore);
+    expect(fs.readFileSync(wikiPath('ana.md'), 'utf-8')).toContain('\nlinks:\n  key: value\n');
+  });
+
   it('keeps a dead quote of the merged page out of the survivor and out of the graph', () => {
     seed('seu.md', 'seu', 'SEU is a university.');
     seed('billing.md', 'Billing', 'Billing is run by the finance team.');
@@ -1360,6 +1580,25 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(rewritten?.about).toBeUndefined();
   });
 
+  it('correct keeps a scalar about as the raw line it was written as', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const text = fs.readFileSync(wikiPath('auth.md'), 'utf-8');
+    fs.writeFileSync(wikiPath('auth.md'), text.replace('\n---\n', '\nabout: tekst\n---\n'));
+
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-scalar-about',
+      reason: 'fixed the flow',
+    });
+
+    expect(fs.readFileSync(wikiPath('auth-v2.md'), 'utf-8')).toContain('\nabout: tekst\n');
+    expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.extra).toContain('about: tekst');
+  });
+
   it('correct refuses a decision day before the page holds from, a later day and an impossible day, and changes nothing', () => {
     seed('auth.md', 'Auth', 'old text', { valid_from: '2026-03-01' });
     const input = { action: 'correct' as const, page: 'auth.md', title: 'Auth v2', content: 'new text', expectedRevision: 1, reason: 'fixed the flow' };
@@ -1771,6 +2010,190 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       }
       expect(fs.existsSync(wikiPath('southeast-university.md'))).toBe(false);
       expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'archive', 'southeast-university.md'))).toBe(true);
+    });
+  });
+
+  describe('edit', () => {
+    it('keeps the file name and the title, and stores the replaced text as a version', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+
+      const receipt = runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 1,
+        requestId: 'req-edit-1',
+        reason: 'typo in the TTL',
+      });
+
+      expect(listPages(tempDir)).toEqual(['decision.md']);
+      const page = readPage(tempDir, 'decision.md');
+      expect(page?.frontmatter).toMatchObject({ title: 'Cache TTL', revision: 2 });
+      expect(page?.frontmatter.lifecycle).toBeUndefined();
+      expect(page?.content).toContain('Use 60 seconds.');
+      expect(page?.content).not.toContain('Use 30 seconds.');
+      expect(receipt.effects).toEqual([
+        expect.objectContaining({ kind: 'write', filename: 'decision.md', revisionBefore: 1, revisionAfter: 2 }),
+      ]);
+      expect(readSnapshotBytes(path.join(tempDir, '.omc', 'wiki'), 'decision.md', 1)?.toString('utf-8')).toContain('Use 30 seconds.');
+    });
+
+    it('refuses an expected revision that is not the current one, and keeps the file', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      seed('decision.md', 'Cache TTL', 'Use 45 seconds.');
+      const before = sha256Hex(fs.readFileSync(wikiPath('decision.md')));
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 1,
+        requestId: 'req-edit-stale',
+        reason: 'typo in the TTL',
+      })).toThrow(/revision_mismatch/);
+
+      expect(sha256Hex(fs.readFileSync(wikiPath('decision.md')))).toBe(before);
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
+    });
+
+    it('undo writes back the text the edit replaced, under the same title', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 1,
+        requestId: 'req-edit-undo',
+        reason: 'typo in the TTL',
+      });
+
+      const receipt = runWikiLifecycle(tempDir, {
+        action: 'undo',
+        target: 'req-edit-undo',
+        requestId: 'req-undo-edit',
+        reason: 'wrong edit',
+      });
+
+      expect(receipt.action).toBe('undo');
+      const page = readPage(tempDir, 'decision.md');
+      expect(page?.content).toContain('Use 30 seconds.');
+      expect(page?.content).not.toContain('Use 60 seconds.');
+      expect(page?.frontmatter.title).toBe('Cache TTL');
+      expect(listPages(tempDir)).toEqual(['decision.md']);
+    });
+
+    it('a second undo takes back the edit before the first, when the page holds what the second undo left', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 45 seconds.', expectedRevision: 1, requestId: 'req-edit-first', reason: 'first',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 2, requestId: 'req-edit-second', reason: 'second',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-second', requestId: 'req-undo-second', reason: 'wrong second edit',
+      });
+      expect(readPage(tempDir, 'decision.md')?.content).toContain('Use 45 seconds.');
+
+      const receipt = runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-first', requestId: 'req-undo-first', reason: 'wrong first edit',
+      });
+
+      expect(receipt.action).toBe('undo');
+      const page = readPage(tempDir, 'decision.md');
+      expect(page?.content).toContain('Use 30 seconds.');
+      expect(page?.content).not.toContain('Use 45 seconds.');
+      expect(page?.frontmatter.title).toBe('Cache TTL');
+      expect(listPages(tempDir)).toEqual(['decision.md']);
+    });
+
+    it('refuses a second undo after a hand edit between the undos, and changes nothing', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 45 seconds.', expectedRevision: 1, requestId: 'req-edit-first', reason: 'first',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 2, requestId: 'req-edit-second', reason: 'second',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-second', requestId: 'req-undo-second', reason: 'wrong second edit',
+      });
+      fs.appendFileSync(wikiPath('decision.md'), '\nAdded by hand.\n');
+      const before = sha256Hex(fs.readFileSync(wikiPath('decision.md')));
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-first', requestId: 'req-undo-first', reason: 'wrong first edit',
+      })).toThrow(/decision\.md changed since req-edit-first; undo refused/);
+
+      expect(sha256Hex(fs.readFileSync(wikiPath('decision.md')))).toBe(before);
+      expect(readPage(tempDir, 'decision.md')?.content).toContain('Added by hand.');
+    });
+
+    it.each<[string, (page: WikiPage) => WikiPage]>([
+      ['the title', page => ({ ...page, frontmatter: { ...page.frontmatter, title: 'Cache TTL v2' } })],
+      ['the tags', page => ({ ...page, frontmatter: { ...page.frontmatter, tags: ['other'] } })],
+      ['recall', page => ({ ...page, frontmatter: { ...page.frontmatter, recall: true } })],
+      ['recall_summary', page => ({ ...page, frontmatter: { ...page.frontmatter, recall_summary: 'Use 30 seconds.' } })],
+      ['lifecycle', page => ({ ...page, frontmatter: { ...page.frontmatter, lifecycle: 'withdrawn' } })],
+      ['the text', page => ({ ...page, content: '\n# Cache TTL\n\nUse 50 seconds.\n' })],
+    ])('refuses a second undo after a change to %s made between the undos, and changes nothing', (_label, change) => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 45 seconds.', expectedRevision: 1, requestId: 'req-edit-first', reason: 'first',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 2, requestId: 'req-edit-second', reason: 'second',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-second', requestId: 'req-undo-second', reason: 'wrong second edit',
+      });
+      writePage(tempDir, change(readPage(tempDir, 'decision.md')!));
+      const before = sha256Hex(fs.readFileSync(wikiPath('decision.md')));
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-first', requestId: 'req-undo-first', reason: 'wrong first edit',
+      })).toThrow(/decision\.md changed since req-edit-first; undo refused/);
+
+      expect(sha256Hex(fs.readFileSync(wikiPath('decision.md')))).toBe(before);
+    });
+
+    it('repeats a request id with the same receipt and adds no version', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      const input = {
+        action: 'edit' as const,
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 1,
+        requestId: 'req-edit-repeat',
+        reason: 'typo in the TTL',
+      };
+
+      const first = runWikiLifecycle(tempDir, input);
+      const again = runWikiLifecycle(tempDir, input);
+
+      expect(again).toEqual(first);
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
+    });
+
+    it('refuses to edit a withdrawn page', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'withdraw',
+        page: 'decision.md',
+        expectedRevision: 1,
+        requestId: 'req-withdraw-before-edit',
+        reason: 'no longer true',
+      });
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'edit',
+        page: 'decision.md',
+        content: 'Use 60 seconds.',
+        expectedRevision: 2,
+        requestId: 'req-edit-withdrawn',
+        reason: 'typo in the TTL',
+      })).toThrow(/not active/);
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
     });
   });
 });

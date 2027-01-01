@@ -5,6 +5,8 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
+import { approveEntry } from '../../../features/memory/approvals.js';
+import { readEntry } from '../../../features/memory/entries.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { writePage } from '../../wiki/storage.js';
 import type { WikiPage } from '../../wiki/types.js';
@@ -92,6 +94,13 @@ function approvedPage(summary: string, filename = 'deploy.md', title = 'Deploy')
       recall_summary: summary,
     },
   };
+}
+
+// Approves a written page as memory_save does: with the sha256 of the whole file. Under OMC_MEMORY=1 a page waits for this.
+function approveSaved(project: string, filename: string): void {
+  const entry = readEntry(project, filename);
+  if (entry === null) throw new Error(`no entry ${filename}`);
+  approveEntry(project, filename, entry.sha256);
 }
 
 // Runs body in a fresh project with its own HOME and OMC_HOME, under the given environment, and restores the environment after.
@@ -189,7 +198,10 @@ function projectMemory(project: string, userDirectives: unknown[]) {
 // Runs one worker for the prompt over the given pages, directives and injected ids, and returns the items it settled.
 async function runWorker(run: WorkerRun): Promise<SettledItem[]> {
   return inProject(run.env ?? {}, async (project) => {
-    for (const page of run.pages ?? []) writePage(project, page);
+    for (const page of run.pages ?? []) {
+      writePage(project, page);
+      if (run.env?.OMC_MEMORY === '1') approveSaved(project, page.filename);
+    }
     if (run.directives) await saveProjectMemory(project, projectMemory(project, run.directives));
     if (run.injected) {
       const state = readState(project, RUN_SESSION);
@@ -273,6 +285,14 @@ describe('runRecallWorker with the local gate (OMC_MEMORY=1)', () => {
     const [first, ...rest] = top;
     expect(ids(await runWorker({ prompt, env: LOCAL, pages: slots, injected: [first] }))).toEqual(rest);
   });
+
+  it('settles both entries that share the topic word of a question', async () => {
+    const both = [
+      approvedPage('Deploy staging notes.', 'deploy-staging.md', 'Deploy staging'),
+      approvedPage('Deploy production notes.', 'deploy-production.md', 'Deploy production'),
+    ];
+    expect(ids(await runWorker({ prompt: 'Kiedy robimy deploy?', env: LOCAL, pages: both })).sort()).toEqual(['wiki:deploy-production', 'wiki:deploy-staging']);
+  });
 });
 
 describe('runRecallWorker keeps the escalate and always gates', () => {
@@ -310,6 +330,7 @@ describe('runRecallWorker keeps a switch of the working directory out of the bac
         await fsp.writeFile(path.join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
       }
       writePage(project, approvedPage('Deployment window is Thursday from 14 to 16.'));
+      approveSaved(project, 'deploy.md');
       const runModel = vi.fn(async (): Promise<string | null> => '{"ids":[]}');
       const runId = startRecallWorker({
         cwd, root: project, sessionId: RUN_SESSION, prompt: PROMPT, workerScript: path.join(project, 'unused-worker.mjs'), env: {},

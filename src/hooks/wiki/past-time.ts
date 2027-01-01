@@ -8,7 +8,7 @@
 
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { join } from 'path';
-import { getWikiDir, listPages, parseFrontmatter, readPage } from './storage.js';
+import { getWikiDir, listPages, parseFrontmatter, readPage, type WikiRoot } from './storage.js';
 import {
   HISTORY_DIR,
   filenameFromHistorySlug,
@@ -18,6 +18,7 @@ import {
   sha256Hex,
   unsafePageFilename,
 } from './history.js';
+import { localDay } from './lifecycle.js';
 import type { WikiPage } from './types.js';
 
 export type WikiVerdict = 'value' | 'no_recorded_assertion' | 'withdrawn' | 'ended' | 'not_retained';
@@ -86,7 +87,7 @@ function snapshotPage(wikiDir: string, filename: string, revision: number): Wiki
 }
 
 /** Every version of a page, oldest first. The current version, when the page exists, is last. */
-function loadVersions(root: string, filename: string): Version[] {
+function loadVersions(root: WikiRoot, filename: string): Version[] {
   const wikiDir = getWikiDir(root);
   const rows = readHistoryRows(wikiDir, filename);
   const versions: Version[] = rows.map(row => {
@@ -142,7 +143,7 @@ function loadVersions(root: string, filename: string): Version[] {
 }
 
 /** Every history entry of a page, oldest first, for wiki_history. Empty when the page is unknown. */
-export function listPageVersions(root: string, filename: string): WikiVersionInfo[] {
+export function listPageVersions(root: WikiRoot, filename: string): WikiVersionInfo[] {
   return loadVersions(root, filename).map(version => version.info);
 }
 
@@ -162,7 +163,7 @@ function buildCoverage(knownAsOf: string, verdict: WikiVerdict, gaps: WikiGapRea
  * Only the value verdict carries the page; the others say why no text is returned.
  */
 export function readPastPage(
-  root: string,
+  root: WikiRoot,
   filename: string,
   options: WikiTimeOptions,
   keepWithdrawn = false,
@@ -245,6 +246,54 @@ export function pagesAt(root: string, options: WikiTimeOptions, includeInactive 
 /** The pages whose text at these times the history no longer keeps: a search or a list cannot read them. */
 export function notRetainedAt(root: string, options: WikiTimeOptions): string[] {
   return allPageFilenames(root).filter(filename => readPastPage(root, filename, options)?.verdict === 'not_retained');
+}
+
+/**
+ * A day of the world clock as YYYY-MM-DD: a stored date as it is, or a timestamp on its local day, as localDay gives it.
+ * Null when the text is not a date.
+ */
+export function worldDayOf(value: string): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (match) {
+    const [year, month, date] = [Number(match[1]), Number(match[2]), Number(match[3])];
+    const probe = new Date(Date.UTC(year, month - 1, date));
+    const real = probe.getUTCFullYear() === year && probe.getUTCMonth() === month - 1 && probe.getUTCDate() === date;
+    return real ? value : null;
+  }
+  const instant = new Date(value);
+  return Number.isNaN(instant.getTime()) ? null : localDay(instant);
+}
+
+/** The world-time days a version holds, as YYYY-MM-DD. `until` is null when nothing ends the version. */
+export interface WikiHeldDays {
+  from: string;
+  until: string | null;
+}
+
+/**
+ * The world-time days of a version. It holds from its valid_from, or from its creation day when it has none. It ends on its
+ * valid_until. A superseded page without one ends on its successor's valid_from, or on the day it was replaced. A version
+ * that is no longer the current file ends on `replacedAt`, the record time it stopped being current. Null when the start
+ * of the version cannot be read.
+ */
+export function heldDays(root: string, page: WikiPage, replacedAt: string | null): WikiHeldDays | null {
+  const fm = page.frontmatter;
+  const from = (fm.valid_from === undefined ? null : worldDayOf(fm.valid_from)) ?? worldDayOf(fm.created);
+  if (from === null) return null;
+  return { from, until: untilDay(root, page, replacedAt) };
+}
+
+function untilDay(root: string, page: WikiPage, replacedAt: string | null): string | null {
+  const fm = page.frontmatter;
+  const own = fm.valid_until === undefined ? null : worldDayOf(fm.valid_until);
+  if (own !== null) return own;
+  if (fm.lifecycle === 'superseded') {
+    const successor = fm.superseded_by === undefined ? null : readPage(root, fm.superseded_by);
+    const successorStart = successor?.frontmatter.valid_from;
+    const start = successorStart === undefined ? null : worldDayOf(successorStart);
+    return start ?? worldDayOf(fm.lifecycle_at ?? fm.updated);
+  }
+  return replacedAt === null ? null : worldDayOf(replacedAt);
 }
 
 /** The stored versions of a page, newest first, as wiki_history and `omc memory history` print them. */

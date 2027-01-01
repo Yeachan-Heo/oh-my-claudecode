@@ -28,7 +28,6 @@ const WHITELIST_FILES = new Set([
   // Canonical path resolvers (source of truth)
   'src/lib/worktree-paths.ts',
   'scripts/lib/state-root.mjs',
-  'scripts/lib/state-root.cjs',
   // Global (home-scoped) state root for hook scripts; mirrors getGlobalOmcStateRoot() in src/utils/paths.ts
   'scripts/lib/global-state-root.mjs',
   // The gate itself (contains '.omc' literals in its own patterns)

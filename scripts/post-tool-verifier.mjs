@@ -18,7 +18,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { downscaledCopyPath, downscaledSourceStateName, imageMaxPx, isDownscaleSource, takeDownscaledSource } from './lib/png-resize.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { findWorkspaceRoot, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -174,22 +174,9 @@ function resolveOmcRoot(startDir) {
     );
   }
 
-  // 2) Walk up looking for .omc-workspace marker
-  try {
-    let cursor = resolve(dir);
-    const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
-    while (true) {
-      if (existsSync(join(cursor, '.omc-workspace'))) {
-        return join(cursor, '.omc');
-      }
-      const parent = dirname(cursor);
-      if (parent === cursor) break;
-      if (home && cursor === home) break;
-      cursor = parent;
-    }
-  } catch {
-    // walk failed — continue to git fallback
-  }
+  // 2) The .omc-workspace marker, found by the shared walk that stops at $HOME before it tests a marker
+  const workspaceRoot = findWorkspaceRoot(dir);
+  if (workspaceRoot) return join(workspaceRoot, '.omc');
 
   // 3) git rev-parse --show-toplevel
   try {

@@ -18,6 +18,8 @@ import { captureRemoteEvent, refusedKeyNameNotice, remoteSpoolPath } from '../..
 import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../project-memory/root.js';
 import { refreshIndex } from '../wiki/memory-index.js';
 import { memoryEgress } from '../../lib/external-policy.js';
+import { recordUserRequest } from '../../features/memory/confirmation.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
 export const PROMPT_BUDGET_MS = 4000;
@@ -209,3 +211,23 @@ export function recallPostCompact(target: HookTarget): void {
     // Fail-open: a state file that cannot be written leaves the dedupe as it was.
   }
 }
+
+/** The session id the hook gives a payload that has none (scripts/memory-recall.mjs): such a session gets no mark. */
+const NO_SESSION_ID = 'unknown';
+
+/**
+ * Makes the remember-request mark of a prompt, or ends the session's mark when the prompt is not a request. Only with OMC_MEMORY=1:
+ * the mark is the approval of the next save in this session, and the prompt text is not stored. Fail-open: a store that cannot be
+ * read grants no mark and the prompt goes on.
+ */
+export function recordRememberRequest(target: HookTarget & { prompt: string }): void {
+  if (!memorySwitch('memory', process.env) || target.sessionId === NO_SESSION_ID) return;
+  try {
+    const root = hookMemoryRoot(target.cwd);
+    if (root !== null) recordUserRequest(root, target.sessionId, target.prompt);
+  } catch {
+    // Fail-open: a store that cannot be read grants no mark.
+  }
+}
+
+export { recallSaveReminder } from './save-reminder.js';

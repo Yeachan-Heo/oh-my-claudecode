@@ -325,6 +325,8 @@ class RemoteBridge {
   private attempt = 0;
   private finished = false;
   private queue: Promise<void> = Promise.resolve();
+  /** The writes of the link record, one after another, so that a write never overlaps the one before it. */
+  private linkWrites: Promise<void> = Promise.resolve();
   /** The inbox version that the last nudge announced on this connection. */
   private nudgedInbox: string | undefined;
   /** The inbox version the agent starts from: set at the first sync, then moved to the version of each nudge the host answers. A change after it is news. */
@@ -418,7 +420,7 @@ class RemoteBridge {
       // The run that ended in this attempt stays ended for it; another attempt starts without it.
       ...(sameAttempt && previous?.run_exit !== undefined ? { run_exit: previous.run_exit } : {}),
     };
-    await this.saveLink();
+    await this.writeLink();
     this.watchProgress(this.timeoutMs ?? 0);
     if (this.signal?.aborted === true) {
       await this.abort();
@@ -583,8 +585,9 @@ class RemoteBridge {
     child?.kill();
     this.log(`sync ends: ${messageOf(error)}`);
     this.link = { ...this.link, state: 'ended', since: this.nowIso(), last_error: messageOf(error) };
-    void this.saveLinkQuietly();
-    this.rejectDone(error);
+    void this.saveLinkQuietly(true).then(() => {
+      this.rejectDone(error);
+    });
   }
 
   /**
@@ -611,7 +614,7 @@ class RemoteBridge {
       since: this.link.state === 'reconnecting' ? this.link.since : this.nowIso(),
       last_error: 'the sync was stopped',
     };
-    await this.saveLinkQuietly();
+    await this.saveLinkQuietly(true);
     this.rejectDone(new RemoteError('aborted', 'the sync was stopped'));
   }
 
@@ -630,7 +633,7 @@ class RemoteBridge {
       run_exit: reason ?? '',
       ...(reason !== undefined && reason !== AGENT_EXITED_REASON && !keepsDrop ? { last_error: reason } : {}),
     };
-    await this.saveLinkQuietly();
+    await this.saveLinkQuietly(true);
     if (child !== undefined) await closeGracefully(child, this.clock);
     this.resolveDone(exitCodeOf(exit));
   }
@@ -1202,7 +1205,7 @@ class RemoteBridge {
       fetchedHead: this.link.fetched_head,
       saveFetchedHead: async (head: string) => {
         this.link = { ...this.link, fetched_head: head };
-        await this.saveLink();
+        await this.writeLink();
       },
     };
   }
@@ -1351,13 +1354,21 @@ class RemoteBridge {
     return bytes;
   }
 
-  private async saveLink(): Promise<void> {
-    await writeRemoteLink(this.spec.team, this.spec.worker, this.cwd, this.link);
+  /**
+   * Writes the link record after the writes queued before it. The record is read when its turn comes. A failed write rejects. Once the sync has
+   * ended, only its final record is written (`terminal`): a step that was still running writes nothing after it.
+   */
+  private writeLink(terminal = false): Promise<void> {
+    if (this.finished && !terminal) return Promise.resolve();
+    const write = this.linkWrites.then(() => writeRemoteLink(this.spec.team, this.spec.worker, this.cwd, this.link));
+    this.linkWrites = write.catch(() => undefined);
+    return write;
   }
 
-  private async saveLinkQuietly(): Promise<void> {
+  /** Writes the link record in order with the others. A failed write is logged, and the sync goes on. */
+  private async saveLinkQuietly(terminal = false): Promise<void> {
     try {
-      await this.saveLink();
+      await this.writeLink(terminal);
     } catch (error) {
       this.log(`remote-link.json was not written: ${messageOf(error)}`);
     }

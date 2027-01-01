@@ -11,6 +11,8 @@ export interface WikiHandlerOptions {
   contacts: Contacts;
   /** Turns a window into notes, or null when there is nothing to keep. Throws when the model call failed. */
   extract: (window: ChatWindow, contacts: Contacts) => Promise<string | null>;
+  /** Receives the warnings of a write, e.g. the unreadable list lines it replaced. */
+  log: (message: string) => void;
 }
 
 /**
@@ -28,12 +30,13 @@ export function wikiHandler(options: WikiHandlerOptions): (window: ChatWindow) =
     const { project, slug } = options.registry.projectFor(options.sourceId, window.chatId, window.chatName);
     const notes = await options.extract(window, options.contacts);
     if (!notes) return;
-    ingestKnowledge(options.root, {
+    const result = ingestKnowledge(options.root, {
       title: project,
       content: `Messages from ${from} to ${to}.\n\n${notes}`,
       category: 'reference',
       tags: ['chat', slug],
       sources: [`${options.sourceId}:${window.conversation}:${from}..${to}`],
     });
+    if (result.warning) options.log(`Warning: ${result.updated[0]}: ${result.warning}`);
   };
 }

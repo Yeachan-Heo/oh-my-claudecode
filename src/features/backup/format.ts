@@ -98,12 +98,19 @@ export function parseBackup(text: string): ParsedBackup {
   const headerLine = lines[0] ?? '';
   const headerObject = parseObject(headerLine, 'header');
   if (headerObject.format !== BACKUP_FORMAT) throw new BackupFormatError('header has an unsupported format');
-  const { createdAt, omcVersion, projectId, checkout } = headerObject;
+  const { createdAt, omcVersion, projectId, checkout, gitCommonDirSha256 } = headerObject;
   if (typeof createdAt !== 'string' || typeof omcVersion !== 'string' || typeof projectId !== 'string') {
     throw new BackupFormatError('header is incomplete');
   }
   if (checkout !== undefined && typeof checkout !== 'string') throw new BackupFormatError('header is incomplete');
-  const header: BackupHeader = { createdAt, omcVersion, projectId, ...(typeof checkout === 'string' ? { checkout } : {}) };
+  if (gitCommonDirSha256 !== undefined && typeof gitCommonDirSha256 !== 'string') throw new BackupFormatError('header is incomplete');
+  const header: BackupHeader = {
+    createdAt,
+    omcVersion,
+    projectId,
+    ...(typeof checkout === 'string' ? { checkout } : {}),
+    ...(typeof gitCommonDirSha256 === 'string' ? { gitCommonDirSha256 } : {}),
+  };
 
   const files: BackupFile[] = [];
   const done = new Set<string>();

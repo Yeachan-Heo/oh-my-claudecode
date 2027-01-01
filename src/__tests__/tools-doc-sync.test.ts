@@ -9,6 +9,7 @@ import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { DISABLE_TOOLS_GROUP_MAP } from '../mcp/disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
+import { SWITCH_VARIABLES } from '../../scripts/lib/memory-switch.cjs';
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const doc = readFileSync(join(PROJECT_ROOT, 'docs/TOOLS.md'), 'utf-8');
@@ -20,9 +21,10 @@ const SAVED_MEETINGS = process.env.OMC_MEETINGS;
 const SAVED_OUTPUT_INDEX = process.env.OMC_OUTPUT_INDEX;
 const SAVED_SEMANTIC = process.env.OMC_SEMANTIC_INDEX;
 const SAVED_WISHLIST = process.env.OMC_WISHLIST;
+const SAVED_MEMORY = process.env.OMC_MEMORY;
 
 // OMC_MEETINGS=1 is the switch of the meetings group: documented tools are the registered ones with it on.
-async function loadRegistry(taskList: string | undefined, enableTools?: string, wikiGraph?: string, meetings: string | null = '1', wishlist?: string, outputIndex?: string) {
+async function loadRegistry(taskList: string | undefined, enableTools?: string, wikiGraph?: string, meetings: string | null = '1', wishlist?: string, outputIndex?: string, memory?: string) {
   if (taskList === undefined) delete process.env.OMC_TASK_LIST;
   else process.env.OMC_TASK_LIST = taskList;
   if (enableTools === undefined) delete process.env.OMC_ENABLE_TOOLS;
@@ -35,6 +37,8 @@ async function loadRegistry(taskList: string | undefined, enableTools?: string, 
   else process.env.OMC_WISHLIST = wishlist;
   if (outputIndex === undefined) delete process.env.OMC_OUTPUT_INDEX;
   else process.env.OMC_OUTPUT_INDEX = outputIndex;
+  if (memory === undefined) delete process.env.OMC_MEMORY;
+  else process.env.OMC_MEMORY = memory;
   vi.resetModules();
   return import('../mcp/tool-registry.js');
 }
@@ -54,18 +58,20 @@ afterEach(() => {
   else process.env.OMC_SEMANTIC_INDEX = SAVED_SEMANTIC;
   if (SAVED_WISHLIST === undefined) delete process.env.OMC_WISHLIST;
   else process.env.OMC_WISHLIST = SAVED_WISHLIST;
+  if (SAVED_MEMORY === undefined) delete process.env.OMC_MEMORY;
+  else process.env.OMC_MEMORY = SAVED_MEMORY;
   vi.resetModules();
 });
 
 describe('docs/TOOLS.md', () => {
-  it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1, OMC_OUTPUT_INDEX=1, OMC_RECALL_SEARCH=1, OMC_SEMANTIC_INDEX=1, OMC_WISHLIST=1, every opt-in group and graph mode enabled', async () => {
+  it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1, OMC_OUTPUT_INDEX=1, OMC_RECALL_SEARCH=1, OMC_SEMANTIC_INDEX=1, OMC_WISHLIST=1, OMC_MEMORY=1, every opt-in group and graph mode enabled', async () => {
     // The recall and semantic tools are registered only with their switches; the other switch-gated tools take their switches as arguments.
-    // OMC_VOICE_CALL=1 is the switch of the voice group, like OMC_MEETINGS=1 for meetings.
+    // OMC_VOICE_CALL=1 is the switch of the voice group, like OMC_MEETINGS=1 for meetings. OMC_MEMORY=1 registers memory_save and memory_entry.
     process.env.OMC_RECALL_SEARCH = '1';
     process.env.OMC_SEMANTIC_INDEX = '1';
     process.env.OMC_VOICE_CALL = '1';
     try {
-      const registry = await loadRegistry('1', OPT_IN_GROUPS.join(','), '1', '1', '1', '1');
+      const registry = await loadRegistry('1', OPT_IN_GROUPS.join(','), '1', '1', '1', '1', '1');
       const documented = [...doc.matchAll(/^#### `([a-z_0-9]+)`$/gm)].map((m) => m[1]).sort();
       const registered = registry.allTools.map((t) => t.name).sort();
       expect(documented).toEqual(registered);
@@ -109,6 +115,33 @@ describe('docs/TOOLS.md', () => {
     expect(on.allTools.map((t) => t.name)).toContain('meetings');
     const off = await loadRegistry('1', 'meetings', undefined, null);
     expect(off.allTools.map((t) => t.name)).not.toContain('meetings');
+  });
+
+  it('registers memory_save and memory_entry only with OMC_MEMORY=1, as TOOLS.md says', async () => {
+    const start = doc.indexOf('## Memory Save and Entry');
+    const end = doc.indexOf('\n## ', start + 1);
+    expect(start).toBeGreaterThan(-1);
+    expect(doc.slice(start, end)).toContain('Registered only when `OMC_MEMORY=1` is set when the MCP server starts');
+    const on = await loadRegistry('1', undefined, undefined, null, undefined, undefined, '1');
+    const onNames = on.allTools.map((t) => t.name);
+    expect(onNames).toContain('memory_save');
+    expect(onNames).toContain('memory_entry');
+    const off = await loadRegistry('1', undefined, undefined, null, undefined, undefined, undefined);
+    const offNames = off.allTools.map((t) => t.name);
+    expect(offNames).not.toContain('memory_save');
+    expect(offNames).not.toContain('memory_entry');
+  });
+
+  it('lists every memory switch variable in the memory switches table', () => {
+    const start = doc.indexOf('### Memory switches');
+    const end = doc.indexOf('\n## ', start + 1);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const rows = doc.slice(start, end).split('\n').filter((line) => /^\| `[A-Z0-9_]+` \|/.test(line));
+    for (const variable of SWITCH_VARIABLES) {
+      const listed = rows.some((row) => row.split('|')[1].trim() === `\`${variable}\``);
+      expect(listed, `variable ${variable}`).toBe(true);
+    }
   });
 
   it('lists every OMC_DISABLE_TOOLS group in the disabling table', () => {

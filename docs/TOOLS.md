@@ -18,6 +18,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Trace](#trace) — Agent flow trace analysis
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
 - [Wiki](#wiki) — Persistent project knowledge pages
+- [Memory Save and Entry](#memory-save-and-entry) — Saves, shows and changes wiki decisions (registered with `OMC_MEMORY=1`)
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
@@ -884,6 +885,16 @@ Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0
 
 If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory index` exits with 1 and points to `omc memory diagnose`, which says which part is missing. A file that is not a readable database is rebuilt on the next search.
 
+#### `wiki_lookup`
+
+Finds one wiki page by its exact slug, title or alias, without regard to case. An active page answers before an inactive one. When several pages match, the call lists their filenames and returns no page; when none matches, it says so. It reads the pages directly and does not use the search index. Registered with `OMC_MEMORY_INDEX=1`.
+
+Arguments: `name` (exact slug, title or alias, up to 200 characters), `workingDirectory` (optional).
+
+```
+wiki_lookup(name="auth-architecture")
+```
+
 ### Write guard (`OMC_MEMORY_GUARD=1`)
 
 Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_ingest`, `wiki_add`, `project_memory_write`, `project_memory_add_directive`, and the three `notepad_write_*` tools that write a section) is judged against the stored items of the same tags or category: `duplicate`, `refines`, `merge` (same wiki title), `conflict`, or `clear`. The judge is lexical: it calls no model, so paraphrases with no shared words are not found. The result ends with a `Memory guard:` line for any verdict other than `clear`.
@@ -909,12 +920,30 @@ Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a pag
 With the switch on:
 
 - `wiki_read`, `wiki_query` and `wiki_list` take `knownAsOf` (the version recorded at or before that instant) and `asOf` (checks that the selected version holds at that world time, by its `valid_from` and `valid_until`; `asOf` does not choose a version). Nothing sets `valid_from` or `valid_until` on its own: `correct` carries them over from the page it replaces, and otherwise they are written by hand. `wiki_read` also takes `revision`. A read states a `verdict` (`value`, `no_recorded_assertion`, `withdrawn`, `ended` or `not_retained`) and a coverage line that names any gap (`before_retained_history` or `retention_window`). A page whose text at that time was folded out of the history (beyond the 50 retained versions) gives `not_retained`. `wiki_query` and `wiki_list` do not search or list such pages and name them in a line under the result. These reads do not use the memory index.
-- `wiki_history` lists the stored versions of a page, newest first.
-- `wiki_lifecycle` runs `correct` (a new page replaces one, which becomes superseded), `withdraw`, `supersede` (one page replaces up to 25), `merge` (the page named by `other` moves to `.omc/wiki/archive/` and its links point to `page`) and `undo` (reverts the request named by `target`: a page the request created is removed and its history kept; a page it changed gets its earlier content back as a new version with a higher `revision`, and the version it replaced stays in the history). `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`.
 - `wiki_query` and `wiki_list` leave out superseded and withdrawn pages unless `includeInactive` is true. `index.md` lists active pages only.
 - `wiki_delete` removes a page together with its history, except the versions that a merge archived under the same name: those stay, up to and including the last archive row.
 - `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]` prints the versions, or with a time the verdict, the coverage and the text of the version it selects. `--known-as-of` selects the version recorded at or before that instant; `--as-of` checks that version's `valid_from` and `valid_until`, or the current version's when `--known-as-of` is left out.
 - `lintWiki` reports `superseded-link` (a link to a superseded page, with its replacement) and `validity-expired` (an active page whose `valid_until` has passed).
+
+#### `wiki_history`
+
+Lists the stored versions of a page, newest first: revision, when it was recorded and when the next write replaced it, the operation and request id of that write, and the sha256. Registered only with `OMC_WIKI_HISTORY=1`.
+
+Arguments: `page` (filename or slug, with or without `.md`), `workingDirectory` (optional).
+
+```
+wiki_history(page="auth-architecture")
+```
+
+#### `wiki_lifecycle`
+
+Changes a page without losing its history. `correct` replaces a page with a new one (`title`, `content`) and marks the old one superseded. `withdraw` stops serving a page. `supersede` makes one page replace up to 25 others. `merge` moves the page named by `other` to `.omc/wiki/archive/` and points its links at `page`. `undo` reverts the request named by `target`: a page the request created is removed and its history kept; a page it changed gets its earlier content back as a new version with a higher `revision`, and the version it replaced stays in the history. `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`. Registered only with `OMC_WIKI_HISTORY=1`.
+
+Arguments: `action` (`correct`, `withdraw`, `supersede`, `merge` or `undo`); `requestId` (unique per request, up to 128 characters); `reason` (why the change is made, up to 500 characters, kept in the receipt and the log); `page` and `expectedRevision` (every action but `undo`); `title`, `content`, `tags` and `category` (`correct`; tags and category default to the old page's); `replaces` (`supersede`, 1 to 25 pages); `other` (`merge`); `target` (`undo`: the `requestId` of the operation to revert).
+
+```
+wiki_lifecycle(action="withdraw", page="deploy-checklist", expectedRevision=2, requestId="withdraw-deploy-checklist-1", reason="Replaced by the runbook")
+```
 
 ---
 
@@ -1002,11 +1031,34 @@ One query over the context stores. Registered only when `OMC_RECALL_SEARCH=1` is
 
 #### `recall_search`
 
-Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes.
+Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes. Takes:
+
+- `query`: the words to find. A keyword hit needs at least half of them.
+- `scopes`: the stores to search; default all six.
+- `limit`: the number of hits, 1 to 10, default 5.
+
+Under `OMC_MEMORY=1` only (without it these arguments are not in the schema and are ignored):
+
+- `about`: a file, issue number or component. Only wiki pages whose `about` matches it exactly are searched; the other scopes are left out.
+- `as_of`: a day as `YYYY-MM-DD`, which must be a real calendar day; otherwise the wiki scope fails and is named in `scope_errors`. The decisions are returned as they held on that day. On the day a decision changed, the new decision is returned; the replaced one is returned only for the days before. The wiki scope then reads this project's wiki, the team folder and the global library; the branch wiki of a linked worktree and other projects are not read. With no decision recorded on or before the day, the reply says so.
+- `refine`: up to 50 `ref` values of hits already shown, as the reply prints them. They are left out, and every query word is required.
+- `projects`: `false` leaves out the other consented projects (default `true`). They are not searched with `as_of` or `about`.
+
+Each hit starts with a line such as `[1] scope=wiki ref=wiki:cache-ttl label=project score=0.83`, then its text. `label` is shown for memory hits and Claude Code notes:
+
+- `project`: a wiki page of this project;
+- `branch:<name>`: a wiki page of the branch of a linked worktree;
+- `claude-notes`: a Claude Code note;
+- `team`: the team folder;
+- `global`: the global library;
+- `project:<id>`: a page of another project that gave consent.
+
+Hits are ordered by scope rank: notepad 0, shared memory and outputs 10, session history 20, and an output below half of the query words 30. Under `OMC_MEMORY=1` a memory hit and a Claude Code note have a tier instead, which is compared first: this project's wiki and its branch wiki 0, Claude Code notes and project memory 1, team 2, global library 3, other projects 4. Within a tier the order is the merged list, then the score. Other projects are searched only when they gave consent (`omc memory projects allow`); at most two of their hits are shown. Without consent the reply says only that other projects were not searched.
 
 ```
 recall_search(query="blue green deploy")
 recall_search(query="blue green deploy", scopes=["wiki"])
+recall_search(query="cache ttl", as_of="2026-11-01")
 ```
 
 ---
@@ -2684,6 +2736,112 @@ mem_get(ids=["3f9c0a1b2d"])
 ```
 
 The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
+
+---
+
+## Memory Save and Entry
+
+Registered only when `OMC_MEMORY=1` is set when the MCP server starts. Without it neither tool exists. Both tools work on the project's wiki in `.omc/wiki`; with `scope: "global"` they work on the global library instead. The variables they read are listed under [Memory switches](#memory-switches).
+
+Propose a save for a decision, for a change of a decision, or for a conclusion from a failure. A conclusion from a failure has four parts in `content`: the situation, the action, the result and the conclusion.
+
+#### `memory_save`
+
+Saves a decision or a conclusion as a wiki entry, or shows what a save would do. Takes:
+
+- `title`, `content`: the title and text of the entry.
+- `decided_at`: the day of the decision, as `YYYY-MM-DD`, not later than today. It becomes the entry's `valid_from`; the save date is kept as `created`.
+- `about`: files, issue numbers or components the entry is about. Matched exactly.
+- `evidence`: a short quote or link the entry rests on.
+- `preview`: when `true`, nothing is written. The reply has `status: "needs_choice"` and a `preview` object with `place` (the wiki directory the entry would go to), `title`, `content` and `similar`, up to three similar entries. Each similar entry has `id`, `source` (`wiki` or `native`), `title`, `revision`, `sha256` and `reason` (the query words and fragments it matched). A global preview also has `preview_token`.
+- `replaces`: the `id` of an entry this one replaces. A replaced wiki entry keeps its history and is marked superseded; searches return the new one. A Claude Code note is not changed or deleted. OMC keeps its path and hash, and hides it from results while its text stays the same.
+- `keep_both`: `true` saves the new entry next to a similar one; neither replaces the other.
+- `expected_revision`: the `revision` of the wiki entry named in `replaces`, as the preview showed it. A change since the preview gives `stale_preview`. Do not give it when the replaced entry is a Claude Code note.
+- `expected_sha256`: the 64-character `sha256` the preview showed. It is required when `replaces` names a Claude Code note; a change to the note since the preview gives `stale_preview`. For a wiki entry it is an extra check of the page file, when given.
+- `scope`: `project` (the default) or `global`. A global entry goes to the global library, which every project reads. It needs a preview first: call with `scope: "global"` and `preview: true`, then repeat the same call, with the same `title` and `content`, and the `preview_token` that the preview returned. Without a matching token the save is refused and nothing is written.
+- `preview_token`: the 64-character token of a global preview, given with `scope: "global"`. A project save does not check it.
+
+The reply has a `status`:
+
+- `saved`: the entry is written. The reply has `id`, `path`, `replaces` (`{ source, id }` of the entry it replaced, or `null`) and `approved`. Unless the user asked for it in this session (a remember request), `approved` is `false`: the entry waits for the user's approval on this computer and is not offered in automatic hints until then. A global entry always has `approved: false`, and its reply has `scope: "global"`.
+- `needs_choice`: a similar entry exists, so nothing is written. The reply lists the similar entries. Call again with `replaces` set to one of them, or with `keep_both: true`. When the choice is unclear, ask the user first.
+- `stale_preview`: the entry being replaced, or a similar entry, changed after the preview, so nothing is written. The reply gives a new preview; decide again from it.
+
+A save refuses when the project cannot be told apart: a home directory, a drive root, or a directory that cannot be read. While the session is off-record (`omc: off-record` on the first line of a prompt, with `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` with `OMC_OFF_RECORD` unset), saves are refused with a message that says how to return: `omc: on-record` on the first line of a prompt. `preview` still works.
+
+A global entry is previewed, then saved with the token of that preview:
+
+```
+memory_save(title="Commit messages", content="...", scope="global", preview=true)
+memory_save(title="Commit messages", content="...", scope="global", preview_token="<64-character token from the preview>")
+```
+
+#### `memory_entry`
+
+Shows and changes one wiki entry. `action` is one of:
+
+- `show`: the title, `id`, state (`active`, `superseded` or `withdrawn`), `revision`, the `valid from` and `valid until` days when set, the entry that replaced it, then the text.
+- `list`: the project's entries with their `id`, title, state and revision.
+- `history`: the stored versions, newest first.
+- `edit`: writes a new version of the same entry with `content` and `reason`. The title and `id` stay. `expected_revision` must match the current revision; otherwise nothing is written and the call is refused.
+- `withdraw`: marks the entry withdrawn, with `reason` and `expected_revision`. Its text stays in its history.
+- `undo`: reverts the change named by `target`, the request id that `history` shows, with a `reason`. The result is a new version; the version it replaces stays in the history.
+- `link`: relates the entry `id` to the entry named by `to` (its title or file name). `relation` is `causes`, `supports`, `contradicts` or `depends_on`, or a relation name from the wiki's `SCHEMA.md` Relations table when it has one. `evidence` is a quote that must appear in the text of `id`. A relation that already exists is not written again.
+- `unlink`: removes the relation `relation` from `id` to `to`, and reports how many were removed. The other entry is not changed.
+
+`link` and `unlink` write no receipt, so `undo` cannot revert them; `unlink` is the way to remove a link.
+
+Other arguments:
+
+- `id`: the entry's file name, as `list` shows it (for example `cache-ttl.md`). Needed by `show`, `history`, `edit`, `withdraw`, `link` and `unlink`.
+- `scope`: `project` (the default, this project's entries) or `global` (the global library that every project reads, the one `memory_save` with `scope: "global"` writes to). `link` and `unlink` refuse `global`: relations live in one project wiki.
+
+There is no action that deletes an entry for good. `edit`, `withdraw`, `undo`, `link` and `unlink` are refused in an off-record session, as `memory_save` is; `show`, `list` and `history` still work.
+
+### Memory switches
+
+`OMC_MEMORY=1` turns on the variables below, unless each one is set. A set variable decides its own switch and wins over `OMC_MEMORY`: `OMC_WIKI_HISTORY=0` keeps history off even with `OMC_MEMORY=1`. A blank value counts as unset.
+
+| Variable | With `OMC_MEMORY=1` | Explicit value |
+|----------|---------------------|----------------|
+| `OMC_MEMORY` | registers `memory_save` and `memory_entry` | `1` on; other values off |
+| `OMC_MEMORY_INDEX` | `wiki_query` answers from the full-text index | `1` on; other values off |
+| `OMC_MEMORY_RECALL` | `on`: the prompt hook searches on this machine only (gate `local` by default) | `on`, `shadow` (recorded, not injected) or `off`; other values mean `off` |
+| `OMC_RECALL_SEARCH` | `recall_search` is registered | `1` on; other values off |
+| `OMC_WIKI_HISTORY` | a replaced page keeps its earlier versions | `1` on; other values off |
+| `OMC_OFF_RECORD` | `omc: off-record` works, and memory writes are refused while off-record | `1` on; other values off |
+| `OMC_MEMORY_CAPTURE` | not set by `OMC_MEMORY` | `1` on only |
+
+`OMC_MEMORY=1` does not set `OMC_WIKI_GRAPH`, `OMC_WIKI_CLAIMS`, `OMC_MEMORY_PALACE`, `OMC_MEMORY_GUARD`, `OMC_MEMORY_UTILITY`, `OMC_EMBED_URL` or `OMC_AUTO_MEMORY`. Each is set on its own.
+
+### Memory in another MCP app
+
+An AI app other than Claude Code that supports MCP can use the three memory tools of the standalone server. Put the variables in the environment of that app's OMC server entry, then restart the app:
+
+```json
+{
+  "mcpServers": {
+    "omc": {
+      "command": "node",
+      "args": ["/path/to/omc/dist/mcp/standalone-server.js"],
+      "env": {
+        "OMC_ONLY_TOOLS": "memory",
+        "OMC_MEMORY_PROJECT": "/path/to/project"
+      }
+    }
+  }
+}
+```
+
+`OMC_ONLY_TOOLS=memory` lists exactly `memory_save`, `memory_entry` and `recall_search`; every other built-in tool is hidden. An unknown group name stops the server at start. `OMC_DISABLE_TOOLS` can still hide any of the three. Without `OMC_ONLY_TOOLS` the server lists all its tools, and `OMC_MEMORY_PROJECT` is ignored.
+
+`OMC_ONLY_TOOLS=memory` turns the memory switch on when `OMC_MEMORY` is unset or blank, so the example does not need it. The server sets the switch in its own environment, where the tool handlers read it. An explicit `OMC_MEMORY=0` wins: the group then lists no tools, except `recall_search` when `OMC_RECALL_SEARCH=1` is also set.
+
+`OMC_MEMORY_PROJECT` names the folder whose memory the three tools use, instead of the folder the server starts in. It works only with `OMC_ONLY_TOOLS` set. It must be an absolute path to an existing folder. It may name a project in another git repository than the one the server starts in. When the folder is valid, the server changes its working folder to it at start. An empty value, a relative path, a missing path, a file, the home folder and the top folder of a drive are refused: each tool call then returns an error that starts with `Memory refused:`. A folder inside a git repository stands for the top folder of that repository. Restart the app after changing the value.
+
+Off-record protection needs a session id. Without `CLAUDE_CODE_SESSION_ID` in the server's environment, a session cannot be matched to its off-record marker, so memory writes are not refused.
+
+To keep the files on the machine that holds the project, run the server there and let the app start it over ssh instead of opening the files over a network drive. Some network shares refuse hard links (`scripts/lib/state-lock.mjs`). Make the app's command `ssh <host> 'cd <project path on the host> && env OMC_ONLY_TOOLS=memory node <omc path on the host>/dist/mcp/standalone-server.js'`. The variables go to the remote side through `env`, because ssh does not pass the local environment on its own. On Windows, a shell between the app and ssh (cmd.exe, or a wrapper that starts the command through one) reads `&&` and the single quotes first, so give the same command as an argument list in the app's JSON: `"command": "ssh", "args": ["<host>", "cd <project path on the host> && env OMC_ONLY_TOOLS=memory node <omc path on the host>/dist/mcp/standalone-server.js"]`.
 
 ---
 
