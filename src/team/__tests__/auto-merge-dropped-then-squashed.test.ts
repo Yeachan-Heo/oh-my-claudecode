@@ -71,6 +71,22 @@ describe('a held worker that squashed its commits with an edited line of the lea
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
+  it.each([
+    ['merges it after it took the line out and then wrote its own call there', [], ['', 'ownBrandNew();'], true],
+    ['merges it after a squash with other new work, when it then took the line out and wrote its own call there', ['another.txt'], ['', 'ownBrandNew();'], true],
+    ['holds it after it edited the line twice', [], ['enableSlower();', 'ownBrandNew();'], false],
+    ['holds it after a squash with other new work, when it then edited the line twice', ['another.txt'], ['enableSlower();', 'ownBrandNew();'], false],
+  ] as const)('%s, all since the last check', async (_name, others, lines, expected) => {
+    const { cwd, handle, squash } = await startSquashed();
+    for (const path of others) commit(cwd, path, 'another work\n'.repeat(3));
+    squash();
+    for (const line of lines) commit(cwd, 'x.ts', `${restoredText()}${line}${line && '\n'}`);
+    await poll(handle);
+
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+  });
+
   it('keeps holding a squashed worker after the leader restores the dropped line, the merge conflicts, and the leader drops it again', async () => {
     const { cwd, handle } = await startSquashed();
     const leaderWithoutLine = fixture.getBranchSha(config.leaderBranch);
