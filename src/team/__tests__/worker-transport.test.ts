@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { BUILTIN_EXTERNAL_MODEL_DEFAULTS } from '../../config/models.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   buildAcpWorkerLaunchDescriptor,
@@ -218,6 +219,28 @@ describe('ACP worker transport', () => {
       const gemini = buildAcpWorkerLaunchDescriptor('gemini', workerConfig({ model: 'm1', resolvedBinaryPath: '/opt/gemini/bin/gemini' }), {});
       expect(hostOf(gemini.args)).not.toContain('--model');
       expect(programOf(gemini.args)).toEqual(expect.arrayContaining(['--model', 'm1']));
+    });
+
+    it('passes no model for Codex when the model is the built-in default, so the agent keeps its own', () => {
+      const codex = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel }), {});
+      expect(codex.model).toBeNull();
+      expect(hostOf(codex.args)).not.toContain('--model');
+      expect(codex.args).not.toContain(BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel);
+
+      const userChoice = buildAcpWorkerLaunchDescriptor('codex', workerConfig({ model: 'm1' }), {});
+      expect(userChoice.model).toBe('m1');
+      expect(hostOf(userChoice.args).slice(-2)).toEqual(['--model', 'm1']);
+    });
+
+    it('keeps the built-in Gemini default as the model of the Gemini program', () => {
+      const gemini = buildAcpWorkerLaunchDescriptor(
+        'gemini',
+        workerConfig({ model: BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel, resolvedBinaryPath: '/opt/gemini/bin/gemini' }),
+        {},
+      );
+      expect(gemini.model).toBe(BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel);
+      expect(hostOf(gemini.args)).not.toContain('--model');
+      expect(programOf(gemini.args)).toEqual(expect.arrayContaining(['--model', BUILTIN_EXTERNAL_MODEL_DEFAULTS.geminiModel]));
     });
 
     it('refuses a known alias set in the project ACP config with ACP_CONFIG_INVALID', () => {

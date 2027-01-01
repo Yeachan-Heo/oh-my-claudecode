@@ -4,7 +4,7 @@ import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
-import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
+import { BUILTIN_EXTERNAL_MODEL_DEFAULTS, isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { REASONING_EFFORT_BY_PROVIDER } from '../config/loader.js';
 import { isAllowedLoopbackProxyUrl } from '../utils/ssrf-guard.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
@@ -1044,6 +1044,14 @@ export function buildValidatedWorkerLaunchDescriptor(
 }
 
 /**
+ * The model an ACP launch passes on. The built-in Codex default is not a choice of the user: the team config carries it for every
+ * Codex worker, and the Codex adapter may not know it. Without a model the agent keeps its own, so the launch names none.
+ */
+function acpLaunchModel(agentType: CliAgentType, model: string | undefined): string | undefined {
+  return agentType === 'codex' && model === BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel ? undefined : model;
+}
+
+/**
  * Launch descriptor for a team worker that runs over ACP. The descriptor starts the runtime CLI in its `--acp-worker` mode,
  * and the program after `--` is the provider's verified binary, or the command of a user entry in acp.agents. Gemini and
  * OpenCode run their installed program unless the user names another; Gemini takes its model as the program's own flag.
@@ -1075,13 +1083,14 @@ export function buildAcpWorkerLaunchDescriptor(
     command = binary!;
     programArgs = agentType === 'gemini' ? [...launchArgs, '--acp'] : ['acp'];
   }
+  const model = acpLaunchModel(agentType, config.model);
   const modelInProgram = installed && agentType === 'gemini';
-  const hostModel = config.model !== undefined && !modelInProgram ? ['--model', config.model] : [];
+  const hostModel = model !== undefined && !modelInProgram ? ['--model', model] : [];
   const origin = installed || entry.origin === 'user' ? 'user' : 'default';
   return validateWorkerLaunchDescriptor({
     schema_version: 1,
     provider: agentType,
-    model: config.model ?? null,
+    model: model ?? null,
     binary: process.execPath,
     args: [
       resolveRuntimeCliPath(),
