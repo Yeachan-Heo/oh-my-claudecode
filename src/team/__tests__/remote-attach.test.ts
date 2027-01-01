@@ -51,6 +51,7 @@ const ENV_KEYS = [
   'FAKE_ATTACH_START_LOST',
   'FAKE_ATTACH_START_LOST_ALWAYS',
   'FAKE_ATTACH_SYNC_DOWN',
+  'FAKE_ATTACH_IGNORE_TERM',
 ] as const;
 const TEAM = 'attach-team';
 const WORKER = 'worker-2';
@@ -89,6 +90,10 @@ const FAKE_SSH = [
   '}',
   "if (process.argv.includes('-tt')) {",
   "  process.on('SIGTERM', () => {",
+  "    if (env.FAKE_ATTACH_IGNORE_TERM !== undefined) {",
+  "      log('screen_term_ignored');",
+  '      return;',
+  '    }',
   "    log('screen_stopped');",
   '    process.exit(0);',
   '  });',
@@ -351,6 +356,7 @@ beforeEach(() => {
   delete process.env.FAKE_ATTACH_START_LOST;
   delete process.env.FAKE_ATTACH_START_LOST_ALWAYS;
   delete process.env.FAKE_ATTACH_SYNC_DOWN;
+  delete process.env.FAKE_ATTACH_IGNORE_TERM;
   process.env.FAKE_ATTACH_LOG = join(base, 'ssh.log');
   process.env.FAKE_ATTACH_DRAIN = join(base, 'drain');
   process.env.FAKE_ATTACH_ATTEMPT = ATTEMPT;
@@ -1038,6 +1044,23 @@ describe.skipIf(SKIP_ON_WINDOWS)('runRemoteAttach', () => {
       state: 'ended',
       last_error: 'the host has no such worker',
     });
+  }, TEST_MS);
+
+  it('ends with code 1 when ssh ignores the stop signal, once the panel has killed it', async () => {
+    process.env.FAKE_ATTACH_SCREEN_END = join(base, 'screen-end');
+    process.env.FAKE_ATTACH_FATAL = join(base, 'fatal');
+    process.env.FAKE_ATTACH_IGNORE_TERM = '1';
+
+    const run = runRemoteAttach(writeSpec(), base, QUICK_LIMITS);
+    try {
+      await untilLogHas('screen');
+      writeFileSync(join(base, 'fatal'), '');
+      await untilLogHas('screen_term_ignored');
+      expect(await run).toBe(1);
+    } finally {
+      await finishRun(run);
+    }
+    await untilLinkEnded();
   }, TEST_MS);
 
   it('waits for the screen to end, resets the terminal, and only then shows the error and the refused verdicts', async () => {

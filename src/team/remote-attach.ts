@@ -8,7 +8,7 @@
  * Until the agent has started, a host that does not answer is asked again within the time limit of the start. When the limit runs out,
  * the link is recorded as ended with the reason.
  */
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { loadSshHosts, sshTargetArgs, type SshHost } from '../lib/ssh-hosts.js';
 import { exchange } from '../lib/remote-exchange.js';
@@ -25,6 +25,8 @@ const INTERRUPT_CODE = 130;
 const CTRL_C = 0x03;
 /** The sequences that leave the agent's screen when the panel stops ssh: the alternate screen, the mouse and paste modes, and the hidden cursor. */
 const SCREEN_RESET = '\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[0m\r\n';
+/** How long ssh has to end after the panel stops it, before the panel kills it: ssh may ignore SIGTERM or be stopped. */
+const SCREEN_KILL_MS = 3_000;
 /** The margin the panel keeps under the leader's limits of a remote start, so it records the end before the leader gives up. */
 const LEADER_MARGIN_MS = 10_000;
 
@@ -290,8 +292,9 @@ export function firstOccurrence(): (text: string) => boolean {
 
 /**
  * Shows the agent's terminal through ssh. The session keeps the agent when the terminal leaves. Resolves when ssh has ended. Once the signal
- * aborts it, the ssh process is killed and waited for, then the terminal is reset, since a killed ssh leaves the remote screen as it was;
- * the session on the host goes on.
+ * aborts it, ssh is stopped with SIGTERM and killed if it has not ended within SCREEN_KILL_MS, then it is waited for. A killed ssh leaves
+ * the terminal mode and the remote screen as they were, so the mode is reset with stty and the screen with SCREEN_RESET; the session on
+ * the host goes on.
  */
 function attachScreen(host: SshHost, workerId: string, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -300,13 +303,31 @@ function attachScreen(host: SshHost, workerId: string, signal: AbortSignal): Pro
       windowsHide: true,
       signal,
     });
+    let killed = false;
+    let kill: ReturnType<typeof setTimeout> | undefined;
+    const force = (): void => {
+      kill = setTimeout(() => {
+        killed = true;
+        child.kill('SIGKILL');
+      }, SCREEN_KILL_MS);
+    };
+    if (signal.aborted) force();
+    else signal.addEventListener('abort', force, { once: true });
+    const finish = (): void => {
+      clearTimeout(kill);
+      signal.removeEventListener('abort', force);
+    };
     child.on('error', (error) => {
       // An abort emits this error as soon as the kill is sent, before ssh has exited: the close is awaited instead.
       if (signal.aborted && child.pid !== undefined) return;
+      finish();
       if (!signal.aborted) console.error(error.message);
       resolve();
     });
     child.on('close', () => {
+      finish();
+      // A killed ssh does not restore the terminal mode it set. Without stty, such as on Windows, there is nothing to restore.
+      if (killed && process.stdin.isTTY) spawnSync('stty', ['sane'], { stdio: ['inherit', 'ignore', 'ignore'] });
       if (signal.aborted && process.stdout.isTTY) process.stdout.write(SCREEN_RESET);
       resolve();
     });
