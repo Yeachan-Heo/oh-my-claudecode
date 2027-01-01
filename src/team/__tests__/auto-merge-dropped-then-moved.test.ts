@@ -1,6 +1,8 @@
 // The leader drops commits and renames their file, or a worker has a line of dropped work in a new place by chance.
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { commit, config, fixture, git, leaderFiles, mergeLeader, poll, restoredText, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
 
 describe('dropped leader commits', () => {
@@ -67,6 +69,38 @@ describe('dropped leader commits', () => {
 
       expect(leaderFiles().includes('own.ts')).toBe(expected);
       expect(spawnSync('git', ['grep', '-q', 'leaderSecond = items', config.leaderBranch], { cwd: config.repoRoot }).status).toBe(1);
+      expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
+    },
+  );
+
+  it.each([
+    ['copied one line of it to a new file', BLOCK[2], undefined, undefined, false],
+    ['copied one line of it while it took the removal', undefined, BLOCK[2], undefined, false],
+    ['copied one line of it and took it out again', BLOCK[2], undefined, '  return 1;', true],
+    ['copied only an import of it', "import { leaderTool } from './leader-tool.js';", undefined, undefined, true],
+    ['copied only a line with keywords of it', '  return undefined;', undefined, undefined, true],
+    ['wrote the same line itself after it took the removal', undefined, undefined, BLOCK[2], true],
+  ] as Array<[string, string | undefined, string | undefined, string | undefined, boolean]>)(
+    'when the leader removes a block that it added, handles a worker that %s', async (_name, copied, merged, later, expected) => {
+      const cwd = fixture.workers[0]!.worktreePath;
+      const own = (line: string): string => `export function own(items) {\n${line}\n}\n`;
+      commit(config.repoRoot, 'x.ts', restoredText());
+      git(cwd, 'reset', '--hard', config.leaderBranch);
+      const base = fixture.getBranchSha(config.leaderBranch);
+      const handle = await start(base);
+      commit(config.repoRoot, 'x.ts', `${restoredText()}import { leaderTool } from './leader-tool.js';\n${BLOCK.join('\n')}\n  return undefined;\n`);
+      git(cwd, 'merge', '--ff-only', config.leaderBranch);
+      commit(config.repoRoot, 'x.ts', restoredText());
+      commit(cwd, 'own.ts', own(copied ?? '  return 0;'));
+      git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+      if (merged) writeFileSync(join(cwd, 'own.ts'), own(merged));
+      git(cwd, 'add', '-A', '.');
+      git(cwd, 'commit', '-m', 'Merge the leader');
+      if (later) commit(cwd, 'own.ts', own(later));
+      git(config.repoRoot, 'reset', '--hard', base);
+      await poll(handle);
+
+      expect(leaderFiles().includes('own.ts')).toBe(expected);
       expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
     },
   );

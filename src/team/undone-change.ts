@@ -750,3 +750,44 @@ export function movesLinesOf(repoRoot: string, commit: string, base: string, tip
       || lines.some((line) => !hasLine(repoRoot, `${commit}^`, line));
   });
 }
+
+/** Many files import the same, so such a line does not show where it came from. */
+const IMPORT_LINE = /^(?:import|from|use|using|require|#include|export\b.*\bfrom)\b/;
+
+/**
+ * Whether the change `base..tip` adds a line that the worker copied to another file while it had this commit, also a single one. The history
+ * shows it: a commit of the worker adds the line to that file while the file of this commit has it. The same line written after the worker
+ * took the removal is its own. A line that the leader still has is not withdrawn. One that the repository had before this commit, that imports
+ * something, or that has only keywords, such as `return undefined;`, says nothing.
+ */
+export function copiesLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
+  const added = new Set(addedLines(repoRoot, base, tip).flat(2));
+  const known = new Map<string, boolean>();
+  const isNew = (line: string): boolean => {
+    if (!isTelling(line) || IMPORT_LINE.test(line) || !added.has(line)) return false;
+    if (!(line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word))) return false;
+    if (!known.has(line)) known.set(line, hasLine(repoRoot, `${commit}^`, line) || hasLine(repoRoot, leaderSha, line));
+    return !known.get(line);
+  };
+  const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit).keys()).flatMap((path) => (
+    Array.from(addedByFile(repoRoot, `${commit}^`, commit, 0, [path]), ([header, hunks]) => ({ path, header, lines: hunks.flat().filter(isNew) }))
+  )).filter(({ lines }) => lines.length > 0);
+  if (files.length === 0) return false;
+  const has = (sha: string, path: string, line: string): boolean => {
+    const entry = entryAt(repoRoot, sha, path);
+    return entry !== undefined && entry.mode !== GITLINK_MODE
+      && git(repoRoot, 'cat-file', 'blob', entry.sha).toString('utf-8').split('\n').some((own) => own.trim() === line);
+  };
+  return git(repoRoot, 'rev-list', '--parents', '--ancestry-path', `${commit}..${tip}`, `^${leaderSha}`).toString('utf-8').split('\n').filter(Boolean)
+    .some((entry) => {
+      const [sha, ...parents] = entry.split(' ') as [string, ...string[]];
+      // A merge adds only what none of its parents has.
+      const [first, ...others] = parents.map((parent) => addedByFile(repoRoot, parent, sha));
+      return Array.from(first ?? []).some(([target, hunks]) => {
+        const lines = new Set(hunks.flat());
+        return files.some(({ path, header, lines: dropped }) => header !== target && dropped.some((line) => (
+          lines.has(line) && others.every((other) => other.get(target)?.flat().includes(line)) && parents.some((parent) => has(parent, path, line))
+        )));
+      });
+    });
+}
