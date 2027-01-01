@@ -179,6 +179,7 @@ export function acpCommand(): Command {
             'If the pane is gone, check that the pid still belongs to omc: it may be another process by now.'
           : 'Ctrl-C in its terminal stops it; ' +
             'a run in the background stops when that process gets SIGTERM: check first that the pid still belongs to omc. ' +
+            'On Windows wait for its end instead: there the signal ends omc only, and the agent can go on. ' +
             'A run of the acp_run tool has no terminal: that process is the MCP server, and the run ends by itself or at its timeout.';
         console.error(`${record.id} is not closed: its run is still going (pid ${record.ownerPid}). ${howToStop}`);
         process.exitCode = 1;

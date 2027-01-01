@@ -111,7 +111,7 @@ These symbols are deprecated in the next release and are removed in the next maj
 
 `omc acp close` on a one-shot run (`--mode run`) that is still going exits with code 1 and leaves its record as it is. Up to v5.31.1 it marked the record closed and exited with code 0, while the agent kept working.
 
-A script that closes runs must wait until the run ends, or stop it first: Ctrl-C in its terminal, or SIGTERM to its `omc` process. Then `close` works as before. To be able to cancel from another terminal, start the agent with `--mode session`.
+A script that closes runs must wait until the run ends, or stop it first: Ctrl-C in its terminal, or SIGTERM to its `omc` process (not on Windows, where the signal ends `omc` only and the agent can go on). Then `close` works as before. To be able to cancel from another terminal, start the agent with `--mode session`.
 
 ---
 
