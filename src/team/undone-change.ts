@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { editedLinesOf, editsSpaces, editsWordless, samePlace, wordsOf } from './line-edits.js';
+import { editedLinesOf, editsBinary, editsSpaces, samePlace, wordlessEditsOf, wordsOf } from './line-edits.js';
 import { blobHunksOf, followedLinesIn, hasEditedLineOf, KEYWORDS, linesSince, parseHunks, setsTheSame, type Place } from './line-history.js';
 
 const MAX_BUFFER = 256 * 1024 * 1024;
@@ -485,12 +485,12 @@ function editsHunksOf(
   if (mine.length === 0 || (pairs.length === 0 && since === undefined)) return false;
   const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
+  const similar = (own: Place, theirs: Place): string[] => [...wordlessEditsOf(own, theirs), ...editedLinesOf(own, theirs, known)];
   // New work can be where the commits had only added lines, so its place alone says nothing.
   return pairs.some(([own, theirs]) => theirs.start < theirs.end
-    || editsWordless(own, theirs) || editsSpaces(own, theirs)
-    || (since === undefined && (editedLinesOf(own, theirs, known).length > 0 || setsTheSame(own, theirs))))
-    || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs, mine, hunks,
-      (own, theirs) => editedLinesOf(own, theirs, known)));
+    || editsBinary(own, theirs) || editsSpaces(own, theirs)
+    || (since === undefined && (similar(own, theirs).length > 0 || setsTheSame(own, theirs))))
+    || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs, mine, hunks, similar));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
@@ -695,7 +695,7 @@ function pathOfHeader(repoRoot: string, from: string, to: string, header: string
 /**
  * Whether the change `base..tip` adds a line that the worker copied to another place while it had this commit, also a single one, and also if
  * it edited the copy later. The history shows it: a commit of the worker adds the line there while the file of this commit has it. The
- * same line written after the worker took the removal is its own. A line that the leader still has is not withdrawn. One that the repository
+ * same line written after the worker took the removal is its own. The worker can have renamed the file first. A line that the leader still has is not withdrawn. One that the repository
  * had before this commit, that imports something, or that has only keywords, such as `return undefined;`, says nothing.
  */
 export function copiesLinesOf(repoRoot: string, commit: string, base: string, leaderSha: string, tip: string): boolean {
@@ -723,6 +723,12 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
     }
     return content.has(line);
   };
+  // The worker can have renamed the file before it copied the line.
+  const names = new Map<string, Map<string, Set<string>>>();
+  const namesIn = (sha: string, path: string): string[] => {
+    if (!names.has(sha)) names.set(sha, renamesSince(repoRoot, commit, sha));
+    return [path, ...(names.get(sha)!.get(path) ?? [])];
+  };
   // Whether `tip` still has an edited form of one of these lines, which `sha` added to the file.
   const keepsEdited = (parent: string, sha: string, header: string, copied: Set<string>): boolean => {
     const path = pathOfHeader(repoRoot, parent, sha, header);
@@ -748,7 +754,7 @@ export function copiesLinesOf(repoRoot: string, commit: string, base: string, le
         const lines = new Set(hunks.flat());
         const inOthers = others.map((other) => new Set(other.get(target)?.flat()));
         const copied = new Set(files.flatMap(({ path, lines: dropped }) => dropped.filter((line) => (
-          lines.has(line) && inOthers.every((other) => other.has(line)) && parents.some((parent) => has(parent, path, line))
+          lines.has(line) && inOthers.every((other) => other.has(line)) && parents.some((parent) => namesIn(parent, path).some((name) => has(parent, name, line)))
         ))));
         return copied.size > 0
           && (Array.from(copied).some((line) => added.has(line) && isWithdrawn(line)) || keepsEdited(parents[0]!, sha, target, copied));

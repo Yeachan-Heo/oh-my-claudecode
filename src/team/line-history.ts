@@ -88,6 +88,9 @@ const definedIn = (line: string): string | undefined => (
 /** The signs before the first word, such as `#` of a heading or `//` of a comment. */
 const markerOf = (line: string): string => /^[^\p{L}\p{N}\s"'`_$]*/u.exec(line)![0];
 
+/** Whether all of these lines have only signs, such as `=====`, and at least one is not blank. */
+export const areWordless = (lines: string[]): boolean => lines.some((line) => line !== '') && !lines.some((line) => /[\p{L}\p{N}_$\0]/u.test(line));
+
 /** What a line assigns: `enableFast();` of `const handle = enableFast();`. */
 const assignedIn = (line: string): string => line.replace(/^(?:(?:const|let|var)\s+)?[^=()"'`]+=(?![=>])\s*/, '');
 
@@ -209,6 +212,7 @@ function similarLines(index: NewLines, before: string, text: string): Set<number
  * - For an entry, nothing shows which new one is the edited one and which was added next to it or edited from another, so each counts.
  * - A setting such as `mode: fast` stays where a new line has its name, also in a comment.
  * - Any other line stays where a new one shares a word with it, or has the same marker or form, such as another heading or call.
+ * - A line without words, such as `=====`, stays where its hunk has only such lines on both sides.
  * A line that is nowhere in its hunk can have been moved to another one, also with an edit that keeps more than half of its words.
  */
 function moveLines(lines: Lines, hunks: Place[]): Lines {
@@ -236,6 +240,7 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         if (same !== undefined) found = [same];
         else if (name) found = to.flatMap((next, i) => (next.includes(name) ? [i] : []));
         else if (isEntry(text)) found = entries.get(settingOf(before)) ?? [];
+        else if (before !== '' && areWordless(from) && areWordless(to)) found = to.flatMap((next, i) => (next !== '' ? [i] : []));
         else found = similarLines(fresh, before, text);
         places = Array.from(found, (i) => hunk.to + i);
         if (places.length === 0 && (before.length >= TELLING_LENGTH || isEntry(before) || topicsOf(before).size > 0)) {
