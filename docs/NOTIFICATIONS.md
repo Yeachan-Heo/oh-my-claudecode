@@ -91,6 +91,13 @@ Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or 
 - Activation of a route is `mention` by default: only messages that mention the bot, or reply to its message, are
   injected. `always` injects every message. The first id in `allowFrom` changes the mode with `/activation mention` or
   `/activation always` until the daemon restarts.
+- Files on a route: a photo, video, text or Office file in a message the route takes is saved in `<project>/.omc/inbox/<message id>/`,
+  the project's `.omc` root (or `OMC_STATE_DIR` when it is set), and the path is given to the session in the text. Only the senders
+  in the route's `allowFrom` get their files fetched; any other sender's files are not fetched. Audio is not downloaded on a
+  route. A route with `visibleReplies` set to `message_tool` (a room) takes no files and gets `[attachment: omitted]`.
+- A refusal for a file on a route (for example `File not taken: this type is not supported. Send an image, MP4, PDF, text or Office file.`)
+  is sent only when the activation injects the message: with `mention`, when the message mentions the bot or replies to its message;
+  with `always`, for every message. A photo in a group without a mention of the bot gets no reply from the bot, and no refusal.
 
 Example for ntfy, in `.omc-config.json` in the Claude config directory. Start with `OMC_REPLY_ROUTES=1`, and also set `OMC_NTFY=1`, `OMC_NTFY_TOPIC` and `OMC_NTFY_TOKEN` (inbound does not start without the token). Put the topic in `OMC_NTFY_ALLOWED_USERS` too: the sender of an ntfy message is its topic, and that list is checked before any route. The route's `allowFrom` does not replace it. For ntfy the chat and the sender are both the topic. `target` takes exactly one of `pane` (a tmux pane id) or `session` (a Claude session id):
 

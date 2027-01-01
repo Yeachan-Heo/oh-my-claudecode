@@ -212,7 +212,9 @@ import {
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import { paneAcceptsReply } from "../team/pane-readiness.js";
+import { PANE_INPUT_BUSY, withPaneInputLock } from "../team/pane-input-lock.js";
 import { INGRESS_MAX_ATTEMPTS } from "./ingress-queue.js";
+import { fileRefusalText, NO_PROJECT_REFUSAL } from "./media-classify.js";
 import {
   getProcessStartIdentity,
   isProcessAlive,
@@ -956,7 +958,7 @@ export type RouteResult = "unrouted" | "consumed" | "queued";
 
 function routeMessage(message: InboundMessage, config: ReplyListenerDaemonConfig, cutoff: number | null): RouteResult {
   // A message sent before the cut is consumed without a route, so the caller advances its cursor past it.
-  if (cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff) return "consumed";
+  if (sentBeforeCut(message, cutoff)) return "consumed";
   if (!routesEnabled(config)) return "unrouted";
   if (message.text === "") return "unrouted";
   const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
@@ -982,6 +984,54 @@ function routeMessage(message: InboundMessage, config: ReplyListenerDaemonConfig
  */
 export function routeInbound(message: InboundMessage, config: ReplyListenerDaemonConfig, cutoff: number | null): boolean {
   return routeMessage(message, config, cutoff) !== "unrouted";
+}
+
+/** A message sent before the cut is consumed without a route, so none of its files is saved. */
+function sentBeforeCut(message: InboundMessage, cutoff: number | null): boolean {
+  return cutoff !== null && message.sentAt !== undefined && message.sentAt < cutoff;
+}
+
+/**
+ * Saves the files of a message that a chat route takes into a pane, in the inbox of the project the route works in, and
+ * returns the message with its text and its file parts (`attachments`). A message the route does not take into a pane
+ * (sent before the cut, no route, no pane, a room) keeps no file: its text names them as omitted. Never throws: a failure
+ * to find the project or to save a file gives the omitted text and a refusal, and the message goes on.
+ */
+async function attachRouteFiles(
+  message: InboundMessage,
+  files: readonly InboundFile[],
+  config: ReplyListenerDaemonConfig,
+  cutoff: number | null,
+): Promise<InboundMessage> {
+  if (!channelMediaEnabled() || files.length === 0) return message;
+  const omitted: InboundMessage = { ...message, text: routedText(message.text, true) };
+  if (sentBeforeCut(message, cutoff) || !routesEnabled(config)) return omitted;
+  const match = resolveRoute(message, config.routes ?? [], (sessionId) => lookupBySessionId(sessionId)?.tmuxPaneId);
+  if (match === null || !hasPane(match) || match.route.visibleReplies === "message_tool") return omitted;
+  try {
+    const session = match.route.target.session;
+    const registered = session === undefined ? undefined : lookupBySessionId(session)?.projectPath;
+    const project = registered || projectDirOfPane(selectedTaskOf(message)?.paneId ?? match.paneId);
+    const parts = await renderInboundParts(files, {
+      inboxDir: join(projectOmcRoot(project), "inbox", message.messageId),
+      maxBytes: mediaLimitBytes(config.mediaMaxMb),
+      maxVoiceChars: config.maxMessageLength,
+      skipAudio: true,
+      // Audio is left out on a route, so nothing is transcribed here.
+      transcribe: () => Promise.reject(new Error("audio is left out on a route")),
+    });
+    const refusal = fileRefusalText(parts);
+    if (parts.includes("[attachment: unavailable]")) log("WARN: Route files not saved: download failed");
+    const attachments = parts.map((part) => (part === "[attachment: unavailable]" ? "[attachment: omitted]" : part));
+    if (refusal !== null && chatRouting().activation.injects(match, message)) {
+      await sendFileRefusal(config, message, refusal);
+    }
+    return { ...message, text: messageLead(message.text, files.length, attachments), attachments };
+  } catch (error) {
+    log(`WARN: Route files not saved: ${redactTokens(errorText(error))}`);
+    if (chatRouting().activation.injects(match, message)) await sendFileRefusal(config, message, NO_PROJECT_REFUSAL);
+    return omitted;
+  }
 }
 
 /**
@@ -1280,6 +1330,7 @@ async function routeIdentity<T>(platform: string, read: () => Promise<T>): Promi
 export function resetBotIdentitiesForTests(): void {
   telegramBotIdentity = null;
   discordBotUserId = null;
+  slackBotUserId = null;
   identityOutage.clear();
 }
 
@@ -1418,7 +1469,10 @@ export async function deliverRoutedMessages(
       }
       const outcome = await injectReplyOutcome(
         paneId,
-        composeInboundText(injection.text, []),
+        composeInboundText(
+          injection.text,
+          injection.messages.flatMap((message) => message.attachments ?? []),
+        ),
         label,
         injectionConfig,
         undefined,
@@ -1746,6 +1800,99 @@ function nameSessionPane(paneId: string, requestText: string): void {
   }
 }
 
+/** The message a file refusal answers. Sending a reply needs its platform, chat, thread and id only. */
+function refusalTarget(platform: InboundMessage["platform"], chat: string, messageId: string, thread?: string): InboundMessage {
+  return { platform, chat, thread, messageId, senderId: "", sender: "", text: "" };
+}
+
+/** Tells the sender why a file was not taken, as a reply to its message. Non-critical: a failed send is only logged. */
+async function sendFileRefusal(config: ReplyListenerDaemonConfig, message: InboundMessage, text: string): Promise<void> {
+  try {
+    await sendChatCommandReply(config, message, text);
+  } catch (error) {
+    log(`WARN: File refusal not sent: ${redactTokens(errorText(error))}`);
+  }
+}
+
+/** Said to the sender of a file that no route or reply takes, when the bot is addressed: the message names it or replies to it. */
+const UNROUTED_REFUSAL = "File not taken: reply to a message from OMC, or set up a chat route.";
+
+/**
+ * Refuses the files of a Telegram message that no route or reply takes, when the bot is addressed: the chat is private,
+ * or the message names the bot or replies to its message. The bot account is read only when the poll has none; a failed
+ * read sends nothing. Nothing happens without OMC_CHANNEL_MEDIA=1.
+ */
+async function refuseUnroutedTelegramFiles(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  bot: TelegramBot | null,
+  msg: any,
+  fileCount: number,
+): Promise<void> {
+  if (!channelMediaEnabled() || fileCount === 0 || String(msg.chat.id) !== config.telegramChatId) return;
+  if (msg.from === undefined) return;
+  const privateChat = msg.from.id === msg.chat.id;
+  if (!privateChat && !(config.authorizedTelegramUserIds ?? []).includes(String(msg.from.id))) return;
+  let addressed = privateChat;
+  if (!addressed) {
+    const identity = bot ?? (await routeIdentity("telegram", () => telegramBotAccount(botToken)));
+    if (identity === null) return;
+    const inbound = telegramInbound(msg, identity);
+    addressed = inbound.mentionsBot === true || inbound.replyToBot === true;
+  }
+  if (addressed) {
+    await sendFileRefusal(config, refusalTarget("telegram", config.telegramChatId ?? "", String(msg.message_id)), UNROUTED_REFUSAL);
+  }
+}
+
+/** The parts of a Discord message that the refusal of its files reads. */
+interface DiscordMessageParts {
+  id: string;
+  author: { id: string };
+  attachments?: DiscordAttachment[];
+  mentions?: Array<{ id: string }>;
+  referenced_message?: { author: { id: string } } | null;
+}
+
+/**
+ * Refuses the files of a Discord message that no route or reply takes, when its author is authorized and the message names
+ * the bot or replies to its message. The bot account is read only when the poll has none; a failed read sends nothing.
+ */
+async function refuseUnroutedDiscordFiles(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  botId: string | null,
+  msg: DiscordMessageParts,
+): Promise<void> {
+  if (!channelMediaEnabled() || !config.authorizedDiscordUserIds.includes(msg.author.id)) return;
+  if ((msg.attachments?.length ?? 0) === 0) return;
+  const id = botId ?? (await routeIdentity("discord", () => discordBotAccountId(botToken)));
+  if (id === null) return;
+  const addressed = (msg.mentions ?? []).some((user) => user.id === id) || msg.referenced_message?.author.id === id;
+  if (addressed) {
+    await sendFileRefusal(config, refusalTarget("discord-bot", config.discordChannelId ?? "", msg.id), UNROUTED_REFUSAL);
+  }
+}
+
+/**
+ * Refuses the files of a Slack message that no route or thread takes, when it is in a direct message channel or its text
+ * names the bot. The bot user is read only for a channel message; a failed read sends nothing.
+ */
+async function refuseUnroutedSlackFiles(
+  config: ReplyListenerDaemonConfig,
+  botToken: string,
+  channel: string,
+  event: { ts: string; text: string; files?: SlackFile[] },
+  thread: string | undefined,
+): Promise<void> {
+  if (!channelMediaEnabled() || (event.files?.length ?? 0) === 0) return;
+  if (!channel.startsWith("D")) {
+    const botUserId = await routeIdentity("slack", () => slackBotAccountId(botToken));
+    if (botUserId === null || !event.text.includes(`<@${botUserId}>`)) return;
+  }
+  await sendFileRefusal(config, refusalTarget("slack-bot", channel, event.ts, thread), UNROUTED_REFUSAL);
+}
+
 /** A chat route or a room takes the text only. A message with files says so, so the sender knows they were left out. */
 function routedText(text: string, hasFiles: boolean): string {
   if (!channelMediaEnabled() || !hasFiles) return text;
@@ -1835,7 +1982,7 @@ function telegramInbound(msg: any, bot: TelegramBot): InboundMessage {
     sender: String(sender.username ?? sender.first_name ?? sender.id ?? ""),
     messageId: String(msg.message_id),
     // A caption is text only with OMC_CHANNEL_MEDIA=1; without it a photo message carries no text, as before.
-    text: routedText(msg.text ?? (channelMediaEnabled() ? msg.caption : undefined) ?? "", telegramHasFiles(msg)),
+    text: msg.text ?? (channelMediaEnabled() ? msg.caption : undefined) ?? "",
     // Only a reply to a message of this bot account counts as a mention; replies to other bots do not.
     replyToBot: repliedToId !== undefined && String(repliedToId) === bot.id,
     mentionsBot: telegramMentionsBot(msg, bot),
@@ -2317,6 +2464,19 @@ export async function injectReplyResult(
   );
 }
 
+/** The socket path of the tmux server a pane belongs to, or null when tmux does not report it. */
+function paneSocketPath(paneId: string): string | null {
+  try {
+    const socket = tmuxExec(
+      ["display-message", "-p", "-t", paneId, "#{socket_path}"],
+      { stripTmux: true, timeout: 5000 },
+    ).trim();
+    return socket === "" ? null : socket;
+  } catch {
+    return null;
+  }
+}
+
 /** Sends one reply; `sendText` types the text into a tmux pane and reports how far it got. */
 async function injectReplyOutcome(
   paneId: string,
@@ -2339,51 +2499,63 @@ async function injectReplyOutcome(
       : "not_attempted";
   }
 
-  // 1. Verify pane has content (non-empty pane = active session per registry)
-  const content = capturePaneContent(paneId, 15);
+  // Reads the pane, checks it and types into it. Under the pane input lock when OMC_CHANNEL_MEDIA=1 (see below).
+  const typeIntoPane = async (): Promise<PaneSendOutcome> => {
+    // 1. Verify pane has content (non-empty pane = active session per registry)
+    const content = capturePaneContent(paneId, 15);
 
-  if (!content.trim()) {
-    log(
-      `WARN: Pane ${paneId} appears empty. Skipping injection, removing stale mapping.`,
-    );
-    removeMessagesByPane(paneId);
-    return "not_attempted";
-  }
+    if (!content.trim()) {
+      log(
+        `WARN: Pane ${paneId} appears empty. Skipping injection, removing stale mapping.`,
+      );
+      removeMessagesByPane(paneId);
+      return "not_attempted";
+    }
 
-  if (interrupt) return sendInterrupt();
+    if (interrupt) return sendInterrupt();
 
-  // Type only into a pane whose agent still runs: a pane whose agent exited shows its shell, which the screen
-  // cannot tell apart. A trust prompt or a choice dialog gets no reply, except the ask-user-question dialog that the reply answers.
-  if (
-    providerRunningInPane(paneId) !== true ||
-    !paneAcceptsReply(content, mapping?.event === "ask-user-question")
-  ) {
-    log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
-    return "not_attempted";
-  }
+    // Type only into a pane whose agent still runs: a pane whose agent exited shows its shell, which the screen
+    // cannot tell apart. A trust prompt or a choice dialog gets no reply, except the ask-user-question dialog that the reply answers.
+    if (
+      providerRunningInPane(paneId) !== true ||
+      !paneAcceptsReply(content, mapping?.event === "ask-user-question")
+    ) {
+      log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
+      return "not_attempted";
+    }
 
-  const typed = replyForPane(paneId, text, platform, config, mapping);
-  if (typed === null) return "not_attempted";
-  const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
-  const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
+    const typed = replyForPane(paneId, text, platform, config, mapping);
+    if (typed === null) return "not_attempted";
+    const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
+    const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
-  let outcome: PaneSendOutcome;
-  if (mapping?.event === "ask-user-question") {
-    // Several tmux calls: a failure can come after some keys were typed.
-    outcome = sendReplyInjectionSteps(paneId, steps) ? "delivered" : "unconfirmed";
-  } else {
-    outcome = sendText(paneId, preview);
-  }
+    let outcome: PaneSendOutcome;
+    if (mapping?.event === "ask-user-question") {
+      // Several tmux calls: a failure can come after some keys were typed.
+      outcome = sendReplyInjectionSteps(paneId, steps) ? "delivered" : "unconfirmed";
+    } else {
+      outcome = sendText(paneId, preview);
+    }
 
-  if (outcome === "delivered") {
-    log(
-      `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
-    );
-  } else {
-    log(`ERROR: Failed to inject reply into pane ${paneId}`);
-  }
+    if (outcome === "delivered") {
+      log(
+        `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
+      );
+    } else {
+      log(`ERROR: Failed to inject reply into pane ${paneId}`);
+    }
 
-  return outcome;
+    return outcome;
+  };
+
+  // /stop only sends Escape, so it takes no lock. A pane whose socket cannot be read is typed into without one.
+  if (interrupt || !channelMediaEnabled()) return typeIntoPane();
+  const socketPath = paneSocketPath(paneId);
+  if (socketPath === null) return typeIntoPane();
+  const locked = await withPaneInputLock(socketPath, paneId, 15_000, typeIntoPane);
+  if (locked !== PANE_INPUT_BUSY) return locked;
+  log(`WARN: Pane ${paneId} input lock is still busy, typing without it.`);
+  return typeIntoPane();
 }
 
 /**
@@ -2801,6 +2973,24 @@ async function discordBotAccountId(token: string): Promise<string> {
   return me.id;
 }
 
+/** The Slack bot's user id, read once with auth.test and kept for the process. A channel message names the bot by it. */
+let slackBotUserId: string | null = null;
+
+async function slackBotAccountId(token: string): Promise<string> {
+  if (slackBotUserId !== null) return slackBotUserId;
+  const response = await fetch("https://slack.com/api/auth.test", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(10000),
+  });
+  const me = (await response.json()) as { ok?: unknown; user_id?: unknown };
+  if (!response.ok || me.ok !== true || typeof me.user_id !== "string") {
+    throw new Error("Slack auth.test returned no bot user id");
+  }
+  slackBotUserId = me.user_id;
+  return me.user_id;
+}
+
 /** Track when to back off Discord polling due to rate limits */
 let discordBackoffUntil = 0;
 
@@ -2911,7 +3101,7 @@ export async function pollDiscord(
         !repliedTo &&
         botId !== null &&
         routeInbound(
-          { ...inbound, text: routedText(msg.content, (msg.attachments?.length ?? 0) > 0) },
+          await attachRouteFiles(inbound, discordInboundFiles(msg.attachments ?? []), config, cutoff),
           config,
           cutoff,
         )
@@ -2920,6 +3110,9 @@ export async function pollDiscord(
         writeDaemonState(state);
         continue;
       }
+
+      // A file no route or reply takes is refused when the message is addressed to the bot. The filters below go on as before.
+      if (!repliedTo) await refuseUnroutedDiscordFiles(config, botToken, botId, msg);
 
       // Filter: message has message_reference (it's a reply)
       if (!msg.message_reference?.message_id) {
@@ -3125,15 +3318,25 @@ export async function pollTelegram(
         }
         handledAlbums.add(albumId);
       }
+      // The members of an album are all its updates in this page; a single message is its only member.
+      const members = albumId === undefined ? [update] : updates.filter((u) => u.message?.media_group_id === albumId);
 
       // Chat routes: a message that is not a reply to a registered notification goes to the route that covers it
       const repliedTo = msg.reply_to_message?.message_id
         ? lookupByMessageId("telegram", String(msg.reply_to_message.message_id))
         : null;
-      if (bot !== null && !repliedTo && routeInbound(telegramInbound(msg, bot), config, cutoff)) {
-        state.telegramLastUpdateId = update.update_id;
-        writeDaemonState(state);
-        continue;
+      if (!repliedTo) {
+        // The caption of an album, and the mentions in it, come from the first member that has a caption.
+        const captioned = members.map((member) => member.message).find((member) => member.caption !== undefined);
+        const routeMsg = captioned === undefined ? msg : { ...msg, caption: captioned.caption, caption_entities: captioned.caption_entities };
+        const files = members.flatMap((member) => telegramFiles(member.message, botToken));
+        if (bot !== null && routeInbound(await attachRouteFiles(telegramInbound(routeMsg, bot), files, config, cutoff), config, cutoff)) {
+          state.telegramLastUpdateId = update.update_id;
+          writeDaemonState(state);
+          continue;
+        }
+        // A file no route takes is refused when the bot is addressed. The filters below go on as before.
+        await refuseUnroutedTelegramFiles(config, botToken, bot, routeMsg, files.length);
       }
 
       // Filter: message has reply_to_message
@@ -3238,7 +3441,6 @@ export async function pollTelegram(
       }
 
       if (channelMediaEnabled() && (albumId !== undefined || telegramHasFiles(msg) || locationFromTelegram(msg) !== null)) {
-        const members = albumId === undefined ? [update] : updates.filter((u) => u.message?.media_group_id === albumId);
         await handleTelegramMedia(config, state, rateLimiter, mapping, members);
         continue;
       }
@@ -3469,8 +3671,10 @@ export async function discordMessageText(
   mapping: SessionMapping,
   message: { id: string; content: string; attachments?: DiscordAttachment[] },
 ): Promise<string> {
+  const target = refusalTarget("discord-bot", config.discordChannelId ?? "", message.id);
   if (!mapping.projectPath) {
     log(`Discord files of message ${message.id} dropped: the session has no project path`);
+    await sendFileRefusal(config, target, NO_PROJECT_REFUSAL);
     return composeInboundText(attachmentPlaceholder(message.content, message.attachments?.length ?? 0), []);
   }
   const files = discordInboundFiles(message.attachments ?? []);
@@ -3480,6 +3684,8 @@ export async function discordMessageText(
     maxVoiceChars: config.maxMessageLength,
     transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
   });
+  const refusal = fileRefusalText(parts);
+  if (refusal !== null) await sendFileRefusal(config, target, refusal);
   return composeInboundText(messageLead(message.content, files.length, parts), parts);
 }
 
@@ -3493,8 +3699,10 @@ export async function slackMessageText(
   mapping: SessionMapping | undefined,
   event: { ts: string; text: string; files?: SlackFile[] },
 ): Promise<string> {
+  const target = refusalTarget("slack-bot", config.slackChannelId ?? "", event.ts);
   if (!mapping?.projectPath) {
     log(`Slack files of message ${event.ts} dropped: the session has no project path`);
+    await sendFileRefusal(config, target, NO_PROJECT_REFUSAL);
     return composeInboundText(attachmentPlaceholder(event.text, event.files?.length ?? 0), []);
   }
   const files = slackInboundFiles(event.files ?? [], botToken);
@@ -3504,6 +3712,8 @@ export async function slackMessageText(
     maxVoiceChars: config.maxMessageLength,
     transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
   });
+  const refusal = fileRefusalText(parts);
+  if (refusal !== null) await sendFileRefusal(config, target, refusal);
   return composeInboundText(messageLead(event.text, files.length, parts), parts);
 }
 
@@ -3515,11 +3725,12 @@ interface TelegramMessageParts extends TelegramLocationParts {
   media_group_id?: string;
   photo?: TelegramFileRef[];
   document?: TelegramFileRef;
+  video?: TelegramFileRef;
 }
 
 /** True when the message carries a photo or a document. */
 function telegramHasFiles(message: TelegramMessageParts): boolean {
-  return (message.photo?.length ?? 0) > 0 || message.document !== undefined;
+  return (message.photo?.length ?? 0) > 0 || message.document !== undefined || message.video !== undefined;
 }
 
 /** The largest photo size and the document of a message as inbound files. Photos are JPEG. */
@@ -3531,8 +3742,8 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
     files.push({
       name: `${photo.file_unique_id ?? photo.file_id}.jpg`,
       size: photo.file_size,
-      download: (dest, maxBytes) =>
-        downloadTelegramFile(botToken, photo.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
+      download: (dest, maxBytes, signal) =>
+        downloadTelegramFile(botToken, photo.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS, signal),
     });
   }
   const document = message.document;
@@ -3541,8 +3752,18 @@ function telegramFiles(message: TelegramMessageParts, botToken: string): Inbound
       name: document.file_name ?? document.file_unique_id ?? document.file_id,
       mime: document.mime_type,
       size: document.file_size,
-      download: (dest, maxBytes) =>
-        downloadTelegramFile(botToken, document.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
+      download: (dest, maxBytes, signal) =>
+        downloadTelegramFile(botToken, document.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS, signal),
+    });
+  }
+  const video = message.video;
+  if (video) {
+    files.push({
+      name: video.file_name ?? `${video.file_unique_id ?? video.file_id}.mp4`,
+      mime: video.mime_type,
+      size: video.file_size,
+      download: (dest, maxBytes, signal) =>
+        downloadTelegramFile(botToken, video.file_id, dest, maxBytes, ATTACHMENT_DOWNLOAD_TIMEOUT_MS, signal),
     });
   }
   return files;
@@ -3591,6 +3812,13 @@ async function handleTelegramMedia(
         maxVoiceChars: config.maxMessageLength,
         transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
       });
+    }
+  }
+  if (files.length > 0) {
+    // Named to the sender after the download, when the files are known: a file the bot did not take is said so.
+    const refusal = mapping.projectPath ? fileRefusalText(parts) : NO_PROJECT_REFUSAL;
+    if (refusal !== null) {
+      await sendFileRefusal(config, refusalTarget("telegram", config.telegramChatId ?? "", String(messageId)), refusal);
     }
   }
   const location = updates.map((update) => locationFromTelegram(update.message)).find((found) => found !== null);
@@ -4715,15 +4943,12 @@ async function pollLoop(): Promise<void> {
               };
               noteFollowThroughMessage(inbound, log);
               const repliedTo = threadRoot ? lookupByMessageId("slack-bot", threadRoot) : null;
-              if (
-                !repliedTo &&
-                routeInbound(
-                  { ...inbound, text: routedText(event.text, (event.files?.length ?? 0) > 0) },
-                  config,
-                  null,
-                )
-              ) {
-                return;
+              if (!repliedTo) {
+                // A file without a download address is not saved: the text names it as omitted, as for any file a route leaves out.
+                const files = slackInboundFiles(event.files ?? [], slackBotToken ?? "");
+                const unsaved = files.length === 0 && (event.files?.length ?? 0) > 0;
+                const routed = unsaved ? { ...inbound, text: routedText(event.text, true) } : inbound;
+                if (routeInbound(await attachRouteFiles(routed, files, config, null), config, null)) return;
               }
 
               // Rate limiting
@@ -4776,6 +5001,7 @@ async function pollLoop(): Promise<void> {
               // Discord and Telegram already skip when no match is found.
 
               if (!targetPaneId) {
+                await refuseUnroutedSlackFiles(config, slackBotToken, slackChannelId, event, threadRoot);
                 log("WARN: No target pane found for Slack message, skipping");
                 return;
               }

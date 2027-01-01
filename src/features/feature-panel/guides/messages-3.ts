@@ -189,7 +189,7 @@ export const guide: GuideFile = {
     },
   },
   options: {
-    OMC_CHANNEL_MEDIA: 'For a screenshot or a PDF sent from your phone. Up to 5 files per message land in .omc/inbox of the project: images to 8 MB, PDF and MP4 to 20 MB. Other types are dropped; audio needs a speech recognizer. Long notices are split, not cut.',
+    OMC_CHANNEL_MEDIA: 'For a screenshot, PDF, text or Office file sent from your phone. Up to 5 per message land in .omc/inbox of the project: images to 8 MB, others to 20 MB. Audio needs a speech recognizer. Long notices are split, not cut.',
     OMC_REPLY_CARRY_CURSORS: 'For people with chat routes who also write when no session is open. Normally those messages are skipped. With this on they are typed in later, so an old instruction can arrive when it no longer fits. Covers Telegram, Discord and Feishu.',
     OMC_REPLY_INCLUDE_PREFIX: 'On by default, so Claude can tell a chat reply from what you type yourself. Turn it off if a reply must arrive without the mark, for example one that starts with a slash command.',
     OMC_REPLY_TEXT_FILE: 'Off by default. Turn it on to save a reply with several lines or over the length limit to a file, and give Claude one line with its path. Without it the reply is typed as one line and cut at the limit.',

@@ -24,6 +24,11 @@ export interface InboundMessage {
   sender: string;
   messageId: string;
   text: string;
+  /**
+   * Saved file parts of the message, such as "[attachment: <path>]". They follow the text of the injection they belong to
+   * and are never cut to the length limit. Set by the reply listener, never by a platform.
+   */
+  attachments?: string[];
   /** The message replies to a message of this bot account; in a conversation this counts as a mention */
   replyToBot?: boolean;
   /** Feishu/Lark: the app that received the message; a route with an appId only takes messages of that app */
