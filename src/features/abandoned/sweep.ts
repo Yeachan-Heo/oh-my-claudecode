@@ -252,10 +252,15 @@ function entry(c: Candidate, now: number, state: AbandonedState, evidence: strin
   };
 }
 
-/** The result of one sleep attempt, or null when the entry is dropped. */
+/**
+ * The result of one sleep attempt, or null when the entry is dropped. The leader is read again right before the sleep: a leader that is
+ * no longer dead keeps its team awake, and its waiting entry goes.
+ */
 async function sleepEntry(c: TeamCandidate, old: AbandonedItem | undefined, now: number, d: Required<SweepDeps>): Promise<AbandonedItem | null> {
   let result: SleepTeamResult;
   try {
+    const leader = await d.assessLeader(c.team.config);
+    if (leader.state !== 'dead') return null;
     result = await d.sleep(c.team.team_name, c.cwd, {
       instanceId: c.instanceId,
       reason: 'leader_gone',

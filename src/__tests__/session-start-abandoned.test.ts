@@ -1,9 +1,10 @@
 import { describe, expect, it, afterAll } from 'vitest';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { acquireFileLockSync, releaseFileLockSync } from '../lib/file-lock.js';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const SCRIPT_PATH = join(REPO_ROOT, 'scripts', 'session-start.mjs');
@@ -36,6 +37,8 @@ function sandbox(): Sandbox {
   const omcHome = join(root, 'omc-home');
   mkdirSync(home);
   mkdirSync(project);
+  // session-start validateCwd needs a workspace anchor (.git) in the project.
+  execFileSync('git', ['init', '--quiet'], { cwd: project, stdio: 'ignore' });
   return { root, home, project, omcHome, stateFile: join(omcHome, 'state', 'abandoned', 'state.json') };
 }
 
@@ -121,14 +124,22 @@ describe.skipIf(!built)('session-start abandoned leftovers: notice and sweep', (
     const box = sandbox();
     writeState(box, [stoppedTeam('api', box.project, 'team:api-instance:4242:start-a')]);
     const text = stoppedTeamText('api', box.project);
+    // The detached sweep of a start gives up while this lock is held, so it cannot rewrite the state the second start reads.
+    const lock = acquireFileLockSync(join(box.omcHome, 'state', 'abandoned', 'sweep.lock'));
+    expect(lock).not.toBeNull();
+    try {
+      const first = runHook(box);
+      expect(first.status).toBe(0);
+      expect(messageOf(first.stdout)).toContain(text);
+      const state = JSON.parse(readFileSync(box.stateFile, 'utf-8')) as { items: { notified_state: string | null }[] };
+      expect(state.items[0]?.notified_state).toBe('stopped');
 
-    const first = runHook(box);
-    expect(first.status).toBe(0);
-    expect(messageOf(first.stdout)).toContain(text);
-
-    const second = runHook(box);
-    expect(second.status).toBe(0);
-    expect(messageOf(second.stdout)).not.toContain(text);
+      const second = runHook(box);
+      expect(second.status).toBe(0);
+      expect(messageOf(second.stdout)).not.toContain(text);
+    } finally {
+      if (lock) releaseFileLockSync(lock);
+    }
   });
 
   it.each<[string, Env, Record<string, unknown>]>([

@@ -8,11 +8,18 @@ const AGENTS_TIMEOUT_MS = 5_000;
 
 const runClaudeAgents: CommandRunner = (argv) => readClaudeAgents({ argv, timeoutMs: AGENTS_TIMEOUT_MS });
 
+/** The sessions one read of `claude agents` lists, by id. */
+export interface ClaudeSessions {
+  /** The sessions with a process: they run now, whatever their kind. */
+  running: Set<string>;
+  /** The background sessions without a process, so a resume can continue them. */
+  resumable: Set<string>;
+}
+
 /**
- * The ids of the background sessions that have no process, so a resume can continue them. A session with a pid is still running
- * and is left out. Null when the list cannot be read: an unreadable list is never taken for an empty one.
+ * The sessions of one read of the list. Null when the list cannot be read: an unreadable list is never taken for an empty one.
  */
-export async function listResumableSessions(runner: CommandRunner = runClaudeAgents): Promise<Set<string> | null> {
+export async function listClaudeSessions(runner: CommandRunner = runClaudeAgents): Promise<ClaudeSessions | null> {
   let read: ReturnType<CommandRunner>;
   try {
     read = runner([...AGENTS_ARGV]);
@@ -20,13 +27,14 @@ export async function listResumableSessions(runner: CommandRunner = runClaudeAge
     return null;
   }
   if ('error' in read) return null;
-  const ids = new Set<string>();
+  const running = new Set<string>();
+  const resumable = new Set<string>();
   for (const row of read.agents) {
     if (typeof row !== 'object' || row === null) continue;
     const { kind, pid, sessionId } = row as Record<string, unknown>;
-    if (kind === 'background' && (pid === undefined || pid === null) && typeof sessionId === 'string' && sessionId !== '') {
-      ids.add(sessionId);
-    }
+    if (typeof sessionId !== 'string' || sessionId === '') continue;
+    if (pid !== undefined && pid !== null) running.add(sessionId);
+    else if (kind === 'background') resumable.add(sessionId);
   }
-  return ids;
+  return { running, resumable };
 }

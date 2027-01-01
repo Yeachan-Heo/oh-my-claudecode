@@ -2,7 +2,7 @@
 // changes a team: every function returns an assessment, and only `idle` (team) or `stoppable` (process) allows a caller
 // to act later. `unknown` never allows it.
 import type { OwnedProcess } from '../../../scripts/lib/owned-processes.mjs';
-import { assignTrees, cpuPercent, readProcessTable, type ProcessRow } from '../../platform/process-table.js';
+import { assignTrees, readProcessTable, type ProcessRow } from '../../platform/process-table.js';
 import type { LocalTeam } from '../../team/local-teams.js';
 import { readWorkerStatus } from '../../team/monitor.js';
 import { configuredPaneOwnership } from '../../team/runtime-v2.js';
@@ -14,7 +14,7 @@ import { teamListTasks } from '../../team/team-ops.js';
 import { captureOwnedTeamPane } from '../../team/tmux-session.js';
 import { loadWorkerLaunchAttempt, observeWorkerLaunchProvider, readWorkerLaunchProviderProcess } from '../../team/worker-launch-ack.js';
 import type { TeamConfig, TeamTask, WorkerInfo, WorkerStatus } from '../../team/types.js';
-import { listResumableSessions, type CommandRunner } from './collect.js';
+import { listClaudeSessions, type CommandRunner } from './collect.js';
 
 export type LeaderAssessment = { state: 'alive' | 'dead' | 'resumable' | 'ended' | 'unknown'; reason: string };
 export type WorkerAssessment = 'idle' | 'busy' | 'unknown' | 'stopped';
@@ -35,7 +35,7 @@ export interface AssessDeps {
   wait?: (ms: number) => Promise<void>;
   /** Reads the process table; null when it cannot be read (always on Windows). */
   readTable?: () => Promise<Map<number, ProcessRow> | null>;
-  /** Runs `claude agents`; see listResumableSessions. */
+  /** Runs `claude agents`; see listClaudeSessions. */
   runner?: CommandRunner;
   /** The reads describeTeamLeader makes. */
   leaderReaders?: TeamLeaderReaders;
@@ -162,16 +162,40 @@ async function readTableAt(d: Deps): Promise<Table> {
   return { rows, at: d.now() };
 }
 
-/** CPU seconds the tree of `root` used between two reads, or null when nothing of it could be measured. */
+/**
+ * CPU seconds the tree of `root` used between two reads. A process of the first read that is gone from the tree cannot be measured,
+ * and neither can a process new to the second read that is older than the window; both give null. A process that started in the
+ * window counts its whole CPU time. Null too when a CPU time is missing or went backwards.
+ */
 function treeCpuSeconds(
   before: ReadonlyMap<number, ProcessRow>,
   after: ReadonlyMap<number, ProcessRow>,
   root: number,
   elapsedMs: number,
 ): number | null {
-  const pids = assignTrees(after, [{ key: TREE_KEY, pid: root }]).get(TREE_KEY) ?? [];
-  const percent = cpuPercent(before, after, pids, elapsedMs);
-  return percent === null ? null : (percent / 100) * (elapsedMs / 1000);
+  if (!(elapsedMs > 0)) return null;
+  const firstTree = assignTrees(before, [{ key: TREE_KEY, pid: root }]).get(TREE_KEY) ?? [];
+  const secondTree = assignTrees(after, [{ key: TREE_KEY, pid: root }]).get(TREE_KEY) ?? [];
+  const inFirst = new Set(firstTree);
+  const inSecond = new Set(secondTree);
+  if (firstTree.some((pid) => !inSecond.has(pid))) return null;
+  const elapsedSeconds = elapsedMs / 1000;
+  let seconds = 0;
+  for (const pid of secondTree) {
+    const second = after.get(pid);
+    if (second === undefined || second.cpuSeconds === null) return null;
+    if (!inFirst.has(pid)) {
+      if (second.ageSeconds > elapsedSeconds) return null;
+      seconds += second.cpuSeconds;
+      continue;
+    }
+    const first = before.get(pid);
+    if (first === undefined || first.cpuSeconds === null) return null;
+    const gain = second.cpuSeconds - first.cpuSeconds;
+    if (gain < 0) return null;
+    seconds += gain;
+  }
+  return seconds;
 }
 
 /**
@@ -247,19 +271,19 @@ function teamVerdict(workers: readonly WorkerAssessment[]): TeamAssessment {
 }
 
 /**
- * The leader of a team. A leader dead of a restart has ended. A leader that died otherwise is resumable when its session is
- * listed as a background session without a process; an unreadable list is unknown.
+ * The leader of a team. A leader dead of a restart has ended. A leader that died otherwise is alive when its session is listed with a
+ * process, and resumable when it is a background session without one; an unreadable list is unknown.
  */
 export async function assessLeader(config: TeamConfig, deps: AssessDeps = {}): Promise<LeaderAssessment> {
   const d = depsOf(deps);
   const described = describeTeamLeader(config, d.leaderReaders);
   if (described.state !== 'dead') return { state: described.state, reason: described.reason };
   if (described.reason === 'previous_boot') return { state: 'ended', reason: described.reason };
-  const sessions = await listResumableSessions(d.runner);
+  const sessions = await listClaudeSessions(d.runner);
   if (sessions === null) return { state: 'unknown', reason: 'sessions_unreadable' };
-  if (config.leader_session_id !== undefined && sessions.has(config.leader_session_id)) {
-    return { state: 'resumable', reason: 'background_session' };
-  }
+  const sessionId = config.leader_session_id;
+  if (sessionId !== undefined && sessions.running.has(sessionId)) return { state: 'alive', reason: 'running_session' };
+  if (sessionId !== undefined && sessions.resumable.has(sessionId)) return { state: 'resumable', reason: 'background_session' };
   return { state: 'dead', reason: described.reason };
 }
 

@@ -5,7 +5,7 @@ import type { LocalTeam } from '../../../team/local-teams.js';
 import type { TeamLeaderReaders } from '../../../team/team-leader.js';
 import type { TeamConfig, TeamLeaderProcess, TeamTask, WorkerInfo, WorkerParked, WorkerStatus } from '../../../team/types.js';
 import { assessLeader, assessOwned, assessTeams, confirmTeamIdle, type AssessDeps, type WorkerLaunch } from '../assess.js';
-import { listResumableSessions } from '../collect.js';
+import { listClaudeSessions } from '../collect.js';
 
 // A Claude Code pane with an empty input box: the agent waits for input.
 const IDLE_SCREEN = ['⏺ Done.', '', '─'.repeat(40), '❯ ', '─'.repeat(40), '  ? for shortcuts'].join('\n');
@@ -87,7 +87,10 @@ interface Fake {
  * Fake reads of a team's workers, keyed by worker name. A fake clock moves only by the waits, and the process table grows with
  * the clock, so the CPU time of each tree depends on how long the window was.
  */
-function world(fakes: Record<string, Fake>, options: { table?: boolean } = {}): { deps: AssessDeps; waits: number[] } {
+function world(
+  fakes: Record<string, Fake>,
+  options: { table?: boolean; children?: (clock: number) => ProcessRow[] } = {},
+): { deps: AssessDeps; waits: number[] } {
   let clock = 0;
   const waits: number[] = [];
   const names = Object.keys(fakes);
@@ -99,6 +102,7 @@ function world(fakes: Record<string, Fake>, options: { table?: boolean } = {}): 
       const rate = fakes[name]?.cpuRate ?? 0;
       rows.set(pid, { pid, ppid: 1, rssKb: 1, cpuSeconds: 10 + rate * (clock / 1000), ageSeconds: 100, command: 'provider' });
     }
+    for (const row of options.children?.(clock) ?? []) rows.set(row.pid, row);
     return rows;
   };
   const deps: AssessDeps = {
@@ -110,7 +114,14 @@ function world(fakes: Record<string, Fake>, options: { table?: boolean } = {}): 
     readTable: async () => (options.table === false ? null : table()),
     listTasks: async () => names
       .filter((name) => fakes[name]?.inProgress === true)
-      .map((name): TeamTask => ({ id: name, subject: 'task', description: 'task', status: 'in_progress', owner: name })),
+      .map((name): TeamTask => ({
+        id: name,
+        subject: 'task',
+        description: 'task',
+        status: 'in_progress',
+        owner: name,
+        created_at: '2026-12-31T00:00:00.000Z',
+      })),
     readStatus: async (_teamName, workerName) => fakes[workerName]?.status ?? 'idle',
     readScreen: async (_config, worker) => fakes[worker.name]?.screen ?? '',
     readLaunch: async (_config, _cwd, worker) => fakes[worker.name]?.launch ?? { state: 'alive', root: rootOf(worker.name) },
@@ -152,6 +163,29 @@ describe('assessLeader', () => {
     expect(result).toEqual({ state: 'resumable', reason: 'background_session' });
   });
 
+  it('a dead leader whose session is listed with a pid is alive', async () => {
+    const result = await assessLeader(configOf('alpha', [], { leader_process: LEADER, leader_session_id: 'sess-1' }), {
+      leaderReaders: leaderReaders({ startIdentity: () => 'linux:boot-a:999', processEnded: () => true }),
+      runner: () => ({ agents: [{ kind: 'interactive', sessionId: 'sess-1', pid: 88 }] }),
+    });
+    expect(result).toEqual({ state: 'alive', reason: 'running_session' });
+  });
+
+  it('a leader that resumed between two readings is alive on the second one', async () => {
+    const listings: unknown[][] = [[], [{ kind: 'interactive', sessionId: 'sess-1', pid: 88 }]];
+    let reads = 0;
+    const deps: AssessDeps = {
+      leaderReaders: leaderReaders({ startIdentity: () => 'linux:boot-a:999', processEnded: () => true }),
+      runner: () => {
+        reads += 1;
+        return { agents: listings[reads - 1] ?? [] };
+      },
+    };
+    const config = configOf('alpha', [], { leader_process: LEADER, leader_session_id: 'sess-1' });
+    await expect(assessLeader(config, deps)).resolves.toEqual({ state: 'dead', reason: 'process_ended' });
+    await expect(assessLeader(config, deps)).resolves.toEqual({ state: 'alive', reason: 'running_session' });
+  });
+
   it('an unreadable session list is unknown with sessions_unreadable', async () => {
     const result = await assessLeader(configOf('alpha', [], { leader_process: LEADER, leader_session_id: 'sess-1' }), {
       leaderReaders: leaderReaders({ startIdentity: () => 'linux:boot-a:999', processEnded: () => true }),
@@ -172,17 +206,21 @@ describe('assessLeader', () => {
   });
 });
 
-describe('listResumableSessions', () => {
-  it('keeps only background rows without a pid', async () => {
+describe('listClaudeSessions', () => {
+  it('splits one read into running sessions, which have a pid, and resumable background ones, which have none', async () => {
     const rows = [
       { kind: 'background', sessionId: 'bg-1' },
       { kind: 'background', sessionId: 'bg-2', pid: 77 },
-      { kind: 'interactive', sessionId: 'fg-1' },
+      { kind: 'interactive', sessionId: 'fg-1', pid: 78 },
+      { kind: 'interactive', sessionId: 'fg-2' },
     ];
     const runner = vi.fn(() => ({ agents: rows }));
-    await expect(listResumableSessions(runner)).resolves.toEqual(new Set(['bg-1']));
+    await expect(listClaudeSessions(runner)).resolves.toEqual({
+      running: new Set(['bg-2', 'fg-1']),
+      resumable: new Set(['bg-1']),
+    });
     expect(runner).toHaveBeenCalledWith(['claude', 'agents', '--json', '--all']);
-    await expect(listResumableSessions(() => ({ error: 'exit 1' }))).resolves.toBeNull();
+    await expect(listClaudeSessions(() => ({ error: 'exit 1' }))).resolves.toBeNull();
   });
 });
 
@@ -313,6 +351,20 @@ describe('assessTeams', () => {
         return { state: 'alive', root: roots[reads - 1] ?? null };
       },
     });
+    expect(result.get('instance-alpha')).toBe('unknown');
+  });
+
+  it('a helper process started inside the window counts its whole CPU time, so a busy one makes the team busy', async () => {
+    const child: ProcessRow = { pid: 2000, ppid: 1000, rssKb: 1, cpuSeconds: 2, ageSeconds: 5, command: 'build' };
+    const { deps } = world({ w1: { screen: IDLE_SCREEN } }, { children: (clock) => (clock > 0 ? [child] : []) });
+    const result = await assessTeams([teamOf('instance-alpha', 'alpha', [workerOf('w1')])], deps);
+    expect(result.get('instance-alpha')).toBe('busy');
+  });
+
+  it('a helper process from the first read that is gone by the second makes the team unknown, never idle', async () => {
+    const child: ProcessRow = { pid: 2000, ppid: 1000, rssKb: 1, cpuSeconds: 0.5, ageSeconds: 100, command: 'build' };
+    const { deps } = world({ w1: { screen: IDLE_SCREEN } }, { children: (clock) => (clock === 0 ? [child] : []) });
+    const result = await assessTeams([teamOf('instance-alpha', 'alpha', [workerOf('w1')])], deps);
     expect(result.get('instance-alpha')).toBe('unknown');
   });
 });
