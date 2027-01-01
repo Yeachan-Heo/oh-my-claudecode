@@ -50,6 +50,8 @@ interface Reply {
 interface Run {
   readonly writer: string;
   readonly store: string;
+  /** Makes the input the writer reads, before the snapshot, so it does not count as a file the writer made. */
+  readonly prepare?: () => void;
   readonly run: (project: string) => Reply | Promise<Reply>;
 }
 
@@ -196,12 +198,14 @@ const RUNS: readonly Run[] = [
   {
     writer: 'module:memory-history',
     store: 'claude-memory-history',
-    run: () => {
-      // One note in a Claude Code memory folder, recorded the way the prompt hook records it.
+    // One note in a Claude Code memory folder: the input of the record, not a file OMC writes.
+    prepare: () => {
       mkdirSync(join(base, 'claude-memory'), { recursive: true });
-      const memoryDir = realpathSync.native(join(base, 'claude-memory'));
-      writeFileSync(join(memoryDir, 'notes.md'), 'The build output lives in dist.\n');
-      recordMemoryChanges({ memoryDir, sessionId: 'register-history-session', event: 'prompt' });
+      writeFileSync(join(base, 'claude-memory', 'notes.md'), 'The build output lives in dist.\n');
+    },
+    run: () => {
+      // Recorded the way the prompt hook records it; base is already a real path.
+      recordMemoryChanges({ memoryDir: join(base, 'claude-memory'), sessionId: 'register-history-session', event: 'prompt' });
       return { content: [] };
     },
   },
@@ -281,7 +285,8 @@ const UNRUN: Readonly<Record<string, string>> = {
   'module:memory-recall/async': 'writes the handle of an async recall run from its background process; not run here',
   'hook:memory-capture': 'the capture hook that reads the user prompt with OMC_MEMORY_CAPTURE=1; not run here',
   'hook:session-end': 'written at the end of a session; not run here',
-  'script:post-tool-verifier.mjs': 'a hook script that indexes output only with OMC_OUTPUT_INDEX=1; not run here',
+  'script:post-tool-verifier.mjs': 'a hook script that indexes output only with OMC_OUTPUT_INDEX=1 and records a memory change only with OMC_MEMORY_HISTORY=1; not run here',
+  'script:session-start.mjs': 'the SessionStart hook that records a memory change with OMC_MEMORY_HISTORY=1 and writes the record of an abandoned session into .omc/sessions; the run above calls the same function for the history, the hook itself is not run here',
   'script:memory-utility-posttool.mjs': 'a hook script that records the recall utility only with OMC_MEMORY_UTILITY=1, through the bridge bundle; not run here',
   'cli:omc session archive': 'a CLI command that copies transcripts into the archive; not run in-process',
   'cli:omc session open': 'a CLI command that unpacks an archived transcript under the archive; not run in-process',
@@ -292,6 +297,8 @@ const UNRUN: Readonly<Record<string, string>> = {
   'cli:omc memory backup run': 'a CLI command; not run in-process',
   'cli:omc memory restore': 'a CLI command; not run in-process',
   'cli:omc memory review': 'a CLI command; not run in-process',
+  'cli:omc memory changes': 'a CLI command that records the history before it lists, undoes or clears it; not run in-process',
+  'cli:omc memory relocate': 'a CLI command that records the history of the memory it moves; not run in-process',
   'hook:session-archive': 'the SessionStart hook that copies old transcripts into the archive with OMC_SESSION_ARCHIVE=1; not run here',
   'module:subagent-tracker/session-replay': 'appends the replay log of an agent run as the agents run, from the subagent tracker hook; not run here',
   'module:memory-provider/remote-ingest': 'queues a tool call envelope when a memory service is configured with OMC_MEMORY_REMOTE_URL; needs a service; not run here',
@@ -447,19 +454,24 @@ function storesHolding(file: string, dir: string = project): string[] {
 }
 
 /**
- * The ignore rules OMC writes beside a store, with no memory text: the .gitignore of the OMC folder of the project and of the
- * global library. They are not in any store, and adding them to a locate() would make a delete remove them.
+ * Files OMC writes beside a store that hold no memory text, so no store's locate() lists them: the .gitignore of the OMC folder
+ * of the project and of the global library, and the lock table state-lock.mjs keeps in the global state folder. The memory
+ * history is written under that lock; the table file stays after the lock is released.
  */
-const IGNORE_RULE_FILES: ReadonlySet<string> = new Set(['project/.omc/.gitignore', 'omc-home/global-memory/.gitignore']);
+const NO_MEMORY_TEXT_FILES: ReadonlySet<string> = new Set([
+  'project/.omc/.gitignore',
+  'omc-home/global-memory/.gitignore',
+  'omc-home/state/.state-mutation-locks.db',
+]);
 
-function isIgnoreRule(file: string): boolean {
-  return IGNORE_RULE_FILES.has(relative(base, file).split(sep).join('/'));
+function holdsNoMemoryText(file: string): boolean {
+  return NO_MEMORY_TEXT_FILES.has(relative(base, file).split(sep).join('/'));
 }
 
 /** The files that no store owns; an empty list means every file the writers made has a registered home. */
 function uncoveredOf(files: readonly string[], dir: string = project): string[] {
   return files
-    .filter((file) => !isIgnoreRule(file) && storesHolding(file, dir).length === 0)
+    .filter((file) => !holdsNoMemoryText(file) && storesHolding(file, dir).length === 0)
     .map((file) => relative(base, file).split(sep).join('/'));
 }
 
@@ -475,6 +487,7 @@ describe('memory register against the writers', () => {
     const uncovered: string[] = [];
     const missingStoreWrite: string[] = [];
     for (const run of RUNS) {
+      run.prepare?.();
       const before = snapshotOf();
       const reply: Reply = await run.run(project);
       expect(reply.isError, `${run.writer} reported an error`).not.toBe(true);
