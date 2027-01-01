@@ -127,10 +127,13 @@ function selectWindow(records: PrWatchRecord[], limit: number, state: DaemonStat
 
 async function pollRecord(ctx: PrWatchCycleContext, record: PrWatchRecord): Promise<void> {
   const key: PrKey = { host: record.host, owner: record.owner, repo: record.repo, number: record.number };
-  const facts = await fetchPrFacts(record.url, ctx.runGh, record.binding.cwd);
-  const localHead = await ctx.headOf(record.binding.cwd);
+  // A clone removed after the watch began cannot be the gh cwd. The PR URL is complete, so gh runs in the state root and no HEAD is read.
+  const cloneMissing = !existsSync(record.binding.cwd);
+  const cwd = cloneMissing ? ctx.root : record.binding.cwd;
+  const facts = await fetchPrFacts(record.url, ctx.runGh, cwd);
+  const localHead = cloneMissing ? undefined : await ctx.headOf(cwd);
   const read: CommentRead | undefined = facts.state === 'OPEN'
-    ? await fetchPrComments(key, record.commentCursors, ctx.runGh, record.binding.cwd)
+    ? await fetchPrComments(key, record.commentCursors, ctx.runGh, cwd)
     : undefined;
   mutateRecord(key, (locked) => {
     const nowMs = ctx.nowMs();

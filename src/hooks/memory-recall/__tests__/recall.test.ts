@@ -19,6 +19,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { isPastQuestion, isUserPrompt, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery } from '../gate.js';
 import { capLabelIndex, recalledBlock, pointerBlock, changesBlock, precompactBlock } from '../format.js';
 import { externalAutoRecallOn, runRecall, preCompactText, postCompactClear, type RecallResult } from '../recall.js';
+import { deliverRecallAnswer, recallHandlePath, type RecallHandle, type RecallItem } from '../async.js';
 import { readShadowTail, shadowPath } from '../log.js';
 import { emptyState, readState, writeState, type RecallState } from '../state.js';
 import { loadApprovedCandidates } from '../candidates.js';
@@ -350,13 +351,13 @@ describe('injection through runRecall', () => {
   it('lists the injected items for the pre-compaction summary and clears dedupe after compaction', async () => {
     writePage(root, deployPage());
     await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
-    const summary = preCompactText(root, SESSION);
+    const summary = await preCompactText(root, SESSION);
     expect(summary).toContain('wiki:deploy');
     expect(summary.length).toBeLessThanOrEqual(1500);
     postCompactClear(root, SESSION);
     const again = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(again.context).toContain('czwartek');
-    expect(preCompactText(root, 'session-without-items')).toBe('');
+    expect(await preCompactText(root, 'session-without-items')).toBe('');
   });
 });
 
@@ -536,7 +537,7 @@ describe('approved items, reminders and the deadline', () => {
     const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toContain('Deploy only on Thursdays');
     expect(result.context).toContain('Deploy never on Fridays');
-    const summary = preCompactText(root, SESSION);
+    const summary = await preCompactText(root, SESSION);
     expect(summary).toContain('directive:1:1');
     expect(summary).not.toContain('directive:1#2');
     expect(summary).toContain('Deploy never on Fridays');
@@ -1492,7 +1493,7 @@ describe('local gate (OMC_MEMORY=1)', () => {
     expect(Object.keys(state.pointed)).toEqual(['wiki:own']);
     expect(state.injected).toEqual({});
     expect(state.freeInjected).toEqual({});
-    expect(preCompactText(root, SESSION)).not.toContain('wiki:own');
+    expect(await preCompactText(root, SESSION)).not.toContain('wiki:own');
     recordOwnerCorrection(root, root, { sessionId: SESSION, prompt: 'own jest nieaktualne' });
     expect(readObservations(root)).toEqual([]);
 
@@ -1828,8 +1829,8 @@ describe('memory text masking and pre-compaction filtering', () => {
     const first = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(first.context).not.toContain(SECRET);
     expect(first.context).toContain('[REDACTED]');
-    expect(preCompactText(root, SESSION)).not.toContain(SECRET);
-    expect(preCompactText(root, SESSION)).toContain('[REDACTED]');
+    expect(await preCompactText(root, SESSION)).not.toContain(SECRET);
+    expect(await preCompactText(root, SESSION)).toContain('[REDACTED]');
     writePage(root, wikiPage('deploy.md', `Deploy ${SECRET}`, `Deploy ${SECRET} notes`, { recall: true, recall_summary: `Deploy ${SECRET} Friday` }));
     const edited = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() + 1 });
     expect(edited.context).toContain('- Updated: wiki:deploy');
@@ -1895,21 +1896,107 @@ describe('memory text masking and pre-compaction filtering', () => {
     });
     const result = await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
     expect(result.context).toBeNull();
-    expect(preCompactText(root, SESSION)).toBe('');
+    expect(await preCompactText(root, SESSION)).toBe('');
   });
 
   it('leaves a deleted or withdrawn page out of the pre-compaction list', async () => {
     writePage(root, deployPage());
     await runRecall({ root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT, env: ON, now: Date.now() });
-    expect(preCompactText(root, SESSION)).toContain('wiki:deploy');
+    expect(await preCompactText(root, SESSION)).toContain('wiki:deploy');
     deletePage(root, 'deploy.md');
-    expect(preCompactText(root, SESSION)).not.toContain('wiki:deploy');
+    expect(await preCompactText(root, SESSION)).not.toContain('wiki:deploy');
     writePage(root, wikiPage('deploy.md', 'Deploy', 'Deploy notes in full.', {
       recall: true,
       recall_summary: 'Deploy tylko w czwartek po 14:00',
       lifecycle: 'withdrawn',
     }));
-    expect(preCompactText(root, SESSION)).not.toContain('wiki:deploy');
+    expect(await preCompactText(root, SESSION)).not.toContain('wiki:deploy');
+  });
+
+  it('leaves a removed directive, an expired claim and a withdrawn claim out of the pre-compaction list', async () => {
+    const claimsDir = path.join(getWikiDir(root), 'claims');
+    await fsp.mkdir(claimsDir, { recursive: true });
+    const base = {
+      format: 1 as const,
+      revision: 1,
+      subject: 'deploy.md',
+      claim_kind: 'fact',
+      assertion_origin: 'source' as const,
+      evidence: ['e1'],
+      recorded_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-01T00:00:00.000Z',
+      recall_summary: 'Deploy is on Thursday',
+    };
+    const claim = (id: string, lifecycle: 'active' | 'withdrawn', expiresAt?: string) => ({
+      frontmatter: { ...base, id, lifecycle, ...(expiresAt === undefined ? {} : { expires_at: expiresAt }) },
+      text: 'Deploy is on Thursday.',
+    });
+    const LIVE = '33333333-3333-4333-8333-333333333333';
+    const EXPIRED = '44444444-4444-4444-8444-444444444444';
+    const WITHDRAWN = '55555555-5555-4555-8555-555555555555';
+    await fsp.writeFile(path.join(claimsDir, `${LIVE}.md`), serializeClaim(claim(LIVE, 'active')));
+    await fsp.writeFile(path.join(claimsDir, `${EXPIRED}.md`), serializeClaim(claim(EXPIRED, 'active', '2020-01-01T00:00:00.000Z')));
+    await fsp.writeFile(path.join(claimsDir, `${WITHDRAWN}.md`), serializeClaim(claim(WITHDRAWN, 'withdrawn')));
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high' }],
+    }));
+    const approved = (await loadApprovedCandidates(root, Date.now())).map(candidate => candidate.id);
+    const directiveIds = approved.filter(id => id.startsWith('directive:'));
+    expect(approved).toContain(`claim:${LIVE}`);
+    expect(approved).not.toContain(`claim:${EXPIRED}`);
+    expect(directiveIds).toHaveLength(1);
+
+    // The state holds the live items and three items that are no longer approved: a removed directive, an expired claim and a withdrawn claim.
+    const record = { turn: 1, sha256: 'x', preview: 'Deploy is on Thursday.' };
+    writeState(root, SESSION, {
+      ...emptyState(),
+      turn: 1,
+      injected: {
+        [`claim:${LIVE}`]: record,
+        [`claim:${EXPIRED}`]: record,
+        [`claim:${WITHDRAWN}`]: record,
+        'directive:99:1': record,
+        ...Object.fromEntries(directiveIds.map(id => [id, record])),
+      },
+    });
+    const summary = await preCompactText(root, SESSION);
+    expect(summary).toContain(`claim:${LIVE}`);
+    expect(summary).toContain(directiveIds[0]);
+    expect(summary).not.toContain(EXPIRED);
+    expect(summary).not.toContain(WITHDRAWN);
+    expect(summary).not.toContain('directive:99:1');
+  });
+
+  it('gives an empty pre-compaction list when the approved items cannot be read', async () => {
+    writePage(root, deployPage());
+    writeState(root, SESSION, {
+      ...emptyState(),
+      turn: 1,
+      injected: { 'wiki:deploy': { turn: 1, sha256: 'x', preview: 'Deploy notes in full.' } },
+    });
+    expect(await preCompactText(root, SESSION)).toContain('wiki:deploy');
+    // A file where the claims directory belongs: listing the claims fails, so the approved items cannot be read.
+    await fsp.writeFile(path.join(getWikiDir(root), 'claims'), 'not a directory');
+    await expect(preCompactText(root, SESSION)).resolves.toBe('');
+  });
+});
+
+describe('background answer records only what the block shows', () => {
+  it('records only the items of a background answer that the recalled block shows', async () => {
+    const long = '记'.repeat(220);
+    const items: RecallItem[] = ['first', 'second', 'third'].map(name => ({
+      id: `wiki:${name}`, sha256: 'x', preview: long, text: long,
+    }));
+    const handle: RecallHandle = {
+      runId: 'run-cjk', pid: null, procStart: null,
+      startedAt: '2026-12-31T00:00:00.000Z', settledAt: '2026-12-31T00:00:01.000Z', items,
+    };
+    await fsp.mkdir(path.dirname(recallHandlePath(root, SESSION)), { recursive: true });
+    await fsp.writeFile(recallHandlePath(root, SESSION), JSON.stringify(handle));
+    const block = deliverRecallAnswer(root, SESSION);
+    expect(block).toContain('wiki:first');
+    expect(block).not.toContain('wiki:second');
+    expect(Object.keys(readState(root, SESSION).injected)).toEqual(['wiki:first']);
   });
 });
 

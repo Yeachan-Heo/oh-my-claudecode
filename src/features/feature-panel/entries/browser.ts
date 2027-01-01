@@ -660,7 +660,15 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['EXA_API_KEY'] }],
+      needs: [
+        {
+          kind: 'any',
+          of: [
+            { kind: 'env', anyOf: ['EXA_API_KEY'] },
+            { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.exa.apiKey' },
+          ],
+        },
+      ],
       docs: 'docs/REFERENCE.md',
     },
     {

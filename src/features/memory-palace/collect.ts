@@ -139,7 +139,7 @@ function pageOf(page: WikiPage): PalacePage {
 }
 
 function git(root: string, args: string[]): string {
-  return execFileSync('git', args, {
+  return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
     cwd: root,
     encoding: 'utf-8',
     timeout: GIT_TIMEOUT_MS,

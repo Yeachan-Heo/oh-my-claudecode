@@ -7,6 +7,7 @@ import { createHash } from 'crypto';
 import { existsSync, mkdirSync, readFileSync } from 'fs';
 import { dirname, resolve } from 'path';
 import { atomicWriteJsonSync } from '../atomic-write.js';
+import { blacklistRootOf } from '../memory-guard/blacklist.js';
 import { resolveOmcPath } from '../worktree-paths.js';
 import { InstructionsError } from './file.js';
 
@@ -19,11 +20,13 @@ export interface InstructionsDecisions {
 
 /**
  * The decisions file of the repository at `root`. A workspace keeps several repositories under one .omc, and the
- * declines of each come from its own branch and PRs, so the file name carries a hash of the repository path.
+ * declines of each come from its own branch and PRs, so the file name carries a hash of the repository path. The path
+ * is the main worktree's (blacklistRootOf), so a linked worktree reads and writes the same file as the main one.
  */
 export function decisionsPath(root: string): string {
-  const key = createHash('sha256').update(resolve(root)).digest('hex').slice(0, 16);
-  return resolveOmcPath(`instructions-decisions-${key}.json`, root);
+  const shared = blacklistRootOf(root);
+  const key = createHash('sha256').update(resolve(shared)).digest('hex').slice(0, 16);
+  return resolveOmcPath(`instructions-decisions-${key}.json`, shared);
 }
 
 function sortedUnique(ids: readonly string[]): string[] {

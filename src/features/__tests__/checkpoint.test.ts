@@ -39,6 +39,11 @@ function checkpointIndex(dir: string): string {
   return join(dir, git(dir, ["rev-parse", "--git-path", "omc-checkpoint-index"]));
 }
 
+/** Every object of the repository's store as text, so a blob written there shows in it. */
+function objectStore(dir: string): string {
+  return execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], { cwd: dir, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+}
+
 /** Create a real git repo with one commit and a .gitignore. */
 function makeRepo(): string {
   const dir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
@@ -982,6 +987,41 @@ describe("diffCheckpoint", () => {
     utimesSync(join(dir, "a.txt"), second, second);
 
     expect(diffCheckpoint(dir, id).map((entry) => entry.path)).toContain("a.txt");
+  });
+
+  it("leaves a secret that the manual point holds out of the diff while it is unchanged on disk", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "credentials.json"), '{"token":"t0p-secret"}\n');
+    const id = createCheckpoint(dir, "P");
+
+    expect(diffCheckpoint(dir, id)).toEqual([]);
+  });
+
+  it("reports a secret that the manual point holds as D once it is deleted", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "credentials.json"), '{"token":"t0p-secret"}\n');
+    const id = createCheckpoint(dir, "P");
+
+    rmSync(join(dir, "credentials.json"));
+    expect(diffCheckpoint(dir, id)).toEqual([{ status: "D", path: "credentials.json" }]);
+  });
+
+  it("still reports a deleted ordinary untracked file as D", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "plain.txt"), "plain\n");
+    const id = createCheckpoint(dir, "P");
+
+    rmSync(join(dir, "plain.txt"));
+    expect(diffCheckpoint(dir, id)).toEqual([{ status: "D", path: "plain.txt" }]);
+  });
+
+  it("does not write an untracked secret into the object store", () => {
+    const dir = makeRepo();
+    const id = createCheckpoint(dir, "P");
+    writeFileSync(join(dir, "later.key"), "PRIVATE-KEY-BODY\n");
+
+    expect(diffCheckpoint(dir, id)).toEqual([]);
+    expect(objectStore(dir)).not.toContain("PRIVATE-KEY-BODY");
   });
 });
 

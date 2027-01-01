@@ -40,6 +40,7 @@ const KNOWLEDGE_QUALITY_GATES = new Map([
   ['ralplan', 'Quality gate: the plan names the deliverable, audience, sources and acceptance criteria.'],
   ['autopilot', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
   ['ralph', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
+  ['ultragoal', 'Quality gate: completion evidence is a review of the deliverable against the stated criteria, not a test run.'],
 ]);
 const __dirname = dirname(__filename);
 

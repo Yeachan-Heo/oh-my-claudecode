@@ -14,6 +14,7 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, re
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { pointerSecretPath } from '../../../scripts/lib/jev-pointer-secret-path.mjs';
 import { CLAIM_ID_PATTERN, type ClaimConfidence } from './claims.js';
 import { sha256Hex } from './history.js';
 import { getWikiDir, readPage, withWikiLock } from './storage.js';
@@ -184,7 +185,8 @@ export function attachEvidence(root: string, input: EvidenceAttachInput): Eviden
       if (statSync(abs).size <= MAX_COPY_BYTES) {
         const bytes = readFileSync(abs);
         descriptor.sha256 = sha256Hex(bytes);
-        if (descriptor.privacyTier !== 'private' && !SECRET_FILE_NAME.test(name)) {
+        // pointerSecretPath needs the full path: prod.env is refused only with a separator before it.
+        if (descriptor.privacyTier !== 'private' && !SECRET_FILE_NAME.test(name) && !pointerSecretPath(abs)) {
           const copyFolder = join(evidenceDir(root), FILES_DIR, id);
           assertCopyFolderInWiki(root, copyFolder);
           atomicWriteFileSync(join(copyFolder, name), bytes);

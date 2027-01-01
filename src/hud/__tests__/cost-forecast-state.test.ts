@@ -141,6 +141,19 @@ describe('resolveCostForecastSettings', () => {
     expect(resolveCostForecastSettings({ OMC_COST_FORECAST: '0' }, {}, {}).enabled).toBe(false);
   });
 
+  it('lets OMC_COST_FORECAST=0 turn off an element that showCostForecast enables', () => {
+    expect(resolveCostForecastSettings({ OMC_COST_FORECAST: '0' }, { showCostForecast: true }, {}).enabled).toBe(false);
+  });
+
+  it('lets OMC_COST_FORECAST=1 turn on an element that showCostForecast leaves off', () => {
+    expect(resolveCostForecastSettings({ OMC_COST_FORECAST: '1' }, { showCostForecast: false }, {}).enabled).toBe(true);
+  });
+
+  it('leaves the switch to showCostForecast when OMC_COST_FORECAST is unset', () => {
+    expect(resolveCostForecastSettings({}, { showCostForecast: true }, {}).enabled).toBe(true);
+    expect(resolveCostForecastSettings({}, { showCostForecast: false }, {}).enabled).toBe(false);
+  });
+
   it('takes the ceiling from OMC_BUDGET_CEILING first, then thresholds.budgetWarning, else none', () => {
     expect(resolveCostForecastSettings({ OMC_BUDGET_CEILING: '2.00' }, {}, { budgetWarning: 3 }).ceilingCents).toBe(200);
     expect(resolveCostForecastSettings({}, {}, { budgetWarning: 3 }).ceilingCents).toBe(300);

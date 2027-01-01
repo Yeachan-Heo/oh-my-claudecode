@@ -2,7 +2,7 @@
  * `omc voice serve`: the voice receiver on its own, so the owner callback answers while no session has voice_call open.
  * It starts the receiver on 127.0.0.1 at the port of calls.json and stays up until SIGINT or SIGTERM. Then it closes the
  * runtime: a waiting owner callback is cancelled, and one being placed is hung up. It refuses to start without
- * OMC_VOICE_CALL=1, without ownerNumber in calls.json, or when the port is taken. Numbers never go to the output.
+ * OMC_VOICE_CALL=1, with the mock provider, without ownerNumber in calls.json, or when the port is taken. Numbers never go to the output.
  */
 import { Command } from 'commander';
 import { secretsEnvironment } from '../../notifications/secrets-helper.js';
@@ -46,6 +46,10 @@ async function serveVoice(options: VoiceServeOptions): Promise<number> {
     config = (options.readConfig ?? readCallsConfig)();
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+  if (config.provider === 'mock') {
+    console.error('omc voice serve: the mock provider does not open a port; set provider in calls.json to a real provider');
     return 1;
   }
   if (config.ownerNumber === undefined) {

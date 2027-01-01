@@ -168,7 +168,7 @@ is_omc_command() {
 }
 # A linked commands directory may be shared with another config; never delete through it.
 if [[ ! -L "$CLAUDE_CONFIG_DIR/commands" ]]; then
-  for name in ultrawork deepsearch analyze sisyphus sisyphus-default plan review prometheus orchestrator ralph-loop cancel-ralph update planner; do
+  for name in ultrawork deepsearch analyze sisyphus sisyphus-default plan review prometheus orchestrator ralph-loop cancel-ralph update planner cancel-ultraqa note ralph-init sisyphus-default-global ultraqa ultrawork-ralph; do
     remove_if_retired_command "$CLAUDE_CONFIG_DIR/commands/$name.md" "$name"
   done
   # coordinator.md and omc.md have no digests to compare with; an OMC copy of either names the plugin.
@@ -177,7 +177,7 @@ if [[ ! -L "$CLAUDE_CONFIG_DIR/commands" ]]; then
     if is_omc_command "$command_file"; then rm -f "$command_file"; fi
   done
   kept_commands=()
-  for name in coordinator omc ultrawork deepsearch analyze sisyphus sisyphus-default plan review prometheus orchestrator ralph-loop cancel-ralph update planner; do
+  for name in coordinator omc ultrawork deepsearch analyze sisyphus sisyphus-default plan review prometheus orchestrator ralph-loop cancel-ralph update planner cancel-ultraqa note ralph-init sisyphus-default-global ultraqa ultrawork-ralph; do
     command_file="$CLAUDE_CONFIG_DIR/commands/$name.md"
     if [[ -e "$command_file" || -L "$command_file" ]]; then kept_commands+=("$name.md"); fi
   done

@@ -92,7 +92,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    ```
    omc ultragoal status
    ```
-   Once every story is resolved, the output ends with the line `ultragoal: DONE (all stories resolved)`. The aggregate `/goal` condition of new plans names that line as its completion proof.
+   Once every story is resolved, the output contains the line `ultragoal: DONE (all stories resolved)`. The aggregate `/goal` condition of new plans names that line as its completion proof.
 
 6. When a blocker stops the active goal, classify it with `omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text>`, then steer before you stop: `omc ultragoal steer --kind add_subgoal --title <title> --objective <text> --evidence <text> --rationale <text>`. A `human_blocked` blocker does not go through `add_subgoal`. The blocked goal stays in progress until released: `omc ultragoal checkpoint --goal-id <id> --status failed --evidence <text>`, then `omc ultragoal complete-goals <new-goal-id>`; retry it later with `--retry-failed`. Other steer kinds, the ceiling: [steering.md](steering.md). Classification: [triage.md](triage.md).
 

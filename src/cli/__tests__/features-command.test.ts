@@ -359,6 +359,15 @@ describe('omc features', () => {
       expect(stdout.join('\n')).not.toContain('revision');
     });
 
+    it.each<string[]>([
+      ['--json', 'show', 'telegram'],
+      ['show', 'telegram', '--json'],
+    ])('%j prints the JSON of show, whether the flag comes before or after the subcommand', async (...args: string[]) => {
+      await run(...args);
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(stdout.join('\n'))).toMatchObject({ id: 'telegram' });
+    });
+
     it('show of an unknown feature exits 2 and names the list command', async () => {
       await run('show', 'no-such-feature');
       expect(exitCodeNow()).toBe(2);
@@ -1399,6 +1408,17 @@ describe('omc features', () => {
       vi.mocked(diagnoseFeature).mockClear();
       await run('doctor');
       expect(vi.mocked(diagnoseFeature).mock.calls.map((call) => call[0])).toContain('notify');
+    });
+
+    it.each<string[]>([
+      ['--json', 'doctor', 'telegram'],
+      ['doctor', 'telegram', '--json'],
+      ['--json', 'doctor'],
+    ])('%j prints the JSON of doctor, whether the flag comes before or after the subcommand', async (...args: string[]) => {
+      await run(...args);
+      expect(exitCodeNow()).toBe(0);
+      const parsed = JSON.parse(stdout.join('\n')) as { features: unknown };
+      expect(Array.isArray(parsed.features)).toBe(true);
     });
   });
 

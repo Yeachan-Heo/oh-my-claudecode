@@ -152,6 +152,20 @@ function expectListWithGroup(text: string, label: string): void {
   }
 }
 
+describe('setup step 2.8: memory gaps preview', () => {
+  it('falls back to the bundled CLI when omc is not in PATH', () => {
+    const start = SETUP.indexOf('## Step 2.8: Autonomous Memory');
+    const end = SETUP.indexOf(STEP_START);
+    expect(start, 'Step 2.8 must exist').toBeGreaterThan(-1);
+    expect(end, 'Step 2.9 must follow Step 2.8').toBeGreaterThan(start);
+    const step = SETUP.slice(start, end);
+    expect(step).toContain('run `omc memory gaps` in the project directory');
+    expect(step).toContain(
+      'If `omc` is not in `PATH`, run `node "${OMC_SETUP_PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/bridge/cli.cjs" memory gaps` instead.',
+    );
+  });
+});
+
 describe('setup step 2.9: optional features', () => {
   it('sits after the autonomous memory step and before Save Progress', () => {
     const memory = SETUP.indexOf('## Step 2.8: Autonomous Memory');

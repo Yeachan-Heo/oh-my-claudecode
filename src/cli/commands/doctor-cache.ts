@@ -86,7 +86,7 @@ function newestSessions(cwd: string, limit: number): SessionTranscriptRef[] {
 
 function renderReport(report: CacheReport): string {
   const lines = [colors.bold(`Start context: last ${report.runs} run(s) (${report.file})`)];
-  if (report.sections.length === 0) lines.push('  no start runs recorded yet');
+  if (report.sections.length === 0) lines.push('  no start runs recorded yet; recording is turned on by OMC_START_FINGERPRINT=1');
   for (const section of report.sections) {
     const state = section.variable ? colors.yellow('variable') : colors.green('stable');
     lines.push(`  ${section.marker}  ${section.changed} of ${section.windowRuns} runs changed  ${section.bytes} bytes  position ${section.position}  ${state}`);

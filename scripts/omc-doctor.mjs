@@ -2087,7 +2087,11 @@ const omcVersion = () => {
   }
 };
 const claudeCodeVersion = () => {
-  const run = childProcess.spawnSync('claude', ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+  const options = { encoding: 'utf8', timeout: 10000, windowsHide: true };
+  // claude is a .cmd file on Windows, which only a shell can start.
+  const run = process.platform == 'win32'
+    ? childProcess.spawnSync('claude --version', { ...options, shell: true })
+    : childProcess.spawnSync('claude', ['--version'], options);
   const first = String(run.stdout ?? '').trim().split('\n')[0];
   return run.status === 0 && first ? first : 'unknown';
 };
