@@ -92,14 +92,14 @@ describe('dropped leader commits that a worker still has', () => {
     expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 
-  it('merges a worker with similar lines when the leader squashed two commits that edit the same line', async () => {
+  it.each(['return undefined;', 'return process.cwd();'])('merges a worker that also has `%s` when the leader squashed two commits that edit the same line', async (line) => {
     const cwd = fixture.workers[0]!.worktreePath;
     const base = fixture.getBranchSha(config.leaderBranch);
     const handle = await start(base);
-    commit(config.repoRoot, 'tool.ts', 'export function tool() {\n  const first = 1;\n  return undefined;\n}\n');
-    commit(config.repoRoot, 'tool.ts', 'export function tool() {\n  const second = 2;\n  return undefined;\n}\n');
+    commit(config.repoRoot, 'tool.ts', `export function tool() {\n  const first = 1;\n  ${line}\n}\n`);
+    commit(config.repoRoot, 'tool.ts', `export function tool() {\n  const second = 2;\n  ${line}\n}\n`);
     git(cwd, 'merge', '--ff-only', config.leaderBranch);
-    commit(cwd, 'newer.txt', 'export function other() {\n  return undefined;\n}\n');
+    commit(cwd, 'newer.txt', `export function other() {\n  ${line}\n}\n`);
     git(config.repoRoot, 'reset', '--soft', base);
     git(config.repoRoot, 'commit', '-m', 'Squash both commits');
     await poll(handle);
