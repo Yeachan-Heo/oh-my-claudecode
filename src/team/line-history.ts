@@ -354,6 +354,30 @@ export function linesSince(repoRoot: string, commit: string, path: string, lines
 }
 
 /**
+ * Tells whether a hunk of `commit` replaces only leader lines that the file had again later in the history of `tip`, each as often as in
+ * `leaderText`. The worker then took them back, and what it has in their place now is its own change of them.
+ */
+export function takenBackSince(repoRoot: string, since: { commit: string; path: string; name: string }, tip: string, leaderText: string): (theirs: Place) => boolean {
+  const countsOf = (text: string): Map<string, number> => {
+    const counts = new Map<string, number>();
+    for (const line of text.split('\n').map((other) => other.trim())) counts.set(line, (counts.get(line) ?? 0) + 1);
+    return counts;
+  };
+  const needed = countsOf(leaderText);
+  let versions: Array<Map<string, number>> | undefined;
+  return (theirs) => {
+    const lines = linesWith(theirs, '-').filter((line) => line !== '');
+    if (lines.length === 0) return false;
+    if (!versions) {
+      const shas = run(repoRoot, ['rev-list', '--ancestry-path', `${since.commit}..${tip}`]).split('\n').filter(Boolean);
+      const blobs = new Set(blobsOf(repoRoot, shas, Array.from(new Set([since.path, since.name]))).values());
+      versions = Array.from(blobs, (blob) => countsOf(run(repoRoot, ['cat-file', 'blob', blob])));
+    }
+    return versions.some((counts) => lines.every((line) => (counts.get(line) ?? 0) >= needed.get(line)!));
+  };
+}
+
+/**
  * The commits that a branch at `tip` had before and that `tip` does not contain, such as those before a squash. Undefined when no reflog
  * goes back to the time before the branch had `commit`: then there can have been others.
  */
