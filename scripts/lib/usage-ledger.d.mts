@@ -104,8 +104,8 @@ export function scanTranscript(options: {
 /** Folder of the subagent transcripts of a session: `<session>/subagents/`, next to `<session>.jsonl`. */
 export function subagentFolderOf(transcriptPath: string): string;
 
-/** The subagent transcripts under a folder, at any depth. Symbolic links are neither followed nor listed. [] when the folder is missing; throws when a folder cannot be read. */
-export function walkSubagents(folder: string, prefix?: string): SubagentTranscript[];
+/** The subagent transcripts under a folder, at any depth. Symbolic links are neither followed nor listed. [] when the folder is missing; throws when a folder cannot be read, unless `onUnreadable` is given: then an unreadable subfolder is passed to it with its error and skipped. */
+export function walkSubagents(folder: string, prefix?: string, onUnreadable?: ((folder: string, error: unknown) => void) | null): SubagentTranscript[];
 
 /** Scans the main transcript and the subagent transcripts under its subagents folder, at any depth. null when the main transcript is missing or unreadable, or the ledger cannot be written. */
 export function scanSessionUsage(options: {

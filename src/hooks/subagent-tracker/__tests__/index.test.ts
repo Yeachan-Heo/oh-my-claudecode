@@ -938,6 +938,43 @@ describe("subagent-tracker", () => {
       expect(state.total_completed).toBe(1);
     });
 
+    it("replays a start and a stop with different agent ids as two agents, leaving the start running", () => {
+      // A start and its stop that carry different ids must stay visible in the replay as two agents,
+      // so a native run can show the mismatch. The unmatched stop does not close the start.
+      const sessionId = "session-start-stop-id-mismatch";
+      processSubagentStart({
+        session_id: sessionId,
+        transcript_path: join(testDir, "transcript.jsonl"),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStart" as const,
+        agent_id: "start-agent-1",
+        agent_type: "oh-my-claudecode:executor",
+        prompt: "do work",
+      });
+      flushPendingWrites();
+
+      processSubagentStop({
+        session_id: sessionId,
+        transcript_path: join(testDir, "transcript.jsonl"),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStop" as const,
+        agent_id: "stop-agent-9",
+        agent_type: "oh-my-claudecode:executor",
+        output: "done",
+      });
+      flushPendingWrites();
+
+      const events = readReplayEvents(testDir, sessionId);
+      expect(events.find((e) => e.event === "agent_start")?.agent).toBe("start-a");
+      const replayStop = events.find((e) => e.event === "agent_stop");
+      expect(replayStop?.agent).toBe("stop-ag");
+      expect(replayStop?.telemetry_status).toBe("unmatched_stop");
+      const state = readTrackingState(testDir, sessionId);
+      expect(state.agents.find((a) => a.agent_id === "start-agent-1")?.status).toBe("running");
+    });
+
     it("does not fail an agent that has worked for ten minutes when an unmatched stop arrives", () => {
       const sessionId = "session-unmatched-long-running";
       writeTrackingState(testDir, {

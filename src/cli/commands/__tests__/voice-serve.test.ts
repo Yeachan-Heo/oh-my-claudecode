@@ -103,7 +103,8 @@ describe('omc voice serve', () => {
       throw new Error(`twilio secret missing for ${OWNER}`);
     });
     await serve(ON, config(), () => runtime);
-    expect(errors.join('\n')).toMatch(/cannot start/);
+    expect(errors.join('\n')).toMatch(/cannot start: twilio secret missing for \[owner number\]$/);
+    expect(errors.join('\n')).not.toContain(OWNER);
     expect(process.exitCode).toBe(1);
   });
 

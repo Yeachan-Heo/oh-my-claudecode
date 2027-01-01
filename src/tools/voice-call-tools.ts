@@ -86,9 +86,18 @@ function isSet(value: string | undefined): boolean {
 /** The states of a call that has ended. The manager refuses a line on them in every mode. */
 const ENDED_STATES: readonly CallState[] = ['completed', 'failed'];
 
-/** Refuses a line on a call that has ended, before the mode is looked at: the same words the manager gives in every mode. */
-function checkNotEnded(callId: string, record: CallRecord): void {
-  if (ENDED_STATES.includes(record.state)) throw new Error(`call ${callId} is ${record.state}`);
+/**
+ * Refuses an owner or agent line on a call that cannot take one: an ended call, or a realtime call, where the live session does
+ * the talking. Both come before the mode is looked at. The manager refuses the same lines too; this check gives the ended call the
+ * same words in every mode, and names the action and points a realtime call to steer_call.
+ */
+function refuseLine(action: 'continue_call' | 'speak_to_user', record: CallRecord): void {
+  if (ENDED_STATES.includes(record.state)) throw new Error(`call ${record.callId} is ${record.state}`);
+  if (record.mode === 'realtime') {
+    throw new Error(
+      `${action} is not available on a realtime call: call ${record.callId} is realtime, so its live session does the talking. Use steer_call for a note.`,
+    );
+  }
 }
 
 /** Hangs up the call and gives its report to the owner's pane, once. A report not given stays retryable. */
@@ -145,10 +154,7 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     case 'continue_call': {
       if (args.callId === undefined) throw new Error('continue_call needs callId.');
       const record = manager.get(args.callId);
-      checkNotEnded(args.callId, record);
-      if (record.mode === 'realtime') {
-        throw new Error(`continue_call is not available on a realtime call: call ${args.callId} is realtime, so its live session does the talking. Use steer_call for a note.`);
-      }
+      refuseLine('continue_call', record);
       if (isLiveMode(record.mode)) {
         throw new Error(`continue_call is not available on a ${record.mode} call: the live session speaks. Use speak_to_user for an owner line, or steer_call for a note.`);
       }
@@ -159,12 +165,8 @@ async function run(runtime: VoiceRuntime, args: Args, endings: Map<string, Promi
     }
     case 'speak_to_user': {
       if (args.callId === undefined || args.text === undefined) throw new Error('speak_to_user needs callId and text.');
-      // The manager refuses it too; refused here so the message names the action and points to steer_call.
       const record = manager.get(args.callId);
-      checkNotEnded(args.callId, record);
-      if (record.mode === 'realtime') {
-        throw new Error(`speak_to_user is not available on a realtime call: call ${args.callId} is realtime, so its live session does the talking. Use steer_call for a note.`);
-      }
+      refuseLine('speak_to_user', record);
       await manager.speak(args.callId, args.text);
       return `Said on call ${args.callId}.`;
     }

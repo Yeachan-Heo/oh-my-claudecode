@@ -250,11 +250,12 @@ export function subagentFolderOf(transcriptPath) {
  * The subagent transcripts under a folder, at any depth, as {agent, path, cursor}. `agent` is the file name without
  * `.jsonl` (`agent-<id>`): the key the ledger rows carry. `cursor` is the path below the folder without `.jsonl`
  * (`workflows/w1/agent-<id>`): unique within the session, so two subagents with the same file name never share a cursor.
- * Symbolic links are neither followed nor listed. A name that looks like an agent transcript is listed even when it is a
- * directory: reading it then fails, and the caller refuses. Returns [] when the folder is missing; throws when a folder
- * cannot be read.
+ * Symbolic links are neither followed nor listed: a link to another transcript would repeat its messages under a second name.
+ * A name that looks like an agent transcript is listed even when it is a directory: reading it then fails, and the caller
+ * refuses. Returns [] when the folder is missing; throws when a folder cannot be read. With `onUnreadable`, a subfolder
+ * below `folder` that cannot be read is passed to it with its error and skipped, and the rest is listed.
  */
-export function walkSubagents(folder, prefix = '') {
+export function walkSubagents(folder, prefix = '', onUnreadable = null) {
   if (!existsSync(folder)) return [];
   const found = [];
   const entries = readdirSync(folder, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : Number(a.name > b.name)));
@@ -265,10 +266,20 @@ export function walkSubagents(folder, prefix = '') {
       const stem = entry.name.slice(0, -'.jsonl'.length);
       found.push({ agent: stem, path, cursor: `${prefix}${stem}` });
     } else if (entry.isDirectory()) {
-      found.push(...walkSubagents(path, `${prefix}${entry.name}/`));
+      try {
+        found.push(...walkSubagents(path, `${prefix}${entry.name}/`, onUnreadable));
+      } catch (error) {
+        if (onUnreadable === null) throw error;
+        onUnreadable(path, error);
+      }
     }
   }
   return found;
+}
+
+/** Names an unreadable subfolder of the subagents folder on stderr: its transcripts are not counted. */
+function reportUnreadableSubfolder(folder, error) {
+  process.stderr.write(`[SPEND] subagent folder ${basename(folder)} cannot be read (${error?.code ?? 'error'}): its transcripts are not counted\n`);
 }
 
 /**
@@ -277,8 +288,10 @@ export function walkSubagents(folder, prefix = '') {
  * cursor, keyed by its path below the subagents folder, and its rows carry its file name as `agent`.
  * The cursors are read once and saved once, and only when a file changed.
  * null when the main transcript is missing or unreadable, or the ledger cannot
- * be written; the caller degrades. An unreadable subagent folder leaves its
- * transcripts unscanned here; the spend admission refuses on them.
+ * be written; the caller degrades. An unreadable subfolder below the subagents
+ * folder is named on stderr and skipped; the other transcripts are still scanned.
+ * An unreadable subagents folder itself leaves its transcripts unscanned here;
+ * the spend admission refuses on them.
  */
 export function scanSessionUsage({ stateRoot, key, transcriptPath }) {
   if (!transcriptPath) return null;
@@ -290,9 +303,9 @@ export function scanSessionUsage({ stateRoot, key, transcriptPath }) {
     let changed = main.changed;
     let subagents = [];
     try {
-      subagents = walkSubagents(subagentFolderOf(transcriptPath));
+      subagents = walkSubagents(subagentFolderOf(transcriptPath), '', reportUnreadableSubfolder);
     } catch {
-      // Unreadable subagent folder: see the doc above.
+      // Unreadable subagents folder: see the doc above.
     }
     for (const { agent, path, cursor } of subagents) {
       const scanned = scanInto({ dir, key, cursors, transcriptPath: path, agent, cursorKey: cursor });

@@ -154,6 +154,15 @@ export async function runSessionEndAction(context: ActionRunContext, _execute: (
   }
 }
 
+/**
+ * Whether a later end refreshed or took over the claim of this runner: its owner, runner or attempt no longer match, or the claim was refreshed.
+ * Such a runner exits at once; the manifest runs the action again for the end that refreshed it.
+ */
+export function runnerSuperseded(job: SessionEndJobV1, input: { jobId: string; actionName: SessionEndActionName; attempt: number; ownerNonce: string; runnerNonce: string }): boolean {
+  const action = job.actions[input.actionName];
+  return job.jobId !== input.jobId || job.owner?.nonce !== input.ownerNonce || action.status !== 'claimed' || action.refreshed === true || action.attempts !== input.attempt || action.runner?.runnerNonce !== input.runnerNonce;
+}
+
 async function runActionRunnerEntrypoint(): Promise<void> {
   const runnerIndex = process.argv.indexOf(RUNNER_ARG);
   if (runnerIndex < 0) return;
@@ -162,8 +171,9 @@ async function runActionRunnerEntrypoint(): Promise<void> {
     while (Date.now() < input.deadlineAt) {
       let armed = false;
       try {
-        const arm = JSON.parse(fs.readFileSync(path.join(input.runPath, 'arm.json'), 'utf8')) as { runnerNonce?: string; ownerNonce?: string };
         const job = readSessionEndJob(input.directory, input.sessionId);
+        if (job && runnerSuperseded(job, input)) { process.exitCode = 3; return; }
+        const arm = JSON.parse(fs.readFileSync(path.join(input.runPath, 'arm.json'), 'utf8')) as { runnerNonce?: string; ownerNonce?: string };
         const action = job?.actions[input.actionName];
         armed = job?.jobId === input.jobId && job.owner?.nonce === input.ownerNonce && action?.status === 'claimed' && action.attempts === input.attempt && action.claimantNonce === input.ownerNonce && action.runner?.runnerNonce === input.runnerNonce && action.runner.phase === 'armed' && arm.runnerNonce === input.runnerNonce && arm.ownerNonce === input.ownerNonce;
       } catch { /* publication is not complete yet */ }

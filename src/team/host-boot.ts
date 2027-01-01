@@ -1,11 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import {
-  BOOT_CHANGE_TOLERANCE_SECONDS,
-  bootTimeNow,
-  hostnameNow,
-  machineIdNow,
-} from '../../scripts/lib/session-recover.mjs';
+import { BOOT_CHANGE_TOLERANCE_SECONDS, bootTimeNow, hostnameNow, machineIdNow } from '../../scripts/lib/session-recover.mjs';
 import type { TeamConfig } from './types.js';
 
 type HostBoot = NonNullable<TeamConfig['host_boot']>;
@@ -108,9 +103,11 @@ export function hostBootNow(): HostBoot {
 
 /**
  * True when the machine of the team's recorded host restarted since the team was written: the same machine id and host name,
- * and another boot. A host name is not compared when both machine ids are IOPlatformUUIDs (a renamed Mac is still the same Mac).
- * Where both boot ids are known they decide; elsewhere the boot times decide. The pid namespace is not part of the judgement:
- * a restart ends the processes of every namespace on the machine.
+ * and another boot id. A host name is not compared when both machine ids are IOPlatformUUIDs (a renamed Mac is still the same Mac).
+ * Where both boot ids are known they decide, and a boot time is not compared: a clock that jumps would make a live team look restarted.
+ * Where only one boot id is known the state is unknown, and this is false. Where neither is known (Windows, macOS without a session
+ * id) the boot times decide, within BOOT_CHANGE_TOLERANCE_SECONDS. The pid namespace is not part of the judgement: a restart ends
+ * the processes of every namespace on the machine.
  */
 export function isTeamFromEarlierBoot(config: Pick<TeamConfig, 'host_boot'>, now: HostBoot = hostBootNow()): boolean {
   const recorded = config.host_boot;
@@ -118,5 +115,6 @@ export function isTeamFromEarlierBoot(config: Pick<TeamConfig, 'host_boot'>, now
   if (recorded.machine_id !== now.machine_id) return false;
   if (!now.machine_id.startsWith(IOPLATFORM_PREFIX) && recorded.hostname !== now.hostname) return false;
   if (recorded.boot_id !== null && now.boot_id !== null) return recorded.boot_id !== now.boot_id;
+  if (recorded.boot_id !== null || now.boot_id !== null) return false;
   return Math.abs(now.boot_time - recorded.boot_time) > BOOT_CHANGE_TOLERANCE_SECONDS;
 }

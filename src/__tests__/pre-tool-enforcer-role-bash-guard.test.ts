@@ -200,6 +200,11 @@ describe('role Bash guard (pre-tool-enforcer.mjs)', () => {
     expect(verdictOf(callBash('echo $(rm x)', EXPLORE))).toBe('deny');
   });
 
+  it('deny: a NUL byte in a Bash command is refused for a read-only role and a verify role', () => {
+    expect(verdictOf(callBash('echo a\u0000b', EXPLORE))).toBe('deny');
+    expect(verdictOf(callBash('r\u0000m -rf x', VERIFIER))).toBe('deny');
+  });
+
   it('deny: lets a read-only command through and writes an allow row', () => {
     resetLog();
     expect(verdictOf(callBash('git log --oneline -5', EXPLORE))).toBe('allow');

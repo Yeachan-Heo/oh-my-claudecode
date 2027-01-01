@@ -244,8 +244,18 @@ function stopMatching(pattern, dir, env, inject = {}) {
     // SIGTERM (to descendants and the target) goes only to a pid whose start time at sending matches the one collected.
     // The counter of aborted targets grows only when the SIGTERM to the target was actually sent; the aborted.tsv row is written
     // only after that signal, because a session row for a session nobody stopped would make a wrong --resume.
-    signals += send(tree, table); // post-order: deepest first
-    const sentToTarget = send([{ pid, start: target.start }], table);
+    // Off Linux the table is read again right before the signals: the lsof call above can take seconds, and the start times
+    // of the tree are checked against the table at sending. Checked against the older table, a pid that died and was reused
+    // meanwhile would still match its own recorded start.
+    let signalTable = table;
+    if (!LINUX) {
+      try { signalTable = readTable(); } catch (e) {
+        try { appendFileSync(join(dir, LOG_FILE), `${timestamp()} process table unreadable before a signal (${e.message}); the matched target was not signalled\n`); } catch { /* log failure does not block */ }
+        continue;
+      }
+    }
+    signals += send(tree, signalTable); // post-order: deepest first
+    const sentToTarget = send([{ pid, start: target.start }], signalTable);
     signals += sentToTarget;
     n += sentToTarget;
     if (sentToTarget > 0) {

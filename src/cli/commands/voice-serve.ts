@@ -52,7 +52,8 @@ async function serveVoice(options: VoiceServeOptions): Promise<number> {
     console.error('omc voice serve: the mock provider does not open a port; set provider in calls.json to a real provider');
     return 1;
   }
-  if (config.ownerNumber === undefined) {
+  const ownerNumber = config.ownerNumber;
+  if (ownerNumber === undefined) {
     console.error('omc voice serve needs ownerNumber in calls.json: there is no owner to call back');
     return 1;
   }
@@ -64,10 +65,11 @@ async function serveVoice(options: VoiceServeOptions): Promise<number> {
   } catch (error) {
     await runtime?.close().catch(() => undefined);
     const code = (error as NodeJS.ErrnoException).code;
+    const reason = error instanceof Error ? error.message : String(error);
     console.error(
       code === 'EADDRINUSE'
         ? `omc voice serve: port ${config.port} on 127.0.0.1 is already in use`
-        : `omc voice serve: cannot start: ${error instanceof Error ? error.message : String(error)}`,
+        : `omc voice serve: cannot start: ${reason.split(ownerNumber).join('[owner number]')}`,
     );
     return 1;
   }

@@ -1189,7 +1189,7 @@ export function removeWorkerWorktree(
     }
     const baseCommit = entry?.baseCommit;
     if (hasCommitsOnlyOnWorkerRefs(gitRoot, wtPath, branch, baseCommit)) {
-      const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} and branch ${branch} because they hold commits that only worker branches have; merge or discard the commits, then retry`);
+      const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} and branch ${branch} because they hold commits that only worker branches have; nothing merges this branch at shutdown, so merge it by hand with \`git merge ${branch}\` run in ${gitRoot}, or discard the commits, then retry`);
       (error as Error & { code?: string }).code = 'worktree_unmerged';
       throw error;
     }

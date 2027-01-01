@@ -1,6 +1,6 @@
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, appendFileSync, existsSync, statSync, symlinkSync, utimesSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, appendFileSync, existsSync, statSync, symlinkSync, utimesSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,7 +19,7 @@ import {
 } from '../pointers.js';
 import { parseFileBatch } from '../parse.js';
 import { listCodeFiles } from '../files.js';
-import { codeIndexDbPath, fileStates, nameWords, refsNamed, skippedFileStates } from '../store.js';
+import { codeIndexDbPath, defsNamed, fileStates, nameWords, refsNamed, skippedFileStates } from '../store.js';
 import { isTestPath } from '../test-paths.js';
 import { chunkSource } from '../../../features/semantic-index/chunker.js';
 import type { SemanticSearchResult } from '../../../features/semantic-index/search.js';
@@ -859,6 +859,35 @@ describe('a parse child that dies on one file', () => {
     expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 2, skipped: [] });
     expect(storedStates(repo).files.has('CRASH-b.ts')).toBe(true);
     expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 0, skipped: [] });
+  }, 60_000);
+
+  it('parses again an index that an earlier parser stored, so a wrong definition name is corrected', async () => {
+    const repo = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-code-index-parser-')));
+    roots.push(repo);
+    git(repo, ['init', '-q', '-b', 'main']);
+    write(repo, 'hooks.ts', 'export const { useUser } = api;\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-q', '-m', 'file']);
+    expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 1, skipped: [] });
+
+    // An index written before the parser version was stored: the same rows under a wrong name, with the schema version alone.
+    const { Database: OldDatabase, reason } = loadSqliteEngine();
+    if (!OldDatabase) throw new Error(reason ?? 'no SQLite engine is available');
+    const old = new OldDatabase(codeIndexDbPath(repo));
+    try {
+      old.exec("UPDATE chunks SET name = '{ useUser }' WHERE name = 'useUser'; PRAGMA user_version = 1;");
+    } finally {
+      old.close();
+    }
+
+    expect(await refreshCodeIndex(repo)).toMatchObject({ parsed: 1, skipped: [] });
+    const stored = openCodeIndex(repo);
+    try {
+      expect(defsNamed(stored, 'useUser')).toHaveLength(1);
+      expect(defsNamed(stored, '{ useUser }')).toHaveLength(0);
+    } finally {
+      stored.close();
+    }
   }, 60_000);
 
   it('forgets a skipped file that is deleted from the repository', async () => {

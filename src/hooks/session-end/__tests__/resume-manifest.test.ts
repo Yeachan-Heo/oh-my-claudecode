@@ -7,7 +7,9 @@ import {
   claimSessionEndAction,
   claimSessionEndDiscoveryTickets,
   claimSessionEndJob,
+  currentBootIdentity,
   finishSessionEndAction,
+  isJobFromEarlierBoot,
   markSessionEndActionRunner,
   mutateSessionEndJob,
   prepareCoreManifest,
@@ -287,28 +289,51 @@ describe('session-end manifest: resumed session', () => {
     expect(sealWikiManifest(directory, sessionId)).toMatchObject({ jobId: first.jobId });
   });
 
-  it('a pending chain of the unfinished job stays in its spawn-next action, with its key, after a resume', () => {
+  it('an end without a chain drops the pending chain of the unfinished job after a resume, so no old chain is left to run', () => {
     const directory = tmp('resume-chain-');
-    const sessionId = 'resume-chain-kept';
+    const sessionId = 'resume-chain-dropped';
     const first = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-old' } })!;
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
 
     const second = prepareCoreManifest(directory, sessionId, {})!;
     expect(second.jobId).toBe(first.jobId);
     const spawn = second.actions['spawn-next'];
-    expect(spawn).toMatchObject({ status: 'pending', payload: { chain: { intentId: 'i-old' } } });
+    expect(spawn).toMatchObject({ status: 'pending', payload: {} });
+    expect(spawn.payload).not.toHaveProperty('chain');
     expect(spawn.idempotencyKey).toBe(digest(['spawn-next', sessionId, spawn.payload, first.jobId]));
   });
 
-  it('a chain of the new end does not replace the chain of the unfinished job, which keeps its payload', () => {
+  it('a chain of the new end replaces the pending chain of the unfinished job, with the key of the new payload', () => {
     const directory = tmp('resume-chain-');
-    const sessionId = 'resume-chain-not-replaced';
+    const sessionId = 'resume-chain-replaced';
     const first = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-old' } })!;
     markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
 
     const second = prepareCoreManifest(directory, sessionId, { chain: { intentId: 'i-new' } })!;
     expect(second.jobId).toBe(first.jobId);
-    expect(second.actions['spawn-next'].payload).toEqual({ chain: { intentId: 'i-old' } });
+    const spawn = second.actions['spawn-next'];
+    expect(spawn).toMatchObject({ status: 'pending', payload: { chain: { intentId: 'i-new' } } });
+    expect(spawn.idempotencyKey).toBe(digest(['spawn-next', sessionId, spawn.payload, first.jobId]));
+  });
+
+  it('after a resume, an end-scoped action the resume skipped runs for the new end, while one that completed or expired for the earlier end stays', () => {
+    const directory = tmp('resume-end-scoped-');
+    const sessionId = 'resume-end-scoped';
+    const first = prepareCoreManifest(directory, sessionId, {})!;
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      Object.assign(job.actions['spawn-next'], { status: 'expired', lastOutcomeCode: 'session-resumed' });
+      Object.assign(job.actions.callback, { status: 'completed', completedAt: new Date().toISOString(), lastOutcomeCode: 'completed' });
+      Object.assign(job.actions.notification, { status: 'expired', lastOutcomeCode: 'deadline-expired' });
+    })).not.toBeNull();
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000));
+
+    const next = prepareCoreManifest(directory, sessionId, { initialTeamNames: ['new-team'] })!;
+    expect(next.jobId).toBe(first.jobId);
+    expect(next.actions['spawn-next']).toMatchObject({ status: 'pending', attempts: 0, payload: { initialTeamNames: ['new-team'] } });
+    expect(next.actions.openclaw).toMatchObject({ status: 'pending', payload: { initialTeamNames: ['new-team'] } });
+    expect(next.actions.callback).toMatchObject({ status: 'completed' });
+    expect(next.actions.callback.payload).not.toHaveProperty('initialTeamNames');
+    expect(next.actions.notification).toMatchObject({ status: 'expired', lastOutcomeCode: 'deadline-expired' });
   });
 
   it('a completed chain of the unfinished job stays completed after a resume, so the chain does not run again', () => {
@@ -408,6 +433,28 @@ describe('session-end manifest: resumed session', () => {
     expect(prepareCoreManifest(directory, sessionId, {})).toMatchObject({ jobId, phase: 'complete' });
     markSessionStarted(directory, sessionId, new Date(Date.parse(createdAt) + 1_000));
     expect(prepareCoreManifest(directory, sessionId, {})!.jobId).not.toBe(jobId);
+  });
+});
+
+describe('session-end manifest: earlier boot', () => {
+  it('a job of an older build is from an earlier boot only when it was created before the boot time plus the 5 s tolerance', () => {
+    const directory = tmp('boot-tolerance-');
+    const sessionId = 'boot-tolerance';
+    const { time } = currentBootIdentity();
+    expect(prepareCoreManifest(directory, sessionId, {})).not.toBeNull();
+    const createdAtSeconds = (seconds: number): void => {
+      expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+        // A job of an older build has neither a boot field nor a stored start.
+        delete job.boot;
+        delete job.sessionStartedAt;
+        job.createdAt = new Date((time + seconds) * 1000).toISOString();
+      })).not.toBeNull();
+    };
+
+    createdAtSeconds(2);
+    expect(isJobFromEarlierBoot(readSessionEndJob(directory, sessionId)!)).toBe(true);
+    createdAtSeconds(9);
+    expect(isJobFromEarlierBoot(readSessionEndJob(directory, sessionId)!)).toBe(false);
   });
 });
 

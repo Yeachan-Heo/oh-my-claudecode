@@ -1,14 +1,28 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../../lib/file-lock.js';
 import { readPhoneConfig, type PhoneConfig } from '../config.js';
 import { callActive } from '../process.js';
 import { phonePaths } from '../paths.js';
 import { ensurePythonEnv, writeRuntimeFile, type CommandResult, type RunCommand } from '../python-env.js';
 import { readSecrets, writeSecrets } from '../secrets.js';
-import { runSetup, type SetupIo } from '../setup.js';
+import { askStream, runSetup, type SetupIo } from '../setup.js';
 import type { SessionDriver } from '../session-driver.js';
 
 vi.mock('../process.js', () => ({
@@ -43,10 +57,14 @@ interface FakeOptions {
   accountType?: string;
   accountStatus?: number;
   numbers?: string[];
+  /** Voice numbers per page of the list; the list has one page per entry. Overrides numbers. */
+  numberPages?: string[][];
   python?: string;
   claudeVersion?: string;
   trunkCode?: number;
   trunkStderr?: string;
+  /** Exit code of the trunk removal; 0 when not given. */
+  removeCode?: number;
 }
 
 const ok = (stdout: string): CommandResult => ({ code: 0, stdout, stderr: '' });
@@ -56,6 +74,8 @@ class FakeIo implements SetupIo {
   readonly printed: string[] = [];
   readonly asked: string[] = [];
   readonly trunkEnvs: NodeJS.ProcessEnv[] = [];
+  readonly removals: NodeJS.ProcessEnv[] = [];
+  readonly numberUrls: string[] = [];
   readonly commands: string[] = [];
 
   constructor(
@@ -86,6 +106,10 @@ class FakeIo implements SetupIo {
       return ok('');
     }
     if (args[0] === '-m' && args[1] === 'pip') return ok('');
+    if (args[0] === '-c' && args[1]?.includes('twilio_trunk.remove(cfg)')) {
+      this.removals.push(options?.env ?? {});
+      return this.options.removeCode === undefined ? ok('') : { code: this.options.removeCode, stdout: '', stderr: 'LiveKit refused the request' };
+    }
     if (args[0] === '-c' && args[1]?.includes('twilio_trunk')) {
       this.trunkEnvs.push(options?.env ?? {});
       if (this.options.trunkCode !== undefined) {
@@ -98,8 +122,14 @@ class FakeIo implements SetupIo {
 
   fetch = async (url: string): Promise<Response> => {
     if (url.includes('IncomingPhoneNumbers')) {
-      const numbers = this.options.numbers ?? [TWILIO_NUMBER];
-      const body = { incoming_phone_numbers: numbers.map((phone_number) => ({ phone_number, capabilities: { voice: true } })) };
+      this.numberUrls.push(url);
+      const pages = this.options.numberPages ?? [this.options.numbers ?? [TWILIO_NUMBER]];
+      const page = Number(new URL(url).searchParams.get('Page') ?? '0');
+      const numbers = pages[page] ?? [];
+      const body = {
+        incoming_phone_numbers: numbers.map((phone_number) => ({ phone_number, capabilities: { voice: true } })),
+        next_page_uri: page + 1 < pages.length ? `/2010-04-01/Accounts/AC/IncomingPhoneNumbers.json?Page=${page + 1}` : null,
+      };
       return new Response(JSON.stringify(body), { status: 200 });
     }
     return new Response(JSON.stringify({ type: this.options.accountType ?? 'Full' }), { status: this.options.accountStatus ?? 200 });
@@ -114,6 +144,22 @@ function fakeDriver(): SessionDriver {
     stop: async () => {},
   };
 }
+
+describe('phone setup question', () => {
+  it('returns the typed answer', async () => {
+    const input = new PassThrough();
+    const pending = askStream(input, new PassThrough(), 'Question');
+    input.write('yes\n');
+    await expect(pending).resolves.toBe('yes');
+  });
+
+  it('rejects when Ctrl+C cuts the question, so setup stops instead of ending with exit code 0', async () => {
+    const input = new PassThrough();
+    const pending = askStream(input, new PassThrough(), 'Question');
+    input.write('\x03');
+    await expect(pending).rejects.toThrow('Setup was stopped at a question.');
+  });
+});
 
 describe('phone install files', () => {
   let root: string;
@@ -295,6 +341,18 @@ describe('phone setup', () => {
     expect(existsSync(join(root, 'state', 'phone', 'versions'))).toBe(false);
   });
 
+  it.skipIf(process.platform === 'win32')('a refused run puts calls.json back behind its link, and the link stays', async () => {
+    trust();
+    const target = join(dirname(callsFile()), 'real-calls.json');
+    mkdirSync(dirname(callsFile()), { recursive: true });
+    writeFileSync(target, JSON.stringify({ provider: 'mock' }));
+    symlinkSync(target, callsFile());
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS), { trunkCode: 1, trunkStderr: 'HTTP 403 forbidden' });
+    expect(await runSetup(io, fakeDriver())).toBe(1);
+    expect(lstatSync(callsFile()).isSymbolicLink()).toBe(true);
+    expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ provider: 'mock' });
+  });
+
   it('a first run installs, then a second run asks for nothing and prints no key', async () => {
     trust();
     const first = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
@@ -361,6 +419,7 @@ describe('phone setup', () => {
     const second = new FakeIo([], { trunkCode: 1, trunkStderr: 'LiveKit refused the request' });
     expect(await runSetup(second, fakeDriver())).toBe(1);
     expect(second.printed.join('\n')).toContain('Creating the Twilio trunk failed');
+    expect(second.removals).toHaveLength(0);
     expect(readPhoneConfig().trunkId).toBe('ST_testtrunk1');
     expect(JSON.parse(readFileSync(stateFile('runtime.json'), 'utf8'))).toHaveProperty('trunkId', 'ST_testtrunk1');
   });
@@ -396,6 +455,85 @@ describe('phone setup', () => {
     expect(second.trunkEnvs).toHaveLength(0);
     expect(readPhoneConfig().trunkId).toBe('ST_testtrunk1');
     expect(JSON.parse(readFileSync(stateFile('runtime.json'), 'utf8'))).toHaveProperty('trunkId', 'ST_testtrunk1');
+  });
+
+  it('refuses an owner number the phone does not read, and changes nothing', async () => {
+    trust();
+    const io = new FakeIo([ACCOUNT_SID, '+1234567', '+1234567', '+1234567'].map((a) => (a === 'WORK_DIR' ? workDir : a)));
+    expect(await runSetup(io, fakeDriver())).toBe(1);
+    expect(io.printed.join('\n')).toContain('Too many wrong answers');
+    expect(phoneHasNothingWritten()).toBe(true);
+  });
+
+  it('stores the owner number in the form the voice process compares, whatever spelling was typed', async () => {
+    trust();
+    const answers = answersWithWorkDir(FIRST_RUN_ANSWERS).map((answer) => (answer === OWNER ? '500 100 200' : answer));
+    expect(await runSetup(new FakeIo(answers), fakeDriver())).toBe(0);
+    expect(readPhoneConfig().ownerNumber).toBe(OWNER);
+  });
+
+  it('reads the Twilio numbers on every page, and takes the one voice number from the last page', async () => {
+    trust();
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS), { numberPages: [[], [TWILIO_NUMBER]] });
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+    expect(io.numberUrls.some((url) => url.includes('Page=1'))).toBe(true);
+    expect(io.asked.some((question) => question.startsWith('Twilio number'))).toBe(false);
+    expect(readPhoneConfig().from).toBe(TWILIO_NUMBER);
+  });
+
+  it('a first install refused by Twilio removes the trunks it made, and says so', async () => {
+    trust();
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS), { trunkCode: 1, trunkStderr: 'HTTP 403 forbidden' });
+    expect(await runSetup(io, fakeDriver())).toBe(1);
+    expect(io.removals).toHaveLength(1);
+    expect(io.printed.join('\n')).toContain('Twilio refused the trunk (HTTP 403)');
+    expect(io.printed.join('\n')).toContain('The trunks this run made were removed.');
+    expect(phoneHasNothingWritten()).toBe(true);
+  });
+
+  it('a first install whose trunks cannot be removed names what to delete in the Twilio console', async () => {
+    trust();
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS), { trunkCode: 1, trunkStderr: 'LiveKit refused the request', removeCode: 1 });
+    expect(await runSetup(io, fakeDriver())).toBe(1);
+    expect(io.printed.join('\n')).toContain('Removing the trunks failed (LiveKit refused the request).');
+    expect(io.printed.join('\n')).toContain('named omc-phone');
+    expect(phoneHasNothingWritten()).toBe(true);
+  });
+
+  it('refuses while another write holds the lock on calls.json, and changes nothing', async () => {
+    mkdirSync(dirname(callsFile()), { recursive: true });
+    const held = acquireFileLockSync(lockPathFor(callsFile()));
+    if (held === null) throw new Error('the test could not take the lock');
+    try {
+      const io = new FakeIo([]);
+      expect(await runSetup(io, fakeDriver())).toBe(1);
+      expect(io.printed.join('\n')).toContain('calls.json is being written by another command');
+      expect(phoneHasNothingWritten()).toBe(true);
+      expect(io.trunkEnvs).toHaveLength(0);
+    } finally {
+      releaseFileLockSync(held);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses while another live process holds the lock of the file calls.json links to, and the link stays', async () => {
+    const target = join(dirname(callsFile()), 'real-calls.json');
+    mkdirSync(dirname(callsFile()), { recursive: true });
+    writeFileSync(target, JSON.stringify({ provider: 'mock' }));
+    symlinkSync(target, callsFile());
+    const other: ChildProcess = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    try {
+      // The lock names another live pid, so it is not this process's lock and must not be taken over.
+      writeFileSync(lockPathFor(target), JSON.stringify({ pid: other.pid, timestamp: Date.now() }));
+      const io = new FakeIo([]);
+      expect(await runSetup(io, fakeDriver())).toBe(1);
+      expect(io.printed.join('\n')).toContain('calls.json is being written by another command');
+      expect(lstatSync(callsFile()).isSymbolicLink()).toBe(true);
+      expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual({ provider: 'mock' });
+      expect(existsSync(join(root, 'state', 'phone'))).toBe(false);
+      expect(io.trunkEnvs).toHaveLength(0);
+    } finally {
+      other.kill('SIGKILL');
+    }
   });
 
   it('a trusted parent folder is enough: no trust question is asked', async () => {

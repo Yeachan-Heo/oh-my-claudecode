@@ -363,6 +363,31 @@ describe('email source in the omc-channel runtime', () => {
     expect(received).toHaveLength(1);
   });
 
+  it('warns at start that OMC_EMAIL_TRUST_FROM=1 turns sender authentication off', async () => {
+    process.env.OMC_EMAIL_TRUST_FROM = '1';
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
+    writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'old');
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await startEmail('email:alice@example.com');
+      expect(logs.mock.calls.flat().join('\n')).toContain('OMC_EMAIL_TRUST_FROM=1 turns sender authentication off (From can be forged)');
+    } finally {
+      logs.mockRestore();
+    }
+  });
+
+  it('does not warn about OMC_EMAIL_TRUST_FROM when it is unset', async () => {
+    writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
+    writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'old');
+    const logs = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await startEmail('email:alice@example.com');
+      expect(logs.mock.calls.flat().join('\n')).not.toContain('OMC_EMAIL_TRUST_FROM');
+    } finally {
+      logs.mockRestore();
+    }
+  });
+
   it('replies in the thread of an emitted message with one Re: and no other recipient', async () => {
     writeEnvelopes([{ id: '1', from: [{ name: null, email: 'alice@example.com' }], subject: 'old', hasAttachment: false }]);
     writeMessage(1, ['From: Alice <alice@example.com>', 'Authentication-Results: mx.example; dmarc=pass header.from=example.com'], 'old');

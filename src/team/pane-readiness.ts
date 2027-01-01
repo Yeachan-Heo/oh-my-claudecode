@@ -830,6 +830,12 @@ function echoRunsThrough(
   return true;
 }
 
+// A busy work line wraps in a narrow pane, so its timer can start the next line: "(esc to cancel," over "12s)".
+function busyTimerAt(lines: readonly string[], index: number): boolean {
+  const line = lines[index] ?? '';
+  return BUSY_TIMER_LINE.test(line) || BUSY_TIMER_LINE.test(line + (lines[index + 1] ?? ''));
+}
+
 function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedText?: string): boolean {
   const prompt = lines.findLastIndex((line) => promptLine.test(line));
   if (prompt < 0) return false;
@@ -845,7 +851,7 @@ function choiceDialogIsOpen(lines: readonly string[], promptLine: RegExp, typedT
       .some(
         (line, index) =>
           CHOICE_FOOTER_LINE.test(line) &&
-          !BUSY_TIMER_LINE.test(line) &&
+          !busyTimerAt(lines, prompt + 1 + index) &&
           !(
             typedText !== undefined &&
             echoRunsThrough(lines, prompt, prompt + 1 + index, promptLine, typedText)

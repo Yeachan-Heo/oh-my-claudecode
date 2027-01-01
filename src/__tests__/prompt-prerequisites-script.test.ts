@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { stateClearTool, stateWriteTool } from '../tools/state-tools.js';
 import { clearWorktreeCache } from '../lib/worktree-paths.js';
-import { withStateFileMutationLock } from '../lib/mode-state-io.js';
+import { readModeState, withStateFileMutationLock, writeModeState } from '../lib/mode-state-io.js';
 import { encodePng } from '../../scripts/lib/png-resize.mjs';
 
 // The real hook scripts run over stdin, with the built package beside them. Every sandbox is a git repository with its own HOME, so no
@@ -412,6 +412,17 @@ describe('prompt prerequisites on the plugin hooks', () => {
     submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/blob.raw`, `src/plain.txt` and `src/late-nul.txt` before editing.\n');
     const required = stateJson(stateOf(sb) as string).required_file_paths.map((path) => basename(path)).sort();
     expect(required).toEqual(['late-nul.txt', 'notes.md', 'plain.txt']);
+  });
+
+  // UTF-16 text with a byte order mark is text, though its ASCII characters carry NUL bytes. Without the mark the same bytes are binary.
+  it('saves the requirement on UTF-16 text with a byte order mark and no requirement on UTF-16 without one', () => {
+    const sb = sandbox(ENABLED);
+    writeFileSync(join(sb.project, 'src', 'wide.txt'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('notes\n', 'utf16le')]));
+    writeFileSync(join(sb.project, 'src', 'big.txt'), Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from('notes\n', 'utf16le').swap16()]));
+    writeFileSync(join(sb.project, 'src', 'nobom.txt'), Buffer.from('notes\n', 'utf16le'));
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## CONTEXT\nRead `src/notes.md`, `src/wide.txt`, `src/big.txt` and `src/nobom.txt` before editing.\n');
+    const required = stateJson(stateOf(sb) as string).required_file_paths.map((path) => basename(path)).sort();
+    expect(required).toEqual(['big.txt', 'notes.md', 'wide.txt']);
   });
 
   // OMC_IMAGE_DOWNSCALE: a full Read of a large PNG runs on its copy in <state>/images, named by a hash of the bytes it was made from. PostToolUse
@@ -1005,6 +1016,24 @@ describe('run requirements end with their run, through the real tools', () => {
     writeFileSync(join(dir, 'goals.json'), JSON.stringify({ goals: [{ status: 'complete' }] }));
     expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(true);
     expect(stateOf(sb)).toBeDefined();
+  });
+
+  // With a plan_id in the run's state the Stop hook judges the plan under plans/<planId>. The legacy goals.json, finished now, does not count.
+  it('judges the plan the run names by its plan_id, not the legacy goals.json', () => {
+    const sb = sandbox(ULTRAGOAL_SETTINGS);
+    submit(sb, ULTRAGOAL_PROMPT);
+    const planDir = join(sb.project, '.omc', 'ultragoal', 'plans', 'plan-a');
+    mkdirSync(planDir, { recursive: true });
+    writeFileSync(join(planDir, 'goals.json'), JSON.stringify({ goals: [{ status: 'in_progress' }] }));
+    writePlanGoals(sb, true);
+    enter(sb);
+    const run = readModeState('ultragoal', sb.project, SESSION) ?? {};
+    writeModeState('ultragoal', { ...run, plan_id: 'plan-a' }, sb.project, SESSION);
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(true);
+    expect(stateOf(sb)).toBeDefined();
+    writeFileSync(join(planDir, 'goals.json'), JSON.stringify({ goals: [{ status: 'complete' }] }));
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(false);
+    expect(stateOf(sb)).toBeUndefined();
   });
 
   // A goals.json finished by an earlier run is older than this run's start: it must not end the new run or its requirements.

@@ -52,6 +52,9 @@ export interface MemoryRecordInput {
   now?: number;
 }
 
+/** The largest memory file, in bytes, whose changes are recorded. */
+export const MAX_FILE_BYTES: number;
+
 /** True only when OMC_MEMORY_HISTORY is exactly '1'. */
 export function memoryHistoryOn(env?: Env): boolean;
 

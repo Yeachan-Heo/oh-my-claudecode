@@ -2630,6 +2630,22 @@ describe('keyword-detector Polish paths and quotes', () => {
 
     expect(context).not.toContain('[MAGIC KEYWORD');
   });
+
+  it.each([
+    ['a path whose last segment has Polish letters', 'Otwórz docs/zażółć-autopilot, żeby zaimplementować stronę logowania'],
+    ['a word in Polish low-high quotation marks', 'Użyj „autopilot“, żeby zaimplementować stronę logowania'],
+    ['a word in Polish guillemets', 'Użyj «autopilot», żeby zaimplementować stronę logowania'],
+  ])('does not start autopilot for %s', (_label, prompt) => {
+    const context = runKeywordDetector(prompt).hookSpecificOutput?.additionalContext ?? '';
+
+    expect(context).not.toContain('[MAGIC KEYWORD: AUTOPILOT]');
+  });
+
+  it('still starts autopilot for the same word outside quotation marks', () => {
+    const context = runKeywordDetector('Użyj autopilot, żeby zaimplementować stronę logowania').hookSpecificOutput?.additionalContext ?? '';
+
+    expect(context).toContain('[MAGIC KEYWORD: AUTOPILOT]');
+  });
 });
 
 describe('keyword-detector hand-over of an answer with a systemMessage', () => {

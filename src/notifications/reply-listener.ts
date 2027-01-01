@@ -40,7 +40,7 @@ import { quoteForCmd, tmuxExec } from "../cli/tmux-utils.js";
 import { request as httpsRequest } from "https";
 import { resolveDaemonModulePath } from "../utils/daemon-module-path.js";
 import { getGlobalOmcStatePath, getGlobalOmcStateRoot } from "../utils/paths.js";
-import { getOmcRoot, projectOmcRoot } from "../lib/worktree-paths.js";
+import { projectOmcRoot } from "../lib/worktree-paths.js";
 import {
   loadsInChild,
   nextDaemonCode,
@@ -87,6 +87,7 @@ import {
   ChatActivation,
   debounceMsFromEnv,
   InboundBatcher,
+  isUrgentCommand,
   resolveRoute,
   toBatch,
   type Consideration,
@@ -1315,16 +1316,25 @@ export async function deliverRoutedMessages(
   rateLimiter: Pick<RateLimiter, "canProceed" | "nextFreeAt">,
 ): Promise<void> {
   if (!routing) return;
-  const { batcher } = routing;
-  // When a batch goes back to the batcher, the later batches of its conversation in this pass go back too, in order.
-  const deferred = new Set<string>();
+  const { batcher, activation } = routing;
+  // A batch that goes back to the batcher, or whose rows the rate limit defers, holds the later batches of its conversation
+  // in this pass: they wait until the deferral is due, in order, so a newer message does not overtake the older one.
+  // An urgent command (/stop, /approve, /deny) is not held.
+  const deferred = new Map<string, number>();
   for (const batch of batcher.flush()) {
     const { route } = batch.match;
     // The batch belongs to the sender of its addressee: for a put-back injection that is its mention, not its context.
     const first = addressee(batch);
     const conversation = batchKey(batch.match, first.senderId);
-    if (deferred.has(conversation)) {
-      batcher.requeue(batch, Date.now());
+    const waitUntil = deferred.get(conversation);
+    if (waitUntil !== undefined && !isUrgentCommand(batch.text)) {
+      // A batch with queue rows waits in the queue, due when the deferred rows of its conversation are due: the queue
+      // delivers due rows in id order. Only a batch without rows goes back to the batcher.
+      if (batch.messages.some((message) => message.row !== undefined)) {
+        await retryRouted(config, batch, "waits behind deferred", waitUntil);
+      } else {
+        batcher.requeue(batch, waitUntil);
+      }
       continue;
     }
 
@@ -1333,9 +1343,8 @@ export async function deliverRoutedMessages(
       if (!rateLimiter.canProceed()) {
         log(`WARN: Rate limit exceeded, chat command ${first.messageId} waits for a later attempt`);
         state.errors++;
-        if (await retryRouted(config, batch, "rate limit", rateLimiter.nextFreeAt())) {
-          deferred.add(conversation);
-        }
+        await retryRouted(config, batch, "rate limit", rateLimiter.nextFreeAt());
+        deferred.set(conversation, rateLimiter.nextFreeAt());
         continue;
       }
       await runChatCommand(config, first, command, batch.match.paneId);
@@ -1347,20 +1356,21 @@ export async function deliverRoutedMessages(
     // Without a selection it goes to the pane the route names. An unreadable task file stops the delivery rather than
     // sending to the wrong pane.
     let paneId: string | null;
+    let refusal: string | null = null;
+    // The messages the activation takes as injections. A batch with none is context only.
+    const injected = batch.messages.filter(
+      (message) => batch.decided !== undefined || activation.injects(batch.match, message),
+    );
     try {
       const task = selectedTaskOf(first);
-      const refusal = task ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
-      if (refusal !== null) {
-        await sendChatCommandReply(config, first, refusal);
-        await settleRouted(batch.messages, "dropped");
-        continue;
-      }
+      // A refusal closes a dead task, so it is asked only for a batch that injects into that task.
+      refusal = task && injected.length > 0 ? refuseDeadTask(task, taskKey(first), sessionCommandDeps()) : null;
       paneId = task?.paneId ?? batch.match.paneId;
     } catch (error) {
       state.errors++;
       log(`WARN: Chat tasks unreadable, routed message not delivered: ${errorText(error)}`);
       const requeued = await retryRouted(config, batch, "chat tasks unreadable");
-      if (requeued) deferred.add(conversation);
+      if (requeued) deferred.set(conversation, Date.now());
       continue;
     }
     // routeMessage queues only matches that have a pane; a pane that is gone since then ends the messages here.
@@ -1373,12 +1383,21 @@ export async function deliverRoutedMessages(
     // A put-back injection is typed as it was decided and is not considered again. Any other batch is considered now:
     // consider() decides first, so a batch that injects nothing takes no token; each injection takes one token below.
     // The budget counts the text without the separator a sender may type, as the pane receives it.
+    const encode = (text: string): string => sanitizeReplyText(composeInboundText(text, []), label, injectionConfig);
+    // A refused batch keeps its context: only its injecting messages end with the refusal. The rest is considered as
+    // context, so the next mention still carries it.
+    const toConsider = refusal === null ? batch.messages : batch.messages.filter((message) => !injected.includes(message));
     const { injections, released }: Consideration = batch.decided
       ? { injections: [batch.decided], released: [] }
-      : routing.activation.consider(batch.match, batch.messages, (text) =>
-          sanitizeReplyText(composeInboundText(text, []), label, injectionConfig),
-        );
+      : activation.consider(batch.match, toConsider, encode);
     await settleRouted(released, "dropped");
+    if (refusal !== null) {
+      await sendChatCommandReply(config, first, refusal);
+      // A put-back batch injects its own messages, which are `injected` already: each message ends once.
+      const ended = new Set([...injected, ...injections.flatMap((injection) => injection.messages)]);
+      await settleRouted([...ended], "dropped");
+      continue;
+    }
     // The injections from one on go back together, in order, each as it was decided.
     const putBack = async (from: number, error: string, deferUntil?: number): Promise<boolean> => {
       let held = false;
@@ -1392,7 +1411,8 @@ export async function deliverRoutedMessages(
         const trigger = addressee(decidedBatch(batch, injection));
         log(`WARN: Rate limit exceeded, routed message ${trigger.messageId} waits for a later injection`);
         state.errors++;
-        if (await putBack(index, "rate limit", rateLimiter.nextFreeAt())) deferred.add(conversation);
+        await putBack(index, "rate limit", rateLimiter.nextFreeAt());
+        deferred.set(conversation, rateLimiter.nextFreeAt());
         break;
       }
       const outcome = await injectReplyOutcome(
@@ -1423,7 +1443,7 @@ export async function deliverRoutedMessages(
         // A message without a queue row cannot wait for the queue, and no later injection may overtake it:
         // the rest of the batch goes back too.
         if (injection.messages.some((message) => message.row === undefined)) {
-          if (await putBack(index, "pane injection failed")) deferred.add(conversation);
+          if (await putBack(index, "pane injection failed")) deferred.set(conversation, Date.now());
           break;
         }
         await retryRouted(config, decidedBatch(batch, injection), "pane injection failed");
@@ -2052,8 +2072,8 @@ export function replyForPane(
   let path: string;
   try {
     path = saveReplyText(replyFilesDir(paneId, mapping), body);
-  } catch {
-    log(`ERROR: Failed to save the reply for pane ${paneId}`);
+  } catch (error) {
+    log(`ERROR: Failed to save the reply for pane ${paneId}: ${errorText(error)}`);
     return null;
   }
   return composeInboundText(header.trim(), [replyFilePart(path), partsText]);
@@ -2363,6 +2383,26 @@ async function injectReplyOutcome(
   }
 
   return outcome;
+}
+
+/**
+ * Types a chat message's reply into its session's pane. When the pane does not take it, the chat of the message is told
+ * that it was not delivered, as the Telegram paths tell it. Returns true when the reply reached the pane.
+ */
+async function injectReplyTellingChat(
+  config: ReplyListenerDaemonConfig,
+  message: InboundMessage,
+  paneId: string,
+  text: string,
+  platform: string,
+  mapping?: SessionMapping,
+): Promise<boolean> {
+  const outcome = await injectReplyOutcome(paneId, text, platform, config, mapping, (pane, value) =>
+    sendToPane(pane, value, true) ? "delivered" : "not_attempted",
+  );
+  if (outcome === "delivered") return true;
+  await sendChatCommandReply(config, message, replyRefusalText(outcome));
+  return false;
 }
 
 /**
@@ -2991,11 +3031,19 @@ export async function pollDiscord(
 
       // Inject reply
       const injectedAt = Date.now();
-      const success = await injectReply(
+      const success = await injectReplyTellingChat(
+        config,
+        {
+          platform: "discord-bot",
+          chat: config.discordChannelId ?? "",
+          messageId: msg.id,
+          senderId: msg.author.id,
+          sender: msg.author.username ?? msg.author.id,
+          text,
+        },
         mapping.tmuxPaneId,
         text,
         "discord",
-        config,
         mapping,
       );
       if (success) {
@@ -3426,7 +3474,7 @@ export async function discordMessageText(
   }
   const files = discordInboundFiles(message.attachments ?? []);
   const parts = await renderInboundParts(files, {
-    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", message.id),
+    inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", message.id),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     maxVoiceChars: config.maxMessageLength,
     transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
@@ -3450,7 +3498,7 @@ export async function slackMessageText(
   }
   const files = slackInboundFiles(event.files ?? [], botToken);
   const parts = await renderInboundParts(files, {
-    inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", event.ts),
+    inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", event.ts),
     maxBytes: mediaLimitBytes(config.mediaMaxMb),
     maxVoiceChars: config.maxMessageLength,
     transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
@@ -3537,7 +3585,7 @@ async function handleTelegramMedia(
       log(`Telegram files of message ${messageId} dropped: the session has no project path`);
     } else {
       parts = await renderInboundParts(files, {
-        inboxDir: join(getOmcRoot(mapping.projectPath), "inbox", String(messageId)),
+        inboxDir: join(projectOmcRoot(mapping.projectPath), "inbox", String(messageId)),
         maxBytes: mediaLimitBytes(config.mediaMaxMb),
         maxVoiceChars: config.maxMessageLength,
         transcribe: (audioPath) => transcribeChannelAudio(audioPath, mapping),
@@ -4404,7 +4452,22 @@ async function handleFeishuMessage(
   // The envelope names the sender, the chat and the send time; injectReply applies sanitizeReplyInput
   const sentAt = new Date(Number(msg.create_time)).toISOString();
   const envelope = `[Feishu | ${senderId} | ${msg.chat_id} | ${sentAt}] ${composeInboundText(text, [])}`;
-  const success = await injectReply(mapping.tmuxPaneId, envelope, "feishu", config, mapping);
+  const success = await injectReplyTellingChat(
+    config,
+    {
+      platform: "feishu",
+      chat: String(msg.chat_id),
+      messageId: String(msg.message_id),
+      senderId: senderId ?? "",
+      sender: senderId ?? "",
+      appId: target.appId,
+      text,
+    },
+    mapping.tmuxPaneId,
+    envelope,
+    "feishu",
+    mapping,
+  );
   if (!success) {
     state.errors++;
     return;
@@ -4726,11 +4789,20 @@ async function pollLoop(): Promise<void> {
 
               // Inject reply
               const injectedAt = Date.now();
-              const success = await injectReply(
+              const success = await injectReplyTellingChat(
+                config,
+                {
+                  platform: "slack-bot",
+                  chat: slackChannelId ?? "",
+                  messageId: event.ts,
+                  ...(event.thread_ts ? { thread: event.thread_ts } : {}),
+                  senderId: event.user ?? "",
+                  sender: event.user ?? "",
+                  text,
+                },
                 targetPaneId,
                 text,
                 "slack",
-                config,
                 targetMapping,
               );
               if (success) {

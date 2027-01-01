@@ -3,11 +3,11 @@
  * semantics on real temporary git repositories.
  */
 
-import { execFileSync } from "child_process";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync, existsSync, lstatSync } from "fs";
+import { execFileSync, type SpawnSyncOptions } from "child_process";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, existsSync, lstatSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join, relative } from "path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   CheckpointError,
@@ -23,6 +23,21 @@ import {
   snapshotFilters,
   warmSnapshotIndex,
 } from "../checkpoint/index.js";
+
+/** Simulated git failures of the restore path: an intent-to-add `add -N`, and `restore`. Off except inside the test that turns them on. */
+const gitFailures = vi.hoisted(() => ({ intentToAdd: false, restore: false }));
+
+vi.mock("child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("child_process")>();
+  return {
+    ...actual,
+    spawnSync: (command: string, args: string[], options: SpawnSyncOptions) => {
+      const failing = command === "git" && ((gitFailures.intentToAdd && args.includes("-N")) || (gitFailures.restore && args.includes("restore")));
+      if (failing) return { pid: 0, output: [], stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), status: 1, signal: null };
+      return actual.spawnSync(command, args, options);
+    },
+  };
+});
 
 const tempDirs: string[] = [];
 
@@ -46,7 +61,7 @@ function objectStore(dir: string): string {
 
 /** Create a real git repo with one commit and a .gitignore. */
 function makeRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-checkpoint-")));
   tempDirs.push(dir);
   git(dir, ["init", "-q"]);
   // Restored files are compared byte for byte, whatever core.autocrlf the machine sets.
@@ -695,6 +710,42 @@ describe("rollbackToCheckpoint", () => {
 
     expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(/git restore failed/);
     expect(git(dir, ["ls-files", "new.txt"])).toBe("new.txt");
+  });
+
+  posixIt("names the lost flags when a failed intent-to-add add puts the entry back as a plain one", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "credentials.json"), '{"token":"fake-value"}\n');
+    // The automatic point leaves the untracked secret out, so the rollback keeps it and drops its index entry.
+    const id = recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: narrow");
+    git(dir, ["add", "-N", "credentials.json"]);
+    gitFailures.intentToAdd = true;
+    gitFailures.restore = true;
+    try {
+      expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(/Some intent-to-add or skip-worktree flags were not put back/);
+    } finally {
+      gitFailures.intentToAdd = false;
+      gitFailures.restore = false;
+    }
+    expect(git(dir, ["ls-files", "credentials.json"])).toBe("credentials.json");
+  });
+
+  posixIt("restores the executable bit of a tracked file and removes from the index a file the checkpoint lacks", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "run.sh"), "#!/bin/sh\n");
+    chmodSync(join(dir, "run.sh"), 0o755);
+    git(dir, ["add", "run.sh"]);
+    commit(dir, "add run.sh");
+    const id = createCheckpoint(dir, "before");
+    chmodSync(join(dir, "run.sh"), 0o644);
+    writeFileSync(join(dir, "new.txt"), "new\n");
+    git(dir, ["add", "new.txt"]);
+
+    rollbackToCheckpoint(dir, id, true);
+
+    expect(statSync(join(dir, "run.sh")).mode & 0o111).not.toBe(0);
+    expect(git(dir, ["ls-files", "-s", "run.sh"]).split(" ")[0]).toBe("100755");
+    expect(existsSync(join(dir, "new.txt"))).toBe(false);
+    expect(git(dir, ["ls-files", "new.txt"])).toBe("");
   });
 
   it("rejects unknown checkpoint ids", () => {
@@ -1485,6 +1536,17 @@ describe("snapshots of directories outside the tracked tree", () => {
 });
 
 describe("OMC state directory in a snapshot that keeps it", () => {
+  it("leaves the state entries of a sandbox snapshot out of the next snapshot taken from the same index", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, ".omc"));
+    writeFileSync(join(dir, ".omc", "notes.md"), "state\n");
+    createCheckpoint(dir, "sandbox", { includeOmcState: true });
+
+    const id = createCheckpoint(dir, "plain");
+
+    expect(git(dir, ["ls-tree", "-r", "--name-only", id]).split("\n")).not.toContain(".omc/notes.md");
+  });
+
   it("keeps a tracked state file that a sparse checkout leaves out of the working tree", () => {
     const dir = makeRepo();
     mkdirSync(join(dir, ".omc", "skills"), { recursive: true });
@@ -1699,6 +1761,21 @@ describe("shadow repositories of directories outside git", () => {
 });
 
 describe("background warm-up of the snapshot index", () => {
+  it("takes over a stale warm-up lock, and leaves a live one to its warm-up", () => {
+    const dir = makeRepo();
+    const lock = `${checkpointIndex(dir)}.warmup.lock`;
+    mkdirSync(lock);
+    const stale = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, stale, stale);
+
+    expect(warmSnapshotIndex(dir)).toBe("done");
+    expect(existsSync(lock)).toBe(false);
+
+    mkdirSync(lock);
+    expect(warmSnapshotIndex(dir)).toBe("busy");
+    rmSync(lock, { recursive: true, force: true });
+  });
+
   /** The paths the snapshot index `name` of `dir` holds. */
   function indexPaths(dir: string, name: string): string[] {
     const index = join(dir, git(dir, ["rev-parse", "--git-path", name]));

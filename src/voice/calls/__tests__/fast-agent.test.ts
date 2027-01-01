@@ -32,6 +32,7 @@ respond() {
     while [ ! -f "$dir/release-$n" ] && [ $i -lt 300 ]; do sleep 0.02; i=$((i + 1)); done
   fi
   emit "$dir/rest-$n"
+  : > "$dir/printed-$n"
   if [ -f "$dir/hold-ack-$n" ]; then
     i=0
     while [ ! -f "$dir/release-ack-$n" ] && [ $i -lt 300 ]; do sleep 0.02; i=$((i + 1)); done
@@ -611,7 +612,8 @@ describe('fast claude agent', () => {
     const second = agent.turn(turnInput('Jasne?'), () => undefined);
     await waitFor(() => sentTexts().length === 2);
     file('release-1', '');
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    // The late result is on stdout before the next turn is released, so the order does not depend on timing.
+    await waitFor(() => existsSync(join(root, 'printed-1')));
     file('release-2', '');
     await expect(second.done).resolves.toMatchObject({ spoken: 'Tak.' });
   });
@@ -631,7 +633,7 @@ describe('fast claude agent', () => {
     const second = agent.turn(turnInput('Jasne?'), (chunk) => heard.push(chunk));
     await waitFor(() => sentTexts().length === 2);
     file('release-1', '');
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await waitFor(() => existsSync(join(root, 'printed-1')));
     file('release-2', '');
     await expect(second.done).resolves.toMatchObject({ spoken: 'Tak.' });
     expect(heard.join('')).toBe('Tak.');

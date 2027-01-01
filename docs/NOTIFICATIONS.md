@@ -685,7 +685,7 @@ Behaviour:
   reconnects after its pause, and that reconnect can replace the send connection if it is still open. Inbound is down
   during that pause; whether messages sent in that window arrive after reconnect was not checked. Neither was the conflict
   on a live account. OMC has no IPC between sends and the
-  listener, so sends and inbound share one session without coordination.
+  listener, so sends and inbound share one session without coordination. Repeated sends do not stop the listener: each reconnect waits longer, up to one minute, and one WARN in the log says another client may use the session.
 
 ## Zalo personal (zca-js)
 

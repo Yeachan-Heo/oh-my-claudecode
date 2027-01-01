@@ -812,6 +812,8 @@ describe('monitorTeamV2 pane-based stall inference', () => {
         taskCompleted?: boolean;
         /** The team is asleep, so the worker is stopped on purpose. */
         sleeping?: boolean;
+        /** The provider reads as dead: the monitor must not look up the worker's conversation. */
+        providerDead?: boolean;
       } = {},
     ) {
       cwd = await mkdtemp(join(tmpdir(), prefix));
@@ -847,13 +849,20 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       mocks.tmuxExecAsync.mockImplementation(async (args: string[]) => (
         { stdout: args[0] === 'capture-pane' ? capture : '', stderr: '' }
       ));
+      if (options.providerDead) providerLiveness.override = async () => 'dead';
       if (options.rollout) await writeCodexRollout(options.rollout);
       const { monitorTeamV2 } = await import('../runtime-v2.js');
       if (!options.rollout) return monitorTeamV2('demo-team', cwd);
       // The lookup of the rollout runs in the background: the first cycle starts it, a later cycle reads its record.
       await monitorTeamV2('demo-team', cwd);
       const recordPath = absPath(cwd, `${TeamPaths.workerDir('demo-team', 'worker-1')}/provider-session.json`);
-      await vi.waitFor(() => expect(existsSync(recordPath)).toBe(true));
+      if (options.providerDead) {
+        // The lookup of a dead worker is never started; a bounded wait lets a started lookup finish before the check.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(existsSync(recordPath)).toBe(false);
+      } else {
+        await vi.waitFor(() => expect(existsSync(recordPath)).toBe(true));
+      }
       return monitorTeamV2('demo-team', cwd);
     }
 
@@ -1059,6 +1068,35 @@ describe('monitorTeamV2 pane-based stall inference', () => {
         else process.env.CODEX_HOME = savedCodexHome;
         await rm(leaderHome, { recursive: true, force: true });
       }
+    });
+
+    it('records the rollout conversation of a live Codex worker', async () => {
+      await monitorCodexWorker('omc-runtime-v2-conversation-live-', '› \n', {
+        launchEnv: {},
+        rollout: [{ type: 'task_started', turn_id: 'turn-live' }],
+      });
+
+      const record = JSON.parse(await readFile(
+        absPath(cwd, `${TeamPaths.workerDir('demo-team', 'worker-1')}/provider-session.json`),
+        'utf8',
+      )) as Record<string, unknown>;
+      expect(record).toMatchObject({
+        provider: 'codex',
+        session_id: 'codex-provider',
+        launch_attempt_id: PROVIDER_ATTEMPT_ID,
+        source: 'rollout',
+      });
+    });
+
+    it('does not look up the conversation of a dead Codex worker', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-conversation-dead-', '› \n', {
+        launchEnv: {},
+        providerDead: true,
+        rollout: [{ type: 'task_started', turn_id: 'turn-dead' }],
+      });
+
+      expect(snapshot?.workers[0]?.providerLiveness).toBe('dead');
+      expect(snapshot?.deadWorkers).toContain('worker-1');
     });
 
     it('gives a worker without a pane no provider state', async () => {

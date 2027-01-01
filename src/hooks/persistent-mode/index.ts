@@ -65,6 +65,7 @@ import {
 import { StopContext, isUserAbort, isContextLimitStop, isRateLimitStop, isExplicitCancelCommand, isAuthenticationError, isScheduledWakeupStop, isOversizeToolResultRedirectStop } from '../todo-continuation/index.js';
 import {
   isAutopilotActive,
+  readAutopilotState,
 } from '../autopilot/index.js';
 import { checkAutopilot } from '../autopilot/enforcement.js';
 import { readTeamPipelineState } from '../team-pipeline/state.js';
@@ -181,6 +182,18 @@ function hasNamedWorkflowMarkers(state: unknown): boolean {
         Object.prototype.hasOwnProperty.call(state, marker),
       ),
   );
+}
+
+/**
+ * Whether the autopilot run of this session is paused. Same condition as isAutopilotPaused in autopilot/enforcement.ts:
+ * a string that Date.parse reads. A run of another session is not paused for this one.
+ */
+function isPausedAutopilotRun(directory: string, sessionId?: string): boolean {
+  const state = readAutopilotState(directory, sessionId);
+  return state !== null
+    && state.session_id === sessionId
+    && typeof state.paused_at === 'string'
+    && !Number.isNaN(Date.parse(state.paused_at));
 }
 
 function isEnforceableNamedAutopilotState(
@@ -3253,6 +3266,8 @@ async function resolvePersistentModeBlock(
     // restored/cache artifacts (including tombstoned workflow slots) after
     // cancel/state_clear has made the registry empty.
     if (tombstonedWorkflowModes.has('ralph') || !isModeActive('ralph', workingDir, sessionId)) return null;
+    // A paused autopilot that is the live parent releases its Ralph child too, so the Ralph loop under it does not resume the paused run.
+    if (autopilotPriorityFirst && isPausedAutopilotRun(workingDir, sessionId)) return null;
     return checkRalphLoop(sessionId, workingDir, cancelInProgress, stopContext?.transcript_path ?? stopContext?.transcriptPath);
   };
 

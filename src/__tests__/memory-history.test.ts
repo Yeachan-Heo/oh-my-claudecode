@@ -267,10 +267,39 @@ describe('recordMemoryChanges', () => {
     writeFileSync(historyFile('texts.json'), '[oops');
     put('MEMORY.md', 'A\nZ\nQ\n');
     expect(() => record('s1', 'tool', {}, T0 + 2000)).not.toThrow();
-    const rows = rowsOf();
-    expect(rows).toHaveLength(2);
-    expect(rows[1].files[0]).toMatchObject({ name: 'MEMORY.md', kind: 'create' });
+    // The text before the change is not known, so the change is not taken for the creation of a file.
+    expect(rowsOf()).toHaveLength(1);
     expect(readFileSync(changes, 'utf8')).toContain('not a row\n');
+    const texts = JSON.parse(readFileSync(historyFile('texts.json'), 'utf8'));
+    expect(texts['MEMORY.md']).toBe('A\nZ\nQ\n');
+  });
+
+  it('writes a change once when the state cannot be saved and the same change is recorded again', () => {
+    put('MEMORY.md', 'A\n');
+    record('s1', 'start');
+    put('MEMORY.md', 'A\nX\n');
+    const own = { 'MEMORY.md': { before: 'A\n', after: 'A\nX\n' } };
+    // A folder in place of texts.json makes saving the state fail after the row is written.
+    rmSync(historyFile('texts.json'));
+    mkdirSync(historyFile('texts.json'));
+    expect(() => record('s1', 'tool', own, T0 + 1000)).toThrow();
+    rmSync(historyFile('texts.json'), { recursive: true });
+    record('s1', 'tool', own, T0 + 2000);
+    expect(rowsOf()).toHaveLength(1);
+  });
+
+  it('does not keep a change over 256 KiB and keeps the rows before it', () => {
+    put('MEMORY.md', 'A\n');
+    put('b.md', 'B\n');
+    record('s1', 'start');
+    put('MEMORY.md', 'A\nX\n');
+    record('s1', 'tool', {}, T0 + 1000);
+    expect(rowsOf()).toHaveLength(1);
+    // Two files with a 200 KB line each make one change of about 400 KB, which is left out.
+    put('MEMORY.md', `A\nX\n${'y'.repeat(200_000)}\n`);
+    put('b.md', `B\n${'z'.repeat(200_000)}\n`);
+    record('s1', 'tool', {}, T0 + 2000);
+    expect(rowsOf()).toHaveLength(1);
   });
 
   it.skipIf(process.platform === 'win32')('gives the history directory mode 0700 and its files 0600', () => {

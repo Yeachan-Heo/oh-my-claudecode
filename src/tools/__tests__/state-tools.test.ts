@@ -3151,7 +3151,7 @@ describe('state-tools', () => {
       expect(JSON.parse(readFileSync(statePath, 'utf8')).project_path).toBe(TEST_DIR);
     });
 
-    it('does not carry the project_path of a finished ralph run into a new run', async () => {
+    it('does not carry the project_path of an earlier ralph run into a new run', async () => {
       const sessionId = 'ralph-project-path-new-run';
       const subdir = join(TEST_DIR, 'packages', 'x');
       const statePath = join(TEST_DIR, '.omc', 'state', 'sessions', sessionId, 'ralph-state.json');

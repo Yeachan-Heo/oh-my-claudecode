@@ -10,7 +10,7 @@
  * `cd`, `pushd` or `popd` before the command (in PowerShell also Set-Location, Push-Location and Pop-Location), a path to gh or git, and the PowerShell tool. The text of a shell's `-c` option is read as a
  * command line of its own. Under `xargs` a gh write or a git push is refused, since its input is not known. A push reads
  * the source of each refspec it names (HEAD when it names none; `--all`, `--mirror`, `--branches` and `--tags` read the
- * branches, all refs and the tags; a deletion sends none). A bare push takes its remote from the push configuration. Not
+ * branches, all refs and the tags; a matching refspec `:` reads the branches the named remote has too; a deletion sends none). A bare push takes its remote from the push configuration. Not
  * read: a command inside a command substitution and the script file of a shell. A text that cannot be read (a shell expansion, a file that does not exist, a
  * file over 256 KiB, a body file that the same Bash command writes) refuses the write.
  * The denial reason names the category and the line, never the matched text. With
@@ -142,6 +142,8 @@ const MAX_SHELL_DEPTH = 8;
 // options of XARGS_LONG_VALUE take the next word; --replace takes its string only after `=`.
 const XARGS_SHORT_VALUE = new Set(['n', 'I', 'L', 'P', 'd', 'E', 's', 'a']);
 const XARGS_LONG_VALUE = new Set(['--max-args', '--max-procs', '--max-lines', '--max-chars', '--delimiter', '--arg-file']);
+// The source of a matching refspec (`:`), which names no ref: git cannot name it in a ref, so it stands for the branches the remote has.
+const MATCHING_REFSPEC = ':';
 // The revisions that the push options --all, --mirror, --branches and --tags send, in the form git log reads them.
 const PUSH_FLAG_SOURCES = new Map([
   ['--all', '--branches'],
@@ -286,8 +288,10 @@ export function addedLinesByFile(diff) {
   let hunk = 0;
   // A `+++` line is a file header only before the first hunk of a file; inside a hunk it is an added line.
   let inHunk = false;
+  // The parents of a combined hunk (see below), 0 in a plain hunk.
+  let parents = 0;
   for (const line of diff.split('\n')) {
-    if (line.startsWith('diff --git ')) {
+    if (line.startsWith('diff --git ') || line.startsWith('diff --combined ')) {
       inHunk = false;
       file = null;
     } else if (!inHunk && line.startsWith('+++ ')) {
@@ -296,9 +300,22 @@ export function addedLinesByFile(diff) {
       if (file !== null && !files.has(file)) files.set(file, []);
     } else if (line.startsWith('@@ ')) {
       inHunk = true;
+      parents = 0;
       hunk += 1;
       const match = /\+(\d+)(?:,\d+)? @@/.exec(line);
       newLine = match ? Number(match[1]) : 0;
+    } else if (line.startsWith('@@@')) {
+      // A combined hunk of a merge has one column of prefix per parent, then the line: `++text` is in no parent, so it is added by
+      // hand, and `+ text` is taken from the second parent. A column that is not `-` belongs to the result.
+      inHunk = true;
+      parents = /^@+/.exec(line)[0].length - 1;
+      hunk += 1;
+      const match = /\+(\d+)(?:,\d+)? @/.exec(line);
+      newLine = match ? Number(match[1]) : 0;
+    } else if (inHunk && parents > 0 && !line.startsWith('\\')) {
+      const columns = line.slice(0, parents);
+      if (file !== null && columns === '+'.repeat(parents)) files.get(file)?.push({ number: newLine, text: line.slice(parents), hunk });
+      if (/[^-]/.test(columns)) newLine += 1;
     } else if (inHunk && line.startsWith('+') && file !== null) {
       files.get(file)?.push({ number: newLine, text: line.slice(1), hunk });
       newLine += 1;
@@ -747,11 +764,21 @@ function cdTarget(argv, dir) {
 // and `--chdir=<dir>` or `--chdir <dir>` for both. Returns the value (null when the word that holds it is missing) and how many
 // words the option takes from `at`; null when the word at `at` is not that option.
 function chdirOption(wrapper, words, at) {
-  const short = wrapper === 'env' ? '-C' : '-D';
+  const short = wrapper === 'env' ? 'C' : 'D';
   const word = words[at];
-  if (word === short || word === '--chdir') return { value: words[at + 1] ?? null, count: 2 };
+  if (word === '--chdir') return { value: words[at + 1] ?? null, count: 2 };
   if (word.startsWith('--chdir=')) return { value: word.slice('--chdir='.length), count: 1 };
-  if (word.startsWith(short)) return { value: word.slice(short.length), count: 1 };
+  if (word.startsWith('--') || !word.startsWith('-')) return null;
+  // The directory option may follow switches in one word (`env -iC <dir>`). A value option before it takes the rest of the word,
+  // so the directory option is not in that word (`env -uC` unsets C).
+  const values = WRAPPER_VALUE_OPTIONS.get(wrapper) ?? new Set();
+  for (let k = 1; k < word.length; k += 1) {
+    if (word[k] === short) {
+      const rest = word.slice(k + 1);
+      return rest === '' ? { value: words[at + 1] ?? null, count: 2 } : { value: rest, count: 1 };
+    }
+    if (values.has(`-${word[k]}`)) return null;
+  }
   return null;
 }
 
@@ -1336,8 +1363,8 @@ function pushOperands(words) {
 
 // The revisions that a push sends, from the words after the push subcommand: the source of each refspec (`src`, `+src`,
 // `src:dst`, or `tag <name>` for refs/tags/<name>; a `:dst` refspec deletes and sends none; `:` and `+:` are the matching
-// refspec, which sends the branches of --branches), then the branches, refs or tags of --all,
-// --mirror, --branches and --tags. HEAD when the push names no refspec and none of those options. A deletion sends none.
+// refspec, a MATCHING_REFSPEC source that pushTexts resolves to the branches the remote has), then the branches, refs or tags of
+// --all, --mirror, --branches and --tags. HEAD when the push names no refspec and none of those options. A deletion sends none.
 // Null when a source cannot be read (a shell expansion in the source, before any colon).
 function pushSources(words) {
   const { operands, flags, deletes } = pushOperands(words);
@@ -1353,7 +1380,7 @@ function pushSources(words) {
       continue;
     }
     if (spec === ':' || spec === '+:') {
-      sources.push('--branches');
+      sources.push(MATCHING_REFSPEC);
       continue;
     }
     const colon = spec.indexOf(':');
@@ -1386,6 +1413,17 @@ function namesNoCommit(repo, source) {
   return git(repo, ['rev-parse', '--verify', '--quiet', `${id}^{commit}`]) === null;
 }
 
+// The local branches that the named remote has too, by its remote-tracking refs: what a matching refspec sends. Null when git cannot
+// list them.
+function matchingBranches(repo, remote) {
+  const prefix = `refs/remotes/${remote}/`;
+  const local = git(repo, ['for-each-ref', '--format=%(refname)', 'refs/heads/']);
+  const tracked = git(repo, ['for-each-ref', '--format=%(refname)', prefix]);
+  if (local === null || tracked === null) return null;
+  const onRemote = new Set(tracked.split('\n').filter((ref) => ref.startsWith(prefix)).map((ref) => ref.slice(prefix.length)));
+  return local.split('\n').filter((ref) => ref.startsWith('refs/heads/') && onRemote.has(ref.slice('refs/heads/'.length)));
+}
+
 // The reason for a push whose commit range git cannot read in time. A remote with no fetched refs leaves nothing out, so it
 // is fetched first. An address that no remote names is added as a remote first.
 function unreadablePushDenial(repo, remote, sources) {
@@ -1410,16 +1448,16 @@ function mergeDiffOption(repo) {
   return major > 2 || (major === 2 && minor >= 36) ? '--diff-merges=remerge' : '-m';
 }
 
-// The added lines of the revisions of a push, as git log -p shows them. A merge of three or more parents is read by -m, the diff
-// against each parent: remerge shows nothing for a line that an octopus merge adds by hand. The other revisions are read by
-// mergeDiffOption, so a two-parent merge sends only what it adds by hand. When git cannot list the merges of the range, the whole
-// range is read by -m. Null when git fails.
+// The added lines of the revisions of a push, as git log -p shows them. A merge of three or more parents is read by -c, the combined
+// diff: a line is added by hand only when no parent has it, so a line that a parent already holds is not sent again. The other
+// revisions are read by mergeDiffOption, so a two-parent merge sends only what it adds by hand. When git cannot list the merges of
+// the range, the whole range is read by -m. Null when git fails.
 function pushedDiff(repo, range) {
   const flags = ['log', '-p', '--unified=0', '--no-color', '--no-ext-diff', '--format='];
   const octopus = git(repo, ['rev-list', '--min-parents=3', ...range], PUSH_GIT_MAX_BUFFER);
   if (octopus === null) return git(repo, [...flags, '-m', ...range], PUSH_GIT_MAX_BUFFER);
   if (octopus.trim() === '') return git(repo, [...flags, mergeDiffOption(repo), ...range], PUSH_GIT_MAX_BUFFER);
-  const merges = git(repo, [...flags, '-m', '--min-parents=3', ...range], PUSH_GIT_MAX_BUFFER);
+  const merges = git(repo, [...flags, '-c', '--min-parents=3', ...range], PUSH_GIT_MAX_BUFFER);
   const others = git(repo, [...flags, mergeDiffOption(repo), '--max-parents=2', ...range], PUSH_GIT_MAX_BUFFER);
   return merges === null || others === null ? null : merges + others;
 }
@@ -1457,6 +1495,15 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch, assigned) {
   // A commit or a branch change before this push refuses it above when the remote is public, so a source named HEAD is read
   // here only when the branch has not moved since the hook started.
   if (sources === null) return [{ unreadable: true }];
+  // A matching refspec sends the branches that the named remote has too, by its remote-tracking refs. An address that no remote names
+  // has none, so every local branch is read.
+  let matching = [];
+  if (sources.includes(MATCHING_REFSPEC)) {
+    matching = owner === undefined ? ['--branches'] : matchingBranches(repo, owner.name);
+    if (matching === null) return [{ unreadable: true }];
+  }
+  const revisions = sources.flatMap((source) => (source === MATCHING_REFSPEC ? matching : [source]));
+  if (revisions.length === 0) return [];
   // With an empty publicRemotes, the refs of the remote the push names are left out. With publicRemotes, the refs of a remote are
   // left out only when it is public in full: its fetch URL and all its push URLs match. The named remote is no exception then:
   // its tracking refs follow its fetch URL, so a private fetch URL puts its commits there.
@@ -1469,11 +1516,11 @@ function pushTexts(argv, cwd, settings, afterChange, afterBranch, assigned) {
       if (entry.fetch.length > 0 && urls.every((url) => remoteMatches(url, settings.publicRemotes))) left.add(entry.name);
     }
   }
-  const range = [...sources, '--not', ...[...left].map((name) => `--remotes=${name}`), '--'];
+  const range = [...revisions, '--not', ...[...left].map((name) => `--remotes=${name}`), '--'];
   const diff = pushedDiff(repo, range);
   const messages = git(repo, ['log', '--format=%B', ...range], PUSH_GIT_MAX_BUFFER);
   // A range that git cannot read is refused: a source that names no commit yet (a ref the command makes, a pattern) is not known.
-  if (diff === null || messages === null) return [{ refused: unreadablePushDenial(repo, owner?.name ?? null, sources) }];
+  if (diff === null || messages === null) return [{ refused: unreadablePushDenial(repo, owner?.name ?? null, revisions) }];
   const texts = [];
   for (const [file, lines] of addedLinesByFile(diff)) texts.push({ where: `pushed diff of ${file}`, lines });
   texts.push({ where: 'pushed commit message', lines: numbered(messages) });

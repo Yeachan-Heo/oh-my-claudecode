@@ -135,5 +135,33 @@ describe('team-worker pre-tool guardrails', () => {
       expect(result.continue).toBe(false);
       expect(result.reason).toBe('team-worker-bash-blocked');
     });
+
+    it('blocks a command with a NUL byte, which the shell would drop', async () => {
+      const result = await bashCommand('t\u0000mux split-window -h');
+
+      expect(result.continue).toBe(false);
+      expect(result.reason).toBe('team-worker-bash-blocked');
+    });
+
+    it('blocks a text form whose body holds a NUL byte', async () => {
+      const result = await bashCommand(textForm('hello\u0000'));
+
+      expect(result.continue).toBe(false);
+      expect(result.reason).toBe('team-worker-bash-blocked');
+    });
+
+    it('reads the body of a broadcast or cleanup text form in full, and lets the same body through send-message', async () => {
+      const text = 'use tmux split-window';
+      for (const verb of ['broadcast', 'cleanup']) {
+        const command = `omc team api ${verb} --input '${input}' --text-stdin body <<'OMC_TEXT'\n${text}\nOMC_TEXT`;
+        const result = await bashCommand(command);
+
+        expect(result.continue, verb).toBe(false);
+        expect(result.reason, verb).toBe('team-worker-bash-blocked');
+      }
+
+      const result = await bashCommand(textForm(text));
+      expect(result.reason).not.toBe('team-worker-bash-blocked');
+    });
   });
 });

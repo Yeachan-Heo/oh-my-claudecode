@@ -34,6 +34,11 @@ const STOP_POLL_MS = 1_000;
 /** A start waits this long for the voice process to register with LiveKit, looking for its mark every READY_POLL_MS. */
 const READY_WAIT_MS = 30_000;
 const READY_POLL_MS = 250;
+/**
+ * A start checks the voice process again for this long after it registers. The supervisor removes the mark when the voice
+ * process exits, so a process that registers and dies inside the window makes the start fail.
+ */
+const READY_SETTLE_MS = 6_000;
 
 const NOT_INSTALLED = 'The phone is not installed. Run omc phone setup.';
 const EXTERNAL_REFUSED = 'External models are disabled for OMC. The phone uses OpenAI and Fish Audio.';
@@ -173,6 +178,19 @@ function recordPid(pid: number, dir: string): void {
 }
 
 /**
+ * True when the voice process keeps its mark and the supervisor keeps running for waitMs. A mark that goes away in the
+ * window means the voice process exited; the supervisor restarts it after a delay, so the mark is seen missing.
+ */
+async function staysRegistered(waitMs: number, pollMs: number): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
+  do {
+    await sleep(pollMs);
+    if (!existsSync(voiceReadyPath()) || runningRecord() === null) return false;
+  } while (Date.now() < deadline);
+  return true;
+}
+
+/**
  * Resolves true once the voice process has registered (its mark exists), false when the supervisor exits first or the
  * wait runs out. The mark is looked for every pollMs.
  */
@@ -257,11 +275,11 @@ function clearBridgeInbox(dir: string): void {
 /**
  * Starts the voice process unless one runs. Installs this package's version first when only an older one is installed.
  * Writes runtime.json first, so the process reads the settings as they are now. Refused when external models are
- * disabled. Waits for the voice process to register with LiveKit; when it does not, the supervisor is stopped and the
- * start rejects.
+ * disabled. Waits for the voice process to register with LiveKit and to stay registered for READY_SETTLE_MS; when either
+ * fails, the supervisor is stopped and the start rejects.
  */
 export async function startVoice(
-  options: { run?: RunCommand; readyWaitMs?: number; readyPollMs?: number } = {},
+  options: { run?: RunCommand; readyWaitMs?: number; readyPollMs?: number; readySettleMs?: number } = {},
 ): Promise<{ pid: number; alreadyRunning: boolean }> {
   if (isExternalLLMDisabled()) throw new Error(EXTERNAL_REFUSED);
   const running = runningRecord();
@@ -289,11 +307,17 @@ export async function startVoice(
     if (pid !== undefined) recordPid(pid, dir);
     const waitMs = options.readyWaitMs ?? READY_WAIT_MS;
     const pollMs = options.readyPollMs ?? READY_POLL_MS;
-    if (pid === undefined || !(await awaitRegistration(child, waitMs, pollMs))) {
+    const settleMs = options.readySettleMs ?? READY_SETTLE_MS;
+    const registered = pid !== undefined && (await awaitRegistration(child, waitMs, pollMs));
+    if (pid === undefined || !registered || !(await staysRegistered(settleMs, pollMs))) {
       // Stopped, so the supervisor restarts nothing; a supervisor that already exited has nothing to stop.
       await stopVoice();
       const log = join(paths.runDir, 'voice.log');
-      throw new Error(`The voice process did not register with LiveKit; its log is ${log}.`);
+      throw new Error(
+        registered
+          ? `The voice process stopped after it registered with LiveKit; its log is ${log}.`
+          : `The voice process did not register with LiveKit; its log is ${log}.`,
+      );
     }
     child.unref();
     return { pid, alreadyRunning: false };

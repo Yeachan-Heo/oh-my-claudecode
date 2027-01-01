@@ -2,7 +2,7 @@ import { childEnv } from '../../utils/windows-search.js';
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
 import { fileURLToPath } from 'url';
-import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority, recordSessionEndPresence, sessionStartedAfterJob, isJobFromEarlierBoot, keepTeamsAfterRestart } from './cleanup-manifest.js';
+import { claimSessionEndAction, claimSessionEndDiscoveryTickets, claimSessionEndJob, failClosedExhaustedForegroundCleanup, failClosedMissingCoreProducer, finishSessionEndAction, markSessionEndActionRunner, readSessionEndJob, reapStaleSessionEndOwner, recordSessionEndWorkerExit, recoverPreparedCoreProducer, releaseSessionEndDiscoveryTicket, releaseSessionEndJob, renewSessionEndLease, type SessionEndActionName, updateSessionEndActionPayload, type SessionEndActionAuthority, recordSessionEndPresence, sessionStartedAfterJob, isJobFromEarlierBoot, keepTeamsAfterRestart, expireResumedEndAction, END_SCOPED_ACTIONS } from './cleanup-manifest.js';
 import { runSessionEndAction } from './action-runner.js';
 import { chatAdapterEnvironment } from '../../notifications/platforms/registry.js';
 import { presenceEnvironmentKeys, readSessionEndPresence, sessionEndPresenceNeeded } from '../../lib/presence.js';
@@ -79,7 +79,12 @@ export async function executeSessionEndAction(name: SessionEndActionName, payloa
   if (typeof routing?.notificationProfile === 'string') process.env.OMC_NOTIFY_PROFILE = routing.notificationProfile;
   // A manifest sealed by an older version may still carry a capture payload; no page is written for it.
   if (name === 'wiki-capture') return;
-  if (name === 'team-cleanup') { if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return; if (current && keepTeamsAfterRestart() && isJobFromEarlierBoot(current)) { process.stderr.write('[omc] team cleanup skipped: the computer restarted; remove the team with omc team shutdown <team>\n'); return; } const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason; const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
+  // Read right before the call: a resume that landed after the claim leaves the live session's chain link and notifications unsent.
+  if (END_SCOPED_ACTIONS.includes(name) && sessionResumedAfterJob(payload.directory, payload.sessionId)) return;
+  if (name === 'team-cleanup') { if (current && keepTeamsAfterRestart() && isJobFromEarlierBoot(current)) { recordSessionEndWorkerExit(payload.directory, { sessionId: payload.sessionId, pid: process.pid, outcome: 'team-cleanup-skipped', reason: 'computer-restarted', advice: 'omc team shutdown <team>' }); return; } const names = current?.actions['team-cleanup'].payload.initialTeamNames; const reason = current?.actions['team-cleanup'].payload.reason;
+    // Read right before the destructive call: a resume that landed while the job was read leaves the live session's teams alone.
+    if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return;
+    const result = await legacy.cleanupSessionOwnedTeams(payload.directory, payload.sessionId, Array.isArray(names) ? names.filter((name): name is string => typeof name === 'string') : [], typeof reason === 'string' ? reason : undefined); if (result.failed.length > 0) throw new Error(`team-cleanup-incomplete:${result.failed.map(item => item.teamName).join(',')}`); return; }
   if (name === 'python-cleanup') { if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return; return legacy.cleanupSessionPython(payload.directory, payload.sessionId).then(() => undefined); }
   if (name === 'reply-cleanup') { if (sessionResumedAfterJob(payload.directory, payload.sessionId)) return; return legacy.cleanupSessionReplies(payload.sessionId); }
   if (name === 'callback') return legacy.runSessionEndCallbacks(payload.directory, payload.sessionId, current?.actions.callback.idempotencyKey, true);
@@ -210,6 +215,11 @@ export async function processSessionEndWorker(payload: SessionEndWorkerPayload):
       if (!before || before.owner?.nonce !== nonce) { exitReason = before ? 'ownership-lost' : 'manifest-unreadable'; break; }
       if (!producerReady && (name !== 'foreground-cleanup' || !graceExpired || before.producers.core.state !== 'prepared')) continue;
       if (name === 'wiki-capture' && before.producers.wiki.state === 'absent') continue;
+      // A session that started again is live: the chain link and notifications of the ended session do not run. The next end of this job runs them.
+      if (END_SCOPED_ACTIONS.includes(name) && sessionResumedAfterJob(payload.directory, payload.sessionId)) {
+        if (!expireResumedEndAction(payload.directory, payload.sessionId, nonce, name)) { exitReason = `resume-skip-failed-${name}`; break; }
+        continue;
+      }
       // One presence reading per job, taken before the action budget starts; both notification actions read it from the manifest.
       // An off-record session reads none: both notification actions return at once (endsOffRecord in index.ts). The job flag is
       // checked too, since the worker environment may not carry OMC_OFF_RECORD.

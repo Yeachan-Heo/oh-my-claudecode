@@ -69,6 +69,12 @@ describe('readRtf fallback of a \\u escape', () => {
     expect(rtfText('{\\rtf1 a\\u160\\~x}')).toBe('a\u00a0x');
   });
 
+  it('counts the non-breaking hyphen and the optional hyphen as fallback characters', () => {
+    // With \uc2 the \_ and the \- are each one of the two fallback characters, so only the "y" shows after the dash.
+    expect(rtfText('{\\rtf1 \\uc2 \\u8211\\_xy}')).toBe('–y');
+    expect(rtfText('{\\rtf1 \\uc2 \\u8211\\-xy}')).toBe('–y');
+  });
+
   it('reads two escapes in a row when each has a one-character fallback', () => {
     expect(rtfText('{\\rtf1 \\u322a\\u380b}')).toBe('łż');
   });

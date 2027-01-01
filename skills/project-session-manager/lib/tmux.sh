@@ -184,8 +184,15 @@ psm_render_template() {
     # Protect the template's own delimiters before substitution by replacing them
     # with markers. This allows us to escape injected delimiters while preserving
     # the template's structure.
-    local marker_open="__MARKER_OPEN_$(date +%s%N)__"
-    local marker_close="__MARKER_CLOSE_$(date +%s%N)__"
+    # The nonce comes from /dev/urandom: a time-based one is guessable, and macOS date has no nanosecond output.
+    local nonce
+    nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n') || nonce=""
+    if [[ -z "$nonce" ]]; then
+        echo "error|Cannot read random bytes for the template markers" >&2
+        return 1
+    fi
+    local marker_open="__MARKER_OPEN_${nonce}__"
+    local marker_close="__MARKER_CLOSE_${nonce}__"
     content="${content//--- UNTRUSTED DATA ---/$marker_open}"
     content="${content//--- END UNTRUSTED DATA ---/$marker_close}"
 

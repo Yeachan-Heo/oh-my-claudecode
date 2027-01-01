@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  classifyPane,
   claudeResumeChoiceFocus,
   detectClaudeStartupDialog,
+  observePane,
   paneAcceptsReply,
+  paneHasActiveTask,
+  paneHasChoiceDialog,
+  paneLooksReady,
   paneShowsChoiceDialog,
 } from '../pane-readiness.js';
 
@@ -160,5 +165,32 @@ describe('paneShowsChoiceDialog with the typed text on the input line', () => {
       'Esc to cancel',
     ].join('\n');
     expect(paneShowsChoiceDialog(screen, 'claude', typed)).toBe(true);
+  });
+});
+
+describe('the choice footer of a busy provider wrapped in a narrow pane', () => {
+  it('does not read a work line whose timer wrapped to the next line as a choice dialog', () => {
+    expect(paneHasChoiceDialog('› \n⠏ Working (esc to cancel,\n12s)\n', 'gemini')).toBe(false);
+  });
+
+  it('does not read a work line whose timer is on one line as a choice dialog', () => {
+    expect(paneHasChoiceDialog('› \n⠏ Working (esc to cancel, 12s)\n', 'gemini')).toBe(false);
+  });
+
+  it('still reads a choice footer alone on its line as an open dialog', () => {
+    expect(paneHasChoiceDialog('› \nEsc to cancel\n', 'gemini')).toBe(true);
+  });
+});
+
+describe('the Cursor input field', () => {
+  it('reads an empty arrow prompt as ready and idle only with the Cursor patterns', () => {
+    expect(paneLooksReady('→ ', 'cursor')).toBe(true);
+    expect(classifyPane(observePane('→ ', 'cursor')).kind).toBe('idle');
+    expect(paneLooksReady('→ ')).toBe(false);
+  });
+
+  it('reads a Cursor work line with its stop hint as active only with the Cursor patterns', () => {
+    expect(paneHasActiveTask('→ Read inbox.md\nctrl+c to stop', 'cursor')).toBe(true);
+    expect(paneHasActiveTask('→ Read inbox.md\nctrl+c to stop')).toBe(false);
   });
 });
