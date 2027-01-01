@@ -1834,6 +1834,10 @@ const internal: GroupFile['internal'] = [
     reason: 'Set to 1 by the team launch for Claude read-only workers when OMC_TEAM_WORKER_PERMISSIONS is guarded or probe; the PreToolUse guard reads it. The panel switch is OMC_TEAM_WORKER_PERMISSIONS.',
   },
   {
+    name: 'OMC_TEAM_REMOTE_HOME',
+    reason: 'Set by the remote worker start to the home directory of the remote worker; the team API then sends its requests to the outbox there. The user does not set it.',
+  },
+  {
     name: 'OMC_TEAM_STATE_ROOT',
     reason: 'Set by the team launch for each worker to the state root of the team; the team API and the advisor read it.',
   },
