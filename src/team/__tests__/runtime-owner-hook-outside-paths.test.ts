@@ -97,20 +97,27 @@ describe.skipIf(process.platform !== 'linux')('owner Git hooks outside the team 
   }, 20_000);
 
   it.each([
-    ['a foreground hook helper that execs outside the team paths', 'outside', true],
-    ['a foreground hook helper that cleared the marker', 'inside', false],
-    ['a foreground hook helper that cleared the marker outside the team paths', 'outside', false],
-  ])('keeps %s inconclusive', async (_name, place, marked) => {
+    ['a foreground hook helper that execs outside the team paths', 'outside', 'nothing'],
+    ['a foreground hook helper that cleared the marker', 'inside', 'everything'],
+    ['a foreground hook helper that cleared the marker outside the team paths', 'outside', 'everything'],
+    ['a foreground hook helper that removed GIT_PREFIX outside the team paths', 'outside', 'GIT_PREFIX'],
+    ['a foreground hook helper that removed GIT_PREFIX and has its own terminal', 'terminal inside', 'GIT_PREFIX'],
+  ])('keeps %s inconclusive', async (_name, place, cleared) => {
     const root = tempDir('omc-helper-root-');
     const outside = place === 'outside' ? tempDir('omc-helper-outside-') : root;
     const pidFile = join(outside, 'pid');
     const helper = join(root, 'helper.py');
     writeFileSync(helper, `
 import os, sys, time
+cleared = '${cleared}'
 if len(sys.argv) == 1:
     os.setsid()
-    if not ${marked ? 'True' : 'False'}:
-        os.execve(sys.executable, [sys.executable, __file__, 'again'], {'PATH': os.environ['PATH']})
+    if cleared != 'nothing':
+        kept = {k: v for k, v in os.environ.items() if k == 'PATH' or cleared != 'everything' and k != cleared}
+        os.execve(sys.executable, [sys.executable, __file__, 'again'], kept)
+if '${place}' == 'terminal inside':
+    opened = os.openpty()
+    terminal = os.open(os.ttyname(opened[1]), os.O_RDWR)
 os.chdir(${JSON.stringify(outside)})
 with open(${JSON.stringify(pidFile)}, 'w') as handle:
     handle.write(str(os.getpid()))

@@ -180,7 +180,7 @@ function hasMarkedGitAbove(pid: number, marker: string): boolean {
   }
 }
 
-/** A process without the owner's marker: one that Git still waits for can be a hook that cleared its environment. Agents never are. */
+/** A process without the marker or GIT_PREFIX: one that Git still waits for can be a hook that cleared its environment. Agents never are. */
 function unmarkedState(pid: number, marker: string): 'skip' | 'exited' | 'blocking' {
   if (!hasMarkedGitAbove(pid, marker)) return 'skip';
   try {
@@ -219,8 +219,7 @@ function outsideHookState(pid: number, marker: string, ppid: number): 'hook' | '
   if (environment.kind === 'gone') return 'exited';
   if (environment.kind !== 'ok') return environment.kind === 'denied' ? hiddenHookState(pid, marker) : 'inconclusive';
   const entries = environment.value.split('\0');
-  if (!entries.includes(marker)) return unmarkedState(pid, marker);
-  if (!entries.some((entry) => entry.startsWith('GIT_PREFIX='))) return 'skip';
+  if (!entries.includes(marker) || !entries.some((entry) => entry.startsWith('GIT_PREFIX='))) return unmarkedState(pid, marker);
   let command: string;
   try {
     command = readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8');
@@ -323,8 +322,8 @@ export function classifyFencedOwnerHook(
   if (owner === 'gone') return { status: 'exited' };
   if (owner === 'unknown') return { status: 'inconclusive' };
   if (owner === 'other') return { status: 'skip' };
-  // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself.
-  const startedByGit = environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX='));
+  // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself. A hook can have removed it.
+  const startedByGit = environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX=')) || hasMarkedGitAbove(pid, context.marker);
   const terminal = hookTerminalMembership(pid);
   // A foreground Git hook can acquire its own controlling terminal after leaving the owner session while still
   // able to update refs: keep it inconclusive instead of skipping it like a daemon behind a terminal.
