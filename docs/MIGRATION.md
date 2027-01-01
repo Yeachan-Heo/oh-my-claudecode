@@ -154,7 +154,7 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | `SilentUpdateConfig`, `hasPendingUpdateRestart`, `clearPendingUpdateRestart`, `getPendingUpdateVersion` (internal: not exported from the package root or its exports map) | no replacement; removed in the next major | #5444 |
 | `LEGACY_TEAM_MCP_TOOLS` | use `omc team api` operations; removed in the next major | #5445 |
 | `LayoutStabilizer`, `LayoutStabilizerOptions`, `mergeAllWorkerBranches`, `buildLegacyTeamDeprecationHint`, `checkLeaderStaleness`, `maybeNudgeLeader`, `TmuxRunner` | no replacement; removed in the next major | #5445 |
-| `scaleUp`, `scaleDown` | no replacement; removed in the next major | #5446 |
+| `scaleUp` | no replacement; removed in the next major | #5446 |
 | `startTeam` | `omc team --task "<task>"`; removed in the next major | #5449 |
 | `monitorTeam` | `omc team status <team-name>`; removed in the next major | #5449 |
 | `shutdownTeam` | `omc team shutdown <team-name>`; removed in the next major | #5449 |
@@ -340,10 +340,11 @@ identity path.
 
 The legacy mutation exports `watchdogCliWorkers`, `spawnWorkerForTask`,
 `killWorkerPane`, `assignTask`, and `killWorkerPanes` have been removed. Use the instance-bound v2
-startup, dispatch, recovery, and shutdown APIs instead. The scaling entries are the
-`scaleUp` and `scaleDown` functions exported from the team module; they are deprecated with
-no supported replacement and are removed in the next major. They run only with
-`OMC_TEAM_SCALING_ENABLED=1`, and no command or skill starts them. With `OMC_TEAM_SKIP_READY_WAIT=1`,
+startup, dispatch, recovery, and shutdown APIs instead. The scaling entry is the
+`scaleUp` function exported from the team module; it is deprecated with no supported
+replacement and is removed in the next major. It runs only with `OMC_TEAM_SCALING_ENABLED=1`,
+and no command or skill starts it. `scaleDown` is not deprecated and needs no switch:
+`omc team release <team-name> <worker>` runs it to remove one worker. With `OMC_TEAM_SKIP_READY_WAIT=1`,
 `scaleUp` does not wait for a CMUX pane to become ready (it never waits for a tmux pane); the switch
 goes away with `scaleUp`. `OMC_TEAM_READY_TIMEOUT_MS` sets the length of that wait. The former
 `done.json` watchdog, five automatic pane-death retries, lowest-index scheduling,

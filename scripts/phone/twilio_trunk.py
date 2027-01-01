@@ -30,6 +30,7 @@ LIVEKIT_NAME = "omc-phone-twilio"  # LiveKit outbound trunk
 TRUNKS_URL = "https://trunking.twilio.com/v1/Trunks"
 TOKEN_ENV = "OMC_TWILIO_AUTH_TOKEN"
 TIMEOUT_S = 20
+MAX_PAGES = 100  # a list with more pages than this is refused, not read in part
 
 
 class TrunkError(Exception):
@@ -76,6 +77,28 @@ def _http(sid: str, method: str, url: str, fields: dict[str, str] | None = None)
         raise TrunkError("Twilio returned an unreadable reply") from None
 
 
+def _list_all(sid: str, url: str, key: str) -> list[Any]:
+    """Reads every page of a Twilio list. The 2010 API names the next page in next_page_uri, Trunking in meta.next_page_url.
+
+    The auth token goes with every request, so a link that leaves the host of the first page, or is not https, is refused.
+    """
+    host = urllib.parse.urlsplit(url).netloc
+    items: list[Any] = []
+    for _ in range(MAX_PAGES):
+        reply = _http(sid, "GET", url)
+        items.extend(reply[key])
+        following = reply.get("next_page_uri") or (reply.get("meta") or {}).get("next_page_url")
+        if not following:
+            return items
+        if not isinstance(following, str):
+            raise TrunkError("Twilio returned an unreadable reply")
+        url = urllib.parse.urljoin(url, following)
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "https" or parts.netloc != host:
+            raise TrunkError("Twilio returned a page address outside Twilio")
+    raise TrunkError(f"Twilio has more than {MAX_PAGES} pages of {key}")
+
+
 def _livekit_api() -> Any:
     # Imported here, so the module loads, and its tests run, without livekit installed.
     try:
@@ -109,32 +132,32 @@ def _setup_twilio(config: PhoneConfig, password: str) -> tuple[str, str]:
     """Sets up the Twilio side. Returns the trunk's domain and the number to dial from."""
     sid = config.account_id
     account = _account(config)
-    numbers = _http(sid, "GET", f"{account}/IncomingPhoneNumbers.json")["incoming_phone_numbers"]
+    numbers = _list_all(sid, f"{account}/IncomingPhoneNumbers.json", "incoming_phone_numbers")
     number = next((n["phone_number"] for n in numbers if n["phone_number"] == config.from_), None)
     if number is None:
         raise TrunkError("No Twilio number on the account matches setting from")
 
-    lists = _http(sid, "GET", f"{account}/SIP/CredentialLists.json")["credential_lists"]
+    lists = _list_all(sid, f"{account}/SIP/CredentialLists.json", "credential_lists")
     cred_list = next((x for x in lists if x["friendly_name"] == NAME), None)
     if cred_list is None:
         cred_list = _http(
             sid, "POST", f"{account}/SIP/CredentialLists.json", {"FriendlyName": NAME}
         )
     credentials = f"{account}/SIP/CredentialLists/{cred_list['sid']}/Credentials"
-    stored = _http(sid, "GET", f"{credentials}.json")["credentials"]
+    stored = _list_all(sid, f"{credentials}.json", "credentials")
     entry = next((x for x in stored if x["username"] == NAME), None)
     if entry is None:
         _http(sid, "POST", f"{credentials}.json", {"Username": NAME, "Password": password})
     else:
         _http(sid, "POST", f"{credentials}/{entry['sid']}.json", {"Password": password})
 
-    trunks = _http(sid, "GET", TRUNKS_URL)["trunks"]
+    trunks = _list_all(sid, TRUNKS_URL, "trunks")
     trunk = next((x for x in trunks if x["friendly_name"] == NAME), None)
     if trunk is None:
         domain = f"omc-phone-{secrets.token_hex(6)}.pstn.twilio.com"
         trunk = _http(sid, "POST", TRUNKS_URL, {"FriendlyName": NAME, "DomainName": domain})
     attached_url = f"{TRUNKS_URL}/{trunk['sid']}/CredentialLists"
-    attached = _http(sid, "GET", attached_url)["credential_lists"]
+    attached = _list_all(sid, attached_url, "credential_lists")
     if not any(x["sid"] == cred_list["sid"] for x in attached):
         _http(sid, "POST", attached_url, {"CredentialListSid": cred_list["sid"]})
 
@@ -197,14 +220,14 @@ async def remove(config: PhoneConfig) -> None:
 def _remove_twilio(config: PhoneConfig) -> None:
     sid = config.account_id
     account = _account(config)
-    for trunk in _http(sid, "GET", TRUNKS_URL)["trunks"]:
+    for trunk in _list_all(sid, TRUNKS_URL, "trunks"):
         if trunk["friendly_name"] == NAME:
             _http(sid, "DELETE", f"{TRUNKS_URL}/{trunk['sid']}")
-    lists = _http(sid, "GET", f"{account}/SIP/CredentialLists.json")["credential_lists"]
+    lists = _list_all(sid, f"{account}/SIP/CredentialLists.json", "credential_lists")
     for cred_list in lists:
         if cred_list["friendly_name"] != NAME:
             continue
         credentials = f"{account}/SIP/CredentialLists/{cred_list['sid']}/Credentials"
-        for entry in _http(sid, "GET", f"{credentials}.json")["credentials"]:
+        for entry in _list_all(sid, f"{credentials}.json", "credentials"):
             _http(sid, "DELETE", f"{credentials}/{entry['sid']}.json")
         _http(sid, "DELETE", f"{account}/SIP/CredentialLists/{cred_list['sid']}.json")

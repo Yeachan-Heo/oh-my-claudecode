@@ -491,18 +491,36 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   return { mode, context };
 }
 
-/** The list of items injected in this session, for the summary before a compaction. Empty when none. */
-export function preCompactText(root: string, sessionId: string): string {
+/**
+ * The list of items injected in this session, for the summary before a compaction. Empty when none, or when the approved
+ * items cannot be read: the summary is then left without items instead of failing the hook.
+ */
+export async function preCompactText(root: string, sessionId: string): Promise<string> {
   const secrets = loadSecretLiterals();
   if (secrets.notice) return '';
   const state = readState(root, sessionId);
+  let approved: Set<string>;
+  try {
+    approved = new Set((await loadApprovedCandidates(root, Date.now())).map(candidate => candidate.id));
+  } catch {
+    return '';
+  }
   const entries = Object.entries({ ...state.freeInjected, ...state.injected })
-    .filter(([id]) => pageStillServed(root, id))
+    .filter(([id]) => servedAtCompaction(root, id, approved))
     .sort((a, b) => a[1].turn - b[1].turn);
   return precompactBlock(entries.map(([id, record]) => ({ id, preview: maskMemoryText(record.preview, secrets.literals) })));
 }
 
-/** Whether a stored item is still served: a wiki or library page that was deleted, conflicted, withdrawn or expired is not. */
+/**
+ * Whether a stored item is still served. A claim, directive or note is served while the approved items have it; a wiki or
+ * library page is checked by pageStillServed.
+ */
+function servedAtCompaction(root: string, id: string, approved: ReadonlySet<string>): boolean {
+  if (id.startsWith('claim:') || id.startsWith('directive:') || id.startsWith('note:')) return approved.has(id);
+  return pageStillServed(root, id);
+}
+
+/** Whether a stored wiki or library page is still served: one that was deleted, conflicted, withdrawn or expired is not. */
 function pageStillServed(root: string, id: string): boolean {
   const read = (dir: string, slug: string): boolean => {
     const filename = `${slug}.md`;

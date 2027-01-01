@@ -431,14 +431,15 @@ function sanitizeForKeywordDetection(text) {
     // are Unicode-aware (\w.-, Latin letters beyond ASCII such as ą and ł, and the NON_LATIN_SCRIPT_PATTERN ranges)
     // so CJK file names like
     // docs/コードレビュー.md are stripped. The final segment is bounded: a CJK-capable stem ending
-    // in a .ext, OR an ASCII-only extensionless name — so a no-space CJK directive following a path
-    // (e.g. src/auth.tsをコードレビューして) is NOT consumed by a greedy CJK tail and the alias
+    // in a .ext, OR an extensionless name of ASCII and Latin letters (Polish diacritics included),
+    // so a no-space CJK directive following a path (e.g. src/auth.tsをコードレビューして) is NOT
+    // consumed by a greedy CJK tail and the alias
     // still activates.
     // The ideographic space U+3000 is both whitespace and inside the segment ranges, so without the
     // second lookbehind every character of a long run of them would start another scan of the rest of
     // the run. A position right after a U+3000 that is itself a possible start never wins over that
     // earlier one, so it is skipped.
-    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-]+)/gm, targetBoundary)
+    .replace(/(?<=^|[\s"'`(])(?<!(?:^|[\s"'`(])\u3000)(?:\/)?(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]+\/)+(?:[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F\u3000-\u9FFF\uAC00-\uD7AF\u0400-\u04FF\u0600-\u06FF\u0900-\u097F\u0E00-\u0E7F\u1000-\u109F]*\.\w+|[\w.\-\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u024F]+)/gm, targetBoundary)
     // 5. Strip markdown code blocks (existing)
     .replace(/```[\s\S]*?```/g, targetBoundary)
     // 6. Strip inline code (existing)
@@ -750,7 +751,7 @@ const RESULTS_REPORTING_REQUEST_PATTERN =
   /(?:(?:결과|변경\s*(?:사항|내용)|수정\s*(?:사항|내용)|変更(?:内容|点)|修正内容)[^\n]{0,24}(?:알려\s?줘|알려줄래|설명해\s?줘|教えて|説明して)|(?:(?:结果|結果|(?:改动|改動|更改|修改|变更|變更)(?:内容|內容|结果|結果))[^\n]{0,24}(?:解释|說明|说明)|(?:解释|說明|说明)[^\n]{0,24}(?:结果|結果|改动|改動|更改|修改|变更|變更))|(?:results?|changes?|summary)[^\n]{0,24}(?:tell\s+me|explain|describe)|(?:tell\s+me|explain|describe)[^\n]{0,24}(?:results?|changes?|summary))/iu;
 const INFORMATIONAL_CONTEXT_WINDOW = 80;
 const QUOTED_SPAN_PATTERN =
-  /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|„[^”\n]{1,400}”|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
+  /(?<![\d\\])"(?:[^"\\\n]|\\[^\n]){1,400}"|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'(?:[^'\\\n]|\\[^\n]|(?<=[\p{L}\p{N}])'(?=\p{L})){1,400}'(?![\p{L}\p{N}])|“[^”\n]{1,400}”|„[^”“\n]{1,400}[”“]|‘(?:[^’\n]|(?<=[\p{L}\p{N}])’(?=\p{L})){1,400}’|«[^«»\n]+»/gu;
 const REFERENCE_META_PATTERNS = [
   // A retelling request quotes an instruction; it does not ask to run the mode.
   /(?<![\p{L}\p{N}_])перескажи(?:те)?(?![\p{L}\p{N}_])/iu,
@@ -949,7 +950,7 @@ function insideWrappedQuote(text, position) {
     // SQL and Python literal prefixes are not contractions.
     // A trailing inch mark (12" wide) cannot open a multiline quotation.
     // Escaped quote literals (\" and \') are not delimiters.
-    const quotes = /«[^«»]*»|“[^“”]*”|„[^„”]*”|(?<![\d\\])"(?:[^"\\]|\\[\s\S])*"|‘(?:[^‘’]|(?<=[\p{L}\p{N}])’(?=\p{L}))*’|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
+    const quotes = /«[^«»]*»|“[^“”]*”|„[^„”“]*[”“]|(?<![\d\\])"(?:[^"\\]|\\[\s\S])*"|‘(?:[^‘’]|(?<=[\p{L}\p{N}])’(?=\p{L}))*’|(?<!\\)(?=')(?:(?<![\p{L}\p{N}])|(?<=(?<![\p{L}\p{N}_])(?:[NnEeUu]|[Rr][BbFfTt]?|[BbFfTt][Rr]?)))'/gu;
     // Prefixed openers share the next non-word apostrophe. Cache even
     // failed searches so each suffix is scanned at most once.
     const delimiter = /(?<!\\)(?:(?<![\p{L}\p{N}])'|'(?!\p{L}))/gu;
@@ -3207,9 +3208,33 @@ async function startPromptPrerequisites(directory, sessionId, prompt, keywords) 
 
 const REQUIREMENT_NOTICE_MODES = new Set(['ralph', 'autopilot', 'team']);
 
+// Push check (OMC_PUSH_CHECK=1, scripts/lib/push-check.mjs): the texts for a run that must push. It runs only for a push prompt and a
+// mode that ends with a push. Its time is the hook deadline less 1.5 s, at most 5 s. Under 1 s it is skipped, and it says so.
+const PUSH_CHECK_MODES = new Set(['ralph', 'autopilot', 'ultragoal', 'team']);
+const PUSH_CHECK_MAX_MS = 5000;
+const PUSH_CHECK_MIN_MS = 1000;
+const PUSH_CHECK_ANSWER_MS = 1500;
+const PUSH_CHECK_NO_TIME = 'Push check: skipped, there was no time left. Run omc doctor push.';
+const PUSH_CHECK_GUARD = 'Push check: in this mode the git guardrail refuses git push from the agent. Push the branch yourself at the end, or start Claude Code with OMC_GIT_GUARDRAILS=0.';
+
+// The push check texts of one run, empty when the check does not apply. A check that ran shows the guardrail text too, whether the push
+// worked or not, because the guardrail refuses the push from the agent either way.
+async function pushCheckTexts(directory, modes, prompt) {
+  if (process.env.OMC_PUSH_CHECK !== '1' || !modes.some(mode => PUSH_CHECK_MODES.has(mode))) return [];
+  const { checkPush, pushCheckWarnings, wantsPr, wantsPush } = await import('./lib/push-check.mjs');
+  if (!wantsPush(prompt)) return [];
+  const deadline = Number(process.env.OMC_HOOK_DEADLINE_MS);
+  const timeoutMs = deadline > 0 ? Math.min(PUSH_CHECK_MAX_MS, deadline - Date.now() - PUSH_CHECK_ANSWER_MS) : PUSH_CHECK_MAX_MS;
+  if (timeoutMs < PUSH_CHECK_MIN_MS) return [PUSH_CHECK_NO_TIME];
+  const result = await checkPush({ cwd: directory, pr: wantsPr(prompt), env: process.env, timeoutMs });
+  const texts = pushCheckWarnings(result);
+  if (result.push !== 'skipped' && process.env.OMC_GIT_GUARDRAILS !== '0') texts.push(PUSH_CHECK_GUARD);
+  return texts;
+}
+
 // Notices for the runs that start, as a text for the additionalContext ("" when there is none). Each part has its own try/catch, so a
 // failing part is empty and the others still run. The notice is also set as systemMessage and its shown time is recorded per session.
-// Never throws.
+// The push check follows the notice in its own try/catch, and its texts are a block of their own. Never throws.
 async function startNotices(directory, sessionId, modes, prompt) {
   const parts = [];
   try {
@@ -3219,16 +3244,27 @@ async function startNotices(directory, sessionId, modes, prompt) {
     }
   } catch { /* fail-open: this part is empty */ }
   const notice = parts.filter(Boolean).join('\n');
-  if (!notice) return '';
-  attachSystemMessage(notice);
+  let text = '';
+  if (notice) {
+    attachSystemMessage(notice);
+    try {
+      if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
+        const { recordNotice } = await import('./lib/project-requirements.mjs');
+        const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
+        recordNotice(writePath, notice, Date.now());
+      }
+    } catch { /* fail-open: the notice is shown again next time */ }
+    text = `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
+  }
   try {
-    if (typeof sessionId === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(sessionId)) {
-      const { recordNotice } = await import('./lib/project-requirements.mjs');
-      const { writePath } = await resolveSessionStatePathsForHook(directory, 'requirements-notice', sessionId);
-      recordNotice(writePath, notice, Date.now());
+    const pushTexts = await pushCheckTexts(directory, modes, prompt);
+    if (pushTexts.length > 0) {
+      const pushText = pushTexts.join(' ');
+      attachSystemMessage(pushText);
+      text += `[OMC CHECK] ${pushText} Tell the user this first, before other work.\n\n`;
     }
-  } catch { /* fail-open: the notice is shown again next time */ }
-  return `[OMC CHECK] ${notice} Tell the user this first, before other work.\n\n`;
+  } catch { /* fail-open: the push check gives no text */ }
+  return text;
 }
 
 // Memory history (OMC_MEMORY_HISTORY=1, scripts/lib/memory-history.mjs). The switch is read here, before any module loads, so with the

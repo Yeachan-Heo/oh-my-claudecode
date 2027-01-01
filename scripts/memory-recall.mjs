@@ -143,7 +143,7 @@ async function main() {
 
   const target = targetOf(data);
   if (event === 'PreCompact') {
-    const list = bridge.recallPreCompact(target);
+    const list = await bridge.recallPreCompact(target);
     if (list) process.stdout.write(`${await compactionText(list)}\n`);
     return undefined;
   }

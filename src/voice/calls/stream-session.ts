@@ -133,6 +133,8 @@ class StreamSession implements LiveCall {
   private unheard = false;
   /** The last cut reply was heard in no word. Cleared by a reply that plays in full and by a cut that the callee heard words of. */
   private cutUnheard = false;
+  /** What the head reply made the callee hear, taken when the call failed. The heard time stops there. */
+  private failedReport: Report | undefined = undefined;
   private calleeSpeaking = false;
   private silentPeriods = 0;
   private greetingSpoken = false;
@@ -215,15 +217,17 @@ class StreamSession implements LiveCall {
     if (this.closed) return { lines: [], unanswered: null, opening: false };
     this.closed = true;
     const head = this.queue[0];
-    // Only the head can be on the line. Its audio is cleared once, and what it made the callee hear is recorded below.
-    const report = head?.sounding && head.audioSent && this.line !== undefined ? this.line.clear() : SILENT;
+    // A failed call keeps the report taken at the failure, so the time after it does not count as heard.
+    const report = this.failedReport ?? this.clearLine();
     // Counted before the flags are read: a head the callee heard part of is not a reply the callee missed.
     const headHeard = head?.sounding && head.audioSent ? heardWords(head, report) : '';
+    // Only a reply counts as heard by the callee: owner words the callee heard do not.
+    const replyHeard = head?.kind === 'answer' ? headHeard : '';
     const lines: SpokenLine[] = [];
     // The flag is set now, or a turn that took it leaves unfinished: the callee has not heard the last reply.
     let unheard = this.unheard;
     for (const turn of this.queue.splice(0)) {
-      if (turn.unheardBefore && (turn !== head || headHeard === '')) unheard = true;
+      if (turn.unheardBefore && (turn !== head || replyHeard === '')) unheard = true;
       if (turn === head && turn.kind !== 'owner' && turn.sounding && turn.audioSent) {
         lines.push(...spokenLines(turn, headHeard));
       } else if (turn.kind === 'owner') {
@@ -234,7 +238,9 @@ class StreamSession implements LiveCall {
       lines.push(...turn.after);
       stopTurn(turn);
     }
-    if (this.cutUnheard && headHeard === '') unheard = true;
+    // A reply on the line that reached the callee in no whole word was not heard, and neither was a cut one.
+    const replyOnLine = head?.kind === 'answer' && head.sounding && head.audioSent && head.heard !== null;
+    if (replyHeard === '' && (replyOnLine || this.cutUnheard)) unheard = true;
     const unanswered = this.owed;
     this.owed = null;
     this.clearTimers();
@@ -344,6 +350,8 @@ class StreamSession implements LiveCall {
   private fail(failure: string, code = CLOSE_NORMAL): void {
     if (this.closed || this.failure !== undefined) return;
     this.failure = failure;
+    // The callee hears nothing after the failure: the heard part is taken now, before the turns stop.
+    this.failedReport = this.clearLine();
     for (const turn of this.queue) stopTurn(turn);
     this.stopEars();
     this.clearSilence();
@@ -366,6 +374,12 @@ class StreamSession implements LiveCall {
     this.ears?.close();
     this.ears = undefined;
     this.pendingAudio.length = 0;
+  }
+
+  /** Clears the line and reports how much of the head's audio the callee heard. Silent while the head has sent no audio. */
+  private clearLine(): Report {
+    const head = this.queue[0];
+    return head?.sounding && head.audioSent && this.line !== undefined ? this.line.clear() : SILENT;
   }
 
   /**
@@ -611,22 +625,24 @@ class StreamSession implements LiveCall {
     line.endUtterance(() => this.played(turn));
   }
 
-  /** Twilio has played the turn: it is recorded, the next turn goes on the line, and a farewell ends the call. */
+  /**
+   * Twilio has played the turn: it is recorded, the next turn goes on the line, and a farewell ends the call. An error in any of
+   * these steps ends the call with its reason, so the callee is not left in silence until the time limit.
+   */
   private played(turn: Turn): void {
     if (this.closed || turn.stopped) return;
-    if (turn.kind === 'greeting') this.greetingSpoken = true;
-    if (turn.kind === 'answer') this.cutUnheard = false;
     try {
+      if (turn.kind === 'greeting') this.greetingSpoken = true;
+      if (turn.kind === 'answer') this.cutUnheard = false;
       this.record(turn, turn.text, false);
       this.drop(turn);
+      const farewell = turn.kind === 'answer' && turn.result?.hangup === true;
+      this.advance();
+      if (farewell && this.queue.length === 0 && !this.calleeSpeaking) this.endCall();
+      this.refresh();
     } catch (error) {
       this.fail(reason(error));
-      return;
     }
-    const farewell = turn.kind === 'answer' && turn.result?.hangup === true;
-    this.advance();
-    if (farewell && this.queue.length === 0 && !this.calleeSpeaking) this.endCall();
-    this.refresh();
   }
 
   /**

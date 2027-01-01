@@ -9,12 +9,20 @@ import { createInterface } from 'node:readline';
 import { isAbsolute, dirname } from 'node:path';
 import { Writable } from 'node:stream';
 import { checkTrust } from '../../scripts/lib/bg-session.mjs';
-import { atomicWriteFileSync } from '../lib/atomic-write.js';
+import { atomicWriteFileSync, userFileWriteTarget } from '../lib/atomic-write.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../lib/file-lock.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { callsConfigPath } from '../voice/calls/config.js';
 import { callActive, startVoice, stopVoice, voiceRunning } from './process.js';
-import { phoneEnabled, readPhoneConfig, writePhoneConfig, type PhoneConfig } from './config.js';
+import {
+  CALLS_LOCK_TIMEOUT_MS,
+  ownerNumberOf,
+  phoneEnabled,
+  readPhoneConfig,
+  writePhoneConfig,
+  type PhoneConfig,
+} from './config.js';
 import { phonePaths } from './paths.js';
 import {
   ensurePythonEnv,
@@ -36,13 +44,20 @@ const TWILIO_API = 'https://api.twilio.com/2010-04-01';
 const SIP_PASSWORD = 'OMC_PHONE_SIP_PASSWORD';
 const ASK_ATTEMPTS = 3;
 const SID = /^AC[0-9a-fA-F]{32}$/;
-const E164 = /^\+[1-9][0-9]{6,14}$/;
+const HINT_LIMIT = 300;
 const TRUNK_ID = /^[A-Za-z0-9_-]{3,64}$/;
 /** The venv imports the phone modules from the version directory and creates the trunk; the password comes from env. */
 const TRUNK_SCRIPT = [
   'import asyncio, os, config, twilio_trunk',
   'cfg = config.load(os.environ)',
   'print(asyncio.run(twilio_trunk.ensure(cfg, os.environ["OMC_PHONE_SIP_PASSWORD"])))',
+].join('\n');
+
+/** Deletes the LiveKit and Twilio trunks named by the phone, through the venv that holds the phone code. */
+const TRUNK_REMOVE_SCRIPT = [
+  'import asyncio, os, config, twilio_trunk',
+  'cfg = config.load(os.environ)',
+  'asyncio.run(twilio_trunk.remove(cfg))',
 ].join('\n');
 
 export interface AskOptions {
@@ -65,11 +80,15 @@ function refuse(message: string): never {
   throw new Error(message);
 }
 
-/** Undo records for the paths setup may change. A path that did not exist is removed; a file that existed gets its bytes back. */
+/**
+ * Undo records for the paths setup may change. A path that did not exist is removed; a file that existed gets its bytes back.
+ * A symbolic link is recorded by the file it names, so the rollback writes that file and the link stays.
+ */
 class Undo {
   private readonly steps: Array<() => void> = [];
 
-  keep(path: string): void {
+  keep(link: string): void {
+    const path = userFileWriteTarget(link);
     if (!existsSync(path)) {
       this.steps.push(() => rmSync(path, { recursive: true, force: true }));
       return;
@@ -101,23 +120,39 @@ export function terminalSetupIo(): SetupIo {
 }
 
 function askTerminal(question: string, options: AskOptions = {}): Promise<string> {
+  return askStream(process.stdin, process.stdout, question, options);
+}
+
+/**
+ * Asks one question on the given streams; a secret answer is not echoed. Ctrl+C, or the end of the input, closes the line
+ * with no answer, and the question rejects: setup then stops with a refusal, exits 1 and rolls back.
+ */
+export function askStream(
+  input: NodeJS.ReadableStream,
+  out: NodeJS.WritableStream,
+  question: string,
+  options: AskOptions = {},
+): Promise<string> {
   const secret = options.secret === true;
   const choices = options.choices ? ` [${options.choices.join('/')}]` : '';
-  process.stdout.write(`${question}${choices}: `);
+  out.write(`${question}${choices}: `);
   let muted = secret;
-  const output = new Writable({
+  const echo = new Writable({
     write(chunk, _encoding, done) {
-      if (!muted) process.stdout.write(chunk);
+      if (!muted) out.write(chunk);
       done();
     },
   });
-  const rl = createInterface({ input: process.stdin, output, terminal: true });
-  return new Promise((resolve) => {
+  const rl = createInterface({ input, output: echo, terminal: true });
+  return new Promise((resolve, reject) => {
+    rl.on('SIGINT', () => rl.close());
+    rl.on('close', () => reject(new Error('Setup was stopped at a question.')));
     rl.question('', (answer) => {
       muted = false;
-      if (secret) process.stdout.write('\n');
-      rl.close();
+      if (secret) out.write('\n');
+      // Resolved before the line closes, so the close above does not reject a question that was answered.
       resolve(answer);
+      rl.close();
     });
   });
 }
@@ -182,6 +217,29 @@ function websocketProblem(value: string): string | null {
     // Not an address at all: the message below covers it.
   }
   return 'The LiveKit address starts with wss:// (or ws://).';
+}
+
+/** The Twilio numbers of the account that can take voice calls, from every page of the list. */
+async function voiceNumbers(io: SetupIo, sid: string, token: string): Promise<string[]> {
+  const voice: string[] = [];
+  for (let page = 0; ; page++) {
+    const listed = (await twilioGet(io, sid, token, `/IncomingPhoneNumbers.json?PageSize=100&Page=${page}`)) as {
+      incoming_phone_numbers?: Array<{ phone_number?: unknown; capabilities?: { voice?: unknown } }>;
+      next_page_uri?: unknown;
+    };
+    for (const item of listed.incoming_phone_numbers ?? []) {
+      if (item.capabilities?.voice === true && typeof item.phone_number === 'string') voice.push(item.phone_number);
+    }
+    if (typeof listed.next_page_uri !== 'string' || listed.next_page_uri === '') return voice;
+  }
+}
+
+/** Asks for the owner's number. It is stored in E.164 form, the form the voice process compares numbers in. */
+async function askOwnerNumber(io: SetupIo): Promise<string> {
+  const answer = await askUntil(io, 'Your own phone number, the one the phone calls (for example +48 500 100 200)', (value) =>
+    ownerNumberOf(value) === null ? 'Use the international form: + and digits, for example +48 500 100 200.' : null,
+  );
+  return ownerNumberOf(answer) ?? refuse('Your own phone number has no form the phone reads. Run setup again.');
 }
 
 function splitList(value: string): string[] {
@@ -250,17 +308,12 @@ async function collect(io: SetupIo): Promise<Answers> {
 
   let from = current.from;
   if (from === '') {
-    const listed = (await twilioGet(io, accountId, token, '/IncomingPhoneNumbers.json?PageSize=100')) as {
-      incoming_phone_numbers?: Array<{ phone_number?: unknown; capabilities?: { voice?: unknown } }>;
-    };
-    const voice = (listed.incoming_phone_numbers ?? [])
-      .filter((item) => item.capabilities?.voice === true && typeof item.phone_number === 'string')
-      .map((item) => item.phone_number as string);
+    const voice = await voiceNumbers(io, accountId, token);
     if (voice.length === 0) refuse('The Twilio account has no number with voice. Buy one in the Twilio console and run setup again.');
     from = voice.length === 1 ? voice[0] : await askUntil(io, 'Twilio number to call from', (value) => (voice.includes(value) ? null : 'Pick one of the numbers listed.'), { choices: voice });
   }
 
-  const ownerNumber = current.ownerNumber || (await askUntil(io, 'Your own phone number, the one the phone calls (E.164, e.g. +48...)', (value) => (E164.test(value) ? null : 'Use the international form: + and digits, for example +48...')));
+  const ownerNumber = current.ownerNumber || (await askOwnerNumber(io));
   const language = current.language || (await askUntil(io, 'Language of the spoken answers', (value) => ((PHONE_LANGUAGES as readonly string[]).includes(value) ? null : `Pick one of: ${PHONE_LANGUAGES.join(', ')}.`), { choices: PHONE_LANGUAGES }));
   const fishVoiceId = current.fishVoiceId || (await askUntil(io, 'Fish Audio voice id', (value) => (/^\S+$/.test(value) ? null : 'The voice id is one word without spaces.')));
   const directories = current.directories.length > 0 ? current.directories : splitList(await askUntil(io, 'Project folders the session may read and change, separated by commas (absolute paths)', directoriesProblem));
@@ -307,6 +360,8 @@ async function secretValue(
  * before it writes.
  */
 async function install(io: SetupIo, driver: SessionDriver, answers: Answers, undo: Undo): Promise<PhoneConfig> {
+  // A first install owns every trunk it makes; a later run reuses the trunks of the phone and must not remove them.
+  const fresh = readPhoneConfig().trunkId === undefined;
   const version = getRuntimePackageVersion();
   const paths = phonePaths(version);
   const { versionDir } = paths;
@@ -337,11 +392,15 @@ async function install(io: SetupIo, driver: SessionDriver, answers: Answers, und
 
   // The trunk is created after every step that can refuse. The files take its id last, so no rollback can put back
   // an old trunk id after LiveKit has been given a new trunk.
-  const trunkId = await createTrunk(io, python, versionDir, paths.runtimeFile, answers);
-  writePhoneConfig({ trunkId });
-  const config = readPhoneConfig();
-  writeRuntimeFile(config);
-  return config;
+  const trunkId = await createTrunk(io, python, versionDir, answers, fresh);
+  try {
+    writePhoneConfig({ trunkId });
+    const config = readPhoneConfig();
+    writeRuntimeFile(config);
+    return config;
+  } catch (error) {
+    refuse(await trunkRefusal(io, python, versionDir, answers, fresh, `Saving the trunk id failed (${errorName(error)}).`));
+  }
 }
 
 /** Asks once to trust the folder. Untrusted after that is a refusal; unknown only gets a note, since the call says it too. */
@@ -360,25 +419,84 @@ async function checkSessionTrust(io: SetupIo, sessionDir: string): Promise<void>
 }
 
 /** Creates the Twilio trunk through twilio_trunk.ensure, in the venv. The password and the token travel in the env. */
-async function createTrunk(io: SetupIo, python: string, dir: string, runtimeFile: string, answers: Answers): Promise<string> {
-  const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH,
-    HOME: process.env.HOME,
-    OMC_PHONE_RUNTIME: runtimeFile,
-    OMC_TWILIO_AUTH_TOKEN: answers.twilioToken,
-    ...answers.secrets,
-  };
-  const result = await io.run(python, ['-c', TRUNK_SCRIPT], { cwd: dir, env });
+async function createTrunk(io: SetupIo, python: string, dir: string, answers: Answers, fresh: boolean): Promise<string> {
+  const result = await io.run(python, ['-c', TRUNK_SCRIPT], { cwd: dir, env: trunkEnvironment(answers.twilioToken, answers.secrets) });
   if (result.code !== 0) {
-    refuse(
-      result.stderr.includes('403')
-        ? 'Twilio refused the trunk (HTTP 403). Check that the destination country is on in Geo permissions and that the trial account may call it. Then run setup again.'
-        : `Creating the Twilio trunk failed (exit ${result.code}). Run setup again.`,
-    );
+    const detail = lastLine(result.stderr, secretValues(answers)) || `exit ${result.code}`;
+    refuse(await trunkRefusal(io, python, dir, answers, fresh, failedTrunkMessage(detail)));
   }
   const trunkId = result.stdout.trim().split('\n').pop()?.trim() ?? '';
-  if (!TRUNK_ID.test(trunkId)) refuse('Creating the Twilio trunk printed no trunk id. Run setup again.');
+  if (!TRUNK_ID.test(trunkId)) {
+    refuse(await trunkRefusal(io, python, dir, answers, fresh, 'Creating the Twilio trunk printed no trunk id.'));
+  }
   return trunkId;
+}
+
+/** The line for the operator when the trunk step failed. An HTTP 403 gets the two settings Twilio checks. */
+function failedTrunkMessage(detail: string): string {
+  if (/\bHTTP 403\b/.test(detail)) {
+    return 'Twilio refused the trunk (HTTP 403). Check that the destination country is on in Geo permissions and that the trial account may call it.';
+  }
+  return `Creating the Twilio trunk failed (${detail}).`;
+}
+
+/**
+ * The refusal for a failed trunk step. A first install removes the trunks it made, so the refusal leaves nothing in Twilio
+ * or LiveKit; when that removal fails, the operator is told where to look. A later run keeps its trunks: the phone uses them.
+ */
+async function trunkRefusal(
+  io: SetupIo,
+  python: string,
+  dir: string,
+  answers: Answers,
+  fresh: boolean,
+  cause: string,
+): Promise<string> {
+  if (!fresh) return `${cause} Run setup again.`;
+  const failure = await deleteTrunks(io, python, dir, answers.twilioToken, answers.secrets);
+  if (failure === null) return `${cause} The trunks this run made were removed. Run setup again.`;
+  return `${cause} ${failure} Check the Twilio console for a SIP trunk and a credential list named omc-phone, and delete them if present. Then run setup again.`;
+}
+
+function secretValues(answers: Answers): string[] {
+  return [answers.twilioToken, ...Object.values(answers.secrets)];
+}
+
+/** The environment of the Python steps that talk to Twilio and LiveKit: the runtime file, the token and the keys. */
+function trunkEnvironment(token: string, secrets: Record<string, string>): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    OMC_PHONE_RUNTIME: phonePaths().runtimeFile,
+    OMC_TWILIO_AUTH_TOKEN: token,
+    ...secrets,
+  };
+}
+
+/**
+ * Deletes the Twilio and LiveKit trunks the phone names, by name, through python. Returns what went wrong, or null when the
+ * trunks are gone. Nothing printed here carries a secret.
+ */
+export async function deleteTrunks(
+  io: SetupIo,
+  python: string,
+  dir: string,
+  token: string,
+  secrets: Record<string, string>,
+): Promise<string | null> {
+  const result = await io.run(python, ['-c', TRUNK_REMOVE_SCRIPT], { cwd: dir, env: trunkEnvironment(token, secrets) });
+  if (result.code === 0) return null;
+  const detail = lastLine(result.stderr, [token, ...Object.values(secrets)]) || `exit ${result.code}`;
+  return `Removing the trunks failed (${detail}).`;
+}
+
+/** The last line of a program's error output, with every secret value replaced in case one reached the error. */
+function lastLine(text: string, secrets: readonly string[]): string {
+  let line = text.trim().split('\n').pop() ?? '';
+  for (const value of secrets) {
+    if (value.length > 0) line = line.split(value).join('[redacted]');
+  }
+  return line.slice(0, HINT_LIMIT);
 }
 
 /** Gives the session driver the final settings. A driver that fails here is a refusal, and the install is rolled back. */
@@ -436,6 +554,26 @@ function printSummary(io: SetupIo, answers: Answers, config: PhoneConfig): void 
 }
 
 /**
+ * Holds the lock the feature panel takes on calls.json for the whole of the steps that write it, the rollback included, so
+ * no write of the panel lands between a change and its undo. The lock is on the file the link names when calls.json is a
+ * link, as writePhoneConfig takes it. A run that cannot take the lock changes nothing.
+ */
+async function withCallsLock<T>(undo: Undo, steps: () => Promise<T>): Promise<T> {
+  // The lock creates the folder of calls.json: the undo record removes it again when the run is refused.
+  undo.keep(dirname(callsConfigPath()));
+  const lock = acquireFileLockSync(lockPathFor(userFileWriteTarget(callsConfigPath())), { timeoutMs: CALLS_LOCK_TIMEOUT_MS });
+  if (lock === null) {
+    undo.rollback();
+    refuse('calls.json is being written by another command. Run setup again.');
+  }
+  try {
+    return await steps();
+  } finally {
+    releaseFileLockSync(lock);
+  }
+}
+
+/**
  * Runs setup. Returns 0 when the phone is installed and 1 when setup refused or failed. A refusal prints its reason, and
  * the changes made so far are rolled back.
  */
@@ -443,13 +581,19 @@ export async function runSetup(io: SetupIo, driver: SessionDriver): Promise<numb
   const undo = new Undo();
   try {
     await preflight(io);
-    const answers = await collect(io);
-    const config = await install(io, driver, answers, undo);
+    const { answers, config } = await withCallsLock(undo, async () => {
+      try {
+        const answers = await collect(io);
+        return { answers, config: await install(io, driver, answers, undo) };
+      } catch (error) {
+        undo.rollback();
+        throw error;
+      }
+    });
     await restartVoice(io);
     printSummary(io, answers, config);
     return 0;
   } catch (error) {
-    undo.rollback();
     io.print(error instanceof Error ? error.message : 'Setup stopped.');
     return 1;
   }

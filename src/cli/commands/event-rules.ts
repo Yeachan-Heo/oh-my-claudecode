@@ -11,6 +11,7 @@ import {
   stopBackground,
 } from '../../features/event-watch/daemon.js';
 import { createEventsState, readRepoEvents } from '../../features/event-rules/github-events.js';
+import { peekMessages, sessionListening } from '../../features/event-rules/inbox.js';
 import { RUN_OPEN_LIMIT_MS, type RuleRow, type RuleRun, type RuleState, createJournal, foldRows, runsToday } from '../../features/event-rules/journal.js';
 import { mismatch } from '../../features/event-rules/match.js';
 import { type RuleStatus, ruleStatusFile } from '../../features/event-rules/repo-status.js';
@@ -272,6 +273,9 @@ function addRuleCommand(name: string, options: AddOptions, file: string, deps: E
   if (saved.target.kind === 'new' && saved.target.access === 'edit') {
     console.log(editNotice(saved.target.commands));
   }
+  if (saved.target.kind === 'session') {
+    for (const line of sessionNoticeLines(saved.target.sessionId)) console.log(line);
+  }
   return 0;
 }
 
@@ -451,6 +455,9 @@ function listCommand(file: string, platform: NodeJS.Platform): number {
   for (const rule of rules) {
     console.log(listLine(rule, todayRuns.get(rule.id) ?? 0));
     if (!rule.enabled) continue;
+    if (rule.target.kind === 'session') {
+      for (const line of sessionWaitingLines(rule.target.sessionId)) console.log(line);
+    }
     const error = repoErrors[rule.repo];
     if (error !== undefined) console.log(`  last read error ${localStamp(error.at)}: ${terminalText(error.error)}`);
     if (watcher === null) {
@@ -463,6 +470,22 @@ function listCommand(file: string, platform: NodeJS.Platform): number {
     console.log(`unreadable  ${terminalText(entry.name)}: ${terminalText(entry.reason)}`);
   }
   return 0;
+}
+
+const SESSION_LISTENS = 'The session must run with OMC_EVENT_WATCH=1. It listens for 12 hours after each turn.';
+const SESSION_NOT_LISTENING_NOW = 'The session is not listening now. It starts listening after its next turn.';
+
+/** What `add --session` and `enable` say of a rule that resumes a session. */
+function sessionNoticeLines(sessionId: string): string[] {
+  return sessionListening(sessionId) ? [SESSION_LISTENS] : [SESSION_LISTENS, SESSION_NOT_LISTENING_NOW];
+}
+
+/** What `list` says of an enabled rule that resumes a session: the messages waiting for it, and whether it is listening now. */
+function sessionWaitingLines(sessionId: string): string[] {
+  const waiting = peekMessages(sessionId).length;
+  const lines = [`  waiting for the session: ${waiting}`];
+  if (waiting > 0 && !sessionListening(sessionId)) lines.push('  session is not listening; it gets this at its next prompt');
+  return lines;
 }
 
 function listLine(rule: EventRule, runsToday: number): string {
@@ -487,12 +510,9 @@ function journalRows(): RuleRow[] {
   return createJournal({ log: (line) => console.error(line) }).rows();
 }
 
-/** Turns a rule on, then makes sure a background watcher runs event rules. Refuses a --session rule and a PR that is merged. */
+/** Turns a rule on, then makes sure a background watcher runs event rules. Refuses a PR that is merged. */
 async function enableCommand(name: string, file: string, deps: EventRulesDeps): Promise<number> {
   const rule = findRule(name, file);
-  if (rule.target.kind === 'session') {
-    throw new Error(`rule ${name} resumes a session, which the background watcher does not run: remove it and add it again with --new`);
-  }
   const problem = (deps.checkGh ?? checkGh)();
   if (problem !== undefined) throw new Error(problem.replace(GH_HINT, ''));
   if (rule.filter.pr !== undefined && (await prMerged(rule.repo, rule.filter.pr, deps))) {
@@ -513,6 +533,9 @@ async function enableCommand(name: string, file: string, deps: EventRulesDeps): 
     return 1;
   }
   console.log(`rule ${saved.name} is on; the background watcher runs it`);
+  if (saved.target.kind === 'session') {
+    for (const line of sessionNoticeLines(saved.target.sessionId)) console.log(line);
+  }
   return 0;
 }
 

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sleepStopsWorkers, type TeamSnapshotV2 } from '../runtime-v2.js';
 import type { ProviderStateRecord } from '../provider-state.js';
+import type { OpenLeaderQuestion } from '../mailbox-unread.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
 import { currentProcessStartIdentity } from '../team-owner-epoch.js';
@@ -33,6 +34,14 @@ vi.mock('../../lib/atomic-write.js', async (importOriginal) => {
   };
 });
 
+const redriveMocks = vi.hoisted(() => ({
+  redriveMailboxNotifications: vi.fn(async () => ({ attempted: 0, notified: 0 })),
+}));
+
+vi.mock('../mailbox-redrive.js', () => ({
+  redriveMailboxNotifications: redriveMocks.redriveMailboxNotifications,
+}));
+
 const TEAM = 'demo';
 const INSTANCE = '11111111-1111-4111-8111-111111111111';
 const MINUTE = 60_000;
@@ -41,6 +50,10 @@ const T0 = Date.UTC(2026, 11, 31, 8, 0, 0);
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
 
 const iso = (ms: number): string => new Date(ms).toISOString();
+
+function question(worker: string, messageId: string, body = 'Which branch should I use?'): OpenLeaderQuestion {
+  return { messageId, fromWorker: worker, body, createdAt: iso(T0) };
+}
 
 function worker(name: string, extra: Partial<SnapshotWorker> = {}): SnapshotWorker {
   return {
@@ -102,6 +115,7 @@ interface RunInput {
   snapshot: (at: number) => TeamSnapshotV2 | Error;
   workers?: string[];
   config?: (at: number) => TeamConfig | null;
+  questions?: (at: number) => OpenLeaderQuestion[];
   start?: number;
   timeoutMinutes?: number;
   silenceMinutes?: number;
@@ -126,6 +140,7 @@ async function runWait(cwd: string, input: RunInput): Promise<TeamWaitResult> {
       return value;
     },
     readConfig: async () => (input.config ? input.config(clock) : config(names)),
+    readQuestions: async () => (input.questions ? input.questions(clock) : []),
   });
 }
 
@@ -625,6 +640,296 @@ describe('team wait: recovery, silence and closing', () => {
   });
 });
 
+describe('team wait: leader questions', () => {
+  const asked = [question('worker-1', 'q1')];
+  const busy = snapshotOf(
+    [worker('worker-1'), worker('worker-2')],
+    [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')],
+  );
+  // A lone worker with an idle pane, a pending task that no one owns, and nothing of its own to do.
+  const soloIdle = snapshotOf([worker('worker-1', { paneState: 'idle' })], [task('1', 'pending')]);
+
+  it('ends at once with question for a worker with an open question, and lists the question', async () => {
+    const result = await runWait(cwd, { snapshot: () => busy, questions: () => asked });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'question',
+      waited_ms: 0,
+      workers: [],
+      questions: [{ worker: 'worker-1', message_id: 'q1', text: 'Which branch should I use?', new: true }],
+    });
+    if (!result.ok) throw new Error(result.error.message);
+    expect(result.next).toMatch(/^Answer the question with .+, then run .+ again in the background\.$/);
+    expect(result.next).not.toContain('Also check');
+    expect(readWaitStateFile().reported).toEqual({ 'question:q1': iso(T0) });
+  });
+
+  it('cuts a question text to 500 characters', async () => {
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      questions: () => [question('worker-1', 'q1', 'x'.repeat(600))],
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'question', questions: [{ text: 'x'.repeat(500) }] });
+  });
+
+  it('ends a later wait with worker_dead of another worker, and lists the question it has already reported', async () => {
+    const first = await runWait(cwd, { snapshot: () => busy, questions: () => asked });
+    expect(first).toMatchObject({ ok: true, reason: 'question' });
+
+    const gone = snapshotOf(
+      [worker('worker-1'), dead('worker-2')],
+      [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')],
+    );
+    const second = await runWait(cwd, { snapshot: () => gone, questions: () => asked });
+
+    expect(second).toMatchObject({
+      ok: true,
+      reason: 'worker_dead',
+      waited_ms: TEAM_WAIT_POLL_MS,
+      workers: [{ worker: 'worker-2', kind: 'dead', new: true }],
+      questions: [{ worker: 'worker-1', message_id: 'q1', new: false }],
+    });
+    if (!second.ok) throw new Error(second.error.message);
+    expect(second.next).toMatch(/ Also answer the open questions listed in this result\.$/);
+  });
+
+  it('ends all_tasks_finished with the open question listed and the answer note', async () => {
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([worker('worker-1')], [task('1', 'completed', 'worker-1')]),
+      workers: ['worker-1'],
+      questions: () => asked,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'all_tasks_finished', questions: [{ message_id: 'q1', new: true }] });
+    if (!result.ok) throw new Error(result.error.message);
+    expect(result.next).toMatch(/ Also answer the open questions listed in this result\.$/);
+  });
+
+  it('ends with worker_provider_error before question, and still lists the open question', async () => {
+    const failed = worker('worker-1', {
+      paneState: 'idle',
+      providerFailure: { error: 'rate_limit', at: iso(T0), launch_attempt_id: null },
+    });
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([failed], [task('1', 'in_progress', 'worker-1')]),
+      workers: ['worker-1'],
+      questions: () => asked,
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'worker_provider_error',
+      questions: [{ message_id: 'q1', new: true }],
+    });
+  });
+
+  it('ends with question for an asker idle for five minutes, before team_idle could come', async () => {
+    const idleFiveMinutes = snapshotOf(
+      [worker('worker-1', { paneState: 'idle', unchangedSince: iso(T0 - 5 * MINUTE) })],
+      [task('1', 'pending')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => idleFiveMinutes, workers: ['worker-1'], questions: () => asked });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'question',
+      waited_ms: 0,
+      questions: [{ worker: 'worker-1', message_id: 'q1', new: true }],
+    });
+  });
+
+  it('does not end on worker_blocked for a worker with an open question, and does not report its blockage', async () => {
+    seedWaitState({ reported: { 'question:q1': iso(T0) } });
+    const blocked = worker('worker-1', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } });
+
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([blocked], [task('1', 'in_progress', 'worker-1')]),
+      workers: ['worker-1'],
+      questions: () => asked,
+      timeoutMinutes: 10,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', workers: [{ worker: 'worker-1', kind: 'blocked', new: true }] });
+    expect(readWaitStateFile().reported).toEqual({ 'question:q1': iso(T0) });
+  });
+
+  it('does not end on worker_waiting for a worker with an open question', async () => {
+    seedWaitState({ reported: { 'question:q1': iso(T0) } });
+    const waiting: ProviderStateRecord = {
+      schema_version: 1,
+      provider: 'codex',
+      source: 'hook',
+      launch_attempt_id: 'attempt-1',
+      state: 'waiting',
+      reason: 'permission',
+      updated_at: iso(T0),
+    };
+
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([worker('worker-1', { providerState: waiting })], [task('1', 'in_progress', 'worker-1')]),
+      workers: ['worker-1'],
+      questions: () => asked,
+      timeoutMinutes: 10,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', workers: [{ worker: 'worker-1', kind: 'waiting', new: true }] });
+    expect(readWaitStateFile().reported).toEqual({ 'question:q1': iso(T0) });
+  });
+
+  it('does not end on worker_silent for a worker with an open question, and does not report its silence', async () => {
+    seedWaitState({ reported: { 'question:q1': iso(T0) } });
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]),
+      workers: ['worker-1'],
+      questions: () => asked,
+      timeoutMinutes: 40,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: 40 * MINUTE, workers: [{ worker: 'worker-1', kind: 'silent', new: true }] });
+    expect(readWaitStateFile().reported).toEqual({ 'question:q1': iso(T0) });
+  });
+
+  it('after the answer, a blocked worker alarms at once, also when its blockage was reported before the question', async () => {
+    seedWaitState({ reported: { 'blocked:worker-1:needs an answer': iso(T0) } });
+    const blocked = worker('worker-1', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } });
+    const items = [task('1', 'in_progress', 'worker-1')];
+
+    const asking = await runWait(cwd, { snapshot: () => snapshotOf([blocked], items), workers: ['worker-1'], questions: () => asked });
+    expect(asking).toMatchObject({ ok: true, reason: 'question' });
+    expect(readWaitStateFile().reported).toEqual({ 'question:q1': iso(T0) });
+
+    const answered = await runWait(cwd, { snapshot: () => snapshotOf([blocked], items), workers: ['worker-1'], questions: () => [] });
+    expect(answered).toMatchObject({
+      ok: true,
+      reason: 'worker_blocked',
+      waited_ms: 0,
+      workers: [{ worker: 'worker-1', kind: 'blocked', new: true }],
+      questions: [],
+    });
+  });
+
+  it('ends with question and lists another worker that is blocked, with the check note', async () => {
+    const blockedOther = worker('worker-2', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } });
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([worker('worker-1'), blockedOther], [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')]),
+      questions: () => asked,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'question', workers: [{ worker: 'worker-2', kind: 'blocked', new: true }] });
+    if (!result.ok) throw new Error(result.error.message);
+    expect(result.next).toMatch(/ Also check the workers listed in this result\.$/);
+  });
+
+  it('leaves out the check note when only the asking worker is listed', async () => {
+    const blockedAsker = worker('worker-1', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } });
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([blockedAsker, worker('worker-2')], [task('1', 'in_progress', 'worker-1'), task('2', 'in_progress', 'worker-2')]),
+      questions: () => asked,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'question', workers: [{ worker: 'worker-1', kind: 'blocked' }] });
+    if (!result.ok) throw new Error(result.error.message);
+    expect(result.next).not.toContain('Also check');
+  });
+
+  it('does not end on team_idle for a lone worker whose question is already reported, and ends with question two hours later', async () => {
+    seedWaitState({ reported: { 'question:q1': iso(T0) } });
+
+    const quiet = await runWait(cwd, { snapshot: () => soloIdle, workers: ['worker-1'], questions: () => asked, timeoutMinutes: 10 });
+    expect(quiet).toMatchObject({ ok: true, reason: 'timeout', questions: [{ message_id: 'q1', new: false }] });
+
+    const reminded = await runWait(cwd, { snapshot: () => soloIdle, workers: ['worker-1'], questions: () => asked, timeoutMinutes: 180 });
+    expect(reminded).toMatchObject({
+      ok: true,
+      reason: 'question',
+      waited_ms: TEAM_WAIT_REMIND_MS,
+      questions: [{ message_id: 'q1', new: true }],
+    });
+  });
+
+  it('reports team_idle three minutes after the lone worker answers its question', async () => {
+    seedWaitState({ reported: { 'question:q1': iso(T0) } });
+
+    const result = await runWait(cwd, { snapshot: () => soloIdle, workers: ['worker-1'], questions: () => [] });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_idle', waited_ms: 3 * MINUTE, questions: [] });
+  });
+
+  it('ends with worker_not_reporting, not team_idle, three minutes after the answer for a worker with an open task', async () => {
+    seedWaitState({ reported: { 'question:q1': iso(T0) } });
+    const stalled = worker('worker-1', { paneState: 'idle', stallReason: 'no_work_start_evidence', stallDetail: 'the pane is idle' });
+    const items = [task('1', 'in_progress', 'worker-1')];
+
+    const asking = await runWait(cwd, {
+      snapshot: () => snapshotOf([stalled], items),
+      workers: ['worker-1'],
+      questions: () => asked,
+      timeoutMinutes: 10,
+    });
+    expect(asking).toMatchObject({ ok: true, reason: 'timeout', workers: [{ worker: 'worker-1', kind: 'not_reporting', new: true }] });
+
+    const answered = await runWait(cwd, { snapshot: () => snapshotOf([stalled], items), workers: ['worker-1'], questions: () => [] });
+    expect(answered).toMatchObject({ ok: true, reason: 'worker_not_reporting', waited_ms: 3 * MINUTE });
+  });
+
+  it('counts a dead worker with an open question as free, so team_idle still ends the wait', async () => {
+    seedWaitState({ reported: { 'dead:worker-1:1': iso(T0), 'question:q1': iso(T0) } });
+    const items = [task('1', 'in_progress', 'worker-1'), task('2', 'completed', 'worker-2')];
+
+    const result = await runWait(cwd, {
+      snapshot: () => snapshotOf([dead('worker-1'), worker('worker-2', { paneState: 'idle' })], items),
+      questions: () => asked,
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'team_idle',
+      waited_ms: 3 * MINUTE,
+      questions: [{ worker: 'worker-1', message_id: 'q1', new: false }],
+    });
+  });
+
+  it('keeps the wait going when the question read fails, and logs the failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const result = await runWait(cwd, {
+        snapshot: () => busy,
+        timeoutMinutes: 1,
+        questions: () => {
+          throw new Error('mailbox unreadable');
+        },
+      });
+
+      expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE, questions: [] });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('mailbox unreadable'));
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('keeps the questions of the last good read when a later read fails', async () => {
+    seedWaitState({ reported: { 'question:q1': iso(T0) } });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const result = await runWait(cwd, {
+        snapshot: () => busy,
+        timeoutMinutes: 1,
+        questions: (at) => {
+          if (at > T0) throw new Error('mailbox unreadable');
+          return asked;
+        },
+      });
+
+      expect(result).toMatchObject({ ok: true, reason: 'timeout', questions: [{ message_id: 'q1', new: false }] });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
 describe('team wait: takeover and state', () => {
   it('does not report superseded when the first takeover fails over a dead waiter', async () => {
     seedWaitState({ waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null } });
@@ -764,6 +1069,55 @@ describe('team wait: sleep', () => {
 
     expect(result).toMatchObject({ ok: true, reason: 'team_asleep', waited_ms: 0 });
     expect(result.ok && result.next).toMatch(/^The team is asleep\. Run .*team wake demo\.$/);
+  });
+});
+
+describe('team wait: mail retry', () => {
+  const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
+  const redrive = redriveMocks.redriveMailboxNotifications;
+
+  beforeEach(() => {
+    redrive.mockClear();
+  });
+
+  afterEach(() => {
+    redrive.mockClear();
+    redrive.mockResolvedValue({ attempted: 0, notified: 0 });
+  });
+
+  it('redrives the mail once per round, for the team and its directory, until the wait ends', async () => {
+    const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'], timeoutMinutes: 1 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(redrive).toHaveBeenCalledTimes(13);
+    expect(redrive).toHaveBeenCalledWith(TEAM, cwd);
+  });
+
+  it('does not redrive once the team has closed', async () => {
+    const result = await runWait(cwd, {
+      snapshot: () => busy,
+      workers: ['worker-1'],
+      config: (at) => (at < T0 + 2 * TEAM_WAIT_POLL_MS
+        ? config(['worker-1'])
+        : config(['worker-1'], { lifecycle_state: 'stopped' })),
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_closed' });
+    expect(redrive).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the wait going when the redrive fails, and logs the failure', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    redrive.mockRejectedValue(new Error('redrive failed'));
+    try {
+      const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'], timeoutMinutes: 1 });
+
+      expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+      expect(redrive).toHaveBeenCalledTimes(13);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('redrive failed'));
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

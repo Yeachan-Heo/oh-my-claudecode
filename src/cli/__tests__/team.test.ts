@@ -363,4 +363,88 @@ describe('team cli', () => {
     expect(existsSync(reservationPath)).toBe(false);
     expect(existsSync(stateRoot)).toBe(false);
   });
+
+  /** A parent folder with an .omc-workspace marker that is not a git repository, with one git repository per name. */
+  function makeWorkspace(repoNames: string[]): string {
+    const workspace = realpathSync.native(mkdtempSync(join(homedir(), 'omc-team-workspace-')));
+    projectDirs.push(workspace);
+    writeFileSync(join(workspace, '.omc-workspace'), '');
+    for (const name of repoNames) {
+      const repo = join(workspace, name);
+      mkdirSync(repo);
+      execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' });
+      execFileSync('git', ['-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'init'], {
+        cwd: repo,
+        stdio: 'pipe',
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: 'omc test',
+          GIT_AUTHOR_EMAIL: 'omc-test@example.invalid',
+          GIT_COMMITTER_NAME: 'omc test',
+          GIT_COMMITTER_EMAIL: 'omc-test@example.invalid',
+        },
+      });
+    }
+    return workspace;
+  }
+
+  it('parses --repos into a list of folder names and leaves the key out without it', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    expect(parseTeamArgs(['--repos', 'backend, frontend', '1:claude', 'add a logging line']).repos).toEqual(['backend', 'frontend']);
+    expect(Object.keys(parseTeamArgs(['1:claude', 'add a logging line']))).not.toContain('repos');
+  });
+
+  it('refuses --repos without a value with the usage line', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const usage = 'Usage: omc team --repos <dir,dir> [N:agent-type[:role]] "<task description>"';
+    expect(() => parseTeamArgs(['1:claude', 'add a logging line', '--repos'])).toThrow(usage);
+    expect(() => parseTeamArgs(['--repos', '--json', '1:claude', 'add a logging line'])).toThrow(usage);
+  });
+
+  it('gives the start the repositories named by --repos in a workspace folder', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const workspace = makeWorkspace(['backend', 'frontend']);
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
+    vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
+    mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
+      teamName: options.teamName,
+      sessionName: `${options.teamName}:0`,
+      instanceId: INSTANCE_ID,
+      config: { worker_count: 1 },
+      startupFailures: [],
+    }));
+    previousCwd = process.cwd();
+
+    process.chdir(workspace);
+    await teamCommand(['--repos', 'backend,frontend', '1:claude', 'add a logging line']);
+    const options = mocks.startTeamV2.mock.calls[0]?.[0] as { repos?: string[] } | undefined;
+    expect(options?.repos).toEqual(['backend', 'frontend']);
+  });
+
+  it('starts without a repos key when --repos is not given', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const workspace = makeWorkspace([]);
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
+    vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
+    mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
+      teamName: options.teamName,
+      sessionName: `${options.teamName}:0`,
+      instanceId: INSTANCE_ID,
+      config: { worker_count: 1 },
+      startupFailures: [],
+    }));
+    previousCwd = process.cwd();
+
+    process.chdir(workspace);
+    await teamCommand(['1:claude', 'add a logging line']);
+    const options = mocks.startTeamV2.mock.calls[0]?.[0] as object | undefined;
+    expect(options).toBeDefined();
+    expect(Object.keys(options ?? {})).not.toContain('repos');
+  });
 });

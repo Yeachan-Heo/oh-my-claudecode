@@ -265,19 +265,20 @@ interface WakeReplyFailed {
 export type WakeReply = WakeReplyOk | WakeReplyFailed;
 
 function readReply(stdout: string, status: number | null, signal: NodeJS.Signals | null, timedOut: boolean): WakeReply {
-  if (timedOut) return { ok: false, reason: `timed out after ${WAKE_TIMEOUT_MS / 1000} s` };
-  if (status !== 0) return { ok: false, reason: status !== null ? `exit ${status}` : `signal ${signal}` };
-  let parsed: unknown;
+  // The cost is read first: claude reports what a call spent even when it exits non-zero, and the budget must count it.
+  let parsed: unknown = null;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    return { ok: false, reason: 'printed no JSON' };
+    // Not JSON: checked below, after the exit status.
   }
-  if (typeof parsed !== 'object' || parsed === null) return { ok: false, reason: 'printed no JSON' };
-  const reply = parsed as { result?: unknown; is_error?: unknown; total_cost_usd?: unknown };
-  const totalCostUsd = typeof reply.total_cost_usd === 'number' && Number.isFinite(reply.total_cost_usd) && reply.total_cost_usd >= 0
+  const reply = typeof parsed === 'object' && parsed !== null ? (parsed as { result?: unknown; is_error?: unknown; total_cost_usd?: unknown }) : null;
+  const totalCostUsd = reply !== null && typeof reply.total_cost_usd === 'number' && Number.isFinite(reply.total_cost_usd) && reply.total_cost_usd >= 0
     ? reply.total_cost_usd
     : undefined;
+  if (timedOut) return { ok: false, reason: `timed out after ${WAKE_TIMEOUT_MS / 1000} s`, totalCostUsd };
+  if (status !== 0) return { ok: false, reason: status !== null ? `exit ${status}` : `signal ${signal}`, totalCostUsd };
+  if (reply === null) return { ok: false, reason: 'printed no JSON' };
   if (reply.is_error === true) return { ok: false, reason: 'reported an error', totalCostUsd };
   if (typeof reply.result !== 'string' || reply.result.trim() === '') return { ok: false, reason: 'returned no text', totalCostUsd };
   return { ok: true, text: reply.result.trim(), totalCostUsd };

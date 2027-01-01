@@ -323,6 +323,16 @@ describe("group persona: turns, /clear and budget", () => {
     await handleChatMessage(message("u-ala", "Ala", "/audit"), options);
     expect(lastSent()).toMatch(/error/);
   });
+
+  it("answers a turn stopped on a limit with its one-sentence reason, and no raw API error", async () => {
+    options.runTurn = async () => {
+      throw new Error("You've hit your session limit · resets 3:45pm");
+    };
+
+    const outcome = await handleChatMessage(message("u-ala", "Ala", "hi"), options);
+    expect(outcome).toBe("dropped");
+    expect(lastSent()).toBe("OMC could not answer this message. Turn stopped: session limit reached, resets 3:45pm.");
+  });
 });
 
 describe("group persona: members and channel memory", () => {

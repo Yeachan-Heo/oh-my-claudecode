@@ -11,7 +11,7 @@ export const guide: GuideFile = {
     'ralph-runs': {
       does: 'Claude works on a task in new sessions until your checks pass. You start it with omc ralph loop. In each round one session does the work and a second one reviews it. When the reviewer accepts, OMC runs the check commands from your task file, and all of them must succeed.',
       when: 'A task is too long for one conversation, and your tests can tell whether it is done.',
-      after: 'Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. Off at first: Check Ralph\'s claims before it ends, Skip repeated Ralph checks, and Your settings in unattended runs.',
+      after: 'Turning this bundle on starts nothing. By default a loop runs up to 20 paid sessions, and --max-iterations can double that. Workers edit files without asking. Off at first: Check Ralph\'s claims before it ends, Skip repeated Ralph checks, Related tests only while stories remain, and Your settings in unattended runs.',
       youNeed: 'The claude program, and a file prd.json in the project with the task and its check commands (feedbackCommands). Without these commands the loop does not start.',
     },
     'graph-flows': {
@@ -29,7 +29,7 @@ export const guide: GuideFile = {
     'unattended-runs': {
       does: 'The computer does not fall asleep while a Claude session is working. When you open a new session, Claude is told about long runs that a crash left marked as active, so you can continue or cancel them. It can also resume work after a usage limit or a restart.',
       when: 'You start a long task in the evening and want to find it finished, not cut short because the laptop went to sleep.',
-      after: 'Closing a laptop lid can still put it to sleep. Abandoned-run reports are always on. Off at first: Resume after a usage limit, Keep background daemons up to date, Reopen long runs after a restart, Wait for quota in team workers, Repeat problems nobody confirmed, and Approve exact requests in advance, skipping prompts.',
+      after: 'Closing the lid can still sleep it. Abandoned-run reports stay on. Off at first: Resume after a usage limit, Keep daemons up to date, Reopen long runs after a restart, Wait for quota in team workers, Clean up abandoned teams, Repeat problems nobody confirmed, and Approve exact requests in advance, skipping prompts.',
       youNeed: 'OMC installed as a Claude Code plugin, and the system tool that prevents sleep: caffeinate on macOS, systemd-inhibit on Linux, PowerShell on Windows.',
     },
   },
@@ -47,6 +47,12 @@ export const guide: GuideFile = {
       when: 'Several Claude sessions or terminals run test suites or builds on the same computer at the same time, and the machine slows down or runs out of memory.',
       example: 'omc queue run -- npx vitest run waits for a slot, prints its place in line, then runs the tests. omc queue lists the slots in use and the commands that wait.',
       after: 'Unless OMC_CHECK_QUEUE=1, only omc queue run commands wait; at 1, Claude\'s heavy ones too, up to 9 minutes. A command waiting over 10 minutes starts without a slot. OMC_CHECK_QUEUE_SLOTS sets how many run at once; unset, one per 4 cores or 4 GiB, whichever is less. With 0, on Windows or with CI set, they start at once.',
+      with: [],
+    },
+    'abandoned-cleanup': {
+      does: 'When a session ends without closing its agent teams, the teams lose their leader and keep their workers open. OMC finds them, and the programs the session started and left running, and tells you at the next session start.',
+      when: 'A Claude session crashed or was closed during a team run, and the team\'s workers are still open on this computer.',
+      after: 'Off at first. report only lists them, in omc doctor processes; programs need OMC_PROCESS_REGISTRY=1. stop sleeps an idle team, keeping its reports, tasks and worktrees, and stops an orphaned program. Busy or unknown ones are never stopped. OMC_ABANDONED_GRACE_MINUTES: 5 to 1440 minutes, else 30. Windows: report only.',
       with: [],
     },
     'ultragoal-inspect': {
@@ -100,11 +106,17 @@ export const guide: GuideFile = {
       with: [],
     },
     'ralph-verify-reuse': {
-      does: 'Ralph spends less time on tests. If the commit and the files are the same as at the last run of a check command, omc ralph verify takes the saved result and does not start the command again. Ralph is the OMC mode that repeats work until it is verified.',
+      does: 'Ralph spends less time on tests. If the commit and files match the last run of a check command, omc ralph verify reuses the saved result. Shared omc check results count too; build and the final full run always run. Ralph is the OMC mode that repeats work until verified.',
       when: 'Your tests take ten minutes, and Ralph starts them again although no file has changed.',
       example: 'omc ralph verify says "reused the remembered result" and names the command. omc ralph verify --fresh runs everything anyway.',
       after: 'The saved result can be wrong if a test depends on something git does not track, such as an ignored file, a server or the date. A saved failure is reused too. Once all parts of the task are marked done, every check runs for real. It does not speed up omc ralph loop. Needs a project in git.',
       with: [],
+    },
+    'ralph-verify-related': {
+      does: 'While Ralph stories remain, omc ralph verify runs only the tests that relate to the change since the baseline. Once every story is complete, it runs each command in full, as before.',
+      when: 'A long Ralph task runs its whole test suite after each story, and most of those tests never touch the code you changed.',
+      after: 'A break in code that no related test covers shows up only at the end. A baseline that is missing, failing or no longer an ancestor of HEAD runs every command in full.',
+      with: [{ feature: 'ralph-verify-reuse', why: 'Needs it on: without it this switch does nothing.' }],
     },
     'check-reuse': {
       does: 'omc check runs the lint, type and test checks of your change. When a command passed on the same files within the last 24 hours, omc check reports it as reused and does not start it again. A failure is never stored.',

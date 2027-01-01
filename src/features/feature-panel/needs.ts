@@ -22,7 +22,8 @@ import { SECRETS_HELPER_SWITCH, SECRETS_OP_SWITCH } from '../../notifications/se
 import { readProjectConfigObject } from '../../../scripts/lib/finalize-config.mjs';
 import { profilesFilePath, readDocument } from '../../../scripts/provider/lib/profile.cjs';
 import type { ProfilesDocument } from '../../../scripts/provider/lib/profile.cjs';
-import type { ConfigJson, ConfigRead } from './config-store.js';
+import { readProjectConfigKey, type ConfigJson, type ConfigRead } from './config-store.js';
+import { TOOL_GROUP_VARIABLES } from '../whats-new/record.js';
 import type { CheckName, ConfigFile, Gap, Need, NeedWhen, OnOff, Registry, Switch, SwitchId } from './types.js';
 
 export interface NeedContext {
@@ -244,17 +245,20 @@ function checkSentences(name: CheckName, context: NeedContext): string[] {
   return [`Not checked by the panel: ${text}`];
 }
 
-/** True for a config value that holds nothing: false, null, an empty text, an empty list or an empty object. */
+/** True for a config value that holds nothing: false, 0, null, an empty text, an empty list or an empty object. */
 function holdsNothing(value: unknown): boolean {
-  if (value === false || value === null || value === '') return true;
+  if (value === false || value === 0 || value === null || value === '') return true;
   if (Array.isArray(value)) return value.length === 0;
   if (typeof value === 'object') return Object.keys(value as object).length === 0;
   return false;
 }
 
-function listed(text: string | undefined, item: string, unsetItems: readonly string[] | undefined): boolean {
+/** Whether a list variable names the item. A tool group is matched without case, as in panel.ts. */
+function listed(env: string, text: string | undefined, item: string, unsetItems: readonly string[] | undefined): boolean {
   if (text === undefined) return (unsetItems ?? []).includes(item);
-  return text.split(',').map((part) => part.trim()).includes(item);
+  const group = TOOL_GROUP_VARIABLES.includes(env);
+  const fold = (name: string): string => (group ? name.toLowerCase() : name);
+  return text.split(',').map((part) => fold(part.trim())).includes(fold(item));
 }
 
 /** The names of an env need, with the value each one requires when the registry names one. */
@@ -341,14 +345,17 @@ const PROJECT_AND_USER_PREFIXES = ['autopilot.', 'companyContext.'];
 
 /**
  * The read of a config need as omc reads it. An omc-jsonc key that omc reads from the project file is looked up there: `finalize.*` only
- * there (omc finalize ignores the user file), the others in the project file or else in the user file.
+ * there (omc finalize ignores the user file), in the git top-level file that finalize reads. The loader merges `.claude/omc.jsonc` of the
+ * command's own directory over the user file, and a project value that is set wins, even when it holds nothing.
  */
 function configReadOf(context: NeedContext, file: ConfigFile, path: string): ConfigRead {
   if (file !== 'omc-jsonc') return context.config(file, path);
   if (path.startsWith('finalize.')) return projectConfigRead(path, context.cwd ?? process.cwd());
   if (!PROJECT_AND_USER_PREFIXES.some((prefix) => path.startsWith(prefix))) return context.config(file, path);
-  const project = projectConfigRead(path, context.cwd ?? process.cwd());
-  return project.ok && project.present && !holdsNothing(project.value) ? project : context.config(file, path);
+  const project = readProjectConfigKey(context.cwd ?? process.cwd(), path);
+  // The loader merges objects, so an empty project object leaves the user's keys in place; any other project value replaces the user's.
+  const mergedOver = project.ok && project.present && isObjectValue(project.value) && holdsNothing(project.value);
+  return project.ok && project.present && !mergedOver ? project : context.config(file, path);
 }
 
 function missingOf(need: Need, context: NeedContext, registry: Registry): string[] {
@@ -381,7 +388,7 @@ function missingOf(need: Need, context: NeedContext, registry: Registry): string
         : [`Turn on ${names} first.`];
     }
     case 'listed':
-      return listed(context.envValue(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
+      return listed(need.env, context.envValue(need.env), need.item, need.unsetItems) ? [] : [`Add ${need.item} to ${need.env}.`];
     case 'config': {
       // The sender reads this file with JSON.parse and reads a file that fails it as if it had no sections, so the key values do not decide.
       if (need.file === 'omc-config' && need.path === 'notifications.enabled' && !notificationsFileIsJson()) {

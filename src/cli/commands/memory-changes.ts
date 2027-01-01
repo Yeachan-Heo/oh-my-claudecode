@@ -12,6 +12,7 @@ import { integerOption } from '../utils/integer-option.js';
 import { defaultMemoryDir, locateNativeMemory } from '../../../scripts/lib/native-memory-dir.mjs';
 import {
   historyDirOf,
+  MAX_FILE_BYTES,
   memoryHistoryOn,
   readChanges,
   recordMemoryChanges,
@@ -315,14 +316,22 @@ function undoCreate(
   return { ok: true, after: restoreLineEndings(unmaskModified(result.text, masked.line), current) };
 }
 
-function conflictMessage(id: string, name: string, reason: Reason): string {
+function tooLarge(text: string | null): boolean {
+  return text !== null && Buffer.byteLength(text) > MAX_FILE_BYTES;
+}
+
+function conflictMessage(id: string, name: string, reason: Reason, blocker?: string): string {
   const cause =
     reason === 'later'
       ? `later changes touch the same lines of ${terminalText(name)}`
       : `the saved history of ${terminalText(name)} does not match its text now`;
+  const first =
+    blocker === undefined
+      ? ''
+      : ` Undo ${terminalText(blocker)} first: omc memory changes --undo ${terminalText(blocker)}.`;
   return (
     `change ${terminalText(id)} cannot be undone: ${cause}. ` +
-    `Nothing was changed. To see the full text, run: omc memory changes --show ${terminalText(id)}`
+    `Nothing was changed.${first} To see the full text, run: omc memory changes --show ${terminalText(id)}`
   );
 }
 
@@ -331,8 +340,20 @@ function conflictMessage(id: string, name: string, reason: Reason): string {
 function stampModified(text: string, now: string): string {
   const masked = maskModified(text);
   if (masked.line === null || !/^\s*modified:\s*\*\r?$/.test(masked.line)) return text;
-  const line = masked.line.replace(/\*(\r?)$/, `${now}$1`);
-  return text.replace(masked.line, () => line);
+  return unmaskModified(text, masked.line.replace(/\*(\r?)$/, `${now}$1`));
+}
+
+// The rows of `later` that touch `name`, with each undo removed together with the row it takes back when the two are next
+// to each other among those rows, nested pairs included. Such a pair leaves the text of `name` as it was, so it blocks
+// nothing. An undo that does not take back the newest kept row stays in the list, with the row it names.
+function withoutCancelled(later: MemoryChangeRow[], name: string): MemoryChangeRow[] {
+  const kept: MemoryChangeRow[] = [];
+  for (const row of later) {
+    if (!row.files.some((change) => change.name === name)) continue;
+    if (row.undoes !== undefined && kept.at(-1)?.id === row.undoes) kept.pop();
+    else kept.push(row);
+  }
+  return kept;
 }
 
 // Computes the new text of every file of the change without writing anything. `later` holds the rows made after the
@@ -357,9 +378,25 @@ function planUndo(
         message: `change ${terminalText(row.id)} cannot be undone: ${terminalText(file.name)} is a link, not a plain file. Nothing was changed.`,
       };
     }
-    const laterFiles = later.flatMap((other) => other.files.filter((change) => change.name === file.name));
+    if (tooLarge(current)) {
+      return {
+        message: `change ${terminalText(row.id)} cannot be undone: ${terminalText(file.name)} is larger than 256 KiB, and no changes of a file that size are kept. Nothing was changed.`,
+      };
+    }
+    const remaining = withoutCancelled(later, file.name);
+    const laterFiles = remaining.flatMap((other) => other.files.filter((change) => change.name === file.name));
+    // A change that is already taken back no longer holds its lines, so the advice does not name it.
+    const blockers = remaining.filter((other) => other.undoes === undefined && !isUndone(later, other.id));
     const step = undoFile(file, current, laterFiles);
-    if (!step.ok) return { message: conflictMessage(row.id, file.name, step.reason) };
+    if (!step.ok) {
+      const blocker = step.reason === 'later' ? blockers[blockers.length - 1]?.id : undefined;
+      return { message: conflictMessage(row.id, file.name, step.reason, blocker) };
+    }
+    if (tooLarge(step.after)) {
+      return {
+        message: `change ${terminalText(row.id)} cannot be undone: the undone text of ${terminalText(file.name)} would be larger than 256 KiB. Nothing was changed.`,
+      };
+    }
     plans.push({
       name: file.name,
       path,

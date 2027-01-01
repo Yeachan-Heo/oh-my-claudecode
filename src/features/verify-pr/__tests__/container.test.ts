@@ -332,6 +332,41 @@ describe('verify-pr container', () => {
     stopRound(roundDir);
     expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
   });
+
+  it('removes the container when boundary.json is rewritten to waived while the gate exists', () => {
+    const gate = startContainer({ context: context(), runtime: 'docker', uid: 1000, gid: 1000 });
+    writeFileSync(join(roundDir, 'boundary.json'), JSON.stringify({ ...context().executionApproval, mode: 'waived' }));
+    stopRound(roundDir);
+    expect(readDockerCalls(binDir).at(-1)?.args).toEqual(['rm', '-f', gate.name]);
+  });
+
+  it('refuses to stop a container round that has no gate', () => {
+    expect(() => stopRound(roundDir)).toThrow(/run start first/);
+    expect(readDockerCalls(binDir)).toEqual([]);
+  });
+});
+
+describe('verify-pr waived rounds', () => {
+  it('stops a waived round without error and makes no docker call', () => {
+    setGhRules(binDir, [
+      { match: 'pr view', stdout: prViewJson(origin) },
+      { match: 'issues/7/comments', stdout: '11\n' },
+    ]);
+    const result = prepareRound({
+      pr: 7,
+      repo: 'octo/repo',
+      execution: 'waived',
+      reason: 'the PR code runs on a separate machine',
+      contextOut: join(root, 'context-waived.json'),
+      cloneUrl: origin.url,
+      omcRoot,
+      cacheRoot: join(root, 'cache'),
+    });
+    expect(JSON.parse(readFileSync(join(result.roundDir, 'boundary.json'), 'utf8')).mode).toBe('waived');
+    expect(existsSync(join(result.roundDir, 'boundary-gate.json'))).toBe(false);
+    expect(() => stopRound(result.roundDir)).not.toThrow();
+    expect(readDockerCalls(binDir)).toEqual([]);
+  });
 });
 
 describe('verify-pr host and vm rounds', () => {

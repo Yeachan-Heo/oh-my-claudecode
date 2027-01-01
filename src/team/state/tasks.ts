@@ -962,3 +962,53 @@ export async function adoptRecoveryReservations(taskIds: string[], workerName: s
   }
   return results;
 }
+
+export interface ReturnTasksOfReleasedWorkerDeps extends ClaimTaskDeps {
+  listTasks: (teamName: string, cwd: string) => Promise<TeamTask[]>;
+}
+
+const RELEASED_WORKER_TASK_STATUSES: ReadonlySet<TeamTaskStatus> = new Set<TeamTaskStatus>(['in_progress', 'pending', 'blocked']);
+
+/**
+ * Hands the tasks of a released worker back to the queue. Each owned task that is
+ * in_progress, pending or blocked is re-read under its claim lock before it changes:
+ * owner, claim and recovery fields are cleared and the version is bumped. in_progress and
+ * pending become pending; blocked stays blocked. Failed, completed and other workers' tasks
+ * are not touched, and no failure is recorded. Returns the changed task ids in ascending order.
+ * A task whose lock cannot be taken throws an error with `taskId` and the ids already returned.
+ */
+export async function returnTasksOfReleasedWorker(workerName: string, deps: ReturnTasksOfReleasedWorkerDeps): Promise<string[]> {
+  const candidates = (await deps.listTasks(deps.teamName, deps.cwd))
+    .map((task) => deps.normalizeTask(task))
+    .filter((task) => task.owner === workerName && RELEASED_WORKER_TASK_STATUSES.has(task.status))
+    .map((task) => task.id)
+    .sort((a, b) => Number(a) - Number(b));
+
+  const returned: string[] = [];
+  for (const taskId of candidates) {
+    const lock = await deps.withTaskClaimLock(deps.teamName, taskId, deps.cwd, async () => {
+      const current = await deps.readTask(deps.teamName, taskId, deps.cwd);
+      if (!current) return false;
+
+      const task = deps.normalizeTask(current);
+      if (task.owner !== workerName || !RELEASED_WORKER_TASK_STATUSES.has(task.status)) return false;
+
+      const updated: TeamTaskV2 = {
+        ...task,
+        status: task.status === 'blocked' ? 'blocked' : 'pending',
+        owner: undefined,
+        claim: undefined,
+        recovery_reservation: undefined,
+        recovery_adoption: undefined,
+        version: task.version + 1,
+      };
+      await deps.writeAtomic(deps.taskFilePath(deps.teamName, taskId, deps.cwd), JSON.stringify(updated, null, 2));
+      return true;
+    });
+    if (!lock.ok) {
+      throw Object.assign(new Error(`task_release_lock_failed:${taskId}`), { taskId, returnedTaskIds: [...returned] });
+    }
+    if (lock.value) returned.push(taskId);
+  }
+  return returned;
+}

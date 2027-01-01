@@ -9,8 +9,7 @@ import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLockSync } from '../../lib/file-lock.js';
-import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
-import { isSafeSessionId, type RecoverRecord } from '../../../scripts/lib/session-recover.mjs';
+import { isSafeSessionId, type RecoverRecord, recoverRecordPath } from '../../../scripts/lib/session-recover.mjs';
 import { interruptionOfRecord } from './interruption.js';
 import { recordProblem } from './record-check.js';
 import type { ProcessLookup } from './scan.js';
@@ -49,20 +48,13 @@ export function offersUnreadableMessage(globalRoot: string): string {
 }
 
 /**
- * The recover record of a session, read from the path `resolveSessionStatePaths` gives; the hook writes the same file. Null when the
- * file is missing or unreadable, when it is not a JSON object, or when the session id is rejected (by isSafeSessionId, the hook's rule,
- * or by the state path).
+ * The recover record of a session, read from the path the hook writes it to. Null when the file is missing or unreadable, when it is not
+ * a JSON object, or when the session id is rejected by isSafeSessionId (the hook's own rule).
  */
 export function readSessionRecoverRecord(omcRoot: string, sessionId: string): RecoverRecord | null {
   if (!isSafeSessionId(sessionId)) return null;
-  let path: string;
   try {
-    path = resolveSessionStatePaths('recover', sessionId, undefined, { omcRoot, fileName: 'recover.json' }).sessionScoped;
-  } catch {
-    return null;
-  }
-  try {
-    return parseRecoverRecord(readFileSync(path, 'utf8'));
+    return parseRecoverRecord(readFileSync(recoverRecordPath(omcRoot, sessionId), 'utf8'));
   } catch {
     return null;
   }
@@ -78,7 +70,8 @@ function parseRecoverRecord(text: string): RecoverRecord | null {
  * Any other failure to read or parse it throws, and so does a field that the scan would refuse.
  */
 export function readSessionRecoverRecordStrict(omcRoot: string, sessionId: string): RecoverRecord | null {
-  const path = resolveSessionStatePaths('recover', sessionId, undefined, { omcRoot, fileName: 'recover.json' }).sessionScoped;
+  if (!isSafeSessionId(sessionId)) throw new Error(`${sessionId} is not a valid session id`);
+  const path = recoverRecordPath(omcRoot, sessionId);
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
@@ -235,12 +228,13 @@ export interface ReservationOwner {
 
 export type ReserveResult =
   | { outcome: 'reserved'; owner: ReservationOwner }
-  | { outcome: 'held' | 'settled' | 'changed' };
+  | { outcome: 'held' | 'started' | 'settled' | 'changed' };
 
 /**
  * Reserves the resume of one interruption for this process and returns the owner it wrote, which `settleOffer` needs to end the
  * reservation. `changed` when the session record in `omcRoot` no longer names the interruption of `target` (it changed after the
- * scan): nothing is written. `held` when a live reservation of it is held by another process. With `auto`, an interruption already
+ * scan): nothing is written. `held` when a live reservation of it is held by another process; `started` when a resume of it has
+ * already started (its owner ended it, and the record has not changed yet). With `auto`, an interruption already
  * dismissed or failed is not offered again: `settled`, and the existing entry is left as it is.
  */
 export function reserveOffer(
@@ -257,7 +251,7 @@ export function reserveOffer(
     const existing = file.offers.find((offer) => offer.session_id === target.sessionId);
     if (existing?.interruption === target.interruption) {
       if (options.auto && (existing.state === 'dismissed' || existing.state === 'failed')) return { outcome: 'settled' };
-      if (isHeld(existing, nowMs, lookup)) return { outcome: 'held' };
+      if (isHeld(existing, nowMs, lookup)) return { outcome: existing.owner_pid === null ? 'started' : 'held' };
     }
     const owner: ReservationOwner = { pid: process.pid, start: ownStart(lookup) };
     const reserved = offerOf(target, 'reserved', nowMs, { owner_pid: owner.pid, owner_start: owner.start, reason: null });
@@ -329,20 +323,23 @@ export interface DismissTarget extends OfferTarget {
 export interface DismissResult {
   /** Interruptions a live reservation holds; left as they are. */
   held: string[];
+  /** Interruptions whose resume already started (ended by its owner, the record not yet changed); left as they are. */
+  started: string[];
   /** Sessions whose record no longer names the interruption of the scan; left untouched. */
   changed: string[];
 }
 
 /**
  * Dismisses interrupted sessions: they leave `list` and `auto` until their record changes. An interruption a live reservation holds is
- * left as it is, since another process is resuming it. A target whose session record no longer names the interruption of the scan is
- * left untouched, so a newer offer is neither replaced nor dropped.
+ * left as it is, since another process is resuming it; one whose resume already started is left as it is too (`started`). A target
+ * whose session record no longer names the interruption of the scan is left untouched, so a newer offer is neither replaced nor dropped.
  */
 export function dismissOffers(globalRoot: string, targets: DismissTarget[], lookup: ProcessLookup, nowMs: number): DismissResult {
   return locked(globalRoot, () => {
     const owner = { owner_pid: null, owner_start: null, reason: null };
     let file: OffersFile | null = null;
     const held: string[] = [];
+    const started: string[] = [];
     const changed: string[] = [];
     for (const target of targets) {
       if (interruptionOf(target.omcRoot, target.sessionId) !== target.interruption) {
@@ -352,12 +349,13 @@ export function dismissOffers(globalRoot: string, targets: DismissTarget[], look
       file ??= current(globalRoot);
       const existing = file.offers.find((offer) => offer.session_id === target.sessionId);
       if (existing?.interruption === target.interruption && isHeld(existing, nowMs, lookup)) {
-        held.push(target.sessionId);
+        if (existing.owner_pid === null) started.push(target.sessionId);
+        else held.push(target.sessionId);
         continue;
       }
       file = withOffer(file, offerOf(target, 'dismissed', nowMs, owner));
     }
     if (file !== null) save(globalRoot, file, nowMs);
-    return { held, changed };
+    return { held, started, changed };
   });
 }

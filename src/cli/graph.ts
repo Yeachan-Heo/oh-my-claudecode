@@ -548,33 +548,36 @@ function graphRunSpentBefore(stateRoot: string, runId: string): number {
   }
 }
 
-/** The USD limit of this run and whether it is enforced: OMC_RUN_BUDGET_USD and a run limit file for mode graph, the lower one. */
-function graphRunLimit(stateRoot: string, startedAt: string): { usd: number | null; enforce: string } {
-  const amounts: number[] = [];
-  const envUsd = Number(process.env.OMC_RUN_BUDGET_USD);
-  if (Number.isFinite(envUsd) && envUsd > 0) amounts.push(envUsd);
-  let fileApplies = false;
+/**
+ * The run limit file as a graph run sees it: missing (removed by `omc budget usd 0`, or never set), set for this graph run, or
+ * set for another run, which says nothing about this one.
+ */
+type RunLimitFile = { kind: 'missing' } | { kind: 'other' } | { kind: 'this'; usd: number | null };
+
+function readRunLimitFile(stateRoot: string, startedAt: string): RunLimitFile {
+  const path = join(stateRoot, 'state', 'run-limit.json');
+  if (!existsSync(path)) return { kind: 'missing' };
   try {
-    const file = JSON.parse(readFileSync(join(stateRoot, 'state', 'run-limit.json'), 'utf8').replace(/^\uFEFF/, ''));
+    const file = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, ''));
     const setAt = Date.parse(file?.started_at);
-    fileApplies = file?.mode === 'graph' && Number.isFinite(setAt) && setAt >= Date.parse(startedAt) - RUN_LIMIT_SLACK_MS;
-    if (fileApplies && typeof file.usd === 'number' && file.usd > 0) amounts.push(file.usd);
+    if (file?.mode !== 'graph' || !Number.isFinite(setAt) || setAt < Date.parse(startedAt) - RUN_LIMIT_SLACK_MS) return { kind: 'other' };
+    return { kind: 'this', usd: typeof file.usd === 'number' && file.usd > 0 ? file.usd : null };
   } catch {
-    // no run limit file
+    return { kind: 'other' };
   }
-  return {
-    usd: amounts.length > 0 ? Math.min(...amounts) : null,
-    enforce: process.env.OMC_BUDGET_ENFORCE || (fileApplies ? 'hard' : 'shadow'),
-  };
 }
 
 /**
  * Spend of one graph run. Agent nodes stop starting once it reaches the limit; a null limit is not enforced.
- * The limit is read on every check, so a limit set by `omc budget usd` in another terminal applies to the next node.
+ * The limit is bound at the start of the run. A run limit file set for this run, such as `omc budget usd` in another terminal, changes
+ * it for the next node; a removed file clears the file part; a file set for another run leaves it as it was.
  */
 export class GraphRunSpend implements AgentSpend {
   private spentUsd: number;
   private refused = false;
+  private refusedLimitUsd: number | null = null;
+  private fileUsd: number | null = null;
+  private fileApplies = false;
 
   constructor(
     private readonly stateRoot: string,
@@ -583,12 +586,35 @@ export class GraphRunSpend implements AgentSpend {
     private readonly persist: (spentUsd: number) => void,
   ) {
     this.spentUsd = spentUsd;
+    this.readRunLimit();
+  }
+
+  private readRunLimit(): void {
+    const file = readRunLimitFile(this.stateRoot, this.startedAt);
+    if (file.kind === 'missing') {
+      this.fileUsd = null;
+      this.fileApplies = false;
+    } else if (file.kind === 'this') {
+      this.fileUsd = file.usd;
+      this.fileApplies = true;
+    }
   }
 
   /** The limit now, or null when it is not enforced. */
   get limitUsd(): number | null {
-    const limit = graphRunLimit(this.stateRoot, this.startedAt);
-    return limit.enforce === 'hard' ? limit.usd : null;
+    this.readRunLimit();
+    const amounts: number[] = [];
+    const envUsd = Number(process.env.OMC_RUN_BUDGET_USD);
+    if (Number.isFinite(envUsd) && envUsd > 0) amounts.push(envUsd);
+    if (this.fileUsd !== null) amounts.push(this.fileUsd);
+    const enforce = process.env.OMC_BUDGET_ENFORCE || (this.fileApplies ? 'hard' : 'shadow');
+    if (enforce !== 'hard') return null;
+    return amounts.length > 0 ? Math.min(...amounts) : null;
+  }
+
+  /** The limit in force at the last refusal; the report states this one. */
+  get refusalLimitUsd(): number | null {
+    return this.refusedLimitUsd;
   }
 
   get spent(): number {
@@ -604,6 +630,7 @@ export class GraphRunSpend implements AgentSpend {
     const limitUsd = this.limitUsd;
     if (limitUsd === null || this.spentUsd < limitUsd) return false;
     this.refused = true;
+    this.refusedLimitUsd = limitUsd;
     return true;
   }
 
@@ -618,7 +645,7 @@ export function writeGraphBudgetReport(stateRoot: string, runId: string, spend: 
   const lines = [
     `# Budget report: graph run ${runId}`,
     '',
-    `Spent ~${spend.spent.toFixed(4)} USD of ${spend.limitUsd} USD. Agent nodes that had not started failed without a model call; command nodes ran as usual.`,
+    `Spent ~${spend.spent.toFixed(4)} USD of ${spend.refusalLimitUsd ?? spend.limitUsd} USD. Agent nodes that had not started failed without a model call; command nodes ran as usual.`,
     '',
     'To continue: set OMC_RUN_BUDGET_USD to a higher amount, change run_id in the descriptor to a new one, and run `omc graph run` again. A new run_id starts the graph from the beginning, so command nodes run again.',
     '',

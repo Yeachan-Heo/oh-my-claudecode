@@ -27,6 +27,21 @@ export class A2aRefusal extends Error {
   }
 }
 
+/**
+ * The agent refused a request, and the credential for its retry could not be built: the login must be renewed. The renewed
+ * credential was never sent, so the refused request is the last one the agent answered.
+ */
+export class A2aLoginError extends Error {
+  readonly code = 'login_error' as const;
+
+  constructor(agentName: string, cause: unknown) {
+    super(
+      `remote agent "${agentName}" refused the request and its credential could not be renewed: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+    this.name = 'A2aLoginError';
+  }
+}
+
 /** HTTPS, or plain HTTP only on the loopback interface. */
 export function isAllowedEndpoint(url: URL): boolean {
   return url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname));
@@ -54,16 +69,16 @@ export async function fetchWithAuthRetry(
   prebuiltAuth?: Record<string, string>,
 ): Promise<Response> {
   const retries = hasAuth(agent) ? MAX_AUTH_RETRIES : 0;
-  const send = async (forceRefresh: boolean, prebuilt?: Record<string, string>): Promise<Response> =>
+  const send = async (prebuilt?: Record<string, string>): Promise<Response> =>
     followRedirects
-      ? sendFollowingRedirects(agent, url, init, env, forceRefresh, prebuilt)
-      : (await sendOnce(agent, url, init, env, forceRefresh, prebuilt)).response;
-  let response = await send(false, prebuiltAuth);
+      ? sendFollowingRedirects(agent, url, init, env, prebuilt)
+      : (await sendOnce(agent, url, init, env, prebuilt)).response;
+  let response = await send(prebuiltAuth);
   for (let attempt = 0; attempt < retries && AUTH_STATUSES.has(response.status); attempt++) {
     // A 401 refuses the token itself, so an OAuth token is refreshed before the retry; a 403 is retried as it is.
     const refreshToken = response.status === 401;
     await response.body?.cancel();
-    response = await send(refreshToken);
+    response = await send(await retryCredential(agent, url, env, refreshToken));
   }
   if (AUTH_STATUSES.has(response.status)) {
     throw new Error(`remote agent "${agent.name}" refused the request with HTTP ${response.status}`);
@@ -81,21 +96,13 @@ async function sendFollowingRedirects(
   url: string,
   init: RequestInit,
   env: NodeJS.ProcessEnv,
-  forceRefresh: boolean,
   prebuiltAuth?: Record<string, string>,
 ): Promise<Response> {
   let target = url;
   let request = init;
   for (let hop = 0; ; hop++) {
-    // A forced token refresh applies to the first hop only; the next hops send the token it stored.
-    const { response, credentialed } = await sendOnce(
-      agent,
-      target,
-      request,
-      env,
-      forceRefresh && hop === 0,
-      hop === 0 ? prebuiltAuth : undefined,
-    );
+    // The prebuilt credential applies to the first hop only; the next hops build their own.
+    const { response, credentialed } = await sendOnce(agent, target, request, env, hop === 0 ? prebuiltAuth : undefined);
     if (!REDIRECT_STATUSES.has(response.status)) return response;
     const location = response.headers.get('location');
     if (location === null) return response;
@@ -139,11 +146,10 @@ async function sendOnce(
   url: string,
   init: RequestInit,
   env: NodeJS.ProcessEnv,
-  forceRefresh: boolean,
   prebuiltAuth?: Record<string, string>,
 ): Promise<{ response: Response; credentialed: boolean }> {
   const headers = new Headers(init.headers);
-  const auth = prebuiltAuth ?? (await buildAuthHeaders(agent, url, env, { forceRefresh }));
+  const auth = prebuiltAuth ?? (await buildAuthHeaders(agent, url, env));
   for (const [key, value] of Object.entries(auth)) {
     headers.set(key, value);
   }
@@ -154,6 +160,23 @@ async function sendOnce(
     signal: AbortSignal.timeout(agent.timeoutSeconds * 1000),
   });
   return { response, credentialed: Object.keys(auth).length > 0 };
+}
+
+/**
+ * The credential of a retry, built again; a 401 refreshes an OAuth token first. A build that fails here is a login error, not a
+ * transport error: the agent has just refused the request, and nothing was sent with the new credential.
+ */
+async function retryCredential(
+  agent: A2aAgentEntry,
+  url: string,
+  env: NodeJS.ProcessEnv,
+  refreshToken: boolean,
+): Promise<Record<string, string>> {
+  try {
+    return await buildAuthHeaders(agent, url, env, { forceRefresh: refreshToken });
+  } catch (error) {
+    throw new A2aLoginError(agent.name, error);
+  }
 }
 
 /**

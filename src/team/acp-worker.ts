@@ -515,7 +515,12 @@ export async function runAcpWorker(options: AcpWorkerOptions): Promise<number> {
   for (const signal of STOP_SIGNALS) process.on(signal, onSignal);
 
   const failStart = (error: unknown): void => {
-    endWorker(1, 'failed', 'acp_start_failed', `The agent did not start: ${singleLine(messageOf(error))}`);
+    endWorker(
+      1,
+      'failed',
+      'acp_start_failed',
+      `The agent did not start: ${singleLine(messageOf(error))}\nSet OMC_TEAM_ACP=0 to run this worker in its own screen.`,
+    );
   };
 
   const runPrompt = async (connection: AcpConnection, session: string, text: string): Promise<void> => {

@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { IntakeExecResult, IntakeRunner } from '../intake.js';
@@ -23,6 +23,17 @@ const dispatchNotifications = vi.fn(async (_config: unknown, event: string) => (
 vi.mock('../../../notifications/dispatcher.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../notifications/dispatcher.js')>()),
   dispatchNotifications: (...args: unknown[]) => (dispatchNotifications as (...a: unknown[]) => unknown)(...args),
+}));
+
+// `cron add` reaches the host through defaultIntakeRunner; the tests that run it through the parser point this at the fake host.
+const hostRunner = vi.hoisted(() => ({ runner: undefined as IntakeRunner | undefined }));
+
+vi.mock('../intake.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../intake.js')>()),
+  defaultIntakeRunner: (...args: Parameters<IntakeRunner>) => {
+    if (!hostRunner.runner) throw new Error('no fake host set for the default runner');
+    return hostRunner.runner(...args);
+  },
 }));
 
 type CronModule = typeof import('../cron.js');
@@ -555,6 +566,14 @@ describe('omc cron run', () => {
     expect(longest).toBeGreaterThan(3000);
   });
 
+  it('a wakeAgent false line past the 3500-byte cut still silences the output', async () => {
+    registerJob('long-quiet', "head -c 4000 /dev/zero | tr '\\0' a; printf '\\n{\"wakeAgent\": false}\\n'\n", { platforms: ['telegram'] });
+
+    expect(await runCli(['run', 'long-quiet', '--cwd', cwd])).toBe(0);
+
+    expect(dispatchNotifications).not.toHaveBeenCalled();
+  });
+
   it('delivers the tail of a script that prints more than 1 MiB, instead of a buffer error', async () => {
     registerJob('chatty', "head -c 2097152 /dev/zero | tr '\\0' a\n", { platforms: ['telegram'] });
 
@@ -675,5 +694,175 @@ describe('cron command surface', () => {
     expect(cron.addCronJob({ cwd, name: 'Bad_Name', cron: '0 * * * *', script: '.omc/cron-scripts/x.sh' }, env).exitCode).toBe(1);
     expect(cron.addCronJob({ cwd, name: 'x', cron: '0 * * * *', script: '.omc/cron-scripts/x.sh', timeoutSec: Number.NaN }, env).exitCode).toBe(1);
     expect(host.calls).toEqual([]);
+  });
+
+  it('lists a job whose run history cannot be read, with the reason, and the other jobs', async () => {
+    writeScript('.omc/cron-scripts/disk.sh', 'true\n');
+    const env = { runner: fakeHost('').runner, platform: 'linux' as const, execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' };
+    expect(cron.addCronJob({ cwd, name: 'disk', cron: '0 * * * *', script: '.omc/cron-scripts/disk.sh', platforms: ['slack'] }, env).exitCode).toBe(0);
+    // A history path that is a directory cannot be read as a file.
+    mkdirSync(join(cwd, '.omc', 'cron', 'disk.history.jsonl'), { recursive: true });
+    const writes: string[] = [];
+    const spy = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      writes.push(args.map(String).join(' '));
+    });
+
+    const code = await runCli(['list', '--cwd', cwd]);
+    spy.mockRestore();
+
+    expect(code).toBe(0);
+    expect(writes.join('\n')).toContain('disk');
+    expect(writes.join('\n')).toContain('run history cannot be read');
+  });
+
+  it('the --allow-silence help warns that the script output can make the model stay silent', () => {
+    const add = cron.cronCommand().commands.find((command) => command.name() === 'add');
+    const option = add?.options.find((entry) => entry.long === '--allow-silence');
+
+    expect(option?.description).toContain('untrusted');
+  });
+});
+
+describe('cron wake flags on the command line', () => {
+  let fakeDir: string;
+
+  /** A fake `claude`: it stores its stdin, counts its calls and prints reply.json with the exit status in status. */
+  function makeFakeClaude(): string {
+    const dir = mkdtempSync(join(sandbox, 'fake-claude-'));
+    writeFileSync(join(dir, 'reply.json'), JSON.stringify({ is_error: false, result: 'hello', total_cost_usd: 0.1 }));
+    writeFileSync(join(dir, 'status'), '0');
+    const bin = join(dir, 'claude');
+    writeFileSync(bin, [
+      '#!/bin/bash',
+      `dir='${dir}'`,
+      'cat > "$dir/stdin.txt"',
+      'echo call >> "$dir/calls.txt"',
+      'cat "$dir/reply.json"',
+      'exit "$(cat "$dir/status")"',
+      '',
+    ].join('\n'));
+    chmodSync(bin, 0o755);
+    return dir;
+  }
+
+  function setReply(reply: Record<string, unknown>, status = 0): void {
+    writeFileSync(join(fakeDir, 'reply.json'), JSON.stringify(reply));
+    writeFileSync(join(fakeDir, 'status'), String(status));
+  }
+
+  const modelCalls = () => (existsSync(join(fakeDir, 'calls.txt')) ? readFileSync(join(fakeDir, 'calls.txt'), 'utf8').split('\n').filter(Boolean).length : 0);
+  const lastStdin = () => readFileSync(join(fakeDir, 'stdin.txt'), 'utf8');
+  const sentMessages = () => dispatchNotifications.mock.calls.map((call) => (call as unknown as [unknown, string, { message: string }])[2].message);
+  const finishedStatuses = (name: string) => readFileSync(join(cwd, '.omc', 'cron', `${name}.history.jsonl`), 'utf8')
+    .split('\n').filter(Boolean).map((line) => JSON.parse(line) as { event: string; status?: string })
+    .filter((row) => row.event === 'finished').map((row) => row.status);
+
+  /** A wake job with --allow-silence: its script prints `body`, its prompt is a .md file next to it. */
+  function registerWakeJob(name: string, body: string, maxTotalUsd = 1): void {
+    writeScript(`.omc/cron-scripts/${name}.sh`, body);
+    writeScript(`.omc/cron-scripts/${name}.md`, 'Summarise the output for the owner.\n');
+    const env = { runner: fakeHost('').runner, platform: 'linux' as const, execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' };
+    const result = cron.addCronJob({
+      cwd,
+      name,
+      cron: '*/5 * * * *',
+      script: `.omc/cron-scripts/${name}.sh`,
+      platforms: ['telegram'],
+      promptFile: `.omc/cron-scripts/${name}.md`,
+      until: '2099-01-01T00:00:00Z',
+      maxUsd: 0.6,
+      maxTotalUsd,
+      allowSilence: true,
+    }, env);
+    expect(result.exitCode).toBe(0);
+  }
+
+  beforeEach(() => {
+    fakeDir = makeFakeClaude();
+    process.env.OMC_PROVIDER_CLAUDE_BIN = join(fakeDir, 'claude');
+  });
+
+  afterEach(() => {
+    delete process.env.OMC_PROVIDER_CLAUDE_BIN;
+    hostRunner.runner = undefined;
+  });
+
+  it('add with --model and --allow-silence records both in the registry', async () => {
+    hostRunner.runner = fakeHost('').runner;
+    writeScript('.omc/cron-scripts/digest.sh', "printf 'disk\\n'\n");
+    writeScript('.omc/cron-scripts/digest.md', 'Summarise the output for the owner.\n');
+
+    const code = await runCli([
+      'add', '--name', 'digest', '--cron', '*/5 * * * *', '--script', '.omc/cron-scripts/digest.sh', '--platform', 'telegram',
+      '--prompt-file', '.omc/cron-scripts/digest.md', '--until', '2099-01-01T00:00:00Z', '--max-usd', '0.5', '--max-total-usd', '1',
+      '--model', 'haiku', '--allow-silence', '--cwd', cwd,
+    ]);
+
+    expect(code).toBe(0);
+    expect(cron.listCronJobs(cwd)[0].wake).toEqual(expect.objectContaining({ model: 'haiku', quiet: true, maxUsd: 0.5, maxTotalUsd: 1 }));
+  });
+
+  it('a truncated script output is sent to the model without the quiet instruction, and a quiet answer is still sent', async () => {
+    registerWakeJob('cut', "head -c 4000 /dev/zero | tr '\\0' a\n");
+    setReply({ is_error: false, result: 'NOTHING_TO_REPORT', total_cost_usd: 0.1 });
+
+    expect(await runCli(['run', 'cut', '--cwd', cwd])).toBe(0);
+
+    expect(modelCalls()).toBe(1);
+    expect(lastStdin()).not.toContain('No message is sent then');
+    expect(sentMessages()).toHaveLength(1);
+    expect(sentMessages()[0]).toContain('NOTHING_TO_REPORT');
+  });
+
+  it('a complete script output with the same quiet answer is sent to nobody', async () => {
+    registerWakeJob('short', "printf 'disk\\n'\n");
+    setReply({ is_error: false, result: 'NOTHING_TO_REPORT', total_cost_usd: 0.1 });
+
+    expect(await runCli(['run', 'short', '--cwd', cwd])).toBe(0);
+
+    expect(modelCalls()).toBe(1);
+    expect(lastStdin()).toContain('No message is sent then');
+    expect(sentMessages()).toHaveLength(0);
+  });
+
+  it('a failed model call is sent as an alert even with --allow-silence', async () => {
+    registerWakeJob('erring', "printf 'disk full\\n'\n");
+    setReply({ is_error: true, result: 'boom', total_cost_usd: 0.2 });
+
+    await runCli(['run', 'erring', '--cwd', cwd]);
+
+    expect(sentMessages()).toHaveLength(1);
+    expect(sentMessages()[0]).toContain('reported an error');
+    expect(finishedStatuses('erring')).toEqual(['failed']);
+  });
+
+  it('the budget notice is sent even with --allow-silence, and the run makes no model call', async () => {
+    registerWakeJob('spent', "printf 'disk\\n'\n", 1);
+    setReply({ is_error: false, result: 'NOTHING_TO_REPORT', total_cost_usd: 0.5 });
+
+    await runCli(['run', 'spent', '--cwd', cwd]);
+    expect(sentMessages()).toHaveLength(0);
+
+    // 0.5 spent: 0.5 + 0.6 is over the total of 1, so this run sends one notice and calls no model.
+    await runCli(['run', 'spent', '--cwd', cwd]);
+
+    expect(modelCalls()).toBe(1);
+    expect(sentMessages()).toHaveLength(1);
+    expect(sentMessages()[0]).toContain('budget of $1 would be exceeded');
+    expect(finishedStatuses('spent')).toEqual(['quiet', 'budget']);
+  });
+
+  it('a cost ledger that cannot be read stops the run before the model, with --allow-silence', async () => {
+    registerWakeJob('ledger', "printf 'disk\\n'\n");
+    mkdirSync(join(cwd, '.omc', 'cron', 'ledger.runs.jsonl'), { recursive: true });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const code = await runCli(['run', 'ledger', '--cwd', cwd]);
+    errors.mockRestore();
+
+    expect(code).toBe(1);
+    expect(modelCalls()).toBe(0);
+    expect(sentMessages()).toHaveLength(0);
+    expect(finishedStatuses('ledger')).toEqual(['failed']);
   });
 });

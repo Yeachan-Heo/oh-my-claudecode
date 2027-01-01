@@ -8,9 +8,10 @@ import type { Writable } from 'node:stream';
 
 import { captureOwnedProcessGroup, getProcessStartIdentitySync, isProcessAlive, isProcessIdentityLive, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import type { CliAgentType } from './model-contract.js';
+import { paneTreeCaptureRequired } from './pane-tree-switch.js';
 import { isProviderName } from './providers.js';
 import { isValidTeamInstanceId, type TeamInstanceId } from './types.js';
-import { readBootId } from './host-boot.js';
+import { isBootId, readBootId } from './host-boot.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { atomicWriteJson } from '../lib/atomic-write.js';
 import { lockPathFor, withFileLock } from '../lib/file-lock.js';
@@ -18,12 +19,16 @@ import { parseWorkerLaunchBinaryAttestationFailure } from './runtime-record-sche
 import { isHerdrPaneId } from './pane-id.js';
 import { assertWorkerBinaryAttested, isWorkerBinaryAttestation, isWorkerBinaryAttestEnabled, type WorkerBinaryAttestation } from './binary-attestation.js';
 import { gzipSync } from 'node:zlib';
+import { accountSpawnEnv } from '../../scripts/lib/github-account.mjs';
+import { containerRuntimeOfBinary, resolveExecutionBackend } from './container-launch.js';
 
 const WORKER_LAUNCH_SCHEMA_VERSION = 1 as const;
 
 const DEFAULT_ACK_TIMEOUT_MS = 8_000;
 const DEFAULT_POLL_INTERVAL_MS = 25;
 const DEFAULT_DECISION_TIMEOUT_MS = 15_000;
+/** Bounds the GitHub account token call of a worker launch, well inside the start window of DEFAULT_ACK_TIMEOUT_MS. */
+const GITHUB_ACCOUNT_TOKEN_TIMEOUT_MS = 3_000;
 
 const WORKER_LAUNCH_TRANSPORT_OWNER_KIND = 'worker_launch_transport_owner' as const;
 const WORKER_LAUNCH_TRANSPORT_CLEANUP_KIND = 'worker_launch_transport_cleanup_complete' as const;
@@ -852,39 +857,68 @@ export function isValidCurrentWorkerLaunchRecord(
     && (record.context === undefined || isValidLaunchContext(record.context));
 }
 
-export async function loadCurrentWorkerLaunchAttempt(input: {
+interface CurrentWorkerLaunchInput {
   cwd: string;
   teamName: string;
   workerName: string;
   instanceId: string;
   provider: CliAgentType;
-}): Promise<WorkerLaunchAttempt | null> {
+}
+
+/** Reads the attempt the shared pointer names, under the pointer lock, without requiring an acceptance or a provider record. */
+async function readPendingWorkerLaunchAttemptUnlocked(
+  input: CurrentWorkerLaunchInput,
+  currentPath: string,
+): Promise<WorkerLaunchAttempt | 'absent' | 'invalid'> {
+  const current = await readJson(currentPath);
+  if (current.kind === 'absent') return 'absent';
+  if (current.kind !== 'value' || !isValidCurrentWorkerLaunchRecord(current.value)) return 'invalid';
+  const record = current.value;
+  if (record.team_name !== input.teamName || record.instance_id !== input.instanceId || record.worker_name !== input.workerName
+    || record.provider !== input.provider) return 'invalid';
+  const attempt = await loadWorkerLaunchAttempt({
+    cwd: input.cwd,
+    teamName: input.teamName,
+    workerName: input.workerName,
+    instanceId: input.instanceId,
+    paneId: record.pane_id,
+    provider: input.provider,
+    attemptId: record.attempt_id,
+    runtimeCliPath: record.runtime_cli_path,
+  });
+  if (!attempt || !await isCurrentLaunchIdentity(currentPath, attempt)) return 'invalid';
+  return {
+    ...attempt,
+    ...(record.context ? { context: record.context } : {}),
+  };
+}
+
+/**
+ * The pending attempt of a worker's shared pointer: any start the pointer names, accepted or not, with or without a provider record.
+ * 'absent' when there is no pointer; 'invalid' for a malformed, foreign, or unreadable pointer. Use it to end an earlier start.
+ */
+export async function loadPendingWorkerLaunchAttempt(
+  input: CurrentWorkerLaunchInput,
+): Promise<WorkerLaunchAttempt | 'absent' | 'invalid'> {
+  if (!isValidTeamInstanceId(input.instanceId)) return 'invalid';
+  const currentPath = absPath(input.cwd, TeamPaths.workerLaunchCurrent(input.teamName, input.workerName));
+  try {
+    return await withFileLock(lockPathFor(currentPath), () => readPendingWorkerLaunchAttemptUnlocked(input, currentPath));
+  } catch {
+    return 'invalid';
+  }
+}
+
+export async function loadCurrentWorkerLaunchAttempt(input: CurrentWorkerLaunchInput): Promise<WorkerLaunchAttempt | null> {
   if (!isValidTeamInstanceId(input.instanceId)) return null;
   const currentPath = absPath(input.cwd, TeamPaths.workerLaunchCurrent(input.teamName, input.workerName));
   try {
     return await withFileLock(lockPathFor(currentPath), async () => {
-      const current = await readJson(currentPath);
-      if (current.kind !== 'value' || !isValidCurrentWorkerLaunchRecord(current.value)) return null;
-      const record = current.value;
-      if (record.team_name !== input.teamName || record.instance_id !== input.instanceId || record.worker_name !== input.workerName
-        || record.provider !== input.provider) return null;
-      const attempt = await loadWorkerLaunchAttempt({
-        cwd: input.cwd,
-        teamName: input.teamName,
-        workerName: input.workerName,
-        instanceId: input.instanceId,
-        paneId: record.pane_id,
-        provider: input.provider,
-        attemptId: record.attempt_id,
-        runtimeCliPath: record.runtime_cli_path,
-      });
-      if (!attempt || !await isWorkerLaunchAttemptAccepted(attempt)
-        || !await isWorkerLaunchProviderStarted(attempt)
-        || !await isCurrentLaunchIdentity(currentPath, attempt)) return null;
-      return {
-        ...attempt,
-        ...(record.context ? { context: record.context } : {}),
-      };
+      const attempt = await readPendingWorkerLaunchAttemptUnlocked(input, currentPath);
+      if (attempt === 'absent' || attempt === 'invalid') return null;
+      if (!await isWorkerLaunchAttemptAccepted(attempt)
+        || !await isWorkerLaunchProviderStarted(attempt)) return null;
+      return attempt;
     });
   } catch {
     return null;
@@ -1349,8 +1383,9 @@ export async function retireWorkerLaunchAttempt(
  * a caller persisted earlier (persistWorkerLaunchFencedCapture, before it asked the worker to exit) or a run before this one left is passed
  * back to the hook as its argument: the provider may be gone by then, so a read taken now can miss the descendants that left its process
  * group, and it may still be live (the termination failed), so the hook reads again and returns what is to replace the file, the old
- * identities included. A capture that cannot be written stops the retirement before the provider is terminated. The file goes once
- * `cleanup` has succeeded.
+ * identities included. A capture that cannot be written stops the retirement before the provider is terminated when
+ * paneTreeCaptureRequired() (OMC_TEAM_KILL_PANE_TREE=1); otherwise a warning is written and the termination goes on with the trees in memory.
+ * The file goes once `cleanup` has succeeded.
  */
 export async function retireAndCleanupCurrentWorkerLaunchAttempt(
   attempt: WorkerLaunchAttempt,
@@ -1405,7 +1440,9 @@ export async function retireAndCleanupCurrentWorkerLaunchAttempt(
         let capture: unknown;
         try { capture = await beforeProviderTermination(persisted); } catch { /* a failed read does not hold up the termination */ }
         if (capture !== undefined && capture !== null && !await persistWorkerLaunchFencedCapture(attempt, capture)) {
-          return false; // a capture that could be lost is not taken into the termination of the provider
+          // a capture that could be lost is not taken into the termination of the provider when the switch requires it
+          if (paneTreeCaptureRequired()) return false;
+          console.warn(`[OMC] The process list of ${attempt.worker_name} could not be saved; closing continues.`);
         }
       }
       if (!await terminateWorkerLaunchProvider(attempt)) return false;
@@ -1957,11 +1994,9 @@ export async function terminateWorkerLaunchProvider(
   return false;
 }
 
-const BOOT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
-
-/** The boot id the provider start was recorded in; a value the kernel cannot have written counts as absent, so it proves no restart. */
+/** The boot id the provider start was recorded in; a value no boot id source can have written counts as absent, so it proves no restart. */
 function recordedBootIdOf(record: Partial<WorkerLaunchProviderStarted>): string | undefined {
-  return typeof record.boot_id === 'string' && BOOT_ID.test(record.boot_id) ? record.boot_id : undefined;
+  return isBootId(record.boot_id) ? record.boot_id : undefined;
 }
 
 /**
@@ -1970,8 +2005,8 @@ function recordedBootIdOf(record: Partial<WorkerLaunchProviderStarted>): string 
  * judged the team's host, or for a helper with parked.cleanup_pending. Safe to repeat.
  * Only a valid boot id stored with the provider start and a different valid boot id of this boot prove the restart: a clock reading is
  * not boot evidence (it can be corrected, and a detached descendant outlives a recorded process group that appears absent). Equal ids,
- * a missing or malformed id on either side, and a platform without boot ids write nothing. The identity decides the rest: a live or
- * inconclusive identity writes nothing, only a dead or reused pid ended.
+ * a missing or malformed id on either side, ids of different kinds (a kernel UUID and a Windows counter), and a platform without boot ids
+ * write nothing. The identity decides the rest: a live or inconclusive identity writes nothing, only a dead or reused pid ended.
  * Returns false when there is no start record or no process group in it, the boot ids do not prove a restart, the identity is live or
  * inconclusive, or the proof cannot be written.
  */
@@ -1990,8 +2025,9 @@ export async function recordWorkerLaunchEndedByReboot(
         || !isValidProcessStartIdentity(record.process_start_identity)) return false;
       if (process.platform !== 'win32' && !isPositiveProcessId(record.process_group_id)) return false;
       const recordedBootId = recordedBootIdOf(record);
-      if (recordedBootId === undefined || currentBootId === null || !BOOT_ID.test(currentBootId)
-        || recordedBootId === currentBootId) return false;
+      if (recordedBootId === undefined || currentBootId === null || !isBootId(currentBootId)
+        || recordedBootId === currentBootId
+        || recordedBootId.startsWith('winboot:') !== currentBootId.startsWith('winboot:')) return false;
       // A live process with the recorded identity is still the provider, whatever the boot ids say; only a dead or reused pid ended.
       const liveness = await isProcessIdentityLive(record.pid, record.process_start_identity, Date.now() + 1_000);
       if (liveness !== 'dead' && liveness !== 'mismatch') return false;
@@ -2005,6 +2041,27 @@ export async function recordWorkerLaunchEndedByReboot(
   } catch {
     return false;
   }
+}
+
+/**
+ * Ends the pending start of a worker that an earlier boot of the machine left behind. Callers judge the boot first (isTeamFromEarlierBoot, or
+ * parked.cleanup_pending). A start with a provider record is ended only after recordWorkerLaunchEndedByReboot proves the provider dead, so no
+ * pid is signalled here. A malformed provider record refuses. Safe to repeat.
+ * Returns false when a provider record has no proof of an earlier boot; nothing is written in that case.
+ */
+export async function endWorkerLaunchOfEarlierBoot(attempt: WorkerLaunchAttempt): Promise<boolean> {
+  const started = await readJson(attempt.startedPath);
+  if (started.kind === 'malformed') return false;
+  const accepted = await isWorkerLaunchAttemptAccepted(attempt);
+  if (started.kind === 'value') {
+    if (!await recordWorkerLaunchEndedByReboot(attempt)) return false;
+    if (accepted) return retireAndCleanupCurrentWorkerLaunchAttempt(attempt, 'previous_boot', async () => true);
+  }
+  if (!accepted) {
+    return await revokeWorkerLaunchAttempt(attempt, 'previous_boot')
+      && await retireWorkerLaunchAttempt(attempt, 'previous_boot');
+  }
+  return retireWorkerLaunchAttempt(attempt, 'previous_boot');
 }
 
 function isProcessGroupAbsent(processGroupId: unknown): boolean {
@@ -2236,11 +2293,19 @@ function buildBootstrapProviderEnvironment(
   };
 }
 
+/**
+ * `extraEnv` joins the provider environment only in the supervisor's payload, after the authority digest is computed from
+ * `spec.provider_env`. It carries values that must not reach the spec, such as a GitHub account token.
+ */
 export function buildWindowsSupervisorInvocation(
   spec: WorkerLaunchBootstrapSpec,
   sourceEnv: NodeJS.ProcessEnv = process.env,
+  extraEnv: Readonly<Record<string, string>> = {},
 ): MaterializedProviderSpawnInvocation {
-  const env = Object.fromEntries(Object.entries(buildBootstrapProviderEnvironment(spec, sourceEnv, 'win32')).sort(([a], [b]) => a.localeCompare(b)));
+  const env = Object.fromEntries(Object.entries({
+    ...buildBootstrapProviderEnvironment(spec, sourceEnv, 'win32'),
+    ...extraEnv,
+  }).sort(([a], [b]) => a.localeCompare(b)));
   const canonical_json = canonicalAuthorityJson({
     identity: spec as WorkerLaunchIdentity,
     providerArgv: spec.provider_argv,
@@ -2536,6 +2601,30 @@ export function workerSupervisorCommand(
   return { command, args, detached: platform !== 'win32' };
 }
 
+/**
+ * The provider a launch ends up running. A recovery launch runs the activation gate, whose spec names the real provider and its
+ * environment (see tmux-session and runtime-v2); that provider is the one the account token and the container check apply to.
+ */
+function launchedProvider(spec: WorkerLaunchBootstrapSpec): { argv: readonly string[]; env: Record<string, string> } {
+  const raw = spec.provider_env.OMC_RECOVERY_GATE_SPEC;
+  if (typeof raw !== 'string') return { argv: spec.provider_argv, env: {} };
+  const gate = JSON.parse(raw) as { providerArgv: string[]; env?: Record<string, string> };
+  return { argv: gate.providerArgv, env: gate.env ?? {} };
+}
+
+/**
+ * Whether this launch runs its provider inside a container: the provider binary is a container runtime, or the execution backend is not
+ * host. An unreadable backend counts as a container, so no account token is fetched for it.
+ */
+function launchRunsInContainer(providerArgv: readonly string[], env: NodeJS.ProcessEnv): boolean {
+  if (containerRuntimeOfBinary(providerArgv[0]) !== undefined) return true;
+  try {
+    return resolveExecutionBackend(env) !== 'host';
+  } catch {
+    return true;
+  }
+}
+
 export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLaunchBootstrapResult> {
   if (!isValidBootstrapSpec(value)) return { outcome: 'invalid_spec' };
   const spec = value;
@@ -2550,7 +2639,15 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
   // process group already captured and proven by this bootstrap. The marker
   // is injected after authority validation and is stripped by the gate before
   // the actual provider receives its environment.
-  const providerEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
+  const baseProviderEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
+  // The project's GitHub account token goes only to a host provider process: never into spec.provider_env, which is written to
+  // the launch files and sets the authority digest. Empty for a project without an account, and for a container launch.
+  // The provider's own environment (a recovery gate's env holds the keyring addresses gh needs) is what gh reads the token with.
+  const provider = launchedProvider(spec);
+  const accountEnv: Record<string, string> = launchRunsInContainer(provider.argv, process.env)
+    ? {}
+    : await accountSpawnEnv(spec.cwd, { ...baseProviderEnv, ...provider.env }, GITHUB_ACCOUNT_TOKEN_TIMEOUT_MS);
+  const providerEnv = { ...baseProviderEnv, ...accountEnv };
   const publishBinaryAttestationFailure = async (
     message: string,
     options: { providerSpawned?: boolean; cleanupVerified?: boolean } = {},
@@ -2582,7 +2679,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
         return { outcome: 'superseded' as const };
       }
       const invocation = process.platform === 'win32'
-        ? buildWindowsSupervisorInvocation(spec)
+        ? buildWindowsSupervisorInvocation(spec, process.env, accountEnv)
         : await materializeProviderSpawnInvocation(buildProviderSpawnInvocation(spec.provider_argv, process.platform, providerEnv), {
           superviseProcessTree: true,
           completionIdentity: spec,

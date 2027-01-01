@@ -1,69 +1,88 @@
 /**
- * Stalled waiters of the team loop (OMC_BG_JOBS_GATE=1): an undelivered message to the leader lists its sender, a delivered one
- * does not, the legacy mailbox shapes are read as mailbox-outstanding.ts reads them, and the notice names the command that
- * clears the entry.
+ * Worker questions the team leader has not answered (persistent-mode's leader Stop): an open question names its worker and the
+ * answer command, an answered or non-question message does not, and the leader's Stop is held once per question, with the null
+ * cases released.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { stalledWaiters, stalledWaitersNotice } from '../../scripts/lib/stalled-waiters.mjs';
+import { stalledWaiters, stalledWaitersNotice, teamQuestionStopReminder } from '../../scripts/lib/stalled-waiters.mjs';
 
 const SESSION = 'sess-1';
 const NOW = Date.parse('2026-12-19T10:00:00.000Z');
 const MINUTES_AGO = new Date(NOW - 5 * 60_000).toISOString();
+const ENV_KEYS = ['OMC_TEAM_WORKER', 'OMC_TEAM_MAIL_REMINDERS'];
+
+function makeRoot() {
+  return realpathSync.native(mkdtempSync(join(tmpdir(), 'stalled-waiters-')));
+}
+
+/** A team directory with its manifest, its config (workers) and, when given, the leader's mailbox. */
+function writeTeam(omcRoot, team, { leader = SESSION, workers = ['worker-1'], messages, configExtra = {} } = {}) {
+  const dir = join(omcRoot, 'state', 'team', team);
+  mkdirSync(join(dir, 'mailbox'), { recursive: true });
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ leader: { session_id: leader } }));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ workers: workers.map((name) => ({ name })), ...configExtra }));
+  if (messages) writeFileSync(join(dir, 'mailbox', 'leader-fixed.json'), JSON.stringify({ messages }));
+  return dir;
+}
+
+const question = (id, from, extra = {}) => ({
+  message_id: id,
+  from_worker: from,
+  to_worker: 'leader-fixed',
+  kind: 'question',
+  body: `question ${id}`,
+  created_at: MINUTES_AGO,
+  ...extra,
+});
 
 describe('stalled waiters', () => {
   let omcRoot;
-  let mailbox;
 
   beforeEach(() => {
-    omcRoot = mkdtempSync(join(tmpdir(), 'stalled-waiters-'));
-    const teamDir = join(omcRoot, 'state', 'team', 'alpha');
-    mkdirSync(join(teamDir, 'mailbox'), { recursive: true });
-    writeFileSync(join(teamDir, 'manifest.json'), JSON.stringify({ leader: { session_id: SESSION } }));
-    mailbox = join(teamDir, 'mailbox');
+    omcRoot = makeRoot();
   });
 
   afterEach(() => {
     rmSync(omcRoot, { recursive: true, force: true });
   });
 
-  it('lists an undelivered message to the leader, with the command that clears it', () => {
-    writeFileSync(
-      join(mailbox, 'leader-fixed.json'),
-      JSON.stringify({ messages: [{ message_id: 'm1', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'ACK: worker-1 initialized', created_at: MINUTES_AGO }] }),
-    );
+  it('names a worker with an open question, with the answer command for its team', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
 
     const waiters = stalledWaiters(omcRoot, SESSION, NOW);
+    const notice = stalledWaitersNotice(waiters, {});
 
-    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-1', ageMs: 5 * 60_000, team: 'alpha', messageIds: ['m1'] })]);
-    expect(stalledWaitersNotice(waiters, {})).toContain(
-      `omc team api mailbox-mark-delivered --input '{"team_name":"alpha","worker":"leader-fixed","message_id":"m1"}' --json`,
+    expect(waiters).toEqual([
+      expect.objectContaining({ id: 'worker-1', ageMs: 5 * 60_000, ask: 'question q1', team: 'alpha', messageIds: ['q1'] }),
+    ]);
+    expect(notice).toContain('`worker-1` in team `alpha`, for 5 min: asked "question q1". Answer with:');
+    expect(notice).toContain(
+      `omc team api send-message --input '{"team_name":"alpha","from_worker":"leader-fixed","to_worker":"worker-1"}' --text-stdin body --json <<'OMC_TEXT'`,
     );
+    expect(notice).toContain('Only an answer closes the question.');
+    expect(notice).toContain('Tell the waiter to go on without it.');
+    expect(notice).not.toContain('mailbox-mark-delivered');
   });
 
   it('names the plugin bridge when omc is not on PATH and CLAUDE_PLUGIN_ROOT is set', () => {
-    writeFileSync(
-      join(mailbox, 'leader-fixed.json'),
-      JSON.stringify({ messages: [{ message_id: 'm1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO }] }),
-    );
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
     const env = { PATH: join(omcRoot, 'empty-bin'), CLAUDE_PLUGIN_ROOT: '/cache/plugin' };
 
     const notice = stalledWaitersNotice(stalledWaiters(omcRoot, SESSION, NOW), env);
 
     expect(notice).toContain(
-      `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api mailbox-mark-delivered --input '{"team_name":"alpha","worker":"leader-fixed","message_id":"m1"}' --json`,
+      `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api send-message --input '{"team_name":"alpha","from_worker":"leader-fixed","to_worker":"worker-1"}' --text-stdin body --json <<'OMC_TEXT'`,
     );
     expect(notice).not.toContain('`omc team api');
   });
 
   it.skipIf(process.platform === 'win32')('names omc when it is on PATH, even with CLAUDE_PLUGIN_ROOT set', () => {
-    writeFileSync(
-      join(mailbox, 'leader-fixed.json'),
-      JSON.stringify({ messages: [{ message_id: 'm1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO }] }),
-    );
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
     const binDir = join(omcRoot, 'bin');
     mkdirSync(binDir);
     writeFileSync(join(binDir, 'omc'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
@@ -71,133 +90,238 @@ describe('stalled waiters', () => {
 
     const notice = stalledWaitersNotice(stalledWaiters(omcRoot, SESSION, NOW), env);
 
-    expect(notice).toContain('`omc team api mailbox-mark-delivered');
+    expect(notice).toContain('omc team api send-message --input');
   });
 
-  it('lists every undelivered message of a sender in one entry, so each can be cleared', () => {
-    writeFileSync(
-      join(mailbox, 'leader-fixed.json'),
-      JSON.stringify({
-        messages: [
-          { message_id: 'm2', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'second', created_at: new Date(NOW - 2 * 60_000).toISOString() },
-          { message_id: 'm1', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'first', created_at: MINUTES_AGO },
-        ],
-      }),
-    );
+  it('lists every open question of a worker in one entry, with the oldest question as the ask', () => {
+    writeTeam(omcRoot, 'alpha', {
+      messages: [
+        question('q2', 'worker-1', { body: 'second', created_at: new Date(NOW - 2 * 60_000).toISOString() }),
+        question('q1', 'worker-1', { body: 'first' }),
+      ],
+    });
 
     const waiters = stalledWaiters(omcRoot, SESSION, NOW);
-    const notice = stalledWaitersNotice(waiters, {});
 
-    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-1', messageIds: ['m1', 'm2'], ask: 'first' })]);
-    expect(notice).toContain('it has 2 undelivered messages (ids: m1, m2)');
-    expect(notice).toContain('"message_id":"<message_id>"');
+    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-1', ask: 'first', messageIds: ['q1', 'q2'] })]);
+    expect(stalledWaitersNotice(waiters, {})).toContain('(2 open questions)');
   });
 
-  it('does not list a message delivered under any of the runtime delivered fields', () => {
-    writeFileSync(
-      join(mailbox, 'leader-fixed.json'),
-      JSON.stringify({
-        messages: [
-          { message_id: 'd1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered_at: MINUTES_AGO },
-          { message_id: 'd2', from: 'worker-2', to: 'leader-fixed', created_at: MINUTES_AGO, deliveredAt: MINUTES_AGO },
-          { message_id: 'd3', from: 'worker-3', to: 'leader-fixed', created_at: MINUTES_AGO, delivered: MINUTES_AGO },
-        ],
-      }),
-    );
+  it('drops a question once the leader has answered it', () => {
+    writeTeam(omcRoot, 'alpha', {
+      messages: [question('q1', 'worker-1', { answered_at: new Date(NOW).toISOString() })],
+    });
 
     expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
+  });
+
+  it('names nobody for reports, acks, messages to another worker, or a worker outside the team', () => {
+    writeTeam(omcRoot, 'alpha', {
+      messages: [
+        { message_id: 'r1', from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'report', body: 'done', created_at: MINUTES_AGO },
+        { message_id: 'a1', from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'ACK: worker-1 initialized', created_at: MINUTES_AGO },
+        question('q1', 'worker-1', { to_worker: 'worker-2' }),
+        question('q2', 'outsider'),
+      ],
+    });
+
+    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
+  });
+
+  it('names nobody for a team led by another session', () => {
+    writeTeam(omcRoot, 'alpha', { leader: 'sess-other', messages: [question('q1', 'worker-1')] });
+
+    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
+  });
+
+  it('takes the team leader from config.json before manifest.json', () => {
+    writeTeam(omcRoot, 'alpha', { configExtra: { leader_session_id: 'sess-other' }, messages: [question('q1', 'worker-1')] });
+
+    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
+  });
+
+  it('names nobody without a session id', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+
+    expect(stalledWaiters(omcRoot, '', NOW)).toEqual([]);
+  });
+
+  it('keeps the open questions of every team this session leads', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    writeTeam(omcRoot, 'beta', { workers: ['worker-2'], messages: [question('q2', 'worker-2')] });
+
+    const teams = stalledWaiters(omcRoot, SESSION, NOW).map((waiter) => waiter.team).sort();
+
+    expect(teams).toEqual(['alpha', 'beta']);
+  });
+
+  it('reads an open question from the legacy jsonl mailbox', () => {
+    const dir = writeTeam(omcRoot, 'alpha');
+    writeFileSync(join(dir, 'mailbox', 'leader-fixed.jsonl'), `${JSON.stringify(question('q1', 'worker-1'))}\n`);
+
+    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([expect.objectContaining({ id: 'worker-1', messageIds: ['q1'] })]);
+  });
+
+  it('returns an empty notice when nobody waits', () => {
     expect(stalledWaitersNotice([])).toBe('');
-  });
-
-  it('treats boolean delivered: true and empty-string alias fallbacks as delivered', () => {
-    writeFileSync(
-      join(mailbox, 'leader-fixed.json'),
-      JSON.stringify({
-        messages: [
-          { message_id: 'b1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered: true },
-          { message_id: 'b2', from_worker: 'worker-2', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered_at: '', deliveredAt: MINUTES_AGO },
-          { message_id: 'b3', from_worker: 'worker-3', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered_at: '   ', delivered: true },
-          { message_id: 'u1', from_worker: 'worker-4', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered: false },
-        ],
-      }),
-    );
-
-    const waiters = stalledWaiters(omcRoot, SESSION, NOW);
-    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-4', messageIds: ['u1'] })]);
-  });
-
-  it('keeps only the last legacy jsonl row per message id', () => {
-    const lines = [
-      JSON.stringify({ message_id: 'j1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO }),
-      JSON.stringify({ message_id: 'j1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered_at: new Date(NOW).toISOString() }),
-      JSON.stringify({ id: 'j2', from: 'worker-2', to: 'leader-fixed', created_at: MINUTES_AGO }),
-      JSON.stringify({ id: 'j2', from: 'worker-2', to: 'leader-fixed', created_at: MINUTES_AGO, delivered: true }),
-      JSON.stringify({ message_id: 'j3', from_worker: 'worker-3', to_worker: 'leader-fixed', created_at: MINUTES_AGO }),
-    ];
-    writeFileSync(join(mailbox, 'leader-fixed.jsonl'), `${lines.join('\n')}\n`);
-
-    const waiters = stalledWaiters(omcRoot, SESSION, NOW);
-    expect(waiters).toEqual([expect.objectContaining({ id: 'worker-3', messageIds: ['j3'] })]);
-  });
-
-  it('reads an undelivered message in the bare-array and the legacy jsonl mailbox shapes', () => {
-    writeFileSync(
-      join(mailbox, 'leader-fixed.json'),
-      JSON.stringify([{ message_id: 'a1', from: 'worker-1', to: 'leader-fixed', created_at: MINUTES_AGO }]),
-    );
-    writeFileSync(
-      join(mailbox, 'leader-fixed.jsonl'),
-      `${JSON.stringify({ message_id: 'j1', from_worker: 'worker-2', to_worker: 'leader-fixed', created_at: MINUTES_AGO })}\n`,
-    );
-
-    const ids = stalledWaiters(omcRoot, SESSION, NOW).map((waiter) => waiter.id);
-
-    expect(ids.sort()).toEqual(['worker-1', 'worker-2']);
-  });
-
-  it('no longer lists a sender once its message is marked delivered in the mailbox', () => {
-    writeFileSync(
-      join(mailbox, 'leader-fixed.json'),
-      JSON.stringify({ messages: [{ message_id: 'm1', from_worker: 'worker-1', to_worker: 'leader-fixed', created_at: MINUTES_AGO, delivered_at: new Date(NOW).toISOString() }] }),
-    );
-
-    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
   });
 });
 
-describe('stalled waiters: who is named', () => {
+describe('team question reminder', () => {
   let omcRoot;
-  let teamDir;
+  let savedEnv;
 
   beforeEach(() => {
-    omcRoot = mkdtempSync(join(tmpdir(), 'stalled-waiters-filter-'));
-    teamDir = join(omcRoot, 'state', 'team', 'alpha');
-    mkdirSync(join(teamDir, 'mailbox'), { recursive: true });
-    writeFileSync(join(teamDir, 'manifest.json'), JSON.stringify({ leader: { session_id: SESSION } }));
+    omcRoot = makeRoot();
+    savedEnv = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
+    for (const key of ENV_KEYS) delete process.env[key];
   });
 
   afterEach(() => {
+    for (const key of ENV_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
     rmSync(omcRoot, { recursive: true, force: true });
   });
 
-  const request = (to) => ({ message_id: 'm1', from_worker: 'worker-1', to_worker: to, body: 'ACK', created_at: MINUTES_AGO });
+  const reminder = (data = {}, sessionId = SESSION, sessionIdRaw = SESSION) =>
+    teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw);
+  const gatePath = (sessionId = SESSION) => join(omcRoot, 'state', 'sessions', sessionId, 'team-question-gate.json');
+  const waitState = (team, pid) =>
+    writeFileSync(
+      join(omcRoot, 'state', 'team', team, 'wait-state.json'),
+      JSON.stringify({ schema_version: 1, waiter: { token: 't', pid, process_started_at: null }, reported: {} }),
+    );
 
-  it('names nobody for a team led by another session', () => {
-    writeFileSync(join(teamDir, 'manifest.json'), JSON.stringify({ leader: { session_id: 'sess-other' } }));
-    writeFileSync(join(teamDir, 'mailbox', 'leader-fixed.json'), JSON.stringify({ messages: [request('leader-fixed')] }));
+  it('holds the Stop once for an open question, with the answer command, and records the question', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
 
-    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
+    const held = reminder();
+
+    expect(held).not.toBeNull();
+    expect(held.text.startsWith('[TEAM QUESTION] These teammates are blocked on you')).toBe(true);
+    expect(held.text.split('[TEAM QUESTION]')).toHaveLength(2);
+    expect(held.text).toContain('team api send-message');
+    expect(held.commit()).toBe(true);
+    expect(JSON.parse(readFileSync(gatePath(), 'utf8'))).toEqual({ message_ids: ['q1'] });
+    expect(reminder()).toBeNull();
   });
 
-  it('names nobody for a message addressed to a worker other than the leader', () => {
-    writeFileSync(join(teamDir, 'mailbox', 'leader-fixed.json'), JSON.stringify({ messages: [request('worker-2')] }));
+  it('asks about the new question, not the first one, once the first is shown', () => {
+    const dir = writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    expect(reminder().commit()).toBe(true);
 
-    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([]);
+    writeFileSync(
+      join(dir, 'mailbox', 'leader-fixed.json'),
+      JSON.stringify({ messages: [question('q1', 'worker-1'), question('q2', 'worker-1', { body: 'second question', created_at: new Date(NOW - 60_000).toISOString() })] }),
+    );
+    const held = reminder();
+
+    expect(held).not.toBeNull();
+    expect(held.text).toContain('asked "second question"');
+    expect(held.text).not.toContain('question q1');
   });
 
-  it('reads an undelivered message from the legacy jsonl mailbox', () => {
-    writeFileSync(join(teamDir, 'mailbox', 'leader-fixed.jsonl'), `${JSON.stringify(request('leader-fixed'))}\n`);
+  it('holds the Stop again for a new question only', () => {
+    const dir = writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    expect(reminder().commit()).toBe(true);
 
-    expect(stalledWaiters(omcRoot, SESSION, NOW)).toEqual([expect.objectContaining({ id: 'worker-1', messageIds: ['m1'] })]);
+    writeFileSync(join(dir, 'mailbox', 'leader-fixed.json'), JSON.stringify({ messages: [question('q1', 'worker-1'), question('q2', 'worker-1')] }));
+    const held = reminder();
+
+    expect(held).not.toBeNull();
+    expect(held.commit()).toBe(true);
+    expect(JSON.parse(readFileSync(gatePath(), 'utf8'))).toEqual({ message_ids: ['q1', 'q2'] });
+    expect(reminder()).toBeNull();
+  });
+
+  it('releases the Stop when stop_hook_active is set', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+
+    expect(reminder({ stop_hook_active: true })).toBeNull();
+  });
+
+  it('releases the Stop for a team worker', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    process.env.OMC_TEAM_WORKER = 'alpha/worker-1';
+
+    expect(reminder()).toBeNull();
+  });
+
+  it('releases the Stop when OMC_TEAM_MAIL_REMINDERS is 0, and holds it otherwise', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    process.env.OMC_TEAM_MAIL_REMINDERS = '0';
+    expect(reminder()).toBeNull();
+
+    process.env.OMC_TEAM_MAIL_REMINDERS = '1';
+    expect(reminder()).not.toBeNull();
+  });
+
+  it('releases the Stop without a valid session id', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+
+    expect(teamQuestionStopReminder({}, omcRoot, '', '')).toBeNull();
+    expect(teamQuestionStopReminder({}, omcRoot, '../escape', '../escape')).toBeNull();
+  });
+
+  it('releases the Stop when the leader last wrote a question to the user', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+
+    expect(reminder({ last_assistant_message: 'Which file should I change?\n' })).toBeNull();
+    expect(reminder({ last_assistant_message: 'Answered the question.' })).not.toBeNull();
+  });
+
+  it('releases the Stop when no question is open', () => {
+    writeTeam(omcRoot, 'alpha', {
+      messages: [question('q1', 'worker-1', { answered_at: new Date(NOW).toISOString() })],
+    });
+
+    expect(reminder()).toBeNull();
+  });
+
+  it('releases the Stop when the only team with open questions has a live omc team wait', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    waitState('alpha', process.pid);
+
+    expect(reminder()).toBeNull();
+  });
+
+  it('holds the Stop when the omc team wait process has exited, and names only the other team when one waits', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    writeTeam(omcRoot, 'beta', { workers: ['worker-2'], messages: [question('q2', 'worker-2')] });
+    waitState('alpha', process.pid);
+
+    const held = reminder();
+
+    expect(held).not.toBeNull();
+    expect(held.text).toContain('in team `beta`');
+    expect(held.text).not.toContain('in team `alpha`');
+
+    const exited = spawnSync(process.execPath, ['-e', '']).pid;
+    waitState('alpha', exited);
+    const again = reminder();
+    expect(again).not.toBeNull();
+    expect(again.text).toContain('in team `alpha`');
+  });
+
+  it('releases the Stop when the record of shown questions cannot be read', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    mkdirSync(join(omcRoot, 'state', 'sessions', SESSION), { recursive: true });
+    writeFileSync(gatePath(), 'not json');
+
+    expect(reminder()).toBeNull();
+  });
+
+  it('reports false from commit when the record cannot be written', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    // A file where the session directory belongs: the record has no directory to be written in.
+    mkdirSync(join(omcRoot, 'state', 'sessions'), { recursive: true });
+    writeFileSync(join(omcRoot, 'state', 'sessions', SESSION), 'x');
+
+    const held = reminder();
+
+    expect(held).not.toBeNull();
+    expect(held.commit()).toBe(false);
   });
 });

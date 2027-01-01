@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { notifyCommand } from "../commands/notify.js";
 import { allowFilePath, senderAllowed } from "../../notifications/platforms/inbound.js";
-import { formatSender } from "../../notifications/platforms/pairing.js";
+import * as fileLock from "../../lib/file-lock.js";
+import { formatSender, issuePairingCode, pairingPaths } from "../../notifications/platforms/pairing.js";
 
 const ORIGINAL_ENV = process.env;
 /** A sender id of 73 characters, longer than the 64 the pairing list used to cut to. */
 const TEAMS_SENDER = "11111111-2222-3333-4444-555555555555:66666666-7777-8888-9999-000000000000";
 const ROUTE = { platform: "telegram", chat: "-100", target: { pane: "%7" }, allowFrom: ["42"], activation: "always" };
+const ENVIRONMENT_NOTE = "Environment entries are read from this shell; a running reply listener keeps the values it started with.";
 const CLEARED_ENV = [
   "OMC_HOME",
   "CLAUDE_CONFIG_DIR",
@@ -52,6 +54,7 @@ async function run(...args: string[]): Promise<void> {
 beforeEach(() => {
   process.env = { ...ORIGINAL_ENV };
   for (const key of CLEARED_ENV) delete process.env[key];
+  for (const key of Object.keys(process.env)) if (key.endsWith("_ALLOWED_USERS")) delete process.env[key];
   home = mkdtempSync(join(tmpdir(), "omc-notify-pair-"));
   configDir = join(home, "claude-config");
   mkdirSync(configDir);
@@ -86,7 +89,7 @@ describe("omc notify pair list and revoke", () => {
     logged = [];
     await run("revoke", "teams", shown);
     expect(process.exitCode).toBeUndefined();
-    expect(logged).toEqual([`Revoked teams sender ${shown}.`]);
+    expect(logged).toEqual([`Revoked teams sender ${shown}.`, ENVIRONMENT_NOTE]);
     expect(senderAllowed("teams", TEAMS_SENDER, {}, allowFilePath("teams"))).toBe(false);
   });
 
@@ -111,13 +114,13 @@ describe("omc notify pair list and revoke", () => {
     await run("list");
     const note = " (active only when the reply listener starts with OMC_REPLY_ROUTES=1)";
     expect(logged.filter((line) => line.includes("granted"))).toEqual([
-      `telegram  42  granted unknown  last used never recorded  route telegram -100${note}`,
+      `telegram  42  granted unknown  last used not recorded on this platform  route telegram -100${note}`,
     ]);
     expect(process.exitCode).toBeUndefined();
 
     logged = [];
     await run("revoke", "telegram", "42");
-    expect(logged).toEqual([`Still allowed: 42 is listed in route telegram -100${note}. Remove it there and restart the reply listener.`]);
+    expect(logged).toEqual([`Still allowed: 42 is listed in route telegram -100${note}. Remove it there and restart the reply listener.`, ENVIRONMENT_NOTE]);
     expect(process.exitCode).toBe(1);
   });
 
@@ -127,7 +130,7 @@ describe("omc notify pair list and revoke", () => {
 
     await run("list");
     expect(logged.filter((line) => line.includes("granted"))).toEqual([
-      "telegram  42  granted unknown  last used never recorded  route telegram -100",
+      "telegram  42  granted unknown  last used not recorded on this platform  route telegram -100",
     ]);
     expect(process.exitCode).toBeUndefined();
   });
@@ -172,7 +175,7 @@ describe("omc notify pair list and revoke", () => {
 
     await run("list");
     expect(logged.filter((line) => line.includes("granted"))).toEqual([
-      "feishu  ou_profile  granted unknown  last used never recorded  feishu config (profile work)",
+      "feishu  ou_profile  granted unknown  last used not recorded on this platform  feishu config (profile work)",
     ]);
     expect(process.exitCode).toBeUndefined();
   });
@@ -194,7 +197,7 @@ describe("omc notify pair list and revoke", () => {
 
     await run("list");
     expect(logged.filter((line) => line.includes("granted"))).toEqual([
-      "feishu  ou_event  granted unknown  last used never recorded  feishu config (notifications.events)",
+      "feishu  ou_event  granted unknown  last used not recorded on this platform  feishu config (notifications.events)",
     ]);
     expect(process.exitCode).toBeUndefined();
   });
@@ -211,7 +214,7 @@ describe("omc notify pair list and revoke", () => {
     });
 
     await run("list");
-    expect(logged).toContain("telegram  42  granted unknown  last used never recorded  private chat");
+    expect(logged).toContain("telegram  42  granted unknown  last used not recorded on this platform  private chat");
     expect(existsSync(marker)).toBe(false);
     expect(process.exitCode).toBeUndefined();
   });
@@ -228,9 +231,9 @@ describe("omc notify pair list and revoke", () => {
 
     await run("list");
     expect(logged.filter((line) => line.includes("granted"))).toEqual([
-      "feishu  ou_owner  granted unknown  last used never recorded  feishu config",
-      "x  111  granted unknown  last used never recorded  reply config x",
-      "telegram  42  granted unknown  last used never recorded  private chat",
+      "feishu  ou_owner  granted unknown  last used not recorded on this platform  feishu config (active only when the reply listener starts with OMC_FEISHU=1)",
+      "x  111  granted unknown  last used not recorded on this platform  reply config x",
+      "telegram  42  granted unknown  last used not recorded on this platform  private chat",
     ]);
     expect(process.exitCode).toBeUndefined();
   });
@@ -240,7 +243,8 @@ describe("omc notify pair list and revoke", () => {
 
     await run("revoke", "telegram", "42");
     expect(logged).toEqual([
-      "Still allowed: this is the configured private Telegram chat. Change the chat id to remove it.",
+      "Still allowed: this is the private Telegram chat id from the notifications config (telegram chatId) or OMC_TELEGRAM_CHAT_ID. Clear that chat id to remove it.",
+      ENVIRONMENT_NOTE,
     ]);
     expect(process.exitCode).toBe(1);
   });
@@ -257,7 +261,7 @@ describe("omc notify pair list and revoke", () => {
 
     await run("list");
     expect(errors.some((line) => line.includes("notifications.reply.routes does not parse"))).toBe(true);
-    expect(logged).toContain("telegram  42  granted unknown  last used never recorded  private chat");
+    expect(logged).toContain("telegram  42  granted unknown  last used not recorded on this platform  private chat");
     expect(process.exitCode).toBe(1);
   });
 
@@ -269,7 +273,7 @@ describe("omc notify pair list and revoke", () => {
     await run("list");
     expect(errors.some((line) => line.endsWith(" does not parse; its reply senders are not listed"))).toBe(true);
     expect(logged.filter((line) => line.includes("granted"))).toEqual([
-      "telegram  123456789  granted unknown  last used never recorded  environment: OMC_REPLY_TELEGRAM_USER_IDS",
+      "telegram  123456789  granted unknown  last used not recorded on this platform  environment: OMC_REPLY_TELEGRAM_USER_IDS",
     ]);
     expect(process.exitCode).toBe(1);
 
@@ -298,10 +302,89 @@ describe("omc notify pair list and revoke", () => {
     expect(process.exitCode).toBe(1);
   });
 
+  it("says the allow file is locked and exits 1 when another process holds its lock on revoke", async () => {
+    writeAllow("teams", { senders: ["bob"] });
+    vi.spyOn(fileLock, "acquireFileLockSync").mockReturnValue(null);
+
+    await run("revoke", "teams", "bob");
+    expect(errors).toEqual([`${allowFilePath("teams")} is locked by another process, so the revoke stopped there. Run revoke again.`]);
+    expect(logged).toEqual([]);
+    expect(process.exitCode).toBe(1);
+    expect(JSON.parse(readFileSync(allowFilePath("teams"), "utf-8"))).toEqual({ senders: ["bob"] });
+  });
+
+  it("says the pending file is locked and exits 1 when another process holds its lock on approve", async () => {
+    const { code } = issuePairingCode("teams", "carol")!;
+    vi.spyOn(fileLock, "acquireFileLockSync").mockReturnValue(null);
+
+    await run("approve", "teams", code);
+    expect(errors).toEqual([`${pairingPaths("teams").pendingFile} is locked by another process; nothing was approved. Run approve again.`]);
+    expect(logged).toEqual([]);
+    expect(process.exitCode).toBe(1);
+    expect(existsSync(allowFilePath("teams"))).toBe(false);
+  });
+
   it("says that no access exists for an unknown sender, and exits 1", async () => {
     await run("revoke", "teams", "nobody");
     expect(errors).toContain("No access found for teams sender nobody.");
     expect(process.exitCode).toBe(1);
+  });
+
+  // A chat adapter's route admits no one: its senders pass the adapter's own gate, which reads the environment list and the pairing file.
+  it("does not list a chat adapter route as access", async () => {
+    process.env.OMC_REPLY_ROUTES = "1";
+    writeConfig({
+      notifications: {
+        enabled: true,
+        reply: { routes: [{ platform: "teams", chat: "19:chat", target: { pane: "%7" }, allowFrom: ["bob"], activation: "always" }] },
+      },
+    });
+
+    await run("list");
+    expect(logged).toEqual(["No chat senders have access."]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  // The Feishu ids of the active profile are listed even when the environment list holds the same id: each place is its own row.
+  it("lists a Feishu open id of the active profile even when the environment list also holds it", async () => {
+    process.env.OMC_FEISHU = "1";
+    process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS = "ou_same";
+    process.env.OMC_NOTIFY_PROFILE = "work";
+    writeConfig({
+      notifications: { enabled: true },
+      notificationProfiles: {
+        work: {
+          enabled: true,
+          feishu: { enabled: true, appId: "cli_x", appSecret: "secret", chatId: "oc_x", authorizedOpenIds: ["ou_same"] },
+        },
+      },
+    });
+
+    await run("list");
+    expect(logged.filter((line) => line.includes("granted"))).toEqual([
+      "feishu  ou_same  granted unknown  last used not recorded on this platform  environment: OMC_FEISHU_AUTHORIZED_OPEN_IDS",
+      "feishu  ou_same  granted unknown  last used not recorded on this platform  feishu config (profile work)",
+    ]);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  // Without OMC_FEISHU=1 the listener reads no Feishu block, so the profile's ids are listed with a note saying so.
+  it("lists a Feishu open id of the active profile without OMC_FEISHU=1, and says the listener reads it only with the switch", async () => {
+    process.env.OMC_NOTIFY_PROFILE = "work";
+    writeConfig({
+      notifications: { enabled: true },
+      notificationProfiles: {
+        work: {
+          enabled: true,
+          feishu: { enabled: true, appId: "cli_x", appSecret: "secret", chatId: "oc_x", authorizedOpenIds: ["ou_profile"] },
+        },
+      },
+    });
+
+    await run("list");
+    expect(logged.filter((line) => line.includes("granted"))).toEqual([
+      "feishu  ou_profile  granted unknown  last used not recorded on this platform  feishu config (profile work) (active only when the reply listener starts with OMC_FEISHU=1)",
+    ]);
   });
 
   it("says that no chat sender has access when nothing is listed", async () => {

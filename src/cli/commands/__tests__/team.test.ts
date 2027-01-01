@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, beforeEach, vi, type MockInstance } from 'vitest';
-import { existsSync } from 'fs';
+import { existsSync, realpathSync } from 'fs';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
@@ -169,6 +169,11 @@ describe('team state from a subdirectory of the repository root', () => {
 });
 
 describe('teamCommand help output', () => {
+  it('does not list the hidden remote-exec command', async () => {
+    const logs = await captureLog(() => teamCommand(['--help']));
+    expect(logs.join('\n')).not.toContain('remote-exec');
+  });
+
   it('says a replaced leader cannot sleep, wake or shut down, and does not promise wake when the server is gone', async () => {
     const logs = await captureLog(() => teamCommand(['--help']));
     expect(logs[0]).toContain('cannot sleep, wake or shut down the team any more');
@@ -192,6 +197,11 @@ describe('teamCommand help output', () => {
     expect(logs[0]).toContain('omc team api <operation>');
   });
 
+  it('lists the release command in team help', async () => {
+    const logs = await captureLog(() => teamCommand(['--help']));
+    expect(logs[0]).toContain('omc team release <team-name> <worker> [--force]');
+  });
+
   it('prints api help for omc team api --help', async () => {
     const logs = await captureLog(() => teamCommand(['api', '--help']));
     expect(logs[0]).toContain('Supported operations');
@@ -211,6 +221,25 @@ describe('teamCommand help output', () => {
     const logs = await captureLog(() => teamCommand(['api', '--help', 'claim-task']));
     expect(logs[0]).toContain('Usage: omc team api claim-task');
     expect(logs[0]).toContain('expected_version');
+  });
+});
+
+describe('teamCommand release without a worker', () => {
+  afterEach(() => {
+    process.exitCode = 0;
+  });
+
+  it('exits with code 1 and prints the usage when no worker is named', async () => {
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) => errors.push(args.map(String).join(' '));
+    try {
+      await teamCommand(['release', 't']);
+      expect(process.exitCode).toBe(1);
+      expect(errors).toEqual(['Usage: omc team release <team-name> <worker> [--force]']);
+    } finally {
+      console.error = originalError;
+    }
   });
 });
 
@@ -1053,11 +1082,11 @@ describe('omc team takeover output and the replaced leader', () => {
     expect(process.exitCode).toBe(4);
   });
 
-  it.each<[string, string]>([
+  it.each<[string | null, string | null]>([
     ['wake', 'Next: omc team wake api'],
-    ['shutdown', 'Next: omc team shutdown api'],
     ['takeover_from_team_server', "Next: run omc team takeover api from a session on the team's tmux server"],
     ['check_tmux_server', "Next: check the team's tmux server first (its state cannot be read), then run omc team wake api"],
+    [null, null],
   ])('prints the next step for next_step %s', async (nextStep, line) => {
     vi.mocked(takeoverTeam).mockResolvedValueOnce({
       outcome: 'taken_over',
@@ -1069,29 +1098,16 @@ describe('omc team takeover output and the replaced leader', () => {
 
     await teamCommand(['takeover', 'api']);
 
-    expect(logSpy.mock.calls.map((call) => String(call[0]))).toContain(line);
+    const printed = logSpy.mock.calls.map((call) => String(call[0]));
+    if (line === null) {
+      expect(printed.some((text) => text.startsWith('Next: '))).toBe(false);
+    } else {
+      expect(printed).toContain(line);
+    }
     expect(process.exitCode).toBe(0);
   });
 
-  it('explains the --force choice after a shutdown next step, and only then', async () => {
-    vi.mocked(takeoverTeam).mockResolvedValueOnce({
-      outcome: 'taken_over',
-      previous_leader: { session_id: null, state: 'none' },
-      moved_panes: [],
-      messages: [],
-      next_step: 'shutdown',
-    } as unknown as TakeoverTeamResult);
-    await teamCommand(['takeover', 'api']);
-
-    const printed = logSpy.mock.calls.map((call) => String(call[0]));
-    const next = printed.indexOf('Next: omc team shutdown api');
-    expect(next).toBeGreaterThanOrEqual(0);
-    expect(printed[next + 1]).toContain('shutdown_gate_blocked');
-    expect(printed[next + 2]).toBe(`Save the task list before --force: omc team api list-tasks --input '{"team_name":"api"}' --json`);
-    expect(printed[next + 3]).toBe('Run omc team shutdown api --force only after the user agrees. It skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; those workers are not checked. After a successful shutdown the team\'s state is removed, tasks and messages included, unless the result is preserved.');
-    expect(process.exitCode).toBe(0);
-
-    logSpy.mockClear();
+  it('prints the wake step and no shutdown or --force advice after it', async () => {
     vi.mocked(takeoverTeam).mockResolvedValueOnce({
       outcome: 'taken_over',
       previous_leader: { session_id: null, state: 'none' },
@@ -1100,7 +1116,13 @@ describe('omc team takeover output and the replaced leader', () => {
       next_step: 'wake',
     } as unknown as TakeoverTeamResult);
     await teamCommand(['takeover', 'api']);
-    expect(logSpy.mock.calls.map((call) => String(call[0])).join('\n')).not.toContain('shutdown_gate_blocked');
+
+    const printed = logSpy.mock.calls.map((call) => String(call[0]));
+    const next = printed.indexOf('Next: omc team wake api');
+    expect(next).toBeGreaterThanOrEqual(0);
+    expect(printed.slice(next + 1)).toEqual([]);
+    expect(printed.join('\n')).not.toContain('shutdown');
+    expect(process.exitCode).toBe(0);
   });
 
   it('names a former leader window that was kept, in the text and in the JSON result', async () => {
@@ -1121,25 +1143,7 @@ describe('omc team takeover output and the replaced leader', () => {
     expect(JSON.parse(logs[0])).toMatchObject({ outcome: 'taken_over', former_window_kept: 'api-leader' });
   });
 
-  it('gives next_step and the shutdown notes in the JSON result, and no notes for other steps', async () => {
-    vi.mocked(takeoverTeam).mockResolvedValueOnce({
-      outcome: 'taken_over',
-      previous_leader: { session_id: null, state: 'none' },
-      moved_panes: [],
-      messages: [],
-      next_step: 'shutdown',
-    } as unknown as TakeoverTeamResult);
-    const shutdown = await captureLog(() => teamCommand(['takeover', 'api', '--json']));
-    expect(JSON.parse(shutdown[0])).toMatchObject({
-      next_step: 'shutdown',
-      next: 'omc team shutdown api',
-      next_notes: [
-        'Tasks that are pending, blocked, in progress or failed make that shutdown refuse with shutdown_gate_blocked.',
-        `Save the task list before --force: omc team api list-tasks --input '{"team_name":"api"}' --json`,
-        expect.stringContaining('the team\'s state is removed, tasks and messages included'),
-      ],
-    });
-
+  it('gives next_step and its command in the JSON result, and no next_notes', async () => {
     vi.mocked(takeoverTeam).mockResolvedValueOnce({
       outcome: 'taken_over',
       previous_leader: { session_id: null, state: 'none' },
@@ -1148,7 +1152,19 @@ describe('omc team takeover output and the replaced leader', () => {
       next_step: 'wake',
     } as unknown as TakeoverTeamResult);
     const wake = await captureLog(() => teamCommand(['takeover', 'api', '--json']));
-    expect(JSON.parse(wake[0])).toMatchObject({ next_step: 'wake', next_notes: [] });
+    expect(JSON.parse(wake[0])).toMatchObject({ next_step: 'wake', next: 'omc team wake api' });
+    expect(JSON.parse(wake[0])).not.toHaveProperty('next_notes');
+
+    vi.mocked(takeoverTeam).mockResolvedValueOnce({
+      outcome: 'taken_over',
+      previous_leader: { session_id: null, state: 'none' },
+      moved_panes: [],
+      messages: [],
+      next_step: null,
+    } as unknown as TakeoverTeamResult);
+    const none = await captureLog(() => teamCommand(['takeover', 'api', '--json']));
+    expect(JSON.parse(none[0])).toMatchObject({ next_step: null, next: null });
+    expect(JSON.parse(none[0])).not.toHaveProperty('next_notes');
   });
 
   it('refuses sleep and wake for a replaced session with a JSON error object, and shutdown with text', async () => {
@@ -1516,5 +1532,80 @@ describe('omc team retry', () => {
     await teamCommand(['api', 'retry-task', '--help']);
     expect(logs[0]).toContain('Usage: omc team api retry-task');
     expect(logs[0]).toContain('override_reason');
+  });
+});
+
+describe('omc team reserved subcommands', () => {
+  let wd: string;
+  let previousCwd: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousRuntimeV2: string | undefined;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
+  let errors: string[];
+
+  beforeEach(async () => {
+    wd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-reserved-')));
+    previousCwd = process.cwd();
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousRuntimeV2 = process.env.OMC_RUNTIME_V2;
+    delete process.env.OMC_RUNTIME_V2;
+    process.env.HOME = wd;
+    process.env.USERPROFILE = wd;
+    process.chdir(wd);
+    errors = [];
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
+    autoMergeMocks.startTeamV2.mockClear();
+    process.exitCode = undefined;
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousRuntimeV2 === undefined) delete process.env.OMC_RUNTIME_V2;
+    else process.env.OMC_RUNTIME_V2 = previousRuntimeV2;
+    process.exitCode = undefined;
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it('prints the usage and exits 1 for remote-exec with no directory, and starts no team', async () => {
+    await teamCommand(['remote-exec']);
+
+    expect(errors).toEqual(['Usage: omc team remote-exec <worker home>']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('prints the usage and exits 1 for remote-exec with an argument after the directory, and starts no team', async () => {
+    await teamCommand(['remote-exec', '/x', '--json']);
+
+    expect(errors).toEqual(['Usage: omc team remote-exec <worker home>']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('refuses a directory that is not a remote worker home, exits 1, and starts no team', async () => {
+    await teamCommand(['remote-exec', '/x']);
+
+    expect(errors).toEqual(['remote-exec needs the home of a remote worker: <root>/remote-workers/<worker_id>']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, string[]]>([
+    ['a task that mentions remote-exec after its first word', ['fix', 'remote-exec', 'bug']],
+    ['a task whose first word starts with remote-exec', ['remote-exec is broken']],
+  ])('does not refuse %s as a reserved subcommand', async (_label, args) => {
+    await teamCommand(args);
+
+    expect(errors.join('\n')).not.toContain('Unsupported team command');
   });
 });

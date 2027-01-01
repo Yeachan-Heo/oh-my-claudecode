@@ -29,12 +29,20 @@ describe('omc acp --model', () => {
     expect(logOf(log)).not.toMatch(/^set_model /m);
   });
 
-  it('keeps session/set_model for an agent that has it, also when it offers a model config option', async () => {
+  it('sets the model through the config option when session/set_model rejects a plain name, with no failed attempt', async () => {
+    const { cwd, log } = projectWithAlias(['--model-option', '--set-model', '--effort-model']);
+
+    expect(await run(cwd, 'provider/model')).toEqual(['pong']);
+    expect(logOf(log)).toMatch(/^config model provider\/model$/m);
+    expect(logOf(log)).not.toMatch(/^set_model /m);
+  });
+
+  it('uses the config option, not session/set_model, when the agent offers both', async () => {
     const { cwd, log } = projectWithAlias(['--model-option', '--set-model']);
 
     expect(await run(cwd, 'model/high')).toEqual(['pong']);
-    expect(logOf(log)).toMatch(/^set_model model\/high$/m);
-    expect(logOf(log)).not.toMatch(/^config /m);
+    expect(logOf(log)).toMatch(/^config model model\/high$/m);
+    expect(logOf(log)).not.toMatch(/^set_model /m);
   });
 
   it('sends session/set_model for an agent that has it and no model config option', async () => {
@@ -44,8 +52,8 @@ describe('omc acp --model', () => {
     expect(logOf(log)).toMatch(/^set_model model\/high$/m);
   });
 
-  it('reports a rejected session/set_model without trying the config option', async () => {
-    const { cwd, log } = projectWithAlias(['--model-option', '--set-model']);
+  it('reports a model session/set_model rejects, when there is no model config option', async () => {
+    const { cwd, log } = projectWithAlias(['--set-model']);
 
     const failure = await failureOf(run(cwd, 'nope'));
     expect(failure).toMatchObject({ code: 'ACP_MODEL_UNSUPPORTED' });

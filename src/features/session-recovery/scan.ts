@@ -21,6 +21,7 @@ import {
   isSafeSessionId,
   type ProcessInfo,
   processInfo,
+  readRecoverRecord,
   recoverIndexPath,
   type RecoverRecord,
   recoverRecordPath,
@@ -294,7 +295,7 @@ function unknownOf(session: JudgedSession): UnknownSession {
   };
 }
 
-function ageSessionOf(session: JudgedSession, bootTime: number): AgeSession {
+function ageSessionOf(session: Omit<JudgedSession, 'alive'>, bootTime: number): AgeSession {
   const { record } = session;
   const transcriptPath = typeof record.transcript_path === 'string' ? record.transcript_path : undefined;
   const restarted = restartedSince(record, bootTime);
@@ -313,7 +314,7 @@ function ageSessionOf(session: JudgedSession, bootTime: number): AgeSession {
   };
 }
 
-function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate {
+function candidateOf(session: Omit<JudgedSession, 'alive'>, bootTime: number): RecoverCandidate {
   const context = ageSessionOf(session, bootTime);
   return { ...context, kind: classify(context.transcriptPath) };
 }
@@ -356,4 +357,28 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
 
 export function scanRecoverableSessions(options: ScanOptions = {}): RecoverCandidate[] {
   return scanSessions(options).candidates;
+}
+
+/**
+ * The candidate of one session, read from its record alone: its turn and its host process are not checked. Null when there is no
+ * record, when its host is of another machine (unless `sameMachine`), or when the machine did not restart since the record was written.
+ */
+export function candidateForSession({
+  omcRoot,
+  projectRoot,
+  sessionId,
+  bootTime,
+  sameMachine = false,
+}: {
+  omcRoot: string;
+  projectRoot: string;
+  sessionId: string;
+  bootTime: number;
+  sameMachine?: boolean;
+}): RecoverCandidate | null {
+  const record = readRecoverRecord(omcRoot, sessionId);
+  if (!record) return null;
+  if (!sameMachine && foreignHost(record)) return null;
+  if (!restartedSince(record, bootTime)) return null;
+  return candidateOf({ sessionId, record, projectRoot, omcRoot }, bootTime);
 }

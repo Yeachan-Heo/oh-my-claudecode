@@ -394,7 +394,7 @@ describe('omc checkpoint rollback', () => {
     expect(existsSync(join(bin, 'refused'))).toBe(true);
     expect(process.exitCode).toBe(1);
     expect(output(error)).toContain('git restore failed');
-    expect(output(error)).toContain('Some staged entries could not be put back in the index; check git status. The files as they were are in the pre-rollback checkpoint.');
+    expect(output(error)).toContain('Some staged entries could not be put back in the index; check git status. The pre-rollback checkpoint holds the files as they were, except the ones it left out for their size or as secrets.');
     expect(git(dir, ['ls-files', '--', 'big.bin'])).toBe('big.bin');
     expect(git(dir, ['ls-files', '--', 'plain.txt'])).toBe('');
   });

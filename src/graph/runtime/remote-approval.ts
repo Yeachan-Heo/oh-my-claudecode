@@ -496,6 +496,10 @@ export function writeApprovalDecision(
   if (readPendingRecord(runDir, activationId)?.kind === "answer") {
     throw new Error(`question "${activationId}" in run "${runId}" is a human-ask question: use approvals answer`);
   }
+  // A gate's poll ignores a plain decision, so one written here would leave the gate open: the gate is satisfied by `omc gate check`.
+  if (readGateRecord(runDir, activationId) !== null) {
+    throw new Error(`gate "${activationId}" in run "${runId}" is decided by omc gate check, not by approvals decide`);
+  }
   const record: ApprovalDecisionRecord = {
     decision,
     decided_at: new Date().toISOString(),

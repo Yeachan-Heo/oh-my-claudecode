@@ -6,14 +6,14 @@
  * so a project cannot switch a command on. The module is the first import of the CLI, so it loads no command module.
  */
 
-import { readFileSync, statSync } from 'fs';
-import { join } from 'path';
 import { loadableVariables, REGISTRY } from '../features/feature-panel/registry.js';
 import type { FeatureEntry, SettingEntry } from '../features/feature-panel/types.js';
 import { getClaudeConfigDir } from '../utils/config-dir.js';
+import { userSettingsEnv } from '../utils/user-settings-env.js';
 
 const SKIP_PARSE = 'OMC_CLI_SKIP_PARSE';
 const HOOK_ARG = '--hook=';
+const SERVICE_MARKERS = ['OMC_SERVICE', 'OMC_SERVICE_NAME', 'OMC_SERVICE_LAUNCHER'];
 
 export interface SettingsSwitchInput {
   /** The environment of the process. Loaded values are set here. */
@@ -27,48 +27,37 @@ export interface SettingsSwitchInput {
   reportError: (line: string) => void;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-/**
- * The env object of the user's settings.json. A missing file or a file without an env object gives {}. A file that cannot
- * be read, or that is not a regular file (a FIFO would block the read), is reported with one fixed line, and gives {} so that
- * the command goes on.
- */
-function readUserEnv(path: string, reportError: (line: string) => void): Record<string, unknown> {
-  let text: string;
-  try {
-    if (!statSync(path).isFile()) {
-      reportError(`settings.json could not be read: ${path}`);
-      return {};
-    }
-    text = readFileSync(path, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') reportError(`settings.json could not be read: ${path}`);
-    return {};
-  }
-  let data: unknown;
-  try {
-    data = JSON.parse(text.replace(/^\uFEFF/, ''));
-  } catch {
-    reportError(`settings.json is not valid JSON: ${path}`);
-    return {};
-  }
-  const env = isRecord(data) ? data.env : undefined;
-  return isRecord(env) ? env : {};
-}
-
 /**
  * Sets in `input.env` each switch of the user's settings.json that the shell does not set (a shell value wins, also an
- * empty one) and that the registry knows. Returns the switches it set. Nothing happens when OMC_CLI_SKIP_PARSE is set
- * or when the first argument is a hook call.
+ * empty one) and that the registry knows. Returns the switches it set. Under a service (OMC_SERVICE=1) it also returns each
+ * settings.json value that the environment already holds, and the service markers, so that they can be kept from tmux.
+ * Nothing happens when OMC_CLI_SKIP_PARSE is set or when the first argument is a hook call.
  */
 export function loadSettingsSwitches(input: SettingsSwitchInput): Map<string, string> {
   const loaded = new Map<string, string>();
   if (input.env[SKIP_PARSE] || input.argv[2]?.startsWith(HOOK_ARG)) return loaded;
 
-  const fileEnv = readUserEnv(join(input.configDir, 'settings.json'), input.reportError);
+  const { env: fileEnv, problem } = userSettingsEnv(input.configDir);
+  if (problem !== undefined) input.reportError(problem);
+
+  // The service keeps its state folder in settings.json, also when the shell sets another one. It is not a switch, so it is not in `loaded`.
+  const home = fileEnv.OMC_HOME;
+  if (input.argv[2] === 'service' && typeof home === 'string') input.env.OMC_HOME = home;
+
+  // Under a service the launcher has put the settings.json values into the environment. They are the values tmux must not get.
+  if (input.env.OMC_SERVICE === '1') {
+    for (const name of Object.keys(fileEnv)) {
+      const value = fileEnv[name];
+      if (name.startsWith('OMC_') && name !== 'OMC_HOME' && typeof value === 'string' && input.env[name] === value) {
+        loaded.set(name, value);
+      }
+    }
+    for (const name of SERVICE_MARKERS) {
+      const marker = input.env[name];
+      if (marker !== undefined) loaded.set(name, marker);
+    }
+  }
+
   const names = Object.keys(fileEnv).filter(
     (name) => name.startsWith('OMC_') && input.env[name] === undefined && typeof fileEnv[name] === 'string',
   );

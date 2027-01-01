@@ -1,9 +1,18 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { monitorTeam, resumeTeam, startTeam } from '../runtime.js';
+import { monitorTeam, resumeTeam, shutdownTeam, startTeam } from '../runtime.js';
 import type { TeamConfig } from '../runtime.js';
+
+const runtimeV2Mocks = vi.hoisted(() => ({
+  shutdownTeamV2: vi.fn(async (_teamName: string, _cwd: string, _options: unknown) => ({ outcome: 'cleaned' as const })),
+}));
+
+vi.mock('../runtime-v2.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../runtime-v2.js')>(),
+  shutdownTeamV2: runtimeV2Mocks.shutdownTeamV2,
+}));
 
 describe('runtime types', () => {
   it('TeamConfig has required fields', () => {
@@ -42,6 +51,21 @@ describe('runtime types', () => {
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
     rmSync(cwd, { recursive: true, force: true });
+  });
+
+  it('shutdownTeam closes the team through the API', async () => {
+    const instanceId = '11111111-1111-4111-8111-111111111111';
+    const cwd = '/tmp';
+    runtimeV2Mocks.shutdownTeamV2.mockClear();
+
+    await expect(shutdownTeam('api-close', 'api-close-session', cwd, 5000, undefined, undefined, undefined, instanceId))
+      .resolves.toBe(true);
+    expect(runtimeV2Mocks.shutdownTeamV2).toHaveBeenCalledWith('api-close', cwd, {
+      instanceId,
+      force: false,
+      timeoutMs: 5000,
+      closedBy: 'api',
+    });
   });
 
   it('monitorTeam rejects invalid team names before path usage', async () => {

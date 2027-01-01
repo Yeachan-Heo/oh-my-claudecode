@@ -125,14 +125,17 @@ describe('omc-doctor: the script defines each helper once', () => {
     expect(scriptSection('dispatch')).toContain("'cache-stale': () => cacheRepair('stale')");
   });
 
-  test('the script is plain Node: only built-in modules, no shell but the Windows npm call, no require', () => {
+  test('the script is plain Node: only built-in modules, no shell but the fixed-program helper on Windows, no require', () => {
     const imports = [...scriptText.matchAll(/^import .* from '([^']+)';$/gm)].map((match) => match[1]);
     expect(imports.length).toBeGreaterThan(3);
     for (const source of imports) expect(source.startsWith('node:')).toBe(true);
     expect(codeOf()).not.toMatch(/\brequire\(/);
     expect(codeOf().match(/shell: true/g)).toHaveLength(1);
-    expect(scriptSection('Step 1: npm latest')).toContain("process.platform == 'win32'");
-    expect(scriptSection('Step 1: npm latest')).toContain('shell: true');
+    // The one shell is the helper that runs a fixed program: only on Windows, and every call passes a constant program name.
+    expect(scriptText).toMatch(/^const spawnFixed = \(file, args, options\) => process\.platform == 'win32'$/m);
+    expect([...codeOf().matchAll(/spawnFixed\((\S+?),/g)].map((match) => match[1]).sort()).toEqual(["'claude'", "'npm'"]);
+    expect(scriptSection('Step 1: npm latest')).toContain("spawnFixed('npm', view, options)");
+    expect(scriptSection('Step 1: npm latest')).not.toContain('shell: true');
   });
 
   // A command is pasted into the Bash tool as plain text: nothing in the skill may be the history expansion of a shell.

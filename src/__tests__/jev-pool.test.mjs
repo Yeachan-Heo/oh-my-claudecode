@@ -5,7 +5,7 @@
  * that commits or releases the reservations.
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -17,6 +17,7 @@ import {
   countAlive,
   countOccupied,
   countSessions,
+  readerInvocation,
   refusalText,
   releaseAgent,
   releaseAgentByToolUseId,
@@ -517,6 +518,38 @@ describe('event handling with OMC_JEV_POOL=1', () => {
       expect(runHook('post-tool-use-failure.mjs', input, env, cwd).status).toBe(0);
     }
     expect(countOccupied(logDir)).toBe(1);
+  });
+});
+
+describe('the claude agents reader on Windows', () => {
+  it('finds a bare claude on PATH and starts its .cmd shim through cmd.exe, and runs argv as it is on other platforms', () => {
+    const bin = realpathSync.native(makeDir('jev-pool-bin-'));
+    writeFileSync(join(bin, 'claude.cmd'), '@echo off\r\n');
+    const env = { PATH: bin, ComSpec: 'C:\\Windows\\system32\\cmd.exe' };
+    const onWindows = readerInvocation(['claude', 'agents', '--json'], env, 'win32');
+    expect(onWindows.file).toBe('C:\\Windows\\system32\\cmd.exe');
+    expect(onWindows.windowsVerbatimArguments).toBe(true);
+    expect(onWindows.args.slice(0, 3)).toEqual(['/d', '/s', '/c']);
+    expect(onWindows.args[3]).toContain(`"${join(bin, 'claude.cmd')}" "agents" "--json"`);
+    expect(readerInvocation(['claude', 'agents', '--json'], env, 'linux')).toEqual({
+      file: 'claude',
+      args: ['agents', '--json'],
+      windowsVerbatimArguments: false,
+    });
+  });
+
+  it('runs the npm shim of a package bin through node, not through cmd.exe', () => {
+    const bin = realpathSync.native(makeDir('jev-pool-npm-'));
+    const pkg = join(bin, 'node_modules', '@anthropic-ai', 'claude-code');
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@anthropic-ai/claude-code', bin: { claude: './cli.js' } }));
+    writeFileSync(join(pkg, 'cli.js'), '');
+    writeFileSync(join(bin, 'claude.cmd'), '@ECHO off\r\n"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n');
+    expect(readerInvocation(['claude', 'agents', '--json'], { PATH: bin }, 'win32')).toEqual({
+      file: process.execPath,
+      args: [join(pkg, 'cli.js'), 'agents', '--json'],
+      windowsVerbatimArguments: false,
+    });
   });
 });
 

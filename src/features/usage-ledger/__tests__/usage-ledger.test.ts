@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 function stateRoot(): string {
-  const dir = mkdtempSync(join(tmpdir(), 'omc-usage-feature-'));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-usage-feature-')));
   dirs.push(dir);
   mkdirSync(join(dir, 'ultragoal'), { recursive: true });
   mkdirSync(join(dir, 'usage'), { recursive: true });
@@ -71,6 +71,25 @@ describe('usage summary of the ultragoal goals', () => {
     const summary = await usageSummaryOf(root, { nowMs: NOW });
     expect(summary.goals.G001.costUsd).toBeCloseTo(3, 10);
     expect(summary.goals.G001.costPartial).toBe(false);
+  });
+
+  it('prices a row without tokens at zero, so it does not make the cost partial', async () => {
+    const root = stateRoot();
+    writeLedger(root, [{ ts: iso(NOW - 3600_000), event: 'goal_started', goalId: 'G001' }]);
+    writeRows(root, 's1', [{ ts: iso(NOW - 60_000), id: 'a', agent: 'main', model: '<synthetic>', input: 0, output: 0, cacheCreation: 0, cacheRead: 0 }]);
+    const summary = await usageSummaryOf(root, { nowMs: NOW });
+    expect(summary.goals.G001.messages).toBe(1);
+    expect(summary.goals.G001.costUsd).toBe(0);
+    expect(summary.goals.G001.costPartial).toBe(false);
+  });
+
+  it('keeps the cost partial for a model without a price that has tokens', async () => {
+    const root = stateRoot();
+    writeLedger(root, [{ ts: iso(NOW - 3600_000), event: 'goal_started', goalId: 'G001' }]);
+    writeRows(root, 's1', [{ ts: iso(NOW - 60_000), id: 'a', agent: 'main', model: 'unpriced-model', input: 100, output: 0, cacheCreation: 0, cacheRead: 0 }]);
+    const summary = await usageSummaryOf(root, { nowMs: NOW });
+    expect(summary.goals.G001.costUsd).toBeNull();
+    expect(summary.goals.G001.costPartial).toBe(true);
   });
 });
 

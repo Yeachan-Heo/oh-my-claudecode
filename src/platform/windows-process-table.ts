@@ -14,7 +14,10 @@ import { promisify } from 'node:util';
 
 export interface WindowsProcessEntry {
   ppid: number;
-  /** Start time of the process in .NET ticks (UTC), or null when Windows did not report it. */
+  /**
+   * Start time of the process in .NET ticks (UTC). Null when Windows did not report it, or when it does not agree with the
+   * creation time of the row: the PID then belonged to another process at the time of the lookup.
+   */
   startTicks: string | null;
   /** Executable name as Win32_Process.Name gives it, for example claude.exe. */
   name: string;
@@ -26,7 +29,7 @@ export type WindowsProcessTable = Map<number, WindowsProcessEntry>;
 
 export interface WindowsChild {
   pid: number;
-  /** Start time of the child in .NET ticks (UTC); a child is listed only when its start time is known. */
+  /** Start time of the child in .NET ticks (UTC); a child is listed only when its start time is known and confirmed. */
   startTicks: string;
   name: string;
   commandLine: string;
@@ -39,15 +42,17 @@ export const WINDOWS_PROCESS_TABLE_TIMEOUT_MS = 5000;
 // and the table reads as unknown.
 export const WINDOWS_PROCESS_TABLE_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
-// One line per process: "<pid>|<parent pid>|<start ticks>|<name>|<command line>". The ticks are empty when the process
-// cannot be opened or when the PID no longer names the process the CIM row described (it exited and its PID was reused
-// before the lookup): taking a later process's start time would pair the stale ParentProcessId with a replacement
-// process. Win32_Process.CreationDate has microsecond precision and StartTime has 100 ns ticks (1 microsecond = 10
-// ticks), so the two match only when they differ by less than 10 ticks. The separator cannot occur in a file name, so
-// the name is the field before the command line, which keeps its own pipes.
-const PROCESS_TABLE_SCRIPT = "Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { $t = ''; try { $p = [System.Diagnostics.Process]::GetProcessById([int]$_.ProcessId); if (-not $p.HasExited -and $_.CreationDate) { $start = [long]$p.StartTime.ToUniversalTime().Ticks; $created = ([DateTime]$_.CreationDate).ToUniversalTime().Ticks; if ([Math]::Abs($start - $created) -lt 10) { $t = [string]$start } } } catch {}; $c = [string]$_.CommandLine -replace '[\\r\\n]+', ' '; '{0}|{1}|{2}|{3}|{4}' -f $_.ProcessId, $_.ParentProcessId, $t, $_.Name, $c }";
+// One line per process: "<pid>|<parent pid>|<start ticks>|<creation ticks>|<name>|<command line>". The start ticks come from
+// the process opened by its PID and are empty when it cannot be opened; the creation ticks come from the Win32_Process row.
+// The separator cannot occur in a file name, so the name is the field before the command line, which keeps its own pipes.
+const PROCESS_TABLE_SCRIPT = "Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { $t = ''; $k = ''; try { $t = [string][System.Diagnostics.Process]::GetProcessById([int]$_.ProcessId).StartTime.ToUniversalTime().Ticks; $k = [string]$_.CreationDate.ToUniversalTime().Ticks } catch {}; $c = [string]$_.CommandLine -replace '[\\r\\n]+', ' '; '{0}|{1}|{2}|{3}|{4}|{5}' -f $_.ProcessId, $_.ParentProcessId, $t, $k, $_.Name, $c }";
 
 const PROCESS_TABLE_ARGS = ['-NoProfile', '-NonInteractive', '-Command', PROCESS_TABLE_SCRIPT];
+
+// The start time of a process and its Win32_Process creation time are read at different moments, and each is rounded. A gap
+// above one second means the PID was reused between the table read and the PID lookup, so the start time is another
+// process's and is not trusted. A PID reused within the same second is not told apart by this check.
+const START_MATCHES_CREATION_TICKS = BigInt(10_000_000);
 
 type RunOptions = { encoding: 'utf8'; timeout: number; maxBuffer: number; windowsHide: boolean };
 export type AsyncRun = (file: string, args: string[], options: RunOptions) => Promise<{ stdout: string }>;
@@ -63,7 +68,15 @@ const runOptions = (): RunOptions => ({
   windowsHide: true,
 });
 
-const ROW = /^(\d+)\|(\d+)\|(\d*)\|([^|]*)\|(.*)$/;
+const ROW = /^(\d+)\|(\d+)\|(\d*)\|(\d*)\|([^|]*)\|(.*)$/;
+
+/** The start ticks of a row when its two readings of the process agree, else null. */
+function confirmedStartTicks(startTicks: string, creationTicks: string): string | null {
+  if (startTicks === '' || creationTicks === '') return null;
+  const gap = BigInt(startTicks) - BigInt(creationTicks);
+  const distance = gap < BigInt(0) ? -gap : gap;
+  return distance <= START_MATCHES_CREATION_TICKS ? startTicks : null;
+}
 
 /**
  * Parses the output of the process table script. Null when a line does not have the expected form, a PID is not a safe
@@ -82,9 +95,9 @@ export function parseWindowsProcessTable(stdout: string): WindowsProcessTable | 
     if (pid === 0) continue;
     table.set(pid, {
       ppid: Number(match[2]),
-      startTicks: match[3] === '' ? null : match[3],
-      name: match[4],
-      commandLine: match[5],
+      startTicks: confirmedStartTicks(match[3], match[4]),
+      name: match[5],
+      commandLine: match[6],
     });
   }
   return table.size > 0 ? table : null;

@@ -470,6 +470,29 @@ const features: FeatureEntry[] = [
     docs: 'docs/REFERENCE.md#team-history',
   },
   {
+    id: 'team-mail-reminders',
+    group: 'teams',
+    title: 'Remind Claude of team mail',
+    summary: 'At session start, show team work that waits, and hold one Stop per open worker question.',
+    switch: { kind: 'env', env: 'OMC_TEAM_MAIL_REMINDERS', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A stop is held once for each worker question the leader has not answered.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Remembers which finished results it has shown, and the questions already shown.',
+      },
+    ],
+    surface: 'session',
+    needs: [],
+    docs: 'docs/HOOKS.md',
+  },
+  {
     id: 'team-custom-providers',
     group: 'teams',
     title: 'Use other AI programs in teams',
@@ -486,6 +509,38 @@ const features: FeatureEntry[] = [
     surface: 'cli',
     needs: [{ kind: 'config', file: 'omc-jsonc', path: 'team.customProviders' }],
     docs: 'docs/REFERENCE.md#team-custom-providers',
+  },
+  {
+    id: 'team-provider-hooks',
+    group: 'teams',
+    title: 'Status hooks for team workers',
+    summary: 'Adds OMC status hooks to Codex or Cursor, so omc team reads the state of those workers exactly.',
+    switch: {
+      kind: 'manual',
+      howTo:
+        'Run omc team hooks install codex (or cursor) in a terminal and answer y. omc team hooks remove codex (or cursor) undoes it. Nothing is installed by default.',
+    },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Adds OMC entries to hooks.json in the Codex or Cursor home and keeps a copy of the hook script in the OMC state folder.',
+      },
+      {
+        kind: 'removes-protection',
+        when: 'on',
+        text: 'Codex marks the added hooks as trusted, so they run without its review prompt.',
+      },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'Every Codex and Cursor session runs the hook command; the script itself starts only for omc team workers.',
+      },
+    ],
+    surface: 'cli',
+    needs: [{ kind: 'program', anyOf: ['codex', 'cursor-agent'] }],
+    docs: 'docs/REFERENCE.md#omc-team-hooks',
   },
   {
     id: 'teams-auto-merge',
@@ -924,7 +979,7 @@ const features: FeatureEntry[] = [
     id: 'agent-cli-updates',
     group: 'teams',
     title: 'Check agent programs for new versions',
-    summary: 'Shows the agent programs your teams use that have a newer version. Nothing updates itself.',
+    summary: 'Shows agent programs your teams use with a newer version. OMC_AGENT_CLI_AUTO_UPDATE=1 updates them.',
     switch: { kind: 'env', env: 'OMC_AGENT_CLI_UPDATE_CHECK', on: '1', off: '0' },
     whenUnset: { state: 'off' },
     effects: [
@@ -1053,6 +1108,22 @@ const settings: SettingEntry[] = [
     feature: 'acp',
   },
   // agent CLI version check
+  {
+    kind: 'option',
+    name: 'OMC_AGENT_CLI_AUTO_UPDATE',
+    feature: 'agent-cli-updates',
+    title: 'Update agent programs by themselves',
+    summary: 'Updates an out-of-date agent program by itself when it is not running, after the check finds it.',
+    switch: { kind: 'env', env: 'OMC_AGENT_CLI_AUTO_UPDATE', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'Runs the install command of each out-of-date agent program that is not running. On Windows it only prints the command.',
+      },
+    ],
+  },
   {
     kind: 'value',
     name: 'OMC_UPDATE_REGISTRY_BASE',
@@ -1468,6 +1539,42 @@ const settings: SettingEntry[] = [
     effects: [],
   },
   {
+    kind: 'option',
+    name: 'OMC_PANE_RULES_UPDATE',
+    feature: 'team-runtime',
+    title: 'Update pane rules from GitHub',
+    summary: 'Off by default. Set to 1: fetch newer screen rules from GitHub for teams with non-Claude workers.',
+    switch: { kind: 'env', env: 'OMC_PANE_RULES_UPDATE', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Saves the downloaded rules and the time of each attempt in the pane-rules folder of the OMC state folder.',
+      },
+    ],
+  },
+  {
+    kind: 'option',
+    name: 'OMC_TEAM_MAIL_RETRY',
+    feature: 'team-runtime',
+    title: 'Retry team messages that stayed unsent',
+    summary: 'Off by default. Set to 1: OMC sends again a team message that a worker pane did not take.',
+    switch: { kind: 'env', env: 'OMC_TEAM_MAIL_RETRY', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [],
+  },
+  {
+    kind: 'option',
+    name: 'OMC_TEAM_LEADER_DRAFT_GUARD',
+    feature: 'team-runtime',
+    title: 'Keep your draft from team messages',
+    summary: 'With OMC_TEAM_MAIL_RETRY=1, a team message waits while you have unsent text in the leader panel.',
+    switch: { kind: 'env', env: 'OMC_TEAM_LEADER_DRAFT_GUARD', on: '1', off: '0' },
+    whenUnset: { state: 'on' },
+    effects: [],
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_ENGAGED_PANE_RECHECK_MS',
     feature: 'team-runtime',
@@ -1647,6 +1754,27 @@ const settings: SettingEntry[] = [
         kind: 'blocks',
         when: 'on',
         text: 'With a limit of 1 to 100 set at team start, retry, wait, status and the leader message act at that many failures, and claim-task refuses the task until omc team retry --override runs it again.',
+      },
+    ],
+  },
+  {
+    kind: 'option',
+    name: 'OMC_TEAM_ACP',
+    feature: 'team-runtime',
+    title: 'Run team workers over ACP',
+    summary: 'Run the workers of the listed providers over an ACP session, not as their own CLI with a prompt.',
+    switch: {
+      kind: 'manual',
+      env: 'OMC_TEAM_ACP',
+      off: '0',
+      howTo: 'Set OMC_TEAM_ACP to a comma-separated list of gemini, opencode and codex before omc team starts, e.g. gemini,codex. 0 or an empty value turns it off. An unknown name stops the start before any pane opens. A worker stays native, as its own CLI, when the launch needs what only that CLI gives: OMC_TEAM_EXECUTION_BACKEND set to docker or podman, OMC_SANDBOX_MODE, OMC_WORKER_BINARY_ATTEST=1, an unreadable ACP config or, for Codex, OMC_TEAM_WORKER_PERMISSIONS set to guarded or probe. The start prints the reason once per provider.',
+    },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'Each worker of a listed provider starts an ACP agent in its pane, and its tasks are sent to that agent over the session.',
       },
     ],
   },
@@ -1834,6 +1962,14 @@ const internal: GroupFile['internal'] = [
     reason: 'Set to 1 by the team launch for Claude read-only workers when OMC_TEAM_WORKER_PERMISSIONS is guarded or probe; the PreToolUse guard reads it. The panel switch is OMC_TEAM_WORKER_PERMISSIONS.',
   },
   {
+    name: 'OMC_TEAM_NAME',
+    reason: 'Set by the team launch for each worker to the team name; the hooks and the team API read it. The user does not set it.',
+  },
+  {
+    name: 'OMC_TEAM_REMOTE_HOME',
+    reason: 'Set by the remote worker start to the home directory of the remote worker; the team API then sends its requests to the outbox there. The user does not set it.',
+  },
+  {
     name: 'OMC_TEAM_STATE_ROOT',
     reason: 'Set by the team launch for each worker to the state root of the team; the team API and the advisor read it.',
   },
@@ -1843,7 +1979,7 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'OMC_TEAM_WORKER_TRANSPORT',
-    reason: 'Read by scripts/provider-state-hook.mjs: acp leaves the worker provider state to the ACP host, so the hook writes nothing. No file in src sets it.',
+    reason: 'Set by the team launch for a worker that runs over ACP.',
   },
   {
     name: 'OMC_TEAM_WORKTREE_PATH',
@@ -1879,7 +2015,7 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'OMC_TEAM_SCALING_ENABLED',
-    reason: 'Gate of scaleUp and scaleDown in src/team/scaling.ts; src/team/index.ts exports both for programs, and no command or hook calls them.',
+    reason: 'Gate of scaleUp in src/team/scaling.ts; src/team/index.ts exports it for programs, and no command or hook calls it. scaleDown, used by omc team release, has no gate.',
   },
   {
     name: 'OMC_FLEET_GH_TOKEN',

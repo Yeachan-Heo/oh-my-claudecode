@@ -417,6 +417,17 @@ describe('mail trigger', () => {
     expect(logged.some((line) => line.includes('already handled'))).toBe(false);
   });
 
+  it('two mails with the same text and no Message-ID, sent on different days, each run claude and get their own reply', async () => {
+    verified();
+    await mailboxPoll(root, trigger, [{ id: 1 }]);
+    const earlier = `Date: ${new Date(NOW - 10 * 60_000).toUTCString()}`;
+    writeMessage(2, ['From: szef@firma.pl', earlier], 'Ten sam list.');
+    writeMessage(3, ['From: szef@firma.pl', fresh()], 'Ten sam list.');
+    await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    await waitFor(() => runsOf(root).length === 2 && !mailJobsPending(trigger));
+    expect(runsOf(root)).toHaveLength(2);
+  });
+
   it('two sessions on one account run a mail once: only the holder of the lease polls', async () => {
     verified();
     writeCursor(cursorFile(trigger.stateDir, ACCOUNT), { lastUid: 1 });
@@ -1029,6 +1040,18 @@ describe('mail trigger', () => {
       await mailboxPoll(root, trigger, [{ id: 1 }, { id: 2 }]);
       await waitFor(() => logged.some((line) => line.includes('already handled')));
       expect(runsOf(root)).toHaveLength(1);
+    });
+
+    it('decodes the subject of a pushed mail once: an encoded word written inside the subject stays as text', async () => {
+      verified();
+      trigger.config = { ...trigger.config, delivery: 'inject' };
+      await mailboxPoll(root, trigger, [{ id: 1 }]);
+      // The subject encodes the text `=?UTF-8?Q?x?=`. One decoding gives that text; a second one would give `x`.
+      const subject = '=?UTF-8?Q?=3D=3FUTF-8=3FQ=3Fx=3F=3D?=';
+      const raw = mail(['From: szef@firma.pl', 'Message-ID: <kodowany-push@firma.pl>', `Subject: ${subject}`, fresh()], 'Zrób kopię.');
+      expect((await acceptPush(trigger, { messages: [{ id: 'k-1', from: 'szef@firma.pl', raw }] })).status).toBe(202);
+      await waitFor(() => emitted.length === 1);
+      expect(emitted[0].content).toContain('Subject: =?UTF-8?Q?x?=');
     });
 
     it('does not run claude for a message without raw, because it can only be unverified', async () => {

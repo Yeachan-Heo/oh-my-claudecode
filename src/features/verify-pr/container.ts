@@ -354,7 +354,18 @@ export async function execInRound(options: { roundDir: string; timeoutSec: numbe
   return consent ? execOnHost(options) : execInGate(options);
 }
 
-/** Removes the round's container by name; a container that is already gone is not an error. A host or vm round has none. */
+/** The mode that boundary.json names, or undefined when the round has no boundary.json. */
+function boundaryModeOf(roundDir: string): unknown {
+  const boundaryPath = join(roundDir, 'boundary.json');
+  if (!existsSync(boundaryPath)) return undefined;
+  return (JSON.parse(readFileSync(boundaryPath, 'utf8')) as { mode?: unknown } | null)?.mode;
+}
+
+/**
+ * Removes the round's container by name; a container that is already gone is not an error. A host, vm or waived round has none.
+ * A waived round has no gate, so it is recognised by boundary.json alone. Once a gate exists the container is removed, whatever
+ * boundary.json says, because the PR code can rewrite boundary.json.
+ */
 export function stopRound(roundDir: string): void {
   // A host or vm round has no container, but the PR code wrote into its home inside the round: that directory is removed.
   // consentOf has checked that roundDir is the round the consent names.
@@ -362,6 +373,7 @@ export function stopRound(roundDir: string): void {
     rmSync(join(roundDir, HOST_HOME_DIR), { recursive: true, force: true });
     return;
   }
+  if (!existsSync(join(roundDir, 'boundary-gate.json')) && boundaryModeOf(roundDir) === 'waived') return;
   const gate = readGate(roundDir);
   runtimeCall(gate.runtime, ['rm', '-f', gate.name]);
 }

@@ -5,7 +5,8 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { atomicWriteJsonSync, userFileWriteTarget } from '../lib/atomic-write.js';
+import { acquireFileLockSync, lockPathFor, releaseFileLockSync } from '../lib/file-lock.js';
 import { callsConfigPath } from '../voice/calls/config.js';
 
 export const PHONE_MODELS = ['agent'] as const;
@@ -56,6 +57,8 @@ export interface PhoneConfig {
 
 const DEFAULT_PORT = 8092;
 const DEFAULT_SESSION = { model: 'sonnet', effort: 'medium' } as const;
+/** How long a write of calls.json waits for the lock the feature panel and setup take on the same file. */
+export const CALLS_LOCK_TIMEOUT_MS = 2_000;
 const E164 = /^\+[1-9][0-9]{6,14}$/;
 const LANGUAGE_TAG = /^[a-z]{2}-[A-Z]{2}$/;
 const COUNTRY_CODE = /^[A-Z]{2}$/;
@@ -72,17 +75,48 @@ export function readPhoneConfig(file: string = callsConfigPath()): PhoneConfig {
 /**
  * Writes the keys given into the `phone` object and leaves every other key of calls.json as it was, including keys this
  * code does not know. A value of undefined removes its key. The whole result is checked before anything is written.
+ *
+ * The read and the write run under the lock the feature panel takes on the same file. Setup holds that lock for its whole
+ * run and writes from inside it: a lock that names this process as its holder is therefore taken as held here, and the
+ * write goes ahead without a second acquire. Writes of this process run one after another, so none is mid-change then.
+ * A symbolic link is followed, so the link stays and its target gets the write.
  */
 export function writePhoneConfig(patch: Partial<PhoneConfig>, file: string = callsConfigPath()): void {
-  const top = readCallsFile(file);
-  const phone: Record<string, unknown> = { ...phoneObject(top) };
-  for (const [key, value] of Object.entries(patch)) {
-    if (value === undefined) delete phone[key];
-    else phone[key] = value;
+  const target = userFileWriteTarget(file);
+  const lockPath = lockPathFor(target);
+  const change = (): void => {
+    const top = readCallsFile(target);
+    const phone: Record<string, unknown> = { ...phoneObject(top) };
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === undefined) delete phone[key];
+      else phone[key] = value;
+    }
+    const next = { ...top, phone };
+    parsePhone(next);
+    atomicWriteJsonSync(target, next);
+  };
+  if (lockHeldByThisProcess(lockPath)) {
+    change();
+    return;
   }
-  const next = { ...top, phone };
-  parsePhone(next);
-  atomicWriteJsonSync(file, next);
+  const handle = acquireFileLockSync(lockPath, { timeoutMs: CALLS_LOCK_TIMEOUT_MS });
+  if (handle === null) throw new Error('calls.json is being written by another command.');
+  try {
+    change();
+  } finally {
+    releaseFileLockSync(handle);
+  }
+}
+
+/** True when the lock file names this process as its holder. An unreadable or foreign lock is not this process's. */
+function lockHeldByThisProcess(lockPath: string): boolean {
+  if (!existsSync(lockPath)) return false;
+  try {
+    const payload = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown } | null;
+    return payload?.pid === process.pid;
+  } catch {
+    return false;
+  }
 }
 
 type Raw = Record<string, unknown>;
@@ -127,7 +161,7 @@ function parsePhone(top: Raw): PhoneConfig {
   return {
     accountId: textOf(inherited('accountId')) ?? '',
     from: e164Of(inherited('from')) ?? '',
-    ownerNumber: e164Of(inherited('ownerNumber')) ?? '',
+    ownerNumber: ownerNumberOfSource(inherited('ownerNumber')) ?? '',
     fishVoiceId: textOf(inherited('fishVoiceId')) ?? '',
     language: languageOf(inherited('language')) ?? '',
     livekitUrl: websocketUrlOf(own('livekitUrl')) ?? '',
@@ -171,6 +205,30 @@ function e164Of(source: Source): string | undefined {
   const value = textOf(source);
   if (value !== undefined && !E164.test(value)) throw new Error(`calls.json ${source.name} must be an E.164 number`);
   return value;
+}
+
+/**
+ * The owner's number in E.164 form, read as scripts/phone/phone_numbers.py reads it: spaces, dashes and brackets are
+ * ignored; a Polish number is +48 and nine digits (also 48 and nine digits, or nine digits alone); any other number is +
+ * and 8 to 15 digits. Null when no spelling matches.
+ */
+export function ownerNumberOf(value: string): string | null {
+  const compact = value.replace(/[\s\-()]/g, '');
+  if (!compact.startsWith('+')) {
+    if (/^[0-9]{9}$/.test(compact)) return `+48${compact}`;
+    return /^48[0-9]{9}$/.test(compact) ? `+${compact}` : null;
+  }
+  const digits = compact.slice(1);
+  if (digits.startsWith('48')) return /^48[0-9]{9}$/.test(digits) ? compact : null;
+  return /^[1-9][0-9]{7,14}$/.test(digits) ? compact : null;
+}
+
+function ownerNumberOfSource(source: Source): string | undefined {
+  const value = textOf(source);
+  if (value === undefined) return undefined;
+  const owner = ownerNumberOf(value);
+  if (owner === null) throw new Error(`calls.json ${source.name} must be an E.164 number`);
+  return owner;
 }
 
 function languageOf(source: Source): string | undefined {

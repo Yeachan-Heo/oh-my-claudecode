@@ -58,6 +58,20 @@ teams that cannot be read
 - `asks` lists the open questions only with `OMC_WISHLIST=1` (see TOOLS.md, Wish List). A question of a project whose directory no longer exists is left out, and nothing is deleted. A question of a session switched off-record is left out with `--exclude-off-record`.
 - `refs` on a session row lists the issue and pull request numbers that the session works on, from its prompts and its branch name. They are recorded only with `OMC_WORK_REFS=1` (see HOOKS.md, Work refs). A team worker row has no `refs`.
 
+## Other computers
+
+`omc attention --hosts [names]` lists the agents of other computers beside this one. `names` is a comma-separated list of registry names; with no value every computer of the ssh registry is asked. It implies `--agents`. Without `--hosts` nothing connects. A name the registry does not hold exits 1 before any connection: `No ssh host named <name>. Known: <list>`.
+
+Each other computer answers through its remote runner (the `overview` operation) over ssh. Connect one with three steps:
+
+1. On this computer: `omc ssh add <name> <host>`.
+2. On the other computer: `omc remote grant <name> --pubkey <file>`, and add the line it prints to its `authorized_keys`.
+3. On the other computer: `omc remote allow <name> overview`.
+
+A computer that gives no overview is still listed, first, with its reason (`no contact`, `no answer`, `not shown`, `failed`); the others are shown as usual. A computer whose team state sits under its own `OMC_STATE_DIR` lists those teams as unreadable until that variable is also set for ssh connections.
+
+`omc attention --hosts --json` prints `{ schema_version, machines }`, one entry per computer (this one first). Its exit code is 0 even when some computers do not answer.
+
 ## Reply
 
 `omc attention reply <session-id> <text>`:

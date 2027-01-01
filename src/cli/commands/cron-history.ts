@@ -11,7 +11,7 @@ import { parseSimpleCron } from './intake.js';
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Missed times are reported for this many days; older `missed` rows are dropped from the file. */
 export const MISSED_WINDOW_DAYS = 7;
-/** A scheduled time this close to now may belong to a run that is still starting, so it is not reported missed yet. */
+/** The newest scheduled time within this long before now may be the one a run that is starting now serves, so it is not reported missed. */
 export const MISSED_GRACE_MS = 120_000;
 /** Slack over a job's time limit before a `started` row with no `finished` row counts as interrupted. */
 const INTERRUPT_SLACK_MS = 660_000;
@@ -171,7 +171,8 @@ export function lastRunOf(rows: CronHistoryRow[], timeoutSec: number, now: Date)
 
 /**
  * The scheduled times after the anchor (the last run start, or addedAt when that is later or no run has started) that did not happen:
- * up to the grace point before `now`, before `wake.until`, and within the last MISSED_WINDOW_DAYS before `now`. None without an anchor.
+ * up to `now`, before `wake.until`, and within the last MISSED_WINDOW_DAYS before `now`. The newest of them is left out when it is
+ * within MISSED_GRACE_MS of `now`, because the run that starts now serves it. None without an anchor.
  */
 function periodMissed(rows: CronHistoryRow[], timing: JobTiming, now: Date): MissedFires | null {
   const starts = [timeOf(lastStarted(rows)?.at), timeOf(timing.addedAt)].filter((ms): ms is number => ms !== undefined);
@@ -181,12 +182,16 @@ function periodMissed(rows: CronHistoryRow[], timing: JobTiming, now: Date): Mis
   if (next === null) return null;
   const until = timeOf(timing.wakeUntil);
   // The last whole millisecond before `until`: a run at `until` does nothing, so that time is not missed.
-  const end = Math.min(now.getTime() - MISSED_GRACE_MS, until === undefined ? Number.POSITIVE_INFINITY : until - 1);
+  const end = Math.min(now.getTime(), until === undefined ? Number.POSITIVE_INFINITY : until - 1);
   const floor = now.getTime() - MISSED_WINDOW_DAYS * DAY_MS;
-  return countFires(next, Math.max(anchor, floor), end);
+  const from = Math.max(anchor, floor);
+  const fires = countFires(next, from, end);
+  if (fires === null || fires.last.getTime() <= now.getTime() - MISSED_GRACE_MS) return fires;
+  // Only the newest time is held back: the earlier ones had no run and stay missed.
+  return countFires(next, from, fires.last.getTime() - 1);
 }
 
-/** The scheduled runs since the last run start that did not happen, up to the grace point before `now`; read by a run before it starts. */
+/** The scheduled runs since the last run start that did not happen, up to `now` (see periodMissed); read by a run before it starts. */
 export function unrecordedRuns(rows: CronHistoryRow[], timing: JobTiming, now: Date): MissedFires | null {
   return periodMissed(rows, timing, now);
 }

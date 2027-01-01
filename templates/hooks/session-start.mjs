@@ -1617,6 +1617,32 @@ ${agentsContent}
       }
     }
 
+    // Team mail (OMC_TEAM_MAIL_REMINDERS), the same block as scripts/session-start.mjs: the full form when the aggregate budget keeps it
+    // whole, else the short form, else nothing. It is marked shown below only when the final context carries it.
+    let teamMailBlock = null;
+    let teamMailText = null;
+    if (topLevelSession && ['startup', 'resume', 'clear'].includes(data.source)) {
+      try {
+        const { teamMailStartBlock } = await import(pathToFileURL(join(__dirname, 'lib', 'team-mail-start.mjs')).href);
+        // The leader reader ships in the plugin build; without a plugin root a team led by another session stays unknown.
+        const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT?.trim();
+        teamMailBlock = teamMailStartBlock({
+          omcRoot,
+          sessionId,
+          now: Date.now(),
+          env: process.env,
+          leaderModule: pluginRoot ? join(pluginRoot, 'dist', 'team', 'team-leader.js') : null,
+        });
+      } catch {
+        // A failure of the team mail never breaks session start.
+      }
+    }
+    if (teamMailBlock) {
+      teamMailText = [teamMailBlock.full, teamMailBlock.short]
+        .find((text) => text && buildSessionStartAdditionalContext([...messages, text]).includes(text)) ?? null;
+      if (teamMailText) messages.push(teamMailText);
+    }
+
     // Opt-in beads hint, kept last so the aggregate budget cuts it before earlier context.
     const beadsContext = await beadsDetectMessage({ cwd: directory, env: process.env }).catch(() => null);
     if (beadsContext) messages.push(beadsContext);
@@ -1677,6 +1703,7 @@ ${agentsContent}
       additionalContext = buildSessionStartAdditionalContext(messages);
     }
 
+    if (teamMailText && additionalContext.includes(teamMailText)) teamMailBlock.commit(teamMailText);
     if (messages.length > 0 || userMessages.length > 0) {
       const output = {
         continue: true,

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import type { CodexModelDiscovery } from '../../../lib/codex-model-discovery.js';
 
 const runtimeV2Mocks = vi.hoisted(() => ({
   isRuntimeV2Enabled: vi.fn(() => true),
@@ -60,6 +61,13 @@ vi.mock('../../../team/monitor.js', async (importOriginal) => {
   };
 });
 
+// The Codex question starts the codex app-server; the start test answers it from this stub.
+const codexAccountMocks = vi.hoisted(() => ({
+  readCodexAccount: vi.fn(async (): Promise<CodexModelDiscovery> => ({ models: [{ id: 'gpt-5.5' }], entitlement: 'unverified' })),
+}));
+
+vi.mock('../../../team/codex-account-check.js', () => ({ readCodexAccount: codexAccountMocks.readCodexAccount }));
+
 // The start resolves each worker's CLI on this host. A fake path keeps the start independent of which programs the machine has.
 vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../../team/cli-detection.js')>(),
@@ -68,6 +76,7 @@ vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
 
 describe('teamCommand role-only shorthand', () => {
   const originalCwd = process.cwd();
+  const workerFolder = '/fake/workspace/worker-1';
   let logSpy: ReturnType<typeof vi.spyOn>;
   let errorSpy: ReturnType<typeof vi.spyOn>;
 
@@ -365,7 +374,7 @@ describe('teamCommand role-only shorthand', () => {
       teamName: 'fix-the-bug',
       sessionName: 'team-session',
       instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      config: { worker_count: 1 },
+      config: { worker_count: 1, workers: [{ name: 'worker-1', working_dir: workerFolder }] },
       startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:claude_directory_consent_required' }],
     });
     const { teamCommand } = await import('../team.js');
@@ -375,6 +384,7 @@ describe('teamCommand role-only shorthand', () => {
     const stderr = errorSpy.mock.calls.flat().join('\n');
     expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_notify_failed:claude_directory_consent_required');
     expect(stderr).toContain('git worktree list');
+    expect(stderr).toContain(`The worker folder is ${workerFolder}.`);
     expect(stderr).toContain("Run `claude` once in the repository's main folder");
     expect(stderr).toContain('choose "Yes, I trust this folder"');
     expect(stderr).toContain('then run omc team again');
@@ -386,7 +396,7 @@ describe('teamCommand role-only shorthand', () => {
       teamName: 'fix-the-bug',
       sessionName: 'team-session',
       instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      config: { worker_count: 1 },
+      config: { worker_count: 1, workers: [{ name: 'worker-1', working_dir: workerFolder }] },
       startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:codex_workspace_untrusted' }],
     });
     const { teamCommand } = await import('../team.js');
@@ -395,6 +405,7 @@ describe('teamCommand role-only shorthand', () => {
 
     const stderr = errorSpy.mock.calls.flat().join('\n');
     expect(stderr).toContain('startup_failure worker=worker-1 reason=worker_notify_failed:codex_workspace_untrusted');
+    expect(stderr).toContain(`The worker folder is ${workerFolder}.`);
     expect(stderr).toContain('Run `codex` once in the project folder');
     expect(stderr).toContain('git worktree list');
     expect(stderr).toContain('then run omc team again');
@@ -407,7 +418,7 @@ describe('teamCommand role-only shorthand', () => {
       teamName: 'fix-the-bug',
       sessionName: 'team-session',
       instanceId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
-      config: { worker_count: 1 },
+      config: { worker_count: 1, workers: [{ name: 'worker-1', working_dir: workerFolder }] },
       startupFailures: [{ worker: 'worker-1', reason: 'worker_notify_failed:codex_workspace_untrusted' }],
     });
     const { teamCommand } = await import('../team.js');
@@ -415,7 +426,9 @@ describe('teamCommand role-only shorthand', () => {
     await teamCommand(['1:codex:executor', 'reply with exactly: PONG', '--json']);
 
     const withHint = JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]));
-    expect(withHint.hints).toEqual([expect.stringContaining('Run `codex` once in the project folder')]);
+    expect(withHint.hints).toEqual([
+      expect.stringContaining(`The worker folder is ${workerFolder}. Run \`codex\` once in the project folder`),
+    ]);
     expect(process.exitCode).toBe(1);
 
     logSpy.mockClear();
@@ -643,6 +656,38 @@ describe('teamCommand role-only shorthand', () => {
       expect(payload).not.toHaveProperty('preflight');
     } finally {
       vi.unstubAllEnvs();
+    }
+  });
+
+  it('lists a Codex limit warning in the JSON start result when OMC_CODEX_DISCOVERY=1 and the account is near its limit', async () => {
+    const cwd = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-codex-limit-')));
+    vi.stubEnv('OMC_TEAM_PREFLIGHT', '1');
+    vi.stubEnv('OMC_TEAM_PREFLIGHT_SKIP', '');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
+    vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', '');
+    vi.stubEnv('OMC_CODEX_DISCOVERY', '1');
+    codexAccountMocks.readCodexAccount.mockResolvedValueOnce({
+      models: [{ id: 'gpt-5.5' }],
+      entitlement: 'unverified',
+      rateLimits: [{ minutes: 300, usedPercent: 96, resetsAt: 1798725900 }],
+    });
+    const cwdSpy = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    try {
+      const { teamCommand } = await import('../team.js');
+
+      await teamCommand(['1:codex:executor', '--json', 'reply with exactly: PONG']);
+
+      const payload = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as {
+        ok: boolean;
+        preflight: { findings: Array<Record<string, unknown>> };
+      };
+      expect(payload.ok).toBe(true);
+      expect(payload.preflight.findings).toContainEqual(expect.objectContaining({ level: 'warning', code: 'codex_limit_low' }));
+      expect(process.exitCode).toBe(0);
+    } finally {
+      cwdSpy.mockRestore();
+      vi.unstubAllEnvs();
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 

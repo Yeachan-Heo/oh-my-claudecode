@@ -58,6 +58,7 @@ export interface HookNotificationConfig {
     "session-end"?: HookEventConfig;
     "session-idle"?: HookEventConfig;
     "session-stop"?: HookEventConfig;
+    "turn-failed"?: HookEventConfig;
     "approval-request"?: HookEventConfig;
     "human-ask"?: HookEventConfig;
     "ask-user-question"?: HookEventConfig;

@@ -64,8 +64,9 @@ export const LOCATION_VARS = [
   'OMC_SHELL_CHECKS_LOG_DIR',
   'OMC_TEAM_STATE_ROOT',
   'OMX_TEAM_STATE_ROOT',
-  // The rules file the pane readers use: a developer's own file must not change the pane tests.
+  // The pane rules: a developer's own file or update switch must not change the pane tests.
   'OMC_PANE_RULES_FILE',
+  'OMC_PANE_RULES_UPDATE',
 ] as const;
 
 /**

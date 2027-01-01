@@ -107,11 +107,12 @@ export function fileItem(
   target: string,
   writes: MigrationFileWrite[],
 ): MigrationItem {
-  // A rewrite would replace a symbolic link with a copy, so a link is left as it is, as for CLAUDE.md.
-  if (writes.some(write => isSymbolicLink(write.path))) {
+  // A file with the same bytes is never written, so a symbolic link holding them is compatible. Only a link that has to be written
+  // is left as it is: a rewrite would replace the link with a copy, as for CLAUDE.md.
+  const { action, pending } = pendingWrites(writes);
+  if (pending.some(write => isSymbolicLink(write.path))) {
     return { ...base, name, target, action: 'skip-symlink', reason: 'the target is a symbolic link and is not rewritten' };
   }
-  const { action, pending } = pendingWrites(writes);
   const reason = action === 'conflict' ? 'a file with this name exists and differs' : undefined;
   return {
     ...base,

@@ -54,6 +54,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [GitLab](#gitlab) — Reads and changes GitLab through the `glab` CLI (opt-in with `OMC_ENABLE_TOOLS=gitlab`)
 - [Code Index](#code-index) — Search and structure of the project code, with prompt pointers (opt-in with `OMC_ENABLE_TOOLS=code`)
 - [Media Frames](#media-frames) — `media_frame` tool, with media understanding before a turn (`OMC_MEDIA_UNDERSTANDING=1`)
+- [Shared MCP servers](#shared-mcp-servers) — `omc mcp share` runs one user-scope stdio server once for all open sessions (off until you share a server)
 
 ---
 
@@ -1640,6 +1641,28 @@ Renders Mermaid source with beautiful-mermaid. Takes `mermaid` (up to 20000 char
 
 ---
 
+## Shared MCP servers
+
+`omc mcp share` runs one user-scope stdio MCP server once for every open Claude session, instead of once per session. Nothing is shared until you run it.
+
+| Command | Effect |
+|---------|--------|
+| `omc mcp share <name> [--pass-env NAME...] [--yes]` | Replaces the server's entry with a bridge (`omc-mcp-shared connect <name>`) and keeps the original entry in `shared-mcp.json` in the OMC config directory (mode 0600). |
+| `omc mcp unshare <name>` | Puts the original entry back in each place it came from, then stops the server's shared process with SIGTERM. |
+| `omc mcp shared [--json]` | Lists the shared processes: name, `running`, `starting` or `stopped`, pid, open sessions, age of the oldest call in progress, and the log path. |
+| `omc mcp shared restart <name>` | SIGTERM to the process; after 5 s, SIGKILL to its process group. The bridges start it again on their next call. |
+
+A server from a project or a plugin, a server with a `url`, an entry that uses `${CLAUDE_PROJECT_DIR}`, a dormant registry server, and a registry server whose Claude copy has a field the registry cannot keep (such as `cwd`) are refused. `share` asks before it changes anything unless `--yes` is given. Share only a server that keeps no per-session state, such as a browser or a REPL.
+
+Limits:
+
+- One process serves all sessions. It runs with the definition's `cwd` and environment; from the session it gets only the basic environment variables and the names given with `--pass-env`.
+- No resource subscriptions, and the server cannot send requests to a session.
+- All sessions share one working directory.
+- Reconnect in `/mcp` restarts only the bridge, not the shared process. Use `omc mcp shared restart <name>` to restart the process. Calls in progress then fail with error `-32001`.
+- Open sessions keep the MCP server list they started with. With `OMC_MCP_LIST_RECORD=1`, `share` and `unshare` name the open sessions that keep an old list; without it they say the lists cannot be compared.
+- Windows: every command refuses with `Shared MCP servers are not available on Windows.`, because shared servers need Unix sockets.
+
 ## Repository Map
 
 Set `OMC_REPO_MAP=1` to register the `repo_map` tool on the standalone MCP server and the in-process server when the server starts. It is off by default. The tool prints the definitions of a folder (file, line, signature) ranked by how often other files use them, cut to a token budget (`budget_tokens`, default 1024, maximum 4096). Focus files and recently changed git files rank first. At most 1,000 source files are read. When a folder has more, the header says `Capped at 1000 source files: N of M read (per language counts)`: the cap is spread round-robin across the languages, each language in path order, with focus and recently changed files taken first. Parsing needs the native `@ast-grep/napi` runtime; without it the tool returns the install hint instead of an error. `OMC_DISABLE_TOOLS=repo-map` hides the tool.
@@ -2118,12 +2141,15 @@ The other host keeps control of what runs. Its `scripts/remote-serve.mjs` is the
 command="node '<OMC install>/scripts/remote-serve.mjs' --grant NAME",restrict <public key>
 ```
 
+`omc remote grant NAME --worker` prints the same line with `restrict,pty` in place of `restrict`, so the key may also attach to a worker's terminal. Only a grant with the `worker` operation needs it.
+
 The other host reads these files from its OMC config root: `OMC_HOME` when it is set, otherwise `$XDG_CONFIG_HOME/omc` (default `~/.config/omc`) on Linux, and `~/.omc` on macOS and Windows:
 
 - `remote-workspaces.json`: a JSON array of absolute workspace paths it trusts. A workspace is compared after symlinks resolve. Any other path is refused with `workspace_not_trusted` before claude starts.
-- `remote-grants.json`: the operations each grant may run, as `{"<grant>": {"ops": ["task", "overview"]}}`. A grant with no entry may run `task` only; an entry is the full list. Bad JSON, a wrong shape or an unknown operation name refuse every request except `status` with `grants_invalid`, before anything runs. `omc remote allow` and `omc remote deny` write it with mode 0600.
-- `remote-ceiling.json`: `{"permission_mode": "default"}` by default. A requested mode above the ceiling is lowered to it. Only the host's owner changes this file.
-- `remote-runs/<grant>/`: the run slots of a grant. A grant runs 16 tasks at a time; the 17th gets `grant_limit`.
+- `remote-grants.json`: the operations each grant may run, as `{"<grant>": {"ops": ["task", "overview", "worker"]}}`. A grant with no entry may run `task` only; an entry is the full list. Bad JSON, a wrong shape or an unknown operation name refuse every request except `status` with `grants_invalid`, before anything runs. `omc remote allow` and `omc remote deny` write it with mode 0600.
+- `remote-ceiling.json`: `{"permission_mode": "default"}` by default. A requested mode above the ceiling is lowered to it. Only the host's owner changes this file. `worker_probe`, `worker_prepare` and `worker_start` need a ceiling of `bypassPermissions`; a lower one refuses them with `worker_needs_bypass_ceiling`.
+- `remote-runs/<grant>/`: the run slots of a grant. A grant runs 16 tasks at a time; the 17th gets `grant_limit`. Worker operations take no slot, but each worker agent holds one while it runs.
+- `remote-workers/<worker_id>/`: the home of one remote team worker of a grant: its spec, its git worktree, and its state under `.omc/state/team/<team>`. The host needs `tmux` and `git` for workers.
 
 On the calling host, `remote-pools.json` in the same config root names pools of registry hosts: `{"pool": ["b", "c"]}`. A `host` that is a pool name goes to the first member, in list order, whose remote runner reports a free slot. No free member is `remote_pool_full`. A pool name that is also a registry host name is the host. Members that are not registered hosts are skipped with a warning.
 
@@ -2137,15 +2163,137 @@ A run is `claude -p --output-format stream-json --verbose --permission-mode <mod
 
 ### Grants on the host
 
-`omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key, and prints `grant NAME allows: ...` on stderr when `remote-grants.json` has an entry for NAME. `omc remote list` shows the live runs.
+`omc remote` manages the grants and live runs on the host that runs the tasks. `omc remote grant NAME --pubkey FILE` prints the authorized_keys line for a public key, and prints `grant NAME allows: ...` on stderr when `remote-grants.json` has an entry for NAME. `omc remote list` shows the live runs; a worker agent is listed with its worker id.
 
-`omc remote allow NAME OP` adds an operation to a grant and `omc remote deny NAME OP` removes it. `OP` is `task` or `overview`; another name fails with `unknown operation OP; known: task, overview`. Both print the list the grant now has, for example `grant laptop now allows: task, overview`. A grant with no entry starts from `task`.
+`omc remote allow NAME OP` adds an operation to a grant and `omc remote deny NAME OP` removes it. `OP` is `task`, `overview` or `worker`; another name fails with `unknown operation OP; known: task, overview, worker`. The name `worker` is a grant permission only, not a request operation: a request named `worker` is refused with `unsupported_op`.
+
+`worker` lets the key run the worker operations of a remote team worker, described in [Remote team workers](#remote-team-workers). It needs the `restrict,pty` key line from `omc remote grant NAME --worker`, and a `remote-ceiling.json` of `bypassPermissions` for `worker_probe`, `worker_prepare` and `worker_start`. A grant with `worker` lets its agents run as the account of this host, so grant it only to a key you trust with that account. `task` and `overview` gain nothing from it. `allow` and `deny` print the list the grant now has, for example `grant laptop now allows: task, overview`. A grant with no entry starts from `task`.
 
 A request names its operation with `"op"`; a request without it is a `task`. An operation the runner does not know is refused with `unsupported_op`; one the grant lacks with `op_not_allowed`.
 
 `overview` returns a summary of the agents on this computer: the session names and their directories, what each agent waits on, the questions of the queue items, the last answers, the goal titles and failure reasons of ultragoal, the names of blocked missions and of teams, and, for a team worker with no transcript answer, the last three lines of its terminal (not for a Claude worker with no recorded conversation). Off-record sessions are left out, with their workers and mission items. Goal titles, goal failure reasons and team names are not filtered by off-record. A team worker is left out only when its own session is off-record. Off-record is read from the marker files under the Jev log directory: `OMC_JEV_LOG_DIR` when it is set, else `~/.omc/state/jev`. A forced ssh command has none of your shell variables and does not see `CLAUDE_CONFIG_DIR`, so the overview reads `~/.claude/settings.json`; a custom `OMC_JEV_LOG_DIR` must therefore be in the `env` block of that file, or the overview does not see the markers. The summary is not limited to the trusted workspaces, and it does not take one of the grant's run slots. It runs `attention --agents --json --exclude-off-record` through the bundled OMC CLI, in the home directory, with a limit of 8 s; a timeout, a failure or a missing CLI file is refused with `overview_failed`. The text comes back in parts. Closing the connection stops it. `allow NAME overview` adds a line that says what the key can now read.
 
-`omc remote revoke NAME` stops the live runs of a grant and removes every operation except `task` from its entry. An entry left with only `task` is removed; an entry with nothing left is kept as `"ops": []`, which allows no operation, not even `task`. A key added later under the same name therefore does not inherit `overview`. It prints `removed the extra permissions of grant NAME` when it removed something. Removing the grant's line from `authorized_keys` stops new runs.
+`omc remote revoke NAME` removes every operation except `task` from the entry of a grant, `worker` included, and then stops its live runs: task runs and worker agents alike, since a worker agent holds a run slot too. A stopped worker agent records `terminated` as its exit reason. The permissions go first, so no worker operation and no `overview` can start between the stop and the removal; `task` stays, so a new task run is accepted until the grant's line is removed from `authorized_keys`. If the permissions cannot be removed, the runs are still stopped and the command exits with that error. An entry left with only `task` is removed; an entry with nothing left is kept as `"ops": []`, which allows no operation, not even `task`. A key added later under the same name therefore does not inherit `overview`. It prints `removed the extra permissions of grant NAME` when it removed something. Removing the grant's line from `authorized_keys` stops new runs.
+
+### Remote team workers
+
+A remote team worker is an agent that runs on another host, in a git worktree of a repository there. The host side of the worker operations is in this OMC build. The leader side is not: no `omc team` command sends these operations, and no syntax for addressing a worker on another host is defined here. `worker_start` runs the agent through `omc team remote-exec <worker home>`, a hidden command of the OMC CLI that `omc team --help` does not list.
+
+#### Consent
+
+`worker` is off by default. A grant has it only after `omc remote allow NAME worker`, and `omc remote deny NAME worker` takes it away. With it, `worker_start` runs the worker's agent in a tmux session on socket `omc-remote`, named after the worker id, in the worker's worktree. The agent runs as the account that runs the runner and gets the files and permissions of that account. The host does not pass a permission mode to the agent. It starts an agent only when `remote-ceiling.json` is `bypassPermissions`.
+
+To enable it on the host:
+
+1. Set `remote-ceiling.json` to `{"permission_mode": "bypassPermissions"}`. Only the owner of the host changes this file.
+2. Run `omc remote allow NAME worker`.
+3. Run `omc remote grant NAME --worker --pubkey FILE` and put the printed line in `authorized_keys`. Its `restrict,pty` lets the same key run `worker-attach <worker_id>`, which attaches the terminal to the worker's tmux session and detaches other clients of it. It needs a terminal on the connection and the `worker` permission.
+
+To disable it, run `omc remote deny NAME worker`, or `omc remote revoke NAME`, which also removes `overview` and stops the live runs of the grant, worker agents among them. `deny` does not end a worker agent that is already running; end one with `tmux -L omc-remote kill-session -t '=<worker_id>'`, which ends its session and the agent in it. Removing the key line stops new connections. Setting `remote-ceiling.json` back to `default` makes `worker_probe`, `worker_prepare` and `worker_start` refuse with `worker_needs_bypass_ceiling`.
+
+#### Protocol
+
+A worker operation is one JSON request line on stdin, at most 64 KiB, with `op` set to the operation name. Only `worker_put` has a body, and it follows the request line. The grant is the one named by `--grant` in the key line; a `grant` field in the request is not read. The answer is NDJSON on stdout: the events of the operation, or one `error` event with `code` and `message`, which ends the operation. A worker operation takes no run slot and keeps running when the caller closes stdin. Only a `worker_put` body that ends early is refused, and its staged bytes are removed.
+
+A worker id is `<team>-<worker>-<16 lowercase hex digits>`, at most 128 characters, with only lowercase letters, digits and `-`. The team follows the team name rule (`^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$`). The worker name is 1 to 64 lowercase letters, digits or `-`, starting with a letter or digit: `worker_prepare` does not check it, and the agent start refuses a name outside that rule. A worker of another grant looks the same as no worker: operations answer `worker_not_found`, and `worker_state` and `worker_stop` answer `missing: true`.
+
+A path in `worker_put` and `worker_get` is a wire path: names separated by `/`, none empty, `.` or `..`, with no `\`, `:` or NUL. A path that is a link is neither written nor sent. Files move through `workers/<worker>/files/in` (uploads) and `workers/<worker>/files/out` (downloads), which lie in the team state of the worker: `remote-workers/<worker_id>/.omc/state/team/<team>/`. Staged bytes older than an hour are removed by a later upload or download.
+
+An operation that takes the lock of a worker (all except `worker_probe` and `worker_state`) waits up to 30 s for another one on the same worker, then answers `worker_conflict`.
+
+**`worker_probe`**
+
+Request: `workspace` (absolute), `commits` (1 to 500 full lower-case commit ids, 40 or 64 hex digits), and `check` with `agent` (a known agent type) and `model`, `effort` and `role` (each a string or null).
+
+Checks, in order: the ceiling is `bypassPermissions`; `git` and `tmux` are on the PATH; the workspace is on the trusted list; it is the root of a git repository; the agent's binary is found. Answer `worker_probe`: `protocol` (1), `omc_version`, `host_id` (a UUID that the host creates once in `remote-host-id` under the config root), `base` (the first of `commits` that the repository has, or null), and `warnings`, a list of `{level, code, message, fix}`. Warnings come only when `OMC_TEAM_PREFLIGHT=1` is in the runner's environment, and then a preflight problem answers `worker_preflight_failed`. The probe writes only `remote-host-id` and creates no worker directory.
+
+Errors: `capability_unsupported` (a missing tool, or a build without the worker modules), `workspace_not_trusted`, `not_a_git_repository`, `agent_unavailable`, `worker_preflight_failed`, `worker_needs_bypass_ceiling`, `bad_request`.
+
+**`worker_prepare`**
+
+Request: `worker_id` and `spec` with `repo` (absolute, trusted, a git repository root), `team`, `worker`, `agent` (a known agent type), `model`, `effort`, `role` (each a string or null), `base_commit` (full commit id) and optional `initial_prompt`. The spec must not contain `grant`.
+
+Answer `prepared`: `worker_id`, `branch` (`omc-remote/<worker_id>`), and `reused: true` when the worker already has its worktree. The host creates the worktree on `base_commit` in a new branch, the `outbox` and `replies` directories in the worker home, the `files/in` and `files/out` directories, and `spec.json`. The same spec again is accepted; a different one answers `worker_conflict`. When the branch already exists in the repository, the worktree is attached to it and keeps its commits. Otherwise an uploaded bundle of the grant is fetched into `refs/omc/remote/<worker_id>` first, but the new branch still starts at `base_commit`, not at the head of the bundle.
+
+Errors: `workspace_not_trusted`, `not_a_git_repository`, `worker_needs_bypass_ceiling`, `worker_conflict`, `worker_not_found`, `repo_unrelated` (the base commit is in neither the repository nor the bundle), `worktree_failed`, `bundle_invalid`, `bad_request`.
+
+**`worker_put`**
+
+Request: `kind` (`bundle` or `file`), `size` (an integer number of bytes), `sha256` (64 lowercase hex digits) and, for `file`, `path` (`workers/<worker>/files/in/<path>`). Exactly `size` bytes follow the request line. Limits: a bundle is at most 512 MiB and a file at most 64 MiB; a larger `size` is refused before any byte is read.
+
+Answer `stored` with `sha256`. The bytes are staged, then checked against `sha256` once all of them arrived, then placed. A bundle becomes `in-<grant>.bundle` in the worker home, which `worker_prepare` reads. A file replaces the file at its path under `files/in`. A file needs a prepared worker of this grant.
+
+Errors: `bad_request` (a field, a path outside `files/in`, or a body that ends early), `bundle_too_large`, `file_too_large`, `hash_mismatch`, `worker_not_found`, `worker_not_prepared`, `not_a_file` (a directory at the path), `worker_conflict`.
+
+**`worker_get`**
+
+Request: `kind` (`bundle` or `file`); for `file`, `path` (`workers/<worker>/files/out/<path>`); for `bundle`, optional `since` (full commit id).
+
+Answer `file` with `size`, `sha256`, and for a bundle `head` (the tip of the worker's branch), followed by `size` raw bytes. A bundle holds the commits of the branch after `since` when the repository has that commit, otherwise after `base_commit`. A bundle with no new commits, and a file that does not exist, have no bytes: the event carries `missing: true`, with `size` 0 and `sha256` null. After the bytes of a bundle are sent, `refs/omc/remote/<worker_id>` is set to `head`, so git keeps the commits when the copy is removed. `worker_get` records nothing in `delivered.json`.
+
+Limits: a file is at most 64 MiB (`file_too_large`), a bundle at most 512 MiB (`bundle_too_large`).
+
+Errors: `bad_request` (a path outside `files/out`, a link, or a `since` that is not a full commit id), `worker_not_found`, `worker_not_prepared`, `not_a_file`, `bundle_failed`, `worker_conflict`.
+
+**`worker_state`**
+
+Request: `worker_id`. It takes no lock and needs no ceiling. Answer `state`:
+
+- `alive`: `false` unless the run record `run.json` exists and its process is not observed dead.
+- `drained`: `true` when no agent is alive and nothing is left with the leader. Nothing is left when every outbox request has its reply in `replies/<id>.json`, and every status file, verdict and file under `files/out` that the host exchanges is in `delivered.json` at its current version (for a link, the version of its target). A removed `provider-failure.json` keeps the worker undrained until its removal is recorded as `null` in `delivered.json`.
+- `run` and `launch_attempt_id`: from `run.json`.
+- `head`: the HEAD of the worktree.
+- `dirty`: `true` when the worktree has a change, counting untracked files. `.omc/state` and the untracked `.claude/settings.local.json` are not counted. A git failure counts as dirty.
+- `exit`: `{code, reason}` from `exit.json`.
+- `missing: true`, with `alive` false and `drained` true, when the worker has no spec of this grant.
+
+Errors: `worker_state_invalid` (a state file holds the wrong shape), `delivered_invalid`.
+
+**`worker_start`**
+
+Request: `worker_id`, `launch_attempt_id` (required), and optional `resume_session_id` and `expect_attempt_id`. Each id starts with a letter or digit, then letters, digits, `_` or `-`, at most 128 characters.
+
+Under the worker lock, the worker needs its spec of this grant, the `bypassPermissions` ceiling, and its repository on the trusted list (`workspace_not_trusted` otherwise). The start then refreshes the leader contact, as `worker_prepare`, `worker_put` and `worker_get` do. When `expect_attempt_id` is given and no live run has it, nothing starts and the answer is `state` with `alive: false`. When a run is live already, nothing starts and the answer is `state` with `reused: true`. Otherwise the worker needs its worktree (`worker_not_prepared` otherwise), the host writes `start.json` with `launch_attempt_id` and `resume_session_id` in the worker home, starts `omc team remote-exec <worker home>` in tmux, and waits up to 15 s for `run.json` with that launch attempt or for `exit.json`. It then answers `state`.
+
+Errors: `agent_unavailable` (tmux cannot start the agent, or neither a run nor an exit is recorded in time), `workspace_not_trusted`, `worker_needs_bypass_ceiling`, `worker_not_found`, `worker_not_prepared`, `worker_conflict`, `bad_request`.
+
+**`worker_stop`**
+
+Request: `worker_id`, `mode` (`keep` or `remove`; another value is `bad_request`), and optional `fetched_head`, the head the leader has fetched.
+
+The agent is stopped first: SIGTERM to its process when its identity matches the run record, SIGKILL to its process group after 5 s if it is still there, then the tmux session ends. When the agent is still alive, or its identity cannot be read, the answer is `worker_conflict` and nothing is removed. A worker with no spec of this grant answers `stopped` with `missing: true`; the bundle of this grant is removed, and the directory when nothing else is in it.
+
+Mode `keep` then answers `stopped`. Mode `remove` keeps the copy when one of these holds, and answers `stopped` with `kept` (the worker directory on the host) and `reason`. The first reason that holds is given:
+
+- `dirty`: the worktree has a change, as in `worker_state`.
+- `not_fetched`: the worktree HEAD or the tip of `omc-remote/<worker_id>` is not `fetched_head`. Without `fetched_head`, any tip keeps the copy.
+- `undelivered`: the worker is not drained, as in `worker_state`.
+- `files_not_sent`: a file under `files/out` that the leader recorded as `rejected` is still at that version.
+
+Otherwise the copy is removed: its worktree, its branch `omc-remote/<worker_id>`, its ref `refs/omc/remote/<worker_id>`, then its directory, and the answer is `stopped`.
+
+Errors: `bad_request`, `worker_conflict`, `worktree_failed` (the repository is gone while its worktree is there, or git cannot remove a step), `ref_failed`.
+
+#### Leader contact and the 24-hour limit
+
+`worker_prepare`, `worker_put`, `worker_get` and `worker_start` refresh the leader contact of the worker, which is the mtime of the `contact` file in its home. `worker_state` and `worker_stop` do not. The agent's `omc team remote-exec` checks the contact once a minute. Without a contact file, the start of the run counts as the contact. When the last contact is more than 24 hours old, it stops the agent (SIGTERM, then SIGKILL after 5 s if it is still there), writes `exit.json` with reason `leader_gone`, and frees its run slot. The worker home and its worktree copy stay; `worker_stop` removes them later.
+
+#### Team API on a worker
+
+The agent of a remote worker runs `omc team api <operation>`, as a local worker does. The host sets `OMC_TEAM_REMOTE_HOME` to the worker home for that agent, so the call reads and writes nothing in the team state of the host. The call writes an entry `outbox/<12 digits>-<id>.json` and waits up to 90 s for the leader's answer in `replies/<id>.json`, a team API envelope with `ok`:
+
+- `send-message` and `broadcast` make their own entry. Without an answer within 90 s the call succeeds with `data.queued: true`, and the entry stays in the outbox. A message is never written to the local mailbox.
+- Reads (`mailbox-list`, `list-tasks`, `read-task`, `read-config`, `read-manifest`, `read-worker-status`, `read-worker-heartbeat`, `read-shutdown-ack`, `read-monitor-snapshot`, `read-task-approval`, `read-recovery-result` and `get-summary`) make their own entry. Without an answer within 90 s the call removes the entry and fails with `leader_unreachable`.
+- Other changes join an unanswered entry with the same operation and input. Without an answer within 90 s the call fails with `leader_unreachable` and keeps the entry, so running the same command again gets the answer.
+
+Errors: `request_too_large` (the request is over 256 KiB of JSON; nothing is written), `worker_not_prepared` (the worker home has no outbox; prepare the worker first), and `leader_unreachable`.
+
+### Not in place
+
+- No `omc team` command sends a worker operation, and this build defines no syntax for addressing a remote worker.
+- Nothing in this build writes `replies/<id>.json`, so every message stays in the outbox and every read ends with `leader_unreachable` (see [Team API on a worker](#team-api-on-a-worker)).
+- `worker_sync` is not served. A grant with `worker` gets `unsupported_op` for it; a grant without `worker` gets `op_not_allowed`.
+- Nothing in this build writes `delivered.json`, so a worker with a status file, a verdict or a file under `files/out` stays undrained.
 
 ---
 

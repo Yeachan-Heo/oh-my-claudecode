@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { atomicWriteJson, safeReadJson } from '../lib/atomic-write.js';
+import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import { absPath, TeamPaths } from './state-paths.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
@@ -30,6 +31,7 @@ import {
   resolveTaskFailureLimit,
 } from './state/task-failures.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
+import type { OpenLeaderQuestion } from './mailbox-unread.js';
 import type { TeamConfig, TeamSleepState } from './types.js';
 
 /** Pause between monitor rounds while nothing needs attention. */
@@ -42,6 +44,13 @@ export const RECOVERY_QUIET_MS = 5 * 60_000;
 const MONITOR_FAILURE_LIMIT = 12;
 const WAIT_STATE_SCHEMA_VERSION = 1;
 const OPEN_TASK_STATUSES: ReadonlySet<string> = new Set(['pending', 'blocked', 'in_progress']);
+/** Longest question text a wait result carries, in characters. */
+const QUESTION_TEXT_MAX_CHARS = 500;
+/**
+ * Attention kinds that a worker with an open question does not end the wait with: it waits for the leader's answer.
+ * Their keys are not reported either, so the blockage alarms at once after the answer.
+ */
+const SILENCED_WHILE_ASKING: ReadonlySet<WorkerAttentionKind> = new Set(['blocked', 'waiting', 'not_reporting', 'silent']);
 
 /** Reasons that end a wait, in the order they are checked. */
 export const TEAM_WAIT_REASONS = [
@@ -53,6 +62,7 @@ export const TEAM_WAIT_REASONS = [
   'task_blocked_after_failures',
   'worker_dead',
   'worker_provider_error',
+  'question',
   'worker_blocked',
   'worker_waiting',
   'worker_not_reporting',
@@ -84,6 +94,7 @@ const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
 const ATTENTION_REASON_ORDER: readonly TeamWaitReason[] = [
   'worker_dead',
   'worker_provider_error',
+  'question',
   'worker_blocked',
   'worker_waiting',
   'worker_not_reporting',
@@ -106,6 +117,14 @@ export interface TeamWaitTasks {
 /** One current attention entry. `new` is false when the same entry was reported within TEAM_WAIT_REMIND_MS. */
 export type TeamWaitWorker = WorkerAttention & { new: boolean };
 
+/** An open question of a worker to the leader. `new` is false when the same question was reported within TEAM_WAIT_REMIND_MS. */
+export interface TeamWaitQuestion {
+  worker: string;
+  message_id: string;
+  text: string;
+  new: boolean;
+}
+
 export interface TeamWaitOptions {
   /** Ends the wait with reason `timeout` once this many milliseconds have passed. */
   timeoutMs?: number;
@@ -114,6 +133,7 @@ export interface TeamWaitOptions {
   /** Test seams: production uses the runtime monitor, config reader, real sleep and clock. */
   monitor?: (teamName: string, cwd: string, instanceId: string) => Promise<TeamSnapshotV2 | null>;
   readConfig?: ReadConfig;
+  readQuestions?: (teamName: string, cwd: string) => Promise<OpenLeaderQuestion[]>;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
 }
@@ -128,6 +148,7 @@ export type TeamWaitResult =
       waited_ms: number;
       tasks: TeamWaitTasks | null;
       workers: TeamWaitWorker[];
+      questions: TeamWaitQuestion[];
       next: string;
     }
   | { ok: false; error: { code: TeamWaitErrorCode; message: string } };
@@ -223,6 +244,19 @@ export async function isTeamWaitRunning(teamName: string, cwd: string): Promise<
   return waiter !== undefined && isWaiterRunning(waiter);
 }
 
+const logMailRetryFailure = createSwallowedErrorLogger('team.wait mail retry failed');
+const logQuestionReadFailure = createSwallowedErrorLogger('team.wait question read failed');
+
+/** Mail retry runs once per round. A failure is logged and the wait goes on. */
+async function redriveMail(team: string, cwd: string): Promise<void> {
+  try {
+    const { redriveMailboxNotifications } = await import('./mailbox-redrive.js');
+    await redriveMailboxNotifications(team, cwd);
+  } catch (error: unknown) {
+    logMailRetryFailure(error);
+  }
+}
+
 async function defaultMonitor(team: string, cwd: string, instanceId: string): Promise<TeamSnapshotV2 | null> {
   const { monitorTeamV2 } = await import('./runtime-v2.js');
   return monitorTeamV2(team, cwd, instanceId);
@@ -231,6 +265,11 @@ async function defaultMonitor(team: string, cwd: string, instanceId: string): Pr
 async function defaultReadConfig(team: string, cwd: string): Promise<TeamConfig | null> {
   const { readTeamConfig } = await import('./monitor.js');
   return readTeamConfig(team, cwd);
+}
+
+async function defaultReadQuestions(team: string, cwd: string): Promise<OpenLeaderQuestion[]> {
+  const { listOpenLeaderQuestions } = await import('./mailbox-unread.js');
+  return listOpenLeaderQuestions(team, cwd);
 }
 
 function defaultSleep(ms: number): Promise<void> {
@@ -275,14 +314,19 @@ function sleepInterrupted(config: TeamConfig): boolean {
   return sleep !== undefined && (sleep.phase === 'stopping' || sleep.phase === 'waking') && isProcessIdentityDead(sleep.owner);
 }
 
-/** A free worker is not working on anything now: it is dead, or its pane says so, or its screen has been still. */
+/**
+ * A free worker is not working on anything now: it is dead, or its pane says so, or its screen has been still.
+ * A worker with an open question is waiting for the leader's answer, so it is not free unless it is dead.
+ */
 function isFreeWorker(
   worker: SnapshotWorker,
   tasks: SnapshotTasks,
   attention: WorkerAttention | undefined,
   now: number,
+  asking: boolean,
 ): boolean {
   if (isWorkerDead(worker)) return true;
+  if (asking) return false;
   // A provider error stops the worker, and a waiting one needs an answer: its idle pane does not mean it is free.
   if (attention?.kind === 'provider_error' || attention?.kind === 'waiting') return false;
   if (attention && attention.kind !== 'silent' && worker.paneState !== 'busy') return true;
@@ -307,7 +351,29 @@ function openTaskIds(tasks: SnapshotTasks): string[] {
 }
 
 /** The sentence `omc team wait` prints as `next`; the commands are rendered for the caller's install. */
-function nextStep(reason: TeamWaitReason, team: string, blockedIds: string[], sleepPhase?: TeamSleepState['phase']): string {
+function nextStep(
+  reason: TeamWaitReason,
+  team: string,
+  blockedIds: string[],
+  sleepPhase: TeamSleepState['phase'] | undefined,
+  questions: TeamWaitQuestion[],
+  workers: TeamWaitWorker[],
+): string {
+  const step = reasonStep(reason, team, blockedIds, sleepPhase);
+  if (reason === 'question') {
+    const askers = new Set(questions.map((question) => question.worker));
+    return workers.some((entry) => !askers.has(entry.worker))
+      ? `${step} Also check the workers listed in this result.`
+      : step;
+  }
+  if (questions.length > 0 && reason !== 'superseded' && reason !== 'team_closed') {
+    return `${step} Also answer the open questions listed in this result.`;
+  }
+  return step;
+}
+
+/** The step for one reason, without the note about open questions. */
+function reasonStep(reason: TeamWaitReason, team: string, blockedIds: string[], sleepPhase?: TeamSleepState['phase']): string {
   const waitAgain = (): string => `${formatOmcCliInvocation(`team wait ${team}`)} again in the background`;
   const status = formatOmcCliInvocation(`team status ${team}`);
   switch (reason) {
@@ -334,6 +400,8 @@ function nextStep(reason: TeamWaitReason, team: string, blockedIds: string[], sl
       return `Recover the worker with ${formatOmcCliInvocation('team api recover-worker')} or finish its tasks yourself, then run ${waitAgain()}.`;
     case 'worker_provider_error':
       return `Open the worker pane and check its provider limit or login, then run ${waitAgain()}.`;
+    case 'question':
+      return `Answer the question with ${formatOmcCliInvocation('team api send-message')}, then run ${waitAgain()}.`;
     case 'worker_blocked':
       return `Send the worker an answer with ${formatOmcCliInvocation('team api send-message')}, then run ${waitAgain()}.`;
     case 'worker_waiting':
@@ -362,6 +430,7 @@ export async function waitForTeam(
   }
   const monitor = options.monitor ?? defaultMonitor;
   const readConfig = options.readConfig ?? defaultReadConfig;
+  const readQuestions = options.readQuestions ?? defaultReadQuestions;
   const sleep = options.sleep ?? defaultSleep;
   const now = options.now ?? Date.now;
 
@@ -386,6 +455,7 @@ export async function waitForTeam(
     at: number,
     tasks: TeamWaitTasks | null,
     workers: TeamWaitWorker[],
+    questions: TeamWaitQuestion[],
     blockedIds: string[] = [],
     sleepPhase?: TeamSleepState['phase'],
   ): TeamWaitResult => ({
@@ -397,7 +467,8 @@ export async function waitForTeam(
     waited_ms: at - startedAt,
     tasks,
     workers,
-    next: nextStep(reason, team, blockedIds, sleepPhase),
+    questions,
+    next: nextStep(reason, team, blockedIds, sleepPhase, questions, workers),
   });
 
   // Writes only when the content changes from the last write of this wait. Returns true when
@@ -429,12 +500,14 @@ export async function waitForTeam(
   let previousDeadKeys = new Set<string>();
   let previousAllDead = false;
   let idleSince: number | null = null;
+  // The open questions of the last successful read. A failed read keeps them.
+  let questions: OpenLeaderQuestion[] = [];
 
   for (;;) {
     const current = await readWaitState(cwd, team);
     if (current.waiter && current.waiter.token !== token) {
       // Superseded only after this wait held the file; until then, take over from a stopped waiter.
-      if (holding) return done('superseded', now(), null, []);
+      if (holding) return done('superseded', now(), null, [], []);
       if (!isWaiterRunning(current.waiter)) holding = await write({ ...current, waiter }, true);
     }
 
@@ -447,7 +520,7 @@ export async function waitForTeam(
       const after = await readConfigOrUndefined(readConfig, team, cwd);
       if (after !== undefined && !isOpenTeam(after, instanceId)) {
         await release();
-        return done('team_closed', now(), null, []);
+        return done('team_closed', now(), null, [], []);
       }
       failures += 1;
       lastError = error instanceof Error ? error.message : String(error);
@@ -464,12 +537,27 @@ export async function waitForTeam(
     }
     if (!snapshot || !isOpenTeam(config, instanceId)) {
       await release();
-      return done('team_closed', now(), null, []);
+      return done('team_closed', now(), null, [], []);
     }
+    await redriveMail(team, cwd);
     failures = 0;
     const at = now();
     const snap = snapshot;
     const cfg = config;
+    try {
+      questions = await readQuestions(team, cwd);
+    } catch (error: unknown) {
+      logQuestionReadFailure(error);
+    }
+    const questionEntries = questions.map((question) => ({
+      worker: question.fromWorker,
+      message_id: question.messageId,
+      text: Array.from(question.body).slice(0, QUESTION_TEXT_MAX_CHARS).join(''),
+      key: `question:${question.messageId}`,
+    }));
+    // A worker with an open question waits for the leader's answer, so its blocked, waiting, not reporting and silent entries wait too.
+    const asking = new Set(questionEntries.map((question) => question.worker));
+    const silenced = (entry: WorkerAttention): boolean => asking.has(entry.worker) && SILENCED_WHILE_ASKING.has(entry.kind);
 
     const recovering = recoveringWorker(cfg, at);
     const sleeping = sleepInProgress(cfg);
@@ -497,7 +585,7 @@ export async function waitForTeam(
     // Workers with no configured entry count as idle at once; the rest after STALL_GRACE_MS.
     const noWorkers = cfg.workers.length === 0;
     const idleCondition = tasksOpen && recovering === null && !sleeping && (noWorkers || snap.workers.every(
-      (worker) => isFreeWorker(worker, snap.tasks, attentionByWorker.get(worker.name), at),
+      (worker) => isFreeWorker(worker, snap.tasks, attentionByWorker.get(worker.name), at, asking.has(worker.name)),
     ));
     if (!idleCondition) idleSince = null;
     else if (idleSince === null) idleSince = at;
@@ -506,7 +594,17 @@ export async function waitForTeam(
 
     // Keys of the full condition list, including unconfirmed dead entries and team_idle before its grace ends.
     reported = { ...current.reported };
-    const currentKeys = new Set<string>([...attention.map((entry) => entry.key), ...(idleKey === null ? [] : [idleKey]), ...blockedKeys]);
+    // A silenced entry is not reported while its worker asks, so it alarms again as soon as the question is answered.
+    for (const entry of attention) {
+      if (silenced(entry)) delete reported[entry.key];
+    }
+    const questionKeys = questionEntries.map((question) => question.key);
+    const currentKeys = new Set<string>([
+      ...attention.map((entry) => entry.key),
+      ...(idleKey === null ? [] : [idleKey]),
+      ...blockedKeys,
+      ...questionKeys,
+    ]);
     if (previousKeys !== null) {
       for (const key of Object.keys(reported)) {
         if (!currentKeys.has(key) && !previousKeys.has(key)) delete reported[key];
@@ -519,12 +617,24 @@ export async function waitForTeam(
     };
 
     const finish = async (reason: TeamWaitReason, ...extraKeys: string[]): Promise<TeamWaitResult> => {
+      // Every open question is listed and reported, whatever ends the wait.
       const workers: TeamWaitWorker[] = visible.map((entry) => ({ ...entry, new: isNew(entry.key) }));
-      for (const key of [...visible.map((entry) => entry.key), ...extraKeys]) {
+      const openQuestions: TeamWaitQuestion[] = questionEntries.map((question) => ({
+        worker: question.worker,
+        message_id: question.message_id,
+        text: question.text,
+        new: isNew(question.key),
+      }));
+      const reportable = [
+        ...visible.filter((entry) => !silenced(entry)).map((entry) => entry.key),
+        ...questionKeys,
+        ...extraKeys,
+      ];
+      for (const key of reportable) {
         if (isNew(key)) reported[key] = new Date(at).toISOString();
       }
       await release();
-      return done(reason, at, tasks, workers, blockedIds, cfg.sleep?.phase);
+      return done(reason, at, tasks, workers, openQuestions, blockedIds, cfg.sleep?.phase);
     };
 
     if (cfg.sleep?.phase === 'asleep' || cfg.sleep?.phase === 'partial') return finish('team_asleep');
@@ -533,7 +643,10 @@ export async function waitForTeam(
     if (blockedKeys.some(isNew)) return finish('task_blocked_after_failures', ...blockedKeys);
     if (allDeadConfirmed) return finish('worker_dead');
     for (const reason of ATTENTION_REASON_ORDER) {
-      if (visible.some((entry) => ATTENTION_REASON[entry.kind] === reason && isNew(entry.key))) return finish(reason);
+      const due = reason === 'question'
+        ? questionEntries.some((question) => isNew(question.key))
+        : visible.some((entry) => ATTENTION_REASON[entry.kind] === reason && !silenced(entry) && isNew(entry.key));
+      if (due) return finish(reason);
     }
     if (idleReady && idleKey !== null && isNew(idleKey)) return finish('team_idle', idleKey);
     if (options.timeoutMs !== undefined && at - startedAt >= options.timeoutMs) return finish('timeout');

@@ -28,7 +28,21 @@ const ENDED_RESULT = {
   waited_ms: 60_000,
   tasks: null,
   workers: [],
+  questions: [],
   next: 'Nothing needs you yet. Run omc team wait my-team again in the background.',
+};
+
+const QUESTION_RESULT = {
+  ok: true,
+  team: 'my-team',
+  instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  reason: 'question',
+  at: '2026-12-31T08:01:00.000Z',
+  waited_ms: 60_000,
+  tasks: null,
+  workers: [{ worker: 'worker-1', kind: 'blocked', reason: 'needs an answer', since: '2026-12-31T08:00:00.000Z', task_ids: ['1'], new: true }],
+  questions: [{ worker: 'worker-2', message_id: 'q1', text: 'Which branch?', new: true }],
+  next: 'Answer the question with omc team api send-message, then run omc team wait my-team again in the background. Also check the workers listed in this result.',
 };
 
 let logs: string[] = [];
@@ -58,6 +72,39 @@ describe('omc team wait', () => {
     expect(JSON.parse(logs.join('\n'))).toEqual({ schema_version: '1.0', ...ENDED_RESULT });
     expect(process.exitCode).toBeUndefined();
     expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('prints each open question as a question line after the attention lines, in text', async () => {
+    waitMocks.waitForTeam.mockResolvedValue(QUESTION_RESULT);
+
+    await teamCommand(['wait', 'my-team']);
+
+    expect(logs).toEqual([
+      'team=my-team reason=question waited=1m',
+      'attention worker=worker-1 kind=blocked tasks=1 since=2026-12-31T08:00:00.000Z for=1m reason="needs an answer"',
+      'question worker=worker-2 message_id=q1 text="Which branch?"',
+      `next: ${QUESTION_RESULT.next}`,
+    ]);
+  });
+
+  it('flattens line breaks and quotes of a question text onto its line, in text', async () => {
+    waitMocks.waitForTeam.mockResolvedValue({
+      ...QUESTION_RESULT,
+      workers: [],
+      questions: [{ worker: 'worker-1', message_id: 'q1', text: 'First line\nsecond "quoted" line', new: true }],
+    });
+
+    await teamCommand(['wait', 'my-team']);
+
+    expect(logs[1]).toBe('question worker=worker-1 message_id=q1 text="First line second \'quoted\' line"');
+  });
+
+  it('carries the open questions in the JSON result', async () => {
+    waitMocks.waitForTeam.mockResolvedValue(QUESTION_RESULT);
+
+    await teamCommand(['wait', 'my-team', '--json']);
+
+    expect(JSON.parse(logs.join('\n'))).toEqual({ schema_version: '1.0', ...QUESTION_RESULT });
   });
 
   it('prints the reason, the next step and the workers in text', async () => {

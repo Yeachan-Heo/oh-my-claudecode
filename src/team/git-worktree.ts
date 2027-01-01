@@ -13,15 +13,26 @@
  * worker changes.
  */
 
-import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, readlinkSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { validateWorktreeRemovalTarget } from '../lib/worktree-cleanup-safety.js';
 import { sanitizeName } from './tmux-session.js';
 import { withFileLockSync } from '../lib/file-lock.js';
 import { teamOmcRoot } from './state-paths.js';
 import { linkNodeModules, unlinkNodeModules, type NodeModulesLinkSkip } from '../lib/node-modules-link.js';
+import { omcLocalEntries } from '../lib/local-only-files.js';
+import { WORKSPACE_MARKER, findWorkspaceRoot, readWorkspaceMarkerConfig } from '../lib/worktree-paths.js';
+import {
+  createWorkspaceCopies,
+  strayFolderEntries,
+  WorkspaceCopyError,
+  type WorkspaceCopy,
+  type WorkspaceCopyPlan,
+  type WorkspaceRepo,
+} from '../lib/workspace-copies.js';
 import {
   preserveDirtyWorktree,
   preserveMaxBytesFromEnv,
@@ -42,6 +53,8 @@ export interface WorktreeInfo {
   reused?: boolean;
   /** Commit the worktree started from. Absent on metadata written before this field existed. */
   baseCommit?: string;
+  /** The copies of a worker folder that holds one worktree per repository of a workspace. Absent for a single worktree. */
+  members?: WorkspaceCopy[];
 }
 
 export interface EnsureWorkerWorktreeOptions {
@@ -172,14 +185,15 @@ function gitTopLevel(cwd: string): string | undefined {
   }
 }
 
-function assertCleanLeaderWorktree(repoRoot: string): void {
+function assertCleanLeaderWorktree(repoRoot: string, repoName?: string): void {
   const status = git(repoRoot, ['status', '--porcelain'])
     .split('\n')
     .filter(line => line.trim() !== '' && !/^\?\? \.omc(?:\/|$)/.test(line))
     .join('\n')
     .trim();
   if (status.length > 0) {
-    const error = new Error('leader_worktree_dirty: commit, stash, or clean changes before enabling team worktree mode');
+    const where = repoName ? `${repoName}: ` : '';
+    const error = new Error(`leader_worktree_dirty: ${where}commit, stash, or clean changes before enabling team worktree mode`);
     (error as Error & { code?: string }).code = 'leader_worktree_dirty';
     throw error;
   }
@@ -586,7 +600,8 @@ export function workerWorktreeBaseCommit(repoRoot: string, teamName: string, wor
 /** The current HEAD commit of a worker worktree, used to record a per-task baseline when the task is claimed. */
 export function workerWorktreeHead(wtPath: string): string | undefined {
   try {
-    if (!existsSync(wtPath)) return undefined;
+    // A folder without its own .git is a copy folder above repositories: git would read the repository it sits in.
+    if (!existsSync(join(wtPath, '.git'))) return undefined;
     return git(wtPath, ['rev-parse', '--verify', 'HEAD'], wtPath) || undefined;
   } catch {
     return undefined;
@@ -948,6 +963,168 @@ export function createWorkerWorktree(
   return info;
 }
 
+/** An error whose message starts with its code, the form the team layer matches on. */
+function codedError(code: string, detail: string): Error {
+  const error = new Error(`${code}: ${detail}`);
+  (error as Error & { code?: string }).code = code;
+  return error;
+}
+
+/**
+ * Ensures a worker folder with one copy per repository of a workspace. Each copy is a worktree of its repository: on the worker
+ * branch in named mode, detached in detached mode. The leader's repositories must be clean. A compatible clean folder is reused;
+ * anything else throws. A new folder comes out whole or not at all.
+ */
+export function ensureWorkerWorkspaceCopies(
+  teamName: string,
+  workerName: string,
+  leaderCwd: string,
+  repos: WorkspaceRepo[],
+  options: { mode: TeamWorktreeMode; linkNodeModules?: boolean },
+): EnsureWorkerWorktreeResult {
+  const { mode } = options;
+  if (mode === 'disabled') throw new Error('worktree_mode_disabled: workspace copies need the detached or named worktree mode');
+  for (const repo of repos) assertCleanLeaderWorktree(repo.repoRoot, repo.name);
+
+  const wtPath = getWorktreePath(leaderCwd, teamName, workerName);
+  validateResolvedPath(wtPath, join(teamOmcRoot(leaderCwd), 'team'));
+  if (existsSync(wtPath)) return reuseWorkspaceCopies(teamName, workerName, leaderCwd, wtPath, repos, mode);
+
+  const plans: WorkspaceCopyPlan[] = repos.map((repo) => ({
+    name: repo.name,
+    repoRoot: repo.repoRoot,
+    baseCommit: git(repo.repoRoot, ['rev-parse', 'HEAD']),
+    branch: mode === 'named' ? getBranchName(teamName, workerName) : null,
+  }));
+  const base: EnsureWorkerWorktreeResult = {
+    path: wtPath,
+    branch: mode === 'named' ? getBranchName(teamName, workerName) : 'HEAD',
+    workerName,
+    teamName,
+    createdAt: new Date().toISOString(),
+    repoRoot: leaderCwd,
+    mode,
+    detached: mode === 'detached',
+    created: true,
+    reused: false,
+  };
+  // The entry is recorded once every copy is checked, before the first one is made. A failure that leaves no leftovers drops it again.
+  let recorded = false;
+  let copies: WorkspaceCopy[];
+  try {
+    copies = createWorkspaceCopies(wtPath, plans, (checked) => {
+      recordMetadata(leaderCwd, teamName, { ...base, members: checked });
+      recorded = true;
+    });
+  } catch (error) {
+    const leftovers = error instanceof WorkspaceCopyError ? error.leftovers : [];
+    if (recorded && leftovers.length === 0) forgetMetadata(leaderCwd, teamName, workerName);
+    throw error;
+  }
+  writeWorkspaceFolderMarker(leaderCwd, wtPath);
+
+  let packagesNotLinked: NodeModulesLinkSkip | undefined;
+  if (options.linkNodeModules === true) {
+    for (const copy of copies) {
+      const link = linkNodeModules(copy.repoRoot, copy.path);
+      if (link.linked) continue;
+      if (link.reason === 'workspaces' || link.reason === 'different_dependencies') packagesNotLinked = link.reason;
+      const advice = PACKAGE_LINK_ADVICE[link.reason];
+      if (advice) {
+        process.stderr.write(`[omc] node_modules not linked for ${workerName} in ${copy.name}: ${link.reason}. ${advice}\n`);
+      }
+    }
+  }
+  return { ...base, members: copies, ...(packagesNotLinked ? { packagesNotLinked } : {}) };
+}
+
+/** Reuses a worker folder of the same copies when each copy is still a clean worktree on the expected branch. */
+function reuseWorkspaceCopies(
+  teamName: string,
+  workerName: string,
+  leaderCwd: string,
+  wtPath: string,
+  repos: WorkspaceRepo[],
+  mode: TeamWorktreeMode,
+): EnsureWorkerWorktreeResult {
+  const members = readMetadata(leaderCwd, teamName).find((entry) => entry.workerName === workerName)?.members;
+  const sameRepos = members !== undefined
+    && members.length === repos.length
+    && repos.every((repo) => members.some((member) => member.name === repo.name
+      && canonicalPathForComparison(member.repoRoot) === canonicalPathForComparison(repo.repoRoot)));
+  if (!members || !sameRepos) {
+    throw codedError('worktree_path_mismatch', `existing path does not hold a copy of each of these repositories: ${wtPath}`);
+  }
+  const branch = mode === 'named' ? getBranchName(teamName, workerName) : 'HEAD';
+  for (const member of members) {
+    if (getRegisteredWorktreeBranch(member.repoRoot, member.path) !== branch) {
+      throw codedError('worktree_path_mismatch', `${member.name} copy is not a registered worktree on ${branch}: ${member.path}`);
+    }
+  }
+  for (const member of members) {
+    if (isWorkspaceCopyDirty(member.path)) {
+      throw codedError('worktree_dirty', `preserving ${member.path}: ${member.name} has uncommitted changes`);
+    }
+  }
+  const info: EnsureWorkerWorktreeResult = {
+    path: wtPath,
+    branch,
+    workerName,
+    teamName,
+    createdAt: new Date().toISOString(),
+    repoRoot: leaderCwd,
+    mode,
+    detached: mode === 'detached',
+    created: false,
+    reused: true,
+    members,
+  };
+  recordMetadata(leaderCwd, teamName, info);
+  return info;
+}
+
+function forgetMetadata(repoRoot: string, teamName: string, workerName: string): void {
+  withFileLockSync(`${getMetadataPath(repoRoot, teamName)}.lock`, () => {
+    forgetMetadataUnlocked(repoRoot, teamName, workerName);
+  });
+}
+
+/**
+ * With OMC_STATE_DIR set, a worker folder outside the workspace has neither a marker nor a repository, so its hooks would
+ * share the non-git state. It gets a marker that holds only the workspace identifier: the marker's own id, or a name built
+ * from the workspace path.
+ */
+function writeWorkspaceFolderMarker(leaderCwd: string, wtPath: string): void {
+  if (!process.env.OMC_STATE_DIR) return;
+  const workspaceRoot = findWorkspaceRoot(leaderCwd) ?? resolve(leaderCwd);
+  const rel = relative(workspaceRoot, resolve(wtPath));
+  if (rel !== '' && rel.split(sep)[0] !== '..' && !isAbsolute(rel)) return;
+  const id = readWorkspaceMarkerConfig(workspaceRoot).id
+    || `${basename(workspaceRoot)}-${createHash('sha256').update(workspaceRoot).digest('hex').slice(0, 16)}`;
+  atomicWriteJson(join(wtPath, WORKSPACE_MARKER), { id });
+}
+
+/** Whether a copy holds work, ignoring the hook settings file OMC leaves in it. */
+function isWorkspaceCopyDirty(copyPath: string): boolean {
+  return isWorktreeDirtyExcept(copyPath, isUntrackedHookSettingsLeftover(copyPath) ? [CLAUDE_HOOK_SETTINGS_PATH] : []).dirty;
+}
+
+/**
+ * Refuses a worker folder with copies that holds work: a copy with uncommitted changes, or a folder entry or .omc file that
+ * the folder does not own.
+ */
+function assertWorkspaceCopiesClean(wtPath: string, copies: WorkspaceCopy[]): void {
+  for (const copy of copies) {
+    if (existsSync(copy.path) && isWorkspaceCopyDirty(copy.path)) {
+      throw codedError('worktree_dirty', `preserving ${copy.path}: ${copy.name} has uncommitted changes`);
+    }
+  }
+  const stray = strayFolderEntries(wtPath, [...copies.map((copy) => copy.name), 'AGENTS.md', WORKSPACE_MARKER, '.omc']);
+  if (stray.length > 0) throw codedError('worktree_dirty', `preserving ${wtPath}: unexpected entries ${stray.join(', ')}`);
+  const omc = omcLocalEntries(join(wtPath, '.omc'));
+  if (omc.length > 0) throw codedError('worktree_dirty', `preserving ${wtPath}: ${omc.join(', ')}`);
+}
+
 interface WorkerRemovalOptions {
   /** The changes of a dirty worktree are preserved by a snapshot before removal (OMC_PRESERVE_DIRTY). */
   dirtyPreserved?: boolean;
@@ -1154,6 +1331,13 @@ export function checkWorkerWorktreeRemovalSafety(
     ignoreRootAgents = true;
   }
 
+  // A folder with copies is not a repository: its copies are judged one by one, and git never runs in the folder itself.
+  const copies = readMetadata(repoRoot, teamName).find((entry) => entry.workerName === workerName)?.members;
+  if (copies) {
+    assertWorkspaceCopiesClean(wtPath, copies);
+    return;
+  }
+
   const ignored: string[] = ignoreRootAgents ? ['AGENTS.md'] : [];
   if (isUntrackedHookSettingsLeftover(wtPath)) ignored.push(CLAUDE_HOOK_SETTINGS_PATH);
   const dirtyCheck = isWorktreeDirtyExcept(wtPath, ignored);
@@ -1191,6 +1375,74 @@ export function prepareWorkerWorktreeForRemoval(
   }
 }
 
+/**
+ * Removes a worker folder that holds copies. Every copy is checked before anything is removed: its registration, its commits
+ * and its work. Then the links, the copies and their branches go, with no --force and no prune. A copy an earlier call already
+ * removed is skipped, so a failed call can be retried. Runs under the metadata lock.
+ */
+function removeWorkspaceCopies(
+  teamName: string,
+  workerName: string,
+  repoRoot: string,
+  wtPath: string,
+  members: WorkspaceCopy[],
+): void {
+  const branch = getBranchName(teamName, workerName);
+  const pending = members.filter((copy) => existsSync(copy.path) || isRegisteredWorktreePath(copy.repoRoot, copy.path));
+  for (const copy of pending) {
+    const owner = foreignWorktreeRegistration(copy.repoRoot, copy.path);
+    if (owner) {
+      throw codedError('worktree_foreign_registration', `preserving ${copy.path}, its .git file names ${owner} rather than ${copy.repoRoot}; check that the directory holds nothing you need, remove that directory by hand, then retry the team shutdown`);
+    }
+    if (hasCommitsOnlyOnWorkerRefs(copy.repoRoot, copy.path, branch, copy.baseCommit)) {
+      throw codedError('worktree_unmerged', `preserving ${copy.path} and branch ${branch} because they hold commits that only worker branches have; merge or discard the commits, then retry`);
+    }
+  }
+  prepareWorkerWorktreeForRemoval(teamName, workerName, repoRoot, wtPath);
+
+  for (const copy of pending.filter((item) => existsSync(item.path))) {
+    const unlinked = unlinkNodeModules(copy.repoRoot, copy.path);
+    // Windows follows a junction that a removal reaches, so the copy stays while any link into the leader or unreadable directory remains.
+    if (process.platform === 'win32' && unlinked.remaining.length > 0) {
+      throw codedError('worktree_package_links_remain', `not removing ${copy.path}, links into the leader's node_modules, or directories that could not be read, remain (${unlinked.remaining.join(', ')}); remove each listed path with rmdir <path>, never recursively, then retry the team shutdown`);
+    }
+  }
+
+  for (const copy of pending) {
+    removeUntrackedHookSettingsLeftover(copy.path);
+    try {
+      execFileSync('git', ['worktree', 'remove', copy.path], { cwd: copy.repoRoot, stdio: 'pipe', windowsHide: true });
+    } catch (err) {
+      const detail = err instanceof Error && err.message ? `: ${err.message}` : '';
+      throw codedError('worktree_remove_failed', `preserving ${copy.path}${detail}`);
+    }
+    if (copy.branch !== null) {
+      try {
+        execFileSync('git', ['branch', '-D', copy.branch], { cwd: copy.repoRoot, stdio: 'pipe', windowsHide: true });
+      } catch { /* the branch may already be gone */ }
+    }
+  }
+
+  const omc = omcLocalEntries(join(wtPath, '.omc'));
+  if (omc.length > 0) throw codedError('worktree_dirty', `preserving ${wtPath}: ${omc.join(', ')}`);
+  for (const path of [join(wtPath, '.omc'), join(wtPath, CLAUDE_HOOK_SETTINGS_PATH), join(wtPath, WORKSPACE_MARKER)]) {
+    rmSync(path, { recursive: true, force: true });
+  }
+  removeEmptyDirectory(join(wtPath, '.claude'));
+  removeEmptyDirectory(wtPath);
+  const rest = existsSync(wtPath) ? readdirSync(wtPath) : [];
+  if (rest.length > 0) throw codedError('worktree_dirty', `preserving ${wtPath}: ${rest.join(', ')}`);
+  forgetMetadataUnlocked(repoRoot, teamName, workerName);
+}
+
+function removeEmptyDirectory(dir: string): void {
+  try {
+    rmdirSync(dir);
+  } catch {
+    // Absent, or not empty: a non-empty folder is reported by the caller.
+  }
+}
+
 /** Remove a worker's worktree and branch, preserving dirty worktrees and unmerged commits. */
 export function removeWorkerWorktree(
   teamName: string,
@@ -1206,6 +1458,12 @@ export function removeWorkerWorktree(
     // The worktree is registered in the repository it was created from. For a team started in a submodule that is the
     // submodule, while the state root (repoRoot) is the superproject's .omc. Metadata whose repoRoot is gone falls back to leaderCwd.
     const entry = readMetadata(repoRoot, teamName).find((item) => item.workerName === workerName);
+    if (entry?.members) {
+      removeWorkspaceCopies(teamName, workerName, repoRoot, wtPath, entry.members);
+      return;
+    }
+    // A failed hire is rolled back here: with nothing recorded, no folder and no repository under leaderCwd, there is nothing to remove, and git must not run.
+    if (!entry && !existsSync(wtPath) && gitTopLevel(leaderCwd) === undefined) return;
     const gitRoot = entry?.repoRoot && existsSync(entry.repoRoot) ? entry.repoRoot : leaderCwd;
     const owner = foreignWorktreeRegistration(gitRoot, wtPath);
     if (owner) {
@@ -1215,7 +1473,7 @@ export function removeWorkerWorktree(
     }
     const baseCommit = entry?.baseCommit;
     if (hasCommitsOnlyOnWorkerRefs(gitRoot, wtPath, branch, baseCommit)) {
-      const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} and branch ${branch} because they hold commits that only worker branches have; merge or discard the commits, then retry`);
+      const error = new Error(`worktree_unmerged: preserving worker worktree at ${wtPath} and branch ${branch} because they hold commits that only worker branches have; nothing merges this branch at shutdown, so merge it by hand with \`git merge ${branch}\` run in ${gitRoot}, or discard the commits, then retry`);
       (error as Error & { code?: string }).code = 'worktree_unmerged';
       throw error;
     }

@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { SpawnOptions } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -7,7 +8,8 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { CliProbeResult } from '../../../team/cli-detection.js';
 import type { BuiltinAgentType } from '../../../team/providers.js';
 import { updatesLine } from '../../../hud/elements/update-hint.js';
-import { markAgentsUsed, runAgentCliCheck, scheduleAgentCliCheck } from '../check.js';
+import { clearSecurityConfigCache } from '../../../lib/security-config.js';
+import { manualCheckTargets, markAgentsUsed, runAgentCliCheck, scheduleAgentCliCheck } from '../check.js';
 import { agentCliUpdateStatePath, readAgentCliUpdateState, updateAgentCliUpdateState } from '../state.js';
 
 const NOW = Date.parse('2026-12-31T12:00:00.000Z');
@@ -22,7 +24,7 @@ let requests: string[] = [];
 let server: Server;
 let base: string;
 let tmp: string;
-let previousEnv: { claude?: string; enabled?: string; base?: string; background?: string };
+let previousEnv: Record<string, string | undefined>;
 
 function handle(req: IncomingMessage, res: ServerResponse): void {
   requests.push(req.url ?? '');
@@ -57,28 +59,37 @@ afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
 });
 
+const ENV_NAMES = [
+  'CLAUDE_CONFIG_DIR',
+  'OMC_AGENT_CLI_UPDATE_CHECK',
+  'OMC_AGENT_CLI_AUTO_UPDATE',
+  'OMC_UPDATE_REGISTRY_BASE',
+  'OMC_HOOK_BACKGROUND_CHILD',
+  'OMC_SECURITY',
+  'HOME',
+  'USERPROFILE',
+];
+
 beforeEach(() => {
   tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'agent-cli-updates-')));
-  previousEnv = {
-    claude: process.env.CLAUDE_CONFIG_DIR,
-    enabled: process.env.OMC_AGENT_CLI_UPDATE_CHECK,
-    base: process.env.OMC_UPDATE_REGISTRY_BASE,
-    background: process.env.OMC_HOOK_BACKGROUND_CHILD,
-  };
+  previousEnv = Object.fromEntries(ENV_NAMES.map((name) => [name, process.env[name]]));
   process.env.CLAUDE_CONFIG_DIR = tmp;
+  process.env.HOME = tmp;
+  process.env.USERPROFILE = tmp;
   process.env.OMC_AGENT_CLI_UPDATE_CHECK = '1';
+  delete process.env.OMC_AGENT_CLI_AUTO_UPDATE;
   process.env.OMC_UPDATE_REGISTRY_BASE = base;
   delete process.env.OMC_HOOK_BACKGROUND_CHILD;
+  delete process.env.OMC_SECURITY;
+  clearSecurityConfigCache();
   codexLatest = '0.180.0';
   codexStatus = 200;
   requests = [];
 });
 
 afterEach(() => {
-  restore('CLAUDE_CONFIG_DIR', previousEnv.claude);
-  restore('OMC_AGENT_CLI_UPDATE_CHECK', previousEnv.enabled);
-  restore('OMC_UPDATE_REGISTRY_BASE', previousEnv.base);
-  restore('OMC_HOOK_BACKGROUND_CHILD', previousEnv.background);
+  for (const name of ENV_NAMES) restore(name, previousEnv[name]);
+  clearSecurityConfigCache();
   rmSync(tmp, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
@@ -88,7 +99,12 @@ function restore(name: string, value: string | undefined): void {
   else process.env[name] = value;
 }
 
-const fakeSpawn = () => vi.fn(() => ({ on: () => undefined, unref: () => undefined }));
+const fakeSpawn = () => vi.fn((_command: string, _args: string[], _options: SpawnOptions) => ({ on: () => undefined, unref: () => undefined }));
+
+// The source the detached child runs: the last argument of the spawn.
+function spawnedSource(spawnFn: ReturnType<typeof fakeSpawn>): string {
+  return spawnFn.mock.calls[0][1][2];
+}
 
 describe('agent CLI version check', () => {
   it('reports codex 0.180.0 against the installed 0.177.0', async () => {
@@ -239,5 +255,48 @@ describe('agent CLI version check', () => {
     expect(state.checkedAgents).toEqual([]);
     expect(state.used).toEqual({ codex: new Date(NOW).toISOString() });
     expect(state.checkedAt).toBe(NOW);
+  });
+});
+
+describe('agent CLI check for omc update --agents', () => {
+  it('checks an explicit agent list with force, even when the switch is off', async () => {
+    delete process.env.OMC_AGENT_CLI_UPDATE_CHECK;
+    await runAgentCliCheck({ now: NOW, probe, force: true, agents: ['codex'] });
+    expect(requests).toEqual(['/@openai/codex/latest']);
+    expect(readAgentCliUpdateState().agents.codex).toEqual({ installed: '0.177.0', latest: '0.180.0' });
+  });
+
+  it('gives the used agents, or every built-in agent with a release source when none was used', () => {
+    expect(manualCheckTargets(readAgentCliUpdateState(), NOW)).toEqual(expect.arrayContaining(['codex', 'gemini', 'grok', 'openhands']));
+    expect(manualCheckTargets(readAgentCliUpdateState(), NOW)).not.toContain('claude');
+    markAgentsUsed(['codex'], { now: NOW });
+    expect(manualCheckTargets(readAgentCliUpdateState(), NOW)).toEqual(['codex']);
+  });
+
+  it('makes the child update the agents only when the auto switch is on', () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    process.env.OMC_AGENT_CLI_AUTO_UPDATE = '1';
+    const on = fakeSpawn();
+    expect(scheduleAgentCliCheck({ now: NOW, spawnFn: on, checkPath: CHECK_MODULE })).toBe(true);
+    expect(spawnedSource(on)).toContain('updateAgents');
+    expect(spawnedSource(on)).toContain('install.js');
+    expect(spawnedSource(on)).not.toContain('runAgentCliCheck');
+
+    delete process.env.OMC_AGENT_CLI_AUTO_UPDATE;
+    const off = fakeSpawn();
+    expect(scheduleAgentCliCheck({ now: NOW + DAY, spawnFn: off, checkPath: CHECK_MODULE })).toBe(true);
+    expect(spawnedSource(off)).toContain('runAgentCliCheck');
+    expect(spawnedSource(off)).not.toContain('updateAgents');
+  });
+
+  it('keeps the child to the check when security config disables auto update', () => {
+    markAgentsUsed(['codex'], { now: NOW });
+    process.env.OMC_AGENT_CLI_AUTO_UPDATE = '1';
+    process.env.OMC_SECURITY = 'strict';
+    clearSecurityConfigCache();
+    const spawnFn = fakeSpawn();
+    expect(scheduleAgentCliCheck({ now: NOW, spawnFn, checkPath: CHECK_MODULE })).toBe(true);
+    expect(spawnedSource(spawnFn)).toContain('runAgentCliCheck');
+    expect(spawnedSource(spawnFn)).not.toContain('updateAgents');
   });
 });

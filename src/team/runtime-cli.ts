@@ -41,6 +41,7 @@ import { assertTeamInstanceUnderLock, createTeamInstanceBinding, TeamInstanceErr
 import { observeTeamSessionTargetPresence, runTmuxServerIdentityGuard } from './tmux-session.js';
 export { runTmuxServerIdentityGuard } from './tmux-session.js';
 import { ACP_WORKER_PROVIDERS, runAcpWorker, type AcpWorkerProvider } from './acp-worker.js';
+import { refreshPaneRules } from './pane-rules-update.js';
 
 hardenWindowsExeSearch();
 
@@ -1212,7 +1213,10 @@ export async function main(): Promise<void> {
   });
 
   // Start the team — v2 uses direct tmux spawn with CLI API inbox (no done.json, no watchdog)
+  // Published pane rules are fetched only for a team with a non-Claude agent. The fetch ends within 3 seconds and never fails the start.
+  const fetchesPaneRules = agentTypes.some((agentType) => agentType !== 'claude');
   try {
+    if (fetchesPaneRules) await refreshPaneRules();
     const v2Runtime = await startTeamV2({
       teamName,
       instanceId,
@@ -1265,6 +1269,8 @@ export async function main(): Promise<void> {
   while (pollActive) {
       await new Promise(r => setTimeout(r, pollIntervalMs));
       if (!pollActive) break;
+      // Checked again here, without waiting for the result; the stored last attempt keeps this to one request per interval.
+      if (fetchesPaneRules) void refreshPaneRules();
 
     await processPendingRecoveryIntents(teamName, cwd, undefined, instanceId);
     let paneRefresh: RuntimeWorkerPaneRefresh | null;

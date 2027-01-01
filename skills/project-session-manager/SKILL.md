@@ -190,8 +190,11 @@ Parse `{{ARGUMENTS}}` to determine:
 
 1. **Resolve reference**:
    ```bash
-   # Read project aliases
-   cat ~/.psm/projects.json 2>/dev/null || echo '{"aliases":{}}'
+   PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/config.sh"
+
+   # Read project aliases (PSM_PROJECTS is set by lib/config.sh)
+   cat "$PSM_PROJECTS" 2>/dev/null || echo '{"aliases":{}}'
 
    # Parse ref format: alias#num, owner/repo#num, or URL
    # Extract: project_alias, repo (owner/repo), pr_number, local_path
@@ -342,7 +345,7 @@ Parse `{{ARGUMENTS}}` to determine:
 
 6. **Update sessions registry**:
    ```bash
-   # Add to ~/.psm/sessions.json
+   # Add the session to the registry: PSM_SESSIONS, set by lib/config.sh
    ```
 
 7. **Create tmux session** (tmux-safe name; `:`/`.` are translated to `_`):
@@ -515,7 +518,7 @@ Parse `{{ARGUMENTS}}` to determine:
      psm_add_session "$(jq -r '.id' "$meta")" fix "$(jq -r '.project' "$meta")" "$(jq -r '.ref' "$meta")" \
        "$(jq -r '.branch' "$meta")" "$(jq -r '.base' "$meta")" "$(jq -r '.tmux_session' "$meta")" \
        "$(jq -r '.worktree_path' "$meta")" "$(jq -r '.source_repo' "$meta")" "$(jq -c '.github' "$meta")" github "" \
-       || { echo "error|could not register the session in ~/.psm/sessions.json"; return 1; }
+       || { echo "error|could not register the session in $PSM_SESSIONS"; return 1; }
      tmux new-session -d -s "psm_${project_alias}_issue-$issue_number" -c "$worktree_path" || return 1
      if [[ "${no_claude:-false}" == "true" ]]; then
        echo "skipped|--no-claude"
@@ -603,7 +606,7 @@ Parse `{{ARGUMENTS}}` to determine:
      fi
      psm_add_session "${project_alias}:feat-$feature_name" feature "$project_alias" "feat-$feature_name" \
        "$branch_name" "$(git -C "$local_path" config --get "branch.$branch_name.psmBase" || echo main)" "psm_${project_alias}_feat-$feature_name" "$worktree_path" "$local_path" "{}" github "" \
-       || { echo "error|could not register the session in ~/.psm/sessions.json"; return 1; }
+       || { echo "error|could not register the session in $PSM_SESSIONS"; return 1; }
      tmux new-session -d -s "psm_${project_alias}_feat-$feature_name" -c "$worktree_path" || return 1
      if [[ "${no_claude:-false}" == "true" ]]; then
        echo "skipped|--no-claude"
@@ -626,7 +629,9 @@ Parse `{{ARGUMENTS}}` to determine:
 
 1. **Read sessions registry**:
    ```bash
-   cat ~/.psm/sessions.json 2>/dev/null || echo '{"sessions":{}}'
+   PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/config.sh"
+   cat "$PSM_SESSIONS" 2>/dev/null || echo '{"sessions":{}}'
    ```
 
 2. **Check tmux sessions**:
@@ -679,8 +684,10 @@ Parse `{{ARGUMENTS}}` to determine:
 
 1. **Remove worktree** (first, so that a dirty worktree stops the kill before tmux is touched; a directory already gone is skipped; never with `--force`: a worktree with uncommitted, untracked or ignored user files stops this step (rebuildable output does not: `node_modules` at any depth, and `dist`, `build`, `coverage`, `.turbo`, `.next`, `.omc` at the root), and the user decides what happens to that work):
    ```bash
-   worktree_path=$(jq -r ".sessions[\"$session_id\"].worktree" ~/.psm/sessions.json)
-   source_repo=$(jq -r ".sessions[\"$session_id\"].source_repo" ~/.psm/sessions.json)
+   PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+   source "$PSM_SKILL_DIR/lib/config.sh"
+   worktree_path=$(jq -r ".sessions[\"$session_id\"].worktree" "$PSM_SESSIONS")
+   source_repo=$(jq -r ".sessions[\"$session_id\"].source_repo" "$PSM_SESSIONS")
 
    cd "$source_repo"
    if [[ -d "$worktree_path" ]]; then
@@ -866,32 +873,10 @@ PSM protects Claude sessions from prompt injection attacks when reviewing user-s
 On first run, create default config:
 
 ```bash
-mkdir -p ~/.psm/worktrees ~/.psm/logs
-
-# Create default projects.json if not exists
-if [[ ! -f ~/.psm/projects.json ]]; then
-  cat > ~/.psm/projects.json << 'EOF'
-{
-  "aliases": {
-    "omc": {
-      "repo": "Yeachan-Heo/oh-my-claudecode",
-      "local": "~/Workspace/oh-my-claudecode",
-      "default_base": "main"
-    }
-  },
-  "defaults": {
-    "worktree_root": "~/.psm/worktrees",
-    "cleanup_after_days": 14,
-    "auto_cleanup_merged": true
-  }
-}
-EOF
-fi
-
-# Create sessions.json if not exists
-if [[ ! -f ~/.psm/sessions.json ]]; then
-  echo '{"version":1,"sessions":{},"stats":{"total_created":0,"total_cleaned":0}}' > ~/.psm/sessions.json
-fi
+PSM_SKILL_DIR="<skill directory>"  # the directory that holds this SKILL.md
+source "$PSM_SKILL_DIR/lib/config.sh"
+# Creates the worktree and log directories and the default projects.json and sessions.json when they are missing
+psm_init
 ```
 
 <!-- omc-native-guidance:playbooks:start -->

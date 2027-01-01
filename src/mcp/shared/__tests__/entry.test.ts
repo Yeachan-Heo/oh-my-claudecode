@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import * as net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,7 @@ import { getCurrentProcessStartTime } from '../../../tools/python-repl/session-l
 import { connect } from '../bridge.js';
 import { resolveSharedDefinition } from '../definition.js';
 import { runSharedMcpCli } from '../entry.js';
+import type * as Host from '../host.js';
 import { openSharedSocket } from '../host.js';
 import { SharedMcpServer, type SharedSessionStreams } from '../server.js';
 
@@ -38,6 +39,7 @@ vi.mock('../definition.js', () => ({
 
 vi.mock('../host.js', () => ({
   MCP_SHARED_PROTOCOL_VERSION: 1,
+  SHARED_STATUS_OP: 'status',
   WINDOWS_UNSUPPORTED_MESSAGE: 'Shared MCP servers are not available on Windows.',
   loadSharedKey: vi.fn(() => Buffer.alloc(32)),
   openSharedSocket: vi.fn(async () => undefined),
@@ -95,6 +97,63 @@ async function waitUntil(condition: () => boolean): Promise<void> {
   if (!condition()) throw new Error('condition not met in time');
 }
 
+/** Records every session the server takes from its source, as the shared server does. */
+function collectSessions(sessions: AsyncIterable<SharedSessionStreams>, seen: SharedSessionStreams[]): void {
+  void (async () => {
+    for await (const session of sessions) seen.push(session);
+  })();
+}
+
+interface StatusServer {
+  socketPath: string;
+  /** Sessions the server took. A status query must leave this empty. */
+  seen: SharedSessionStreams[];
+  serving: Promise<number>;
+  /** Lets `serve` end. */
+  release: () => void;
+}
+
+/** Runs `serve` with a server that reports two sessions and an oldest call accepted at 1234 ms. */
+async function startStatusServer(): Promise<StatusServer> {
+  const seen: SharedSessionStreams[] = [];
+  let finish: () => void = () => undefined;
+  vi.mocked(SharedMcpServer).mockImplementationOnce(function (options) {
+    collectSessions(options.sessions, seen);
+    return {
+      run: () =>
+        new Promise<void>((resolve) => {
+          finish = () => resolve();
+        }),
+      stop: () => undefined,
+      status: () => ({ sessions: 2, oldestCallAt: 1234 }),
+    } as unknown as SharedMcpServer;
+  });
+  const socketPath = join(config.root, 'x.sock');
+  const pidPath = join(config.root, 'x.pid');
+  const definition = JSON.stringify({ name: 'linear', program: 'npx', args: [], cwd: config.root, env: {} });
+  const { io } = streamsFor(Readable.from([definition]));
+  const serving = runSharedMcpCli(['serve', '--socket', socketPath, '--pid', pidPath], io);
+  await waitUntil(() => existsSync(socketPath));
+  return { socketPath, seen, serving, release: () => finish() };
+}
+
+function connectClient(socketPath: string): Promise<net.Socket> {
+  return new Promise((resolve, reject) => {
+    const client = net.createConnection(socketPath);
+    client.once('connect', () => resolve(client));
+    client.once('error', reject);
+  });
+}
+
+function pathsOf(socketPath: string): Host.SharedPaths {
+  return { dir: config.root, parents: [], socketPath, pidPath: join(config.root, 'x.pid') };
+}
+
+/** The real client: `vi.mock` above replaces host.js for these tests, so it is loaded unmocked here. */
+async function realHost(): Promise<typeof Host> {
+  return vi.importActual<typeof Host>('../host.js');
+}
+
 /** The first newline-terminated line the socket receives. */
 function readLine(socket: net.Socket): Promise<string> {
   return new Promise((resolve) => {
@@ -111,7 +170,7 @@ function readLine(socket: net.Socket): Promise<string> {
 }
 
 beforeEach(() => {
-  config.root = mkdtempSync(join(tmpdir(), 'omc-shared-entry-'));
+  config.root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-shared-entry-')));
   vi.clearAllMocks();
 });
 
@@ -248,6 +307,61 @@ describe('omc-mcp-shared command line', () => {
       expect(existsSync(pidPath)).toBe(false);
       client.destroy();
     });
+
+    it('answers a status query with one line of status and opens no session', async () => {
+      const server = await startStatusServer();
+      const client = await connectClient(server.socketPath);
+      client.write(`${JSON.stringify({ omc_shared: 1, op: 'status' })}\n`);
+      expect(JSON.parse(await readLine(client))).toEqual({ ok: true, pid: process.pid, sessions: 2, oldest_call_at: 1234 });
+      client.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(server.seen).toHaveLength(0);
+      server.release();
+      expect(await server.serving).toBe(0);
+    });
+
+    it('readSharedStatus reads the status of a running server and opens no session', async () => {
+      const { readSharedStatus } = await realHost();
+      const server = await startStatusServer();
+      expect(await readSharedStatus(pathsOf(server.socketPath))).toEqual({
+        ok: true,
+        pid: process.pid,
+        sessions: 2,
+        oldest_call_at: 1234,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(server.seen).toHaveLength(0);
+      server.release();
+      expect(await server.serving).toBe(0);
+    });
+
+    it('readSharedStatus resolves null when no socket exists, and creates nothing', async () => {
+      const { readSharedStatus } = await realHost();
+      const socketPath = join(config.root, 'absent.sock');
+      expect(await readSharedStatus(pathsOf(socketPath))).toBeNull();
+      expect(existsSync(socketPath)).toBe(false);
+    });
+
+    it('readSharedStatus resolves null when the socket path is a leftover file', async () => {
+      const { readSharedStatus } = await realHost();
+      const socketPath = join(config.root, 'stale.sock');
+      writeFileSync(socketPath, '');
+      expect(await readSharedStatus(pathsOf(socketPath))).toBeNull();
+    });
+
+    it('readSharedStatus resolves null when a listener accepts and never answers', async () => {
+      const { readSharedStatus } = await realHost();
+      const socketPath = join(config.root, 'silent.sock');
+      const silent = net.createServer((socket) => {
+        socket.on('error', () => undefined);
+      });
+      await new Promise<void>((resolve) => silent.listen(socketPath, () => resolve()));
+      try {
+        expect(await readSharedStatus(pathsOf(socketPath))).toBeNull();
+      } finally {
+        silent.close();
+      }
+    }, 15_000);
   });
 
   it('refuses both commands on Windows with exit code 1', async () => {

@@ -468,6 +468,11 @@ function writePlans(plans: Plan[]): void {
   }
 }
 
+// The path of an entry inside the project, relative to the project root: the form a [PATH#TAG] header takes.
+function projectPathOf(real: string): string {
+  return relative(realpathSync(validateWorkingDirectory()), real);
+}
+
 function report(plans: Plan[], dryRun: boolean, notes: string[]): string {
   const lines: string[] = [...notes];
   for (const plan of plans) {
@@ -480,9 +485,11 @@ function report(plans: Plan[], dryRun: boolean, notes: string[]): string {
       lines.push(`${plan.path}: no change`);
       continue;
     }
-    if (plan.moveTo !== null) lines.push(`moved ${plan.path} to ${plan.moveTo}`);
+    // After a move the header names the new path, so the next edit_file call can take it as its header.
+    const headerPath = plan.moveTo === null ? plan.path : projectPathOf(plan.moveTo);
+    if (plan.moveTo !== null) lines.push(`moved ${plan.path} to ${headerPath}`);
     const content = plan.after ?? plan.before;
-    lines.push(`[${plan.path}#${snapshotTag(content)}]`);
+    lines.push(`[${headerPath}#${snapshotTag(content)}]`);
     if (changed && plan.after !== null) {
       const { firstChangedLine, diff } = diffPreview(plan.before, plan.after);
       lines.push(`firstChangedLine: ${firstChangedLine}`);

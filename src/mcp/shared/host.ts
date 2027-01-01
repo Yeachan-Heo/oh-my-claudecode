@@ -18,6 +18,17 @@ import { sharedDefinitionHash, type ResolvedSharedDefinition } from './definitio
 /** The protocol of a shared process and its bridge. Another version gets another directory, so the two never meet. */
 export const MCP_SHARED_PROTOCOL_VERSION = 1;
 
+/** The `op` of a handshake that asks a shared process for its status. Such a query opens no session. */
+export const SHARED_STATUS_OP = 'status';
+
+/** The one-line answer of a shared process to a status query. `oldest_call_at` is epoch milliseconds or null. */
+export interface SharedStatus {
+  ok: true;
+  pid: number;
+  sessions: number;
+  oldest_call_at: number | null;
+}
+
 /** The message of every refusal on a platform without Unix sockets. */
 export const WINDOWS_UNSUPPORTED_MESSAGE = 'Shared MCP servers are not available on Windows.';
 
@@ -244,6 +255,19 @@ function isOkReply(line: string): boolean {
   }
 }
 
+function parseSharedStatus(line: string): SharedStatus | null {
+  try {
+    const value: unknown = JSON.parse(line);
+    if (!isObject(value) || value.ok !== true) return null;
+    const { pid, sessions, oldest_call_at: oldest } = value;
+    if (typeof pid !== 'number' || typeof sessions !== 'number') return null;
+    if (oldest !== null && typeof oldest !== 'number') return null;
+    return { ok: true, pid, sessions, oldest_call_at: oldest };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Connects to the shared process at these paths and makes the handshake. Resolves null when nothing answers there.
  * @throws SharedMcpError when the socket belongs to another user or the process speaks another protocol version.
@@ -273,6 +297,26 @@ async function attachShared(
   }
   if (reply.rest.length > 0) socket.unshift(reply.rest);
   return socket;
+}
+
+/**
+ * Asks the shared process at these paths for its status. The query opens no session and starts no process. Resolves null
+ * when nothing answers there in time, or when the answer is not a status.
+ * @throws SharedMcpError when the socket belongs to another user.
+ */
+export async function readSharedStatus(paths: SharedPaths): Promise<SharedStatus | null> {
+  if (!fs.existsSync(paths.socketPath)) return null;
+  try {
+    assertSocketOwner(paths.socketPath);
+  } catch {
+    throw new SharedMcpError('The socket of the shared MCP server belongs to another user; refusing to connect.');
+  }
+  const socket = await connectSocket(paths.socketPath);
+  if (!socket) return null;
+  socket.write(`${JSON.stringify({ omc_shared: MCP_SHARED_PROTOCOL_VERSION, op: SHARED_STATUS_OP })}\n`);
+  const reply = await readFirstLine(socket);
+  socket.destroy();
+  return reply === null ? null : parseSharedStatus(reply.line);
 }
 
 /** Removes the files of a process that is gone. A live process that does not answer is left alone: a second one would split the server. */

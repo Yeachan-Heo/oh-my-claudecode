@@ -36,7 +36,14 @@ vi.mock('../tmux-session.js', async (importOriginal) => {
   };
 });
 
-import { NudgeTracker, DEFAULT_NUDGE_CONFIG, capturePane, isPaneIdle, type NudgeAuthority } from '../idle-nudge.js';
+import {
+  NudgeTracker,
+  DEFAULT_NUDGE_CONFIG,
+  capturePane,
+  isPaneIdle,
+  readWaitingForLeader,
+  type NudgeAuthority,
+} from '../idle-nudge.js';
 import type { ProviderStateRecord } from '../provider-state.js';
 import {
   sendToWorker,
@@ -242,10 +249,39 @@ describe('isPaneIdle', () => {
     expect(await isPaneIdle({ ...TEST_OWNERSHIP, paneId: '%1' })).toBe(false);
   });
 
+  it.each([
+    ['claude', 'Do you trust the files in this folder?\n❯ No, exit\n  Yes, proceed'],
+    ['codex', 'Trust this folder?\n› 1. Yes, trust this folder\n  2. No, continue without trust'],
+  ] as const)('returns false at the %s trust dialog, read with that provider', async (provider, capture) => {
+    vi.useRealTimers();
+    mockCaptureOutput(capture);
+    expect(await isPaneIdle({ ...TEST_OWNERSHIP, paneId: '%1' }, provider)).toBe(false);
+  });
+
   it('returns false while a startup status line is drawn above the prompt', async () => {
     vi.useRealTimers();
     mockCaptureOutput('⠋ Connecting to MCP servers... (0/3) - Waiting for: playwright, filesystem, github\n│ > Type your message │');
     expect(await isPaneIdle({ ...TEST_OWNERSHIP, paneId: '%1' })).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// readWaitingForLeader
+// ---------------------------------------------------------------------------
+
+describe('readWaitingForLeader', () => {
+  it('reports what the authority reports', async () => {
+    expect(await readWaitingForLeader({ isWaitingForLeader: async () => true }, '%2')).toBe(true);
+    expect(await readWaitingForLeader({ isWaitingForLeader: async () => false }, '%2')).toBe(false);
+  });
+
+  it('counts an authority without the check, or a throwing read, as not waiting', async () => {
+    expect(await readWaitingForLeader({}, '%2')).toBe(false);
+    expect(await readWaitingForLeader({
+      isWaitingForLeader: async () => {
+        throw new Error('mailbox unreadable');
+      },
+    }, '%2')).toBe(false);
   });
 });
 
@@ -304,6 +340,21 @@ describe('NudgeTracker', () => {
 
     expect(nudged).toEqual([]);
     expect(vi.mocked(sendToWorker)).not.toHaveBeenCalled();
+  });
+
+  it('nudges a Cursor pane whose arrow input field is empty, only when read with the Cursor provider', async () => {
+    mockCaptureOutput('→ ');
+    const cursor = new NudgeTracker({ delayMs: 10_000 });
+    const withProvider: NudgeAuthority = { ...TEST_AUTHORITY, getWorkerProvider: () => 'cursor' };
+
+    await cursor.checkAndNudge(['%2'], '%1', withProvider);
+    vi.advanceTimersByTime(15_000);
+    expect(await cursor.checkAndNudge(['%2'], '%1', withProvider)).toEqual(['%2']);
+
+    const withoutProvider = new NudgeTracker({ delayMs: 10_000 });
+    await withoutProvider.checkAndNudge(['%2'], '%1', TEST_AUTHORITY);
+    vi.advanceTimersByTime(15_000);
+    expect(await withoutProvider.checkAndNudge(['%2'], '%1', TEST_AUTHORITY)).toEqual([]);
   });
 
   it('nudges after delay has elapsed', async () => {
@@ -406,6 +457,57 @@ describe('NudgeTracker', () => {
       ...TEST_AUTHORITY,
       getProviderState: async () => {
         throw new Error('provider state unreadable');
+      },
+    };
+
+    vi.advanceTimersByTime(6_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual(['%2']);
+    expect(tracker.totalNudges).toBe(1);
+  });
+
+  it('sends nothing to an idle worker with an open question to the leader, however long it waits', async () => {
+    mockCaptureOutput(IDLE_PANE_CONTENT);
+    const tracker = new NudgeTracker({ delayMs: 10_000 });
+    const authority: NudgeAuthority = { ...TEST_AUTHORITY, isWaitingForLeader: async () => true };
+
+    vi.advanceTimersByTime(6_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual([]);
+    vi.advanceTimersByTime(60_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual([]);
+
+    expect(vi.mocked(sendToWorker)).not.toHaveBeenCalled();
+    expect(tracker.totalNudges).toBe(0);
+  });
+
+  it('nudges once, after a full delay, once the question is answered', async () => {
+    mockCaptureOutput(IDLE_PANE_CONTENT);
+    const tracker = new NudgeTracker({ delayMs: 10_000 });
+    let waiting = true;
+    const authority: NudgeAuthority = { ...TEST_AUTHORITY, isWaitingForLeader: async () => waiting };
+
+    vi.advanceTimersByTime(6_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual([]);
+    vi.advanceTimersByTime(60_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual([]);
+    expect(vi.mocked(sendToWorker)).not.toHaveBeenCalled();
+
+    waiting = false;
+    vi.advanceTimersByTime(6_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual([]);
+    vi.advanceTimersByTime(11_000);
+    expect(await tracker.checkAndNudge(['%2'], '%1', authority)).toEqual(['%2']);
+
+    expect(vi.mocked(sendToWorker)).toHaveBeenCalledTimes(1);
+    expect(tracker.totalNudges).toBe(1);
+  });
+
+  it('still nudges an idle worker when reading the open question throws', async () => {
+    mockCaptureOutput(IDLE_PANE_CONTENT);
+    const tracker = new NudgeTracker({ delayMs: 0 });
+    const authority: NudgeAuthority = {
+      ...TEST_AUTHORITY,
+      isWaitingForLeader: async () => {
+        throw new Error('mailbox unreadable');
       },
     };
 

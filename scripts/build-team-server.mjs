@@ -32,6 +32,8 @@ const buildConfig = {
     'buffer', 'crypto', 'http', 'https', 'url',
     'child_process', 'assert', 'module', 'net', 'tls',
     'dns', 'readline', 'tty', 'worker_threads',
+    // Meeting libraries are not part of the default install: resolved from node_modules when a meeting feature starts.
+    '@discordjs/rest', '@discordjs/voice', '@discordjs/ws', 'opusscript',
   ],
 };
 

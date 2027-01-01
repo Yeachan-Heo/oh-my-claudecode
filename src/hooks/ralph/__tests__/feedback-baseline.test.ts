@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { spawn, type ChildProcess } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -588,6 +588,109 @@ describe('baseline IO', () => {
       // The audit must report the union of old and new command keys.
       const diff = diffAgainstBaseline(archived, readBaseline(path)?.commands ?? {});
       expect(diff.resolvedSignatures).toEqual(['lint: FAIL lint-a']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('baseline head', () => {
+  const HEAD = 'a'.repeat(40);
+  const SHA256_HEAD = 'b'.repeat(64);
+  const first = new Date('2026-09-30T00:00:00.000Z');
+  const second = new Date('2026-10-01T00:00:00.000Z');
+
+  function tempDir(): string {
+    return realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-fb-head-')));
+  }
+
+  it('stores the head with the document and reads it back', () => {
+    const dir = tempDir();
+    try {
+      const path = baselinePath(dir, 'sess-1');
+      expect(recordBaseline(path, { test: { signatures: ['FAIL a'] } }, first, HEAD).written).toBe(true);
+      expect(readBaseline(path)?.head).toBe(HEAD);
+      const stored: Record<string, unknown> = JSON.parse(readFileSync(path, 'utf8'));
+      expect(stored.head).toBe(HEAD);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('accepts a SHA-256 commit id', () => {
+    const dir = tempDir();
+    try {
+      const path = baselinePath(dir, 'sess-1');
+      recordBaseline(path, { test: { signatures: [] } }, first, SHA256_HEAD);
+      expect(readBaseline(path)?.head).toBe(SHA256_HEAD);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the head in the archived document that a later record replaces', () => {
+    const dir = tempDir();
+    try {
+      const path = baselinePath(dir, 'sess-1');
+      recordBaseline(path, { test: { signatures: ['FAIL a'] } }, first, HEAD);
+      const result = recordBaseline(path, { test: { signatures: ['FAIL a'] } }, second);
+      expect(result.previousPath).toBeDefined();
+      expect(readBaseline(result.previousPath as string)?.head).toBe(HEAD);
+      // Head belongs to the recording that stored it; a re-record without one stores none.
+      expect(readBaseline(path)).not.toHaveProperty('head');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads a document written before head existed, with no head and its commands intact', () => {
+    const dir = tempDir();
+    try {
+      const path = baselinePath(dir, 'sess-1');
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(
+        path,
+        JSON.stringify({ version: 1, recordedAt: first.toISOString(), commands: { test: { signatures: ['FAIL a'], exitCode: 1 } } }),
+      );
+      const doc = readBaseline(path);
+      expect(doc).not.toBeNull();
+      expect(doc).not.toHaveProperty('head');
+      expect(doc?.commands.test).toEqual({ signatures: ['FAIL a'], exitCode: 1 });
+      expect(recordBaseline(path, { test: { signatures: ['FAIL a'] } }, second).written).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads no head from a stored value that is not a full commit id', () => {
+    const dir = tempDir();
+    try {
+      const path = baselinePath(dir, 'sess-1');
+      mkdirSync(dirname(path), { recursive: true });
+      const invalid: unknown[] = ['abc123', 'A'.repeat(40), 'a'.repeat(39), 'a'.repeat(65), 'g'.repeat(40), `${HEAD}\n`, 42, null];
+      for (const head of invalid) {
+        writeFileSync(
+          path,
+          JSON.stringify({ version: 1, recordedAt: first.toISOString(), head, commands: { test: { signatures: ['FAIL a'] } } }),
+        );
+        const doc = readBaseline(path);
+        expect(doc).not.toBeNull();
+        expect(doc).not.toHaveProperty('head');
+        expect(doc?.commands.test?.signatures).toEqual(['FAIL a']);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not store a head that is not a full commit id', () => {
+    const dir = tempDir();
+    try {
+      const path = baselinePath(dir, 'sess-1');
+      expect(recordBaseline(path, { test: { signatures: ['FAIL a'] } }, first, 'not-a-commit').written).toBe(true);
+      expect(readBaseline(path)).not.toHaveProperty('head');
+      const stored: Record<string, unknown> = JSON.parse(readFileSync(path, 'utf8'));
+      expect(stored).not.toHaveProperty('head');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

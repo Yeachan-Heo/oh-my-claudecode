@@ -359,6 +359,15 @@ describe('omc features', () => {
       expect(stdout.join('\n')).not.toContain('revision');
     });
 
+    it.each<string[]>([
+      ['--json', 'show', 'telegram'],
+      ['show', 'telegram', '--json'],
+    ])('%j prints the JSON of show, whether the flag comes before or after the subcommand', async (...args: string[]) => {
+      await run(...args);
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(stdout.join('\n'))).toMatchObject({ id: 'telegram' });
+    });
+
     it('show of an unknown feature exits 2 and names the list command', async () => {
       await run('show', 'no-such-feature');
       expect(exitCodeNow()).toBe(2);
@@ -1340,11 +1349,13 @@ describe('omc features', () => {
     });
 
     it('without an id, an unmet need of a feature that is on only by default is unknown and leaves exit code 0', async () => {
+      // The same sentence the exa need gives when neither EXA_API_KEY nor mcpServers.exa.apiKey is set (exa-needs.test.ts).
+      const unmet = 'Set EXA_API_KEY. Or: Set mcpServers.exa.apiKey in the config file.';
       vi.mocked(diagnoseFeature).mockImplementation(async (id) =>
-        id === 'exa' ? [{ status: 'problem', message: 'Set EXA_API_KEY.', nextStep: 'Set it in your shell.' }] : []);
+        id === 'exa' ? [{ status: 'problem', message: unmet, nextStep: 'Set it in your shell.' }] : []);
       await run('doctor');
       expect(exitCodeNow()).toBe(0);
-      expect(stdout.join('\n')).toContain('[unknown] On by default, but it does nothing yet. Set EXA_API_KEY.');
+      expect(stdout.join('\n')).toContain(`[unknown] On by default, but it does nothing yet. ${unmet}`);
       await run('doctor', 'exa');
       expect(exitCodeNow()).toBe(1);
     });
@@ -1399,6 +1410,17 @@ describe('omc features', () => {
       vi.mocked(diagnoseFeature).mockClear();
       await run('doctor');
       expect(vi.mocked(diagnoseFeature).mock.calls.map((call) => call[0])).toContain('notify');
+    });
+
+    it.each<string[]>([
+      ['--json', 'doctor', 'telegram'],
+      ['doctor', 'telegram', '--json'],
+      ['--json', 'doctor'],
+    ])('%j prints the JSON of doctor, whether the flag comes before or after the subcommand', async (...args: string[]) => {
+      await run(...args);
+      expect(exitCodeNow()).toBe(0);
+      const parsed = JSON.parse(stdout.join('\n')) as { features: unknown };
+      expect(Array.isArray(parsed.features)).toBe(true);
     });
   });
 

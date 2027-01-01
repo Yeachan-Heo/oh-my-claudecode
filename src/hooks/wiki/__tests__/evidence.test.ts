@@ -81,6 +81,19 @@ describe('wiki evidence (OMC_WIKI_CLAIMS=1)', () => {
     expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'evidence', 'files', descriptor.id))).toBe(false);
   });
 
+  it('hashes but does not copy a file the pointer secret check refuses, and copies a plain note', () => {
+    for (const name of ['prod.env', '.npmrc', '.netrc', '.pgpass', '.git-credentials', '.pypirc']) {
+      fs.writeFileSync(path.join(tempDir, 'docs', name), 'value\n');
+      const descriptor = attachEvidence(tempDir, { kind: 'file', path: `docs/${name}`, privacyTier: 'internal' });
+      expect(descriptor.sha256, name).toBe(sha256Hex('value\n'));
+      expect(descriptor.copied, name).toBeUndefined();
+      expect(fs.existsSync(path.join(tempDir, '.omc', 'wiki', 'evidence', 'files', descriptor.id)), name).toBe(false);
+    }
+    fs.writeFileSync(path.join(tempDir, 'docs', 'notes.md'), 'note\n');
+    const note = attachEvidence(tempDir, { kind: 'file', path: 'docs/notes.md', privacyTier: 'internal' });
+    expect(note.copied).toBe(`files/${note.id}/notes.md`);
+  });
+
   it('hashes but does not copy a file whose privacy tier is private', () => {
     const descriptor = attachEvidence(tempDir, { kind: 'file', path: 'docs/a.md', privacyTier: 'private' });
     expect(descriptor.sha256).toBe(sha256Hex('alpha\nbeta\ngamma\n'));

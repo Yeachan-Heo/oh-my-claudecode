@@ -1,7 +1,8 @@
+import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import type { CliAgentType } from '../model-contract.js';
 import bundledPaneRules from '../pane-rules.json' with { type: 'json' };
-import { parsePaneRules } from '../pane-rules.js';
+import { BUNDLED_PANE_RULES, PATTERN_FIELDS, parsePaneRules, type PatternRule } from '../pane-rules.js';
 import {
   PANE_PATTERNS,
   paneHasActiveTask,
@@ -285,5 +286,38 @@ describe('parsePaneRules', () => {
 
   it('refuses a lookbehind', () => {
     expect(refusal(withBusyPattern('(?<=a)b'))).toMatch(/shared\.busyLines\.0\.source: a lookbehind is not allowed/);
+  });
+});
+
+// Every pattern of the bundled file, named by its place in the file.
+function bundledPatterns(): { name: string; pattern: PatternRule }[] {
+  const scopes = [
+    { scope: 'shared', rules: BUNDLED_PANE_RULES.shared },
+    ...Object.entries(BUNDLED_PANE_RULES.providers).map(([provider, rules]) => ({
+      scope: `providers.${provider}`,
+      rules,
+    })),
+  ];
+  return scopes.flatMap(({ scope, rules }) =>
+    PATTERN_FIELDS.flatMap((field) => {
+      const value: PatternRule | PatternRule[] | undefined = rules[field];
+      if (value === undefined) return [];
+      const list = Array.isArray(value) ? value : [value];
+      return list.map((pattern, index) => ({ name: `${scope}.${field}.${index}`, pattern }));
+    }),
+  );
+}
+
+describe('bundled patterns on long screen lines', () => {
+  // A rule reads only the start of a screen line, so these lines are as long as a rule can see.
+  const LONG_LINES = [' '.repeat(1000), 'a'.repeat(1000), '.'.repeat(1000)];
+
+  it.each(bundledPatterns())('$name finishes each long line in under 50 ms', ({ pattern }) => {
+    const regex = new RegExp(pattern.source, pattern.flags);
+    for (const line of LONG_LINES) {
+      const started = performance.now();
+      regex.test(line);
+      expect(performance.now() - started).toBeLessThan(50);
+    }
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, readFileSync, existsSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
@@ -263,6 +263,33 @@ describe('merge-coordinator', () => {
       expect(result.success).toBe(true);
       expect(result.mergeCommit).toBeTruthy();
       expect(result.conflicts).toEqual([]);
+    });
+
+    it('runs the hooks of the pinned hooks path in the merge checkout', () => {
+      const main = getMainBranch();
+      const wt = createWorkerWorktree(teamName, 'worker-hooks', repoDir);
+      writeFileSync(join(wt.path, 'worker-file.ts'), 'export const z = 4;\n');
+      execFileSync('git', ['add', '.'], { cwd: wt.path, stdio: 'pipe' });
+      execFileSync('git', ['commit', '-m', 'Worker change'], { cwd: wt.path, stdio: 'pipe' });
+      const workerSha = execFileSync('git', ['rev-parse', wt.branch], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+      const leaderSha = execFileSync('git', ['rev-parse', main], { cwd: repoDir, encoding: 'utf-8', stdio: 'pipe' }).trim();
+
+      // The hooks sit outside the repository, as a leader's untracked hooks directory would for a relative path.
+      const hooks = realpathSync.native(mkdtempSync(join(tmpdir(), 'merge-hooks-')));
+      const marker = join(hooks, 'post-merge.ran');
+      try {
+        writeFileSync(join(hooks, 'post-merge'), ['#!/bin/sh', `echo ran > "${marker}"`, 'exit 0', ''].join('\n'), { mode: 0o755 });
+        const result = mergeWorkerBranch(wt.branch, main, repoDir, {
+          workerSha,
+          leaderSha,
+          canMerge: () => true,
+          hooksPath: hooks,
+        });
+        expect(result?.success).toBe(true);
+        expect(existsSync(marker)).toBe(true);
+      } finally {
+        rmSync(hooks, { recursive: true, force: true });
+      }
     });
 
     it('fails and aborts on conflict', () => {

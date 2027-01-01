@@ -182,6 +182,19 @@ function decideScaleDownFence(
 }
 
 /**
+ * Decide whether a scale-down record blocks a shutdown while the team owner lives. A failed one and one whose process is gone
+ * have stopped, but either may have left a Git or hook child.
+ */
+export function decideStoppedScaleDownFence(
+  config: Pick<TeamConfig, 'active_scale_down'> & Partial<Pick<TeamConfig, 'leader_cwd' | 'team_state_root'>>,
+  force = false,
+): ScaleFenceDecision {
+  const record = config.active_scale_down;
+  const stopped = record !== undefined && (record.phase === 'failed' || isFenceProcessStopped(record));
+  return decideScaleDownFence(record, stopped, force, config);
+}
+
+/**
  * Decide which active fences survive a confirmed-dead owner. A scale record is
  * releasable only when the process it names is confirmed gone (or is the dead
  * owner itself); a recovery record only when it belongs to the dead owner's

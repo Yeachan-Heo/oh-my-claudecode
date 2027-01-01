@@ -19,13 +19,15 @@ import { connect } from './bridge.js';
 import { resolveSharedDefinition, type SharedDefinition } from './definition.js';
 import {
   MCP_SHARED_PROTOCOL_VERSION,
+  SHARED_STATUS_OP,
   WINDOWS_UNSUPPORTED_MESSAGE,
   loadSharedKey,
   openSharedSocket,
   type SharedServeInput,
+  type SharedStatus,
   type SharedTarget,
 } from './host.js';
-import { SharedMcpServer, type SharedSessionStreams } from './server.js';
+import { SharedMcpServer, type SharedServerStatus, type SharedSessionStreams } from './server.js';
 
 const EXIT_OK = 0;
 const EXIT_FAILURE = 1;
@@ -172,6 +174,16 @@ function isHandshake(line: string, name: string): boolean {
   }
 }
 
+/** A status query names no server: its socket path already does. */
+function isStatusQuery(line: string): boolean {
+  try {
+    const value: unknown = JSON.parse(line);
+    return isObject(value) && value.omc_shared === MCP_SHARED_PROTOCOL_VERSION && value.op === SHARED_STATUS_OP;
+  } catch {
+    return false;
+  }
+}
+
 /** Validates the definition the host writes to stdin. Returns null for anything else, and never echoes a value. */
 function parseServeInput(text: string): SharedServeInput | null {
   let value: unknown;
@@ -248,10 +260,29 @@ function readHandshake(socket: net.Socket): Promise<{ line: string; rest: Buffer
   });
 }
 
-/** Answers a bridge's handshake. A bridge of another protocol or server gets `{"ok":false}` and no session. */
-function acceptSession(socket: net.Socket, name: string, sessions: SessionQueue): void {
+/**
+ * Answers a handshake. A status query gets one line of status and no session. A bridge of another protocol or server gets
+ * `{"ok":false}` and no session.
+ */
+function acceptSession(
+  socket: net.Socket,
+  name: string,
+  sessions: SessionQueue,
+  status: () => SharedServerStatus,
+): void {
   socket.on('error', () => socket.destroy());
   void readHandshake(socket).then((handshake) => {
+    if (handshake !== null && isStatusQuery(handshake.line)) {
+      const current = status();
+      const reply: SharedStatus = {
+        ok: true,
+        pid: process.pid,
+        sessions: current.sessions,
+        oldest_call_at: current.oldestCallAt,
+      };
+      socket.end(`${JSON.stringify(reply)}\n`);
+      return;
+    }
     if (handshake === null || !isHandshake(handshake.line, name)) {
       socket.end(`${JSON.stringify({ ok: false })}\n`);
       return;
@@ -281,7 +312,7 @@ async function runServe(command: { socketPath: string; pidPath: string }, io: Sh
   // connects in that window sends its requests while no session is read and they are lost.
   const startTime = await getCurrentProcessStartTime();
   const sessions = new SessionQueue();
-  const listener = net.createServer((socket) => acceptSession(socket, input.name, sessions));
+  const listener = net.createServer((socket) => acceptSession(socket, input.name, sessions, () => server.status()));
   // A failed listen means another process owns these paths; it is left untouched.
   await listen(listener, command.socketPath);
 

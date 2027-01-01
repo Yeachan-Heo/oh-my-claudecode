@@ -51,6 +51,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { resolveJevLogMaxBytes, resolveJevTimeoutMs, rotateJevLog } from '../jev-resolve.mjs';
 import { appendRegularFile, readRegularFile } from './regular-file.mjs';
+import { commandInvocation, findWindowsCommand } from './windows-shim.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { withStateFileLockAtPathSync } from './atomic-write.mjs';
 import { admit, spendPolicy } from './spend-admission.mjs';
@@ -387,10 +388,23 @@ export const refusalText = (occupied, limit) =>
  * as the host wrote them. A missing command, a non-zero exit, a non-JSON output or an unknown shape is a read error ({error}).
  * `argv` is the command split into its arguments (default: `claude agents --json`). `timeoutMs` bounds the command (default 10 s).
  */
+/**
+ * How the reader starts argv here: {file, args, windowsVerbatimArguments}. On Windows a bare program name is looked up on PATH as
+ * findWindowsCommand does (claude.exe, then the claude.cmd that npm installs), and commandInvocation starts a command file the way the
+ * other hooks do: a package bin through node, any other .cmd through cmd.exe. Other platforms run argv as it is.
+ */
+export function readerInvocation(argv, env = process.env, platform = process.platform) {
+  const [program, ...args] = argv;
+  const bare = platform === 'win32' && typeof program === 'string' && !/[\\/]/.test(program);
+  const file = bare ? (findWindowsCommand(program, env.PATH ?? env.Path) ?? program) : program;
+  return commandInvocation(file, args, { platform, comspec: env.ComSpec ?? env.COMSPEC });
+}
+
 export function readClaudeAgents({ argv = ['claude', 'agents', '--json'], env = process.env, timeoutMs = 10_000 } = {}) {
   let result;
   try {
-    result = spawnSync(argv[0], argv.slice(1), { encoding: 'utf8', timeout: timeoutMs, env });
+    const invocation = readerInvocation(argv, env);
+    result = spawnSync(invocation.file, invocation.args, { encoding: 'utf8', timeout: timeoutMs, env, windowsVerbatimArguments: invocation.windowsVerbatimArguments });
   } catch (error) {
     return { error: `command: ${String(error?.code || error?.message || error).slice(0, 80)}` };
   }

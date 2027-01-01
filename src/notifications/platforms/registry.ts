@@ -71,20 +71,31 @@ export interface ReplyTarget {
 /** An adapter that answers in a chat by its chat id: the group persona and the schedules need it. */
 export type ChatAdapter = PlatformAdapter & { sendToChat: NonNullable<PlatformAdapter["sendToChat"]> };
 
-const adapters = new Map<string, PlatformAdapter>();
-for (const adapter of BUILTIN_PLATFORM_ADAPTERS) adapters.set(adapter.id, adapter);
+let adapters: Map<string, PlatformAdapter> | undefined;
+
+/**
+ * The adapters by id, filled with the built-in ones on first use. builtin.ts imports the adapters, and they reach this module
+ * again through the config module, so a load-time fill would read the built-in list while builtin.ts may still be loading.
+ */
+function adapterMap(): Map<string, PlatformAdapter> {
+  if (adapters === undefined) {
+    adapters = new Map<string, PlatformAdapter>();
+    for (const adapter of BUILTIN_PLATFORM_ADAPTERS) adapters.set(adapter.id, adapter);
+  }
+  return adapters;
+}
 
 /** Add an adapter under its id. A second adapter with the same id replaces the first. */
 export function registerPlatform(adapter: PlatformAdapter): void {
-  adapters.set(adapter.id, adapter);
+  adapterMap().set(adapter.id, adapter);
 }
 
 export function platformAdapter(id: string): PlatformAdapter | undefined {
-  return adapters.get(id);
+  return adapterMap().get(id);
 }
 
 export function platformAdapters(): PlatformAdapter[] {
-  return [...adapters.values()];
+  return [...adapterMap().values()];
 }
 
 /** The adapter with this id when it can answer in a chat by chat id. */

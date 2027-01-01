@@ -22,12 +22,18 @@ function oneLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+/** The code of a release refused for a worker with no pane whose stop is not proven. The worker list follows after a colon. */
+const MISSING_PANE_LIVENESS_CODE = 'scale_down_worker_liveness_unknown:missing_pane_id';
+
 /**
  * Text shown to the user for a refused team command. An unknown code is returned unchanged, so a new
  * code stays visible until it gets a text here.
  */
 export function teamCommandErrorText(code: string, context: TeamCommandErrorContext = {}): string {
-  switch (code) {
+  const kind = code === MISSING_PANE_LIVENESS_CODE || code.startsWith(`${MISSING_PANE_LIVENESS_CODE}:`)
+    ? MISSING_PANE_LIVENESS_CODE
+    : code;
+  switch (kind) {
     case 'leader_only':
       return 'A team worker cannot run this command. Ask the leader.';
     case 'team_not_found':
@@ -63,6 +69,9 @@ export function teamCommandErrorText(code: string, context: TeamCommandErrorCont
       return `${context.team} is shutting down.`;
     case 'worker_liveness_unknown':
       return `Cannot tell whether ${context.worker} is still running, so it was not restarted. Check its pane.`;
+    case MISSING_PANE_LIVENESS_CODE:
+      return `${context.worker} has no recorded pane and its stop is not proven, so it was not released. It may still be running. `
+        + `Check it with: omc team status ${context.team}.`;
     case 'worker_stop_unverified':
       return `${context.worker} did not stop within 10 s. Check its pane, then run the same command again.`;
     case 'invalid_model':

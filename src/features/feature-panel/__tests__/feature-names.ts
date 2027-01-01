@@ -184,6 +184,8 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'VISION_BRIDGE',
     'WEBCHAT',
     'ENABLE_LEGACY_OFFICE',
+    'BROWSER_PAGE_GUARD',
+    'BROWSER_EFFECTS',
     'ENDPOINT_PROFILES_FILE',
     'GBRAIN_BIN',
     'GBRAIN_SLUG_PREFIX',
@@ -225,7 +227,13 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'TEAM_TASK_FAILURE_LIMIT',
     'TEAM_WORKER_NOTIFY',
     'TEAM_WORKER_REPORTS',
+    'TEAM_MAIL_RETRY',
+    'TEAM_LEADER_DRAFT_GUARD',
+    'TEAM_ACP',
+    'TEAM_WORKER_TRANSPORT',
+    'TEAM_MAIL_REMINDERS',
     'PANE_RULES_FILE',
+    'PANE_RULES_UPDATE',
     'FILE_LOCKS',
     'SUBAGENT_QUESTIONS',
     'SUBAGENT_STOP_GATE',
@@ -260,8 +268,10 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'omc-jsonc:requires.env',
     'omc-jsonc:requires.bin',
     'KEEP_TEAMS_AFTER_RESTART',
+    'AGENT_CLI_AUTO_UPDATE',
     'AGENT_CLI_UPDATE_CHECK',
     'UPDATE_REGISTRY_BASE',
+    'team-provider-hooks',
   ],
   planning: [
     'RALPLAN_INTENT',
@@ -300,6 +310,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
   'long-running': [
     'RALPH_LOOP',
     'RALPH_VERIFY_REUSE',
+    'RALPH_VERIFY_RELATED',
     'CHECK_REUSE',
     'FINALIZE',
     'CHANGE_WINDOW',
@@ -350,10 +361,14 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'CHECK_QUEUE',
     'CHECK_QUEUE_SLOTS',
     'CHECK_QUEUE_HELD',
+    'ABANDONED_CLEANUP',
+    'ABANDONED_GRACE_MINUTES',
   ],
   safety: [
     'GIT_GUARDRAILS',
     'GIT_NO_PROMPTS',
+    'SSH_AGENT_LINK',
+    'PUSH_CHECK',
     'SHARED_CHECKOUT_GUARD',
     'guard-set',
     'TOOL_POLICIES',
@@ -678,4 +693,4 @@ export const COMMAND_IDS: readonly string[] = [
 ];
 
 /** The manual entries: the user sets them by hand, so the id is the name. */
-export const MANUAL_IDS: readonly string[] = ['five-hour-guard', 'interop-direct'];
+export const MANUAL_IDS: readonly string[] = ['five-hour-guard', 'interop-direct', 'team-provider-hooks'];

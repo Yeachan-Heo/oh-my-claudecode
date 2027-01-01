@@ -1,5 +1,5 @@
-import { afterAll, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { projectRequirementsNotice } from '../../../scripts/lib/project-requirements.mjs';
@@ -8,6 +8,7 @@ import {
   formatPreflight,
   localFindings,
   preflightWorkers,
+  runTeamStartPreflight,
   TeamPreflightError,
   type PreflightFinding,
   type PreflightInput,
@@ -16,6 +17,11 @@ import {
 import { launchSelection, type CliAgentType } from '../model-contract.js';
 import { resolveTeamStartupPlan, type StartTeamV2Config, type TeamStartupPlan } from '../runtime-v2.js';
 import type { CanonicalTeamRole } from '../../shared/types.js';
+import type { CodexModelDiscovery } from '../../lib/codex-model-discovery.js';
+
+// The Codex question starts the codex app-server; the tests answer it from this stub and count the calls.
+const codexAccount = vi.hoisted(() => ({ readCodexAccount: vi.fn() }));
+vi.mock('../codex-account-check.js', () => ({ readCodexAccount: codexAccount.readCodexAccount }));
 
 // Guarded claude workers read team.workerAllow from the loaded config; a fixed config keeps the test off the account.
 vi.mock('../../config/loader.js', async (importOriginal) => {
@@ -25,7 +31,7 @@ vi.mock('../../config/loader.js', async (importOriginal) => {
 
 const made: string[] = [];
 function tempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   made.push(dir);
   return dir;
 }
@@ -42,7 +48,7 @@ function input(workers: PreflightInput['workers']): PreflightInput {
 const claudeWorkers: PreflightInput['workers'] = [{ name: 'worker-1', agentType: 'claude' }];
 
 function rootCheck(env: NodeJS.ProcessEnv, workers = claudeWorkers) {
-  return localFindings(input(workers), { env, platform: 'linux', uid: 0 });
+  return localFindings(input(workers), { env, platform: 'linux', uid: 0, agentCliUpdating: false });
 }
 
 const SECRET = 'sekret-9d1c';
@@ -72,7 +78,10 @@ function requiresCheck(
   env: NodeJS.ProcessEnv,
   worktrees = false,
 ): PreflightFinding[] {
-  return localFindings({ teamName: 'team', cwd: dir, worktrees, workers, missingBinaries: [] }, { env, platform: 'linux', uid: 1000 });
+  return localFindings(
+    { teamName: 'team', cwd: dir, worktrees, workers, missingBinaries: [] },
+    { env, platform: 'linux', uid: 1000, agentCliUpdating: false },
+  );
 }
 
 function codesOf(findings: PreflightFinding[]): string[] {
@@ -202,7 +211,7 @@ describe('start preflight: requires section', () => {
     const onRoot = (env: NodeJS.ProcessEnv) =>
       localFindings(
         { teamName: 'team', cwd: dir, worktrees: false, workers: [claudeWorker], missingBinaries: [] },
-        { env: hostEnv(dir, env), platform: 'linux', uid: 0 },
+        { env: hostEnv(dir, env), platform: 'linux', uid: 0, agentCliUpdating: false },
       );
     expect(codesOf(onRoot({ OMC_TEAM_PREFLIGHT_SKIP: 'env_missing' }))).toEqual(['claude_root_bypass']);
     // Skipping the root refusal leaves the missing variable blocking the start.
@@ -221,6 +230,42 @@ describe('start preflight: requires section', () => {
     expect(text).not.toContain(SECRET);
     expect(JSON.stringify(findings)).not.toContain(SECRET);
   });
+
+  it('does not report a variable the worker gets from its own account, when the leader does not set it', () => {
+    const dir = project({ '.claude/omc.jsonc': requiresEnv('CODEX_HOME') });
+    const env = hostEnv(dir);
+    const account: PreflightInput['workers'][number] = {
+      name: 'worker-2',
+      agentType: 'codex',
+      cliHome: { account: 'work', variable: 'CODEX_HOME', dir: join(dir, 'codex-work') },
+    };
+    expect(requiresCheck(dir, [account], env)).toEqual([]);
+  });
+
+  it('reads the Claude settings of a CLAUDE_CONFIG_DIR written with a leading ~ in the worker home', () => {
+    const dir = project({
+      '.claude/omc.jsonc': requiresEnv('A_KEY'),
+      'home/claude-alt/settings.json': JSON.stringify({ env: { A_KEY: SECRET } }),
+    });
+    const env = hostEnv(dir, { CLAUDE_CONFIG_DIR: '~/claude-alt', HOME: join(dir, 'home') });
+    expect(requiresCheck(dir, [claudeWorker], env)).toEqual([]);
+  });
+
+  it('does not ask a container worker to receive PATH or HOME, which its image and the launch set', () => {
+    const dir = project({ '.claude/omc.jsonc': requiresEnv('PATH', 'HOME') });
+    const env = hostEnv(dir, { OMC_TEAM_EXECUTION_BACKEND: 'docker', PATH: '/usr/bin:/bin', HOME: join(dir, 'home') });
+    expect(requiresCheck(dir, [claudeWorker], env)).toEqual([]);
+  });
+
+  it('counts SystemRoot as reaching a Windows host worker when the leader sets it', () => {
+    const dir = project({ '.claude/omc.jsonc': requiresEnv('SystemRoot') });
+    const env = hostEnv(dir, { SystemRoot: 'C:\\Windows' });
+    const findings = localFindings(
+      { teamName: 'team', cwd: dir, worktrees: false, workers: [claudeWorker], missingBinaries: [] },
+      { env, platform: 'win32', uid: 1000 },
+    );
+    expect(findings).toEqual([]);
+  });
 });
 
 describe('start preflight: claude as root', () => {
@@ -231,7 +276,7 @@ describe('start preflight: claude as root', () => {
   });
 
   it('reports nothing for the same worker on a regular user', () => {
-    expect(localFindings(input(claudeWorkers), { env: {}, platform: 'linux', uid: 1000 })).toEqual([]);
+    expect(localFindings(input(claudeWorkers), { env: {}, platform: 'linux', uid: 1000, agentCliUpdating: false })).toEqual([]);
   });
 
   it('reports nothing on root when the workers run under the guarded profile', () => {
@@ -402,7 +447,7 @@ describe('start preflight: model and effort of each worker', () => {
 
   it('carries the worker lines into the error that blocks the start', () => {
     const blocked: PreflightInput = { ...input([codexWorker]), missingBinaries: [{ agentType: 'codex', reason: 'not on PATH.' }] };
-    const findings = localFindings(blocked, { env: {}, platform: 'linux', uid: 1000 });
+    const findings = localFindings(blocked, { env: {}, platform: 'linux', uid: 1000, agentCliUpdating: false });
     const workers: PreflightWorker[] = [
       { name: 'worker-2', agent_type: 'codex', role: 'executor', model: 'gpt-5.5', effort: 'high', effort_source: 'role' },
     ];
@@ -457,6 +502,32 @@ describe('start preflight: effort of a Claude worker by backend', () => {
   });
 });
 
+describe('start preflight: agent CLI update', () => {
+  const updating = { env: {}, platform: 'linux' as const, uid: 1000, agentCliUpdating: true };
+
+  it('warns with the update lines while an agent CLI update holds the lock, and does not block the start', () => {
+    const findings = localFindings(input(claudeWorkers), updating);
+    expect(findings).toEqual([
+      {
+        level: 'warning',
+        code: 'agent_cli_updating',
+        message: 'An agent CLI update is running.',
+        fix: 'Wait until omc update --agents finishes.',
+      },
+    ]);
+    expect(() => assertNoPreflightProblems(input(claudeWorkers), findings, {})).not.toThrow();
+  });
+
+  it('removes the warning when OMC_TEAM_PREFLIGHT_SKIP names agent_cli_updating', () => {
+    const env = { OMC_TEAM_PREFLIGHT_SKIP: 'agent_cli_updating' };
+    expect(localFindings(input(claudeWorkers), { ...updating, env })).toEqual([]);
+  });
+
+  it('reports nothing when no agent CLI update holds the lock', () => {
+    expect(localFindings(input(claudeWorkers), { ...updating, agentCliUpdating: false })).toEqual([]);
+  });
+});
+
 describe('launchSelection', () => {
   it('gives the model and effort the contract passes, and null for those it does not pass', () => {
     expect(launchSelection('codex', 'gpt-5.5', 'high')).toEqual({ model: 'gpt-5.5', effort: 'high' });
@@ -466,5 +537,146 @@ describe('launchSelection', () => {
 
   it('gives null for a contract that refuses the model', () => {
     expect(launchSelection('blackbox', 'some-model', 'high')).toEqual({ model: null, effort: null });
+  });
+});
+
+describe('start preflight: Codex account of the Codex workers', () => {
+  const LISTED = [{ id: 'gpt-5.5' }, { id: 'gpt-5.3-codex' }];
+  const RESET = 1798725900;
+  const FIX_LIMIT = 'Wait for the reset or give these tasks to another agent.';
+
+  function codexAnswer(overrides: Partial<CodexModelDiscovery> = {}): CodexModelDiscovery {
+    return { models: LISTED, entitlement: 'unverified', ...overrides };
+  }
+
+  /** Runs the start check on a host with a Codex worker per entry, all of them on the account in `dir/codex-home`. */
+  function codexCheck(
+    dir: string,
+    workers: Array<{ name: string; model: string | null }>,
+    env: NodeJS.ProcessEnv = {},
+    withExtra = true,
+  ) {
+    const cliHome = { account: 'work', variable: 'CODEX_HOME', dir: join(dir, 'codex-home') };
+    const input: PreflightInput = {
+      teamName: 'team',
+      cwd: dir,
+      worktrees: false,
+      workers: workers.map((worker): PreflightInput['workers'][number] => ({ name: worker.name, agentType: 'codex', cliHome })),
+      missingBinaries: [],
+    };
+    const selections: PreflightWorker[] = workers.map((worker) => ({
+      name: worker.name,
+      agent_type: 'codex',
+      role: 'executor',
+      model: worker.model,
+      effort: null,
+      effort_source: null,
+    }));
+    const extra = withExtra ? { selections, binaries: new Map<CliAgentType, string>([['codex', '/fake/bin/codex']]) } : {};
+    return runTeamStartPreflight(input, { env: { PATH: '', OMC_CODEX_DISCOVERY: '1', ...env }, platform: 'linux', uid: 1000 }, extra);
+  }
+
+  const one = (model: string | null) => [{ name: 'worker-1', model }];
+
+  beforeEach(() => {
+    codexAccount.readCodexAccount.mockReset();
+    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer());
+  });
+
+  it('warns once when codex does not list the model, and names the listed models', async () => {
+    const { findings } = await codexCheck(project({}), one('gpt-9'));
+    expect(findings).toEqual([
+      {
+        level: 'warning',
+        code: 'codex_model_not_listed',
+        message: 'worker-1: codex does not list the model gpt-9.',
+        fix: 'Listed models: gpt-5.5, gpt-5.3-codex. Change it in team.roleRouting or externalModels.defaults.codexModel.',
+      },
+    ]);
+  });
+
+  it('reports nothing when the list names the model', async () => {
+    expect((await codexCheck(project({}), one('gpt-5.5'))).findings).toEqual([]);
+  });
+
+  it('warns at 90 percent of a usage window and not at 89', async () => {
+    const dir = project({});
+    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 89, resetsAt: RESET }] }));
+    expect((await codexCheck(dir, one('gpt-5.5'))).findings).toEqual([]);
+
+    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 90, resetsAt: RESET }] }));
+    const { findings } = await codexCheck(dir, one('gpt-5.5'));
+    expect(findings).toHaveLength(1);
+    expect(findings[0]).toMatchObject({ level: 'warning', code: 'codex_limit_low', fix: FIX_LIMIT });
+    expect(findings[0].message).toMatch(/^worker-1: the codex 5 hour limit is 90% used and resets at \d{4}-\d{2}-\d{2} \d{2}:\d{2}\.$/);
+  });
+
+  it('says the limit is used up at 100 percent, and leaves out the reset when codex gives no time', async () => {
+    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 10080, usedPercent: 100, resetsAt: null }] }));
+    const { findings } = await codexCheck(project({}), one('gpt-5.5'));
+    expect(findings).toEqual([
+      { level: 'warning', code: 'codex_limit_low', message: 'worker-1: the codex weekly limit is used up.', fix: FIX_LIMIT },
+    ]);
+  });
+
+  it('reports nothing when codex does not answer in time', async () => {
+    codexAccount.readCodexAccount.mockResolvedValue({ models: [], entitlement: 'unverified', reason: 'timeout', message: 'timed out' });
+    expect((await codexCheck(project({}), one('gpt-9'))).findings).toEqual([]);
+  });
+
+  it('asks the Codex home of the worker account, with the environment that points at that home', async () => {
+    const dir = project({});
+    await codexCheck(dir, one('gpt-5.5'));
+    expect(codexAccount.readCodexAccount).toHaveBeenCalledWith({
+      binary: '/fake/bin/codex',
+      home: join(dir, 'codex-home'),
+      env: expect.objectContaining({ CODEX_HOME: join(dir, 'codex-home') }),
+    });
+  });
+
+  it('asks each Codex home once for all the workers on it', async () => {
+    const { findings } = await codexCheck(project({}), [
+      { name: 'worker-1', model: 'gpt-9' },
+      { name: 'worker-2', model: 'gpt-5.5' },
+    ]);
+    expect(codexAccount.readCodexAccount).toHaveBeenCalledTimes(1);
+    expect(findings.map((finding) => finding.message)).toEqual(['worker-1: codex does not list the model gpt-9.']);
+  });
+
+  it('does not ask codex unless OMC_CODEX_DISCOVERY is 1, or when the start passes no launch', async () => {
+    const dir = project({});
+    await codexCheck(dir, one('gpt-9'), { OMC_CODEX_DISCOVERY: undefined });
+    await codexCheck(dir, one('gpt-9'), { OMC_CODEX_DISCOVERY: '0' });
+    await codexCheck(dir, one('gpt-9'), {}, false);
+    expect(codexAccount.readCodexAccount).not.toHaveBeenCalled();
+  });
+
+  it('does not ask codex when a local check already finds a problem', async () => {
+    const dir = project({});
+    const input: PreflightInput = {
+      teamName: 'team',
+      cwd: dir,
+      worktrees: false,
+      workers: [{ name: 'worker-1', agentType: 'codex' }],
+      missingBinaries: [{ agentType: 'codex', reason: 'not on PATH.' }],
+    };
+    const selections: PreflightWorker[] = [{ name: 'worker-1', agent_type: 'codex', role: 'executor', model: 'gpt-9', effort: null, effort_source: null }];
+    const { findings } = await runTeamStartPreflight(
+      input,
+      { env: { PATH: '', OMC_CODEX_DISCOVERY: '1' }, platform: 'linux', uid: 1000 },
+      { selections, binaries: new Map<CliAgentType, string>([['codex', '/fake/bin/codex']]) },
+    );
+    expect(codesOf(findings)).toEqual(['cli_missing']);
+    expect(codexAccount.readCodexAccount).not.toHaveBeenCalled();
+  });
+
+  it('asks nothing when both codes are skipped, and drops only the code that is skipped', async () => {
+    const dir = project({});
+    await codexCheck(dir, one('gpt-9'), { OMC_TEAM_PREFLIGHT_SKIP: 'codex_model_not_listed,codex_limit_low' });
+    expect(codexAccount.readCodexAccount).not.toHaveBeenCalled();
+
+    codexAccount.readCodexAccount.mockResolvedValue(codexAnswer({ rateLimits: [{ minutes: 300, usedPercent: 96, resetsAt: RESET }] }));
+    const { findings } = await codexCheck(dir, one('gpt-9'), { OMC_TEAM_PREFLIGHT_SKIP: 'codex_model_not_listed' });
+    expect(codesOf(findings)).toEqual(['codex_limit_low']);
   });
 });

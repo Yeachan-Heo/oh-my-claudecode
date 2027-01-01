@@ -11,9 +11,11 @@ import { basename, join } from 'node:path';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 
 // Worker directories in this file are fictitious (no .git, or a .git directory), so the real trust check would refuse them.
+// A test sets `foreign` to make the check refuse the worker, as a worker whose .git names another repository.
+const worktreeTrust = vi.hoisted(() => ({ foreign: undefined as string | undefined }));
 vi.mock('../git-worktree.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../git-worktree.js')>()),
-  untrustedWorktreeGit: () => undefined,
+  untrustedWorktreeGit: () => worktreeTrust.foreign,
 }));
 
 // ---------------------------------------------------------------------------
@@ -427,6 +429,37 @@ describe('M5 v2 gate', () => {
 // ---------------------------------------------------------------------------
 // SHA-change detection + merge driver
 // ---------------------------------------------------------------------------
+
+describe('refused worker warning', () => {
+  it('warns again when a worker is refused after it was readable', async () => {
+    const repoRoot = makeRepoRoot();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const cfg = defaultConfig(repoRoot);
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+      const handle = await startMergeOrchestrator(cfg);
+      await handle.registerWorker('alice');
+
+      worktreeTrust.foreign = '/elsewhere/.git';
+      await handle.pollOnce();
+      await handle.pollOnce();
+      expect(warn).toHaveBeenCalledTimes(1);
+
+      worktreeTrust.foreign = undefined;
+      await handle.pollOnce();
+      worktreeTrust.foreign = '/elsewhere/.git';
+      await handle.pollOnce();
+      expect(warn).toHaveBeenCalledTimes(2);
+
+      worktreeTrust.foreign = undefined;
+      await handle.drainAndStop();
+    } finally {
+      worktreeTrust.foreign = undefined;
+      warn.mockRestore();
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('commit watcher + auto-merge', () => {
   it('detects a SHA change and triggers a merge', async () => {

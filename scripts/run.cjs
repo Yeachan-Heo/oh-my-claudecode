@@ -1104,11 +1104,11 @@ function disableOmcPreCheck(targetPath, env = process.env) {
 }
 
 // post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
-// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH only after its own process starts.
-// With the switch off (anything but exactly 1) no child process is started for it.
+// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH and OMC_EVENT_WATCH only after its own
+// process starts. With both switches off (anything but exactly 1) no child process is started for it.
 function prWatchWakePreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'pr-watch-wake.mjs') return null;
-  return env.OMC_PR_WATCH === '1' ? null : 0;
+  return env.OMC_PR_WATCH === '1' || env.OMC_EVENT_WATCH === '1' ? null : 0;
 }
 
 // The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
@@ -1133,6 +1133,62 @@ function stopFailureRecordPreCheck(targetPath, env = process.env) {
   if (String(env.OMC_JEV_STOP_FAILURE ?? '').trim() === '1') return null;
   if (String(env.OMC_TEAM_WORKER ?? '') !== '' && env.OMC_TEAM_WORKER_REPORTS === '1') return null;
   return 0;
+}
+
+// The chat switches that turn a platform on: the five built-in platforms (isPlatformActivated in src/notifications/config.ts) and
+// platformSwitchName(id) of every adapter in BUILTIN_PLATFORM_ADAPTERS (src/notifications/platforms/builtin.ts). The list is literal,
+// so run.cjs loads no build output; src/__tests__/turn-failed-notify.test.ts keeps it equal to the registry.
+const TURN_FAILED_PLATFORM_SWITCHES = [
+  'OMC_TELEGRAM', 'OMC_DISCORD', 'OMC_SLACK', 'OMC_FEISHU', 'OMC_WEBHOOK',
+  'OMC_RELAY', 'OMC_NTFY', 'OMC_IRC', 'OMC_MATTERMOST', 'OMC_MATRIX', 'OMC_SIGNAL', 'OMC_SIMPLEX', 'OMC_SMS', 'OMC_LINE',
+  'OMC_GOOGLE_CHAT', 'OMC_RAFT', 'OMC_BUZZ', 'OMC_DINGTALK', 'OMC_WECOM', 'OMC_WEIXIN', 'OMC_NEXTCLOUD_TALK',
+  'OMC_SYNOLOGY_CHAT', 'OMC_ZALO_BOT', 'OMC_TEAMS', 'OMC_CLICKCLACK', 'OMC_TWITCH', 'OMC_NOSTR', 'OMC_QQBOT',
+  'OMC_WHATSAPP', 'OMC_WHATSAPP_CLOUD', 'OMC_ZALO_PERSONAL', 'OMC_TLON',
+];
+
+// Whether notify() would send turn-failed for these variables: the sections and the hook-file rule of sessionStopSwitchedOn
+// (scripts/persistent-mode.mjs), with events['turn-failed'] in place of session-stop. A missing or unreadable file counts as off.
+function turnFailedEntryOn(env) {
+  const { homedir } = require('os');
+  const { readFileSync } = require('fs');
+  const readJson = (file) => {
+    try {
+      return JSON.parse(readFileSync(file, 'utf8'));
+    } catch {
+      return undefined;
+    }
+  };
+  const configDir = String(env.CLAUDE_CONFIG_DIR ?? '').trim() || String(env.OMC_CLAUDE_CONFIG_DIR ?? '').trim() || join(homedir(), '.claude');
+  const config = readJson(join(configDir, '.omc-config.json'));
+  const profiles = config?.notificationProfiles;
+  const profileName = String(env.OMC_NOTIFY_PROFILE ?? '').trim();
+  let candidates;
+  if (profileName) {
+    candidates = [profiles?.[profileName] || config?.notifications];
+  } else {
+    candidates = [config?.notifications];
+    const active = String(env.OMC_PRESENCE_PROFILE_ACTIVE ?? '').trim();
+    const away = String(env.OMC_PRESENCE_PROFILE_AWAY ?? '').trim();
+    if (active && away) candidates.push(profiles?.[active], profiles?.[away]);
+  }
+  const enabled = candidates.filter((section) => section?.enabled === true);
+  if (enabled.length === 0) return false;
+  const hook = readJson(env.OMC_HOOK_CONFIG || join(configDir, 'omc_config.hook.json'));
+  const hookValue = hook?.enabled ? hook?.events?.['turn-failed']?.enabled : undefined;
+  return enabled.some((section) => (typeof hookValue === 'boolean' ? hookValue : section.events?.['turn-failed']?.enabled) === true);
+}
+
+// turn-failed-notify.mjs (StopFailure) sends the alert only when OMC_NOTIFY is not 0, the session is not an account worker, a chat
+// switch is 1 (or OMC_WORKER_ALERT_ENV is set for a team worker) and events.turn-failed is enabled. Returns 0 to exit without
+// starting it, or null to run it. Without a switch, or without the entry, only run.cjs itself starts. turn-failed-notify.mjs
+// calls this function too (through require), so a direct run is gated the same way.
+function turnFailedPreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'turn-failed-notify.mjs') return null;
+  if (env.OMC_NOTIFY === '0') return 0;
+  if (String(env.OMC_ACCOUNTS_WORKER_ID ?? '').trim() !== '') return 0;
+  const chatOn = TURN_FAILED_PLATFORM_SWITCHES.some((name) => env[name] === '1');
+  if (!chatOn && String(env.OMC_WORKER_ALERT_ENV ?? '').trim() === '') return 0;
+  return turnFailedEntryOn(env) ? null : 0;
 }
 
 // The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
@@ -1483,7 +1539,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0 || checkQueuePreCheck(target) === 0 || checkQueueReleasePreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0 || checkQueuePreCheck(target) === 0 || checkQueueReleasePreCheck(target) === 0 || turnFailedPreCheck(target) === 0) {
     process.exitCode = 0;
   } else if (codeSimplifierPreCheck(target) === 0) {
     process.stdout.write(CONTINUE_LINE);
@@ -1574,6 +1630,8 @@ module.exports = {
   codeSimplifierPreCheck,
   checkQueuePreCheck,
   checkQueueReleasePreCheck,
+  turnFailedPreCheck,
+  TURN_FAILED_PLATFORM_SWITCHES,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,
