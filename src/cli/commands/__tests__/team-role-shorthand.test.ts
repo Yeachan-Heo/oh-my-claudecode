@@ -892,3 +892,61 @@ describe('teamCommand role-only shorthand', () => {
     }));
   });
 });
+
+describe('startupFailureHints', () => {
+  it('names the host and the workspace for a remote Claude worker whose folder is not trusted', async () => {
+    const { startupFailureHints } = await import('../team.js');
+
+    const hints = startupFailureHints(
+      [{ worker: 'worker-1', reason: 'worker_startup_not_ready:claude_directory_consent_required' }],
+      [{ name: 'worker-1', remote: { host: 'build', workspace: '/srv/app' } }],
+    );
+
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toContain('On build, run `claude` once in /srv/app');
+    expect(hints[0]).not.toContain('main folder');
+  });
+
+  it('names the host and the workspace for a remote Codex worker whose folder is not trusted', async () => {
+    const { startupFailureHints } = await import('../team.js');
+
+    const hints = startupFailureHints(
+      [{ worker: 'worker-1', reason: 'worker_startup_not_ready:codex_workspace_untrusted' }],
+      [{ name: 'worker-1', remote: { host: 'build', workspace: '/srv/app' } }],
+    );
+
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toContain('On build, run `codex` once in /srv/app');
+  });
+
+  it('keeps the local trust hint for a local worker and names no host', async () => {
+    const { startupFailureHints } = await import('../team.js');
+
+    const hints = startupFailureHints(
+      [{ worker: 'worker-1', reason: 'worker_startup_not_ready:claude_directory_consent_required' }],
+      [{ name: 'worker-1', working_dir: '/fake/workspace/worker-1' }],
+    );
+
+    expect(hints).toHaveLength(1);
+    expect(hints[0]).toContain('The worker folder is /fake/workspace/worker-1.');
+    expect(hints[0]).toContain('main folder');
+    expect(hints[0]).not.toContain('On ');
+  });
+
+  it('gives one hint per remote host and workspace, however many of its workers failed', async () => {
+    const { startupFailureHints } = await import('../team.js');
+
+    const hints = startupFailureHints(
+      [
+        { worker: 'worker-1', reason: 'worker_startup_not_ready:claude_directory_consent_required' },
+        { worker: 'worker-2', reason: 'worker_startup_not_ready:claude_directory_consent_required' },
+      ],
+      [
+        { name: 'worker-1', remote: { host: 'build', workspace: '/srv/app' } },
+        { name: 'worker-2', remote: { host: 'build', workspace: '/srv/app' } },
+      ],
+    );
+
+    expect(hints).toHaveLength(1);
+  });
+});

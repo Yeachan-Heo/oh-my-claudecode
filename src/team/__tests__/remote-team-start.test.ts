@@ -28,6 +28,9 @@ const mocks = vi.hoisted(() => ({
   workerPaneBelongsToProviderTarget: vi.fn(async () => true),
   probeRemoteWorkers: vi.fn(),
   prepareRemoteWorker: vi.fn(),
+  deliverStartupInbox: vi.fn(async () => ({ ok: true, reason: 'sent' })),
+  retryStartupInboxSubmit: vi.fn(),
+  finalizeRemoteWorker: vi.fn(async () => undefined),
 }));
 
 const launchMocks = vi.hoisted(() => ({
@@ -64,6 +67,8 @@ vi.mock('../tmux-session.js', async importOriginal => ({
   paneLooksReady: vi.fn(() => true),
   applyMainVerticalLayout: mocks.applyMainVerticalLayout,
   workerPaneBelongsToProviderTarget: mocks.workerPaneBelongsToProviderTarget,
+  deliverStartupInbox: mocks.deliverStartupInbox,
+  retryStartupInboxSubmit: mocks.retryStartupInboxSubmit,
 }));
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
@@ -83,6 +88,12 @@ vi.mock('../remote-prepare.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../remote-prepare.js')>(),
   probeRemoteWorkers: mocks.probeRemoteWorkers,
   prepareRemoteWorker: mocks.prepareRemoteWorker,
+}));
+
+// The finish of the host copy is its own concern: these tests only check that a failed start asks for it.
+vi.mock('../remote-launch.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../remote-launch.js')>(),
+  finalizeRemoteWorker: mocks.finalizeRemoteWorker,
 }));
 
 const TEAM = 'remote-team-start';
@@ -116,7 +127,13 @@ function readJson(text: string): { workers: Array<Record<string, unknown>> } {
   return JSON.parse(text) as { workers: Array<Record<string, unknown>> };
 }
 
-async function publishLink(cwd: string, attemptId: string, state: 'connected' | 'reconnecting' | 'ended'): Promise<void> {
+// `started` is the host's report that the agent got past its startup screens; `lastError` is the reason the host gave when it ended.
+async function publishLink(
+  cwd: string,
+  attemptId: string,
+  state: 'connected' | 'reconnecting' | 'ended',
+  options: { started?: boolean; lastError?: string } = {},
+): Promise<void> {
   await mkdir(absPath(cwd, TeamPaths.workerDir(TEAM, WORKER)), { recursive: true });
   await writeRemoteLink(TEAM, WORKER, cwd, {
     host: 'build',
@@ -124,7 +141,8 @@ async function publishLink(cwd: string, attemptId: string, state: 'connected' | 
     since: new Date().toISOString(),
     launch_attempt_id: attemptId,
     fetched_head: null,
-    last_error: null,
+    last_error: options.lastError ?? null,
+    ...(options.started ? { started: true as const } : {}),
   });
 }
 
@@ -259,7 +277,7 @@ describe('team start with a remote worker', () => {
     restoreConsole = () => errorLog.mockRestore();
     dispatchRunsNotify();
     panelStarted = async (attemptId) => {
-      await publishLink(cwd, attemptId, 'connected');
+      await publishLink(cwd, attemptId, 'connected', { started: true });
       await publishStatus(cwd, attemptId);
     };
     const { startTeamV2 } = await import('../runtime-v2.js');
@@ -314,12 +332,12 @@ describe('team start with a remote worker', () => {
     expect(link.launch_attempt_id).toBe(worker?.launch_attempt_id);
   });
 
-  it('waits for a slow link instead of reporting the startup evidence missing', async () => {
+  it('waits for a slow host start instead of reporting the startup evidence missing', async () => {
     dispatchRunsNotify();
-    // The link and the host status come up 1.2 s after the panel starts. The start waits for them and succeeds.
+    // The link comes up and the host reports the start 1.2 s after the panel starts. The start waits for both and succeeds.
     panelStarted = async (attemptId) => {
       setTimeout(() => {
-        void publishLink(cwd, attemptId, 'connected').then(() => publishStatus(cwd, attemptId));
+        void publishLink(cwd, attemptId, 'connected', { started: true }).then(() => publishStatus(cwd, attemptId));
       }, 1_200);
     };
     const { startTeamV2 } = await import('../runtime-v2.js');
@@ -359,13 +377,95 @@ describe('team start with a remote worker', () => {
     const config = readJson(await readFile(absPath(cwd, TeamPaths.config(TEAM)), 'utf8'));
     expect(config.workers[0]).not.toHaveProperty('remote');
   });
+
+  it.each(['claude', 'codex'] as const)('starts a %s remote worker with no keys typed into its panel, and succeeds once the host reports it started', async (agentType) => {
+    dispatchRunsNotify();
+    panelStarted = async (attemptId) => {
+      await publishLink(cwd, attemptId, 'connected', { started: true });
+      await publishStatus(cwd, attemptId);
+    };
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    const runtime = await startTeamV2({
+      teamName: TEAM,
+      workerCount: 1,
+      agentTypes: [agentType],
+      workerHosts: [{ name: 'build' }],
+      tasks: TASKS,
+      cwd,
+      pluginConfig: {},
+    });
+
+    expect(runtime.startupFailures ?? []).toEqual([]);
+    expect(mocks.deliverStartupInbox).not.toHaveBeenCalled();
+    expect(mocks.retryStartupInboxSubmit).not.toHaveBeenCalled();
+  });
+
+  it('writes the inbox before the panel starts, and the dispatch rewrites the same bytes', async () => {
+    const inboxPath = absPath(cwd, TeamPaths.inbox(TEAM, WORKER));
+    let inboxBeforePanel = '';
+    mocks.queueInboxInstruction.mockImplementation(async (params: {
+      teamName: string;
+      workerName: string;
+      cwd: string;
+      inbox: string;
+      triggerMessage: string;
+      deps: { writeWorkerInbox: (teamName: string, workerName: string, content: string, cwd: string) => Promise<void> };
+      notify: (target: unknown, message: string) => Promise<unknown>;
+    }) => {
+      await params.deps.writeWorkerInbox(params.teamName, params.workerName, params.inbox, params.cwd);
+      return params.notify({}, params.triggerMessage);
+    });
+    panelStarted = async (attemptId) => {
+      inboxBeforePanel = await readFile(inboxPath, 'utf8');
+      await publishLink(cwd, attemptId, 'connected', { started: true });
+      await publishStatus(cwd, attemptId);
+    };
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    const runtime = await startTeamV2({
+      teamName: TEAM,
+      workerCount: 1,
+      agentTypes: ['codex'],
+      workerHosts: [{ name: 'build' }],
+      tasks: TASKS,
+      cwd,
+      pluginConfig: {},
+    });
+
+    expect(runtime.startupFailures ?? []).toEqual([]);
+    expect(inboxBeforePanel).not.toBe('');
+    expect(await readFile(inboxPath, 'utf8')).toBe(inboxBeforePanel);
+  });
+
+  it('reports the reason the host gave when its agent ended before it started, and asks the host copy to finish', async () => {
+    panelStarted = async (attemptId) => {
+      await publishLink(cwd, attemptId, 'ended', { lastError: 'claude_directory_consent_required' });
+    };
+    const { startTeamV2 } = await import('../runtime-v2.js');
+
+    const runtime = await startTeamV2({
+      teamName: TEAM,
+      workerCount: 1,
+      agentTypes: ['claude'],
+      workerHosts: [{ name: 'build' }],
+      tasks: TASKS,
+      cwd,
+      pluginConfig: {},
+    });
+
+    expect(runtime.startupFailures).toEqual([
+      expect.objectContaining({ worker: WORKER, reason: 'worker_startup_not_ready:claude_directory_consent_required' }),
+    ]);
+    expect(mocks.finalizeRemoteWorker).toHaveBeenCalledTimes(1);
+  });
 });
 
-describe('waitForRemoteLink', () => {
+describe('waitForRemoteStart', () => {
   let cwd = '';
 
   beforeEach(async () => {
-    cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'remote-link-wait-')));
+    cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'remote-start-wait-')));
     initLeaderRepo(cwd, 'main');
   });
 
@@ -373,32 +473,127 @@ describe('waitForRemoteLink', () => {
     if (cwd) removeWithPushGuards(cwd);
   });
 
-  it('resolves connected for the launch attempt it waits for', async () => {
+  // The limits are passed in: a real start waits for minutes, these tests never do.
+  const quick = { linkMs: 1_000, startMs: 1_000 };
+
+  it('resolves started when the host reports the agent started for this attempt', async () => {
+    await publishLink(cwd, 'attempt-a', 'connected', { started: true });
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
+
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', quick)).resolves.toEqual({ outcome: 'started' });
+  });
+
+  it('does not take a connected link alone for a started agent', async () => {
     await publishLink(cwd, 'attempt-a', 'connected');
-    const { waitForRemoteLink } = await import('../runtime-v2.js');
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
 
-    await expect(waitForRemoteLink(TEAM, WORKER, cwd, 'attempt-a', 1_000)).resolves.toBe('connected');
+    // The link is up, but the host does not report the start within its own limit.
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', { linkMs: 1_000, startMs: 0 })).resolves.toEqual({ outcome: 'timeout' });
   });
 
-  it('does not take a link of another attempt for this start, and gives up at its deadline', async () => {
-    await publishLink(cwd, 'attempt-old', 'connected');
-    const { waitForRemoteLink } = await import('../runtime-v2.js');
+  it('waits for the link within linkMs, and then for the start within startMs', async () => {
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
+    setTimeout(() => void publishLink(cwd, 'attempt-a', 'connected'), 100);
+    setTimeout(() => void publishLink(cwd, 'attempt-a', 'connected', { started: true }), 300);
 
-    // A zero budget gives up on the first look: the test never waits for the full minute.
-    await expect(waitForRemoteLink(TEAM, WORKER, cwd, 'attempt-new', 0)).resolves.toBe('timeout');
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', { linkMs: 1_000, startMs: 1_000 })).resolves.toEqual({ outcome: 'started' });
   });
 
-  it('resolves ended when the panel ended this attempt', async () => {
+  it('does not take a link of another attempt for this start, and gives up at its limit', async () => {
+    await publishLink(cwd, 'attempt-old', 'connected', { started: true });
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
+
+    // A zero limit gives up on the first look.
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-new', { linkMs: 0, startMs: 0 })).resolves.toEqual({ outcome: 'timeout' });
+  });
+
+  it('resolves ended with the host reason when the panel ended this attempt', async () => {
+    await publishLink(cwd, 'attempt-a', 'ended', { lastError: 'claude_directory_consent_required' });
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
+
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', quick)).resolves.toEqual({
+      outcome: 'ended',
+      reason: 'claude_directory_consent_required',
+    });
+  });
+
+  it('resolves ended without a reason when the host gave none', async () => {
     await publishLink(cwd, 'attempt-a', 'ended');
-    const { waitForRemoteLink } = await import('../runtime-v2.js');
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
 
-    await expect(waitForRemoteLink(TEAM, WORKER, cwd, 'attempt-a', 1_000)).resolves.toBe('ended');
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', quick)).resolves.toEqual({ outcome: 'ended', reason: null });
   });
 
-  it('keeps waiting while the link reconnects', async () => {
-    await publishLink(cwd, 'attempt-a', 'reconnecting');
-    const { waitForRemoteLink } = await import('../runtime-v2.js');
+  it('keeps a started agent started while its link reconnects', async () => {
+    await publishLink(cwd, 'attempt-a', 'reconnecting', { started: true });
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
 
-    await expect(waitForRemoteLink(TEAM, WORKER, cwd, 'attempt-a', 0)).resolves.toBe('timeout');
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', quick)).resolves.toEqual({ outcome: 'started' });
+  });
+
+  it('keeps waiting while the link reconnects, and gives up at its limit', async () => {
+    await publishLink(cwd, 'attempt-a', 'reconnecting');
+    const { waitForRemoteStart } = await import('../runtime-v2.js');
+
+    await expect(waitForRemoteStart(TEAM, WORKER, cwd, 'attempt-a', { linkMs: 0, startMs: 0 })).resolves.toEqual({ outcome: 'timeout' });
+  });
+});
+
+describe('startup reasons of a remote start', () => {
+  let cwd = '';
+
+  beforeEach(async () => {
+    cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'remote-start-reason-')));
+    initLeaderRepo(cwd, 'main');
+  });
+
+  afterEach(async () => {
+    if (cwd) removeWithPushGuards(cwd);
+  });
+
+  it('names the host reason of an ended start, the generic one without it, and an ack timeout for a timeout', async () => {
+    const { remoteStartFailureReason } = await import('../runtime-v2.js');
+
+    expect(remoteStartFailureReason({ outcome: 'ended', reason: 'claude_directory_consent_required' }))
+      .toBe('worker_startup_not_ready:claude_directory_consent_required');
+    expect(remoteStartFailureReason({ outcome: 'ended', reason: null })).toBe('worker_startup_not_ready:remote_agent_ended');
+    expect(remoteStartFailureReason({ outcome: 'timeout' })).toBe('startup_ack_timeout');
+  });
+
+  // The evidence window of a real start is tens of seconds, so these cases check the reason it falls back to, not the window itself.
+  it('takes the host reason from the link when the startup evidence did not arrive', async () => {
+    await publishLink(cwd, 'attempt-a', 'ended', { lastError: 'claude_directory_consent_required' });
+    const { remoteEvidenceFailureReason } = await import('../runtime-v2.js');
+    const fallback = vi.fn(async () => 'worker_startup_evidence_missing');
+
+    await expect(remoteEvidenceFailureReason(TEAM, WORKER, cwd, 'attempt-a', fallback))
+      .resolves.toBe('worker_startup_not_ready:claude_directory_consent_required');
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it('reports an ack timeout when the link is reconnecting at the evidence check', async () => {
+    await publishLink(cwd, 'attempt-a', 'reconnecting', { started: true });
+    const { remoteEvidenceFailureReason } = await import('../runtime-v2.js');
+    const fallback = vi.fn(async () => 'worker_startup_evidence_missing');
+
+    await expect(remoteEvidenceFailureReason(TEAM, WORKER, cwd, 'attempt-a', fallback)).resolves.toBe('startup_ack_timeout');
+    expect(fallback).not.toHaveBeenCalled();
+  });
+
+  it('keeps the evidence reason for a started agent whose link gave no reason', async () => {
+    await publishLink(cwd, 'attempt-a', 'connected', { started: true });
+    const { remoteEvidenceFailureReason } = await import('../runtime-v2.js');
+    const fallback = vi.fn(async () => 'worker_startup_evidence_missing');
+
+    await expect(remoteEvidenceFailureReason(TEAM, WORKER, cwd, 'attempt-a', fallback)).resolves.toBe('worker_startup_evidence_missing');
+    expect(fallback).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a link of another attempt at the evidence check', async () => {
+    await publishLink(cwd, 'attempt-old', 'ended', { lastError: 'claude_directory_consent_required' });
+    const { remoteEvidenceFailureReason } = await import('../runtime-v2.js');
+    const fallback = vi.fn(async () => 'worker_startup_evidence_missing');
+
+    await expect(remoteEvidenceFailureReason(TEAM, WORKER, cwd, 'attempt-new', fallback)).resolves.toBe('worker_startup_evidence_missing');
   });
 });

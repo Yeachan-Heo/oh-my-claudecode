@@ -3113,31 +3113,77 @@ async function readUnresolvedStartupLaunch(
   }
 }
 
-/** How long a fresh remote start waits for its link to show this launch attempt connected, before the startup evidence is awaited. */
-const REMOTE_LINK_START_WAIT_MS = 60_000;
 const REMOTE_LINK_POLL_MS = 500;
 
+/** The time limits of a remote start: the link must come up within `linkMs`, then the host has `startMs` to report the agent started. */
+export interface RemoteStartLimits {
+  linkMs: number;
+  startMs: number;
+}
+
+/** The limits of a real remote start. Tests pass short limits instead of waiting for these. */
+export const REMOTE_START_LIMITS: RemoteStartLimits = { linkMs: 60_000, startMs: 180_000 };
+
 /**
- * Waits until the link of a remote worker shows this launch attempt connected. `ended` means the panel gave up on this attempt;
- * `timeout` means the link did not come up in time. A slow link is waited for; it is not taken for a missing startup.
+ * How a remote start ended: `started` once the host reports the agent past its startup screens and given its prompt; `ended` when the
+ * panel ended this attempt, with the host's reason when it gave one; `timeout` when a limit ran out first.
  */
-export async function waitForRemoteLink(
+export type RemoteStartOutcome =
+  | { outcome: "started" }
+  | { outcome: "ended"; reason: string | null }
+  | { outcome: "timeout" };
+
+/**
+ * Waits for the host to start the agent of a remote worker. The link must show this launch attempt connected within `linkMs`; the host
+ * then has `startMs` to report it started. A reconnecting link is waited for, and does not end the start.
+ */
+export async function waitForRemoteStart(
   teamName: string,
   workerName: string,
   cwd: string,
   launchAttemptId: string,
-  timeoutMs: number,
-): Promise<"connected" | "ended" | "timeout"> {
-  const deadline = Date.now() + timeoutMs;
+  limits: RemoteStartLimits,
+): Promise<RemoteStartOutcome> {
+  let deadline = Date.now() + limits.linkMs;
+  let connected = false;
   for (;;) {
     const link = await readRemoteLink(teamName, workerName, cwd);
     if (link !== null && link.launch_attempt_id === launchAttemptId) {
-      if (link.state === "connected") return "connected";
-      if (link.state === "ended") return "ended";
+      if (link.started === true) return { outcome: "started" };
+      if (link.state === "ended") return { outcome: "ended", reason: link.last_error };
+      if (!connected && link.state === "connected") {
+        connected = true;
+        deadline = Date.now() + limits.startMs;
+      }
     }
-    if (Date.now() >= deadline) return "timeout";
+    if (Date.now() >= deadline) return { outcome: "timeout" };
     await new Promise((resolve) => setTimeout(resolve, REMOTE_LINK_POLL_MS));
   }
+}
+
+/** The startup reason of a remote start that did not report the agent started. */
+export function remoteStartFailureReason(outcome: Exclude<RemoteStartOutcome, { outcome: "started" }>): string {
+  if (outcome.outcome === "timeout") return "startup_ack_timeout";
+  return `worker_startup_not_ready:${outcome.reason ?? "remote_agent_ended"}`;
+}
+
+/**
+ * The startup reason of a remote worker whose startup evidence did not arrive. A link that ended with the host's reason names it, and a
+ * reconnecting link is an ack timeout; otherwise the fallback decides.
+ */
+export async function remoteEvidenceFailureReason(
+  teamName: string,
+  workerName: string,
+  cwd: string,
+  launchAttemptId: string,
+  fallback: () => Promise<string>,
+): Promise<string> {
+  const link = await readRemoteLink(teamName, workerName, cwd);
+  if (link !== null && link.launch_attempt_id === launchAttemptId) {
+    if (link.state === "ended" && link.last_error !== null) return `worker_startup_not_ready:${link.last_error}`;
+    if (link.state === "reconnecting") return "startup_ack_timeout";
+  }
+  return fallback();
 }
 
 /**
@@ -3315,7 +3361,9 @@ async function spawnV2Worker(
     opts.cwd,
   );
 
-  if (usePromptMode) {
+  // A remote worker's inbox is written before its panel starts, so the host copy receives it with the start.
+  const isRemote = opts.workerRecord.remote !== undefined;
+  if (usePromptMode || isRemote) {
     await composeInitialInbox(
       opts.teamName,
       opts.workerName,
@@ -3513,8 +3561,27 @@ async function spawnV2Worker(
       resubmit,
       probeActivity,
     );
+  // A remote worker's start is waited for before the launch fence, so the fence is not held for the host's whole start.
+  const remoteStart = isRemote
+    ? await waitForRemoteStart(
+        opts.teamName,
+        opts.workerName,
+        opts.cwd,
+        startupContext.attempt.attempt_id,
+        REMOTE_START_LIMITS,
+      )
+    : undefined;
+  const remoteStartFailure =
+    remoteStart !== undefined && remoteStart.outcome !== "started"
+      ? remoteStartFailureReason(remoteStart)
+      : undefined;
   let paneBusyEvidenceMiss = false;
   const fencedDispatch = await (async () => {
+    if (remoteStartFailure !== undefined)
+      return {
+        ok: true as const,
+        value: { ok: false as const, transport: "none" as const, reason: remoteStartFailure },
+      };
     try {
       return await withWorkerLaunchAttemptFence(
         startupContext.attempt,
@@ -3544,7 +3611,7 @@ async function spawnV2Worker(
             inbox: instruction,
             triggerMessage: inboxTriggerMessage,
             cwd: opts.cwd,
-            transportPreference: usePromptMode
+            transportPreference: usePromptMode || isRemote
               ? "prompt_stdin"
               : "transport_direct",
             fallbackAllowed:
@@ -3553,42 +3620,36 @@ async function spawnV2Worker(
             inboxCorrelationKey: `startup:${opts.workerName}:${opts.taskId}:${startupContext.attempt.attempt_id}`,
             notify: async (_target, triggerMessage) => {
               paneBusyEvidenceMiss = false;
-              // A remote worker's agent starts on its host once the panel's link is up. The evidence window opens after that.
-              if (opts.workerRecord.remote !== undefined) {
-                const link = await waitForRemoteLink(
-                  opts.teamName,
-                  opts.workerName,
-                  opts.cwd,
-                  startupContext.attempt.attempt_id,
-                  REMOTE_LINK_START_WAIT_MS,
-                );
-                if (link !== "connected") {
-                  return {
-                    ok: false,
-                    transport: usePromptMode ? ("prompt_stdin" as const) : ("tmux_send_keys" as const),
-                    reason: link === "ended" ? "worker_startup_not_ready:remote_agent_ended" : "startup_ack_timeout",
-                  };
-                }
-              }
-              if (usePromptMode) {
+              // A remote worker's host typed the startup trigger once it started the agent, so only the evidence is read here.
+              if (usePromptMode || isRemote) {
                 const settlement = await waitForBoundedStartupEvidence();
                 paneBusyEvidenceMiss =
                   !settlement.settled && settlement.paneBusy;
-                return settlement.settled
-                  ? {
-                      ok: true,
-                      transport: "prompt_stdin" as const,
-                      reason: "prompt_mode_worker_confirmed",
-                    }
-                  : {
-                      ok: false,
-                      transport: "prompt_stdin" as const,
-                      reason: await startupEvidenceFailureReason(
-                        startupContext,
-                        settlement.paneBusy,
-                        opts.agentType,
-                      ),
-                    };
+                if (settlement.settled)
+                  return {
+                    ok: true,
+                    transport: "prompt_stdin" as const,
+                    reason: usePromptMode ? "prompt_mode_worker_confirmed" : "worker_startup_confirmed",
+                  };
+                const evidenceReason = () =>
+                  startupEvidenceFailureReason(
+                    startupContext,
+                    settlement.paneBusy,
+                    usePromptMode ? opts.agentType : undefined,
+                  );
+                return {
+                  ok: false,
+                  transport: "prompt_stdin" as const,
+                  reason: isRemote
+                    ? await remoteEvidenceFailureReason(
+                        opts.teamName,
+                        opts.workerName,
+                        opts.cwd,
+                        startupContext.attempt.attempt_id,
+                        evidenceReason,
+                      )
+                    : await evidenceReason(),
+                };
               }
 
               const attempted = await deliverStartupInbox(
@@ -10874,28 +10935,11 @@ export async function startTeamV2(
             : undefined;
         const remoteTarget = remoteTargets.find((target) => target.worker === workerName);
         if (remoteTarget !== undefined) {
-          // The panel of a remote worker is the only program the leader runs for it. Its prompt names the host's state root,
-          // and its verdict file is the one the host writes under the same identifiers as the local output file.
-          const remoteOutputFile =
-            taskIndex !== undefined &&
-            assignment.role &&
-            shouldInjectContract(assignment.role, assignment.agentType)
-              ? cliWorkerOutputFilePath("$OMC_TEAM_STATE_ROOT", workerName, {
-                  taskId: String(taskIndex + 1),
-                  assignmentId: verdictAssignmentId,
-                })
-              : undefined;
-          const initialPrompt =
-            taskIndex !== undefined && usesPromptMode(assignment.agentType, undefined)
-              ? generatePromptModeStartupPrompt(
-                  sanitized,
-                  workerName,
-                  "$OMC_TEAM_STATE_ROOT",
-                  remoteOutputFile && assignment.role
-                    ? renderCliWorkerOutputContract(assignment.role, remoteOutputFile)
-                    : undefined,
-                )
-              : undefined;
+          // The panel of a remote worker is the only program the leader runs for it. Its prompt names the host's state root. The verdict
+          // contract is already in the inbox, and the prompt is kept in the spec for the worker's life, so it carries no contract.
+          const initialPrompt = usesPromptMode(assignment.agentType, undefined)
+            ? generatePromptModeStartupPrompt(sanitized, workerName, "$OMC_TEAM_STATE_ROOT")
+            : undefined;
           const probe = remoteProbes.get(workerName);
           if (!probe) throw new Error(`Missing remote probe for ${workerName}`);
           const remoteStart = await prepareRemoteWorkerStart({

@@ -1006,23 +1006,43 @@ function workerApiKeyHint(env: NodeJS.ProcessEnv, workerTypes: string[]): string
   return 'Claude workers use their saved login: ANTHROPIC_API_KEY is set for the leader but is not passed to them. To pass it, add ANTHROPIC_API_KEY to OMC_TEAM_WORKER_ENV_PASSTHROUGH before starting the team; the value is not printed.';
 }
 
+type StartupFailureWorker = { name: string; working_dir?: string; remote?: { host: string; workspace: string } };
+
 // The folders the failing workers start in, named in a trust hint so the user knows which folder to trust.
 function workerFolderSentence(
   failures: Array<{ worker: string }>,
-  workers: ReadonlyArray<{ name: string; working_dir?: string }>,
+  workers: ReadonlyArray<StartupFailureWorker>,
 ): string {
   const folders = [...new Set(failures.map((failure) => workers.find((worker) => worker.name === failure.worker)?.working_dir))]
     .filter((folder): folder is string => folder !== undefined);
   return folders.length > 0 ? `The worker folder is ${folders.join(', ')}. ` : '';
 }
 
-// Each hint answers a trust or first-run question that omc team does not answer for the user.
-function startupFailureHints(
+// The host and workspace of each failing remote worker, each listed once: the place its first-run questions are answered.
+function remoteStartsOf(
+  failures: Array<{ worker: string }>,
+  workers: ReadonlyArray<StartupFailureWorker>,
+): Array<{ host: string; workspace: string }> {
+  const starts = new Map<string, { host: string; workspace: string }>();
+  for (const failure of failures) {
+    const remote = workers.find(worker => worker.name === failure.worker)?.remote;
+    if (remote !== undefined) starts.set(`${remote.host}\n${remote.workspace}`, { host: remote.host, workspace: remote.workspace });
+  }
+  return [...starts.values()];
+}
+
+// Each hint answers a trust or first-run question that omc team does not answer for the user. A remote worker answers its own on
+// its host, in the workspace it starts in there.
+export function startupFailureHints(
   failures: Array<{ worker: string; reason: string }>,
-  workers: ReadonlyArray<{ name: string; working_dir?: string }>,
+  workers: ReadonlyArray<StartupFailureWorker>,
 ): string[] {
   const hints: string[] = [];
-  if (failures.some(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason))) {
+  const localFailures = (matching: Array<{ worker: string; reason: string }>) =>
+    matching.filter(failure => workers.find(worker => worker.name === failure.worker)?.remote === undefined);
+
+  const bypassFailures = failures.filter(failure => /(?:claude_bypass_permissions_consent_required|claude_onboarding_required)$/.test(failure.reason));
+  if (localFailures(bypassFailures).length > 0) {
     hints.push(
       'Claude Code has first-run screens that omc team does not answer for you. '
       + 'Run `claude --dangerously-skip-permissions` once in a terminal with the same CLAUDE_CONFIG_DIR, '
@@ -1030,21 +1050,47 @@ function startupFailureHints(
       + 'exit Claude Code, then run omc team again.',
     );
   }
+  for (const { host, workspace } of remoteStartsOf(bypassFailures, workers)) {
+    hints.push(
+      'Claude Code has first-run screens that omc team does not answer for a remote worker. '
+      + `On ${host}, run \`claude --dangerously-skip-permissions\` once in ${workspace}, `
+      + 'finish Claude Code\'s first-run setup, choose "Yes, I accept" on the Bypass Permissions warning, '
+      + 'exit Claude Code, then run omc team again.',
+    );
+  }
+
   const claudeTrustFailures = failures.filter(failure => /claude_directory_consent_required$/.test(failure.reason));
-  if (claudeTrustFailures.length > 0) {
+  const localClaudeTrustFailures = localFailures(claudeTrustFailures);
+  if (localClaudeTrustFailures.length > 0) {
     hints.push(
       'Claude Code asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
-      + workerFolderSentence(claudeTrustFailures, workers)
+      + workerFolderSentence(localClaudeTrustFailures, workers)
       + 'Run `claude` once in the repository\'s main folder (a worktree uses the trust of the main checkout; `git worktree list` shows it first), '
       + 'choose "Yes, I trust this folder", exit Claude Code, then run omc team again.',
     );
   }
+  for (const { host, workspace } of remoteStartsOf(claudeTrustFailures, workers)) {
+    hints.push(
+      'Claude Code asks whether to trust the folder a remote worker starts in, and omc team does not answer that question for you. '
+      + `On ${host}, run \`claude\` once in ${workspace}, `
+      + 'choose "Yes, I trust this folder", exit Claude Code, then run omc team again.',
+    );
+  }
+
   const codexTrustFailures = failures.filter(failure => /codex_workspace_untrusted$/.test(failure.reason));
-  if (codexTrustFailures.length > 0) {
+  const localCodexTrustFailures = localFailures(codexTrustFailures);
+  if (localCodexTrustFailures.length > 0) {
     hints.push(
       'Codex asks whether to trust the folder a worker starts in, and omc team does not answer that question for you. '
-      + workerFolderSentence(codexTrustFailures, workers)
+      + workerFolderSentence(localCodexTrustFailures, workers)
       + 'Run `codex` once in the project folder (with worktrees on, also in the worker worktree listed by `git worktree list`), '
+      + 'choose to trust it, exit Codex, then run omc team again.',
+    );
+  }
+  for (const { host, workspace } of remoteStartsOf(codexTrustFailures, workers)) {
+    hints.push(
+      'Codex asks whether to trust the folder a remote worker starts in, and omc team does not answer that question for you. '
+      + `On ${host}, run \`codex\` once in ${workspace}, `
       + 'choose to trust it, exit Codex, then run omc team again.',
     );
   }
