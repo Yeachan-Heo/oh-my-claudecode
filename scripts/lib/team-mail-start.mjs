@@ -159,8 +159,9 @@ function writeResultsThrough(omcRoot, team, newest) {
 
 /**
  * The team-mail block of a SessionStart, or null when the switch is off or no team has work to show. The caller checks that the
- * session is a top-level one that starts, resumes or clears. `teams` names the teams shown; `commit()` records the shown results and
- * runs only once the block is in the final context. Reading does not mark any report as handled.
+ * session is a top-level one that starts, resumes or clears. `teams` names the teams shown. `commit(text)` records the results of the
+ * teams the full text names, and only when `text` is that full text; it runs only once the block is in the final context. Reading does
+ * not mark any report as handled.
  */
 export function teamMailStartBlock({ omcRoot, sessionId = '', now = Date.now(), env = process.env }) {
   if (env.OMC_TEAM_MAIL_REMINDERS === '0') return null;
@@ -179,14 +180,17 @@ export function teamMailStartBlock({ omcRoot, sessionId = '', now = Date.now(), 
     if (shown.length === 0) return null;
 
     const prefix = omcPrefix(env);
-    const withResults = shown.filter((item) => item.newestAt > item.through);
+    const full = fullText(shown, prefix, now);
+    // The short text names teams without their results, so only the teams the full text names can be recorded, and only for the full text.
+    const named = shown.slice(0, SHOWN_TEAMS).filter((item) => item.newestAt > item.through);
     return {
       id: 'team-mail',
-      full: fullText(shown, prefix, now),
+      full,
       short: shortText(shown),
       teams: shown.map((item) => item.team),
-      commit() {
-        for (const item of withResults) {
+      commit(text) {
+        if (text !== full) return;
+        for (const item of named) {
           try {
             writeResultsThrough(omcRoot, item.team, item.newest);
           } catch {

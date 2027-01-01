@@ -2,7 +2,8 @@
 //   { id, full, short, commit }
 // full: the block text in its complete form (each step caps it to its own limit);
 // short: one line of at most 200 characters (a path or a name) for the case where the full form does not fit;
-// commit: a function that records the delivery (a marker); the caller runs it only after the final context carries the block.
+// commit(text): a function that records the delivery of `text` (the full or the short form, a marker); the caller runs it only after
+// the final context carries the block.
 //
 // The budget is the aggregate one of buildSessionStartAdditionalContext: texts are joined with one newline.
 
@@ -37,6 +38,6 @@ export function commitDeliveredStartBlocks(blocks, delivered, additionalContext)
     const text = delivered.find((candidate) => candidate === block.full || candidate === block.short);
     if (text === undefined) continue;
     const headline = text.split('\n', 1)[0];
-    if (additionalContext.includes(headline)) block.commit();
+    if (additionalContext.includes(headline)) block.commit(text);
   }
 }

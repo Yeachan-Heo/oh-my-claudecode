@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -176,6 +176,34 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
 
     const second = runHook(hook, project, hookEnv(), source);
     expect(second).not.toContain('[TEAM MAIL]');
+  });
+
+  it('names three of four teams with results, and names the fourth at the next start', () => {
+    const names = ['alpha', 'beta', 'gamma', 'delta'];
+    for (const name of names) {
+      writeTeam(project, { name, leaderSession: OTHER_SESSION, tasks: [finishedTask('1', ago(2 * HOUR))] });
+    }
+
+    const first = runHook(hook, project, hookEnv(), 'startup');
+    const namedFirst = names.filter((name) => first.includes(`${name} (`));
+    expect(namedFirst).toHaveLength(3);
+    expect(first).toContain('and 1 more teams');
+    const waiting = names.find((name) => !namedFirst.includes(name));
+
+    const second = runHook(hook, project, hookEnv(), 'startup');
+    expect(second).toContain(`${waiting} (`);
+    for (const name of namedFirst) expect(second).not.toContain(`${name} (`);
+  });
+
+  it('offers the short form alone when the full form does not fit, and records no result for it', () => {
+    for (const name of ['alpha', 'beta', 'gamma']) {
+      writeTeam(project, { name, leaderSession: OTHER_SESSION, tasks: [finishedTask('1', ago(2 * HOUR))] });
+    }
+
+    const context = runHook(hook, project, hookEnv({ OMC_SESSION_START_CONTEXT_BUDGET: '400' }), 'startup');
+    expect(context).toContain('[TEAM MAIL] Team work is waiting in: alpha, beta, gamma.');
+    expect(context).not.toContain('read it:');
+    expect(existsSync(join(project, '.omc', 'state', 'team', 'alpha', 'start-notice.json'))).toBe(false);
   });
 
   it('shows nothing for another session\'s team whose oldest item is five minutes old', () => {
