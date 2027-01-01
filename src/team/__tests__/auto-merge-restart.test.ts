@@ -1304,7 +1304,8 @@ describe('M6: restart recovery', () => {
     const handle = await start();
     await handle.registerWorker(worker.workerName);
     const sha = commit(worker.path, 'worker.txt', 'worker work\n');
-    // The merger's checkout runs this hook; the leader's worktree is the one that gets reset.
+    // Only a merger of an older version, which still has the leader's branch, is checked out again. That checkout runs this hook.
+    git(handle.getState().mergerWorktreePath, 'symbolic-ref', 'HEAD', `refs/heads/${leaderBranch}`);
     installGitHook('post-checkout', [
       'unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX',
       'git -C "' + repoRoot + '" reset --hard ' + reset,
@@ -1330,6 +1331,8 @@ describe('M6: restart recovery', () => {
     await handle.registerWorker(worker.name);
     const sha = await fixture.commitFile(worker.name, 'README.md', '# pending worker edit\n');
     vi.stubEnv('OMC_TEST_CHECKOUT_WORKER_PATH', worker.worktreePath);
+    // Only a merger of an older version, which still has the leader's branch, is checked out again and runs the hook.
+    git(handle.getState().mergerWorktreePath, 'symbolic-ref', 'HEAD', `refs/heads/${config.leaderBranch}`);
 
     if (phase === 'pause marker') {
       installGitHook('post-checkout', ': > "$OMC_TEST_CHECKOUT_WORKER_PATH/.hook-paused"');

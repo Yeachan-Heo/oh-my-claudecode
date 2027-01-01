@@ -4978,9 +4978,10 @@ export async function startMergeOrchestrator(
         } catch {
           // A leader worktree that cannot take the update is reported when publication runs.
         }
-        // Detach even a legacy merger that still shares the leader branch. Work that cannot merge only refreshes
-        // the scratch index and files, without writing the shared leader ref.
-        const refresh = status === 'eligible' ? ['checkout', '--detach', '--force'] : ['read-tree', '--reset', '-u'];
+        // Detach a legacy merger that still shares the leader branch. A detached one is reset, which runs no checkout hook that could edit
+        // files before the merge. Work that cannot merge only refreshes the scratch index and files, without writing the shared leader ref.
+        const detach = isDetachedHead(mergerPath) ? ['reset', '--hard'] : ['checkout', '--detach', '--force'];
+        const refresh = status === 'eligible' ? detach : ['read-tree', '--reset', '-u'];
         withTrackedFilterPrograms(mergerPath, setupConfig, tips.leaderSha, prepared, () => {
           gitOutputWithEnv(mergerPath, conversionsEnv, ...conversions.args, ...refresh, '--no-recurse-submodules', tips.leaderSha);
         });

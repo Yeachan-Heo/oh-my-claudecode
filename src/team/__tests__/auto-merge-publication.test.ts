@@ -59,17 +59,22 @@ describe('auto-merge publication', () => {
     expect(ancestryStatus(sha)).toBe(0);
   });
 
-  it('refuses the merge when a post-checkout hook edits a tracked file', async () => {
+  it('merges in a poll and at the drain while a post-checkout hook edits a tracked file', async () => {
+    const { repoRoot, leaderBranch } = config;
+    const readme = git(repoRoot, 'rev-parse', `${leaderBranch}:README.md`);
     const handle = await start();
     await handle.registerWorker('worker-1');
     const sha = await fixture.commitFile('worker-1', 'result.txt', 'worker');
     installGitHook('post-checkout', 'printf "hook edit\n" > README.md');
 
     await handle.pollOnce();
+    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
+    expect(ancestryStatus(sha)).toBe(0);
 
-    expect(events()).toContainEqual(expect.objectContaining({ type: 'merge_conflict' }));
-    expect(events()).not.toContainEqual(expect.objectContaining({ type: 'merge_succeeded' }));
-    expect(ancestryStatus(sha)).toBe(1);
+    const later = await fixture.commitFile('worker-1', 'later.txt', 'worker');
+    expect((await handle.drainAndStop()).unmerged).toEqual([]);
+    expect(ancestryStatus(later)).toBe(0);
+    expect(git(repoRoot, 'rev-parse', `${leaderBranch}:README.md`)).toBe(readme);
   });
 
   it('lets a pre-merge-commit hook update repository config and read it back', async () => {

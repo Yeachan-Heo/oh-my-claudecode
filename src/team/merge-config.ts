@@ -289,8 +289,9 @@ export function createPostMergeSuppressedHookDir(
       : '[ -f "$omc_leader_hook" ] && [ -x "$omc_leader_hook" ] || exit 0';
     // Git exports -c settings to hooks in GIT_CONFIG_PARAMETERS. Git 2.31+
     // quotes key and value separately ('key'='value'); older Git quotes the
-    // whole word ('key=value'). Match the exact encoded form of our own last
+    // whole word ('key=value'). Match the exact encoded form of our own
     // override and drop only it, leaving the user's other -c settings intact.
+    // A nested `git -c` appends its settings, so ours can stand anywhere.
     const overrideNew = `'core.hooksPath'=${gitConfigParameterWord(hooksDir)}`;
     const overrideOld = gitConfigParameterWord(`core.hooksPath=${hooksDir}`);
     const hooksDirLiteral = shellQuote(hooksDir);
@@ -303,11 +304,17 @@ export function createPostMergeSuppressedHookDir(
         `omc_hooks_dir_posix=${hooksDirPosixLiteral}`,
         `omc_override_new=${shellQuote(overrideNew)}`,
         `omc_override_old=${shellQuote(overrideOld)}`,
-        'case "$GIT_CONFIG_PARAMETERS" in',
-        '  "$omc_override_new"|"$omc_override_old") unset GIT_CONFIG_PARAMETERS ;;',
-        '  *" $omc_override_new") GIT_CONFIG_PARAMETERS=${GIT_CONFIG_PARAMETERS%" $omc_override_new"} ;;',
-        '  *" $omc_override_old") GIT_CONFIG_PARAMETERS=${GIT_CONFIG_PARAMETERS%" $omc_override_old"} ;;',
-        'esac',
+        'omc_parameters=" $GIT_CONFIG_PARAMETERS "',
+        'for omc_override in "$omc_override_new" "$omc_override_old"; do',
+        '  while :; do',
+        '    case "$omc_parameters" in *" $omc_override "*) ;; *) break ;; esac',
+        '    omc_before=${omc_parameters%%" $omc_override "*}',
+        '    omc_parameters="$omc_before ${omc_parameters#*" $omc_override "}"',
+        '  done',
+        'done',
+        'omc_parameters=${omc_parameters# }',
+        'GIT_CONFIG_PARAMETERS=${omc_parameters% }',
+        '[ -n "$GIT_CONFIG_PARAMETERS" ] || unset GIT_CONFIG_PARAMETERS',
         `hook=$(git rev-parse --git-path ${shellQuote(`hooks/${name}`)}) || { echo "omc: failed to resolve hook ${name}" >&2; exit 1; }`,
         `[ -n "$hook" ] || { echo "omc: empty hook path for ${name}" >&2; exit 1; }`,
         `case "$hook" in /*|[A-Za-z]:*) ;; *) hook="$PWD/$hook" ;; esac`,
