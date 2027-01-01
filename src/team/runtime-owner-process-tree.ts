@@ -1,6 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 
+import { getNativeContainedFs } from '../graph/runtime/native-contained-fs.js';
 import { captureOwnedProcessGroup, terminateOwnedProcessGroup } from '../platform/process-utils.js';
 import { readLinuxBootId, readLinuxProcStat, uniquePids } from './scale-up-descendants.js';
 import {
@@ -203,6 +204,48 @@ function hasUnresolvedHook(ownerPid: number, fencedHooks: FencedOwnerHookContext
   return scanState.ownUnreadable;
 }
 
+/** The session of a macOS process, null when it has exited. Throws when the native addon cannot tell. */
+function darwinSession(pid: number): number | null {
+  const native = getNativeContainedFs();
+  if (typeof native.processSession !== 'function') throw new Error('The native addon is too old to read process sessions');
+  return native.processSession(pid);
+}
+
+/**
+ * The live processes in the owner's process group or session. A Git hook can leave the group with setpgid() and stay in the session.
+ * macOS `ps` reports its session column as a kernel session pointer (or 0), not a session id, so the native addon reads that one.
+ * XNU forkproc() refuses a PID while it is still in pghash or the session table, so a live process at a reused PID cannot hide an older
+ * group or session that shares the id.
+ */
+function inspectDarwinOwnerGroup(groupId: number): OwnerGroupInspection {
+  // A process seen outside the session stays outside: no process can join an existing session of another one.
+  const settled = new Set<number>();
+  try {
+    for (let pass = 0; pass < OWNER_SCAN_PASSES; pass += 1) {
+      const listing = spawnSync('ps', ['-ax', '-o', 'pid=,pgid=,stat='], { encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true });
+      if (listing.error || listing.status !== 0) return { status: 'unknown' };
+      const members: OwnerGroupMember[] = [];
+      let exited = false;
+      for (const line of listing.stdout.split('\n')) {
+        const [pidField, pgidField, state = ''] = line.trim().split(/\s+/);
+        const pid = Number(pidField);
+        if (!state || !Number.isInteger(pid) || pid <= 0 || pid === listing.pid || settled.has(pid)) continue;
+        if (state.startsWith('Z') || state.startsWith('X')) continue;
+        const session = Number(pgidField) === groupId ? groupId : darwinSession(pid);
+        if (session === groupId) members.push({ pid, session, startTicks: 0 });
+        // It can have left a child in the session that the listing does not have.
+        else if (session === null) exited = true;
+        else settled.add(pid);
+      }
+      if (members.length > 0) return { status: 'alive', members };
+      if (!exited) return { status: 'stopped' };
+    }
+  } catch {
+    // Without the session, a hook that left the group cannot be ruled out.
+  }
+  return { status: 'unknown' };
+}
+
 function inspectOwnerGroup(groupId: number, fencedHooks?: FencedOwnerHookContext): OwnerGroupInspection {
   if (!Number.isInteger(groupId) || groupId <= 1) return { status: 'unknown' };
   if (process.platform === 'linux') {
@@ -221,29 +264,7 @@ function inspectOwnerGroup(groupId: number, fencedHooks?: FencedOwnerHookContext
     return !scanState.ownUnreadable && isProcessGroupConfirmedEmpty(groupId) ? { status: 'stopped' } : { status: 'unknown' };
   }
   if (process.platform === 'darwin') {
-    try {
-      // macOS `ps` reports its session column as a kernel session pointer (or 0), not a session id.
-      // Group membership comes from pgid. XNU forkproc() refuses a PID while it is still
-      // in pghash or the session table, so a live process at a reused PID cannot hide
-      // an older group that shares the id.
-      const listing = execFileSync('ps', ['-ax', '-o', 'pid=,pgid=,stat='], {
-        encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
-      });
-      const members: OwnerGroupMember[] = [];
-      for (const line of listing.split('\n')) {
-        const fields = line.trim().split(/\s+/);
-        if (fields.length < 3) continue;
-        const pid = Number(fields[0]);
-        const pgid = Number(fields[1]);
-        const state = fields[2] ?? '';
-        if (!Number.isInteger(pid) || pid <= 0 || pgid !== groupId) continue;
-        if (state.startsWith('Z') || state.startsWith('X')) continue;
-        members.push({ pid, session: groupId, startTicks: 0 });
-      }
-      return members.length > 0 ? { status: 'alive', members } : { status: 'stopped' };
-    } catch {
-      return { status: 'unknown' };
-    }
+    return inspectDarwinOwnerGroup(groupId);
   }
   return { status: 'unknown' };
 }
@@ -501,8 +522,12 @@ function killOwnerSessionMembers(sessionId: number, pids: readonly number[]): bo
     if (member <= 1 || member === process.pid) continue;
     try {
       // The PID can have been reused since the scan, so check the session again right before the signal.
-      const stat = readLinuxProcStat(member);
-      if (!stat || stat.session !== sessionId || stat.pgid === sessionId) continue;
+      if (process.platform === 'darwin') {
+        if (darwinSession(member) !== sessionId) continue;
+      } else {
+        const stat = readLinuxProcStat(member);
+        if (!stat || stat.session !== sessionId || stat.pgid === sessionId) continue;
+      }
       process.kill(member, 'SIGKILL');
       killed = true;
     } catch {
@@ -603,6 +628,8 @@ export async function terminateServiceOwnerProcessGroup(
       const hooks = killOwnerFencedHooks(hookMembers);
       if (hooks === 'unknown') return 'unknown';
       if (hooks === 'killed') result = 'terminated';
+    } else if (!current.leaderAlive && killOwnerSessionMembers(pid, current.members.map(member => member.pid))) {
+      result = 'terminated';
     }
     await new Promise(resolve => setTimeout(resolve, 50));
   }

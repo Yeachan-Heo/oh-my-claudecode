@@ -475,6 +475,14 @@ jobs:
         if: runner.os != 'Windows'
         run: npx vitest run src/lib/__tests__/atomic-write.test.ts
 
+      # The native addon and the process sessions that the team owner reads with it exist only on macOS.
+      - name: Run macOS process session tests
+        if: runner.os == 'macOS'
+        run: >-
+          npx vitest run
+          src/graph/__tests__/runtime/native-contained-fs.test.ts
+          src/team/__tests__/runtime-owner-darwin-session.test.ts
+
   phone-python:
     name: Phone Python tests (Python 3.13)
     if: github.event_name != 'push' || github.ref_type != 'tag'

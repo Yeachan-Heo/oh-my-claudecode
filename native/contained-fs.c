@@ -150,6 +150,17 @@ static napi_value process_start_time(napi_env env, napi_callback_info info) {
 #endif
 }
 
+/* The session of a process, or null when it does not exist. */
+static napi_value process_session(napi_env env, napi_callback_info info) {
+  napi_value args[1], result;
+  pid_t pid;
+  if (!arguments(env, info, 1, args) || !process_pid(env, args[0], &pid)) return NULL;
+  const pid_t session = getsid(pid);
+  if (session < 0) return errno == ESRCH ? null_value(env) : fail(env, "getsid", errno);
+  CHECK(napi_create_double(env, (double)session, &result));
+  return result;
+}
+
 static napi_value open_at(napi_env env, napi_callback_info info) {
   napi_value args[4], result;
   int directory, flags, mode;
@@ -285,6 +296,7 @@ static napi_value initialize(napi_env env, napi_value exports) {
     {"readDir", NULL, read_dir, NULL, NULL, NULL, napi_default, NULL},
     {"realpathFd", NULL, realpath_fd, NULL, NULL, NULL, napi_default, NULL},
     {"processStartTime", NULL, process_start_time, NULL, NULL, NULL, napi_default, NULL},
+    {"processSession", NULL, process_session, NULL, NULL, NULL, napi_default, NULL},
   };
   CHECK(napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods));
   return exports;

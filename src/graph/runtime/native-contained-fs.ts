@@ -22,6 +22,8 @@ export interface NativeContainedFs {
   realpathFd(fd: number): string;
   /** Read the kernel process birth time; null means unavailable or not found. */
   processStartTime(pid: number): { seconds: number; microseconds: number } | null;
+  /** The session of a process; null when it does not exist. */
+  processSession(pid: number): number | null;
 }
 
 let loaded: NativeContainedFs | undefined;

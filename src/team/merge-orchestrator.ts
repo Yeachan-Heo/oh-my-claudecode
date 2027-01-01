@@ -89,7 +89,7 @@ import {
 } from './merge-tip-refs.js';
 import { isReplayOf } from './rebase-copy.js';
 import { addsLinesOf, movesLinesOf, remerge } from './undone-change.js';
-import { NO_FILE, isSameReflogFile, leaderReflogFileId } from './leader-reflog-file.js';
+import { NO_FILE, canHideUpdates, isSameReflogFile, leaderReflogFileId } from './leader-reflog-file.js';
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -2303,7 +2303,7 @@ export async function startMergeOrchestrator(
       && !isAncestor(evidence.originalSha, leaderSha)
       // Without a reflog, during a rebase as well as now, nothing shows a publication either.
       && ((evidence.leaderLog === undefined && leaderThen.leaderLog === NO_FILE)
-        || !isSameReflogFile(leaderThen.leaderLog, leaderReflogFileId(config.repoRoot, leaderBranchName)));
+        || canHideUpdates(config.repoRoot, leaderBranchName, leaderThen.leaderLog));
     const entries = readReflog(worktreePath);
     if (!entries) return { unproven: true };
     if (entries.length === 0) {
@@ -3642,7 +3642,7 @@ export async function startMergeOrchestrator(
       try {
         entry.lastObservedSha = gitRevParseHead(config.repoRoot, workerBranch);
         const leaderLogReplaced = savedLeaderLog !== undefined
-          && !isSameReflogFile(savedLeaderLog, leaderReflogFileId(config.repoRoot, leaderBranchName));
+          && canHideUpdates(config.repoRoot, leaderBranchName, savedLeaderLog);
         if (initialBaseSha && savedTip && (savedTip !== entry.lastObservedSha || leaderLogReplaced)) {
           // The branch moved while no owner watched it. A finished rebase can have landed on work the leader has since
           // removed, so the saved base stays fenced until the reflog from the saved tip proves it. An unmoved branch can

@@ -30,3 +30,23 @@ export function leaderReflogFileId(repoRoot: string, leaderBranch: string): stri
 export function isSameReflogFile(saved: string, current: string | undefined): boolean {
   return saved === current && !/:0*$/.test(saved);
 }
+
+/** Whether Git makes a reflog for a branch that has none when the branch moves. */
+function logsNewBranches(repoRoot: string): boolean {
+  const ask = (...args: string[]): string => execFileSync('git', args, { cwd: repoRoot, encoding: 'utf-8', stdio: 'pipe', windowsHide: true }).trim();
+  try {
+    const setting = ask('config', '--get', 'core.logAllRefUpdates').toLowerCase();
+    return setting === 'always' || ask('config', '--type=bool', '--get', 'core.logAllRefUpdates') === 'true';
+  } catch (err) {
+    // Without the setting, Git does so in every repository with a worktree.
+    return (err as { status?: number }).status === 1 && ask('rev-parse', '--is-bare-repository') === 'false';
+  }
+}
+
+/**
+ * Whether the leader can have moved since `saved` without a trace in its reflog. A file that is still missing shows that the leader did not
+ * move, because Git would have made one, but not where Git keeps no reflogs.
+ */
+export function canHideUpdates(repoRoot: string, leaderBranch: string, saved: string): boolean {
+  return !isSameReflogFile(saved, leaderReflogFileId(repoRoot, leaderBranch)) || (saved === NO_FILE && !logsNewBranches(repoRoot));
+}
