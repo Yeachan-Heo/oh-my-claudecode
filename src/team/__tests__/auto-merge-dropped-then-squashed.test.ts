@@ -90,6 +90,73 @@ describe('a held worker that squashed its commits with an edited line of the lea
     expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
   });
 
+  const evidence = (): string[] => git(config.repoRoot, 'for-each-ref', '--format=%(refname)').split('\n').filter((ref) => /\/(?:carried|carrying)\//.test(ref));
+
+  it('merges it once it took the line out after Git pruned the commits that it was held for', async () => {
+    const { cwd, handle } = await startSquashed();
+    const refs = git(config.repoRoot, 'for-each-ref', '--format=%(objectname) %(refname)').split('\n').filter((ref) => ref.includes(' refs/omc/')).map((ref) => ref.split(' '));
+    const dropped = refs.filter(([, name]) => name!.includes('/carried/')).map(([sha]) => sha!);
+    expect(dropped.length).toBeGreaterThan(0);
+    for (const [, name] of refs) git(config.repoRoot, 'update-ref', '-d', name!);
+    git(config.repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    git(config.repoRoot, 'prune', '--expire=now');
+    for (const sha of dropped) expect(() => git(config.repoRoot, 'cat-file', '-e', sha)).toThrow();
+    commit(cwd, 'x.ts', restoredText());
+    await poll(handle);
+
+    expect(leaderFiles()).toContain('newer.txt');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(0);
+  });
+
+  it.each([
+    ['holds it again after the leader restored the line, the merge conflicted and the leader dropped the line again', 'keep'],
+    ['merges it once it took the line out after such a conflict', 'take out'],
+  ])('%s', async (_name, then) => {
+    const { cwd, handle } = await startSquashed();
+    const before = fixture.getBranchSha(config.leaderBranch);
+    commit(config.repoRoot, 'x.ts', `${restoredText()}enableFast();\n`);
+    await poll(handle);
+    expect(leaderFiles()).not.toContain('newer.txt');
+    git(config.repoRoot, 'reset', '--hard', before);
+    git(config.repoRoot, 'reflog', 'expire', '--expire=all', '--all');
+    if (then === 'take out') commit(cwd, 'x.ts', restoredText());
+    commit(cwd, 'last.txt', 'last work\n');
+    await poll(handle);
+
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).not.toContain('enable');
+    expect(leaderFiles().includes('last.txt')).toBe(then === 'take out');
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(then === 'take out' ? 0 : 1);
+  });
+
+  it('forgets what it held the worker for once the worker took it out, also when its other work conflicts', async () => {
+    const { cwd, handle } = await startSquashed();
+    commit(config.repoRoot, 'y.ts', `${OTHER}leaderCall();\n`);
+    commit(cwd, 'y.ts', `${OTHER}workerCall();\n`);
+    await poll(handle);
+    expect(evidence()).not.toHaveLength(0);
+    commit(cwd, 'x.ts', restoredText());
+    await poll(handle);
+    expect(leaderFiles()).not.toContain('newer.txt');
+    expect(evidence()).toEqual([]);
+  });
+
+  it('forgets what it held the worker for as soon as the merge with the restored line is in the leader', async () => {
+    const { cwd, handle } = await startSquashed();
+    expect(evidence()).not.toHaveLength(0);
+    commit(config.repoRoot, 'x.ts', `${restoredText()}enableFast();\n`);
+    await poll(handle);
+    expect(evidence()).not.toHaveLength(0);
+    try {
+      git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
+    } catch {
+      // The conflict that the worker settles below.
+    }
+    commit(cwd, 'x.ts', `${restoredText()}enableFast();\nenableSlow();\n`);
+    await handle.pollOnce();
+    expect(leaderFiles()).toContain('newer.txt');
+    expect(evidence()).toEqual([]);
+  });
+
   it.each([
     ['holds it for a line of a second dropped history after it took out the first one and squashed again', true],
     ['merges it once it took out the lines of both', false],

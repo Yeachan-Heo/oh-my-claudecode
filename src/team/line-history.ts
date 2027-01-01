@@ -136,7 +136,7 @@ export const hasCall = (line: string): boolean => {
 };
 
 /** Whether a line has a name, also one of a single letter, or calls something. Signs, numbers and keywords alone are in many places by chance. */
-export const hasName = (line: string): boolean => (
+const hasName = (line: string): boolean => (
   (line.match(/[\p{L}_$][\p{L}\p{N}_$]*/gu) ?? []).some((word) => !KEYWORDS.has(word)) || hasCall(line)
 );
 

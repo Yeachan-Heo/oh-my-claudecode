@@ -24,6 +24,7 @@
 
 import { execFileSync } from 'node:child_process';
 
+import { JOINED_HISTORY } from './undone-change.js';
 import { sanitizeName } from './team-name.js';
 import { teamWorkspaceHash } from './state-paths.js';
 
@@ -215,10 +216,13 @@ export function pinCarriedCommits(cwd: string, teamName: string, workerBranch: s
   updateCarriedCommits(cwd, shas.map((sha) => `update ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha} ${sha}\n`));
 }
 
-/** Best effort: a record that stays can only hold a branch of the same name that adds lines of these commits. */
-export function unpinCarriedCommits(cwd: string, teamName: string, workerBranch: string, shas: string[]): void {
+/**
+ * Removes these commits from the record, and with `isLast` the saved tip too. Best effort: a record that stays can only hold a branch of
+ * the same name that adds lines of these commits.
+ */
+export function unpinCarriedCommits(cwd: string, teamName: string, workerBranch: string, shas: string[], isLast: boolean): void {
   try {
-    if (loadCarryingTip(cwd, teamName, workerBranch)) updateCarriedCommits(cwd, [`delete ${carryingTipRef(cwd, teamName, workerBranch)}\n`]);
+    if (isLast && loadCarryingTip(cwd, teamName, workerBranch)) updateCarriedCommits(cwd, [`delete ${carryingTipRef(cwd, teamName, workerBranch)}\n`]);
     updateCarriedCommits(cwd, shas.map((sha) => `delete ${carriedCommitRefPrefix(cwd, teamName)}${workerBranch}/${sha}\n`));
   } catch {
     // Left in place.
@@ -248,7 +252,7 @@ export function carryingTipAt(cwd: string, saved: string | undefined, workerSha:
   const who = { NAME: 'oh-my-claudecode', EMAIL: 'omc@localhost', DATE: '@0 +0000' };
   const env = { ...process.env };
   for (const [key, value] of Object.entries(who)) for (const role of ['AUTHOR', 'COMMITTER']) env[`GIT_${role}_${key}`] = value;
-  return execFileSync('git', ['commit-tree', tree, '-p', saved, '-p', workerSha, '-m', 'History of a held worker'], {
+  return execFileSync('git', ['commit-tree', tree, '-p', saved, '-p', workerSha, '-m', JOINED_HISTORY], {
     cwd, env, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
   }).trim();
 }

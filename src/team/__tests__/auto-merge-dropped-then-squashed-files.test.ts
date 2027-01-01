@@ -1,4 +1,4 @@
-// A held worker still has a dropped leader file without any of its text, or an edited link, and squashes its commits after the reflogs expired.
+// A held worker still has a dropped leader file without any text to compare, or an edited link, and squashes its commits after the reflogs expired.
 import { describe, expect, it } from 'vitest';
 import { existsSync, lstatSync, mkdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -28,22 +28,30 @@ describe('a held worker that squashed its commits with a file of the leader', ()
   };
   const LINES = Array.from({ length: 12 }, (_, i) => `const value${i} = ${i};`).join('\n') + '\n';
 
-  const rows: Array<[string, { dropped: Content; name?: string; kept: Content }]> = [
+  const rows: Array<[string, { before?: string; dropped: Content; name?: string; kept: Content }]> = [
     ['a file that it emptied', { dropped: LINES, kept: '' }],
     ['a file that it renamed and emptied', { dropped: LINES, name: 'z.ts', kept: '' }],
     ['an empty file that it filled', { dropped: '', kept: 'own text\n' }],
     ['an empty file that it renamed and filled', { dropped: '', name: 'z.ts', kept: 'own text\n' }],
-    ['a nonempty binary file that it changed', { dropped: '\0\u0001\u0002\u0003', kept: '\0\u0001\u0002\u0004' }],
     ['a link that it renamed and changed', { dropped: { link: 'one.txt' }, name: 'z.ts', kept: { link: 'two.txt' } }],
     ['a link that it changed', { dropped: { link: 'one.txt' }, kept: { link: 'two.txt' } }],
+    ['a binary file that it changed', { dropped: '\0\x01\x02\x03', kept: '\0\x01\x02\x04' }],
+    ['a binary file that it renamed and changed', { dropped: '\0\x01\x02\x03'.repeat(40), name: 'z.ts', kept: `${'\0\x01\x02\x03'.repeat(39)}\0\x01\x02\x04` }],
+    ['a file of only signs that it changed', { dropped: '{}\n', kept: '[]\n' }],
+    ['a change of a binary file that it changed again', { before: '\0\x01\x02\x02', dropped: '\0\x01\x02\x03', kept: '\0\x01\x02\x04' }],
   ];
 
   it.each(rows.flatMap(([what, row]) => [
     ['holds it with', what, { ...row, then: 'squash' }],
     ['merges it once it took out', what, { ...row, then: 'take out' }],
     ['merges it with its own file made after it took out', what, { ...row, then: 'make again' }],
-  ] as const))('%s %s', async (_name, _what, { dropped, name = 'y.ts', kept, then }) => {
+    ...(row.before === undefined ? [] : [['merges it with its own file made right after it took out', what, { ...row, then: 'make again unseen' }] as const]),
+  ] as const))('%s %s', async (_name, _what, { before: original, dropped, name = 'y.ts', kept, then }) => {
     const cwd = fixture.workers[0]!.worktreePath;
+    if (original !== undefined) save(config.repoRoot, 'Add the first version', { 'y.ts': original });
+    const first: Content = original ?? null;
+    const hasKept = (): boolean => leaderFiles().includes(name)
+      && (original === undefined || git(config.repoRoot, 'rev-parse', `${config.leaderBranch}:${name}`) !== git(config.repoRoot, 'rev-parse', `${base}:${name}`));
     const base = fixture.getBranchSha(config.leaderBranch);
     git(cwd, 'reset', '--hard', base);
     const handle = await start(base);
@@ -61,13 +69,13 @@ describe('a held worker that squashed its commits with a file of the leader', ()
       git(cwd, 'commit', '-m', 'Rename the file');
     }
     save(cwd, 'Change the file', { [name]: kept });
-    save(config.repoRoot, 'Remove the file', { 'y.ts': null });
+    save(config.repoRoot, 'Remove the file', { 'y.ts': first });
     try {
       git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
     } catch {
       // A conflict: the worker keeps its file.
     }
-    save(cwd, 'Merge the leader', { 'y.ts': null, [name]: kept });
+    save(cwd, 'Merge the leader', { 'y.ts': first, [name]: kept });
     git(config.repoRoot, 'reset', '--hard', before);
     await poll(handle);
 
@@ -80,17 +88,19 @@ describe('a held worker that squashed its commits with a file of the leader', ()
     squash();
     await poll(handle);
     expect(leaderFiles()).not.toContain('newer.txt');
-    expect(leaderFiles()).not.toContain(name);
+    expect(hasKept()).toBe(false);
     if (then !== 'squash') {
-      save(cwd, 'Take the file out', { [name]: null });
-      await poll(handle);
-      expect(leaderFiles()).toContain('newer.txt');
-      if (then === 'make again') {
+      save(cwd, 'Take the file out', { [name]: first });
+      if (then !== 'make again unseen') {
+        await poll(handle);
+        expect(leaderFiles()).toContain('newer.txt');
+      }
+      if (then !== 'take out') {
         save(cwd, 'Make an own file', { [name]: kept });
         await poll(handle);
       }
     }
-    expect(leaderFiles().includes(name)).toBe(then === 'make again');
+    expect(hasKept()).toBe(then.startsWith('make again'));
     expect((await handle.drainAndStop()).unmerged).toHaveLength(then === 'squash' ? 1 : 0);
   });
 
