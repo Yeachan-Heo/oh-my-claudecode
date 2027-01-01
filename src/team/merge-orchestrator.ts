@@ -3468,8 +3468,9 @@ export async function startMergeOrchestrator(
 
   /** Restore or keep the base after a rebase only when the rewrite evidence confirms it. */
   function restoreAbortedRebaseBase(entry: WorkerEntry, rebase: NonNullable<WorkerEntry['rebase']>, workerSha: string): void {
-    // The pending evidence of the same tip also shows what the leader had, so only its own check may settle this rebase.
-    if (entry.pendingBase?.originalSha === rebase.originalSha) return;
+    // The pending evidence shows what the leader had at the saved tip. A rebase from a later tip can still copy work that the
+    // leader published and removed since, so only the check of that evidence may settle this rebase.
+    if (entry.pendingBase) return;
     try {
       const leaderSha = gitRevParseHead(config.repoRoot, leaderBranchName);
       const recorded = entry.retiredBase ?? rebase.evidence;
