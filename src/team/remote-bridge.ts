@@ -25,7 +25,7 @@ import {
 import { fetchRemoteBranch, type RemoteBranchResult, type RemoteBranchSpec } from './remote-branch.js';
 import { acceptHostFile, leaderFilesFor, type LeaderFileCache, type RemoteTextRewrite } from './remote-leader-files.js';
 import { readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from './remote-link.js';
-import { isWirePath, resolveInside, sha256Of } from './remote-files.js';
+import { isWirePath, resolveInside } from './remote-files.js';
 import { isRemoteHostFile, REMOTE_FILE_MAX_BYTES, REMOTE_WORKER_ID_PATTERN, type RemoteLaunchSpec } from './remote-protocol.js';
 import { SSH_LIFE_ARGS, transfer, type TransferReply } from './remote-transfer.js';
 import {
@@ -44,6 +44,7 @@ import {
 import { teamStateRoot } from './state-paths.js';
 import { teamListMailbox, teamReadConfig } from './team-ops.js';
 import type { WorkerInfo } from './types.js';
+import { generateMailboxTriggerMessage, generateTriggerMessage } from './worker-bootstrap.js';
 
 export { fetchRemoteBranch } from './remote-branch.js';
 export { transfer } from './remote-transfer.js';
@@ -93,6 +94,8 @@ const STABLE_MS = 60_000;
 /** The host's error codes that refuse the sync for good. Any other host error is a fault that the next connection may not have. */
 const FATAL_HOST_CODES: ReadonlySet<string> = new Set(['bad_request', 'host_id_invalid', 'op_not_allowed', 'unsupported_op']);
 const STDERR_MAX_CHARS = 2048;
+/** The exit reason of an agent that ended on its own; any other reason is kept as the link's last error. */
+const AGENT_EXITED_REASON = 'agent_exited';
 const LOG_FILE = 'remote.log';
 const LOG_MAX_BYTES = 1024 * 1024;
 const REMOTE_CLI_PREFIX = 'omc';
@@ -215,6 +218,8 @@ interface RemoteWorker {
   info: WorkerInfo;
   /** The workspace the worker works in on the host. */
   workspace: string;
+  /** The leader's repository, where the worker branch and its refs live. The spec's repo is a path on the host and is not used for it. */
+  repo: string;
 }
 
 /** The worker of the team that this spec describes. Any other worker, or a worker that is not remote, is a mismatch. */
@@ -226,7 +231,7 @@ async function readWorker(spec: RemoteLaunchSpec, cwd: string): Promise<RemoteWo
   if (info === undefined || remote === undefined || remote.host !== spec.host || remote.worker_id !== spec.worker_id) {
     throw fatal('worker_mismatch', 'the worker of the team is not this remote worker');
   }
-  return { info, workspace: remote.workspace };
+  return { info, workspace: remote.workspace, repo: config.leader_cwd ?? cwd };
 }
 
 /** Resolves when the child has exited. The input is closed first, so the host ends the connection; the child is killed when it lingers. */
@@ -286,7 +291,7 @@ class RemoteBridge {
   private queue: Promise<void> = Promise.resolve();
   /** The inbox version that the last nudge announced on this connection. */
   private nudgedInbox: string | undefined;
-  /** The inbox version seen first by the bridge, kept across connections: an inbox change after it is news even with no message waiting. */
+  /** The inbox version the agent starts from: set at the first sync, then moved to the version of each nudge the host answers. A change after it is news. */
   private inboxBaseline: string | undefined;
   /** The ids of the messages of the worker that the current connection has announced. */
   private readonly nudgedMessages = new Set<string>();
@@ -530,14 +535,20 @@ class RemoteBridge {
   }
 
   /** Ends the sync once the host has drained a run. The input is closed, so the host ends its side. */
-  private async complete(code: number): Promise<void> {
+  private async complete(exit: WireState['exit']): Promise<void> {
     this.finished = true;
     const child = this.dropConnection();
     this.stopWatches();
-    this.link = { ...this.link, state: 'ended', since: this.nowIso() };
+    const reason = exit?.reason;
+    this.link = {
+      ...this.link,
+      state: 'ended',
+      since: this.nowIso(),
+      ...(reason !== undefined && reason !== AGENT_EXITED_REASON ? { last_error: reason } : {}),
+    };
     await this.saveLinkQuietly();
     if (child !== undefined) await closeGracefully(child, this.clock);
-    this.resolveDone(code);
+    this.resolveDone(exitCodeOf(exit));
   }
 
   /** Stops the timers of the connection and detaches its child. Steps still queued for it do nothing. */
@@ -604,6 +615,8 @@ class RemoteBridge {
     const first = this.state === undefined;
     this.state = line;
     if (first) this.connectedCallback?.();
+    // A state line after a nudge of this connection shows that the host has the nudge, so its inbox version is the baseline from now on.
+    if (this.nudgedInbox !== undefined) this.inboxBaseline = this.nudgedInbox;
     let changed = false;
     if (this.link.state !== 'connected') {
       this.link = { ...this.link, state: 'connected', since: this.nowIso() };
@@ -611,6 +624,10 @@ class RemoteBridge {
     }
     if (line.error !== undefined && line.error !== this.link.last_error) {
       this.link = { ...this.link, last_error: line.error };
+      changed = true;
+    }
+    if (line.alive && line.started === true && this.link.started !== true) {
+      this.link = { ...this.link, started: true };
       changed = true;
     }
     if (changed) await this.saveLinkQuietly();
@@ -621,7 +638,7 @@ class RemoteBridge {
     if (runStarted(line) && !line.alive && line.drained && (this.untilDrained || this.isPanelRun(line))) {
       await this.finalFetch(line.head);
       if (this.endIfBranchSwitched()) return;
-      await this.complete(exitCodeOf(line.exit));
+      await this.complete(line.exit);
       return;
     }
     this.maybeFirstSync();
@@ -747,6 +764,7 @@ class RemoteBridge {
   private maybeFirstSync(): void {
     if (this.firstSyncDone || !this.sentSinceOpen || this.awaiting.size > 0 || this.state === undefined) return;
     this.firstSyncDone = true;
+    this.inboxBaseline = this.inboxVersion();
     this.firstSyncCallback?.();
   }
 
@@ -811,7 +829,7 @@ class RemoteBridge {
   private async fetchHead(head: string): Promise<RemoteBranchResult> {
     if (head === '') return { fetched_head: this.link.fetched_head };
     const worker = await readWorker(this.spec, this.cwd);
-    const result = await fetchRemoteBranch(this.branchSpec(worker.info), head);
+    const result = await fetchRemoteBranch(this.branchSpec(worker), head);
     this.branchSwitched = undefined;
     if (result.error !== undefined) {
       this.link = { ...this.link, last_error: result.error.message };
@@ -827,13 +845,13 @@ class RemoteBridge {
     if (result.error?.code === 'remote_result_not_fetched') throw new RemoteError(result.error.code, result.error.message);
   }
 
-  private branchSpec(info: WorkerInfo): RemoteBranchSpec {
-    const worktree = info.worktree_path;
+  private branchSpec(worker: RemoteWorker): RemoteBranchSpec {
+    const worktree = worker.info.worktree_path;
     if (worktree === undefined) throw new RemoteError('worktree_missing', 'the worker has no worktree in the leader');
     return {
       host: this.host,
       workerId: this.spec.worker_id,
-      repo: this.spec.repo,
+      repo: worker.repo,
       worktree,
       branch: getBranchName(this.spec.team, this.spec.worker),
       fetchedHead: this.link.fetched_head,
@@ -881,7 +899,7 @@ class RemoteBridge {
       worker: this.spec.worker,
       assignedTasks: worker.info.assigned_tasks,
       firstSync: !this.firstSyncDone,
-      rewrite: this.rewrite(worker.workspace),
+      rewrite: this.rewrite(worker),
       cache: this.leaderCache,
     });
     const problems = files.problems.join('; ');
@@ -901,35 +919,39 @@ class RemoteBridge {
   }
 
   /**
-   * Sends a nudge line, which types a short text into the agent, when the agent runs, the leader's files are stored and either a message
-   * of the worker waits that the connection has not announced, or the inbox has changed. Each inbox version is announced once per
-   * connection. A new connection announces it again, since a line sent on a lost connection may never arrive.
+   * Sends a nudge line, which types a short text into the agent, when the agent has started, the leader's files are stored and either a
+   * message of the worker waits that the connection has not announced, or the inbox has changed since the baseline. Each inbox version is
+   * announced once per connection. A new connection announces it again, since a line sent on a lost connection may never arrive.
    */
   private async nudge(): Promise<void> {
-    if (!this.firstSyncDone || this.state?.alive !== true || this.awaiting.size > 0) return;
+    if (!this.firstSyncDone || this.state?.alive !== true || this.state?.started !== true || this.awaiting.size > 0) return;
     const inbox = this.inboxVersion();
-    if (this.inboxBaseline === undefined) this.inboxBaseline = inbox;
     const messages = await teamListMailbox(this.spec.team, this.spec.worker, this.cwd);
     const waiting = messages.filter((message) => message.to_worker === this.spec.worker && isUndelivered(message));
-    const newMessage = waiting.some((message) => !this.nudgedMessages.has(message.message_id ?? ''));
-    const newInbox = inbox !== this.nudgedInbox && (waiting.length > 0 || inbox !== this.inboxBaseline);
-    if (!newMessage && !newInbox) return;
-    this.nudgedInbox = inbox;
+    const unannounced = waiting.filter((message) => !this.nudgedMessages.has(message.message_id ?? ''));
+    const newInbox = inbox !== this.inboxBaseline && inbox !== this.nudgedInbox;
+    if (unannounced.length === 0 && !newInbox) return;
+    if (newInbox) this.nudgedInbox = inbox;
     for (const message of waiting) this.nudgedMessages.add(message.message_id ?? '');
-    this.write({ event: 'nudge', text: `Read $OMC_TEAM_STATE_ROOT/workers/${this.spec.worker}/inbox.md, execute now.` });
+    const root = '$OMC_TEAM_STATE_ROOT';
+    const texts: string[] = [];
+    if (newInbox) texts.push(generateTriggerMessage(this.spec.team, this.spec.worker, root));
+    if (unannounced.length > 0) {
+      texts.push(generateMailboxTriggerMessage(this.spec.team, this.spec.worker, unannounced.length, root));
+    }
+    this.write({ event: 'nudge', text: texts.join(' ') });
   }
 
-  /** The sha256 of the worker's inbox.md, or the empty string while the file is missing. */
+  /** The sha256 of the worker's inbox.md as this connection sent it, or the empty string while the file is not sent. */
   private inboxVersion(): string {
-    const path = join(this.workerDir, 'inbox.md');
-    return existsSync(path) ? sha256Of(readFileSync(path)) : '';
+    return this.sent.get(`workers/${this.spec.worker}/inbox.md`) ?? '';
   }
 
-  private rewrite(workspace: string): RemoteTextRewrite {
+  private rewrite(worker: RemoteWorker): RemoteTextRewrite {
     return {
       localStateRoot: this.teamRoot,
-      localRepo: this.spec.repo,
-      remoteRepo: workspace,
+      localRepo: worker.repo,
+      remoteRepo: worker.workspace,
       localCliPrefix: resolveOmcCliPrefix({ env: process.env }),
       remoteCliPrefix: REMOTE_CLI_PREFIX,
     };

@@ -16,12 +16,16 @@ import { fetchRemoteBranch } from '../remote-branch.js';
 import { readRemoteLink } from '../remote-link.js';
 import { type BridgeClock, type BridgeRetry, syncRemoteWorker } from '../remote-bridge.js';
 import { remoteWorkerId } from '../remote-protocol.js';
-import { teamListMailbox } from '../team-ops.js';
+import { teamListMailbox, teamReadConfig } from '../team-ops.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
 
 vi.mock('../team-ops.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../team-ops.js')>();
-  return { ...actual, teamListMailbox: vi.fn(actual.teamListMailbox) };
+  return {
+    ...actual,
+    teamListMailbox: vi.fn(actual.teamListMailbox),
+    teamReadConfig: vi.fn(actual.teamReadConfig),
+  };
 });
 vi.mock('../remote-branch.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../remote-branch.js')>();
@@ -53,6 +57,8 @@ const API_ID = '3b1f7c2e-1111-4222-8333-444455556666';
 const SEND_ID = '3b1f7c2e-1111-4222-8333-444455557777';
 const SECOND_SEND_ID = '3b1f7c2e-1111-4222-8333-444455559999';
 const CHECKPOINT_ID = '3b1f7c2e-1111-4222-8333-444455558888';
+/** A repository path of the host that does not exist on the leader. */
+const HOST_ONLY_REPO = '/srv/omc-host-only/app';
 const RETRY_MS = 1000;
 const PING_MS = 15_000;
 const SCAN_MS = 1_000;
@@ -101,6 +107,9 @@ function onLeaderInput(text) {
       process.stdout.write(JSON.stringify({ event: 'stored', path: value.path, sha256: value.sha256 }) + '\n');
     }
     if (connection.exitOnPing && value.event === 'ping') process.exit(1);
+    if (value.event === 'nudge' && connection.afterNudge) {
+      process.stdout.write(connection.afterNudge.map((line) => line + '\n').join(''));
+    }
   }
 }
 
@@ -219,6 +228,34 @@ function mailboxReads(): number {
   return vi.mocked(teamListMailbox).mock.calls.length;
 }
 
+/** How many times the leader has read the team config. Each scan reads it once, before it checks for a nudge. */
+function configReads(): number {
+  return vi.mocked(teamReadConfig).mock.calls.length;
+}
+
+/** The last_error that the leader's remote-link.json holds, read synchronously. Undefined while the file is missing. */
+function linkLastError(): unknown {
+  const path = join(teamStateRoot(base, TEAM), 'workers', WORKER, 'remote-link.json');
+  return existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as { last_error: unknown }).last_error : undefined;
+}
+
+/** The text of the leader file that the leader sent to the host under one wire path, joined from its parts. */
+function sentFileText(path: string): string {
+  const parts: string[] = [];
+  for (const line of sentLines()) {
+    if (line !== 'input_ended' && line.event === 'file' && line.path === path) parts.push(Buffer.from(String(line.data), 'base64').toString('utf8'));
+  }
+  return parts.join('');
+}
+
+/** Records the leader's repository in the team config, as the team start does for a remote worker. */
+function setLeaderCwd(path: string): void {
+  const file = absPath(base, TeamPaths.config(TEAM));
+  const config = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+  config.leader_cwd = path;
+  writeFileSync(file, JSON.stringify(config));
+}
+
 /** Writes the messages to the worker, none of them read yet. */
 function writeWaitingMessages(ids: string[]): void {
   writeFileSync(join(teamStateRoot(base, TEAM), 'mailbox', `${WORKER}.json`), JSON.stringify({
@@ -246,11 +283,17 @@ interface Connection {
   echoStored?: boolean;
   /** The fake host ends the connection when the leader sends a ping. */
   exitOnPing?: boolean;
+  /** The fake host writes these lines after each nudge the leader sends on the connection. */
+  afterNudge?: object[];
 }
 
 /** The scripted connections, one per worker_sync start; the last one repeats. */
 function connections(...list: Connection[]): void {
-  writeFileSync(join(base, 'script.json'), JSON.stringify(list.map((entry) => ({ ...entry, lines: entry.lines.map((line) => JSON.stringify(line)) }))));
+  writeFileSync(join(base, 'script.json'), JSON.stringify(list.map((entry) => ({
+    ...entry,
+    lines: entry.lines.map((line) => JSON.stringify(line)),
+    afterNudge: entry.afterNudge?.map((line) => JSON.stringify(line)),
+  }))));
 }
 
 /** A single connection with these host lines. */
@@ -264,6 +307,8 @@ function state(fields: {
   alive: boolean;
   drained: boolean;
   head?: string;
+  started?: true;
+  error?: string;
   exit?: { code: number | null; reason: string };
 }): object {
   return {
@@ -500,6 +545,26 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ host: 'build', state: 'ended', launch_attempt_id: ATTEMPT });
   });
 
+  it('records started on the link once the host reports the agent started', async () => {
+    hostLines([
+      state({ run: 1, alive: true, drained: false }),
+      state({ run: 1, alive: true, drained: false, started: true }),
+      state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ state: 'ended', started: true });
+  });
+
+  it('keeps the exit reason of the agent as the last error of the ended link', async () => {
+    hostLines([state({ run: 1, alive: false, drained: true, exit: { code: 1, reason: 'claude_directory_consent_required' } })]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(1);
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ state: 'ended', last_error: 'claude_directory_consent_required' });
+  });
+
   it('does not end on a state with no run, and takes the exit code of the run that follows', async () => {
     hostLines([
       state({ run: 0, alive: false, drained: true }),
@@ -639,6 +704,64 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     expect(sentLines()).toContainEqual(expect.objectContaining({ event: 'stored', path: verdictPath }));
   });
 
+  it('fetches the worker branch into the leader repository when the spec names a path the leader does not have', async () => {
+    const { second } = setupRepo();
+    setLeaderCwd(base);
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      {
+        lines: [
+          ...fileLines(verdictPath, verdict),
+          state({ run: 1, alive: false, drained: true, head: second, exit: { code: 0, reason: 'agent_exited' } }),
+        ],
+      },
+    );
+    const { clock, fire, active } = manualClock();
+    let firstSyncs = 0;
+
+    const run = syncRemoteWorker(writeSpec({ repo: HOST_ONLY_REPO }), {
+      cwd: base,
+      clock,
+      onFirstSync: () => {
+        firstSyncs += 1;
+      },
+    });
+    await until(() => firstSyncs === 1);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(git(base, ['rev-parse', `refs/heads/${getBranchName(TEAM, WORKER)}`])).toBe(second);
+    expect(existsSync(join(teamStateRoot(base, TEAM), 'workers', WORKER, `verdict-1-${ATTEMPT}.json`))).toBe(true);
+  });
+
+  it('rewrites the leader repository path in the files it sends when the spec names a path the leader does not have', async () => {
+    setLeaderCwd(base);
+    writeInbox(`Work in ${join(base, 'worktree')} and commit there.`);
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    let firstSyncs = 0;
+
+    const run = syncRemoteWorker(writeSpec({ repo: HOST_ONLY_REPO }), {
+      cwd: base,
+      clock,
+      onFirstSync: () => {
+        firstSyncs += 1;
+      },
+    });
+    await until(() => firstSyncs === 1);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(sentFileText(`workers/${WORKER}/inbox.md`)).toContain('Work in /home/build/repo/worktree and commit there.');
+  });
+
   it('does not let a 60 KiB checkpoint block the next message', async () => {
     writeTask('in_progress');
     const checkpoint = { team_name: TEAM, task_id: '1', worker: WORKER, claim_token: TOKEN, task_version: 1, sequence: 1, resume_payload: 'x'.repeat(60 * 1024) };
@@ -773,8 +896,8 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
   it('nudges the agent once for each connection while a message waits, and not on the ticks between', async () => {
     writeWaitingMessages([MESSAGE_ID]);
     connections(
-      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
-      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
       { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
     );
     const { clock, fire, active } = manualClock();
@@ -794,13 +917,13 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     expect(await run).toBe(0);
     expect(nudgeCount()).toBe(2);
-    expect(sentLines()).toContainEqual(expect.objectContaining({ event: 'nudge', text: expect.stringContaining('inbox.md') }));
+    expect(sentLines()).toContainEqual(expect.objectContaining({ event: 'nudge', text: expect.stringContaining(`mailbox/${WORKER}.json`) }));
   });
 
   it('announces a message that arrives while the inbox stays the same', async () => {
     writeWaitingMessages([MESSAGE_ID]);
     connections(
-      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
       { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
     );
     const { clock, fire, active } = manualClock();
@@ -818,8 +941,8 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
   it('announces an inbox change made while the link was down, even with no message waiting', async () => {
     writeInbox('first version');
     connections(
-      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
-      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
       { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
     );
     const { clock, fire, active } = manualClock();
@@ -840,6 +963,180 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
 
     expect(await run).toBe(0);
     expect(nudgeCount()).toBe(1);
+  });
+
+  it('nudges nothing before the agent has started, and about the mailbox once it has', async () => {
+    writeWaitingMessages([MESSAGE_ID]);
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    let firstSyncs = 0;
+
+    const run = syncRemoteWorker(writeSpec(), {
+      cwd: base,
+      clock,
+      onFirstSync: () => {
+        firstSyncs += 1;
+      },
+    });
+    await until(() => firstSyncs === 1);
+    const scansBefore = configReads();
+    await scanUntil(fire, active, () => configReads() >= scansBefore + 2);
+    expect(nudgeCount()).toBe(0);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    await scanUntil(fire, active, () => nudgeCount() === 1);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(nudgeCount()).toBe(1);
+    expect(sentLines()).toContainEqual(expect.objectContaining({ event: 'nudge', text: expect.stringContaining(`mailbox/${WORKER}.json`) }));
+  });
+
+  it('announces an inbox change made between the first sync and the start of the agent', async () => {
+    writeInbox('first version');
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    let firstSyncs = 0;
+
+    const run = syncRemoteWorker(writeSpec(), {
+      cwd: base,
+      clock,
+      onFirstSync: () => {
+        firstSyncs += 1;
+      },
+    });
+    await until(() => firstSyncs === 1);
+    writeInbox('second version');
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    await scanUntil(fire, active, () => nudgeCount() === 1);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(nudgeCount()).toBe(1);
+  });
+
+  it('announces an inbox change once across three connections, when the host answers the nudge', async () => {
+    writeInbox('first version');
+    connections(
+      {
+        lines: [state({ run: 1, alive: true, drained: false, started: true })],
+        echoStored: true,
+        exitOnPing: true,
+        afterNudge: [state({ run: 1, alive: true, drained: false, started: true, error: 'answered' })],
+      },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    let firstSyncs = 0;
+
+    const run = syncRemoteWorker(writeSpec(), {
+      cwd: base,
+      clock,
+      onFirstSync: () => {
+        firstSyncs += 1;
+      },
+    });
+    await until(() => firstSyncs === 1);
+    writeInbox('second version');
+    await scanUntil(fire, active, () => nudgeCount() === 1);
+    await until(() => linkLastError() === 'answered');
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    const readsBefore = mailboxReads();
+    await scanUntil(fire, active, () => mailboxReads() >= readsBefore + 2);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(nudgeCount()).toBe(1);
+  });
+
+  it('announces an inbox change again when the connection is lost before the host answers the nudge', async () => {
+    writeInbox('first version');
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    let firstSyncs = 0;
+
+    const run = syncRemoteWorker(writeSpec(), {
+      cwd: base,
+      clock,
+      onFirstSync: () => {
+        firstSyncs += 1;
+      },
+    });
+    await until(() => firstSyncs === 1);
+    writeInbox('second version');
+    await scanUntil(fire, active, () => nudgeCount() === 1);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    await scanUntil(fire, active, () => nudgeCount() === 2);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(nudgeCount()).toBe(2);
+  });
+
+  it('sends no inbox nudge to a new bridge that takes over a live agent with an unchanged inbox', async () => {
+    writeInbox('first version');
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true },
+      { lines: [state({ run: 1, alive: true, drained: false, started: true })], echoStored: true },
+    );
+    const previousClock = manualClock();
+    const previousAbort = new AbortController();
+    let previousSyncs = 0;
+
+    const previous = syncRemoteWorker(writeSpec(), {
+      cwd: base,
+      clock: previousClock.clock,
+      signal: previousAbort.signal,
+      onFirstSync: () => {
+        previousSyncs += 1;
+      },
+    });
+    await until(() => previousSyncs === 1);
+    previousAbort.abort();
+    await expect(previous).rejects.toMatchObject({ code: 'aborted' });
+
+    const { clock, fire, active } = manualClock();
+    const abort = new AbortController();
+    let firstSyncs = 0;
+    const run = syncRemoteWorker(writeSpec(), {
+      cwd: base,
+      clock,
+      signal: abort.signal,
+      onFirstSync: () => {
+        firstSyncs += 1;
+      },
+    });
+    await until(() => firstSyncs === 1);
+    const readsBefore = mailboxReads();
+    await scanUntil(fire, active, () => mailboxReads() >= readsBefore + 2);
+    abort.abort();
+
+    await expect(run).rejects.toMatchObject({ code: 'aborted' });
+    expect(nudgeCount()).toBe(0);
   });
 
   it('does not end a panel on a run that ended before the panel launched its own', async () => {

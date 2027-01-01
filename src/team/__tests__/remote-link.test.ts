@@ -99,6 +99,12 @@ describe('remote link record', () => {
     expect(await readRemoteLink(TEAM, WORKER, cwd)).toEqual(link({ state: 'reconnecting', last_error: 'ssh exited 255' }));
   });
 
+  it('reads back a record that carries started', async () => {
+    await writeRemoteLink(TEAM, WORKER, cwd, link({ started: true }));
+
+    expect(await readRemoteLink(TEAM, WORKER, cwd)).toEqual(link({ started: true }));
+  });
+
   it('reads null when the worker has no link file', async () => {
     expect(await readRemoteLink(TEAM, WORKER, cwd)).toBeNull();
   });
@@ -112,6 +118,7 @@ describe('remote link record', () => {
     ['a since that is not a time', JSON.stringify({ ...link(), since: 'yesterday' })],
     ['a launch_attempt_id that is not a string', JSON.stringify({ ...link(), launch_attempt_id: 7 })],
     ['a host that is not a string', JSON.stringify({ ...link(), host: null })],
+    ['a started that is not true', JSON.stringify({ ...link(), started: false })],
   ])('reads null for %s', async (_label, body) => {
     await writeRawLink(body);
 

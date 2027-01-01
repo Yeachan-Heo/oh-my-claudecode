@@ -14,6 +14,8 @@ export interface RemoteLinkRecord {
   launch_attempt_id: string;
   fetched_head: string | null;
   last_error: string | null;
+  /** True once the host reports that the agent has started. Absent before that, and in records written before the field existed. */
+  started?: true;
 }
 
 const REMOTE_LINK_STATES: readonly RemoteLinkState[] = ['connected', 'reconnecting', 'ended'];
@@ -22,17 +24,26 @@ function remoteLinkPath(teamName: string, workerName: string): string {
   return `${TeamPaths.workerDir(teamName, workerName)}/remote-link.json`;
 }
 
-/** Every key must be present; a missing or mistyped key makes the whole record invalid. */
+/** Every key but started must be present; a missing or mistyped key makes the whole record invalid. */
 function parseRemoteLink(raw: unknown): RemoteLinkRecord | null {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return null;
   const value = raw as Record<string, unknown>;
-  const { host, state, since, launch_attempt_id: launchAttemptId, fetched_head: fetchedHead, last_error: lastError } = value;
+  const {
+    host,
+    state,
+    since,
+    launch_attempt_id: launchAttemptId,
+    fetched_head: fetchedHead,
+    last_error: lastError,
+    started,
+  } = value;
   if (typeof host !== 'string') return null;
   if (!REMOTE_LINK_STATES.includes(state as RemoteLinkState)) return null;
   if (typeof since !== 'string' || !Number.isFinite(Date.parse(since))) return null;
   if (typeof launchAttemptId !== 'string') return null;
   if (fetchedHead !== null && typeof fetchedHead !== 'string') return null;
   if (lastError !== null && typeof lastError !== 'string') return null;
+  if (started !== undefined && started !== true) return null;
   return {
     host,
     state: state as RemoteLinkState,
@@ -40,6 +51,7 @@ function parseRemoteLink(raw: unknown): RemoteLinkRecord | null {
     launch_attempt_id: launchAttemptId,
     fetched_head: fetchedHead as string | null,
     last_error: lastError as string | null,
+    ...(started === true ? { started: true as const } : {}),
   };
 }
 
