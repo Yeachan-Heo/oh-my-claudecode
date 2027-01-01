@@ -913,9 +913,10 @@ function absorbInto(root: WikiRoot, survivor: WikiPage, other: WikiPage): WikiPa
 const SURVIVOR_LIST_KEYS = ['aliases', 'links', 'merged_from'] as const;
 
 /**
- * The list fields of the merged page that the survivor takes over: its aliases and merged_from. Its other raw lines stay in its archived bytes.
+ * The list fields of the merged page that the survivor takes over: its aliases. Its other raw lines, including a merged_from line
+ * this version cannot read, stay in its archived bytes, which the merge leaves unchanged.
  */
-const MERGED_PAGE_LIST_KEYS = ['aliases', 'merged_from'] as const;
+const MERGED_PAGE_LIST_KEYS = ['aliases'] as const;
 
 /**
  * The reason a page holds a raw line of one of `keys` that this version does not read, or undefined. Such a line stays in
@@ -947,7 +948,7 @@ function merge(
   assertNotBlacklistedInWiki(root, [survivor.content, other.content]);
 
   // Check everything that can refuse before the first write. A line this version cannot read is not carried over by a write
-  // that sets its field, so a merge whose survivor or merged page holds one is refused.
+  // that sets its field, so a merge whose survivor holds one, or whose merged page holds an unreadable aliases line, is refused.
   const checked: Array<[WikiPage, readonly string[]]> = [[survivor, SURVIVOR_LIST_KEYS], [other, MERGED_PAGE_LIST_KEYS]];
   for (const [page, keys] of checked) {
     const unreadable = unreadableRelationsReason(page) ?? unreadableListReason(page, keys);

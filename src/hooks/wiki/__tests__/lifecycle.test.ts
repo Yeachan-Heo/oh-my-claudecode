@@ -1146,7 +1146,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
   });
 
   it('merges pages saved with CRLF line endings and one-line lists', () => {
-    // Guard: readable before the change too; it pins that CRLF and one-line lists are not refused.
+    // CRLF and one-line lists are read, not refused, and the merged page's merged_from carries over to the survivor.
     seed('seu.md', 'seu', 'SEU is a university.', { aliases: ['SEU'] });
     seed('southeast-university.md', 'Southeast University', 'The same university.', {
       aliases: ['Southeast'],
@@ -1166,7 +1166,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
 
     expect(fs.existsSync(wikiPath('archive/southeast-university.md'))).toBe(true);
     expect(readPage(tempDir, 'seu.md')?.frontmatter.aliases).toEqual(expect.arrayContaining(['SEU', 'Southeast']));
-    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['southeast-university.md']);
+    expect(readPage(tempDir, 'seu.md')?.frontmatter.merged_from).toEqual(['old.md', 'southeast-university.md']);
   });
 
   it('keeps an unreadable links line of a page that the merge redirects to the survivor', () => {
@@ -2502,20 +2502,6 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       const read = readPastPage(tempDir, 'decision.md', { knownAsOf: '2026-03-02T00:00:00Z' });
       expect(read?.verdict).toBe('value');
       expect(read?.page?.content).toContain('Use 60 seconds.');
-    });
-
-    it('refuses a merge whose merged page holds a merged_from line this version cannot read, and changes nothing', () => {
-      seed('a.md', 'Alpha', 'One.');
-      seed('b.md', 'Beta', 'Two.');
-      const file = wikiPath('a.md');
-      fs.writeFileSync(file, fs.readFileSync(file, 'utf-8').replace('\n---\n', '\nmerged_from:\n  - name: Gamma\n---\n'));
-      const before = sha256Hex(fs.readFileSync(file));
-
-      expect(() => runWikiLifecycle(tempDir, {
-        action: 'merge', page: 'b.md', other: 'a.md', requestId: 'req-merge-raw', reason: 'duplicate',
-      })).toThrow(/merged_from line in page is not a list this version reads/);
-      expect(sha256Hex(fs.readFileSync(file))).toBe(before);
-      expect(fs.existsSync(wikiPath('archive/a.md'))).toBe(false);
     });
 
     it('records an operation at the event time it is given', () => {
