@@ -73,13 +73,28 @@ describe('usage summary of the ultragoal goals', () => {
     expect(summary.goals.G001.costPartial).toBe(false);
   });
 
-  it('prices a row without tokens at zero, so it does not make the cost partial', async () => {
+  it('keeps the cost null for a row without tokens, so it does not make the cost partial', async () => {
     const root = stateRoot();
     writeLedger(root, [{ ts: iso(NOW - 3600_000), event: 'goal_started', goalId: 'G001' }]);
     writeRows(root, 's1', [{ ts: iso(NOW - 60_000), id: 'a', agent: 'main', model: '<synthetic>', input: 0, output: 0, cacheCreation: 0, cacheRead: 0 }]);
     const summary = await usageSummaryOf(root, { nowMs: NOW });
     expect(summary.goals.G001.messages).toBe(1);
-    expect(summary.goals.G001.costUsd).toBe(0);
+    expect(summary.goals.G001.costUsd).toBeNull();
+    expect(summary.goals.G001.costPartial).toBe(false);
+  });
+
+  it('adds a row without tokens to a priced goal at no cost, leaving the cost of the priced row', async () => {
+    const root = stateRoot();
+    const pricing = join(root, 'prices.json');
+    writeFileSync(pricing, JSON.stringify({ m: { input: 3, output: 15 } }));
+    writeLedger(root, [{ ts: iso(NOW - 3600_000), event: 'goal_started', goalId: 'G001' }]);
+    writeRows(root, 's1', [
+      { ts: iso(NOW - 120_000), id: 'a', agent: 'main', model: 'm', input: 1_000_000, output: 0, cacheCreation: 0, cacheRead: 0 },
+      { ts: iso(NOW - 60_000), id: 'b', agent: 'main', model: '<synthetic>', input: 0, output: 0, cacheCreation: 0, cacheRead: 0 },
+    ]);
+    const summary = await usageSummaryOf(root, { pricingFile: pricing, nowMs: NOW });
+    expect(summary.goals.G001.messages).toBe(2);
+    expect(summary.goals.G001.costUsd).toBeCloseTo(3, 10);
     expect(summary.goals.G001.costPartial).toBe(false);
   });
 

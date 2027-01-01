@@ -2330,7 +2330,9 @@ async function handleTeamRemoteAttach(args: string[], cwd: string): Promise<void
   }
   const { runRemoteAttach } = await import('../../team/remote-attach.js');
   // The sync may run after the screen has ended; the process ends once it has, so the code is set and the process is not forced to end.
-  process.exitCode = await runRemoteAttach(specPath, cwd);
+  // The panel runs in the worker's worktree, which holds no team state of its own. The team state is the leader's, and the panel's
+  // environment names the leader's directory.
+  process.exitCode = await runRemoteAttach(specPath, process.env.OMC_TEAM_LEADER_CWD || cwd);
 }
 
 /** `omc team wake-run <team-name> [--host-pane <id>]`: the hidden detached process `omc team wake` starts; it runs the wake. */

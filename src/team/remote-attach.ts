@@ -11,7 +11,7 @@
 import { spawn } from 'child_process';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { loadSshHosts, sshTargetArgs, type SshHost } from '../lib/ssh-hosts.js';
-import { exchange } from '../tools/remote-tools.js';
+import { exchange } from '../lib/remote-exchange.js';
 import { syncRemoteWorker } from './remote-bridge.js';
 import { readRemoteSpec, verdictReasons } from './remote-launch.js';
 import { readRemoteLink, writeRemoteLink } from './remote-link.js';

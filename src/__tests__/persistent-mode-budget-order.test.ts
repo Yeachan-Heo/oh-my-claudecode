@@ -5,14 +5,29 @@ import * as os from "os";
 import * as path from "path";
 import { resolveOmcStateRoot } from "../../scripts/lib/state-root.mjs";
 import { checkPersistentModes } from "../hooks/persistent-mode/index.js";
+import { provisionStandaloneStateLockBridge } from "../installer/index.js";
+import { copyHookLibDir } from "./helpers/hook-lib.js";
 
 const WORKTREE = process.cwd();
 const TEST_TIMEOUT_MS = 60_000;
 const BUDGET_GUARD = path.join(WORKTREE, "scripts", "budget-guard.mjs");
+const TEMPLATE_ROOT = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "omc-budget-order-template-")));
+
+// The installer puts the Stop hook template in hooks/ beside hooks/lib (the helpers copied from scripts/lib) and pins the
+// state-lock helper. The template imports ./lib, so it runs from that layout, as in hook-templates.test.ts.
+function provisionTemplate(): string {
+  const hooksDir = path.join(TEMPLATE_ROOT, "hooks");
+  fs.mkdirSync(hooksDir, { recursive: true });
+  copyHookLibDir(path.join(hooksDir, "lib"));
+  fs.copyFileSync(path.join(WORKTREE, "templates", "hooks", "persistent-mode.mjs"), path.join(hooksDir, "persistent-mode.mjs"));
+  provisionStandaloneStateLockBridge(WORKTREE, path.join(hooksDir, "lib", "state-lock.mjs"));
+  return path.join(hooksDir, "persistent-mode.mjs");
+}
+
 // The script and the template of the Stop hook are held to the same behavior.
 const PERSISTENT_MODE_HOOKS = {
   script: path.join(WORKTREE, "scripts", "persistent-mode.mjs"),
-  template: path.join(WORKTREE, "templates", "hooks", "persistent-mode.mjs"),
+  template: provisionTemplate(),
 } as const;
 
 let TMP = "";
@@ -30,6 +45,7 @@ beforeAll(() => {
 
 afterAll(() => {
   if (TMP) fs.rmSync(TMP, { recursive: true, force: true });
+  fs.rmSync(TEMPLATE_ROOT, { recursive: true, force: true });
 });
 
 // A run limit of 1000 tokens in hard mode. The transcript spends more than that, so the run is at its limit.
@@ -125,7 +141,7 @@ function runStop(sid: string, transcript: string, hook: string = PERSISTENT_MODE
     encoding: "utf8",
     timeout: 120000,
   });
-  expect(r.status).toBe(0);
+  expect(r.status, r.stderr).toBe(0);
   return JSON.parse(r.stdout) as Record<string, unknown>;
 }
 

@@ -249,8 +249,8 @@ describe('new configuration fields', () => {
 
   it.each<[string, unknown, boolean]>([
     ['no entries', [], true],
-    ['ten entries', leaders(10), true],
-    ['eleven entries', leaders(11), false],
+    ['one hundred entries', leaders(100), true],
+    ['one hundred and one entries', leaders(101), false],
     ['empty session id', [{ session_id: '', replaced_at: stamp }], false],
     ['session id with a space', [{ session_id: 'bad id', replaced_at: stamp }], false],
     ['replaced_at that is not a date', [{ session_id: 'session-0', replaced_at: 'yesterday' }], false],

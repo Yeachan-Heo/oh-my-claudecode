@@ -285,6 +285,10 @@ describe('teleportCommand', () => {
         if (command === 'npm' || command === 'pnpm' || command === 'yarn') {
           throw new Error(`Command failed: ${command} ${args.join(' ')}`);
         }
+        // Like git, a local branch that does not exist makes `rev-parse --verify --quiet refs/heads/<name>` fail.
+        if (command === 'git' && args[0] === 'rev-parse' && args.includes('--quiet')) {
+          throw new Error(`Command failed: git ${args.join(' ')}`);
+        }
         return Buffer.from('');
       });
     });

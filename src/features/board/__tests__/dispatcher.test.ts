@@ -500,6 +500,24 @@ setInterval(() => {}, 1000);
     expect(task?.metadata?.failed_attempts).toBeUndefined();
   }, 60_000);
 
+  it('a stop signal that arrives just after a failed verify command ends the run before the attempt counts', async () => {
+    writeFakeClaude('');
+    // On a busy machine the run can see the signal only after the command has ended.
+    writeFileSync(join(dir, 'late-signal-check'), '#!/bin/sh\n(sleep 0.1; kill -INT "$OMC_TEST_RUN_PID") </dev/null >/dev/null 2>&1 &\nexit 1\n');
+    chmodSync(join(dir, 'late-signal-check'), 0o755);
+    vi.stubEnv('PATH', `${dir}${delimiter}${process.env.PATH ?? ''}`);
+    vi.stubEnv('OMC_TEST_RUN_PID', String(process.pid));
+    const board = openBoard(dir);
+    await board.addTask({ subject: 'checked', description: '', verify: 'late-signal-check' });
+
+    expect(await runWith()).toBe(128 + osConstants.signals.SIGINT);
+
+    expect(warned.join('\n')).toContain('stopped by SIGINT; task 1 released');
+    const task = await board.getTask('1');
+    expect(task?.status).toBe('pending');
+    expect(task?.metadata?.failed_attempts).toBeUndefined();
+  }, 60_000);
+
   it('a task subject with terminal codes is printed without them', async () => {
     writeFakeClaude('');
     await openBoard(dir).addTask({ subject: 'evil\u001b[2Jsubject', description: '' });

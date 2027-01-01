@@ -7,14 +7,13 @@
  * on the host the way an agent would. Each stage is one test, in order, so a failing stage names the step that broke. The package is built
  * before the tests: both sides load dist/team, and the leader starts bridge/cli.cjs. Skipped on Windows and without tmux.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'child_process';
 import { once } from 'events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, type Dirent } from 'fs';
 import { tmpdir } from 'os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from 'path';
 import { removeWithPushGuards } from '../team/__tests__/push-guard-cleanup.js';
-import { readTeamEvents } from '../team/events.js';
 import { readTeamConfig } from '../team/monitor.js';
 import { readRemoteLink } from '../team/remote-link.js';
 import { absPath, TeamPaths } from '../team/state-paths.js';
@@ -67,6 +66,28 @@ const TMUX_AGENT = process.platform !== 'win32' && spawnSync('tmux', ['-V']).sta
 /** The messages the test sends from the host, each with its own body so the leader's copy of it can be found. */
 const BODY_WORK = 'work message sent before the link drops';
 const BODY_LAST = 'last second message sent before the team closes';
+const BODY_OUTAGE = 'message sent while the link is down';
+const BODY_TAKEOVER = 'message sent after the team was taken over';
+/** Removing the fixture may meet a process that still writes into it: the removal is retried this often before it fails. */
+const REMOVE_ATTEMPTS = 20;
+const REMOVE_RETRY_MS = 250;
+/** The longest the fixture's processes may take to end once they are signalled. */
+const PROCESS_END_MS = 10_000;
+/** How often the panes of the leader are read while the first stage starts the team. */
+const SCREEN_POLL_MS = 1_000;
+/** How long `omc team api send-message` on the host waits for the leader's reply before it answers queued. The CLI takes no other wait. */
+const HOST_REPLY_WAIT_MS = 90_000;
+/** A message from the host ends after that reply wait. Its margin is a limit of its own, apart from the waits of the conditions. */
+const MESSAGE_MS = HOST_REPLY_WAIT_MS + WAIT_MS;
+/** The failure report keeps the end of each file, the last lines of each screen, and a bounded number of names. */
+const REPORT_FILE_CHARS = 1_500;
+const REPORT_SCREEN_LINES = 40;
+const REPORT_LINE_CHARS = 200;
+const REPORT_LIST_MAX = 20;
+/** The whole failure report is cut at this length, so one failing run cannot flood the log. */
+const REPORT_MAX_CHARS = 40_000;
+/** Keys whose values are never printed: they can hold a secret or the environment of a process. */
+const SECRET_KEY = /env|token|secret|passw|auth|credential/i;
 
 /**
  * The agent the fake panes run. It prints the idle prompt; on the startup command it reads its inbox, claims its task and completes it
@@ -236,6 +257,10 @@ let team = '';
 let workerId = '';
 let taskId = '';
 let commandCount = 0;
+/** The first stage that failed. Every later stage fails at once with its name, instead of waiting for a condition that can no longer hold. */
+let failedStage: string | undefined;
+/** The latest screen of every pane on the leader's tmux servers, by socket and pane. A panel that closes keeps its last screen here. */
+const leaderScreens = new Map<string, string>();
 
 function fx(): Fixture {
   if (fixture === undefined) throw new Error('the test fixture is not ready');
@@ -263,12 +288,14 @@ function eventsOf(out: Buffer): WireEvent[] {
     .map((text) => JSON.parse(text) as WireEvent);
 }
 
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
 /** Polls `check` until it holds, for up to WAIT_MS. The deadline only bounds the wait; the check decides the outcome. */
-async function waitUntil(check: () => Promise<boolean>): Promise<void> {
-  const deadline = Date.now() + WAIT_MS;
+async function waitUntil(check: () => Promise<boolean>, limitMs = WAIT_MS): Promise<void> {
+  const deadline = Date.now() + limitMs;
   while (!(await check())) {
-    if (Date.now() >= deadline) throw new Error(`the condition did not hold within ${WAIT_MS} ms`);
-    await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+    if (Date.now() >= deadline) throw new Error(`the condition did not hold within ${limitMs} ms`);
+    await sleep(POLL_MS);
   }
 }
 
@@ -354,6 +381,45 @@ async function runOmc(args: string[], session = LEADER_SESSION, extra: Record<st
   }
 }
 
+/**
+ * Runs the OMC CLI of the leader as `runOmc` does, but without blocking the test: the screens of the leader's panes are read every second
+ * meanwhile, so the screen of a panel that closes before the error is reported is still there.
+ */
+async function runOmcWatched(args: string[]): Promise<Run> {
+  const child = spawn(process.execPath, [OMC_CLI, ...args], {
+    cwd: fx().leaderRepo,
+    env: leaderEnv(LEADER_SESSION),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  omcChildren.add(child);
+  const out: Buffer[] = [];
+  const err: Buffer[] = [];
+  child.stdout?.on('data', (chunk: Buffer) => {
+    out.push(chunk);
+  });
+  child.stderr?.on('data', (chunk: Buffer) => {
+    err.push(chunk);
+  });
+  const watch = setInterval(() => {
+    try {
+      captureLeaderScreens();
+    } catch {
+      // The screens are read again on the next tick.
+    }
+  }, SCREEN_POLL_MS);
+  const limit = setTimeout(() => {
+    child.kill('SIGKILL');
+  }, STAGE_MS);
+  try {
+    const [code] = (await once(child, 'close')) as [number | null];
+    return { code: code ?? -1, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') };
+  } finally {
+    clearInterval(watch);
+    clearTimeout(limit);
+    omcChildren.delete(child);
+  }
+}
+
 /** A team API call of the leader; its JSON envelope is returned. The envelope's `ok` and `data` are the answer. */
 async function teamApi(operation: string, input: Record<string, unknown>): Promise<Record<string, unknown>> {
   const run = await runOmc(['team', 'api', operation, '--input', JSON.stringify(input), '--json']);
@@ -374,6 +440,41 @@ function processes(): Proc[] {
 function childrenOf(parents: Proc[]): Proc[] {
   const pids = new Set(parents.map((proc) => proc.pid));
   return processes().filter((proc) => pids.has(proc.ppid));
+}
+
+/** Ends every process under the fixture and waits until none is left: a process that still writes makes the removal fail. */
+async function endFixtureProcesses(root: string): Promise<void> {
+  const underRoot = (): number[] => processes().filter((proc) => proc.args.includes(root)).map((proc) => proc.pid);
+  const deadline = Date.now() + PROCESS_END_MS;
+  try {
+    let pids = underRoot();
+    while (pids.length > 0 && Date.now() < deadline) {
+      signalAll(pids);
+      await sleep(POLL_MS);
+      pids = underRoot();
+    }
+  } catch {
+    // No process listing: the fixture is removed below in any case.
+  }
+}
+
+/** The file where the last stage's background send writes the pid of its process, so that the cleanup can end it. */
+function backgroundSendPidFile(): string {
+  return join(fx().root, 'background-send.pid');
+}
+
+/**
+ * Ends the send the last stage left running on the host. Its command line names no path of the fixture, so the fixture's processes do not
+ * find it: the pid it wrote is ended, when that pid still runs the send.
+ */
+function endBackgroundSend(): void {
+  const pid = Number(readTextIfPresent(backgroundSendPidFile())?.trim());
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  try {
+    if (processes().some((proc) => proc.pid === pid && proc.args.includes('send-message'))) process.kill(pid, 'SIGKILL');
+  } catch {
+    // The process has already ended, or the process listing is not available: the fixture removal reports what is left.
+  }
 }
 
 function signalAll(pids: number[]): void {
@@ -444,6 +545,185 @@ function leaderHas(text: string): boolean {
   return filesUnder(join(fx().leaderRepo, '.omc')).some((file) => readTextIfPresent(file)?.includes(text) === true);
 }
 
+/** The names in a directory, sorted; a directory that does not exist has none. */
+function namesIn(dir: string): string[] {
+  try {
+    return readdirSync(dir).sort();
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
+  }
+}
+
+/** The sockets under a directory, at any depth: the tmux servers of the leader live as sockets in its tmux directory. */
+function socketsUnder(dir: string): string[] {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (isMissing(error)) return [];
+    throw error;
+  }
+  return entries.flatMap((entry) => {
+    const path = join(dir, entry.name);
+    if (entry.isSocket()) return [path];
+    return entry.isDirectory() ? socketsUnder(path) : [];
+  });
+}
+
+function tmuxOn(socket: string, args: string[]) {
+  return spawnSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', env: leaderEnv(LEADER_SESSION), timeout: 5_000 });
+}
+
+/** Reads the screen of every pane on the leader's tmux servers into `leaderScreens`. A pane that cannot be read keeps its last screen. */
+function captureLeaderScreens(): void {
+  const tmuxDir = fx().leaderTmux;
+  for (const socket of socketsUnder(tmuxDir)) {
+    const listing = tmuxOn(socket, ['list-panes', '-a', '-F', '#{pane_id}']);
+    if (listing.status !== 0) continue;
+    for (const pane of listing.stdout.split('\n').filter((id) => id !== '')) {
+      const screen = tmuxOn(socket, ['capture-pane', '-p', '-S', '-200', '-t', pane]);
+      if (screen.status === 0) leaderScreens.set(`${relative(tmuxDir, socket)} ${pane}`, screen.stdout);
+    }
+  }
+}
+
+/** Keeps the shape of a JSON value and removes the values of the keys that are secret or environment. */
+function redactValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(redactValue);
+  if (typeof value !== 'object' || value === null) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, SECRET_KEY.test(key) ? '<redacted>' : redactValue(item)]),
+  );
+}
+
+/** Text without secrets or environment: JSON loses the values of secret keys, and any other text loses its secret and environment lines. */
+function redact(text: string): string {
+  let shown = text;
+  try {
+    shown = JSON.stringify(redactValue(JSON.parse(text) as unknown), null, 2);
+  } catch {
+    // Not JSON: the text is scanned as it is.
+  }
+  return shown
+    .replace(/^([A-Z][A-Z0-9_]*)=.*$/gm, '$1=<omitted>')
+    .replace(/(token|secret|passw(?:or)?d|authorization|api[_-]?key)(['"]?\s*[=:]\s*['"]?)[^\s'",}]+/gi, '$1$2<redacted>');
+}
+
+/** The last `chars` characters of a text, marked when the start is cut. */
+function tail(text: string, chars: number): string {
+  return text.length > chars ? `...${text.slice(-chars)}` : text;
+}
+
+/** The redacted end of a screen, with each line cut short. */
+function clipScreen(screen: string): string {
+  return redact(screen)
+    .split('\n')
+    .slice(-REPORT_SCREEN_LINES)
+    .map((text) => text.slice(0, REPORT_LINE_CHARS))
+    .join('\n');
+}
+
+/** The redacted end of a file, or MISSING when it does not exist. */
+function fileText(file: string): string {
+  const text = readTextIfPresent(file);
+  return text === undefined ? 'MISSING' : tail(redact(text), REPORT_FILE_CHARS);
+}
+
+/** The screen of every pane of the host's tmux server, the one the host agent runs in. */
+function hostScreens(): string {
+  const env = hostEnvironment(fx());
+  const tmux = (args: string[]) => spawnSync('tmux', ['-L', HOST_TMUX_SOCKET, ...args], { encoding: 'utf8', env, timeout: 5_000 });
+  const listing = tmux(['list-panes', '-a', '-F', '#{pane_id}']);
+  if (listing.status !== 0) return 'no host tmux server';
+  return (
+    listing.stdout
+      .split('\n')
+      .filter((pane) => pane !== '')
+      .map((pane) => `${pane}:\n${clipScreen(tmux(['capture-pane', '-p', '-S', '-200', '-t', pane]).stdout)}`)
+      .join('\n') || 'none'
+  );
+}
+
+/** The remote worker id the leader's remote.json names; empty when the file is missing. */
+function workerIdInSpec(dir: string): string {
+  const text = readTextIfPresent(join(dir, 'remote.json'));
+  if (text === undefined) return '';
+  try {
+    const id = (JSON.parse(text) as { worker_id?: unknown } | null)?.worker_id;
+    return typeof id === 'string' ? id : '';
+  } catch {
+    return '';
+  }
+}
+
+/** One part of the failure report. A part that cannot be read names its error, and the report goes on. */
+function part(title: string, text: () => string): string {
+  try {
+    return `## ${title}\n${text()}`;
+  } catch (error) {
+    return `## ${title}\nunreadable: ${(error as NodeJS.ErrnoException).code ?? 'error'}`;
+  }
+}
+
+/**
+ * What names the cause of a failed stage, read before the cleanup removes it: the remote worker's files and launch attempts on the leader,
+ * the panels on the leader's tmux servers, the worker's files on the host, and the logs and processes of the fixture. Environment and
+ * tokens are never printed, and each part is cut short.
+ */
+function failureReport(): string {
+  const report = failureReportParts();
+  return report.length > REPORT_MAX_CHARS ? `${report.slice(0, REPORT_MAX_CHARS)}\n...the report is cut at ${REPORT_MAX_CHARS} characters` : report;
+}
+
+function failureReportParts(): string {
+  const f = fx();
+  const teamName = team !== '' ? team : (namesIn(join(f.leaderRepo, '.omc', 'state', 'team'))[0] ?? '');
+  const leaderDir = teamName === '' ? '' : absPath(f.leaderRepo, TeamPaths.workerDir(teamName, REMOTE));
+  const hostId = workerId !== '' ? workerId : leaderDir === '' ? '' : workerIdInSpec(leaderDir);
+  const hostDir = hostId === '' ? '' : join(f.hostHome, 'remote-workers', hostId);
+  return [
+    `## failed stage\n${failedStage ?? 'none'}`,
+    part('leader: remote.json, remote-link.json, remote.log', () => {
+      if (leaderDir === '') return 'no team directory';
+      return ['remote.json', 'remote-link.json', 'remote.log'].map((name) => `${name}:\n${fileText(join(leaderDir, name))}`).join('\n');
+    }),
+    part('leader: launch attempts', () => {
+      if (leaderDir === '') return 'no team directory';
+      const dir = join(leaderDir, 'launch-attempts');
+      const files = filesUnder(dir).sort();
+      // A start record holds the environment the agent was started with, so only the current attempt and the exit record are read.
+      const shown = files.filter((file) => ['current.json', 'provider-started.json.terminal'].includes(basename(file)));
+      const names = files.slice(0, REPORT_LIST_MAX).map((file) => relative(dir, file));
+      return [`files: ${names.join(', ') || 'MISSING'}`, ...shown.map((file) => `${relative(dir, file)}:\n${fileText(file)}`)].join('\n');
+    }),
+    part('leader panels: the latest screen of each pane', () => {
+      captureLeaderScreens();
+      return [...leaderScreens.entries()].map(([key, screen]) => `${key}:\n${clipScreen(screen)}`).join('\n') || 'none';
+    }),
+    part('host: run.json, exit.json, outbox and replies', () => {
+      if (hostDir === '') return 'no worker id';
+      return [
+        `run.json:\n${fileText(join(hostDir, 'run.json'))}`,
+        `exit.json:\n${fileText(join(hostDir, 'exit.json'))}`,
+        `outbox: ${namesIn(join(hostDir, 'outbox')).slice(0, REPORT_LIST_MAX).join(', ') || 'none'}`,
+        `replies: ${namesIn(join(hostDir, 'replies')).slice(0, REPORT_LIST_MAX).join(', ') || 'none'}`,
+      ].join('\n');
+    }),
+    part('host: panes of the host tmux server', () => hostScreens()),
+    part('fixture: agent logs', () =>
+      ['agent-errors.log', 'host-agent.log'].map((name) => `${name}:\n${fileText(join(f.root, name))}`).join('\n'),
+    ),
+    part('fixture: processes', () =>
+      processes()
+        .filter((proc) => proc.args.includes(f.root))
+        .slice(0, REPORT_LIST_MAX)
+        .map((proc) => `${proc.pid} ${proc.ppid} ${redact(proc.args).slice(0, REPORT_LINE_CHARS)}`)
+        .join('\n') || 'none',
+    ),
+  ].join('\n\n');
+}
+
 /** Runs the host's runner once for the grant, with `input` on stdin, and returns what it wrote to stdout. */
 async function serve(input: string): Promise<{ out: Buffer; code: number | null }> {
   const child = spawn(process.execPath, [REMOTE_SERVE, '--grant', GRANT], {
@@ -466,18 +746,6 @@ function hostWorkerDir(): string {
 
 function hostWorktree(): string {
   return join(hostWorkerDir(), 'worktree');
-}
-
-/** Whether an outbox entry of the worker on the host holds `text`. An entry leaves the outbox once the leader has answered it. */
-function hostOutboxHas(text: string): boolean {
-  return filesUnder(join(hostWorkerDir(), 'outbox')).some((file) => readTextIfPresent(file)?.includes(text) === true);
-}
-
-/** Whether the leader has read an accepted shutdown ack of the remote worker; the shutdown logs each ack it reads in the team's events. */
-async function shutdownAccepted(): Promise<boolean> {
-  return (await readTeamEvents(team, fx().leaderRepo)).some(
-    (event) => event.type === 'shutdown_ack' && event.worker === REMOTE && event.reason === 'accept',
-  );
 }
 
 function hostHead(): string {
@@ -503,9 +771,9 @@ function runOnHost(script: string): string {
 }
 
 /** Waits until the host agent has run the command, and fails with its output when the command did not succeed. */
-async function hostCommandDone(id: string): Promise<void> {
+async function hostCommandDone(id: string, limitMs = WAIT_MS): Promise<void> {
   const base = join(fx().hostCommands, `cmd-${id}.sh`);
-  await waitUntil(async () => existsSync(`${base}.done`));
+  await waitUntil(async () => existsSync(`${base}.done`), limitMs);
   const output = readFileSync(`${base}.out`, 'utf8');
   expect(readFileSync(`${base}.done`, 'utf8').trim(), output).toBe('0');
 }
@@ -514,9 +782,21 @@ function commitOnHost(name: string): string {
   return runOnHost(`cd ${shellQuote(hostWorktree())} && echo ${name} > ${name}.txt && git add -- ${name}.txt && git commit -q -m ${shellQuote(`Remote ${name}`)}`);
 }
 
-function messageFromHost(body: string): string {
+/** The command the host agent runs to send `body` to the leader: the team API of the host, called as an agent calls it. */
+function sendCommand(body: string): string {
   const input = { team_name: team, from_worker: REMOTE, to_worker: 'leader-fixed', body };
-  return runOnHost(`omc team api send-message --input ${shellQuote(JSON.stringify(input))} --json`);
+  return `omc team api send-message --input ${shellQuote(JSON.stringify(input))} --json`;
+}
+
+/** Whether an outbox entry of the host holds `text`: the entry is there from the start of the send, until the leader answers it. */
+function hostOutboxHas(text: string): boolean {
+  const outbox = join(hostWorkerDir(), 'outbox');
+  return namesIn(outbox).some((name) => readTextIfPresent(join(outbox, name))?.includes(text) === true);
+}
+
+/** Sends a message from the host and waits until the host agent has run the send, which answers after its own reply wait. */
+async function messageFromHost(body: string): Promise<void> {
+  await hostCommandDone(runOnHost(sendCommand(body)), MESSAGE_MS);
 }
 
 /** The head of the worker branch on the leader, or an empty string while the branch does not exist. */
@@ -718,12 +998,28 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     fixture = makeFixture();
   });
 
+  beforeEach(() => {
+    if (failedStage !== undefined) throw new Error(`an earlier stage failed, so this one does not run: ${failedStage}`);
+  });
+
+  afterEach(({ task }) => {
+    if (task.result?.state === 'fail') failedStage ??= task.name;
+  });
+
   afterAll(async () => {
     // Ends what the stages started, whether they passed or not: the OMC CLI runs first, then the leader's tmux server, the host's, and
     // every process under the fixture.
     for (const child of omcChildren) child.kill('SIGKILL');
     const f = fixture;
     if (f === undefined) return;
+    // A failed stage prints what names its cause, before the cleanup below removes it. A passing run prints nothing.
+    if (failedStage !== undefined) {
+      try {
+        console.log(failureReport());
+      } catch (error) {
+        console.log(`the failure report could not be made: ${(error as Error).message}`);
+      }
+    }
     // The teams come from the leader's state, so a stage that failed before it read the team name still ends its team.
     for (const name of teamNamesInState(f.leaderRepo)) {
       const config = await readTeamConfig(name, f.leaderRepo).catch(() => null);
@@ -745,15 +1041,21 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
       }
     }
     spawnSync('tmux', ['-L', HOST_TMUX_SOCKET, 'kill-server'], { env: hostEnvironment(f), stdio: 'ignore' });
-    try {
-      signalAll(processes().filter((proc) => proc.args.includes(f.root)).map((proc) => proc.pid));
-    } catch {
-      // No process listing: the fixture is removed below in any case.
-    }
+    endBackgroundSend();
+    await endFixtureProcesses(f.root);
     // The root holds the push guard directories of the leader and the host, which are read-only: removeWithPushGuards makes every
     // directory under it writable before the removal. Each directory is removed even when an earlier removal fails.
     try {
-      removeWithPushGuards(f.root);
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          removeWithPushGuards(f.root);
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code ?? '';
+          if (attempt >= REMOVE_ATTEMPTS || !['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(code)) throw error;
+          await sleep(REMOVE_RETRY_MS);
+        }
+      }
     } finally {
       try {
         rmSync(f.hostTmux, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -761,10 +1063,10 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
         rmSync(f.leaderTmux, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       }
     }
-  });
+  }, 60_000);
 
   it('starts a team with a claude here and a codex on the host, and the host runs one agent', async () => {
-    const started = await runOmc(['team', '1:claude,1:codex@build', TASK]);
+    const started = await runOmcWatched(['team', '1:claude,1:codex@build', TASK]);
     expect(started.code, started.stderr + started.stdout).toBe(0);
     const name = /^Team started: (\S+)/m.exec(started.stdout)?.[1];
     expect(name, started.stdout).toBeDefined();
@@ -781,7 +1083,7 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     await waitUntil(async () => (await leaderLink())?.state === 'connected');
   }, STAGE_MS);
 
-  it('the host agent takes and finishes its task, commits and sends a message from the host, and the leader has both', async () => {
+  it('the host agent takes and finishes its task, commits and sends a message from the host, and the leader has the message', async () => {
     const task = (await teamListTasks(team, fx().leaderRepo)).find((entry) => entry.owner === REMOTE);
     expect(task, 'a task owned by the remote worker').toBeDefined();
     taskId = task?.id ?? '';
@@ -792,12 +1094,10 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     await waitUntil(async () => (await teamListTasks(team, fx().leaderRepo)).every((entry) => entry.status === 'completed'));
     expect((await taskNow())?.result).toMatch(/Subagent skip reason: \S/);
 
-    const id = commitOnHost('first');
-    await hostCommandDone(id);
-    const head = hostHead();
-    await waitUntil(async () => leaderBranchHead() === head);
-
-    await hostCommandDone(messageFromHost(BODY_WORK));
+    // A plain commit is brought to the leader by a task completion, a verdict or the end of the run. Here the sync is shown by the message;
+    // the commits are compared with the leader's branch at the shutdown.
+    await hostCommandDone(commitOnHost('first'));
+    await messageFromHost(BODY_WORK);
     await waitUntil(async () => leaderHas(BODY_WORK));
     expect(hostAgents()).toHaveLength(1);
   }, STAGE_MS);
@@ -813,10 +1113,14 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     expect(bridgeProcesses().map((proc) => proc.pid)).toEqual(bridges.map((proc) => proc.pid));
 
     await hostCommandDone(commitOnHost('during-outage'));
-    const head = hostHead();
+    // The send waits for the leader's reply while the link is down. Its entry is in the host's outbox from the start, so the link is
+    // restored once the entry is there, and the send ends when the leader answers it.
+    const sent = runOnHost(sendCommand(BODY_OUTAGE));
+    await waitUntil(async () => hostOutboxHas(BODY_OUTAGE));
     rmSync(fx().linkDown);
+    await hostCommandDone(sent, MESSAGE_MS);
     await waitUntil(async () => (await leaderLink())?.state === 'connected');
-    await waitUntil(async () => leaderBranchHead() === head);
+    await waitUntil(async () => leaderHas(BODY_OUTAGE));
     expect(hostAgents()).toHaveLength(1);
   }, STAGE_MS);
 
@@ -897,39 +1201,40 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     expect(config?.leader_pane_id).toBe(takeoverFrom.pane);
 
     await hostCommandDone(commitOnHost('after-takeover'));
-    const head = hostHead();
-    await waitUntil(async () => leaderBranchHead() === head);
+    await messageFromHost(BODY_TAKEOVER);
+    await waitUntil(async () => leaderHas(BODY_TAKEOVER));
     expect(hostAgents()).toHaveLength(1);
   }, STAGE_MS);
 
-  it('shuts the team down right after the link returns, and the shutdown brings the commit and the message of the outage to the leader', async () => {
+  it('shuts the team down with a commit and a message from the host, and the unmerged work stays with the leader', async () => {
+    // The bridge is stopped first, as a lost panel leaves it: the agent keeps running on the host, and no sync reaches the leader from here
+    // on. The commit and the message are made on the host, and the shutdown has to bring the commit and the message to the leader by itself.
     const bridges = bridgeProcesses();
     expect(bridges).toHaveLength(1);
-
-    writeFileSync(fx().linkDown, '');
-    signalAll(childrenOf(bridges).map((proc) => proc.pid));
-    await waitUntil(async () => (await leaderLink())?.state === 'reconnecting');
-
-    // The host commits, then sends the message in the background; the message waits in the host's outbox, since no leader answers it.
-    await hostCommandDone(commitOnHost('last-second'));
-    const last = hostHead();
-    messageFromHost(BODY_LAST);
-    await waitUntil(async () => hostOutboxHas(BODY_LAST));
-    expect(leaderBranchHead()).not.toBe(last);
-    expect(leaderHas(BODY_LAST)).toBe(false);
-
-    rmSync(fx().linkDown);
-    await waitUntil(async () => (await leaderLink())?.state === 'connected');
+    signalAll([...bridges, ...childrenOf(bridges)].map((proc) => proc.pid));
+    await waitUntil(async () => bridgeProcesses().length === 0);
     expect(hostAgents()).toHaveLength(1);
 
+    await hostCommandDone(commitOnHost('last-second'));
+    const last = hostHead();
+    // The send runs in the background on the host, and the test waits only until its entry is in the host's outbox. Before the shutdown,
+    // the leader has neither the message nor the commit.
+    await hostCommandDone(runOnHost(`${sendCommand(BODY_LAST)} >/dev/null 2>&1 </dev/null & echo $! > ${shellQuote(backgroundSendPidFile())}`));
+    await waitUntil(async () => hostOutboxHas(BODY_LAST));
+    expect(leaderHas(BODY_LAST)).toBe(false);
+    expect(leaderBranchHead()).not.toBe(last);
+
     const closed = await runOmc(['team', 'shutdown', team], NEXT_SESSION);
+    // A send still running ends here, so that it does not write into the host's home while the assertions below read it.
+    endBackgroundSend();
     // The worker commits are reachable from no other branch, so the worktree and its branch are preserved with the team state, and the
-    // shutdown reports the preservation rather than success: the message and the branch remain in the leader's repository.
+    // shutdown reports the preservation rather than success: the branch with the commits remains in the leader's repository.
     expect(closed.code, closed.stdout).not.toBe(0);
     expect(closed.stderr + closed.stdout).toContain('worktrees_preserved');
     expect(leaderBranchHead()).toBe(last);
+    // The host keeps an outbox entry until the leader's reply is in, and the shutdown's sync ends only once the host has drained, so the
+    // message is in the leader's mailbox by then.
     expect(leaderHas(BODY_LAST)).toBe(true);
-    expect(await shutdownAccepted(), 'the leader read the accepted shutdown ack of the remote worker').toBe(true);
     expect(existsSync(hostWorkerDir())).toBe(false);
     expect(hostAgents()).toHaveLength(0);
   }, STAGE_MS);

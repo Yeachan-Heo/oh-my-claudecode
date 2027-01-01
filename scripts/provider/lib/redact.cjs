@@ -47,13 +47,65 @@ const applyPatterns = (text, patterns) => {
   return s;
 };
 
+// A GitHub installation token with a JWT (`ghs_<JWT>` or `ghs_<app id>_<JWT>`). The patterns above take its header only. So the payload and the
+// signature are read from the original text, and what `maskText` leaves of them is masked after it: this only adds to what is masked. What stands
+// before the token is not checked: it can be an escape (`\n`, `%2F`) that ends in a letter. The signature can be cut off at the end of a file. The
+// limit on the header keeps the time linear. A `_` at the end of a part can be Markdown emphasis, so it stays. maskKeyShapes leaves this out: its
+// caller has a mask of its own for the token.
+const INSTALLATION_JWT_HEADER = /ghs_(?:\d+_)?eyJ[A-Za-z0-9_-]{10,500}\./g;
+const JWT_START = /ghs_(?:\d+_)?eyJ/;
+const TOKEN_RUN = /[A-Za-z0-9_-]*/y; // on its own, so that a run of any length needs no regex stack
+function installationJwtParts(text) {
+  const runAt = (index) => {
+    TOKEN_RUN.lastIndex = index;
+    return TOKEN_RUN.exec(text)[0];
+  };
+  const parts = new Set();
+  for (const header of text.matchAll(INSTALLATION_JWT_HEADER)) {
+    const start = header.index + header[0].length;
+    const payload = runAt(start);
+    if (payload.length < 10) continue;
+    parts.add(payload);
+    const end = start + payload.length;
+    if (text[end] !== '.') continue;
+    const signature = runAt(end + 1);
+    const next = signature.search(JWT_START); // another token right behind this one
+    parts.add(next < 0 ? signature : signature.slice(0, next));
+  }
+  parts.delete('');
+  return [...parts].sort();
+}
+function maskWithInstallationJwts(text, maskText) {
+  const original = String(text ?? '');
+  const parts = installationJwtParts(original);
+  const masked = maskText(original);
+  if (parts.length === 0) return masked;
+  // The patterns can mask the end of a part when it looks like another key, so the start of a part counts too. In sorted order the first part that
+  // is not before `run` starts with it, if any does.
+  const isPart = (run) => {
+    let low = 0;
+    for (let high = parts.length; low < high;) {
+      const middle = (low + high) >>> 1;
+      if (parts[middle] < run) low = middle + 1;
+      else high = middle;
+    }
+    return low < parts.length && parts[low].startsWith(run);
+  };
+  const maskRun = (run) => {
+    const prefix = /^ghs_(?:\d+_)?eyJ[A-Za-z0-9_-]{10}/.test(run) ? 'ghs_' : '';
+    return prefix || (run.length >= 10 && isPart(run)) ? `${prefix}[REDACTED]${(/(?<!_)_+$/.exec(run) ?? [''])[0]}` : run;
+  };
+  // A run can hold the start of the next token, its header masked (`ghs_` at the end) or not.
+  return masked.replace(/[A-Za-z0-9_-]+/g, (run) => (run.includes('ghs_') ? run.split(/(?=ghs_(?:(?:\d+_)?eyJ|$))/).map(maskRun).join('') : maskRun(run)));
+}
+
 function mask(text) {
-  return applyPatterns(text, SECRET_PATTERNS);
+  return maskWithInstallationJwts(text, (s) => applyPatterns(s, SECRET_PATTERNS));
 }
 
 // The credential patterns only: a known key shape is masked, a commit SHA or an identifier is not.
 function maskSpecific(text) {
-  return applyPatterns(text, SPECIFIC_SECRET_PATTERNS);
+  return maskWithInstallationJwts(text, (s) => applyPatterns(s, SPECIFIC_SECRET_PATTERNS));
 }
 
 // The credential shapes without the inline headers and parameters (INLINE_CREDENTIAL_PATTERN).
@@ -82,4 +134,4 @@ function maskKeyShapes(text) {
   return s;
 }
 
-module.exports = { mask, maskSpecific, maskCredentialShapes, maskCredentialShapesExceptBearer, maskKeyShapes, SECRET_PATTERNS };
+module.exports = { mask, maskSpecific, maskCredentialShapes, maskCredentialShapesExceptBearer, maskKeyShapes, maskWithInstallationJwts, SECRET_PATTERNS };

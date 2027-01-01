@@ -259,6 +259,8 @@ describe.runIf(process.platform === 'linux')('omc service unit file mode', () =>
 
 describe.runIf(process.platform === 'linux')('omc service install in a Claude Code session', () => {
   it('does not refuse OMC_RECOVER=0 from the shell, and settings.json decides', async () => {
+    // beforeEach sets OMC_STATE_DIR in the shell. settings.json holds the same value, so OMC_RECOVER is the only shell-only value here.
+    writeSettings({ OMC_STATE_DIR: stateDir });
     process.env.CLAUDECODE = '1';
     process.env.OMC_RECOVER = '0';
 
@@ -432,7 +434,8 @@ describe.runIf(process.platform === 'linux')('omc service install with the node 
       expect(code).toBe(0);
       const unit = readFileSync(unitPath('wait'), 'utf8');
       expect(unit).toContain(`ExecStart=${running} `);
-      expect(unit).not.toContain('fnm_multishells');
+      // The recorded PATH still lists the per-shell link; only the ExecStart line must not name it.
+      expect(unit).not.toMatch(/^ExecStart=.*fnm_multishell/m);
     } finally {
       process.execPath = execPath;
     }

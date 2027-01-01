@@ -23,7 +23,7 @@ const { createHash } = require('node:crypto');
 const { lstatSync, readFileSync, realpathSync, statSync } = require('node:fs');
 const { spawnSync } = require('node:child_process');
 const nodePath = require('node:path');
-const { maskCredentialShapes, maskCredentialShapesExceptBearer } = require('./redact.cjs');
+const { maskCredentialShapes, maskCredentialShapesExceptBearer, maskWithInstallationJwts } = require('./redact.cjs');
 const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePath;
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
@@ -628,7 +628,7 @@ const SECRET_PATTERNS = [
   // shapes first, and they take the header only: `ghs_[REDACTED].<payload>.<signature>` is such a token too.
   /ghs_(?:\[REDACTED\]|(?:\d+_)?eyJ[A-Za-z0-9_-]{10,500})(?:\.(?:(?!ghs_(?:\[REDACTED\]|(?:\d+_)?eyJ))[A-Za-z0-9_-]){10,}){2}/g,
   /gh[pousr]_[A-Za-z0-9]{36,}(?:_[A-Za-z0-9]{36,})*/g,
-  // The minimums are those of usual keys, so a placeholder such as `glpat-xxxxxxxxxx` is no hit. GitLab and Google state no length. Slack states
+  // The minimums are those of usual keys, so a placeholder such as `glpat-xxxxxxxxxx` is no hit. Slack states
   // that the secret of a user token from before August 2016 can have 6 or 10 characters, so the shortest of those pass. A newer GitLab token has
   // parts after dots.
   /glpat-[A-Za-z0-9_-]{20,}(?:\.[A-Za-z0-9_-]+)*/g,
@@ -645,8 +645,6 @@ const SECRET_PATTERNS = [
   /Bearer [A-Za-z0-9._\-]{20,}/g, // tokens of the Authorization header
   /(?:^|[+\- \t])([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Za-z0-9_]*)\s*=\s*(["']?)(\S{12,})\2\s*$/gm, // lines and diff rows NAME=long value
 ];
-// The places of the secrets in a text, in order. Every pattern reads the original text and overlapping matches count as one secret, since a
-// part of a long key can look like another key.
 // What is attached to a secret without a gap can be the rest of another one whose start the first match took, and so can the value behind a
 // `Bearer` at its end. It matches the empty text when there is neither.
 const ATTACHED = /(?:[A-Za-z0-9_-]{16,})?(?:(?<=Bearer)\s+[A-Za-z0-9._\-]{20,})*/y;
@@ -664,7 +662,8 @@ function secretMatches(text) {
   }
   return found.concat(search(filled + text.slice(filled.length))).sort(byStart);
 }
-// The matches as places that do not overlap.
+// The places of the secrets in a text, in order and without overlap. Matches that overlap count as one secret, since a part of a long key
+// can look like another key.
 function secretSpans(text, matches) {
   const spans = [];
   for (const [start, end] of matches) {
@@ -722,9 +721,11 @@ function isCredentialValue(value) {
 // The masking of the webchat package and of its write check: the credential shapes of redact.cjs, the inline credentials above, then the
 // patterns of the secret scan.
 function maskSecrets(text) {
-  let s = maskCredentialShapes(String(text ?? ''));
-  for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
-  return redactPatterns(s);
+  return maskWithInstallationJwts(text, (original) => {
+    let s = maskCredentialShapes(original);
+    for (const [pattern, replacement] of PACKAGE_INLINE_PATTERNS) s = s.replace(pattern, replacement);
+    return redactPatterns(s);
+  });
 }
 
 // File masks (maskFileSecrets) are separate from maskSecrets: maskSecrets also serves text that is not a file, and its rules match ordinary words
@@ -775,7 +776,10 @@ function maskConfigLine(line) {
 // value looks like a credential. Any other file (a configuration file, a file with an unknown name or without an extension) masks the whole value of a
 // line whose key names a secret, whatever the value looks like.
 function maskFileSecrets(text, file) {
-  let s = maskKeyBlocks(String(text ?? ''));
+  return maskWithInstallationJwts(text, (original) => maskFileText(original, file));
+}
+function maskFileText(text, file) {
+  let s = maskKeyBlocks(text);
   s = maskCredentialShapesExceptBearer(s);
   s = s.replace(FILE_AUTH_HEADER_PATTERN, '$1[REDACTED]');
   if (CODE_FILE.test(basename(file))) {

@@ -293,6 +293,7 @@ beforeEach(() => {
   process.env.OMC_HOME = base;
   process.env.PATH = `${binDir}${delimiter}${process.env.PATH ?? ''}`;
   delete process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID;
+  delete process.env.OMC_TEAM_LEADER_CWD;
   delete process.env.FAKE_ATTACH_ALIVE;
   delete process.env.FAKE_ATTACH_DRAIN_ON_SCREEN;
   delete process.env.FAKE_ATTACH_SCREEN_END;

@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -18,7 +18,9 @@ describe('omcToolsServer ssh_exec description', () => {
   let savedDisableTools: string | undefined;
 
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'omc-ssh-inprocess-'));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-ssh-inprocess-')));
+    // A git repository before any state exists, so the project registry is root/.omc and not a file that other tests share.
+    execFileSync('git', ['init', '-q'], { cwd: root });
     savedCwd = process.cwd();
     savedOmcHome = process.env.OMC_HOME;
     savedEnableTools = process.env.OMC_ENABLE_TOOLS;

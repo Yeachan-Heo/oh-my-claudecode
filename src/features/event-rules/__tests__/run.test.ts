@@ -1,7 +1,7 @@
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, uptime } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readJsonlRows } from '../../../lib/bounded-jsonl.js';
@@ -16,7 +16,8 @@ import { createRuleRunner, type RuleRunner, type RuleRunnerOptions } from '../ru
 import { type RuleStatus, ruleStatusFile } from '../repo-status.js';
 import { addRule, disableRule, enableRule, type NewRule, removeRule } from '../rules.js';
 
-const T = Date.parse('2026-12-31T12:00:00.000Z');
+/** Noon today, local time: the rows of a test stay on one local day, at any hour and on any date. */
+const T = new Date().setHours(12, 0, 0, 0);
 const MIN = 60_000;
 const HOUR = 60 * MIN;
 const SHA = 'a'.repeat(40);
@@ -740,7 +741,8 @@ describe('event rule runs', () => {
 
   it.skipIf(!POSIX)('an earlier run whose leader ended before a restart is not signalled, though its group has members', async () => {
     const group = await orphanedGroup();
-    writeRows(leftRun({ run: 'old', at: Date.parse('2000-01-01T00:00:00.000Z') }, { pid: group.pid, start: null }));
+    // Before the last restart: processState reads a group whose leader started then as one left by an earlier boot.
+    writeRows(leftRun({ run: 'old', at: Math.floor(Date.now() - uptime() * 1000) - HOUR }, { pid: group.pid, start: null }));
     const runner = runnerWith({ gh: fakeGh({}) });
     await runner.tick();
     await runner.close();
@@ -1138,7 +1140,8 @@ describe('event rule runs', () => {
     const runner = runnerWith({
       gh: fakeGh({ pulls: [pull(12, T - 10 * MIN), pull(13, T - 5 * MIN)] }),
       runClaude: async (request) => {
-        // Once claude has spawned, the runs file is lost, and the rows that close a start cannot be written. The spawning row is written.
+        // Once claude has spawned, the runs file is lost with the rows written so far,
+        // and the rows that close the start cannot be written.
         faults.failTypes = ['started', 'done'];
         rmSync(ruleRunsFile(stateDir), { force: true });
         return claude.run(request);
@@ -1153,8 +1156,7 @@ describe('event rule runs', () => {
 
     expect(claude.calls).toHaveLength(1);
     expect(logs.some((line) => line.includes('cannot be written'))).toBe(true);
-    expect(rowsOf('started')).toHaveLength(1);
-    expect(rowsOf('copying')).toEqual([expect.objectContaining({ subject: '#12' })]);
+    expect(rowsOf('started')).toEqual([expect.objectContaining({ subject: '#12' })]);
     expect(rowsOf('done')).toEqual([expect.objectContaining({ end: 'ok' })]);
   });
 
@@ -1608,7 +1610,9 @@ describe('event rule runs', () => {
     await runner.tick();
     await runner.close();
     expect(claude.calls).toEqual([]);
-    expect(rowsOf('done')).toEqual([expect.objectContaining({ end: 'cancelled', reason: expect.stringContaining('disabled or removed') })]);
+    // The rule is off before any copy: its queued event is dropped, so no run row is written.
+    expect(rowsOf('copying')).toEqual([]);
+    expect(rowsOf('done')).toEqual([]);
   });
 
   it('a rule removed while its repository is read starts no claude', async () => {
@@ -1625,7 +1629,9 @@ describe('event rule runs', () => {
     await runner.tick();
     await runner.close();
     expect(claude.calls).toEqual([]);
-    expect(rowsOf('done')).toEqual([expect.objectContaining({ end: 'cancelled', reason: expect.stringContaining('disabled or removed') })]);
+    // The rule is removed before any copy: its queued event is dropped, so no run row is written.
+    expect(rowsOf('copying')).toEqual([]);
+    expect(rowsOf('done')).toEqual([]);
   });
 
   it('the runs file is read once per tick and after each start, not once per queued event', async () => {
@@ -1642,7 +1648,7 @@ describe('event rule runs', () => {
 
   it('a row written after a line cut short is not glued to it: the copying and spawning rows are both kept', async () => {
     mkdirSync(stateDir, { recursive: true });
-    writeFileSync(ruleRunsFile(stateDir), '{"type":"copying","at":"2026-12-31T1');
+    writeFileSync(ruleRunsFile(stateDir), `{"type":"copying","at":"${iso(T).slice(0, 12)}`);
     enable(readRule('review'), T - 60 * MIN);
     const claude = fakeClaude();
     const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });

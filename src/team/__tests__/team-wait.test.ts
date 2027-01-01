@@ -972,6 +972,7 @@ describe('team wait: remote links', () => {
   });
 
   it('keeps one remote_disconnected entry and no silent or team_idle end for forty minutes of reconnecting', async () => {
+    // The wait starts when the report was made: the link has been down for ten minutes, so the entry stays present from the first round.
     seedWaitState({ reported: { 'remote_disconnected:worker-1': iso(T0 + 10 * MINUTE) } });
     // The idle pane of the reconnecting worker must not count as free, and its still screen must not count as silence.
     const snap = snapshotOf(
@@ -979,7 +980,7 @@ describe('team wait: remote links', () => {
       [task('1', 'in_progress', 'worker-1')],
     );
 
-    const result = await runWait(cwd, { snapshot: () => snap, timeoutMinutes: 40 });
+    const result = await runWait(cwd, { snapshot: () => snap, timeoutMinutes: 40, start: T0 + 10 * MINUTE });
 
     expect(result).toMatchObject({
       ok: true,
