@@ -436,6 +436,43 @@ describe('worker launch acknowledgement', () => {
     await expect(observeWorkerLaunchProvider(launchAttempt)).resolves.toBe('dead');
   });
 
+  it.runIf(process.platform !== 'win32')('waits for the cleanup proof of a reaped provider while the wrapper finishes checking its process group', async () => {
+    const launchAttempt = await attempt();
+    const expected = await acceptFixtureAttempt(launchAttempt);
+    const processStartIdentity = await getProcessStartIdentity(process.pid);
+    const processGroup = captureOwnedProcessGroup(process.pid);
+    if (!processStartIdentity || !processGroup) throw new Error('worker_launch_test_process_identity_missing');
+    const started = {
+      ...expected,
+      kind: 'worker_launch_provider_started',
+      pid: process.pid,
+      process_start_identity: processStartIdentity,
+      process_group_id: processGroup.processGroupId,
+      written_at: new Date().toISOString(),
+    };
+    const provisionalTerminal = {
+      ...started,
+      kind: 'worker_launch_provider_terminal',
+      outcome: 'cleanup_unverified',
+      cleanup_verified: false,
+      child_reaped: true,
+      written_at: new Date().toISOString(),
+    };
+    await writeFile(launchAttempt.startedPath, JSON.stringify(started), 'utf8');
+    await writeFile(`${launchAttempt.startedPath}.terminal`, JSON.stringify(provisionalTerminal), 'utf8');
+
+    const termination = terminateWorkerLaunchProvider(launchAttempt, 2_000);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await writeFile(`${launchAttempt.startedPath}.terminal`, JSON.stringify({
+      ...provisionalTerminal,
+      outcome: 'exit',
+      cleanup_verified: true,
+      written_at: new Date().toISOString(),
+    }), 'utf8');
+
+    await expect(termination).resolves.toBe(true);
+  });
+
   it('returns unknown while an exact retirement receipt is still awaiting cleanup', async () => {
     const launchAttempt = await attempt();
     const expected = await acceptFixtureAttempt(launchAttempt);
