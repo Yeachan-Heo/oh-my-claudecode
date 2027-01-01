@@ -5,11 +5,11 @@
  * the partial result when a scope fails or runs past 3 s, the 3 000-byte bound of a reply, the memory index switch, and under
  * OMC_MEMORY=1 the memory groups: their order and labels, as_of, refine, about, consented projects and the schema.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 
 import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
@@ -21,6 +21,8 @@ import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
 import { encodeProjectPath } from '../features/session-history-search/index.js';
 import { sha256Hex } from '../hooks/wiki/history.js';
+import { getWikiDir, readPageFile, serializePage } from '../hooks/wiki/storage.js';
+import type { WikiLifecycle } from '../hooks/wiki/types.js';
 import { memoryIndexPath, refreshIndex } from '../hooks/wiki/memory-index.js';
 import { buildAllTools, getEnabledTools } from '../mcp/tool-registry.js';
 import { clearWorktreeCache, getOmcRoot } from '../lib/worktree-paths.js';
@@ -642,7 +644,7 @@ describe('recall_search: typos, empty answers and Claude Code notes', () => {
       expected_sha256: expectedSha256, workingDirectory: root,
     });
 
-    expect(JSON.stringify(saved)).toContain('"saved"');
+    expect(replyText(saved)).toContain('"status": "saved"');
     expect(await hitTexts({}, 'blue green swaps')).toContain(DECISION_TEXT);
     expect(await hitTexts({}, 'blue green swaps')).not.toContain(NOTE_TEXT);
 
@@ -687,7 +689,7 @@ describe('recall_search: team copies of a superseded decision', () => {
   it('does not show the team copy of a decision that a newer one replaced, and keeps that copy active', async () => {
     process.env.OMC_MEMORY = '1';
     const ref = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
-    shareEntry(root, ref.id);
+    const shared = shareEntry(root, ref.id);
     const before = readEntry(root, ref.id);
     if (before === null) throw new Error('the decision was not written');
     replaceEntry(
@@ -697,7 +699,7 @@ describe('recall_search: team copies of a superseded decision', () => {
       { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'replace-port-rule' },
     );
     expect(readEntry(root, ref.id)?.lifecycle).toBe('superseded');
-    expect(readTeamEntries(root)).toMatchObject([{ id: ref.id, lifecycle: 'active' }]);
+    expect(readTeamEntries(root)).toMatchObject([{ id: shared.id, lifecycle: 'active' }]);
 
     const reply = await (await recallHandler())({ query: 'reservations port', scopes: ['wiki'], workingDirectory: root }) as Reply;
     const text = replyText(reply);
@@ -705,6 +707,44 @@ describe('recall_search: team copies of a superseded decision', () => {
     expect(reply.isError).toBeUndefined();
     expect(text).toContain('port 9090');
     expect(text).not.toContain('port 8080');
+    expect(text).not.toContain('label=team');
+  });
+
+  // A fixed, public example key id; it matches the secret mask, so the title is masked when it is shared.
+  const KEY_IN_TITLE = 'AKIAIOSFODNN7EXAMPLE';
+
+  it('does not show the team copy of a decision whose title holds a secret, once a newer one replaces it under another title', async () => {
+    process.env.OMC_MEMORY = '1';
+    const ref = createEntry(root, { title: `Port rule ${KEY_IN_TITLE}`, body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    shareEntry(root, ref.id);
+    const before = readEntry(root, ref.id);
+    if (before === null) throw new Error('the decision was not written');
+    replaceEntry(
+      root,
+      ref.id,
+      { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2026-11-15' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'replace-port-rule' },
+    );
+
+    const reply = await (await recallHandler())({ query: 'reservations port', scopes: ['wiki'], workingDirectory: root }) as Reply;
+    const text = replyText(reply);
+
+    expect(reply.isError).toBeUndefined();
+    expect(text).toContain('port 9090');
+    expect(text).not.toContain('port 8080');
+    expect(text).not.toContain('label=team');
+  });
+
+  it('shows an active decision whose title holds a secret once, from its page, not again from its team copy', async () => {
+    process.env.OMC_MEMORY = '1';
+    const ref = createEntry(root, { title: `Port rule ${KEY_IN_TITLE}`, body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    shareEntry(root, ref.id);
+
+    const reply = await (await recallHandler())({ query: 'reservations port', scopes: ['wiki'], workingDirectory: root }) as Reply;
+    const text = replyText(reply);
+
+    expect(reply.isError).toBeUndefined();
+    expect(text.split('port 8080')).toHaveLength(2);
     expect(text).not.toContain('label=team');
   });
 });
@@ -734,6 +774,28 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
     createEntry(globalWikiOf(root), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-11-10' });
   }
 
+  /**
+   * Puts a copy that another person made into this project's shared folder, as a pull brings it. The entry is made and shared in a
+   * repository of its own, so the copy holds that person's key. `untagged` drops the team tag, as a file written by hand has none, and
+   * `lifecycle` sets the state the copy was shared in. Returns the file name of the copy.
+   */
+  function takeColleagueCopy(title: string, body: string, change: { lifecycle?: WikiLifecycle; untagged?: boolean } = {}): string {
+    const colleague = realpathSync.native(mkdtempSync(join(tempRoot, 'colleague-')));
+    execFileSync('git', ['init', '-q'], { cwd: colleague });
+    const ref = createEntry(colleague, { title, body, decidedOn: '2026-11-10' });
+    const copy = shareEntry(colleague, ref.id);
+    const page = readPageFile(copy.path, copy.id);
+    if (page === null) throw new Error('the colleague copy does not parse');
+    const frontmatter = {
+      ...page.frontmatter,
+      ...(change.lifecycle === undefined ? {} : { lifecycle: change.lifecycle }),
+      ...(change.untagged ? { extra: [] } : {}),
+    };
+    mkdirSync(join(root, '.omc', 'wiki-shared'), { recursive: true });
+    writeFileSync(join(root, '.omc', 'wiki-shared', copy.id), serializePage({ ...page, frontmatter }));
+    return copy.id;
+  }
+
   /** Runs fn with the environment variables set as given (undefined unsets one), then puts back the values they had. */
   async function withEnv<T>(env: Record<string, string | undefined>, fn: () => Promise<T>): Promise<T> {
     const saved = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
@@ -754,6 +816,35 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
   async function search(query: string, extra: MemoryArgs = {}) {
     const { recallSearch } = await recall();
     return recallSearch({ query, workingDirectory: root, ...extra });
+  }
+
+  /**
+   * A directory whose git refuses `--path-format=absolute` on the call that asks for the git directory, as git before 2.31 does for
+   * that call, and runs the real git for every other call. The real git is the first one on PATH now, before the shim is put in front.
+   */
+  function gitRefusingPathFormatForGitDir(): string {
+    const realGit = (process.env.PATH ?? '').split(delimiter).map((entry) => join(entry, 'git')).find((candidate) => existsSync(candidate));
+    if (realGit === undefined) throw new Error('git is not on PATH');
+    const bin = join(tempRoot, 'old-git-bin');
+    mkdirSync(bin, { recursive: true });
+    const shim = join(bin, 'git');
+    writeFileSync(shim, [
+      '#!/bin/sh',
+      'for arg in "$@"; do',
+      '  case "$arg" in',
+      '    --git-dir) git_dir=1 ;;',
+      '    --path-format=absolute) path_format=1 ;;',
+      '  esac',
+      'done',
+      'if [ -n "$git_dir" ] && [ -n "$path_format" ]; then',
+      '  echo "error: unknown option: --path-format=absolute" >&2',
+      '  exit 129',
+      'fi',
+      `exec '${realGit.replace(/'/g, "'\\''")}' "$@"`,
+      '',
+    ].join('\n'));
+    chmodSync(shim, 0o755);
+    return bin;
   }
 
   it('orders this project first, then the team and the library, and labels each hit', async () => {
@@ -814,6 +905,146 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
     expect(result.hits.map((hit) => hit.label)).not.toContain('team');
   });
 
+  it('leaves out the team copies of own pages, including two made at the same time and one replaced since', async () => {
+    let first = '';
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-11-10T09:00:00Z'));
+      first = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' }).id;
+      const second = createEntry(root, { title: 'Port gate', body: 'Reservations keep port 6060 at the gate.', decidedOn: '2026-11-10' });
+      shareEntry(root, first);
+      shareEntry(root, second.id);
+    } finally {
+      vi.useRealTimers();
+    }
+    const before = readEntry(root, first);
+    if (before === null) throw new Error('the decision was not written');
+    replaceEntry(
+      root,
+      first,
+      { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2026-11-15' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'replace-port-rule-same-time' },
+    );
+
+    const result = await search(QUERY_PORT);
+    const texts = result.hits.map((hit) => hit.text).join('\n');
+
+    expect(texts).toContain('port 9090');
+    expect(texts).toContain('port 6060');
+    expect(texts).not.toContain('port 8080');
+    expect(result.hits.map((hit) => hit.label)).not.toContain('team');
+  });
+
+  it('shows a copy of another person under the file name of a superseded page of this project', async () => {
+    const ref = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    const before = readEntry(root, ref.id);
+    if (before === null) throw new Error('the decision was not written');
+    replaceEntry(
+      root,
+      ref.id,
+      { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2026-11-15' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'replace-port-rule-same-name' },
+    );
+    const copyName = takeColleagueCopy('Port rule', 'Reservations keep port 7000 at the colleague.', { untagged: true });
+    renameSync(join(root, '.omc', 'wiki-shared', copyName), join(root, '.omc', 'wiki-shared', ref.id));
+
+    const result = await search(QUERY_PORT);
+    const team = result.hits.filter((hit) => hit.label === 'team').map((hit) => hit.text).join('\n');
+
+    expect(team).toContain('port 7000');
+    expect(result.hits.map((hit) => hit.text).join('\n')).not.toContain('port 8080');
+  });
+
+  it('keeps an active copy of another person and an active page of this project with the same title and creation time', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-11-10T09:00:00Z'));
+      createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+      takeColleagueCopy('Port rule', 'Reservations keep port 7000 at the colleague.');
+    } finally {
+      vi.useRealTimers();
+    }
+
+    const result = await search(QUERY_PORT);
+    const texts = result.hits.map((hit) => hit.text).join('\n');
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['project', 'team']);
+    expect(texts).toContain('port 8080');
+    expect(texts).toContain('port 7000');
+  });
+
+  it('leaves out the team copy of a page replaced under its own title, until it is shared again', async () => {
+    const ref = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    shareEntry(root, ref.id);
+    const before = readEntry(root, ref.id);
+    if (before === null) throw new Error('the decision was not written');
+    replaceEntry(
+      root,
+      ref.id,
+      { title: 'Port rule', body: 'Reservations use port 9090.', decidedOn: '2026-11-15' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'replace-port-rule-in-place' },
+    );
+
+    // `keep` is a word of the old text only: the team copy of the old text would answer it, the page does not.
+    const result = await search('keep');
+
+    expect(result.hits.map((hit) => hit.label)).not.toContain('team');
+    expect(result.hits.map((hit) => hit.text).join('\n')).not.toContain('port 8080');
+  });
+
+  it('leaves out the team copy of a page that a merge archived, through the merged_from of the survivor', async () => {
+    const old = createEntry(root, { title: 'Old port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    const survivor = createEntry(root, { title: 'New port', body: 'Reservations keep port 9090.', decidedOn: '2026-11-10' });
+    shareEntry(root, old.id);
+    const page = readPageFile(survivor.path, survivor.id);
+    if (page === null) throw new Error('the survivor does not parse');
+    writeFileSync(survivor.path, serializePage({ ...page, frontmatter: { ...page.frontmatter, merged_from: [old.id] } }));
+    mkdirSync(join(getWikiDir(root), 'archive'), { recursive: true });
+    renameSync(old.path, join(getWikiDir(root), 'archive', old.id));
+
+    const result = await search(QUERY_PORT);
+    const texts = result.hits.map((hit) => hit.text).join('\n');
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['project']);
+    expect(texts).toContain('port 9090');
+    expect(texts).not.toContain('port 8080');
+  });
+
+  it('answers as_of with a colleague copy in force on that day, and without the team copy of an own page', async () => {
+    const own = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    shareEntry(root, own.id);
+    takeColleagueCopy('Port gate', 'Reservations keep port 6060 at the colleague.');
+
+    const result = await search(QUERY_PORT, { asOf: '2026-11-12' });
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['project', 'team']);
+    expect(result.hits.filter((hit) => hit.label === 'team').map((hit) => hit.text).join('\n')).toContain('port 6060');
+  });
+
+  it('does not show a colleague copy that its owner superseded, and keeps the active copy beside it', async () => {
+    takeColleagueCopy('Port rule', 'Reservations keep port 7000 at the colleague.', { lifecycle: 'superseded' });
+    takeColleagueCopy('Port gate', 'Reservations keep port 6060 at the colleague.');
+
+    const result = await search(QUERY_PORT);
+    const texts = result.hits.map((hit) => hit.text).join('\n');
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['team']);
+    expect(texts).toContain('port 6060');
+    expect(texts).not.toContain('port 7000');
+  });
+
+  it('names the team folder as not searched when its keys cannot be read, and still answers the other stores', async () => {
+    createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    createEntry(globalWikiOf(root), { title: 'Library port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-11-10' });
+    takeColleagueCopy('Team port', 'Team reservations use port 6060.');
+    writeFileSync(join(getWikiDir(root), '.team-keys.json'), '{ not json');
+
+    const result = await search(QUERY_PORT);
+
+    expect(result.hits.map((hit) => hit.label)).toEqual(['project', 'global']);
+    expect(result.notices).toContainEqual(expect.stringMatching(/^team copies not searched: team keys cannot be read: /));
+  });
+
   it('reads the wiki of a linked worktree from that worktree, labelled with its branch', async () => {
     const identity = { GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
     execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root, env: { ...process.env, ...identity }, stdio: 'ignore', windowsHide: true });
@@ -862,6 +1093,61 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
 
     expect(result.scopeErrors).toEqual([]);
     expect(result.hits.map((hit) => hit.text).join('\n')).toContain('port 8080');
+  });
+
+  it.skipIf(process.platform === 'win32')('reads a linked worktree as one when git refuses the path-format flag on the git directory call, and a plain repository as none', async () => {
+    const identity = { GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' };
+    execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'init'], { cwd: root, env: { ...process.env, ...identity }, stdio: 'ignore', windowsHide: true });
+    const linked = join(realpathSync.native(tempRoot), 'linked-worktree');
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'feature', linked], { cwd: root, env: { ...process.env, ...identity }, stdio: 'ignore', windowsHide: true });
+    const linkedRoot = realpathSync.native(linked);
+    const home = realpathSync.native(mkdtempSync(join(tempRoot, 'home-')));
+
+    await withEnv({ HOME: home, USERPROFILE: home }, async () => {
+      createEntry(root, { title: 'Own port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+      await withEnv({ OMC_MEMORY: undefined }, () => wikiAddTool.handler({
+        title: 'Branch port',
+        content: 'Reservations keep port 7171 on this branch.',
+        workingDirectory: linkedRoot,
+      }));
+
+      const { recallSearch } = await recall();
+      const bin = gitRefusingPathFormatForGitDir();
+      const shimmed = { PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` };
+      const linkedResult = await withEnv(shimmed, () => recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: linkedRoot }));
+      const plainResult = await withEnv(shimmed, () => recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root }));
+
+      expect(linkedResult.scopeErrors).toEqual([]);
+      expect(linkedResult.hits.map((hit) => hit.label)).toEqual(['project', 'branch:feature']);
+      expect(linkedResult.hits.map((hit) => hit.text).join('\n')).toContain('port 7171');
+      expect(plainResult.hits.map((hit) => hit.label)).toEqual(['project']);
+    });
+  });
+
+  it('does not read a folder in a home directory that is a repository as a linked worktree', async () => {
+    const home = realpathSync.native(mkdtempSync(join(tempRoot, 'home-')));
+    execFileSync('git', ['init', '-q', home], { stdio: 'ignore', windowsHide: true });
+    const folder = join(home, 'folder');
+    mkdirSync(folder);
+    const { recallSearch } = await recall();
+
+    const result = await withEnv({ HOME: home, USERPROFILE: home }, async () => {
+      process.chdir(folder);
+      try {
+        // The memory switch is off for this write, as in the linked worktree test above.
+        await withEnv({ OMC_MEMORY: undefined }, () => wikiAddTool.handler({
+          title: 'Folder port',
+          content: 'Reservations keep port 8080.',
+          workingDirectory: folder,
+        }));
+        return await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: folder });
+      } finally {
+        process.chdir(root);
+      }
+    });
+
+    expect(result.scopeErrors).toEqual([]);
+    expect(result.hits.map((hit) => hit.label).filter((label) => label?.startsWith('branch:'))).toEqual([]);
   });
 
   it('says that no decision was recorded before the first one', async () => {

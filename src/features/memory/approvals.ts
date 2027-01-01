@@ -58,7 +58,7 @@ const storeSchema = z
 const STORE_FILE = 'approvals.json';
 const STORE_LOCK_TIMEOUT_MS = 5000;
 // A project key is `<ino>:<birthNs>` (projectStorageKey), so this key never equals one.
-const GLOBAL_STORAGE_KEY = 'global-library';
+export const GLOBAL_STORAGE_KEY = 'global-library';
 
 export function approvalStorePath(): string {
   return getGlobalOmcStatePath('memory', STORE_FILE);

@@ -8,14 +8,17 @@ import type { WikiLifecycle, WikiOrigin } from '../../hooks/wiki/types.js';
 /** Where a result sits in the search order. The groups are given in this order: own project first, then the rest. */
 export type MemoryScope = 'project' | 'team' | 'global' | 'other-project' | 'session';
 
-/** The store a candidate was read from. `branch` is set only for a wiki page read from the wiki of a branch. */
-export type MemorySource = 'wiki' | 'native' | 'session';
+/**
+ * The store a candidate was read from: a wiki page, a copy of another person's entry in the team folder (`team`), a Claude note or a
+ * session. `branch` is set only for a wiki page read from the wiki of a branch.
+ */
+export type MemorySource = 'wiki' | 'team' | 'native' | 'session';
 
 /** A wiki page is active, superseded or withdrawn. `replaced`: a Claude note replaced while its saved hash still matches. */
 export type MemoryState = WikiLifecycle | 'replaced';
 
 export interface MemoryCandidate {
-  /** Identifier inside its store: the wiki file name, the native note file name or the session identifier */
+  /** Identifier inside its store: the wiki file name, the team copy's file name, the native note file name or the session identifier */
   id: string;
   /** Project identifier; the same project in several checkouts has one identifier */
   project: string;
@@ -81,7 +84,7 @@ export function mergeMemoryResults(groups: readonly MemoryGroup[], limit: number
   const kept = new Set<Candidate>();
   let otherProjectCount = 0;
   for (const item of byPriority) {
-    // The key names the store, so a Claude note and a wiki page with the same file name are not taken for one decision.
+    // The key names the store, so a Claude note, a wiki page and a team copy with the same file name are not taken for one decision.
     const key = [item.entry.project, item.entry.source, item.entry.id].join('\0');
     if (seenKeys.has(key) || seenHashes.has(item.entry.sha256)) continue;
     const active = item.entry.state === 'active';
@@ -103,7 +106,7 @@ export function mergeMemoryResults(groups: readonly MemoryGroup[], limit: number
   return results;
 }
 
-// Lower wins within a tier and group: a wiki page before a Claude note, the main wiki before a branch.
+// Lower wins within a tier and group: a wiki page or a team copy before a Claude note, the main wiki before a branch.
 function rankOf(entry: MemoryCandidate): number {
   if (entry.source === 'native') return 2;
   return entry.branch === null ? 0 : 1;

@@ -15,7 +15,7 @@ import type { WikiOrigin } from '../wiki/types.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
-import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, wordsOf, type Candidate } from './candidates.js';
+import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
 import { rankMemory, type MemoryRankCandidate } from '../wiki/memory-rank.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
@@ -194,10 +194,11 @@ function previewAround(content: string, query: string, hitOffset: number): strin
 }
 
 /**
- * A wiki hit as memory-rank.ts reads it: its preview is the text the ranker sees. Its title is the masked title.
+ * A wiki hit as memory-rank.ts reads it: its preview is the text the ranker sees. Its title is the masked title. A hit of the
+ * global library (`global:` id) belongs to no project, as rankCandidateOf gives it.
  */
 function freeRankOf(hit: FreeHit, project: string): MemoryRankCandidate {
-  return { id: hit.id, project, scope: 'project', kind: 'wiki', title: hit.title, aliases: [], tags: [], body: hit.text, created: hit.created };
+  return rankCandidateOf({ id: hit.id, title: hit.title, text: hit.text, sha256: sha256Of(hit.text), kind: 'wiki', created: hit.created }, project);
 }
 
 /**
@@ -362,11 +363,13 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const reminding = reminders(state, byId, mask);
   const pastOK = gate !== 'escalate' || isPastQuestion(words);
   const query = sanitizeQuery(words);
+  // The search and the ranking take the topic of the prompt: the words of a question are not counted against the entries.
+  const topic = topicQueryOf(query);
   const queryWords = wordsOf(query);
   // The local gate ranks with memory-rank.ts, which drops a weak match; the other gates count the words they share.
   const scored = pastOK
     ? local
-      ? rankedBy(candidates, candidate => rankCandidateOf(candidate, input.root), query, input.root, now)
+      ? rankedBy(candidates, candidate => rankCandidateOf(candidate, input.root), topic, input.root, now)
       : candidates
         .map(candidate => ({ item: candidate, score: overlapScore(queryWords, candidate) }))
         .filter(hit => hit.score >= MIN_HIT)
@@ -393,14 +396,14 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const externalSearch = mode === 'on' && pastOK && !local && judgeBudget(input.deadline) > 0
     ? externalRecallText(input.cwd, input.root, query, env, mask).catch(() => null)
     : null;
-  if (pastOK && !strong && !deterministic) {
+  if (pastOK && !strong && !deterministic && topic !== '') {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const found = (await freeHits(input.root, query, now, secrets.literals, local, egress, input.signal))
+    const found = (await freeHits(input.root, topic, now, secrets.literals, local, egress, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id))
       // The local gate and OMC_MEMORY=1 show no title of a page the team or an import wrote.
       .filter(hit => !(local || memoryOn) || (hit.origin !== 'team' && hit.origin !== 'imported'));
     // The local gate keeps the hits memory-rank.ts scores, best first; the other gates keep the search order.
-    const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), query, input.root, now).map(hit => hit.item) : found;
+    const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), topic, input.root, now).map(hit => hit.item) : found;
     // The judge budget is what is left after the search.
     const timeoutMs = judgeBudget(input.deadline);
     if (freeFound.length > 0 && timeoutMs > 0 && memoryOn) {

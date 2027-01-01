@@ -1,7 +1,8 @@
 /**
  * Search of other projects' memory: nothing is opened without consent, consented results are labelled and limited to two, a
  * missing checkout is skipped, a consented index is read without being changed, the mode all keeps only pages with every query word,
- * and without SQLite the pages of a consented project are ranked from their files. Each test uses its own home and state root.
+ * and without SQLite the pages of a consented project are ranked from their files, and a checkout whose memory location is refused
+ * is skipped alone. Each test uses its own home and state root.
  */
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -24,6 +25,20 @@ vi.mock('../../../hooks/wiki/memory-index.js', async (importOriginal) => {
 vi.mock('../../../hooks/wiki/storage.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../hooks/wiki/storage.js')>();
   return { ...actual, readPageFile: vi.fn(actual.readPageFile) };
+});
+
+// The checkout named by refused.dir has a refused memory location; every other directory keeps its real location.
+const refused = vi.hoisted(() => ({ dir: '' }));
+
+vi.mock('../../../lib/memory-location.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/memory-location.js')>();
+  return {
+    ...actual,
+    resolveMemoryLocation: vi.fn((dir: string, env?: NodeJS.ProcessEnv) => {
+      if (dir === refused.dir) return { ok: false as const, reason: 'refused by the test', transient: false };
+      return actual.resolveMemoryLocation(dir, env);
+    }),
+  };
 });
 
 const SLOW = 60_000;
@@ -59,6 +74,7 @@ beforeEach(() => {
   clearWorktreeCache();
   vi.mocked(searchMemoryWiki).mockClear();
   vi.mocked(readPageFile).mockClear();
+  refused.dir = '';
 });
 
 afterEach(() => {
@@ -267,6 +283,46 @@ describe('searching consented projects', () => {
       const search = await searchConsentedProjects('alpha steps', { currentDirectory: current, mode: 'all' });
 
       expect(search.group.entries.map((entry) => entry.title)).toEqual(['Alpha rollout']);
+    },
+    SLOW,
+  );
+
+  it(
+    'skips a consented checkout whose memory location is refused and still searches the others',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const refusedAlpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      const beta = await project('beta', 'Beta rollout', 'Beta rollout steps.');
+      grantProjectConsent(refusedAlpha);
+      grantProjectConsent(beta);
+      refused.dir = refusedAlpha;
+
+      const search = await searchConsentedProjects('rollout', { currentDirectory: current });
+
+      expect(search.otherProjectsSearched).toBe(true);
+      expect(search.group.entries.map((entry) => entry.title)).toEqual(['Beta rollout']);
+      expect(JSON.stringify(search)).not.toContain('Alpha rollout');
+    },
+    SLOW,
+  );
+
+  it(
+    'ranks the pages of the other consented checkout from their files after a refused one',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const refusedAlpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      const beta = await project('beta', 'Beta rollout', 'Beta rollout steps.');
+      grantProjectConsent(refusedAlpha);
+      grantProjectConsent(beta);
+      refused.dir = refusedAlpha;
+      process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+
+      const search = await searchConsentedProjects('beta rollout', { currentDirectory: current });
+
+      expect(search.otherProjectsSearched).toBe(true);
+      expect(search.group.entries.map((entry) => entry.title)).toEqual(['Beta rollout']);
+      const [entry] = search.group.entries;
+      expect(search.hits.get(otherHitKey(resolveProject(beta)?.id ?? '', entry.id))?.text).toContain('Beta rollout steps.');
     },
     SLOW,
   );

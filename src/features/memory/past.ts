@@ -3,9 +3,11 @@
  * (OMC_MEMORY=1).
  *
  * The day is a local calendar day, as localDay in lifecycle.ts gives it. Each page of the wiki, archived pages included,
- * is answered by its current file, or by its last stored version once the file is gone. A page that an undo removed as a
- * creation answers nothing. Its world-time days come from heldDays in past-time.ts. A withdrawn page counts as recorded but
- * is never listed.
+ * is answered by the version that held on the day: the newest version that had started by then. A version that an in-place
+ * replacement replaced ends on the day the replacement starts. A version that an undo reverted never answers, and a page that
+ * an undo removed as a creation answers nothing. A version that a supersede took over answers nothing before the takeover day,
+ * and an archived page ends on the day of its merge. Its world-time days come from heldDays in past-time.ts. A withdrawn page
+ * counts as recorded but is never listed.
  */
 
 import { existsSync } from 'fs';
@@ -15,6 +17,7 @@ import {
   heldDays,
   listPageVersions,
   readPastPage,
+  worldDayOf,
   type WikiHeldDays,
   type WikiPastRead,
 } from '../../hooks/wiki/past-time.js';
@@ -38,8 +41,11 @@ interface HeldVersion {
   withdrawn: boolean;
 }
 
-/** What answers for a page: the version that held, 'undone' for a page an undo removed as a creation, or null when unreadable. */
-type PageAnswer = HeldVersion | 'undone' | null;
+/**
+ * What answers for a page: the version that held, 'undone' for a page an undo removed as a creation, 'unrecorded' when no
+ * version had started by the day, or null when unreadable.
+ */
+type PageAnswer = HeldVersion | 'undone' | 'unrecorded' | null;
 
 /** The decisions of a project that held on a day, given as RRRR-MM-DD. Throws for any other text. */
 export function entriesAt(project: string, asOf: string): EntriesAt {
@@ -52,13 +58,12 @@ export function entriesAt(project: string, asOf: string): EntriesAt {
   return withWikiLock(root, () => {
     const result: EntriesAt = { asOf, entries: [], recorded: false, unreadable: [] };
     for (const filename of allPageFilenames(root)) {
-      const held = heldVersion(root, filename);
-      if (held === 'undone') continue;
+      const held = heldVersion(root, filename, day);
+      if (held === 'undone' || held === 'unrecorded') continue;
       if (held === null) {
         result.unreadable.push(filename);
         continue;
       }
-      if (held.days.from > day) continue;
       result.recorded = true;
       if (!held.withdrawn && (held.days.until === null || day < held.days.until)) result.entries.push(held.page);
     }
@@ -79,23 +84,57 @@ function requireDay(asOf: string): string {
 }
 
 /**
- * The version that answers for a page: its current file, or its last stored version once the file is gone. Null when that
- * version cannot be read. A current file that does not parse leaves its history unused, so an old version never answers for it.
- * An undo that removed a page it had created stores that page as its last version, with no file left: the page never held a
- * day, so it answers 'undone'.
+ * The version of a page that held on a day: the newest version that had started by then. The newest version ends on its own
+ * end, as heldDays gives it. An older version ends on its own valid_until, on the day a merge archived it, or where the version
+ * after it starts: an in-place replacement ends the version it replaced on its decision day. Null when a version on the way
+ * cannot be read, or when the current file does not parse, so an old version never answers for it. A version an undo reverted
+ * is passed over. An undo that removed a page it had created stores that page as its last version, with no file left: the
+ * page never held a day, so it answers 'undone'.
  */
-function heldVersion(root: string, filename: string): PageAnswer {
+function heldVersion(root: string, filename: string, day: string): PageAnswer {
   const versions = listPageVersions(root, filename);
-  const version = versions[versions.length - 1];
-  if (version === undefined || version.folded !== null) return null;
-  if (!version.current && pageFileExists(root, filename)) return null;
-  if (!version.current && version.op === 'undo') return 'undone';
-  const read = readStoredVersion(root, filename, version.revision);
-  if (read === null || read.page === null) return null;
-  if (read.verdict !== 'value' && read.verdict !== 'withdrawn') return null;
-  const days = heldDays(root, read.page, version.current ? null : version.supersededAt);
-  if (days === null) return null;
-  return { page: read.page, days, withdrawn: read.verdict === 'withdrawn' };
+  const newest = versions[versions.length - 1];
+  if (newest === undefined || newest.folded !== null) return null;
+  if (!newest.current && pageFileExists(root, filename)) return null;
+  if (!newest.current && newest.op === 'undo') return 'undone';
+  // The versions are read newest first. `newer` is the version read just before this one when it starts after the day; its
+  // start is `nextStart`, where this version ends unless an archive ends it first.
+  let newer: WikiPage | null = null;
+  let nextStart: string | null = null;
+  for (let index = versions.length - 1; index >= 0; index--) {
+    const version = versions[index];
+    if (version.folded !== null) return null;
+    // A version an undo reverted never held a day.
+    if (version.op === 'undo') continue;
+    const read = readStoredVersion(root, filename, version.revision);
+    if (read === null || read.page === null) return null;
+    if (read.verdict !== 'value' && read.verdict !== 'withdrawn') return null;
+    const withdrawn = read.verdict === 'withdrawn';
+    const days = heldDays(root, read.page, version.current ? null : version.supersededAt);
+    if (days === null) return null;
+    if (days.from > day) {
+      nextStart = days.from;
+      newer = read.page;
+      continue;
+    }
+    if (newer === null) return { page: read.page, days, withdrawn };
+    // The takeover moved the start of the newer version past the day, so this version, which it took over, does not hold on it.
+    if (tookOver(newer, read.page)) return 'unrecorded';
+    // An archive ends the version it archived on the archive day. Any other version ends where the newer one starts.
+    const own = read.page.frontmatter.valid_until === undefined ? null : worldDayOf(read.page.frontmatter.valid_until);
+    const archivedAt = version.op === 'merge' && version.supersededAt !== null ? worldDayOf(version.supersededAt) : null;
+    return { page: read.page, days: { from: days.from, until: own ?? archivedAt ?? nextStart }, withdrawn };
+  }
+  return 'unrecorded';
+}
+
+/**
+ * True when the newer version took over pages that the older one did not name: a supersede that moved the start of the page.
+ * Judged by the pages and not by the operation, since an import or a sync records a takeover as a plain write.
+ */
+function tookOver(newer: WikiPage, older: WikiPage): boolean {
+  const before = older.frontmatter.supersedes ?? [];
+  return (newer.frontmatter.supersedes ?? []).some(filename => !before.includes(filename));
 }
 
 /** A version by its number, or null when its stored text is missing or unreadable. */

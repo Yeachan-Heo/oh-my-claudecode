@@ -49,7 +49,7 @@ export const guide: GuideFile = {
       does: 'Another AI app sees only three OMC tools: memory_save saves a decision, memory_entry shows or corrects it, and recall_search finds it. All other OMC tools are hidden from that app. The app must support MCP, a common way to give tools to AI apps.',
       when: 'You use a second AI app on the same project. It should share your saved decisions, but it also gets all the other OMC tools.',
       example: 'In the other app\'s MCP settings, add OMC_MEMORY=1 and OMC_ONLY_TOOLS=memory to the env of the OMC server. Restart the app, and it lists three OMC tools.',
-      after: 'A misspelled name stops the server, so the app gets no OMC tools. OMC_MEMORY=0 in the same env takes away the tools that save and correct. OMC_DISABLE_TOOLS can still hide some of the three. Do not set this in Claude Code\'s settings.json, or Claude loses its other OMC tools too.',
+      after: 'A misspelled name stops the server, so the app gets no OMC tools. OMC_MEMORY=0 in the same env takes away all three tools, unless OMC_RECALL_SEARCH=1 keeps recall_search. OMC_DISABLE_TOOLS can still hide some of the three. Do not set this in Claude Code\'s settings.json, or Claude loses its other OMC tools too.',
       with: [
         { feature: 'memory', why: 'Explains how decisions are saved, found and corrected.' },
         { feature: 'memory-project', why: 'Chooses the project whose memory the other app uses.' },
@@ -70,7 +70,7 @@ export const guide: GuideFile = {
       does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, or on every message with OMC_MEMORY=1, OMC compares your words with the saved notes and rules and with approved wiki pages, and adds up to three matches to your message.',
       when: 'You ask Claude to remember why the team dropped Redis, and the answer is in a note from last month.',
       example: 'You write: remember how we deploy to staging? The saved note about staging goes to Claude with your question.',
-      after: 'A wiki page counts as approved only if recall: true and a recall_summary stand at its top; you add them by hand. By default only trigger words such as remember, last time or pamiętasz start the lookup; OMC_MEMORY=1 makes it every message, locally. Claude Code\'s own memory is not searched. Needs the OMC plugin.',
+      after: 'With OMC_MEMORY=1, a page is approved by omc memory approve <id> until it changes; else it needs recall: true and a recall_summary. Trigger words like remember, last time or pamiętasz start the lookup, unless OMC_MEMORY=1 makes it every message, locally. Claude Code\'s own memory is not searched. Needs the OMC plugin.',
       with: [
         { feature: 'memory-index', why: 'When no approved note matches, Claude gets the titles of other matching wiki pages.' },
         { feature: 'memory-capture', why: 'Helps you save notes, so that there is something to find.' },

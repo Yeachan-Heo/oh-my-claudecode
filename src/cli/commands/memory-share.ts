@@ -1,7 +1,8 @@
 /**
  * `omc memory share <id>`: copies one active entry of the project into `.omc/wiki-shared`, the folder the repository commits.
- * Nothing is committed here; the output names the file to add, or the ignore rule that keeps git from taking it. Returns its
- * exit code: 0 done, 1 refused or failed. With --json the command prints one JSON object with an `ok` field.
+ * A superseded or withdrawn entry gets no new copy; its existing copy is marked with that state instead. Nothing is committed here;
+ * the output names the files to add, or the ignore rule that keeps git from taking them. Returns its exit code: 0 done, 1 refused
+ * or failed. With --json the command prints one JSON object with an `ok` field.
  */
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, resolve } from 'node:path';
@@ -60,7 +61,7 @@ function ignoringRuleOf(path: string): string | null {
   return rule === '' ? 'an ignore rule that git does not name' : rule;
 }
 
-/** Copies the entry into the shared folder and prints the file to add. */
+/** Copies the entry into the shared folder and prints the files to add. */
 export function memoryShareCommand(name: string, options: MemoryShareOptions): ExitCode {
   const json = options.json === true;
   const refusal = memoryWriteRefusal();
@@ -72,10 +73,20 @@ export function memoryShareCommand(name: string, options: MemoryShareOptions): E
     completeOmcGitExclude(dirname(dirname(ref.path)));
     const ignoredBy = ignoringRuleOf(ref.path);
     const path = terminalText(ref.path);
-    const add = `git -C "${terminalText(project)}" add "${path}"`;
-    const data = ignoredBy === null ? { id: ref.id, path: ref.path } : { id: ref.id, path: ref.path, ignoredBy };
+    const addPaths = [ref.path, ...ref.updated.map(copy => copy.path)];
+    const add = `git -C "${terminalText(project)}" add ${addPaths.map(item => `"${terminalText(item)}"`).join(' ')}`;
+    const removed = ref.removed.map(copy => copy.path);
+    const updated = ref.updated.map(copy => copy.path);
+    const data = ignoredBy === null
+      ? { id: ref.id, path: ref.path, removed, updated }
+      : { id: ref.id, path: ref.path, removed, updated, ignoredBy };
+    const head = ref.lifecycle === 'active'
+      ? `Shared ${terminalText(ref.id)} to ${path}.`
+      : `${terminalText(entryIdOf(name))} is ${ref.lifecycle}: its team copy now says so.`;
     return succeed(json, data, [
-      `Shared ${terminalText(ref.id)} to ${path}.`,
+      head,
+      ...removed.map(item => `Removed the earlier copy ${terminalText(item)}. Commit that removal, or the repository keeps the text.`),
+      ...updated.map(item => `Marked ${terminalText(item)} as no longer in force.`),
       ignoredBy === null
         ? `Nothing is committed. Add the file to the repository with: ${add}`
         : `Nothing is committed. Git ignores the file by the rule ${terminalText(ignoredBy)}, so git add will not take it. Change that rule, then run: ${add}`,
@@ -89,7 +100,9 @@ export function memoryShareCommand(name: string, options: MemoryShareOptions): E
 export function registerMemoryShareCommand(memoryCmd: Command): void {
   memoryCmd
     .command('share <id>')
-    .description('Copy one active entry into .omc/wiki-shared, the folder the repository commits; nothing is committed here')
+    .description(
+      'Copy one active entry into .omc/wiki-shared, the folder the repository commits; nothing is committed here. A superseded or withdrawn entry only marks its existing copy',
+    )
     .option('--project <dir>', 'Project directory (default: the current one)')
     .option('--json', 'Print one JSON object')
     .action((id: string, options: MemoryShareOptions) => {

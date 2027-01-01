@@ -60,7 +60,9 @@ export const wikiEvidenceTool: ToolDefinition<typeof wikiEvidenceSchema> = {
   description: 'Evidence for wiki claims. attach records a file (its sha256, and a copy up to 1 MiB) or a reference (url, session, command, page) and returns its id. get returns the record and its state: ok, drift (the file changed since attach), missing, or not-hashed. reconcile lists drifted and missing files; with dryRun false it stores the current hashes.',
   schema: wikiEvidenceSchema,
   handler: async (args) => {
-    if (args.action === 'attach' || (args.action === 'reconcile' && args.dryRun === false)) {
+    // get and a dry reconcile only read. Attach, a reconcile that stores hashes, and any action the schema does not name write.
+    const reads = args.action === 'get' || (args.action === 'reconcile' && args.dryRun !== false);
+    if (!reads) {
       const refusal = memoryWriteRefusal();
       if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     }
@@ -89,6 +91,7 @@ export const wikiEvidenceTool: ToolDefinition<typeof wikiEvidenceSchema> = {
         if (!descriptor) throw new Error(`evidence not found: ${args.id}`);
         return jsonResult({ ...descriptor, state: evidenceState(root, descriptor).state });
       }
+      if (args.action !== 'reconcile') throw new Error(`unknown action: ${String(args.action)}`);
       return jsonResult(reconcileEvidence(root, args.dryRun !== false));
     } catch (error) {
       return errorResult('Error in wiki evidence', error);
@@ -157,6 +160,8 @@ function claimWriteInput(args: WikiClaimArgs, requestId: string): ClaimWriteInpu
   };
 }
 
+const CLAIM_WRITE_ACTIONS: ReadonlySet<string> = new Set(['add', 'annotate', 'correct', 'withdraw']);
+
 /** wiki_claim: write a claim (add, annotate, correct, withdraw) or read one (get). */
 export const wikiClaimTool: ToolDefinition<typeof wikiClaimSchema> = {
   name: 'wiki_claim',
@@ -177,6 +182,7 @@ export const wikiClaimTool: ToolDefinition<typeof wikiClaimSchema> = {
         if (!view) throw new Error(`claim not found: ${args.id}`);
         return jsonResult(view);
       }
+      if (!CLAIM_WRITE_ACTIONS.has(args.action)) throw new Error(`unknown action: ${String(args.action)}`);
       if (!args.requestId) throw new Error(`${args.action} needs requestId`);
       const outcome = runClaimWrite(root, claimWriteInput(args, args.requestId));
       return outcome.status === 'reused'

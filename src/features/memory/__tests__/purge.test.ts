@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { basename, dirname, join, resolve, sep } from 'path';
 import { copyName } from '../../memory-bundle/import.js';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
@@ -26,7 +26,25 @@ import { createEntry, type EntryRecord, readEntry, replaceEntry, type ReplaceOpt
 import { globalWikiOf } from '../global.js';
 import { registerProject } from '../projects.js';
 import { planPurge, PurgeError, purgeEntry } from '../purge.js';
+import { TEAM_KEYS_FILE } from '../team-link.js';
 import { shareEntry } from '../team.js';
+
+/** The files of one name under one folder whose write fails with a permission error while they are set. A mock, not file modes, so the failure also happens for root. */
+const blockedWrite = vi.hoisted(() => ({ folder: '', name: '' }));
+
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      const path = resolve(String(args[0]));
+      if (blockedWrite.folder !== '' && path.startsWith(blockedWrite.folder + sep) && basename(path) === blockedWrite.name) {
+        throw Object.assign(new Error(`EACCES: permission denied, open '${path}'`), { code: 'EACCES' });
+      }
+      return actual.atomicWriteFileSync(...args);
+    },
+  };
+});
 
 const ALPHA = 'ALPHA-MARK';
 const BETA = 'BETA-MARK';
@@ -66,6 +84,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  blockedWrite.folder = '';
   restoreEnv('HOME', savedHome);
   restoreEnv('USERPROFILE', savedUserProfile);
   restoreEnv('OMC_HOME', savedOmcHome);
@@ -380,7 +399,7 @@ describe('purge of a memory entry', () => {
     const plan = planPurge(dir, 'missing.md');
 
     expect(plan.items).toEqual([]);
-    expect(purgeEntry(plan)).toEqual({ done: [], remaining: [] });
+    expect(purgeEntry(plan)).toEqual({ done: [], remaining: [], skipped: [] });
     expect(filesContaining(base, 'Session cache keeps 5 minutes.')).toEqual(before);
   });
 
@@ -426,15 +445,19 @@ describe('purge of a memory entry', () => {
     expect(requireEntry(dir, projectId).title).toBe('Port rule');
   });
 
-  it('removes the team copy of an entry, and refuses a team copy that is a link', () => {
+  it('removes the team copy of an entry, and leaves no copy for the next run', () => {
     const dir = project('team');
     const id = createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' }).id;
     const copy = shareEntry(dir, id).path;
     expect(planPurge(dir, id).items.map(item => item.kind)).toContain('shared');
 
-    purgeEntry(planPurge(dir, id));
+    const result = purgeEntry(planPurge(dir, id));
     expect(existsSync(copy)).toBe(false);
+    expect(result.remaining).toEqual([]);
+  });
 
+  it('names the team folder when a team copy is a link, and purges the rest of the entry', () => {
+    const dir = project('team-link');
     const bakery = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
     const linked = shareEntry(dir, bakery).path;
     const outside = join(base, 'outside-copy.md');
@@ -442,9 +465,243 @@ describe('purge of a memory entry', () => {
     unlinkSync(linked);
     symlinkSync(outside, linked);
 
-    expect(() => planPurge(dir, bakery)).toThrow(PurgeError);
+    const plan = planPurge(dir, bakery);
+    expect(plan.skipped).toEqual([{ path: join(dir, '.omc', 'wiki-shared'), reason: expect.stringContaining('is a link') }]);
+    const result = purgeEntry(plan);
+
+    expect(result.remaining).toEqual([]);
+    expect(existsSync(join(wikiOf(dir), bakery))).toBe(false);
+    expect(lstatSync(linked).isSymbolicLink()).toBe(true);
     expect(readFileSync(outside, 'utf8')).toBe('outside text\n');
-    expect(existsSync(join(wikiOf(dir), bakery))).toBe(true);
+  });
+
+  it('removes the team copy named after the masked title, and keeps the copy of another entry made at the same time', () => {
+    const dir = project('team-masked');
+    const id = createEntry(dir, { title: 'Deploy key AKIAIOSFODNN7EXAMPLE', body: 'Deploy uses the key.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    const other = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const otherCopy = shareEntry(dir, other).path;
+    expect(requireEntry(dir, other).created).toBe(requireEntry(dir, id).created);
+    expect(basename(copy)).not.toMatch(/akiaiosfodnn7example/i);
+    expect(planPurge(dir, id).items.map(item => item.kind)).toContain('shared');
+
+    purgeEntry(planPurge(dir, id));
+
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(otherCopy)).toBe(true);
+  });
+
+  it('removes the team copy an earlier version wrote under the entry id, together with the masked one', () => {
+    const dir = project('team-legacy');
+    const id = createEntry(dir, { title: 'Deploy key AKIAIOSFODNN7EXAMPLE', body: 'Deploy uses the key.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    const legacy = join(dirname(copy), id);
+    writeText(legacy, readFileSync(copy, 'utf8'));
+
+    purgeEntry(planPurge(dir, id));
+
+    expect(existsSync(legacy)).toBe(false);
+    expect(existsSync(copy)).toBe(false);
+  });
+
+  it('removes the team copies of an entry under every name, also when the entry is only in the archive', () => {
+    const dir = project('team-archived');
+    const merged = createEntry(dir, { title: 'Deploy key AKIAIOSFODNN7EXAMPLE', body: 'Deploy uses the key.', decidedOn: '2027-01-02' }).id;
+    const kept = createEntry(dir, { title: 'Deploy guide', body: 'Deploy guide text.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, merged).path;
+    const legacy = join(dirname(copy), merged);
+    writeText(legacy, readFileSync(copy, 'utf8'));
+    runWikiLifecycle(dir, { action: 'merge', page: kept, other: merged, requestId: 'req-merge-team', reason: 'duplicate' });
+    expect(existsSync(join(wikiOf(dir), merged))).toBe(false);
+    expect(existsSync(join(wikiOf(dir), 'archive', merged))).toBe(true);
+
+    const plan = planPurge(dir, merged);
+    expect(plan.items.filter(item => item.kind === 'shared').map(item => item.path).sort()).toEqual([copy, legacy].sort());
+    const result = purgeEntry(plan);
+
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(legacy)).toBe(false);
+    expect(result.remaining).toEqual([]);
+  });
+
+  it('finishes a purge that stopped before its team copies went, for an entry that is only in the archive', () => {
+    const dir = project('team-restart');
+    const merged = createEntry(dir, { title: 'Deploy key AKIAIOSFODNN7EXAMPLE', body: 'Deploy uses the key.', decidedOn: '2027-01-02' }).id;
+    const kept = createEntry(dir, { title: 'Deploy guide', body: 'Deploy guide text.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, merged).path;
+    runWikiLifecycle(dir, { action: 'merge', page: kept, other: merged, requestId: 'req-merge-restart', reason: 'duplicate' });
+
+    const first = planPurge(dir, merged);
+    // The run stopped before its team copies and its archived copy were removed.
+    purgeEntry({ ...first, items: first.items.filter(item => item.kind !== 'shared' && item.kind !== 'archive') });
+    expect(existsSync(copy)).toBe(true);
+    expect(existsSync(join(wikiOf(dir), 'archive', merged))).toBe(true);
+
+    const result = purgeEntry(planPurge(dir, merged));
+
+    expect(result.remaining).toEqual([]);
+    expect(existsSync(copy)).toBe(false);
+    expect(existsSync(join(wikiOf(dir), 'archive', merged))).toBe(false);
+    expect(planPurge(dir, merged).items).toEqual([]);
+  });
+
+  it('keeps a team file another person wrote under the entry name, in this run and the next', () => {
+    const dir = project('team-same-name');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    // A colleague shared an entry with the same title and creation time; their copy sits under the same name.
+    const colleague = project('team-same-name-colleague');
+    const theirs = shareEntry(colleague, createEntry(colleague, { title: 'Bakery hours', body: 'Bakery opens at seven.', decidedOn: '2027-01-02' }).id).path;
+    const theirText = readFileSync(theirs, 'utf8');
+    writeText(copy, theirText);
+
+    const first = planPurge(dir, id);
+    expect(first.items.map(item => item.kind)).not.toContain('shared');
+    expect(first.skipped).toEqual([]);
+    const firstResult = purgeEntry(first);
+    expect(firstResult.remaining).toEqual([]);
+    expect(firstResult.skipped).toEqual([]);
+    expect(readFileSync(copy, 'utf8')).toBe(theirText);
+
+    const next = planPurge(dir, id);
+    expect(next.items.map(item => item.kind)).not.toContain('shared');
+    expect(next.skipped).toEqual([]);
+    expect(purgeEntry(next).remaining).toEqual([]);
+    expect(readFileSync(copy, 'utf8')).toBe(theirText);
+  });
+
+  it('removes its own team copy when the page is already gone, as after an interrupted purge', () => {
+    const dir = project('team-by-hand');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    unlinkSync(join(wikiOf(dir), id));
+
+    const plan = planPurge(dir, id);
+    expect(plan.items).toContainEqual({ kind: 'shared', path: copy });
+    expect(plan.skipped).toEqual([]);
+    const result = purgeEntry(plan);
+
+    expect(result.remaining).toEqual([]);
+    expect(existsSync(copy)).toBe(false);
+  });
+
+  it('keeps a file named after the entry that carries no team tag', () => {
+    const dir = project('team-plain');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    const plain = join(dirname(copy), id);
+    writeText(plain, readFileSync(copy, 'utf8').replace(/^team_entry: .*\n/m, ''));
+    const plainText = readFileSync(plain, 'utf8');
+    expect(plainText).not.toContain('team_entry:');
+
+    const result = purgeEntry(planPurge(dir, id));
+
+    expect(existsSync(copy)).toBe(false);
+    expect(readFileSync(plain, 'utf8')).toBe(plainText);
+    expect(result.remaining).toEqual([]);
+  });
+
+  it('keeps a team file another person put at the copy path after the plan was made', () => {
+    const dir = project('team-replaced');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    const colleague = project('team-replaced-colleague');
+    const theirs = shareEntry(colleague, createEntry(colleague, { title: 'Bakery hours', body: 'Bakery opens at seven.', decidedOn: '2027-01-02' }).id).path;
+    const theirText = readFileSync(theirs, 'utf8');
+
+    const plan = planPurge(dir, id);
+    expect(plan.items).toContainEqual({ kind: 'shared', path: copy });
+    writeText(copy, theirText);
+    const result = purgeEntry(plan);
+
+    expect(readFileSync(copy, 'utf8')).toBe(theirText);
+    expect(result.done.map(item => item.kind)).not.toContain('shared');
+    expect(result.remaining).toEqual([]);
+  });
+
+  it('removes a team copy under another name when it carries the entry tag', () => {
+    const dir = project('team-renamed');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    const renamed = join(dirname(copy), 'moved-by-hand.md');
+    renameSync(copy, renamed);
+
+    const plan = planPurge(dir, id);
+    expect(plan.items).toContainEqual({ kind: 'shared', path: renamed });
+    const result = purgeEntry(plan);
+
+    expect(existsSync(renamed)).toBe(false);
+    expect(result.remaining).toEqual([]);
+  });
+
+  it('names the team folder when its keys cannot be read, and purges the rest of the entry', () => {
+    const dir = project('team-keys');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+    const keys = join(wikiOf(dir), TEAM_KEYS_FILE);
+    writeText(keys, '{"keys": ');
+
+    const plan = planPurge(dir, id);
+    expect(plan.skipped).toEqual([{ path: join(dir, '.omc', 'wiki-shared'), reason: expect.stringContaining('team keys cannot be read') }]);
+    const result = purgeEntry(plan);
+
+    expect(result.remaining).toEqual([]);
+    expect(existsSync(join(wikiOf(dir), id))).toBe(false);
+    expect(existsSync(copy)).toBe(true);
+    expect(readFileSync(keys, 'utf8')).toBe('{"keys": ');
+  });
+
+  it('keeps the team copy of a project entry when the library entry with the same id is purged', () => {
+    const dir = project('team-global');
+    const id = createEntry(dir, { title: 'Port rule', body: 'Project keeps port 8080.' }).id;
+    const copy = shareEntry(dir, id).path;
+    createEntry(globalWikiOf(dir), { title: 'Port rule', body: 'Reservations keep port 9090.' });
+    expect(readEntry(globalWikiOf(dir), id)).not.toBeNull();
+
+    const result = purgeEntry(planPurge(dir, id, 'global'));
+
+    expect(result.remaining).toEqual([]);
+    expect(readEntry(globalWikiOf(dir), id)).toBeNull();
+    expect(existsSync(copy)).toBe(true);
+    expect(requireEntry(dir, id).title).toBe('Port rule');
+  });
+
+  it('drops the superseded_by that names a removed replacement, keeps the page superseded, and leaves no dangling link', () => {
+    const dir = project('predecessor');
+    const old = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' });
+    const next = replaceEntry(
+      dir,
+      old.id,
+      { title: 'Cache TTL v2', body: 'Cache TTL is 60 seconds.', decidedOn: '2027-01-03' },
+      optionsFor(requireEntry(dir, old.id), 'req-predecessor'),
+    );
+
+    const plan = planPurge(dir, next.id);
+    expect(plan.items.map(item => item.kind)).toContain('predecessor');
+    purgeEntry(plan);
+
+    expect(existsSync(join(wikiOf(dir), next.id))).toBe(false);
+    expect(requireEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded' });
+    expect(requireEntry(dir, old.id).supersededBy).toBeUndefined();
+    expect(planPurge(dir, next.id).items).toEqual([]);
+  });
+
+  it('writes the predecessor without a history version that names the removed replacement', () => {
+    const dir = project('predecessor-history');
+    const old = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' });
+    const next = replaceEntry(
+      dir,
+      old.id,
+      { title: 'Cache TTL v2', body: 'Cache TTL is 60 seconds.', decidedOn: '2027-01-03' },
+      optionsFor(requireEntry(dir, old.id), 'req-predecessor-history'),
+    );
+    const history = join(wikiOf(dir), '.history');
+
+    purgeEntry(planPurge(dir, next.id));
+
+    expect(requireEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded' });
+    expect(requireEntry(dir, old.id).supersededBy).toBeUndefined();
+    expect(existsSync(history) ? filesContaining(history, next.id) : []).toEqual([]);
   });
 
   it('removes from a pending recall handle only the items that name the entry', () => {
@@ -529,7 +786,7 @@ describe('purge of a memory entry', () => {
     const plan = planPurge(dir, id, 'global');
 
     expect(plan.items).toEqual([]);
-    expect(purgeEntry(plan)).toEqual({ done: [], remaining: [] });
+    expect(purgeEntry(plan)).toEqual({ done: [], remaining: [], skipped: [] });
     expect(isApproved(dir, id, sha)).toBe(true);
     expect(requireEntry(dir, id).title).toBe('Port rule');
   });
@@ -552,5 +809,37 @@ describe('purge of a memory entry', () => {
     expect(existsSync(join(globalWikiOf(dir).wikiDir, libraryId))).toBe(false);
     expect(readFileSync(join(stateOf(good), 'memory-recall.json'), 'utf8')).not.toContain(`global:${stem(libraryId)}`);
     expect(planPurge(dir, libraryId, 'project').skipped).toEqual([]);
+  });
+
+  it('names the other project where a write fails, and purges the rest of the other projects and the library', () => {
+    const dir = project('skip-write');
+    const first = project('skip-write-first');
+    const second = project('skip-write-second');
+    registerProject(first);
+    registerProject(second);
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
+    writeText(join(stateOf(first), 'memory-recall.json'), recallState({ [`global:${stem(libraryId)}`]: ALPHA }));
+    writeText(join(stateOf(second), 'memory-recall.json'), recallState({ [`global:${stem(libraryId)}`]: ALPHA }));
+    blockedWrite.folder = first;
+    blockedWrite.name = 'memory-recall.json';
+
+    const result = purgeEntry(planPurge(dir, libraryId, 'global'));
+
+    expect(result.skipped).toEqual([{ path: expect.stringContaining(first), reason: expect.stringContaining('EACCES') }]);
+    expect(result.remaining.map(item => item.kind)).toEqual(['recall']);
+    expect(existsSync(join(globalWikiOf(dir).wikiDir, libraryId))).toBe(false);
+    expect(readFileSync(join(stateOf(first), 'memory-recall.json'), 'utf8')).toContain(`global:${stem(libraryId)}`);
+    expect(readFileSync(join(stateOf(second), 'memory-recall.json'), 'utf8')).not.toContain(`global:${stem(libraryId)}`);
+  });
+
+  it('stops at a write that fails in this project, before the page of the entry is removed', () => {
+    const dir = project('skip-own-write');
+    const id = createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' }).id;
+    writeText(join(stateOf(dir), 'memory-recall.json'), recallState({ [`wiki:${stem(id)}`]: ALPHA }));
+    blockedWrite.folder = dir;
+    blockedWrite.name = 'memory-recall.json';
+
+    expect(() => purgeEntry(planPurge(dir, id))).toThrow('EACCES');
+    expect(existsSync(join(wikiOf(dir), id))).toBe(true);
   });
 });

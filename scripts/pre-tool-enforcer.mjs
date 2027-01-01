@@ -34,7 +34,7 @@ import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from 
 import { readDedupDenial } from './lib/read-dedup.mjs';
 import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
-import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { findWorkspaceRoot, projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { isBackgroundCall } from './lib/background-call.mjs';
 import { loadSecretLiterals } from './lib/secret-literals.mjs';
@@ -2051,22 +2051,9 @@ function resolveOmcRoot(startDir) {
     );
   }
 
-  // 2) Walk up looking for .omc-workspace marker
-  try {
-    let cursor = resolve(dir);
-    const home = (() => { try { return resolve(homedir()); } catch { return null; } })();
-    while (true) {
-      if (existsSync(join(cursor, '.omc-workspace'))) {
-        return join(cursor, '.omc');
-      }
-      const parent = dirname(cursor);
-      if (parent === cursor) break;
-      if (home && cursor === home) break;
-      cursor = parent;
-    }
-  } catch {
-    // walk failed — continue to git fallback
-  }
+  // 2) The .omc-workspace marker, found by the shared walk that stops at $HOME before it tests a marker
+  const workspaceRoot = findWorkspaceRoot(dir);
+  if (workspaceRoot) return join(workspaceRoot, '.omc');
 
   // 3) git rev-parse --show-toplevel
   try {
@@ -4807,9 +4794,10 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'generate_music', 'remote_task', 'github_publish', 'gitlab_write', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel']);
 // The memory write tools an off-record session refuses while OMC_MEMORY=1 (memorySwitch('memory')). These write on every call.
 // The list mirrors MEMORY_WRITE_TOOL_NAMES in src/tools/http-invoke.ts.
-const MEMORY_WRITE_TOOLS = new Set(['memory_feedback', 'project_memory_write', 'project_memory_add_directive', 'project_memory_remove_directive', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'wiki_ingest', 'wiki_add', 'wiki_delete', 'wiki_lifecycle']);
-// The tools that also read: a call writes when its action is one of the listed ones. Tools whose write depends on another argument are in isMemoryWriteCall.
-const MEMORY_WRITE_ACTIONS = new Map([['memory_entry', ['edit', 'withdraw', 'undo', 'link', 'unlink']], ['memory_conflicts', ['resolve']], ['memory_blacklist', ['add', 'remove']], ['wiki_claim', ['add', 'annotate', 'correct', 'withdraw']]]);
+const MEMORY_WRITE_TOOLS = new Set(['memory_feedback', 'project_memory_write', 'project_memory_add_directive', 'project_memory_remove_directive', 'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune', 'wiki_ingest', 'wiki_add', 'wiki_delete', 'wiki_lifecycle', 'shared_memory_write', 'shared_memory_delete', 'shared_memory_cleanup']);
+// The tools that also read: a call reads only when its action is one of the listed ones, so a missing or unknown action writes.
+// Tools whose write depends on another argument are in isMemoryWriteCall. The list mirrors MEMORY_READ_ACTIONS in src/tools/http-invoke.ts.
+const MEMORY_READ_ACTIONS = new Map([['memory_entry', ['show', 'list', 'history']], ['memory_conflicts', ['list']], ['memory_blacklist', ['list']], ['wiki_claim', ['get']]]);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -4826,7 +4814,7 @@ function endsOrReadsVoiceCall(input) {
 function isMemoryWriteCall(tool, toolInput) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
   if (MEMORY_WRITE_TOOLS.has(tool)) return true;
-  if (MEMORY_WRITE_ACTIONS.has(tool)) return MEMORY_WRITE_ACTIONS.get(tool).includes(input.action);
+  if (MEMORY_READ_ACTIONS.has(tool)) return !MEMORY_READ_ACTIONS.get(tool).includes(input.action);
   switch (tool) {
     case 'memory_save': return input.preview !== true;
     case 'wiki_evidence': return input.action === 'attach' || (input.action === 'reconcile' && input.dryRun === false);

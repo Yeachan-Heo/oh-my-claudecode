@@ -13,6 +13,7 @@ import { join } from 'node:path';
 
 import {
   insertTrigrams,
+  MAX_QUERY_WORDS,
   MAX_SCORED_PAGES,
   searchTrigrams,
   type TrigramDatabase,
@@ -104,6 +105,20 @@ const DOCS: TrigramDoc[] = [
   { key: 'zh-ja', text: '東京の天気' },
 ];
 
+// Distinct three-letter words: each has one trigram, the word itself, so a query of them has one trigram per word.
+const longQueryWords = (): string[] => {
+  const letters = 'bcdfghjk';
+  return Array.from({ length: MAX_QUERY_WORDS * 3 + 4 }, (_, index) => {
+    let word = '';
+    let rest = index;
+    for (let i = 0; i < 3; i++) {
+      word = letters[rest % letters.length] + word;
+      rest = Math.floor(rest / letters.length);
+    }
+    return word;
+  });
+};
+
 // Wraps a connection and counts the rows the search reads back from the trigram table: one row is one page scored.
 const countingDatabase = (db: Opened, counter: { rows: number }): TrigramDatabase => ({
   exec: (sql) => db.exec(sql),
@@ -145,6 +160,39 @@ describe('trigram index: the cost of a search', () => {
     if (!result.supported) throw new Error(result.reason);
     expect(counter.rows).toBe(2);
     expect(keysOf(result.hits)).toEqual(['first', 'second']);
+  });
+
+  it('builds the candidate query from at most MAX_QUERY_WORDS words of a very long query', () => {
+    const words = longQueryWords();
+    const db = openIndex(ENGINES[0], [{ key: 'page', text: words.slice(0, 3).join(' ') }]);
+    const matches: string[] = [];
+    const recording: TrigramDatabase = {
+      exec: (sql) => db.exec(sql),
+      prepare: (sql) => {
+        const statement = db.prepare(sql);
+        return {
+          run: (...params) => statement.run(...params),
+          all: (...params) => {
+            if (sql.includes('MATCH')) matches.push(String(params[0]));
+            return statement.all(...params);
+          },
+        };
+      },
+    };
+    const result = searchTrigrams(recording, words.join(' '), { match: 'any' }, 10);
+    if (!result.supported) throw new Error(result.reason);
+    expect(matches).toHaveLength(1);
+    expect(matches[0].split(' OR ')).toHaveLength(MAX_QUERY_WORDS);
+    expect(keysOf(result.hits)).toEqual(['page']);
+  });
+
+  it('all still requires a query word past the cap', () => {
+    const words = longQueryWords();
+    const db = openIndex(ENGINES[0], [
+      { key: 'full', text: words.join(' ') },
+      { key: 'missing-last', text: words.slice(0, -1).join(' ') },
+    ]);
+    expect(keysOf(searchHits(db, words.join(' '), 'all'))).toEqual(['full']);
   });
 });
 

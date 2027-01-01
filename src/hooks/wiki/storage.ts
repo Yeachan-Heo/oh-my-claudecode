@@ -208,7 +208,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       if (unreadable(key)) return unreadableList();
       return blockLists.get(key) ?? parseYamlArray(value);
     };
-    const relations = parseRelations(fm.relations);
+    const relations = relationsReadable(yamlBlock) ? parseRelations(fm.relations) : null;
     const aliases = listValue('aliases', fm.aliases);
     const mergedFrom = listValue('merged_from', fm.merged_from);
     const supersedes = listValue('supersedes', fm.supersedes);
@@ -300,6 +300,17 @@ function parseRelations(value: string | undefined): WikiRelation[] | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether every relations line of the block reads as a list of relations. The parser takes the last such line, so a readable
+ * line after an unreadable one would make the unreadable line look claimed, and a write would drop it. One unreadable line
+ * therefore makes the whole key unreadable, and all its lines stay raw.
+ */
+function relationsReadable(yamlBlock: string): boolean {
+  return yamlBlock.split('\n')
+    .filter(line => topLevelKey(line) === 'relations')
+    .every(line => parseRelations(parseSimpleYaml(line).relations) !== null);
 }
 
 function isWikiRelation(value: unknown): value is WikiRelation {

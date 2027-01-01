@@ -20,6 +20,9 @@
  * memory folder, a global entry's beside the global library, so every project of this device checks them.
  * A damaged bundle (a critical lint issue or an unreadable one) is rejected; a skill whose location goes
  * through a symbolic link is skipped with a warning and its text goes once to the conflicts; the other devices still import.
+ * The team keys of the project (see team-link.ts) travel as `team_keys` in the root index of the device folder, so each device recognises
+ * the team copies of the others. A pull adds the keys of the accepted folders to its own key file and never removes one. An export
+ * never carries them: it is written without the option that adds the keys.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
@@ -31,6 +34,7 @@ import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { machineIdReading } from '../../utils/cache-occupancy.js';
 import { globalWikiOf } from '../memory/global.js';
+import { addTeamKeys, readTeamKeys, TeamKeysError, teamKeysIn } from '../memory/team-link.js';
 import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
 import { type GlobalWiki, pageFileExists, readAllPages, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
@@ -303,7 +307,7 @@ function forgetMarkers(file: string, keys: readonly string[]): void {
  */
 export function recordDeletion(projectRoot: string, page: BundleElement, scope: SyncScope): void {
   const key = keyOfScope(page, scope);
-  const version = shareVersionOf(maskElement(page));
+  const version = markedVersionOf(maskElement(page));
   updateMarkers(markersFileOf(projectRoot, scope), (markers) => {
     markers.set(key, version);
   });
@@ -318,6 +322,19 @@ function shareVersionOf(element: Pick<BundleElement, 'body' | 'meta'>): string {
   const meta = { ...element.meta };
   delete meta.history;
   return versionOf({ body: element.body, meta });
+}
+
+/**
+ * The version a deletion marker keeps and a pull compares: the share version without the recall approval, which belongs to each device. A page
+ * that comes back with the same text and another approval is still the deleted page.
+ */
+function markedVersionOf(element: Pick<BundleElement, 'body' | 'meta'>): string {
+  const frontmatter = element.meta.frontmatter as WikiPageFrontmatter | undefined;
+  if (frontmatter === undefined) return shareVersionOf(element);
+  const kept: WikiPageFrontmatter = { ...frontmatter };
+  delete kept.recall;
+  delete kept.recall_summary;
+  return shareVersionOf({ body: element.body, meta: { ...element.meta, frontmatter: kept } });
 }
 
 /**
@@ -479,7 +496,9 @@ function planConflicts(
     }
     if (!raw) {
       // A deleted entry that this folder carries again is held until the user accepts it. A version that differs from the deleted one is new.
-      if (markers.get(key) === shareVersionOf(element)) {
+      // A marker written before markedVersionOf kept the approval in its version, so it is matched with the share version as well.
+      const marked = markers.get(key);
+      if (marked === markedVersionOf(element) || marked === shareVersionOf(element)) {
         if (acceptReturned) plan.restored.push(key);
         else {
           plan.returned.push(key);
@@ -604,6 +623,7 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
   const acceptReturned = options.acceptReturned === true;
 
   if (options.pull) {
+    const teamKeys: string[] = [];
     for (const entry of readdirSync(shared).sort()) {
       const path = join(shared, entry);
       // Hidden entries are not devices: a sync folder holds tool state such as .git or .stfolder.
@@ -661,6 +681,7 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
           report.rejected.push({ device: entry, reason: result.refused });
           continue;
         }
+        teamKeys.push(...teamKeysIn(rootIndexData(incoming)));
         for (const key of plan.restored) {
           markers.project.delete(key);
           restoredKeys.project.push(key);
@@ -694,6 +715,12 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
         // One bundle that fails does not stop the others.
         report.rejected.push({ device: entry, reason: `error: ${(error as Error).message}` });
       }
+    }
+    try {
+      addTeamKeys(options.projectRoot, teamKeys);
+    } catch (error) {
+      if (!(error instanceof TeamKeysError)) throw error;
+      report.warnings.push(`team keys were not taken: ${error.message}`);
     }
 
     // The global library travels only with its consent, and a checkout of this memory shares one global library with the others on this machine,
@@ -774,6 +801,14 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
     });
     skipped.push(...unreadable.map((entry) => unreadableEntryNote(entry, files)));
     report.warnings.push(...skipped.map((item) => `push: skipped: ${item}`));
+    let keys: string[] = [];
+    try {
+      keys = readTeamKeys(options.projectRoot);
+    } catch (error) {
+      if (!(error instanceof TeamKeysError)) throw error;
+      report.warnings.push(`push: ${error.message}; the team keys are not pushed`);
+    }
+    if (keys.length > 0) refreshBundleIndex(files, { teamKeys: keys });
     const written = writeBundleDir(deviceDir, files).written;
     report.pushed = written;
     report.changed += written;

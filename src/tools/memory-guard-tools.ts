@@ -74,7 +74,8 @@ export const memoryConflictsTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: MemoryConflictsArgs) => {
-    if (args.action === 'resolve') {
+    // Only list reads. Any other action, a missing one included, is asked the gate first.
+    if (args.action !== 'list') {
       const refusal = memoryWriteRefusal();
       if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
     }
@@ -97,6 +98,7 @@ export const memoryConflictsTool: ToolDefinition<{
         const lines = open.map(conflict => `- ${conflict.a} <-> ${conflict.b}`);
         return { content: [{ type: 'text' as const, text: `Open memory conflicts: ${open.length}\n${lines.join('\n')}` }] };
       }
+      if (args.action !== 'resolve') throw new Error(`unknown action: ${String(args.action)}`);
 
       if (args.id === undefined || args.resolution === undefined) {
         return {
@@ -186,7 +188,8 @@ export const memoryBlacklistTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: MemoryBlacklistArgs) => {
-    if (args.action === 'add' || args.action === 'remove') {
+    // Only list reads. Any other action, a missing one included, is asked the gate first.
+    if (args.action !== 'list') {
       const refusal = memoryWriteRefusal();
       if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
     }
@@ -213,6 +216,7 @@ export const memoryBlacklistTool: ToolDefinition<{
         };
       }
 
+      if (args.action !== 'add') throw new Error(`unknown action: ${String(args.action)}`);
       if (args.pattern === undefined) throw new Error('add needs pattern');
       const kind = args.kind ?? 'substring';
       if (kind === 'regex') assertSafeRegex(args.pattern);

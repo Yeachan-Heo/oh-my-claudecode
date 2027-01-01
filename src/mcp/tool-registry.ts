@@ -243,10 +243,11 @@ function memorySwitchUnset(env: OptInEnv): boolean {
 }
 
 /**
- * Prepares this process for the group named in OMC_ONLY_TOOLS, before the list is built. The handlers read process.env, so the
- * memory switch is set there too. With OMC_MEMORY_PROJECT naming a project that resolves, the process starts in that project:
- * the memory tools then take it for their own repository, and the checks against foreign repositories stay as they are. A project
- * that does not resolve is left alone, and the tools refuse each call with the reason.
+ * Prepares this process for the group named in OMC_ONLY_TOOLS. standalone-server.ts calls it at start, before it builds the list;
+ * importing this module does not. The handlers read process.env, so the memory switch is set there too. With OMC_MEMORY_PROJECT
+ * naming a project that resolves, the process starts in that project: the memory tools then take it for their own repository, and
+ * the checks against foreign repositories stay as they are. A project that does not resolve is left alone, and the tools refuse
+ * each call with the reason.
  */
 export function prepareOnlyToolsProcess(env: OptInEnv = process.env): void {
   if (parseOnlyTools(env.OMC_ONLY_TOOLS) === undefined) return;
@@ -257,9 +258,6 @@ export function prepareOnlyToolsProcess(env: OptInEnv = process.env): void {
   const project = resolveClientProject(env, process.cwd());
   if (project.ok) process.chdir(project.project.root);
 }
-
-// The list of the standalone server is built from process.env when the module loads, after the start-up of a named group.
-prepareOnlyToolsProcess();
 
 /** All tools of the standalone server, read from process.env when the module loads. */
 export const allTools: ToolDef[] = standaloneTools();

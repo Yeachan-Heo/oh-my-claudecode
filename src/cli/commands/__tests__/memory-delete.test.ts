@@ -9,9 +9,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { approveEntry, approveGlobalEntry, isApproved, isGlobalApproved } from '../../../features/memory/approvals.js';
-import { createEntry, readEntry } from '../../../features/memory/entries.js';
+import { createEntry, readEntry, replaceEntry } from '../../../features/memory/entries.js';
 import { globalWikiOf } from '../../../features/memory/global.js';
-import { purgeEntry } from '../../../features/memory/purge.js';
+import { planPurge, purgeEntry } from '../../../features/memory/purge.js';
 import {
   type CopyList,
   listCopies,
@@ -20,6 +20,7 @@ import {
   type SnapshotCopy,
 } from '../../../features/memory/purge-copies.js';
 import { registerProject } from '../../../features/memory/projects.js';
+import { TEAM_KEYS_FILE } from '../../../features/memory/team-link.js';
 import { shareEntry } from '../../../features/memory/team.js';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { memoryStateRoot } from '../../../lib/memory-location.js';
@@ -41,6 +42,7 @@ const itWithLinks = process.platform === 'win32' ? it.skip : it;
 
 const ENTRY_TEXT = 'Reservations keep port 8080.';
 const SNAPSHOT: SnapshotCopy = { path: 'backups/memory-2027-01-10.ndjson', omcRoot: 'omc', id: 'alpha.md', label: 'memory-2027-01-10.ndjson' };
+const LATER_SNAPSHOT: SnapshotCopy = { path: 'backups/memory-2027-01-12.ndjson', omcRoot: 'omc', id: 'alpha.md', label: 'memory-2027-01-12.ndjson' };
 const REMOTE: OutOfReachCopy = { kind: 'remote', label: 'remote sync copy' };
 const DAMAGED: OutOfReachCopy = {
   kind: 'damaged-snapshot',
@@ -238,18 +240,95 @@ describe('memory delete: backup copies', () => {
     expect(errored()).toContain(SNAPSHOT.label);
     expect(readEntry(project, id)).toBeNull();
   });
+
+  it('removing only backup copies exits 0 and removes them, when the entry itself is already gone', async () => {
+    copies({ removable: [SNAPSHOT] });
+    expect(await memoryDeleteCommand('gone.md', { project, yes: true, alsoBackups: true })).toBe(0);
+    expect(purgeCopies).toHaveBeenCalledWith(expect.objectContaining({ removable: [SNAPSHOT] }));
+    expect(logged()).toContain('Removed the text from 1 backup copy(ies).');
+  });
+
+  it('a copy made while the question is open is listed, asked for again, and removed only once agreed: exits 0', async () => {
+    const id = seed();
+    copies({ removable: [SNAPSHOT] });
+    const shownAtAnswer: string[] = [];
+    let asks = 0;
+    const confirm = vi.fn(async () => {
+      asks += 1;
+      shownAtAnswer.push(logged());
+      if (asks === 1) copies({ removable: [SNAPSHOT, LATER_SNAPSHOT] });
+      return true;
+    });
+    expect(await memoryDeleteCommand(id, { project, alsoBackups: true }, { interactive: true, confirm })).toBe(0);
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(shownAtAnswer[1]).toContain(LATER_SNAPSHOT.label);
+    expect(purgeCopies).toHaveBeenCalledWith(expect.objectContaining({ removable: [SNAPSHOT, LATER_SNAPSHOT] }));
+    expect(logged()).toContain('Removed the text from 2 backup copy(ies).');
+    expect(readEntry(project, id)).toBeNull();
+  });
+
+  it('a copy made while the question is open and refused on the second question removes nothing', async () => {
+    const id = seed();
+    copies({ removable: [SNAPSHOT] });
+    let asks = 0;
+    const confirm = vi.fn(async () => {
+      asks += 1;
+      if (asks === 1) {
+        copies({ removable: [SNAPSHOT, LATER_SNAPSHOT] });
+        return true;
+      }
+      return false;
+    });
+    expect(await memoryDeleteCommand(id, { project, alsoBackups: true }, { interactive: true, confirm })).toBe(1);
+    expect(purgeCopies).not.toHaveBeenCalled();
+    expect(readEntry(project, id)).not.toBeNull();
+    expect(logged()).toContain('Nothing was deleted.');
+  });
+
+  it('with --yes, a copy that appears before the removal stops the run and removes nothing', async () => {
+    const id = seed();
+    copies({ removable: [SNAPSHOT, LATER_SNAPSHOT] });
+    vi.mocked(listCopies).mockReturnValueOnce({ removable: [SNAPSHOT], outOfReach: [] });
+    expect(await memoryDeleteCommand(id, { project, yes: true, alsoBackups: true })).toBe(1);
+    expect(errored()).toContain(LATER_SNAPSHOT.label);
+    expect(purgeCopies).not.toHaveBeenCalled();
+    expect(readEntry(project, id)).not.toBeNull();
+  });
 });
 
 describe('memory delete: partial failure', () => {
   it('exits 1 and lists what is left when the entry removal stops with items still there', async () => {
     const id = seed();
     copies({ removable: [SNAPSHOT] });
-    vi.mocked(purgeEntry).mockImplementationOnce((plan) => ({ done: [], remaining: plan.items }));
+    vi.mocked(purgeEntry).mockImplementationOnce((plan) => ({ done: [], remaining: plan.items, skipped: [] }));
     expect(await memoryDeleteCommand(id, { project, yes: true, alsoBackups: true })).toBe(1);
     expect(errored()).toContain('Still there:');
     expect(errored()).toContain(id);
     expect(purgeCopies).not.toHaveBeenCalled();
     expect(readEntry(project, id)).not.toBeNull();
+  });
+
+  it('lists each other project whose memory could not be changed, finishes the rest of the run, and exits 1', async () => {
+    const id = seed();
+    const copy = shareEntry(project, id).path;
+    copies({ removable: [SNAPSHOT] });
+    const other = join(base, 'other-memory');
+    const realPurge = await vi.importActual<typeof import('../../../features/memory/purge.js')>('../../../features/memory/purge.js');
+    // The entry of this project is really removed; the other project's copy stays, as the real purge leaves it.
+    vi.mocked(purgeEntry).mockImplementationOnce(plan => ({
+      ...realPurge.purgeEntry(plan),
+      remaining: [{ kind: 'recall', path: join(other, 'state', 'memory-recall.json') }],
+      skipped: [{ path: other, reason: 'EACCES: permission denied' }],
+    }));
+    expect(await memoryDeleteCommand(id, { project, yes: true, alsoBackups: true })).toBe(1);
+    expect(readEntry(project, id)).toBeNull();
+    expect(existsSync(copy)).toBe(false);
+    expect(logged()).toContain('Commit that removal');
+    expect(purgeCopies).toHaveBeenCalledWith(expect.objectContaining({ removable: [SNAPSHOT] }));
+    expect(logged()).toContain('Removed the text from 1 backup copy(ies).');
+    expect(errored()).toContain(`Project memory not changed: ${other}: EACCES: permission denied`);
+    expect(errored()).toContain('Not every project was changed');
+    expect(errored()).not.toContain('memory delete failed');
   });
 
   it('exits 1, names the error and lists what is still in memory when the removal throws', async () => {
@@ -340,6 +419,96 @@ describe('memory delete: other cases', () => {
     expect(existsSync(copy)).toBe(false);
     expect(logged()).toContain('Commit that removal');
   });
+
+  it('keeps a team copy another person made with the same title and creation time, and exits 0', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(2027, 0, 15, 12));
+      const id = seed();
+      const copy = shareEntry(project, id).path;
+      const colleague = join(base, 'colleague');
+      mkdirSync(colleague, { recursive: true });
+      const theirs = shareEntry(colleague, createEntry(colleague, { title: 'Port rule', body: 'Library port rule.' }).id).path;
+      const theirText = readFileSync(theirs, 'utf8');
+      writeFileSync(copy, theirText);
+
+      expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(0);
+      expect(readEntry(project, id)).toBeNull();
+      expect(readFileSync(copy, 'utf8')).toBe(theirText);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('names the team folder and exits 1 when the team keys cannot be read, and removes the rest of the entry', async () => {
+    const id = seed();
+    const copy = shareEntry(project, id).path;
+    writeFileSync(join(memoryStateRoot(project), 'wiki', TEAM_KEYS_FILE), '{"keys": ');
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+    expect(logged()).toContain('Not checked, the entry may still be there:');
+    expect(errored()).toContain('Not everything was checked');
+    expect(readEntry(project, id)).toBeNull();
+    expect(existsSync(copy)).toBe(true);
+  });
+
+  it('names the page that the deleted replacement superseded, and says no decision applies to it', async () => {
+    const old = createEntry(project, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2026-12-30' });
+    const before = readEntry(project, old.id)!;
+    const next = replaceEntry(
+      project,
+      old.id,
+      { title: 'Cache TTL v2', body: 'Cache TTL is 60 seconds.', decidedOn: '2026-12-31' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'req-delete-predecessor' },
+    );
+
+    expect(await memoryDeleteCommand(next.id, { project, yes: true })).toBe(0);
+    expect(logged()).toContain(old.id);
+    expect(logged()).toContain('no decision applies');
+    expect(readEntry(project, old.id)).toMatchObject({ lifecycle: 'superseded' });
+    expect(readEntry(project, old.id)?.supersededBy).toBeUndefined();
+  });
+
+  it('with only the superseded mark of a deleted entry left, says there is no entry, removes the mark and exits 1', async () => {
+    const old = createEntry(project, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2026-12-30' });
+    const before = readEntry(project, old.id)!;
+    const next = replaceEntry(
+      project,
+      old.id,
+      { title: 'Cache TTL v2', body: 'Cache TTL is 60 seconds.', decidedOn: '2026-12-31' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'req-delete-mark' },
+    );
+    // An earlier run removed the replacement and everything that names it, but not the superseded_by of the page it replaced.
+    const earlier = planPurge(project, next.id, 'project');
+    purgeEntry({ ...earlier, items: earlier.items.filter(item => item.kind !== 'predecessor') });
+    expect(readEntry(project, next.id)).toBeNull();
+
+    expect(await memoryDeleteCommand(next.id, { project, yes: true })).toBe(1);
+    expect(errored()).toContain(`No entry ${next.id} in project`);
+    expect(logged()).not.toContain('Deleted entry');
+    expect(logged()).toContain('Removed 1 leftover item(s)');
+    expect(logged()).toContain(old.id);
+    expect(readEntry(project, old.id)).toMatchObject({ lifecycle: 'superseded' });
+    expect(readEntry(project, old.id)?.supersededBy).toBeUndefined();
+  });
+
+  it('with only the superseded mark of a deleted library entry left, does not point to the global library', async () => {
+    const old = createEntry(globalWikiOf(project), { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2026-12-30' });
+    const before = readEntry(globalWikiOf(project), old.id)!;
+    const next = replaceEntry(
+      globalWikiOf(project),
+      old.id,
+      { title: 'Cache TTL v2', body: 'Cache TTL is 60 seconds.', decidedOn: '2026-12-31' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'req-delete-global-mark' },
+    );
+    const earlier = planPurge(project, next.id, 'global');
+    purgeEntry({ ...earlier, items: earlier.items.filter(item => item.kind !== 'predecessor') });
+
+    expect(await memoryDeleteCommand(next.id, { project, yes: true })).toBe(1);
+    expect(errored()).toContain(`No entry ${next.id} in project`);
+    expect(errored()).not.toContain('use --global');
+    expect(readEntry(globalWikiOf(project), old.id)?.supersededBy).toBe(next.id);
+  });
 });
 
 describe('memory delete: approvals and other registered projects', () => {
@@ -413,7 +582,7 @@ describe('memory delete: approvals and other registered projects', () => {
     expect(readFileSync(goodRecall, 'utf8')).not.toContain(`global:${stem}`);
     expect(logged()).toContain(broken);
     expect(logged()).toContain('in the places that could be read');
-    expect(errored()).toContain('Not every project was checked');
+    expect(errored()).toContain('Not everything was checked');
   });
 });
 

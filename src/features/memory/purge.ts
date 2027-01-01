@@ -11,13 +11,17 @@
  *
  * Locations, relative to the .omc directory of the project (memoryStateRoot), or to the global library (globalWikiDir):
  *   wiki/<id>                       the entry (the global library has the same layout)
+ *   wiki/<other>.md                 pages whose superseded_by names the entry: the field is dropped, the page stays superseded
  *   wiki/archive/<id>               the entry after a merge archived it
  *   wiki/.history/<slug>/           every stored version, archived ones included
  *   wiki/.receipts/*.json           operation receipts that name the entry or one of its claims
  *   wiki/claims/<id>.md             claims whose subject, from or to is the entry (project only)
  *   wiki/log.md                     log blocks that name the entry under Pages
  *   wiki/index.md                   regenerated once the entry is gone
- *   wiki-shared/<id>                the team copy, in the .omc of the project checkout (project only)
+ *   wiki-shared/*.md                the team copies of the entry, in the .omc of the project checkout (project only): every team file
+ *                                   that carries the entry's tag for a key of this memory, under any name. The tag comes from the id
+ *                                   and the keys, so the copies are found with or without the page. A file without the tag is never
+ *                                   removed
  *   state/memory-sync/conflicts/    conflict copies of the entry
  *   state/memory-publish/queue/     queued copies of the entry body, while publishing is on (project only)
  *   state/memory-recall.json        recall state: injected previews (legacy file)
@@ -27,9 +31,12 @@
  *   approvals (global store)        the approval of the entry: this project's, or the library's for a global entry
  *
  * A global entry is also looked for in the recall state, the conflict copies and the search index of every registered
- * project, since those hold its text as well. Links are never followed: a link on any of these paths refuses the purge.
+ * project, since those hold its text as well. Links are never followed: a link on any of these paths refuses the purge, except in
+ * the team folder, where it is named in skipped and the rest of the purge goes on.
  * Nothing outside the memory of the project, the global library and the registered projects is removed, except the approval
  * of the entry in the global store: this project's approval for a project entry, the library's approval for a global entry.
+ * A change that fails in another registered project, and a team folder that cannot be read, are named in the result and the rest
+ * of the purge goes on; a change that fails in this project or in the library stops the purge.
  */
 
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats, unlinkSync } from 'fs';
@@ -42,12 +49,22 @@ import { listClaims } from '../../hooks/wiki/claims.js';
 import { historyDirFor, removeAllHistoryUnsafe, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { RECEIPTS_DIR } from '../../hooks/wiki/lifecycle.js';
 import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
-import { getWikiDir, isPageFilename, readPage, updateIndexUnsafe, withWikiLock, type WikiRoot } from '../../hooks/wiki/storage.js';
+import {
+  getWikiDir,
+  isPageFilename,
+  listPages,
+  readPage,
+  serializePage,
+  updateIndexUnsafe,
+  withWikiLock,
+  type WikiRoot,
+} from '../../hooks/wiki/storage.js';
 import { memoryStateRoot, resolveMemoryLocation } from '../../lib/memory-location.js';
-import { approvalStorePath, revokeApproval, revokeGlobalApproval } from './approvals.js';
+import { approvalStorePath, GLOBAL_STORAGE_KEY, revokeApproval, revokeGlobalApproval } from './approvals.js';
 import { globalWikiOf } from './global.js';
 import { listProjects, projectStorageKey, resolveProject } from './projects.js';
 import { listPublishQueue, publishQueueDir, readPublishEntry } from '../memory-publish/queue.js';
+import { teamCopiesOfEntry } from './team.js';
 
 /** Thrown when a purge is refused: a bad id, a link on the way, or a project that cannot be placed. Nothing is removed. */
 export class PurgeError extends Error {}
@@ -55,7 +72,10 @@ export class PurgeError extends Error {}
 /** Where an entry is: the wiki of the project, or the global library. */
 export type PurgeScope = 'project' | 'global';
 
-/** A registered project whose memory could not be read, with the reason. Its text is not checked. */
+/**
+ * A place whose memory could not be read, with the reason: a registered project, or the team folder of this project. Its text is
+ * not checked.
+ */
 export interface PurgeSkip {
   path: string;
   reason: string;
@@ -74,6 +94,7 @@ export type PurgeKind =
   | 'history'
   | 'index'
   | 'shared'
+  | 'predecessor'
   | 'index-db'
   | 'approval';
 
@@ -92,7 +113,7 @@ export interface PurgePlan {
   stateRoot: string;
   /** For a global entry: the .omc directories of the other registered projects, which may hold its text in their state */
   otherStateRoots: string[];
-  /** For a global entry: the other registered projects whose memory could not be read */
+  /** Places whose memory could not be read: the other registered projects (global entry) and the team folder (project entry) */
   skipped: PurgeSkip[];
   /** Entry id: the file name of the page */
   id: string;
@@ -104,6 +125,8 @@ export interface PurgeResult {
   done: PurgeItem[];
   /** Items that still hold the entry. Empty when the purge is complete. */
   remaining: PurgeItem[];
+  /** Items of other registered projects that could not be changed, with the reason. The rest of the purge ran. */
+  skipped: PurgeSkip[];
 }
 
 /** What a plan names, without its items. */
@@ -111,7 +134,9 @@ type PurgeTarget = Omit<PurgePlan, 'items' | 'skipped'>;
 
 /**
  * The order the items run in. Receipts and the recall state name claims by id, so they go before the claims; the claims
- * go last, once nothing else needs their ids.
+ * go last, once nothing else needs their ids. A team copy is found by the id and the keys of the memory, so it needs no page;
+ * it goes before the page like the other items that name the entry.
+ * A predecessor is found by the id of the replacement, so it needs no page and goes after the page.
  */
 const ORDER: readonly PurgeKind[] = [
   'receipt',
@@ -119,12 +144,13 @@ const ORDER: readonly PurgeKind[] = [
   'recall-handle',
   'conflict',
   'publish',
+  'shared',
   'log',
   'page',
+  'predecessor',
   'archive',
   'history',
   'index',
-  'shared',
   'claim',
   'index-db',
   'approval',
@@ -134,6 +160,7 @@ const WIKI_KINDS: ReadonlySet<PurgeKind> = new Set<PurgeKind>([
   'claim',
   'log',
   'page',
+  'predecessor',
   'archive',
   'history',
   'index',
@@ -172,7 +199,10 @@ export function planPurge(
   return { ...target, skipped: [...others.skipped, ...found.skipped], items: found.items };
 }
 
-/** Runs the items of a plan, in order. Each item is checked again when it runs; an item that is already gone is skipped. */
+/**
+ * Runs the items of a plan, in order. Each item is checked again when it runs; an item that is already gone is skipped. An item of another
+ * registered project that cannot be changed is named in `skipped` and the run goes on.
+ */
 export function purgeEntry(plan: PurgePlan): PurgeResult {
   const checked: PurgePlan = { ...plan, id: entryIdOf(plan.id) };
   if (checked.items.some(item => item.kind === 'page')) {
@@ -181,10 +211,22 @@ export function purgeEntry(plan: PurgePlan): PurgeResult {
     if (live !== null) recordDeletion(checked.root, pageElement(live), checked.scope);
   }
   const done: PurgeItem[] = [];
+  const skipped: PurgeSkip[] = [];
   for (const item of sorted(checked.items)) {
-    if (applyItem(checked, item)) done.push(item);
+    const other = otherRootOf(checked, item);
+    try {
+      if (applyItem(checked, item)) done.push(item);
+    } catch (error) {
+      if (other === null) throw error;
+      skipped.push({ path: other, reason: errorMessage(error) });
+    }
   }
-  return { done, remaining: scan(checked).items };
+  return { done, remaining: scan(checked).items, skipped };
+}
+
+/** The .omc folder of another registered project that holds the item, or null when this project or the library holds it. */
+function otherRootOf(plan: PurgePlan, item: PurgeItem): string | null {
+  return plan.otherStateRoots.find(root => insideFolder(item.path, join(root))) ?? null;
 }
 
 /** The entry id, checked: a page file name that is neither reserved nor a path. Throws PurgeError otherwise. */
@@ -259,16 +301,21 @@ function conflictKeyOf(target: PurgeTarget): string {
 }
 
 /**
- * The items the entry has now, and the other registered projects whose memory could not be read. A failure in this project or in
- * the library stops the scan; a failure in another project is named and its memory left out.
+ * The items the entry has now, and the places whose memory could not be read. A failure in this project or in the library stops the
+ * scan; a failure in another project, or in the team folder, is named and its memory left out.
  */
 function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] } {
   const folders = realFoldersOf(foldersOf(target));
   const claimIds = claimIdsOf(target);
   const keys = recallKeysOf(target, claimIds);
   const items = entryItems(target, folders, claimIds);
-  items.push(...stateItems(target, target.stateRoot, folders, keys));
   const skipped: PurgeSkip[] = [];
+  if (target.scope === 'project') {
+    const teamCopies = teamCopyItems(target);
+    items.push(...teamCopies.items);
+    skipped.push(...teamCopies.skipped);
+  }
+  items.push(...stateItems(target, target.stateRoot, folders, keys));
   for (const stateRoot of target.otherStateRoots) {
     try {
       items.push(...stateItems(target, stateRoot, folders, keys));
@@ -316,6 +363,7 @@ function entryItems(target: PurgeTarget, folders: readonly string[], claimIds: r
 
   const page = join(wikiDir, id);
   if (presentInside(folders, page)) found.push({ kind: 'page', path: page });
+  found.push(...predecessorsOf(target, folders));
   const archived = join(wikiDir, ARCHIVE_DIR, id);
   if (presentInside(folders, archived)) found.push({ kind: 'archive', path: archived });
   const history = historyDirFor(wikiDir, id);
@@ -327,9 +375,6 @@ function entryItems(target: PurgeTarget, folders: readonly string[], claimIds: r
   }
 
   if (target.scope === 'project') {
-    const shared = join(target.root, OMC_DIR, SHARED_DIR, id);
-    if (presentInside(folders, shared)) found.push({ kind: 'shared', path: shared });
-
     const queueDir = publishQueueDir(target.root);
     if (presentInside(folders, queueDir)) {
       for (const name of listPublishQueue(target.root)) {
@@ -341,6 +386,37 @@ function entryItems(target: PurgeTarget, folders: readonly string[], claimIds: r
     }
   }
   return found;
+}
+
+/**
+ * The pages whose superseded_by names the entry. They stay superseded: the field that names the removed replacement is dropped.
+ * A link page is not followed, so it is left alone.
+ */
+function predecessorsOf(target: PurgeTarget, folders: readonly string[]): PurgeItem[] {
+  const wiki = wikiOf(target);
+  const wikiDir = getWikiDir(wiki);
+  const found: PurgeItem[] = [];
+  for (const name of listPages(wiki)) {
+    const path = join(wikiDir, name);
+    if (name === target.id || !existsSync(path) || lstatSync(path).isSymbolicLink()) continue;
+    if (!presentInside(folders, path)) continue;
+    if (readPage(wiki, name)?.frontmatter.superseded_by === target.id) found.push({ kind: 'predecessor', path });
+  }
+  return found;
+}
+
+/**
+ * The team copies of a project entry: every team file of the shared folder that carries the entry's tag for a key of this memory, under
+ * any name. The tag comes from the id and the keys, so the copies are found with or without the page and its archived copy. A link in
+ * the shared folder, or a folder or key file that cannot be read, is named in skipped, and the rest of the purge goes on.
+ */
+function teamCopyItems(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] } {
+  try {
+    const items = teamCopiesOfEntry(target.root, target.id).map((copy): PurgeItem => ({ kind: 'shared', path: copy.path }));
+    return { items, skipped: [] };
+  } catch (error) {
+    return { items: [], skipped: [{ path: join(target.root, OMC_DIR, SHARED_DIR), reason: errorMessage(error) }] };
+  }
 }
 
 /** The items of one .omc folder: recall state, pending recall handles, conflict copies and the search index. */
@@ -418,6 +494,13 @@ function applyWikiItem(wiki: WikiRoot, id: string, item: PurgeItem): boolean {
     case 'index':
       updateIndexUnsafe(wiki);
       return true;
+    case 'predecessor':
+      return dropSupersededBy(wiki, id, item.path);
+    case 'shared':
+      // Removed only while it still carries the entry's tag: a file another person put at the same path after the plan stays.
+      if (typeof wiki !== 'string' || !teamCopiesOfEntry(wiki, id).some(copy => copy.path === item.path)) return false;
+      unlinkSync(item.path);
+      return true;
     case 'log': {
       const text = readFileSync(item.path, 'utf-8');
       const next = scrubLog(text, id);
@@ -429,6 +512,19 @@ function applyWikiItem(wiki: WikiRoot, id: string, item: PurgeItem): boolean {
       unlinkSync(item.path);
       return true;
   }
+}
+
+/**
+ * Drops the superseded_by that names the removed replacement. The page stays superseded: no decision applies to it now. The page is
+ * written without a history version: the version it would keep still names the removed replacement.
+ */
+function dropSupersededBy(wiki: WikiRoot, id: string, path: string): boolean {
+  const page = readPage(wiki, basename(path));
+  if (page === null || page.frontmatter.superseded_by !== id) return false;
+  const frontmatter = { ...page.frontmatter, updated: new Date().toISOString() };
+  delete frontmatter.superseded_by;
+  atomicWriteFileSync(path, serializePage({ ...page, frontmatter }));
+  return true;
 }
 
 function realpathOrNull(path: string): string | null {
@@ -570,9 +666,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The storage key of the approvals of the global library. The same value as GLOBAL_STORAGE_KEY in approvals.ts. */
-const GLOBAL_APPROVAL_KEY = 'global-library';
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -587,7 +680,7 @@ function hasApprovalUnder(storageKey: string, id: string): boolean {
 
 /** True when the entry has an approval in its own scope: this project's for a project entry, the library's for a global one. */
 function hasApproval(target: PurgeTarget): boolean {
-  if (target.scope === 'global') return hasApprovalUnder(GLOBAL_APPROVAL_KEY, target.id);
+  if (target.scope === 'global') return hasApprovalUnder(GLOBAL_STORAGE_KEY, target.id);
   const project = resolveProject(target.root);
   return project !== null && hasApprovalUnder(projectStorageKey(project), target.id);
 }

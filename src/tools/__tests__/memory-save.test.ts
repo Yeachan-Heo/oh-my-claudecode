@@ -8,8 +8,8 @@ import { recordUserRequest } from '../../features/memory/confirmation.js';
 import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
 import { findSimilar, type SimilarEntry } from '../../features/memory/similar.js';
-import { HISTORY_DIR, sha256Hex } from '../../hooks/wiki/history.js';
-import type { WikiRoot } from '../../hooks/wiki/storage.js';
+import { HISTORY_DIR, historyDirFor, readHistoryRows, sha256Hex } from '../../hooks/wiki/history.js';
+import { getWikiDir, isPageFilename, type WikiRoot } from '../../hooks/wiki/storage.js';
 import { addBlacklistEntry } from '../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { memorySaveTool } from '../memory-save.js';
@@ -169,7 +169,7 @@ async function call(args: Omit<ToolArgs, 'workingDirectory'>): Promise<Outcome> 
   return { isError, text, body: isError ? null : (JSON.parse(text) as SaveBody) };
 }
 
-/** The page files of the wiki of the project, sorted; none before the wiki directory exists. A refused or stale call must leave this list as it was. */
+/** The .md files of the wiki of the project, sorted, index.md and log.md included; none before the wiki directory exists. A refused or stale call must leave this list as it was. */
 function wikiFiles(): string[] {
   const dir = join(project, '.omc', 'wiki');
   if (!existsSync(dir)) return [];
@@ -302,7 +302,7 @@ describe('memory_save', () => {
 
     expect(first.body?.status).toBe('saved');
     expect(second.body?.status).toBe('stale_preview');
-    expect(wikiFiles()).toHaveLength(2);
+    expect(wikiFiles().filter(isPageFilename)).toHaveLength(2);
     expect(listEntries(project).filter(entry => entry.lifecycle === 'active')).toHaveLength(1);
     expect(second.body?.preview?.similar).toEqual([expect.objectContaining({ id: first.body?.id, revision: 1 })]);
   });
@@ -352,6 +352,86 @@ describe('memory_save', () => {
     expect(outcome.isError).toBe(true);
     expect(outcome.text).toContain('not both');
     expect(wikiFiles()).toEqual(before);
+  });
+
+  it('a same-title replacement after a preview saves a new version of the same entry and keeps the old one in the history', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const shown = await call({ title: 'Payment terms', content: 'Net 30', preview: true });
+    expect(shown.body?.status).toBe('needs_choice');
+    const previewed = shown.body?.preview?.similar[0];
+    expect(previewed).toMatchObject({ id: old.id, revision: 1 });
+
+    const outcome = await call({
+      title: 'Payment terms',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      evidence: 'Signed by finance on 2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+      expected_sha256: previewed?.sha256,
+    });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', id: old.id, replaces: { source: 'wiki', id: old.id } });
+    expect(readEntry(project, old.id)).toMatchObject({
+      lifecycle: 'active',
+      revision: 2,
+      validFrom: '2027-01-15',
+      evidence: 'Signed by finance on 2027-01-15',
+      content: expect.stringContaining('Net 30'),
+    });
+    const wiki = getWikiDir(project);
+    expect(readHistoryRows(wiki, old.id)).toMatchObject([{ revision: 1, op: 'edit' }]);
+    expect(readFileSync(join(historyDirFor(wiki, old.id), '1.md'), 'utf-8')).toContain('Net 14');
+    expect(listEntries(project).filter(entry => entry.lifecycle === 'active').map(entry => entry.id)).toEqual([old.id]);
+  });
+
+  it('a same-title save judged before another save changed the entry returns stale_preview and keeps the first version', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    // Both callers judge the entry before either of them writes.
+    const judged = findSimilar(project, { title: 'Payment terms', content: 'Net 30' });
+    const first = await call({
+      title: 'Payment terms',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+    });
+    expect(first.body).toMatchObject({ status: 'saved', id: old.id });
+
+    doubles.judged = judged;
+    const second = await call({
+      title: 'Payment terms',
+      content: 'Net 45',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+    });
+
+    expect(second.isError).toBe(false);
+    expect(second.body?.status).toBe('stale_preview');
+    expect(second.body?.preview?.similar).toEqual([expect.objectContaining({ id: old.id, revision: 2 })]);
+    expect(readEntry(project, old.id)).toMatchObject({ revision: 2, content: expect.stringContaining('Net 30') });
+  });
+
+  it('a same-title save whose file changed by hand after it was judged writes nothing and returns stale_preview', async () => {
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    const judged = findSimilar(project, { title: 'Payment terms', content: 'Net 30' });
+    const path = readEntry(project, old.id)?.path ?? '';
+    // The revision in the frontmatter stays 1: only the bytes changed, so the hash is what catches it.
+    writeFileSync(path, readFileSync(path, 'utf-8').replace('Net 14', 'Net 15'));
+
+    doubles.judged = judged;
+    const outcome = await call({
+      title: 'Payment terms',
+      content: 'Net 30',
+      decided_at: '2027-01-15',
+      replaces: old.id,
+      expected_revision: 1,
+    });
+
+    expect(outcome.body?.status).toBe('stale_preview');
+    expect(readEntry(project, old.id)).toMatchObject({ revision: 1, content: expect.stringContaining('Net 15') });
+    expect(readEntry(project, old.id)?.content).not.toContain('Net 30');
   });
 
   it('a blank title is refused and writes nothing', async () => {
@@ -484,7 +564,7 @@ describe('memory_save to the global library', () => {
     library = join(base, 'omc-home', 'global-memory', 'wiki');
   });
 
-  /** The page files of a wiki directory, sorted; none when the directory does not exist. */
+  /** The .md files of a wiki directory, sorted, index.md and log.md included; none when the directory does not exist. */
   function pagesIn(dir: string): string[] {
     return existsSync(dir) ? readdirSync(dir).filter(name => name.endsWith('.md')).sort() : [];
   }
@@ -503,7 +583,7 @@ describe('memory_save to the global library', () => {
 
     expect(outcome.body).toMatchObject({ status: 'saved' });
     expect(outcome.body?.scope).toBeUndefined();
-    expect(wikiFiles()).toHaveLength(1);
+    expect(wikiFiles().filter(isPageFilename)).toHaveLength(1);
     expect(pagesIn(library)).toEqual([]);
   });
 
@@ -556,7 +636,7 @@ describe('memory_save to the global library', () => {
 
     expect(outcome.body).toMatchObject({ status: 'saved', approved: false, scope: 'global' });
     const id = outcome.body?.id ?? '';
-    expect(pagesIn(library)).toEqual([id]);
+    expect(pagesIn(library).filter(isPageFilename)).toEqual([id]);
     expect(readEntry(globalWikiOf(project), id)).not.toBeNull();
     expect(existsSync(join(project, '.omc'))).toBe(false);
 

@@ -595,7 +595,8 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
     const newest = runMemoryBackup({ projectRoot: linked, now: new Date(T0 + 5 * HOUR) });
 
     const names = readdirSync(join(getOmcRoot(main), 'backups', 'memory')).map((file) => file.replace(/\.ndjson$/, ''));
-    expect(names.sort()).toEqual([...linkedSnaps.slice(1), newest].map((snap) => snap.name).sort());
+    // Git cannot say which clone took the snapshots with a digest, so they count apart from the one taken now and none is removed.
+    expect(names.sort()).toEqual([...linkedSnaps, newest].map((snap) => snap.name).sort());
   });
 
   it('restores the events database and skills of a snapshot from a removed linked worktree with wholeSet', async () => {

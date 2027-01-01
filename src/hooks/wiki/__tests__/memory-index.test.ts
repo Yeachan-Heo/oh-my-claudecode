@@ -703,6 +703,56 @@ describe('memory index: age, origin weight and MMR ranking', () => {
     expect(origin('directive:3')).toBe('stated');
   });
 
+  it('takes the origin of a wiki page from its origin field, then its imported tag, then its auto-captured tag', async () => {
+    const page = (filename: string, tags: string[], origin?: WikiPageFrontmatter['origin']) => writePage(root, {
+      filename,
+      frontmatter: {
+        title: filename, tags, created: '2026-12-01', updated: '2026-12-01', sources: [], links: [],
+        category: 'reference' as const, confidence: 'medium' as const, schemaVersion: WIKI_SCHEMA_VERSION,
+        ...(origin ? { origin } : {}),
+      },
+      content: `\n# ${filename}\n\nCache eviction order.\n`,
+    });
+    page('imported-page.md', [], 'imported');
+    page('tagged-import-page.md', ['imported']);
+    page('tagged-owner-page.md', ['imported'], 'owner');
+    page('agent-page.md', ['auto-captured'], 'agent');
+    page('owner-page.md', [], 'owner');
+    page('captured-page.md', ['auto-captured']);
+    page('hand-page.md', []);
+
+    const docs = await collectMemoryDocs(root);
+    const origin = (id: string) => docs.find(doc => doc.id === id)?.origin;
+
+    expect(origin('wiki:imported-page')).toBe('imported');
+    expect(origin('wiki:tagged-import-page')).toBe('imported');
+    expect(origin('wiki:tagged-owner-page')).toBe('stated');
+    expect(origin('wiki:agent-page')).toBe('inferred');
+    expect(origin('wiki:owner-page')).toBe('stated');
+    expect(origin('wiki:captured-page')).toBe('unknown');
+    expect(origin('wiki:hand-page')).toBe('stated');
+  });
+
+  it('rebuilds an index of the schema before the origin change, which stored an import as stated', async () => {
+    writePage(root, {
+      filename: 'imported-page.md',
+      frontmatter: {
+        title: 'Imported page', tags: [], created: '2026-12-01', updated: '2026-12-01', sources: [], links: [],
+        category: 'reference' as const, confidence: 'medium' as const, schemaVersion: WIKI_SCHEMA_VERSION,
+        origin: 'imported',
+      },
+      content: '\n# Imported page\n\nCache eviction order.\n',
+    });
+    expect((await searchMemoryWiki(root, 'eviction', { limit: 5 }))?.matches[0]?.doc.origin).toBe('imported');
+
+    const previous = new Database(memoryIndexPath(root));
+    previous.prepare("UPDATE documents SET origin = 'stated' WHERE id = ?").run('wiki:imported-page');
+    previous.pragma('user_version = 11');
+    previous.close();
+
+    expect((await searchMemoryWiki(root, 'eviction', { limit: 5 }))?.matches[0]?.doc.origin).toBe('imported');
+  });
+
   it('rebuilds when a page is replaced by a copy with an older mtime, though the file count and newest mtime are unchanged', async () => {
     const dated = (time: string) => ({
       title: '', tags: [], created: time, updated: time, sources: [], links: [], category: 'reference' as const,

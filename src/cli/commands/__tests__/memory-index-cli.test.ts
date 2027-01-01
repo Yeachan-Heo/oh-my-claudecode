@@ -19,7 +19,7 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 
 const ENV_KEYS = [
-  'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
+  'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_MEMORY_SCOPE', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_EMBED_URL', 'OMC_EMBED_MODEL', 'OMC_EMBED_KEY_ENV',
 ] as const;
 
 interface Captured {
@@ -224,6 +224,10 @@ describe('omc memory subcommands', () => {
       },
       content: '\nBody.\n',
     });
+    // Waiting entries are counted under OMC_MEMORY=1 only: every unapproved page waits, whatever its recall flag.
+    // OMC_MEMORY=1 also turns on the index, so the index switch is set off explicitly.
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_INDEX = '0';
     process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
     const out = capture();
 
@@ -233,7 +237,8 @@ describe('omc memory subcommands', () => {
     expect(text).toContain('switches:');
     expect(text).toContain('OMC_MEMORY_INDEX: off');
     expect(text).toContain('wiki pages: 2');
-    expect(text).toContain('waiting for consent: 1');
+    expect(text).toContain('waiting for consent: 2');
+    expect(out.lines).toContain('    deploy-plan.md');
     expect(out.lines).toContain('    use-pnpm.md');
     expect(text).toContain('missing:');
     expect(text).toContain('  sqlite: ');

@@ -30,7 +30,7 @@ export interface SnapshotCopy {
   label: string;
 }
 
-export type OutOfReachKind = 'claude-note' | 'conversation' | 'remote' | 'commit';
+export type OutOfReachKind = 'claude-note' | 'conversation' | 'remote' | 'published' | 'commit';
 
 /**
  * A place that may hold the entry text, which OMC neither reads nor changes. A damaged snapshot is one that cannot be read: it
@@ -64,6 +64,7 @@ const OUT_OF_REACH: readonly OutOfReachCopy[] = [
   { kind: 'claude-note', label: 'Claude Code notes: not read or changed by OMC; they may repeat the entry' },
   { kind: 'conversation', label: 'saved conversations and session records: not read or changed by OMC' },
   { kind: 'remote', label: 'remote copies, sync repositories and copies on other machines: not reached by OMC' },
+  { kind: 'published', label: 'copies published to Obsidian, Notion and gbrain: not reached by OMC' },
   { kind: 'commit', label: 'commits in the git history of the project: not rewritten by OMC' },
 ];
 

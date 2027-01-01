@@ -25,7 +25,9 @@ export interface FtsDatabase {
   close(): void;
 }
 
-function engineConstructor(): new (path: string) => Database {
+type OpenOptions = { readonly?: boolean; fileMustExist?: boolean };
+
+function engineConstructor(): new (path: string, options?: OpenOptions) => Database {
   const { Database: DatabaseConstructor, reason } = loadSqliteEngine();
   if (!DatabaseConstructor) throw new FtsUnavailableError(reason ?? 'no SQLite engine with FTS5 is available');
   return DatabaseConstructor;
@@ -50,18 +52,13 @@ export function openFtsDatabase(path: string, journalMode: 'WAL' | 'DELETE' = 'W
 
 /**
  * Open an existing database for reading. A missing file is an error: neither the file nor its directory is created, and the
- * journal mode is not touched. The connection refuses writes (query_only), on both engines; the file itself is opened by the
- * engine's default mode, as the shared engine does not pass an open flag.
+ * journal mode is not touched. The file is opened read-only by the engine, on both engines, so a write is refused. A WAL index
+ * can still gain its -wal and -shm files while the handle is open, because SQLite creates them for a reader when the directory
+ * is writable.
  */
 export function openFtsDatabaseReadOnly(path: string): FtsDatabase {
   const DatabaseConstructor = engineConstructor();
   if (!existsSync(path)) throw new Error('the index file does not exist');
-  const db = new DatabaseConstructor(path);
-  try {
-    db.pragma('query_only = ON');
-  } catch (error) {
-    db.close();
-    throw error;
-  }
+  const db = new DatabaseConstructor(path, { readonly: true, fileMustExist: true });
   return { db, close: () => db.close() };
 }

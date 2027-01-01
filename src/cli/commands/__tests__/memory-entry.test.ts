@@ -316,7 +316,7 @@ describe('approval follows the text', () => {
     expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(0);
 
     expect(approved(dir, id)).toBe(false);
-    expect(isApproved(dir, id, approvedSha)).toBe(false);
+    expect(entryOf(dir, id).sha256).not.toBe(approvedSha);
 
     clearOutput();
     expect(await cli(['approve', id, '--project', dir, '--yes'])).toBe(0);
@@ -619,7 +619,7 @@ describe('global library', () => {
     at(1);
     expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir])).toBe(0);
 
-    expect(isGlobalApproved(id, approvedSha)).toBe(false);
+    expect(libraryEntry(dir, id).sha256).not.toBe(approvedSha);
     expect(libraryApproved(dir, id)).toBe(false);
 
     expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);

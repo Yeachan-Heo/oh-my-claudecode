@@ -6,8 +6,9 @@
  * git it is <project>/.omc, never a directory shared by every project. The global library is a wiki of its own (GlobalWiki in
  * storage.ts, from globalWikiOf in global.ts) and takes the same calls, under the same lock and with the same history.
  *
- * Every write holds the wiki lock, and a replacement is one lifecycle operation (runWikiLifecycle): both pages change
- * under that lock, each version stays in the history, and undo reverts both. Reads take the same lock, so they never
+ * Every write holds the wiki lock. A replacement under another title is one lifecycle operation (runWikiLifecycle): both pages
+ * change under that lock, each version stays in the history, and undo reverts both. A replacement under the same title is one
+ * edit of the page, with the same checks, and its old version stays in the history. Reads take the same lock, so they never
  * see a page half written. The lock does not make a replacement atomic: when a run stops between its two writes, the
  * old and the new entry are both active until the same request is repeated, which finishes the replacement.
  */
@@ -16,10 +17,11 @@ import { existsSync, readdirSync, readFileSync } from 'fs';
 import { basename, join } from 'path';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
-import { sha256Hex } from '../../hooks/wiki/history.js';
+import { historyEnabled, sha256Hex } from '../../hooks/wiki/history.js';
 import { checkDecidedAt, localDay, runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
 import {
   appendLogUnsafe,
+  extractWikiLinkNames,
   getWikiDir,
   isPageFilename,
   pageFileExists,
@@ -179,6 +181,10 @@ export function listEntries(project: WikiRoot): EntryRecord[] {
  * history (OMC_MEMORY=1 turns it on), so the replacement can be undone. A revision or file hash that changed since the caller
  * read it, or an entry that another replacement already superseded or withdrew, throws EntryChangedError under the lock, and
  * nothing is written.
+ *
+ * A new title that resolves to the file of the old entry (the same title) is not a second entry: the file gets a new version
+ * instead (replaceInPlace). Its id and title stay, and the old version stays in the history. Nothing is superseded, so a
+ * repeat of the same request after it is refused as changed.
  */
 export function replaceEntry(
   project: WikiRoot,
@@ -189,6 +195,7 @@ export function replaceEntry(
   const root = wikiRootOf(project);
   requireTitle(input.title);
   assertNotBlacklisted(projectOfWiki(root), entryTexts(input));
+  if (resolvePageFilename(root, input.title) === oldId) return replaceInPlace(root, oldId, input, options);
   let receipt: ReturnType<typeof runWikiLifecycle>;
   try {
     receipt = runWikiLifecycle(root, {
@@ -213,6 +220,68 @@ export function replaceEntry(
   const created = receipt.effects.find(effect => effect.kind === 'create');
   if (created?.kind !== 'create') throw new Error(`the replacement of ${oldId} wrote no entry`);
   return { id: created.filename, path: join(getWikiDir(root), created.filename) };
+}
+
+/**
+ * A new version of an active entry under its own title: the same file, so the id and the title stay. The revision and the
+ * file hash the caller read are checked under the lock, as edit checks them, and the old version stays in the history.
+ * Fields the input leaves out (origin, evidence) are cleared, as a correct clears them; the rest of the page is kept.
+ */
+function replaceInPlace(
+  root: WikiRoot,
+  oldId: string,
+  input: EntryInput & { decidedOn: string },
+  options: ReplaceOptions,
+): EntryRef {
+  if (!historyEnabled()) throw new Error('wiki lifecycle needs OMC_WIKI_HISTORY=1');
+  const decidedOn = checkDecidedAt(input.decidedOn);
+  return withWikiLock(root, () => {
+    const wikiDir = getWikiDir(root);
+    const stored = readPageFile(wikiDir, oldId);
+    if (stored === null) throw new Error(`wiki page not found: ${oldId}`);
+    const old = toRecord(wikiDir, stored);
+    if (old.lifecycle !== 'active') throw new EntryChangedError(`${oldId} is ${old.lifecycle}, not active`);
+    if (old.revision !== options.expectedRevision) {
+      throw new EntryChangedError(`revision_mismatch: ${oldId} is at revision ${old.revision}, expected ${options.expectedRevision}`);
+    }
+    if (old.sha256 !== options.expectedSha256) {
+      throw new EntryChangedError(`hash_mismatch: ${oldId} changed since it was read; read it again before replacing it`);
+    }
+    if (old.validFrom !== undefined && decidedOn < old.validFrom) {
+      throw new Error(`the decision day ${decidedOn} is before ${oldId} holds from ${old.validFrom}`);
+    }
+    const now = nowIso();
+    const content = `\n# ${input.title}\n\n${input.body}\n`;
+    const fm = stored.page.frontmatter;
+    const page: WikiPage = {
+      filename: oldId,
+      frontmatter: {
+        ...fm,
+        title: input.title,
+        tags: input.tags ?? [],
+        updated: now,
+        links: [...new Set(extractWikiLinkNames(content).map(name => resolvePageFilename(root, name)))]
+          .filter(link => link !== oldId),
+        category: input.category ?? 'decision',
+        origin: input.origin,
+        evidence: input.evidence,
+        about: (input.about ?? []).filter(item => item !== ''),
+        valid_from: decidedOn,
+        valid_until: undefined,
+        relations: fm.relations?.filter(relation => content.includes(relation.evidence)),
+      },
+      content,
+    };
+    writePageUnsafe(root, page, { op: 'edit', requestId: options.requestId });
+    updateIndexUnsafe(root);
+    appendLogUnsafe(root, {
+      timestamp: now,
+      operation: 'lifecycle',
+      pagesAffected: [oldId],
+      summary: `Replaced "${input.title}" with a new version (${options.requestId})`,
+    });
+    return { id: oldId, path: join(wikiDir, oldId) };
+  });
 }
 
 // ============================================================================

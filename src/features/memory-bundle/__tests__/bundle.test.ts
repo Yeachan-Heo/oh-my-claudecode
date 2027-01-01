@@ -13,7 +13,7 @@ import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { readHistoryRows, readSnapshotBytes, sha256Hex } from '../../../hooks/wiki/history.js';
 import { deletePage, getWikiDir, parseFrontmatter, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
-import { elementsOf, KIND_DIR, parseDocument, renderConcept, sha256 } from '../bundle.js';
+import { elementsOf, KIND_DIR, parseDocument, refreshBundleIndex, renderConcept, rootIndexData, sha256 } from '../bundle.js';
 import { importMemoryBundle } from '../import.js';
 import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
@@ -1727,5 +1727,24 @@ describe('omc memory bundle with the stored versions of wiki pages', () => {
     expect(report.refused).toContain('invalid revision');
     expect(readPage(dest, 'alpha.md')).toBeNull();
     expect(existsSync(join(getWikiDir(dest), '.history'))).toBe(false);
+  });
+});
+
+describe('omc memory bundle root index with team keys', () => {
+  const KEY = '1'.repeat(64);
+
+  it('writes team_keys to the root index only when the list is not empty, and keeps no key of an earlier index', () => {
+    const files = new Map<string, string>();
+    refreshBundleIndex(files, { bundleId: 'bundle-keys', teamKeys: [KEY] });
+    expect(rootIndexData(files)?.team_keys).toEqual([KEY]);
+
+    refreshBundleIndex(files, { teamKeys: [] });
+    expect(rootIndexData(files)).not.toHaveProperty('team_keys');
+
+    refreshBundleIndex(files, { teamKeys: [KEY] });
+    refreshBundleIndex(files);
+    expect(rootIndexData(files)?.bundle_id).toBe('bundle-keys');
+    expect(rootIndexData(files)).not.toHaveProperty('team_keys');
+    expect(files.get('index.md')).not.toContain(KEY);
   });
 });

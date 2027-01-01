@@ -27,11 +27,11 @@ import { fileURLToPath, pathToFileURL } from 'url';
 
 export function findWorkspaceRoot(directory, env = process.env) {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
-  // Compared by real path, as findWorkspaceRoot in src/lib/worktree-paths.ts does: a $HOME reached through a symlink is still $HOME.
-  const home = canonicalPath(homedir());
+  // $HOME is tested before the marker, and both sides by real path, as findWorkspaceRoot in src/lib/worktree-paths.ts does.
+  const home = nativeRealpath(homedir());
   let cursor = resolve(directory);
   while (true) {
-    if (canonicalPath(cursor) === home) return null;
+    if (sameRealDirectory(nativeRealpath(cursor), home)) return null;
     if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
     const parent = dirname(cursor);
     if (parent === cursor) return null;
@@ -373,6 +373,13 @@ function nativeRealpath(path) {
   } catch {
     return resolve(path);
   }
+}
+
+// Two real paths name one directory: equal, and on Windows also without case or slash kind (sameCanonicalPath in src/lib/worktree-paths.ts).
+function sameRealDirectory(left, right) {
+  if (process.platform !== 'win32') return left === right;
+  const fold = (path) => path.replaceAll('/', '\\').toLowerCase();
+  return fold(left) === fold(right);
 }
 
 // The output of a git call run in `cwd` (5000 ms, as the probes of src/lib/memory-location.ts), or null when git fails.

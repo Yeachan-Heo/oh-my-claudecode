@@ -40,6 +40,9 @@ jobs:
         run: npm ci
 
       - name: Type check
+        # The type check needs more than 4 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: npx tsc --noEmit
 
       - name: Lint
@@ -188,7 +191,7 @@ jobs:
         run: npm ci
 
       - name: Run the node:sqlite fallback suites
-        run: npx vitest run src/__tests__/sqlite-engine.test.ts src/__tests__/sqlite-engine-forced.test.ts
+        run: npx vitest run src/__tests__/sqlite-engine.test.ts src/__tests__/sqlite-engine-forced.test.ts src/lib/__tests__/fts-store.test.ts
 
   browser-launcher:
     # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test-shard` jobs run on Node 20,

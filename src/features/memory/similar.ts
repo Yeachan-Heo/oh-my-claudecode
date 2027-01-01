@@ -1,9 +1,10 @@
 /**
  * Finds the memory entries that a draft resembles: the wiki entries of its project and the notes that Claude Code keeps
- * for it. The ranking is memory-rank.ts's. Tags and categories take no part in the choice, and no word of the draft is
- * dropped for its length or its language: a short name such as API or TTL counts, and the ranker weighs each word by how
- * many entries use it. Superseded and withdrawn wiki entries are left out, and so is a Claude Code note that an active
- * entry replaced, for as long as the note keeps the text the entry names.
+ * for it. The ranking is memory-rank.ts's. Categories take no part in the choice; the words of tags count, weighted below
+ * the title and the aliases. A one-character word is a query term only when it is a letter outside Latin, Greek and Cyrillic,
+ * while a short name such as API or TTL counts, and the ranker weighs each word by how many entries use it. Superseded and
+ * withdrawn wiki entries are left out, and so is a Claude Code note that an active entry replaced, for as long as the note
+ * keeps the text the entry names.
  *
  * Read only. listEntries takes the wiki lock, so a caller must not hold that lock while it calls findSimilar.
  */

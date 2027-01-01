@@ -11,6 +11,8 @@ import { tmpdir } from 'os';
 import { join, relative } from 'path';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { listClaims } from '../../hooks/wiki/claims.js';
+import { lintWiki } from '../../hooks/wiki/lint.js';
+import { queryWiki } from '../../hooks/wiki/query.js';
 import { getWikiDir, writePage } from '../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION } from '../../hooks/wiki/types.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
@@ -218,6 +220,12 @@ function frontmatter(title: string, tags: string[]) {
 }
 
 /** Every file under the wiki directory with its text, so that any write shows as a change. */
+/** The text of log.md, or an empty string when the wiki has none yet. */
+function logOf(root: string): string {
+  const path = join(getWikiDir(root), 'log.md');
+  return existsSync(path) ? readFileSync(path, 'utf-8') : '';
+}
+
 function wikiSnapshot(root: string): string {
   const dir = getWikiDir(root);
   if (!existsSync(dir)) return '';
@@ -345,6 +353,19 @@ describe('wiki claim and graph tools under the off-record write gate', () => {
       expect(reply.isError).toBeUndefined();
       expect(textOf(reply)).not.toContain(REFUSED_TEXT);
     });
+
+    it('queries and lints with the same result as on record, and writes no log entry', () => {
+      expect(setOffRecord({ sessionId: SESSION, offRecord: false }, process.env)).toBe(true);
+      const onRecordQuery = queryWiki(root, 'rate limited');
+      const onRecordLint = lintWiki(root);
+      expect(onRecordQuery.length).toBeGreaterThan(0);
+      expect(setOffRecord({ sessionId: SESSION, offRecord: true }, process.env)).toBe(true);
+      const logBefore = logOf(root);
+
+      expect(queryWiki(root, 'rate limited')).toEqual(onRecordQuery);
+      expect(lintWiki(root)).toEqual(onRecordLint);
+      expect(logOf(root)).toBe(logBefore);
+    });
   });
 
   describe('without OMC_MEMORY, in a session that has an off-record marker', () => {
@@ -361,6 +382,15 @@ describe('wiki claim and graph tools under the off-record write gate', () => {
       const reply = await run(fixture);
 
       expect(textOf(reply)).not.toContain(REFUSED_TEXT);
+    });
+
+    it('writes the query and lint log entries as before', () => {
+      queryWiki(root, 'rate limited');
+      lintWiki(root);
+
+      const log = logOf(root);
+      expect(log).toContain('Query "rate limited"');
+      expect(log).toMatch(/^## \[.+\] lint$/m);
     });
 
     it('adds the claim and writes the lint report as before', async () => {

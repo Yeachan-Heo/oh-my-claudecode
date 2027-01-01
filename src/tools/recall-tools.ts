@@ -15,7 +15,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { readNotepad } from '../hooks/notepad/index.js';
 import { loadProjectMemory } from '../hooks/project-memory/index.js';
@@ -31,7 +31,8 @@ import { globalWikiOf } from '../features/memory/global.js';
 import { entriesAt } from '../features/memory/past.js';
 import { otherHitKey, searchConsentedProjects } from '../features/memory/project-search.js';
 import { type MemoryCandidate, type MemoryGroup, type MemoryState, mergeMemoryResults } from '../features/memory/merge-results.js';
-import { readTeamEntries, type TeamEntry } from '../features/memory/team.js';
+import { readOtherTeamEntries, type TeamEntry } from '../features/memory/team.js';
+import { TeamKeysError } from '../features/memory/team-link.js';
 import {
   foldText,
   memoryIndexEnabled,
@@ -99,6 +100,8 @@ const PROJECT_MEMORY_METADATA = new Set(['version', 'lastScanned', 'projectRoot'
 const RECALL_CALL = /^(?:\S*__)?recall_search[: ]/;
 const EPOCH_DAY = '1970-01-01';
 const NO_ORDER = Number.MAX_SAFE_INTEGER;
+/** The longest a git call may run, in milliseconds. */
+const GIT_TIMEOUT_MS = 5000;
 
 export interface RecallHit {
   scope: RecallScope;
@@ -393,7 +396,9 @@ function pageItem(
   };
 }
 
-/** A team entry as a memory item. Team entries keep no history, so a day asked about uses the day the entry starts. */
+/**
+ * A team entry as a memory item. Team entries keep no history, so a day asked about uses the day the entry starts.
+ */
 function teamItem(entry: TeamEntry, project: string, state: MemoryState, dated: boolean): MemoryItem {
   const day = dayOf(entry.validFrom);
   return {
@@ -401,7 +406,7 @@ function teamItem(entry: TeamEntry, project: string, state: MemoryState, dated: 
     candidate: {
       id: entry.id,
       project,
-      source: 'wiki',
+      source: 'team',
       branch: null,
       title: entry.title,
       date: day,
@@ -485,6 +490,7 @@ function branchNameOf(root: string): string {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      timeout: GIT_TIMEOUT_MS,
     }).trim();
     return name === '' ? basename(root) : name;
   } catch {
@@ -496,13 +502,15 @@ function branchNameOf(root: string): string {
 /** Whether a checkout is a linked worktree: its git directory is not the common one of its repository. A repository of its own is not. */
 function isLinkedWorktree(root: string): boolean {
   try {
-    const [gitDir = '', commonDir = ''] = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], {
+    // Without --path-format, which git before 2.31 does not know. Git prints each path relative to `root` or absolute, so both are resolved against it.
+    const [gitDir = '', commonDir = ''] = execFileSync('git', ['rev-parse', '--git-dir', '--git-common-dir'], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      timeout: GIT_TIMEOUT_MS,
     }).trim().split(/\r?\n/);
-    return gitDir !== '' && commonDir !== '' && !sameCanonicalPath(gitDir, commonDir);
+    return gitDir !== '' && commonDir !== '' && !sameCanonicalPath(resolve(root, gitDir), resolve(root, commonDir));
   } catch {
     return false;
   }
@@ -525,8 +533,9 @@ function branchWikiOf(workingDirectory: string | undefined, memoryRoot: string):
 /**
  * The memory groups of a wiki query under OMC_MEMORY=1, merged by mergeMemoryResults: this project's pages, the branch wiki, the team
  * folder, the global library and, when asked, other consented projects. Pages that are superseded or withdrawn, or that did not hold
- * on the day asked about, are not results; they are passed in only to hide their copies in the other groups. Without SQLite the
- * active pages are ranked from their files.
+ * on the day asked about, are not results; they are passed in only to hide their copies in the other groups. A team copy of one of
+ * this project's own pages is not a result either, in any state: the page is the source of truth. Without SQLite the active pages
+ * are ranked from their files.
  */
 async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
   const now = Date.now();
@@ -541,9 +550,9 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
   // This project: the pages in force now, or the pages that held on the day asked about.
   const own: MemoryItem[] = [];
   const hidden: MemoryItem[] = [];
+  const pages = readAllPages(project);
   if (asOf === undefined) {
     const dir = getWikiDir(project);
-    const pages = readAllPages(project);
     for (const page of pages) {
       if (!isActivePage(page)) {
         hidden.push(pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: stateOf(page), dated: false }));
@@ -563,7 +572,7 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
     const dir = getWikiDir(project);
     const heldFilenames = new Set(past.entries.map((page) => page.filename));
     // A page that did not hold on the day is not shown; it hides its copies in the other groups as a superseded page does now.
-    for (const page of readAllPages(project)) {
+    for (const page of pages) {
       if (heldFilenames.has(page.filename)) continue;
       const state = stateOf(page);
       hidden.push(pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: state === 'active' ? 'superseded' : state, dated: true }));
@@ -589,9 +598,22 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
     undefined,
   );
 
-  // The team folder: active entries are ranked; superseded or withdrawn ones hide their copies, on a day asked about too.
-  const teamAll = readTeamEntries(project).map((entry) => teamItem(entry, project, entry.lifecycle, dated));
-  const teamHidden = teamAll.filter((item) => item.candidate.state !== 'active');
+  // The team folder: copies of other people's entries. Copies of this project's own pages are left out before ranking, whatever their
+  // state, since the page is the source of truth. Only active copies are ranked. Keys that cannot be read name the folder and skip it.
+  const ownIds = new Set<string>();
+  for (const page of pages) {
+    ownIds.add(page.filename);
+    for (const name of page.frontmatter.merged_from ?? []) ownIds.add(name);
+  }
+  let teamEntries: TeamEntry[];
+  try {
+    teamEntries = readOtherTeamEntries(project, ownIds);
+  } catch (error) {
+    if (!(error instanceof TeamKeysError)) throw error;
+    ctx.notices.push(`team copies not searched: ${error.message}`);
+    teamEntries = [];
+  }
+  const teamAll = teamEntries.map((entry) => teamItem(entry, project, entry.lifecycle, dated));
   const teamActive = rankedItems(
     ctx.query,
     project,
@@ -623,10 +645,10 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
     }
   }
 
-  const items = [...own, ...branchActive, ...hidden, ...branchHidden, ...teamActive, ...teamHidden, ...globalItems, ...other];
+  const items = [...own, ...branchActive, ...hidden, ...branchHidden, ...teamActive, ...globalItems, ...other];
   const groups: MemoryGroup[] = [
     { scope: 'project', entries: [...own, ...branchActive, ...hidden, ...branchHidden].map((item) => item.candidate) },
-    { scope: 'team', entries: [...teamActive, ...teamHidden].map((item) => item.candidate) },
+    { scope: 'team', entries: teamActive.map((item) => item.candidate) },
     { scope: 'global', entries: globalItems.map((item) => item.candidate) },
     { scope: 'other-project', entries: other.map((item) => item.candidate) },
   ];

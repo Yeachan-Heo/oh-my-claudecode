@@ -42,10 +42,10 @@ import { insertTrigrams, searchTrigrams, type TrigramDoc } from './memory-trigra
 import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
-import type { WikiPage } from './types.js';
+import type { WikiOrigin, WikiPage } from './types.js';
 
-/** Bump when the table layout or the search tokens change; a stored index with another version is rebuilt. */
-export const MEMORY_INDEX_SCHEMA_VERSION = 11;
+/** Bump when the table layout, the search tokens or a stored value changes; a stored index with another version is rebuilt. */
+export const MEMORY_INDEX_SCHEMA_VERSION = 12;
 
 /**
  * BM25 column weights in the order of the memory_fts columns: title, aliases, tags, content.
@@ -387,6 +387,24 @@ function frontmatterLineCount(text: string): number {
   return block[0].split('\n').length - 1;
 }
 
+/** Index origin of each wiki page origin: an agent's page is inferred, an import is imported, the owner's and the team's are stated. */
+const WIKI_ORIGIN: Record<WikiOrigin, MemoryOrigin> = {
+  owner: 'stated',
+  team: 'stated',
+  agent: 'inferred',
+  imported: 'imported',
+};
+
+/**
+ * Index origin of a wiki page: its `origin` field when it has one, else `imported` for a page with the imported tag (the importers
+ * write no origin field), else `unknown` for an auto-captured page, else `stated`.
+ */
+function wikiOriginOf(fm: WikiPage['frontmatter']): MemoryOrigin {
+  if (fm.origin) return WIKI_ORIGIN[fm.origin];
+  if (fm.tags.includes('imported')) return 'imported';
+  return fm.tags.includes('auto-captured') ? 'unknown' : 'stated';
+}
+
 function wikiDoc(dir: string, page: WikiPage, scope: MemoryScope): MemoryDoc {
   const slug = page.filename.replace(/\.md$/, '');
   const path = join(dir, page.filename);
@@ -404,7 +422,7 @@ function wikiDoc(dir: string, page: WikiPage, scope: MemoryScope): MemoryDoc {
     content: page.content,
     category: fm.category,
     confidence: fm.confidence,
-    origin: fm.tags.includes('auto-captured') ? 'unknown' : 'stated',
+    origin: wikiOriginOf(fm),
     sha256: sha256Hex(bytes),
     path,
     lineStart: frontmatterLineCount(bytes.toString('utf-8')) + 1,

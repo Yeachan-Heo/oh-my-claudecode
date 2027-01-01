@@ -2798,7 +2798,7 @@ An AI app other than Claude Code that supports MCP can use the three memory tool
 
 Off-record protection needs a session id. Without `CLAUDE_CODE_SESSION_ID` in the server's environment, a session cannot be matched to its off-record marker, so memory writes are not refused.
 
-To keep the files on the machine that holds the project, run the server there and let the app start it over ssh instead of opening the files over a network drive. Some network shares refuse hard links (`scripts/lib/state-lock.mjs`). Make the app's command `ssh <host> 'cd <project path on the host> && env OMC_ONLY_TOOLS=memory node <omc path on the host>/dist/mcp/standalone-server.js'`. The variables go to the remote side through `env`, because ssh does not pass the local environment on its own.
+To keep the files on the machine that holds the project, run the server there and let the app start it over ssh instead of opening the files over a network drive. Some network shares refuse hard links (`scripts/lib/state-lock.mjs`). Make the app's command `ssh <host> 'cd <project path on the host> && env OMC_ONLY_TOOLS=memory node <omc path on the host>/dist/mcp/standalone-server.js'`. The variables go to the remote side through `env`, because ssh does not pass the local environment on its own. On Windows, a shell between the app and ssh (cmd.exe, or a wrapper that starts the command through one) reads `&&` and the single quotes first, so give the same command as an argument list in the app's JSON: `"command": "ssh", "args": ["<host>", "cd <project path on the host> && env OMC_ONLY_TOOLS=memory node <omc path on the host>/dist/mcp/standalone-server.js"]`.
 
 ---
 

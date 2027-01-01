@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execSync } from 'child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { setOffRecord } from '../../../scripts/lib/off-record-gate.mjs';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
+import { listClaims } from '../../hooks/wiki/claims.js';
 import { pageFileExists, readPage, writePage } from '../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION } from '../../hooks/wiki/types.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
@@ -18,6 +19,13 @@ import {
 import { memoryBlacklistTool, memoryConflictsTool } from '../memory-guard-tools.js';
 import { memoryFeedbackTool } from '../memory-utility-tools.js';
 import {
+  sharedMemoryCleanupTool,
+  sharedMemoryDeleteTool,
+  sharedMemoryListTool,
+  sharedMemoryReadTool,
+  sharedMemoryWriteTool,
+} from '../shared-memory-tools.js';
+import {
   notepadPruneTool,
   notepadReadTool,
   notepadStatsTool,
@@ -25,6 +33,7 @@ import {
   notepadWritePriorityTool,
   notepadWriteWorkingTool,
 } from '../notepad-tools.js';
+import { wikiClaimTool, wikiEvidenceTool } from '../wiki-claims-tools.js';
 import {
   wikiAddIndexTool,
   wikiAddTool,
@@ -255,6 +264,94 @@ describe('off-record write gate', () => {
       // No conflict is open, so the resolve fails on its own terms; the point is that the gate does not answer.
       const resolve = await memoryConflictsTool.handler({ action: 'resolve', id: 'wiki:deploy', resolution: 'confirm', workingDirectory: root });
       expect(textOf(resolve)).not.toContain(REFUSED_TEXT);
+    });
+  });
+
+  describe('shared memory, wiki evidence and claims in an off-record session', () => {
+    // The handlers are called directly, so the schema does not reject a call that leaves out its action.
+    const missingAction = (args: Record<string, unknown>): never => args as never;
+
+    it('refuse the shared memory writes and leave the stored entries as they were', async () => {
+      process.env.OMC_MEMORY = '1';
+      const namespace = 'off-record-team';
+      expect((await sharedMemoryWriteTool.handler({ key: 'kept', value: 'before', namespace, workingDirectory: root })).isError).toBeUndefined();
+
+      markOffRecord();
+      const refused = [
+        await sharedMemoryWriteTool.handler({ key: 'fresh', value: 'after', namespace, workingDirectory: root }),
+        await sharedMemoryWriteTool.handler({ key: 'kept', value: 'after', namespace, ttl: 60, workingDirectory: root }),
+        await sharedMemoryDeleteTool.handler({ key: 'kept', namespace, workingDirectory: root }),
+        await sharedMemoryCleanupTool.handler({ namespace, workingDirectory: root }),
+      ];
+      for (const result of refused) {
+        expect(result.isError).toBe(true);
+        expect(textOf(result)).toContain(REFUSED_TEXT);
+      }
+      expect(textOf(await sharedMemoryReadTool.handler({ key: 'kept', namespace, workingDirectory: root }))).toContain('"before"');
+      expect(textOf(await sharedMemoryReadTool.handler({ key: 'fresh', namespace, workingDirectory: root }))).toContain('not found');
+    });
+
+    it('refuse the evidence, claim and memory guard writes that leave out the action, and change nothing', async () => {
+      process.env.OMC_MEMORY = '1';
+      mkdirSync(join(root, 'docs'));
+      writeFileSync(join(root, 'docs', 'a.md'), 'one\n');
+      await wikiAddTool.handler({ title: 'Deploy', content: 'Deploy with the release script.', workingDirectory: root });
+      const attached = await wikiEvidenceTool.handler({ action: 'attach', kind: 'file', path: 'docs/a.md', privacyTier: 'internal', workingDirectory: root });
+      expect(attached.isError).toBeUndefined();
+      const evidenceId = (JSON.parse(textOf(attached)) as { id: string }).id;
+      writeFileSync(join(root, 'docs', 'a.md'), 'two\n');
+      const claimsBefore = listClaims(root).length;
+      const blacklistBefore = textOf(await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root }));
+
+      markOffRecord();
+      const refused = [
+        await wikiEvidenceTool.handler({ action: 'attach', kind: 'url', ref: 'https://example.com/deploy', workingDirectory: root }),
+        // Without an action, dryRun false would store the new hash of the drifted file.
+        await wikiEvidenceTool.handler(missingAction({ dryRun: false, workingDirectory: root })),
+        await wikiClaimTool.handler(missingAction({ requestId: 'off-record-claim', subject: 'deploy.md', text: 'Deploy runs nightly.', evidence: [evidenceId], workingDirectory: root })),
+        await wikiClaimTool.handler({ action: 'add', requestId: 'off-record-claim', subject: 'deploy.md', text: 'Deploy runs nightly.', evidence: [evidenceId], workingDirectory: root }),
+        await memoryConflictsTool.handler(missingAction({ id: 'wiki:deploy', resolution: 'confirm', workingDirectory: root })),
+        await memoryBlacklistTool.handler(missingAction({ pattern: 'forbidden text', workingDirectory: root })),
+        await memoryBlacklistTool.handler(missingAction({ action: 'bogus', pattern: 'forbidden text', workingDirectory: root })),
+      ];
+      for (const result of refused) {
+        expect(result.isError).toBe(true);
+        expect(textOf(result)).toContain(REFUSED_TEXT);
+      }
+
+      expect(JSON.parse(textOf(await wikiEvidenceTool.handler({ action: 'get', id: evidenceId, workingDirectory: root }))).state).toBe('drift');
+      expect(listClaims(root)).toHaveLength(claimsBefore);
+      expect(textOf(await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root }))).toBe(blacklistBefore);
+    });
+
+    it('answer an action the schema does not name with an error and write nothing, on record', async () => {
+      process.env.OMC_MEMORY = '1';
+      const blacklistBefore = textOf(await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root }));
+
+      const results = [
+        await memoryConflictsTool.handler(missingAction({ action: 'bogus', workingDirectory: root })),
+        await memoryBlacklistTool.handler(missingAction({ action: 'bogus', pattern: 'forbidden text', workingDirectory: root })),
+        await wikiEvidenceTool.handler(missingAction({ action: 'bogus', workingDirectory: root })),
+        await wikiClaimTool.handler(missingAction({ action: 'bogus', requestId: 'bogus-claim', workingDirectory: root })),
+      ];
+      for (const result of results) {
+        expect(result.isError).toBe(true);
+        expect(textOf(result)).toContain('unknown action: bogus');
+      }
+      expect(textOf(await memoryBlacklistTool.handler({ action: 'list', workingDirectory: root }))).toBe(blacklistBefore);
+    });
+
+    it('still read the shared memory and the evidence', async () => {
+      process.env.OMC_MEMORY = '1';
+      const namespace = 'off-record-team';
+      await sharedMemoryWriteTool.handler({ key: 'kept', value: 'before', namespace, workingDirectory: root });
+
+      markOffRecord();
+      const read = await sharedMemoryReadTool.handler({ key: 'kept', namespace, workingDirectory: root });
+      expect(read.isError).toBeUndefined();
+      expect(textOf(read)).toContain('"before"');
+      expect((await sharedMemoryListTool.handler({ namespace, workingDirectory: root })).isError).toBeUndefined();
+      expect((await wikiEvidenceTool.handler({ action: 'reconcile', workingDirectory: root })).isError).toBeUndefined();
     });
   });
 

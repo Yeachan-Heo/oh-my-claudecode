@@ -285,6 +285,14 @@ describe('runRecallWorker with the local gate (OMC_MEMORY=1)', () => {
     const [first, ...rest] = top;
     expect(ids(await runWorker({ prompt, env: LOCAL, pages: slots, injected: [first] }))).toEqual(rest);
   });
+
+  it('settles both entries that share the topic word of a question', async () => {
+    const both = [
+      approvedPage('Deploy staging notes.', 'deploy-staging.md', 'Deploy staging'),
+      approvedPage('Deploy production notes.', 'deploy-production.md', 'Deploy production'),
+    ];
+    expect(ids(await runWorker({ prompt: 'Kiedy robimy deploy?', env: LOCAL, pages: both })).sort()).toEqual(['wiki:deploy-production', 'wiki:deploy-staging']);
+  });
 });
 
 describe('runRecallWorker keeps the escalate and always gates', () => {

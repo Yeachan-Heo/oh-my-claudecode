@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
-import { type EntryRef, createEntry } from '../../../features/memory/entries.js';
+import { type EntryRef, createEntry, readEntry, replaceEntry } from '../../../features/memory/entries.js';
+import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { registerMemoryShareCommand } from '../memory-share.js';
 
@@ -84,6 +85,15 @@ function seed(dir: string): EntryRef {
   return createEntry(dir, { title: 'Port rule', body: BODY, decidedOn: '2027-01-10' });
 }
 
+/** The file names in the shared folder, in name order. */
+function sharedFiles(dir: string): string[] {
+  return readdirSync(join(dir, '.omc', 'wiki-shared')).sort();
+}
+
+function sharedPath(dir: string, file: string): string {
+  return join(dir, '.omc', 'wiki-shared', file);
+}
+
 /** Runs the memory command with these arguments and returns its exit code. */
 async function cli(args: string[]): Promise<number> {
   const program = new Command();
@@ -118,11 +128,12 @@ describe('memory share', () => {
 
     expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
 
-    const path = join(dir, '.omc', 'wiki-shared', ref.id);
-    expect(existsSync(path)).toBe(true);
+    const [file] = sharedFiles(dir);
+    expect(file).toMatch(/^port-rule-[0-9a-f]{8}\.md$/);
+    const path = sharedPath(dir, file);
     expect(readFileSync(path, 'utf-8')).toContain('origin: team');
     const output = logs.join('\n');
-    expect(output).toContain(`Shared ${ref.id} to ${path}.`);
+    expect(output).toContain(`Shared ${file} to ${path}.`);
     expect(output).toContain(`Nothing is committed. Add the file to the repository with: git -C "${dir}" add "${path}"`);
   });
 
@@ -132,16 +143,18 @@ describe('memory share', () => {
 
     expect(await cli(['share', ref.id.slice(0, -'.md'.length), '--project', dir])).toBe(0);
 
-    expect(existsSync(join(dir, '.omc', 'wiki-shared', ref.id))).toBe(true);
+    expect(sharedFiles(dir)).toHaveLength(1);
+    expect(sharedFiles(dir)[0]).toMatch(/^port-rule-[0-9a-f]{8}\.md$/);
   });
 
-  it('prints one JSON object with --json', async () => {
+  it('prints one JSON object with --json, with the removed and updated copies', async () => {
     const dir = project('json');
     const ref = seed(dir);
 
     expect(await cli(['share', ref.id, '--project', dir, '--json'])).toBe(0);
 
-    expect(lastJson()).toEqual({ ok: true, id: ref.id, path: join(dir, '.omc', 'wiki-shared', ref.id) });
+    const [file] = sharedFiles(dir);
+    expect(lastJson()).toEqual({ ok: true, id: file, path: sharedPath(dir, file), removed: [], updated: [] });
   });
 
   it('refuses an entry that is not there and writes nothing', async () => {
@@ -178,6 +191,65 @@ describe('memory share', () => {
     expect(String(lastJson().error)).toContain('is a link');
     expect(readdirSync(outside)).toEqual([]);
   });
+
+  it('names the earlier copy that a replacement marks as no longer in force, and the files to add', async () => {
+    const dir = project('replaced');
+    const first = seed(dir);
+    expect(await cli(['share', first.id, '--project', dir])).toBe(0);
+    const [oldFile] = sharedFiles(dir);
+    const oldPath = sharedPath(dir, oldFile);
+    const before = readEntry(dir, first.id);
+    if (before === null) throw new Error('no entry');
+    const replacement = replaceEntry(
+      dir,
+      first.id,
+      { title: 'Port rule two', body: 'Reservations keep port 9090.', decidedOn: '2027-01-15' },
+      { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: 'replace-port-rule' },
+    );
+    logs = [];
+
+    expect(await cli(['share', replacement.id, '--project', dir])).toBe(0);
+
+    const newFile = sharedFiles(dir).find(file => file !== oldFile) ?? '';
+    const newPath = sharedPath(dir, newFile);
+    const output = logs.join('\n');
+    expect(output).toContain(`Marked ${oldPath} as no longer in force.`);
+    expect(output).toContain(`Nothing is committed. Add the file to the repository with: git -C "${dir}" add "${newPath}" "${oldPath}"`);
+
+    logs = [];
+    expect(await cli(['share', replacement.id, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ id: newFile, removed: [], updated: [] });
+  });
+
+  it('names the earlier copy that a title changed by hand removes', async () => {
+    const dir = project('renamed');
+    const ref = seed(dir);
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
+    const [oldFile] = sharedFiles(dir);
+    const oldPath = sharedPath(dir, oldFile);
+    writeFileSync(ref.path, readFileSync(ref.path, 'utf-8').replace('title: "Port rule"', 'title: "Port gate"'));
+    logs = [];
+
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
+
+    expect(logs.join('\n')).toContain(`Removed the earlier copy ${oldPath}. Commit that removal, or the repository keeps the text.`);
+    expect(sharedFiles(dir)).toHaveLength(1);
+    expect(sharedFiles(dir)[0]).not.toBe(oldFile);
+  });
+
+  it('names a withdrawn entry first, and says its team copy now says so', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const dir = project('withdrawn');
+    const ref = seed(dir);
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
+    const revision = readEntry(dir, ref.id)?.revision ?? 1;
+    runWikiLifecycle(dir, { action: 'withdraw', page: ref.id, expectedRevision: revision, requestId: 'withdraw-port-rule', reason: 'test' });
+    logs = [];
+
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
+
+    expect(logs[0]).toBe(`${ref.id} is withdrawn: its team copy now says so.`);
+  });
 });
 
 /** Runs git in the folder and returns its result. No identity is needed: the tests never commit. */
@@ -199,14 +271,15 @@ describe('memory share in a git repository', () => {
 
     expect(await cli(['share', ref.id, '--project', dir, '--json'])).toBe(0);
 
-    const path = join(dir, '.omc', 'wiki-shared', ref.id);
-    expect(lastJson()).toEqual({ ok: true, id: ref.id, path });
+    const [file] = sharedFiles(dir);
+    const path = sharedPath(dir, file);
+    expect(lastJson()).toEqual({ ok: true, id: file, path, removed: [], updated: [] });
     const text = readFileSync(exclude, 'utf-8');
     expect(text).toContain('my-private/\n');
     expect(text).toContain('!.omc/wiki-shared/**');
     expect(text.split('# END OMC local artifacts').length - 1).toBe(1);
     expect(git(dir, ['add', '--', path]).status).toBe(0);
-    expect(git(dir, ['status', '--porcelain']).stdout).toContain(`A  .omc/wiki-shared/${ref.id}`);
+    expect(git(dir, ['status', '--porcelain']).stdout).toContain(`A  .omc/wiki-shared/${file}`);
   });
 
   it('names the user rule that ignores the file, and leaves that rule as it is', async () => {
@@ -218,9 +291,10 @@ describe('memory share in a git repository', () => {
 
     expect(await cli(['share', ref.id, '--project', dir, '--json'])).toBe(0);
 
+    const [file] = sharedFiles(dir);
     expect(String(lastJson().ignoredBy)).toContain('.gitignore:1:.omc/');
     expect(readFileSync(ignore, 'utf-8')).toBe('.omc/\n');
-    expect(git(dir, ['add', '--', join(dir, '.omc', 'wiki-shared', ref.id)]).status).not.toBe(0);
+    expect(git(dir, ['add', '--', sharedPath(dir, file)]).status).not.toBe(0);
   });
 
   it('prints the ignoring rule in the text output instead of the add command', async () => {

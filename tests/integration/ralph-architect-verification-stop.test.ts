@@ -693,16 +693,18 @@ describe('Stop hook architect verification parity', () => {
     }
   });
 
-  it('keeps the filename-aware canonical state resolver in every shipped helper', () => {
-    const helpers = [
-      join(root, 'scripts', 'lib', 'state-root.mjs'),
-      join(root, 'scripts', 'lib', 'state-root.cjs'),
-    ];
-    for (const helper of helpers) {
-      expect(existsSync(helper), helper).toBe(true);
-      const source = readFileSync(helper, 'utf8');
-      expect(source, helper).toContain('options.fileName');
-      expect(source, helper).toContain('sessionScopedPath');
-    }
+  it('keeps the filename-aware canonical state resolver in the implementation, and the CJS helper passes its options to it', () => {
+    const implementation = join(root, 'scripts', 'lib', 'state-root.mjs');
+    expect(existsSync(implementation), implementation).toBe(true);
+    const implementationSource = readFileSync(implementation, 'utf8');
+    expect(implementationSource, implementation).toContain('options.fileName');
+    expect(implementationSource, implementation).toContain('sessionScopedPath');
+
+    // The CJS helper only delegates to the implementation, so the options must be forwarded unchanged.
+    const helper = join(root, 'scripts', 'lib', 'state-root.cjs');
+    expect(existsSync(helper), helper).toBe(true);
+    const helperSource = readFileSync(helper, 'utf8');
+    expect(helperSource, helper).toContain('state-root.mjs');
+    expect(helperSource, helper).toContain('resolveSessionStatePathsForHook(directory, stateName, sessionId, options)');
   });
 });

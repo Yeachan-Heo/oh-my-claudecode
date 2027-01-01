@@ -83,8 +83,16 @@ describe('omc memory copies of one entry', () => {
   it('lists the places OMC does not reach as out of reach, with their kinds', () => {
     const list = listCopies(project, 'alpha.md');
 
-    expect(list.outOfReach.map((copy) => copy.kind)).toEqual(['claude-note', 'conversation', 'remote', 'commit']);
+    expect(list.outOfReach.map((copy) => copy.kind)).toEqual(['claude-note', 'conversation', 'remote', 'published', 'commit']);
     expect(list.removable).toEqual([]);
+  });
+
+  it('names Obsidian, Notion and gbrain among the places OMC does not reach', () => {
+    const labels = listCopies(project, 'alpha.md').outOfReach.map((copy) => copy.label).join('\n');
+
+    expect(labels).toContain('Obsidian');
+    expect(labels).toContain('Notion');
+    expect(labels).toContain('gbrain');
   });
 
   it('lists nothing when the project has no snapshots', () => {

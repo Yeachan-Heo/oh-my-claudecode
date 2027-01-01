@@ -21,7 +21,7 @@ import { join } from 'path';
 import { listLiveClaims } from '../wiki/claims.js';
 import { getWikiDir, hasActiveLifecycle, listPages, parseFrontmatter, readAllPages, type WikiRoot } from '../wiki/storage.js';
 import { sha256Hex } from '../wiki/history.js';
-import { publicMemoryItemId } from '../wiki/memory-index.js';
+import { foldText, publicMemoryItemId } from '../wiki/memory-index.js';
 import { loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
 import type { MemoryRankCandidate, MemoryRankKind } from '../wiki/memory-rank.js';
@@ -56,12 +56,16 @@ export function dayOf(time: number, now: number): string {
   return new Date(at).toISOString().slice(0, 10);
 }
 
-/** The candidate as memory-rank.ts reads it. Every candidate of the hook belongs to the project of its root. */
+/**
+ * The candidate as memory-rank.ts reads it. A `global:` candidate is a page of the global library and belongs to no project;
+ * every other candidate belongs to the project of its root.
+ */
 export function rankCandidateOf(candidate: Candidate, project: string): MemoryRankCandidate {
+  const isGlobal = candidate.id.startsWith('global:');
   return {
     id: candidate.id,
-    project,
-    scope: 'project',
+    project: isGlobal ? null : project,
+    scope: isGlobal ? 'global' : 'project',
     kind: candidate.kind,
     title: candidate.title,
     aliases: [],
@@ -212,18 +216,57 @@ export async function loadApprovedCandidates(
   return out;
 }
 
-// Words that say nothing about the topic; they never count as a match.
+// Words that say nothing about the topic; they never count as a match. Only question words, pronouns, articles, prepositions and
+// auxiliaries belong here. They are compared folded, so a word typed without its diacritics is found too. Japanese and Chinese have
+// no spaces between words, so they have no words here.
 const STOP_WORDS = new Set([
   'jak', 'kiedy', 'czy', 'dla', 'nie', 'tak', 'się', 'ale', 'the', 'and', 'for', 'was', 'what', 'when',
   'how', 'that', 'this', 'with', 'from', 'why', 'did', 'are', 'have', 'has', 'you', 'our', 'we', 'use', 'used',
   // The words of a question about the past (PAST_QUESTION in gate.ts): they say nothing about the topic.
   'last', 'time', 'remember', 'decided', 'ostatnio', 'wcześniej', 'pamiętasz', 'ustaliliśmy', 'wybraliśmy', 'dlaczego',
-]);
+  // The ranker (memory-rank.ts) counts a query word that no entry has against the entry, so the words of a question are dropped
+  // before the search (see topicQueryOf).
+  'jaki', 'jaka', 'jakie', 'jest', 'na', 'robimy', 'which', 'do',
+  // German
+  'wann', 'wie', 'warum', 'welche', 'welcher', 'welches', 'wir', 'ist', 'sind', 'haben', 'für', 'und', 'der', 'die', 'das',
+  // Spanish and Portuguese
+  'qué', 'cuál', 'cuándo', 'cómo', 'dónde', 'es', 'el', 'la', 'los', 'las', 'una', 'por', 'para', 'está', 'quando', 'qual', 'onde',
+  // French
+  'quand', 'quel', 'quelle', 'quels', 'quelles', 'pourquoi', 'est', 'le', 'les', 'des', 'une', 'nous', 'pour',
+  // Turkish
+  'ne', 'zaman', 'nasıl', 'nerede', 'hangi', 'neden', 'için', 'bir',
+  // Russian
+  'как', 'когда', 'что', 'какой', 'какая', 'какие', 'где', 'почему', 'это', 'для', 'мы', 'нас',
+  // Arabic
+  'ما', 'متى', 'كيف', 'هل', 'أين', 'لماذا', 'في', 'من', 'على',
+  // Hindi
+  'क्या', 'कब', 'कैसे', 'कहाँ', 'हम', 'है', 'का', 'की', 'के', 'में',
+  // Korean
+  '언제', '어떻게', '무엇', '왜', '어디',
+].map(foldText));
 
-/** Distinct words of at least 3 letters or digits, lowercase, without stop words. */
+/** A word: a letter or digit, then letters, marks and digits. Hindi, Thai and Tamil words keep their vowel signs and tone marks. */
+const WORD = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
+/** A word in capitals is a name (DO, NA, ES), not a word of the question. */
+const ACRONYM = /^\p{Lu}{2,}$/u;
+
+function isStopWord(word: string): boolean {
+  return STOP_WORDS.has(foldText(word));
+}
+
+/** Distinct words of at least 3 characters, lowercase, without stop words. */
 export function wordsOf(text: string): Set<string> {
-  const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-  return new Set(words.filter(word => word.length >= 3 && !STOP_WORDS.has(word)));
+  const words = text.toLowerCase().match(WORD) ?? [];
+  return new Set(words.filter(word => word.length >= 3 && !isStopWord(word)));
+}
+
+/**
+ * The topic of a prompt: its words in order, without the stop words. Searches and the ranking use it, so the words of a question
+ * do not take a share of the query weight. Punctuation is dropped. A prompt of stop words alone is its own topic.
+ */
+export function topicQueryOf(query: string): string {
+  const topic = (query.match(WORD) ?? []).filter(word => ACRONYM.test(word) || !isStopWord(word)).join(' ');
+  return topic === '' ? query : topic;
 }
 
 /** How many words of the query appear in the candidate's title or text. */

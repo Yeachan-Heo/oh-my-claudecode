@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { filterDisabledTools, filterOnlyTools, parseOnlyTools } from '../disable-tools.js';
 import { TOOL_CATEGORIES, type ToolCategory } from '../../constants/index.js';
 
@@ -55,4 +58,39 @@ describe('filterOnlyTools', () => {
     expect(filterDisabledTools(grouped, 'recall').map(tool => tool.name)).toEqual(['memory_save', 'memory_entry']);
     expect(filterDisabledTools(grouped, 'memory').map(tool => tool.name)).toEqual(['recall_search']);
   });
+});
+
+describe('importing the registry with OMC_ONLY_TOOLS and OMC_MEMORY_PROJECT', () => {
+  const NAMES = ['OMC_ONLY_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_PROJECT'] as const;
+  const saved = NAMES.map((name) => [name, process.env[name]] as const);
+  const originalCwd = process.cwd();
+  let base: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'only-tools-cwd-')));
+    mkdirSync(join(base, 'project'));
+    mkdirSync(join(base, 'start'));
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(base, { recursive: true, force: true });
+    vi.resetModules();
+  });
+
+  it('does not change the working directory, which the server changes at start instead', async () => {
+    const start = realpathSync.native(join(base, 'start'));
+    process.env.OMC_ONLY_TOOLS = 'memory';
+    process.env.OMC_MEMORY_PROJECT = realpathSync.native(join(base, 'project'));
+    process.chdir(start);
+    vi.resetModules();
+
+    await import('../tool-registry.js');
+
+    expect(process.cwd()).toBe(start);
+  }, 30_000);
 });

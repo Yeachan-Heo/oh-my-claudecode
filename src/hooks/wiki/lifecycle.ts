@@ -102,7 +102,7 @@ type ClaimLinks = Partial<Record<(typeof CLAIM_LINK_FIELDS)[number], string>>;
 /** What one operation did to the files. */
 export type WikiLifecycleEffect =
   | { kind: 'write'; filename: string; revisionBefore: number; revisionAfter: number; sha256After: string }
-  | { kind: 'create'; filename: string; sha256After: string }
+  | { kind: 'create'; filename: string; revisionAfter: number; sha256After: string }
   | { kind: 'archive'; filename: string; sha256: string; revision: number }
   /**
    * filename is the merged page; survivor is the page the links name now; before holds the links the merge moved, with the page each named;
@@ -372,6 +372,7 @@ function finishCorrect(
   const created: WikiLifecycleEffect = {
     kind: 'create',
     filename: replacement.filename,
+    revisionAfter: replacement.frontmatter.revision ?? 1,
     sha256After: sha256Hex(readFileSync(join(getWikiDir(root), replacement.filename))),
   };
   if (isActivePage(original)) {
@@ -455,6 +456,7 @@ function correct(
   effects.push({
     kind: 'create',
     filename,
+    revisionAfter: replacement.frontmatter.revision ?? 1,
     sha256After: sha256Hex(readFileSync(join(getWikiDir(root), filename))),
   });
   writeTracked(root, supersededPage(original, filename, now, request.reason, decidedAt), requestId, 'correct', effects);
@@ -805,6 +807,20 @@ function sameVersion(a: Pick<WikiPage, 'frontmatter' | 'content'>, b: Pick<WikiP
   return withoutVersion(a) === withoutVersion(b) && a.content.trim() === b.content.trim();
 }
 
+/**
+ * True when a page file still holds the version a write or create left: its exact bytes, or that version again with only its
+ * revision and update time changed (a later write or an undo stores the revision and sets the update time). The stored version
+ * must have the bytes the operation left, so a change made by hand before the next write is not taken for it.
+ */
+function holdsLeftVersion(wikiDir: string, filename: string, current: Buffer, left: { revisionAfter: number; sha256After: string }): boolean {
+  if (sha256Hex(current) === left.sha256After) return true;
+  const stored = readSnapshotBytes(wikiDir, filename, left.revisionAfter);
+  if (!stored || sha256Hex(stored) !== left.sha256After) return false;
+  const now = parseFrontmatter(current.toString('utf-8'));
+  const then = parseFrontmatter(stored.toString('utf-8'));
+  return now !== null && then !== null && sameVersion(now, then);
+}
+
 /** True when the last history row of a page was written by this undo request. */
 function wroteByUndo(wikiDir: string, filename: string, undoRequestId: string): boolean {
   const rows = readHistoryRows(wikiDir, filename);
@@ -882,7 +898,7 @@ function undo(root: WikiRoot, targetId: string, undoRequestId: string): void {
     if (wroteByUndo(wikiDir, filename, undoRequestId) && (effect.kind === 'create' ? !present : present && sha256Hex(readFileSync(current)) !== effect.sha256After)) {
       continue;
     }
-    if (!present || sha256Hex(readFileSync(current)) !== effect.sha256After) {
+    if (!present || !holdsLeftVersion(wikiDir, filename, readFileSync(current), effect)) {
       throw new Error(`${filename} changed since ${targetId}; undo refused`);
     }
     if (effect.kind === 'create') {

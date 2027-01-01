@@ -54,6 +54,11 @@ const MIN_WORD_SHARE = 0.5;
  * cap are left out, best bm25 rank first. A wiki with no more candidates than this gets every one of them scored.
  */
 export const MAX_SCORED_PAGES = 1000;
+/**
+ * Most distinct query words a search uses, in query order. `any` matches only these words. `all` still requires every word,
+ * and its candidate pages come from these words alone.
+ */
+export const MAX_QUERY_WORDS = 32;
 const TABLE = 'memory_trigram';
 const MISSING_TOKENIZER = /unknown tokenizer: trigram/i;
 const UNSUPPORTED_REASON = 'the SQLite engine has no FTS5 trigram tokenizer';
@@ -187,7 +192,8 @@ export function insertTrigrams(db: TrigramDatabase, docs: readonly TrigramDoc[])
 
 /**
  * Pages whose tokens match the query words, best first (score, then key), at most `limit`. A query with no word of
- * three characters matches nothing. At most MAX_SCORED_PAGES candidate pages are scored, best bm25 rank first. Returns
+ * three characters matches nothing. Only the first MAX_QUERY_WORDS distinct words are searched, in query order; with
+ * `all` every word is still required. At most MAX_SCORED_PAGES candidate pages are scored, best bm25 rank first. Returns
  * `supported: false` when the index has no trigram table.
  */
 export function searchTrigrams(db: TrigramDatabase, query: string, filter: TrigramFilter, limit: number): TrigramSearch {
@@ -195,8 +201,10 @@ export function searchTrigrams(db: TrigramDatabase, query: string, filter: Trigr
   if (!hasTable(db)) return { supported: false, reason: NO_TABLE_REASON };
   const words = queryWords(query);
   if (words.length === 0) return { supported: true, hits: [] };
-  const plan = planQuery(words);
-  const match = [...plan.wordsByGram.keys()].map((gram) => `"${gram}"`).join(' OR ');
+  // A page that has every word also has a trigram of the first word, so the leading words find every page `all` can accept.
+  const leading = words.slice(0, MAX_QUERY_WORDS);
+  const plan = planQuery(filter.match === 'any' ? leading : words);
+  const match = [...new Set(leading.flatMap(trigramsOf))].map((gram) => `"${gram}"`).join(' OR ');
   const candidates = db
     .prepare(`SELECT doc_key, text FROM ${TABLE} WHERE ${TABLE} MATCH ? ORDER BY rank LIMIT ?`)
     .all(match, MAX_SCORED_PAGES) as Array<{ doc_key: string; text: string }>;

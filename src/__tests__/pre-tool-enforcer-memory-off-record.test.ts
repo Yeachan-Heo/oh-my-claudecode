@@ -57,9 +57,16 @@ const WRITES: Array<[string, Record<string, unknown>]> = [
   ['wiki_merge', { op: 'apply', approved: [{ a: 'deploy.md', b: 'release.md' }] }],
   ['wiki_relation_audit', { verdicts: [{ id: 'rel:1', correct: true }] }],
   ['wiki_lint', { writeReports: true }],
+  ['shared_memory_write', { key: 'handoff', namespace: 'review', value: 'ready' }],
+  ['shared_memory_delete', { key: 'handoff', namespace: 'review' }],
+  ['shared_memory_cleanup', {}],
+  ['memory_blacklist', { pattern: 'secret' }],
+  ['memory_entry', { id: 'wiki:deploy' }],
+  ['memory_entry', { action: 'purge', id: 'wiki:deploy' }],
 ];
 
 // Memory calls that only read, including the previews of memory_save and the read actions of the tools that also write.
+// A tool that also writes reads only with one of its read actions: a missing or unknown action is a write, as in WRITES.
 const READS: Array<[string, Record<string, unknown>]> = [
   ['memory_save', { title: 'Deploy', content: 'Blue green deploys', preview: true }],
   ['memory_entry', { action: 'show', id: 'wiki:deploy' }],
@@ -68,6 +75,8 @@ const READS: Array<[string, Record<string, unknown>]> = [
   ['memory_conflicts', { action: 'list' }],
   ['memory_blacklist', { action: 'list' }],
   ['wiki_claim', { action: 'get', id: 'claim:1' }],
+  ['shared_memory_read', { key: 'handoff', namespace: 'review' }],
+  ['shared_memory_list', {}],
   ['wiki_evidence', { action: 'get', id: 'evidence:1' }],
   ['wiki_evidence', { action: 'reconcile' }],
   ['wiki_graph', { op: 'neighbors', page: 'deploy' }],

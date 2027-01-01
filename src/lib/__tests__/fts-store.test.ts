@@ -3,10 +3,11 @@
  * the index bytes stay the same, no file or directory is created next to the index, and a write is refused.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 
 import { loadSqliteEngine } from '../../../scripts/lib/sqlite-engine.mjs';
 import { openFtsDatabase, openFtsDatabaseReadOnly, type FtsDatabase } from '../fts-store.js';
@@ -93,6 +94,20 @@ describe('openFtsDatabaseReadOnly', () => {
     expect(readFileSync(indexPath).equals(before)).toBe(true);
   });
 
+  it('reads rows still held in the write-ahead log of a WAL index, and refuses a write', () => {
+    const writer = openFtsDatabase(indexPath);
+    try {
+      writer.db.exec('CREATE TABLE pages (title TEXT)');
+      writer.db.prepare('INSERT INTO pages (title) VALUES (?)').run('kanapa');
+      const fts = openReadOnly(indexPath);
+      expect(fts.db.prepare('SELECT title FROM pages').all()).toEqual([{ title: 'kanapa' }]);
+      expect(() => fts.db.prepare('INSERT INTO pages (title) VALUES (?)').run('written')).toThrow();
+      fts.close();
+    } finally {
+      writer.close();
+    }
+  });
+
   it('throws for a missing index and creates neither the file nor its directory', () => {
     const nested = join(base, 'nested');
     const before = readdirSync(base).sort();
@@ -135,5 +150,30 @@ describe.skipIf(!MUST_LOAD_NODE_SQLITE)('closing twice on node:sqlite', () => {
     process.env[BETTER_SQLITE3_FAILURE] = '1';
     expect(loadSqliteEngine().engine).toBe('node:sqlite');
     assertSecondCloseIsNoOp(join(base, 'twice.db'));
+  });
+
+  it('closes the file on the second close when the first close threw', async () => {
+    process.env[BETTER_SQLITE3_FAILURE] = '1';
+    expect(loadSqliteEngine().engine).toBe('node:sqlite');
+    // Opened before the spy: the engine probe closes its own in-memory handle through the same prototype method.
+    const fts = openFtsDatabase(join(base, 'twice.db'), 'DELETE');
+    opened.push(fts);
+    const { DatabaseSync: Sync } = await import('node:sqlite');
+    const realClose = Sync.prototype.close;
+    let failures = 1;
+    const spy = vi.spyOn(Sync.prototype, 'close').mockImplementation(function (this: DatabaseSync) {
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error('simulated close failure');
+      }
+      realClose.call(this);
+    });
+    try {
+      expect(() => fts.close()).toThrow('simulated close failure');
+      expect(() => fts.close()).not.toThrow();
+      expect(() => fts.db.prepare('SELECT 1')).toThrow();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

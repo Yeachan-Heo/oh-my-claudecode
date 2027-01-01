@@ -382,8 +382,10 @@ What works in each setup:
 | Setup | Automatic recall before a prompt | `omc memory search` |
 | --- | --- | --- |
 | OMC plugin, SQLite available | yes | yes |
-| OMC plugin, no SQLite | no: finds nothing from the index | exits with code 1 |
+| OMC plugin, no SQLite | yes for approved pages, read from their files; no titles of other matches | exits with code 1 |
 | No OMC plugin | no: the Claude Code hooks do not run | yes, if SQLite is available; the `omc memory` commands still work |
+
+The `omc` command needs the npm install with `-g` (`npm i -g oh-my-claude-sisyphus@latest`) or a local checkout.
 
 Optional, each one a separate decision:
 

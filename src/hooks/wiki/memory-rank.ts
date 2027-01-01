@@ -61,6 +61,12 @@ const DIACRITICS = /([\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}\p{Scri
  * characters). A one-letter Latin, Greek or Cyrillic word is a preposition or an article, and it finds only noise.
  */
 const KEPT_SINGLE_CHAR = /^(?![\p{Script=Latin}\p{Script=Greek}\p{Script=Cyrillic}])\p{L}$/u;
+/** A run of hiragana alone is mostly a particle or an inflection, so it is not taken for a word (see cjkWordsOf). */
+const HIRAGANA_ONLY = /^[\u3040-\u309F]+$/u;
+/** A katakana letter or the long vowel mark. */
+const KATAKANA = /[\u30A1-\u30FA\u30FC-\u30FF]/u;
+/** Two katakana are often a part of a longer loanword (see holdsWord). */
+const KATAKANA_PAIR = /^[\u30A1-\u30FA\u30FC-\u30FF]{2}$/u;
 
 export type MemoryRankScope = 'project' | 'team' | 'global';
 /** Notes and the notepad are working entries: their order score falls with age. Wiki pages never lose score with age. */
@@ -198,16 +204,47 @@ function queryTermsOf(text: string): QueryTerm[] {
 
 /**
  * A term that may admit an entry. A single kana, syllable or ideograph is a word part too common to admit an entry on
- * its own: it adds to the total of the query, never to an entry's share.
+ * its own: it adds to the total of the query, never to an entry's share. It does not count against an entry that holds the
+ * whole word it is from (see heldCharsOf).
  */
 function admits(term: string): boolean {
   return Array.from(term).length > 1 || !CJK_CHAR.test(term);
 }
 
+/** The CJK words of a query: its CJK runs of two or more characters, each once, without the runs of hiragana alone. */
+function cjkWordsOf(text: string): string[] {
+  const runs = text.match(TOKEN_RUN) ?? [];
+  return [...new Set(runs)].filter(run => run.length > 1 && CJK_CHAR.test(run) && !HIRAGANA_ONLY.test(run));
+}
+
+/**
+ * Whether a text holds a CJK word whole, as a substring (the match of query.ts). A word of two katakana must not be a part of a
+ * longer katakana word, so that a piece of a loanword does not match it.
+ */
+function holdsWord(text: string, word: string): boolean {
+  if (!KATAKANA_PAIR.test(word)) return text.includes(word);
+  for (let at = text.indexOf(word); at !== -1; at = text.indexOf(word, at + 1)) {
+    if (!KATAKANA.test(text.charAt(at - 1)) && !KATAKANA.test(text.charAt(at + word.length))) return true;
+  }
+  return false;
+}
+
+/** The characters of the CJK query words that an entry holds whole in its title, an alias, a tag or its body. */
+function heldCharsOf(candidate: MemoryRankCandidate, words: readonly string[]): Set<string> {
+  const chars = new Set<string>();
+  if (words.length === 0) return chars;
+  const texts = [candidate.title, ...candidate.aliases, ...candidate.tags, candidate.body];
+  for (const word of words) {
+    if (texts.some(text => holdsWord(text, word))) for (const char of word) chars.add(char);
+  }
+  return chars;
+}
+
 /**
  * Weight of a query word: 1 + ln((N + 1) / n) / ln(N + 1), where n is the number of entries of the current project, team
- * and library that have the word, and N is the number of those entries. A word that no entry has counts as one entry, so
- * it weighs as the rarest word does. Every weight lies between 1 and 2. With no entry to weigh against, N counts as one.
+ * and library that have the word, and N is the number of those entries that set the weights (see rankMemory). A word that
+ * no entry has counts as one entry, so it weighs as the rarest word does. Every weight lies between 1 and 2. With no entry
+ * to weigh against, N counts as one.
  */
 function wordWeight(count: number, weighing: number): number {
   const pool = Math.max(weighing, 1);
@@ -435,17 +472,24 @@ interface Row {
   matches: TermMatch[];
 }
 
+/** Whether the similarity admits an entry on its own: a meaningMin is given and the entry's similarity reaches it. */
+function meaningAdmits(candidate: MemoryRankCandidate, meaningMin: number | undefined): boolean {
+  return meaningMin !== undefined && candidate.meaning !== undefined && candidate.meaning >= meaningMin;
+}
+
 /**
  * Ranks the candidates for a query. Returns the hits in group order, then hits admitted by the words before hits admitted
  * by the similarity alone, then by score, meaning and id. Returns nothing for a query with no words.
  *
  * Which entries are returned is decided by the word share: the weight of the query terms an entry matches, divided by
  * the weight of all query terms, including those no entry has. A term weighs by wordWeight, counting only the entries of
- * the current project, team and library, so another project's entries never change it. A term none of them has weighs as
+ * the current project, team and library. An entry that no query word matches and that only its similarity admits does not
+ * count, so neither another project's entries nor such an entry change it. A term none of them has weighs as
  * the rarest. An entry is also returned when an exact title, alias or tag word of it weighs at least
  * HEAD_WORD_MIN_WEIGHT, and its exact words make up enough of that text (see headFieldOf). An entry with no word match is
  * returned when its similarity reaches `meaningMin`, and it is then ordered by that similarity. The field weights and the age
- * only order the hits. A replaced entry is returned only for a date before its replacement.
+ * only order the hits. A replaced entry is returned only for a date before its replacement. The single characters of a CJK query
+ * word do not count against an entry that holds the whole word: its bigrams already stand for it.
  *
  * A Claude Code note is not returned when a returned wiki page has the same text. Two wiki pages with the same text, or two
  * notes, are both returned.
@@ -476,6 +520,7 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
   let weighing = 0;
   for (const row of rows) {
     if (!WEIGHING_GROUPS.includes(row.group)) continue;
+    if (row.matches.length === 0 && meaningAdmits(row.candidate, query.meaningMin)) continue;
     weighing++;
     for (const match of row.matches) docs.set(match.term, (docs.get(match.term) ?? 0) + 1);
   }
@@ -487,6 +532,7 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
     total += weight;
   }
 
+  const cjkWords = cjkWordsOf(query.text);
   const pairs: Array<{ hit: MemoryRankHit; key: string | null }> = [];
   for (const row of rows) {
     let matched = 0;
@@ -503,11 +549,11 @@ export function rankMemory(query: MemoryRankQuery, candidates: readonly MemoryRa
       ordered += weight * match.value;
       (match.exact ? words : fragments).push(match.term);
     }
-    const share = matched / total;
+    let counted = total;
+    for (const char of heldCharsOf(row.candidate, cjkWords)) counted -= weights.get(char) ?? 0;
+    const share = matched / counted;
     const wordAdmitted = row.group === 'other' ? share >= OTHER_PROJECT_WORD_SHARE_MIN : head || share >= WORD_SHARE_MIN;
-    const meaningAdmitted = query.meaningMin !== undefined
-      && row.candidate.meaning !== undefined
-      && row.candidate.meaning >= query.meaningMin;
+    const meaningAdmitted = meaningAdmits(row.candidate, query.meaningMin);
     if (!wordAdmitted && !meaningAdmitted) continue;
     const base = wordAdmitted ? ordered / (TITLE_WEIGHT * total) : (row.candidate.meaning ?? 0);
     pairs.push({

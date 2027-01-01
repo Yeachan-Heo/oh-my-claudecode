@@ -33,7 +33,7 @@ describe('mergeMemoryResults', () => {
   it('puts the own project before global, other-project and session results, whatever their dates', () => {
     const groups: MemoryGroup[] = [
       { scope: 'project', entries: [candidate({ id: 'own.md', date: '2025-01-01' })] },
-      { scope: 'team', entries: [candidate({ id: 'team.md', project: 'alpha', origin: 'team', date: '2026-03-01' })] },
+      { scope: 'team', entries: [candidate({ id: 'team.md', project: 'alpha', source: 'team', origin: 'team', date: '2026-03-01' })] },
       { scope: 'global', entries: [candidate({ id: 'global.md', project: 'global', date: '2026-03-02' })] },
       { scope: 'other-project', entries: [candidate({ id: 'foreign.md', project: 'beta', date: '2026-03-03' })] },
       {
@@ -164,7 +164,7 @@ describe('mergeMemoryResults', () => {
             candidate({ id: 'pricing.md', branch: 'feature-x', sha256: 'old-text' }),
           ],
         },
-        { scope: 'team', entries: [candidate({ id: 'pricing.md', origin: 'team', sha256: 'old-text' })] },
+        { scope: 'team', entries: [candidate({ id: 'pricing.md', source: 'team', origin: 'team', sha256: 'old-text' })] },
       ];
 
       expect(mergeMemoryResults(groups, 10)).toEqual([]);
@@ -193,7 +193,7 @@ describe('mergeMemoryResults', () => {
         scope: 'project',
         entries: [candidate({ id: 'user_role.md', source: 'native', origin: 'agent', sha256: 'same-text' })],
       },
-      { scope: 'team', entries: [candidate({ id: 'decision.md', origin: 'team', sha256: 'same-text' })] },
+      { scope: 'team', entries: [candidate({ id: 'decision.md', source: 'team', origin: 'team', sha256: 'same-text' })] },
     ];
 
     expect(mergeMemoryResults(groups, 10).map(result => [result.id, result.label])).toEqual([
@@ -221,7 +221,7 @@ describe('mergeMemoryResults', () => {
   it('keeps the own copy of a team or global entry with the same decision and content', () => {
     const groups: MemoryGroup[] = [
       { scope: 'project', entries: [candidate({ id: 'pricing.md', sha256: 'same' })] },
-      { scope: 'team', entries: [candidate({ id: 'pricing.md', origin: 'team', sha256: 'same' })] },
+      { scope: 'team', entries: [candidate({ id: 'pricing.md', source: 'team', origin: 'team', sha256: 'same' })] },
       { scope: 'global', entries: [candidate({ id: 'rules.md', project: 'global', sha256: 'rules' })] },
     ];
 
@@ -229,6 +229,27 @@ describe('mergeMemoryResults', () => {
       ['pricing.md', 'project'],
       ['rules.md', 'global'],
     ]);
+  });
+
+  it('keeps a team copy and a wiki page of this project with the same file name when their content differs', () => {
+    const groups: MemoryGroup[] = [
+      { scope: 'project', entries: [candidate({ id: 'pricing.md', sha256: 'own-text' })] },
+      { scope: 'team', entries: [candidate({ id: 'pricing.md', source: 'team', origin: 'team', sha256: 'team-text' })] },
+    ];
+
+    expect(mergeMemoryResults(groups, 10).map(result => [result.source, result.label, result.sha256])).toEqual([
+      ['wiki', 'project', 'own-text'],
+      ['team', 'team', 'team-text'],
+    ]);
+  });
+
+  it('shows a team copy once when it has the same content as a wiki page of this project', () => {
+    const groups: MemoryGroup[] = [
+      { scope: 'project', entries: [candidate({ id: 'pricing.md', sha256: 'same-text' })] },
+      { scope: 'team', entries: [candidate({ id: 'copy.md', source: 'team', origin: 'team', sha256: 'same-text' })] },
+    ];
+
+    expect(mergeMemoryResults(groups, 10).map(result => [result.id, result.label])).toEqual([['pricing.md', 'project']]);
   });
 
   it('shows at most two other-project results and does not let a hidden duplicate use a slot', () => {

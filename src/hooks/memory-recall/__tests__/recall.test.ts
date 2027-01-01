@@ -22,7 +22,8 @@ import { externalAutoRecallOn, runRecall, preCompactText, postCompactClear, type
 import { deliverRecallAnswer, recallHandlePath, type RecallHandle, type RecallItem } from '../async.js';
 import { readShadowTail, shadowPath } from '../log.js';
 import { DEDUPE_TURNS, emptyState, readState, writeState, type RecallState } from '../state.js';
-import { loadApprovedCandidates, sha256Of } from '../candidates.js';
+import { loadApprovedCandidates, rankCandidateOf, sha256Of, topicQueryOf, type Candidate } from '../candidates.js';
+import { rankMemory } from '../../wiki/memory-rank.js';
 import { approvalStorePath, approveEntry, approveGlobalEntry } from '../../../features/memory/approvals.js';
 import { readEntry } from '../../../features/memory/entries.js';
 import { globalWikiOf } from '../../../features/memory/global.js';
@@ -2317,6 +2318,123 @@ describe('wiki hit preview', () => {
     expect(preview).toContain(HIT);
     expect([...preview].length).toBeLessThanOrEqual(220);
     expect(context).toContain('czwartek po 14:00');
+  });
+});
+
+describe('global library candidates in the ranking', () => {
+  const candidateOf = (id: string): Candidate => ({
+    id,
+    title: 'Deploy checklist',
+    text: 'Deploy checklist notes.',
+    sha256: sha256Of(id),
+    kind: 'wiki',
+    created: '2026-12-01',
+  });
+
+  it('ranks a global page as a global entry with no project', () => {
+    expect(rankCandidateOf(candidateOf('global:checklist'), root)).toMatchObject({ project: null, scope: 'global' });
+    expect(rankCandidateOf(candidateOf('wiki:checklist'), root)).toMatchObject({ project: root, scope: 'project' });
+  });
+
+  it('puts a project page before a global page of the same match', () => {
+    const hits = rankMemory(
+      { text: 'deploy checklist', project: root, today: '2026-12-31' },
+      [rankCandidateOf(candidateOf('global:checklist'), root), rankCandidateOf(candidateOf('wiki:checklist'), root)],
+    );
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['wiki:checklist', 'global:checklist']);
+    expect(hits.map(hit => hit.group)).toEqual(['project', 'global']);
+  });
+
+  it('lists a project wiki hit before a global library hit of the same match', async () => {
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    const savedOmcHome = process.env.OMC_HOME;
+    const savedScope = process.env.OMC_MEMORY_SCOPE;
+    process.env.OMC_MEMORY_INDEX = '1';
+    process.env.OMC_HOME = path.join(home, 'omc');
+    process.env.OMC_MEMORY_SCOPE = 'project-tagged';
+    try {
+      // Both pages have the same title and text, so only the scope of each hit decides its place in the pointer block.
+      const checklist = wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.');
+      await fsp.mkdir(globalWikiDir(), { recursive: true });
+      await fsp.writeFile(path.join(globalWikiDir(), 'checklist.md'), serializePage(checklist));
+      writePage(root, checklist);
+      // The local gate searches the index that is already built, so the index is refreshed after the writes.
+      await refreshIndex(root);
+      const result = await runRecall({
+        root, cwd: root, utilityRoot: root, sessionId: SESSION,
+        prompt: 'Which deploy checklist do we run?',
+        env: { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'on' }, now: Date.now(),
+      });
+      const context = result.context ?? '';
+      expect(context).toContain('[global:checklist]');
+      expect(context.indexOf('[wiki:checklist]')).toBeGreaterThanOrEqual(0);
+      expect(context.indexOf('[wiki:checklist]')).toBeLessThan(context.indexOf('[global:checklist]'));
+    } finally {
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+      if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+      else process.env.OMC_HOME = savedOmcHome;
+      if (savedScope === undefined) delete process.env.OMC_MEMORY_SCOPE;
+      else process.env.OMC_MEMORY_SCOPE = savedScope;
+    }
+  });
+});
+
+describe('the topic of a prompt', () => {
+  it('keeps the words of the topic in order and drops the words of a question', () => {
+    expect(topicQueryOf(PAST_PROMPT)).toBe('deploy');
+    expect(topicQueryOf('Jaki jest plan deploy na produkcji?')).toBe('plan deploy produkcji');
+  });
+
+  it('keeps whole words with combining marks, names in capitals, and a prompt of stop words alone', () => {
+    expect(topicQueryOf('पर्यटन स्थल')).toBe('पर्यटन स्थल');
+    expect(topicQueryOf('ที่ดี')).toBe('ที่ดี');
+    expect(topicQueryOf('Which region does the NA team use?')).toBe('region does NA team');
+    expect(topicQueryOf('What did we use last time?')).toBe('What did we use last time?');
+    expect(topicQueryOf('jak ustalilismy wczesniej, kiedy robimy deploy?')).toBe('deploy');
+    expect(topicQueryOf(PAST_PROMPT.normalize('NFD'))).toBe('deploy');
+  });
+
+  it.each([
+    ['Kiedy robimy deploy?', 'Deploy staging', 'Deploy produkcja'],
+    ['Wann ist das Deployment?', 'Deployment Staging', 'Deployment Produktion'],
+    ['¿Cuándo es el despliegue?', 'Despliegue staging', 'Despliegue producción'],
+    ['Quand est le déploiement ?', 'Déploiement staging', 'Déploiement production'],
+    ['Dağıtım ne zaman?', 'Dağıtım staging', 'Dağıtım üretim'],
+    ['Когда деплой?', 'Деплой staging', 'Деплой продакшн'],
+    ['متى النشر؟', 'النشر التجريبي', 'النشر النهائي'],
+    ['तैनाती कब है?', 'तैनाती नियम', 'तैनाती योजना'],
+    ['배포 언제?', '배포 절차', '배포 계획'],
+  ])('finds both pages that share the topic word of %s', (prompt, first, second) => {
+    const pages = [first, second].map((title, index): Candidate => ({
+      id: `wiki:p${index}`, title, text: 'x', sha256: sha256Of(title), kind: 'wiki', created: '2026-12-01',
+    }));
+    const hits = rankMemory(
+      { text: topicQueryOf(prompt), project: root, today: '2026-12-31' },
+      pages.map(page => rankCandidateOf(page, root)),
+    );
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['wiki:p0', 'wiki:p1']);
+  });
+
+  it('finds a page of the project with a question about the past, as the question words do not count', async () => {
+    writePage(root, wikiPage('checklist.md', 'Deploy checklist', 'Deploy checklist notes in full.', { recall: true }));
+    // A second page with the same word: a word on both pages is too common to admit a page by its title alone.
+    writePage(root, wikiPage('plan.md', 'Deploy plan', 'Deploy plan notes in full.'));
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => judgeAnswer([1]));
+    const savedIndex = process.env.OMC_MEMORY_INDEX;
+    process.env.OMC_MEMORY_INDEX = '1';
+    try {
+      const result = await runRecall({
+        root, cwd: root, utilityRoot: root, sessionId: SESSION, prompt: PAST_PROMPT,
+        env: { ...ON, OMC_MEMORY_JUDGE_URL: 'http://127.0.0.1:9/judge' }, now: Date.now(),
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(result.context).toContain('Deploy checklist notes in full.');
+    } finally {
+      fetchSpy.mockRestore();
+      if (savedIndex === undefined) delete process.env.OMC_MEMORY_INDEX;
+      else process.env.OMC_MEMORY_INDEX = savedIndex;
+    }
   });
 });
 

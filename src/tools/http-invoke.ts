@@ -36,18 +36,20 @@ const OFF_RECORD_REFUSED_TOOL_NAMES: ReadonlySet<string> = new Set([
 ]);
 /**
  * Memory write tools, refused in an off-record session while OMC_MEMORY=1. The list mirrors MEMORY_WRITE_TOOLS in
- * scripts/pre-tool-enforcer.mjs, and the actions below mirror MEMORY_WRITE_ACTIONS there.
+ * scripts/pre-tool-enforcer.mjs, and the actions below mirror MEMORY_READ_ACTIONS there.
  */
 const MEMORY_WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'memory_feedback', 'project_memory_write', 'project_memory_add_directive', 'project_memory_remove_directive',
   'notepad_write_priority', 'notepad_write_working', 'notepad_write_manual', 'notepad_prune',
   'wiki_ingest', 'wiki_add', 'wiki_delete', 'wiki_lifecycle',
+  'shared_memory_write', 'shared_memory_delete', 'shared_memory_cleanup',
 ]);
-const MEMORY_WRITE_ACTIONS: ReadonlyMap<string, readonly unknown[]> = new Map<string, readonly unknown[]>([
-  ['memory_entry', ['edit', 'withdraw', 'undo', 'link', 'unlink']],
-  ['memory_conflicts', ['resolve']],
-  ['memory_blacklist', ['add', 'remove']],
-  ['wiki_claim', ['add', 'annotate', 'correct', 'withdraw']],
+// The tools that also read: a call reads only when its action is one of the listed ones, so a missing or unknown action writes.
+const MEMORY_READ_ACTIONS: ReadonlyMap<string, readonly unknown[]> = new Map<string, readonly unknown[]>([
+  ['memory_entry', ['show', 'list', 'history']],
+  ['memory_conflicts', ['list']],
+  ['memory_blacklist', ['list']],
+  ['wiki_claim', ['get']],
 ]);
 /**
  * Opt-in groups and the desktop group need an explicit OMC_TOOLS_HTTP_ALLOW entry, even for read-only tools. The desktop tools read
@@ -196,8 +198,8 @@ function parseRequest(body: unknown): { request: InvokeRequest } | { error: stri
 /** Whether a call to a memory tool writes. The arguments decide for the tools that also read, as in scripts/pre-tool-enforcer.mjs. */
 function isMemoryWriteCall(tool: string, args: Record<string, unknown>): boolean {
   if (MEMORY_WRITE_TOOL_NAMES.has(tool)) return true;
-  const actions = MEMORY_WRITE_ACTIONS.get(tool);
-  if (actions !== undefined) return actions.includes(args.action);
+  const reads = MEMORY_READ_ACTIONS.get(tool);
+  if (reads !== undefined) return !reads.includes(args.action);
   switch (tool) {
     case 'memory_save':
       return args.preview !== true;

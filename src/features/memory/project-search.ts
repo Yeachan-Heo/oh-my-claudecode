@@ -2,12 +2,13 @@
  * Search of the memory of other projects. Only projects whose consent is set in the registry are read, and only their wiki pages.
  * Each live checkout is searched through its index with readOnly and localOnly: nothing is built, refreshed or sent. Without an
  * index (no SQLite engine) the active pages of the checkout are ranked from their files with the same word ranking. A project
- * without consent is never opened, and neither is a checkout that no longer exists or is refused: its index and its pages stay
- * untouched. The result is one group in the shape mergeMemoryResults takes, with the text of each result. Names and counts of
- * other projects are visible only when the user consented to them.
+ * without consent is never opened, and neither is a checkout that no longer exists, is refused, or has a refused memory location:
+ * its index and its pages stay untouched. The result is one group in the shape mergeMemoryResults takes, with the text of each
+ * result. Names and counts of other projects are visible only when the user consented to them.
  */
 import { readFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { sha256Hex } from '../../hooks/wiki/history.js';
 import {
   foldText,
@@ -19,6 +20,7 @@ import {
 import { type MemoryRankCandidate, rankMemory } from '../../hooks/wiki/memory-rank.js';
 import { getWikiDir, isActivePage, readAllPages, readPageFile } from '../../hooks/wiki/storage.js';
 import type { WikiOrigin, WikiPage } from '../../hooks/wiki/types.js';
+import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { type MemoryCandidate, type MemoryGroup, MAX_OTHER_PROJECT_RESULTS } from './merge-results.js';
 import { listProjects, type ProjectEntry, ProjectRegistryError, projectStorageKey, resolveProject } from './projects.js';
 
@@ -78,6 +80,7 @@ export async function searchConsentedProjects(query: string, options: OtherProje
   for (const project of projects) {
     if (!project.consent || projectStorageKey(project) === currentKey) continue;
     for (const checkout of liveCheckouts(project)) {
+      if (locationRefused(checkout)) continue;
       const search = await searchMemoryWiki(checkout, query, {
         kinds: ['wiki'],
         scopes: ['project'],
@@ -131,6 +134,12 @@ function readConsentScope(currentDirectory: string): { projects: ProjectEntry[];
     if (error instanceof ProjectRegistryError) return null;
     throw error;
   }
+}
+
+// A checkout whose memory location OMC_MEMORY=1 refuses has no wiki to read. Only that checkout is skipped: the others are still
+// searched, and any other error still propagates. The gate is the one searchMemoryWiki applies.
+function locationRefused(checkout: string): boolean {
+  return memorySwitch('memory', process.env) && !resolveMemoryLocation(checkout, process.env).ok;
 }
 
 // The checkouts of a consented project that are still that project. A missing checkout, or one refused as a copy, is skipped.

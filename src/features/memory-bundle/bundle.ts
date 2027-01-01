@@ -197,8 +197,9 @@ export function rootIndexData(files: Map<string, string>): Record<string, unknow
 /**
  * Writes the index of every concept folder, the root index (bundle id, corpus digest, `complete`) and the log, from the concept
  * files in `files`. The bundle id and `complete` come from the options, or else from the root index already present.
+ * `teamKeys` is written to the root index as `team_keys` only when the list is not empty; the index it replaces does not keep its keys.
  */
-export function refreshBundleIndex(files: Map<string, string>, options: { bundleId?: string; complete?: boolean } = {}): void {
+export function refreshBundleIndex(files: Map<string, string>, options: { bundleId?: string; complete?: boolean; teamKeys?: readonly string[] } = {}): void {
   const previous = rootIndexData(files);
   const bundleId = options.bundleId ?? (typeof previous?.bundle_id === 'string' ? previous.bundle_id : undefined);
   if (!bundleId) throw new Error('the bundle has no bundle id');
@@ -226,6 +227,7 @@ export function refreshBundleIndex(files: Map<string, string>, options: { bundle
     corpus_digest: digest,
     complete,
     concepts,
+    ...(options.teamKeys !== undefined && options.teamKeys.length > 0 ? { team_keys: [...options.teamKeys] } : {}),
   }, 'OMC memory bundle', folders.map((dir) => `${dir}/`)));
   files.set('log.md', `# OMC memory log\n\n- ${bundleId}: ${concepts} concepts, corpus_digest ${digest}\n`);
 }

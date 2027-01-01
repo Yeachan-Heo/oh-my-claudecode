@@ -24,6 +24,7 @@ import { terminalText } from '../../lib/terminal-text.js';
 import { getProjectIdentifier } from '../../lib/worktree-paths.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
+import { TEAM_KEYS_FILE } from '../../features/memory/team-link.js';
 import { autoMemoryProjectOf, carryConsent, movedProjectName, storeLocationOf } from '../../../scripts/lib/auto-memory-store.mjs';
 import { gitRoot } from '../../../scripts/lib/auto-checkpoint-switch.mjs';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
@@ -486,7 +487,8 @@ async function copyProjectMemory(source: ProjectPlace, run: Run, ctx: Context): 
   }
 }
 
-// The state of the source folder: the notes, wiki pages, plans and backups, and the events database when the new place has none.
+// The state of the source folder: the notes, wiki pages and their team keys, plans and backups, and the events database when the new
+// place has none.
 function copyOmcState(source: ProjectPlace, run: Run, ctx: Context): void {
   const from = source.omcRoot;
   if (from === null || sameDir(from, ctx.omcRoot)) return;
@@ -495,6 +497,7 @@ function copyOmcState(source: ProjectPlace, run: Run, ctx: Context): void {
     items = relItems(from, ctx.omcRoot, [
       'notepad.md',
       ...listed(join(from, 'wiki'), '.md', 'wiki/').map((name) => `wiki/${name}`),
+      `wiki/${TEAM_KEYS_FILE}`,
       ...listed(join(from, 'plans'), '.md', 'plans/').map((name) => `plans/${name}`),
       ...listed(join(from, 'backups', 'memory'), '.ndjson', 'backups/memory/').map((name) => `backups/memory/${name}`),
     ]);

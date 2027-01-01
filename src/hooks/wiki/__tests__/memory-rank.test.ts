@@ -418,6 +418,22 @@ describe('rankMemory counts the words no entry has', () => {
     expect(withForeign.map(hit => hit.candidate.id)).toEqual(['own']);
     expect(withForeign).toEqual(alone);
   });
+
+  it('keeps a word hit of another project when entries the similarity alone admits are added', () => {
+    const own = [1, 2, 3].map(n => entry({ id: `own${n}.md`, title: 'Obiad', body: 'zupa' }));
+    const foreign = entry({ id: 'foreign.md', project: 'bakery', title: 'Cennik', body: 'kolor rower' });
+    const vectorOnly = [1, 2].map(n => entry({ id: `vector${n}.md`, title: 'Wyjazd', meaning: 0.9 }));
+    const asked = query('kolor rower zupa', { meaningMin: 0.5 });
+
+    expect(rankMemory(asked, [...own, foreign]).map(hit => hit.candidate.id)).toEqual(['foreign.md']);
+    // Three own entries hold 'zupa', so the other project's share is about 0.77, above its 0.75. The two added entries
+    // match no query word, so they must not raise the weight of 'zupa' and push that share below 0.75.
+    expect(rankMemory(asked, [...own, foreign, ...vectorOnly]).map(hit => hit.candidate.id)).toEqual([
+      'vector1.md',
+      'vector2.md',
+      'foreign.md',
+    ]);
+  });
 });
 
 describe('rankMemory matches Arabic and Hebrew spellings with and without diacritics', () => {
@@ -545,6 +561,35 @@ describe('rankMemory judges a CJK title by its characters in the question', () =
     expect(rankMemory(long, [entry({ id: 'alias', aliases: ['密码重置'] })])).toEqual([]);
     const hits = rankMemory(query('密码多久要改'), [entry({ id: 'tag', tags: ['密码重置'] })]);
     expect(hits.map(hit => hit.candidate.id)).toEqual(['tag']);
+  });
+});
+
+describe('rankMemory finds a CJK word that an entry holds whole', () => {
+  it.each([
+    ['認証', '認証設定を変更する'],
+    ['배포', '배포를 중지한다'],
+    ['部署', '星期四部署到生产环境'],
+    ['인증서', '인증서를 갱신한다'],
+    ['デプロイ', 'デプロイは木曜日のみ'],
+    ['ログ', 'ログを確認する'],
+  ])('finds %s in the body %s', (text, body) => {
+    const hits = rankMemory(query(text), [entry({ id: 'e', title: 'Notes', body })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it('finds a Korean word in a longer title', () => {
+    const hits = rankMemory(query('배포'), [entry({ id: 'e', title: '배포 일정 안내 문서' })]);
+    expect(hits.map(hit => hit.candidate.id)).toEqual(['e']);
+  });
+
+  it.each([
+    ['one character', '認', '認証設定を変更する'],
+    ['the end of another word with a particle', '設定を', '予定を確認する'],
+    ['a part of a longer katakana word', 'ログ', 'ログインを確認する'],
+    ['a run of hiragana alone', 'API ですか', '明日ですか'],
+    ['a common Korean verb ending', '변경을 합니다', '환경을 합니다'],
+  ])('does not admit an entry by %s', (_label, text, body) => {
+    expect(rankMemory(query(text), [entry({ id: 'e', title: 'Notes', body })])).toEqual([]);
   });
 });
 

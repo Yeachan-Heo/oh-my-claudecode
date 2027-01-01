@@ -3,9 +3,10 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
-import { getWikiDir, writePage } from '../../../hooks/wiki/storage.js';
+import { getWikiDir, readPage, writePage } from '../../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiPageFrontmatter } from '../../../hooks/wiki/types.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { readEntry, replaceEntry } from '../entries.js';
 import { entriesAt } from '../past.js';
 
 let base: string;
@@ -81,6 +82,21 @@ function seed(filename: string, title: string, extra: Partial<WikiPageFrontmatte
 /** The filenames of the decisions that held on a day. */
 function filenamesOn(day: string): string[] {
   return entriesAt(project, day).entries.map(page => page.filename);
+}
+
+/** The page text of the decisions that held on a day. */
+function textsOn(day: string): string[] {
+  return entriesAt(project, day).entries.map(page => page.content);
+}
+
+/** Replace the decision in its own file under the same title: the file keeps its name and the old text stays in the history. */
+function replaceSameFile(id: string, body: string, decidedOn: string, requestId: string): void {
+  const current = readEntry(project, id)!;
+  replaceEntry(project, id, { title: 'Auth', body, decidedOn }, {
+    expectedRevision: current.revision,
+    expectedSha256: current.sha256,
+    requestId,
+  });
 }
 
 describe('decisions in force on a day (OMC_MEMORY=1)', () => {
@@ -230,5 +246,100 @@ describe('decisions in force on a day (OMC_MEMORY=1)', () => {
       unreadable: [],
     });
     expect(filenamesOn('2026-03-25')).toEqual(['auth.md']);
+  });
+
+  it('answers the version that held before an in-place replacement, and the new version from its decision day', () => {
+    seed('auth.md', 'Auth', { valid_from: '2026-01-01' });
+
+    replaceSameFile('auth.md', 'Second text.', '2026-03-10', 'req-in-place-change');
+
+    expect(textsOn('2026-03-09')).toEqual([expect.stringContaining('Auth text.')]);
+    expect(textsOn('2026-03-10')).toEqual([expect.stringContaining('Second text.')]);
+    expect(textsOn('2026-03-11')).toEqual([expect.stringContaining('Second text.')]);
+  });
+
+  it('answers each of three versions of one decision replaced in place on the days it held', () => {
+    seed('auth.md', 'Auth', { valid_from: '2026-01-01' });
+    replaceSameFile('auth.md', 'Second text.', '2026-03-10', 'req-in-place-first');
+    replaceSameFile('auth.md', 'Third text.', '2026-05-01', 'req-in-place-second');
+
+    expect(textsOn('2026-02-15')).toEqual([expect.stringContaining('Auth text.')]);
+    expect(textsOn('2026-03-09')).toEqual([expect.stringContaining('Auth text.')]);
+    expect(textsOn('2026-03-10')).toEqual([expect.stringContaining('Second text.')]);
+    expect(textsOn('2026-04-30')).toEqual([expect.stringContaining('Second text.')]);
+    expect(textsOn('2026-05-01')).toEqual([expect.stringContaining('Third text.')]);
+  });
+
+  it('lists one version of a decision edited without changing its decision day', () => {
+    seed('keep.md', 'Keep', { valid_from: '2026-01-01' });
+    writePage(project, { ...readPage(project, 'keep.md')!, content: '\n# Keep\n\nEdited text.\n' }, { op: 'edit' });
+
+    expect(entriesAt(project, '2025-12-31').entries).toEqual([]);
+    expect(textsOn('2026-01-01')).toEqual([expect.stringContaining('Edited text.')]);
+    expect(filenamesOn('2026-06-01')).toEqual(['keep.md']);
+  });
+
+  it('answers nothing for a replacement an undo reverted, also after its title is used again', () => {
+    seed('auth.md', 'Auth', { valid_from: '2026-01-01' });
+    vi.setSystemTime(new Date(noon('2026-03-05')));
+    runWikiLifecycle(project, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      decidedAt: '2026-03-03',
+      expectedRevision: 1,
+      requestId: 'req-correct-reused',
+      reason: 'changed',
+    });
+    vi.setSystemTime(new Date(noon('2026-03-20')));
+    runWikiLifecycle(project, { action: 'undo', target: 'req-correct-reused', requestId: 'req-undo-reused', reason: 'wrong day' });
+    vi.setSystemTime(new Date(noon('2026-03-25')));
+    runWikiLifecycle(project, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'newer text',
+      decidedAt: '2026-03-15',
+      expectedRevision: readPage(project, 'auth.md')!.frontmatter.revision!,
+      requestId: 'req-correct-reused-again',
+      reason: 'changed again',
+    });
+
+    expect(filenamesOn('2026-03-03')).toEqual(['auth.md']);
+    expect(filenamesOn('2026-03-10')).toEqual(['auth.md']);
+    expect(filenamesOn('2026-03-15')).toEqual(['auth-v2.md']);
+  });
+
+  it('answers an archived decision only until the day of its merge, also after its name is used again', () => {
+    seed('main.md', 'Main');
+    seed('dup.md', 'Duplicate');
+    vi.setSystemTime(new Date(noon('2026-03-10')));
+    runWikiLifecycle(project, {
+      action: 'merge',
+      page: 'main.md',
+      other: 'dup.md',
+      requestId: 'req-merge-reused',
+      reason: 'same decision',
+    });
+    vi.setSystemTime(new Date(noon('2026-03-12')));
+    seed('dup.md', 'Duplicate', { created: noon('2026-03-20'), updated: noon('2026-03-20'), valid_from: '2026-03-20' });
+
+    expect(filenamesOn('2026-03-09')).toEqual(['dup.md', 'main.md']);
+    expect(filenamesOn('2026-03-15')).toEqual(['main.md']);
+    expect(filenamesOn('2026-03-20')).toEqual(['dup.md', 'main.md']);
+  });
+
+  it('answers no day before a takeover that a plain write recorded, as an import or a sync does', () => {
+    seed('old.md', 'Old', { valid_from: '2026-01-01' });
+    seed('new.md', 'New');
+    const taken = readPage(project, 'new.md')!;
+    writePage(project, {
+      ...taken,
+      frontmatter: { ...taken.frontmatter, valid_from: '2026-03-10', supersedes: ['old.md'] },
+    });
+
+    expect(filenamesOn('2026-03-09')).toEqual(['old.md']);
+    expect(filenamesOn('2026-03-10')).toEqual(['new.md', 'old.md']);
   });
 });
