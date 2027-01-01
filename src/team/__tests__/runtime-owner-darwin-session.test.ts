@@ -1,17 +1,41 @@
-// A Git hook that called setpgid(0, 0) leaves the owner's process group but stays in its session. On Linux the macOS code runs with `ps` of
-// Linux and a stand-in for the native addon; the macOS job in CI runs it with the real ones.
+// A Git hook that called setpgid(0, 0) leaves the owner's process group but stays in its session; one that called setsid()
+// leaves both. On Linux the macOS code runs with `ps` of Linux and a stand-in for the native addon; the macOS job in CI
+// runs it with the real ones.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
-import { inspectServiceOwnerGroup, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
+import { mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup,
+} from '../runtime-owner-process-tree.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from '../scale-up-descendants.js';
 import { strictProcessStartIdentityForPlatform } from '../team-owner-epoch.js';
 
-const native = vi.hoisted(() => ({ isMac: process.platform === 'darwin', hasSession: true }));
+const native = vi.hoisted(() => ({
+  isMac: process.platform === 'darwin',
+  hasSession: true,
+  hasEnvironment: true,
+  hasCwd: true,
+  hiddenEnvironments: new Set<number>(),
+  unreadableCwds: new Set<number>(),
+}));
 vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../../graph/runtime/native-contained-fs.js')>();
+  const realAddon = () => original.getNativeContainedFs();
+  const linuxStartTime = (pid: number) => {
+    try {
+      const raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const ticks = Number(raw.slice(raw.lastIndexOf(')') + 2).trim().split(/\s+/)[19]);
+      if (!Number.isSafeInteger(ticks) || ticks < 0) return null;
+      return { seconds: 1_700_000_000 + Math.floor(ticks / 1000), microseconds: (ticks % 1000) * 1000 + 1 };
+    } catch {
+      return null;
+    }
+  };
   const session = (pid: number): number | null => {
-    if (native.isMac) return original.getNativeContainedFs().processSession(pid);
+    if (native.isMac) return realAddon().processSession(pid);
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
       return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[3]);
@@ -19,14 +43,39 @@ vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => 
       return null;
     }
   };
+  const startTime = (pid: number) => (
+    native.isMac ? realAddon().processStartTime(pid) : linuxStartTime(pid)
+  );
+  const environment = (pid: number) => {
+    if (native.isMac) return realAddon().processEnvironment(pid);
+    if (native.hiddenEnvironments.has(pid)) return 'unavailable' as const;
+    try {
+      return readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0').filter((entry) => entry.length > 0);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ESRCH') return null;
+      throw error;
+    }
+  };
+  const cwd = (pid: number): string | null => {
+    if (native.unreadableCwds.has(pid)) throw new Error('working directory cannot be read');
+    if (native.isMac) return realAddon().processCwd(pid);
+    try {
+      return readlinkSync(`/proc/${pid}/cwd`);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT' || code === 'ESRCH') return null;
+      throw error;
+    }
+  };
   return {
     ...original,
     getNativeContainedFs: () => ({
       // The functions of the addon are not enumerable, so a spread would leave them out.
-      processStartTime: (pid: number) => (
-        native.isMac ? original.getNativeContainedFs().processStartTime(pid) : { seconds: 1_700_000_000, microseconds: 123_456 }
-      ),
+      processStartTime: startTime,
       processSession: native.hasSession ? session : undefined,
+      processEnvironment: native.hasEnvironment ? environment : undefined,
+      processCwd: native.hasCwd ? cwd : undefined,
     }),
   };
 });
@@ -44,16 +93,81 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
   let owner: ChildProcess | undefined;
   let hookPid = 0;
+  const candidates: ChildProcess[] = [];
+  const dirs: string[] = [];
 
-  afterEach(() => {
+  afterEach(async () => {
     Object.defineProperty(process, 'platform', platform);
     native.hasSession = true;
+    native.hasEnvironment = true;
+    native.hasCwd = true;
+    native.hiddenEnvironments.clear();
+    native.unreadableCwds.clear();
     for (const pid of [owner?.pid, hookPid]) if (pid && isAlive(pid)) process.kill(pid, 'SIGKILL');
+    const children = candidates.splice(0);
+    for (const child of children) {
+      if (!child.pid) continue;
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    }
+    await Promise.all(children
+      .filter((child) => child.exitCode === null && child.signalCode === null)
+      .map((child) => once(child, 'exit')));
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
     owner = undefined;
     hookPid = 0;
   });
 
-  /** Starts an owner with such a hook, and ends the owner if asked. */
+  function asDarwin(): void {
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+  }
+
+  function tempDir(prefix: string): string {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+    dirs.push(dir);
+    return dir;
+  }
+
+  function track(child: ChildProcess): ChildProcess {
+    candidates.push(child);
+    return child;
+  }
+
+  async function spawnReady(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv): Promise<ChildProcess> {
+    const child = track(spawn(command, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] }));
+    await once(child.stdout!, 'data');
+    if (!child.pid) throw new Error('candidate did not start');
+    return child;
+  }
+
+  const READY_SLEEP = 'console.log("ready"); setInterval(() => {}, 1000);';
+  const markedEnv = (instanceId: string): NodeJS.ProcessEnv => ({
+    ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: instanceId,
+  });
+  const unmarkedEnv = (): NodeJS.ProcessEnv => {
+    const env = { ...process.env };
+    delete env[RESIDENT_RUNTIME_INSTANCE_ENV_KEY];
+    return env;
+  };
+
+  async function spawnNodeCandidate(cwd: string, env: NodeJS.ProcessEnv): Promise<ChildProcess> {
+    return spawnReady(process.execPath, ['-e', READY_SLEEP], cwd, env);
+  }
+
+  async function spawnHiddenShellCandidate(cwd: string): Promise<ChildProcess> {
+    const child = await spawnReady('/bin/sh', ['-c', 'echo ready; while :; do sleep 1; done'], cwd, process.env);
+    native.hiddenEnvironments.add(child.pid!);
+    return child;
+  }
+
+  /** Starts an owner with the process group and session of the given hook; ends the owner if asked. */
   async function start(endOwner: boolean): Promise<{ pid: number; startedAt: string }> {
     owner = spawn(process.execPath, ['-e', `
       const hook = require('node:child_process').spawn('python3', ['-c',
@@ -64,7 +178,21 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     const pid = owner.pid!;
     hookPid = Number(String((await once(owner.stdout!, 'data'))[0]).trim());
     expect(hookPid).toBeGreaterThan(1);
-    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+    asDarwin();
+    const startedAt = strictProcessStartIdentityForPlatform(pid, 'darwin')!;
+    expect(startedAt).toMatch(/^darwin:/);
+    if (endOwner) {
+      const exited = once(owner, 'exit');
+      owner.kill('SIGKILL');
+      await exited;
+    }
+    return { pid, startedAt };
+  }
+
+  async function startOwner(endOwner: boolean): Promise<{ pid: number; startedAt: string }> {
+    owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+    const pid = owner.pid!;
+    asDarwin();
     const startedAt = strictProcessStartIdentityForPlatform(pid, 'darwin')!;
     expect(startedAt).toMatch(/^darwin:/);
     if (endOwner) {
@@ -98,5 +226,91 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     const { pid, startedAt } = await start(true);
     native.hasSession = false;
     expect(inspectServiceOwnerGroup(pid, startedAt, startedAt)).toEqual({ status: 'unknown' });
+  });
+
+  it('finds and ends a marked hook that left the owner session with setsid()', async () => {
+    const root = tempDir('omc-darwin-fenced-hook-');
+    const instanceId = 'darwin-fenced-hook';
+    const { pid, startedAt } = await startOwner(true);
+    const hook = await spawnNodeCandidate(root, markedEnv(instanceId));
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({
+      status: 'ours-running', pids: [hook.pid], leaderAlive: false,
+    });
+    expect(isServiceOwnerGroupConfirmedStopped(pid, startedAt, startedAt, [root], instanceId)).toBe(false);
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 10_000, [root], instanceId))
+      .resolves.toBe('terminated');
+    await vi.waitFor(() => expect(isAlive(hook.pid!)).toBe(false), { timeout: 5_000 });
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
+  });
+
+  it('reports unknown and never kills a hidden-environment process inside the team paths', async () => {
+    const root = tempDir('omc-darwin-fenced-hidden-');
+    const instanceId = 'darwin-fenced-hidden';
+    const { pid, startedAt } = await startOwner(true);
+    const hidden = await spawnHiddenShellCandidate(root);
+    expect(isAlive(hidden.pid!)).toBe(true);
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'unknown' });
+    expect(isServiceOwnerGroupConfirmedStopped(pid, startedAt, startedAt, [root], instanceId)).toBe(false);
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId))
+      .resolves.toBe('unknown');
+    expect(isAlive(hidden.pid!)).toBe(true);
+  });
+
+  it('reports unknown when the working directory of a hidden-environment process cannot be read', async () => {
+    const root = tempDir('omc-darwin-fenced-hidden-cwd-');
+    const instanceId = 'darwin-fenced-hidden-cwd';
+    const { pid, startedAt } = await startOwner(true);
+    const hidden = await spawnHiddenShellCandidate(root);
+    native.unreadableCwds.add(hidden.pid!);
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'unknown' });
+    expect(isAlive(hidden.pid!)).toBe(true);
+  });
+
+  it('does not hold cleanup on a readable environment without the marker', async () => {
+    const root = tempDir('omc-darwin-fenced-unmarked-');
+    const instanceId = 'darwin-fenced-unmarked';
+    const { pid, startedAt } = await startOwner(true);
+    const other = await spawnNodeCandidate(root, unmarkedEnv());
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId))
+      .resolves.toBe('already-dead');
+    expect(isAlive(other.pid!)).toBe(true);
+  });
+
+  it('does not hold cleanup on a hidden environment outside the team paths', async () => {
+    const root = tempDir('omc-darwin-fenced-team-');
+    const outside = tempDir('omc-darwin-fenced-outside-');
+    const instanceId = 'darwin-fenced-outside';
+    const { pid, startedAt } = await startOwner(true);
+    const hidden = await spawnHiddenShellCandidate(outside);
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId))
+      .resolves.toBe('already-dead');
+    expect(isAlive(hidden.pid!)).toBe(true);
+  });
+
+  it('does not hold cleanup on a marked process that started before the owner', async () => {
+    const root = tempDir('omc-darwin-fenced-older-');
+    const instanceId = 'darwin-fenced-older';
+    const older = await spawnNodeCandidate(root, markedEnv(instanceId));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const { pid, startedAt } = await startOwner(true);
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId))
+      .resolves.toBe('already-dead');
+    expect(isAlive(older.pid!)).toBe(true);
+  });
+
+  it('cannot tell without the environment and working-directory calls of the native addon', async () => {
+    const root = tempDir('omc-darwin-fenced-old-addon-');
+    const instanceId = 'darwin-fenced-old-addon';
+    const { pid, startedAt } = await startOwner(true);
+    const hook = await spawnNodeCandidate(root, markedEnv(instanceId));
+    native.hasEnvironment = false;
+    native.hasCwd = false;
+    expect(inspectServiceOwnerGroup(pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'unknown' });
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 1_000, [root], instanceId))
+      .resolves.toBe('unknown');
+    expect(isAlive(hook.pid!)).toBe(true);
   });
 });

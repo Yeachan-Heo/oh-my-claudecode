@@ -17,6 +17,8 @@ export interface OwnerGroupMember {
   hookMarker?: string;
   /** Git started this process or one of its ancestors. */
   startedByGit?: boolean;
+  /** Strict start identity where startTicks is not available (Darwin). */
+  startIdentity?: string;
 }
 
 export interface FencedOwnerHookContext {

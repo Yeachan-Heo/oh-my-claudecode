@@ -19,6 +19,11 @@ import {
 } from './runtime-owner-fenced-hooks.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
 import {
+  darwinFencedHookContextFor,
+  inspectDarwinFencedHooks,
+  killOwnerDarwinFencedHooks,
+} from './runtime-owner-darwin-fenced-hooks.js';
+import {
   ownerTeamTreePaths,
   readWindowsOwnerTree,
   runWindowsOwnerTreeTermination,
@@ -462,10 +467,19 @@ function inspectServiceOwnerTree(
     }
     const group = inspectOwnerGroup(pid);
     if (group.status === 'unknown') return { status: 'unknown' };
-    if (group.status === 'stopped') return { status: 'stopped' };
-    const pids = uniquePids(group.members.map(member => member.pid));
+    if (group.status === 'alive') {
+      const pids = uniquePids(group.members.map(member => member.pid));
+      if (!strictValid) return { status: 'unknown', pids };
+      return { status: 'ours-running', pids, leaderAlive: false, members: group.members };
+    }
+    const fencedHooks = darwinFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
+    if (!fencedHooks) return { status: 'stopped' };
+    const hooks = inspectDarwinFencedHooks(fencedHooks);
+    if (hooks.status === 'unknown') return { status: 'unknown' };
+    if (hooks.status === 'stopped') return { status: 'stopped' };
+    const pids = uniquePids(hooks.members.map(member => member.pid));
     if (!strictValid) return { status: 'unknown', pids };
-    return { status: 'ours-running', pids, leaderAlive: false, members: group.members };
+    return { status: 'ours-running', pids, leaderAlive: false, members: hooks.members };
   }
 
   return { status: 'unknown' };
@@ -628,8 +642,16 @@ export async function terminateServiceOwnerProcessGroup(
       const hooks = killOwnerFencedHooks(hookMembers);
       if (hooks === 'unknown') return 'unknown';
       if (hooks === 'killed') result = 'terminated';
-    } else if (!current.leaderAlive && killOwnerSessionMembers(pid, current.members.map(member => member.pid))) {
-      result = 'terminated';
+    } else {
+      if (!current.leaderAlive) {
+        const sessionPids = current.members.filter(member => member.hookMarker === undefined).map(member => member.pid);
+        if (killOwnerSessionMembers(pid, sessionPids)) result = 'terminated';
+        if (process.platform === 'darwin') {
+          const hooks = killOwnerDarwinFencedHooks(current.members.filter(member => member.hookMarker !== undefined));
+          if (hooks === 'unknown') return 'unknown';
+          if (hooks === 'killed') result = 'terminated';
+        }
+      }
     }
     await new Promise(resolve => setTimeout(resolve, 50));
   }

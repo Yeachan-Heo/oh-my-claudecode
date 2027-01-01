@@ -10,11 +10,15 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <libproc.h>
 #include <sys/proc.h>
+#include <sys/proc_info.h>
 #include <sys/sysctl.h>
 #endif
 
@@ -161,6 +165,206 @@ static napi_value process_session(napi_env env, napi_callback_info info) {
   return result;
 }
 
+#ifdef __APPLE__
+static int process_gone(pid_t pid) {
+  return kill(pid, 0) < 0 && errno == ESRCH;
+}
+
+static napi_value unavailable_environment(napi_env env) {
+  napi_value result;
+  CHECK(napi_create_string_utf8(env, "unavailable", NAPI_AUTO_LENGTH, &result));
+  return result;
+}
+#endif
+
+/* Strings separated by NUL bytes; empty entries (padding and the final terminator) are skipped. */
+static napi_value environment_array(napi_env env, const char *buffer, size_t length) {
+  napi_value result, value;
+  if (!napi_checked(env, napi_create_array(env, &result))) return NULL;
+  uint32_t index = 0;
+  size_t offset = 0;
+  while (offset < length) {
+    if (buffer[offset] == '\0') {
+      offset++;
+      continue;
+    }
+    const char *end = memchr(buffer + offset, '\0', length - offset);
+    size_t entry_length = end ? (size_t)(end - (buffer + offset)) : length - offset;
+    if (!napi_checked(env, napi_create_string_utf8(env, buffer + offset, entry_length, &value)) ||
+        !napi_checked(env, napi_set_element(env, result, index++, value))) {
+      return NULL;
+    }
+    offset += entry_length;
+    if (end) offset++;
+  }
+  return result;
+}
+
+/* The environment of a process; null when it is gone, or "unavailable" when the kernel hides it. */
+static napi_value process_environment(napi_env env, napi_callback_info info) {
+  napi_value args[1];
+  pid_t pid;
+  if (!arguments(env, info, 1, args) || !process_pid(env, args[0], &pid)) return NULL;
+#ifdef __APPLE__
+  int mib[3] = { CTL_KERN, KERN_PROCARGS2, (int)pid };
+  const size_t limit = 16u * 1024u * 1024u;
+  char *buffer = NULL;
+  size_t size = 0;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    size = 0;
+    if (sysctl(mib, 3, NULL, &size, NULL, 0) < 0) {
+      int error = errno;
+      if (error == ESRCH || error == ENOENT || process_gone(pid)) return null_value(env);
+      if (error == EINVAL) return unavailable_environment(env);
+      return fail(env, "sysctl kern.procargs2", error);
+    }
+    if (size == 0) return process_gone(pid) ? null_value(env) : unavailable_environment(env);
+    if (size > limit) return fail(env, "sysctl kern.procargs2", EOVERFLOW);
+    buffer = malloc(size);
+    if (!buffer) return fail(env, "sysctl kern.procargs2", ENOMEM);
+    size_t received = size;
+    if (sysctl(mib, 3, buffer, &received, NULL, 0) == 0) {
+      if (received > size) {
+        free(buffer);
+        return fail(env, "sysctl kern.procargs2", EIO);
+      }
+      size = received;
+      break;
+    }
+    int error = errno;
+    free(buffer);
+    buffer = NULL;
+    if (error == ESRCH || error == ENOENT || process_gone(pid)) return null_value(env);
+    if (error == EINVAL) return unavailable_environment(env);
+    if (error == ENOMEM && attempt < 2) continue;
+    return fail(env, "sysctl kern.procargs2", error);
+  }
+  if (!buffer) return fail(env, "sysctl kern.procargs2", EIO);
+  if (size < sizeof(int)) {
+    free(buffer);
+    return fail(env, "sysctl kern.procargs2", EIO);
+  }
+  int argc = 0;
+  memcpy(&argc, buffer, sizeof(argc));
+  if (argc < 0 || (size_t)argc > size) {
+    free(buffer);
+    return fail(env, "sysctl kern.procargs2", EIO);
+  }
+  size_t offset = sizeof(argc);
+  const char *exec_end = memchr(buffer + offset, '\0', size - offset);
+  if (!exec_end) {
+    free(buffer);
+    return fail(env, "sysctl kern.procargs2", EIO);
+  }
+  offset = (size_t)(exec_end - buffer) + 1;
+  while (offset < size && buffer[offset] == '\0') offset++;
+  for (int index = 0; index < argc; index++) {
+    if (offset >= size) {
+      free(buffer);
+      return fail(env, "sysctl kern.procargs2", EIO);
+    }
+    const char *argument_end = memchr(buffer + offset, '\0', size - offset);
+    if (!argument_end) {
+      free(buffer);
+      return fail(env, "sysctl kern.procargs2", EIO);
+    }
+    offset = (size_t)(argument_end - buffer) + 1;
+  }
+  while (offset < size && buffer[offset] == '\0') offset++;
+  napi_value environment = offset < size
+    ? environment_array(env, buffer + offset, size - offset)
+    : (process_gone(pid) ? null_value(env) : unavailable_environment(env));
+  free(buffer);
+  return environment;
+#else
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%d/environ", (int)pid);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    if (errno == ENOENT || errno == ESRCH) return null_value(env);
+    return fail(env, "open environ", errno);
+  }
+  const size_t limit = 16u * 1024u * 1024u;
+  size_t capacity = 4096;
+  size_t length = 0;
+  char *buffer = malloc(capacity);
+  if (!buffer) {
+    close(fd);
+    return fail(env, "read environ", ENOMEM);
+  }
+  for (;;) {
+    if (length == capacity) {
+      if (capacity >= limit) {
+        free(buffer);
+        close(fd);
+        return fail(env, "read environ", EOVERFLOW);
+      }
+      size_t next = capacity * 2;
+      if (next > limit) next = limit;
+      char *grown = realloc(buffer, next);
+      if (!grown) {
+        free(buffer);
+        close(fd);
+        return fail(env, "read environ", ENOMEM);
+      }
+      buffer = grown;
+      capacity = next;
+    }
+    ssize_t count = read(fd, buffer + length, capacity - length);
+    if (count < 0) {
+      if (errno == EINTR) continue;
+      int error = errno;
+      free(buffer);
+      close(fd);
+      return fail(env, "read environ", error);
+    }
+    if (count == 0) break;
+    length += (size_t)count;
+  }
+  close(fd);
+  napi_value environment = environment_array(env, buffer, length);
+  free(buffer);
+  return environment;
+#endif
+}
+
+/* The working directory of a process; null when it is gone. */
+static napi_value process_cwd(napi_env env, napi_callback_info info) {
+  napi_value args[1], result;
+  pid_t pid;
+  if (!arguments(env, info, 1, args) || !process_pid(env, args[0], &pid)) return NULL;
+#ifdef __APPLE__
+  struct proc_vnodepathinfo path;
+  memset(&path, 0, sizeof(path));
+  errno = 0;
+  int bytes = proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &path, (int)sizeof(path));
+  if (bytes <= 0) {
+    int error = errno;
+    if (error == ESRCH || error == ENOENT) return null_value(env);
+    return fail(env, "proc_pidinfo", error == 0 ? EIO : error);
+  }
+  if (bytes != (int)sizeof(path)) return fail(env, "proc_pidinfo", EIO);
+  if (!memchr(path.pvi_cdir.vip_path, '\0', sizeof(path.pvi_cdir.vip_path))) {
+    return fail(env, "proc_pidinfo", ENAMETOOLONG);
+  }
+  CHECK(napi_create_string_utf8(env, path.pvi_cdir.vip_path, NAPI_AUTO_LENGTH, &result));
+  return result;
+#else
+  char descriptor[64];
+  char path[PATH_MAX];
+  snprintf(descriptor, sizeof(descriptor), "/proc/%d/cwd", (int)pid);
+  ssize_t length = readlink(descriptor, path, sizeof(path) - 1);
+  if (length < 0) {
+    if (errno == ENOENT || errno == ESRCH) return null_value(env);
+    return fail(env, "readlink cwd", errno);
+  }
+  if ((size_t)length == sizeof(path) - 1) return fail(env, "readlink cwd", ENAMETOOLONG);
+  path[length] = '\0';
+  CHECK(napi_create_string_utf8(env, path, NAPI_AUTO_LENGTH, &result));
+  return result;
+#endif
+}
+
 static napi_value open_at(napi_env env, napi_callback_info info) {
   napi_value args[4], result;
   int directory, flags, mode;
@@ -297,6 +501,8 @@ static napi_value initialize(napi_env env, napi_value exports) {
     {"realpathFd", NULL, realpath_fd, NULL, NULL, NULL, napi_default, NULL},
     {"processStartTime", NULL, process_start_time, NULL, NULL, NULL, napi_default, NULL},
     {"processSession", NULL, process_session, NULL, NULL, NULL, napi_default, NULL},
+    {"processEnvironment", NULL, process_environment, NULL, NULL, NULL, napi_default, NULL},
+    {"processCwd", NULL, process_cwd, NULL, NULL, NULL, napi_default, NULL},
   };
   CHECK(napi_define_properties(env, exports, sizeof(methods) / sizeof(methods[0]), methods));
   return exports;
