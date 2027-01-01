@@ -44,7 +44,7 @@ import {
   withWikiLock,
   writePageUnsafe,
 } from './storage.js';
-import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiPage } from './types.js';
+import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiOrigin, type WikiPage, type WikiPageFrontmatter } from './types.js';
 
 /** Directory of request receipts under the wiki directory; claim writes share it. */
 export const RECEIPTS_DIR = '.receipts';
@@ -64,12 +64,29 @@ export type WikiLifecycleInput =
     content: string;
     tags?: string[];
     category?: WikiCategory;
+    /** Left out: the page keeps its own. null or empty: cleared. */
+    origin?: WikiOrigin | null;
+    evidence?: string | null;
+    about?: string[] | null;
+    /** Day (YYYY-MM-DD) the new content takes effect: the replaced page ends on it, the new one starts on it. */
+    decidedAt?: string;
+    /** sha256 of the page file as the caller read it; refuses when the file changed since, also by hand. */
+    expectedSha256?: string;
     expectedRevision: number;
     requestId: string;
     reason: string;
   }
   | { action: 'withdraw'; page: string; expectedRevision: number; requestId: string; reason: string }
-  | { action: 'supersede'; page: string; replaces: string[]; expectedRevision: number; requestId: string; reason: string }
+  | {
+    action: 'supersede';
+    page: string;
+    replaces: string[];
+    /** Day (YYYY-MM-DD) the replaced pages end on and the page takes effect on. */
+    decidedAt?: string;
+    expectedRevision: number;
+    requestId: string;
+    reason: string;
+  }
   | { action: 'merge'; page: string; other: string; expectedRevision?: number; requestId: string; reason: string }
   | { action: 'undo'; target: string; requestId: string; reason: string };
 
@@ -188,10 +205,53 @@ function requireRevision(page: WikiPage, expected: number | undefined): void {
   }
 }
 
-function supersededPage(page: WikiPage, by: string, at: string, reason: string): WikiPage {
+/** Today as YYYY-MM-DD in local time, or the day of the given date in local time. */
+export function localDay(date: Date): string {
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+/** A decision day: YYYY-MM-DD, a real calendar day, not later than today in local time. */
+export function checkDecidedAt(day: string, today: string = localDay(new Date())): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+  if (!match) throw new Error(`decidedAt must be YYYY-MM-DD: ${day}`);
+  const [year, month, date] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const probe = new Date(Date.UTC(year, month - 1, date));
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== date) {
+    throw new Error(`decidedAt is not a calendar day: ${day}`);
+  }
+  if (day > today) throw new Error(`decidedAt ${day} is after today ${today}`);
+  return day;
+}
+
+/** A decision day cannot be before the day the page already holds from. */
+function requireDecidedAfter(page: WikiPage, decidedAt: string | undefined): void {
+  const from = page.frontmatter.valid_from;
+  if (decidedAt !== undefined && from !== undefined && decidedAt < from) {
+    throw new Error(`the decision day ${decidedAt} is before ${page.filename} holds from ${from}`);
+  }
+}
+
+/** The file must still hold the bytes the caller read: a change made by hand or by another write is not overwritten. */
+function requireUnchangedFile(root: string, page: WikiPage, expected: string | undefined): void {
+  if (expected === undefined) return;
+  const current = sha256Hex(readFileSync(join(getWikiDir(root), page.filename)));
+  if (current !== expected) {
+    throw new Error(`hash_mismatch: ${page.filename} changed since it was read; read it again before replacing it`);
+  }
+}
+
+function supersededPage(page: WikiPage, by: string, at: string, reason: string, decidedAt?: string): WikiPage {
   return {
     ...page,
-    frontmatter: { ...page.frontmatter, lifecycle: 'superseded', superseded_by: by, lifecycle_at: stateTime(page, at), lifecycle_reason: reason },
+    frontmatter: {
+      ...page.frontmatter,
+      lifecycle: 'superseded',
+      superseded_by: by,
+      lifecycle_at: stateTime(page, at),
+      lifecycle_reason: reason,
+      ...(decidedAt !== undefined ? { valid_until: decidedAt } : {}),
+    },
   };
 }
 
@@ -210,20 +270,59 @@ function writeTracked(root: string, page: WikiPage, requestId: string, op: strin
   effects.push(effect);
 }
 
+type CorrectRequest = Extract<WikiLifecycleInput, { action: 'correct' }>;
+type OwnFields = Pick<WikiPageFrontmatter, 'origin' | 'evidence' | 'about' | 'valid_from' | 'valid_until'>;
+
+/** A request's value for an optional field: left out keeps the page's own, null clears it. */
+function carried<T>(requested: T | null | undefined, own: T | undefined): T | undefined {
+  return requested === undefined ? own : requested ?? undefined;
+}
+
+/** The own fields the new page gets from the request, and from the replaced page for every field the request leaves out. */
+function ownOverrides(original: WikiPage, request: CorrectRequest): OwnFields {
+  const fm = original.frontmatter;
+  return {
+    origin: carried(request.origin, fm.origin),
+    evidence: carried(request.evidence, fm.evidence),
+    about: carried(request.about, fm.about),
+    valid_from: request.decidedAt ?? fm.valid_from,
+    valid_until: request.decidedAt === undefined ? fm.valid_until : undefined,
+  };
+}
+
+/** Only the own fields that hold a value: an empty one is not written. */
+function ownFieldsOf(fields: Partial<OwnFields>): Partial<OwnFields> {
+  const { origin, evidence, about, valid_from, valid_until } = fields;
+  return {
+    ...(origin ? { origin } : {}),
+    ...(evidence ? { evidence } : {}),
+    ...(about && about.length > 0 ? { about } : {}),
+    ...(valid_from ? { valid_from } : {}),
+    ...(valid_until ? { valid_until } : {}),
+  };
+}
+
+/** Content with LF line endings and no surrounding blank lines: the form parseFrontmatter reads a page back in. */
+function comparableContent(text: string): string {
+  return text.replace(/\r\n/g, '\n').trim();
+}
+
 /**
- * A replacement an interrupted correct left behind: it supersedes the page and holds the content, tags and category the
- * request gives. A request that gives other tags or category does not finish it.
+ * A replacement an interrupted correct left behind: it supersedes the page and holds the content, tags, category and own
+ * fields the request gives. A request that gives other ones does not finish it.
  */
 function isInterruptedReplacement(
   replacement: WikiPage,
   original: WikiPage,
-  request: Extract<WikiLifecycleInput, { action: 'correct' }>,
+  request: CorrectRequest,
   content: string,
 ): boolean {
   const supersedes = replacement.frontmatter.supersedes ?? [];
-  return supersedes.length === 1 && supersedes[0] === original.filename && replacement.content.trim() === content.trim()
+  return supersedes.length === 1 && supersedes[0] === original.filename
+    && comparableContent(replacement.content) === comparableContent(content)
     && (request.tags === undefined || canonical(request.tags) === canonical(replacement.frontmatter.tags))
-    && (request.category === undefined || request.category === replacement.frontmatter.category);
+    && (request.category === undefined || request.category === replacement.frontmatter.category)
+    && canonical(ownFieldsOf(ownOverrides(original, request))) === canonical(ownFieldsOf(replacement.frontmatter));
 }
 
 /** True when the page's last write superseded it for this request, so the interrupted correct got that far. */
@@ -252,11 +351,12 @@ function finishCorrect(
     sha256After: sha256Hex(readFileSync(join(getWikiDir(root), replacement.filename))),
   };
   if (isActivePage(original)) {
-    // The original is still served, so the revision the request named and the replacement's state must still hold.
+    // The original is still served, so the revision and bytes the request named and the replacement's state must still hold.
     requireRevision(original, request.expectedRevision);
+    requireUnchangedFile(root, original, request.expectedSha256);
     requireActive(replacement);
     effects.push(created);
-    writeTracked(root, supersededPage(original, replacement.filename, replacement.frontmatter.created, request.reason), requestId, 'correct', effects);
+    writeTracked(root, supersededPage(original, replacement.filename, replacement.frontmatter.created, request.reason, request.decidedAt), requestId, 'correct', effects);
     return;
   }
   effects.push(created);
@@ -283,7 +383,9 @@ function correct(
   effects: WikiLifecycleEffect[],
 ): void {
   assertNotBlacklisted(root, [request.title, request.content]);
+  const decidedAt = request.decidedAt === undefined ? undefined : checkDecidedAt(request.decidedAt);
   const original = loadPage(root, request.page);
+  requireDecidedAfter(original, decidedAt);
   const filename = resolvePageFilename(root, request.title);
   const existing = filename === original.filename ? null : readPage(root, filename);
   const content = `\n# ${request.title}\n\n${request.content}\n`;
@@ -293,6 +395,7 @@ function correct(
   }
   requireActive(original);
   requireRevision(original, request.expectedRevision);
+  requireUnchangedFile(root, original, request.expectedSha256);
   if (filename === original.filename) throw new Error('the replacement needs another title than the page it replaces');
   if (existing) throw new Error(`a page already exists: ${filename}`);
   // A page file whose frontmatter does not parse reads as null: replacing it would overwrite the user's text.
@@ -315,8 +418,7 @@ function correct(
       confidence: original.frontmatter.confidence,
       schemaVersion: WIKI_SCHEMA_VERSION,
       ...(aliases.length > 0 ? { aliases } : {}),
-      ...(original.frontmatter.valid_from ? { valid_from: original.frontmatter.valid_from } : {}),
-      ...(original.frontmatter.valid_until ? { valid_until: original.frontmatter.valid_until } : {}),
+      ...ownFieldsOf(ownOverrides(original, request)),
       ...(relations.length > 0 ? { relations } : {}),
       supersedes: [original.filename],
       lifecycle_at: now,
@@ -329,7 +431,7 @@ function correct(
     filename,
     sha256After: sha256Hex(readFileSync(join(getWikiDir(root), filename))),
   });
-  writeTracked(root, supersededPage(original, filename, now, request.reason), requestId, 'correct', effects);
+  writeTracked(root, supersededPage(original, filename, now, request.reason, decidedAt), requestId, 'correct', effects);
 }
 
 function withdraw(
@@ -361,26 +463,30 @@ function supersede(
   if (request.replaces.length === 0 || request.replaces.length > MAX_SUPERSEDED_PAGES) {
     throw new Error(`supersede takes at least one and at most ${MAX_SUPERSEDED_PAGES} replaced pages`);
   }
+  const decidedAt = request.decidedAt === undefined ? undefined : checkDecidedAt(request.decidedAt);
   const survivor = loadPage(root, request.page);
   requireActive(survivor);
   requireRevision(survivor, request.expectedRevision);
+  requireDecidedAfter(survivor, decidedAt);
   const replaces = unique(request.replaces);
   if (replaces.includes(survivor.filename)) throw new Error('a page cannot supersede itself');
   // Load and check every replaced page before the first write.
   const replaced = replaces.map(filename => {
     const page = loadPage(root, filename);
     requireActive(page);
+    requireDecidedAfter(page, decidedAt);
     return page;
   });
 
   const now = nowIso();
   for (const page of replaced) {
-    writeTracked(root, supersededPage(page, survivor.filename, now, request.reason), requestId, 'supersede', effects);
+    writeTracked(root, supersededPage(page, survivor.filename, now, request.reason, decidedAt), requestId, 'supersede', effects);
   }
   writeTracked(root, {
     ...survivor,
     frontmatter: {
       ...survivor.frontmatter,
+      ...(decidedAt !== undefined ? { valid_from: decidedAt } : {}),
       supersedes: unique([...(survivor.frontmatter.supersedes ?? []), ...replaces]),
       lifecycle_at: stateTime(survivor, now),
     },

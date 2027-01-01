@@ -1,6 +1,6 @@
 /**
  * The shared store of the imports from other memories (host auto memory, watch roots, provider APIs, Codex folder): each imported item
- * becomes a wiki page. A per-provider state file `<omcRoot>/state/memory-import/<provider>.json` keeps, for each source, the key of the
+ * becomes a wiki page. A per-provider state file `<memory .omc>/state/memory-import/<provider>.json` keeps, for each source, the key of the
  * version last stored. A repeat import stores nothing new, and a file that goes back to an earlier version is stored again.
  *
  * One source owns the pages it wrote. A page of the same title written by another source, or a file that is not a readable page, is
@@ -14,7 +14,7 @@ import { STATE_KEYS } from '../../hooks/wiki/lifecycle.js';
 import { getWikiDir, readPage, resolvePageFilename, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { memoryOmcRootOf } from './collect.js';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
 export interface ImportItem {
@@ -71,7 +71,7 @@ function readVersions(file: string): Map<string, string> {
 
 /** The key last stored for each source of a provider. */
 export function importedVersions(projectRoot: string, provider: string): Map<string, string> {
-  return readVersions(stateFile(getOmcRoot(projectRoot), provider));
+  return readVersions(stateFile(memoryOmcRootOf(projectRoot), provider));
 }
 
 /** Whether this version of the item is the one last stored for its source. */
@@ -140,7 +140,7 @@ function pageFor(projectRoot: string, item: ImportItem, now: string): WikiPage {
 
 /** Stores the items whose version is new as wiki pages, and records the key of each stored version. */
 export function storeImported(projectRoot: string, provider: string, items: ImportItem[]): StoreResult {
-  const file = stateFile(getOmcRoot(projectRoot), provider);
+  const file = stateFile(memoryOmcRootOf(projectRoot), provider);
   const versions = readVersions(file);
   const pending = items.filter((item) => !isImported(versions, item));
   const unchanged = items.length - pending.length;

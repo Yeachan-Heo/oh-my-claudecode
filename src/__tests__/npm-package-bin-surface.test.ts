@@ -57,6 +57,7 @@ const GENERATED_RUNTIME_ENTRYPOINTS = new Set([
   "bridge/claude-md-coordinator.cjs",
   "bridge/cli.cjs",
   "bridge/mcp-server.cjs",
+  "bridge/mcp-shared.cjs",
   "bridge/runtime-cli.cjs",
   "bridge/team-mcp.cjs",
   "dist/hooks/skill-bridge.cjs",
@@ -191,11 +192,15 @@ function getPackedPackage(): PackedPackage {
   }
 }
 
+// The fixture holds full copies of the repository (committed snapshot and pack
+// workspace) plus the extracted tarball. The `node_modules` entries are symlinks,
+// which rmSync removes without following, so only fixture files are deleted.
+// Removing this many files can exceed the default 10-second hook timeout.
 afterAll(() => {
   if (fixtureRootCache) {
     rmSync(fixtureRootCache, { recursive: true, force: true });
   }
-});
+}, 60_000);
 
 // Build the single lifecycle tarball during file setup so individual assertions
 // retain the repository-wide 30-second test budget. Any setup failure still

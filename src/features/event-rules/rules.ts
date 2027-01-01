@@ -217,11 +217,16 @@ export function addRule(input: NewRule, file: string = eventRulesFile()): EventR
   });
 }
 
-/** Enables a rule and stamps `enabledAt`: only events after this moment are for it. */
+/**
+ * Enables a rule and stamps `enabledAt`: only events after this moment are for it. A rule that is already on keeps its
+ * `enabledAt`, so enabling it again does not drop the events since it was turned on.
+ */
 export function enableRule(name: string, file: string = eventRulesFile(), now: Date = new Date()): EventRule {
   return mutateEntries(file, (entries) => {
     const index = indexOfRule(entries, name);
-    const enabled: EventRule = { ...parseEntryAt(entries, index, name), enabled: true, enabledAt: now.toISOString() };
+    const rule = parseEntryAt(entries, index, name);
+    const since = rule.enabled && rule.enabledAt !== undefined ? rule.enabledAt : now.toISOString();
+    const enabled: EventRule = { ...rule, enabled: true, enabledAt: since };
     entries[index] = enabled;
     return enabled;
   });

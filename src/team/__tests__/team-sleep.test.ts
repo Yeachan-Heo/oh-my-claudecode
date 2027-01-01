@@ -9,9 +9,10 @@ import { classifyAllDeadRecoveryEvidence } from '../runtime-cli.js';
 import { sleepStopsWorkers } from '../runtime-v2.js';
 import { removeWorkerContainer } from '../model-contract.js';
 import { absPath, TeamPaths } from '../state-paths.js';
+import { leaderProcessOf } from '../team-leader.js';
 import { currentProcessStartIdentity } from '../team-owner-epoch.js';
 import { sleepTeam } from '../team-sleep.js';
-import type { TeamConfig, TeamRecoveryAttempt, TeamRuntimeOwnerEpoch, WorkerInfo, WorkerLaunchDescriptor, WorkerParked } from '../types.js';
+import type { TeamConfig, TeamLeaderProcess, TeamRecoveryAttempt, TeamRuntimeOwnerEpoch, WorkerInfo, WorkerLaunchDescriptor, WorkerParked } from '../types.js';
 import { retireAndCleanupCurrentWorkerLaunchAttempt } from '../worker-launch-ack.js';
 
 const state = vi.hoisted(() => ({
@@ -728,18 +729,19 @@ describe('sleepTeam', () => {
   });
 
   describe('leader_gone', () => {
-    const liveLeader = () => ({
-      pid: process.pid,
-      start_identity: currentProcessStartIdentity()!,
-      boot_id: null,
-      pid_namespace: null,
-    });
+    /** The record this test process has as a team's leader. Throws when it cannot be read, so the cases fail on that reason. */
+    const liveLeader = (): TeamLeaderProcess => {
+      const leader = leaderProcessOf(process.pid);
+      if (!leader) throw new Error('leaderProcessOf(process.pid) returned no record: the start identity of this test process is unreadable');
+      return leader;
+    };
 
     it('is refused while the leader is alive', async () => {
-      const config = baseConfig({ leader_process: liveLeader() });
+      const leader = liveLeader();
+      const config = baseConfig({ leader_process: leader });
       writeConfig(config);
 
-      const result = await sleep({ reason: 'leader_gone', expectedLeader: { session_id: 'session-1', process: liveLeader() } });
+      const result = await sleep({ reason: 'leader_gone', expectedLeader: { session_id: 'session-1', process: leader } });
 
       expect(result).toEqual({ outcome: 'refused', reason: 'leader_alive', workers: [] });
       expect(readConfigFile()).toEqual(config);
@@ -747,10 +749,11 @@ describe('sleepTeam', () => {
     });
 
     it('is refused when the leader session changed', async () => {
-      const config = baseConfig({ leader_process: liveLeader() });
+      const leader = liveLeader();
+      const config = baseConfig({ leader_process: leader });
       writeConfig(config);
 
-      await expect(sleep({ reason: 'leader_gone', expectedLeader: { session_id: 'session-old', process: liveLeader() } }))
+      await expect(sleep({ reason: 'leader_gone', expectedLeader: { session_id: 'session-old', process: leader } }))
         .resolves.toEqual({ outcome: 'refused', reason: 'leader_changed', workers: [] });
       expect(readConfigFile()).toEqual(config);
     });
@@ -765,7 +768,8 @@ describe('sleepTeam', () => {
     });
 
     it('goes ahead once the leader is gone', async () => {
-      const deadLeader = { pid: DEAD_PID, start_identity: 'linux:1', boot_id: null, pid_namespace: null };
+      // The same record as the live leader, under a pid that does not exist: its start identity is the one the team recorded.
+      const deadLeader: TeamLeaderProcess = { ...liveLeader(), pid: DEAD_PID };
       writeConfig(baseConfig({ leader_process: deadLeader }));
 
       const result = await sleep({ reason: 'leader_gone', expectedLeader: { session_id: 'session-1', process: deadLeader } });

@@ -898,6 +898,10 @@ export interface TeamEvent {
   created_at: string;
 }
 
+/** Kinds a mailbox message can carry; a message without a kind is a plain note. */
+export const TEAM_MESSAGE_KINDS = ['ack', 'report', 'question'] as const;
+export type TeamMessageKind = (typeof TEAM_MESSAGE_KINDS)[number];
+
 /** Mailbox message between workers */
 export interface TeamMailboxMessage {
   message_id: string;
@@ -907,6 +911,9 @@ export interface TeamMailboxMessage {
   created_at: string;
   notified_at?: string;
   delivered_at?: string;
+  kind?: TeamMessageKind;
+  /** Set on a question once the leader has replied to its sender. */
+  answered_at?: string;
 }
 
 /** Worker's mailbox */

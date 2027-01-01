@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import type { AcpAgentSpec } from './config.js';
 import { adapterEnv, adapterStartDir, resolveAdapterInvocation, type AdapterInvocation } from './client.js';
-import { listSessions, removeControlSocket, saveSession, touch, type SessionRecord } from './registry.js';
+import { listSessions, removeControlSocket, saveSessionIn, touch, type SessionRecord } from './registry.js';
 import { processStartedAt } from './process-identity.js';
 
 const PROBE_TIMEOUT_MS = 10_000;
@@ -111,7 +111,8 @@ export async function reapOrphans(cwd: string, now: number = Date.now()): Promis
     delete next.adapterStartedAt;
     delete next.controlEndpoint;
     if (unidentified) next.adapterPid = record.adapterPid;
-    saveSession(touch(next));
+    // The record goes back where it was listed from, whatever record.cwd says.
+    saveSessionIn(cwd, touch(next));
     if (unidentified) result.unstopped.push({ id: record.id, pid: record.adapterPid! });
     else result.reaped.push(record.id);
   }

@@ -88,6 +88,8 @@ import {
   type WorkerPaneOwnership,
   isHerdrSessionTarget,
   providerForTeamTarget,
+  type PaneTreeTermination,
+  warnPaneTreeSurvivors,
 } from "./tmux-session.js";
 import {
   capturePaneProcessTreeOfWorkerPane,
@@ -1040,25 +1042,31 @@ export async function scaleUpOwned(
           // the kill of the pane refuses.
           let fencedTrees: PaneProcessTree[] = [];
           const killPane = async (): Promise<boolean> => {
-            for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
-            if (
-              ownership &&
-              (await getOwnedWorkerLiveness(ownership).catch(
-                () => "unknown" as const,
-              )) === "dead"
-            )
-              return true;
-            if (!ownership) return false;
-            for (let attempt = 0; attempt < 2; attempt++) {
-              await killOwnedWorkerPane(ownership).catch(() => undefined);
+            const results: PaneTreeTermination[] = [];
+            try {
+              for (const tree of fencedTrees) results.push(await terminatePaneProcessTree(tree));
               if (
+                ownership &&
                 (await getOwnedWorkerLiveness(ownership).catch(
                   () => "unknown" as const,
                 )) === "dead"
               )
                 return true;
+              if (!ownership) return false;
+              for (let attempt = 0; attempt < 2; attempt++) {
+                const killed = await killOwnedWorkerPane(ownership).catch(() => null);
+                if (killed) results.push(killed);
+                if (
+                  (await getOwnedWorkerLiveness(ownership).catch(
+                    () => "unknown" as const,
+                  )) === "dead"
+                )
+                  return true;
+              }
+              return false;
+            } finally {
+              warnPaneTreeSurvivors(attributableWorkerName ?? candidate, results);
             }
-            return false;
           };
           const cleaned = launch
             ? await retireAndCleanupCurrentWorkerLaunchAttempt(
@@ -2952,13 +2960,14 @@ export async function scaleDownOwned(
             attempt,
             "scale_down",
             async () => {
+              const results: PaneTreeTermination[] = [];
               try {
                 // The trees read before the drain request, before the fence and at it, first: the pane may be gone by now, and the
                 // descendants they name still run.
-                if (earlyTree) await terminatePaneProcessTree(earlyTree);
-                for (const tree of laterEarlyTrees) await terminatePaneProcessTree(tree);
-                if (paneTree) await terminatePaneProcessTree(paneTree);
-                for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
+                if (earlyTree) results.push(await terminatePaneProcessTree(earlyTree));
+                for (const tree of laterEarlyTrees) results.push(await terminatePaneProcessTree(tree));
+                if (paneTree) results.push(await terminatePaneProcessTree(paneTree));
+                for (const tree of fencedTrees) results.push(await terminatePaneProcessTree(tree));
                 // Verify pane-workspace membership independently of agent liveness.
                 // Even if the agent dies before cleanup, we must verify the pane
                 // is actually removed from the provider target.
@@ -2988,7 +2997,8 @@ export async function scaleDownOwned(
                   cleanupAttempt < 2;
                   cleanupAttempt++
                 ) {
-                  await killOwnedWorkerPane(paneOwnership);
+                  const killed = await killOwnedWorkerPane(paneOwnership);
+                  if (killed) results.push(killed);
                   lastLiveness = await getOwnedWorkerLiveness(paneOwnership);
                   if (lastLiveness === "dead") return true;
                 }
@@ -3001,6 +3011,8 @@ export async function scaleDownOwned(
                 paneCleanupError =
                   error instanceof Error ? error.message : String(error);
                 return false;
+              } finally {
+                warnPaneTreeSurvivors(worker.name, results);
               }
             },
             async (persisted) => {

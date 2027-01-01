@@ -12,6 +12,14 @@ interface ProcessIdentityLockRecord {
   created_at: string;
 }
 
+// The start identity of this process. A read that succeeded is kept for the life of the process; a failed read is tried again.
+let ownProcessStartedAt: string | null = null;
+
+function ownProcessStartIdentity(probeTimeoutMs?: number): string | null {
+  ownProcessStartedAt ??= currentProcessStartIdentity(process.pid, probeTimeoutMs);
+  return ownProcessStartedAt;
+}
+
 function readLock(path: string): ProcessIdentityLockRecord | null {
   try {
     const record = JSON.parse(readFileSync(path, 'utf8')) as ProcessIdentityLockRecord;
@@ -35,7 +43,7 @@ export async function withProcessIdentityFileLock<T>(
 ): Promise<T> {
   const reclaimPath = `${lockPath}.reclaim`;
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const processStartedAt = currentProcessStartIdentity(process.pid, probeTimeoutMs);
+  const processStartedAt = ownProcessStartIdentity(probeTimeoutMs);
   if (!processStartedAt) throw new Error('process_start_identity_unavailable');
   const owner: ProcessIdentityLockRecord = { schema_version: 1, pid: process.pid,
     process_started_at: processStartedAt, nonce: randomUUID(), created_at: new Date().toISOString() };
@@ -96,7 +104,7 @@ export async function withProcessIdentityFileLock<T>(
 export function withProcessIdentityFileLockSync<T>(lockPath: string, fn: () => T): T {
   const reclaimPath = `${lockPath}.reclaim`;
   mkdirSync(dirname(lockPath), { recursive: true, mode: 0o700 });
-  const processStartedAt = currentProcessStartIdentity();
+  const processStartedAt = ownProcessStartIdentity();
   if (!processStartedAt) throw new Error('process_start_identity_unavailable');
   const owner: ProcessIdentityLockRecord = { schema_version: 1, pid: process.pid,
     process_started_at: processStartedAt, nonce: randomUUID(), created_at: new Date().toISOString() };

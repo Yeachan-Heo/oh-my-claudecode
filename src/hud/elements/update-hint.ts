@@ -7,6 +7,7 @@
 
 import { RESET } from '../colors.js';
 import { compareVersions } from '../../utils/semver-compare.js';
+import type { AgentCliUpdateState } from '../../features/agent-cli-updates/state.js';
 
 const YELLOW = '\x1b[33m';
 const BOLD = '\x1b[1m';
@@ -50,6 +51,33 @@ export function resolveOmcUpdateState(
   return { updateAvailable: null, unbuiltVersion };
 }
 
+/**
+ * The agent CLI versions are shown only when OMC_AGENT_CLI_UPDATE_CHECK is exactly "1":
+ * the check that writes the state file is off otherwise.
+ */
+export function isAgentCliUpdateCheckEnabled(env: NodeJS.ProcessEnv): boolean {
+  return env.OMC_AGENT_CLI_UPDATE_CHECK === '1';
+}
+
+/**
+ * One line naming each agent CLI whose installed version is behind its latest
+ * release, e.g. `codex 0.180.0 (installed 0.177.0), gemini 1.4.0 (installed 1.2.0)`.
+ * An agent whose latest version is already recorded in `tried` is skipped, and
+ * so is any entry that is not a semver version. Null when nothing is behind.
+ */
+export function updatesLine(state: AgentCliUpdateState): string | null {
+  const parts: string[] = [];
+  for (const [agent, { installed, latest }] of Object.entries(state.agents).sort(([a], [b]) =>
+    a.localeCompare(b),
+  )) {
+    if (!SEMVER_RE.test(installed) || !SEMVER_RE.test(latest)) continue;
+    if (state.tried[agent] === latest) continue;
+    if (compareVersions(installed, latest) >= 0) continue;
+    parts.push(`${agent} ${latest} (installed ${installed})`);
+  }
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
 export interface UpdateHintInput {
   /** Latest OMC version when an update is available, else null */
   omcUpdateAvailable: string | null;
@@ -61,6 +89,8 @@ export interface UpdateHintInput {
   omcUnbuiltVersion?: string | null;
   /** OMC version this HUD is running */
   omcVersion?: string | null;
+  /** Agent CLI versions read from the state file; null when the check is off */
+  agentCliUpdates?: AgentCliUpdateState | null;
 }
 
 /**
@@ -88,6 +118,9 @@ export function renderUpdateHints(input: UpdateHintInput): string[] {
       `${YELLOW}${BOLD}[!] claude ${input.claudeCodeUpdateAvailable} - paste: ! claude update${RESET}`,
     );
   }
+
+  const agentLine = input.agentCliUpdates ? updatesLine(input.agentCliUpdates) : null;
+  if (agentLine) lines.push(`${YELLOW}${BOLD}[!] ${agentLine}${RESET}`);
 
   return lines;
 }

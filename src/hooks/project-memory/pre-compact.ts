@@ -3,8 +3,8 @@
  * Ensures project memory (especially user directives) survives compaction
  */
 
-import { findProjectRoot } from '../rules-injector/finder.js';
 import { isTunerOn } from '../../features/tuner/state.js';
+import { resolveHookMemoryRoot } from './root.js';
 import { loadProjectMemory } from './storage.js';
 import { activeDirectives } from './directive-lifecycle.js';
 import {
@@ -34,7 +34,7 @@ export interface PreCompactOutput {
  */
 export async function processPreCompact(input: PreCompactInput): Promise<PreCompactOutput> {
   try {
-    const projectRoot = findProjectRoot(input.cwd);
+    const projectRoot = resolveHookMemoryRoot(input.cwd);
     if (!projectRoot) {
       return { continue: true };
     }
@@ -59,7 +59,8 @@ export async function processPreCompact(input: PreCompactInput): Promise<PreComp
     // Opt-in (OMC_PROJECT_MEMORY_FRAME=1 or true): framed summary and the matching wording.
     // With the switch off the message is the same as before.
     const frameOn = projectMemoryFrameEnabled();
-    const context = { tunerOn: isTunerOn(projectRoot) };
+    // The switch is read where the session runs: `omc tune on` in a linked worktree writes it for that worktree.
+    const context = { tunerOn: isTunerOn(input.cwd) };
     const contextSummary = frameOn
       ? await formatContextSummaryWithFrame(memory, context)
       : formatContextSummary(memory, context);

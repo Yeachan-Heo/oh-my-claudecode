@@ -6,14 +6,15 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn, type ChildProcess } from 'child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { once } from 'events';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
+import { pathToFileURL } from 'url';
 import { buildOptInTools } from '../tools/opt-in-tools.js';
 import { addReplyPart, remoteTools, type ReplyParts } from '../tools/remote-tools.js';
 import { remoteCommand } from '../cli/commands/remote.js';
-import { acquireSlot, releaseSlot } from '../../scripts/lib/remote-runs.mjs';
+import { acquireSlot, releaseSlot, setGrantOp } from '../../scripts/lib/remote-runs.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 
 // The takeover lock is checked with statSync. A test sets afterLockStat to act between that check and the next step,
@@ -198,7 +199,7 @@ async function serveRaw(stdin: string): Promise<string> {
   });
   serve.stdin?.on('error', () => {});
   serve.stdin?.end(stdin);
-  await once(serve, 'exit');
+  await once(serve, 'close');
   return stdout;
 }
 
@@ -703,6 +704,240 @@ describe('remote_task reply parts', () => {
     addReplyPart(reply, part(1, 3, 'b'));
     expect(reply.broken).toBe(true);
     expect(reply.completion).toBeUndefined();
+  });
+});
+
+type RunnerEvent = { event: string; [key: string]: unknown };
+
+/** Sends one request line the way ssh does: stdin stays open until the runner settles or fails, then the events are returned. */
+async function serveRequest(request: unknown, grant: string, script = REMOTE_SERVE): Promise<RunnerEvent[]> {
+  const serve = spawn(process.execPath, [script, '--grant', grant], { env: process.env, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '';
+  serve.stdout?.setEncoding('utf8');
+  serve.stdout?.on('data', (chunk: string) => {
+    stdout += chunk;
+  });
+  serve.stdin?.on('error', () => {});
+  serve.stdin?.write(`${JSON.stringify(request)}\n`);
+  await once(serve, 'close');
+  return stdout
+    .split('\n')
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as RunnerEvent);
+}
+
+/** A copy of scripts/ with a stub bridge/cli.cjs beside it. The stub logs its arguments to the returned log, prints `output` and exits with `exitCode`. */
+function overviewPackage(output: string, exitCode = 0): { script: string; log: string } {
+  const pkg = join(root, 'pkg');
+  cpSync(join(import.meta.dirname, '../../scripts'), join(pkg, 'scripts'), { recursive: true });
+  mkdirSync(join(pkg, 'bridge'));
+  const log = join(root, 'cli.log');
+  writeFileSync(
+    join(pkg, 'bridge', 'cli.cjs'),
+    `require('fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + '\\n');\nprocess.stdout.write(${JSON.stringify(output)});\nprocess.exitCode = ${exitCode};\n`,
+  );
+  return { script: join(pkg, 'scripts', 'remote-serve.mjs'), log };
+}
+
+/** Whether a process has ended. On Linux a process that its parent did not reap stays a zombie, which counts as ended. */
+function processEnded(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return true;
+  }
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    return stat.charAt(stat.lastIndexOf(')') + 2) === 'Z';
+  } catch {
+    return false;
+  }
+}
+
+/** Runs one grant change in its own process, as a second `omc remote` command would. Fails when the process does not exit with 0. */
+async function runGrantChange(call: string): Promise<void> {
+  const modulePath = pathToFileURL(join(import.meta.dirname, '../../scripts/lib/remote-runs.mjs')).href;
+  const code = `const { setGrantOp, dropGrantOps } = await import(${JSON.stringify(modulePath)});\n${call}`;
+  const change = spawn(process.execPath, ['--input-type=module', '-e', code], { env: process.env, stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  change.stderr?.setEncoding('utf8');
+  change.stderr?.on('data', (chunk: string) => {
+    stderr += chunk;
+  });
+  const [exitCode] = await once(change, 'close');
+  if (exitCode !== 0) throw new Error(stderr);
+}
+
+describe.skipIf(!posix)('remote runner operations', () => {
+  it('refuses overview to a grant with no entry, and runs no CLI', async () => {
+    const pkg = overviewPackage('{}');
+    const events = await serveRequest({ op: 'overview' }, 'laptop', pkg.script);
+    expect(events).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
+    expect(existsSync(pkg.log)).toBe(false);
+  });
+
+  it('sends the overview of an allowed grant in parts that join back to the CLI output, with its arguments', async () => {
+    const output = 'ab"\n'.repeat(25_000);
+    expect(output).toHaveLength(100_000);
+    const pkg = overviewPackage(output);
+    const lines = await captureLog(() => remoteCommand().parseAsync(['allow', 'laptop', 'overview'], { from: 'user' }));
+    expect(lines).toContain('grant laptop now allows: task, overview');
+    const events = await serveRequest({ op: 'overview' }, 'laptop', pkg.script);
+    const parts = events.filter((event) => event.event === 'overview');
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.map((event) => event.part)).toEqual(parts.map((_, index) => index));
+    expect(parts.every((event) => event.parts === parts.length)).toBe(true);
+    expect(parts.map((event) => event.text as string).join('')).toBe(output);
+    expect(events.at(-1)).toEqual({ event: 'settled' });
+    expect(JSON.parse(readFileSync(pkg.log, 'utf8').trim())).toEqual(['attention', '--agents', '--json', '--exclude-off-record']);
+  });
+
+  it('answers an operation the runner does not know with unsupported_op', async () => {
+    const events = await serveRequest({ op: 'nope' }, 'laptop');
+    expect(events).toEqual([expect.objectContaining({ event: 'error', code: 'unsupported_op' })]);
+    expect(existsSync(claudeLog)).toBe(false);
+  });
+
+  it('runs a task with no op and no grants file, as before', async () => {
+    const events = await serveRequest({ workspace: ws, task: 'x' }, 'laptop');
+    expect(events.filter((event) => event.event !== 'waiting' && event.event !== 'keepalive').map((event) => event.event)).toEqual([
+      'accepted',
+      'first_turn',
+      'completion',
+      'settled',
+    ]);
+  });
+
+  it('refuses a task from a grant that allows only overview', async () => {
+    writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['overview'] } }));
+    const events = await serveRequest({ workspace: ws, task: 'x' }, 'laptop');
+    expect(events).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
+    expect(existsSync(claudeLog)).toBe(false);
+  });
+
+  it('answers every request with grants_invalid when remote-grants.json is damaged, and starts nothing', async () => {
+    for (const damaged of ['{"laptop": ', '{"laptop": {"ops": ["shell"]}}']) {
+      writeFileSync(join(home, 'remote-grants.json'), damaged);
+      const events = await serveRequest({ workspace: ws, task: 'x' }, 'laptop');
+      expect(events).toEqual([expect.objectContaining({ event: 'error', code: 'grants_invalid' })]);
+    }
+    expect(existsSync(claudeLog)).toBe(false);
+  });
+
+  it('takes the overview away again after revoke, whether the grant had task too or not', async () => {
+    const pkg = overviewPackage('{}');
+    await captureLog(() => remoteCommand().parseAsync(['allow', 'laptop', 'overview'], { from: 'user' }));
+    const revoked = await captureLog(() => remoteCommand().parseAsync(['revoke', 'laptop'], { from: 'user' }));
+    expect(revoked.join('\n')).toContain('removed the extra permissions of grant laptop');
+    expect(JSON.parse(readFileSync(join(home, 'remote-grants.json'), 'utf8'))).toEqual({});
+    const denied = await serveRequest({ op: 'overview' }, 'laptop', pkg.script);
+    expect(denied).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
+
+    writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['overview'] } }));
+    await captureLog(() => remoteCommand().parseAsync(['revoke', 'laptop'], { from: 'user' }));
+    expect(JSON.parse(readFileSync(join(home, 'remote-grants.json'), 'utf8'))).toEqual({ laptop: { ops: [] } });
+    const task = await serveRequest({ workspace: ws, task: 'x' }, 'laptop');
+    expect(task).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
+    expect(existsSync(claudeLog)).toBe(false);
+  });
+
+  it('an allow and a revoke that run at the same time both keep the revoke', async () => {
+    for (let round = 0; round < 5; round += 1) {
+      writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['task', 'overview'] } }));
+      await Promise.all([runGrantChange("setGrantOp('ci', 'overview', true);"), runGrantChange("dropGrantOps('laptop');")]);
+      // Either order ends here. A lost update of the revoke would leave laptop with overview again.
+      expect(JSON.parse(readFileSync(join(home, 'remote-grants.json'), 'utf8'))).toEqual({ ci: { ops: ['task', 'overview'] } });
+    }
+  }, 30_000);
+
+  it('a closed connection stops the overview CLI and the process it started', async () => {
+    const pkg = join(root, 'pkg');
+    cpSync(join(import.meta.dirname, '../../scripts'), join(pkg, 'scripts'), { recursive: true });
+    mkdirSync(join(pkg, 'bridge'));
+    const childPidFile = join(root, 'child.pid');
+    // The stub starts a process of its own, as `claude agents` would, records its pid and keeps running.
+    writeFileSync(
+      join(pkg, 'bridge', 'cli.cjs'),
+      `const child = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });\nrequire('fs').writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid));\nsetInterval(() => {}, 1000);\n`,
+    );
+    writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['task', 'overview'] } }));
+    const serve = spawn(process.execPath, [join(pkg, 'scripts', 'remote-serve.mjs'), '--grant', 'laptop'], {
+      env: process.env,
+      stdio: ['pipe', 'ignore', 'ignore'],
+    });
+    const closed = once(serve, 'close');
+    serve.stdin?.on('error', () => {});
+    serve.stdin?.write(`${JSON.stringify({ op: 'overview' })}\n`);
+    const childPid = (): number | undefined => {
+      if (!existsSync(childPidFile)) return undefined;
+      const text = readFileSync(childPidFile, 'utf8').trim();
+      return /^\d+$/.test(text) ? Number(text) : undefined;
+    };
+    await waitUntil(() => childPid() !== undefined);
+    const pid = childPid() as number;
+    // The caller goes away while the CLI still runs.
+    serve.stdin?.end();
+    await closed;
+    await waitUntil(() => processEnded(pid));
+  }, 30_000);
+});
+
+describe('remote runner overview failures', () => {
+  it('an overview CLI that exits with code 1 gives one overview_failed and no part', async () => {
+    writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['task', 'overview'] } }));
+    const pkg = overviewPackage('', 1);
+    const events = await serveRequest({ op: 'overview' }, 'laptop', pkg.script);
+    expect(events).toEqual([
+      expect.objectContaining({ event: 'error', code: 'overview_failed', message: 'the attention command ended with exit 1' }),
+    ]);
+  });
+
+  it('an overview CLI whose output passes 4 MB gives one overview_failed and no part', async () => {
+    writeFileSync(join(home, 'remote-grants.json'), JSON.stringify({ laptop: { ops: ['task', 'overview'] } }));
+    const pkg = overviewPackage('x'.repeat(4 * 1024 * 1024 + 1));
+    const events = await serveRequest({ op: 'overview' }, 'laptop', pkg.script);
+    expect(events).toEqual([
+      expect.objectContaining({ event: 'error', code: 'overview_failed', message: 'the attention output is larger than 4 MB' }),
+    ]);
+  }, 30_000);
+});
+
+/** A process that holds the lock of the grants file until it is killed. It prints `locked` once it holds the lock. */
+function holdGrantsLockCode(grantsFile: string): string {
+  const modulePath = pathToFileURL(join(import.meta.dirname, '../../scripts/lib/atomic-write.mjs')).href;
+  return `const { acquireStateFileLockSync } = await import(${JSON.stringify(modulePath)});\nconst lock = acquireStateFileLockSync(${JSON.stringify(grantsFile)});\nif (!lock) process.exit(3);\nprocess.stdout.write('locked\\n');\nsetInterval(() => {}, 1000);`;
+}
+
+describe('remote grants file lock', () => {
+  it('a grant change finds the grants file locked by another process: grants_locked, and the file is unchanged', async () => {
+    const grantsFile = join(home, 'remote-grants.json');
+    const before = JSON.stringify({ laptop: { ops: ['task'] } });
+    writeFileSync(grantsFile, before);
+    const holder = spawn(process.execPath, ['--input-type=module', '-e', holdGrantsLockCode(grantsFile)], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let held = '';
+    holder.stdout?.setEncoding('utf8');
+    holder.stdout?.on('data', (chunk: string) => {
+      held += chunk;
+    });
+    try {
+      await waitUntil(() => held.includes('locked') || holder.exitCode !== null);
+      expect(held).toContain('locked');
+      let thrown: unknown;
+      try {
+        setGrantOp('laptop', 'overview', true);
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toMatchObject({
+        code: 'grants_locked',
+        message: 'remote-grants.json is locked by another change; nothing was changed, run the command again',
+      });
+      expect(readFileSync(grantsFile, 'utf8')).toBe(before);
+    } finally {
+      const exited = holder.exitCode === null && holder.signalCode === null ? once(holder, 'exit') : undefined;
+      holder.kill();
+      await exited;
+    }
   });
 });
 

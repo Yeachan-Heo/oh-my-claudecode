@@ -269,8 +269,8 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const shutdownAckPath = buildTeamStateInstructionPath(teamName, instructionStateRoot, 'workers', workerName, 'shutdown-ack.json');
   const quotedSentinelPath = shellPath(sentinelPath);
   const claimTaskCommand = formatOmcCliInvocation(`team api claim-task --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\"}" --json`);
-  const sendAckCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"body\\":\\"ACK: ${workerName} initialized\\"}" --json`);
-  const sendHelpCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"body\\":\\"HELP: gh pr create failed: <stderr>\\"}" --json`);
+  const sendAckCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"ack\\",\\"body\\":\\"ACK: ${workerName} initialized\\"}" --json`);
+  const sendHelpCommand = formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"report\\",\\"body\\":\\"HELP: gh pr create failed: <stderr>\\"}" --json`);
   const prResultLine = prFlowBaseBranch === undefined ? '' : '\\\\nPR: <url>';
   const completeTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"completed\\",\\"claim_token\\":\\"<claim_token>\\",\\"result\\":\\"Summary: <what changed>\\\\nVerification: <tests/checks run>\\\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session${prResultLine}\\"}" --json`);
   const failTaskCommand = formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\",\\"error\\":\\"<why it failed, what you tried>\\"}" --json`);
@@ -282,6 +282,13 @@ export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
   const checkpointTaskCommand = formatOmcCliInvocation(`team api write-task-checkpoint --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"worker\\":\\"${workerName}\\",\\"claim_token\\":\\"<claim_token>\\",\\"task_version\\":<current_task_version>,\\"sequence\\":<next_sequence>,\\"resume_payload\\":<safe_boundary_json>}" --json`);
   const teamApiCommand = formatOmcCliInvocation('team api');
   const teamCommand = formatOmcCliInvocation('team');
+  // With the check queue on (OMC_CHECK_QUEUE set to any value but 0), heavy checks take a shared slot through `omc queue run`, which waits inside the Bash call.
+  // A Claude worker with the value 1 is not told: its PreToolUse check queue hook waits for the slot outside the Bash call limit, and only the value 1 turns that hook on.
+  const checkQueueOn = process.env.OMC_CHECK_QUEUE !== undefined && process.env.OMC_CHECK_QUEUE !== '0';
+  const hookWaitsForClaude = agentType === 'claude' && process.env.OMC_CHECK_QUEUE === '1';
+  const checkQueueSection = checkQueueOn && !hookWaitsForClaude
+    ? `## Check Queue\nRun full test suites, builds and type checks through: \`${formatOmcCliInvocation('queue run -- <command>')}\`. Waiting for a free slot can take up to 10 minutes before the command starts, so give that Bash call a time limit long enough for the wait and the run.\n\n`
+    : '';
   // A read role may not run mkdir or touch, and it changes its protocol files with Edit, which takes a bare absolute path.
   const readOnlyRole = params.readOnlyRole === true;
   const firstAction = readOnlyRole
@@ -380,7 +387,7 @@ ${mandatoryWorkflow}
 - The resume payload must describe a completed safe boundary and the exact next action; never include credentials or future recovery IDs.
 - Checkpoint publication is worker guidance only. Recovery activation is enforced by the runtime wrapper, not by prompt compliance.
 
-## Identity
+${checkQueueSection}## Identity
 - **Team**: ${teamName}
 - **Worker**: ${workerName}
 - **Agent Type**: ${agentType}
@@ -427,7 +434,7 @@ ${cursorReviewer
 
 ## Message Protocol
 Send messages via CLI API:
-- To leader: \`${formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"body\\":\\"<message>\\"}" --json`)}\`
+- To leader: \`${formatOmcCliInvocation(`team api send-message --input "{\\"team_name\\":\\"${teamName}\\",\\"from_worker\\":\\"${workerName}\\",\\"to_worker\\":\\"leader-fixed\\",\\"kind\\":\\"report\\",\\"body\\":\\"<message>\\"}" --json`)}\`
 - Check mailbox: \`${mailboxListCommand}\`
 - Mark delivered: \`${mailboxDeliveredCommand}\`
 

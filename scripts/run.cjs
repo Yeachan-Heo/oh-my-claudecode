@@ -1136,15 +1136,13 @@ function stopFailureRecordPreCheck(targetPath, env = process.env) {
 }
 
 // The memory hooks are registered on every prompt, compaction and stop. With their switch off they exit here, before
-// node starts the script: memory-recall.mjs runs for OMC_MEMORY_RECALL=on or shadow, memory-capture.mjs for OMC_MEMORY_CAPTURE=1,
-// memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+// node starts the script: memory-recall.mjs runs unless memorySwitch('recall') is off, memory-capture.mjs when
+// memorySwitch('capture') is on, memory-utility-posttool.mjs (after tool calls) for OMC_MEMORY_UTILITY=1.
+// The switch module is loaded here, not at startup, so the other hooks do not depend on it.
 function memoryHookPreCheck(targetPath, env = process.env) {
   const name = basename(targetPath);
-  if (name === 'memory-recall.mjs') {
-    const value = String(env.OMC_MEMORY_RECALL ?? '').trim().toLowerCase();
-    return value === 'on' || value === 'shadow' ? null : 0;
-  }
-  if (name === 'memory-capture.mjs') return env.OMC_MEMORY_CAPTURE === '1' ? null : 0;
+  if (name === 'memory-recall.mjs') return require('./lib/memory-switch.cjs').memorySwitch('recall', env) === 'off' ? 0 : null;
+  if (name === 'memory-capture.mjs') return require('./lib/memory-switch.cjs').memorySwitch('capture', env) ? null : 0;
   if (name === 'memory-utility-posttool.mjs') return env.OMC_MEMORY_UTILITY === '1' ? null : 0;
   return null;
 }
@@ -1158,6 +1156,43 @@ function observationsPreCheck(targetPath, env = process.env) {
   if (!OBSERVATION_HOOKS.has(name)) return null;
   if (name === 'observation-capture.mjs' && String(env.OMC_MEMORY_REMOTE_INGEST ?? '').trim() === '1') return null;
   return String(env.OMC_OBSERVATIONS ?? '').trim() === '1' ? null : 0;
+}
+
+// check-queue-hook.mjs waits for a check-queue slot only with OMC_CHECK_QUEUE=1, outside CI, off Windows and not under a command that holds
+// a slot (the same tests the script makes).
+// Returns 0 to exit without starting it, or null to run it.
+function checkQueuePreCheck(targetPath, env = process.env, platform = process.platform) {
+  if (basename(targetPath) !== 'check-queue-hook.mjs') return null;
+  const enabled = env.OMC_CHECK_QUEUE === '1' && env.OMC_CHECK_QUEUE_HELD !== '1' && (env.CI ?? '') === '' && platform !== 'win32';
+  return enabled ? null : 0;
+}
+
+// The home directory as userHomeDir in scripts/lib/global-state-root.mjs reads it: USERPROFILE, then HOME, on Windows; HOME elsewhere.
+function userHomeDir(env) {
+  const { homedir } = require('os');
+  if (process.platform === 'win32') return env.USERPROFILE || env.HOME || homedir();
+  return env.HOME || homedir();
+}
+
+// The check-queue directory: getGlobalOmcStateRoot() in scripts/lib/global-state-root.mjs, computed here so run.cjs loads no ESM module.
+function checkQueueDir(env = process.env) {
+  const { homedir } = require('os');
+  const explicitRoot = String(env.OMC_HOME ?? '').trim();
+  if (explicitRoot) return join(explicitRoot, 'state', 'check-queue');
+  if (process.platform === 'win32' || process.platform === 'darwin') return join(userHomeDir(env), '.omc', 'state', 'check-queue');
+  return join(env.XDG_STATE_HOME || join(homedir(), '.local', 'state'), 'omc', 'check-queue');
+}
+
+// check-queue-release.mjs frees tool tickets only when the queue holds a tool ticket file (tool-*.json). Without one it exits here.
+// Returns 0 to exit without starting it, or null to run it.
+function checkQueueReleasePreCheck(targetPath, env = process.env) {
+  if (basename(targetPath) !== 'check-queue-release.mjs') return null;
+  const { readdirSync } = require('fs');
+  try {
+    return readdirSync(checkQueueDir(env)).some((name) => name.startsWith('tool-')) ? null : 0;
+  } catch {
+    return 0;
+  }
 }
 
 async function runWorker(targetPath, manifestHook, timeoutMs) {
@@ -1448,7 +1483,7 @@ if (require.main === module) {
     else process.exitCode = 0;
   } else if (!target) {
     process.exit(0);
-  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0) {
+  } else if (disableOmcPreCheck(target) === 0 || grepContextPreCheck(target) === 0 || channelStreamPreCheck(target) === 0 || stopFailureRecordPreCheck(target) === 0 || accountsNoticePreCheck(target) === 0 || deliveryCheckPreCheck(target) === 0 || visionBridgePreCheck(target) === 0 || memoryHookPreCheck(target) === 0 || observationsPreCheck(target) === 0 || prWatchWakePreCheck(target) === 0 || budgetGuardPreCheck(target) === 0 || checkQueuePreCheck(target) === 0 || checkQueueReleasePreCheck(target) === 0) {
     process.exitCode = 0;
   } else if (codeSimplifierPreCheck(target) === 0) {
     process.stdout.write(CONTINUE_LINE);
@@ -1537,6 +1572,8 @@ module.exports = {
   prWatchWakePreCheck,
   budgetGuardPreCheck,
   codeSimplifierPreCheck,
+  checkQueuePreCheck,
+  checkQueueReleasePreCheck,
   releaseGenericChild,
   isClosedDestinationError,
   DEFAULT_GENERIC_TIMEOUT_MS,

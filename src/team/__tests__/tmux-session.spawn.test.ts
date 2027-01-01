@@ -781,7 +781,7 @@ describe('sendToWorker cmux trust guards', () => {
 
   it('does not reach the final cmux submit fallback if trust appears after six rounds', async () => {
     const message = 'Read inbox.md, execute now.';
-    const stableCapture = `${message}\n› ready\n`;
+    const stableCapture = `› ${message}\n`;
     const trustSelector = [
       'Folder access', 'D:\\test\\repo',
       'Trust this folder? Codex can read, edit, and',
@@ -805,7 +805,7 @@ describe('sendToWorker cmux trust guards', () => {
 
   it('does not start an adaptive cmux retry if trust appears before its first control key', async () => {
     const message = 'Read inbox.md, execute now.';
-    const stableCapture = `${message}\n› ready\n`;
+    const stableCapture = `› ${message}\n`;
     const trustSelector = [
       'Folder access', 'D:\\test\\repo',
       'Trust this folder? Codex can read, edit, and',

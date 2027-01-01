@@ -1,13 +1,31 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { memorySyncStatus, type MemoryGitSyncOptions, syncMemoryGit } from '../git-transport.js';
-import { deviceIdOf } from '../sync.js';
+import { buildMemoryBundle } from '../collect.js';
+import { writeBundleDir } from '../bundle.js';
+import { deviceIdOf, syncMemory } from '../sync.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
+import type { UserDirective } from '../../../hooks/project-memory/types.js';
+import type { MachineIdReading } from '../../../utils/cache-occupancy.js';
+import { closeEvents, insertObservation, observationRows, openEvents } from '../../../../scripts/lib/observation-store.mjs';
+
+/** The machine id this process reports; the test of a project moved to another machine changes it. */
+const host = vi.hoisted(() => ({ machine: 'machine-1' }));
+
+vi.mock('../../../utils/cache-occupancy.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../utils/cache-occupancy.js')>()),
+  machineIdReading: (): MachineIdReading => ({ state: 'id', id: host.machine }),
+}));
+
+/** A project directive with the fields a test needs. */
+function directiveOf(text: string): UserDirective {
+  return { timestamp: Date.UTC(2026, 11, 1), directive: text, context: 'test', source: 'explicit', priority: 'normal' };
+}
 
 const REF = 'refs/omc/memory';
 /** An invented device folder name, in the form the sync gives a device. */
@@ -310,5 +328,193 @@ describe('omc memory git transport', () => {
     expect(report.messages.join('\n')).toMatch(/cannot read the remote/);
     expect(indexAndBranches(local)).toBe(before);
     expect(memorySyncStatus(local).head).toBeNull();
+  });
+
+  describe('linked worktree under OMC_MEMORY=1', () => {
+    let base: string;
+
+    beforeEach(() => {
+      base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-git-linked-')));
+      mkdirSync(join(base, 'home'));
+      vi.stubEnv('OMC_MEMORY', '1');
+      vi.stubEnv('OMC_STATE_DIR', '');
+      vi.stubEnv('HOME', join(base, 'home'));
+      vi.stubEnv('USERPROFILE', join(base, 'home'));
+    });
+
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      host.machine = 'machine-1';
+      rmSync(base, { recursive: true, force: true });
+    });
+
+    /** A repository with one commit, at `dir`. */
+    function repoAt(dir: string): string {
+      execFileSync('git', ['init', '-q', dir]);
+      writeText(join(dir, 'README.md'), 'readme\n');
+      git(dir, 'add', 'README.md');
+      git(dir, 'commit', '-q', '-m', 'init');
+      return dir;
+    }
+
+    it('shares the sync state and the approvals of the main worktree, and another repository gets none of them', async () => {
+      const main = repoAt(join(base, 'main'));
+      const linked = join(base, 'linked');
+      git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
+      const other = repoAt(join(base, 'other'));
+      const bare = join(base, 'remote.git');
+      execFileSync('git', ['init', '--bare', '--quiet', bare], { stdio: 'ignore' });
+      await writeProjectMemory(main, [note('from main')]);
+
+      expect((await syncMemoryGit(options(main, bare, { yes: true }))).code).toBe(0);
+      const idMain = idOf(main);
+
+      // The linked worktree is a device of its own, so the device of the main worktree is new to it until yes.
+      const held = await syncMemoryGit(options(linked, bare));
+      expect(held.code).toBe(3);
+      expect(held.held).toEqual([`${idMain}: new device`]);
+      expect((await syncMemoryGit(options(linked, bare, { yes: true }))).code).toBe(0);
+      const idLinked = idOf(linked);
+
+      expect(memorySyncStatus(linked).repo).toBe(join(getOmcRoot(main), 'state', 'memory-sync', 'git'));
+      expect(existsSync(join(getOmcRoot(linked), 'state', 'memory-sync'))).toBe(false);
+      expect(memorySyncStatus(main).approvedDevices).toEqual([idMain]);
+
+      // The main worktree now holds the linked device, which the approval of the main device does not cover.
+      expect((await syncMemoryGit(options(main, bare))).held).toEqual([`${idLinked}: new device`]);
+
+      // Another repository has its own memory location: it holds both devices.
+      const foreign = await syncMemoryGit(options(other, bare));
+      expect(foreign.code).toBe(3);
+      expect(foreign.held).toEqual(expect.arrayContaining([`${idMain}: new device`, `${idLinked}: new device`]));
+      expect(memorySyncStatus(other).repo).not.toBe(memorySyncStatus(main).repo);
+
+      // The sync state outlives the linked worktree.
+      git(main, 'worktree', 'remove', '--force', linked);
+      expect(memorySyncStatus(main).approvedDevices).toEqual([idMain]);
+      expect(memorySyncStatus(main).head).not.toBeNull();
+    });
+
+    it('does not bring back a note the main worktree removed, from the device folder the linked worktree pushed', async () => {
+      const main = repoAt(join(base, 'main'));
+      const linked = join(base, 'linked');
+      git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
+      const shared = join(base, 'shared');
+      await writeProjectMemory(main, [note('kept'), note('removed here')]);
+
+      await syncMemory({ projectRoot: linked, dir: shared, push: true, pull: true });
+      await writeProjectMemory(main, [note('kept')]);
+      await syncMemory({ projectRoot: main, dir: shared, push: true, pull: true });
+
+      expect((await loadProjectMemory(main))?.customNotes.map((entry) => entry.content)).toEqual(['kept']);
+    });
+
+    it('takes a skill that a device changed from v1 to v2 into both worktrees', async () => {
+      const main = repoAt(join(base, 'main'));
+      const linked = join(base, 'linked');
+      git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
+      const device = repoAt(join(base, 'device'));
+      const shared = join(base, 'shared');
+      const publish = async (text: string): Promise<void> => {
+        writeText(join(device, '.omc', 'skills', 'review.md'), text);
+        writeBundleDir(join(shared, DEVICE), await buildMemoryBundle({ projectRoot: device, bundleId: DEVICE }));
+      };
+      const skillOf = (project: string): string => readFileSync(join(project, '.omc', 'skills', 'review.md'), 'utf8');
+
+      await publish('# review v1\n');
+      await syncMemory({ projectRoot: main, dir: shared, push: true, pull: true });
+      await syncMemory({ projectRoot: linked, dir: shared, push: true, pull: true });
+      expect(skillOf(linked)).toBe('# review v1\n');
+
+      await publish('# review v2\n');
+      await syncMemory({ projectRoot: main, dir: shared, push: true, pull: true });
+      expect(skillOf(main)).toBe('# review v2\n');
+      await syncMemory({ projectRoot: linked, dir: shared, push: true, pull: true });
+      expect(skillOf(linked)).toBe('# review v2\n');
+    });
+
+    it('takes the notes of a linked worktree folder once OMC_MEMORY is off, as on dev, and not while it is on', async () => {
+      const main = repoAt(join(base, 'main'));
+      const linked = join(base, 'linked');
+      git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
+      const shared = join(base, 'shared');
+      await writeProjectMemory(main, [note('kept'), note('removed here')]);
+      await syncMemory({ projectRoot: linked, dir: shared, push: true, pull: true });
+      await writeProjectMemory(main, [note('kept')]);
+
+      await syncMemory({ projectRoot: main, dir: shared, push: true, pull: true });
+      expect(await notesOf(main)).toEqual(['kept']);
+
+      vi.stubEnv('OMC_MEMORY', '0');
+      await syncMemory({ projectRoot: main, dir: shared, push: false, pull: true });
+      expect((await notesOf(main)).sort()).toEqual(['kept', 'removed here']);
+    });
+
+    it('a project moved to another machine pulls the notes its device folder gained after the copy', async () => {
+      const project = repoAt(join(base, 'project'));
+      const shared = join(base, 'shared');
+      await writeProjectMemory(project, [note('a')]);
+      await syncMemory({ projectRoot: project, dir: shared, push: true, pull: false });
+      const moved = join(base, 'moved');
+      cpSync(project, moved, { recursive: true });
+      await writeProjectMemory(project, [note('a'), note('b')]);
+      await syncMemory({ projectRoot: project, dir: shared, push: true, pull: false });
+
+      host.machine = 'machine-2';
+      const report = await syncMemory({ projectRoot: moved, dir: shared, push: false, pull: true });
+
+      expect(report.warnings.join('\n')).toContain('made on another machine');
+      expect(report.rejected).toEqual([]);
+      expect((await notesOf(moved)).sort()).toEqual(['a', 'b']);
+    });
+
+    it('does not hold a directive of a linked worktree folder for approval, and takes no directive from it', async () => {
+      const main = repoAt(join(base, 'main'));
+      const linked = join(base, 'linked');
+      git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
+      const bare = join(base, 'remote.git');
+      execFileSync('git', ['init', '--bare', '--quiet', bare], { stdio: 'ignore' });
+
+      await writeProjectMemory(linked, [], [directiveOf('Use pnpm')]);
+      expect((await syncMemoryGit(options(linked, bare, { yes: true }))).code).toBe(0);
+      expect((await syncMemoryGit(options(main, bare, { yes: true }))).code).toBe(0);
+
+      await writeProjectMemory(linked, [], [directiveOf('Use npm')]);
+      expect((await syncMemoryGit(options(linked, bare, { yes: true }))).code).toBe(0);
+
+      const report = await syncMemoryGit(options(main, bare));
+      expect(report.code).toBe(0);
+      expect(report.held).toEqual([]);
+    });
+
+    it('keeps the observations of a linked worktree in the events database of that worktree', async () => {
+      const main = repoAt(join(base, 'main'));
+      const linked = join(base, 'linked');
+      git(main, 'worktree', 'add', '-q', '-b', 'linked', linked);
+      expect(getOmcRoot(linked)).not.toBe(getOmcRoot(main));
+      const shared = join(base, 'shared');
+
+      const linkedDb = openEvents(getOmcRoot(linked));
+      if (!linkedDb) throw new Error('the observation store cannot be opened');
+      try {
+        insertObservation(linkedDb, 'session-linked', Date.UTC(2026, 11, 3), {
+          type: 'change', title: 'Seen in linked', narrative: 'Only linked.', files: '', concepts: '',
+        });
+      } finally {
+        closeEvents(linkedDb);
+      }
+      await syncMemory({ projectRoot: linked, dir: shared, push: true, pull: true });
+      expect(readdirSync(join(shared, idOf(linked), 'observations')).some((file) => file.startsWith('obs-'))).toBe(true);
+
+      await syncMemory({ projectRoot: main, dir: shared, push: true, pull: true });
+
+      const mainDb = openEvents(getOmcRoot(main));
+      if (!mainDb) throw new Error('the observation store cannot be opened');
+      try {
+        expect(observationRows(mainDb, 10).map((row) => row.narrative)).not.toContain('Only linked.');
+      } finally {
+        closeEvents(mainDb);
+      }
+    });
   });
 });

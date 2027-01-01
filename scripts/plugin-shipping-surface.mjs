@@ -49,6 +49,7 @@ export const PHONE_PAYLOADS = Object.freeze([
 // by this list.
 export const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/config/retired-keys.js',
+  'dist/features/agent-cli-updates/check.js',
   'dist/features/enclosing-symbol/index.js',
   'dist/features/pr-watch/daemon.js',
   'dist/features/pr-watch/store.js',

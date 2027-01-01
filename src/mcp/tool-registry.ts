@@ -45,6 +45,7 @@ import { recallTools } from '../tools/recall-tools.js';
 import { stuckReportTool } from '../tools/stuck-tools.js';
 import { sessionResumeTool } from '../tools/session-history-tools.js';
 import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
+import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, tagCategory } from './disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
@@ -118,9 +119,10 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
       : []),
     { ...(deepinitManifestTool as unknown as ToolDef), category: TOOL_CATEGORIES.DEEPINIT },
     // Opt-in: the graph-mode wiki tools and the relations argument of wiki_ingest need OMC_WIKI_GRAPH=1 at server start.
+    // The index and history tools follow their memory switches, so OMC_MEMORY=1 turns both on (scripts/lib/memory-switch.cjs).
     ...tagCategory(
       [
-        ...wikiToolsFor(env.OMC_WIKI_GRAPH === '1', env.OMC_MEMORY_INDEX === '1', Boolean(env.OMC_EMBED_URL), env.OMC_WIKI_HISTORY === '1', env.OMC_WIKI_CLAIMS === '1'),
+        ...wikiToolsFor(env.OMC_WIKI_GRAPH === '1', memorySwitch('index', env), Boolean(env.OMC_EMBED_URL), memorySwitch('history', env), env.OMC_WIKI_CLAIMS === '1'),
         ...(env.OMC_WIKI_GRAPH === '1' ? wikiGraphTools : []),
       ] as unknown as ToolDef[],
       TOOL_CATEGORIES.WIKI,
@@ -169,8 +171,8 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
     ...(outputToolsEnabled(env)
       ? tagCategory(outputTools as unknown as ToolDef[], TOOL_CATEGORIES.OUTPUT)
       : []),
-    // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1 is set when the server starts.
-    ...(env.OMC_RECALL_SEARCH === '1'
+    // Opt-in: the recall tool is registered only when OMC_RECALL_SEARCH=1, or OMC_MEMORY=1 while it is unset, when the server starts.
+    ...(memorySwitch('recallSearch', env)
       ? tagCategory(recallTools as unknown as ToolDef[], TOOL_CATEGORIES.RECALL)
       : []),
     // Opt-in: the report_stuck tool is registered only when OMC_REPORT_STUCK=1 is set when the server starts.

@@ -81,6 +81,13 @@ jobs:
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
 
+      # Without tmux the suites that need a real tmux server are skipped.
+      - name: Install tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
+
       - name: Run functional tests (shard ${{ matrix.shard }}/2)
         run: npm test -- --run --shard=${{ matrix.shard }}/2
 
@@ -113,6 +120,13 @@ jobs:
 
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
+
+      # Without tmux the suites that need a real tmux server are skipped.
+      - name: Install tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
 
       - name: Run functional tests (unsharded, Node 24)
         run: npm test -- --run
@@ -504,6 +518,10 @@ jobs:
 
       - name: Generate Firefox hub bundle
         run: node scripts/build-firefox-hub.mjs
+
+      # The shipping gate requires bridge/mcp-shared.cjs (the omc-mcp-shared bin); it is gitignored, so a clean checkout builds it here.
+      - name: Generate shared MCP server bundle
+        run: node scripts/build-mcp-shared.mjs
 
       - name: Verify committed plugin shipping surface
         run: npm run plugin:shipping:verify
@@ -897,6 +915,9 @@ jobs:
       - name: Generate Firefox hub bundle
         run: node scripts/build-firefox-hub.mjs
 
+      - name: Generate shared MCP server bundle
+        run: node scripts/build-mcp-shared.mjs
+
       - name: Verify plugin shipping surface
         run: npm run plugin:shipping:verify
 
@@ -906,6 +927,13 @@ jobs:
         env:
           TARGET_SHA: ${{ github.sha }}
         run: node scripts/ci/check-release-build-freshness.mjs --commit "$TARGET_SHA"
+
+      # Without tmux the suites that need a real tmux server are skipped.
+      - name: Install tmux
+        timeout-minutes: 5
+        run: |
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+          tmux -V
 
       - name: Run functional tests
         run: npm test -- --run

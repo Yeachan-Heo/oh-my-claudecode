@@ -1,33 +1,30 @@
-import { readFileSync } from 'node:fs';
-import { hostProcess, machineIdNow, pidNamespaceNow } from '../../scripts/lib/session-recover.mjs';
+import { hostProcess, machineIdNow, pidNamespaceNow, processInfo, windowsProcessInfo } from '../../scripts/lib/session-recover.mjs';
 import { resolveHostPid } from '../../scripts/lib/session-owner.mjs';
-import { hostBootNow, isTeamFromEarlierBoot } from './host-boot.js';
+import { hostBootNow, isTeamFromEarlierBoot, readBootId } from './host-boot.js';
 import {
   currentProcessStartIdentity,
-  isProcessIdentityDead,
-  isValidProcessStartIdentity,
+  currentStrictProcessStartIdentity,
+  isValidStrictProcessStartIdentity,
   PROCESS_START_PROBE_TIMEOUT_MS,
 } from './team-owner-epoch.js';
 import type { TeamConfig, TeamLeaderProcess } from './types.js';
 
 type HostBoot = NonNullable<TeamConfig['host_boot']>;
 
-const BOOT_ID_PATH = '/proc/sys/kernel/random/boot_id';
-
-function currentBootId(): string | null {
-  if (process.platform !== 'linux') return null;
-  try {
-    return readFileSync(BOOT_ID_PATH, 'utf8').trim() || null;
-  } catch {
-    return null;
-  }
+/**
+ * The strict start identity of `pid`, or null. On Windows the probe is one PowerShell call that `timeoutMs` bounds. It yields the same
+ * `win32:<ticks>` token as the strict probe, so a bounded read compares equal to an unbounded one.
+ */
+function strictStartIdentity(pid: number, timeoutMs?: number): string | null {
+  if (process.platform !== 'win32') return currentStrictProcessStartIdentity(pid);
+  const identity = currentProcessStartIdentity(pid, timeoutMs);
+  return identity !== null && isValidStrictProcessStartIdentity(identity) ? identity : null;
 }
 
-/** The start identity of a process, or null when the probe fails, times out or gives an invalid token. Never throws. */
+/** The strict start identity of a process, bounded by the hook probe timeout, or null. Never throws. */
 function readStartIdentity(pid: number): string | null {
   try {
-    const identity = currentProcessStartIdentity(pid, PROCESS_START_PROBE_TIMEOUT_MS);
-    return isValidProcessStartIdentity(identity) ? identity : null;
+    return strictStartIdentity(pid, PROCESS_START_PROBE_TIMEOUT_MS);
   } catch {
     return null;
   }
@@ -41,15 +38,18 @@ function recordedMachineId(): string | null {
   return process.platform === 'darwin' ? null : machineIdNow();
 }
 
-/** The process that runs the leader session as a team records it. Undefined when its start identity cannot be read. Never throws. */
-export function leaderProcessOf(pid: number): TeamLeaderProcess | undefined {
+/**
+ * The process that runs the leader session as a team records it. Undefined when its strict start identity cannot be read within
+ * `timeoutMs` (the hook probe timeout by default). Never throws.
+ */
+export function leaderProcessOf(pid: number, timeoutMs: number = PROCESS_START_PROBE_TIMEOUT_MS): TeamLeaderProcess | undefined {
   try {
-    const startIdentity = readStartIdentity(pid);
-    if (startIdentity === null) return undefined;
+    const startIdentity = strictStartIdentity(pid, timeoutMs);
+    if (startIdentity === null || !isValidStrictProcessStartIdentity(startIdentity)) return undefined;
     return {
       pid,
       start_identity: startIdentity,
-      boot_id: currentBootId(),
+      boot_id: readBootId(),
       pid_namespace: pidNamespaceNow(),
       machine_id: recordedMachineId(),
     };
@@ -74,14 +74,20 @@ export function readLeaderReading(): LeaderReading {
 /**
  * The leader process of a team started from a command. A valid OMC_SESSION_OWNER_PID names it; otherwise it is the claude host among the
  * ancestors of this process. The parent process is not used: when the command runs in a tool's shell, that shell would be recorded as the
- * leader. Undefined when there is no host, the chain cannot be read, or the host's start identity cannot be read. Never throws.
+ * leader. `timeoutMs` bounds the Windows probes, so a caller with a time budget (the SessionStart hook) passes it. Undefined when there is
+ * no host, the chain cannot be read, or the host's start identity cannot be read. Never throws.
  */
-export function currentLeaderProcess(): TeamLeaderProcess | undefined {
+export function currentLeaderProcess(timeoutMs?: number): TeamLeaderProcess | undefined {
   try {
     // Same rule as resolveHostPid in session-owner.mjs.
     const configured = Number(process.env.OMC_SESSION_OWNER_PID);
-    const pid = Number.isSafeInteger(configured) && configured > 1 ? configured : hostProcess(process.ppid)?.pid;
-    return pid === undefined ? undefined : leaderProcessOf(pid);
+    if (Number.isSafeInteger(configured) && configured > 1) return leaderProcessOf(configured, timeoutMs);
+    // The search reads the process chain; on Windows each link is one PowerShell call, so each one is bounded as well.
+    const lookup = timeoutMs !== undefined && process.platform === 'win32'
+      ? (pid: number) => windowsProcessInfo(pid, timeoutMs)
+      : processInfo;
+    const host = hostProcess(process.ppid, lookup);
+    return host ? leaderProcessOf(host.pid, timeoutMs) : undefined;
   } catch {
     return undefined;
   }
@@ -104,13 +110,28 @@ export interface TeamLeaderReaders {
   startIdentity: (pid: number) => string | null;
 }
 
+/**
+ * Whether the recorded process is proven ended: its pid is gone, or the pid now has a valid strict identity that differs. An unreadable
+ * or timed-out identity is never proof of death.
+ */
+function leaderProcessEnded(leader: TeamLeaderProcess): boolean {
+  if (!Number.isSafeInteger(leader.pid) || leader.pid < 1 || !isValidStrictProcessStartIdentity(leader.start_identity)) return false;
+  try {
+    process.kill(leader.pid, 0);
+  } catch (error: unknown) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  const observed = strictStartIdentity(leader.pid, PROCESS_START_PROBE_TIMEOUT_MS);
+  return observed !== null && isValidStrictProcessStartIdentity(observed) && observed !== leader.start_identity;
+}
+
 const DEFAULT_READERS: TeamLeaderReaders = {
   hostBoot: hostBootNow,
-  bootId: currentBootId,
+  bootId: readBootId,
   pidNamespace: pidNamespaceNow,
   processEnded: (leader) => {
     try {
-      return isProcessIdentityDead({ pid: leader.pid, process_started_at: leader.start_identity }, PROCESS_START_PROBE_TIMEOUT_MS);
+      return leaderProcessEnded(leader);
     } catch {
       return false;
     }
@@ -120,9 +141,11 @@ const DEFAULT_READERS: TeamLeaderReaders = {
 
 /**
  * Whether the leader process of a team is alive, judged by the rules in order; the first one that applies decides.
- * A leader record that names another machine is unknown, whatever its pid says. A team from an earlier boot is dead, unless its leader
- * record belongs to this boot. A record without a boot id belongs to this boot when its start identity matches; when that identity cannot
- * be read, the result is unknown unless the process is proven ended. Anything that cannot be compared is unknown, never dead.
+ * A leader record that names another machine is unknown, whatever its pid says. A record of this boot whose strict start identity matches
+ * is alive, even when the team itself was started on an earlier boot: the identity names one incarnation, boot included. A team from an
+ * earlier boot is otherwise dead, unless its leader record belongs to this boot. A record without a boot id belongs to this boot when its
+ * start identity matches; when that identity cannot be read, the result is unknown unless the process is proven ended. Anything that
+ * cannot be compared is unknown, never dead.
  */
 export function describeTeamLeader(
   config: Pick<TeamConfig, 'host_boot' | 'leader_process'>,
@@ -130,6 +153,7 @@ export function describeTeamLeader(
 ): TeamLeaderDescription {
   const now = readers.hostBoot();
   const leader = config.leader_process;
+  if (config.host_boot && config.host_boot.machine_id !== now.machine_id) return { state: 'unknown', reason: 'foreign_host' };
   if (leader && typeof leader.machine_id === 'string' && leader.machine_id !== now.machine_id) {
     return { state: 'unknown', reason: 'foreign_host' };
   }
@@ -137,6 +161,15 @@ export function describeTeamLeader(
   // Read at most once per call. Only the leader record is ever passed in, so the pid is always the leader's.
   let startRead: { identity: string | null } | undefined;
   const startNow = (pid: number): string | null => (startRead ??= { identity: readers.startIdentity(pid) }).identity;
+
+  const namespace = readers.pidNamespace();
+  const sameNamespace = (record: TeamLeaderProcess): boolean =>
+    record.pid_namespace === null || namespace === null || record.pid_namespace === namespace;
+
+  if (leader && (leader.boot_id === null || leader.boot_id === readers.bootId()) && sameNamespace(leader)
+    && startNow(leader.pid) === leader.start_identity) {
+    return { state: 'alive', reason: 'same_process' };
+  }
 
   if (isTeamFromEarlierBoot(config, now)) {
     if (!leader) return { state: 'dead', reason: 'previous_boot' };
@@ -157,9 +190,7 @@ export function describeTeamLeader(
 
   const bootId = readers.bootId();
   if (leader.boot_id !== null && bootId !== null && leader.boot_id !== bootId) return { state: 'unknown', reason: 'foreign_host' };
-
-  const namespace = readers.pidNamespace();
-  if (leader.pid_namespace !== null && namespace !== null && leader.pid_namespace !== namespace) return { state: 'unknown', reason: 'foreign_host' };
+  if (!sameNamespace(leader)) return { state: 'unknown', reason: 'foreign_host' };
 
   if (readers.processEnded(leader)) return { state: 'dead', reason: 'process_ended' };
 

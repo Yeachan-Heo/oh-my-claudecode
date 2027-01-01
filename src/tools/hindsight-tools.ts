@@ -13,7 +13,9 @@ import {
   redactHindsightText,
   reflect,
   retainMemory,
+  type HindsightConfig,
 } from '../lib/hindsight-client.js';
+import { memoryEgress } from '../lib/external-policy.js';
 import { validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { capToolText, frameUntrusted } from './tool-output.js';
 
@@ -41,6 +43,12 @@ const retainInput = z.object(retainShape);
 const reflectInput = z.object(reflectShape);
 
 const ok = (text: string): ToolResult => ({ content: [{ type: 'text', text }] });
+
+/** The server settings for the working directory, with the egress of that directory: under disableExternalLLM nothing else is reached. */
+function configFor(): HindsightConfig {
+  const root = validateWorkingDirectory();
+  return loadHindsightConfig(root, memoryEgress(root, root));
+}
 
 /** An error result. The text is redacted: the server may echo a key back, and a setting may be a secret. */
 function failed(error: unknown, tool: string): ToolResult {
@@ -80,8 +88,7 @@ const recallTool: ToolDef = {
     const input = recallInput.safeParse(args);
     if (!input.success) return invalidArguments(input.error.issues, 'hindsight_recall');
     try {
-      const config = loadHindsightConfig(validateWorkingDirectory());
-      const texts = await recallMemories(config, input.data.query);
+      const texts = await recallMemories(configFor(), input.data.query);
       return ok(untrusted(formatRecall(texts, new Date()), 'hindsight_recall'));
     } catch (error) {
       return failed(error, 'hindsight_recall');
@@ -98,7 +105,7 @@ const retainTool: ToolDef = {
     const input = retainInput.safeParse(args);
     if (!input.success) return invalidArguments(input.error.issues, 'hindsight_retain');
     try {
-      const config = loadHindsightConfig(validateWorkingDirectory());
+      const config = configFor();
       await retainMemory(config, input.data.content, input.data.context);
       return ok(`Memory stored in Hindsight bank "${config.bank}".`);
     } catch (error) {
@@ -116,8 +123,7 @@ const reflectTool: ToolDef = {
     const input = reflectInput.safeParse(args);
     if (!input.success) return invalidArguments(input.error.issues, 'hindsight_reflect');
     try {
-      const config = loadHindsightConfig(validateWorkingDirectory());
-      const answer = await reflect(config, input.data.query, input.data.context);
+      const answer = await reflect(configFor(), input.data.query, input.data.context);
       return ok(untrusted(answer, 'hindsight_reflect'));
     } catch (error) {
       return failed(error, 'hindsight_reflect');

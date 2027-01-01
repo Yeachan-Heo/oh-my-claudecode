@@ -2,15 +2,17 @@
  * The overview behind `omc attention --agents`: every Claude session on this computer and every team worker whose state
  * can be read, with its state, what it waits on and its last answer. Reading never writes: the team state is only read.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
-import { getGitTopLevel, getWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot, getWorktreeRoot } from '../../lib/worktree-paths.js';
 import { terminalText } from '../../lib/terminal-text.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { redactImportedText } from '../session-import/redact.js';
 import { offRecordMarkerExists } from '../../../scripts/lib/off-record-gate.mjs';
+import { findWorkRefs } from '../../../scripts/lib/work-refs.mjs';
 import { readTranscriptTail } from '../../../scripts/lib/transcript-reader.mjs';
-import type { AskRecord } from '../../../scripts/lib/wishlist.mjs';
+import { askAnswerCommand, openAsks, sharedProjectDir, type AskRecord } from '../../../scripts/lib/wishlist.mjs';
 import { readLocalTeams, type LocalTeam, type UnreadableTeam } from '../../team/local-teams.js';
 import { readWorkerStatus } from '../../team/monitor.js';
 import { configuredPaneOwnership } from '../../team/runtime-v2.js';
@@ -419,6 +421,49 @@ function groupResolver(): (directory: string) => string {
   };
 }
 
+/** The omc root and project of each project that asked a question, as wish_capture's ask_later records them; a damaged entry is skipped. */
+function askProjects(): Array<{ omcRoot: string; project: string }> {
+  const dir = getGlobalOmcStatePath('ask-projects');
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return [];
+  }
+  const found: Array<{ omcRoot: string; project: string }> = [];
+  for (const name of names.filter((entry) => entry.endsWith('.json'))) {
+    try {
+      const entry = JSON.parse(readFileSync(join(dir, name), 'utf8')) as { omc_root?: unknown; project?: unknown };
+      if (typeof entry.omc_root === 'string' && typeof entry.project === 'string') {
+        found.push({ omcRoot: entry.omc_root, project: entry.project });
+      }
+    } catch {
+      // a damaged entry adds no project
+    }
+  }
+  return found;
+}
+
+/** The open questions of each omc root, once each, oldest first. An unreadable root adds nothing. */
+function openAsksOf(sources: Array<{ omcRoot: string; project: string }>): OverviewAsk[] {
+  const seen = new Set<string>();
+  const found: OverviewAsk[] = [];
+  for (const { omcRoot, project } of sources) {
+    let open: AskRecord[];
+    try {
+      open = openAsks(omcRoot);
+    } catch {
+      continue;
+    }
+    for (const ask of open) {
+      if (seen.has(ask.ask_id)) continue;
+      seen.add(ask.ask_id);
+      found.push({ ...ask, project });
+    }
+  }
+  return found.sort((a, b) => a.created_at.localeCompare(b.created_at));
+}
+
 /**
  * The overview of the agents of this computer: the Claude sessions of the host, the team workers of this directory and of
  * the directories of the teams and the host sessions. With `excludeOffRecord`, the rows, items and questions of a session
@@ -454,12 +499,24 @@ export async function collectOverview(options: {
   const hostInfos = await Promise.all(host.rows.map((row) => hostInfoOf(row, isOff)));
   const workerFacts = await Promise.all(workers.map(({ team, worker }) => factsOf(team, worker, hostInfos)));
 
-  // The directories to read: this one, the host sessions', the teams' and their workers'; each as the root of its worktree.
+  // The questions of this project and of every project that asked one, of the projects whose directory is still there: the
+  // others are left out of the overview and nothing is deleted. They are read only with OMC_WISHLIST=1.
+  const questionsOn = env.OMC_WISHLIST === '1';
+  const askedProjects = questionsOn ? askProjects() : [];
+  const askSources = questionsOn
+    ? [{ omcRoot: getOmcRoot(sharedProjectDir(cwd), env), project: sharedProjectDir(cwd) }, ...askedProjects].filter(
+        (source) => existsSync(source.project),
+      )
+    : [];
+
+  // The directories to read: this one, the host sessions', the teams' and their workers', and the projects that asked a question;
+  // each as the root of its worktree.
   const candidates = [
     cwd,
     ...host.rows.map((row) => textOrNull(row.cwd)),
     ...teams.teams.map((team) => team.cwd),
     ...workers.flatMap(({ team, worker }) => [worker.worktree_path, worker.working_dir, team.cwd]),
+    ...askedProjects.map((entry) => entry.project),
   ].filter((directory): directory is string => typeof directory === 'string' && directory !== '' && existsSync(directory));
   const directories = [...new Set(candidates.map((directory) => getWorktreeRoot(directory) ?? directory))];
   const attention = await collectAttention({
@@ -477,6 +534,14 @@ export async function collectOverview(options: {
   const workerSessionIds = new Set(
     workerFacts.flatMap((facts) => (facts.conversation === null ? [] : [facts.conversation.session_id])),
   );
+  // The work numbers of each session, newest first. A mention is not a work number, and a number is listed once.
+  const workNumbers = new Map<string, number[]>();
+  for (const found of findWorkRefs()) {
+    if (found.sessionId === null || found.intent !== 'work') continue;
+    const numbers = workNumbers.get(found.sessionId) ?? [];
+    if (!numbers.includes(found.number)) numbers.push(found.number);
+    workNumbers.set(found.sessionId, numbers);
+  }
   const rows: OverviewRow[] = [];
   /** A host row left out as off-record: one without a full id, which cannot be told apart, or one whose session is off. */
   const hiddenHost = (info: HostInfo): boolean =>
@@ -520,7 +585,7 @@ export async function collectOverview(options: {
       note: null,
       last_answer: info.last_answer,
       last_answer_source: info.last_answer === null ? null : 'transcript',
-      refs: [],
+      refs: info.sessionId === null ? [] : (workNumbers.get(info.sessionId) ?? []),
     });
   }
 
@@ -567,13 +632,21 @@ export async function collectOverview(options: {
     items.push(item);
   }
 
+  // A question asked by a session switched off-record goes with the session, and is counted with it. A question whose asking
+  // session is not on record stays.
+  const asks = openAsksOf(askSources).filter((ask) => {
+    if (!excludeOffRecord || ask.session_id === null || !isOff(ask.session_id)) return true;
+    hiddenOffRecord += 1;
+    return false;
+  });
+
   return clipOverview({
     schema_version: 1,
     generated_at: new Date(now).toISOString(),
     host: attention.host,
     rows,
     items,
-    asks: [],
+    asks,
     unreadable_teams: teams.unreadable,
     hidden_finished: hiddenFinished,
     hidden_off_record: hiddenOffRecord,
@@ -639,7 +712,8 @@ function rowLines(row: OverviewRow, now: number): string[] {
     .filter((part): part is string => part !== null)
     .map((part) => terminalText(part))
     .join('; ');
-  const head = `  ${row.state.padEnd(8)} ${row.kind.padEnd(8)} ${terminalText(label)}${provider}`;
+  const refs = row.refs.map((number) => ` #${number}`).join('');
+  const head = `  ${row.state.padEnd(8)} ${row.kind.padEnd(8)} ${terminalText(label)}${refs}${provider}`;
   const tail = [ageOf(row.since, now), detail].filter((part) => part !== '').join('  ');
   const lines = [`${head}  ${tail}`];
   if (row.last_answer !== null) lines.push(`      last: ${terminalText(row.last_answer)}`);
@@ -674,6 +748,15 @@ export function renderOverviewText(overview: Overview, now: number = Date.now())
           recommended_action: terminalText(item.recommended_action),
           operator_question: item.operator_question === null ? null : terminalText(item.operator_question),
         }),
+      );
+    }
+  }
+  if (overview.asks.length > 0) {
+    lines.push(`questions for you (${overview.asks.length + overview.omitted.asks} open)`);
+    for (const ask of overview.asks) {
+      lines.push(
+        `  ${terminalText(ask.project)}  ${terminalText(ask.ask_id)}  ${terminalText(ask.question)}  (continues with: ${terminalText(ask.assumption)})`,
+        `      answer: ${terminalText(askAnswerCommand(ask.project, ask.ask_id))}`,
       );
     }
   }

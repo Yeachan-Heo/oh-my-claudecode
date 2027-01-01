@@ -9,7 +9,8 @@ import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { deletePage, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
-import { getOmcRoot, getWorktreeNotepadPath } from '../../../lib/worktree-paths.js';
+import { getNotepadPath } from '../../../hooks/notepad/index.js';
+import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 /** The one file whose write fails with a permission error while it is set. A mock, not file modes, so the failure also happens for root. */
@@ -403,15 +404,15 @@ describe('omc memory sync', () => {
   it('keeps the private text of the notepad in conflicts when the other device changes the notepad and its version is taken', async () => {
     const a = tempDir('omc-sync-private-notepad-a-');
     const b = tempDir('omc-sync-private-notepad-b-');
-    writeText(getWorktreeNotepadPath(a), 'Scratch <private>key ideas</private>\n');
+    writeText(getNotepadPath(a), 'Scratch <private>key ideas</private>\n');
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
 
-    writeText(getWorktreeNotepadPath(b), 'Scratch new\n');
+    writeText(getNotepadPath(b), 'Scratch new\n');
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
-    expect(readFileSync(getWorktreeNotepadPath(a), 'utf8')).toBe('Scratch <private>key ideas</private>\n');
+    expect(readFileSync(getNotepadPath(a), 'utf8')).toBe('Scratch <private>key ideas</private>\n');
     expect(conflictTexts(a)).toContain('Scratch new');
     expect(errored.join('\n')).toContain('notepad was not replaced');
   });
@@ -580,16 +581,16 @@ describe('omc memory sync', () => {
     const skill = join(a, '.omc', 'skills', 'deploy', 'SKILL.md');
     writeText(skill, '# deploy v1\n');
     utimesSync(skill, updated, updated);
-    writeText(getWorktreeNotepadPath(a), 'notes v1\n');
-    utimesSync(getWorktreeNotepadPath(a), updated, updated);
+    writeText(getNotepadPath(a), 'notes v1\n');
+    utimesSync(getNotepadPath(a), updated, updated);
     expect(await memorySyncCommand({ project: a, dir: shared })).toBe(0);
     expect(await memorySyncCommand({ project: b, dir: shared })).toBe(0);
 
     const imported = join(b, '.omc', 'skills', 'deploy', 'SKILL.md');
     expect(readFileSync(imported, 'utf8')).toBe('# deploy v1\n');
     expect(statSync(imported).mtime.toISOString()).toBe(updated.toISOString());
-    expect(readFileSync(getWorktreeNotepadPath(b), 'utf8')).toBe('notes v1\n');
-    expect(statSync(getWorktreeNotepadPath(b)).mtime.toISOString()).toBe(updated.toISOString());
+    expect(readFileSync(getNotepadPath(b), 'utf8')).toBe('notes v1\n');
+    expect(statSync(getNotepadPath(b)).mtime.toISOString()).toBe(updated.toISOString());
   });
 
   it('pulls a skill again after its write failed: the device keeps its version, and the next pull writes the new one', async () => {

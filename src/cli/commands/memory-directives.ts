@@ -1,5 +1,5 @@
 import { existsSync } from 'fs';
-import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import {
   getMemoryPath,
   loadProjectMemory,
@@ -34,19 +34,32 @@ async function loadDirectoryMemory(root: string): Promise<ProjectMemory | null> 
   return memory;
 }
 
+/** The memory root of a directory, or null after printing why OMC_MEMORY=1 refuses it. */
+function rootOf(workingDirectory: string | undefined, logger: LoggerLike): string | null {
+  const session = resolveSessionMemoryRoot(workingDirectory ?? process.cwd());
+  if (session.ok) return session.root;
+  logger.error(`Memory location refused: ${session.reason}`);
+  return null;
+}
+
 function formatDirectiveLine(entry: DirectiveEntry): string {
   return `${entry.id}  ${entry.active ? 'active ' : 'expired'}  ${entry.directive}`;
 }
 
 /**
  * List the directives of the project memory that applies to the working directory.
- * Uses the same root and entry shape as the project_memory_read MCP tool.
+ * Uses the same root and entry shape as the project_memory_read MCP tool. A refused directory prints the reason, returns
+ * no entries and exits 1.
  */
 export async function memoryDirectivesListCommand(
   options: MemoryDirectivesOptions,
   logger: LoggerLike = console,
 ): Promise<DirectiveEntry[]> {
-  const root = resolveAnchoredProjectMemoryRoot(options.workingDirectory ?? process.cwd());
+  const root = rootOf(options.workingDirectory, logger);
+  if (root === null) {
+    process.exitCode = 1;
+    return [];
+  }
   const memory = await loadDirectoryMemory(root);
   const entries = listDirectives(memory?.userDirectives ?? [], Date.now());
 
@@ -70,7 +83,8 @@ export async function memoryDirectivesRemoveCommand(
   options: MemoryDirectivesOptions,
   logger: LoggerLike = console,
 ): Promise<number> {
-  const root = resolveAnchoredProjectMemoryRoot(options.workingDirectory ?? process.cwd());
+  const root = rootOf(options.workingDirectory, logger);
+  if (root === null) return 1;
   try {
     await withProjectMemoryLock(root, async () => {
       const memory = await loadDirectoryMemory(root);

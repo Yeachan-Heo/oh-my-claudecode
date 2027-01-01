@@ -39,6 +39,11 @@ import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { guardWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
 
+/** A memory location refused under OMC_MEMORY=1 is reported as an error with its reason. */
+function isRefusal(error: unknown): boolean {
+  return error instanceof Error && error.message.startsWith('Memory location refused: ');
+}
+
 // ============================================================================
 // project_memory_read - Read project memory
 // ============================================================================
@@ -102,6 +107,7 @@ export const projectMemoryReadTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error reading project memory: ${error instanceof Error ? error.message : String(error)}`
@@ -154,9 +160,10 @@ export const projectMemoryWriteTool: ToolDefinition<{
         }
 
         // The guard judges what the caller wrote, so the required fields the tool fills in are set after the settlement.
-        // The wiki the guard judges against is the caller's worktree (a linked worktree keeps its own wiki); the notes and directives are the memory root's.
+        // The wiki the guard judges against is the caller's worktree (a linked worktree keeps its own wiki) without OMC_MEMORY=1;
+        // with it both roots are the session root. The notes and directives are the memory root's.
         const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
-        decisions = await settleChangedMemoryItems(wikiRoot, root, previous, finalMemory);
+        decisions = await settleChangedMemoryItems(wikiRoot, root, previous, finalMemory, workingDirectory);
         // Ensure required fields
         if (!finalMemory.version) finalMemory.version = '1.0.0';
         if (!finalMemory.lastScanned) finalMemory.lastScanned = Date.now();
@@ -172,6 +179,7 @@ export const projectMemoryWriteTool: ToolDefinition<{
       };
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error writing project memory: ${error instanceof Error ? error.message : String(error)}`
@@ -258,7 +266,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         const guardId = `directive:${newDirective.timestamp}`;
         const stored = findMemoryItem(memory, guardId);
         const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
-        const decision = stored ? await judgeMemoryWrite(wikiRoot, root, inputOf(stored), memory, guardId) : null;
+        const decision = stored ? await judgeMemoryWrite(wikiRoot, root, inputOf(stored), memory, guardId, workingDirectory) : null;
         settleMemoryWrite(wikiRoot, memory, guardId, decision);
         await saveProjectMemory(root, memory, { throwOnError: true });
 
@@ -271,6 +279,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
       });
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error adding directive: ${error instanceof Error ? error.message : String(error)}`
@@ -324,6 +333,7 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
       });
     } catch (error) {
       return {
+        isError: isRefusal(error) || undefined,
         content: [{
           type: 'text' as const,
           text: `Error removing directive: ${error instanceof Error ? error.message : String(error)}`

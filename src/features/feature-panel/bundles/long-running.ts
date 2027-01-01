@@ -201,7 +201,7 @@ export const bundles: readonly BundleEntry[] = [
       },
       {
         feature: 'daemon-handoff',
-        without: 'After an OMC update, omc wait stays on the old version until you restart it.',
+        without: 'After an OMC update, omc wait and detached event-watch and pr-watch stay on the old version until restarted.',
         startsOff: 'It is of use only while omc wait or another OMC watcher runs in the background.',
       },
       {
@@ -305,7 +305,7 @@ export const bundles: readonly BundleEntry[] = [
     core: [
       {
         feature: 'event-watch',
-        onBecause: 'It sends nothing until you run omc event-watch start, and then only to the chat you connected.',
+        onBecause: 'Nothing runs until you start a watcher or enable a rule. Notices go to your chat; a rule also runs Claude.',
       },
     ],
     choices: [],
@@ -350,5 +350,20 @@ export const standalone: readonly StandaloneEntry[] = [
     feature: 'cron',
     kind: 'ONE_COMMAND',
     reason: 'Needs only your own script when the output stays in a file; for messages, connect a chat.',
+  },
+  {
+    feature: 'check-queue',
+    kind: 'ONE_COMMAND',
+    reason: 'One terminal command, omc queue run, waits for a free slot; OMC_CHECK_QUEUE=1 adds Claude\'s heavy commands.',
+  },
+  {
+    feature: 'resources',
+    kind: 'ONE_COMMAND',
+    reason: 'One command that prints the memory and CPU of each session and worker; it changes nothing.',
+  },
+  {
+    feature: 'check-reuse',
+    kind: 'GENERAL_RULE',
+    reason: 'Changes only omc check runs; the other commands and sessions stay as they are.',
   },
 ];

@@ -141,6 +141,7 @@ vi.mock('../tmux-session.js', () => ({
   waitForPaneReady: tmuxMocks.waitForPaneReady,
   capturePaneProcessTree: tmuxMocks.capturePaneProcessTree,
   terminatePaneProcessTree: tmuxMocks.terminatePaneProcessTree,
+  warnPaneTreeSurvivors: vi.fn(),
   verifyTeamTargetOwnership: tmuxMocks.verifyTeamTargetOwnership,
 }));
 

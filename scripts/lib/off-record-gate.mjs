@@ -3,8 +3,8 @@
  * (notifications, Jev requests). `omc: on-record` switches it back. `omc: no-recall` and
  * `omc: help` are read by parseRecordSwitch; the hooks act on them only with the switch on.
  *
- * The switch is the environment variable OMC_OFF_RECORD=1, default off: without it nothing here changes
- * behaviour. The state is one empty marker file per session, <Jev log directory>/off-record/<session id>. The Jev
+ * The switch is OMC_OFF_RECORD=1, or OMC_MEMORY=1 when OMC_OFF_RECORD is unset (scripts/lib/memory-switch.cjs), default off:
+ * without it nothing here changes behaviour. The state is one empty marker file per session, <Jev log directory>/off-record/<session id>. The Jev
  * log directory is OMC_JEV_LOG_DIR, else ~/.omc/state/jev: the Jev state directory. The marker depends only on the
  * session id, so every reader finds it whatever the working
  * directory of the hook is. A session without a marker, or without a session id, is on record. A marker that cannot
@@ -17,10 +17,11 @@
 import { lstatSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ensureDirSync } from "./atomic-write.mjs";
+import { memorySwitch } from "./memory-switch.cjs";
 
-/** Whether the off-record switch (OMC_OFF_RECORD=1) is on. */
+/** Whether the off-record switch is on (OMC_OFF_RECORD=1, or OMC_MEMORY=1 with OMC_OFF_RECORD unset). */
 export function offRecordSwitchOn(env = process.env) {
-  return String(env.OMC_OFF_RECORD ?? "").trim() === "1";
+  return memorySwitch("offRecord", env);
 }
 
 // A record command is the first line of a prompt, the word after `omc: ` in any letter case. `off-record`, `on-record`

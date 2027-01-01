@@ -786,6 +786,13 @@ function modesOf(sw: Switch): Mode[] | undefined {
   return undefined;
 }
 
+/** The value a plain `on` writes to the variable of a switch: the on value of an env switch, or of the variable of a command switch. */
+function onValueOf(sw: Switch): string | undefined {
+  if (sw.kind === 'env') return sw.on;
+  if (sw.kind === 'command') return sw.env?.on;
+  return undefined;
+}
+
 function isSetOf(sw: Switch, ctx: Ctx): boolean {
   switch (sw.kind) {
     case 'env':
@@ -854,12 +861,14 @@ function heldOf(sw: Switch, ctx: Ctx): string | undefined {
 /** The view of a switch. `ctx` is the context of its feature: a project file that the omc commands do not read does not hold a `cli` switch. */
 function switchViewOf(resolved: Resolved, sw: Switch, whenUnset: WhenUnset, effects: Effect[], ctx: Ctx): SwitchView {
   const held = heldOf(sw, ctx);
+  const onValue = onValueOf(sw);
   const view: SwitchView = {
     ...resolved,
     modes: modesOf(sw),
     whenUnset,
     effects,
     canReset: sw.kind !== 'command',
+    ...(onValue === undefined ? {} : { onValue }),
     offByUser: offByUserOf(sw, ctx),
     ...(held === undefined ? {} : { held }),
     ...(sw.kind === 'config' && strictForcing(sw, ctx) !== undefined ? { forcedByStrict: true as const } : {}),

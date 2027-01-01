@@ -206,6 +206,8 @@ import {
   TeamSessionCreationError,
   isHerdrSessionTarget,
   providerForTeamTarget,
+  type PaneTreeTermination,
+  warnPaneTreeSurvivors,
 } from "./tmux-session.js";
 import {
   capturePaneProcessTreeOfWorkerPane,
@@ -376,6 +378,7 @@ import {
   renderPreviousFailures,
   resolveTaskFailureLimit,
 } from "./state/task-failures.js";
+import { notifyTaskBlocked } from "./task-failure-notice.js";
 
 function workerInstructionStateRoot(
   cwd: string,
@@ -448,6 +451,7 @@ import {
   readWorkerProviderError,
   type WorkerProviderError,
 } from "./worker-provider-error.js";
+import { readCodexWorkerLimit, type CodexUsageLimit } from "./codex-usage-limit.js";
 import { isProcessIdentityLive } from "../platform/process-utils.js";
 import {
   activateTeamInstanceUnderLock,
@@ -2017,7 +2021,7 @@ export function paneTreeFence(
   proved?: () => Promise<boolean>,
 ): {
   read: (persisted?: unknown) => Promise<unknown>;
-  terminate: () => Promise<void>;
+  terminate: () => Promise<PaneTreeTermination[]>;
 } {
   let trees: PaneProcessTree[] = [];
   return {
@@ -2039,7 +2043,9 @@ export function paneTreeFence(
       return trees.length > kept.length ? trees.map(serializePaneTree) : undefined;
     },
     terminate: async () => {
-      for (const tree of trees) await terminatePaneProcessTree(tree);
+      const results: PaneTreeTermination[] = [];
+      for (const tree of trees) results.push(await terminatePaneProcessTree(tree));
+      return results;
     },
   };
 }
@@ -3406,13 +3412,17 @@ async function spawnV2Worker(
       startupContext.attempt,
       reason,
       async () => {
+        const results: PaneTreeTermination[] = [];
         try {
-          await fence.terminate();
+          results.push(...(await fence.terminate()));
           if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
-          await killOwnedWorkerPane(ownership);
+          const killed = await killOwnedWorkerPane(ownership);
+          if (killed) results.push(killed);
           return (await getOwnedWorkerLiveness(ownership)) === "dead";
         } catch {
           return false;
+        } finally {
+          warnPaneTreeSurvivors(opts.workerName, results);
         }
       },
       fence.read,
@@ -4145,12 +4155,16 @@ async function cleanupRecoveryPaneAttempt(
       pending.startupContext.attempt,
       reason,
       async () => {
+        const results: PaneTreeTermination[] = [];
         try {
-          await fence.terminate();
-          await killOwnedWorkerPane(pending.ownership);
+          results.push(...(await fence.terminate()));
+          const killed = await killOwnedWorkerPane(pending.ownership);
+          if (killed) results.push(killed);
           return (await getOwnedWorkerLiveness(pending.ownership)) === "dead";
         } catch {
           return false;
+        } finally {
+          warnPaneTreeSurvivors(pending.worker.name, results);
         }
       },
       fence.read,
@@ -4170,16 +4184,24 @@ async function cleanupRecoveryPaneAttempt(
     return false;
   }
   let liveness: WorkerPaneLiveness = "unknown";
-  for (let attempt = 0; attempt < 2; attempt++) {
-    await killOwnedWorkerPane(pending.ownership).catch(() => undefined);
-    liveness = await getOwnedWorkerLiveness(pending.ownership).catch(
-      () => "unknown" as const,
-    );
-    if (liveness === "dead" && providerStopped) {
-      pendingRecoveryPanes.delete(recoveryId);
-      await clearRecoveryPaneSplit(input, recoveryId, pending.paneAttemptId);
-      return true;
+  const results: PaneTreeTermination[] = [];
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const killed = await killOwnedWorkerPane(pending.ownership).catch(
+        () => null,
+      );
+      if (killed) results.push(killed);
+      liveness = await getOwnedWorkerLiveness(pending.ownership).catch(
+        () => "unknown" as const,
+      );
+      if (liveness === "dead" && providerStopped) {
+        pendingRecoveryPanes.delete(recoveryId);
+        await clearRecoveryPaneSplit(input, recoveryId, pending.paneAttemptId);
+        return true;
+      }
     }
+  } finally {
+    warnPaneTreeSurvivors(pending.worker.name, results);
   }
   await recordRecoveryPaneRollbackFailure(
     input,
@@ -4585,23 +4607,27 @@ async function cleanupRefusedAdoptedRecoveryLaunchUnlocked(
     launch,
     "worker_binary_attestation_failed",
     async () => {
+      const results: PaneTreeTermination[] = [];
       try {
         // Captured descendants that left the provider group must still be
         // stopped even when the pane itself is already absent.
-        await fence.terminate();
+        results.push(...(await fence.terminate()));
       } catch {
         return false;
       }
       try {
         if (await paneDead()) return true;
         try {
-          await killOwnedWorkerPane(ownership);
+          const killed = await killOwnedWorkerPane(ownership);
+          if (killed) results.push(killed);
         } catch {
           return paneDead();
         }
         return paneDead();
       } catch {
         return paneDead();
+      } finally {
+        warnPaneTreeSurvivors(input.workerName, results);
       }
     },
     fence.read,
@@ -7872,31 +7898,37 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
             priorLaunch,
             "recovery_replacement",
             async () => {
-              await fence.terminate();
-              let paneLiveness = priorOwnership
-                ? await getOwnedWorkerLiveness(priorOwnership).catch(
-                    () => "unknown" as const,
-                  )
-                : ("unknown" as const);
-              if (paneLiveness === "dead") return true;
-              if (paneLiveness !== "alive") return false;
-              const adopted = await adoptPrior();
-              if (!adopted?.ok) return false;
-              for (
-                let cleanupAttempt = 0;
-                cleanupAttempt < 2;
-                cleanupAttempt++
-              ) {
-                await killOwnedWorkerPane(adopted.ownership).catch(
-                  () => undefined,
-                );
-                paneLiveness = await getOwnedWorkerLiveness(
-                  adopted.ownership,
-                ).catch(() => "unknown" as const);
+              const results: PaneTreeTermination[] = [];
+              try {
+                results.push(...(await fence.terminate()));
+                let paneLiveness = priorOwnership
+                  ? await getOwnedWorkerLiveness(priorOwnership).catch(
+                      () => "unknown" as const,
+                    )
+                  : ("unknown" as const);
                 if (paneLiveness === "dead") return true;
                 if (paneLiveness !== "alive") return false;
+                const adopted = await adoptPrior();
+                if (!adopted?.ok) return false;
+                for (
+                  let cleanupAttempt = 0;
+                  cleanupAttempt < 2;
+                  cleanupAttempt++
+                ) {
+                  const killed = await killOwnedWorkerPane(adopted.ownership).catch(
+                    () => null,
+                  );
+                  if (killed) results.push(killed);
+                  paneLiveness = await getOwnedWorkerLiveness(
+                    adopted.ownership,
+                  ).catch(() => "unknown" as const);
+                  if (paneLiveness === "dead") return true;
+                  if (paneLiveness !== "alive") return false;
+                }
+                return false;
+              } finally {
+                warnPaneTreeSurvivors(sagaInput.workerName, results);
               }
-              return false;
             },
             fence.read,
           );
@@ -9439,12 +9471,18 @@ export async function rollbackStartedNativeWorktreeStartup(args: {
           attempt,
           "startup_rollback",
           async () => {
-            await fence.terminate();
-            if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
-            await killOwnedWorkerPane({
-              ...ownership,
-            });
-            return (await getOwnedWorkerLiveness(ownership)) === "dead";
+            const results: PaneTreeTermination[] = [];
+            try {
+              results.push(...(await fence.terminate()));
+              if ((await getOwnedWorkerLiveness(ownership)) === "dead") return true;
+              const killed = await killOwnedWorkerPane({
+                ...ownership,
+              });
+              if (killed) results.push(killed);
+              return (await getOwnedWorkerLiveness(ownership)) === "dead";
+            } finally {
+              warnPaneTreeSurvivors(worker.name, results);
+            }
           },
           fence.read,
         );
@@ -11154,7 +11192,7 @@ export async function processCliWorkerVerdicts(
     cwd,
     instanceId,
   });
-  return withTeamInstanceLifecycleLock(
+  const results = await withTeamInstanceLifecycleLock(
     instance.cwd,
     instance.team_name,
     async () => {
@@ -11166,6 +11204,20 @@ export async function processCliWorkerVerdicts(
       );
     },
   );
+  // Outside the lock: the leader notice writes to the leader's panel, which can wait on its pane.
+  const logBlockedNoticeFailure = createSwallowedErrorLogger(
+    "team.runtime-v2.processCliWorkerVerdicts blocked notice failed",
+  );
+  for (const result of results) {
+    if (result.status !== "failed" || result.taskId === null) continue;
+    try {
+      const task = await teamReadTask(sanitized, result.taskId, cwd);
+      if (task) await notifyTaskBlocked(sanitized, task, cwd);
+    } catch (error) {
+      logBlockedNoticeFailure(error);
+    }
+  }
+  return results;
 }
 
 /** Mutating verdict body; callers must already hold the instance lifecycle lock. */
@@ -12180,6 +12232,21 @@ function startCodexConversationLookup(cwd: string, teamName: string, worker: Wor
 }
 
 /**
+ * The usage limit of a Codex worker's current conversation, read only once that conversation is recorded for the worker's
+ * current launch attempt. Before that, the limit read would search the rollouts again on every poll, outside the lookup's
+ * interval. Its failure is no limit: it must not fail the snapshot.
+ */
+async function readRecordedCodexLimit(
+  config: Pick<TeamConfig, "name" | "instance_id">,
+  cwd: string,
+  worker: WorkerInfo,
+): Promise<CodexUsageLimit | null> {
+  const recorded = await readWorkerConversation(config.name, worker.name, cwd);
+  if (!recorded || recorded.launch_attempt_id !== worker.launch_attempt_id) return null;
+  return readCodexWorkerLimit(config, worker, cwd, Date.now());
+}
+
+/**
  * Take a single monitor snapshot of team state.
  * Caller drives the loop (e.g., runtime-cli poll interval or event trigger).
  */
@@ -12269,6 +12336,15 @@ export async function monitorTeamV2(
         readProviderState(sanitized, worker.name, cwd, worker.launch_attempt_id),
         readWorkerProviderError(sanitized, cwd, worker),
       ]);
+      // A Codex worker stopped at its limit records nothing; its rollout does. Read it only where a busy pane cannot mean the work resumed.
+      const providerName = worker.launch_descriptor?.provider ?? worker.worker_cli;
+      const codexLimit =
+        providerName === "codex" &&
+        !providerFailure &&
+        inProgressByOwner.has(worker.name) &&
+        (!observePane(paneCapture, providerName).busy || providerLiveness === "dead")
+          ? await readRecordedCodexLimit(config, cwd, worker).catch(() => null)
+          : null;
       return {
         worker,
         alive: paneAlive,
@@ -12279,6 +12355,7 @@ export async function monitorTeamV2(
         paneCapture,
         providerRecord,
         providerFailure,
+        codexLimit,
       };
     }),
   );
@@ -12294,6 +12371,7 @@ export async function monitorTeamV2(
     paneCapture,
     providerRecord,
     providerFailure,
+    codexLimit,
   } of workerSignals) {
     const currentTask = status.current_task_id
       ? (taskById.get(status.current_task_id) ?? null)
@@ -12375,6 +12453,14 @@ export async function monitorTeamV2(
     );
     // A busy pane means the work has resumed, so the recorded error no longer describes the worker.
     if (providerFailure && !paneSignals.busy) entry.providerFailure = providerFailure;
+    else if (codexLimit?.limited && codexLimit.at !== undefined && (!paneSignals.busy || providerLiveness === "dead")) {
+      entry.providerFailure = {
+        error: "rate_limit",
+        at: codexLimit.at,
+        launch_attempt_id: w.launch_attempt_id ?? null,
+        resetsAt: codexLimit.resetsAt ?? null,
+      };
+    }
     const paneState = classifyPane(paneSignals);
     const paneWaitsAtTrust = paneState.kind === "trust" && !paneSignals.busy;
     // The provider's own state decides over the screen for a worker that is alive and not dead.
@@ -12408,7 +12494,16 @@ export async function monitorTeamV2(
         `Investigate ${w.name}: ${providerState.provider} is waiting for an answer${providerReasonSuffix}; open its pane`,
       );
     }
-    if (providerState?.state === "failed" && expectedTaskId !== "") {
+    // A worker stopped by its input or a signal did not fail a turn, and a finished task needs no investigation.
+    const expectedWorkerTask = expectedTaskId === "" ? undefined : taskById.get(expectedTaskId);
+    const expectedWorkerTaskOpen =
+      expectedWorkerTask?.status === "pending" || expectedWorkerTask?.status === "in_progress";
+    if (
+      providerState?.state === "failed" &&
+      providerState.reason !== "worker_stopped" &&
+      !stoppedOnPurpose &&
+      expectedWorkerTaskOpen
+    ) {
       recommendations.push(
         `Investigate ${w.name}: the last ${providerState.provider} turn failed${providerReasonSuffix}`,
       );
@@ -13636,19 +13731,21 @@ async function runShutdownTeamV2(
         attempt,
         "team_shutdown",
         async () => {
+          const results: PaneTreeTermination[] = [];
           try {
             // The trees read before the requests and before the fence first: the pane may be gone by now, and the descendants they name still run.
-            await terminatePaneProcessTree(earlyTree);
-            for (const tree of laterEarlyTrees) await terminatePaneProcessTree(tree);
-            await terminatePaneProcessTree(paneTree);
-            for (const tree of fencedTrees) await terminatePaneProcessTree(tree);
+            results.push(await terminatePaneProcessTree(earlyTree));
+            for (const tree of laterEarlyTrees) results.push(await terminatePaneProcessTree(tree));
+            results.push(await terminatePaneProcessTree(paneTree));
+            for (const tree of fencedTrees) results.push(await terminatePaneProcessTree(tree));
             let lastLiveness: WorkerPaneLiveness = paneOwnership
               ? await getOwnedWorkerLiveness(paneOwnership)
               : initialPaneLiveness;
             if (lastLiveness === "dead") return true;
             if (!paneOwnership) return false;
             for (let cleanupAttempt = 0; cleanupAttempt < 2; cleanupAttempt++) {
-              await killOwnedWorkerPane(paneOwnership);
+              const killed = await killOwnedWorkerPane(paneOwnership);
+              if (killed) results.push(killed);
               lastLiveness = await getOwnedWorkerLiveness(paneOwnership);
               if (lastLiveness === "dead") return true;
             }
@@ -13661,6 +13758,8 @@ async function runShutdownTeamV2(
             );
             paneCleanupUnknown.push(worker.name);
             return false;
+          } finally {
+            warnPaneTreeSurvivors(worker.name, results);
           }
         },
         async (persisted) => {

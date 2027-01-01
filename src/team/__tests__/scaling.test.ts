@@ -14,6 +14,7 @@ import { absPath, teamStateRoot, TeamPaths } from '../state-paths.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type { TmuxServerIdentity } from '../types.js';
 import type { PluginConfig } from '../../shared/types.js';
+import type { PaneProcessTree, PaneTreeTermination } from '../tmux-session.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
 
 const tmuxUtilsMocks = vi.hoisted(() => ({
@@ -160,12 +161,14 @@ const tmuxSessionMocks = vi.hoisted(() => {
       attempt: { attempt_id: `attempt-${ownership.paneId}`, instance_id: config.instanceId, currentPath: '/tmp/current', decisionPath: '/tmp/decision',
         startedPath: '/tmp/started' },
     })),
-    killOwnedWorkerPane: vi.fn(async (ownership: { paneId: string }) => {
+    killOwnedWorkerPane: vi.fn(async (ownership: { paneId: string }): Promise<PaneTreeTermination> => {
       tmuxUtilsMocks.tmuxExec(['kill-pane', '-t', ownership.paneId], { stdio: 'pipe' });
+      return { outcome: 'exited', survivors: [] };
     }),
     waitForPaneReady: vi.fn(),
-    capturePaneProcessTree: vi.fn(),
-    terminatePaneProcessTree: vi.fn(),
+    capturePaneProcessTree: vi.fn(async (): Promise<PaneProcessTree | null> => null),
+    terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<PaneTreeTermination>>(async () => ({ outcome: 'exited', survivors: [] })),
+    warnPaneTreeSurvivors: vi.fn(),
     // The proof that a pane is still a pane of the team's provider target, asked before a pane tree is read; owned unless a test says otherwise.
     verifyTeamTargetOwnership: vi.fn(async (_target: { paneId: string }): Promise<{ kind: string }> => ({ kind: 'owned' })),
   };
@@ -265,6 +268,7 @@ vi.mock('../tmux-session.js', () => ({
   waitForPaneReady: tmuxSessionMocks.waitForPaneReady,
   capturePaneProcessTree: tmuxSessionMocks.capturePaneProcessTree,
   terminatePaneProcessTree: tmuxSessionMocks.terminatePaneProcessTree,
+  warnPaneTreeSurvivors: tmuxSessionMocks.warnPaneTreeSurvivors,
   verifyTeamTargetOwnership: tmuxSessionMocks.verifyTeamTargetOwnership,
 }));
 
@@ -1597,14 +1601,14 @@ describe('scaleUp duplicate worker guard', () => {
     gitWorktreeMocks.installWorktreeRootAgents.mockReturnValue(undefined);
     teamOpsMocks.teamWriteWorkerIdentity.mockRejectedValue(new Error('identity write failed'));
     tmuxSessionMocks.getWorkerLiveness.mockImplementation(async () => ((paneDeadWithProvider ? providerGone : paneKilled) ? 'dead' : 'alive'));
-    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => { events.push('kill-pane'); paneKilled = true; });
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => { events.push('kill-pane'); paneKilled = true; return { outcome: 'exited', survivors: [] }; });
     tmuxSessionMocks.capturePaneProcessTree.mockReset();
     tmuxSessionMocks.capturePaneProcessTree.mockImplementation(async () => {
       events.push('capture');
       return providerGone ? null : tree;
     });
     tmuxSessionMocks.terminatePaneProcessTree.mockReset();
-    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); });
+    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); return { outcome: 'unverifiable', survivors: [4001] }; });
     workerLaunchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementationOnce(async (_attempt, _reason, cleanup, beforeProviderTermination) => {
       await beforeProviderTermination?.();
       providerGone = true;
@@ -1618,10 +1622,14 @@ describe('scaleUp duplicate worker guard', () => {
       expect(result).toMatchObject({ ok: false });
       expect(tmuxSessionMocks.capturePaneProcessTree).toHaveBeenCalledWith(tmuxSessionMocks.tmuxServerIdentity, '%12');
       expect(tmuxSessionMocks.terminatePaneProcessTree).toHaveBeenCalledWith(tree);
+      // The survivor of the tree is named for the new worker, whichever of the rollback's cleanups reads it.
+      expect(tmuxSessionMocks.warnPaneTreeSurvivors).toHaveBeenCalledWith('worker-2', expect.arrayContaining([{ outcome: 'unverifiable', survivors: [4001] }]));
       expect(events).toEqual(paneDeadWithProvider ? ['capture', 'provider-ended', 'terminate'] : ['capture', 'provider-ended', 'terminate', 'kill-pane']);
     } finally {
       if (previousSwitch === undefined) delete process.env.OMC_TEAM_KILL_PANE_TREE;
       else process.env.OMC_TEAM_KILL_PANE_TREE = previousSwitch;
+      // The kill once-implementation is left unused when the pane is dead with its provider; mockReset also restores the default of the mock.
+      tmuxSessionMocks.killOwnedWorkerPane.mockReset();
       tmuxSessionMocks.capturePaneProcessTree.mockReset();
       tmuxSessionMocks.terminatePaneProcessTree.mockReset();
     }
@@ -2404,7 +2412,7 @@ describe('scaleUp duplicate worker guard', () => {
       return rootGone ? null : tree;
     });
     tmuxSessionMocks.terminatePaneProcessTree.mockReset();
-    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); });
+    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); return { outcome: 'unverifiable', survivors: [4001] }; });
     teamOpsMocks.writeAtomic.mockReset();
     teamOpsMocks.writeAtomic.mockImplementation(async (_path: string, text: string) => {
       if (String(text).includes('"draining"')) events.push('drain-request');
@@ -2427,6 +2435,7 @@ describe('scaleUp duplicate worker guard', () => {
       expect(tmuxSessionMocks.terminatePaneProcessTree).toHaveBeenCalledTimes(1);
       expect(tmuxSessionMocks.terminatePaneProcessTree).toHaveBeenCalledWith(tree);
       expect(tmuxSessionMocks.killOwnedWorkerPane).not.toHaveBeenCalled(); // the pane is dead: the tree is all that was left to signal
+      expect(tmuxSessionMocks.warnPaneTreeSurvivors).toHaveBeenCalledWith('worker-2', [{ outcome: 'unverifiable', survivors: [4001] }]);
     } finally {
       if (previousSwitch === undefined) delete process.env.OMC_TEAM_KILL_PANE_TREE;
       else process.env.OMC_TEAM_KILL_PANE_TREE = previousSwitch;
@@ -2697,14 +2706,14 @@ describe('scaleUp duplicate worker guard', () => {
     });
     tmuxSessionMocks.getWorkerLiveness.mockReset();
     tmuxSessionMocks.getWorkerLiveness.mockImplementation(async () => (killed ? 'dead' : 'alive'));
-    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => { events.push('kill-pane'); killed = true; });
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => { events.push('kill-pane'); killed = true; return { outcome: 'exited', survivors: [] }; });
     tmuxSessionMocks.capturePaneProcessTree.mockReset();
     tmuxSessionMocks.capturePaneProcessTree.mockImplementation(async () => {
       events.push(fenced ? 'capture-at-fence' : 'capture');
       return fenced ? startedLater : tree;
     });
     tmuxSessionMocks.terminatePaneProcessTree.mockReset();
-    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); });
+    tmuxSessionMocks.terminatePaneProcessTree.mockImplementation(async () => { events.push('terminate'); return { outcome: 'exited', survivors: [] }; });
     teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
     workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
     workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
@@ -2745,7 +2754,7 @@ describe('scaleUp duplicate worker guard', () => {
     let killed = false;
     tmuxSessionMocks.getWorkerLiveness.mockReset();
     tmuxSessionMocks.getWorkerLiveness.mockImplementation(async () => (killed ? 'dead' : 'alive'));
-    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => { killed = true; });
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementationOnce(async () => { killed = true; return { outcome: 'exited', survivors: [] }; });
     tmuxSessionMocks.capturePaneProcessTree.mockReset();
     tmuxSessionMocks.terminatePaneProcessTree.mockReset();
     teamOpsMocks.teamReadWorkerStatus.mockResolvedValue({ state: 'done', updated_at: new Date().toISOString() });
@@ -2784,7 +2793,7 @@ describe('scaleUp duplicate worker guard', () => {
     tmuxUtilsMocks.tmuxExec.mockImplementation(() => undefined);
     tmuxSessionMocks.getWorkerLiveness.mockReset();
     tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
-    tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => {});
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => ({ outcome: 'exited', survivors: [] }));
     workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
     workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
       attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',
@@ -2836,7 +2845,7 @@ describe('scaleUp duplicate worker guard', () => {
       tmuxUtilsMocks.tmuxExec.mockImplementation(() => undefined);
       tmuxSessionMocks.getWorkerLiveness.mockReset();
       tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
-      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => {});
+      tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => ({ outcome: 'exited', survivors: [] }));
       workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
       workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
         attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',
@@ -2920,7 +2929,7 @@ describe('scaleUp duplicate worker guard', () => {
     tmuxUtilsMocks.tmuxExec.mockImplementation(() => undefined);
     tmuxSessionMocks.getWorkerLiveness.mockReset();
     tmuxSessionMocks.getWorkerLiveness.mockResolvedValue('dead');
-    tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => {});
+    tmuxSessionMocks.killOwnedWorkerPane.mockImplementation(async () => ({ outcome: 'exited', survivors: [] }));
     workerLaunchMocks.loadWorkerLaunchAttempt.mockReset();
     workerLaunchMocks.loadWorkerLaunchAttempt.mockResolvedValue({
       attempt_id: 'attempt-loaded', currentPath: '/tmp/current', decisionPath: '/tmp/decision', startedPath: '/tmp/started',

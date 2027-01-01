@@ -234,6 +234,13 @@ export const guide: GuideFile = {
       after: 'Without --provider claude the command shows Codex. Without --mode all it shows only the model that cost most on the latest day. The figures are those of CodexBar, so a day it did not record is missing.',
       with: [],
     },
+    'usage-report': {
+      does: 'omc usage totals the tokens that Claude Code and Codex used in a time window, with the cost at list prices. Input, output and cache counts are shown apart.',
+      when: 'At the end of the month you want to know which project or model used most of the tokens.',
+      example: 'omc usage --since 30d --by project,model lists each project and model, with the most tokens first.',
+      after: 'Only transcripts on this computer are read; other computers are not counted, nor agents besides Claude Code and Codex, nor Claude calls with no session, such as omc cron wake calls. Costs are list prices, not a bill; OMC_PRICING_FILE adds or replaces prices.',
+      with: [],
+    },
   },
   options: {
     OMC_COMPRESS_STATS: 'Gives Claude the tool ctx_stats, which adds up what ctx_compress saved in this session or in 30 days. Automatic cuts of command output are not counted. It is on by default; turn it off if you want one tool fewer.',

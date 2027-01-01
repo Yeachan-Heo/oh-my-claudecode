@@ -1,0 +1,528 @@
+{
+  "language": "de",
+  "entries": [
+    {
+      "id": "de-e01",
+      "project": "port-booking",
+      "title": "Stornierung kostenlos bis 14 Tage vor Anreise",
+      "body": "Wer seinen Liegeplatz bis 14 Tage vor Anreise storniert, zahlt nichts. Danach werden 50 Prozent der Liegegebühr fällig, am Anreisetag die volle Summe. Beschluss der Hafenkommission vom 12. Februar.",
+      "tags": ["stornierung", "liegeplatz", "gebühren"],
+      "created": "2026-02-14",
+      "validFrom": "2026-02-12"
+    },
+    {
+      "id": "de-e02",
+      "project": "bakery",
+      "title": "Vorbestellung bis 18 Uhr am Vortag",
+      "body": "Brot und Torten lassen sich bis 18 Uhr am Vortag vorbestellen. Wer später anruft, bekommt nur, was noch im Regal liegt.",
+      "tags": ["vorbestellung", "öffnungszeiten", "abholung"],
+      "created": "2026-03-02"
+    },
+    {
+      "id": "de-e03",
+      "project": "weather-station",
+      "title": "Regenmesser: Kippwaage jährlich kalibrieren",
+      "body": "Die Kippwaage des Regenmessers wird jedes Jahr im Frühjahr mit 100 Millilitern Referenzwasser geprüft. Weicht sie um mehr als fünf Prozent ab, wird die Kippschaufel getauscht.",
+      "tags": ["regenmesser", "kalibrierung", "wartung"],
+      "created": "2026-03-20"
+    },
+    {
+      "id": "de-e04",
+      "project": "choir-site",
+      "title": "Probenplan Herbst: Stimmgruppen getrennt",
+      "body": "Im Herbst proben Sopran und Alt in der ersten Stunde getrennt, Tenor und Bass danach. Der Plan hängt im Probenraum und steht auf der Website.",
+      "tags": ["proben", "stimmgruppen", "herbst"],
+      "created": "2026-08-25"
+    },
+    {
+      "id": "de-e05",
+      "project": "port-booking",
+      "title": "Liegeplatz nach Bootslänge und Tiefgang vergeben",
+      "body": "Beim Buchen zählen Länge und Tiefgang des Bootes, die Breite spielt keine Rolle. Boote über zwölf Meter bekommen nur Plätze am Oststeg. Ein Tiefgang über 2,20 Meter braucht die Freigabe der Hafenmeisterei.",
+      "tags": ["liegeplatz", "bootsgröße", "tiefgang"],
+      "created": "2026-04-02"
+    },
+    {
+      "id": "de-e06",
+      "project": "bakery",
+      "title": "Sauerteigansatz wird zweimal täglich gefüttert",
+      "body": "Der Sauerteigansatz wird um 6 und um 18 Uhr mit Mehl und Wasser gefüttert. Bei Hitze im Sommer kommt um 12 Uhr eine dritte Fütterung dazu, sonst reift der Teig zu schnell.",
+      "tags": ["sauerteig", "fütterung", "backstube"],
+      "created": "2026-01-18"
+    },
+    {
+      "id": "de-e07",
+      "project": "weather-station",
+      "title": "Funkempfänger im Wohnzimmer, nicht im Schrank",
+      "body": "Der Funkempfänger muss frei stehen. Im Schrank oder hinter Metall brach die Verbindung zur Außenstation ab. Im Test kamen im Schrank nur 40 Prozent der Pakete an.",
+      "tags": ["funk", "empfänger", "standort"],
+      "created": "2026-05-11"
+    },
+    {
+      "id": "de-e08",
+      "project": "choir-site",
+      "title": "Mitgliedsbeitrag wird im Januar abgebucht",
+      "body": "Der Mitgliedsbeitrag wird jährlich im Januar per Lastschrift eingezogen. Wer eine Änderung bis 15. Dezember meldet, zahlt den neuen Betrag schon im Folgejahr.",
+      "tags": ["beitrag", "lastschrift", "mitglieder"],
+      "created": "2026-01-06"
+    },
+    {
+      "id": "de-e09",
+      "project": "port-booking",
+      "title": "Vierzehn Liegeplätze am Oststeg",
+      "body": "Am Oststeg gibt es vierzehn Liegeplätze für Boote bis zwölf Meter, am Weststeg zwanzig für kleinere Boote. Die Belegung steht auf der Tafel am Hafentor.",
+      "tags": ["liegeplatz", "oststeg", "kapazität"],
+      "created": "2026-02-06"
+    },
+    {
+      "id": "de-e10",
+      "project": "bakery",
+      "title": "Brotbackkurs für Anfänger im März",
+      "body": "Der Brotbackkurs für Anfänger findet im März samstags vormittags statt, höchstens acht Personen. Wer absagt, muss bis eine Woche vorher Bescheid geben, sonst wird der Platz berechnet.",
+      "tags": ["kurs", "brot", "anfänger"],
+      "created": "2026-02-27"
+    },
+    {
+      "id": "de-e11",
+      "project": "weather-station",
+      "title": "Windsensor: Abstand zu Antennen mindestens zwei Meter",
+      "body": "Der Windsensor steht mindestens zwei Meter von Antennen und Dachkanten entfernt, sonst messen die Böen falsch. Die Montagehöhe beträgt 1,5 Meter über dem Dach.",
+      "tags": ["windsensor", "montage", "messfehler"],
+      "created": "2026-03-16"
+    },
+    {
+      "id": "de-e12",
+      "project": "choir-site",
+      "title": "Probenraum-Schlüssel nur bei Vorstand und Chorleitung",
+      "body": "Den Schlüssel für den Probenraum haben nur Vorstand und Chorleitung. Wer ihn braucht, meldet sich bei der Kasse, die Ausgabe wird im Heft notiert.",
+      "tags": ["schlüssel", "probenraum", "zugang"],
+      "created": "2026-04-21"
+    },
+    {
+      "id": "de-e13",
+      "project": "port-booking",
+      "title": "Strom und Frischwasser am Steg: vier Euro pro Tag",
+      "body": "Der Anschluss an Strom und Frischwasser kostet vier Euro pro Tag und Liegeplatz. Die Abrechnung läuft über die Chipkarte am Steg.",
+      "tags": ["strom", "wasser", "gebühren"],
+      "created": "2026-05-04"
+    },
+    {
+      "id": "de-e14",
+      "project": "bakery",
+      "title": "Weizengebäck bei offenem Verkauf kennzeichnen",
+      "body": "Alles, was Weizen oder Dinkel enthält und lose verkauft wird, bekommt ein Schild mit dem Glutenhinweis. Die Zutatenliste je Produkt liegt in der Vitrine aus.",
+      "tags": ["kennzeichnung", "allergene", "verkauf"],
+      "created": "2026-06-01"
+    },
+    {
+      "id": "de-e15",
+      "project": "weather-station",
+      "title": "Messintervall zehn Minuten, Funk stündlich",
+      "body": "Die Station misst alle zehn Minuten und funkt stündlich ein Paket mit sechs Messungen. So hält der Akku bei Frost länger als zwei Wochen.",
+      "tags": ["messintervall", "funk", "akku"],
+      "created": "2026-03-09"
+    },
+    {
+      "id": "de-e16",
+      "project": "choir-site",
+      "title": "Schnupperproben für neue Stimmen im Mai",
+      "body": "Schnupperproben für neue Stimmen finden im Mai statt, dreimal im Monat und immer mittwochs. Vorkenntnisse sind nicht nötig.",
+      "tags": ["schnupperprobe", "neue-mitglieder"],
+      "created": "2026-04-10"
+    },
+    {
+      "id": "de-e17",
+      "project": "port-booking",
+      "title": "Anzahlung 30 Prozent, Zahlung binnen sieben Tagen",
+      "body": "Bei der Buchung fällt eine Anzahlung von 30 Prozent der Liegegebühr an. Das Geld muss innerhalb von sieben Tagen auf dem Konto sein, sonst wird der Platz wieder frei gegeben.",
+      "tags": ["anzahlung", "zahlung", "buchung"],
+      "created": "2026-02-03",
+      "validFrom": "2026-02-03"
+    },
+    {
+      "id": "de-e18",
+      "project": "bakery",
+      "title": "Kundendaten aus Vorbestellungen nach 90 Tagen löschen",
+      "body": "Name und Telefonnummer aus Vorbestellungen werden 90 Tage nach der Abholung gelöscht. Die Bestellliste im Kassensystem enthält danach nur noch Warenmengen.",
+      "tags": ["datenschutz", "vorbestellung", "löschfrist"],
+      "created": "2026-06-14"
+    },
+    {
+      "id": "de-e19",
+      "project": "weather-station",
+      "title": "Erdungsstab vor der Gewittersaison prüfen",
+      "body": "Der Erdungsstab am Mast wird vor jeder Gewittersaison im April durchgemessen. Liegt der Widerstand über zehn Ohm, muss ein Elektriker ran, bevor die Station wieder ans Netz geht.",
+      "tags": ["erdung", "blitzschutz", "wartung"],
+      "created": "2026-03-27"
+    },
+    {
+      "id": "de-e20",
+      "project": "choir-site",
+      "title": "Anmeldedaten werden nach zwei Jahren gelöscht",
+      "body": "Die Daten aus dem Anmeldeformular für Schnupperproben werden zwei Jahre nach dem letzten Kontakt gelöscht. Die Mailingliste bleibt davon unberührt, bis man sich abmeldet.",
+      "tags": ["datenschutz", "löschfrist", "anmeldung"],
+      "created": "2026-05-30"
+    },
+    {
+      "id": "de-e21",
+      "project": "port-booking",
+      "title": "Gastliegeplätze für mindestens drei Nächte",
+      "body": "Gastliegeplätze werden nur für mindestens drei Nächte vergeben. Kürzere Aufenthalte sind nur nach Absprache mit der Hafenmeisterei möglich.",
+      "tags": ["gastliegeplatz", "aufenthalt", "mindestdauer"],
+      "created": "2026-01-10",
+      "validFrom": "2026-01-10"
+    },
+    {
+      "id": "de-e22",
+      "project": "bakery",
+      "title": "Feiertagsbestellungen eine Woche vorher aufgeben",
+      "body": "Stollen, Weckmänner und Osterbrot für Feiertage müssen bis eine Woche vor dem Feiertag bestellt werden. Danach gibt es nur noch Laufkundschaft ohne Garantie.",
+      "tags": ["feiertag", "vorbestellung", "saison"],
+      "created": "2026-10-02"
+    },
+    {
+      "id": "de-e23",
+      "project": "weather-station",
+      "title": "Akku hält zwölf Stunden bei Stromausfall",
+      "body": "Bei Stromausfall läuft die Station zwölf Stunden über den Akku. Danach schaltet sie die Funkübertragung ab, bis die Spannung wieder da ist.",
+      "tags": ["stromausfall", "akku", "stromversorgung"],
+      "created": "2026-07-07"
+    },
+    {
+      "id": "de-e24",
+      "project": "choir-site",
+      "title": "Chorfahrt im September: vierzig Plätze",
+      "body": "Die Chorfahrt im September ist auf vierzig Plätze begrenzt. Anmeldung bis Ende Juni, die Teilnahmegebühr wird zwei Wochen nach der Anmeldung fällig.",
+      "tags": ["chorfahrt", "anmeldung", "reise"],
+      "created": "2026-05-02"
+    },
+    {
+      "id": "de-e25",
+      "project": "port-booking",
+      "title": "Gastliegeplätze schon für zwei Nächte",
+      "body": "Seit dem Sommer reichen für Gastliegeplätze zwei Nächte. Die Regel mit drei Nächten entfällt, Ausnahmen für Winterlieger bleiben bestehen.",
+      "tags": ["gastliegeplatz", "aufenthalt", "mindestdauer"],
+      "created": "2026-06-28",
+      "validFrom": "2026-07-01",
+      "supersedes": "de-e21"
+    },
+    {
+      "id": "de-e26",
+      "project": "bakery",
+      "title": "Mühlenmehl nur für Brot",
+      "body": "Das Mehl aus der Mühle im Hof geht nur in Brot, nicht in Kuchen. Für Kuchen bleibt das Weizenmehl Typ 405 vom Großhändler.",
+      "tags": ["mehl", "rezeptur", "zutaten"],
+      "created": "2026-02-22"
+    },
+    {
+      "id": "de-e27",
+      "project": "weather-station",
+      "title": "Feuchtesensor wird alle zwei Jahre getauscht",
+      "body": "Der Feuchtesensor altert und wird deshalb alle zwei Jahre getauscht, auch wenn er noch misst. Die Kosten trägt das Budget der Wetterstation.",
+      "tags": ["feuchtesensor", "austausch", "budget"],
+      "created": "2026-04-29"
+    },
+    {
+      "id": "de-e28",
+      "project": "choir-site",
+      "title": "Warmsingen vor jedem Konzert: zwanzig Minuten",
+      "body": "Vor jedem Konzert wird zwanzig Minuten warmgesungen, zuerst Atemübungen, dann Tonleitern. Wer später kommt, singt im Foyer mit.",
+      "tags": ["warmsingen", "konzert", "stimme"],
+      "created": "2026-09-09"
+    },
+    {
+      "id": "de-e29",
+      "project": "port-booking",
+      "title": "Hafenfest: Weststeg bleibt bis Sonntagmittag frei",
+      "body": "Während des Hafenfests im August bleiben die Plätze am Weststeg bis Sonntagmittag frei. Abweichende Buchungen werden verschoben.",
+      "tags": ["hafenfest", "weststeg", "sperrung"],
+      "created": "2026-06-03"
+    },
+    {
+      "id": "de-e30",
+      "project": "bakery",
+      "title": "Brotausgabe bis 17 Uhr",
+      "body": "Die Brotausgabe schließt um 17 Uhr, damit die Regale rechtzeitig für den nächsten Tag leer werden. Restbrot wird nicht verkauft.",
+      "tags": ["öffnungszeiten", "brotausgabe"],
+      "created": "2026-01-05",
+      "validFrom": "2026-01-05"
+    },
+    {
+      "id": "de-e31",
+      "project": "weather-station",
+      "title": "Stationsstandort auf der Südseite des Schuppens",
+      "body": "Die Station steht auf der Südseite des Schuppens, zwei Meter über dem Boden. So verfälscht Sonnenstrahlung den Temperatursensor nicht.",
+      "tags": ["standort", "temperatur", "aufbau"],
+      "created": "2026-01-22"
+    },
+    {
+      "id": "de-e32",
+      "project": "choir-site",
+      "title": "Konzertkleidung: schwarz mit weißer Schleife",
+      "body": "Zu Konzerten tragen alle schwarze Kleidung, die Schleife ist weiß. Schuhe bitte ebenfalls schwarz, keine Turnschuhe.",
+      "tags": ["konzert", "kleidung", "regeln"],
+      "created": "2026-02-18"
+    },
+    {
+      "id": "de-e33",
+      "project": "port-booking",
+      "title": "Winterlager: Abmeldung bis 31. Oktober",
+      "body": "Wer sein Boot über den Winter im Hafen lässt, meldet es bis 31. Oktober ab. Danach gilt der Platz als belegt und wird berechnet.",
+      "tags": ["winterlager", "abmeldung", "fristen"],
+      "created": "2026-10-04"
+    },
+    {
+      "id": "de-e34",
+      "project": "bakery",
+      "title": "Brotausgabe bis 18 Uhr",
+      "body": "Die Ausgabe wurde auf 18 Uhr verlängert, weil die Abendkundschaft zunimmt. Restbrot wird weiterhin nicht verkauft, Brötchen ausgenommen.",
+      "tags": ["öffnungszeiten", "brotausgabe"],
+      "created": "2026-08-20",
+      "validFrom": "2026-09-01",
+      "supersedes": "de-e30"
+    },
+    {
+      "id": "de-e35",
+      "project": "weather-station",
+      "title": "Datenübertragung per WLAN",
+      "body": "Die Station sendet ihre Daten per WLAN an den Router im Haus. Im Keller bricht die Verbindung bei schwachem Empfang ab.",
+      "tags": ["übertragung", "wlan", "netz"],
+      "created": "2026-03-01",
+      "validFrom": "2026-03-01"
+    },
+    {
+      "id": "de-e36",
+      "project": "choir-site",
+      "title": "Stimmbildung einmal im Monat mit Gast",
+      "body": "Einmal im Monat kommt eine Stimmbildnerin in die Probe, bezahlt aus der Chorkasse. Die Termine stehen auf der Website.",
+      "tags": ["stimmbildung", "termine", "kasse"],
+      "created": "2026-03-14"
+    },
+    {
+      "id": "de-e37",
+      "project": "port-booking",
+      "title": "Stromzähler am Steg werden am Monatsende abgelesen",
+      "body": "Die Stromzähler an den Stegen werden am letzten Tag im Monat abgelesen. Die Zahlen gehen direkt an die Buchhaltung.",
+      "tags": ["strom", "zähler", "abrechnung"],
+      "created": "2026-02-27"
+    },
+    {
+      "id": "de-e38",
+      "project": "bakery",
+      "title": "Eier für Kuchen nur aus Freilandhaltung",
+      "body": "Ab April kommen die Eier für Kuchen nur noch aus Freilandhaltung aus dem Nachbarort. Die Liefernachweise werden monatlich abgeheftet.",
+      "tags": ["eier", "zutaten", "lieferant"],
+      "created": "2026-03-09"
+    },
+    {
+      "id": "de-e39",
+      "project": "weather-station",
+      "title": "Datenübertragung per LoRa-Funk",
+      "body": "Seit Juni funkt die Station per LoRa an das Gateway am Turm, weil das WLAN im Keller zu schwach war. Das Gateway wird über Solar versorgt.",
+      "tags": ["übertragung", "lora", "funk"],
+      "created": "2026-06-15",
+      "validFrom": "2026-06-15",
+      "supersedes": "de-e35"
+    },
+    {
+      "id": "de-e40",
+      "project": "choir-site",
+      "title": "Gruppenfotos nur mit Einwilligung auf der Website",
+      "body": "Fotos von Mitgliedern erscheinen nur mit schriftlicher Einwilligung auf der Website. Gruppenfotos aus dem Probenraum sind ausgenommen, wenn niemand erkennbar ist.",
+      "tags": ["fotos", "einwilligung", "datenschutz"],
+      "created": "2026-05-18"
+    },
+    {
+      "id": "de-e41",
+      "project": "port-booking",
+      "title": "Dauerlieger zahlen zum Jahresbeginn",
+      "body": "Dauerlieger bekommen die Rechnung am ersten Werktag des Jahres, Zahlungsziel 30 Tage. Mahnungen gehen nach 45 Tagen raus.",
+      "tags": ["dauerlieger", "rechnung", "mahnung"],
+      "created": "2026-01-03"
+    },
+    {
+      "id": "de-e42",
+      "project": "bakery",
+      "title": "Kaffeeautomat im Verkaufsraum abgeschafft",
+      "body": "Der Kaffeeautomat im Verkaufsraum bleibt außer Betrieb. Kunden bekommen Filterkaffee im Becher, das Angebot wird monatlich überprüft.",
+      "tags": ["kaffee", "verkauf", "angebot"],
+      "created": "2026-07-21"
+    },
+    {
+      "id": "de-e43",
+      "project": "weather-station",
+      "title": "Ersatzsensoren trocken im Schrank lagern",
+      "body": "Zwei Ersatzsensoren liegen trocken im Schrank in der Originalverpackung. So ist eine Störung am Wochenende schnell behoben.",
+      "tags": ["ersatzteile", "lagerung", "wartung"],
+      "created": "2026-09-18"
+    },
+    {
+      "id": "de-e44",
+      "project": "choir-site",
+      "title": "Probenzeiten im Advent verschoben",
+      "body": "Im Advent fällt die Dienstagsprobe aus, dafür gibt es eine Zusatzprobe am Samstag um zehn Uhr.",
+      "tags": ["proben", "advent", "termine"],
+      "created": "2026-11-02"
+    },
+    {
+      "id": "de-e45",
+      "project": "port-booking",
+      "title": "Slipanlage nur mit Einweisung der Hafenmeisterei",
+      "body": "Die Slipanlage schließt die Hafenmeisterei auf. Wer selbst slippen will, braucht einen Termin und eine Einweisung.",
+      "tags": ["slipanlage", "einweisung", "hafen"],
+      "created": "2026-04-16"
+    },
+    {
+      "id": "de-e46",
+      "project": "bakery",
+      "title": "Hochzeitstorten brauchen drei Wochen Vorlauf",
+      "body": "Hochzeitstorten werden mit drei Wochen Vorlauf bestellt, schriftlich und mit Foto des Entwurfs. Kurzfristige Wünsche können wir nicht annehmen.",
+      "tags": ["torte", "bestellung", "vorlauf"],
+      "created": "2026-05-07"
+    },
+    {
+      "id": "de-e47",
+      "project": "weather-station",
+      "title": "Strahlungsschutz im Frühjahr erneuern",
+      "body": "Der Strahlungsschutz über dem Temperatursensor wird jedes Frühjahr gewechselt, weil die Lamellen vergilben und die Messung verfälschen.",
+      "tags": ["strahlungsschutz", "temperatur", "wartung"],
+      "created": "2026-03-31"
+    },
+    {
+      "id": "de-e48",
+      "project": "choir-site",
+      "title": "Liedauswahl für das Frühjahrskonzert",
+      "body": "Das Frühjahrskonzert besteht aus Liedern der Romantik und einem Gospel-Block. Die Liste hat der Chorausschuss beschlossen.",
+      "tags": ["konzert", "repertoire", "ausschuss"],
+      "created": "2026-10-20"
+    },
+    {
+      "id": "de-e49",
+      "project": "port-booking",
+      "title": "Ersatz-Chipkarte nach Verlust 25 Euro",
+      "body": "Verlorene Chipkarten werden gegen 25 Euro ersetzt. Die alte Karte wird sofort gesperrt, damit niemand damit Strom bucht.",
+      "tags": ["chipkarte", "verlust", "gebühren"],
+      "created": "2026-08-03"
+    },
+    {
+      "id": "de-e50",
+      "project": "bakery",
+      "title": "Lieferfahrt zu den Cafés bis neun Uhr",
+      "body": "Die Belieferung der Cafés erfolgt zwischen sechs und neun Uhr. Wer später bestellt, bekommt am Nachmittag eine zweite Tour.",
+      "tags": ["lieferung", "cafés", "tour"],
+      "created": "2026-06-08"
+    },
+    {
+      "id": "de-e51",
+      "project": "weather-station",
+      "title": "Hangneigung im Protokoll festhalten",
+      "body": "Die Neigung des Hanggrundstücks wird im Protokoll festgehalten, weil sie die Windmessung beeinflusst. Die Messung am Hang gilt erst nach einem Vergleich mit dem Flachstandort.",
+      "tags": ["standort", "hang", "protokoll"],
+      "created": "2026-02-11"
+    },
+    {
+      "id": "de-e52",
+      "project": "choir-site",
+      "title": "Chorwochenende nur über das Online-Formular",
+      "body": "Das Chorwochenende im Mai wird ausschließlich über das Online-Formular angemeldet. Telefonische Anmeldungen nehmen wir nicht an.",
+      "tags": ["wochenende", "anmeldung", "formular"],
+      "created": "2026-02-09"
+    },
+    {
+      "id": "de-e53",
+      "project": "port-booking",
+      "title": "Hafengebühr für Tagesgäste acht Euro",
+      "body": "Tagesgäste zahlen acht Euro, die Gebühr wird am Automaten am Hafentor bezahlt. Wer länger als 24 Stunden bleibt, bucht einen Liegeplatz.",
+      "tags": ["tagesgäste", "gebühren", "automat"],
+      "created": "2026-04-11"
+    },
+    {
+      "id": "de-e54",
+      "project": "bakery",
+      "title": "Papiertüten statt Plastik seit Mai",
+      "body": "Seit Mai gibt es nur noch Papiertüten. Plastiktüten werden nur auf Wunsch abgegeben und kosten zehn Cent Pfand.",
+      "tags": ["verpackung", "tüten", "umwelt"],
+      "created": "2026-05-21"
+    },
+    {
+      "id": "de-e55",
+      "project": "weather-station",
+      "title": "Kabel durch Metallrohr gegen Marder",
+      "body": "Die Kabel laufen durch Metallrohr, damit Marder und Mäuse nicht an die Leitung kommen. Die Rohre werden im Herbst geprüft.",
+      "tags": ["kabel", "schutz", "wartung"],
+      "created": "2026-10-12"
+    },
+    {
+      "id": "de-e56",
+      "project": "choir-site",
+      "title": "Restkarten nur an der Abendkasse",
+      "body": "Restkarten für Konzerte gibt es nur an der Abendkasse, ab 45 Minuten vor Beginn. Der Vorverkauf ist dann abgeschlossen.",
+      "tags": ["karten", "konzert", "kasse"],
+      "created": "2026-11-05"
+    },
+    {
+      "id": "de-e57",
+      "project": "port-booking",
+      "title": "Stege werden jeden Frühling geprüft",
+      "body": "Die Stege werden jedes Frühjahr auf Schäden geprüft. Gesperrte Abschnitte werden am Hafentor ausgehängt, bis die Reparatur abgeschlossen ist.",
+      "tags": ["stege", "wartung", "sperrung"],
+      "created": "2026-03-05"
+    },
+    {
+      "id": "de-e58",
+      "project": "bakery",
+      "title": "Teig über Nacht im Kühlschrank zu sauer",
+      "body": "Situation: Teig blieb über 48 Stunden im Kühlschrank und schmeckte säuerlich. Aktion: Ruhezeit auf 36 Stunden begrenzt. Ergebnis: Keine Beschwerden mehr im Herbst. Lehre: Ab 36 Stunden wird der Teig weggeworfen oder frisch angesetzt.",
+      "tags": ["teig", "kühlschrank", "lehre"],
+      "created": "2026-08-18"
+    },
+    {
+      "id": "de-e59",
+      "project": "weather-station",
+      "title": "Blitzeinschlag zerstört Antennenkabel",
+      "body": "Situation: Im Juli schlug der Blitz in den Mast ein und zerstörte das Antennenkabel. Aktion: Kabel ersetzt. Ergebnis: Drei Tage ohne Daten. Lehre: Überspannungsschutz an der Antennenleitung ist Pflicht.",
+      "tags": ["blitz", "antenne", "lehre"],
+      "created": "2026-07-28"
+    },
+    {
+      "id": "de-e60",
+      "project": "choir-site",
+      "title": "Notenarchiv digitalisiert",
+      "body": "Alle Noten bis 2010 sind digitalisiert und im Mitgliederbereich der Website abrufbar. Ausgedruckte Stimmen gibt es nur noch für neue Stücke.",
+      "tags": ["noten", "archiv", "digital"],
+      "created": "2026-12-02"
+    }
+  ],
+  "queries": [
+    {"id": "de-q01", "project": "port-booking", "text": "Wann ist eine Stornierung kostenlos?", "kind": "same-words", "expected": ["de-e01"], "split": "tune"},
+    {"id": "de-q02", "project": "bakery", "text": "Bis wann kann man eine Vorbestellung aufgeben?", "kind": "same-words", "expected": ["de-e02"], "split": "tune"},
+    {"id": "de-q03", "project": "weather-station", "text": "Wie oft muss der Regenmesser kalibriert werden?", "kind": "same-words", "expected": ["de-e03"], "split": "tune"},
+    {"id": "de-q04", "project": "choir-site", "text": "Wie ist der Probenplan im Herbst aufgeteilt?", "kind": "same-words", "expected": ["de-e04"], "split": "eval"},
+    {"id": "de-q05", "project": "port-booking", "text": "Welcher Liegeplatz passt zur Bootslänge und zum Tiefgang?", "kind": "same-words", "expected": ["de-e05"], "split": "eval"},
+    {"id": "de-q06", "project": "bakery", "text": "Wann müssen die Sauerteigansätze gefüttert werden?", "kind": "inflection-typo", "expected": ["de-e06"], "split": "tune"},
+    {"id": "de-q07", "project": "weather-station", "text": "Darf der Funkempfnger im Schrnak stehen?", "kind": "inflection-typo", "expected": ["de-e07"], "split": "tune"},
+    {"id": "de-q08", "project": "choir-site", "text": "Wann bucht ihr die Mitgliedsbeitraege ab?", "kind": "inflection-typo", "expected": ["de-e08"], "split": "eval"},
+    {"id": "de-q09", "project": "port-booking", "text": "Wie viele Liegeplatze gibt es am Oststeg?", "kind": "inflection-typo", "expected": ["de-e09"], "split": "eval"},
+    {"id": "de-q10", "project": "bakery", "text": "Wann findet der Brotbakurs statt?", "kind": "inflection-typo", "expected": ["de-e10"], "split": "eval"},
+    {"id": "de-q11", "project": "weather-station", "text": "Wo darf der Wetterfühler nicht montiert werden, damit er nicht gestört wird?", "kind": "other-words", "expected": ["de-e11"], "split": "tune"},
+    {"id": "de-q12", "project": "choir-site", "text": "Wer bekommt den Zugang zum Übungsraum?", "kind": "other-words", "expected": ["de-e12"], "split": "tune"},
+    {"id": "de-q13", "project": "port-booking", "text": "Wie viel zahlt man täglich für Elektrizität und Trinkwasser an der Anlegestelle?", "kind": "other-words", "expected": ["de-e13"], "split": "tune"},
+    {"id": "de-q14", "project": "bakery", "text": "Muss ich Mehlprodukte mit Getreide extra kennzeichnen, wenn ich sie offen verkaufe?", "kind": "other-words", "expected": ["de-e14"], "split": "eval"},
+    {"id": "de-q15", "project": "weather-station", "text": "Wie oft meldet sich das Gerät bei der Zentrale?", "kind": "other-words", "expected": ["de-e15"], "split": "eval"},
+    {"id": "de-q16", "project": "bakery", "text": "Wie hoch ist die Anzahlung und bis wann muss sie eingehen?", "kind": "other-project", "expected": ["de-e17"], "split": "tune"},
+    {"id": "de-q17", "project": "weather-station", "text": "Wie lange speichern wir Messdaten, bevor sie gelöscht werden?", "kind": "other-project", "expected": ["de-e20"], "split": "tune"},
+    {"id": "de-q18", "project": "choir-site", "text": "Wie weit im Voraus muss man Feiertagsbestellungen aufgeben?", "kind": "other-project", "expected": ["de-e22"], "split": "eval"},
+    {"id": "de-q19", "project": "port-booking", "text": "Wie lange hält die Notstromversorgung am Steg bei einem Stromausfall?", "kind": "other-project", "expected": ["de-e23"], "split": "eval"},
+    {"id": "de-q20", "project": "choir-site", "text": "Wie oft muss das Stimmgerät ausgetauscht werden?", "kind": "other-project", "expected": ["de-e27"], "split": "eval"},
+    {"id": "de-q21", "project": "port-booking", "text": "Wie viele Nächte muss man mindestens am Gastliegeplatz bleiben?", "kind": "changed-decision", "expected": ["de-e21"], "asOf": "2026-03-15", "split": "tune"},
+    {"id": "de-q22", "project": "port-booking", "text": "Wie viele Nächte braucht man mindestens am Gastliegeplatz?", "kind": "changed-decision", "expected": ["de-e25"], "split": "tune"},
+    {"id": "de-q23", "project": "bakery", "text": "Bis wann wird heute noch Brot ausgegeben?", "kind": "changed-decision", "expected": ["de-e30"], "asOf": "2026-05-20", "split": "tune"},
+    {"id": "de-q24", "project": "weather-station", "text": "Wie werden die Messdaten übertragen?", "kind": "changed-decision", "expected": ["de-e35"], "asOf": "2026-06-10", "split": "eval"},
+    {"id": "de-q25", "project": "weather-station", "text": "Wie kommen die Messdaten vom Sensor zur Basis?", "kind": "changed-decision", "expected": ["de-e39"], "split": "eval"},
+    {"id": "de-q26", "project": "port-booking", "text": "Dürfen Boote über Nacht mit laufendem Motor liegen?", "kind": "no-answer", "expected": [], "split": "tune"},
+    {"id": "de-q27", "project": "bakery", "text": "Welche Versicherung brauchen Lieferfahrer für den Transporter?", "kind": "no-answer", "expected": [], "split": "tune"},
+    {"id": "de-q28", "project": "weather-station", "text": "Wie wird der Sensor im Winter gegen Vereisung geheizt?", "kind": "no-answer", "expected": [], "split": "eval"},
+    {"id": "de-q29", "project": "choir-site", "text": "Darf der Chor auf dem Weihnachtsmarkt Spenden sammeln?", "kind": "no-answer", "expected": [], "split": "eval"},
+    {"id": "de-q30", "project": "port-booking", "text": "Gibt es einen Rabatt für Dauermieter im Winter?", "kind": "no-answer", "expected": [], "split": "eval"}
+  ]
+}

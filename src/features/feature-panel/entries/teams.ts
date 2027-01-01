@@ -873,7 +873,7 @@ const features: FeatureEntry[] = [
     summary: 'Set how many workers a team may have, which AI program they use and whether each gets its own folder.',
     switch: {
       kind: 'manual',
-      howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "defaultAgentType": "codex", "worktreeMode": "detached", "multiplexer": "herdr", "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Only the keys you change are needed. maxAgents: an integer from 1 to 20 (default 20); omc team reads it. defaultAgentType: a built-in provider or a custom provider name (default claude); omc team uses it when the spec names no agent type (no spec, N or N:role). The project file cannot set it under OMC_TEAM_WORKER_PERMISSIONS=guarded or probe. worktreeMode: disabled or off (default: all workers share the leader checkout), detached (a detached worktree per worker) or branch or named (a branch omc-team/<team>/<worker> per worker); the leader checkout must be clean. OMC_TEAM_PR_FLOW=1 and auto-merge force branch mode. OMC_TEAM_WORKTREE_MODE overrides the config when it is set, even to an empty value. linkNodeModules: true (default false) links the packages of the leader node_modules into new worker worktrees; host backend only. It is skipped for workspaces and for different dependencies, and a worker then gets an instruction to install. A file edited inside a linked package also changes the leader package. multiplexer: tmux (default) or herdr, which runs the worker panes and the leader session in Herdr; herdr needs the herdr binary, at HERDR_BIN_PATH when that is an absolute path to an existing file, else on PATH. OMC_TEAM_MULTIPLEXER overrides the config when it is tmux or herdr; other values are ignored. costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md; omc team does not read them.',
+      howTo: 'Set the team.ops block in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc, e.g. {"team": {"ops": {"maxAgents": 10, "defaultAgentType": "codex", "worktreeMode": "detached", "multiplexer": "herdr", "costMode": "downgrade", "monitorIntervalMs": 30000, "shutdownTimeoutMs": 15000}}}. Only the keys you change are needed. maxAgents: an integer from 1 to 20 (default 20); omc team reads it. defaultAgentType: a built-in provider or a custom provider name (default claude); omc team uses it when the spec names no agent type (no spec, N or N:role). The project file cannot set it under OMC_TEAM_WORKER_PERMISSIONS=guarded or probe. worktreeMode: disabled or off (default: all workers share the leader checkout), detached (a detached worktree per worker) or branch or named (a branch omc-team/<team>/<worker> per worker); the leader checkout must be clean. OMC_TEAM_PR_FLOW=1 and auto-merge force branch mode. OMC_TEAM_WORKTREE_MODE overrides the config when it is set, even to an empty value. linkNodeModules: true (default false) links the packages of the leader node_modules into new worker worktrees; host backend only. It is skipped for workspaces and for different dependencies, and a worker then gets an instruction to install. A file edited inside a linked package also changes the leader package. The same switch applies to task folders from omc worktree create, where it defaults to true. multiplexer: tmux (default) or herdr, which runs the worker panes and the leader session in Herdr; herdr needs the herdr binary, at HERDR_BIN_PATH when that is an absolute path to an existing file, else on PATH. OMC_TEAM_MULTIPLEXER overrides the config when it is tmux or herdr; other values are ignored. costMode, monitorIntervalMs and shutdownTimeoutMs are instructions to the model in skills/team/SKILL.md; omc team does not read them.',
     },
     whenUnset: { state: 'depends', note: 'Defaults: at most 20 workers (3 start when no count is given, or as many as maxAgents when it is lower), claude, worktrees off, packages not linked, tmux, normal cost mode, 30 s task-list review, 15 s shutdown wait.' },
     effects: [
@@ -914,6 +914,34 @@ const features: FeatureEntry[] = [
         when: 'on',
         mode: 'enforce',
         text: 'A team start is refused with the reason when CPU load, free memory or sibling sessions pass their limits. Limits: OMC_HOST_LOAD_THRESHOLD (default: CPU count times 0.8), OMC_FREE_MEMORY_THRESHOLD (MB, default 256), OMC_MAX_SIBLING_SESSIONS (checked only when set; ended sessions count too).',
+      },
+    ],
+    surface: 'both',
+    needs: [],
+    docs: 'docs/REFERENCE.md',
+  },
+  {
+    id: 'agent-cli-updates',
+    group: 'teams',
+    title: 'Check agent programs for new versions',
+    summary: 'Shows the agent programs your teams use that have a newer version. Nothing updates itself.',
+    switch: { kind: 'env', env: 'OMC_AGENT_CLI_UPDATE_CHECK', on: '1', off: '0' },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'sends-data',
+        when: 'on',
+        text: 'Asks the npm registry, PyPI and the servers that publish each agent program for its newest version, for each program used in the last 30 days.',
+      },
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'A detached Node process runs at most once a day, and at once for an agent the last check did not cover. It starts each installed agent program with --version, and grok with its update check.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'Writes the agents used, their installed and latest versions and the time of the last check to agent-cli-updates.json in the OMC config folder.',
       },
     ],
     surface: 'both',
@@ -1023,6 +1051,13 @@ const settings: SettingEntry[] = [
     kind: 'value',
     name: 'OMC_ACP_MAX_MESSAGE_BYTES',
     feature: 'acp',
+  },
+  // agent CLI version check
+  {
+    kind: 'value',
+    name: 'OMC_UPDATE_REGISTRY_BASE',
+    feature: 'agent-cli-updates',
+    readByOmc: true,
   },
   // delegate and agent types
   {
@@ -1589,12 +1624,12 @@ const settings: SettingEntry[] = [
     name: 'OMC_TEAM_TASK_FAILURE_LIMIT',
     feature: 'team-runtime',
     title: 'Limit retries of failed team tasks',
-    summary: 'OMC counts each failed team task. A limit set at team start stops claim-task after that many failures.',
+    summary: 'OMC counts failed team tasks. Retry, wait, status and the leader message use 3 failures unless a limit is set.',
     switch: {
       kind: 'manual',
       env: 'OMC_TEAM_TASK_FAILURE_LIMIT',
       off: '0',
-      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 1 to 100 in your shell before omc team starts. 0 turns the limit off, also for omc team retry. Unset or any other value: claim-task is never refused, and omc team retry stops at 3 failures.',
+      howTo: 'Set OMC_TEAM_TASK_FAILURE_LIMIT to a whole number from 1 to 100 in your shell before omc team starts. 0 turns all of it off: no refusal, no blocked report, no leader message. Unset or any other value: retry, wait, status and the leader message use 3 failures, but claim-task is never refused.',
     },
     whenUnset: { state: 'off' },
     effects: [
@@ -1606,12 +1641,12 @@ const settings: SettingEntry[] = [
       {
         kind: 'writes-files',
         when: 'off',
-        text: 'Each failed task still adds its failure to its task file. No limit is written, so claim-task is never refused.',
+        text: 'Each failed task still adds its failure to its task file. Unset: claim-task is never refused, and retry, wait, status and the leader message use 3 failures. 0: nothing refuses or reports.',
       },
       {
         kind: 'blocks',
         when: 'on',
-        text: 'With a limit of 1 to 100 set at team start, claim-task refuses a task after that many failures, until omc team retry --override runs it again.',
+        text: 'With a limit of 1 to 100 set at team start, retry, wait, status and the leader message act at that many failures, and claim-task refuses the task until omc team retry --override runs it again.',
       },
     ],
   },
@@ -1702,6 +1737,16 @@ const settings: SettingEntry[] = [
         kind: 'writes-files',
         when: 'on',
         text: 'The team leader gets one message about the error; the same error is not reported again for 10 minutes.',
+      },
+      {
+        kind: 'blocks',
+        when: 'on',
+        text: 'A Claude worker that ends its turn with a task still in progress and no report to the leader is sent back once for each task claim.',
+      },
+      {
+        kind: 'writes-files',
+        when: 'on',
+        text: 'That reminder is recorded in stop-report.json in the state folder of the worker, and the file stays there.',
       },
     ],
   },
@@ -1797,8 +1842,16 @@ const internal: GroupFile['internal'] = [
     reason: 'Set by the team launch for each worker to team/worker; the guards and the team API read it.',
   },
   {
+    name: 'OMC_TEAM_WORKER_TRANSPORT',
+    reason: 'Read by scripts/provider-state-hook.mjs: acp leaves the worker provider state to the ACP host, so the hook writes nothing. No file in src sets it.',
+  },
+  {
     name: 'OMC_TEAM_WORKTREE_PATH',
     reason: 'Set by the team launch for each worker to its worktree; the advisor and the provider settings read it.',
+  },
+  {
+    name: 'OMC_WORKER_LAUNCH_ATTEMPT_ID',
+    reason: 'Set by the team launch for each worker to its launch attempt id, which the claims and the status of the worker carry as proof. The user does not set it.',
   },
   {
     name: 'OMC_PARALLEL_EXECUTION',

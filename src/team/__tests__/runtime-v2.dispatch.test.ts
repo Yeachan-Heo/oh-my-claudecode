@@ -3,6 +3,7 @@ import { existsSync, writeFileSync } from 'fs';
 import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, realpath, rename, rm, writeFile } from 'fs/promises';
 import { join, resolve } from 'path';
 import { removeWithPushGuardsAsync } from './push-guard-cleanup.js';
+import type { PaneTreeTermination } from '../tmux-session.js';
 
 import { execFileSync } from 'child_process';
 import { tmpdir } from 'os';
@@ -226,9 +227,9 @@ const mocks = vi.hoisted(() => {
     waitForPaneReady: vi.fn(),
     applyMainVerticalLayout: vi.fn(),
     killWorkerPanes: vi.fn(async () => undefined),
-    killOwnedWorkerPane: vi.fn<(ownership: { paneId: string }) => Promise<void>>(async () => {}),
+    killOwnedWorkerPane: vi.fn<(ownership: { paneId: string }) => Promise<PaneTreeTermination | null>>(async () => null),
     capturePaneProcessTree: vi.fn<(identity: unknown, paneId: string) => Promise<unknown>>(async () => null),
-    terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<void>>(async () => undefined),
+    terminatePaneProcessTree: vi.fn<(tree: unknown) => Promise<PaneTreeTermination>>(async () => ({ outcome: 'exited', survivors: [] })),
     // The proof that a pane is still a pane of the team's provider target, asked before a pane tree is read (set to owned before each test).
     verifyTeamTargetOwnership: vi.fn<(target: { paneId: string }) => Promise<{ kind: string }>>(async () => ({ kind: 'owned' })),
     killTeamSession: vi.fn(async () => {}),
@@ -959,6 +960,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     ));
     mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
       deadPanes.add(ownership.paneId);
+      return null;
     });
     return deadPanes;
   }
@@ -1197,7 +1199,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     mocks.capturePaneProcessTree.mockReset();
     mocks.capturePaneProcessTree.mockResolvedValue(null);
     mocks.terminatePaneProcessTree.mockReset();
-    mocks.terminatePaneProcessTree.mockResolvedValue(undefined);
+    mocks.terminatePaneProcessTree.mockResolvedValue({ outcome: 'exited', survivors: [] });
     mocks.verifyTeamTargetOwnership.mockReset();
     mocks.verifyTeamTargetOwnership.mockResolvedValue({ kind: 'owned' });
     mocks.getWorkerLiveness.mockReset();
@@ -3608,6 +3610,7 @@ describe('runtime v2 startup inbox dispatch', () => {
       mocks.killOwnedWorkerPane.mockImplementationOnce(async (...args: unknown[]) => {
         const [ownership] = args as [{ paneId: string }];
         deadPaneIds.add(ownership.paneId);
+        return null;
       });
       mocks.workerPaneBelongsToOwnedProviderTarget.mockImplementation(async (...args: unknown[]) => {
         const [{ paneId }] = args as [{ paneId: string }];
@@ -3677,7 +3680,7 @@ describe('runtime v2 startup inbox dispatch', () => {
     let events: string[] = [];
     const tree = (): string[] => events.filter(event => ['capture', 'provider terminated', 'terminate', 'terminate other', 'kill-pane'].includes(event));
 
-    function useFencedRetirement(options: { paneDeadAfterTermination?: boolean; kill?: (ownership: { paneId: string }) => Promise<void> } = {}): void {
+    function useFencedRetirement(options: { paneDeadAfterTermination?: boolean; kill?: (ownership: { paneId: string }) => Promise<PaneTreeTermination | null> } = {}): void {
       events = [];
       process.env.OMC_TEAM_KILL_PANE_TREE = '1';
       launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
@@ -3696,11 +3699,12 @@ describe('runtime v2 startup inbox dispatch', () => {
       });
       mocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
         events.push(captured === DETACHED ? 'terminate' : 'terminate other');
+        return { outcome: 'exited', survivors: [] };
       });
-      const kill = options.kill ?? (async () => undefined);
+      const kill = options.kill ?? (async () => null);
       mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
         events.push('kill-pane');
-        await kill(ownership);
+        return kill(ownership);
       });
       if (options.paneDeadAfterTermination) {
         mocks.getWorkerLiveness.mockImplementation(async () => (events.includes('provider terminated') ? 'dead' : 'alive'));
@@ -6803,6 +6807,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         ));
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           if (!settlementFails) deadPanes.add(ownership.paneId);
+          return null;
         });
         const splitDefault = mocks.splitTeamWorkerPaneWithEvidence.getMockImplementation()!;
         mocks.splitTeamWorkerPaneWithEvidence.mockImplementationOnce(async (...args: unknown[]) => {
@@ -7454,7 +7459,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         expect(retirementPending).toBe(true);
         expect(existsSync(splitPath)).toBe(true);
 
-        mocks.killOwnedWorkerPane.mockResolvedValue(undefined);
+        mocks.killOwnedWorkerPane.mockResolvedValue(null);
         mocks.getWorkerLiveness.mockResolvedValue('dead');
         const second = await executeRecovery(fixture);
         expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -7510,6 +7515,7 @@ describe('runtime v2 startup inbox dispatch', () => {
             killed = true;
             transientLivenessUnknown = true;
           }
+          return null;
         });
         const first = await executeRecovery(fixture);
         expect(first).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
@@ -7551,6 +7557,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         });
         mocks.terminatePaneProcessTree.mockImplementation(async (captured: unknown) => {
           events.push(captured === detached ? 'terminate' : 'terminate other');
+          return { outcome: 'exited', survivors: [] };
         });
         launchMocks.retireAndCleanupCurrentWorkerLaunchAttempt.mockImplementation(async (
           _attempt: DurableWorkerLaunchAttempt,
@@ -7638,6 +7645,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         // stops that pane now that the stop works, and the refusal is final.
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           deadPanes.add(ownership.paneId);
+          return null;
         });
         const second = await executeRecovery(fixture);
         expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -7748,6 +7756,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         startNewOwnerProcess();
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           deadPanes.add(ownership.paneId);
+          return null;
         });
         const second = await executeRecovery(fixture);
         expect(second).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -8019,6 +8028,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         mocks.getWorkerLiveness.mockImplementation(async (paneId: string) => dead.has(paneId) ? 'dead' : 'alive');
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           dead.add(ownership.paneId);
+          return null;
         });
         const result = await executeRecovery(fixture);
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_binary_attestation_failed' });
@@ -8044,6 +8054,7 @@ describe('runtime v2 startup inbox dispatch', () => {
         mocks.killOwnedWorkerPane.mockImplementation(async (ownership: { paneId: string }) => {
           if (ownership.paneId === '%3') throw new Error('owned_pane_tmux_server_identity_unknown');
           dead.add(ownership.paneId);
+          return null;
         });
         const result = await executeRecovery(fixture);
         expect(result).toMatchObject({ outcome: 'failed', committed: false, error: 'worker_cleanup_incomplete' });
