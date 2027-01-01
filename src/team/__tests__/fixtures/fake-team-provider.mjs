@@ -106,8 +106,9 @@ function parseRecoveryContinuations(inbox) {
     if (!owned || !checkpoint || !field('team_name') || !field('claim_token')) throw new Error('recovery_continuation_unparseable');
     const prefix = checkpoint[1].slice(0, checkpoint[1].indexOf('team api write-task-checkpoint'));
     return {
-      checkpointCommand: checkpoint[1]
-        .replace('<next_sequence>', String(Number(owned[2]) + 1))
+      sequence: Number(owned[2]) + 1,
+      checkpointCommand: sequence => checkpoint[1]
+        .replace('<next_sequence>', String(sequence))
         .replace('<safe_boundary_json>', '{}'),
       completeCommand: `${prefix}team api transition-task-status --input ${shellQuote(JSON.stringify({
         team_name: field('team_name'),
@@ -119,6 +120,18 @@ function parseRecoveryContinuations(inbox) {
       }))} --json`,
     };
   });
+}
+
+// As the Recovery Continuation instruction says, a checkpoint that reports publication_conflict is published again with a higher sequence.
+const CHECKPOINT_PUBLICATION_ATTEMPTS = 5;
+function publishContinuationCheckpoint({ checkpointCommand, sequence }) {
+  for (let next = sequence; ; next += 1) {
+    try {
+      return runTeamApi(checkpointCommand(next));
+    } catch (error) {
+      if (!String(error.message).includes('publication_conflict') || next - sequence + 1 >= CHECKPOINT_PUBLICATION_ATTEMPTS) throw error;
+    }
+  }
 }
 
 const banner = {
@@ -513,7 +526,7 @@ const SCENARIOS = {
     {
       name: 'write-checkpoint',
       skip: ({ continuations }) => continuations === undefined,
-      run: ({ continuations }) => { for (const { checkpointCommand } of continuations) runTeamApi(checkpointCommand); },
+      run: ({ continuations }) => { for (const continuation of continuations) publishContinuationCheckpoint(continuation); },
     },
     showFrame('busy', 'claude/2.1.325/busy-spinner.txt'),
     holdTask,
@@ -540,7 +553,7 @@ const SCENARIOS = {
     {
       name: 'write-checkpoint',
       skip: ({ continuations }) => continuations === undefined,
-      run: ({ continuations }) => { for (const { checkpointCommand } of continuations) runTeamApi(checkpointCommand); },
+      run: ({ continuations }) => { for (const continuation of continuations) publishContinuationCheckpoint(continuation); },
     },
     {
       name: 'complete-adopted-task',

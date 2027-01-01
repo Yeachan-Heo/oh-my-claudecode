@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
@@ -255,15 +255,23 @@ function paneScreen(paneId: string): string {
  * What the stand-in left behind: its own log, the PATH lookup of claude, and a direct run of its --version. The log is read
  * before the run, so the run's own lines do not hide the start that failed.
  */
+/** The stderr of a run, or a placeholder: a command that never started has no stderr at all, only an error. */
+function stderrText(result: SpawnSyncReturns<string>): string {
+  return result.stderr?.trim() || '(empty)';
+}
+
 function standInReport(): string {
   const logFile = join(state, 'stand-in.log');
   const log = existsSync(logFile) ? readFileSync(logFile, 'utf8').trim() : '(none: the stand-in never started)';
   const lookup = spawnSync('sh', ['-c', 'command -v claude'], { encoding: 'utf8', env: testEnv(), windowsHide: true });
   const run = spawnSync(join(bin, 'claude'), ['--version'], { encoding: 'utf8', env: testEnv(), timeout: 10_000, windowsHide: true });
+  const runOutcome = run.error
+    ? `could not start: ${run.error.message}`
+    : `exit ${run.status ?? `signal ${run.signal}`}, stderr:\n${stderrText(run)}`;
   return [
     `stand-in log:\n${log}`,
-    `PATH lookup: ${lookup.status === 0 ? lookup.stdout.trim() : `exit ${lookup.status}, stderr: ${lookup.stderr.trim() || '(empty)'}`}`,
-    `stand-in --version: exit ${run.status ?? `signal ${run.signal}`}, stderr:\n${run.stderr.trim() || '(empty)'}`,
+    `PATH lookup: ${lookup.status === 0 ? lookup.stdout.trim() : `exit ${lookup.status}, stderr: ${stderrText(lookup)}`}`,
+    `stand-in --version: ${runOutcome}`,
   ].join('\n');
 }
 
@@ -453,6 +461,12 @@ describe.skipIf(!REAL_TMUX)('omc mcp stale --restart', () => {
     restoreEnv('USERPROFILE', savedUserProfile);
     rmSync(root, { recursive: true, force: true });
   });
+
+  it('reports a stand-in that cannot start, and does not fail while reporting it', async () => {
+    rmSync(join(bin, 'claude'));
+    // No pane runs claude: the wait ends with the report, which must name the failed start of the missing stand-in.
+    await expect(claudeReady(SESSION, 'no-such-pane')).rejects.toThrow(/stand-in --version: could not start: spawnSync \S+ ENOENT/);
+  }, 60_000);
 
   it('restarts an idle session with its conversation and keeps --model opus', async () => {
     startPane(`claude --session-id ${SESSION} --model opus`);

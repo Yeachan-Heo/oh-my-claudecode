@@ -28,6 +28,7 @@ import { findPendingOwnedTask, hasCurrentWorkerStartupEvidence, isExactRecoveryS
 import { teamClaimTask, teamCreateTask, teamPublishTaskRecoveryCheckpoint, teamReopenFailedTask, teamTransitionTaskStatus, teamUpdateTask, teamWriteTaskApproval } from '../team-ops.js';
 import type { RecoverDeadWorkerOwnerInput } from '../runtime-owner-client.js';
 import { ensureRuntimeCheckpoints } from '../runtime-checkpoint.js';
+import { selectTaskRecoveryCheckpoint } from '../task-recovery-checkpoint.js';
 import { TeamPaths, absPath } from '../state-paths.js';
 import type { TaskRecoveryCheckpoint, TeamConfig, TeamTask, TeamTaskV2 } from '../types.js';
 
@@ -161,6 +162,8 @@ describe('own checkpoint as worker startup evidence', () => {
       resumePayload: { cursor: sequence },
     }, cwd);
     if (!published.ok) throw new Error(`publish failed: ${published.error}`);
+    // The task id is stored normalized, so the checkpoint belongs to the task '1' that selection compares with.
+    expect(published.checkpoint.task_id).toBe('1');
     return published;
   }
 
@@ -213,6 +216,8 @@ describe('own checkpoint as worker startup evidence', () => {
     const claimToken = await claimFirstTask('attempt-1');
     await adoptTask(await publishCheckpoint(claimToken, 1));
 
+    // The selection finds the resumed checkpoint, so only its claim of the dead worker keeps it from proving the start.
+    await expect(selectTaskRecoveryCheckpoint(teamName, await readTaskFile(), cwd)).resolves.toMatchObject({ ok: true, checkpoint: { claim_token: claimToken } });
     await expect(startupEvidence('worker-1', 'attempt-2')).resolves.toBe(false);
   });
 
@@ -230,6 +235,8 @@ describe('own checkpoint as worker startup evidence', () => {
     await publishCheckpoint('successor-token', 2);
     await rebindClaim('attempt-3');
 
+    // The checkpoint was published at the version before the rebind, so the selection refuses it as stale.
+    await expect(selectTaskRecoveryCheckpoint(teamName, await readTaskFile(), cwd)).resolves.toMatchObject({ ok: false, error: 'stale' });
     await expect(startupEvidence('worker-1', 'attempt-3')).resolves.toBe(false);
     await expect(startupEvidence('worker-1', 'attempt-2')).resolves.toBe(false);
   });
