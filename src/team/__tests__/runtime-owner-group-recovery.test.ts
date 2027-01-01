@@ -139,7 +139,17 @@ describe('service owner group classification and recovery', () => {
     writeFileSync(configPath, JSON.stringify(config));
 
     const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
-    const retirement = retireServiceOwnerGroupUnderLock(binding, owner, false, true);
+    // On a busy machine the scan for children can answer that processes changed all the time. Nothing was signalled then, so it is asked again.
+    const retire = async (attempts: number): Promise<unknown> => {
+      try {
+        return await retireServiceOwnerGroupUnderLock(binding, owner, false, true);
+      } catch (failure) {
+        if (attempts <= 1 || !String(failure).includes('proc_entries_changing')) throw failure;
+        expect(isProcessIdentityDead(owner)).toBe(false);
+        return retire(attempts - 1);
+      }
+    };
+    const retirement = retire(20);
     if (error === undefined) await expect(retirement).resolves.toBe(true);
     else await expect(retirement).rejects.toThrow(error);
     expect(isProcessIdentityDead(owner)).toBe(error === undefined);

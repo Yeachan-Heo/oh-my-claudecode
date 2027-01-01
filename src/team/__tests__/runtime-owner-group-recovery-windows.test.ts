@@ -128,6 +128,50 @@ describe('Windows owner tree classification and recovery', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32').each([
+    ['cannot tell whether a verified Windows helper is gone while its start time cannot be read, for a live owner', true, '2147483645', 'unknown'],
+    ['cannot tell whether a verified Windows helper is gone while its start time cannot be read, for an owner that has ended', false, '2147483645', 'unknown'],
+    ['ignores an unreadable Windows process that was never verified, for a live owner', true, '2147483643', 'ours-running'],
+    ['ignores an unreadable Windows process that was never verified, for an owner that has ended', false, '2147483643', 'stopped'],
+  ] as const)('%s', (_name, isOwnerAlive, unreadablePid, status) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const restorePowerShell = installFakeWindowsPowerShell([
+      '1|0|1|1|System|',
+      ...(isOwnerAlive ? ['2147483647|1|1000|1000|owner.exe|'] : []),
+      `${unreadablePid}|2147483646|||node.exe|node helper.js`,
+    ].join('\n') + '\n');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const tree = readWindowsOwnerTree(2_147_483_647, '1000', ['C:\\repo'], new Set(['2147483646:2000', '2147483645:3000']));
+      expect(tree.status).toBe(status);
+      if (tree.status === 'unknown') expect(tree.pids).toContain(2_147_483_645);
+    } finally {
+      restorePowerShell();
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'does not report a Windows owner tree as terminated while a helper of it is listed without a readable start time',
+    async () => {
+      const original = Object.getOwnPropertyDescriptor(process, 'platform');
+      const restorePowerShell = installFakeWindowsPowerShell([
+        '1|0|1|1|System|',
+        '2147483647|1|1000|1000|owner.exe|',
+        '2147483646|2147483647|2000|2000|git.exe|git status',
+        '2147483645|2147483646|3000|3000|node.exe|node helper.js',
+      ].join('\n') + '\n', { afterTermination: '1|0|1|1|System|\n2147483645|2147483646|||node.exe|node helper.js\n', expectedTargetCount: 3 });
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      try {
+        await expect(terminateServiceOwnerProcessGroup(2_147_483_647, 'win32:1000', 'win32:1000', 10_000))
+          .resolves.toBe('unknown');
+      } finally {
+        restorePowerShell();
+        if (original) Object.defineProperty(process, 'platform', original);
+      }
+    },
+  );
+
   it.skipIf(process.platform === 'win32')(
     'includes creation-bound Windows descendants while the owner is alive',
     () => {

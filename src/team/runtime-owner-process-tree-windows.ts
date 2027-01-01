@@ -215,6 +215,7 @@ export function windowsOwnerStartTicks(
  * as the owner's only if it is in `verified`, the processes (`pid:startTicks`)
  * found under the live owner before. Any other makes the tree unknown.
  * A verified process stays the owner's when its own parent has exited, and its children with it.
+ * While its PID is listed without a readable start time, it may still run, which makes the tree unknown.
  *
  * A hook grandchild can outlive its direct parent, breaking the parent chain.
  * Once the owner is dead, we also inspect the same table for processes started
@@ -287,8 +288,15 @@ export function readWindowsOwnerTree(
     members.push({ pid: child.pid, startTicks: child.startTicks, depth: 0 });
     queue.push({ pid: child.pid, startTicks: ticks, depth: 0 });
   }
+  const verifiedPids = new Set(Array.from(verified, (identity) => Number(identity.split(':')[0])));
   for (const [verifiedPid, { startTicks }] of table) {
-    if (startTicks === null || !verified.has(`${verifiedPid}:${startTicks}`) || seen.has(verifiedPid) || selfAndAncestors.has(verifiedPid)) continue;
+    if (!verifiedPids.has(verifiedPid) || seen.has(verifiedPid) || selfAndAncestors.has(verifiedPid)) continue;
+    if (startTicks === null || !/^[1-9]\d*$/.test(startTicks)) {
+      ambiguous = true;
+      ambiguousPids.add(verifiedPid);
+      continue;
+    }
+    if (!verified.has(`${verifiedPid}:${startTicks}`)) continue;
     seen.add(verifiedPid);
     members.push({ pid: verifiedPid, startTicks, depth: 0 });
     queue.push({ pid: verifiedPid, startTicks: BigInt(startTicks), depth: 0 });

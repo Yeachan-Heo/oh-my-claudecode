@@ -2715,7 +2715,8 @@ export async function startMergeOrchestrator(
         if (!/^0+$/.test(blob)) changes.add(`blob ${blob}`);
       }
       let inHunk = false;
-      const patch = gitOutputOfAnySize(config.repoRoot, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', '--ignore-submodules=none', ...range);
+      // `--text`: a `-diff` attribute must not hide the lines.
+      const patch = gitOutputOfAnySize(config.repoRoot, 'diff', '-U0', '--text', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', '--ignore-submodules=none', ...range);
       for (const line of patch.split('\n')) {
         if (line.startsWith('diff --git ')) inHunk = false;
         else if (line.startsWith('@@ ')) inHunk = true;

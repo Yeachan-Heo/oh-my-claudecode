@@ -1,6 +1,6 @@
 // An owner saves the worker's work. With no owner running, the worker throws it away with a hard reset onto the leader and commits new work.
 // That must merge, also when the old or the new work is a diff of more than 1 MiB. Work that the leader removed must not come back,
-// also when Git is set to leave changes outside of the team's subfolder, or of submodules, out of a diff.
+// also when Git is set to leave changes outside of the team's subfolder, of submodules, or the lines of some files out of a diff.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -29,9 +29,11 @@ describe('large work after a reset', () => {
     { old: 0, own: 0, leaderDid: 'removed', then: 'new work', folder: 'sub' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', submodule: true },
     { old: 0, own: 0, leaderDid: 'removed', then: 'new work', submodule: true },
-  ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string; submodule?: boolean }>;
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', noDiff: true },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'new work', noDiff: true },
+  ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string; submodule?: boolean; noDiff?: boolean }>;
 
-  it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then, folder $folder, submodule $submodule', async ({ old, own, leaderDid, then, folder, submodule }) => {
+  it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then, folder $folder, submodule $submodule, -diff $noDiff', async ({ old, own, leaderDid, then, folder, submodule, noDiff }) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -42,6 +44,7 @@ describe('large work after a reset', () => {
     const { leaderBranch } = fixture;
     git(repoRoot, 'checkout', '-q', leaderBranch);
     appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/exclude')), '.omc/\n');
+    if (noDiff) appendFileSync(join(repoRoot, git(repoRoot, 'rev-parse', '--git-path', 'info/attributes')), '*.txt -diff\n');
     const base = fixture.getBranchSha(leaderBranch);
     const worker = fixture.workers[0]!;
     const cwd = worker.worktreePath;
@@ -75,12 +78,18 @@ describe('large work after a reset', () => {
       git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'publish worker', worker.branch);
       git(repoRoot, 'reset', '-q', '--hard', leader);
       // Without the removal in the leader's reflog, only the repeated work shows it.
-      if (folder || submodule) git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${leaderBranch}`);
+      if (folder || submodule || noDiff) git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${leaderBranch}`);
     }
     git(cwd, 'reset', '-q', '--hard', leaderBranch);
     if (then === 'old work again') {
       if (submodule) addSubmodule();
       else git(cwd, 'checkout', '-q', saved, '--', 'worker.txt');
+      if (noDiff) {
+        // A new name and new contents: only a line shows that it is the old work.
+        git(cwd, 'mv', 'worker.txt', 'moved.txt');
+        appendFileSync(join(cwd, 'moved.txt'), 'one more line of the worker\n');
+        git(cwd, 'add', 'moved.txt');
+      }
     }
     writeFileSync(join(cwd, 'own.txt'), text('own', own));
     git(cwd, 'add', 'own.txt');
@@ -93,7 +102,7 @@ describe('large work after a reset', () => {
     active = undefined;
     const has = (path: string): boolean => spawnSync('git', ['cat-file', '-e', `${leaderBranch}:${path}`], { cwd: repoRoot }).status === 0;
     const merged = has('own.txt');
-    const removedBack = published && has(submodule ? 'lib' : 'worker.txt');
+    const removedBack = published && (has(submodule ? 'lib' : 'worker.txt') || has('moved.txt'));
     expect(removedBack).toBe(false);
     expect(merged).toBe(then === 'new work');
     expect(unmerged).toHaveLength(merged ? 0 : 1);
