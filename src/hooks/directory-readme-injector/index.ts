@@ -19,6 +19,7 @@ import {
 import { AGENTS_FILENAME, CONTEXT_FILENAMES, README_FILENAME, TRACKED_TOOLS } from './constants.js';
 import { packContext } from '../context-limit-notice.js';
 import { isNativeDedupeEnabled, loadInstructionsLoadedRealPaths } from '../rules-injector/instructions-loaded.js';
+import { injectedRulesStoreKey } from '../rules-injector/storage.js';
 
 // Re-export submodules
 export * from './types.js';
@@ -101,13 +102,14 @@ function truncateContent(
  * @returns Hook handlers for tool execution
  */
 export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
+  // Keyed by store key: the session id, or the session and subagent id (see injectedRulesStoreKey).
   const sessionCaches = new Map<string, Set<string>>();
 
-  function getSessionCache(sessionID: string): Set<string> {
-    if (!sessionCaches.has(sessionID)) {
-      sessionCaches.set(sessionID, loadInjectedPaths(sessionID));
+  function getSessionCache(storeKey: string): Set<string> {
+    if (!sessionCaches.has(storeKey)) {
+      sessionCaches.set(storeKey, loadInjectedPaths(storeKey));
     }
-    return sessionCaches.get(sessionID)!;
+    return sessionCaches.get(storeKey)!;
   }
 
   function resolveFilePath(filePath: string): string | null {
@@ -227,6 +229,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
   function processFilePathForContextFiles(
     filePath: string,
     sessionID: string,
+    agentId: string,
     maxChars: number,
     measure: (text: string) => number,
   ): string {
@@ -234,7 +237,10 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     if (!resolved || isInNodeModules(resolved)) return '';
 
     const dir = dirname(resolved);
-    const cache = getSessionCache(sessionID);
+    // The injected-file record is per session, and per subagent within it, as the injected-rule record is.
+    const storeKey = injectedRulesStoreKey(sessionID, agentId);
+    const cache = getSessionCache(storeKey);
+    // The InstructionsLoaded journal is per session only.
     const nativeRealPaths = isNativeDedupeEnabled() ? loadInstructionsLoadedRealPaths(sessionID) : new Set<string>();
     const entries = [];
     for (const contextPath of findContextFilesUp(dir)) {
@@ -266,7 +272,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
     const { text, accepted } = packContext(entries, maxChars, measure);
     if (accepted.length) {
       for (const entry of accepted) cache.add(entry.path);
-      saveInjectedPaths(sessionID, cache);
+      saveInjectedPaths(storeKey, cache);
     }
 
     return text;
@@ -274,7 +280,7 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
 
   return {
     /**
-     * Process a tool execution and inject READMEs if relevant.
+     * Process a tool execution and inject READMEs if relevant. `agentId` is the subagent that made the call ('' for the main session).
      */
     processToolExecution: (
       toolName: string,
@@ -282,12 +288,13 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
       sessionID: string,
       maxChars: number = Infinity,
       measure: (text: string) => number = text => text.length,
+      agentId: string = '',
     ): string => {
       if (!TRACKED_TOOLS.includes(toolName.toLowerCase())) {
         return '';
       }
 
-      return processFilePathForContextFiles(filePath, sessionID, maxChars, measure);
+      return processFilePathForContextFiles(filePath, sessionID, agentId, maxChars, measure);
     },
 
     /**
@@ -316,7 +323,9 @@ export function createDirectoryReadmeInjectorHook(workingDirectory: string) {
      * Clear session cache when session ends.
      */
     clearSession: (sessionID: string): void => {
-      sessionCaches.delete(sessionID);
+      for (const storeKey of [...sessionCaches.keys()]) {
+        if (storeKey === sessionID || storeKey.startsWith(`${sessionID}.`)) sessionCaches.delete(storeKey);
+      }
       clearInjectedPaths(sessionID);
     },
 

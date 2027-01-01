@@ -25,6 +25,7 @@ import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { getOmcRoot, getSessionStateDir } from '../../lib/worktree-paths.js';
 import { FEEDBACK_BASELINE_FILENAME } from '../../hooks/ralph/feedback-baseline.js';
 import { PRD_FILENAME, type PRD } from '../../hooks/ralph/prd.js';
+import { AFK_INCLUDE_USER_SETTINGS_ENV } from '../../hooks/session-end/spawn-next.js';
 import { killProcessTree } from '../../platform/process-utils.js';
 import { quoteForCmd } from '../tmux-utils.js';
 
@@ -80,6 +81,8 @@ export interface RalphLoopDeps {
   workerArgv: (task: string, sessionId: string) => string[];
   /** Materializes the ralph skill into the project before the first session. */
   prepareSkill: (directory: string) => { status: string; path: string } | null;
+  /** Why the sessions must not start (the hard budget hook would not load), or null. Checked before the first session. */
+  hardBudgetRefusal: () => string | null;
   /** The SHIP gate's inputs, read once before the first session: a worker can rewrite the PRD later. */
   gateCommands: (directory: string, approve?: boolean | string) => LoopGate;
   /** `omc ralph verify` for one session, run with the gate commands. Its console output is captured as the gate report. */
@@ -127,6 +130,11 @@ export function ralphLoopCommand(cmd: Command, deps: RalphLoopDeps): Command {
 }
 
 async function runRalphLoop(task: string, options: LoopOptions, deps: RalphLoopDeps, directory: string): Promise<number> {
+  const refusal = deps.hardBudgetRefusal();
+  if (refusal !== null) {
+    console.error(`omc ralph loop refused: ${refusal}`);
+    return 1;
+  }
   const maxIterations = parseMaxIterations(options.maxIterations);
   if (maxIterations === null) {
     console.error(`omc ralph loop: --max-iterations must be an integer from 1 to ${RALPH_LOOP_MAX_ITERATIONS}`);
@@ -370,14 +378,15 @@ function reviewPrompt(task: string, prd: PRD | null): string {
   ].join('\n');
 }
 
-function reviewerArgv(prompt: string, sessionId: string): string[] {
+function reviewerArgv(prompt: string, sessionId: string, includeUserSettings = process.env[AFK_INCLUDE_USER_SETTINGS_ENV] === '1'): string[] {
   return [
     '-p', prompt,
     '--session-id', sessionId,
     '--tools', REVIEWER_TOOLS,
     '--disallowedTools', REVIEWER_DISALLOWED_TOOLS,
     '--allowedTools', REVIEWER_ALLOWED_TOOLS,
-    '--setting-sources', 'project,local',
+    // User-level hooks (the budget gate) load for the reviewer only with the same opt-in as the worker.
+    '--setting-sources', includeUserSettings ? 'user,project,local' : 'project,local',
   ];
 }
 

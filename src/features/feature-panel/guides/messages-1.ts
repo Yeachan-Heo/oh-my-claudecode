@@ -10,6 +10,15 @@ export const guide: GuideFile = {
     },
   },
   features: {
+    phone: {
+      does: 'Lets you call your own phone number and talk with the Claude Code session on your computer in the middle of the call. The session can read files and run commands while you talk to it, and your speech and its answers are spoken aloud.',
+      when: 'You are away from the computer and want to give Claude a task by voice, or hear how a long run is going.',
+      example: 'You call your own number and say "run the tests and tell me the result". The session runs them and answers on the call.',
+      after: 'Off by default: export OMC_PHONE=1 in the shell before omc phone setup. Setup needs a paid Twilio account with a voice number, and OpenAI, Fish Audio and LiveKit keys, with external models enabled. Each call is billed. omc phone stop and omc phone remove work without the switch.',
+      with: [
+        { feature: 'voice-call', why: 'The other phone tool, set up in calls.json with its own switch.' },
+      ],
+    },
     notify: {
       does: 'Reports three moments of a session. The start message gives the project and time, the end message the duration and reason, and the idle message says Claude has finished and waits for you. In tmux, a program that keeps terminals running, the last two also show terminal lines.',
       when: 'Claude works for twenty minutes in another window and you want to know the moment it stops.',

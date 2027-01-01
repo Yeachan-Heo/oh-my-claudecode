@@ -185,6 +185,27 @@ export function isProcessAlive(pid: number): boolean {
 }
 
 /**
+ * True when the pid no longer runs: gone, or on Linux a dead (X) process or a zombie (Z) with no other thread left.
+ * A zombie whose leader thread ended while another thread still runs (num_threads above 1) is still running.
+ */
+export function hasProcessEnded(pid: number): boolean {
+  if (!isProcessAlive(pid)) return true;
+  if (process.platform !== 'linux') return false;
+  try {
+    // The command name may contain ') '; the fields follow the closing ')' at the last such delimiter.
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const close = stat.lastIndexOf(')');
+    const fields = close === -1 ? [] : stat.slice(close + 1).trimStart().split(' ');
+    // num_threads is stat field 20: index 17 here, since the state is index 0.
+    if (fields[0] === 'X') return true;
+    return fields[0] === 'Z' && !(Number(fields[17]) > 1);
+  } catch {
+    // An unreadable stat is not proof of an end: the pid has ended only if it no longer answers signal 0.
+    return !isProcessAlive(pid);
+  }
+}
+
+/**
  * Get process start time for PID reuse detection.
  * Returns milliseconds timestamp on macOS/Windows, jiffies on Linux.
  */

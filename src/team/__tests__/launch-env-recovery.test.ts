@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
-import { writeFileSync } from 'fs';
-import { join } from 'path';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises';
+import { realpathSync, writeFileSync } from 'fs';
+import { delimiter, join } from 'path';
 import { tmpdir } from 'os';
 import { TeamPaths, absPath } from '../state-paths.js';
 import { removeWithPushGuards } from './push-guard-cleanup.js';
@@ -297,5 +297,92 @@ describe('launch environment recorded on a worker, across recovery, start and sc
     expect(env.ANTHROPIC_MODEL).toBe('current-model');
     expect(env).not.toHaveProperty('CLAUDE_CODE_USE_BEDROCK');
     expect(env.OMC_TEAM_WORKER).toBe(`${TEAM}/worker-1`);
+  });
+
+  // A project with a GitHub account gives its workers the session-bus and keyring variables at start, recovery and scale-up.
+  // They hold addresses only, never the token: the fake gh below prints a token, so a token reaching a worker would show.
+  describe.skipIf(process.platform === 'win32')('account passthrough to a worker, across start, recovery and scale-up', () => {
+    const ACCOUNT_LOGIN = 'work';
+    const RUNTIME_DIR = '/run/user/1000';
+    let binDir = '';
+
+    beforeEach(async () => {
+      binDir = realpathSync.native(await mkdtemp(join(tmpdir(), 'launch-env-gh-')));
+      await writeFile(join(binDir, 'gh'), '#!/bin/sh\necho tok-work\n');
+      await chmod(join(binDir, 'gh'), 0o755);
+      vi.stubEnv('PATH', `${binDir}${delimiter}${process.env.PATH ?? ''}`);
+      vi.stubEnv('XDG_RUNTIME_DIR', RUNTIME_DIR);
+      vi.stubEnv('GH_TOKEN', undefined);
+      vi.stubEnv('GITHUB_TOKEN', undefined);
+      vi.stubEnv('OMC_TEAM_EXECUTION_BACKEND', undefined);
+    });
+
+    afterEach(async () => {
+      if (binDir) await rm(binDir, { recursive: true, force: true });
+    });
+
+    function assignAccount(dir: string): void {
+      execFileSync('git', ['config', '--local', 'omc.githubAccount', ACCOUNT_LOGIN], { cwd: dir, stdio: 'pipe' });
+      execFileSync('git', ['config', '--local', 'omc.githubHost', 'github.com'], { cwd: dir, stdio: 'pipe' });
+    }
+
+    // The environment the pane spawn passed to the worker of this name; a missing spawn fails the test.
+    function spawnedEnvOf(workerName: string): Record<string, string | undefined> {
+      const call = mocks.spawnOwnedWorkerInPane.mock.calls.find(
+        (args) => (args[2] as { workerName?: string } | undefined)?.workerName === workerName,
+      );
+      const config = call?.[2] as { envVars: Record<string, string | undefined> } | undefined;
+      if (!config) throw new Error(`no pane spawn for ${workerName}`);
+      return config.envVars;
+    }
+
+    it('gives a started worker the session-bus and keyring variables, never the token', async () => {
+      assignAccount(cwd);
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      await startTeamV2({ teamName: `${TEAM}-acct-start`, workerCount: 1, agentTypes: ['codex'], tasks: TASKS, cwd, pluginConfig: {} });
+
+      const envVars = spawnedEnvOf('worker-1');
+      expect(envVars.XDG_RUNTIME_DIR).toBe(RUNTIME_DIR);
+      expect(envVars).not.toHaveProperty('GH_TOKEN');
+      expect(Object.values(envVars)).not.toContain('tok-work');
+    });
+
+    it('gives a recovered worker the session-bus and keyring variables, never the token', async () => {
+      assignAccount(cwd);
+      const env = await recoveredEnv({});
+      expect(env.XDG_RUNTIME_DIR).toBe(RUNTIME_DIR);
+      expect(env).not.toHaveProperty('GH_TOKEN');
+      expect(Object.values(env)).not.toContain('tok-work');
+    });
+
+    it('gives a worker added by scale-up the same variables, from the environment scale-up is given', async () => {
+      assignAccount(cwd);
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      const { scaleUp } = await import('../scaling.js');
+      await startTeamV2({ teamName: `${TEAM}-acct-scale`, workerCount: 1, agentTypes: ['codex'], tasks: TASKS, cwd, pluginConfig: {} });
+
+      const scaleEnv = { ...SCALE_ENV, XDG_RUNTIME_DIR: RUNTIME_DIR } as NodeJS.ProcessEnv;
+      const result = await scaleUp(`${TEAM}-acct-scale`, 1, 'codex', TASKS, cwd, scaleEnv);
+      expect(result).toMatchObject({ ok: true, newWorkerCount: 2 });
+
+      const envVars = spawnedEnvOf('worker-2');
+      expect(envVars.XDG_RUNTIME_DIR).toBe(RUNTIME_DIR);
+      expect(envVars).not.toHaveProperty('GH_TOKEN');
+      expect(Object.values(envVars)).not.toContain('tok-work');
+    });
+
+    it('adds none of these variables to a project without an account, at start, recovery and scale-up', async () => {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+      const { scaleUp } = await import('../scaling.js');
+      await startTeamV2({ teamName: `${TEAM}-no-account`, workerCount: 1, agentTypes: ['codex'], tasks: TASKS, cwd, pluginConfig: {} });
+
+      const scaleEnv = { ...SCALE_ENV, XDG_RUNTIME_DIR: RUNTIME_DIR } as NodeJS.ProcessEnv;
+      const result = await scaleUp(`${TEAM}-no-account`, 1, 'codex', TASKS, cwd, scaleEnv);
+      expect(result).toMatchObject({ ok: true, newWorkerCount: 2 });
+
+      expect(spawnedEnvOf('worker-1')).not.toHaveProperty('XDG_RUNTIME_DIR');
+      expect(spawnedEnvOf('worker-2')).not.toHaveProperty('XDG_RUNTIME_DIR');
+      expect(await recoveredEnv({})).not.toHaveProperty('XDG_RUNTIME_DIR');
+    });
   });
 });

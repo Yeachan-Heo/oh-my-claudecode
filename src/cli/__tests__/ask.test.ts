@@ -444,6 +444,51 @@ describe('parseAskArgs', () => {
   it('rejects unsupported provider matrix', () => {
     expect(() => parseAskArgs(['openai', 'hi'])).toThrow(/Invalid provider/i);
   });
+
+  const lateFlags = [
+    ['--read-only', ['--read-only']],
+    ['--allow-write', ['--allow-write']],
+    ['--agent-prompt', ['--agent-prompt', 'critic']],
+    ['--agent-prompt', ['--agent-prompt=critic']],
+  ] as const;
+
+  it.each(['-p', '--print', '--prompt'].flatMap((promptFlag) => lateFlags.map(([name, late]) => ({ promptFlag, name, late }))))(
+    'refuses $late after $promptFlag',
+    ({ promptFlag, name, late }) => {
+      const message = `Put ${name} before ${promptFlag}:`;
+      expect(() => parseAskArgs(['codex', promptFlag, 'review this', ...late])).toThrow(message);
+      expect(() => parseAskArgs(['codex', promptFlag, ...late, 'review this'])).toThrow(message);
+      expect(() => parseAskArgs(['codex', `${promptFlag}=review this`, ...late])).toThrow(message);
+      expect(() => parseAskArgs(['codex', promptFlag, 'review this', ...late])).toThrow(/Usage: omc ask/);
+    },
+  );
+
+  it.each(['-p', '--print', '--prompt'])('refuses --prompt-stdin after %s and says that it replaces the prompt', (promptFlag) => {
+    const message = `--prompt-stdin takes the whole prompt from stdin: use it in the place of ${promptFlag}`;
+    expect(() => parseAskArgs(['codex', promptFlag, 'review this', '--prompt-stdin'])).toThrow(message);
+    expect(() => parseAskArgs(['codex', `${promptFlag}=review this`, '--prompt-stdin'])).toThrow(message);
+  });
+
+  it('refuses a late --agent-prompt= with spaces around the role', () => {
+    for (const late of ['--agent-prompt=critic ', '--agent-prompt= critic']) {
+      expect(() => parseAskArgs(['codex', '-p', 'review', late])).toThrow('Put --agent-prompt before -p');
+    }
+  });
+
+  it('takes a quoted prompt that starts with one of its own flags', () => {
+    for (const prompt of ['--agent-prompt=critic is not working; why?', '--read-only does nothing; why?', '--prompt-stdin hangs']) {
+      expect(parseAskArgs(['codex', '--prompt', prompt])).toEqual({ provider: 'codex', prompt });
+    }
+  });
+
+  it('takes a quoted prompt that names its own flags, and an unquoted prompt without them', () => {
+    const prompt = 'explain --read-only, --allow-write, --prompt-stdin and --agent-prompt=critic';
+    expect(parseAskArgs(['codex', '--prompt', prompt])).toEqual({ provider: 'codex', prompt });
+    expect(parseAskArgs(['codex', `--prompt=${prompt}`])).toEqual({ provider: 'codex', prompt });
+    expect(parseAskArgs(['codex', '-p', 'explain', 'the', '--verbose', 'flag'])).toEqual({ provider: 'codex', prompt: 'explain the --verbose flag' });
+    expect(parseAskArgs(['codex', '--print=explain', 'the', '--verbose', 'flag'])).toEqual({ provider: 'codex', prompt: 'explain the --verbose flag' });
+    expect(parseAskArgs(['codex', '--read-only', '--prompt', 'review this'])).toEqual({ provider: 'codex', prompt: 'review this', readOnly: true });
+  });
 });
 
 describe('omc ask command', () => {

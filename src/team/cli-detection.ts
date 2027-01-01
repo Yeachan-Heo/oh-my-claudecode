@@ -32,7 +32,7 @@ interface ProbeExecutionResult extends CliProbeResult {
   versionExitedZero: boolean;
 }
 
-type SpawnResult = {
+export type SpawnResult = {
   status: number | null;
   signal: NodeJS.Signals | null;
   stdout?: string | Buffer;
@@ -53,6 +53,7 @@ const VERSION_TIMEOUT_MS = 3000;
 const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 const SAFE_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
 const SAFE_BATCH_PATH = /^[A-Za-z]:\\(?:[A-Za-z0-9 ._-]+\\)*[A-Za-z0-9 ._-]+\.(?:cmd|bat)$/i;
+const SAFE_BATCH_ARGUMENT = /^[A-Za-z0-9._-]+$/;
 const VALID_BATCH_EXTENSIONS = new Set(['.cmd', '.bat']);
 const ADMITTED_BATCH_START_ERRORS = new Set(['ENOENT', 'UNKNOWN', 'EINVAL']);
 const DEFAULT_COMSPEC = 'C:\\Windows\\System32\\cmd.exe';
@@ -183,19 +184,24 @@ function canUseBatchFallback(
   return ADMITTED_BATCH_START_ERRORS.has(errorCode(directResult.error) ?? '');
 }
 
-function runBatchVersion(resolvedPath: string): SpawnResult | undefined {
+/**
+ * Runs a batch file through the validated COMSPEC. The arguments must be literal words, so the raw command tail
+ * needs no quoting beyond the path. Returns undefined when COMSPEC or the arguments are unusable.
+ */
+function runBatchCommand(resolvedPath: string, args: readonly string[], timeoutMs: number): SpawnResult | undefined {
   const comspec = validatedComspec();
   if (!comspec) return undefined;
+  if (!args.every((arg) => SAFE_BATCH_ARGUMENT.test(arg))) return undefined;
 
-  // cmd.exe parses the raw command tail itself. The closed path grammar makes
+  // cmd.exe parses the raw command tail itself. The closed path grammar and literal words make
   // this fixed payload safe to pass verbatim and avoids Node re-quoting it.
 
   try {
     return spawnSync(
       comspec,
-      ['/d', '/v:off', '/s', '/c', `""${resolvedPath}" --version"`],
+      ['/d', '/v:off', '/s', '/c', `""${resolvedPath}" ${args.join(' ')}"`],
       {
-        timeout: VERSION_TIMEOUT_MS,
+        timeout: timeoutMs,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         shell: false,
@@ -207,6 +213,10 @@ function runBatchVersion(resolvedPath: string): SpawnResult | undefined {
   } catch {
     return undefined;
   }
+}
+
+function runBatchVersion(resolvedPath: string): SpawnResult | undefined {
+  return runBatchCommand(resolvedPath, ['--version'], VERSION_TIMEOUT_MS);
 }
 
 function failedVersionResult(resolvedPath: string, error = VERSION_ERROR): ProbeExecutionResult {
@@ -295,6 +305,30 @@ function executeCliProbe(binary: string, platform: NodeJS.Platform): ProbeExecut
 /** Resolve a provider CLI and perform a bounded, shell-free optional version probe. */
 export function probeCli(binary: string, platform: NodeJS.Platform = process.platform): CliProbeResult {
   return publicProbeResult(executeCliProbe(binary, platform));
+}
+
+/**
+ * Runs a resolved CLI with fixed literal arguments, shell-free. A .cmd or .bat that Node refuses to start directly
+ * is run through the validated COMSPEC, as the version probe does. When that fallback is not admitted, the direct
+ * result is returned, so the caller sees the start error.
+ */
+export function runResolvedCli(resolvedPath: string, args: readonly string[], timeoutMs: number): SpawnResult {
+  const model = platformModel(process.platform);
+  let direct: SpawnResult;
+  try {
+    direct = spawnSync(resolvedPath, args, {
+      timeout: timeoutMs,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+      windowsHide: true,
+    }) as SpawnResult;
+  } catch (error) {
+    return { status: null, signal: null, error: error as NodeJS.ErrnoException };
+  }
+
+  if (!canUseBatchFallback(resolvedPath, direct, model) || !isLiteralSafeBatchPath(resolvedPath)) return direct;
+  return runBatchCommand(resolvedPath, args, timeoutMs) ?? direct;
 }
 
 /** Resolve the executable for a fresh team launch, before optional diagnostics. */

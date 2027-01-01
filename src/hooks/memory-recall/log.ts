@@ -5,7 +5,7 @@
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { memoryStateRoot } from '../../lib/memory-location.js';
 
 export interface ShadowRow {
   ts: string;
@@ -28,7 +28,7 @@ export interface RecallFailedRow {
 }
 
 function logDir(root: string): string {
-  return join(getOmcRoot(root), 'state', 'memory-recall');
+  return join(memoryStateRoot(root), 'state', 'memory-recall');
 }
 
 export function shadowPath(root: string): string {

@@ -116,10 +116,11 @@ function findGitRootFs(directory) {
 }
 
 // The top level git reports for a directory ({ top }, top null when git says none), and absent: true only when git cannot be
-// spawned (ENOENT). A timeout or a non-zero exit leaves absent false.
-function gitTopLevelBySpawn(directory) {
+// spawned (ENOENT). A timeout or a non-zero exit leaves absent false. The limit is the caller's: the memory probes use 5000 ms,
+// the state probe its own 2000 ms.
+function gitTopLevelBySpawn(directory, timeoutMs) {
   try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim() || null;
+    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: timeoutMs, env: gitEnv() }).trim() || null;
     return { top, absent: false };
   } catch (error) {
     return { top: null, absent: error?.code === 'ENOENT' };
@@ -135,7 +136,7 @@ function probeGitRoot(directory) {
   // consumer (guardrails, watchdog, session restore) at ~/.omc.
   const fsRoot = findGitRootFs(directory);
   if (!fsRoot) return null;
-  const { top, absent } = gitTopLevelBySpawn(directory);
+  const { top, absent } = gitTopLevelBySpawn(directory, 2000);
   return { root: top || fsRoot, gitAbsent: absent };
 }
 
@@ -184,7 +185,7 @@ function canonicalPath(path) {
   }
 }
 
-function isSafeWorkspaceRoot(workspaceRoot) {
+export function isSafeWorkspaceRoot(workspaceRoot) {
   const home = canonicalPath(homedir());
   const candidate = canonicalPath(workspaceRoot);
   if (candidate === home || dirname(candidate) === candidate) return false;
@@ -231,16 +232,10 @@ export function anchoredOmcRootSync(directory) {
   return join(stateTopOf(gitRoot), '.omc');
 }
 
-// Mirror the canonical resolver: a Git submodule's state lives in the
-// superproject's .omc, not the submodule checkout. The inline fallback
-// otherwise returns <superproject>/sub/.omc where getOmcRoot returns
-// <superproject>/.omc, splitting the state tree.
+// Mirror the canonical resolver: a Git submodule's state lives in the outermost superproject's .omc (resolveSuperprojectRoot),
+// not the submodule checkout. Stopping one level up would split the state tree for a submodule of a submodule.
 function stateTopOf(gitRoot) {
-  try {
-    const superproject = execFileSync('git', ['rev-parse', '--show-superproject-working-tree'], { cwd: gitRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() }).trim();
-    if (superproject) return superproject;
-  } catch {}
-  return gitRoot;
+  return superprojectOf(gitRoot) ?? gitRoot;
 }
 
 /**
@@ -278,7 +273,7 @@ function resolveDistStateRoot(directory, mod) {
 // the checkout this file sits in (scripts/lib/state-root.mjs -> ../../dist). resolveOmcStateRoot does not use it: it takes the built
 // module from CLAUDE_PLUGIN_ROOT alone. An empty CLAUDE_PLUGIN_ROOT opts out, and so does a standalone install, which has no dist
 // beside its scripts/lib. Returns '' when there is no module to load.
-function builtWorktreePathsUrl() {
+export function builtWorktreePathsUrl() {
   const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT ?? join(dirname(fileURLToPath(import.meta.url)), '..', '..');
   const distPath = pluginRoot ? join(pluginRoot, 'dist', 'lib', 'worktree-paths.js') : '';
   return distPath && existsSync(distPath) ? pathToFileURL(distPath).href : '';
@@ -346,6 +341,53 @@ export async function projectOmcRoot(directory) {
   // (git cannot be spawned) uses the inline resolver. A timeout or a non-zero exit keeps the built resolver, so the state of
   // one repository stays in one tree.
   return resolveOmcStateRoot(root, !inWorkspace && probe.gitAbsent);
+}
+
+// The session anchor, as resolveSessionStateAnchor in src/lib/worktree-paths.ts: the git top level under OMC_STATE_DIR, else the worktree root
+// (the outermost superproject of a submodule). The directory itself outside git.
+export function sessionAnchorOf(directory) {
+  if (process.env.OMC_STATE_DIR) return gitTopOf(directory) ?? directory;
+  const top = gitTopOf(directory);
+  return top === null ? directory : stateTopOf(top);
+}
+
+// The git top level of a directory as getGitTopLevel reports it (src/lib/worktree-paths.ts), in the native form of
+// nativeRealpath: null outside a repository and when git cannot say. The 5000 ms limit is the memory probes' limit.
+export function gitTopOf(directory) {
+  if (findGitRootFs(directory) === null) return null;
+  const top = gitTopLevelBySpawn(directory, 5000).top;
+  return top === null ? null : nativeRealpath(top);
+}
+
+// The realpath of src/lib/memory-location.ts (realpathSync.native), so both resolvers name the same memory root.
+function nativeRealpath(path) {
+  try {
+    return realpathSync.native(resolve(path));
+  } catch {
+    return resolve(path);
+  }
+}
+
+// The output of a git call run in `cwd` (5000 ms, as the probes of src/lib/memory-location.ts), or null when git fails.
+function gitOutputOf(cwd, args) {
+  try {
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() });
+  } catch {
+    return null;
+  }
+}
+
+// The outermost superproject of a checkout, or null. Mirrors resolveSuperprojectRoot in src/lib/worktree-paths.ts.
+function superprojectOf(checkout) {
+  let anchor = null;
+  let cwd = checkout;
+  for (let depth = 0; depth < 32; depth++) {
+    const root = gitOutputOf(cwd, ['rev-parse', '--show-superproject-working-tree'])?.trim();
+    if (!root) break;
+    anchor = root;
+    cwd = root;
+  }
+  return anchor;
 }
 
 /**

@@ -3,11 +3,11 @@
  * semantics on real temporary git repositories.
  */
 
-import { execFileSync } from "child_process";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync, existsSync, lstatSync } from "fs";
+import { execFileSync, type SpawnSyncOptions } from "child_process";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, existsSync, lstatSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join, relative } from "path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   CheckpointError,
@@ -24,6 +24,21 @@ import {
   warmSnapshotIndex,
 } from "../checkpoint/index.js";
 
+/** Simulated git failures of the restore path: an intent-to-add `add -N`, and `restore`. Off except inside the test that turns them on. */
+const gitFailures = vi.hoisted(() => ({ intentToAdd: false, restore: false }));
+
+vi.mock("child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("child_process")>();
+  return {
+    ...actual,
+    spawnSync: (command: string, args: string[], options: SpawnSyncOptions) => {
+      const failing = command === "git" && ((gitFailures.intentToAdd && args.includes("-N")) || (gitFailures.restore && args.includes("restore")));
+      if (failing) return { pid: 0, output: [], stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), status: 1, signal: null };
+      return actual.spawnSync(command, args, options);
+    },
+  };
+});
+
 const tempDirs: string[] = [];
 
 function git(cwd: string, args: string[]): string {
@@ -39,9 +54,14 @@ function checkpointIndex(dir: string): string {
   return join(dir, git(dir, ["rev-parse", "--git-path", "omc-checkpoint-index"]));
 }
 
+/** Every object of the repository's store as text, so a blob written there shows in it. */
+function objectStore(dir: string): string {
+  return execFileSync("git", ["cat-file", "--batch-all-objects", "--batch"], { cwd: dir, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+}
+
 /** Create a real git repo with one commit and a .gitignore. */
 function makeRepo(): string {
-  const dir = mkdtempSync(join(tmpdir(), "omc-checkpoint-"));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-checkpoint-")));
   tempDirs.push(dir);
   git(dir, ["init", "-q"]);
   // Restored files are compared byte for byte, whatever core.autocrlf the machine sets.
@@ -493,6 +513,42 @@ describe("rollback across swapped entry types and links, refusals that name path
     for (const name of names.slice(3)) expect(held).not.toContain(name);
   });
 
+  const automaticPoints: Array<[string, (dir: string) => string]> = [
+    ["a work point", (dir) => {
+      recordWorkPoint(dir, "work s/a in r: before Bash");
+      return listCheckpoints(dir)[0].id;
+    }],
+    ["a turn point", (dir) => recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: before the edit")],
+  ];
+  for (const [name, takePoint] of automaticPoints) {
+    it(`keeps a secret file that ${name} did not hold, tracked and changed since, with its content`, () => {
+      const dir = makeRepo();
+      writeFileSync(join(dir, "credentials.json"), '{"token":"fake-value"}\n');
+      const id = takePoint(dir);
+      git(dir, ["add", "credentials.json"]);
+      commit(dir, "track credentials");
+      writeFileSync(join(dir, "credentials.json"), '{"token":"edited"}\n');
+
+      const result = rollbackToCheckpoint(dir, id, true);
+
+      expect(readFileSync(join(dir, "credentials.json"), "utf8")).toBe('{"token":"edited"}\n');
+      expect(result.kept).toContain("credentials.json");
+    });
+  }
+
+  it("still removes a file that a manual point lacks, when it is tracked now", () => {
+    const dir = makeRepo();
+    const id = createCheckpoint(dir, "manual");
+    writeFileSync(join(dir, "credentials.json"), "created later\n");
+    git(dir, ["add", "credentials.json"]);
+    commit(dir, "track credentials");
+
+    const result = rollbackToCheckpoint(dir, id, true);
+
+    expect(existsSync(join(dir, "credentials.json"))).toBe(false);
+    expect(result.kept).toEqual([]);
+  });
+
   it("removes the copies of killed snapshots older than ten minutes, and nothing else", () => {
     const dir = makeRepo();
     const gitDir = join(dir, ".git");
@@ -654,6 +710,42 @@ describe("rollbackToCheckpoint", () => {
 
     expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(/git restore failed/);
     expect(git(dir, ["ls-files", "new.txt"])).toBe("new.txt");
+  });
+
+  posixIt("names the lost flags when a failed intent-to-add add puts the entry back as a plain one", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "credentials.json"), '{"token":"fake-value"}\n');
+    // The automatic point leaves the untracked secret out, so the rollback keeps it and drops its index entry.
+    const id = recordTurnPoint(dir, "sess1", 1, "auto t1 sess1/main: narrow");
+    git(dir, ["add", "-N", "credentials.json"]);
+    gitFailures.intentToAdd = true;
+    gitFailures.restore = true;
+    try {
+      expect(() => rollbackToCheckpoint(dir, id, true)).toThrow(/Some intent-to-add or skip-worktree flags were not put back/);
+    } finally {
+      gitFailures.intentToAdd = false;
+      gitFailures.restore = false;
+    }
+    expect(git(dir, ["ls-files", "credentials.json"])).toBe("credentials.json");
+  });
+
+  posixIt("restores the executable bit of a tracked file and removes from the index a file the checkpoint lacks", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "run.sh"), "#!/bin/sh\n");
+    chmodSync(join(dir, "run.sh"), 0o755);
+    git(dir, ["add", "run.sh"]);
+    commit(dir, "add run.sh");
+    const id = createCheckpoint(dir, "before");
+    chmodSync(join(dir, "run.sh"), 0o644);
+    writeFileSync(join(dir, "new.txt"), "new\n");
+    git(dir, ["add", "new.txt"]);
+
+    rollbackToCheckpoint(dir, id, true);
+
+    expect(statSync(join(dir, "run.sh")).mode & 0o111).not.toBe(0);
+    expect(git(dir, ["ls-files", "-s", "run.sh"]).split(" ")[0]).toBe("100755");
+    expect(existsSync(join(dir, "new.txt"))).toBe(false);
+    expect(git(dir, ["ls-files", "new.txt"])).toBe("");
   });
 
   it("rejects unknown checkpoint ids", () => {
@@ -947,6 +1039,41 @@ describe("diffCheckpoint", () => {
 
     expect(diffCheckpoint(dir, id).map((entry) => entry.path)).toContain("a.txt");
   });
+
+  it("leaves a secret that the manual point holds out of the diff while it is unchanged on disk", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "credentials.json"), '{"token":"t0p-secret"}\n');
+    const id = createCheckpoint(dir, "P");
+
+    expect(diffCheckpoint(dir, id)).toEqual([]);
+  });
+
+  it("reports a secret that the manual point holds as D once it is deleted", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "credentials.json"), '{"token":"t0p-secret"}\n');
+    const id = createCheckpoint(dir, "P");
+
+    rmSync(join(dir, "credentials.json"));
+    expect(diffCheckpoint(dir, id)).toEqual([{ status: "D", path: "credentials.json" }]);
+  });
+
+  it("still reports a deleted ordinary untracked file as D", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "plain.txt"), "plain\n");
+    const id = createCheckpoint(dir, "P");
+
+    rmSync(join(dir, "plain.txt"));
+    expect(diffCheckpoint(dir, id)).toEqual([{ status: "D", path: "plain.txt" }]);
+  });
+
+  it("does not write an untracked secret into the object store", () => {
+    const dir = makeRepo();
+    const id = createCheckpoint(dir, "P");
+    writeFileSync(join(dir, "later.key"), "PRIVATE-KEY-BODY\n");
+
+    expect(diffCheckpoint(dir, id)).toEqual([]);
+    expect(objectStore(dir)).not.toContain("PRIVATE-KEY-BODY");
+  });
 });
 
 describe("partial and full rollback with a pre-rollback point", () => {
@@ -1068,6 +1195,67 @@ describe("pruneCheckpoints and checkpointIdForTurn", () => {
     expect(() => checkpointIdForTurn(dir, 1)).toThrow(/--session[\s\S]*s-old[\s\S]*s-new/);
     expect(checkpointIdForTurn(dir, 1, { session: "s-new" })).toBe(newer);
     expect(checkpointIdForTurn(dir, 1, { session: "s-old" })).toBe(older);
+  });
+
+  /** Runs `run` with the given environment variables set, and restores the previous values afterwards. */
+  function withEnv(values: Record<string, string>, run: () => void): void {
+    const previous = Object.fromEntries(Object.keys(values).map((name) => [name, process.env[name]]));
+    Object.assign(process.env, values);
+    try {
+      run();
+    } finally {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+
+  it("writes a new turn point for an unchanged tree when the session's newest point is older than the age limit", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    const older = recordTurnPoint(dir, "s1", 1, "auto t1 s1/main: task");
+    // Dates have one-second resolution: wait so the older point is past a zero age limit.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+
+    let newer = "";
+    withEnv({ OMC_AUTO_CHECKPOINT_DAYS: "0" }, () => {
+      newer = recordTurnPoint(dir, "s1", 2, "auto t2 s1/main: task");
+    });
+    expect(newer).not.toBe(older);
+    expect(checkpointIdForTurn(dir, 2)).toBe(newer);
+
+    // The alias of turn 2 names the point that is kept: the older point is the one removed.
+    expect(pruneCheckpoints(dir, { prefix: "auto ", keep: 50, maxAgeMs: 0 })).toBe(1);
+    expect(checkpointIdForTurn(dir, 2)).toBe(newer);
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(["auto t2 s1/main: task"]);
+  });
+
+  it("writes a new turn point for an unchanged tree when the session's newest point is outside the newer half of the kept points", () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    const first = recordTurnPoint(dir, "s1", 1, "auto t1 s1/main: task");
+    writeFileSync(join(dir, "base.txt"), "v3\n");
+    // Dates have one-second resolution: wait so the points are told apart by age order.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+    recordTurnPoint(dir, "s2", 1, "auto t1 s2/main: task");
+    writeFileSync(join(dir, "base.txt"), "v2\n");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+    recordTurnPoint(dir, "s3", 1, "auto t1 s3/main: task");
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1100);
+
+    // The tree is the one of `first`, but with 2 kept points only the newest of the three is in the newer half.
+    let second = "";
+    withEnv({ OMC_AUTO_CHECKPOINT_KEEP: "2" }, () => {
+      second = recordTurnPoint(dir, "s1", 2, "auto t2 s1/main: task");
+    });
+    expect(second).not.toBe(first);
+    expect(checkpointIdForTurn(dir, 2)).toBe(second);
+
+    // The alias of turn 2 still names an existing point after pruning: the point it names is the newest and is kept.
+    expect(pruneCheckpoints(dir, { prefix: "auto ", keep: 2, maxAgeMs: Number.MAX_SAFE_INTEGER })).toBe(2);
+    expect(checkpointIdForTurn(dir, 2)).toBe(second);
+    expect(listCheckpoints(dir).map((entry) => entry.label)).toEqual(["auto t1 s3/main: task", "auto t2 s1/main: task"]);
   });
 });
 
@@ -1348,6 +1536,17 @@ describe("snapshots of directories outside the tracked tree", () => {
 });
 
 describe("OMC state directory in a snapshot that keeps it", () => {
+  it("leaves the state entries of a sandbox snapshot out of the next snapshot taken from the same index", () => {
+    const dir = makeRepo();
+    mkdirSync(join(dir, ".omc"));
+    writeFileSync(join(dir, ".omc", "notes.md"), "state\n");
+    createCheckpoint(dir, "sandbox", { includeOmcState: true });
+
+    const id = createCheckpoint(dir, "plain");
+
+    expect(git(dir, ["ls-tree", "-r", "--name-only", id]).split("\n")).not.toContain(".omc/notes.md");
+  });
+
   it("keeps a tracked state file that a sparse checkout leaves out of the working tree", () => {
     const dir = makeRepo();
     mkdirSync(join(dir, ".omc", "skills"), { recursive: true });
@@ -1562,6 +1761,21 @@ describe("shadow repositories of directories outside git", () => {
 });
 
 describe("background warm-up of the snapshot index", () => {
+  it("takes over a stale warm-up lock, and leaves a live one to its warm-up", () => {
+    const dir = makeRepo();
+    const lock = `${checkpointIndex(dir)}.warmup.lock`;
+    mkdirSync(lock);
+    const stale = new Date(Date.now() - 10 * 60_000);
+    utimesSync(lock, stale, stale);
+
+    expect(warmSnapshotIndex(dir)).toBe("done");
+    expect(existsSync(lock)).toBe(false);
+
+    mkdirSync(lock);
+    expect(warmSnapshotIndex(dir)).toBe("busy");
+    rmSync(lock, { recursive: true, force: true });
+  });
+
   /** The paths the snapshot index `name` of `dir` holds. */
   function indexPaths(dir: string, name: string): string[] {
     const index = join(dir, git(dir, ["rev-parse", "--git-path", name]));

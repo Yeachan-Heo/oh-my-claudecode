@@ -299,10 +299,23 @@ export function checkMergeConflicts(
   return workerFiles.filter(f => baseFiles.has(f));
 }
 
+/** The environment of one Git call with core.hooksPath set, added after any config Git already got from its environment. */
+function hooksPathEnv(hooksPath: string): NodeJS.ProcessEnv {
+  const index = Number(process.env.GIT_CONFIG_COUNT ?? '0');
+  return {
+    ...process.env,
+    GIT_CONFIG_COUNT: String(index + 1),
+    [`GIT_CONFIG_KEY_${index}`]: 'core.hooksPath',
+    [`GIT_CONFIG_VALUE_${index}`]: hooksPath,
+  };
+}
+
 interface PinnedMergeTarget {
   workerSha: string;
   leaderSha: string;
   canMerge: () => boolean;
+  /** Absolute hooks directory for the checkout and the merge. A relative core.hooksPath would name a folder the checkout lacks. */
+  hooksPath?: string;
 }
 
 /**
@@ -330,6 +343,8 @@ export function mergeWorkerBranch(
   validateBranchName(workerTip);
 
   const workerName = workerBranch.split('/').pop() || workerBranch;
+  // Git 2.31+ reads GIT_CONFIG_COUNT. Older Git ignores it and runs the checkout's own hooks.
+  const hookEnv = target?.hooksPath ? hooksPathEnv(target.hooksPath) : undefined;
   let mergeStarted = false;
 
   try {
@@ -359,7 +374,7 @@ export function mergeWorkerBranch(
 
     // Ensure we're on the base branch
     execFileSync('git', ['checkout', baseBranch], {
-      cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      cwd: repoRoot, stdio: 'pipe', windowsHide: true, env: hookEnv
     });
 
     if (target) {
@@ -377,7 +392,7 @@ export function mergeWorkerBranch(
     // Attempt merge
     mergeStarted = true;
     execFileSync('git', ['merge', '--no-ff', '-m', `Merge ${workerBranch} into ${baseBranch}`, workerTip], {
-      cwd: repoRoot, stdio: 'pipe', windowsHide: true
+      cwd: repoRoot, stdio: 'pipe', windowsHide: true, env: hookEnv
     });
 
     // Get merge commit hash

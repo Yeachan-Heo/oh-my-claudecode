@@ -359,6 +359,15 @@ describe('omc features', () => {
       expect(stdout.join('\n')).not.toContain('revision');
     });
 
+    it.each<string[]>([
+      ['--json', 'show', 'telegram'],
+      ['show', 'telegram', '--json'],
+    ])('%j prints the JSON of show, whether the flag comes before or after the subcommand', async (...args: string[]) => {
+      await run(...args);
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(stdout.join('\n'))).toMatchObject({ id: 'telegram' });
+    });
+
     it('show of an unknown feature exits 2 and names the list command', async () => {
       await run('show', 'no-such-feature');
       expect(exitCodeNow()).toBe(2);
@@ -488,15 +497,36 @@ describe('omc features', () => {
   });
 
   describe('effects of a mode', () => {
-    it('enable without --mode shows the effects of each mode, each with the mode it belongs to', async () => {
+    it('enable without --mode shows the effects of the mode it saves, and not the effects of another mode', async () => {
       const entry = featureEntry('budget-enforce');
-      const modeEffect = entry.effects.find((effect) => effect.mode !== undefined && effect.when === 'on');
-      if (modeEffect === undefined) throw new Error('budget-enforce is expected to have an effect of a mode');
+      if (entry.switch.kind !== 'env') throw new Error('budget-enforce is expected to be an env switch');
+      const onMode = entry.switch.on;
+      const ownEffect = entry.effects.find((effect) => effect.mode === onMode && effect.when === 'on');
+      if (ownEffect === undefined) throw new Error(`budget-enforce is expected to have an effect of mode ${onMode}`);
+      const otherEffects = entry.effects.filter((effect) => effect.mode !== undefined && effect.mode !== onMode);
+      expect(otherEffects.length).toBeGreaterThan(0);
       await run('enable', 'budget-enforce');
       expect(exitCodeNow()).toBe(0);
+      expect(settingsEnv().OMC_BUDGET_ENFORCE).toBe(onMode);
       const text = stdout.join('\n');
-      expect(text).toContain(modeEffect.text);
-      expect(text).toContain(`mode ${modeEffect.mode}`);
+      expect(text).toContain(ownEffect.text);
+      expect(text).toContain(`mode ${onMode}`);
+      for (const effect of otherEffects) expect(text).not.toContain(effect.text);
+    });
+
+    it('enable check-queue saves queue, shows the effects of queue, and not the effects of mode 1', async () => {
+      const entry = featureEntry('check-queue');
+      const queueEffects = entry.effects.filter((effect) => effect.when === 'on' && effect.mode === undefined);
+      const mode1Effects = entry.effects.filter((effect) => effect.mode === '1');
+      expect(queueEffects.length).toBeGreaterThan(0);
+      expect(mode1Effects.length).toBeGreaterThan(0);
+      await run('enable', 'check-queue');
+      expect(exitCodeNow()).toBe(0);
+      expectPreviewBeforeSave();
+      expect(settingsEnv().OMC_CHECK_QUEUE).toBe('queue');
+      const text = stdout.join('\n');
+      for (const effect of queueEffects) expect(text).toContain(effect.text);
+      for (const effect of mode1Effects) expect(text).not.toContain(effect.text);
     });
   });
 
@@ -1215,6 +1245,58 @@ describe('omc features', () => {
     });
   });
 
+  describe('a Claude Code session that holds an earlier value', () => {
+    it('a disable after the session started with the value of settings.json shows the new state in its result, list and show', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_TELEGRAM: '1' } }));
+      // The session started with the value of settings.json in its environment; the loader did not record it.
+      process.env.CLAUDECODE = '1';
+      process.env.OMC_TELEGRAM = '1';
+
+      await run('disable', 'telegram');
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_TELEGRAM: '0' } });
+      const result = stdout.join('\n');
+      expect(result).toContain('telegram: saved to settings.json: OMC_TELEGRAM=0.');
+      expect(result).not.toContain('(the shell)');
+      expect(result).not.toContain('because of');
+
+      stdout = [];
+      await run('list');
+      expect(stdout.join('\n')).toMatch(/^telegram\s+off\s/m);
+
+      stdout = [];
+      await run('show', 'telegram');
+      expect(stdout.join('\n')).toContain('State: off, from settings.json');
+
+      expect(await stateNow('telegram')).toBe('off');
+    });
+
+    it('an enable after the session started with the value of settings.json shows the new state in its result, list and show', async () => {
+      writeFileSync(settings, JSON.stringify({ env: { OMC_TELEGRAM: '0' } }));
+      // The session started with the value that settings.json had before the enable, in its environment.
+      process.env.CLAUDECODE = '1';
+      process.env.OMC_TELEGRAM = '0';
+
+      await run('enable', 'telegram');
+      expect(exitCodeNow()).toBe(0);
+      expect(JSON.parse(readFileSync(settings, 'utf8'))).toEqual({ env: { OMC_TELEGRAM: '1' } });
+      const result = stdout.join('\n');
+      expect(result).toContain('telegram: saved to settings.json: OMC_TELEGRAM=1.');
+      expect(result).not.toContain('(the shell)');
+      expect(result).not.toContain('because of');
+
+      stdout = [];
+      await run('list');
+      expect(stdout.join('\n')).toMatch(/^telegram\s+on\*?\s/m);
+
+      stdout = [];
+      await run('show', 'telegram');
+      expect(stdout.join('\n')).toContain('State: on, from settings.json');
+
+      expect(await stateNow('telegram')).toBe('on');
+    });
+  });
+
   describe('a mode that was asked for', () => {
     it('enable with a mode warns when the shell keeps another mode on, and names the source', async () => {
       const sample = modeSample();
@@ -1267,11 +1349,13 @@ describe('omc features', () => {
     });
 
     it('without an id, an unmet need of a feature that is on only by default is unknown and leaves exit code 0', async () => {
+      // The same sentence the exa need gives when neither EXA_API_KEY nor mcpServers.exa.apiKey is set (exa-needs.test.ts).
+      const unmet = 'Set EXA_API_KEY. Or: Set mcpServers.exa.apiKey in the config file.';
       vi.mocked(diagnoseFeature).mockImplementation(async (id) =>
-        id === 'exa' ? [{ status: 'problem', message: 'Set EXA_API_KEY.', nextStep: 'Set it in your shell.' }] : []);
+        id === 'exa' ? [{ status: 'problem', message: unmet, nextStep: 'Set it in your shell.' }] : []);
       await run('doctor');
       expect(exitCodeNow()).toBe(0);
-      expect(stdout.join('\n')).toContain('[unknown] On by default, but it does nothing yet. Set EXA_API_KEY.');
+      expect(stdout.join('\n')).toContain(`[unknown] On by default, but it does nothing yet. ${unmet}`);
       await run('doctor', 'exa');
       expect(exitCodeNow()).toBe(1);
     });
@@ -1326,6 +1410,17 @@ describe('omc features', () => {
       vi.mocked(diagnoseFeature).mockClear();
       await run('doctor');
       expect(vi.mocked(diagnoseFeature).mock.calls.map((call) => call[0])).toContain('notify');
+    });
+
+    it.each<string[]>([
+      ['--json', 'doctor', 'telegram'],
+      ['doctor', 'telegram', '--json'],
+      ['--json', 'doctor'],
+    ])('%j prints the JSON of doctor, whether the flag comes before or after the subcommand', async (...args: string[]) => {
+      await run(...args);
+      expect(exitCodeNow()).toBe(0);
+      const parsed = JSON.parse(stdout.join('\n')) as { features: unknown };
+      expect(Array.isArray(parsed.features)).toBe(true);
     });
   });
 

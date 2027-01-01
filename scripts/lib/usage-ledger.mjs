@@ -35,6 +35,8 @@ const PRICE_FIELDS = ['input', 'output', 'cacheWrite', 'cacheWrite5m', 'cacheRea
 const SESSION_KEY = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const CHUNK_BYTES = 1024 * 1024;
 const NEWLINE = 0x0a;
+export const SUBAGENT_FOLDER = 'subagents';
+const SUBAGENT_TRANSCRIPT = /^agent-[A-Za-z0-9_-]{1,128}\.jsonl$/;
 
 export function usageDir(stateRoot) {
   return join(stateRoot, 'usage');
@@ -182,7 +184,7 @@ function appendRows(dir, key, rows) {
 
 /**
  * Appends the rows of one transcript that were not read yet and moves its
- * cursor in `cursors` (agent -> cursor). A transcript whose path, inode, size
+ * cursor in `cursors` (cursorKey -> cursor). A transcript whose path, inode, size
  * and mtime match its cursor is not read. The rows reach the ledger before the
  * cursors are saved, so an interrupted scan only repeats rows, and the reader
  * drops repeats by message id.
@@ -190,14 +192,14 @@ function appendRows(dir, key, rows) {
  *   when the transcript is missing or unreadable. A failed write throws; the
  *   exported scans turn that into null and keep the cursors where they were.
  */
-function scanInto({ dir, key, cursors, transcriptPath, agent }) {
+function scanInto({ dir, key, cursors, transcriptPath, agent, cursorKey = agent }) {
   let info;
   try {
     info = statSync(transcriptPath);
   } catch {
     return null;
   }
-  const previous = cursors[agent];
+  const previous = cursors[cursorKey];
   const sameFile = Boolean(previous) && previous.path === transcriptPath && previous.inode === info.ino;
   if (sameFile && previous.size === info.size && previous.mtimeMs === info.mtimeMs) {
     return { appended: 0, offset: previous.offset, changed: false };
@@ -215,7 +217,7 @@ function scanInto({ dir, key, cursors, transcriptPath, agent }) {
     return null;
   }
   if (scanned.rows.length > 0) appendRows(dir, key, scanned.rows);
-  cursors[agent] = { path: transcriptPath, inode: info.ino, size: info.size, mtimeMs: info.mtimeMs, offset: scanned.offset };
+  cursors[cursorKey] = { path: transcriptPath, inode: info.ino, size: info.size, mtimeMs: info.mtimeMs, offset: scanned.offset };
   return { appended: scanned.rows.length, offset: scanned.offset, changed: true };
 }
 
@@ -225,12 +227,12 @@ function scanInto({ dir, key, cursors, transcriptPath, agent }) {
  *   transcript is missing or unreadable, or the ledger cannot be written; the
  *   caller degrades.
  */
-export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' }) {
+export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main', cursorKey = agent }) {
   if (!transcriptPath) return null;
   const dir = usageDir(stateRoot);
   const cursors = readJsonFile(cursorPathOf(dir, key), {});
   try {
-    const result = scanInto({ dir, key, cursors, transcriptPath, agent });
+    const result = scanInto({ dir, key, cursors, transcriptPath, agent, cursorKey });
     if (result === null) return null;
     if (result.changed) saveCursors(dir, key, cursors);
     return { appended: result.appended, offset: result.offset };
@@ -239,13 +241,57 @@ export function scanTranscript({ stateRoot, key, transcriptPath, agent = 'main' 
   }
 }
 
+/** Folder of the subagent transcripts of a session: `<session>/subagents/`, next to `<session>.jsonl`. */
+export function subagentFolderOf(transcriptPath) {
+  return join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), SUBAGENT_FOLDER);
+}
+
 /**
- * Scans the main transcript and the subagent transcripts next to it
- * (<dir>/<session>/subagents/agent-*.jsonl). Each subagent file has its own
- * cursor, keyed by its file name, and its rows carry that name as `agent`.
+ * The subagent transcripts under a folder, at any depth, as {agent, path, cursor}. `agent` is the file name without
+ * `.jsonl` (`agent-<id>`): the key the ledger rows carry. `cursor` is the path below the folder without `.jsonl`
+ * (`workflows/w1/agent-<id>`): unique within the session, so two subagents with the same file name never share a cursor.
+ * Symbolic links are neither followed nor listed: a link to another transcript would repeat its messages under a second name.
+ * A name that looks like an agent transcript is listed even when it is a directory: reading it then fails, and the caller
+ * refuses. Returns [] when the folder is missing; throws when a folder cannot be read. With `onUnreadable`, a subfolder
+ * below `folder` that cannot be read is passed to it with its error and skipped, and the rest is listed.
+ */
+export function walkSubagents(folder, prefix = '', onUnreadable = null) {
+  if (!existsSync(folder)) return [];
+  const found = [];
+  const entries = readdirSync(folder, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : Number(a.name > b.name)));
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const path = join(folder, entry.name);
+    if (SUBAGENT_TRANSCRIPT.test(entry.name)) {
+      const stem = entry.name.slice(0, -'.jsonl'.length);
+      found.push({ agent: stem, path, cursor: `${prefix}${stem}` });
+    } else if (entry.isDirectory()) {
+      try {
+        found.push(...walkSubagents(path, `${prefix}${entry.name}/`, onUnreadable));
+      } catch (error) {
+        if (onUnreadable === null) throw error;
+        onUnreadable(path, error);
+      }
+    }
+  }
+  return found;
+}
+
+/** Names an unreadable subfolder of the subagents folder on stderr: its transcripts are not counted. */
+function reportUnreadableSubfolder(folder, error) {
+  process.stderr.write(`[SPEND] subagent folder ${basename(folder)} cannot be read (${error?.code ?? 'error'}): its transcripts are not counted\n`);
+}
+
+/**
+ * Scans the main transcript and the subagent transcripts under its subagents folder, at any depth
+ * (agent-*.jsonl in that folder or in any folder below it). Each subagent file has its own
+ * cursor, keyed by its path below the subagents folder, and its rows carry its file name as `agent`.
  * The cursors are read once and saved once, and only when a file changed.
  * null when the main transcript is missing or unreadable, or the ledger cannot
- * be written; the caller degrades.
+ * be written; the caller degrades. An unreadable subfolder below the subagents
+ * folder is named on stderr and skipped; the other transcripts are still scanned.
+ * An unreadable subagents folder itself leaves its transcripts unscanned here;
+ * the spend admission refuses on them.
  */
 export function scanSessionUsage({ stateRoot, key, transcriptPath }) {
   if (!transcriptPath) return null;
@@ -255,15 +301,14 @@ export function scanSessionUsage({ stateRoot, key, transcriptPath }) {
     const main = scanInto({ dir, key, cursors, transcriptPath, agent: 'main' });
     if (main === null) return null;
     let changed = main.changed;
-    const subagentDir = join(dirname(transcriptPath), basename(transcriptPath, '.jsonl'), 'subagents');
-    let names = [];
+    let subagents = [];
     try {
-      names = readdirSync(subagentDir);
+      subagents = walkSubagents(subagentFolderOf(transcriptPath), '', reportUnreadableSubfolder);
     } catch {
-      // A session without subagents has no subagent directory.
+      // Unreadable subagents folder: see the doc above.
     }
-    for (const name of names.filter((entry) => /^agent-.+\.jsonl$/.test(entry)).sort()) {
-      const scanned = scanInto({ dir, key, cursors, transcriptPath: join(subagentDir, name), agent: name.slice(0, -'.jsonl'.length) });
+    for (const { agent, path, cursor } of subagents) {
+      const scanned = scanInto({ dir, key, cursors, transcriptPath: path, agent, cursorKey: cursor });
       if (scanned !== null && scanned.changed) changed = true;
     }
     if (changed) saveCursors(dir, key, cursors);
@@ -515,8 +560,9 @@ function finishTarget(target) {
 
 /**
  * Usage per goal and in total. A row goes to the goal whose window holds its
- * timestamp and always to the total. Cost: null for a row whose model has no
- * price (costPartial is then true); costUsd is null when no row of a target is priced.
+ * timestamp and always to the total. Cost: 0 for a row without tokens (such a
+ * row needs no price); null for a row whose model has no price (costPartial is
+ * then true); costUsd is null when no row of a target is priced.
  * @param {{ stateRoot: string, prices?: object|null, nowMs?: number, sinceMs?: number|null }} options
  */
 export function usageSummary({ stateRoot, prices = null, nowMs = Date.now(), sinceMs = null }) {
@@ -529,7 +575,8 @@ export function usageSummary({ stateRoot, prices = null, nowMs = Date.now(), sin
     const ms = millisOf(row.ts);
     if (sinceMs !== null && (ms === null || ms < sinceMs)) continue;
     const goalId = ms === null ? null : goalAt(windows, ms);
-    const cost = prices ? costOf(row, prices) : null;
+    let cost = null;
+    if (prices) cost = sumRows([row]).total === 0 ? 0 : costOf(row, prices);
     if (goalId === null) unattributed += 1;
     else addRow(goals[goalId], row, cost);
     addRow(total, row, cost);

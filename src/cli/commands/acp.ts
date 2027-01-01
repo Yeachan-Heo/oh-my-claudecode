@@ -14,7 +14,7 @@ import { sendControl } from '../../acp/control.js';
 import { runAcpTurn } from '../../acp/turn.js';
 import { probeAdapter, reapOrphans } from '../../acp/doctor.js';
 import { loginReport } from '../../acp/credentials.js';
-import { isTurnOwnerAlive, listSessions, resolveSessionTarget, saveSession, touch } from '../../acp/registry.js';
+import { isTurnOwnerAlive, listSessions, resolveSessionTarget, saveSessionIn, touch } from '../../acp/registry.js';
 import { AcpError } from '../../acp/jsonrpc.js';
 
 /** Exit code of a turn that was cancelled (SIGINT convention). */
@@ -169,10 +169,11 @@ export function acpCommand(): Command {
     .action(async (target: string | undefined, options: { cwd: string }) => {
       assertAcpEnabled();
       const record = resolveSessionTarget(options.cwd, target);
+      const cwd = resolve(options.cwd);
       // A one-shot run takes no cancel: a record closed here would hide a run that still works, also from `doctor --reap`.
       // A run record that `spawn --resume` continues has a control endpoint and takes the cancel as a session does.
       const takesCancel = record.mode === 'session' || record.controlEndpoint !== undefined;
-      if (!takesCancel && record.status === 'running' && isTurnOwnerAlive(options.cwd, record)) {
+      if (!takesCancel && record.status === 'running' && isTurnOwnerAlive(cwd, record)) {
         console.error(
           `${record.id} is not closed: its run is still going (pid ${record.ownerPid}). Ctrl-C in its terminal stops it; ` +
             'a run in the background stops when that process gets SIGTERM: check first that the pid still belongs to omc. ' +
@@ -181,14 +182,14 @@ export function acpCommand(): Command {
         process.exitCode = 1;
         return;
       }
-      // Closed first: the turn that ends after the cancel keeps the record closed.
-      saveSession(touch({ ...record, status: 'closed' }));
+      // Closed first: the turn that ends after the cancel keeps the record closed. It is saved in this project's directory, the one it was found in.
+      saveSessionIn(cwd, touch({ ...record, cwd, status: 'closed' }));
       if (record.status === 'running' && takesCancel) {
         try {
           await sendControl(record.controlEndpoint, { op: 'cancel' }, record.id);
         } catch (error) {
           // No endpoint (a turn started by an older omc) or no listener: if the owner still runs, the turn is still running.
-          if (isTurnOwnerAlive(options.cwd, record)) {
+          if (isTurnOwnerAlive(cwd, record)) {
             const reason = error instanceof Error ? error.message : String(error);
             console.error(`${record.id} is closed, but its running turn (pid ${record.ownerPid}) did not take the cancel: ${reason}`);
             process.exitCode = 1;
@@ -203,9 +204,9 @@ export function acpCommand(): Command {
     .command('doctor [alias]')
     .description('Show the adapter command of each agent alias, its --version, and which session a target resolves to')
     .option('--cwd <dir>', 'Project directory', process.cwd())
-    .option('--reap', 'Only stop the adapters of orphaned records (owner gone, not updated for 15 minutes)')
+    .option('--reap', 'Only stop the adapters of orphaned records (owner gone, not updated for 15 minutes); works without OMC_ACP')
     .action(async (alias: string | undefined, options: { cwd: string; reap?: boolean }) => {
-      assertAcpEnabled();
+      // Reaping only stops the adapters of records already saved and starts nothing, so it runs without the switch.
       if (options.reap) {
         const { reaped, unstopped } = await reapOrphans(options.cwd);
         console.log(`reaped: ${reaped.length > 0 ? reaped.join(', ') : 'none'}`);
@@ -214,6 +215,7 @@ export function acpCommand(): Command {
         }
         return;
       }
+      assertAcpEnabled();
       const config = loadAcpConfig(options.cwd);
       // Without a name, doctor probes the defaults and the user config only: a project alias runs only when it is named.
       const aliases = alias === undefined ? Object.keys(config.agents).filter((name) => !config.projectAliases.includes(name)) : [alias];

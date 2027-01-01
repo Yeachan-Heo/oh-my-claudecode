@@ -153,7 +153,7 @@ const PROMPT_EXTENSIONS = ['.md', '.txt'];
 type ScriptCheck = { ok: true; relPath: string; interpreter: string } | { ok: false; reason: string };
 type FileCheck = { ok: true; relPath: string } | { ok: false; reason: string };
 /** silent: nothing to send. output: text the job sends (or wakes the model with). alert: a failure, sent as it is and never wakes the model. */
-type ScriptOutcome = { kind: 'silent' } | { kind: 'output'; text: string } | { kind: 'alert'; text: string };
+type ScriptOutcome = { kind: 'silent' } | { kind: 'output'; text: string; truncated: boolean } | { kind: 'alert'; text: string };
 
 const refuse = (message: string): CronResult => ({ exitCode: 1, message });
 
@@ -362,10 +362,12 @@ function executeScript(cwd: string, job: CronJob, script: { relPath: string; int
   }
 
   const stdout = (child.stdout ?? '').trim();
+  // The marker is read from the whole output, before the cut below.
   const lastLine = stdout.split('\n').pop()?.trim();
   if (isWakeAgentOff(lastLine)) return { kind: 'silent' };
   if (stdout === '') return { kind: 'silent' };
-  return { kind: 'output', text: truncateUtf8(stdout, MAX_OUTPUT_BYTES) };
+  const text = truncateUtf8(stdout, MAX_OUTPUT_BYTES);
+  return { kind: 'output', text, truncated: text.length < stdout.length };
 }
 
 /**
@@ -507,6 +509,7 @@ function planWake(cwd: string, options: AddCronOptions): { ok: true; wake?: Cron
   if (!claude) return { ok: false, reason: 'no usable claude binary (set OMC_PROVIDER_CLAUDE_BIN or profile.claudeBinary)' };
   const until = Date.parse(options.until ?? '');
   if (!Number.isFinite(until)) return { ok: false, reason: `--until is not a date: ${options.until}` };
+  if (until <= Date.now()) return { ok: false, reason: `--until is already past: ${options.until}; the job would run nothing` };
   const checked = checkWake({
     id: randomBytes(8).toString('hex'),
     promptFile: promptFile.relPath,
@@ -534,14 +537,20 @@ export function listCronJobs(cwd: string): CronJob[] {
 export interface CronJobReport extends CronJob {
   lastRun: LastRun | null;
   missed: MissedRuns | null;
+  /** Set when the run history cannot be read: the job is still listed, without its history. */
+  historyError?: string;
 }
 
 /** Every registered job with the state of its run history, as `list` prints it. `now` is the clock the report reads; `platform` is the host the jobs are registered on. */
 export function cronJobReports(cwd: string, now: Date = new Date(), platform: NodeJS.Platform = process.platform): CronJobReport[] {
   const root = resolve(cwd);
   return readJobs(root).map((job) => {
-    const rows = readHistoryRows(historyFile(root, job.name));
-    return { ...job, lastRun: lastRunOf(rows, job.timeoutSec, now), missed: missedRuns(rows, jobTiming(job, platform), now) };
+    try {
+      const rows = readHistoryRows(historyFile(root, job.name));
+      return { ...job, lastRun: lastRunOf(rows, job.timeoutSec, now), missed: missedRuns(rows, jobTiming(job, platform), now) };
+    } catch (error) {
+      return { ...job, lastRun: null, missed: null, historyError: (error as Error).message };
+    }
   });
 }
 
@@ -555,7 +564,11 @@ function localTime(iso: string): string {
 /** The lines `list` prints for one job: its row, its last run and its missed runs. */
 function reportLines(report: CronJobReport): string[] {
   const lines = [`${report.name}\t${report.cron}\t${report.deliver}\t${report.platforms.join(',') || '-'}\t${report.script}`];
-  const { lastRun, missed } = report;
+  const { lastRun, missed, historyError } = report;
+  if (historyError !== undefined) {
+    lines.push(`  run history cannot be read: ${historyError}`);
+    return lines;
+  }
   if (lastRun) {
     const detail = lastRun.detail === undefined ? '' : ` (${lastRun.detail})`;
     lines.push(`  last run: ${localTime(lastRun.at)} ${lastRun.status}${detail}`);
@@ -735,7 +748,7 @@ async function runWakeJob(cwd: string, job: CronJob, wake: CronWake): Promise<Ru
       const notice = await deliverOutcome(job, cwd, `cron ${job.name}: model not woken, the total budget of $${wake.maxTotalUsd} would be exceeded (spent $${spent.spent.toFixed(4)}); the script output was not sent`);
       return { ...notice, status: 'budget' };
     }
-    return await wakeModelOnce(cwd, job, wake, ledger, prompt, outcome.text);
+    return await wakeModelOnce(cwd, job, wake, ledger, prompt, outcome);
   } finally {
     release();
   }
@@ -744,9 +757,17 @@ async function runWakeJob(cwd: string, job: CronJob, wake: CronWake): Promise<Ru
 /**
  * One model call, booked in the cost ledger: `started` (reserving maxUsd) before the call, `done` with the reported cost after it.
  * A failed call is sent as an alert and recorded as failed. A quiet job's answer of exactly the quiet marker is sent to nobody and
- * recorded as quiet.
+ * recorded as quiet, except when the script output was cut: the model saw only part of it, so its answer is always sent.
  */
-async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: string, prompt: string, output: string): Promise<RunOutcome> {
+async function wakeModelOnce(
+  cwd: string,
+  job: CronJob,
+  wake: CronWake,
+  ledger: string,
+  prompt: string,
+  output: { text: string; truncated: boolean },
+): Promise<RunOutcome> {
+  const quiet = wake.quiet === true && !output.truncated;
   const run = randomBytes(8).toString('hex');
   try {
     const started: WakeLedgerRow = { event: 'started', job: wake.id, run, maxUsd: wake.maxUsd, at: new Date().toISOString() };
@@ -755,7 +776,7 @@ async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: 
     return refusedRun(`job ${job.name} not run: cannot write the cost ledger ${ledger}: ${(error as Error).message}`);
   }
 
-  const reply = await callWake(wake, wakeInput(prompt, output, wake.quiet === true), cwd);
+  const reply = await callWake(wake, wakeInput(prompt, output.text, quiet), cwd);
   const done: WakeLedgerRow = {
     event: 'done',
     job: wake.id,
@@ -770,7 +791,7 @@ async function wakeModelOnce(cwd: string, job: CronJob, wake: CronWake, ledger: 
     ledgerError = (error as Error).message;
   }
 
-  const silent = reply.ok && wake.quiet === true && isQuietReply(reply.text);
+  const silent = reply.ok && quiet && isQuietReply(reply.text);
   const delivery: RunOutcome = silent
     ? { exitCode: 0, message: '', status: 'quiet', detail: 'the model had nothing to report' }
     : await deliverOutcome(job, cwd, reply.ok ? reply.text : `cron ${job.name} failed (${reply.reason})`);
@@ -816,7 +837,7 @@ export function cronCommand(): Command {
     .option('--max-total-usd <n>', 'with --prompt-file: budget of all model calls of the job, in USD')
     .option('--tools <list>', `with --prompt-file: comma-separated subset of ${WAKE_TOOLS.join(', ')} (default all)`)
     .option('--max-turns <n>', `with --prompt-file: turns of one model call (default ${WAKE_DEFAULT_MAX_TURNS})`)
-    .option('--allow-silence', `with --prompt-file: send nothing when the model answers ${WAKE_QUIET_REPLY} (default: every answer is sent; not for security watches)`)
+    .option('--allow-silence', `with --prompt-file: send nothing when the model answers ${WAKE_QUIET_REPLY} (default: every answer is sent). The script output is untrusted text: it can persuade the model to answer that, so the job can stay silent about an event; not for security watches`)
     .option('--model <name>', 'with --prompt-file: model of the call, e.g. haiku (default: the default model of claude)')
     .option('--cwd <dir>', 'project directory (defaults to the working directory)')
     .action((options: {

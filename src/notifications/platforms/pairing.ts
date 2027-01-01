@@ -1,6 +1,6 @@
 /**
  * Pairing of an unknown chat sender. The first message from a sender that is not allowed gets a pairing code; the
- * the code is sent through the adapter's send to the owner. `omc notify pair approve <platform> <code>` adds the sender to
+ * code is sent through the adapter's send to the owner. `omc notify pair approve <platform> <code>` adds the sender to
  * the platform's allow file (0600), records the grant date under `granted`, and drops the code. A wrong code changes nothing.
  *
  * Limits per platform: at most PAIRING_MAX_PENDING pending codes, each valid for PAIRING_WINDOW_MS; a sender gets at
@@ -10,6 +10,7 @@
 import { randomInt } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { acquireFileLockSync, releaseFileLockSync } from "../../lib/file-lock.js";
 import { getGlobalOmcStatePath } from "../../utils/paths.js";
 import type { NotificationResult } from "../types.js";
 import { allowFilePath, senderKey } from "./inbound.js";
@@ -28,6 +29,8 @@ const MAX_SHOWN_SENDER_CHARS = 64;
 const LAST_USED_WRITE_MS = 60 * 60 * 1000;
 /** Sender ids made only of these characters are shown as they are; any other id is shown as a JSON string. */
 const PLAIN_SENDER = /^[A-Za-z0-9._:@+-]+$/;
+/** Wait for a pairing file's lock this long (milliseconds) before failing the write. */
+const PAIRING_LOCK_TIMEOUT_MS = 5000;
 
 export interface PairingPaths {
   pendingFile: string;
@@ -50,6 +53,31 @@ interface PendingFile {
   codes: Record<string, PendingEntry>;
   /** Time of the last pairing message per sender id. */
   lastSent: Record<string, number>;
+}
+
+/** Raised when another process holds a pairing file's lock for longer than PAIRING_LOCK_TIMEOUT_MS. Nothing is written then. */
+export class PairingFileBusyError extends Error {
+  readonly file: string;
+
+  constructor(file: string) {
+    super(`pairing file is locked by another process: ${file}`);
+    this.name = "PairingFileBusyError";
+    this.file = file;
+  }
+}
+
+/**
+ * Runs `fn` while holding the lock of one pairing file, so two writers cannot interleave a read and a write of it. Callers
+ * nest locks only in the order pending, allow, seen, so no two writers wait on each other.
+ */
+function withPairingLock<T>(file: string, fn: () => T): T {
+  const handle = acquireFileLockSync(`${file}.lock`, { timeoutMs: PAIRING_LOCK_TIMEOUT_MS });
+  if (handle === null) throw new PairingFileBusyError(file);
+  try {
+    return fn();
+  } finally {
+    releaseFileLockSync(handle);
+  }
 }
 
 function recordOf(value: unknown): Record<string, unknown> {
@@ -98,18 +126,20 @@ export function issuePairingCode(
   paths: PairingPaths = pairingPaths(platform),
   now: number = Date.now(),
 ): { code: string; created: boolean } | null {
-  const pending = readPending(paths.pendingFile, now);
-  const existing = Object.entries(pending.codes).find(([, entry]) => entry.senderId === senderId);
-  if (existing) return { code: existing[0], created: false };
-  if (Object.keys(pending.codes).length >= PAIRING_MAX_PENDING) return null;
-  if (Object.hasOwn(pending.lastSent, senderId)) return null;
+  return withPairingLock(paths.pendingFile, (): { code: string; created: boolean } | null => {
+    const pending = readPending(paths.pendingFile, now);
+    const existing = Object.entries(pending.codes).find(([, entry]) => entry.senderId === senderId);
+    if (existing) return { code: existing[0], created: false };
+    if (Object.keys(pending.codes).length >= PAIRING_MAX_PENDING) return null;
+    if (Object.hasOwn(pending.lastSent, senderId)) return null;
 
-  let code = randomCode();
-  while (pending.codes[code] !== undefined) code = randomCode();
-  pending.codes[code] = { senderId, createdAt: now };
-  pending.lastSent[senderId] = now;
-  writeSecureJson(paths.pendingFile, pending);
-  return { code, created: true };
+    let code = randomCode();
+    while (pending.codes[code] !== undefined) code = randomCode();
+    pending.codes[code] = { senderId, createdAt: now };
+    pending.lastSent[senderId] = now;
+    writeSecureJson(paths.pendingFile, pending);
+    return { code, created: true };
+  });
 }
 
 export type ApprovalResult = { ok: true; senderId: string } | { ok: false; error: string };
@@ -124,24 +154,35 @@ export function approvePairing(
   paths: PairingPaths = pairingPaths(platform),
   now: number = Date.now(),
 ): ApprovalResult {
-  const key = code.trim().toUpperCase();
-  const pending = readPending(paths.pendingFile, now);
-  const entry = Object.hasOwn(pending.codes, key) ? pending.codes[key] : undefined;
-  if (entry === undefined) return { ok: false, error: `no pending pairing code ${key} for ${platform}, or it expired` };
+  try {
+    return withPairingLock(paths.pendingFile, () =>
+      withPairingLock(paths.allowFile, (): ApprovalResult => {
+        const key = code.trim().toUpperCase();
+        const pending = readPending(paths.pendingFile, now);
+        const entry = Object.hasOwn(pending.codes, key) ? pending.codes[key] : undefined;
+        if (entry === undefined) return { ok: false, error: `no pending pairing code ${key} for ${platform}, or it expired` };
 
-  // A file that exists but does not parse is refused, not replaced: its senders and other keys are kept.
-  const allow = readAllowFile(paths.allowFile);
-  if (allow === undefined) {
-    return { ok: false, error: `${paths.allowFile} does not parse; fix or remove it, then approve again` };
+        // A file that exists but does not parse is refused, not replaced: its senders and other keys are kept.
+        const allow = readAllowFile(paths.allowFile);
+        if (allow === undefined) {
+          return { ok: false, error: `${paths.allowFile} does not parse; fix or remove it, then approve again` };
+        }
+        const allowed = [...allow.senders];
+        if (!allowed.includes(entry.senderId)) allowed.push(entry.senderId);
+        const granted = { ...stringMarks(allow.rest.granted), [entry.senderId]: new Date(now).toISOString() };
+        writeSecureJson(paths.allowFile, { ...allow.rest, senders: allowed, granted });
+
+        delete pending.codes[key];
+        writeSecureJson(paths.pendingFile, pending);
+        return { ok: true, senderId: entry.senderId };
+      }),
+    );
+  } catch (error) {
+    if (error instanceof PairingFileBusyError) {
+      return { ok: false, error: `${error.file} is locked by another process; nothing was approved. Run approve again.` };
+    }
+    throw error;
   }
-  const allowed = [...allow.senders];
-  if (!allowed.includes(entry.senderId)) allowed.push(entry.senderId);
-  const granted = { ...stringMarks(allow.rest.granted), [entry.senderId]: new Date(now).toISOString() };
-  writeSecureJson(paths.allowFile, { ...allow.rest, senders: allowed, granted });
-
-  delete pending.codes[key];
-  writeSecureJson(paths.pendingFile, pending);
-  return { ok: true, senderId: entry.senderId };
 }
 
 /** The allow file's senders and its other keys; undefined when the file exists but does not parse. */
@@ -236,35 +277,48 @@ export function listPairings(env: NodeJS.ProcessEnv = process.env): { entries: P
 }
 
 /**
- * Remove a sender from the platform's allow file, with its grant date and last-used mark. Nothing is written when a file
- * does not parse, or when the sender is not in the allow file.
+ * The outcome of revokePairing. `revoked-seen-unreadable` means the sender is removed from the allow file, but the last-used
+ * file does not parse or cannot be read, so it was left as it is.
  */
-export function revokePairing(
-  platform: string,
-  senderId: string,
-  env: NodeJS.ProcessEnv = process.env,
-): "revoked" | "not-found" | "unreadable" {
+export type RevokeResult = "revoked" | "revoked-seen-unreadable" | "not-found" | "unreadable" | "locked";
+
+/**
+ * Remove a sender from the platform's allow file, with its grant date and last-used mark. An allow file that does not parse
+ * blocks the removal and nothing is written; a last-used file that does not parse does not block it. Nothing is written when
+ * the sender is not in the allow file.
+ */
+export function revokePairing(platform: string, senderId: string, env: NodeJS.ProcessEnv = process.env): RevokeResult {
   const dir = notifyDir(env);
   const allowFile = join(dir, `allow-${platform}.json`);
   const seenFile = join(dir, `seen-${platform}.json`);
-  const allow = readAllowFile(allowFile);
-  const seen = readSeen(seenFile);
-  if (allow === undefined || seen === undefined) return "unreadable";
-  const key = senderKey(platform, senderId);
-  const same = (id: string): boolean => senderKey(platform, id) === key;
-  if (!allow.senders.some(same)) return "not-found";
+  try {
+    return withPairingLock(allowFile, () =>
+      withPairingLock(seenFile, (): RevokeResult => {
+        const allow = readAllowFile(allowFile);
+        if (allow === undefined) return "unreadable";
+        const key = senderKey(platform, senderId);
+        const same = (id: string): boolean => senderKey(platform, id) === key;
+        if (!allow.senders.some(same)) return "not-found";
 
-  const granted = stringMarks(allow.rest.granted);
-  const kept = Object.fromEntries(Object.entries(granted).filter(([id]) => !same(id)));
-  const next: Record<string, unknown> = { ...allow.rest, senders: allow.senders.filter((id) => !same(id)) };
-  if (Object.keys(kept).length > 0) next.granted = kept;
-  else delete next.granted;
-  writeSecureJson(allowFile, next);
+        const granted = stringMarks(allow.rest.granted);
+        const kept = Object.fromEntries(Object.entries(granted).filter(([id]) => !same(id)));
+        const next: Record<string, unknown> = { ...allow.rest, senders: allow.senders.filter((id) => !same(id)) };
+        if (Object.keys(kept).length > 0) next.granted = kept;
+        else delete next.granted;
+        writeSecureJson(allowFile, next);
 
-  if (Object.keys(seen).some(same)) {
-    writeSecureJson(seenFile, Object.fromEntries(Object.entries(seen).filter(([id]) => !same(id))));
+        const seen = readSeen(seenFile);
+        if (seen === undefined) return "revoked-seen-unreadable";
+        if (Object.keys(seen).some(same)) {
+          writeSecureJson(seenFile, Object.fromEntries(Object.entries(seen).filter(([id]) => !same(id))));
+        }
+        return "revoked";
+      }),
+    );
+  } catch (error) {
+    if (error instanceof PairingFileBusyError) return "locked";
+    throw error;
   }
-  return "revoked";
 }
 
 /** The last time a sender's message was recorded on a platform, as an ISO string; null when none or the file is unreadable. */
@@ -284,21 +338,23 @@ export function recordSenderUse(
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   const file = join(notifyDir(env), `seen-${platform}.json`);
-  const seen = readSeen(file);
-  if (seen === undefined) throw new Error(`${file} does not parse`);
-  const last = markFor(seen, platform, senderId);
-  const age = last === null ? Number.NaN : now - Date.parse(last);
-  if (age >= 0 && age < LAST_USED_WRITE_MS) return;
-  const key = senderKey(platform, senderId);
-  const next = Object.fromEntries(Object.entries(seen).filter(([id]) => senderKey(platform, id) !== key));
-  next[senderId] = new Date(now).toISOString();
-  writeSecureJson(file, next);
+  withPairingLock(file, () => {
+    const seen = readSeen(file);
+    if (seen === undefined) throw new Error(`${file} does not parse`);
+    const last = markFor(seen, platform, senderId);
+    const age = last === null ? Number.NaN : now - Date.parse(last);
+    if (age >= 0 && age < LAST_USED_WRITE_MS) return;
+    const key = senderKey(platform, senderId);
+    const next = Object.fromEntries(Object.entries(seen).filter(([id]) => senderKey(platform, id) !== key));
+    next[senderId] = new Date(now).toISOString();
+    writeSecureJson(file, next);
+  });
 }
 
-/** The sender id as typed or listed: a plain id is shown as it is, any other id as a JSON string with non-ASCII escaped. */
+/** The sender id as typed or listed: a plain id is shown as it is, any other id as a JSON string with DEL and non-ASCII escaped. */
 export function formatSender(id: string): string {
   if (PLAIN_SENDER.test(id)) return id;
-  return JSON.stringify(id).replace(/[\u0080-\uffff]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return JSON.stringify(id).replace(/[\u007f-\uffff]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
 /** Reads what formatSender wrote. Text that starts with a quote is a JSON string; other text is taken as it is. */
@@ -313,10 +369,12 @@ export function parseSender(text: string): string {
 
 /** Forget a code that was not delivered, and the sender's last-sent mark, so the sender can ask again. */
 function discardPairingCode(paths: PairingPaths, code: string, senderId: string, now: number): void {
-  const pending = readPending(paths.pendingFile, now);
-  delete pending.codes[code];
-  delete pending.lastSent[senderId];
-  writeSecureJson(paths.pendingFile, pending);
+  withPairingLock(paths.pendingFile, () => {
+    const pending = readPending(paths.pendingFile, now);
+    delete pending.codes[code];
+    delete pending.lastSent[senderId];
+    writeSecureJson(paths.pendingFile, pending);
+  });
 }
 
 /**

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { type ChildProcess, execFileSync, spawn, spawnSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, resolve } from 'path';
 import { getGlobalOmcStatePath } from '../../scripts/lib/global-state-root.mjs';
@@ -235,6 +235,24 @@ describe('cleanup', () => {
     expect(existsSync(recordFile('live-old'))).toBe(true);
     expect(existsSync(recordFile('dead-new'))).toBe(true);
     expect(existsSync(garbage)).toBe(true);
+  });
+
+  it('removes the record of a teleported worktree whose directory is gone on the next write, at once', () => {
+    const gone = join(home, 'worktree-gone');
+    const kept = join(home, 'worktree-kept');
+    mkdirSync(gone);
+    mkdirSync(kept);
+    recordWorktreeRef({ cwd: gone, number: 9, repo: 'shop' });
+    recordWorktreeRef({ cwd: kept, number: 10, repo: 'shop' });
+    rmSync(gone, { recursive: true, force: true });
+    recordRef('dead-now', deadPid(), 5, 'work');
+
+    recordRef('writer', livePid(), 8, 'mention');
+
+    const worktrees = readdirSync(getGlobalOmcStatePath('work-refs')).filter((name) => name.startsWith('worktree-'));
+    expect(worktrees).toHaveLength(1);
+    expect(findWorkRefs({ number: 10 }).map((ref) => ref.sessionId)).toEqual([null]);
+    expect(existsSync(recordFile('dead-now'))).toBe(true);
   });
 });
 

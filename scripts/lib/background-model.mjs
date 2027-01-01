@@ -9,7 +9,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { EndpointProfileError, isLocalEndpoint, keysFor, loadEndpointRegistry, poolOf } from './endpoint-profiles.mjs';
-import { externalLlmDisabled } from './external-llm.mjs';
+import { MemoryEgressRefused } from './memory-egress.mjs';
 import { ProviderCallError, complete } from './openai-compat-client.mjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { providerLib } from './provider-lib.mjs';
@@ -56,9 +56,11 @@ function claudeCallOf(call) {
  * broken, `refused` when a profile of the pool sends to a remote address without remoteOk (a summary of a session leaves the
  * machine then, so the call does not start). While security.disableExternalLLM is set, a remote fallback is left out of the pool, so
  * nothing leaves the machine; a remote primary is refused, as no local primary stands in for it.
- * `projectDir` is the project whose .claude/omc.jsonc may set that switch; the process working directory is always read too.
+ * `egress` is the MemoryEgress of the memory this call serves (see memory-egress.mjs); it is required, and the switch is read from it
+ * at each call.
  */
-export function endpointPoolOf(env = process.env, onWarning, projectDir) {
+export function endpointPoolOf(env = process.env, onWarning, egress) {
+  if (typeof egress?.disabled !== 'function') throw new ProviderCallError('fatal', 'egress is required for the endpoint backend');
   let registry;
   try {
     registry = loadEndpointRegistry(env, { onWarning });
@@ -66,7 +68,7 @@ export function endpointPoolOf(env = process.env, onWarning, projectDir) {
     throw new ProviderCallError('fatal', error instanceof EndpointProfileError ? error.message : 'endpoint profiles file is broken');
   }
   if (!registry?.primary) throw new ProviderCallError('fatal', 'no endpoint profile: set OMC_ENDPOINT_PROFILES_FILE with a primary profile');
-  const disabled = externalLlmDisabled(projectDir, env);
+  const disabled = egress.disabled();
   const usable = [];
   for (const profile of poolOf(registry, onWarning)) {
     if (isLocalEndpoint(profile.baseUrl)) {
@@ -88,11 +90,11 @@ export function endpointPoolOf(env = process.env, onWarning, projectDir) {
 }
 
 /** Why the background calls cannot run with this environment (the endpoint backend only), or undefined when they can. */
-export function backgroundRefusal(env = process.env, projectDir) {
+export function backgroundRefusal(env = process.env, egress) {
   try {
     if (backgroundBackendOf(env) !== 'endpoint') return undefined;
     // The key check complete() makes per profile, run here so an ambiguous key pool is refused before any session is read.
-    for (const profile of endpointPoolOf(env, () => {}, projectDir)) keysFor(profile, env, profile.role);
+    for (const profile of endpointPoolOf(env, () => {}, egress)) keysFor(profile, env, profile.role);
     return undefined;
   } catch (error) {
     return error.message;
@@ -100,9 +102,9 @@ export function backgroundRefusal(env = process.env, projectDir) {
 }
 
 /** Sessions per request of the endpoint backend (the primary profile's batchSize); the claude backend answers one call at a time. */
-export function backgroundBatchSize(env = process.env, projectDir) {
+export function backgroundBatchSize(env = process.env, egress) {
   if (backgroundBackendOf(env) !== 'endpoint') return 1;
-  return endpointPoolOf(env, undefined, projectDir)[0].batchSize;
+  return endpointPoolOf(env, undefined, egress)[0].batchSize;
 }
 
 async function defaultHoldFile() {
@@ -128,12 +130,24 @@ export function recordFirstUse(stateDir, profile, purpose) {
   return true;
 }
 
+// The sender of the endpoint requests. Without the switch every request goes through the egress object. Under the switch the pool holds
+// local profiles only (see endpointPoolOf), and a local address is sent by the global fetch with redirect 'error', as egress.fetch would
+// refuse localhost, which no machine leaves. Any other address under the switch is refused here as well.
+function sendOf(egress) {
+  return (url, init) => {
+    if (!egress.disabled()) return egress.fetch(url, init, 'allow');
+    if (!isLocalEndpoint(url)) throw new MemoryEgressRefused('Memory egress refused: security.disableExternalLLM applies to this remote address.');
+    return globalThis.fetch(url, { ...init, redirect: 'error' });
+  };
+}
+
 /**
  * One background call. `messages` is [{role, content}]. For the claude backend the system messages form the role and the
  * other messages the prompt. Resolves { text, costUsd, backend, profile? }; throws ProviderCallError (kind retriable,
  * exhausted, fatal or refused). An error of the claude backend also carries `claudeCall` (unstarted, failed or empty).
+ * `egress` is required for the endpoint backend (see endpointPoolOf).
  */
-export async function completeInBackground({ purpose, messages, model, maxTurns = 1, env = process.env, holdFile, timeoutMs, onWarning, projectDir }) {
+export async function completeInBackground({ purpose, messages, model, maxTurns = 1, env = process.env, holdFile, timeoutMs, onWarning, egress }) {
   const outgoing = messages.map(({ role, content }) => ({ role, content: mask(String(content ?? '')) }));
   if (backgroundBackendOf(env) === 'claude') {
     const role = outgoing.filter((message) => message.role === 'system').map((message) => message.content).join('\n');
@@ -143,10 +157,10 @@ export async function completeInBackground({ purpose, messages, model, maxTurns 
     if (!answer) throw Object.assign(new ProviderCallError('fatal', `${purpose}: the claude call gave no answer`), { claudeCall: claudeCallOf(call) });
     return { text: answer.text, costUsd: answer.costUsd, backend: 'claude' };
   }
-  const pool = endpointPoolOf(env, onWarning, projectDir);
+  const pool = endpointPoolOf(env, onWarning, egress);
   const holdPath = holdFile ?? (await defaultHoldFile());
   // Every profile of the pool is recorded before the first call: a fallback may take the text after a hold or a 401.
   for (const profile of pool) recordFirstUse(dirname(holdPath), profile, purpose);
-  const reply = await complete({ pool, messages: outgoing, env, holdFile: holdPath, timeoutMs });
+  const reply = await complete({ pool, messages: outgoing, env, holdFile: holdPath, timeoutMs, fetchImpl: sendOf(egress) });
   return { text: reply.text, costUsd: 0, backend: 'endpoint', profile: reply.profile };
 }

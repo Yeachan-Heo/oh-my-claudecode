@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from 'fs';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 import { gunzipSync, gzipSync } from 'zlib';
 import { atomicWriteFileSync, atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { validateSessionId } from '../../lib/worktree-paths.js';
@@ -151,6 +151,9 @@ function firstUserText(content: unknown): string | undefined {
   return undefined;
 }
 
+// Text the host writes for local slash commands: their echo and their output. It is not a prompt the user typed.
+const HOST_TEXT_PREFIXES = ['<command-name>', '<local-command-'];
+
 // The first user prompt of a transcript, compacted and cut, as a human label for `archived`.
 function titleOf(transcript: string): string | null {
   for (const line of transcript.split('\n')) {
@@ -162,12 +165,14 @@ function titleOf(transcript: string): string | null {
       continue;
     }
     if (!row || typeof row !== 'object') continue;
-    const record = row as { type?: unknown; message?: { content?: unknown } };
+    const record = row as { type?: unknown; isMeta?: unknown; isCompactSummary?: unknown; isSidechain?: unknown; message?: { content?: unknown } };
     if (record.type !== 'user') continue;
+    if (record.isMeta === true || record.isCompactSummary === true || record.isSidechain === true) continue;
     const text = firstUserText(record.message?.content);
     if (text === undefined) continue;
     const compacted = text.replace(/\s+/g, ' ').trim();
-    if (compacted) return compacted.slice(0, TITLE_MAX_CHARS);
+    if (!compacted || HOST_TEXT_PREFIXES.some((prefix) => compacted.startsWith(prefix))) continue;
+    return compacted.slice(0, TITLE_MAX_CHARS);
   }
   return null;
 }
@@ -326,6 +331,8 @@ export function archiveSession(sessionId: string, options: { move?: boolean } = 
 }
 
 function readMetaFile(file: string, project: string): ArchiveMeta | undefined {
+  // The file name is the session id: the archive files are found by it, so a meta that names another session is not this archive.
+  const sessionId = basename(file).slice(0, -'.meta.json'.length);
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(file, 'utf-8'));
@@ -334,7 +341,7 @@ function readMetaFile(file: string, project: string): ArchiveMeta | undefined {
   }
   if (!parsed || typeof parsed !== 'object') return undefined;
   const meta = parsed as ArchiveMeta;
-  if (typeof meta.sessionId !== 'string' || meta.project !== project || !Array.isArray(meta.subagents)) return undefined;
+  if (meta.sessionId !== sessionId || meta.project !== project || !Array.isArray(meta.subagents)) return undefined;
   if (typeof meta.archivedAt !== 'string' || Number.isNaN(Date.parse(meta.archivedAt))) return undefined;
   return meta;
 }

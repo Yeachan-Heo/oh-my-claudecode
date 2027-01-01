@@ -1,4 +1,5 @@
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
+import { blockedTaskSubject, DEFAULT_TASK_FAILURE_LIMIT, isTaskBlockedAfterFailures } from './state/task-failures.js';
 import type { TeamSnapshotV2 } from './runtime-v2.js';
 
 export type TeamLeaderNextAction =
@@ -28,6 +29,8 @@ export interface TeamLeaderGuidanceInput {
   attention?: number;
   /** Team whose `omc team wait` the leader may run in the background instead of polling. */
   wait?: { teamName: string; running: boolean };
+  /** Ids of failed tasks that reached the failure limit and are not handed out again. */
+  blockedAfterFailures?: string[];
 }
 
 export interface TeamLeaderGuidance {
@@ -56,9 +59,11 @@ export function teamWaitGuidance(teamName: string, running: boolean): string {
  * a worker whose provider is dead is neither alive nor idle, even if its pane still exists.
  * Dead providers never reach nonReportingWorkers, so that count needs no filter.
  * A worker stopped on purpose is neither alive nor idle; `stopped` counts all such workers.
+ * A failed task with `failureLimit` failures is blocked; a limit of 0 blocks nothing.
  */
 export function buildTeamLeaderGuidanceInput(
   snapshot: Pick<TeamSnapshotV2, 'tasks' | 'workers' | 'nonReportingWorkers'>,
+  failureLimit = DEFAULT_TASK_FAILURE_LIMIT,
 ): TeamLeaderGuidanceInput {
   const excludeDeadProviders = process.env.OMC_TEAM_LEADER_NUDGE_DEAD_WORKERS === '1';
   const countedWorkers = snapshot.workers.filter(
@@ -82,10 +87,35 @@ export function buildTeamLeaderGuidanceInput(
       nonReporting: snapshot.nonReportingWorkers.length,
       stopped: snapshot.workers.filter((worker) => worker.stoppedOnPurpose).length,
     },
+    blockedAfterFailures: snapshot.tasks.items
+      .filter((task) => task.status === 'failed' && isTaskBlockedAfterFailures(task, failureLimit))
+      .map((task) => task.id),
   };
 }
 
 export function deriveTeamLeaderGuidance(input: TeamLeaderGuidanceInput): TeamLeaderGuidance {
+  const blocked = input.blockedAfterFailures ?? [];
+  if (activeTaskCount(input) === 0 && blocked.length > 0) {
+    const many = blocked.length > 1;
+    return {
+      nextAction: 'reuse-current-team',
+      reason: `task_blocked_after_failures:${blocked.join(',')}`,
+      message:
+        `${blockedTaskSubject(blocked)} reached the failure limit and ${many ? 'are' : 'is'} not handed out again. `
+        + `Read ${many ? 'their reasons' : 'its reasons'} in ${formatOmcCliInvocation('team status')}, then retry ${many ? 'them' : 'it'} with --override or drop ${many ? 'them' : 'it'}. `
+        + 'Shut down only after that decision.',
+    };
+  }
+  const guidance = deriveStateGuidance(input);
+  if (blocked.length === 0) return guidance;
+  return {
+    ...guidance,
+    message: `${guidance.message} ${blockedTaskSubject(blocked)} reached the failure limit; `
+      + `decide on ${blocked.length > 1 ? 'them' : 'it'} with ${formatOmcCliInvocation('team status')}.`,
+  };
+}
+
+function deriveStateGuidance(input: TeamLeaderGuidanceInput): TeamLeaderGuidance {
   const activeTasks = activeTaskCount(input);
   const totalWorkers = Math.max(0, input.workers.total);
   const aliveWorkers = Math.max(0, input.workers.alive);

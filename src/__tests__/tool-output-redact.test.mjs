@@ -127,6 +127,39 @@ describe('composeToolOutput: a stored value is masked whatever the switch says',
   });
 });
 
+describe('composeToolOutput: without the masking switch a stored literal alone builds the replacement', () => {
+  const withCompression = (value, fn) => {
+    const previous = process.env.OMC_COMPRESS_OUTPUT;
+    if (value === undefined) delete process.env.OMC_COMPRESS_OUTPUT;
+    else process.env.OMC_COMPRESS_OUTPUT = value;
+    try {
+      return fn();
+    } finally {
+      if (previous === undefined) delete process.env.OMC_COMPRESS_OUTPUT;
+      else process.env.OMC_COMPRESS_OUTPUT = previous;
+    }
+  };
+
+  it.each([['unset', undefined], ['shadow', 'shadow']])('does not publish a credential pattern that is not a stored literal (compression %s)', (_name, compression) => {
+    const out = withCompression(compression, () => withSwitch(undefined, () => composeToolOutput(
+      { tool_name: 'Bash', tool_response: bashResult(`AWS_SECRET_ACCESS_KEY=${AWS_SECRET}`) },
+      '',
+      { literals: ['stored-value-7'] },
+    )));
+    expect(out.updatedToolOutput).toBeUndefined();
+  });
+
+  it('replaces only the stored literal and leaves a credential pattern as the host sent it', () => {
+    const stdout = `token=stored-value-7 ok\nAWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;
+    const out = withCompression(undefined, () => withSwitch(undefined, () => composeToolOutput(
+      { tool_name: 'Bash', tool_response: bashResult(stdout) },
+      '',
+      { literals: ['stored-value-7'] },
+    )));
+    expect(out.updatedToolOutput.stdout).toBe(`token=[REDACTED] ok\nAWS_SECRET_ACCESS_KEY=${AWS_SECRET}`);
+  });
+});
+
 describe('composeToolOutput: the message, the notices and the log rows', () => {
   it('masks a secret in the message when the switch is on', () => {
     const message = `note\nAWS_SECRET_ACCESS_KEY=${AWS_SECRET}`;

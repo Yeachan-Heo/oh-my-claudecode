@@ -26,6 +26,17 @@ describe('bashWriteTargets: write targets by command kind', () => {
     ['cp to a file', 'cp new.ts src/a.ts', ['/ws/src/a.ts']],
     ['dd of=', 'dd if=x of=src/a.ts', ['/ws/src/a.ts']],
     ['a nested bash -c', 'bash -c "echo x > src/a.ts"', ['/ws/src/a.ts']],
+    ['a bash -c after a cluster with o (-euo pipefail)', 'bash -euo pipefail -c \'rm -f /dev/null\'', ['/dev/null']],
+    ['a bash -c after a cluster with o (-eo pipefail)', 'bash -eo pipefail -c "echo x > plik"', ['/ws/plik']],
+    ['a bash -c after a cluster with o and c (-eoc pipefail)', "bash -eoc pipefail 'echo x > a.ts'", ['/ws/a.ts']],
+    ['a bash -c after +o', "bash +o pipefail -c 'echo x > a.ts'", ['/ws/a.ts']],
+    ['a bash -c after -o', "bash -o pipefail -c 'echo x > a.ts'", ['/ws/a.ts']],
+    ['a bash -c after a cluster ending in a letter after o (-euox pipefail)', "bash -euox pipefail -c 'echo x > a.ts'", ['/ws/a.ts']],
+    ['a bash -c after a cluster that starts with o and has c (-oc pipefail)', "bash -oc pipefail 'echo x > a.ts'", ['/ws/a.ts']],
+    ['a zsh -c after a glued option value (-oerrexit)', 'zsh -oerrexit -c "echo x > a.ts"', ['/ws/a.ts']],
+    ['a bash -c after a glued option value (-Ocheckwinsize)', "bash -Ocheckwinsize -c 'echo x > a.ts'", ['/ws/a.ts']],
+    ['a bash -c after a single-dash long option (-login)', "bash -login -c 'echo x > a.ts'", ['/ws/a.ts']],
+    ['a bash -c after a single-dash long option (-norc)', "bash -norc -c 'echo x > a.ts'", ['/ws/a.ts']],
     ['eval', 'eval "echo x > src/a.ts"', ['/ws/src/a.ts']],
     ['find -exec', 'find src -name a.ts -exec sed -i s/a/b/ {} \\;', ['/ws/src']],
     ['find -delete', 'find src -name a.ts -delete', ['/ws/src']],
@@ -65,6 +76,10 @@ describe('bashWriteTargets: write targets by command kind', () => {
   it('a read is no target', () => {
     expect(targetsOf('cat src/a.ts')).toEqual([]);
     expect(targetsOf('ls > /dev/null')).toEqual(['/dev/null']);
+  });
+
+  it('a single-dash long option takes no value and marks no -c: bash -norc reads its operand as a script', () => {
+    expect(targetsOf("bash -norc 'echo x > a.ts'")).toEqual([]);
   });
 
   it('python -c is no target: the scanner reads no interpreter code', () => {

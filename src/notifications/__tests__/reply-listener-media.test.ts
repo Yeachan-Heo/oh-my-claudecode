@@ -481,6 +481,31 @@ describe("Telegram locations with OMC_CHANNEL_MEDIA=1", () => {
   });
 });
 
+describe("Telegram photos of a session whose project is not a git repository", () => {
+  it("saves them under the project's .omc, not under the state directory of the home", async () => {
+    const plain = join(home, "plain");
+    mkdirSync(plain, { recursive: true });
+    registry.registerMessage({
+      platform: "telegram",
+      messageId: "78",
+      sessionId: "s2",
+      tmuxPaneId: "%43",
+      tmuxSessionName: "main",
+      event: "session-idle",
+      createdAt: new Date().toISOString(),
+      projectPath: plain,
+    } satisfies SessionMapping);
+    const update = photoUpdate(20, "p1");
+    (update.message as { reply_to_message: { message_id: number } }).reply_to_message.message_id = 78;
+    telegram.batches.push([update]);
+
+    await reply.pollTelegram(daemonConfig(), daemonState(), new reply.RateLimiter(60));
+
+    expect(readdirSync(join(plain, ".omc", "inbox", "620"))).toEqual(["p1-u.jpg"]);
+    expect(existsSync(join(home, ".omc", "inbox"))).toBe(false);
+  });
+});
+
 describe("Telegram photos with OMC_CHANNEL_MEDIA=1", () => {
   it("saves the three photos of one album into the project inbox and injects them in one message", async () => {
     telegram.batches.push([photoUpdate(1, "p1"), photoUpdate(2, "p2"), photoUpdate(3, "p3")]);

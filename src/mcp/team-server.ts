@@ -38,8 +38,10 @@ import {
   NudgeTracker,
   nudgeHeldByProviderState,
   readNudgeProviderState,
+  readWaitingForLeader,
   type NudgeAuthority,
 } from '../team/idle-nudge.js';
+import { listOpenLeaderQuestions } from '../team/mailbox-unread.js';
 import { readProviderState } from '../team/provider-state.js';
 import {
   convergeJobWithResultArtifact,
@@ -268,6 +270,12 @@ async function resolveNudgeAuthorityUnderLock(
         ? readProviderState(config.name, worker.name, expected.cwd, worker.launch_attempt_id)
         : null;
     },
+    isWaitingForLeader: async (paneId: string) => {
+      const worker = workerByPane.get(paneId);
+      if (!worker) return false;
+      const questions = await listOpenLeaderQuestions(config.name, expected.cwd);
+      return questions.some(question => question.fromWorker === worker.name);
+    },
     // The live caller replaces this placeholder with the lifecycle-locked
     // final validation + transport operation.
     executeNudge: async () => false,
@@ -327,6 +335,8 @@ async function executeLockedNudge(
           current.getWorkerProvider?.(paneId),
           Date.now(),
         )) return false;
+        // A worker that asked the leader a question is waiting for the answer and is left alone.
+        if (await readWaitingForLeader(current, paneId)) return false;
         // Config, reservation, and pane evidence above all cross async
         // boundaries. Re-read the original durable job synchronously under its
         // own lock immediately before input so terminalization, removal, or a
@@ -964,7 +974,7 @@ const TOOLS = [
   },
   {
     name: 'omc_run_team_wait',
-    description: '[DEPRECATED] Still runs; prefer monitoring with `omc team status <team-name>`.',
+    description: '[DEPRECATED] Still runs; prefer waiting with `omc team wait <team-name>`.',
     inputSchema: {
       type: 'object' as const,
       properties: {

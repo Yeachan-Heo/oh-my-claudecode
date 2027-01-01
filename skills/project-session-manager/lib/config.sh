@@ -50,7 +50,7 @@ psm_get_project() {
 
     local repo=$(jq -r --arg a "$alias" '.aliases[$a].repo // empty' "$PSM_PROJECTS")
     local local_path=$(jq -r --arg a "$alias" '.aliases[$a].local // empty' "$PSM_PROJECTS")
-    local default_base=$(jq -r --arg a "$alias" '.aliases[$a].default_base // "main"' "$PSM_PROJECTS")
+    local default_base=$(jq -r --arg a "$alias" '.aliases[$a].default_base // empty' "$PSM_PROJECTS")
 
     local clone_url=$(jq -r --arg a "$alias" '.aliases[$a].clone_url // empty' "$PSM_PROJECTS")
     if [[ -z "$repo" && -z "$clone_url" ]]; then
@@ -110,16 +110,16 @@ psm_get_project_repo() {
     jq -r --arg a "$alias" '.aliases[$a].repo // empty' "$PSM_PROJECTS"
 }
 
-# Add or update project alias
+# Add or update project alias. default_base is written only when a fourth argument is given. The alias is replaced as a whole.
 psm_set_project() {
     local alias="$1"
     local repo="$2"
     local local_path="$3"
-    local default_base="${4:-main}"
+    local default_base="${4:-}"
 
     local tmp=$(mktemp)
     jq --arg a "$alias" --arg r "$repo" --arg l "$local_path" --arg b "$default_base" \
-        '.aliases[$a] = {"repo": $r, "local": $l, "default_base": $b}' \
+        '.aliases[$a] = ({"repo": $r, "local": $l} + (if $b == "" then {} else {"default_base": $b} end))' \
         "$PSM_PROJECTS" > "$tmp" && mv "$tmp" "$PSM_PROJECTS"
 }
 

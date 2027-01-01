@@ -43,6 +43,11 @@ if (process.platform === 'win32') {
   }
   process.env.NoDefaultCurrentDirectoryInExePath = '1';
 }
+// A fixed program with fixed arguments. On Windows npm and claude are .cmd files, which only a shell can start, so there the
+// command line goes through the shell; everywhere else the program runs without one. Callers pass constants only.
+const spawnFixed = (file, args, options) => process.platform == 'win32'
+  ? childProcess.spawnSync([file, ...args].join(' '), { ...options, shell: true })
+  : childProcess.spawnSync(file, args, options);
 
 // == config dir ==
 // CLAUDE_CONFIG_DIR expanded like getClaudeConfigDir() in scripts/lib/config-dir.mjs: surrounding spaces are
@@ -706,10 +711,7 @@ const npmLatest = () => {
   const view = ['view', 'oh-my-claude-sisyphus', 'version'];
   const windows = process.platform == 'win32';
   const options = { encoding: 'utf8', timeout: 20000, killSignal: 'SIGKILL', detached: !windows };
-  // npm is a .cmd file on Windows, which only a shell can start.
-  const run = windows
-    ? childProcess.spawnSync('npm ' + view.join(' '), { ...options, shell: true })
-    : childProcess.spawnSync('npm', view, options);
+  const run = spawnFixed('npm', view, options);
   if (!windows && run.error && run.pid) {
     try {
       process.kill(-run.pid, 'SIGKILL');
@@ -2087,7 +2089,8 @@ const omcVersion = () => {
   }
 };
 const claudeCodeVersion = () => {
-  const run = childProcess.spawnSync('claude', ['--version'], { encoding: 'utf8', timeout: 10000, windowsHide: true });
+  const options = { encoding: 'utf8', timeout: 10000, windowsHide: true };
+  const run = spawnFixed('claude', ['--version'], options);
   const first = String(run.stdout ?? '').trim().split('\n')[0];
   return run.status === 0 && first ? first : 'unknown';
 };

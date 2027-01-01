@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync } from 'fs';
 import { getWorktreeProjectMemoryPath } from '../worktree-paths.js';
-import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
 import { isActivePage, readAllPages } from '../../hooks/wiki/storage.js';
 import { memoryItemsOf, wikiIdOf } from './items.js';
@@ -18,6 +18,16 @@ export interface OpenConflict {
 
 export function sortedPair(a: string, b: string): [string, string] {
   return a < b ? [a, b] : [b, a];
+}
+
+/**
+ * The memory root a guard call takes when it is given none: the root resolveSessionMemoryRoot gives, as the project_memory_*
+ * tools and the session hooks do. Throws with the reason when OMC_MEMORY=1 refuses the directory.
+ */
+export function sessionMemoryRootOf(root: string): string {
+  const session = resolveSessionMemoryRoot(root);
+  if (!session.ok) throw new Error(`Memory location refused: ${session.reason}`);
+  return session.root;
 }
 
 /** The project memory file at memoryRoot as it is on disk, or null when there is none or it does not parse. */
@@ -35,7 +45,7 @@ export function readMemorySync(memoryRoot: string): ProjectMemory | null {
  * The open conflicts of a project: each pair once, from either side's flags. Wiki pages are read from root,
  * notes and directives from memoryRoot.
  */
-export function openConflicts(root: string, memoryRoot: string = resolveAnchoredProjectMemoryRoot(root)): OpenConflict[] {
+export function openConflicts(root: string, memoryRoot: string = sessionMemoryRootOf(root)): OpenConflict[] {
   const pairs = new Map<string, OpenConflict>();
   const add = (id: string, others: readonly string[] | undefined): void => {
     for (const other of others ?? []) {

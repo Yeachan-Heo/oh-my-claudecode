@@ -11,6 +11,8 @@ Ultragoal breaks a brief into an ordered set of goals, records start/checkpoint/
 
 Before any work, read [enforcement.md](enforcement.md); it binds every step.
 
+If `OMC_PUSH_CHECK=1` is set, this run must end with a push or pull request, and no push check result is in context, run `omc doctor push --pr` once before the work and tell the user about a failure; otherwise run nothing and say nothing about it.
+
 <Run_Cost_Limit>
 Before the first unit of work, ask the user once, in one sentence in their language: "What USD cost limit should this run have? (give an amount, or say none)". Always ask, even when a limit is already set: an earlier run's amount does not carry over. Skip the question only when no user can answer (headless run). If the user gives an amount, run `omc budget usd <amount>` once the run's state file is active (the command needs an active run), and report its one-line result. No amount: change nothing. The limit applies from the next tool call.
 </Run_Cost_Limit>
@@ -92,7 +94,7 @@ the commands below and in generated handoffs with `oh-my-claudecode.js`, or use
    ```
    omc ultragoal status
    ```
-   Once every story is resolved, the output ends with the line `ultragoal: DONE (all stories resolved)`. The aggregate `/goal` condition of new plans names that line as its completion proof.
+   Once every story is resolved, the output contains the line `ultragoal: DONE (all stories resolved)`. The aggregate `/goal` condition of new plans names that line as its completion proof.
 
 6. When a blocker stops the active goal, classify it with `omc ultragoal classify-blocker --classification <resolvable|human_blocked> --evidence <text>`, then steer before you stop: `omc ultragoal steer --kind add_subgoal --title <title> --objective <text> --evidence <text> --rationale <text>`. A `human_blocked` blocker does not go through `add_subgoal`. The blocked goal stays in progress until released: `omc ultragoal checkpoint --goal-id <id> --status failed --evidence <text>`, then `omc ultragoal complete-goals <new-goal-id>`; retry it later with `--retry-failed`. Other steer kinds, the ceiling: [steering.md](steering.md). Classification: [triage.md](triage.md).
 

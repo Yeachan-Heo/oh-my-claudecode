@@ -343,16 +343,16 @@ describe.skipIf(SKIP_ON_WINDOWS)('team container launch', () => {
       };
       const descriptor = buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], env);
       const runArgs = descriptor.args.slice(0, descriptor.args.indexOf('img:1'));
-      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_TEAM_ROLE', 'OMC_TEAM_STATE_ROOT', 'OMC_WORKER_LAUNCH_ATTEMPT_ID', 'ANTHROPIC_API_KEY']) {
+      for (const name of ['OMC_TEAM_WORKER', 'OMC_TEAM_NAME', 'OMC_WORKER_AGENT_TYPE', 'OMC_TEAM_ROLE', 'OMC_TEAM_STATE_ROOT', 'OMC_WORKER_LAUNCH_ATTEMPT_ID', 'ANTHROPIC_API_KEY']) {
         expect(runArgs.filter((arg, index) => arg === name && runArgs[index - 1] === '-e'), name).toHaveLength(1);
       }
       expect(descriptor.args.some((arg) => arg.includes('OMC_TEAM_STATE_ROOT='))).toBe(false);
       expect(runArgs.filter((arg, index) => arg === 'OMC_TEAM_IN_CONTAINER=1' && runArgs[index - 1] === '-e')).toHaveLength(1);
     });
 
-    it('forwards an opt-out of saved work only when it is set, because a bare -e NAME would unset the one of the image', () => {
+    it('forwards an opt-out only when it is set to 0, because a bare -e NAME would unset the one of the image', () => {
       const argsWith = (env: Record<string, string>) => buildValidatedWorkerLaunchDescriptor('claude', CONFIG, [], { PATH: process.env.PATH, ...CONTAINER_ENV, ...env }).args;
-      for (const name of ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT']) {
+      for (const name of ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT', 'OMC_TEAM_WORKER_NOTIFY']) {
         expect(argsWith({ [name]: '0' }).filter((arg) => arg === name)).toHaveLength(1);
         expect(argsWith({ [name]: '1' })).not.toContain(name);
         expect(argsWith({})).not.toContain(name);

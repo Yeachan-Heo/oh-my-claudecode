@@ -463,6 +463,18 @@ describe('readonly profile: file writers, Monitor, PowerShell and the team worke
     expect(evaluateRoleToolCall('readonly', 'mcp__t__conflict_list', { path: 'src/a.ts' }).ok).toBe(true);
   });
 
+  it('refuses gitlab_write for the read profile, and still lets the read-only gitlab_view through', () => {
+    expect(roleGuardsTool('readonly', 'gitlab_write')).toBe(true);
+    expect(roleGuardsTool('readonly', 'mcp__t__gitlab_write')).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'gitlab_write', { op: 'mr_push' }).ok).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'mcp__t__gitlab_write', { op: 'mr_note' }).ok).toBe(false);
+    expect(roleGuardsTool('verify', 'gitlab_write')).toBe(false);
+    expect(evaluateRoleToolCall('verify', 'gitlab_write', { op: 'mr_push' }).ok).toBe(true);
+    expect(roleGuardsTool('readonly', 'gitlab_view')).toBe(false);
+    expect(evaluateRoleToolCall('readonly', 'gitlab_view', { op: 'mr' }).ok).toBe(true);
+    expect(evaluateRoleToolCall('readonly', 'mcp__t__gitlab_view', { op: 'mr' }).ok).toBe(true);
+  });
+
   it('judges Edit for the read profile only, and leaves Read, Grep and Glob unjudged', () => {
     expect(roleGuardsTool('readonly', 'Edit')).toBe(true);
     expect(roleGuardsTool('verify', 'Edit')).toBe(false);
@@ -529,6 +541,41 @@ describe('readonly profile: rendered stdin forms of the team API', () => {
     ]) {
       expect(evaluateRoleBash(command, 'readonly', team).ok, command).toBe(false);
     }
+  });
+});
+
+describe('readonly profile: the team API verbs a team worker is told to call', () => {
+  const team = { teamApi: true };
+  const workerVerbs = ['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint'];
+  const input = `'{"team_name":"demo-team","from_worker":"worker-1","to_worker":"leader-fixed","body":"hi"}'`;
+  const forms = (verb: string) => [
+    `omc team api ${verb} --input ${input} --json`,
+    `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ${verb} --input ${input} --json`,
+  ];
+
+  it('lets a team worker call each verb of the worker list, in both forms', () => {
+    for (const verb of workerVerbs) {
+      for (const command of forms(verb)) {
+        expect(evaluateRoleBash(command, 'readonly', team).ok, command).toBe(true);
+      }
+    }
+  });
+
+  it('refuses broadcast, cleanup and the other verbs outside the worker list, in both forms', () => {
+    for (const verb of ['broadcast', 'cleanup', 'orphan-cleanup', 'write-shutdown-request', 'get-summary']) {
+      for (const command of forms(verb)) {
+        expect(evaluateRoleBash(command, 'readonly', team).ok, command).toBe(false);
+      }
+    }
+  });
+
+  it('refuses a text form of broadcast and allows the same text through send-message', () => {
+    const fields = { team_name: 'demo-team', from_worker: 'worker-1', to_worker: 'leader-fixed' };
+    const text = 'use tmux split-window';
+    const sendMessage = renderTeamApiText({ prefix: 'omc', operation: 'send-message', input: fields, field: 'body', text });
+    const broadcast = renderTeamApiText({ prefix: 'omc', operation: 'broadcast', input: fields, field: 'body', text });
+    expect(evaluateRoleBash(sendMessage, 'readonly', team).ok).toBe(true);
+    expect(evaluateRoleBash(broadcast, 'readonly', team).ok).toBe(false);
   });
 });
 

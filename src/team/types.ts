@@ -376,12 +376,17 @@ export interface TeamRecoveryAttempt {
   updated_at: string;
 }
 
+/** How a team worker runs: over an ACP session of the runtime, or in its own screen (native). */
+export type WorkerTransport = 'acp' | 'native';
+
 export interface WorkerLaunchDescriptor {
   schema_version: 1;
   provider: CliAgentType;
   model: string | null;
   binary: string;
   args: string[];
+  /** Set for a worker that runs over ACP. Absent for a native worker. */
+  transport?: 'acp';
   /** Set for a custom provider: sha256 of its `team.customProviders` entry when the launch was built. */
   provider_config_sha256?: string;
   /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */
@@ -435,6 +440,12 @@ export interface PermissionsSnapshot {
   network_access: boolean;
 }
 
+/** Repository of a multi-repo team workspace: its name in the workspace and its git root. */
+export interface TeamWorkspaceRepo {
+  name: string;
+  repo_root: string;
+}
+
 /** V2 team manifest matching OMX schema */
 export interface TeamManifestV2 {
   schema_version: 2;
@@ -458,6 +469,8 @@ export interface TeamManifestV2 {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Repositories of a multi-repo team. Absent for single-repo teams. */
+  workspace_repos?: TeamWorkspaceRepo[];
   /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
@@ -617,6 +630,8 @@ export interface TeamLeaderProcess {
   boot_id: string | null;
   /** PID namespace of the process, or null outside Linux. */
   pid_namespace: string | null;
+  /** Machine id of the host, or null when it is unknown or needs a process to read (macOS). Absent on records written before this field. */
+  machine_id?: string | null;
 }
 
 /** A leader session the team had before the current one. */
@@ -662,6 +677,8 @@ export interface TeamConfig {
   team_state_root?: string;
   workspace_mode?: 'single' | 'worktree';
   worktree_mode?: 'disabled' | 'detached' | 'named';
+  /** Repositories of a multi-repo team. Absent for single-repo teams. */
+  workspace_repos?: TeamWorkspaceRepo[];
   /** Base branch of the pull requests of the team PR flow (OMC_TEAM_PR_FLOW=1 at start). Absent when the flow is off. */
   pr_flow_base_branch?: string;
   /** Track record switch decided at team start from OMC_TEAM_TRACK_RECORD=1. Absent in older teams: off. */
@@ -879,6 +896,10 @@ export interface TeamEvent {
   created_at: string;
 }
 
+/** Kinds a mailbox message can carry; a message without a kind is a plain note. */
+export const TEAM_MESSAGE_KINDS = ['ack', 'report', 'question'] as const;
+export type TeamMessageKind = (typeof TEAM_MESSAGE_KINDS)[number];
+
 /** Mailbox message between workers */
 export interface TeamMailboxMessage {
   message_id: string;
@@ -888,6 +909,9 @@ export interface TeamMailboxMessage {
   created_at: string;
   notified_at?: string;
   delivered_at?: string;
+  kind?: TeamMessageKind;
+  /** Set on a question once the leader has replied to its sender. */
+  answered_at?: string;
 }
 
 /** Worker's mailbox */
@@ -914,7 +938,7 @@ export type TaskReadiness =
 /** Result of claiming a task */
 export type ClaimTaskResult =
   | { ok: true; task: TeamTaskV2; claimToken: string }
-  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable'; dependencies?: string[]; reason?: string };
+  | { ok: false; error: 'claim_conflict' | 'blocked_dependency' | 'task_not_found' | 'already_terminal' | 'worker_not_found' | 'stack_base_unavailable' | 'task_blocked_after_failures'; dependencies?: string[]; reason?: string };
 
 /** Result of transitioning a task status */
 export type TransitionTaskResult =

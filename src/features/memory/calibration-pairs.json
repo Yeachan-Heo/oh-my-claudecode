@@ -1,0 +1,60 @@
+{
+  "version": "1",
+  "pairs": [
+    { "id": "en-s1", "lang": "en", "a": "The booking database runs on PostgreSQL.", "b": "Reservations are stored in a PostgreSQL database.", "similar": true },
+    { "id": "en-s2", "lang": "en", "a": "Deployments go out only on Fridays.", "b": "New releases ship on Fridays and nowhere else.", "similar": true },
+    { "id": "en-s3", "lang": "en", "a": "The bakery opens at six in the morning.", "b": "Opening time for the bakery is 6 am.", "similar": true },
+    { "id": "en-d1", "lang": "en", "a": "The choir rehearses on Tuesday evenings.", "b": "The weather station sends a reading every ten minutes.", "similar": false },
+    { "id": "en-d2", "lang": "en", "a": "Rain gauge readings are logged hourly.", "b": "Use the darker blue for the header logo.", "similar": false },
+    { "id": "en-d3", "lang": "en", "a": "The footer links should be grey.", "b": "Bring the sheet music to the next rehearsal.", "similar": false },
+
+    { "id": "pl-s1", "lang": "pl", "a": "Baza rezerwacji działa na PostgreSQL.", "b": "Rezerwacje są zapisane w bazie PostgreSQL.", "similar": true },
+    { "id": "pl-s2", "lang": "pl", "a": "Wdrożenia wychodzą tylko w piątki.", "b": "Nowe wersje wydajemy wyłącznie w piątek.", "similar": true },
+    { "id": "pl-s3", "lang": "pl", "a": "Piekarnia otwiera się o szóstej rano.", "b": "Godzina otwarcia piekarni to 6:00.", "similar": true },
+    { "id": "pl-d1", "lang": "pl", "a": "Chór ćwiczy we wtorki wieczorem.", "b": "Stacja pogodowa zapisuje odczyt co dziesięć minut.", "similar": false },
+    { "id": "pl-d2", "lang": "pl", "a": "Opady deszczu są notowane co godzinę.", "b": "Do nagłówka użyj ciemniejszego niebieskiego.", "similar": false },
+    { "id": "pl-d3", "lang": "pl", "a": "Linki w stopce powinny być szare.", "b": "Zabierz nuty na następną próbę.", "similar": false },
+
+    { "id": "de-s1", "lang": "de", "a": "Die Buchungsdatenbank läuft auf PostgreSQL.", "b": "Reservierungen werden in einer PostgreSQL-Datenbank gespeichert.", "similar": true },
+    { "id": "de-s2", "lang": "de", "a": "Deployments gehen nur freitags raus.", "b": "Neue Versionen veröffentlichen wir ausschließlich am Freitag.", "similar": true },
+    { "id": "de-s3", "lang": "de", "a": "Die Bäckerei öffnet um sechs Uhr morgens.", "b": "Die Öffnungszeit der Bäckerei ist 6 Uhr.", "similar": true },
+    { "id": "de-d1", "lang": "de", "a": "Der Chor probt dienstags am Abend.", "b": "Die Wetterstation schreibt alle zehn Minuten einen Messwert.", "similar": false },
+    { "id": "de-d2", "lang": "de", "a": "Regenmesser werden stündlich protokolliert.", "b": "Für die Kopfzeile das dunklere Blau verwenden.", "similar": false },
+    { "id": "de-d3", "lang": "de", "a": "Die Links in der Fußzeile sollten grau sein.", "b": "Bring die Noten zur nächsten Probe mit.", "similar": false },
+
+    { "id": "es-s1", "lang": "es", "a": "La base de datos de reservas funciona con PostgreSQL.", "b": "Las reservas se guardan en una base PostgreSQL.", "similar": true },
+    { "id": "es-s2", "lang": "es", "a": "Los despliegues solo se hacen los viernes.", "b": "Las nuevas versiones se publican únicamente el viernes.", "similar": true },
+    { "id": "es-s3", "lang": "es", "a": "La panadería abre a las seis de la mañana.", "b": "El horario de apertura de la panadería es a las 6.", "similar": true },
+    { "id": "es-d1", "lang": "es", "a": "El coro ensaya los martes por la tarde.", "b": "La estación meteorológica registra una lectura cada diez minutos.", "similar": false },
+    { "id": "es-d2", "lang": "es", "a": "Los pluviómetros se anotan cada hora.", "b": "Usa el azul más oscuro para el logotipo del encabezado.", "similar": false },
+    { "id": "es-d3", "lang": "es", "a": "Los enlaces del pie de página deben ser grises.", "b": "Trae las partituras al próximo ensayo.", "similar": false },
+
+    { "id": "tr-s1", "lang": "tr", "a": "Rezervasyon veritabanı PostgreSQL üzerinde çalışıyor.", "b": "Rezervasyonlar bir PostgreSQL veritabanında saklanıyor.", "similar": true },
+    { "id": "tr-s2", "lang": "tr", "a": "Dağıtımlar yalnızca cuma günleri yapılır.", "b": "Yeni sürümler sadece cuma günü yayınlanır.", "similar": true },
+    { "id": "tr-s3", "lang": "tr", "a": "Fırın sabah altıda açılır.", "b": "Fırının açılış saati sabah 06:00'dır.", "similar": true },
+    { "id": "tr-d1", "lang": "tr", "a": "Koro salı akşamları prova yapar.", "b": "Hava istasyonu on dakikada bir ölçüm kaydeder.", "similar": false },
+    { "id": "tr-d2", "lang": "tr", "a": "Yağış ölçerdeki değerler saatlik kaydedilir.", "b": "Başlık logosu için daha koyu mavi kullan.", "similar": false },
+    { "id": "tr-d3", "lang": "tr", "a": "Altbilgideki bağlantılar gri olmalı.", "b": "Bir sonraki provaya notaları getir.", "similar": false },
+
+    { "id": "ar-s1", "lang": "ar", "a": "قاعدة بيانات الحجوزات تعمل على PostgreSQL.", "b": "تُحفظ الحجوزات في قاعدة بيانات PostgreSQL.", "similar": true },
+    { "id": "ar-s2", "lang": "ar", "a": "تُنشر التحديثات يوم الجمعة فقط.", "b": "تُطلق الإصدارات الجديدة يوم الجمعة وحده.", "similar": true },
+    { "id": "ar-s3", "lang": "ar", "a": "يفتح المخبز أبوابه في الساعة السادسة صباحاً.", "b": "موعد فتح المخبز هو السادسة صباحاً.", "similar": true },
+    { "id": "ar-d1", "lang": "ar", "a": "تتدرب الجوقة مساء يوم الثلاثاء.", "b": "تسجل محطة الطقس قراءة كل عشر دقائق.", "similar": false },
+    { "id": "ar-d2", "lang": "ar", "a": "تُدوَّن قراءات مقياس المطر كل ساعة.", "b": "استخدم الأزرق الداكن لشعار الرأس.", "similar": false },
+    { "id": "ar-d3", "lang": "ar", "a": "يجب أن تكون روابط التذييل رمادية.", "b": "أحضر النوتات إلى التدريب القادم.", "similar": false },
+
+    { "id": "ja-s1", "lang": "ja", "a": "予約データベースはPostgreSQLで動いています。", "b": "予約はPostgreSQLのデータベースに保存されます。", "similar": true },
+    { "id": "ja-s2", "lang": "ja", "a": "デプロイは金曜日だけに行います。", "b": "新しいバージョンは金曜日にしか公開しません。", "similar": true },
+    { "id": "ja-s3", "lang": "ja", "a": "パン屋は朝六時に開店します。", "b": "パン屋の開店時間は午前6時です。", "similar": true },
+    { "id": "ja-d1", "lang": "ja", "a": "合唱団は火曜日の夜に練習します。", "b": "気象観測所は十分ごとに値を記録します。", "similar": false },
+    { "id": "ja-d2", "lang": "ja", "a": "雨量計の値は毎時記録されます。", "b": "ヘッダーのロゴには濃い青を使ってください。", "similar": false },
+    { "id": "ja-d3", "lang": "ja", "a": "フッターのリンクは灰色にしてください。", "b": "次の練習には楽譜を持ってきてください。", "similar": false },
+
+    { "id": "zh-s1", "lang": "zh", "a": "预订数据库运行在 PostgreSQL 上。", "b": "预订记录保存在 PostgreSQL 数据库中。", "similar": true },
+    { "id": "zh-s2", "lang": "zh", "a": "部署只在周五进行。", "b": "新版本只在星期五发布。", "similar": true },
+    { "id": "zh-s3", "lang": "zh", "a": "面包店早上六点开门。", "b": "面包店的营业时间是早上六点。", "similar": true },
+    { "id": "zh-d1", "lang": "zh", "a": "合唱团每周二晚上排练。", "b": "气象站每十分钟记录一次数据。", "similar": false },
+    { "id": "zh-d2", "lang": "zh", "a": "雨量计的数值每小时记录一次。", "b": "页眉的标志请使用深蓝色。", "similar": false },
+    { "id": "zh-d3", "lang": "zh", "a": "页脚的链接应为灰色。", "b": "下次排练请带上乐谱。", "similar": false }
+  ]
+}

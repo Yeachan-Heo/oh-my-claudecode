@@ -62,6 +62,17 @@ vi.mock("../../notifications/outbox.js", async (importOriginal) => ({
   },
 }));
 
+// The webhook queue starts its flush from inside the outbox module, where the spawnOutboxFlush mock above does not reach,
+// so the spawn itself is replaced here: a test never starts a detached process.
+const detached = vi.hoisted(() => ({ spawns: 0 }));
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
+  spawn: () => {
+    detached.spawns += 1;
+    return { on: () => undefined, unref: () => undefined };
+  },
+}));
+
 // The screen lock the handoff gate reads: unknown on a machine without a desktop session, set by the test that needs it.
 const screen = vi.hoisted(() => ({ state: "unknown" as "locked" | "unlocked" | "unknown" }));
 
@@ -506,6 +517,7 @@ describe("runNotifySend", () => {
     process.env.OMC_NOTIFY_OUTBOX = "1";
     process.env.OMC_WEBHOOK = "1";
     isolatedOutbox();
+    detached.spawns = 0;
     const fetchMock = vi.fn(async () => new Response("", { status: 503 }));
     vi.stubGlobal("fetch", fetchMock);
     try {
@@ -514,6 +526,7 @@ describe("runNotifySend", () => {
       const outcome = await runNotifySend({ to: "webhook", message: "hello" }, deps({ config: hookConfig }));
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(detached.spawns).toBe(1);
       expect(outcome.code).toBe(1);
       expect(outcome.stdout).toEqual([]);
       expect(outcome.stderr).toEqual(["webhook: HTTP 503; the message goes out at the next notification or with omc relay flush"]);

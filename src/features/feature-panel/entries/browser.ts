@@ -265,6 +265,25 @@ const file: GroupFile = {
       docs: 'docs/REFERENCE.md',
     },
     {
+      id: 'mcp-list-record',
+      group: 'browser',
+      title: 'Record MCP servers at session start',
+      summary: 'Save the MCP servers each session starts with, so omc mcp stale finds sessions whose list has changed.',
+      // scripts/session-start.mjs records the list only when OMC_MCP_LIST_RECORD === '1'; src/cli/commands/mcp-stale.ts reads it.
+      switch: { kind: 'env', env: 'OMC_MCP_LIST_RECORD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Writes one file per session under the OMC state folder with the names and fingerprints of its MCP servers, never their values.',
+        },
+      ],
+      surface: 'both',
+      needs: [],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
       id: 'mcp-health',
       group: 'browser',
       title: 'Check MCP servers at session start',
@@ -641,7 +660,15 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [{ kind: 'env', anyOf: ['EXA_API_KEY'] }],
+      needs: [
+        {
+          kind: 'any',
+          of: [
+            { kind: 'env', anyOf: ['EXA_API_KEY'] },
+            { kind: 'config', file: 'omc-jsonc', path: 'mcpServers.exa.apiKey' },
+          ],
+        },
+      ],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -848,11 +875,54 @@ const file: GroupFile = {
         },
       ],
     },
+    {
+      kind: 'option',
+      name: 'OMC_BROWSER_SNAPSHOT_DELTA',
+      feature: 'browser',
+      title: 'Page snapshots show only what changed',
+      summary: 'After the first read of a page, a snapshot lists only what changed. Native Chrome profile only.',
+      // scripts/browser-mcp.mjs snapshotMemoryFor reads OMC_BROWSER_SNAPSHOT_DELTA === '1' and gives the relay its memory.
+      switch: { kind: 'env', env: 'OMC_BROWSER_SNAPSHOT_DELTA', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'less-context',
+          when: 'on',
+          text: 'Claude sees only the changed lines of a repeated page snapshot.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_BROWSER_PAGE_GUARD',
+      feature: 'browser',
+      title: 'Block actions on tabs it did not open',
+      summary: 'Refuse clicks, typing and other actions on pages this session did not open. Native Chrome profile only.',
+      switch: { kind: 'env', env: 'OMC_BROWSER_PAGE_GUARD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Clicks, typing and other actions on a page this session did not open are refused. Reading such a page still works.',
+        },
+      ],
+    },
+    {
+      kind: 'option',
+      name: 'OMC_BROWSER_EFFECTS',
+      feature: 'browser',
+      title: 'Show what pages did after an action',
+      summary: 'Action replies list what the pages did: navigation, new pages, downloads and errors. Native Chrome only.',
+      switch: { kind: 'env', env: 'OMC_BROWSER_EFFECTS', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [],
+    },
     { kind: 'value', name: 'OMC_DISCORD_VOICE_CHANNELS', feature: 'discord-voice' },
     { kind: 'value', name: 'OMC_DISCORD_VOICE_FOLLOW', feature: 'discord-voice' },
     { kind: 'value', name: 'OMC_VOICE_LANG', feature: 'discord-voice' },
-    { kind: 'value', name: 'OMC_GBRAIN_BIN', feature: 'memory-publish' },
-    { kind: 'value', name: 'OMC_GBRAIN_SLUG_PREFIX', feature: 'memory-publish' },
+    { kind: 'value', name: 'OMC_GBRAIN_BIN', feature: 'memory-publish', readByOmc: true },
+    { kind: 'value', name: 'OMC_GBRAIN_SLUG_PREFIX', feature: 'memory-publish', readByOmc: true },
     { kind: 'value', name: 'OMC_GEMINI_DEFAULT_MODEL', feature: 'provider-model-catalog' },
     { kind: 'value', name: 'OMC_GROK_DEFAULT_MODEL', feature: 'provider-model-catalog' },
     { kind: 'value', name: 'OMC_HA_COOLDOWN_SECONDS', feature: 'homeassistant' },

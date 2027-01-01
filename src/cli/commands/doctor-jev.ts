@@ -24,7 +24,7 @@ import type { JevQuestions } from '../../hooks/jev/types.js';
 import { servedModelForLog } from '../../../scripts/lib/jev-private-paths.mjs';
 import { holdsPartOfKey } from '../../../scripts/lib/jev-key-check.mjs';
 import { jevEnvironment, type JevSettingsFile } from '../../hooks/jev/live-state.js';
-import { apiKeyIsSet, displayEndpoint, EMPTY_KEY_TEXT, endpointNotUsed, ignoredPointNames, jevPointStates, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
+import { apiKeyIsSet, displayEndpoint, EMPTY_KEY_TEXT, endpointNotUsed, ignoredPointNames, jevPointStates, jevProjectDir, keyCheckedWarning, NOT_RECORDED, shownJson, shownLine, shownUnlessKey, withholdKeyFragments, type JevPointStatus, type JevRegistry } from './jev-status.js';
 
 const PROBE_QUESTIONS: JevQuestions = {
   probe: {
@@ -304,7 +304,9 @@ export async function diagnoseJev(
   if (settingsFile?.state === 'unreadable') {
     throw new Error(`settings file ${settingsFile.path} cannot be read, or is not a JSON object whose env block, if any, is an object`);
   }
-  const config = parseJevConfig(env, keyCheckedWarning(env));
+  const warn = keyCheckedWarning(env);
+  // Outside a session the project anchor stands in for CLAUDE_PROJECT_DIR, so the switch reads the project file of the root, as jev status does.
+  const config = parseJevConfig({ ...env, CLAUDE_PROJECT_DIR: jevProjectDir(env, warn) }, warn);
   return withholdKeyFragments(await checksOf(config, env, fetchFn, registry), config.apiKey);
 }
 

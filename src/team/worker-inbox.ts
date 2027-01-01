@@ -52,14 +52,17 @@ export interface WorkerInboxMergeContext {
  * Every worktree path saved for the worker. A legacy team's config and manifest can
  * disagree, and the runtime may pick either row, so all of them count. The runtime
  * ignores the manifest once the config has a `state_revision`, even if that names no path.
- * Undefined when a file exists but cannot be read: it may be the one that names the worktree.
+ * Undefined when a file exists but cannot be read, or when no team file is readable at all: nothing then names the
+ * worktree. An empty list means a readable file lists no worktree for the worker.
  */
 function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string[] | undefined {
   const paths = new Set<string>();
+  let readAny = false;
   for (const relativePath of [TeamPaths.config(context.teamName), TeamPaths.manifest(context.teamName)]) {
     try {
       const parsed: unknown = JSON.parse(readFileSync(absPath(context.cwd, relativePath), 'utf-8'));
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+      readAny = true;
       const revisioned = Object.hasOwn(parsed, 'state_revision');
       const workers = (parsed as { workers?: unknown }).workers;
       if (!Array.isArray(workers)) {
@@ -79,7 +82,7 @@ function configuredWorkerWorktreePaths(context: WorkerInboxMergeContext): string
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
     }
   }
-  return [...paths];
+  return readAny ? [...paths] : undefined;
 }
 
 /** The worker worktree's Git directory, following a linked worktree's `.git` pointer file. */

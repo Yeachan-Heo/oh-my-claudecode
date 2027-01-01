@@ -661,6 +661,29 @@ function extraCommand(name, args) {
 
 // The shell texts that unwrapCommand collects for flock and runuser (also): the first finding, else null.
 const writeAlso = (texts, depth) => { for (const t of texts) { const f = shellOf(t, depth); if (f) return f; } return null; };
+// The single-dash long options of a shell: each is one word that takes no value and names no letters of a cluster (-login, -norc).
+const SHELL_LONG_OPTIONS = new Set(['-login', '-noediting', '-noprofile', '-norc', '-posix', '-restricted', '-verbose', '-version']);
+// The text a shell runs with -c: a cluster -xyz or +xyz holds letters, and a c anywhere in it marks that the next operand is the text. Each o or O in
+// a cluster takes the next word as its value, unless that word starts with - or +: -euox pipefail -c, -oc pipefail, zsh -oerrexit -c (the -c after it).
+// -- or the first operand ends the options. Undefined when no text is given.
+export function shellCommandText(args) {
+  let command = false;
+  let i = 0;
+  while (i < args.length) {
+    const a = args[i];
+    if (a === '--') { i++; break; }
+    if (a === '--rcfile' || a === '--init-file') { i += 2; continue; }
+    if (a.startsWith('--') || SHELL_LONG_OPTIONS.has(a)) { i++; continue; }
+    if (!/^[-+][A-Za-z]+$/.test(a)) break;
+    let step = 1;
+    for (const letter of a.slice(1)) {
+      if (letter === 'c') command = true;
+      if ((letter === 'o' || letter === 'O') && i + step < args.length && !/^[-+]/.test(args[i + step])) step++;
+    }
+    i += step;
+  }
+  return command && i < args.length ? args[i] : undefined;
+}
 // The text of a shell (bash -c, eval, ssh, a here-document fed to a shell). A text the tokenizer cannot read to its end is refused whole.
 const shellOf = (text, depth) => {
   const t = tokenizeBash(text);
@@ -852,8 +875,8 @@ function writeCommand(name, args, fed, depth) {
   }
   for (const text of fed) { const found = shellOf(text, depth); if (found && WRITE_SHELLS.has(name)) return found; if (found && name === 'ssh') return found; }
   if (WRITE_SHELLS.has(name)) {
-    const { opts, operands } = splitArgs(args, ['-o', '-O', '--rcfile', '--init-file']);
-    if (opts.some((o) => /^-[A-Za-z]*c[A-Za-z]*$/.test(o))) return operands.length ? shellOf(operands[0], depth) : null;
+    const text = shellCommandText(args);
+    return text !== undefined ? shellOf(text, depth) : null;
   }
   return null;
 }

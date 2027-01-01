@@ -17,9 +17,11 @@ import {
   globalStateRoot,
   foreignHost,
   hostAlive,
+  hostnameNow,
   isSafeSessionId,
   type ProcessInfo,
   processInfo,
+  readRecoverRecord,
   recoverIndexPath,
   type RecoverRecord,
   recoverRecordPath,
@@ -270,6 +272,14 @@ function hostUnknown(record: RecoverRecord): boolean {
 }
 
 /**
+ * A record written while the machine id could not be read, on the host it names by host name. Its machine cannot be told apart from
+ * another one, so it is unknown here and never resumed, whatever its host says.
+ */
+function machineUnreadable(record: RecoverRecord): boolean {
+  return record.machineIdUnreadable === true && typeof record.hostname === 'string' && record.hostname === hostnameNow();
+}
+
+/**
  * The record names a boot time that differs from this one by more than the tolerance: the machine restarted after the session started.
  * A clock step of that size reads the same way; docs/RECOVER.md states the limit.
  */
@@ -277,7 +287,15 @@ function restartedSince(record: RecoverRecord, bootTime: number): boolean {
   return typeof record.bootTime === 'number' && Math.abs(bootTime - record.bootTime) > BOOT_CHANGE_TOLERANCE_SECONDS;
 }
 
-function ageSessionOf(session: JudgedSession, bootTime: number): AgeSession {
+function unknownOf(session: JudgedSession): UnknownSession {
+  return {
+    sessionId: session.sessionId,
+    projectRoot: session.projectRoot,
+    cwd: typeof session.record.cwd === 'string' ? session.record.cwd : session.projectRoot,
+  };
+}
+
+function ageSessionOf(session: Omit<JudgedSession, 'alive'>, bootTime: number): AgeSession {
   const { record } = session;
   const transcriptPath = typeof record.transcript_path === 'string' ? record.transcript_path : undefined;
   const restarted = restartedSince(record, bootTime);
@@ -296,7 +314,7 @@ function ageSessionOf(session: JudgedSession, bootTime: number): AgeSession {
   };
 }
 
-function candidateOf(session: JudgedSession, bootTime: number): RecoverCandidate {
+function candidateOf(session: Omit<JudgedSession, 'alive'>, bootTime: number): RecoverCandidate {
   const context = ageSessionOf(session, bootTime);
   return { ...context, kind: classify(context.transcriptPath) };
 }
@@ -314,6 +332,11 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
   for (const session of judgeSessions(reader, options)) {
     // A session is listed once, even when more than one state root holds it with a gone host.
     if (candidates.some((candidate) => candidate.sessionId === session.sessionId)) continue;
+    if (machineUnreadable(session.record)) {
+      if (restartedSince(session.record, bootTime)) ageOnly.push(candidateOf(session, bootTime));
+      if (!unknown.some((u) => u.sessionId === session.sessionId)) unknown.push(unknownOf(session));
+      continue;
+    }
     // A host that could not be read is unknown, unless the machine restarted since: the restart ended that host too.
     const lostAcrossRestart = session.record.hostUnreadable === true && restartedSince(session.record, bootTime) && !foreignHost(session.record);
     if (session.alive === false || lostAcrossRestart) {
@@ -322,13 +345,7 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
     }
     if (foreignHost(session.record) || !hostUnknown(session.record)) continue;
     if (restartedSince(session.record, bootTime)) ageOnly.push(ageSessionOf(session, bootTime));
-    if (session.alive !== true && !unknown.some((u) => u.sessionId === session.sessionId)) {
-      unknown.push({
-        sessionId: session.sessionId,
-        projectRoot: session.projectRoot,
-        cwd: typeof session.record.cwd === 'string' ? session.record.cwd : session.projectRoot,
-      });
-    }
+    if (session.alive !== true && !unknown.some((u) => u.sessionId === session.sessionId)) unknown.push(unknownOf(session));
   }
   return {
     candidates,
@@ -340,4 +357,28 @@ export function scanSessions(options: ScanOptions = {}): SessionScan {
 
 export function scanRecoverableSessions(options: ScanOptions = {}): RecoverCandidate[] {
   return scanSessions(options).candidates;
+}
+
+/**
+ * The candidate of one session, read from its record alone: its turn and its host process are not checked. Null when there is no
+ * record, when its host is of another machine (unless `sameMachine`), or when the machine did not restart since the record was written.
+ */
+export function candidateForSession({
+  omcRoot,
+  projectRoot,
+  sessionId,
+  bootTime,
+  sameMachine = false,
+}: {
+  omcRoot: string;
+  projectRoot: string;
+  sessionId: string;
+  bootTime: number;
+  sameMachine?: boolean;
+}): RecoverCandidate | null {
+  const record = readRecoverRecord(omcRoot, sessionId);
+  if (!record) return null;
+  if (!sameMachine && foreignHost(record)) return null;
+  if (!restartedSince(record, bootTime)) return null;
+  return candidateOf({ sessionId, record, projectRoot, omcRoot }, bootTime);
 }

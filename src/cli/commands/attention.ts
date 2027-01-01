@@ -4,19 +4,31 @@
  */
 import {
   collectAttention,
-  HOST_READ_TIMEOUT_MS,
+  HOST_NOTICE,
   sessionHostState,
   writeAttentionCache,
-  type AttentionHostStatus,
   type AttentionItem,
   type AttentionResult,
 } from '../../features/attention/index.js';
+import { attentionItemLines, collectOverview, renderOverviewText } from '../../features/attention/overview.js';
+import { collectMachines, renderMachinesText } from '../../features/attention/machines.js';
+import { loadSshHosts } from '../../lib/ssh-hosts.js';
+import { terminalText } from '../../lib/terminal-text.js';
 import { plainAskText } from '../../../scripts/lib/wishlist.mjs';
 import { loadAllMappings } from '../../notifications/session-registry.js';
 
 export interface AttentionArgs {
   json?: boolean;
   all?: boolean;
+  /** List every Claude session and team worker by directory, with its state (the overview). */
+  agents?: boolean;
+  /** With `agents`: leave out the sessions switched off-record and count them in `hidden_off_record`. */
+  excludeOffRecord?: boolean;
+  /**
+   * The computers of the ssh registry to list beside this one, by name; null means every registered computer. Implies
+   * `agents`. Each name is checked against the registry before any connection is made.
+   */
+  hosts?: string[] | null;
   /** Write the HUD cache and print nothing (the HUD runs this in the background). */
   refreshCache?: boolean;
 }
@@ -32,13 +44,6 @@ export interface AttentionCommandResult {
 }
 
 const OFF_NOTICE = 'omc attention is off: set OMC_ATTENTION=1 to reply from here';
-
-/** One sentence for a host that gave no session list: the other sources are still listed. */
-const HOST_NOTICE: Record<Exclude<AttentionHostStatus, 'ok'>, string> = {
-  unavailable:
-    'claude agents gave no session list (missing, failed, or in an unknown format): sessions are not listed, OMC items are.',
-  timeout: `claude agents did not answer within ${HOST_READ_TIMEOUT_MS / 1000} s: sessions are not listed, OMC items are.`,
-};
 
 /** The sessions whose notification panel is known, from the same registry the messenger replies use. */
 function panelSessions(): Set<string> {
@@ -62,11 +67,7 @@ export function renderAttentionText(result: AttentionResult): string {
     }
     for (const [location, items] of groups) {
       lines.push(location);
-      for (const item of items) {
-        lines.push(`  ${item.severity} ${item.kind} ${item.session_id ?? '-'} -> ${item.recommended_action}`);
-        if (item.summary !== '') lines.push(`      ${item.summary}`);
-        if (item.operator_question !== null) lines.push(`      ? ${item.operator_question}`);
-      }
+      for (const item of items) lines.push(...attentionItemLines(item));
     }
   }
   if (result.wishes.length > 0) {
@@ -141,11 +142,34 @@ export async function attentionCommand(
   // A reply is offered only where replies are on: the list names `omc attention reply` only then.
   const repliesOn = env.OMC_ATTENTION === '1';
   const panels = panelSessions();
+  const hasPanel = (sessionId: string): boolean => repliesOn && panels.has(sessionId);
+  if (args.hosts !== undefined) {
+    const listed = args.hosts?.map((name) => name.trim()).filter((name) => name !== '') ?? [];
+    const names = listed.length === 0 ? null : [...new Set(listed)];
+    const registry = loadSshHosts().map((host) => host.name);
+    if (names !== null) {
+      const unknown = names.find((name) => !registry.includes(name));
+      if (unknown !== undefined) {
+        const known = registry.length > 0 ? registry.join(', ') : '(none)';
+        return { code: 1, stdout: `No ssh host named ${terminalText(unknown)}. Known: ${known}` };
+      }
+    }
+    const overview = await collectOverview({ cwd, env, hasPanel, excludeOffRecord: args.excludeOffRecord === true });
+    const machines = await collectMachines(names, overview);
+    const stdout = args.json
+      ? JSON.stringify({ schema_version: 1, machines }, null, 2)
+      : renderMachinesText(machines);
+    return { code: 0, stdout };
+  }
+  if (args.agents === true) {
+    const overview = await collectOverview({ cwd, env, hasPanel, excludeOffRecord: args.excludeOffRecord === true });
+    return { code: 0, stdout: args.json ? JSON.stringify(overview, null, 2) : renderOverviewText(overview) };
+  }
   const result = await collectAttention({
     cwd,
     all: args.all === true,
     env,
-    hasPanel: (sessionId) => repliesOn && panels.has(sessionId),
+    hasPanel,
   });
   if (args.refreshCache) {
     writeAttentionCache(result, cwd);

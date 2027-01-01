@@ -10,6 +10,7 @@ export interface RecoverRecord {
   hostPid?: unknown;
   hostStart?: unknown;
   hostUnreadable?: unknown;
+  machineIdUnreadable?: unknown;
   [key: string]: unknown;
 }
 
@@ -27,6 +28,7 @@ export function bootTimeNow(): number;
 export const BOOT_CHANGE_TOLERANCE_SECONDS: number;
 export function hostnameNow(): string;
 export function machineIdNow(): string;
+/** Throws the first read error of a machine-id file when no file gives an id. */
 export function readMachineId(): string;
 export function pidNamespaceNow(): string | null;
 export function isSafeSessionId(sid: unknown): sid is string;

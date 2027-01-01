@@ -42,11 +42,13 @@ const CODEX_SELECTION_FOOTER = /^\s*(?:press enter to (?:continue|confirm)|enter
 // Codex draws a status footer under the composer: the model and working
 // directory, then the key hints. A draft can hold blank rows and rows that look
 // like a footer, so only a footer block confirmed by a known footer row at the
-// bottom of the screen is cut off, and trimming stops at the blank separator.
+// bottom of the screen is cut off, and trimming stops at the blank or divider separator.
 // A hint ends its row or is followed by a gap or a dot: `esc to interrupt the run` is draft text.
 const CODEX_STATUS_HINT = /^\s*(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)/u;
 const CODEX_FOOTER = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·|.*\s·\s(?:\/|~|<|[A-Za-z]:[\\/]))/u;
 const CODEX_FOOTER_ANCHOR = /^\s*(?:(?:←\s+for agents|\?\s+for shortcuts|⌃c quit|esc to interrupt)(?=\s*$|\s{2}|\s+·)|(?:GPT-|gpt-).*·)/u;
+// Codex closes the composer with a divider drawn flush left. A draft row is indented, so a flush divider is never draft text.
+const CODEX_DIVIDER = /^[─━]{10,}/u;
 const CODEX_MAX_LINES = 6;
 
 export function readPaneInputField(captured: string): PaneInputField {
@@ -232,6 +234,11 @@ function lastRuleRow(rows: Cell[][]): number {
   return lines.findLastIndex((line, index) => RULE.test(line) && !isInCodexDraft(lines, index));
 }
 
+/** A blank row or the composer's flush divider: neither is draft text, and both separate the draft from the footer. */
+function isSeparatorRow(line: string): boolean {
+  return line.trim() === '' || CODEX_DIVIDER.test(line);
+}
+
 /** Index where the Codex draft ends, after cutting a confirmed footer block. */
 function codexContentEnd(lines: string[], prompt: number): { end: number; footer: boolean } | 'unknown' {
   let bottom = lines.length - 1;
@@ -247,15 +254,15 @@ function codexContentEnd(lines: string[], prompt: number): { end: number; footer
   // A footer-shaped row without a known footer row may be draft text.
   if (!anchored) return 'unknown';
   const footerStart = top + 1;
-  // Without a blank separator, the top row of the footer block could be the
+  // Without a separator row, the top row of the footer block could be the
   // last draft row, even when it is shaped like a footer anchor. Only a single
   // status hint cannot be draft text.
-  if (footerStart > prompt && lines[footerStart - 1].trim() !== ''
+  if (footerStart > prompt && !isSeparatorRow(lines[footerStart - 1])
     && (bottom !== footerStart || !CODEX_STATUS_HINT.test(lines[footerStart]))) {
     return 'unknown';
   }
   let end = footerStart;
-  while (end > prompt + 1 && lines[end - 1].trim() === '') end -= 1;
+  while (end > prompt + 1 && isSeparatorRow(lines[end - 1])) end -= 1;
   return { end, footer: true };
 }
 

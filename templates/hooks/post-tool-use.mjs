@@ -11,6 +11,7 @@ import { MASKED_WRITE_WARNING, redactToolResponse } from './lib/tool-output-reda
 import { existsSync, readFileSync, mkdirSync, writeFileSync, unlinkSync, statSync } from 'fs';
 import { join, dirname, isAbsolute } from 'path';
 import { homedir } from 'os';
+import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'url';
 
 hardenWindowsExeSearch();
@@ -22,6 +23,8 @@ const __dirname = dirname(__filename);
 const { readStdin } = await import(pathToFileURL(join(__dirname, 'lib', 'stdin.mjs')).href);
 const { atomicWriteFileSync } = await import(pathToFileURL(join(__dirname, 'lib', 'atomic-write.mjs')).href);
 const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'state-root.mjs')).href);
+const { memoryOmcRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-root.mjs')).href);
+const { memorySwitch } = createRequire(import.meta.url)('./lib/memory-switch.cjs');
 const { clearFailureSeriesOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-failure-series.mjs')).href);
 
 // The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
@@ -76,9 +79,10 @@ const NOTEPAD_TEMPLATE = '# Notepad\n' +
 const NOTE_STRUCTURE_SPACES =
   /(?<=^\s*##) (?!#)|(?<=##) (?=Working Memory|MANUAL)|(?<=###) (?=\d{4}-\d{2}-\d{2} \d{2}:\d{2})/gm;
 
-// Initialize notepad.md if needed
+// Initialize notepad.md if needed. Under OMC_MEMORY=1 it is in the memory location of the directory; null when that is refused.
 async function initNotepad(directory) {
-  const omcDir = await resolveOmcStateRoot(directory);
+  const omcDir = memorySwitch('memory', process.env) ? await memoryOmcRoot(directory) : await resolveOmcStateRoot(directory);
+  if (omcDir === null) return null;
   const notepadPath = join(omcDir, 'notepad.md');
 
   if (!existsSync(omcDir)) {
@@ -274,6 +278,17 @@ function addWorkingMemoryEntry(notepadPath, content) {
   } catch {}
 }
 
+// The text of a tool result that <remember> tags are read from: a string as it is; an object only through the text blocks of its
+// content, never its prompt or other fields.
+function agentResultText(response) {
+  if (typeof response === 'string') return response;
+  if (!response || typeof response !== 'object' || !Array.isArray(response.content)) return '';
+  return response.content
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+}
+
 // Process remember tags
 function processRememberTags(output, notepadPath, source) {
   if (!output) return;
@@ -374,7 +389,7 @@ async function main() {
     // Official SDK fields (snake_case) with legacy fallback
     const toolName = data.tool_name || data.toolName || '';
     const toolInput = data.tool_input || data.toolInput || {};
-    // tool_response may be string or object — normalize to string for .includes() check
+    // tool_response may be a string or an object (an agent result carries its text in content)
     const rawResponse = data.tool_response || data.toolOutput || '';
     // The stored secret values and, with OMC_REDACT_TOOL_OUTPUT=1, the credential patterns are masked, as the plugin masks a result.
     // They are masked in the result, and so in the notes and the state written from it. An unusable store withholds the result.
@@ -390,7 +405,6 @@ async function main() {
       return;
     }
     const maskedResponse = redacted.value;
-    const toolOutput = typeof maskedResponse === 'string' ? maskedResponse : JSON.stringify(maskedResponse);
     const replacement = redacted.changed ? maskedResponse : undefined;
     const redactNotice = redacted.changed && patterns
       ? `[REDACT] Masked credential values (tokens, keys, passwords) in this output; to read it unmasked, start the session without OMC_REDACT_TOOL_OUTPUT=1. ${MASKED_WRITE_WARNING}`
@@ -474,15 +488,16 @@ async function main() {
       return;
     }
 
-    // Check for remember tags
-    if (!toolOutput.includes('<remember')) {
+    // Check for remember tags in the agent's text (masked), never in the prompt of the result
+    const rememberText = agentResultText(maskedResponse);
+    if (!rememberText.includes('<remember')) {
       answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
       return;
     }
 
     // Initialize notepad and process tags
     const notepadPath = await initNotepad(directory);
-    processRememberTags(toolOutput, notepadPath, toolName);
+    if (notepadPath) processRememberTags(rememberText, notepadPath, toolName);
 
     answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
   } catch (error) {

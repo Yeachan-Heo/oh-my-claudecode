@@ -1,4 +1,5 @@
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -19,6 +20,12 @@ vi.mock('../../../team/cli-detection.js', async (importOriginal) => ({
   probeTeamCli: mocks.probeTeamCli,
   probeCli: mocks.probeCli,
 }));
+
+// spawnSync is a spy that calls the real function unless a test sets its implementation.
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
 
 import { validateTeamConfig } from '../../../config/loader.js';
 import { clearSecurityConfigCache } from '../../../lib/security-config.js';
@@ -110,6 +117,21 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
     expect(logs.join('\n')).not.toContain('sk-test-123');
   });
 
+  it('reports cursor auth as unknown without CURSOR_API_KEY and offers no login fix', async () => {
+    mocks.probeTeamCli.mockImplementation((provider: string) =>
+      provider === 'cursor'
+        ? { found: true, path: '/usr/local/bin/cursor-agent', version: 'cursor-agent 2026.1.0' }
+        : { found: false, error: 'not installed in this test' },
+    );
+
+    const code = await doctorProvidersCommand({ json: true });
+    const report = JSON.parse(logs.join('\n')) as Report;
+
+    expect(code).toBe(0);
+    expect(report.providers.find((p) => p.provider === 'cursor')).toMatchObject({ kind: 'cli', status: 'ok', auth: 'unknown' });
+    expect(report.fixes.join('\n')).not.toContain('cursor-agent login');
+  });
+
   it('keeps the jev row blocked, not missing, when OMC_SECURITY=strict withholds a key that is set', async () => {
     process.env.OMC_SECURITY = 'strict';
     process.env.TYPESAFE_API_KEY = 'tsk-test-SECRET-KEY-5c1e7d20';
@@ -147,6 +169,55 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
       delete process.env.OMC_SECURITY;
       clearSecurityConfigCache();
     }
+  });
+
+  describe('the external LLM switch of the project root, from a subdirectory', () => {
+    let root: string;
+    let sub: string;
+
+    beforeEach(() => {
+      mkdirSync(join(dir, 'repo', 'src'), { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: join(dir, 'repo') });
+      root = realpathSync.native(join(dir, 'repo'));
+      sub = join(root, 'src');
+      // The user configuration is empty, and no session variable names the project: only the project file of the root can set the switch.
+      process.env.XDG_CONFIG_HOME = join(dir, 'config');
+      delete process.env.CLAUDE_PROJECT_DIR;
+      clearSecurityConfigCache();
+      vi.spyOn(process, 'cwd').mockReturnValue(sub);
+    });
+
+    afterEach(() => {
+      clearSecurityConfigCache();
+    });
+
+    function writeProjectConfig(content: string): void {
+      mkdirSync(join(root, '.claude'), { recursive: true });
+      writeFileSync(join(root, '.claude', 'omc.jsonc'), content, 'utf8');
+    }
+
+    it('marks the external CLI rows blocked when the project file of the root sets disableExternalLLM', async () => {
+      writeProjectConfig(JSON.stringify({ security: { disableExternalLLM: true } }));
+
+      const code = await doctorProvidersCommand({ json: true });
+      const report = JSON.parse(logs.join('\n')) as Report;
+
+      expect(code).toBe(0);
+      expect(report.providers.find((p) => p.provider === 'codex')).toMatchObject({ kind: 'cli', status: 'blocked' });
+      expect(report.providers.find((p) => p.provider === 'claude')).toMatchObject({ kind: 'cli', status: 'ok' });
+    });
+
+    it('names the project config file of the root that cannot be parsed', async () => {
+      writeProjectConfig('{"security": { "disableExternalLLM": true ');
+      const warnings: string[] = [];
+      vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '));
+      });
+
+      expect(await doctorProvidersCommand({ json: true })).toBe(0);
+
+      expect(warnings).toContain(`${join(root, '.claude', 'omc.jsonc')} cannot be read as JSON, so the security settings in it are not applied`);
+    });
   });
 
   it('shows a profile that is not an object as unreadable instead of throwing', async () => {
@@ -304,5 +375,62 @@ describe.skipIf(isWindows)('omc doctor providers', () => {
       expect(Date.now() - started).toBeLessThan(3000);
       expect(logs.join('\n')).toMatch(/^codex\s.*gpt-5\.5 \(no list\)/m);
     });
+  });
+});
+
+describe('omc doctor providers on Windows', () => {
+  const claudeCmd = 'C:\\Users\\dev\\AppData\\Roaming\\npm\\claude.cmd';
+  const comSpec = 'C:\\Windows\\System32\\cmd.exe';
+  let dir: string;
+  let logs: string[];
+  let originalPlatform: PropertyDescriptor | undefined;
+  let realSpawnSync: typeof spawnSync;
+
+  beforeEach(async () => {
+    realSpawnSync = (await vi.importActual<typeof import('node:child_process')>('node:child_process')).spawnSync;
+    originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    dir = mkdtempSync(join(tmpdir(), 'omc-doctor-providers-win32-'));
+    process.env.ComSpec = comSpec;
+    process.env.OMC_PROVIDER_PROFILES_FILE = join(dir, 'missing-providers.jsonc');
+    mocks.loadConfig.mockReturnValue({ team: { roleRouting: {} } });
+    mocks.probeTeamCli.mockImplementation((provider: string) =>
+      provider === 'claude'
+        ? { found: true, path: claudeCmd, version: 'claude 2.1.0' }
+        : { found: false, error: 'not installed in this test' },
+    );
+    mocks.probeCli.mockReturnValue({ found: false, error: 'not installed in this test' });
+    logs = [];
+    vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      logs.push(args.map(String).join(' '));
+    });
+  });
+
+  afterEach(() => {
+    vi.mocked(spawnSync).mockImplementation(realSpawnSync);
+    vi.restoreAllMocks();
+    if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+    delete process.env.ComSpec;
+    delete process.env.OMC_PROVIDER_PROFILES_FILE;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('checks claude auth status through the COMSPEC batch fallback when Node refuses the .cmd directly', async () => {
+    vi.mocked(spawnSync).mockImplementation(((file: string) =>
+      file === comSpec
+        ? { status: 0, signal: null, stdout: '{"authMethod":"claude.ai"}' }
+        : { status: null, signal: null, error: Object.assign(new Error('spawnSync EINVAL'), { code: 'EINVAL' }) }) as unknown as typeof spawnSync);
+
+    const code = await doctorProvidersCommand({ json: true });
+    const report = JSON.parse(logs.join('\n')) as Report;
+
+    expect(code).toBe(0);
+    expect(report.providers.find((p) => p.provider === 'claude')).toMatchObject({ kind: 'cli', status: 'ok', auth: 'claude.ai' });
+    expect(report.fixes.join('\n')).not.toContain('claude auth login');
+    expect(vi.mocked(spawnSync)).toHaveBeenCalledWith(
+      comSpec,
+      ['/d', '/v:off', '/s', '/c', `""${claudeCmd}" auth status"`],
+      expect.objectContaining({ windowsVerbatimArguments: true, timeout: 3000 }),
+    );
   });
 });

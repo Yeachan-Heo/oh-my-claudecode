@@ -15,6 +15,7 @@
 import { childEnv } from '../../utils/windows-search.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync, chmodSync, statSync, appendFileSync, renameSync } from 'fs';
 import { join, dirname } from 'path';
+import { homedir } from 'os';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { spawn, type ChildProcess } from 'child_process';
 import { resolveDaemonModulePath } from '../../utils/daemon-module-path.js';
@@ -54,6 +55,7 @@ import {
   nextDaemonCode,
   RUNNING_VERSION,
   rejectDaemonCode,
+  SERVICE_BUSY_EXIT,
   SERVICE_RESTART_EXIT,
   serviceUpdate,
   watchSuccessor,
@@ -322,6 +324,45 @@ function removePidFile(config: Required<DaemonConfig>): void {
 }
 
 /**
+ * The stop request names the PID a stop was sent to. stopDaemon writes it before the signal, so a successor that exits
+ * because of the signal is not taken for a crash.
+ */
+function stopRequestPath(config: Required<DaemonConfig>): string {
+  return `${config.pidFilePath}.stop`;
+}
+
+function writeStopRequest(pid: number, config: Required<DaemonConfig>): void {
+  writeSecureFile(stopRequestPath(config), String(pid));
+}
+
+/** Reads and removes the stop request. True when it named `pid`. */
+function takeStopRequest(pid: number, config: Required<DaemonConfig>): boolean {
+  const path = stopRequestPath(config);
+  try {
+    if (!existsSync(path)) return false;
+    const named = readFileSync(path, 'utf-8').trim() === String(pid);
+    unlinkSync(path);
+    return named;
+  } catch {
+    return false;
+  }
+}
+
+/** Records that no daemon runs, for a start that fails before a child exists. */
+function recordNotRunning(config: Required<DaemonConfig>): void {
+  try {
+    const state = readDaemonState(config);
+    if (state) {
+      state.isRunning = false;
+      state.pid = null;
+      writeDaemonState(state, config);
+    }
+  } catch {
+    // The state is advisory; a failed write leaves the previous record.
+  }
+}
+
+/**
  * Check if daemon is currently running.
  * Read-only: a stale PID file is left in place; startDaemon overwrites it.
  */
@@ -443,6 +484,17 @@ function writeDaemonConfigFile(cfg: Required<DaemonConfig>): string {
   return configPath;
 }
 
+/** The directory a daemon starts in: the current one while it exists, else the home directory, so a removed directory does not block a start. */
+function startDirectory(): string {
+  try {
+    const cwd = process.cwd();
+    if (existsSync(cwd)) return cwd;
+  } catch {
+    // The current directory was removed; fall through to the home directory.
+  }
+  return homedir();
+}
+
 /**
  * Start a detached daemon that runs `modulePath` with the config file at `configPath`. Returns null when the process has
  * no PID. Throws when the spawn fails. The config file is removed unless the child started: a started child removes it
@@ -465,7 +517,7 @@ function spawnDaemonProcess(modulePath: string, configPath: string, env: NodeJS.
     const child = spawn(process.execPath, ['-e', daemonScript], {
       detached: true,
       stdio: 'ignore',
-      cwd: process.cwd(),
+      cwd: startDirectory(),
       env: daemonEnv,
     });
     // A failed spawn is reported through the missing pid below; without a listener
@@ -485,7 +537,8 @@ function spawnDaemonProcess(modulePath: string, configPath: string, env: NodeJS.
 async function takeServiceCode(state: DaemonState, config: Required<DaemonConfig>): Promise<boolean> {
   const update = await serviceUpdate();
   if (update === null) return false;
-  if (!(await loadsInChild(daemonModulePath(update.root)))) {
+  // Running code needs no load check: a settings change restarts the same version.
+  if (update.version !== RUNNING_VERSION && !(await loadsInChild(daemonModulePath(update.root)))) {
     rejectDaemonCode(update.version);
     return false;
   }
@@ -536,6 +589,12 @@ async function handOff(
       log(`Could not record successor PID ${pid}: ${errorText(error)}`, config);
     }
     outcome = await watchSuccessor(child);
+    const stopRequested = takeStopRequest(pid, config);
+    // A stop sent to the successor counts even when its exit looks like a crash (Windows ends a process with code 1).
+    if (stopRequested && outcome === 'failed') {
+      outcome = 'stopped';
+      log(`Stop was requested for OMC ${next.version}; this process stops too`, config);
+    }
   }
   if (outcome === 'failed') {
     lifecycle.handedOff = false;
@@ -611,8 +670,10 @@ async function pollLoop(config: Required<DaemonConfig>, detached = false): Promi
 
   while (state.isRunning) {
     // Newer code is acted on before any panel work, so a process that hands off never polls again.
-    // Every path needs OMC_DAEMON_HANDOFF=1; with it unset the loop takes no extra await.
-    if (handoffEnabled() && (await takeNewerCode(state, config, detached, lifecycle))) return;
+    // Every path needs OMC_DAEMON_HANDOFF=1 or a service run; otherwise the loop takes no extra await.
+    if ((handoffEnabled() || process.env.OMC_SERVICE === '1') && (await takeNewerCode(state, config, detached, lifecycle))) {
+      return;
+    }
 
     try {
       const previousProfileHash = state.usageProfileHash;
@@ -841,13 +902,9 @@ export function startDaemon(config?: DaemonConfig): DaemonResponse {
   } catch {
     return { success: false, message: 'Failed to write daemon config file' };
   }
+  // The record is written before the spawn, so it exists from the moment the child can write to it.
+  let pid: number | undefined;
   try {
-    const pid = spawnDaemonProcess(modulePath, configPath, createMinimalDaemonEnv())?.pid;
-    if (pid === undefined) {
-      return { success: false, message: 'Failed to start daemon process' };
-    }
-    writePidFile(pid, cfg);
-
     // Detached children intentionally omit direct OAuth tokens from their environment.
     const state = scopeStateToCurrentUsageProfile(
       readDaemonState(cfg) || createInitialState(),
@@ -855,18 +912,33 @@ export function startDaemon(config?: DaemonConfig): DaemonResponse {
       dirname(cfg.stateFilePath),
     );
     state.isRunning = true;
-    state.pid = pid;
+    state.pid = null;
     state.startedAt = new Date();
     if (handoffEnabled()) state.version = RUNNING_VERSION;
     else delete state.version;
     writeDaemonState(state, cfg);
 
+    pid = spawnDaemonProcess(modulePath, configPath, createMinimalDaemonEnv())?.pid;
+    if (pid === undefined) {
+      recordNotRunning(cfg);
+      return { success: false, message: 'Failed to start daemon process' };
+    }
+    writePidFile(pid, cfg);
+
+    // The child may have written the record since the spawn, so the PID is set on the record as it is on disk.
+    const current = readDaemonState(cfg) ?? state;
+    current.isRunning = true;
+    current.pid = pid;
+    writeDaemonState(current, cfg);
+
     return {
       success: true,
       message: `Daemon started with PID ${pid}`,
-      state,
+      state: current,
     };
   } catch (error) {
+    // A start that fails before the child exists records no daemon; after the spawn the child runs and keeps its record.
+    if (pid === undefined) recordNotRunning(cfg);
     // A start that fails after the spawn leaves the config file behind otherwise.
     try { unlinkSync(configPath); } catch { /* ignore cleanup errors */ }
     return {
@@ -885,6 +957,8 @@ export async function runDaemonForeground(config?: DaemonConfig): Promise<void> 
 
   // Check if already running
   if (isDaemonRunning(cfg)) {
+    // A service run is restarted by its service without counting a failure; it prints nothing.
+    if (process.env.OMC_SERVICE === '1') process.exit(SERVICE_BUSY_EXIT);
     console.error('Daemon is already running. Use "omc wait daemon stop" first.');
     process.exit(1);
   }
@@ -938,6 +1012,7 @@ export function stopDaemon(config?: DaemonConfig): DaemonResponse {
   }
 
   try {
+    writeStopRequest(pid, cfg);
     process.kill(pid, 'SIGTERM');
     removePidFile(cfg);
 
@@ -955,6 +1030,7 @@ export function stopDaemon(config?: DaemonConfig): DaemonResponse {
       state: state ?? undefined,
     };
   } catch (error) {
+    takeStopRequest(pid, cfg);
     return {
       success: false,
       message: 'Failed to stop daemon',

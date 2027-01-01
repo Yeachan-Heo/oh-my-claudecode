@@ -78,11 +78,17 @@ export function networkRetry(error: unknown): RetryHint {
   for (const source of [error, fieldsOf(error)?.cause]) {
     const fields = fieldsOf(source);
     const code = fields?.code;
-    if (typeof code !== "string") continue;
-    const syscall = typeof fields?.syscall === "string" ? fields.syscall : undefined;
-    if (code === "ETIMEDOUT" && syscall === "connect") return hint("no");
-    if (NETWORK_NO.has(code)) return syscall === undefined || PRE_CONNECT_SYSCALLS.has(syscall) ? hint("no") : hint("unknown");
-    if (CONNECT_PHASE_CODES.has(code) && syscall !== undefined && PRE_CONNECT_SYSCALLS.has(syscall)) return hint("no");
+    if (typeof code === "string") {
+      const syscall = typeof fields?.syscall === "string" ? fields.syscall : undefined;
+      if (code === "ETIMEDOUT" && syscall === "connect") return hint("no");
+      if (NETWORK_NO.has(code)) return syscall === undefined || PRE_CONNECT_SYSCALLS.has(syscall) ? hint("no") : hint("unknown");
+      if (CONNECT_PHASE_CODES.has(code) && syscall !== undefined && PRE_CONNECT_SYSCALLS.has(syscall)) return hint("no");
+    }
+    // An AggregateError of connection attempts: when every attempt was refused before its connection, none reached the chat.
+    const attempts = fields?.errors;
+    if (Array.isArray(attempts) && attempts.length > 0 && attempts.every((attempt: unknown) => networkRetry(attempt).delivered === "no")) {
+      return hint("no");
+    }
   }
   return hint("unknown");
 }

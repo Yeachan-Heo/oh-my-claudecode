@@ -188,4 +188,9 @@ export const standalone: readonly StandaloneEntry[] = [
     kind: 'ONE_COMMAND',
     reason: 'One command that shows model costs from CodexBar, a separate program you install.',
   },
+  {
+    feature: 'usage-report',
+    kind: 'ONE_COMMAND',
+    reason: 'One command, omc usage, that adds up tokens and list-price cost from your session files.',
+  },
 ];

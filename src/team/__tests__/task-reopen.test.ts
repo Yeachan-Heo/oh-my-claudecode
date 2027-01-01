@@ -6,7 +6,7 @@ import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { executeTeamApiOperation } from '../api-interop.js';
 import { renderPreviousFailures } from '../state/task-failures.js';
 import type { ReopenFailedTaskInput } from '../state/tasks.js';
-import { teamReopenFailedTask } from '../team-ops.js';
+import { teamClaimTask, teamReopenFailedTask } from '../team-ops.js';
 import type { TeamTaskV2 } from '../types.js';
 
 const TEAM = 'task-reopen-team';
@@ -42,10 +42,19 @@ afterEach(async () => {
   await rm(cwd, { recursive: true, force: true });
 });
 
+function configPath(): string {
+  return join(getOmcRoot(cwd), 'state', 'team', TEAM, 'config.json');
+}
+
+async function setTaskFailureLimit(limit: number): Promise<void> {
+  const config = JSON.parse(await readFile(configPath(), 'utf8')) as Record<string, unknown>;
+  await writeFile(configPath(), JSON.stringify({ ...config, task_failure_limit: limit }, null, 2));
+}
+
 async function setupTeam(): Promise<void> {
   const dir = join(getOmcRoot(cwd), 'state', 'team', TEAM);
   await mkdir(join(dir, 'tasks'), { recursive: true });
-  await writeFile(join(dir, 'config.json'), JSON.stringify({
+  await writeFile(configPath(), JSON.stringify({
     name: TEAM,
     task: 'task reopen',
     agent_type: 'executor',
@@ -219,6 +228,60 @@ describe('reopenFailedTask through teamReopenFailedTask', () => {
     expect(results.filter((result) => result.ok && result.replayed)).toHaveLength(1);
     expect(results.filter((result) => result.ok && !result.replayed)).toHaveLength(1);
     expect((await readFailureRecord(taskId))?.retries).toHaveLength(1);
+  });
+});
+
+describe('claimTask after recorded failures', () => {
+  async function claim(taskId: string) {
+    return teamClaimTask(TEAM, taskId, WORKER, null, cwd);
+  }
+
+  /** Fails the task three times, reopening it in between, and leaves it failed. */
+  async function failThreeTimes(taskId: string): Promise<void> {
+    await failOnce(taskId, 'tests red');
+    await reopenOk(taskId);
+    await failOnce(taskId, 'tests red');
+    await reopenOk(taskId);
+    await failOnce(taskId, 'tests red');
+  }
+
+  it('refuses a claim after three failures when the team stores the limit 3', async () => {
+    await setTaskFailureLimit(LIMIT);
+    const taskId = await createPendingTask();
+    await failThreeTimes(taskId);
+    const before = await readRaw(taskId);
+
+    expect(await claim(taskId)).toMatchObject({
+      ok: false,
+      error: 'task_blocked_after_failures',
+      reason: `Task ${taskId} failed 3 times; the leader decides with omc team retry --override.`,
+    });
+    expect(await readRaw(taskId)).toBe(before);
+  });
+
+  it('claims a task after three failures when the stored limit is 0', async () => {
+    await setTaskFailureLimit(0);
+    const taskId = await createPendingTask();
+    await failThreeTimes(taskId);
+
+    expect(await claim(taskId)).toMatchObject({ ok: true });
+  });
+
+  it('claims a task again after a retry with a reason resets the count', async () => {
+    await setTaskFailureLimit(LIMIT);
+    const taskId = await createPendingTask();
+    await failThreeTimes(taskId);
+    expect(await reopen(taskId, { overrideReason: 'use the new schema dump' })).toMatchObject({ ok: true });
+
+    expect(await claim(taskId)).toMatchObject({ ok: true, task: { status: 'in_progress', owner: WORKER } });
+  });
+
+  it('claims the fourth time after three failures when the team stores no limit', async () => {
+    const taskId = await createPendingTask();
+    await failThreeTimes(taskId);
+    expect(await readFailureRecord(taskId)).toMatchObject({ count: 3, total: 3 });
+
+    expect(await claim(taskId)).toMatchObject({ ok: true, task: { status: 'in_progress', owner: WORKER } });
   });
 });
 

@@ -7,6 +7,7 @@ import type {
   TeamRecoveryAttempt,
   TeamScaleDownAttempt,
   TeamScaleUpAttempt,
+  TeamSleepState,
   WorkerInfo,
   WorkerLaunchDescriptor,
 } from '../types.js';
@@ -123,11 +124,27 @@ function scaleUp(phase: TeamScaleUpAttempt['phase']): TeamScaleUpAttempt {
   return { operation_id: 'op-1', phase } as TeamScaleUpAttempt;
 }
 
+const SLEEP_PHASES: TeamSleepState['phase'][] = ['stopping', 'partial', 'asleep', 'waking'];
+
+function sleeping(phase: TeamSleepState['phase']): TeamSleepState {
+  return {
+    phase,
+    reason: 'user',
+    owner: { pid: 1, process_started_at: '2026-12-31T00:00:00.000Z' },
+    requested_at: '2026-12-31T00:00:00.000Z',
+    updated_at: '2026-12-31T00:00:00.000Z',
+  };
+}
+
 describe('teamMutationBlocker', () => {
   it('blocks while recovery, scale-down or an uncommitted scale-up is active', () => {
     expect(teamMutationBlocker(config({ active_recovery: { phase: 'active' } as TeamRecoveryAttempt }))).toBe('team_mutation_busy');
     expect(teamMutationBlocker(config({ active_scale_down: { phase: 'draining' } as TeamScaleDownAttempt }))).toBe('team_mutation_busy');
     expect(teamMutationBlocker(config({ active_scale_up: scaleUp('effects') }))).toBe('team_mutation_busy');
+  });
+
+  it.each(SLEEP_PHASES)('blocks in sleep phase %s', phase => {
+    expect(teamMutationBlocker(config({ sleep: sleeping(phase) }))).toBe('team_mutation_busy');
   });
 
   it('allows a committed scale-up and reports a shutting-down or stopped team', () => {
@@ -145,6 +162,17 @@ describe('stopWorkerProvider', () => {
     });
     const result = await stopWorkerProvider(TEAM, CWD, config(), worker());
     expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(observeWorkerLaunchProvider).not.toHaveBeenCalled();
+    expect(terminateWorkerLaunchProvider).not.toHaveBeenCalled();
+    expect(removeWorkerContainer).not.toHaveBeenCalled();
+    expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(SLEEP_PHASES)('sleeping team in phase %s returns team_mutation_busy without any process call', async phase => {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config({ sleep: sleeping(phase) }), stateRevision: 4 });
+    const result = await stopWorkerProvider(TEAM, CWD, config(), worker());
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(loadWorkerLaunchAttempt).not.toHaveBeenCalled();
     expect(observeWorkerLaunchProvider).not.toHaveBeenCalled();
     expect(terminateWorkerLaunchProvider).not.toHaveBeenCalled();
     expect(removeWorkerContainer).not.toHaveBeenCalled();
@@ -245,6 +273,14 @@ describe('updateWorkerLaunch', () => {
     const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: next });
     expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
     expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+  });
+
+  it.each(SLEEP_PHASES)('sleeping team in phase %s is refused before any write or container record', async phase => {
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({ config: config({ sleep: sleeping(phase) }), stateRevision: 4 });
+    const result = await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch_descriptor: containerDescriptor() });
+    expect(result).toEqual({ ok: false, error: 'team_mutation_busy' });
+    expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(recordContainerLaunch).not.toHaveBeenCalled();
   });
 
   it('a revision race is retried against the fresh config', async () => {

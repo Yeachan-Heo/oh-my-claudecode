@@ -194,8 +194,7 @@ function readJsonLinesSafe<T>(path: string): T[] {
  *   - a legacy file exists.
  * Copies only the mission board file (paths.legacy to paths.sessionScoped); other legacy state is not copied.
  * Uses a `.migrating` sentinel + atomic rename for crash safety.
- * No caller opt-in is exposed — gated solely on the env var because
- * mission-board callers don't thread a migration flag through the call stack.
+ * Readers that write nothing pass `migrateLegacy: false`; other callers are gated on the env var alone.
  */
 function maybeMigrateLegacy(paths: ReturnType<typeof resolveSessionStatePaths>): void {
   if (!isLegacyStateMigrationEnabled()) return;
@@ -309,10 +308,15 @@ function recalcSessionMission(mission: MissionBoardMission): void {
   mission.status = deriveSessionStatus(mission);
 }
 
-export function readMissionBoardState(directory: string, sessionId?: string): MissionBoardState | null {
+export interface MissionBoardReadOptions {
+  /** Copy the legacy file into the session before the read when OMC_MIGRATE_LEGACY_STATE=1 (the default). A reader that writes nothing passes false. */
+  migrateLegacy?: boolean;
+}
+
+export function readMissionBoardState(directory: string, sessionId?: string, options: MissionBoardReadOptions = {}): MissionBoardState | null {
   const effectiveSessionId = sessionId ?? getProcessSessionId();
   const paths = resolveSessionStatePaths('mission-state', effectiveSessionId, directory);
-  maybeMigrateLegacy(paths);
+  if (options.migrateLegacy !== false) maybeMigrateLegacy(paths);
 
   if (effectiveSessionId) {
     // Session-scoped read: read sessionScoped path EXCLUSIVELY (no legacy fallback).

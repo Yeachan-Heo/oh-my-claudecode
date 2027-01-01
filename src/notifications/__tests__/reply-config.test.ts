@@ -12,6 +12,11 @@ function mockConfigFile(rawConfig: RawConfig): void {
   }));
 }
 
+/** The printed warnings whose text contains `text`: a once-per-process warning is counted by its text. */
+function warningsContaining(warnSpy: { mock: { calls: unknown[][] } }, text: string): unknown[][] {
+  return warnSpy.mock.calls.filter(([message]) => String(message).includes(text));
+}
+
 describe("reply config", () => {
   beforeEach(() => {
     vi.resetModules();
@@ -32,6 +37,10 @@ describe("reply config", () => {
     delete process.env.OMC_TELEGRAM_NOTIFIER_CHAT_ID;
     delete process.env.OMC_TELEGRAM_NOTIFIER_UID;
     delete process.env.OMC_SLACK_WEBHOOK_URL;
+    delete process.env.OMC_REPLY_TELEGRAM_USER_IDS;
+    delete process.env.OMC_REPLY_SLACK_USER_IDS;
+    delete process.env.OMC_FEISHU;
+    delete process.env.OMC_FEISHU_AUTHORIZED_OPEN_IDS;
   });
 
   afterEach(() => {
@@ -667,5 +676,60 @@ describe("reply config", () => {
 
     expect(getReplyConfig()).toBeNull();
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("X reply adapter disabled"));
+  });
+
+  // Each test imports a fresh config module (beforeEach resets the modules), so the once-per-process warning set starts empty.
+  it("admits no Feishu sender from an authorizedOpenIds string, and warns once across two reads", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    process.env.OMC_FEISHU = "1";
+    mockConfigFile({
+      notifications: {
+        enabled: true,
+        feishu: { enabled: true, appId: "cli_test", appSecret: "secret_test", chatId: "oc_chat1", authorizedOpenIds: "ou_alice" },
+      },
+    });
+    const { getNotificationConfig, getReplyListenerPlatformConfig, replyAccessSources } = await import("../config.js");
+    const config = getNotificationConfig();
+
+    expect(getReplyListenerPlatformConfig(config).authorizedFeishuOpenIds).toEqual([]);
+    expect(getReplyListenerPlatformConfig(config).authorizedFeishuOpenIds).toEqual([]);
+    expect(replyAccessSources(() => {}).filter((source) => source.platform === "feishu")).toEqual([]);
+    expect(warningsContaining(warnSpy, "authorizedOpenIds of a Feishu notification block must be a JSON array")).toHaveLength(1);
+  });
+
+  const NON_ARRAY_LISTS: {
+    name: string;
+    block: Record<string, unknown>;
+    reply: Record<string, unknown>;
+    field: "authorizedDiscordUserIds" | "authorizedTelegramUserIds" | "authorizedSlackUserIds";
+  }[] = [
+    {
+      name: "Discord",
+      block: { "discord-bot": { enabled: true, botToken: "discord-token", channelId: "discord-channel" } },
+      reply: { authorizedDiscordUserIds: VALID_DISCORD_USER_ID },
+      field: "authorizedDiscordUserIds",
+    },
+    {
+      name: "Telegram",
+      block: { telegram: { enabled: true, botToken: "123456:ABC", chatId: "42" } },
+      reply: { authorizedTelegramUserIds: "123456789" },
+      field: "authorizedTelegramUserIds",
+    },
+    {
+      name: "Slack",
+      block: { "slack-bot": { enabled: true, appToken: "xapp-test", botToken: "xoxb-test", channelId: "CH1" } },
+      reply: { authorizedSlackUserIds: "U12345678" },
+      field: "authorizedSlackUserIds",
+    },
+  ];
+
+  it.each(NON_ARRAY_LISTS)("admits no $name sender from a list that is not an array, and warns once across two reads", async ({ block, reply, field }) => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockConfigFile({ notifications: { enabled: true, ...block, reply: { enabled: true, ...reply } } });
+    const { getReplyConfig } = await import("../config.js");
+
+    expect(getReplyConfig()?.[field]).toEqual([]);
+    expect(getReplyConfig()?.[field]).toEqual([]);
+    expect(warningsContaining(warnSpy, `notifications.reply.${field} must be a JSON array`)).toHaveLength(1);
   });
 });

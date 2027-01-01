@@ -25,6 +25,7 @@ import {
 } from '../../scripts/lib/edit-apply.mjs';
 import { openRegularFile } from '../../scripts/lib/regular-file.mjs';
 import { EXT_TO_LANG, getSgModule, toLangEnum } from './ast-tools.js';
+import { EMPTY_LEAF_KINDS } from '../features/enclosing-symbol/index.js';
 import { capToolText, resolveToolFile } from './tool-output.js';
 
 const EDIT_FILE_DESCRIPTION = `Edit project files in one call. A section starts with [PATH#TAG] (hashline) or @@:open PATH (find). TAG is the 4-character tag of the latest read of that file (a Read shows it only with OMC_HASHLINE=1).
@@ -352,6 +353,7 @@ function regionOf(before: string, after: string): { before: string; after: strin
 
 interface ParsedNode {
   kind(): string;
+  text(): string;
   range(): { start: { line: number }; end: { line: number } };
   children(): ParsedNode[];
 }
@@ -368,9 +370,16 @@ function langOrNull(parser: AstModule, language: string): AstLang | null {
   }
 }
 
+// True when the tree has an ERROR node, or a zero-width leaf with a kind, which tree-sitter inserts for a MISSING token.
+// The root is not judged as a leaf: an empty file is a zero-width program node.
 function hasParseError(parser: AstModule, lang: AstLang, content: string): boolean {
-  const visit = (node: ParsedNode): boolean => node.kind() === 'ERROR' || node.children().some(visit);
-  return visit(parser.parse(lang, content).root());
+  const visit = (node: ParsedNode, root: boolean): boolean => {
+    if (node.kind() === 'ERROR') return true;
+    const children = node.children();
+    if (children.length === 0) return !root && node.kind() !== '' && !EMPTY_LEAF_KINDS.has(node.kind()) && node.text() === '';
+    return children.some((child) => visit(child, false));
+  };
+  return visit(parser.parse(lang, content).root(), true);
 }
 
 // The edit must not turn a file that parsed into one that does not. A file that did not parse before is not judged.
@@ -459,6 +468,11 @@ function writePlans(plans: Plan[]): void {
   }
 }
 
+// The path of an entry inside the project, relative to the project root: the form a [PATH#TAG] header takes.
+function projectPathOf(real: string): string {
+  return relative(realpathSync(validateWorkingDirectory()), real);
+}
+
 function report(plans: Plan[], dryRun: boolean, notes: string[]): string {
   const lines: string[] = [...notes];
   for (const plan of plans) {
@@ -471,9 +485,11 @@ function report(plans: Plan[], dryRun: boolean, notes: string[]): string {
       lines.push(`${plan.path}: no change`);
       continue;
     }
-    if (plan.moveTo !== null) lines.push(`moved ${plan.path} to ${plan.moveTo}`);
+    // After a move the header names the new path, so the next edit_file call can take it as its header.
+    const headerPath = plan.moveTo === null ? plan.path : projectPathOf(plan.moveTo);
+    if (plan.moveTo !== null) lines.push(`moved ${plan.path} to ${headerPath}`);
     const content = plan.after ?? plan.before;
-    lines.push(`[${plan.path}#${snapshotTag(content)}]`);
+    lines.push(`[${headerPath}#${snapshotTag(content)}]`);
     if (changed && plan.after !== null) {
       const { firstChangedLine, diff } = diffPreview(plan.before, plan.after);
       lines.push(`firstChangedLine: ${firstChangedLine}`);

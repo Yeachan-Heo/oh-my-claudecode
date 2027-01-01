@@ -5,6 +5,9 @@ After the team starts, the workers run on their own. Your job is to spot stalls 
 ## Commands
 
 ```bash
+# Waits until the team needs the leader: run in the background, then end the turn
+omc team wait <team>
+
 # Team state: workers, panes, and task counts
 omc team status <team>
 
@@ -15,7 +18,9 @@ omc team api list-tasks --input '{"team_name":"<team>"}' --json
 omc team api read-task --input '{"team_name":"<team>","task_id":"<id>"}' --json
 
 # Sends a note to one worker
-omc team api send-message --input '{"team_name":"<team>","from_worker":"leader-fixed","to_worker":"worker-2","body":"<note>"}' --json
+omc team api send-message --input '{"team_name":"<team>","from_worker":"leader-fixed","to_worker":"worker-2"}' --text-stdin body --json <<'OMC_TEXT'
+<note>
+OMC_TEXT
 ```
 
 Run `omc team api --help` to see the operations available in your version.

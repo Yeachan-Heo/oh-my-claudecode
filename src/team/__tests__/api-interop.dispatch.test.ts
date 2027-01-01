@@ -29,6 +29,7 @@ vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
 
 import { executeTeamApiOperation } from '../api-interop.js';
 import { listDispatchRequests } from '../dispatch-queue.js';
+import { leaderAnswerCommand, leaderMarkDeliveredCommand } from '../mailbox-unread.js';
 
 function mockOwnedTmuxPanes(...paneIds: string[]): void {
   tmuxUtilsMocks.tmuxExecAsync.mockImplementation(async (args: string[]) => {
@@ -215,7 +216,7 @@ describe('team api dispatch-aware messaging', () => {
     return root;
   }
 
-  it('keeps the relative mailbox path in the trigger when the leader started at the repository root', async () => {
+  it('names the read command in the trigger when the leader started at the repository root', async () => {
     const repo = join(cwd, 'root-repo');
     await mkdir(repo, { recursive: true });
     const root = await seedLeaderTeam(repo, repo);
@@ -231,7 +232,7 @@ describe('team api dispatch-aware messaging', () => {
     expect(result).toMatchObject({ ok: true, operation: 'send-message' });
     const requests = await listDispatchRequests(teamName, repoReal, { kind: 'mailbox', to_worker: 'leader-fixed' });
     expect(requests).toHaveLength(1);
-    expect(requests[0]?.trigger_message).toBe(`1 new msg(s). Read .omc/state/team/${teamName}/mailbox/leader-fixed.json, act now, report concrete progress.`);
+    expect(requests[0]?.trigger_message).toBe(`1 new msg(s): run omc team api mailbox-list --input '{"team_name":"${teamName}","worker":"leader-fixed"}' --json, act and report progress.`);
     expect(requests[0]?.trigger_message).not.toContain(root);
   });
 
@@ -565,6 +566,242 @@ describe('team api dispatch-aware messaging', () => {
         expect(await mailboxMessageIds(message.to_worker)).toEqual([message.message_id]);
       }
       await expect(readFile(storePath, 'utf8')).resolves.toBe(corruptStore);
+    });
+  });
+
+  describe('message kinds and question answers', () => {
+    type StoredMessage = {
+      message_id: string;
+      from_worker: string;
+      body: string;
+      kind?: string;
+      created_at: string;
+      delivered_at?: string;
+      answered_at?: string;
+    };
+
+    async function storedMessages(worker: string): Promise<StoredMessage[]> {
+      const mailbox = JSON.parse(await readFile(teamStatePath(cwd, teamName, 'mailbox', `${worker}.json`), 'utf8')) as {
+        messages: StoredMessage[];
+      };
+      return mailbox.messages;
+    }
+
+    async function sendQuestion(body: string): Promise<StoredMessage> {
+      const result = await executeTeamApiOperation('send-message', {
+        team_name: teamName,
+        from_worker: 'worker-1',
+        to_worker: 'leader-fixed',
+        kind: 'question',
+        body,
+      }, cwd);
+      expect(result).toMatchObject({ ok: true, operation: 'send-message' });
+      if (!result.ok) throw new Error('question was not sent');
+      return (result.data as { message: StoredMessage }).message;
+    }
+
+    async function addSecondWorker(): Promise<void> {
+      const configPath = teamStatePath(cwd, teamName, 'config.json');
+      const config = JSON.parse(await readFile(configPath, 'utf8')) as Record<string, unknown>;
+      await writeFile(configPath, JSON.stringify({
+        ...config,
+        worker_count: 2,
+        workers: [
+          { name: 'worker-1', index: 1, role: 'executor', assigned_tasks: [] },
+          { name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [] },
+        ],
+      }, null, 2));
+    }
+
+    it('stores the message kind on disk and returns it from mailbox-list', async () => {
+      const question = await sendQuestion('Which branch should I use?');
+      await executeTeamApiOperation('send-message', {
+        team_name: teamName,
+        from_worker: 'worker-1',
+        to_worker: 'leader-fixed',
+        body: 'ACK: worker-1 initialized',
+      }, cwd);
+
+      const stored = await storedMessages('leader-fixed');
+      expect(stored.find((message) => message.message_id === question.message_id)?.kind).toBe('question');
+      expect(stored.find((message) => message.body === 'ACK: worker-1 initialized')).not.toHaveProperty('kind');
+
+      const listed = await executeTeamApiOperation('mailbox-list', { team_name: teamName, worker: 'leader-fixed' }, cwd);
+      expect(listed).toMatchObject({ ok: true, operation: 'mailbox-list' });
+      if (!listed.ok) return;
+      const messages = (listed.data as { messages: StoredMessage[] }).messages;
+      expect(messages.find((message) => message.message_id === question.message_id)?.kind).toBe('question');
+    });
+
+    it('rejects an unknown kind before anything is written', async () => {
+      const result = await executeTeamApiOperation('send-message', {
+        team_name: teamName,
+        from_worker: 'worker-1',
+        to_worker: 'leader-fixed',
+        kind: 'x',
+        body: 'Odd kind',
+      }, cwd);
+
+      expect(result).toEqual({
+        ok: false,
+        operation: 'send-message',
+        error: { code: 'invalid_input', message: 'kind must be one of: ack, report, question' },
+      });
+      expect(existsSync(teamStatePath(cwd, teamName, 'mailbox', 'leader-fixed.json'))).toBe(false);
+    });
+
+    it('keeps a delivered question open until the leader answers it', async () => {
+      const question = await sendQuestion('Which branch?');
+      const delivered = await executeTeamApiOperation('mailbox-mark-delivered', {
+        team_name: teamName,
+        worker: 'leader-fixed',
+        message_id: question.message_id,
+      }, cwd);
+      expect(delivered).toMatchObject({ ok: true, data: { updated: true } });
+
+      const stored = (await storedMessages('leader-fixed')).find((message) => message.message_id === question.message_id);
+      expect(typeof stored?.delivered_at).toBe('string');
+      expect(stored?.answered_at).toBeUndefined();
+    });
+
+    it('does not answer a question when the leader broadcasts', async () => {
+      const question = await sendQuestion('Which branch?');
+      const broadcast = await executeTeamApiOperation('broadcast', {
+        team_name: teamName,
+        from_worker: 'leader-fixed',
+        body: 'Stand by',
+      }, cwd);
+      expect(broadcast).toMatchObject({ ok: true, operation: 'broadcast' });
+
+      const stored = (await storedMessages('leader-fixed')).find((message) => message.message_id === question.message_id);
+      expect(stored?.answered_at).toBeUndefined();
+    });
+
+    it('answers the asking helper question when the leader sends it a message', async () => {
+      const question = await sendQuestion('Which branch?');
+      const reply = await executeTeamApiOperation('send-message', {
+        team_name: teamName,
+        from_worker: 'leader-fixed',
+        to_worker: 'worker-1',
+        body: 'Use main',
+      }, cwd);
+      expect(reply).toMatchObject({ ok: true, operation: 'send-message' });
+      if (!reply.ok) return;
+      const replyMessage = (reply.data as { message: StoredMessage }).message;
+
+      const stored = (await storedMessages('leader-fixed')).find((message) => message.message_id === question.message_id);
+      expect(stored?.answered_at).toBe(replyMessage.created_at);
+    });
+
+    async function sendReport(body: string): Promise<StoredMessage> {
+      const result = await executeTeamApiOperation('send-message', {
+        team_name: teamName,
+        from_worker: 'worker-1',
+        to_worker: 'leader-fixed',
+        body,
+      }, cwd);
+      expect(result).toMatchObject({ ok: true, operation: 'send-message' });
+      if (!result.ok) throw new Error('report was not sent');
+      return (result.data as { message: StoredMessage }).message;
+    }
+
+    type LeaderListing = { count: number; messages: StoredMessage[]; next?: string };
+
+    async function listLeader(args: Record<string, unknown> = {}): Promise<LeaderListing> {
+      const result = await executeTeamApiOperation('mailbox-list', { team_name: teamName, worker: 'leader-fixed', ...args }, cwd);
+      expect(result).toMatchObject({ ok: true, operation: 'mailbox-list' });
+      if (!result.ok) throw new Error('mailbox-list failed');
+      return result.data as LeaderListing;
+    }
+
+    async function markLeaderDelivered(messageId: string): Promise<void> {
+      const result = await executeTeamApiOperation('mailbox-mark-delivered', {
+        team_name: teamName,
+        worker: 'leader-fixed',
+        message_id: messageId,
+      }, cwd);
+      expect(result).toMatchObject({ ok: true, data: { updated: true } });
+    }
+
+    const messageIds = (messages: StoredMessage[]): string[] => messages.map((message) => message.message_id);
+    const markSentence = `Mark each report you have handled: ${leaderMarkDeliveredCommand(teamName, '<message_id>')}`;
+    const answerSentence = `Answer each open question: ${leaderAnswerCommand(teamName, '<worker>')}. Reading or marking it does not close it.`;
+
+    it('lists a read question until the leader answers it, and leaves out a read report', async () => {
+      const question = await sendQuestion('Which branch?');
+      const report = await sendReport('Tests pass');
+      await markLeaderDelivered(question.message_id);
+      await markLeaderDelivered(report.message_id);
+
+      const unread = await listLeader({ include_delivered: false });
+      expect(messageIds(unread.messages)).toEqual([question.message_id]);
+      expect(unread.messages[0]?.delivered_at).toEqual(expect.any(String));
+      expect(unread.next).toBe(answerSentence);
+      expect(messageIds((await listLeader()).messages)).toEqual([question.message_id, report.message_id]);
+
+      await executeTeamApiOperation('send-message', {
+        team_name: teamName,
+        from_worker: 'leader-fixed',
+        to_worker: 'worker-1',
+        body: 'Use main',
+      }, cwd);
+      const answered = await listLeader({ include_delivered: false });
+      expect(answered.messages).toEqual([]);
+      expect(answered).not.toHaveProperty('next');
+    });
+
+    it('keeps the mailbox order of the open questions and the unread reports', async () => {
+      const first = await sendReport('First report');
+      const question = await sendQuestion('Which branch?');
+      const read = await sendReport('Already read');
+      await markLeaderDelivered(read.message_id);
+      const second = await sendQuestion('Keep the cache?');
+      await markLeaderDelivered(question.message_id);
+
+      const unread = await listLeader({ include_delivered: false });
+      expect(messageIds(unread.messages)).toEqual([first.message_id, question.message_id, second.message_id]);
+    });
+
+    it('gives data.next for an unread report and an open question, and none for an ACK alone or a worker mailbox', async () => {
+      await executeTeamApiOperation('send-message', {
+        team_name: teamName,
+        from_worker: 'worker-1',
+        to_worker: 'leader-fixed',
+        body: 'ACK: worker-1 initialized',
+      }, cwd);
+      expect(await listLeader({ include_delivered: false })).not.toHaveProperty('next');
+
+      await sendQuestion('Which branch?');
+      expect((await listLeader({ include_delivered: false })).next).toBe(answerSentence);
+
+      await sendReport('Tests pass');
+      expect((await listLeader({ include_delivered: false })).next).toBe([markSentence, answerSentence].join('\n'));
+
+      await executeTeamApiOperation('send-message', {
+        team_name: teamName,
+        from_worker: 'leader-fixed',
+        to_worker: 'worker-1',
+        body: 'Ping',
+      }, cwd);
+      const helper = await executeTeamApiOperation('mailbox-list', { team_name: teamName, worker: 'worker-1' }, cwd);
+      expect(helper).toMatchObject({ ok: true, operation: 'mailbox-list' });
+      if (!helper.ok) throw new Error('worker mailbox-list failed');
+      expect(helper.data).not.toHaveProperty('next');
+    });
+
+    it('leaves the question open when the leader answers another helper', async () => {
+      await addSecondWorker();
+      const question = await sendQuestion('Which branch?');
+      const reply = await executeTeamApiOperation('send-message', {
+        team_name: teamName,
+        from_worker: 'leader-fixed',
+        to_worker: 'worker-2',
+        body: 'Use main',
+      }, cwd);
+      expect(reply).toMatchObject({ ok: true, operation: 'send-message' });
+
+      const stored = (await storedMessages('leader-fixed')).find((message) => message.message_id === question.message_id);
+      expect(stored?.answered_at).toBeUndefined();
     });
   });
 });

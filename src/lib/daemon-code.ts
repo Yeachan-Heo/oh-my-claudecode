@@ -1,10 +1,13 @@
 /**
  * Which omc code the background daemons should run. An installed package announces its root here; a running daemon
  * compares that announcement with the code it runs and may hand off to the newer code. Everything here is off unless
- * OMC_DAEMON_HANDOFF=1, so with the variable unset, 0 or any other value the behaviour is the pre-handoff one.
+ * OMC_DAEMON_HANDOFF=1, so with the variable unset, 0 or any other value the behaviour is the pre-handoff one. Both callers
+ * of unversionedDaemons check the switch first, so its restart notes are off too. The one exception is a service run
+ * (OMC_SERVICE=1): serviceUpdate also reports this process's own code when the OMC_* block of settings.json changed.
  *
- * Imports: atomicWriteJsonSync from the same layer; compareVersions, getGlobalOmcStatePath and getPackageDir from
- * src/utils (allowed from src/lib); isProcessAlive from src/platform (allowed). None of them loads a higher layer.
+ * Imports: atomicWriteJsonSync from the same layer; compareVersions, getGlobalOmcStatePath, getPackageDir and
+ * userSettingsEnv from src/utils (allowed from src/lib); isProcessAlive from src/platform (allowed). None of them loads a
+ * higher layer.
  */
 import { execFile, type ChildProcess } from 'child_process';
 import { existsSync, readFileSync, realpathSync } from 'fs';
@@ -14,6 +17,7 @@ import { isProcessAlive } from '../platform/process-utils.js';
 import { getPackageDir } from '../utils/package-dir.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { compareVersions } from '../utils/semver-compare.js';
+import { userSettingsEnv } from '../utils/user-settings-env.js';
 import { atomicWriteJsonSync } from './atomic-write.js';
 
 export interface DaemonCode {
@@ -25,6 +29,9 @@ export interface DaemonCode {
 
 /** Exit status of a service-run process that stops so the service starts the newer code. */
 export const SERVICE_RESTART_EXIT = 75;
+
+/** Exit status of a service-run foreground process that finds its daemon already running; the service waits and tries again. */
+export const SERVICE_BUSY_EXIT = 76;
 
 const UNKNOWN = 'unknown';
 const PLUGIN_PREFIX = 'plugin:';
@@ -63,6 +70,21 @@ function realOrResolved(path: string): string {
 
 /** Version of the code this process runs; read once at load. */
 export const RUNNING_VERSION: string = readPackageVersion(getPackageDir()) ?? UNKNOWN;
+
+/**
+ * The OMC_* block of the user's settings.json as JSON, with the names sorted so that a reordered file keeps the same block.
+ * Null when the file cannot be read.
+ */
+function settingsFingerprint(): string | null {
+  const { env, problem } = userSettingsEnv();
+  if (problem !== undefined) return null;
+  const block: Record<string, unknown> = {};
+  for (const name of Object.keys(env).filter((key) => key.startsWith('OMC_')).sort()) block[name] = env[name];
+  return JSON.stringify(block);
+}
+
+/** The settings fingerprint when a service run started; null otherwise, so nothing reads settings.json outside a service. */
+const SETTINGS_AT_START: string | null = process.env.OMC_SERVICE === '1' ? (settingsFingerprint() ?? '[]') : null;
 
 /**
  * Where a code root came from. A root in the plugin cache layout <plugins>/cache/<marketplace>/<plugin>/<version>
@@ -223,11 +245,18 @@ function probeService(launcher: string, name: string): Promise<{ version: string
 
 /**
  * The code the service would run now, when it differs from this process and is not rejected. Only for OMC_SERVICE=1
- * with the launcher named by OMC_SERVICE_LAUNCHER and OMC_SERVICE_NAME; any failure gives null.
+ * with the launcher named by OMC_SERVICE_LAUNCHER and OMC_SERVICE_NAME; any failure gives null. When the OMC_* block of
+ * settings.json changed since this service run started, it gives this process's own version and root, so the service
+ * starts the process again and it reads the new values. That needs no OMC_DAEMON_HANDOFF.
  */
 export async function serviceUpdate(): Promise<{ version: string; root: string } | null> {
   const env = process.env;
-  if (!handoffOn(env) || env.OMC_SERVICE !== '1') return null;
+  if (env.OMC_SERVICE !== '1') return null;
+  const settings = settingsFingerprint();
+  if (SETTINGS_AT_START !== null && settings !== null && settings !== SETTINGS_AT_START) {
+    return { version: RUNNING_VERSION, root: getPackageDir() };
+  }
+  if (!handoffOn(env)) return null;
   const launcher = env.OMC_SERVICE_LAUNCHER;
   const name = env.OMC_SERVICE_NAME;
   if (!launcher || !name) return null;
@@ -327,57 +356,42 @@ function isLiveRecord(record: Record<string, unknown> | null): boolean {
 }
 
 /**
- * A live omc wait recorded without a version field: it still runs the code from before the update. omc wait moves itself
- * to newer code, so a version it names is never reported.
+ * The restart note for a live background daemon, or null. A record without a version field runs code from before the
+ * handoff existed; it never moves, so it is always named. A record that names a version is never named: with the switch
+ * on, that daemon moves itself to the installed code.
  */
-function isUnversionedLive(record: Record<string, unknown> | null): boolean {
-  return record !== null && record.version === undefined && isLiveRecord(record);
+function restartNote(record: Record<string, unknown> | null, daemon: string, restart: string): string | null {
+  if (record === null || record.version !== undefined || !isLiveRecord(record)) return null;
+  return `${daemon} still runs the code from before this update. Restart it once: ${restart}`;
 }
 
 /**
- * The note for a live event-watch or pr-watch process that does not run the installed version, or null. Its record has no
- * version field (the process runs code from before the update) or names another one. Neither daemon moves itself to newer
- * code. A named version is spelled out with the installed one, because a restart with an older `omc` on PATH leaves the
- * process on the old version and the note would stay.
+ * The restart line for event-watch. The switch OMC_EVENT_WATCH=1 is part of each command, in the syntax of `platform`: a
+ * command without it stops with "is off", so a copied restart would fail. `rules` is the record's mode: 'only' restarts a
+ * rules-only watcher with its own flag.
  */
-function staleNote(
-  record: Record<string, unknown> | null,
-  installed: string,
-  daemon: string,
-  restart: string,
-): string | null {
-  if (record === null || record.version === installed || !isLiveRecord(record)) return null;
-  if (record.version === undefined) {
-    return `${daemon} still runs the code from before this update. Restart it once: ${restart}`;
+function eventWatchRestart(rules: unknown, platform: NodeJS.Platform): string {
+  const start = rules === 'only' ? 'start --rules-only' : 'start with the same options';
+  if (platform !== 'win32') {
+    return `OMC_EVENT_WATCH=1 omc event-watch stop, then OMC_EVENT_WATCH=1 omc event-watch ${start}`;
   }
-  return `${daemon} still runs OMC ${String(record.version)}, but the installed version is ${installed}. Make sure \`omc\` on PATH runs ${installed}, then restart it once: ${restart}`;
+  return `in cmd: set "OMC_EVENT_WATCH=1" && omc event-watch stop, then set "OMC_EVENT_WATCH=1" && omc event-watch ${start}; in PowerShell: $env:OMC_EVENT_WATCH='1'; omc event-watch stop, then $env:OMC_EVENT_WATCH='1'; omc event-watch ${start}`;
 }
 
 /**
- * One sentence per background daemon that runs code other than the installed version; empty unless OMC_DAEMON_HANDOFF=1.
- * The installed version is the one announced in daemon-code.json, or RUNNING_VERSION when that record is missing or
- * unreadable. Callers announce the installed code before they call this.
+ * One sentence per live background daemon whose record has no version field, so it still runs code from before the handoff
+ * and needs a manual restart; empty when none does. Empty unless OMC_DAEMON_HANDOFF=1.
  */
 export function unversionedDaemons(): string[] {
   if (!handoffOn(process.env)) return [];
-  const installed = readDaemonCode()?.version ?? RUNNING_VERSION;
-  const notes: string[] = [];
-  if (isUnversionedLive(jsonRecord(getGlobalOmcStatePath('rate-limit-daemon.json')))) {
-    notes.push('omc wait still runs the code from before this update. Restart it once: omc wait --stop, then omc wait --start');
-  }
-  const eventWatch = staleNote(
-    jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json')),
-    installed,
-    'omc event-watch',
-    'omc event-watch stop, then omc event-watch start with the same options',
-  );
-  if (eventWatch !== null) notes.push(eventWatch);
-  const prWatch = staleNote(
-    jsonRecord(getGlobalOmcStatePath('pr-watch', 'daemon.pid')),
-    installed,
-    'omc pr-watch daemon',
-    'omc pr-watch daemon stop, then omc pr-watch daemon start',
-  );
-  if (prWatch !== null) notes.push(prWatch);
-  return notes;
+  const eventWatchRecord = jsonRecord(getGlobalOmcStatePath('event-watch', 'daemon.json'));
+  return [
+    restartNote(jsonRecord(getGlobalOmcStatePath('rate-limit-daemon.json')), 'omc wait', 'omc wait --stop, then omc wait --start'),
+    restartNote(eventWatchRecord, 'omc event-watch', eventWatchRestart(eventWatchRecord?.rules, process.platform)),
+    restartNote(
+      jsonRecord(getGlobalOmcStatePath('pr-watch', 'daemon.pid')),
+      'omc pr-watch daemon',
+      'omc pr-watch daemon stop, then omc pr-watch daemon start',
+    ),
+  ].filter((note): note is string => note !== null);
 }

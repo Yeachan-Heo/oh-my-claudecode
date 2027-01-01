@@ -4,8 +4,8 @@
  * (a hash of its root), so projects that share one index file never see each other's rows: the id, the state key and every
  * read carry it. Observation and summary rows have the kinds `observation` and `summary`: they come from the events database
  * under the project's OMC state root, and the ids the session start index shows name them. Only transcript rows whose
- * working directory (`cwd`) lies inside the project's roots are indexed. Secrets are masked
- * before a row is stored.
+ * working directory (`cwd`) lies inside the project's roots are indexed. With OMC_PRIVATE_TAGS=1 the private blocks of a row
+ * are removed, and secrets are masked, before a row is stored.
  */
 
 import { createHash } from 'node:crypto';
@@ -25,6 +25,7 @@ import {
   type Row,
 } from '../../../scripts/lib/fts-store.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import {
   closeEvents,
   eventsDbPath,
@@ -111,6 +112,15 @@ function rowId(kind: string, ref: string, pos: number): string {
   return createHash('sha1').update(`${kind}:${ref}:${pos}`).digest('hex').slice(0, 10);
 }
 
+function privateTagsOn(): boolean {
+  return process.env.OMC_PRIVATE_TAGS === '1';
+}
+
+/** The text a row keeps: without its <private> blocks when OMC_PRIVATE_TAGS=1, and with its secrets masked. */
+function indexedText(text: string): string {
+  return maskSecrets(privateTagsOn() ? stripPrivate(text) : text);
+}
+
 function readTranscript(ref: string, roots: string[]): MemRow[] {
   const fallback = Math.floor(statSync(ref).mtimeMs);
   const rows: MemRow[] = [];
@@ -127,10 +137,13 @@ function readTranscript(ref: string, roots: string[]): MemRow[] {
     if (typeof entry.cwd !== 'string' || !isAbsolute(entry.cwd) || !isWithinProject(entry.cwd, roots)) return;
     const texts = extractTranscriptTexts(entry);
     if (texts.length === 0) return;
+    // A row that holds only private text keeps nothing: it is not indexed.
+    const text = indexedText(texts.join('\n'));
+    if (text.trim() === '') return;
     const time = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : Number.NaN;
     rows.push({
       pos: index + 1,
-      text: maskSecrets(texts.join('\n')),
+      text,
       created: Number.isFinite(time) ? time : fallback,
       session: typeof entry.sessionId === 'string' ? entry.sessionId : null,
     });
@@ -151,8 +164,9 @@ export function openMemStore(projectRoot: string): FtsStore | null {
   return openStore(INDEX_NAME, { stateRoot, retentionDays: null });
 }
 
-// The state of a reference: the size and modification time of the file. The events database runs in WAL mode, where a write
-// lands in the -wal file until a checkpoint, so the -wal file is part of the state too.
+// The state of a reference: the size and modification time of the file, and whether OMC_PRIVATE_TAGS=1 was set when its rows were
+// read, so switching it on reads the rows again. The events database runs in WAL mode, where a write lands in the -wal file
+// until a checkpoint, so the -wal file is part of the state too.
 function stateOf(ref: string, stat: Stats): string {
   let wal: Stats | null = null;
   try {
@@ -160,7 +174,12 @@ function stateOf(ref: string, stat: Stats): string {
   } catch {
     wal = null;
   }
-  return JSON.stringify({ mtimeMs: stat.mtimeMs, size: stat.size, wal: wal ? { mtimeMs: wal.mtimeMs, size: wal.size } : null });
+  return JSON.stringify({
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    wal: wal ? { mtimeMs: wal.mtimeMs, size: wal.size } : null,
+    privateTags: privateTagsOn(),
+  });
 }
 
 // Indexes one reference under a row kind, unless its state did not change. Returns the number of rows added or changed.
@@ -205,14 +224,14 @@ function readEvents(file: string, read: (db: EventsDb) => MemRow[]): MemRow[] {
 
 const observationMemRows = (db: EventsDb): MemRow[] => observationRows(db, OBSERVATION_LIMIT).map((row) => ({
   pos: row.id,
-  text: maskSecrets(`${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`),
+  text: indexedText(`${row.type}: ${row.title}\n${row.narrative}\nfiles: ${row.files}\nconcepts: ${row.concepts}`),
   created: row.ts,
   session: row.session,
 }));
 
 const summaryMemRows = (db: EventsDb): MemRow[] => summaryRows(db, OBSERVATION_LIMIT).map((row) => ({
   pos: row.id,
-  text: maskSecrets(`investigated: ${row.investigated}\nlearned: ${row.learned}\ncompleted: ${row.completed}\nnotes: ${row.notes}`),
+  text: indexedText(`investigated: ${row.investigated}\nlearned: ${row.learned}\ncompleted: ${row.completed}\nnotes: ${row.notes}`),
   created: row.ts,
   session: row.session,
 }));

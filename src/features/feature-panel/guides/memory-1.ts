@@ -5,11 +5,11 @@ export const guide: GuideFile = {
     'project-recall': {
       does: 'When you ask about something settled before, Claude gets the matching notes from this project together with your question. It also ranks notes for search, collects lines worth keeping for /oh-my-claudecode:memory-review, checks new notes and repeats your high-priority rules.',
       when: 'You ask Claude to remember why the project uses this database, and it guesses although the reason is in the notes.',
-      after: 'Only remember, last time, we decided and five Polish phrases such as pamiętasz start the lookup; for other languages turn on Look for notes with every message. Saved rules are marked as background, so Claude may follow them less; repeating some makes the chat longer. Notes stay here unless you add an outside service.',
+      after: 'With OMC_MEMORY=1 each message is searched locally unless an outside service has autoRecall; else trigger words start the lookup. Other languages need Every message in When to search saved notes. Saved rules are marked as background, so Claude may follow them less. Notes stay here unless you add an outside service.',
       youNeed: 'Some saved notes, rules or wiki pages in the project, and OMC installed as a Claude Code plugin.',
     },
     'memory-copies': {
-      does: 'You can keep dated copies of your project notes, sync them with your other computers through git, send them to Obsidian, Notion or gbrain, or put them on one HTML page. A fifth choice records changes in Claude Code\'s own memory, so you can undo one; it does not copy your notes.',
+      does: 'You can keep dated copies of your notes, sync them through git, send them to Obsidian, Notion or gbrain, or make one HTML page. A fifth choice records changes in Claude Code\'s own memory, so you can undo one. A sixth offers to copy memory left under a renamed folder\'s old path.',
       when: 'You work on the same project on a laptop and a desktop, and each of them has different notes.',
       after: 'Nothing is on until you choose. Git sync and Notion send notes out of this computer; gbrain or a synced Obsidian vault may too. The rest stays here; the record of changes also keeps text you deleted. Dated copies are made at session start, app copies after each save. Git sync and the HTML page run only on command.',
       youNeed: 'For dated copies and the record of memory changes, the OMC plugin. For sync, git, gh and a private GitHub repository. For other apps, an Obsidian vault, a Notion token or the gbrain program.',
@@ -29,10 +29,10 @@ export const guide: GuideFile = {
   },
   features: {
     'memory-recall': {
-      does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, OMC compares your words with the saved notes and rules of the project and with approved wiki pages, and adds up to three matches to your message.',
+      does: 'Claude gets what you settled earlier without having to look for it. When you ask about the past, or on every message with OMC_MEMORY=1, OMC compares your words with the saved notes and rules and with approved wiki pages, and adds up to three matches to your message.',
       when: 'You ask Claude to remember why the team dropped Redis, and the answer is in a note from last month.',
       example: 'You write: remember how we deploy to staging? The saved note about staging goes to Claude with your question.',
-      after: 'A wiki page counts as approved only if recall: true and a recall_summary stand at its top; you add them by hand. By default only remember, last time, we decided, ostatnio, wcześniej, pamiętasz, jak ustaliliśmy and dlaczego wybraliśmy start the lookup. Claude Code\'s own memory is not searched. Needs the OMC plugin.',
+      after: 'A wiki page counts as approved only if recall: true and a recall_summary stand at its top; you add them by hand. By default only trigger words such as remember, last time or pamiętasz start the lookup; OMC_MEMORY=1 makes it every message, locally. Claude Code\'s own memory is not searched. Needs the OMC plugin.',
       with: [
         { feature: 'memory-index', why: 'When no approved note matches, Claude gets the titles of other matching wiki pages.' },
         { feature: 'memory-capture', why: 'Helps you save notes, so that there is something to find.' },
@@ -236,11 +236,20 @@ export const guide: GuideFile = {
         { feature: 'recall-search', why: 'Searches OMC\'s own notes and past sessions, not Hindsight.' },
       ],
     },
+    'project-move': {
+      does: 'Renaming a project folder makes Claude Code start with an empty memory. OMC notices the new path and tells you the one command that brings the old memory over.',
+      when: 'You renamed shop to shop-api, and Claude no longer knows how the tests are run.',
+      example: 'omc memory relocate --dry-run shows what would be copied, and omc memory relocate copies it.',
+      after: 'Nothing is copied until you run the command, nothing is overwritten, and the old files stay. A copy of a project whose original still exists is left alone. A folder without git that moved to another disk needs --from with the old path. Needs the OMC plugin.',
+      with: [
+        { feature: 'memory-backup', why: 'Dated copies help when a folder was deleted, not moved.' },
+      ],
+    },
   },
   options: {
     OMC_MEMORY_RECALL_DELIVERY: 'For when the note search delays your messages. Approved notes still come at once; other wiki pages are not searched. A background process per message may add notes after Claude\'s next tool use; if Claude uses no tool, they are lost.',
-    OMC_MEMORY_RECALL_GATE: 'For people who want notes without writing remember or last time. Claude may then get notes that do not fit. If you set up an outside search service, the text of each message can go there. Very short messages and slash commands are skipped.',
-    OMC_MEMORY_SELECTOR: 'Choose it when word matching misses notes; matches by words are still added. Needs Pick notes in the background. Each message that starts a note search also starts a Claude Haiku call on your plan, with your question and note summaries.',
+    OMC_MEMORY_RECALL_GATE: 'For people who want notes without writing remember or last time. local searches only this computer. escalate and always, with a judge or outside service, can send text out; always does it for every message. Off uses the default.',
+    OMC_MEMORY_SELECTOR: 'Choose it when word matching misses notes; word matches are still added. Needs Pick notes in the background and the escalate or always gate, not local. Each search makes a Claude model call with your question and note summaries.',
     OMC_MEMORY_MMR: 'On by default, and most people should leave it on. Turn it off if you want the closest matches even when several of them say nearly the same. It matters only while Search index for project notes is on.',
     OMC_MEMORY_WATCH_IMPORT: 'For people who keep notes outside the project. Set OMC_MEMORY_WATCH_ROOTS to the folder\'s full path; commas separate several. Only .md files directly in it are read, not subfolders. Hidden files, links and files over 64 KB are skipped.',
     OMC_MEMORY_PUBLISH_GBRAIN: 'For users of gbrain, a separate notes program. Its command gbrain must run in your terminal. Where the pages end up depends on how you set gbrain up. It works only while Copy notes to other apps is on.',

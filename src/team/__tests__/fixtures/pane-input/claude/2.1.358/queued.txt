@@ -1,0 +1,40 @@
+
+[38;5;174m ▐[48;5;16m▛███▛█[39m[49m   [1mClaude Code[0m [38;5;248mv2.1.358
+[38;5;174m▝▜[48;5;16m█████[49m█▀[39m  [38;5;248mOpus 5.6 · API Usage Billing
+[38;5;174m ▝▝   ▝▝ [39m  [38;5;248m/example/workdir/claude-test-session/demo-dirs
+
+
+[48;5;236m❯ [38;5;231mfirst ask[39m                                                                                                             
+
+[38;5;248m❯ second message[39m                                                                                                        
+[38;5;248m[49m  ⎿  Queued · ctrl+x ctrl+s to send now
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+[38;5;211m✻[39m [38;5;211mConnection refused — a firewall or proxy may be blocking it (ECONNREFUSED)[38;5;248m · retrying in 4s · attempt 5/10
+[39m                  [38;5;248mtmux focus-events off · add 'set -g focus-events on' to ~/.tmux.conf and reattach for focus tracking
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[38;5;248m❯ [7m[39mP[0;2mress up to edit queued messages
+[0m[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;220m⏵⏵ auto mode on[38;5;248m (shift+tab to cycle) · esc to interrupt[39m               

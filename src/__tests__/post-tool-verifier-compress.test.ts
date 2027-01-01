@@ -733,11 +733,12 @@ describe('composeToolOutput: a stored secret literal in the shadow and on modes,
     expect(text).not.toContain(LIT);
   });
 
-  it('replaces the Bash stdout with its masked text in shadow mode when a literal is stored', () => {
+  it('replaces the Bash stdout with the stored literal masked and keeps the credential-pattern value, in shadow mode without OMC_REDACT_TOOL_OUTPUT', () => {
     const out = withLiteral({ tool_name: 'Bash', session_id: 'sess-lit-shadow', tool_response: bashResult(literalStdout) }, { OMC_COMPRESS_OUTPUT: 'shadow' });
     expect(out.updatedToolOutput.stdout).toContain('ERROR:');
     expect(out.updatedToolOutput.stdout).not.toContain(LIT);
-    expect(out.updatedToolOutput.stdout).not.toContain(KEY);
+    // The credential pattern is masked only with OMC_REDACT_TOOL_OUTPUT=1, so its value is published as the host sent it.
+    expect(out.updatedToolOutput.stdout).toContain(KEY);
   });
 
   it('stores the masked original and replaces the stdout in on mode, with neither the literal nor the credential', () => {

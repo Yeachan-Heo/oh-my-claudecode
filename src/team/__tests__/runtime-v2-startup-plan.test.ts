@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { resolveTeamStartupPlan, startTeamV2 } from '../runtime-v2.js';
@@ -28,6 +29,35 @@ function makeConfig(cwd: string): StartTeamV2Config {
 }
 
 const trackRecordEntry = (completions: number) => ({ completions, failures: 0, reopened: 0, total_ms: 0 });
+
+function git(cwd: string, args: string[]): void {
+  execFileSync('git', ['-c', 'commit.gpgsign=false', ...args], {
+    cwd,
+    stdio: 'pipe',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  });
+}
+
+// A folder outside git, with a workspace marker when given, and one git repository with one commit per name.
+function makeWorkspace(marker: object | undefined, repos: string[]): string {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-startup-workspace-')));
+  if (marker !== undefined) writeFileSync(join(root, '.omc-workspace'), JSON.stringify(marker));
+  for (const name of repos) {
+    const repo = join(root, name);
+    mkdirSync(repo);
+    git(repo, ['init', '-q']);
+    writeFileSync(join(repo, 'README.md'), `${name}\n`);
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-q', '-m', 'Initial commit']);
+  }
+  return root;
+}
 
 describe('resolveTeamStartupPlan', () => {
   it('assigns each role-matched task to the worker with that role', () => {
@@ -127,6 +157,43 @@ describe('resolveTeamStartupPlan', () => {
       /OMC_SANDBOX_MODE=workspace-write cannot run a worktree worker under OMC_TEAM_STACK_BASE=1/,
     );
     expect(() => resolveTeamStartupPlan(config, { ...sandboxed, pluginConfig: { team: { ops: { worktreeMode: 'named' } } } })).not.toThrow();
+  });
+
+  it('gives two repositories the named worktree mode and writes no team state', () => {
+    const workspace = makeWorkspace({}, ['backend', 'frontend']);
+    const plan = resolveTeamStartupPlan({ ...makeConfig(workspace), repos: ['backend', 'frontend'] }, deps);
+
+    expect(plan.worktreeMode).toBe('named');
+    expect(plan.workspaceMode).toBe('worktree');
+    expect(plan.workspaceRepos?.map((repo) => repo.name)).toEqual(['backend', 'frontend']);
+    expect(plan.workspaceRepos?.[0]?.repoRoot).toBe(join(workspace, 'backend'));
+    expect(existsSync(join(workspace, '.omc'))).toBe(false);
+  });
+
+  it('refuses --repos in a folder without a workspace marker', () => {
+    const workspace = makeWorkspace(undefined, ['backend', 'frontend']);
+
+    expect(() => resolveTeamStartupPlan({ ...makeConfig(workspace), repos: ['backend', 'frontend'] }, deps))
+      .toThrow(/^workspace_marker_required: /);
+  });
+
+  it('refuses worker copies outside git when neither --repos nor the marker names the repositories', () => {
+    const workspace = makeWorkspace({}, ['backend', 'frontend']);
+
+    expect(() => resolveTeamStartupPlan(makeConfig(workspace), {
+      ...deps,
+      pluginConfig: { team: { ops: { worktreeMode: 'named' } } },
+    })).toThrow(/^workspace_repos_required: /);
+  });
+
+  it.each([
+    ['the team PR flow', { OMC_TEAM_PR_FLOW: '1' }],
+    ['the stacked task base', { OMC_TEAM_STACK_BASE: '1' }],
+  ])('refuses --repos combined with %s', (_label, env) => {
+    const workspace = makeWorkspace({}, ['backend', 'frontend']);
+
+    expect(() => resolveTeamStartupPlan({ ...makeConfig(workspace), repos: ['backend', 'frontend'] }, { ...deps, env }))
+      .toThrow(/^workspace_repos_unsupported: /);
   });
 
   it('startTeamV2 rejects with the profiles path before any side effect when the routing file is corrupt', async () => {

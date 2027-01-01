@@ -21,7 +21,7 @@ const DAY_MS = 86_400_000;
 
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
 
-// The session a subagent transcript (`<session>/subagents/*.jsonl`) belongs to, or null for any other transcript.
+// The session a subagent transcript (`agent-*.jsonl` under `<session>/subagents/`, at any depth) belongs to, or null for any other transcript.
 function subagentOwnerOf(file) {
   const parts = file.split(sep);
   const at = parts.lastIndexOf('subagents');

@@ -27,15 +27,8 @@ import {
   withFileLockSync,
   type FileLockHandle,
 } from "../lib/file-lock.js";
-import {
-  ChannelApiError,
-  defaultChannelHttp,
-  discordDestination,
-  slackDestination,
-  telegramDestination,
-  type ChannelDestination,
-} from "./channel-transports.js";
-import { chatConfigFor, chatTarget, type ChatPlatformConfig } from "./chat-delivery.js";
+import { ChannelApiError } from "./channel-transports.js";
+import { chatConfigFor, chatTarget, replyDestination, type ChatPlatformConfig } from "./chat-delivery.js";
 import { deliverySessionIds, maskedQueueBody, outboxEnabled, outboxRoot, spawnOutboxFlush } from "./outbox.js";
 import {
   getEffectivePlatformConfig,
@@ -46,6 +39,7 @@ import {
   sendSlackBot,
   sendTelegram,
 } from "./dispatcher.js";
+import { addAlertMessages, isAlertOpen, noteSettled, type OpenMessage } from "./open-alerts.js";
 import { registerMessage } from "./session-registry.js";
 import { partsToRepeat, SendNetworkError, type RetryHint } from "./send-failure.js";
 import { replyMappingOf, type ReplyMapping } from "./reply-mapping.js";
@@ -286,7 +280,7 @@ function serialize(entry: ChatEntry): string {
  * Rewrites an entry atomically, under the entry's lock, so a reader sees the old file or the new one, never a part of it.
  * A file removed meanwhile (by dropQueuedChats, say) is not written again: the existence check runs under the same lock, so
  * nothing is created. False when the file is gone. Any other error throws, and so does a lock that cannot be taken within
- * ENTRY_LOCK_WAIT_MS: the run stops, and the caller does not send what it could not record.
+ * ENTRY_LOCK_WAIT_MS: the caller does not send what it could not record, and runPass skips the target.
  */
 function rewriteEntry(file: string, entry: ChatEntry): boolean {
   return withFileLockSync(
@@ -455,6 +449,36 @@ export function chatQueueStatus(): { queued: number; expired: number } {
 }
 
 /**
+ * The messages of a notification that the chat platforms sent, for the open question's record (open-alerts.ts): the last
+ * message of each platform that took it, with the text it was sent with. Only Telegram, Discord bot and Slack bot messages
+ * can be edited later, so the others are left out, as are sends that failed and chats without a target.
+ */
+export function openMessagesOf(
+  config: NotificationConfig,
+  event: NotificationEvent,
+  payload: NotificationPayload,
+  platformMessages: Map<NotificationPlatform, string> | undefined,
+  results: NotificationResult[],
+): OpenMessage[] {
+  const messages: OpenMessage[] = [];
+  for (const result of results) {
+    if (!result.success || !isChatPlatform(result.platform) || !REPLY_PLATFORMS.has(result.platform)) continue;
+    const messageId = replyMessageIds(result).at(-1);
+    const chat = getEffectivePlatformConfig<ChatPlatformConfig>(result.platform, config, event);
+    const target = chat === undefined ? undefined : chatTarget(result.platform, chat);
+    if (messageId === undefined || target === undefined) continue;
+    messages.push({
+      platform: result.platform,
+      target,
+      event,
+      messageId,
+      text: result.lastText ?? platformMessages?.get(result.platform) ?? payload.message,
+    });
+  }
+  return messages;
+}
+
+/**
  * Removes the questions and idle notices a session queued, when the session ends. Returns how many were removed.
  * The removal holds the entry's lock, as rewriteEntry does, so a write in progress cannot bring the file back. A removed
  * entry that is being sent is not written back: its file is gone.
@@ -484,7 +508,12 @@ interface ChatMessage {
   /** Absent: the whole message is queued. */
   parts?: string[];
   failed?: RetryHint;
+  /** The open question the message belongs to; the worker sends it only while the question is still open. */
+  alert?: AlertRef;
 }
+
+/** The open question a queued message answers: its subject and the record id of this question (open-alerts.ts). */
+export type AlertRef = { subject: string; id: string };
 
 /**
  * The queue entry for one chat platform's message of a notification, or undefined when the configuration has no chat
@@ -510,6 +539,7 @@ function chatInput(
     sessionIds: deliverySessionIds(payload.sessionId),
     parts: message.parts ?? [platformMessages?.get(platform) ?? payload.message],
     failed: message.failed,
+    alert: message.alert,
     mapping: replyMappingOf(payload),
     tmuxPaneId: payload.tmuxPaneId,
   };
@@ -527,11 +557,12 @@ export function queueChatNow(
   payload: NotificationPayload,
   platformMessages: Map<NotificationPlatform, string> | undefined,
   platforms: ReadonlySet<NotificationPlatform>,
+  alert?: AlertRef,
 ): NotificationResult[] {
   const stored: NotificationResult[] = [];
   for (const platform of platforms) {
     if (!isChatPlatform(platform)) continue;
-    const input = chatInput(platform, config, event, payload, platformMessages);
+    const input = chatInput(platform, config, event, payload, platformMessages, { alert });
     if (input !== undefined && enqueueChat(input)) stored.push({ platform, success: false, queued: true });
   }
   return stored;
@@ -550,39 +581,19 @@ export function queueFailedChats(
   payload: NotificationPayload,
   platformMessages: Map<NotificationPlatform, string> | undefined,
   results: NotificationResult[],
+  alert?: AlertRef,
 ): void {
   for (const result of results) {
     if (result.retry === undefined || !isChatPlatform(result.platform)) continue;
     const input = chatInput(result.platform, config, event, payload, platformMessages, {
       parts: partsToRepeat(result.retry),
       failed: result.retry,
+      alert,
     });
     if (input === undefined || !enqueueChat(input)) continue;
     result.queued = true;
-    if (refusedNow(groupEntries(input.platform, input.target))) result.retry = { ...result.retry, refusedKey: true };
+    if (refusedNow(groupEntries(input.platform, input.target), Date.now())) result.retry = { ...result.retry, refusedKey: true };
   }
-}
-
-function replyDestination(platform: ChatPlatform, config: ChatPlatformConfig): ChannelDestination | undefined {
-  if (platform === "telegram") {
-    const telegram = config as TelegramNotificationConfig;
-    return telegram.botToken && telegram.chatId
-      ? telegramDestination({ botToken: telegram.botToken, chatId: telegram.chatId }, defaultChannelHttp)
-      : undefined;
-  }
-  if (platform === "discord-bot") {
-    const discord = config as DiscordBotNotificationConfig;
-    return discord.botToken && discord.channelId
-      ? discordDestination({ botToken: discord.botToken, channelId: discord.channelId }, defaultChannelHttp)
-      : undefined;
-  }
-  if (platform === "slack-bot") {
-    const slack = config as SlackBotNotificationConfig;
-    return slack.botToken && slack.channelId
-      ? slackDestination({ botToken: slack.botToken, channelId: slack.channelId }, defaultChannelHttp)
-      : undefined;
-  }
-  return undefined;
 }
 
 /**
@@ -615,19 +626,21 @@ function groupEntries(platform: ChatPlatform, target: string): Stored[] {
 
 /**
  * Whether an entry of the target was refused with the key the chat is configured with now. Such a target sends nothing until
- * a new key is set, later entries included: the target is treated as one without configuration.
+ * a new key is set, later entries included: the target is treated as one without configuration. An entry older than a day is
+ * about to be expired, so it does not hold the target.
  */
-function refusedNow(entries: Stored[]): boolean {
+function refusedNow(entries: Stored[], at: number): boolean {
   return entries.some(({ entry }) => {
+    if (ageOf(entry, at) > ENTRY_MAX_AGE_MS) return false;
     const config = entry.refusedKey === undefined ? undefined : chatConfigFor(entry.platform, entry.target, entry.event);
     const key = config === undefined ? undefined : keyOf(entry.platform, config);
     return key !== undefined && entry.refusedKey === keyHash(key);
   });
 }
 
-function hasSendable(platform: ChatPlatform, target: string): boolean {
+function hasSendable(platform: ChatPlatform, target: string, at: number): boolean {
   const entries = groupEntries(platform, target);
-  return !refusedNow(entries) && entries.some((stored) => sendableConfig(stored.entry) !== undefined);
+  return !refusedNow(entries, at) && entries.some((stored) => sendableConfig(stored.entry) !== undefined);
 }
 
 /** The latest hold of a target: no request is made to it before this time. */
@@ -696,6 +709,10 @@ interface Context {
   now: () => number;
   log: Log;
   report: ChatDrainReport;
+  /** Messages of questions closed while their alert was sent; noted closed after the pass that sent them (noteClosed). */
+  closed: OpenMessage[];
+  /** Chat targets a file error stopped in this run; they wait for the next run, the others go on. */
+  skipped: Set<string>;
 }
 
 /** The reply listener log, which the worker shares with the daemon. Loaded before the first lock is taken. */
@@ -714,6 +731,8 @@ interface PartResult {
   messageIds: string[];
   /** Set on a failure that may be repeated. Absent: the chat refused the message for good. */
   retry?: RetryHint;
+  /** The text of the last message the part sent, when the platform reports it (see NotificationResult.lastText). */
+  lastText?: string;
 }
 
 function retryOf(error: unknown): RetryHint | undefined {
@@ -723,7 +742,7 @@ function retryOf(error: unknown): RetryHint | undefined {
 }
 
 function partOf(result: NotificationResult): PartResult {
-  return { success: result.success, messageIds: replyMessageIds(result), retry: result.retry };
+  return { success: result.success, messageIds: replyMessageIds(result), retry: result.retry, lastText: result.lastText };
 }
 
 function localClock(time: string): string {
@@ -731,12 +750,20 @@ function localClock(time: string): string {
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 
+/**
+ * The text an alert part is sent with: the stored text, behind a note when the send is late. A repeated part can already start
+ * with the note (the part was split and its first piece failed), so the note is added only when it is not there.
+ */
+function alertText(entry: ChatEntry, at: number): string {
+  const message = entry.parts[0] ?? "";
+  if (at - Date.parse(entry.queuedAt) <= LATE_AFTER_MS) return message;
+  const note = `Delayed message, first tried at ${localClock(entry.queuedAt)}.\n`;
+  return message.startsWith(note) ? message : `${note}${message}`;
+}
+
 /** Sends an alert part through the platform's own sender, which adds the mention and the task label. */
 async function sendAlert(entry: ChatEntry, config: ChatPlatformConfig, at: number): Promise<NotificationResult> {
-  let message = entry.parts[0] ?? "";
-  if (at - Date.parse(entry.queuedAt) > LATE_AFTER_MS) {
-    message = `Delayed message, first tried at ${localClock(entry.queuedAt)}.\n${message}`;
-  }
+  const message = alertText(entry, at);
   const payload: NotificationPayload = {
     // The sender reads the event for the session-end tags only; a channel block carries none.
     event: entry.event === "channel-block" ? "script-message" : entry.event,
@@ -771,6 +798,23 @@ async function sendPart(entry: ChatEntry, config: ChatPlatformConfig, at: number
     return { success: true, messageIds: [messageId] };
   } catch (error) {
     return { success: false, messageIds: [], retry: retryOf(error) };
+  }
+}
+
+/**
+ * Records a sent alert part under its open question, so a later answer can edit it. The message is recorded with the text it
+ * was sent with: the last message of a split part is the one an edit reaches. A question that was closed while the part was
+ * on its way is queued for the note, which noteClosed sends after the pass. Best effort: the part is sent either way.
+ */
+function recordAlertPart(entry: ChatEntry, alert: AlertRef, part: PartResult, at: number, ctx: Context): void {
+  const messageId = part.messageIds.at(-1);
+  if (messageId === undefined || !REPLY_PLATFORMS.has(entry.platform)) return;
+  const text = part.lastText ?? alertText(entry, at);
+  const message: OpenMessage = { platform: entry.platform, target: entry.target, event: entry.event, messageId, text };
+  try {
+    if (!addAlertMessages(alert.subject, alert.id, [message])) ctx.closed.push(message);
+  } catch {
+    // The question is not recorded; the message is sent all the same.
   }
 }
 
@@ -816,7 +860,11 @@ function settleFailure(
   if (retry.refusedKey) {
     const key = config === undefined ? undefined : keyOf(entry.platform, config);
     if (key !== undefined) entry.refusedKey = keyHash(key);
+    // The parts the refused series did not send; the ones sent before it are not repeated.
+    const repeat = partsToRepeat(retry);
+    entry.parts = repeat ? [...repeat, ...entry.parts.slice(1)] : entry.parts;
     delete entry.inFlight;
+    setWait(entry, at, 0, retry.afterMs);
     rewriteEntry(file, entry);
     ctx.log(`chat outbox: ${entry.platform} key refused, waiting for a new key`);
     return "stop";
@@ -855,17 +903,18 @@ function settleFailure(
 }
 
 /** Settles the outcome of one send: success advances the entry, a permanent refusal drops it, a failure sets its term. */
-function settlePart(
+async function settlePart(
   file: string,
   entry: ChatEntry,
   part: PartResult,
   config: ChatPlatformConfig,
   at: number,
   ctx: Context,
-): "again" | "next" | "stop" {
+): Promise<"again" | "next" | "stop"> {
   registerParts(entry, part.messageIds, at);
   if (part.success) {
     ctx.report.sent += 1;
+    if (entry.alert !== undefined) recordAlertPart(entry, entry.alert, part, at, ctx);
     const retries = entry.attempts + entry.unknownTries;
     if (retries > 0) ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} sent after ${retries} retries`);
     return advance(file, entry, entry.parts.slice(1), at);
@@ -919,6 +968,12 @@ async function sendEntry(stored: Stored, group: HeldGroup, ctx: Context): Promis
   }
   const config = sendableConfig(entry);
   if (config === undefined || !holdsGroupLock(group)) return "stop";
+  // A question answered or closed since it was queued is not sent: its record is gone, or holds another question's id.
+  if (entry.alert !== undefined && !isAlertOpen(entry.alert.subject, entry.alert.id)) {
+    ctx.report.dropped += 1;
+    removeFile(file);
+    return "next";
+  }
   // Written before the request: a worker that dies during it leaves the part marked as unknown. A write that fails throws,
   // so nothing is sent; a file removed meanwhile is not sent either.
   entry.inFlight = true;
@@ -936,7 +991,7 @@ async function drainGroup(group: HeldGroup, ctx: Context): Promise<void> {
     if (!holdsGroupLock(group)) return;
     const at = ctx.now();
     const entries = groupEntries(group.platform, group.target);
-    if (refusedNow(entries) || groupHoldUntil(entries) > at) return;
+    if (refusedNow(entries, at) || groupHoldUntil(entries) > at) return;
     let next: Stored | undefined;
     let repliesHeld = false;
     for (const stored of entries) {
@@ -959,8 +1014,8 @@ async function drainGroup(group: HeldGroup, ctx: Context): Promise<void> {
 }
 
 /**
- * Moves the entries of a target that are older than a day to expired/, without sending them. A disk error throws: were it
- * swallowed, the same entry would be found old again at once, and the worker would spin.
+ * Moves the entries of a target that are older than a day to expired/, without sending them. A disk error throws to the run,
+ * which skips the target for the rest of the run (runPass), so the same entry is not retried in a loop.
  */
 function expireOld(entries: Stored[], ctx: Context): void {
   const at = ctx.now();
@@ -976,7 +1031,7 @@ function nextWaitMs(held: Map<string, HeldGroup>, ctx: Context): number {
   let wait = MAX_SLEEP_MS;
   for (const group of held.values()) {
     const entries = groupEntries(group.platform, group.target);
-    if (refusedNow(entries)) continue;
+    if (refusedNow(entries, now)) continue;
     const hold = groupHoldUntil(entries);
     // Only the first sendable reply counts: the replies behind it wait for it, and a later one may be due already.
     let firstReply = true;
@@ -1000,7 +1055,17 @@ interface PassResult {
   waitMs: number;
 }
 
-/** One look at the queue: takes the locks it needs, moves old entries out, sends what is due. */
+/** The code of a file error, or a fixed word for any other error: the log names the reason without a path. */
+function reasonOf(error: unknown): string {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return typeof code === "string" ? code : "unexpected error";
+}
+
+/**
+ * One look at the queue: takes the locks it needs, moves old entries out, sends what is due. A target whose files cannot be
+ * written or removed is logged with the reason, its lock is released, and it is skipped for the rest of the run; the other
+ * targets go on. The queue listing and the sweep of expired copies still throw: they are not a target's own files.
+ */
 async function runPass(held: Map<string, HeldGroup>, ctx: Context): Promise<PassResult> {
   const at = ctx.now();
   sweepExpired(at);
@@ -1012,36 +1077,50 @@ async function runPass(held: Map<string, HeldGroup>, ctx: Context): Promise<Pass
   let busy = false;
   let released = false;
   for (const [key, entries] of groups) {
+    if (ctx.skipped.has(key)) continue;
     const { platform, target } = entries[0].entry;
     let group = held.get(key);
-    if (group === undefined) {
-      const sendable = !refusedNow(entries) && entries.some((stored) => sendableConfig(stored.entry) !== undefined);
-      const expired = entries.some((stored) => ageOf(stored.entry, at) > ENTRY_MAX_AGE_MS);
-      if (!sendable && !expired) continue;
-      const taken = takeGroupLock(platform, target);
-      if (taken === null) {
-        busy = busy || sendable;
+    try {
+      if (group === undefined) {
+        const sendable = !refusedNow(entries, at) && entries.some((stored) => sendableConfig(stored.entry) !== undefined);
+        const expired = entries.some((stored) => ageOf(stored.entry, at) > ENTRY_MAX_AGE_MS);
+        if (!sendable && !expired) continue;
+        const taken = takeGroupLock(platform, target);
+        if (taken === null) {
+          busy = busy || sendable;
+          continue;
+        }
+        group = taken;
+        held.set(key, group);
+      }
+      if (!holdsGroupLock(group)) {
+        held.delete(key);
+        closeHandle(group.handle);
         continue;
       }
-      group = taken;
-      held.set(key, group);
-    }
-    if (!holdsGroupLock(group)) {
+      expireOld(entries, ctx);
+      await drainGroup(group, ctx);
+      if (!holdsGroupLock(group)) {
+        held.delete(key);
+        closeHandle(group.handle);
+        continue;
+      }
+      if (hasSendable(platform, target, ctx.now())) continue;
       held.delete(key);
-      closeHandle(group.handle);
-      continue;
+      releaseGroupLock(group);
+      released = true;
+    } catch (error) {
+      ctx.skipped.add(key);
+      ctx.log(`chat outbox: ${platform} target skipped for this run, ${reasonOf(error)}`);
+      if (group !== undefined) {
+        held.delete(key);
+        try {
+          releaseGroupLock(group);
+        } catch {
+          closeHandle(group.handle);
+        }
+      }
     }
-    expireOld(entries, ctx);
-    await drainGroup(group, ctx);
-    if (!holdsGroupLock(group)) {
-      held.delete(key);
-      closeHandle(group.handle);
-      continue;
-    }
-    if (hasSendable(platform, target)) continue;
-    held.delete(key);
-    releaseGroupLock(group);
-    released = true;
   }
   for (const [key, group] of held) {
     if (groups.has(key)) continue;
@@ -1053,19 +1132,35 @@ async function runPass(held: Map<string, HeldGroup>, ctx: Context): Promise<Pass
 }
 
 /**
+ * Notes the questions closed since the last call, taking them out of the list first, so each question is noted once. A
+ * failure is logged and does not stop the queue.
+ */
+async function noteClosed(ctx: Context): Promise<void> {
+  const closed = ctx.closed.splice(0);
+  if (closed.length === 0) return;
+  try {
+    await noteSettled(closed, "closed");
+  } catch {
+    ctx.log("notify: the notes of closed open questions could not be sent");
+  }
+}
+
+/**
  * Sends the queued chat messages. Takes one lock per chat target that has sendable entries, sleeps until the next one
  * is due (at most five seconds) and returns once it holds no lock. With `once`, one pass only; the locks are released
- * and the entries stay queued. Releases its locks before it rejects on an unexpected error.
+ * and the entries stay queued. The questions a pass closed are noted before the worker sleeps. Releases its locks before
+ * it rejects on an unexpected error.
  */
 export async function runChatOutbox(options: ChatOutboxOptions = {}): Promise<ChatDrainReport> {
   const report: ChatDrainReport = { sent: 0, dropped: 0, pending: 0, busy: false };
   if (!chatOutboxEnabled()) return { ...report, pending: listChatFiles().length };
-  const ctx: Context = { now: options.now ?? Date.now, log: await loadLog(), report };
+  const ctx: Context = { now: options.now ?? Date.now, log: await loadLog(), report, closed: [], skipped: new Set() };
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const held = new Map<string, HeldGroup>();
   try {
     for (;;) {
       const pass = await runPass(held, ctx);
+      await noteClosed(ctx);
       if (options.once) {
         report.busy = held.size === 0 && pass.busy;
         break;
@@ -1082,6 +1177,8 @@ export async function runChatOutbox(options: ChatOutboxOptions = {}): Promise<Ch
     for (const group of held.values()) releaseGroupLock(group);
     held.clear();
     report.pending = listChatFiles().length;
+    // Questions closed by a pass that threw before its note: the locks are released, so the notes go out now.
+    await noteClosed(ctx);
   }
   return report;
 }

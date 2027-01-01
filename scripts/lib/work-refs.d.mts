@@ -60,6 +60,12 @@ export function recordWorkRef(args: {
 
 export function recordWorktreeRef(args: { cwd: string; number: number; repo?: string }): StoredWorkRef | null;
 
+/**
+ * The numbers that the teleported worktree holding `directory` names, for the session that works in it. Empty outside a checkout
+ * or without a record.
+ */
+export function worktreeRefsOf(directory: string): Array<Pick<StoredWorkRef, 'number' | 'repo' | 'intent' | 'source'>>;
+
 export function findWorkRefs(filter?: { number?: number; repo?: string }): WorkRefFound[];
 
 /**

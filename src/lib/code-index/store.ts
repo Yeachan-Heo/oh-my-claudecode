@@ -11,12 +11,15 @@ import { mkdirSync, realpathSync } from 'fs';
 import { basename, dirname, join, resolve } from 'path';
 import { loadSqliteEngine } from '../../../scripts/lib/sqlite-engine.mjs';
 import { getOmcRoot } from '../worktree-paths.js';
-import type { ParsedFile } from './parse.js';
+import { PARSER_VERSION, type ParsedFile } from './parse.js';
 
+/** Bump when the schema changes. */
+const SCHEMA_VERSION = 1;
 /**
- * Bump when the schema or what the parser stores changes: an index of another version is emptied and built again.
+ * The version of the index file: its schema and the parser that wrote its rows. An index of another version is emptied and
+ * built again.
  */
-const INDEX_VERSION = 1;
+const INDEX_VERSION = SCHEMA_VERSION * 1000 + PARSER_VERSION;
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS files (

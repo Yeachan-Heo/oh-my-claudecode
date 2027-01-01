@@ -39,7 +39,6 @@ import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValues } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
-import { stalledWaiters, stalledWaitersNotice } from "./lib/stalled-waiters.mjs";
 import { DISCIPLINE_UNWRITTEN_MESSAGE, endGateShown, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
 import { yieldToDispatcher } from "./lib/stop-primary.mjs";
 import { advisorEnabled, advisorStopMode, markAdvisorDelivered, peekAdvisorStop, takeAdvisorStopBlock } from "./lib/advisor.mjs";
@@ -670,6 +669,12 @@ function getIdleCooldownSeconds() {
   return typeof val === "number" ? val : 60;
 }
 
+// A team worker whose leader set OMC_TEAM_WORKER_NOTIFY=0 sends no session-idle notice (teamWorkerQuiet in notifications/index.ts).
+// It must not record the shared cooldown either, or the leader's own notice within that window is skipped.
+function teamWorkerIdleNoticeOff() {
+  return process.env.OMC_TEAM_WORKER_NOTIFY === "0" && Boolean(process.env.OMC_TEAM_WORKER || process.env.OMX_TEAM_WORKER);
+}
+
 function shouldSendIdleNotification(stateDir) {
   const cooldownSecs = getIdleCooldownSeconds();
   const cooldownPath = join(stateDir, "idle-notif-cooldown.json");
@@ -981,6 +986,12 @@ function hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, dat
   );
 }
 
+// `omc team wait` running in the background wakes the leader when the team needs it, so the turn may end.
+function waitsOnTeam(data) {
+  return Array.isArray(data.background_tasks) && data.background_tasks.some((task) =>
+    task?.type === "shell" && task.status === "running" && /\bteam\s+wait\b/.test(String(task.command ?? "")));
+}
+
 // A Stop field the host fills in: a list, an object or a count (the shapes nonEmptyWait reads).
 function listsHostWork(value) {
   return (value !== null && typeof value === "object") || typeof value === "number";
@@ -989,13 +1000,6 @@ function listsHostWork(value) {
 // The host decides for the gate: the same reading of background_tasks and session_crons as the Stop wait (waitsOnBackgroundWork).
 function hostListsPendingWork(data) {
   return waitsOnBackgroundWork(data);
-}
-
-// Team loop (OMC_BG_JOBS_GATE=1): the block reason names the teammates still waiting on the leader.
-function teamWaitersNote(omcRoot, sessionId) {
-  if (process.env.OMC_BG_JOBS_GATE !== "1") return "";
-  const notice = stalledWaitersNotice(stalledWaiters(omcRoot, sessionId));
-  return notice ? `\n\n${notice}` : "";
 }
 
 function normalizeTeamPhase(state) {
@@ -1263,6 +1267,32 @@ async function refreshAutoresearchHeartbeat(directory, sessionId) {
     if (deadline !== null && Date.now() >= deadline) return;
     if (isSessionCancelInProgress(dirname(legacyPath), sessionId).active) return;
     stampAutoresearchHeartbeat(path, state);
+  } catch {
+    // Best-effort: the release does not depend on the heartbeat.
+  }
+}
+
+// The team-wait release keeps this session's live modes fresh, so a wait longer than STALE_STATE_THRESHOLD_MS does not leave the
+// leader with a state isStaleState() ends. A state is stamped only when it is active, not stale, not terminal, of this session and
+// this project, and no cancel signal is in progress. Counters are untouched; a failed write never changes the Stop answer.
+function refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId) {
+  try {
+    const autopilot = readStateFileWithSession(stateDir, globalStateDir, "autopilot-state.json", sessionId);
+    if (isSessionCancelInProgress(stateDir, sessionId, autopilot.path, { directory, isGlobal: autopilot.isGlobal, hasValidSessionId }).active) return;
+    const liveChecks = {
+      "ralph-state.json": () => true,
+      "autopilot-state.json": () => true,
+      "ultragoal-state.json": (state) => !isUltragoalTerminalState(state, omcRoot),
+      "team-state.json": (state) => normalizeTeamPhase(state) !== null,
+      "omc-teams-state.json": (state) => normalizeTeamPhase(state) !== null,
+    };
+    for (const [file, isLive] of Object.entries(liveChecks)) {
+      const { state, path, isGlobal } = readStateFileWithSession(stateDir, globalStateDir, file, sessionId);
+      if (state?.active !== true || isStaleState(state) || !isLive(state)) continue;
+      if (!isStateForCurrentProject(state, directory, isGlobal)) continue;
+      const sessionMatches = hasValidSessionId ? state.session_id === sessionId : !state.session_id || state.session_id === sessionId;
+      if (sessionMatches) stampAutoresearchHeartbeat(path, state);
+    }
   } catch {
     // Best-effort: the release does not depend on the heartbeat.
   }
@@ -2258,8 +2288,20 @@ function askStopMessage() {
   }
 }
 
+// The open question of a worker that this Stop has not shown yet. Set once the modes may decide the Stop.
+let teamQuestion = null;
+function withTeamQuestion(output) {
+  if (!teamQuestion || (output?.decision !== "block" && output?.continue !== true)) return output;
+  const { text, commit } = teamQuestion;
+  teamQuestion = null;
+  if (!commit()) return output;
+  if (output.decision === "block") return { ...output, reason: [output.reason, text].filter(Boolean).join("\n\n") };
+  return { decision: "block", reason: text, ...(output.systemMessage ? { systemMessage: output.systemMessage } : {}) };
+}
+
 function emit(output, { turnEnds = true } = {}) {
   if (terminalExitStarted) return;
+  output = withTeamQuestion(output);
   stopBlocking = output?.decision === 'block';
   if (turnEnds && autopilotCapNote && !stopBlocking && output?.continue === true) {
     output = { ...output, systemMessage: [output.systemMessage, autopilotCapNote].filter(Boolean).join("\n") };
@@ -2462,15 +2504,6 @@ async function main() {
     }
     const { readPath: subagentTrackingPath } = await resolveSessionStatePathsForHook(directory, "subagent-tracking", stateSessionId);
 
-    // A run at its cost limit gets one Stop reminder to write its report; the next Stop of that run is released, so the loop ends.
-    const { stopVerdict } = await import("./lib/run-budget.mjs");
-    const runBudget = await stopVerdict({ stateRoot: omcRoot, sessionId: stateSessionId, transcriptPath: data.transcript_path });
-    if (runBudget !== null) {
-      if (runBudget.remind) emit({ decision: "block", reason: runBudget.reason });
-      else emit({ continue: true });
-      return;
-    }
-
     // CRITICAL: Never block context-limit stops.
     // Blocking these causes a deadlock where Claude Code cannot compact.
     // See: https://github.com/Yeachan-Heo/oh-my-claudecode/issues/213
@@ -2482,6 +2515,16 @@ async function main() {
     const criticalTranscriptPath = data.transcript_path || data.transcriptPath || "";
     if (estimateContextPercent(criticalTranscriptPath) >= CRITICAL_CONTEXT_STOP_PERCENT) {
       emit({ continue: true, suppressOutput: true });
+      return;
+    }
+
+    // A run at its cost limit gets one Stop reminder to write its report; the next Stop of that run is released, so the loop ends.
+    // It comes after the context-limit checks: a stop at a full context is never blocked, and the reminder stays for a later Stop.
+    const { stopVerdict } = await import("./lib/run-budget.mjs");
+    const runBudget = await stopVerdict({ stateRoot: omcRoot, sessionId: stateSessionId, transcriptPath: data.transcript_path });
+    if (runBudget !== null) {
+      if (runBudget.remind) emit({ decision: "block", reason: runBudget.reason });
+      else emit({ continue: true });
       return;
     }
 
@@ -2502,14 +2545,47 @@ async function main() {
       return;
     }
 
+    // The team question of this Stop (scripts/lib/stalled-waiters.mjs). A failed load or read releases the Stop.
+    let question = null;
+    try {
+      const { teamQuestionStopReminder } = await import(pathToFileURL(join(__dirname, "lib", "stalled-waiters.mjs")).href);
+      question = teamQuestionStopReminder(data, omcRoot, sessionId, sessionIdRaw);
+    } catch { /* never breaks the Stop */ }
+
     if (hasPendingOwnedAsyncWork(stateDir, sessionId, subagentTrackingPath, data)) {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      // A running `omc team wait` counts as owned work here, so the team-wait refresh below must also run on this path.
+      if (waitsOnTeam(data)) refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
+      if (question?.commit()) { emit({ decision: "block", reason: question.text }); return; }
       // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
       // is a system message here.
       emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
         ? { continue: true, suppressOutput: true, systemMessage: CADENCE_WAIT_MESSAGE }
         : { continue: true, suppressOutput: true }, { turnEnds: false });
       return;
+    }
+
+    if (waitsOnTeam(data)) {
+      await refreshAutoresearchHeartbeat(directory, stateSessionId);
+      refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
+      if (question?.commit()) { emit({ decision: "block", reason: question.text }); return; }
+      emit({ continue: true, suppressOutput: true }, { turnEnds: false });
+      return;
+    }
+
+    // A team worker that ends its turn with a claimed task still in progress and no report to the leader is sent back once
+    // (scripts/lib/team-worker-reports.mjs). It runs only when OMC_TEAM_WORKER is set and OMC_TEAM_WORKER_REPORTS is exactly 1; the
+    // library is imported only then. Fail-open: a failed import or read releases the Stop.
+    if (process.env.OMC_TEAM_WORKER && process.env.OMC_TEAM_WORKER_REPORTS === "1") {
+      let report = null;
+      try {
+        const { workerStopReport } = await import(pathToFileURL(join(__dirname, "lib", "team-worker-reports.mjs")).href);
+        report = workerStopReport(data, process.env);
+      } catch { /* never breaks the Stop */ }
+      if (report) {
+        emit({ decision: "block", reason: report });
+        return;
+      }
     }
 
     // Read all mode states (session-scoped when sessionId provided)
@@ -2676,6 +2752,7 @@ async function main() {
       emit({ continue: true, suppressOutput: true });
       return;
     }
+    teamQuestion = question;
 
     // OMC_JEV_APPLIED_LOG: the noul of a child Ralph that Jev released while its autopilot parent decides the Stop;
     // its row is written only if the parent then releases the Stop too.
@@ -2700,6 +2777,7 @@ async function main() {
     };
     // A release (continue: true) of this Stop writes the deferred child Ralph row; a block or a halt does not.
     const emitStop = (output, options) => {
+      output = withTeamQuestion(output);
       if (output.continue === true) writeChildRalphRelease();
       emit(output, options);
     };
@@ -3316,7 +3394,6 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
-            reason += teamWaitersNote(omcRoot, sessionIdRaw);
             if (cadence) reason += await cadenceReasonLine(cadence.window, { trackingPath: subagentTrackingPath, data, sessionId });
 
             emit({
@@ -3354,8 +3431,6 @@ async function main() {
             if (errorGuidance) {
               reason = errorGuidance + reason;
             }
-            reason += teamWaitersNote(omcRoot, sessionIdRaw);
-
             emit({ decision: "block", reason });
             return;
           }
@@ -3409,11 +3484,17 @@ async function main() {
       return;
     }
 
+    // A worker's open question is held here, before the idle notification below, so the Stop is not released without it.
+    if (teamQuestion) {
+      const held = withTeamQuestion({ continue: true, ...(autopilotCapNote ? { systemMessage: autopilotCapNote } : {}) });
+      if (held.decision === "block") { emit(held); return; }
+    }
+
     // No blocking needed. A finalize release keeps its system message; the idle notification and the learner hint still go out.
     // OpenClaw wake for stop (non-blocking; loaded only when OMC_OPENCLAW=1, never awaited). The bridge rule runs in the
     // sender, so the idle cooldown below does not gate it.
     if (sessionId && process.env.OMC_OPENCLAW === '1') import('./lib/openclaw-wake.mjs').then((m) => m.wakeOpenClawForHook('stop', { sessionId, projectPath: directory, stateDir }), () => {});
-    if (sessionId && shouldSendIdleNotification(stateDir)) {
+    if (sessionId && !teamWorkerIdleNoticeOff() && shouldSendIdleNotification(stateDir)) {
       if (dispatchIdleNotificationInBackground(sessionId, directory, data.last_assistant_message)) {
         recordIdleNotificationSent(stateDir);
       }

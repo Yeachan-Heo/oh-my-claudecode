@@ -6,7 +6,7 @@
 // 'verify' is weaker than 'readonly' by design; the limits are listed in docs/HOOKS.md.
 //
 // Exports: evaluateRoleBash(command, profile, options) and evaluateRoleToolCall(profile, toolName, toolInput, options) -> { ok, reason };
-// options: { cwd } is the hook working directory; { teamApi: true } lets a team worker run `omc team api`; { ownWorkerDir } lets it Edit files under its own worker directory;
+// options: { cwd } is the hook working directory; { teamApi: true } lets a team worker run the `omc team api` verbs a worker is told to call; { ownWorkerDir } lets it Edit files under its own worker directory;
 // roleGuardsTool(profile, toolName); roleBashGuardMode(env), roleBashGuardRoles(env) -> Map<agentType, profile>; roleBashAllowedSummary(profile, omitted);
 // parseRoleBashRoles(text); ROLE_BASH_GUARD_MODES, ROLE_BASH_GUARD_PROFILES, DEFAULT_ROLE_BASH_GUARD_ROLES.
 
@@ -15,7 +15,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { splitSimpleCommands } from './bash-segments.mjs';
 import { teamApiCommandHead } from './team-api-text-command.mjs';
-import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, unwrapCommand } from './bash-write-targets.mjs';
+import { parseGetopt, perlInPlaceFiles, sedInPlaceFiles, shellCommandText, unwrapCommand } from './bash-write-targets.mjs';
 import { longOption } from './shell-wrappers.mjs';
 import { SANDBOX_TOOL_PATTERN, sandboxRuns } from './sandbox-guard.mjs';
 
@@ -355,15 +355,18 @@ function readonlyArgv(words, table, top, braceChars) {
 }
 
 // The team API of a team worker (`omc team api ...`): the protocol calls that claim tasks and write the worker's status. Only a team worker
-// gets it (options.teamApi); a role that runs as a subagent does not change the team state.
+// gets it (options.teamApi); a role that runs as a subagent does not change the team state. Only the verbs a worker is told to call are
+// allowed: broadcast, cleanup and the leader verbs are refused. The list is the same as WORKER_TEAM_API_VERBS in src/hooks/bridge.ts and
+// templates/hooks/pre-tool-use.mjs.
+const TEAM_API_WORKER_VERBS = new Set(['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint']);
 // The bridge form of the same call, which OMC writes when `omc` is not on PATH (formatOmcCliInvocation, src/utils/omc-cli-rendering.ts):
 // `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ...`. The program word must be spelled that way in the source text (rawWords): a single-quoted
 // or unquoted spelling names a file called `$CLAUDE_PLUGIN_ROOT` in the working directory, not the plugin, and is refused. Nothing else counts as the team API.
 const TEAM_API_BRIDGE_PROGRAM_TEXT = '"$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs';
 const teamApiCommand = (segment) => {
   const { words, rawWords } = segment;
-  if (words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api') return true;
-  return words.length >= 4 && words[0] === 'node' && rawWords[1] === TEAM_API_BRIDGE_PROGRAM_TEXT && words[2] === 'team' && words[3] === 'api';
+  if (words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api') return TEAM_API_WORKER_VERBS.has(words[3]);
+  return words.length >= 4 && words[0] === 'node' && rawWords[1] === TEAM_API_BRIDGE_PROGRAM_TEXT && words[2] === 'team' && words[3] === 'api' && TEAM_API_WORKER_VERBS.has(words[4]);
 };
 
 // The protocol file of a team worker: an Edit under its own worker directory (the read profile writes its status and heartbeat there).
@@ -418,12 +421,6 @@ function verifyRedirect(r) {
   return ALLOW;
 }
 
-// The text of a shell -c (any option cluster with c; the next word is the text), or undefined when the shell runs a file or nothing.
-function shellText(args) {
-  const i = args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
-  return i === -1 ? undefined : (args[i + 1] ?? '');
-}
-
 function verifySegment(segment, depth) {
   for (const r of segment.redirects) {
     const verdict = verifyRedirect(r);
@@ -441,7 +438,7 @@ function verifySegment(segment, depth) {
   }
   if (name === 'eval') return evaluateVerify(args.join(' '), depth + 1);
   if (SHELL_NAMES.has(name)) {
-    const text = shellText(args);
+    const text = shellCommandText(args);
     if (text !== undefined) return evaluateVerify(text, depth + 1);
     // a shell with no script file reads its script from the input, which the guard does not read
     return parseGetopt(args).operands.length > 0 ? ALLOW : refuse(`${name} reads its script from its input`);
@@ -471,6 +468,8 @@ function evaluateVerify(command, depth) {
 
 // The verdict on a command text under a profile: { ok: true } or { ok: false, reason }. options.cwd is the hook working directory (see projectRoots).
 export function evaluateRoleBash(command, profile, options = {}) {
+  // bash drops a NUL byte, so `r<NUL>m` runs rm while the text the guard reads has an unknown name: the whole text is refused, in both profiles.
+  if (command.includes('\0')) return refuse('a NUL byte in the command: bash drops it, so the text the guard reads is not the text that runs');
   if (profile === 'readonly') return evaluateReadonly(command, options);
   if (profile === 'verify') return evaluateVerify(command, 0);
   return refuse(`unknown profile ${profile}`);
@@ -510,8 +509,8 @@ const OC_PATH_TOOL = /(^|__)oc_path$/;
 const OFFLOAD_TOOL = /(^|__)offload_task$/;
 // The conflict_resolve tool rewrites one conflict block of a file (conflict_list only reads).
 const CONFLICT_RESOLVE_TOOL = /(^|__)conflict_resolve$/;
-// Tools that write whatever their arguments are: files (the patch tools, edit_file), the search index (store_add), GitHub, chats and the devices of the home.
-const ALWAYS_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit|edit_file|store_add|github_publish|message_channel|room_send|telegram_send_file|ha_call_service|voice_call|a2a_send|a2a_cancel)$/;
+// Tools that write whatever their arguments are: files (the patch tools, edit_file), the search index (store_add), GitHub, GitLab, chats and the devices of the home.
+const ALWAYS_WRITE_TOOL = /(^|__)(apply_patch|apply_patch_undo|text_edit|edit_file|store_add|github_publish|gitlab_write|message_channel|room_send|telegram_send_file|ha_call_service|voice_call|a2a_send|a2a_cancel)$/;
 
 // Whether a profile judges a tool at all: Bash, Monitor and PowerShell always; the read-only profile also the file writers and the debug tool it refuses.
 export function roleGuardsTool(profile, toolName) {

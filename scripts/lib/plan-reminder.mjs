@@ -95,6 +95,13 @@ function absolutePath(directory, path) {
   return isAbsolute(path) ? path : resolve(directory, path);
 }
 
+// The open-questions file the planner keeps beside the plans. It lists questions, not a plan, so it is never a pointer or a plan candidate.
+const OPEN_QUESTIONS_FILE = 'open-questions.md';
+
+function isOpenQuestionsFile(path) {
+  return basename(path) === OPEN_QUESTIONS_FILE;
+}
+
 function isInside(directory, path) {
   const rel = relative(directory, path);
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
@@ -135,11 +142,13 @@ function planPointerTarget(directory, omcRoot, toolName, toolInput, toolResponse
   if (toolName === 'ExitPlanMode') {
     const response = toolResponse && typeof toolResponse === 'object' ? toolResponse : {};
     const named = typeof response.filePath === 'string' && response.filePath !== '' ? response.filePath : input.planFilePath;
-    return typeof named === 'string' && named !== '' ? absolutePath(directory, named) : null;
+    const path = typeof named === 'string' && named !== '' ? absolutePath(directory, named) : null;
+    return path !== null && !isOpenQuestionsFile(path) ? path : null;
   }
   if (toolName === 'Write' || toolName === 'Edit') {
     if (typeof input.file_path !== 'string' || input.file_path === '') return null;
     const filePath = absolutePath(directory, input.file_path);
+    if (isOpenQuestionsFile(filePath)) return null;
     return planDirectories(directory, omcRoot).some((dir) => isInside(dir.path, filePath)) ? filePath : null;
   }
   return null;
@@ -206,7 +215,7 @@ function plansIn(dir, realDirs) {
   }
   const found = [];
   for (const name of names) {
-    if (!name.endsWith('.md')) continue;
+    if (!name.endsWith('.md') || isOpenQuestionsFile(name)) continue;
     const path = join(dir, name);
     if (!isPlanFile(path, realDirs)) continue;
     try {
@@ -233,7 +242,7 @@ function findLatestPlan(directory, omcRoot, pointers, deadline, maxAgeMs) {
   const realDirs = realPlanDirectories(directory, omcRoot);
   const sources = [
     () => [activeBoulderPlan(directory, omcRoot, realDirs)].filter((path) => path !== null),
-    () => [...new Set(pointers.map((entry) => entry.path).filter((path) => isPlanFile(path, realDirs)).reverse())],
+    () => [...new Set(pointers.map((entry) => entry.path).filter((path) => !isOpenQuestionsFile(path) && isPlanFile(path, realDirs)).reverse())],
     () => plansIn(join(omcRoot, 'plans'), realDirs),
     () => configuredPlansInProject(directory, omcRoot, realDirs),
   ];

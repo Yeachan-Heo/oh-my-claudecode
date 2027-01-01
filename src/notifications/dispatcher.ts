@@ -30,6 +30,7 @@ import type {
   DispatchResult,
   NotificationConfig,
   NotificationEvent,
+  AskUserQuestionPrompt,
 } from "./types.js";
 
 import {
@@ -491,8 +492,24 @@ export async function sendDiscord(
 let taskLabelWarned = false;
 
 /**
- * Puts the task name in front of a result when the sender has several named tasks in that chat (OMC_CHAT_SESSIONS=1).
- * A chat task file that cannot be read costs the label, never the result: the message is sent without it.
+ * The task label a result sent to this chat carries when the sender has several named tasks there (OMC_CHAT_SESSIONS=1),
+ * before any escaping; "" when none goes out. A chat task file that cannot be read costs the label, never the result.
+ */
+function taskLabelOf(channel: ChatTaskChannel, chatId: string | undefined, paneId: string | undefined): string {
+  if (!chatSessionsEnabled() || chatId === undefined) return "";
+  try {
+    return taskSourceLabel(channel, chatId, paneId);
+  } catch (error) {
+    if (!taskLabelWarned) {
+      taskLabelWarned = true;
+      console.warn(`[notifications] chat task labels are left off: the chat task file cannot be read (${String(error)})`);
+    }
+    return "";
+  }
+}
+
+/**
+ * Puts the task name in front of a result when the sender has several named tasks in that chat (see taskLabelOf).
  */
 function withTaskLabel(
   message: string,
@@ -501,18 +518,8 @@ function withTaskLabel(
   paneId: string | undefined,
   format: (label: string) => string = (label) => label,
 ): string {
-  if (!chatSessionsEnabled() || chatId === undefined) return message;
-  let label: string;
-  try {
-    label = taskSourceLabel(channel, chatId, paneId);
-  } catch (error) {
-    if (!taskLabelWarned) {
-      taskLabelWarned = true;
-      console.warn(`[notifications] chat task labels are left off: the chat task file cannot be read (${String(error)})`);
-    }
-    return message;
-  }
-  return `${format(label)}${message}`;
+  const label = taskLabelOf(channel, chatId, paneId);
+  return label === "" ? message : `${format(label)}${message}`;
 }
 
 /**
@@ -533,8 +540,11 @@ export async function sendDiscordBot(
   payload: NotificationPayload,
 ): Promise<NotificationResult> {
   if (!channelMediaEnabled()) return sendDiscordBotText(config, payload);
-  const overhead = config.mention ? config.mention.length + 1 : 0;
-  return sendChunks("discord-bot", chunkBlock(payload.message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
+  // Each part carries the mention and the task label ahead of its text, so both come off the content limit.
+  const overhead =
+    (config.mention ? config.mention.length + 1 : 0) + taskLabelOf("discord-bot", config.channelId, payload.tmuxPaneId).length;
+  const message = redactTokens(payload.message, { tokenShapedAuthorization: true });
+  return sendChunks("discord-bot", chunkBlock(message, DISCORD_MAX_CONTENT_LENGTH - overhead), (text) =>
     sendDiscordBotText(config, { ...payload, message: text }),
   );
 }
@@ -731,6 +741,7 @@ async function sendChunks(
 ): Promise<NotificationResult> {
   const deadline = Date.now() + CHUNK_SERIES_BUDGET_MS;
   const messageIds: string[] = [];
+  let lastText: string | undefined;
   for (const [index, text] of chunks.entries()) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
@@ -749,6 +760,7 @@ async function sendChunks(
     const sent = await withinBudget(send(text), remaining);
     if (sent?.success) {
       if (sent.messageId) messageIds.push(sent.messageId);
+      lastText = sent.lastText ?? text;
       continue;
     }
     // A part that ran out of series time or failed with an unknown outcome may already be in the chat: it is the
@@ -776,7 +788,7 @@ async function sendChunks(
     success: true,
     messageId: messageIds[messageIds.length - 1],
     messageIds,
-    lastText: chunks.at(-1),
+    lastText,
   };
 }
 
@@ -784,6 +796,20 @@ async function sendChunks(
 export function replyMessageIds(result: NotificationResult): string[] {
   if (result.messageIds !== undefined) return result.messageIds;
   return result.success && result.messageId ? [result.messageId] : [];
+}
+
+/** The legacy tags of a Telegram message: on the session-end message only. */
+function telegramTagsFor(config: TelegramNotificationConfig, payload: NotificationPayload): string[] {
+  return payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
+}
+
+/**
+ * Characters a Telegram part spends ahead of its text: the tag line and the task label, escaped for the parse mode that
+ * sends it. The plain-text retry is never longer than the first attempt, so the first attempt sets the room.
+ */
+function telegramPartPrefixLength(config: TelegramNotificationConfig, payload: NotificationPayload): number {
+  const label = escapeTelegramLabel(taskLabelOf("telegram", config.chatId, payload.tmuxPaneId), config.parseMode || "Markdown");
+  return prefixMessageWithTags(label, telegramTagsFor(config, payload)).length;
 }
 
 /**
@@ -796,7 +822,9 @@ export async function sendTelegram(
   options: { replyMarkup?: unknown } = {},
 ): Promise<NotificationResult> {
   if (!channelMediaEnabled()) return sendTelegramText(config, payload, options.replyMarkup);
-  const chunks = chunkBlock(payload.message, TELEGRAM_MAX_TEXT_LENGTH);
+  // Masked before the split: the parts that a failed series returns to the queue are masked as well.
+  const message = redactTokens(payload.message, { tokenShapedAuthorization: true });
+  const chunks = chunkBlock(message, TELEGRAM_MAX_TEXT_LENGTH - telegramPartPrefixLength(config, payload));
   let sent = 0;
   // Buttons go once, under the last part of a split message.
   return sendChunks("telegram", chunks, (text) =>
@@ -827,7 +855,7 @@ async function sendTelegramText(
   try {
     const parseMode = config.parseMode || "Markdown";
     // Same rule as sendDiscord: the legacy tags go on the session-end message only.
-    const tags = payload.event === "session-end" ? normalizeTelegramTagList(config.tagList) : [];
+    const tags = telegramTagsFor(config, payload);
     // The task label is escaped for the parse mode that sends it; the plain-text retry below sends it unescaped.
     const textFor = (mode: string | undefined): string =>
       prefixMessageWithTags(
@@ -857,7 +885,9 @@ async function sendTelegramText(
     if (sent.status === 400 && /can't parse entities/i.test(sent.description ?? "")) {
       sent = await sendWithinDeadline({ chat_id: config.chatId, text: textFor(undefined), ...markup });
     }
-    return sent.result;
+    // The text without the parse-mode escapes of the task label: an edit of the message is sent as plain text, so this is the
+    // text it shows. Set on success only; the chat queue records it for a later edit (open-alerts.ts).
+    return sent.result.success ? { ...sent.result, lastText: textFor(undefined) } : sent.result;
   } catch (error) {
     return {
       platform: "telegram",
@@ -1224,7 +1254,8 @@ export async function sendSlackBot(
   if (!channelMediaEnabled()) return sendSlackBotText(config, payload);
   const limit = Math.max(1000, config.textChunkLimit ?? SLACK_DEFAULT_TEXT_CHUNK_LIMIT);
   const overhead = composeSlackText("", config.mention).length;
-  return sendChunks("slack-bot", chunkBlock(payload.message, limit - overhead), (text) =>
+  const message = redactTokens(payload.message, { tokenShapedAuthorization: true });
+  return sendChunks("slack-bot", chunkBlock(message, limit - overhead), (text) =>
     sendSlackBotText(config, { ...payload, message: text }),
   );
 }
@@ -1264,7 +1295,7 @@ async function sendSlackBotText(
       return await httpFailure("slack-bot", response);
     }
 
-    const data = await response.json() as { ok: boolean; ts?: string; error?: string };
+    const data = ((await response.json()) ?? {}) as { ok: boolean; ts?: string; error?: string };
     if (data.ok !== true) {
       const retry = slackRetry(data.error, response.headers.get("Retry-After"))
         ?? (typeof data.ok !== "boolean" ? { delivered: "unknown" as const } : undefined);
@@ -1307,6 +1338,8 @@ export async function sendFeishu(
   }
 
   const domain = config.domain ?? "feishu";
+  // The card and the text carry the same masked message, so a token in it never reaches Feishu in clear text.
+  const message = redactTokens(payload.message, { tokenShapedAuthorization: true });
   try {
     const token = await getTenantToken({
       fetch,
@@ -1331,15 +1364,13 @@ export async function sendFeishu(
         operators,
         approvalRef: payload.approval,
         title: "Approval requested",
-        summary: payload.message,
+        summary: message,
         mention: config.mention,
         nowMs: Date.now(),
       });
       return { platform: "feishu", success: true, messageId };
     }
-    const text = config.mention
-      ? `${config.mention} ${redactTokens(payload.message, { tokenShapedAuthorization: true })}`
-      : redactTokens(payload.message, { tokenShapedAuthorization: true });
+    const text = config.mention ? `${config.mention} ${message}` : message;
     const messageId = await sendFeishuText({ domain, chatId, text, token });
     return { platform: "feishu", success: true, messageId };
   } catch (error) {
@@ -1404,11 +1435,7 @@ export async function sendWebhook(
           active_mode: payload.activeMode,
           question: payload.question && redactTokens(payload.question, { tokenShapedAuthorization: true }),
           // Every string in the prompts (question, header, option labels and descriptions) is masked.
-          ask_user_question_prompts:
-            payload.askUserQuestionPrompts &&
-            JSON.parse(JSON.stringify(payload.askUserQuestionPrompts), (_key, value: unknown) =>
-              typeof value === "string" ? redactTokens(value, { tokenShapedAuthorization: true }) : value,
-            ),
+          ask_user_question_prompts: payload.askUserQuestionPrompts && redactPrompts(payload.askUserQuestionPrompts),
           ...(payload.replyChannel && { channel: payload.replyChannel }),
           ...(payload.replyTarget && { to: payload.replyTarget }),
           ...(payload.replyThread && { thread_id: payload.replyThread }),
@@ -1529,6 +1556,26 @@ function dispatchTimeout(platform: NotificationPlatform): NotificationResult {
   return TIMED_OUT_CHAT_PLATFORMS.has(platform) ? { ...result, retry: { delivered: "unknown" } } : result;
 }
 
+/** Masks every string of the ask-user-question prompts: question, header, option labels and descriptions. */
+function redactPrompts(prompts: readonly AskUserQuestionPrompt[]): AskUserQuestionPrompt[] {
+  return JSON.parse(JSON.stringify(prompts), (_key, value: unknown) =>
+    typeof value === "string" ? redactTokens(value, { tokenShapedAuthorization: true }) : value,
+  );
+}
+
+/**
+ * The payload a chat adapter receives. Adapters send their text as it is, so the text fields are masked here the way the
+ * built-in senders mask them. The caller's payload is left unchanged.
+ */
+function redactedPayload(payload: NotificationPayload): NotificationPayload {
+  return {
+    ...payload,
+    message: redactTokens(payload.message, { tokenShapedAuthorization: true }),
+    ...(payload.question !== undefined && { question: redactTokens(payload.question, { tokenShapedAuthorization: true }) }),
+    ...(payload.askUserQuestionPrompts !== undefined && { askUserQuestionPrompts: redactPrompts(payload.askUserQuestionPrompts) }),
+  };
+}
+
 /**
  * Dispatch notifications to all enabled platforms for an event.
  *
@@ -1635,7 +1682,7 @@ export async function dispatchNotifications(
   const presence = cachedPresenceSensor(defaultPresenceSensor);
   for (const adapter of platformAdapters()) {
     if (eventOff || !allowed(adapter.id) || !isAdapterActivated(adapter.id) || !handoffAllows(adapter.id, presence)) continue;
-    sends.set(adapter.id, adapter.send(payloadFor(adapter.id)));
+    sends.set(adapter.id, adapter.send(redactedPayload(payloadFor(adapter.id))));
   }
 
   if (sends.size === 0) {

@@ -4,13 +4,10 @@
  * guard (OMC_MEMORY_GUARD=1) judges the candidate. Rejecting only removes the row.
  */
 
-import { mkdir } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { readInbox, withInboxLock, writeInbox, type InboxRow } from '../../hooks/memory-capture/inbox.js';
 import { addDirective } from '../../hooks/project-memory/directive-detector.js';
-import { resolveAnchoredProjectMemoryRoot } from '../../hooks/project-memory/root.js';
-import { getMemoryPath, loadProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
-import { atomicWriteJson } from '../../lib/atomic-write.js';
+import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
+import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import { resolvePageFilename } from '../../hooks/wiki/index.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
 import { ingestKnowledge } from '../../hooks/wiki/ingest.js';
@@ -47,16 +44,25 @@ interface LoggerLike {
   error: (message?: unknown) => void;
 }
 
-function rootOf(workingDirectory: string | undefined): string {
-  return resolveAnchoredProjectMemoryRoot(workingDirectory ?? process.cwd());
+/** The memory root of a directory, or null after printing why OMC_MEMORY=1 refuses it. */
+function rootOf(workingDirectory: string | undefined, logger: LoggerLike): string | null {
+  const session = resolveSessionMemoryRoot(workingDirectory ?? process.cwd());
+  if (session.ok) return session.root;
+  logger.error(`Memory location refused: ${session.reason}`);
+  return null;
 }
 
-/** Prints the pending candidates. */
+/** Prints the pending candidates. A refused directory prints the reason, returns no rows and exits 1. */
 export async function memoryInboxListCommand(
   options: MemoryInboxListOptions,
   logger: LoggerLike = console,
 ): Promise<InboxRow[]> {
-  const rows = readInbox(rootOf(options.workingDirectory));
+  const root = rootOf(options.workingDirectory, logger);
+  if (root === null) {
+    process.exitCode = 1;
+    return [];
+  }
+  const rows = readInbox(root);
   if (options.json) {
     logger.log(JSON.stringify(rows, null, 2));
   } else if (rows.length === 0) {
@@ -73,7 +79,8 @@ export async function memoryInboxRejectCommand(
   options: MemoryInboxRejectOptions,
   logger: LoggerLike = console,
 ): Promise<number> {
-  const root = rootOf(options.workingDirectory);
+  const root = rootOf(options.workingDirectory, logger);
+  if (root === null) return 1;
   return withInboxLock(root, () => {
     const rows = readInbox(root);
     if (!rows.some(row => row.id === id)) {
@@ -100,7 +107,8 @@ export async function memoryInboxAcceptCommand(
     logger.error(`--as must be one of ${INBOX_KINDS.join(', ')}; got "${kind}".`);
     return 1;
   }
-  const root = rootOf(options.workingDirectory);
+  const root = rootOf(options.workingDirectory, logger);
+  if (root === null) return 1;
   return withInboxLock(root, async () => {
     const rows = readInbox(root);
     const row = rows.find(candidate => candidate.id === id);
@@ -109,7 +117,7 @@ export async function memoryInboxAcceptCommand(
       return 1;
     }
     try {
-      await acceptInto(root, kind, row, logger);
+      await acceptInto(root, kind, row, logger, options.workingDirectory ?? process.cwd());
     } catch (error) {
       logger.error(`Error accepting ${id}: ${error instanceof Error ? error.message : String(error)}`);
       return 1;
@@ -120,10 +128,10 @@ export async function memoryInboxAcceptCommand(
   });
 }
 
-async function acceptInto(root: string, kind: InboxKind, row: InboxRow, logger: LoggerLike): Promise<void> {
-  if (kind === 'wiki') return acceptWiki(root, row, logger);
-  if (kind === 'directive') return acceptDirective(root, row);
-  return acceptNote(root, row);
+async function acceptInto(root: string, kind: InboxKind, row: InboxRow, logger: LoggerLike, cwd: string): Promise<void> {
+  if (kind === 'wiki') return acceptWiki(root, row, logger, cwd);
+  if (kind === 'directive') return acceptDirective(root, row, cwd);
+  return acceptNote(root, row, cwd);
 }
 
 async function requireMemory(root: string): Promise<ProjectMemory> {
@@ -132,28 +140,20 @@ async function requireMemory(root: string): Promise<ProjectMemory> {
   return memory;
 }
 
-/**
- * Writes project memory and throws when the file cannot be written. saveProjectMemory only logs such an error, and an
- * accept must then keep its candidate in the inbox. The path and the format are those of saveProjectMemory.
- */
-async function persistMemory(root: string, memory: ProjectMemory): Promise<void> {
-  await mkdir(dirname(getMemoryPath(root)), { recursive: true });
-  await atomicWriteJson(getMemoryPath(root), memory);
-}
-
-async function acceptNote(root: string, row: InboxRow): Promise<void> {
+async function acceptNote(root: string, row: InboxRow, cwd: string): Promise<void> {
   await withProjectMemoryLock(root, async () => {
     const memory = await requireMemory(root);
     const note: CustomNote = { timestamp: Date.now(), source: 'manual', category: 'inbox', content: row.text };
     memory.customNotes = [...(Array.isArray(memory.customNotes) ? memory.customNotes : []), note].slice(-20);
     const id = `note:${note.timestamp}`;
-    const decision = await judgeMemoryWrite(root, root, inputOf(note), memory, id);
+    const decision = await judgeMemoryWrite(root, root, inputOf(note), memory, id, cwd);
     settleMemoryWrite(root, memory, id, decision);
-    await persistMemory(root, memory);
+    // Throws on a failed write, so the candidate stays in the inbox; the publish queue gets the note as on every other save.
+    await saveProjectMemory(root, memory, { throwOnError: true });
   });
 }
 
-async function acceptDirective(root: string, row: InboxRow): Promise<void> {
+async function acceptDirective(root: string, row: InboxRow, cwd: string): Promise<void> {
   await withProjectMemoryLock(root, async () => {
     const memory = await requireMemory(root);
     const directive: UserDirective = {
@@ -173,13 +173,13 @@ async function acceptDirective(root: string, row: InboxRow): Promise<void> {
     // A duplicate directive is not added, so there is nothing to judge then (as project_memory_add_directive does).
     const id = `directive:${directive.timestamp}`;
     const stored = findMemoryItem(memory, id);
-    const decision = stored ? await judgeMemoryWrite(root, root, inputOf(stored), memory, id) : null;
+    const decision = stored ? await judgeMemoryWrite(root, root, inputOf(stored), memory, id, cwd) : null;
     settleMemoryWrite(root, memory, id, decision);
-    await persistMemory(root, memory);
+    await saveProjectMemory(root, memory, { throwOnError: true });
   });
 }
 
-async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike): Promise<void> {
+async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike, cwd: string): Promise<void> {
   const title = row.text.slice(0, WIKI_TITLE_CHARS);
   const tags = [WIKI_TAG];
   // As in wiki_ingest: the page this write updates is not compared with the text written into it.
@@ -189,6 +189,7 @@ async function acceptWiki(root: string, row: InboxRow, logger: LoggerLike): Prom
     { kind: 'wiki', title, text: row.text, tags, category: 'reference' },
     undefined,
     wikiIdOf(resolvePageFilename(root, title)),
+    cwd,
   );
   const result = ingestKnowledge(root, { title, content: row.text, tags, category: 'reference', sources: [row.session] });
   // The page is written at this point. A failure to save its guard flag must not keep the row: a retry would append the text again.

@@ -67,11 +67,12 @@ function sessionsMtimeOf(projectRoot: string, currentSession?: string): number |
   return newest;
 }
 
-// The child loads the built runner and runs every tuner of the project; it takes the tuner lock for each model call itself.
-function runnerSource(projectRoot: string): string {
+// The child loads the built runner and runs every tuner of the session's directory, so the memory location is counted from the directory
+// the session started in (a subdirectory is not replaced by its project root); it takes the tuner lock for each model call itself.
+function runnerSource(directory: string): string {
   const runner = pathToFileURL(fileURLToPath(new URL('./run.js', import.meta.url))).href;
   return `import(${JSON.stringify(runner)})`
-    + `.then(({ runScheduledTuner }) => runScheduledTuner(${JSON.stringify(projectRoot)}))`
+    + `.then(({ runScheduledTuner }) => runScheduledTuner(${JSON.stringify(directory)}))`
     + '.catch(() => {});';
 }
 
@@ -98,7 +99,7 @@ export function scheduleTunerRun({
   // The start is recorded here, so a session start that comes before the child runs does not start a second one.
   writeTunerState(projectRoot, { ...state, lastRunAt: now });
   try {
-    const child = spawnFn(process.execPath, ['--input-type=module', '-e', runnerSource(projectRoot)], {
+    const child = spawnFn(process.execPath, ['--input-type=module', '-e', runnerSource(directory)], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,

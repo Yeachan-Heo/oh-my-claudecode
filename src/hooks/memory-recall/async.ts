@@ -17,15 +17,18 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from
 import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epoch.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
-import { loadApprovedCandidates, overlapScore, wordsOf, type Candidate } from './candidates.js';
-import { recalledBlock, cpSlice, type MemoryItem } from './format.js';
-import { isPastQuestion, recallGate, recallMode, sanitizeQuery } from './gate.js';
+import { memoryStateRoot } from '../../lib/memory-location.js';
+import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, wordsOf, type Candidate } from './candidates.js';
+import { recalledBlock, recalledItemsFit, cpSlice, type MemoryItem } from './format.js';
+import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords } from './gate.js';
 import { appendRecallFailed } from './log.js';
-import { attenuatedIds, dedupedRecently, MAX_ITEMS, MIN_HIT } from './recall.js';
+import { attenuatedIds, dedupedRecently, externalAutoRecallOn, MAX_ITEMS, MIN_HIT } from './recall.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
-import { readState, writeState } from './state.js';
+import { rankMemory } from '../wiki/memory-rank.js';
+import { readState, writeState, type RecallState } from './state.js';
 import { selectWithModel, selectorModel, type ModelRunner } from './selector.js';
+import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
+import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 
 const DEFAULT_WAIT_MS = 100;
 const MAX_WAIT_MS = 5000;
@@ -77,7 +80,7 @@ export function recallWaitMs(env: NodeJS.ProcessEnv = process.env): number {
 /** The handle file of a session: <state>/state/recall/<session>.json. The name is hashed, so any session id is safe. */
 export function recallHandlePath(root: string, sessionId: string): string {
   const digest = createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
-  return join(getOmcRoot(root), 'state', 'recall', `${digest}.json`);
+  return join(memoryStateRoot(root), 'state', 'recall', `${digest}.json`);
 }
 
 // The claim file of one run: created once, by the process that delivers the run's items.
@@ -134,6 +137,7 @@ function stopWorker(handle: RecallHandle | null): void {
  * previous handle's claim is dropped. The worker reads the prompt from its stdin.
  */
 export function startRecallWorker(input: {
+  cwd: string;
   root: string;
   sessionId: string;
   prompt: string;
@@ -167,7 +171,7 @@ export function startRecallWorker(input: {
       writeHandle(path, { ...current, pid: child.pid, procStart: strictProcessStartIdentityForPlatform(child.pid) });
     }
   }
-  child.stdin?.end(JSON.stringify({ root: input.root, sessionId: input.sessionId, prompt: input.prompt, runId }));
+  child.stdin?.end(JSON.stringify({ cwd: input.cwd, root: input.root, sessionId: input.sessionId, prompt: input.prompt, runId }));
   return runId;
 }
 
@@ -218,7 +222,8 @@ function claimDelivery(path: string, runId: string): boolean {
 /**
  * The items of the session's worker that are due now, unframed, or null. Called after the synchronous part of the prompt
  * (the hook) and at PostToolUse. An item that was injected within the dedupe window is left out. The items that remain
- * are recorded as injected here, the only moment an item of the worker counts as injected.
+ * are recorded as injected here, the only moment an item of the worker counts as injected. Only the items the recalled
+ * block shows are recorded; one that does not fit stays eligible for a later turn.
  */
 export function deliverRecallAnswer(root: string, sessionId: string): string | null {
   const path = recallHandlePath(root, sessionId);
@@ -227,12 +232,12 @@ export function deliverRecallAnswer(root: string, sessionId: string): string | n
   if (!claimDelivery(path, handle.runId)) return null;
   const state = readState(root, sessionId);
   const fresh = handle.items.filter(item => !dedupedRecently(state, item.id));
-  if (fresh.length === 0) return null;
-  const block = recalledBlock(fresh.map((item): MemoryItem => ({ id: item.id, text: item.text })));
-  if (block === '') return null;
-  for (const item of fresh) state.injected[item.id] = { turn: state.turn, sha256: item.sha256, preview: item.preview };
+  const memoryItems = fresh.map((item): MemoryItem => ({ id: item.id, text: item.text }));
+  const shown = fresh.slice(0, recalledItemsFit(memoryItems).length);
+  if (shown.length === 0) return null;
+  for (const item of shown) state.injected[item.id] = { turn: state.turn, sha256: item.sha256, preview: item.preview };
   writeState(root, sessionId, state);
-  return block;
+  return recalledBlock(memoryItems.slice(0, shown.length));
 }
 
 // The approved items the worker may inject without a model: the pool scored by shared words.
@@ -247,11 +252,37 @@ function scoredCandidates(pool: Candidate[], query: string): Candidate[] {
 }
 
 /**
+ * The approved items the local gate settles for a prompt: memory-rank.ts ranks the entries, directives are left out (the
+ * session start shows them), and the top MAX_ITEMS are kept. An item injected within the dedupe window is dropped after
+ * that cut, not before it: the synchronous part picks the first MAX_ITEMS entries that are not in the window, so the items
+ * settled here are never more than those, and the worker cannot add entries beyond MAX_ITEMS to a prompt. No question
+ * check, no model and no network.
+ */
+function localChoice(pool: Candidate[], prompt: string, state: RecallState, root: string, now: number): Candidate[] {
+  const text = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
+  const words = userPromptWords(text);
+  if (words === null) return [];
+  const byId = new Map(pool.map(candidate => [candidate.id, candidate]));
+  const ranked = rankMemory(
+    { text: sanitizeQuery(words), project: root, today: dayOf(now, now) },
+    pool.filter(candidate => candidate.kind !== 'directive').map(candidate => rankCandidateOf(candidate, root)),
+  );
+  return ranked
+    .flatMap(hit => {
+      const candidate = byId.get(hit.candidate.id);
+      return candidate ? [candidate] : [];
+    })
+    .slice(0, MAX_ITEMS)
+    .filter(candidate => !dedupedRecently(state, candidate.id));
+}
+
+/**
  * The worker process: selects the items of one prompt and settles the handle with them. Records nothing as injected
  * (delivery does that), writes nothing when another prompt has taken the handle, and records a recall_failed row when
- * the model selector cannot answer.
+ * the model selector cannot answer. The local gate (OMC_MEMORY=1) ranks the approved items without a model.
  */
 export async function runRecallWorker(input: {
+  cwd: string;
   root: string;
   sessionId: string;
   prompt: string;
@@ -264,26 +295,41 @@ export async function runRecallWorker(input: {
   if (readHandle(path)?.runId !== input.runId) return;
   const now = input.now ?? Date.now();
   let items: RecallItem[] = [];
-  const pastOK = recallGate() === 'always' || isPastQuestion(input.prompt);
-  if (pastOK) {
-    const query = sanitizeQuery(input.prompt);
+  // As in the synchronous path (runRecall): without a readable secret store nothing is selected.
+  const secrets = loadSecretLiterals();
+  const gate = recallGate(process.env, externalAutoRecallOn(input.cwd, input.root));
+  // The local gate serves every prompt; the other gates serve a prompt only when it asks about the past (or always).
+  const served = secrets.notice === '' && (gate === 'local' || gate === 'always' || isPastQuestion(input.prompt));
+  if (served) {
     const state = readState(input.root, input.sessionId);
-    const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.root));
+    const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.cwd));
+    // Masked before the selector and before the handle, as runRecall masks the candidates it injects. sha256 stays the candidate's.
     const pool = (await loadApprovedCandidates(input.root, now))
-      .filter(candidate => !attenuated.has(candidate.id) && !dedupedRecently(state, candidate.id));
+      .map(candidate => ({
+        ...candidate,
+        title: maskMemoryText(candidate.title, secrets.literals),
+        text: maskMemoryText(candidate.text, secrets.literals),
+      }))
+      .filter(candidate => !attenuated.has(candidate.id));
     let chosen: Candidate[];
-    if (selectorModel()) {
-      const selection = input.runModel
-        ? await selectWithModel(query, pool, input.runModel)
-        : { ok: false as const, reason: 'no-answer' as const };
-      if (!selection.ok) {
-        recordRecallFailed(input.root, input.sessionId, selection.reason, now);
-        chosen = [];
-      } else {
-        chosen = selection.ids.flatMap(id => pool.filter(candidate => candidate.id === id));
-      }
+    if (gate === 'local') {
+      chosen = localChoice(pool, input.prompt, state, input.root, now);
     } else {
-      chosen = scoredCandidates(pool, query);
+      const query = sanitizeQuery(input.prompt);
+      const fresh = pool.filter(candidate => !dedupedRecently(state, candidate.id));
+      if (selectorModel()) {
+        const selection = input.runModel
+          ? await selectWithModel(query, fresh, input.runModel)
+          : { ok: false as const, reason: 'no-answer' as const };
+        if (!selection.ok) {
+          recordRecallFailed(input.root, input.sessionId, selection.reason, now);
+          chosen = [];
+        } else {
+          chosen = selection.ids.flatMap(id => fresh.filter(candidate => candidate.id === id));
+        }
+      } else {
+        chosen = scoredCandidates(fresh, query);
+      }
     }
     items = chosen.map(candidate => ({
       id: candidate.id, sha256: candidate.sha256, preview: cpSlice(candidate.text, PREVIEW_CHARS), text: candidate.text,

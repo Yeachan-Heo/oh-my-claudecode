@@ -314,17 +314,21 @@ let fixtureEnvCaptured = false;
 let originalHome: string | undefined;
 let originalUserProfile: string | undefined;
 let originalStateDir: string | undefined;
+let originalOmcHome: string | undefined;
 
 function isolateFixtureRoot(root: string): void {
   if (!fixtureEnvCaptured) {
     originalHome = process.env.HOME;
     originalUserProfile = process.env.USERPROFILE;
     originalStateDir = process.env.OMC_STATE_DIR;
+    originalOmcHome = process.env.OMC_HOME;
     fixtureEnvCaptured = true;
   }
   process.env.HOME = root;
   process.env.USERPROFILE = root;
   delete process.env.OMC_STATE_DIR;
+  // Pane input locks and records live under OMC_HOME; a developer's real one must not receive them.
+  process.env.OMC_HOME = join(root, 'omc-home');
 }
 
 async function createFixture(prefix: string): Promise<string> {
@@ -341,10 +345,13 @@ function restoreFixtureEnv(): void {
   else process.env.USERPROFILE = originalUserProfile;
   if (originalStateDir === undefined) delete process.env.OMC_STATE_DIR;
   else process.env.OMC_STATE_DIR = originalStateDir;
+  if (originalOmcHome === undefined) delete process.env.OMC_HOME;
+  else process.env.OMC_HOME = originalOmcHome;
   fixtureEnvCaptured = false;
   originalHome = undefined;
   originalUserProfile = undefined;
   originalStateDir = undefined;
+  originalOmcHome = undefined;
 }
 
 beforeEach(() => {

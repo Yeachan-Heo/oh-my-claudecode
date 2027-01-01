@@ -550,6 +550,7 @@ describe("sendTelegram", () => {
       platform: "telegram",
       success: true,
       messageId: "12345",
+      lastText: "Test notification message",
     });
   });
 
@@ -932,7 +933,7 @@ describe("sendTelegram", () => {
 
     const result = await sendTelegram({ enabled: true, botToken: "123456:ABCdef", chatId: "999" }, basePayload);
 
-    expect(result).toEqual({ platform: "telegram", success: true, messageId: "4242" });
+    expect(result).toEqual({ platform: "telegram", success: true, messageId: "4242", lastText: "Test notification message" });
     expect(req.destroy).not.toHaveBeenCalled();
   });
 
@@ -1420,7 +1421,7 @@ describe("sendSlackBot ambiguous 2xx replies", () => {
     vi.restoreAllMocks();
   });
 
-  it.each([{}, { ok: "yes" }])("marks a 200 reply with an absent or invalid ok (%j) as possibly delivered", async (body) => {
+  it.each([null, {}, { ok: "yes" }])("marks a 200 reply with an empty or invalid ok (%j) as possibly delivered", async (body) => {
     vi.stubGlobal(
       "fetch",
       vi.fn().mockResolvedValue({
@@ -1460,6 +1461,50 @@ describe("sendSlackBot ambiguous 2xx replies", () => {
     const result = await sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1" }, basePayload);
 
     expect(result).toStrictEqual({ platform: "slack-bot", success: false, error, ...(retry ? { retry } : {}) });
+  });
+});
+
+describe("split message parts a failed series returns", () => {
+  // The token sits in the last part, so it is in the parts the queue keeps after the second part fails.
+  const TOKEN_TEXT = `xoxb-${"1".repeat(40)}`;
+  const message = `${"a".repeat(1900)}\n${"b".repeat(1900)}\n${"c".repeat(1900)} ${TOKEN_TEXT}`;
+  const reply = (status: number, body: unknown) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers(),
+    text: async () => JSON.stringify(body),
+    json: async () => body,
+  });
+
+  beforeEach(() => {
+    vi.stubEnv("OMC_CHANNEL_MEDIA", "1");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it.each<[string, () => Promise<unknown>, unknown]>([
+    [
+      "discord-bot",
+      () => sendDiscordBot({ enabled: true, botToken: "test-token", channelId: "123" }, { ...basePayload, message }),
+      reply(200, { id: "1" }),
+    ],
+    [
+      "slack-bot",
+      () => sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: "C1", textChunkLimit: 2000 }, { ...basePayload, message }),
+      reply(200, { ok: true, ts: "1" }),
+    ],
+  ])("returns the parts of a failed %s series with the token masked", async (_platform, send, first) => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(first).mockResolvedValue(reply(500, {})));
+
+    const result = (await send()) as { retry?: { delivered: string; uncertain?: string; unsent?: string[] } };
+
+    expect(result.retry?.delivered).toBe("unknown");
+    expect(result.retry?.uncertain).toContain("bbbb");
+    expect(result.retry?.unsent?.join("\n")).toContain("xoxb-****");
+    expect(JSON.stringify(result.retry)).not.toContain("1".repeat(40));
   });
 });
 

@@ -1133,6 +1133,13 @@ function gitRootOfDirectory(start) {
   }
 }
 
+// Whether two paths lie in the same worktree (or the same directory outside a repository): a subdirectory and its repository root match.
+function sameWorktreeRoot(a, b) {
+  const left = resolve(a);
+  const right = resolve(b);
+  return (gitRootOfDirectory(left) ?? left) === (gitRootOfDirectory(right) ?? right);
+}
+
 // Upper bound on the directory entries one agent-definition search reads: one Agent or Task call, across all its agents directories.
 // Once it is reached the search ends and declares nothing.
 const AGENT_DEFINITION_ENTRY_LIMIT = 2000;
@@ -2592,7 +2599,7 @@ function activeUltragoalState(stateDir, directory, sessionId) {
   // The shared ultragoal state without session_id names no session, so it is not this session's run.
   if (!state.session_id && isValidSessionId(sessionId) && path === join(stateDir, 'ultragoal-state.json')) return null;
   if (isStaleModeState(state)) return null;
-  if (state.project_path && resolve(String(state.project_path)) !== resolve(directory)) return null;
+  if (state.project_path && !sameWorktreeRoot(String(state.project_path), directory)) return null;
   if (isUltragoalTerminalState(state, dirname(stateDir))) return null;
   if (isAwaitingConfirmation(state)) return null;
   return state;
@@ -2930,20 +2937,28 @@ function getSkillProtectionLevel(skillName, rawSkillName) {
   return SKILL_PROTECTION_MAP[normalized] || 'none';
 }
 
-// Load OMC config: the first readable of the two config.json files (the hooks' config readers below check both).
+// Load OMC config: the two config.json files merged key by key, the user file first. A key that a file does not set is read from the
+// other file, so a file without routing or context does not hide the other one's values.
 function loadOmcConfig() {
-  const configPaths = [
-    join(getClaudeConfigDir(), '.omc-config.json'),
-    join(process.cwd(), '.omc', 'config.json'),
-  ];
-  for (const configPath of configPaths) {
-    try {
-      if (existsSync(configPath)) {
-        return JSON.parse(readFileSync(configPath, 'utf-8'));
-      }
-    } catch { /* continue */ }
+  const merged = {};
+  for (const configPath of [join(getClaudeConfigDir(), '.omc-config.json'), join(process.cwd(), '.omc', 'config.json')]) {
+    const config = readJsonFile(configPath);
+    if (isPlainObjectValue(config)) fillMissingKeys(merged, config);
   }
-  return {};
+  return merged;
+}
+
+function isPlainObjectValue(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Copies into target the keys it does not have yet; a key both hold as objects is filled in the same way, one level down.
+function fillMissingKeys(target, source) {
+  for (const [key, value] of Object.entries(source)) {
+    if (key === '__proto__') continue;
+    if (!Object.hasOwn(target, key)) target[key] = value;
+    else if (isPlainObjectValue(target[key]) && isPlainObjectValue(value)) fillMissingKeys(target[key], value);
+  }
 }
 
 // routing.forceInherit true in either config.json: the user file in the Claude config directory and the project file in the
@@ -4218,26 +4233,44 @@ function runsBaselineStore(src, depth = 0, heredocBody = false) {
   return false;
 }
 
+// PowerShell words that write, move or remove a file: the cmdlets and their aliases. A move or a removal is in both lists.
+const PS_REMOVE_OR_MOVE = /(?:^|[\s;|&(){}])(?:move-item|mi|mv|move|rename-item|rni|ren|remove-item|ri|rm|rd|rmdir|del|erase)(?=[\s;|&(){}]|$)/i;
+const PS_WRITE = /(?:^|[\s;|&(){}])(?:set-content|sc|add-content|ac|out-file|tee-object|clear-content|new-item|ni|copy-item|cpi|cp|copy|move-item|mi|mv|move|rename-item|rni|ren|remove-item|ri|rm|rd|rmdir|del|erase)(?=[\s;|&(){}]|$)/i;
+// The whole .omc or .omc/state directory as a path word: a trailing separator or a wildcard still names the whole directory, a child does not.
+const OMC_WHOLE_DIRECTORY = /(?:^|[\s'"\/\\])\.omc(?:[\\/]state)?[\\/]?(?=$|[\s'";|&),}*])/i;
+
+// A PowerShell text has no path scanner, so its words are judged: a command that names the baseline and writes it (a write cmdlet, a move,
+// a removal, or a > or >> redirection), or that moves or removes the whole .omc or .omc/state directory, is refused.
+function powerShellMutatesBaseline(text) {
+  if (/hook-integrity/i.test(text) && (PS_WRITE.test(text) || />>?(?!&)/.test(text))) return true;
+  return PS_REMOVE_OR_MOVE.test(text) && OMC_WHOLE_DIRECTORY.test(text);
+}
+
 // Hook integrity (OMC_HOOK_INTEGRITY=warn|enforce): the baseline directory <integrityStateDir()>/hook-integrity is written by the hooks
-// and by omc hook-integrity only. A write tool call, or a Bash command, that writes into that directory, into one of its parents (rm -rf
-// of the state root) or by a wildcard that matches one of them is refused. So is a Bash command with a target the scanner cannot place
-// (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc. Fail-open: an error gives no refusal.
+// and by omc hook-integrity only. A write tool call, or a shell command (Bash, Monitor with a command), that writes into that
+// directory, into one of its parents (rm -rf of the state root) or by a wildcard that matches one of them is refused. So is a Bash command
+// with a target the scanner cannot place (a variable, ~user, a relative path after a cd it cannot follow) when it names the baseline or .omc.
+// A PowerShell command has no scanner: powerShellMutatesBaseline judges its words. Fail-open: an error gives no refusal.
 async function evaluateHookIntegrityGuard(toolName, data, directory) {
-  if (!hookIntegrityMode(process.env) || (toolName !== 'Bash' && !isWriteTool(toolName))) return null;
+  const toolInput = data?.tool_input ?? data?.toolInput;
+  const shell = isShellCommandCall(toolName, toolInput);
+  const powershell = toolName === 'PowerShell';
+  if (!hookIntegrityMode(process.env) || (!shell && !powershell && !isWriteTool(toolName))) return null;
   try {
     const cwd = typeof data?.cwd === 'string' && data.cwd !== '' ? data.cwd : directory;
     const baselineDir = join(integrityStateDir(), 'hook-integrity');
-    const command = toolName === 'Bash' ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
-    const scanned = typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
-    const paths = toolName === 'Bash'
+    const command = shell || powershell ? (data?.tool_input?.command ?? data?.toolInput?.command) : null;
+    const scanned = shell && typeof command === 'string' ? bashWriteTargets(tokenizeBash(command), { cwd, judge: integrityJudge }) : [];
+    const paths = shell
       ? scanned.filter((target) => !target.unread).map((target) => target.path)
-      : absoluteWriteTargets(toolName, data, cwd).map((target) => target.path);
+      : isWriteTool(toolName) ? absoluteWriteTargets(toolName, data, cwd).map((target) => target.path) : [];
     const inside = paths.some((path) => overlapsBaseline(path, baselineDir));
     const unreadNamed = scanned.some((target) => target.unread || !isAbsolute(target.path) || target.path.includes('\u0000'))
       && /hook-integrity|\.omc/.test(command);
-    // `omc hook-integrity store` replaces the baseline from the current files, so a Bash command that runs it is refused too.
+    // `omc hook-integrity store` replaces the baseline from the current files, so a shell command that runs it is refused too, PowerShell included.
     const storesBaseline = typeof command === 'string' && runsBaselineStore(command);
-    if (!inside && !unreadNamed && !storesBaseline) return null;
+    const psRefused = powershell && typeof command === 'string' && powerShellMutatesBaseline(command);
+    if (!inside && !unreadNamed && !storesBaseline && !psRefused) return null;
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
@@ -4770,7 +4803,7 @@ function evaluateAcpRunGuard(toolName, data, stateDir) {
 
 // The egress tools an off-record session refuses (docs/JEV.md, "Off-record sessions"). An MCP tool name is mcp__<server>__<tool>:
 // the tool is the part after the last "__". Hindsight has three tools, all with the hindsight_ prefix.
-const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'remote_task', 'github_publish', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel']);
+const OFF_RECORD_EGRESS_TOOLS = new Set(['telegram_send_file', 'message_channel', 'room_send', 'artifact_publish', 'semantic_search', 'external_memory_search', 'external_memory_get', 'external_memory_forget', 'acp_run', 'effect_commit', 'ha_call_service', 'generate_image', 'x_read', 'video_generate', 'music_generate', 'generate_music', 'remote_task', 'github_publish', 'gitlab_write', 'voice_call', 'tts', 'a2a_send', 'a2a_status', 'a2a_cancel']);
 function offRecordEgressToolName(toolName) {
   const name = String(toolName || '');
   return name.startsWith('mcp__') ? name.slice(name.lastIndexOf('__') + 2) : name;
@@ -4937,6 +4970,18 @@ async function main() {
 
     const toolName = extractJsonField(input, 'tool_name') || extractJsonField(input, 'toolName', 'unknown');
     const directory = extractJsonField(input, 'cwd') || extractJsonField(input, 'directory', process.cwd());
+
+    // Opt-in SSH agent link (OMC_SSH_AGENT_LINK=1): a Bash or Monitor call repoints the stable agent link to a live socket. The module is not
+    // loaded without the variable, and a failure here does not change the verdict of this hook.
+    if ((toolName === 'Bash' || toolName === 'Monitor') && process.env.OMC_SSH_AGENT_LINK === '1') {
+      try {
+        const { refreshAgentLink, stableAgentPath } = await import('./lib/ssh-agent-link.mjs');
+        const stablePath = stableAgentPath(process.env);
+        if (stablePath !== null) await refreshAgentLink({ ...process.env, SSH_AUTH_SOCK: stablePath });
+      } catch {
+        // the agent link is advisory
+      }
+    }
 
     // The shared checkout guard (OMC_SHARED_CHECKOUT_GUARD=1) records the checkout this session works in. A subagent has its own copy and leaves the
     // session's entry alone. A failure here does not change the verdict of this hook.

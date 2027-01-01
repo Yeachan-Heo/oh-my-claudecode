@@ -38,6 +38,7 @@ export const WORKER_ENV_NAMES = [
   'OMC_WORKER_LAUNCH_ATTEMPT_ID',
   'OMC_TEAM_WORKER',
   'OMC_TEAM_NAME',
+  'OMC_WORKER_AGENT_TYPE',
   'OMC_TEAM_ROLE',
   'OMC_TEAM_READ_GUARD',
   'OMC_TEAM_STATE_ROOT',
@@ -91,9 +92,9 @@ export function readContainerTeamConfig(env: NodeJS.ProcessEnv = process.env): C
   if (!isContainerImageReference(image)) {
     throw new Error('team_container_unavailable: OMC_TEAM_CONTAINER_IMAGE is not a valid image reference');
   }
-  // OMC_TEAM_WORKER turns saved work on inside the container, so an opt-out goes with it (getWorkerEnv). Only one that is set: `-e NAME`
-  // without a value unsets the variable of the image.
-  const optOuts = ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT'].filter((name) => env[name] === '0');
+  // OMC_TEAM_WORKER turns saved work on inside the container, so an opt-out goes with it (getWorkerEnv). The notify switch quiets the
+  // worker's lifecycle notices at 0 (getWorkerEnv). Only one that is set: `-e NAME` without a value unsets the variable of the image.
+  const optOuts = ['OMC_PRESERVE_DIRTY', 'OMC_AUTO_CHECKPOINT', 'OMC_TEAM_WORKER_NOTIFY'].filter((name) => env[name] === '0');
   // The reports switch is opt-in: the worker gets it only at 1 (getWorkerEnv), so it is forwarded only then.
   const reports = env.OMC_TEAM_WORKER_REPORTS === '1' ? ['OMC_TEAM_WORKER_REPORTS'] : [];
   const envNames = [...new Set([...splitList(env.OMC_TEAM_CONTAINER_ENV, ','), ...optOuts, ...reports])];

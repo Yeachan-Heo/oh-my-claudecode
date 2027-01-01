@@ -11,6 +11,7 @@ This guide covers migrations from v4.x onward. Find your current version below.
 - [v5.30.0: OpenClaw Command Gateway Quoted Placeholders Refused](#v5300-openclaw-command-gateway-quoted-placeholders-refused)
 - [v5.31.0: `project_memory_add_note` Removed](#v5310-project_memory_add_note-removed)
 - [v5.31.0: Removed CLI Commands](#v5310-removed-cli-commands)
+- [After v5.31.0: `omc ask` Refuses Its Flags After the Prompt](#after-v5310-omc-ask-refuses-its-flags-after-the-prompt)
 - [v5.31.0: Deprecated APIs](#v5310-deprecated-apis)
 - [After v5.31.0: `omc acp close` Refuses a Running One-Shot Run](#after-v5310-omc-acp-close-refuses-a-running-one-shot-run)
 - [v5.31.0: babysit Skill Deprecated](#v5310-babysit-skill-deprecated)
@@ -78,6 +79,19 @@ These commands are removed. Typing one prints a single line with its replacement
 
 ---
 
+## After v5.31.0: `omc ask` Refuses Its Flags After the Prompt
+
+`omc ask` exits with code 1 and starts no provider when `--read-only`, `--allow-write`, `--prompt-stdin` or `--agent-prompt` stands as a separate argument after `-p`, `--print` or `--prompt`. Up to v5.31.0 such a flag was sent to the provider as prompt text and had no effect, so a call that looked read-only could write.
+
+| Before | After |
+| --- | --- |
+| `omc ask codex -p "explain this" --read-only` | `omc ask codex --read-only -p "explain this"` |
+| `omc ask codex -p "explain this" --agent-prompt critic` | `omc ask codex --agent-prompt critic -p "explain this"` |
+| `omc ask codex -p what does --read-only do` | `omc ask codex -p "what does --read-only do"` |
+| `omc ask codex -p --read-only` (the flag is the whole prompt) | `omc ask codex --prompt=--read-only` |
+
+---
+
 ## v5.31.0: Deprecated APIs
 
 These symbols are deprecated in the next release and are removed in the next major. A row whose name is a code declaration is marked `@deprecated` in the source. A row about a flag, an environment variable, a directory, an MCP tool or a CLI command has no declaration to mark, so the row is its only notice.
@@ -95,7 +109,7 @@ These symbols are deprecated in the next release and are removed in the next maj
 
 ## After v5.31.0: `omc acp close` Refuses a Running One-Shot Run
 
-`omc acp close` on a one-shot run (`--mode run`) that is still going exits with code 1 and leaves its record as it is. Up to v5.31.0 it marked the record closed and exited with code 0, while the agent kept working.
+`omc acp close` on a one-shot run (`--mode run`) that is still going exits with code 1 and leaves its record as it is. Up to v5.31.1 it marked the record closed and exited with code 0, while the agent kept working.
 
 A script that closes runs must wait until the run ends, or stop it first: Ctrl-C in its terminal, or SIGTERM to its `omc` process. Then `close` works as before. To be able to cancel from another terminal, start the agent with `--mode session`.
 
@@ -149,7 +163,7 @@ These symbols are deprecated in this release, and nothing below is removed yet. 
 | `SilentUpdateConfig`, `hasPendingUpdateRestart`, `clearPendingUpdateRestart`, `getPendingUpdateVersion` (internal: not exported from the package root or its exports map) | no replacement; removed in the next major | #5444 |
 | `LEGACY_TEAM_MCP_TOOLS` | use `omc team api` operations; removed in the next major | #5445 |
 | `LayoutStabilizer`, `LayoutStabilizerOptions`, `mergeAllWorkerBranches`, `buildLegacyTeamDeprecationHint`, `checkLeaderStaleness`, `maybeNudgeLeader`, `TmuxRunner` | no replacement; removed in the next major | #5445 |
-| `scaleUp`, `scaleDown` | no replacement; removed in the next major | #5446 |
+| `scaleUp` | no replacement; removed in the next major | #5446 |
 | `startTeam` | `omc team --task "<task>"`; removed in the next major | #5449 |
 | `monitorTeam` | `omc team status <team-name>`; removed in the next major | #5449 |
 | `shutdownTeam` | `omc team shutdown <team-name>`; removed in the next major | #5449 |
@@ -335,10 +349,11 @@ identity path.
 
 The legacy mutation exports `watchdogCliWorkers`, `spawnWorkerForTask`,
 `killWorkerPane`, `assignTask`, and `killWorkerPanes` have been removed. Use the instance-bound v2
-startup, dispatch, recovery, and shutdown APIs instead. The scaling entries are the
-`scaleUp` and `scaleDown` functions exported from the team module; they are deprecated with
-no supported replacement and are removed in the next major. They run only with
-`OMC_TEAM_SCALING_ENABLED=1`, and no command or skill starts them. With `OMC_TEAM_SKIP_READY_WAIT=1`,
+startup, dispatch, recovery, and shutdown APIs instead. The scaling entry is the
+`scaleUp` function exported from the team module; it is deprecated with no supported
+replacement and is removed in the next major. It runs only with `OMC_TEAM_SCALING_ENABLED=1`,
+and no command or skill starts it. `scaleDown` is not deprecated and needs no switch:
+`omc team release <team-name> <worker>` runs it to remove one worker. With `OMC_TEAM_SKIP_READY_WAIT=1`,
 `scaleUp` does not wait for a CMUX pane to become ready (it never waits for a tmux pane); the switch
 goes away with `scaleUp`. `OMC_TEAM_READY_TIMEOUT_MS` sets the length of that wait. The former
 `done.json` watchdog, five automatic pane-death retries, lowest-index scheduling,

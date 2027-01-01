@@ -29,7 +29,7 @@ export type CorpusRunModel = (call: { args: string[]; cwd: string; prompt: strin
 
 export function checkCorpusName(name: string): string;
 
-export function buildCorpus(options: { omcRoot: string; name: string; filters?: CorpusFilters }): { name: string; count: number; file: string };
+export function buildCorpus(options: { omcRoot: string; eventsRoot: string; name: string; filters?: CorpusFilters }): { name: string; count: number; file: string };
 
 export function listCorpora(omcRoot: string): CorpusSummary[];
 
@@ -37,4 +37,4 @@ export function primeCorpus(options: { omcRoot: string; name: string; runModel?:
 
 export function queryCorpus(options: { omcRoot: string; name: string; question: string; runModel?: CorpusRunModel }): Promise<{ answer: string; reprimed: boolean }>;
 
-export function rebuildCorpus(options: { omcRoot: string; name: string; filters?: CorpusFilters; runModel?: CorpusRunModel }): Promise<{ name: string; count: number; file: string; sessionId: string }>;
+export function rebuildCorpus(options: { omcRoot: string; eventsRoot: string; name: string; filters?: CorpusFilters; runModel?: CorpusRunModel }): Promise<{ name: string; count: number; file: string; sessionId: string }>;

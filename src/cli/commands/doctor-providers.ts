@@ -10,7 +10,6 @@
  * whatever it finds; a config that cannot be loaded exits 1, as `omc doctor team-routing` does.
  */
 
-import { spawnSync } from 'node:child_process';
 import { resolveExternalModel } from '../../team/stage-router.js';
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -19,9 +18,9 @@ import { colors } from '../utils/formatting.js';
 import { loadConfig } from '../../config/loader.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { parseJevCore, isJevEnabled } from '../../hooks/jev/config.js';
-import { apiKeyIsSet } from './jev-status.js';
+import { apiKeyIsSet, jevProjectDir, keyCheckedWarning } from './jev-status.js';
 import { codexDiscoveryTimeoutMs, codexModelListed, discoverCodexModels } from '../../lib/codex-model-discovery.js';
-import { probeCli, probeTeamCli, type CliProbeResult } from '../../team/cli-detection.js';
+import { probeCli, probeTeamCli, runResolvedCli, type CliProbeResult } from '../../team/cli-detection.js';
 import { getCliBinaryName, getContract, resolveDefaultWorkerModel } from '../../team/model-contract.js';
 import { parseJsonc } from '../../utils/jsonc.js';
 import {
@@ -84,11 +83,7 @@ export function versionBelow(version: string, floor: string): boolean {
 
 /** Login state of claude from `claude auth status`: exit 0 is logged in (JSON), anything else is not. */
 function claudeAuth(path: string): string {
-  const run = spawnSync(path, ['auth', 'status'], {
-    encoding: 'utf8',
-    timeout: AUTH_TIMEOUT_MS,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  });
+  const run = runResolvedCli(path, ['auth', 'status'], AUTH_TIMEOUT_MS);
   if (run.error || run.signal) return 'unknown';
   if (run.status !== 0) return 'none';
   try {
@@ -109,7 +104,8 @@ function cliAuth(provider: TeamRoleProvider, probe: CliProbeResult): string {
       if (existsSync(join(homedir(), '.codex', 'auth.json'))) return 'oauth';
       return nonEmpty(process.env.OPENAI_API_KEY) ? 'env_key' : 'none';
     case 'cursor':
-      return nonEmpty(process.env.CURSOR_API_KEY) ? 'env_key' : 'none';
+      // cursor-agent keeps its own login (`cursor-agent login`), which is not read here, so an unset key is not 'none'.
+      return nonEmpty(process.env.CURSOR_API_KEY) ? 'env_key' : 'unknown';
     default:
       // The login state of gemini, grok and antigravity is not known from their documentation yet.
       return 'unknown';
@@ -124,7 +120,7 @@ function modelOf(provider: TeamRoleProvider, cfg: PluginConfig): string {
   return nonEmpty(routed?.model) ?? resolveDefaultWorkerModel(provider, process.env, cfg.externalModels?.defaults) ?? '-';
 }
 
-async function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): Promise<{ row: ProviderRow; fixes: Fix[] }> {
+async function cliRow(provider: TeamRoleProvider, cfg: PluginConfig, projectDir: string): Promise<{ row: ProviderRow; fixes: Fix[] }> {
   const probe = probeTeamCli(provider);
   const auth = cliAuth(provider, probe);
   const version = nonEmpty(probe.version) ?? '';
@@ -132,7 +128,7 @@ async function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): Promise<{ 
   const fixes: Fix[] = [];
 
   let status: ProviderStatus = 'ok';
-  if (provider !== 'claude' && isExternalLLMDisabled()) {
+  if (provider !== 'claude' && isExternalLLMDisabled(projectDir)) {
     // The security policy refuses the contract and the probe, so there is nothing to install or log in to.
     status = 'blocked';
   } else if (!probe.found) {
@@ -167,14 +163,14 @@ async function cliRow(provider: TeamRoleProvider, cfg: PluginConfig): Promise<{ 
 const ASK_ONLY_CLI_PROVIDERS = ['muse'];
 
 /** A row for an ask-only CLI. Only presence and version are probed, because its login and model sources are not known. */
-function askOnlyRow(name: string): { row: ProviderRow; fixes: Fix[] } {
+function askOnlyRow(name: string, projectDir: string): { row: ProviderRow; fixes: Fix[] } {
   const probe = probeCli(name);
   return {
     row: {
       provider: name,
       kind: 'cli',
       // `omc ask` refuses every provider but claude when external LLMs are disabled.
-      status: isExternalLLMDisabled() ? 'blocked' : probe.found ? 'ok' : 'missing',
+      status: isExternalLLMDisabled(projectDir) ? 'blocked' : probe.found ? 'ok' : 'missing',
       auth: 'unknown',
       model: '-',
       cost: 'unknown',
@@ -271,10 +267,10 @@ function profileRows(): ProviderRow[] {
   });
 }
 
-function copilotRow(): { row: ProviderRow; fixes: Fix[] } | null {
+function copilotRow(projectDir: string): { row: ProviderRow; fixes: Fix[] } | null {
   if (process.env.OMC_COPILOT_CLI !== '1') return null;
   const probe = probeCli('copilot');
-  const blocked = isExternalLLMDisabled();
+  const blocked = isExternalLLMDisabled(projectDir);
   return {
     row: {
       provider: 'copilot',
@@ -289,8 +285,8 @@ function copilotRow(): { row: ProviderRow; fixes: Fix[] } | null {
   };
 }
 
-function jevRow(): ProviderRow | null {
-  const core = parseJevCore(process.env);
+function jevRow(projectDir: string): ProviderRow | null {
+  const core = parseJevCore({ ...process.env, CLAUDE_PROJECT_DIR: projectDir });
   // The switch withholds a set key from a remote endpoint: the row stays, blocked, so the key is not reported as missing.
   if (!core.masterOff && core.endpointProfileReason === 'external_llm_disabled' && apiKeyIsSet(process.env)) {
     return { provider: 'jev', kind: 'jev', status: 'blocked', auth: 'key', model: '-', cost: 'unknown', version: '-' };
@@ -336,13 +332,15 @@ export async function doctorProvidersCommand(options: { json?: boolean }): Promi
     return 1;
   }
 
+  // The security switch is read from the project anchor outside a session, as the Jev status reads it; a project file that cannot be parsed is named once.
+  const projectDir = jevProjectDir(process.env, keyCheckedWarning(process.env));
   // A custom provider named like an ask-only CLI already has its team row.
   const cli = [
-    ...(await Promise.all(listKnownProviders().map((provider) => cliRow(provider as TeamRoleProvider, cfg)))),
-    ...ASK_ONLY_CLI_PROVIDERS.filter((name) => !isKnownProvider(name)).map(askOnlyRow),
+    ...(await Promise.all(listKnownProviders().map((provider) => cliRow(provider as TeamRoleProvider, cfg, projectDir)))),
+    ...ASK_ONLY_CLI_PROVIDERS.filter((name) => !isKnownProvider(name)).map((name) => askOnlyRow(name, projectDir)),
   ];
-  const copilot = copilotRow();
-  const jev = jevRow();
+  const copilot = copilotRow(projectDir);
+  const jev = jevRow(projectDir);
   const rows = [
     ...cli.map((entry) => entry.row),
     ...profileRows(),

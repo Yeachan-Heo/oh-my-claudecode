@@ -56,12 +56,14 @@ import { connectorsCommand } from './commands/connectors.js';
 import { escalateCommand } from './commands/escalate.js';
 import { acpCommand, reportAcpError } from './commands/acp.js';
 import { budgetCommand } from './commands/budget.js';
+import { usageReportCommand } from './commands/usage-report.js';
 import { ralphCommand } from './commands/ralph.js';
 import { refineCommand } from './commands/refine.js';
 import { doctorTeamRoutingCommand } from './commands/doctor-team-routing.js';
 import { consentGrantCommand, consentListCommand, consentRevokeCommand } from './commands/consent.js';
 import { doctorProcessesCommand } from './commands/doctor-processes.js';
 import { doctorProvidersCommand } from './commands/doctor-providers.js';
+import { doctorPushCommand } from './commands/doctor-push.js';
 import { doctorJevCommand } from './commands/doctor-jev.js';
 import { doctorPolicyCommand } from './commands/doctor-policy.js';
 import { crashListCommand, crashReportCommand, crashShowCommand, printCrashReport } from './commands/crash.js';
@@ -72,6 +74,7 @@ import { doctorClaudeMdCommand } from './commands/doctor-claude-md.js';
 import { doctorCacheCommand } from './commands/doctor-cache.js';
 import { jevStatusCommand } from './commands/jev-status.js';
 import { runTmpCommand, type TmpAction, type TmpResult } from './commands/tmp.js';
+import { githubAccountClearCommand, githubAccountSetCommand, githubAccountShowCommand } from './commands/github-account.js';
 import { deliveryCheckCommand } from './commands/delivery.js';
 import { kmCommand } from './commands/km.js';
 import { docsExportCommand } from './commands/docs-export.js';
@@ -126,16 +129,20 @@ import {
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand, type InboxKind } from './commands/memory-inbox.js';
 import { resolveMemoryUtilityRoot, resolveProjectMemoryRoot, resolveReportRoot } from '../hooks/project-memory/root.js';
 import { recoverAutoCommand, recoverDismissCommand, recoverListCommand, recoverResumeCommand } from './commands/recover.js';
+import { serviceCommand } from './commands/service.js';
+import { queueRunCommand, queueStatusCommand } from './commands/queue.js';
 import { annotateRenderCommand } from './commands/annotate.js';
 import { registerMemoryCorpusCommand } from './commands/memory-corpus.js';
 import { registerMemoryBundleCommands } from './commands/memory-bundle.js';
 import { registerMemoryPublishCommands } from './commands/memory-publish.js';
 import { registerMemoryBackupCommands } from './commands/memory-backup.js';
 import { registerMemoryChangesCommand } from './commands/memory-changes.js';
+import { registerMemoryRelocateCommand } from './commands/memory-relocate.js';
 import { registerMemoryModeCommand } from './commands/memory-mode.js';
 import { registerMediaMemoryCommand } from './commands/media-memory.js';
 import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
+  commandMemoryRoot,
   memoryDiagnoseCommand,
   memoryHistoryCommand,
   memoryReportCommand,
@@ -195,6 +202,7 @@ import { stackCommand } from './commands/stack.js';
 import { ralphthonCommand } from './commands/ralphthon.js';
 import { ultragoalCommand, ULTRAGOAL_HELP } from './commands/ultragoal.js';
 import { plansCommand, plansCommandEnabled } from './commands/plans.js';
+import { resourcesCommand, resourcesCommandEnabled } from './commands/resources.js';
 import { reviewCommand, reviewHelp } from './commands/review.js';
 import { extragoalCommand, EXTRAGOAL_HELP } from './commands/extragoal.js';
 import { planAttestCommand } from './commands/plan-attest.js';
@@ -219,8 +227,10 @@ import {
   teleportListCommand,
   teleportRemoveCommand
 } from './commands/teleport.js';
+import { refsCommand } from './commands/refs.js';
 import { publishCommand } from './commands/publish.js';
 import { integrationBranchCommand } from './commands/integration-branch.js';
+import { registerCheckCommand } from './commands/change-check.js';
 
 import { getRuntimePackageVersion } from '../lib/version.js';
 import { resolvePluginDirArg } from '../lib/plugin-dir.js';
@@ -266,12 +276,17 @@ import { egressTunnelCommand } from './commands/egress-tunnel.js';
 import { mcpCommand } from './commands/mcp-registry.js';
 import { mobileCommand } from './commands/mobile.js';
 import { addMcpCallCommands } from './commands/mcp-call.js';
+import { addMcpStaleCommand } from './commands/mcp-stale.js';
+import { addMcpShareCommand } from './commands/mcp-share.js';
 import { remoteCommand } from './commands/remote.js';
 import { guiCommand } from './commands/gui.js';
 import { registerTermCommand } from './commands/term.js';
 import { verifyTreeCommand } from '../verify-tree/command.js';
 import { toolsCommand } from './commands/tools-serve.js';
 import { voiceCommand } from './commands/voice-serve.js';
+import { phoneCommand } from './commands/phone.js';
+import { createClaudeDriver } from '../phone/drivers/claude.js';
+import { bridgeAccess } from '../phone/drivers/bridge-access.js';
 import { profileCommand } from './commands/profile.js';
 import { channelCommand } from './commands/channel.js';
 import { commitmentsCommand } from './commands/commitments.js';
@@ -291,6 +306,7 @@ import { ledgerQueryCommand, ledgerStatusCommand, ledgerVerifyCommand } from './
 import { doctorHeadroomCommand, headroomCommand } from './commands/headroom.js';
 import { relayCommand } from './commands/relay.js';
 import { addConfigSchema } from './config-schema.js';
+import { suggestCommand } from './command-typo.js';
 
 hardenWindowsExeSearch();
 
@@ -353,6 +369,22 @@ installCrashHandlers('cli');
 // Win32 platform warning - OMC requires tmux which is not available on native Windows
 warnIfWin32();
 
+// Commands registered only with their switch on (the registrations below). Switched off, the name is an unknown command: the default
+// action would otherwise pass its words to Claude as the prompt. Keep this list in step with those registrations.
+const SWITCHED_COMMANDS: ReadonlySet<string> = new Set([
+  'integration-branch',
+  'cron',
+  'team-report',
+  'tracker',
+  'plans',
+  'mobile',
+  'refine',
+  'gate',
+  'board',
+  'resources',
+  'usage',
+]);
+
 // Default action when running 'omc' with no subcommand
 // Forwards all args to launchCommand so 'omc --notify false --madmax' etc. work directly
 async function defaultAction() {
@@ -366,9 +398,18 @@ async function defaultAction() {
     return;
   }
 
-  // `refine`, `gate` and `board` are registered only with their switches (OMC_REFINE=1, OMC_GRAPH_WAITS=1, OMC_BOARD=1), and then the command parser takes them before this action. Here they are unknown commands, not a prompt for Claude.
-  if (args[0] === 'refine' || args[0] === 'gate' || args[0] === 'board') {
+  // A switched-off command word is an unknown command, not a prompt for Claude. With its switch on the command parser takes the word before this action.
+  if (SWITCHED_COMMANDS.has(args[0])) {
     console.error(`error: unknown command '${args[0]}'`);
+    process.exit(1);
+  }
+
+  // A single word close to a command name is a mistyped command, not a prompt for Claude.
+  const visibleNames = program.createHelp().visibleCommands(program).flatMap((command) => [command.name(), ...command.aliases()]);
+  const suggestion = suggestCommand(args, [...visibleNames, 'help']);
+  if (suggestion) {
+    console.error(`error: unknown command '${args[0]}'. Did you mean 'omc ${suggestion}'?`);
+    console.error(`To start Claude with this word as the prompt, run: omc launch ${args[0]}`);
     process.exit(1);
   }
 
@@ -478,6 +519,19 @@ program
   .addHelpText('after', `\n${MODELS_USAGE}`)
   .action(async (args: string[]) => {
     process.exitCode = await modelsCommand(args || []);
+  });
+
+/**
+ * Service command - runs wait, recover, event-watch or the reply listener as user services that restart after a failure
+ */
+program
+  .command('service [args...]')
+  .description('Run wait, recover, event-watch or the reply listener as user services (systemd on Linux, launchd on macOS, Task Scheduler on Windows)')
+  .helpOption(false)
+  .allowUnknownOption()
+  .passThroughOptions()
+  .action(async (args: string[]) => {
+    process.exitCode = await serviceCommand(args || []);
   });
 
 /**
@@ -1157,18 +1211,37 @@ program
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--standalone', 'Force npm update even in plugin context')
   .option('--clean', 'Purge old plugin cache versions immediately (bypass 24h grace period)')
+  .option('--agents', 'Update the agent CLIs that omc team has used and that are not running')
   .addOption(new Option('--background', 'Silent update run by the SessionStart hook; prints nothing').hideHelp())
   .addHelpText('after', `
 Examples:
   $ omc update                   Check and install updates
   $ omc update --check           Only check, don't install
   $ omc update --force           Force reinstall
-  $ omc update --standalone      Force npm update in plugin context`)
+  $ omc update --standalone      Force npm update in plugin context
+  $ omc update --agents          Update the idle agent CLIs (add --check to only list them)`)
   .action(async (options) => {
     if (options.background) {
       // Started detached by the standalone SessionStart hook: prints nothing, and silentAutoUpdate() writes its own log.
       // It repeats the opt-in and security checks and takes the update lock.
       await silentAutoUpdate().catch(() => null);
+      return;
+    }
+    if (options.agents) {
+      const { updateAgents } = await import('../features/agent-cli-updates/install.js');
+      let result: Awaited<ReturnType<typeof updateAgents>>;
+      try {
+        result = await updateAgents({ check: Boolean(options.check) });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(chalk.red(`Update failed: ${message}`));
+        process.exit(1);
+      }
+      for (const line of result.lines) {
+        if (result.failed) console.error(line);
+        else if (!options.quiet) console.log(line);
+      }
+      if (result.failed) process.exit(1);
       return;
     }
     if (!options.quiet) {
@@ -1601,7 +1674,7 @@ Note:
 // Teleport still works in this release. The notice goes to stderr only, so --json and list output stay unchanged.
 // Commander runs a parent preAction hook for subcommands too, so this prints once for `teleport <ref>`, `list` and `remove`.
 teleportCmd.hook('preAction', () => {
-  console.error('omc teleport is removed in the next major release. Use `claude --worktree "#123"` or `claude --worktree <name>` instead.');
+  console.error('omc teleport is removed in the next major release. Use `claude --worktree "#123"` or `claude --worktree <name>` instead. For one task in several repositories, use omc worktree create <name> --repos <dir,dir>.');
 });
 
 teleportCmd
@@ -1935,10 +2008,11 @@ const recoverCmd = program
 
 recoverCmd
   .command('list')
-  .description('List sessions with an active mode that a restart or a crash interrupted')
-  .option('--json', 'Output as JSON')
+  .description('List sessions with an active mode, and teams, that a restart or a crash interrupted')
+  .option('--json', 'Output as JSON: the interrupted sessions, or the teams with --teams')
+  .option('--teams', 'With --json, print the interrupted teams instead of the sessions')
   .action(async (options) => {
-    process.exitCode = await recoverListCommand({ json: options.json });
+    process.exitCode = await recoverListCommand({ json: options.json, teams: options.teams });
   });
 
 recoverCmd
@@ -1972,9 +2046,42 @@ recoverCmd
 
 recoverCmd
   .command('auto')
-  .description('Resume every session a boot change interrupted (needs OMC_RECOVER=1)')
+  .description('Resume every session and team a boot change interrupted (needs OMC_RECOVER=1)')
   .action(async () => {
     process.exitCode = await recoverAutoCommand({});
+  });
+
+/** The project memory root of this working directory without OMC_MEMORY=1. */
+const memoryProjectRoot = (): string => resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd()));
+
+/**
+ * Runs an auto-memory command in the current directory. Under OMC_MEMORY=1 a directory whose memory location is refused prints the
+ * reason and exits with code 1 before the script runs, so nothing is read there. The script keeps addressing process.cwd().
+ */
+const runAutoMemoryGated = (args: string[]): void => {
+  if (commandMemoryRoot(() => process.cwd()) === null) process.exit(1);
+  process.exit(runAutoMemoryCommand(args));
+};
+
+/**
+ * Queue command - the shared pool of check slots; `queue run -- <command...>` waits for a free slot
+ */
+const queueCmd = program
+  .command('queue')
+  .description('Show the shared pool of check slots and the runs waiting for one');
+
+queueCmd.action(() => {
+  process.exitCode = queueStatusCommand();
+});
+
+queueCmd
+  .command('run [command...]')
+  .description('Wait for a check slot, then run a command without a shell and return its exit status')
+  .allowUnknownOption()
+  // Commander drops a `--` after the first operand unless options pass through: the wrapped command's own options must stay.
+  .passThroughOptions()
+  .action(async (command: string[] = []) => {
+    process.exitCode = await queueRunCommand(command);
   });
 
 /**
@@ -2004,7 +2111,9 @@ memoryCmd
   .command('status')
   .description('Show the memory index switch, the index file and the vector state')
   .action(async () => {
-    await memoryStatusCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    await memoryStatusCommand(root);
   });
 
 memoryCmd
@@ -2012,7 +2121,9 @@ memoryCmd
   .description('Build or refresh the memory index')
   .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
   .action(async (options) => {
-    const exitCode = await memoryIndexCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), { force: options.force });
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    const exitCode = await memoryIndexCommand(root, { force: options.force });
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2020,7 +2131,9 @@ memoryCmd
   .command('reset')
   .description('Delete the memory index; wiki pages and notes are kept')
   .action(async () => {
-    await memoryResetCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    await memoryResetCommand(root);
   });
 
 memoryCmd
@@ -2031,8 +2144,10 @@ memoryCmd
   .option('--json', 'Output as JSON')
   .action(async (query: string, options) => {
     const kinds = typeof options.kind === 'string' ? options.kind.split(',') : undefined;
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
     const exitCode = await memorySearchCommand(
-      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
+      root,
       query,
       { kinds, limit: options.limit, json: options.json },
     );
@@ -2045,8 +2160,10 @@ memoryCmd
   .requiredOption('--session <id>', 'Session id to forget')
   .option('--dry-run', 'List the pages without deleting them')
   .action(async (options) => {
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
     const exitCode = await memoryForgetCommand(
-      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
+      root,
       { session: options.session, dryRun: options.dryRun },
     );
     if (exitCode !== 0) process.exit(exitCode);
@@ -2056,7 +2173,9 @@ memoryCmd
   .command('diagnose')
   .description('Check whether the memory index can run (better-sqlite3, FTS5, vectors)')
   .action(async () => {
-    const exitCode = await memoryDiagnoseCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())));
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    const exitCode = await memoryDiagnoseCommand(root);
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2066,8 +2185,10 @@ memoryCmd
   .option('--as-of <time>', 'World time (ISO): whether the version selected by --known-as-of (or the current one) holds then, by its valid_from and valid_until')
   .option('--known-as-of <time>', 'Record time (ISO): the version recorded at or before this instant selects the version to read')
   .action(async (slug: string, options) => {
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
     const exitCode = await memoryHistoryCommand(
-      resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())),
+      root,
       slug,
       { asOf: options.asOf, knownAsOf: options.knownAsOf },
     );
@@ -2078,7 +2199,9 @@ memoryCmd
   .command('report')
   .description('Write the wiki lint report, with the claim checks, to .omc/wiki/reports/lint.md (needs OMC_WIKI_CLAIMS=1)')
   .action(async () => {
-    const exitCode = await memoryReportCommand(resolveReportRoot(process.cwd()));
+    const root = commandMemoryRoot(() => resolveReportRoot(process.cwd()));
+    if (root === null) process.exit(1);
+    const exitCode = await memoryReportCommand(root);
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2087,7 +2210,9 @@ memoryCmd
   .description('Show the last shadow rows of the recall hook: what OMC_MEMORY_RECALL=on would have injected')
   .option('--tail [count]', 'Rows to show, the last 20 by default')
   .action((options: { tail?: string | boolean }) => {
-    process.exit(memoryRecallLogCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), options));
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    process.exit(memoryRecallLogCommand(root, options));
   });
 
 memoryCmd
@@ -2095,7 +2220,9 @@ memoryCmd
   .description('List the memory utility conclusions: what the owner feedback and the recall outcomes count as helpful or harmful (needs OMC_MEMORY_UTILITY=1)')
   .option('--json', 'Print the projection as JSON')
   .action((options: { json?: boolean }) => {
-    process.exit(memoryUtilityCommand(resolveMemoryUtilityRoot(process.cwd()), options));
+    const root = commandMemoryRoot(() => resolveMemoryUtilityRoot(process.cwd()));
+    if (root === null) process.exit(1);
+    process.exit(memoryUtilityCommand(root, options));
   });
 
 memoryCmd
@@ -2104,7 +2231,9 @@ memoryCmd
   .option('--out <file>', 'Where to write the page; by default under .omc/memory/palace/')
   .option('--people', 'Add the people view: git author names and files changed together')
   .action(async (options: { out?: string; people?: boolean }) => {
-    const exitCode = await memoryPalaceCommand(resolveProjectMemoryRoot(resolveSessionStateAnchor(process.cwd())), options);
+    const root = commandMemoryRoot(memoryProjectRoot);
+    if (root === null) process.exit(1);
+    const exitCode = await memoryPalaceCommand(root, options);
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2152,28 +2281,28 @@ memoryCmd
   .action((options: { limit?: string }) => {
     const args = ['--rebuild'];
     if (options.limit) args.push('--limit', options.limit);
-    process.exit(runAutoMemoryCommand(args));
+    runAutoMemoryGated(args);
   });
 
 memoryCmd
   .command('view')
   .description('Print the autonomous memory summary of this project')
   .action(() => {
-    process.exit(runAutoMemoryCommand(['view']));
+    runAutoMemoryGated(['view']);
   });
 
 memoryCmd
   .command('clear')
   .description('Delete the autonomous memory of this project only')
   .action(() => {
-    process.exit(runAutoMemoryCommand(['clear']));
+    runAutoMemoryGated(['clear']);
   });
 
 memoryCmd
   .command('gaps')
   .description('List the earlier sessions of this project that have no autonomous memory extract yet')
   .action(() => {
-    process.exit(runAutoMemoryCommand(['gaps']));
+    runAutoMemoryGated(['gaps']);
   });
 
 const memorySkillsCmd = memoryCmd
@@ -2184,7 +2313,7 @@ memorySkillsCmd
   .command('list')
   .description('List the skill drafts of this project')
   .action(() => {
-    process.exit(runAutoMemoryCommand(['skills', 'list']));
+    runAutoMemoryGated(['skills', 'list']);
   });
 
 registerMemoryCorpusCommand(memoryCmd);
@@ -2192,6 +2321,7 @@ registerMemoryBundleCommands(memoryCmd);
 registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 registerMemoryChangesCommand(memoryCmd);
+registerMemoryRelocateCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
 
 memorySkillsCmd
@@ -2201,7 +2331,7 @@ memorySkillsCmd
   .action((name: string, options: { force?: boolean }) => {
     const args = ['skills', 'promote', name];
     if (options.force) args.push('--force');
-    process.exit(runAutoMemoryCommand(args));
+    runAutoMemoryGated(args);
   });
 
 /**
@@ -2590,6 +2720,40 @@ capabilitiesCmd
   .action(async (options) => {
     const exitCode = await capabilitiesCheckCommand(options);
     process.exit(exitCode);
+  });
+
+/**
+ * GitHub account of this clone: set, show and clear the account gh and git push over HTTPS use (commands/github-account.ts)
+ */
+const githubAccountCmd = program
+  .command('github-account')
+  .description('Assign this git clone to one GitHub account for gh and git push over HTTPS');
+
+githubAccountCmd
+  .command('set <login>')
+  .description('Assign the account to this clone and every worktree of it; exit 1 and nothing changed when a check fails')
+  .option('--host <host>', 'GitHub host of the account', 'github.com')
+  .addHelpText('after', `
+Examples:
+  $ omc github-account set work
+  $ omc github-account set work --host github.example.com`)
+  .action(async (login: string, options: { host: string }) => {
+    process.exitCode = await githubAccountSetCommand(login, options.host);
+  });
+
+githubAccountCmd
+  .command('show')
+  .description('Check the assigned account: its gh login and the push URLs of the remotes')
+  .option('--json', 'Output as JSON')
+  .action(async (options: { json?: boolean }) => {
+    process.exitCode = await githubAccountShowCommand({ json: options.json === true });
+  });
+
+githubAccountCmd
+  .command('clear')
+  .description('Remove the account and the entries omc wrote for it; other config is kept')
+  .action(async () => {
+    process.exitCode = await githubAccountClearCommand();
   });
 
 /**
@@ -3043,6 +3207,7 @@ Examples:
   $ omc doctor conflicts                        Check for plugin conflicts
   $ omc doctor team-routing                     Probe /team role-routing provider CLIs
   $ omc doctor providers                        Show the health of every provider: login, model, cost, version
+  $ omc doctor push                             Check that the branch can be pushed (--pr: gh can open a pull request)
   $ omc doctor jev                              Check the Jev key, endpoint and model
   $ omc doctor binary                           Check Ghidra, the JDK and pyghidra for the binary tools
   $ omc doctor mcp                              List this project's MCP servers and their status
@@ -3071,6 +3236,20 @@ Examples:
   $ omc doctor providers --json                 Output the table and the fixes as JSON`)
   .action(async (_options, command) => {
     const exitCode = await doctorProvidersCommand({ json: command.optsWithGlobals().json ?? false });
+    process.exit(exitCode);
+  });
+
+doctorCmd
+  .command('push')
+  .description('Check that this project can push its branch; with --pr, that gh can open a pull request. Pushes nothing; exit 0 only when ok')
+  .option('--pr', 'Also check gh, for a pull request')
+  .option('--json', 'Output as JSON')
+  .addHelpText('after', `
+Examples:
+  $ omc doctor push                              Check that the branch can be pushed
+  $ omc doctor push --pr --json                  Also check gh for a pull request, output as JSON`)
+  .action(async (options, command) => {
+    const exitCode = await doctorPushCommand({ pr: options.pr ?? false, json: command.optsWithGlobals().json ?? false });
     process.exit(exitCode);
   });
 
@@ -3541,6 +3720,9 @@ Examples:
 // Deep PR verification in a container (switch: OMC_ENABLE_VERIFY_PR=1).
 verifyPrCommand(program);
 
+// Checks of the change since its base (lint, types, tests), reusing passes of an unchanged tree.
+registerCheckCommand(program);
+
 // Knowledge Work context mode: dev, knowledge or auto (the keyword hook's note needs OMC_KNOWLEDGE_MODE=1).
 const kmCmd = program
   .command('km')
@@ -3621,6 +3803,21 @@ registerTermCommand(program);
 // Headless AFK ralph launcher (factory AFK profile + declared verify commands).
 ralphCommand(program);
 budgetCommand(program);
+
+// `omc usage`: token usage and cost at list prices by day, project, worktree, agent or model. Off unless OMC_USAGE_REPORT=1.
+if (process.env.OMC_USAGE_REPORT === '1') {
+  program
+    .command('usage')
+    .description('Token usage and cost at list prices by day, project, worktree, agent or model (not a bill)')
+    .option('--since <duration|date>', 'Only include usage since a duration (e.g. 7d, 24h) or absolute date', '7d')
+    .option('--by <fields>', 'Group by these fields, comma-separated: day, project, worktree, agent, model', 'day,project,agent')
+    .option('--project <path>', 'Only count the project of this directory')
+    .option('--json', 'Output the report as JSON')
+    .action(async (options) => {
+      const code = await usageReportCommand(options);
+      if (code !== 0) process.exit(code);
+    });
+}
 
 // Refinement controller: frozen rubric, two blind judges, acceptance on conservative gain. Off by default: the command spends judge calls and writes run state.
 if (process.env.OMC_REFINE === '1') refineCommand(program);
@@ -3807,17 +4004,36 @@ prCmd
     if (exitCode !== 0) process.exit(exitCode);
   });
 
+program
+  .command('refs [number]')
+  .description('Show who works on an issue or pull request number, and who only mentions it')
+  .option('--all', 'Every repository, not only the one of this directory; bindings made by hand still come only from the current project')
+  .option('--json', 'Output as JSON')
+  .action((number: string | undefined, options) => {
+    const exitCode = refsCommand(number, { all: options.all, json: options.json });
+    if (exitCode !== 0) process.exit(exitCode);
+  });
+
 const attention = program
   .command('attention')
-  .description('List the sessions and OMC items that wait for you (opt-in: OMC_ATTENTION=1)')
+  .description('List the sessions and OMC items that wait for you (replies need OMC_ATTENTION=1)')
   .option('--json', 'Print the queue as JSON')
   .option('--all', 'Keep the host sessions of every directory (OMC items stay those of this one)')
+  .option('--agents', 'Show every Claude session and team worker by directory, with its state')
+  .option(
+    '--hosts [names]',
+    'Also list the agents of other computers of the ssh registry: comma-separated names, or every one with no value (implies --agents)',
+  )
+  .addOption(new Option('--exclude-off-record', 'With --agents: leave out the sessions switched off-record and count them').hideHelp())
   .addOption(new Option('--refresh-cache', 'Write the HUD cache and print nothing').hideHelp())
   .action(async (options) => {
     const { attentionCommand } = await import('./commands/attention.js');
     const result = await attentionCommand({
       json: options.json ?? false,
       all: options.all ?? false,
+      agents: options.agents ?? false,
+      hosts: options.hosts === undefined ? undefined : options.hosts === true ? null : String(options.hosts).split(','),
+      excludeOffRecord: options.excludeOffRecord ?? false,
       refreshCache: options.refreshCache ?? false,
     });
     console.log(result.stdout);
@@ -4500,6 +4716,7 @@ if (process.env.OMC_GRAPH_WAITS === '1') program.addCommand(gateCommand());
 if (trackerSwitchOn(process.env)) program.addCommand(trackerCommand());
 program.addCommand(toolsCommand());
 program.addCommand(voiceCommand());
+program.addCommand(phoneCommand({ driver: createClaudeDriver({ starter: 'claude', access: bridgeAccess }) }));
 program.addCommand(repoRecapCommand());
 program.addCommand(factoryCommand());
 program.addCommand(buildPolicyCommand());
@@ -4515,12 +4732,15 @@ program.addCommand(sshCommand());
 program.addCommand(egressTunnelCommand());
 const mcp = mcpCommand().description('Find, add, list and call MCP servers');
 addMcpCallCommands(mcp);
+addMcpStaleCommand(mcp);
+addMcpShareCommand(mcp);
 program.addCommand(mcp);
 program.addCommand(instructionsCommand());
 program.addCommand(councilCommand());
 program.addCommand(guiCommand());
 program.addCommand(acpCommand());
 if (plansCommandEnabled()) program.addCommand(plansCommand());
+if (resourcesCommandEnabled()) program.addCommand(resourcesCommand());
 if (process.env.OMC_MOBILE === '1') program.addCommand(mobileCommand());
 program.addCommand(a2aCommand());
 program.addCommand(referencesCommand());

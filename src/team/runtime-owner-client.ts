@@ -392,6 +392,35 @@ async function intentResumeMode(cwd: string, teamName: string, recoveryId: strin
 }
 
 /**
+ * The identical recovery of a worker that is still in flight, so a caller can join it with its own request ID instead of starting
+ * another one. The conversation mode is read from the published intent; a missing intent or a missing field means a fresh start.
+ */
+export function findPendingRecovery(
+  cwd: string,
+  teamName: string,
+  workerName: string,
+  instanceId: string,
+): { requestId: string; resumeConversation: boolean } | null {
+  const payload: RecoveryRequestPayload = {
+    operation: 'recover-worker',
+    workspaceHash: workspaceHash(cwd),
+    teamName,
+    workerName,
+    instanceId: normalizeRecoveryInstanceId(instanceId),
+  };
+  const active = findActiveIdenticalReservation(cwd, payload);
+  if (!active) return null;
+  let resumeConversation = false;
+  try {
+    resumeConversation = parseRecoveryIntent(readFileSync(absPath(cwd, TeamPaths.recoveryIntent(teamName, active.recovery_id)), 'utf8'))
+      .resume_conversation === true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  return { requestId: active.request_id, resumeConversation };
+}
+
+/**
  * Publishes the intent by hard link, so an existing intent is never replaced. Callers hold the team lifecycle lock,
  * and a request that finds an intent of another conversation mode fails validation instead of overwriting it.
  */
@@ -581,11 +610,17 @@ async function bootstrapPersistentOwner(input: RecoverDeadWorkerOwnerInput, prio
       const childPid = child.pid;
       if (typeof childPid !== 'number' || !Number.isSafeInteger(childPid) || childPid < 1) return null;
       const childProcessStartedAt = currentProcessStartIdentity(childPid);
-      if (!childProcessStartedAt || childFailed) return null;
+      if (childFailed) return null;
+      // No candidate names the child yet, so it cannot own the epoch. Stop it instead of leaving an untracked process running.
+      if (!childProcessStartedAt) {
+        child.kill('SIGKILL');
+        return null;
+      }
       try {
         await publishRecoveryOwnerBootstrapCandidate(input, reservation.recovery_id, expectedEpoch, bootstrapNonce,
           childPid, childProcessStartedAt, predecessor);
       } catch {
+        child.kill('SIGKILL');
         return null;
       }
       return { reservation, expectedEpoch, bootstrapNonce, child, childPid, childProcessStartedAt };

@@ -324,6 +324,19 @@ describe('own agent definitions in linked subdirectories of .claude/agents', () 
     }
   });
 
+  it('a link to a directory beside the agents directory is entered: the same definition counts there', () => {
+    // The control for the ancestor case above: this target is not an ancestor of the agents directory, so the definition in it is found.
+    mkdirSync(join(tmp.dir, '.claude', 'sibling-defs'), { recursive: true });
+    writeFileSync(join(tmp.dir, '.claude', 'sibling-defs', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');
+    mkdirSync(agentsDir(), { recursive: true });
+    symlinkSync(join(tmp.dir, '.claude', 'sibling-defs'), join(agentsDir(), 'sibling'), linkType);
+    try {
+      expect(modelOf()).toBeNull();
+    } finally {
+      rmSync(join(tmp.dir, '.claude', 'sibling-defs'), { recursive: true, force: true });
+    }
+  });
+
   it('a link to the home directory is not entered: a definition only reachable through it does not count', () => {
     mkdirSync(join(tmp.home, 'home-defs'), { recursive: true });
     writeFileSync(join(tmp.home, 'home-defs', 'executor.md'), '---\nname: executor\nmodel: haiku\n---\n\nOwn agent body.\n');

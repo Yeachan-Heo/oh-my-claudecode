@@ -291,6 +291,32 @@ describe('report_findings', () => {
     expect(JSON.parse(readFileSync(file, 'utf8')).reportPath).toBe('/repo/report.md');
   });
 
+  it('drops the report path of an earlier head when the findings are saved for a different headSha', async () => {
+    await call({ findings: [lib], headSha: 'a'.repeat(40) });
+    const file = join(reviewsDir, 'sess-1.json');
+    writeFileSync(file, JSON.stringify({ ...saved(), reportPath: '/repo/report.md' }));
+
+    const reply = await call({ findings: [high], headSha: 'b'.repeat(40) });
+
+    expect(reply.isError).toBeUndefined();
+    const review = JSON.parse(readFileSync(file, 'utf8'));
+    expect(review.headSha).toBe('b'.repeat(40));
+    expect(review).not.toHaveProperty('reportPath');
+  });
+
+  it('keeps the report path when the findings are saved again for the same headSha', async () => {
+    await call({ findings: [lib], headSha: 'a'.repeat(40) });
+    const file = join(reviewsDir, 'sess-1.json');
+    writeFileSync(file, JSON.stringify({ ...saved(), reportPath: '/repo/report.md' }));
+
+    const reply = await call({ findings: [high], headSha: 'A'.repeat(40) });
+
+    expect(reply.isError).toBeUndefined();
+    const review = JSON.parse(readFileSync(file, 'utf8'));
+    expect(review.headSha).toBe('a'.repeat(40));
+    expect(review.reportPath).toBe('/repo/report.md');
+  });
+
   it('refuses to save over a damaged review file and leaves it unchanged', async () => {
     mkdirSync(reviewsDir, { recursive: true });
     writeFileSync(join(reviewsDir, 'sess-1.json'), '{"broken"');

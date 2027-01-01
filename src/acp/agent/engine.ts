@@ -305,6 +305,14 @@ export class AgentSession {
 
   /** Tool permission: the running turn decides; with no turn running the tool is denied. */
   private async permit(toolName: string, input: Block, toolUseId: string): Promise<PermissionResult> {
+    // The editor has no question dialog yet, so an answer could never reach the model: the question goes back to it as text.
+    if (toolName === 'AskUserQuestion') {
+      return {
+        behavior: 'deny',
+        message:
+          'AskUserQuestion is not available in this editor. Ask the question in plain text in your reply, then end your turn and wait for the user to answer. Do not call AskUserQuestion again.',
+      };
+    }
     const turn = this.turn;
     if (!turn) return { behavior: 'deny', message: 'no prompt is running' };
     const allowed = await turn.handlers.onPermission({ toolUseId, toolName, input }).catch(() => false);

@@ -40,6 +40,8 @@ export interface OperateState {
   tmuxSocket: string | null;
   sessionId: string;
   transcriptPath: string | null;
+  /** The directory the session ran in, from its start marker. Absent in a state saved before it was recorded; such a run respawns without it. */
+  cwd?: string | null;
   promptSent: boolean;
   iteration: number;
   maxIterations: number;
@@ -72,6 +74,7 @@ export interface NewOperateState {
   tmuxSocket: string | null;
   sessionId: string;
   transcriptPath: string | null;
+  cwd?: string | null;
   maxIterations: number;
   maxRepairsPerClass: number;
   maxRepairs: number;
@@ -98,6 +101,7 @@ export function createOperateState(init: NewOperateState, id: string = newOperat
     tmuxSocket: init.tmuxSocket,
     sessionId: init.sessionId,
     transcriptPath: init.transcriptPath,
+    cwd: init.cwd ?? null,
     promptSent: false,
     iteration: 0,
     maxIterations: init.maxIterations,

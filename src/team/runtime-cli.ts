@@ -32,11 +32,14 @@ import { absPath, TeamPaths, teamStateRoot } from './state-paths.js';
 import { canonicalRecoveryPayloadHash, isSafeRecoveryRequestId, readRecoveryFinalState, readRecoveryOutcome, readRecoveryRequestReservation } from './recovery-request-store.js';
 import { runWorkerActivationGate, type RecoveryActivationGate } from './worker-activation-gate.js';
 import { readAndConsumeWorkerLaunchDescriptor, runWorkerLaunchBootstrap } from './worker-launch-ack.js';
-import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
+import { readRevisionedTeamConfig, readTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
+import { resolveTaskFailureLimit } from './state/task-failures.js';
 import { checkOwnerFence, currentProcessStartIdentity, requireOwnerProcessIdentity, type OwnerFence } from './team-owner-epoch.js';
 import { assertTeamInstanceUnderLock, createTeamInstanceBinding, withTeamInstanceLifecycleLock } from './team-instance.js';
 import { runTmuxServerIdentityGuard } from './tmux-session.js';
 export { runTmuxServerIdentityGuard } from './tmux-session.js';
+import { ACP_WORKER_PROVIDERS, runAcpWorker, type AcpWorkerProvider } from './acp-worker.js';
+import { refreshPaneRules } from './pane-rules-update.js';
 
 hardenWindowsExeSearch();
 
@@ -1125,7 +1128,10 @@ export async function main(): Promise<void> {
   });
 
   // Start the team — v2 uses direct tmux spawn with CLI API inbox (no done.json, no watchdog)
+  // Published pane rules are fetched only for a team with a non-Claude agent. The fetch ends within 3 seconds and never fails the start.
+  const fetchesPaneRules = agentTypes.some((agentType) => agentType !== 'claude');
   try {
+    if (fetchesPaneRules) await refreshPaneRules();
     const v2Runtime = await startTeamV2({
       teamName,
       instanceId,
@@ -1178,6 +1184,8 @@ export async function main(): Promise<void> {
   while (pollActive) {
       await new Promise(r => setTimeout(r, pollIntervalMs));
       if (!pollActive) break;
+      // Checked again here, without waiting for the result; the stored last attempt keeps this to one request per interval.
+      if (fetchesPaneRules) void refreshPaneRules();
 
     await processPendingRecoveryIntents(teamName, cwd, undefined, instanceId);
     let paneRefresh: RuntimeWorkerPaneRefresh | null;
@@ -1213,7 +1221,8 @@ export async function main(): Promise<void> {
       process.stderr.write(
         `[runtime-cli/v2] phase=${snap.phase} pending=${snap.tasks.pending} blocked=${snap.tasks.blocked} in_progress=${snap.tasks.in_progress} completed=${snap.tasks.completed} failed=${snap.tasks.failed} dead=${snap.deadWorkers.length} totalMs=${snap.performance.total_ms}\n`,
       );
-      const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snap));
+      const failureLimit = resolveTaskFailureLimit((await readTeamConfig(teamName, cwd))?.task_failure_limit);
+      const leaderGuidance = deriveTeamLeaderGuidance(buildTeamLeaderGuidanceInput(snap, failureLimit));
       process.stderr.write(
         `[runtime-cli/v2] leader_next_action=${leaderGuidance.nextAction} reason=${leaderGuidance.reason}\n`,
       );
@@ -1350,6 +1359,76 @@ export async function runWorkerLaunchFromEnvironment(): Promise<void> {
   process.exit(result.exitCode ?? 0);
 }
 
+export interface AcpWorkerArgs {
+  provider: AcpWorkerProvider;
+  origin: 'default' | 'user';
+  model?: string;
+  command: string;
+  args: string[];
+}
+
+function isAcpWorkerProvider(value: string | undefined): value is AcpWorkerProvider {
+  return (ACP_WORKER_PROVIDERS as readonly string[]).includes(value ?? '');
+}
+
+/** `--acp-worker --provider <name> --origin default|user [--model <id>] -- <command> <args...>`. Throws with the reason on a bad line. */
+export function parseAcpWorkerArgs(argv: readonly string[]): AcpWorkerArgs {
+  const mode = argv.indexOf('--acp-worker');
+  const separator = argv.indexOf('--', mode + 1);
+  if (mode < 0 || separator < 0 || separator + 1 >= argv.length) {
+    throw new Error('acp-worker: the agent command goes after --');
+  }
+  const options = argv.slice(mode + 1, separator);
+  const value = (flag: string): string | undefined => {
+    const at = options.indexOf(flag);
+    if (at < 0) return undefined;
+    const next = options[at + 1];
+    if (next === undefined || next.startsWith('--')) throw new Error(`acp-worker: ${flag} needs a value`);
+    return next;
+  };
+  const provider = value('--provider');
+  if (!isAcpWorkerProvider(provider)) {
+    throw new Error(`Invalid --provider: use ${ACP_WORKER_PROVIDERS.join(', ')}`);
+  }
+  const origin = value('--origin');
+  if (origin !== 'default' && origin !== 'user') throw new Error('Invalid --origin: use default or user');
+  const model = value('--model');
+  const [command, ...args] = argv.slice(separator + 1);
+  return {
+    provider,
+    origin,
+    ...(model !== undefined ? { model } : {}),
+    command: command as string,
+    args,
+  };
+}
+
+/** The team worker's ACP pane: the arguments, then the team leader's directory from the environment of the team launch. */
+export async function runAcpWorkerFromEnvironment(argv: readonly string[] = process.argv, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  let parsed: AcpWorkerArgs;
+  try {
+    parsed = parseAcpWorkerArgs(argv);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+  const recordCwd = env.OMC_TEAM_LEADER_CWD;
+  if (!recordCwd) {
+    process.stderr.write('acp-worker: OMC_TEAM_LEADER_CWD is required\n');
+    return 1;
+  }
+  return runAcpWorker({
+    provider: parsed.provider,
+    spec: { command: parsed.command, args: parsed.args, envAllow: [], origin: parsed.origin },
+    ...(parsed.model !== undefined ? { model: parsed.model } : {}),
+    cwd: process.cwd(),
+    recordCwd,
+    env,
+    input: process.stdin,
+    output: process.stdout,
+  });
+}
+
 /** Detached durable recovery-owner entry point. It remains the persistent v2 owner until its fence or team lifecycle is lost. */
 export async function runRecoveryOwnerFromEnvironment(): Promise<void> {
   const raw = process.env.OMC_RECOVERY_OWNER_INPUT;
@@ -1405,7 +1484,7 @@ export async function runAutoMergeServiceFromEnvironment(): Promise<void> {
   process.exit(0);
 }
 
-export type RuntimeCliMode = 'worker-launch' | 'recovery-gate' | 'recovery-owner' | 'auto-merge-service' | 'tmux-server-identity-guard' | 'main';
+export type RuntimeCliMode = 'worker-launch' | 'recovery-gate' | 'acp-worker' | 'recovery-owner' | 'auto-merge-service' | 'tmux-server-identity-guard' | 'main';
 
 export interface TmuxServerIdentityGuardInput {
   expected: TmuxServerIdentity;
@@ -1441,7 +1520,7 @@ export function parseTmuxServerIdentityGuardArgs(
     .filter(index => index >= 0);
   if (indexes.length !== 1) throw new Error('tmux_server_identity_guard_argument_conflict');
   const index = indexes[0]!;
-  const explicitModeFlags = new Set(['--worker-launch', '--recovery-gate', '--recovery-owner', flag]);
+  const explicitModeFlags = new Set(['--worker-launch', '--recovery-gate', '--acp-worker', '--recovery-owner', flag]);
   if ([...argv].some((arg, itemIndex) => itemIndex !== index && explicitModeFlags.has(arg))) {
     throw new Error('tmux_server_identity_guard_argument_conflict');
   }
@@ -1482,6 +1561,7 @@ export function selectRuntimeCliMode(
   }
   if (argv.includes('--worker-launch')) return 'worker-launch';
   if (argv.includes('--recovery-gate')) return 'recovery-gate';
+  if (argv.includes('--acp-worker')) return 'acp-worker';
   if (env.OMC_RECOVERY_OWNER_INPUT) return 'recovery-owner';
   if (env.OMC_AUTO_MERGE_SERVICE_INPUT) return 'auto-merge-service';
   return 'main';
@@ -1493,6 +1573,11 @@ if (require.main === module) {
     ? async () => { process.exit(runTmuxServerIdentityGuardFromArgs()); }
     : mode === 'worker-launch' ? runWorkerLaunchFromEnvironment
     : mode === 'recovery-gate' ? runRecoveryGateFromEnvironment
+    : mode === 'acp-worker' ? async () => {
+      const code = await runAcpWorkerFromEnvironment();
+      // Exits once the output is written: the pane may be gone when the process ends.
+      process.stdout.write('', () => process.exit(code));
+    }
     : mode === 'recovery-owner' ? runRecoveryOwnerFromEnvironment
     : mode === 'auto-merge-service' ? runAutoMergeServiceFromEnvironment
     : main;

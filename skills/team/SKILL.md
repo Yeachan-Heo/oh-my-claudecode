@@ -54,6 +54,8 @@ Team is the OMC authority for parallel, staged execution. Use the deterministic 
 
 ## Staged Pipeline (Canonical Team Runtime)
 
+If `OMC_PUSH_CHECK=1` is set, this run must end with a push or pull request, and no push check result is in context, run `omc doctor push --pr` once before the work and tell the user about a failure; otherwise run nothing and say nothing about it.
+
 Team execution follows a staged pipeline:
 
 `team-plan -> team-prd -> team-exec -> team-verify -> team-fix (loop)`
@@ -320,6 +322,12 @@ The lead orchestrator monitors progress through two channels:
 - **Reassign work:** If a teammate finishes early, update the task-list entry to assign pending work to them and notify through the active team surface
 - **Handle failures:** If a teammate reports failure, reassign the task or spawn a replacement
 
+#### CLI workers (`omc team`)
+
+The polling above is for native teammates. After `omc team` starts CLI workers, run `omc team wait <team-name>` with Bash `run_in_background: true`, then end your turn. Claude Code wakes you when the command exits. Read `reason` and `next`, act on them, and start the wait again while tasks remain open, also after reason `timeout` (without `--timeout` the wait ends by itself after 90 minutes). Accept reasons you do not know and follow `next`. Do not poll `omc team status`.
+
+In an unattended session, pass `--timeout 25` and a Bash `timeout` of 1800000, because Claude Code limits background commands there.
+
 #### Task Watchdog Policy
 
 Monitor for stuck or failed teammates:
@@ -359,7 +367,8 @@ When all real tasks (non-internal) are completed or failed:
 
 1. **Verify results** -- Check that all real tasks (non-internal) are marked `completed` in TodoWrite or the active task-list surface. For a verification or measurement result, drop any result that omits the exact SHAs or method its brief names and respawn that worker once through the active team surface. After a second miss, record an explicit non-pass gap; a completion summary is not a pass.
 2. **Sentinel readiness** -- Only when the raw config sets `guards.sentinel.enabled` to `true` (read the files as Step 7.7 of `skills/ralph/SKILL.md` describes). First write `.omc/state/factcheck/claims.json` from this run's facts, in the format of Step 7.7 of `skills/ralph/SKILL.md`, then run `omc factcheck --claims .omc/state/factcheck/claims.json` from the project root, then run `omc factcheck readiness`. A gate that did not run stays `false`. A FAIL verdict or a not-ready result is a blocker: report it with the command output and the missing evidence, then continue with shutdown and cleanup. Do not loop back to team-fix for it and do not announce success.
-3. **Shutdown teammates** -- Send `shutdown_request` to each active teammate through the active team surface:
+3. **Leader mailbox** -- For omc team workers, run omc team status and read and mark every unread report first.
+4. **Shutdown teammates** -- Send `shutdown_request` to each active teammate through the active team surface:
    ```json
    {
      "type": "shutdown_request",

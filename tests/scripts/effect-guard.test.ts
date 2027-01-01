@@ -117,10 +117,21 @@ describe('effect guard with effect state, wrapped commands and directories that 
     ['sudo git clean -fdx'],
     ['cd . && git clean -fdx'],
     ['bash -c "git clean -fdx"'],
-  ])('refuses %s, a whole-tree cleanup behind a wrapper, a cd or a shell script', (command) => {
+    ['git clean -fdx -e node_modules'],
+    ['git clean -fdxe .env'],
+    ['git clean -fdx --exclude node_modules'],
+  ])('refuses %s, a whole-tree cleanup behind a wrapper, a cd, a shell script or an exclude pattern', (command) => {
     const { root, omc } = setup();
     expect(evaluateEffectGuard('Bash', { command }, omc, root)?.reason, command).toContain('cleans the whole working tree');
   });
+
+  it.each([['git clean -fdx -e x build'], ['git clean -fdx -- -e']])(
+    'allows %s, a cleanup of a named path, where a word after -- is a path and not a flag',
+    (command) => {
+      const { root, omc } = setup();
+      expect(evaluateEffectGuard('Bash', { command }, omc, root), command).toBeUndefined();
+    },
+  );
 
   it.each([['bash -c "cd inner && rm -rf .omc"'], ['bash -lc "cd inner && rm -rf .omc"'], ['sh -ec "cd inner && rm -rf .omc"']])(
     'reads the script of a combined shell option: %s removes the .omc that holds state in the directory it changes into',
@@ -130,6 +141,12 @@ describe('effect guard with effect state, wrapped commands and directories that 
       expect(evaluateEffectGuard('Bash', { command }, join(root, '.omc'), root)?.reason, command).toContain('remove an effect journal record');
     },
   );
+
+  it('reads a journal path only through a system read verb; a ./ program is no read verb', () => {
+    const { root, omc } = setup();
+    expect(evaluateEffectGuard('Bash', { command: '/bin/cat .omc/state/effects/x 2>/dev/null' }, omc, root)).toBeUndefined();
+    expect(evaluateEffectGuard('Bash', { command: './cat .omc/state/effects/x 2>/dev/null' }, omc, root)?.reason).toContain('effect journal record');
+  });
 
   it('allows the removal of an .omc with no effect state, though the project has state', () => {
     const { root, omc } = setup();

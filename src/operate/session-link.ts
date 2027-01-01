@@ -29,6 +29,8 @@ export interface SessionLink {
   tmuxSocket: string | null;
   sessionId: string;
   transcriptPath: string | null;
+  /** The directory the session ran in, from its start marker. Null when the marker names none; a respawn resumes there. */
+  cwd?: string | null;
 }
 
 export type LinkResult = { ok: true; link: SessionLink } | { ok: false; reason: string };
@@ -41,10 +43,11 @@ interface StartMarker {
   startedAt: string;
   bootId: string | null;
   transcriptPath: string | null;
+  cwd: string | null;
 }
 
-/** A tmux socket path as the marker records it: absolute, without control characters. */
-function socketOf(value: unknown): string | null {
+/** An absolute path as the marker records it (a tmux socket or a session directory): without control characters. */
+function absolutePathOf(value: unknown): string | null {
   return typeof value === 'string' && value.startsWith('/') && !/[\u0000-\u001f\u007f]/.test(value) ? value : null;
 }
 
@@ -69,7 +72,7 @@ export function defaultTmuxSocket(): string {
 
 /** The tmux server of the calling process: the socket named in $TMUX, or the default server outside tmux. */
 export function callerTmuxSocket(): string {
-  const socket = socketOf((process.env.TMUX ?? '').split(',')[0]);
+  const socket = absolutePathOf((process.env.TMUX ?? '').split(',')[0]);
   return socket ?? defaultTmuxSocket();
 }
 
@@ -87,7 +90,7 @@ function readStartMarkers(omcRoot: string): StartMarker[] {
     try {
       const raw = JSON.parse(readFileSync(join(sessionsDir, entry.name, SESSION_STARTED_MARKER_FILE), 'utf-8')) as Record<string, unknown>;
       if (typeof raw.session_id !== 'string') continue;
-      const tmuxSocket = socketOf(raw.tmux_socket);
+      const tmuxSocket = absolutePathOf(raw.tmux_socket);
       markers.push({
         sessionId: raw.session_id,
         // A pane id names a pane only together with the socket of its tmux server. A marker without a socket predates
@@ -97,6 +100,7 @@ function readStartMarkers(omcRoot: string): StartMarker[] {
         startedAt: typeof raw.started_at === 'string' ? raw.started_at : '',
         bootId: typeof raw.boot_id === 'string' && raw.boot_id !== '' ? raw.boot_id : null,
         transcriptPath: typeof raw.transcript_path === 'string' ? raw.transcript_path : null,
+        cwd: absolutePathOf(raw.cwd),
       });
     } catch {
       // A missing or unreadable marker names no pane.
@@ -225,7 +229,7 @@ export function findSessionForPane(
   if (pid === null) return { ok: false, reason: `tmux does not report pane ${paneId}` };
   return {
     ok: true,
-    link: { paneId, panePid: pid, tmuxSocket: socket, sessionId: marker.sessionId, transcriptPath: marker.transcriptPath },
+    link: { paneId, panePid: pid, tmuxSocket: socket, sessionId: marker.sessionId, transcriptPath: marker.transcriptPath, cwd: marker.cwd },
   };
 }
 
@@ -289,11 +293,13 @@ export interface StartSessionOptions {
 
 /**
  * Replaces the process of a dead pane with `claude --resume <session>`. The session id is checked first, because
- * it is typed into a shell. `respawn-pane -k` is only called for a pane the caller has confirmed dead.
+ * it is typed into a shell. `respawn-pane -k` is only called for a pane the caller has confirmed dead. With `cwd` the pane
+ * starts in that directory, where the session ran; without it the pane starts in the directory it was created in.
  */
-export function respawnPane(paneId: string, sessionId: string, socket?: string | null): void {
+export function respawnPane(paneId: string, sessionId: string, socket?: string | null, cwd?: string | null): void {
   if (!SESSION_ID_PATTERN.test(sessionId)) throw new Error(`refusing to resume session id ${JSON.stringify(sessionId)}`);
-  tmuxExec(onSocket(socket, ['respawn-pane', '-k', '-t', paneId, `claude --resume ${sessionId}`]), {
+  const directory = cwd ? ['-c', cwd] : [];
+  tmuxExec(onSocket(socket, ['respawn-pane', '-k', ...directory, '-t', paneId, `claude --resume ${sessionId}`]), {
     stripTmux: true,
     stdio: 'pipe',
     timeout: 5000,
@@ -354,7 +360,7 @@ export async function startClaudeSession(options: StartSessionOptions): Promise<
       if (pid === null) return { ok: false, reason: `tmux does not report pane ${paneId}` };
       return {
         ok: true,
-        link: { paneId, panePid: pid, tmuxSocket: socket, sessionId: marker.sessionId, transcriptPath: marker.transcriptPath },
+        link: { paneId, panePid: pid, tmuxSocket: socket, sessionId: marker.sessionId, transcriptPath: marker.transcriptPath, cwd: marker.cwd },
       };
     }
     if (now() >= deadline) {

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { dirname, join, sep } from 'path';
 import { Command } from 'commander';
 
 import { RALPH_AFK_FEEDBACK_ENV, ralphCommand, ralphVerify } from '../commands/ralph.js';
@@ -672,5 +672,34 @@ describe('ralph verify approval store failures', () => {
     const accepted = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-store-fail', approve: code }, dir));
     expect(accepted.code).toBe(0);
     expect(existsSync(join(dir, 'store_fail_marker.txt'))).toBe(true);
+  });
+
+  it('names the approval store by its absolute path when CLAUDE_CONFIG_DIR is relative', () => {
+    const dir = repo();
+    const command = 'echo RELATIVE_CONFIG > relative_config_marker.txt';
+    writePrd(dir, [command]);
+    const cwdRoot = realpathSync.native(tempDir('omc-ralph-relative-config-'));
+    const previousCwd = process.cwd();
+    process.env.CLAUDE_CONFIG_DIR = 'relative-config';
+    process.chdir(cwdRoot);
+    try {
+      const shown = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-relative-config' }, dir));
+      const code = approvalCodeFrom(shown.output);
+
+      // A regular file where the approval directory belongs makes the approval write fail, and the refusal names the store.
+      const configDir = join(cwdRoot, 'relative-config');
+      const storeDir = join(configDir, '.omc', 'ralph-feedback-approvals');
+      mkdirSync(join(configDir, '.omc'), { recursive: true });
+      writeFileSync(storeDir, 'not a directory');
+
+      const refused = capture(() => ralphVerify({ writeBaseline: true, session: 'poc-relative-config', approve: code }, dir));
+      expect(refused.code).toBe(1);
+      expect(existsSync(join(dir, 'relative_config_marker.txt'))).toBe(false);
+      expect(refused.output).toContain(storeDir);
+      expect(refused.output).toContain(`${storeDir}${sep}`);
+      expect(refused.output).toContain(': ENOTDIR)');
+    } finally {
+      process.chdir(previousCwd);
+    }
   });
 });

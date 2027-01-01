@@ -509,6 +509,17 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(runWikiLifecycle(tempDir, input)).toEqual(receipt);
   });
 
+  it('finishes an interrupted correct whose content has CRLF line endings, as text pasted from Windows has', () => {
+    seed('auth.md', 'Auth', 'old text');
+    // The interrupted run wrote the replacement with CRLF line endings and stopped before it superseded the page.
+    leftReplacement({}, 'line one\r\nline two');
+
+    const receipt = runWikiLifecycle(tempDir, { ...resumeInput, requestId: 'req-correct-crlf', content: 'line one\r\nline two' });
+
+    expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', superseded_by: 'auth-v2.md' });
+    expect(receipt.effects.map(effect => effect.kind)).toEqual(['create', 'write']);
+  });
+
   it('finishes a correct that an interruption stopped before its receipt, and undo of it restores the page', () => {
     seed('auth.md', 'Auth', 'old text');
     const input = {
@@ -681,11 +692,11 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
     expect(fs.readFileSync(wikiPath('draft.md'), 'utf-8')).toContain('lifecycle: draft');
   });
 
-  it('serves a page that a hand-written lifecycle line marks withdrawn while the switch is off', () => {
+  it('does not serve a page that a hand-written lifecycle line marks withdrawn, while the switch is off', () => {
     seed('auth.md', 'Auth', 'old text', { lifecycle: 'withdrawn' });
     delete process.env.OMC_WIKI_HISTORY;
 
-    expect(queryWiki(tempDir, 'text').map(match => match.page.filename)).toEqual(['auth.md']);
+    expect(queryWiki(tempDir, 'text').map(match => match.page.filename)).toEqual([]);
   });
 
   it('refuses ingest into a page that is not active, and changes nothing', () => {
@@ -1295,6 +1306,109 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       requestId: 'req-withdraw-off',
       reason: 'switch off',
     })).toThrow(/OMC_WIKI_HISTORY=1/);
+  });
+
+  it('correct with decidedAt ends the old page on that day and starts the new one on it', () => {
+    seed('auth.md', 'Auth', 'old text', { valid_from: '2026-01-01' });
+
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      decidedAt: '2026-06-01',
+      expectedRevision: 1,
+      requestId: 'req-correct-decided',
+      reason: 'changed',
+    });
+
+    expect(readPage(tempDir, 'auth.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', valid_until: '2026-06-01' });
+    const next = readPage(tempDir, 'auth-v2.md')?.frontmatter;
+    expect(next?.valid_from).toBe('2026-06-01');
+    expect(next?.valid_until).toBeUndefined();
+  });
+
+  it('correct keeps origin, evidence and about of the page unless the request sets them', () => {
+    seed('auth.md', 'Auth', 'old text', { origin: 'owner', evidence: 'ticket 9', about: ['auth.ts'] });
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      requestId: 'req-correct-carry',
+      reason: 'fixed the flow',
+    });
+    expect(readPage(tempDir, 'auth-v2.md')?.frontmatter).toMatchObject({ origin: 'owner', evidence: 'ticket 9', about: ['auth.ts'] });
+
+    seed('billing.md', 'Billing', 'old text', { origin: 'owner', evidence: 'ticket 9', about: ['billing.ts'] });
+    runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'billing.md',
+      title: 'Billing v2',
+      content: 'new text',
+      origin: 'agent',
+      evidence: null,
+      about: null,
+      expectedRevision: 1,
+      requestId: 'req-correct-override',
+      reason: 'agent rewrote it',
+    });
+    const rewritten = readPage(tempDir, 'billing-v2.md')?.frontmatter;
+    expect(rewritten?.origin).toBe('agent');
+    expect(rewritten?.evidence).toBeUndefined();
+    expect(rewritten?.about).toBeUndefined();
+  });
+
+  it('correct refuses a decision day before the page holds from, a later day and an impossible day, and changes nothing', () => {
+    seed('auth.md', 'Auth', 'old text', { valid_from: '2026-03-01' });
+    const input = { action: 'correct' as const, page: 'auth.md', title: 'Auth v2', content: 'new text', expectedRevision: 1, reason: 'fixed the flow' };
+
+    expect(() => runWikiLifecycle(tempDir, { ...input, decidedAt: '2026-02-28', requestId: 'req-day-before' }))
+      .toThrow('the decision day 2026-02-28 is before auth.md holds from 2026-03-01');
+    expect(() => runWikiLifecycle(tempDir, { ...input, decidedAt: '2999-01-01', requestId: 'req-day-future' })).toThrow('after today');
+    expect(() => runWikiLifecycle(tempDir, { ...input, decidedAt: '2026-02-30', requestId: 'req-day-calendar' })).toThrow('calendar');
+
+    expect(listPages(tempDir).sort()).toEqual(['auth.md']);
+    expect(readPage(tempDir, 'auth.md')?.frontmatter.lifecycle).toBeUndefined();
+  });
+
+  it('correct refuses a page changed by hand since the request read it, and overwrites nothing', () => {
+    seed('auth.md', 'Auth', 'old text');
+    const read = sha256Hex(fs.readFileSync(wikiPath('auth.md')));
+    fs.appendFileSync(wikiPath('auth.md'), '\nAdded by hand.\n');
+
+    expect(() => runWikiLifecycle(tempDir, {
+      action: 'correct',
+      page: 'auth.md',
+      title: 'Auth v2',
+      content: 'new text',
+      expectedRevision: 1,
+      expectedSha256: read,
+      requestId: 'req-correct-hand',
+      reason: 'fixed the flow',
+    })).toThrow(/hash_mismatch/);
+
+    expect(listPages(tempDir).sort()).toEqual(['auth.md']);
+    expect(fs.readFileSync(wikiPath('auth.md'), 'utf-8')).toContain('Added by hand.');
+  });
+
+  it('supersede with decidedAt ends the replaced pages on that day and starts the survivor on it', () => {
+    seed('current.md', 'Current', 'current text');
+    seed('older.md', 'Older', 'older text', { valid_from: '2026-01-01' });
+
+    runWikiLifecycle(tempDir, {
+      action: 'supersede',
+      page: 'current.md',
+      replaces: ['older.md'],
+      decidedAt: '2026-05-01',
+      expectedRevision: 1,
+      requestId: 'req-supersede-decided',
+      reason: 'newer source',
+    });
+
+    expect(readPage(tempDir, 'older.md')?.frontmatter).toMatchObject({ lifecycle: 'superseded', valid_until: '2026-05-01' });
+    expect(readPage(tempDir, 'current.md')?.frontmatter.valid_from).toBe('2026-05-01');
   });
 
   describe('claims of a merged page', () => {

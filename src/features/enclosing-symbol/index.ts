@@ -246,17 +246,23 @@ export type SyntaxErrorResult =
   | { status: 'ok'; errors: SyntaxErrorAt[] }
   | Exclude<EnclosingResult, { status: 'ok' }>;
 
+// Leaf kinds that the grammar emits with no text where the source has none, such as the raw text of `<script></script>`.
+// Such a leaf is an empty token, not a MISSING token the parser inserted to recover.
+export const EMPTY_LEAF_KINDS = new Set(['raw_text']);
+
 /**
  * The parse errors under `root`, in document order: the ERROR nodes, and the MISSING tokens the parser inserts while it
- * recovers, which are nodes of zero width. The tree is walked and kinds are compared by name, because a kind rule did not
- * match ERROR nodes here. The root is never a missing token: an empty file is a zero-width root and parses cleanly.
+ * recovers, which are nodes of zero width except the empty leaves of EMPTY_LEAF_KINDS. The tree is walked and kinds are
+ * compared by name, because a kind rule did not match ERROR nodes here. The root is never a missing token: an empty file
+ * is a zero-width root and parses cleanly.
  */
 function errorNodesOf(root: SgNode): SgNode[] {
   const found: SgNode[] = [];
   const stack: SgNode[] = [root];
   for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
     const range = node.range();
-    const missing = node.parent() !== null && range.start.index === range.end.index;
+    const missing =
+      node.parent() !== null && range.start.index === range.end.index && !EMPTY_LEAF_KINDS.has(node.kind());
     if (node.kind() === 'ERROR' || missing) found.push(node);
     stack.push(...node.children());
   }

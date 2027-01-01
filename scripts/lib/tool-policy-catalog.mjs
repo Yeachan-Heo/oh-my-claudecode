@@ -198,7 +198,18 @@ function commandOf(words) {
     while (index < words.length && typeof words[index].value === 'string' && words[index].value.startsWith('-')) {
       const option = words[index].value;
       index += 1;
-      if (wrapper.val.includes(option)) index += 1;
+      if (option.startsWith('--')) {
+        if (wrapper.val.includes(option)) index += 1;
+        continue;
+      }
+      // A short cluster ends at its first letter that takes a value: the rest of the word is that value, or else the next word (-iu deploy, -uroot).
+      for (let at = 1; at < option.length; at += 1) {
+        if (wrapper.opt?.includes(option[at])) break;
+        if (wrapper.val.includes(`-${option[at]}`)) {
+          if (at === option.length - 1) index += 1;
+          break;
+        }
+      }
     }
     index += wrapper.skip ?? 0;
   }

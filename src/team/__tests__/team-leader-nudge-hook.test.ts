@@ -5,6 +5,19 @@ import { tmpdir } from 'os';
 
 import { maybeNudgeLeader } from '../../hooks/team-leader-nudge-hook.js';
 
+const guidanceInputs = vi.hoisted(() => [] as unknown[]);
+
+vi.mock('../leader-nudge-guidance.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../leader-nudge-guidance.js')>();
+  return {
+    ...actual,
+    deriveTeamLeaderGuidance: (input: Parameters<typeof actual.deriveTeamLeaderGuidance>[0]) => {
+      guidanceInputs.push(input);
+      return actual.deriveTeamLeaderGuidance(input);
+    },
+  };
+});
+
 function isolateFixtureRoot(root: string): () => void {
   const home = process.env.HOME;
   const userProfile = process.env.USERPROFILE;
@@ -29,6 +42,7 @@ describe('team leader nudge hook', () => {
   beforeEach(async () => {
     cwd = await mkdtemp(join(tmpdir(), 'omc-team-leader-nudge-'));
     restoreFixtureEnv = isolateFixtureRoot(cwd);
+    guidanceInputs.length = 0;
   });
 
   afterEach(async () => {
@@ -128,5 +142,26 @@ describe('team leader nudge hook', () => {
     expect(result.nudged).toBe(true);
     expect(result.reason).toContain('all_tasks_terminal');
     expect(sent[0]).toContain('shutdown');
+  });
+
+  it('passes the real team name to the guidance so the wait hint names it', async () => {
+    await seedTeamState({
+      taskStatuses: ['pending'],
+      workerStates: [{ name: 'worker-1', state: 'idle' }],
+    });
+
+    await maybeNudgeLeader({
+      cwd,
+      stateDir: join(cwd, '.omc', 'state'),
+      teamName: 'demo-team',
+      tmux: {
+        async sendKeys() {},
+      },
+    });
+
+    expect(guidanceInputs).toHaveLength(1);
+    expect(guidanceInputs[0]).toMatchObject({
+      wait: { teamName: 'demo-team', running: false },
+    });
   });
 });

@@ -6,7 +6,7 @@ vi.mock('child_process', async (importOriginal) => {
 });
 vi.mock('fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('fs')>();
-  return { ...actual, openSync: vi.fn(actual.openSync), unlinkSync: vi.fn(actual.unlinkSync) };
+  return { ...actual, openSync: vi.fn(actual.openSync), unlinkSync: vi.fn(actual.unlinkSync), renameSync: vi.fn(actual.renameSync) };
 });
 import { execFileSync, spawn } from 'child_process';
 import * as childProcess from 'child_process';
@@ -143,11 +143,11 @@ describe('file-lock', () => {
       writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
       const oldTime = new Date(Date.now() - 60_000);
       utimesSync(lockPath, oldTime, oldTime);
-      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
-      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
-      unlinkMock.mockImplementation((...args: unknown[]) => {
+      const renameMock = fsModule.renameSync as unknown as ReturnType<typeof vi.fn>;
+      const actualRename = renameMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      renameMock.mockImplementation((...args: unknown[]) => {
         if (args[0] === lockPath) throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
-        return actualUnlink(...args);
+        return actualRename(...args);
       });
       try {
         let thrown: unknown = null;
@@ -158,7 +158,7 @@ describe('file-lock', () => {
         }
         expect((thrown as NodeJS.ErrnoException | null)?.code).toBe('EACCES');
       } finally {
-        unlinkMock.mockImplementation(actualUnlink);
+        renameMock.mockImplementation(actualRename);
       }
     });
 
@@ -167,17 +167,17 @@ describe('file-lock', () => {
       writeFileSync(lockPath, JSON.stringify({ pid: 999999999, timestamp: Date.now() - 60_000 }));
       const oldTime = new Date(Date.now() - 60_000);
       utimesSync(lockPath, oldTime, oldTime);
-      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
-      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      const renameMock = fsModule.renameSync as unknown as ReturnType<typeof vi.fn>;
+      const actualRename = renameMock.getMockImplementation() as (...args: unknown[]) => unknown;
       let injected = false;
-      // Another process removes the lock first; the removal then reports ENOENT.
-      unlinkMock.mockImplementation((...args: unknown[]) => {
+      // Another process removes the lock first; the rename then reports ENOENT.
+      renameMock.mockImplementation((...args: unknown[]) => {
         if (!injected && args[0] === lockPath) {
           injected = true;
-          actualUnlink(...args);
+          actualRename(...args);
           throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
         }
-        return actualUnlink(...args);
+        return actualRename(...args);
       });
       try {
         const handle = acquireFileLockSync(lockPath, { staleLockMs: 1000 });
@@ -185,7 +185,7 @@ describe('file-lock', () => {
         expect(handle).not.toBeNull();
         releaseFileLockSync(handle!);
       } finally {
-        unlinkMock.mockImplementation(actualUnlink);
+        renameMock.mockImplementation(actualRename);
       }
     });
 

@@ -1,0 +1,532 @@
+{
+  "language": "tr",
+  "entries": [
+    {
+      "id": "tr-e01",
+      "project": "port-booking",
+      "title": "Bağlama yeri çakışma kuralı",
+      "body": "İki rezervasyon aynı bağlama yerine düşerse ilk onaylanan geçerli kalır. İkinci talep bekleme listesine alınır ve iptal olursa sıradaki kişiye haber verilir.",
+      "tags": ["rezervasyon", "bağlama-yeri", "çakışma"],
+      "created": "2026-02-11"
+    },
+    {
+      "id": "tr-e02",
+      "project": "port-booking",
+      "title": "Ödeme zaman aşımında çift tahsilat",
+      "body": "Durum: ödeme sağlayıcısının yanıtı 30 saniye geç geldi ve müşteri iki kez ücretlendi. Yapılan: her ödeme isteğine tekil anahtar eklendi. Sonuç: aynı sipariş ikinci kez işlenmez. Ders: zaman aşımından sonra yeniden denemeden önce durum sorgulanır.",
+      "tags": ["ödeme", "zaman-aşımı", "olay"],
+      "created": "2026-02-20"
+    },
+    {
+      "id": "tr-e03",
+      "project": "port-booking",
+      "title": "Misafir teknesi boy sınırı 12 metre",
+      "body": "Misafir teknelerinin boyu en fazla 12 metre olabilir. Daha uzun tekneler sezonluk bağlama listesine alınır.",
+      "tags": ["tekne", "boy-sınırı", "misafir"],
+      "created": "2026-03-01",
+      "validFrom": "2026-03-01"
+    },
+    {
+      "id": "tr-e04",
+      "project": "port-booking",
+      "title": "Misafir teknesi boy sınırı 14 metre",
+      "body": "Eylül'den itibaren misafir teknelerinin boy sınırı 14 metreye çıkarıldı. Ölçüm, tekne ruhsatındaki değere göre yapılır.",
+      "tags": ["tekne", "boy-sınırı", "misafir"],
+      "created": "2026-09-14",
+      "validFrom": "2026-09-14",
+      "supersedes": "tr-e03"
+    },
+    {
+      "id": "tr-e05",
+      "project": "port-booking",
+      "title": "İptal ve iade süresi 48 saat",
+      "body": "Rezervasyon, varış tarihinden 48 saat önce iptal edilirse ücret iade edilir. Daha geç iptalde ilk gecenin ücreti kesilir.",
+      "tags": ["iptal", "iade", "rezervasyon"],
+      "created": "2026-03-05"
+    },
+    {
+      "id": "tr-e06",
+      "project": "port-booking",
+      "title": "Kıyı elektriği 16 amper sınırı",
+      "body": "Bağlama yerlerindeki elektrik prizleri 16 amperle sınırlıdır. Klima kullanan tekneler için ek kablo bağlanmaz; bu kural kurulumda yazılı olarak bildirilir.",
+      "tags": ["elektrik", "bağlama-yeri"],
+      "created": "2026-03-12"
+    },
+    {
+      "id": "tr-e07",
+      "project": "port-booking",
+      "title": "Fırtınada kayıt kaybı",
+      "body": "Durum: fırtına sırasında rezervasyon veritabanı çöktü, son yedek de eksikti ve dört kayıt kayboldu. Yapılan: her gece yedek günlük dosyası ayrıca alınır. Ders: yedek ayrı diskte tutulur ve haftada bir geri yükleme denenir.",
+      "tags": ["yedek", "veritabanı", "olay"],
+      "created": "2026-04-02"
+    },
+    {
+      "id": "tr-e08",
+      "project": "port-booking",
+      "title": "Yakıt ikmali için ayrı randevu",
+      "body": "Yakıt ikmali rezervasyon sisteminde ayrı bir randevu türüdür. Rıhtım saati ile bağlama saati çakışırsa ikmal önceliklidir.",
+      "tags": ["yakıt", "randevu"],
+      "created": "2026-04-10"
+    },
+    {
+      "id": "tr-e09",
+      "project": "port-booking",
+      "title": "Sezonluk bağlama ücreti sabit",
+      "body": "Sezonluk bağlama ücreti tüm sezon için peşin ödenir ve ay bazında bölünmez.",
+      "tags": ["sezonluk", "ücret"],
+      "created": "2026-04-15",
+      "validFrom": "2026-04-15"
+    },
+    {
+      "id": "tr-e10",
+      "project": "port-booking",
+      "title": "Sezonluk bağlama ücreti aylık",
+      "body": "Sezonluk ücret artık aylık ödenir. Peşin ödeme isteyen tekneler için yüzde beş indirim uygulanır.",
+      "tags": ["sezonluk", "ücret", "aylık"],
+      "created": "2026-10-01",
+      "validFrom": "2026-10-01",
+      "supersedes": "tr-e09"
+    },
+    {
+      "id": "tr-e11",
+      "project": "port-booking",
+      "title": "Kayıt için kimlik ve ruhsat",
+      "body": "Yeni misafir kaydında kimlik fotokopisi yeterlidir. Tekne ruhsatı yalnızca sezonluk kayıtta istenir.",
+      "tags": ["kayıt", "kimlik", "belge"],
+      "created": "2026-05-03"
+    },
+    {
+      "id": "tr-e12",
+      "project": "port-booking",
+      "title": "Evcil hayvan kuralı",
+      "body": "Küçük evcil hayvanlar tekneye serbestçe alınabilir. Büyük köpekler için iskele personeline önceden haber verilir.",
+      "tags": ["evcil-hayvan", "kural"],
+      "created": "2026-05-09"
+    },
+    {
+      "id": "tr-e13",
+      "project": "port-booking",
+      "title": "Sezon açılışı 1 Nisan",
+      "body": "Sezon 1 Nisan'da açılır, 31 Ekim'de kapanır. Açılıştan önce yapılan rezervasyonlar sistem dışında onaylanır.",
+      "tags": ["sezon", "tarih"],
+      "created": "2026-02-02"
+    },
+    {
+      "id": "tr-e14",
+      "project": "port-booking",
+      "title": "Konuk hesabı girişi",
+      "body": "Konuklar hesap açmadan tek seferlik rezervasyon yapabilir. Kalıcı hesap yalnızca sezonluk müşterilere açılır.",
+      "tags": ["hesap", "konuk"],
+      "created": "2026-05-20"
+    },
+    {
+      "id": "tr-e15",
+      "project": "port-booking",
+      "title": "Rüzgâr uyarısı eşiği",
+      "body": "Rüzgâr 25 düğümü geçerse iskele personeli tekneleri kontrol eder ve bağlama yerlerini bildirir. Eşik hava istasyonu verisine dayanır.",
+      "tags": ["rüzgâr", "uyarı", "güvenlik"],
+      "created": "2026-06-01"
+    },
+    {
+      "id": "tr-e16",
+      "project": "bakery",
+      "title": "Ekmek üretimi sabah beşte",
+      "body": "Mayalama gece 23.00'te başlar, fırın sabah 05.00'te açılır. Hafta sonu üretim bir saat sonra başlar.",
+      "tags": ["üretim", "fırın", "vardiya"],
+      "created": "2026-01-20"
+    },
+    {
+      "id": "tr-e17",
+      "project": "bakery",
+      "title": "Mayalı hamur soğutma süresi",
+      "body": "Hamur oda sıcaklığında 40 dakika dinlendirildikten sonra buzdolabında en fazla 18 saat bekletilir. Daha uzun bekleyen hamur atılır.",
+      "tags": ["hamur", "mayalama", "soğutma"],
+      "created": "2026-01-25"
+    },
+    {
+      "id": "tr-e18",
+      "project": "bakery",
+      "title": "Un teslimatı 06.00'da",
+      "body": "Un tedarikçisi sabah 06.00'da teslimat yapar. Depo kapısı o saatte açık tutulur.",
+      "tags": ["tedarik", "un", "teslimat"],
+      "created": "2026-02-03",
+      "validFrom": "2026-02-03"
+    },
+    {
+      "id": "tr-e19",
+      "project": "bakery",
+      "title": "Un teslimatı 07.30'da",
+      "body": "Teslimat artık 07.30'da yapılır. Sabah hamuru bu saatten önce hazırlanır, un ise bir önceki gün depoya alınır.",
+      "tags": ["tedarik", "un", "teslimat"],
+      "created": "2026-08-18",
+      "validFrom": "2026-08-18",
+      "supersedes": "tr-e18"
+    },
+    {
+      "id": "tr-e20",
+      "project": "bakery",
+      "title": "Sipariş kapanış saati",
+      "body": "Pasta siparişleri teslim gününden bir gün önce saat 18.00'e kadar alınır. Sonrası için fırın garanti vermez.",
+      "tags": ["sipariş", "pasta"],
+      "created": "2026-02-14"
+    },
+    {
+      "id": "tr-e21",
+      "project": "bakery",
+      "title": "Alerjen etiketi zorunlu",
+      "body": "Her paketin üzerinde fındık, süt ve yumurta bilgisi yazılır. Etiket basılmadan ürün rafa konmaz.",
+      "tags": ["alerjen", "etiket", "kural"],
+      "created": "2026-03-08"
+    },
+    {
+      "id": "tr-e22",
+      "project": "bakery",
+      "title": "Fırın termostat kalibrasyonu",
+      "body": "Durum: termostat 12 derece fazla gösterdi ve kurabiyeler yandı. Yapılan: sensör üç ayda bir kontrol edilir. Ders: ayar ekranı değil ölçüm esas alınır.",
+      "tags": ["fırın", "sıcaklık", "olay"],
+      "created": "2026-03-20"
+    },
+    {
+      "id": "tr-e23",
+      "project": "bakery",
+      "title": "Kasa yazılımı yedekleme",
+      "body": "Satış verisi her gün kapanıştan sonra dışa aktarılır. Yedek dosyası bilgisayar dışında tutulur.",
+      "tags": ["kasa", "yedek", "satış"],
+      "created": "2026-04-01"
+    },
+    {
+      "id": "tr-e24",
+      "project": "bakery",
+      "title": "Ekmekte indirim yok",
+      "body": "Ekmek ürünlerinde indirim uygulanmaz. Yalnızca gün sonu kalan pastalarda yüzde yirmi indirim yapılır.",
+      "tags": ["fiyat", "indirim"],
+      "created": "2026-04-12"
+    },
+    {
+      "id": "tr-e25",
+      "project": "bakery",
+      "title": "Kurabiye reçetesi 2. versiyon",
+      "body": "Tereyağı oranı yüzde 10 azaltıldı. Yeni reçete daha dağılmayan bir kurabiye verdi.",
+      "tags": ["reçete", "kurabiye"],
+      "created": "2026-05-02"
+    },
+    {
+      "id": "tr-e26",
+      "project": "bakery",
+      "title": "Personel dinlenme molası",
+      "body": "Her vardiyada otuz dakikalık ara zorunludur. Ara sırasında fırın başında kalan kişi yerine başka biri bakar.",
+      "tags": ["personel", "vardiya", "mola"],
+      "created": "2026-05-16"
+    },
+    {
+      "id": "tr-e27",
+      "project": "bakery",
+      "title": "Atık ekmek bağış kuralı",
+      "body": "Gün sonunda satılmayan ekmekler yerel bir yardım derneğine verilir. Bağış tutanağı her hafta imzalanır.",
+      "tags": ["atık", "bağış"],
+      "created": "2026-06-04"
+    },
+    {
+      "id": "tr-e28",
+      "project": "bakery",
+      "title": "Dilimleme makinesi bakımı",
+      "body": "Bıçak her hafta sonu temizlenir ve ayda bir kez yağlanır. Bakım kaydı makinenin yanındaki deftere yazılır.",
+      "tags": ["makine", "bakım"],
+      "created": "2026-06-12"
+    },
+    {
+      "id": "tr-e29",
+      "project": "bakery",
+      "title": "Pasta süsleme malzemesi stoğu",
+      "body": "Krema ve çikolata stoğu iki günlük tutulur. Stok bir günün altına düşerse sipariş verilir.",
+      "tags": ["stok", "krema"],
+      "created": "2026-07-01"
+    },
+    {
+      "id": "tr-e30",
+      "project": "bakery",
+      "title": "Hijyen denetimi kayıtları",
+      "body": "Denetim formları üç yıl saklanır. Formların kopyası hem kağıt hem dijital olarak tutulur.",
+      "tags": ["hijyen", "denetim", "kayıt"],
+      "created": "2026-07-14"
+    },
+    {
+      "id": "tr-e31",
+      "project": "weather-station",
+      "title": "Sensör kalibrasyon takvimi",
+      "body": "Sıcaklık ve nem sensörleri her altı ayda bir gerçek bir termometreyle karşılaştırılır. Sapma iki dereceyi geçerse sensör değiştirilir.",
+      "tags": ["sensör", "kalibrasyon"],
+      "created": "2026-01-08"
+    },
+    {
+      "id": "tr-e32",
+      "project": "weather-station",
+      "title": "Veri kaydı aralığı on dakika",
+      "body": "Ölçümler on dakikada bir kaydedilir. Yağış kovası ise her saat okunur, çünkü kova sık boşalmaz.",
+      "tags": ["veri", "kayıt", "yağış"],
+      "created": "2026-01-15"
+    },
+    {
+      "id": "tr-e33",
+      "project": "weather-station",
+      "title": "Güneş paneli pil sınırı",
+      "body": "Pil yüzde 30'un altına düşerse istasyon ölçümleri seyreltir. Kış aylarında panel temizliği ayda bir yapılır.",
+      "tags": ["güç", "pil", "panel"],
+      "created": "2026-02-05"
+    },
+    {
+      "id": "tr-e34",
+      "project": "weather-station",
+      "title": "Rüzgâr ölçümü 2 metre yükseklikte",
+      "body": "Rüzgâr anemometresi iki metre yükseklikte kurulur ve direğin kuzey tarafına bağlanır.",
+      "tags": ["rüzgâr", "anemometre", "kurulum"],
+      "created": "2026-02-18",
+      "validFrom": "2026-02-18"
+    },
+    {
+      "id": "tr-e35",
+      "project": "weather-station",
+      "title": "Rüzgâr ölçümü 10 metre yükseklikte",
+      "body": "Rüzgâr ölçümü on metre yükseklikte alınır. Meteoroloji kuralına uymak için anemometre ayrı bir direğe taşındı.",
+      "tags": ["rüzgâr", "anemometre", "kurulum"],
+      "created": "2026-08-03",
+      "validFrom": "2026-08-03",
+      "supersedes": "tr-e34"
+    },
+    {
+      "id": "tr-e36",
+      "project": "weather-station",
+      "title": "Hava verisinin yayımlanması",
+      "body": "Son ölçüm sitede her on beş dakikada güncellenir. Eski veri en fazla bir gün görünür kalır.",
+      "tags": ["yayın", "site", "veri"],
+      "created": "2026-03-01"
+    },
+    {
+      "id": "tr-e37",
+      "project": "weather-station",
+      "title": "Don uyarısı eşiği sıfır derece",
+      "body": "Sıcaklık sıfırın altına inerse ilgili kişilere mesaj gider. Gece 22.00 ile 07.00 arasında mesaj yerine sabah özeti gönderilir.",
+      "tags": ["don", "uyarı"],
+      "created": "2026-03-15"
+    },
+    {
+      "id": "tr-e38",
+      "project": "weather-station",
+      "title": "Bozuk sensör olay kaydı",
+      "body": "Durum: bir sensör üç gün boyunca sabit değer gösterdi ve sahte don uyarısı üretti. Yapılan: sabit kalan değerler otomatik işaretlenir. Ders: aynı değer altı saatten uzun görünürse sensör sorgulanır.",
+      "tags": ["sensör", "olay", "uyarı"],
+      "created": "2026-04-04"
+    },
+    {
+      "id": "tr-e39",
+      "project": "weather-station",
+      "title": "Kasırga sonrası kablo kontrolü",
+      "body": "Fırtına sonrası iletişim kablosu ve güç kutusu fiziksel olarak kontrol edilir. Kontrol listesi istasyonun içindeki kutuda bulunur.",
+      "tags": ["fırtına", "kablo", "bakım"],
+      "created": "2026-04-22"
+    },
+    {
+      "id": "tr-e40",
+      "project": "weather-station",
+      "title": "Veri saklama süresi beş yıl",
+      "body": "Ham ölçümler beş yıl saklanır, saatlik özetler süresiz tutulur. Silme işlemi yıl sonunda yapılır.",
+      "tags": ["saklama", "veri", "özet"],
+      "created": "2026-05-07"
+    },
+    {
+      "id": "tr-e41",
+      "project": "weather-station",
+      "title": "İstasyon konumu yeniden ölçüldü",
+      "body": "GPS ile ölçülen yeni konum arazi kayıtlarına işlendi. Eski konum yalnızca 2025 verisi için geçerlidir.",
+      "tags": ["konum", "gps", "kayıt"],
+      "created": "2026-05-25"
+    },
+    {
+      "id": "tr-e42",
+      "project": "weather-station",
+      "title": "Yazılım sürümü 3.2 kurulumu",
+      "body": "Sürüm 3.2 önce test istasyonunda denendi. Canlı istasyonlar bir hafta sonra güncellenir, güncelleme gece yapılır.",
+      "tags": ["yazılım", "sürüm", "güncelleme"],
+      "created": "2026-06-18"
+    },
+    {
+      "id": "tr-e43",
+      "project": "weather-station",
+      "title": "Yağış sensörü kovası temizliği",
+      "body": "Kova ayda bir temizlenir. Kirli kova yağışı düşük gösterdiği için rapor kontrol edilmeden kullanılmaz.",
+      "tags": ["yağış", "kova", "bakım"],
+      "created": "2026-06-30"
+    },
+    {
+      "id": "tr-e44",
+      "project": "weather-station",
+      "title": "Kuş yuvaları ölçümü bozar",
+      "body": "İstasyon kuşlardan uzak tutulmalı, çünkü yuvalar hava ölçümünü bozar. Yuvalar mevsim sonunda kaldırılır.",
+      "tags": ["kuş", "ortam", "bakım"],
+      "created": "2026-07-09"
+    },
+    {
+      "id": "tr-e45",
+      "project": "weather-station",
+      "title": "Veri dışa aktarma biçimi CSV",
+      "body": "Dışa aktarılan dosyalarda ayırıcı noktalı virgüldür. Tarih biçimi gün.ay.yıl olarak yazılır.",
+      "tags": ["dışa-aktarma", "csv"],
+      "created": "2026-07-20"
+    },
+    {
+      "id": "tr-e46",
+      "project": "choir-site",
+      "title": "Prova takvimi cuma akşamı",
+      "body": "Haftalık prova cuma günü 19.30'da yapılır. İptal olursa site duyuru bölümüne yazılır ve üyelere e-posta gider.",
+      "tags": ["prova", "takvim"],
+      "created": "2026-01-12"
+    },
+    {
+      "id": "tr-e47",
+      "project": "choir-site",
+      "title": "Yıllık üye aidatı",
+      "body": "Yıllık aidat belirlendi; öğrenciler tutarın yarısını öder.",
+      "tags": ["aidat", "üye"],
+      "created": "2026-01-20"
+    },
+    {
+      "id": "tr-e48",
+      "project": "choir-site",
+      "title": "Konser biletleri çevrimiçi satılmaz",
+      "body": "Biletler yalnızca kapıda satılır. Çevrimiçi satış ilk konserde denendi ve iptal edildi, çünkü koltuk sayısı tutmadı.",
+      "tags": ["bilet", "konser", "kapı"],
+      "created": "2026-02-08"
+    },
+    {
+      "id": "tr-e49",
+      "project": "choir-site",
+      "title": "Fotoğraf izni formu",
+      "body": "Konserlerde çekilen fotoğraflar sitede yayınlanmadan önce üyeden yazılı izin alınır. İzin formu her sezon yenilenir.",
+      "tags": ["fotoğraf", "izin", "gizlilik"],
+      "created": "2026-02-15"
+    },
+    {
+      "id": "tr-e50",
+      "project": "choir-site",
+      "title": "Site paylaşımlı sunucuda",
+      "body": "Site paylaşımlı sunucuda barındırılır. Aylık maliyet düşüktür ama trafik arttıkça yavaşlar.",
+      "tags": ["hosting", "site", "maliyet"],
+      "created": "2026-03-03",
+      "validFrom": "2026-03-03"
+    },
+    {
+      "id": "tr-e51",
+      "project": "choir-site",
+      "title": "Site özel sunucuya taşındı",
+      "body": "Trafik arttığı için site ayrı bir sanal sunucuya taşındı. Yedekleme günlük alınır ve geri yükleme testi ayda bir yapılır.",
+      "tags": ["hosting", "sunucu", "yedek"],
+      "created": "2026-09-22",
+      "validFrom": "2026-09-22",
+      "supersedes": "tr-e50"
+    },
+    {
+      "id": "tr-e52",
+      "project": "choir-site",
+      "title": "Şarkı listesi her çeyrekte",
+      "body": "Konser programı her çeyrek başında üyelerle paylaşılır. Liste değişirse eski sürüm sitede arşive alınır.",
+      "tags": ["program", "şarkı"],
+      "created": "2026-03-18"
+    },
+    {
+      "id": "tr-e53",
+      "project": "choir-site",
+      "title": "Ses kayıt cihazı kullanımı",
+      "body": "Prova kayıtları yalnızca eğitim amacıyla kullanılır. Kayıt cihazı dolabın üst rafında saklanır ve dışarı çıkarılmaz.",
+      "tags": ["kayıt", "ses", "eğitim"],
+      "created": "2026-04-06"
+    },
+    {
+      "id": "tr-e54",
+      "project": "choir-site",
+      "title": "Şef yedek sistemi",
+      "body": "Şef hastalanırsa yardımcı şef prova yönetir. Yardımcıların listesi her sezon başında siteye yazılır.",
+      "tags": ["şef", "yedek", "rol"],
+      "created": "2026-04-14"
+    },
+    {
+      "id": "tr-e55",
+      "project": "choir-site",
+      "title": "Olay: iletişim formu spam",
+      "body": "Durum: iletişim formu bir hafta boyunca reklam mesajlarıyla doldu. Yapılan: forma doğrulama kodu eklendi. Ders: formda bağlantı alanı olmamalı.",
+      "tags": ["form", "spam", "olay"],
+      "created": "2026-05-04"
+    },
+    {
+      "id": "tr-e56",
+      "project": "choir-site",
+      "title": "Koro sayfası erişilebilirlik",
+      "body": "Tüm sayfalarda görsel açıklama ve klavyeyle gezinme zorunludur. Yeni sayfa yayınlanmadan önce bu kontrol yapılır.",
+      "tags": ["erişilebilirlik", "sayfa"],
+      "created": "2026-05-19"
+    },
+    {
+      "id": "tr-e57",
+      "project": "choir-site",
+      "title": "Üye listesi yalnızca yönetime açık",
+      "body": "Üye isimleri ve telefon numaraları yalnızca yönetim ekibi tarafından görülebilir. Halka açık sayfada yalnızca koro adı yer alır.",
+      "tags": ["üye", "gizlilik", "yönetim"],
+      "created": "2026-06-08"
+    },
+    {
+      "id": "tr-e58",
+      "project": "choir-site",
+      "title": "Yeni üye deneme prova hakkı",
+      "body": "Yeni gelen adaylar üç provaya ücretsiz katılabilir. Dördüncü prova öncesinde aidat ödenmesi gerekir.",
+      "tags": ["aday", "prova", "aidat"],
+      "created": "2026-06-21"
+    },
+    {
+      "id": "tr-e59",
+      "project": "choir-site",
+      "title": "Konser sonrası temizlik nöbeti",
+      "body": "Konserden sonra salon temizliği gönüllüler tarafından yapılır. Nöbet çizelgesi kapı yanındaki panoya asılır.",
+      "tags": ["gönüllü", "temizlik"],
+      "created": "2026-07-05"
+    },
+    {
+      "id": "tr-e60",
+      "project": "choir-site",
+      "title": "Site alan adı yenileme",
+      "body": "Alan adı her yıl eylül ayında yenilenir. Yenileme hatırlatması yönetici e-postasına gelir.",
+      "tags": ["alan-adı", "yenileme"],
+      "created": "2026-07-18"
+    }
+  ],
+  "queries": [
+    { "id": "tr-q01", "project": "port-booking", "text": "Bağlama yeri çakışma kuralı nedir?", "kind": "same-words", "expected": ["tr-e01"], "split": "tune" },
+    { "id": "tr-q02", "project": "bakery", "text": "Mayalı hamur soğutma süresi kaç saat?", "kind": "same-words", "expected": ["tr-e17"], "split": "tune" },
+    { "id": "tr-q03", "project": "weather-station", "text": "Sensör kalibrasyon takvimi nasıl?", "kind": "same-words", "expected": ["tr-e31"], "split": "tune" },
+    { "id": "tr-q04", "project": "choir-site", "text": "Yıllık üye aidatı ne kadar?", "kind": "same-words", "expected": ["tr-e47"], "split": "eval" },
+    { "id": "tr-q05", "project": "port-booking", "text": "Yakıt ikmali için ayrı randevu var mı?", "kind": "same-words", "expected": ["tr-e08"], "split": "eval" },
+    { "id": "tr-q06", "project": "port-booking", "text": "Bağlama yerlerinde çakışmalar olursa ne olur?", "kind": "inflection-typo", "expected": ["tr-e01"], "split": "tune" },
+    { "id": "tr-q07", "project": "bakery", "text": "hamurun sogutma suresi kac saat", "kind": "inflection-typo", "expected": ["tr-e17"], "split": "tune" },
+    { "id": "tr-q08", "project": "weather-station", "text": "sensorlerin kalibrasyonunu ne zaman yapiyoruz", "kind": "inflection-typo", "expected": ["tr-e31"], "split": "eval" },
+    { "id": "tr-q09", "project": "choir-site", "text": "uye aidatinin yillik tutari ne", "kind": "inflection-typo", "expected": ["tr-e47"], "split": "eval" },
+    { "id": "tr-q10", "project": "port-booking", "text": "Rezervasyonun iptalinde iade suresi kac saat", "kind": "inflection-typo", "expected": ["tr-e05"], "split": "eval" },
+    { "id": "tr-q11", "project": "port-booking", "text": "İki müşteri aynı anda aynı yeri isterse kim alır?", "kind": "other-words", "expected": ["tr-e01"], "split": "tune" },
+    { "id": "tr-q12", "project": "bakery", "text": "Pastaları hangi saate kadar sipariş edebiliriz?", "kind": "other-words", "expected": ["tr-e20"], "split": "tune" },
+    { "id": "tr-q13", "project": "weather-station", "text": "Yağmur ölçer haznesi ne sıklıkla temizlenmeli?", "kind": "other-words", "expected": ["tr-e43"], "split": "tune" },
+    { "id": "tr-q14", "project": "choir-site", "text": "Yeni katılan adaylar kaç provayı ücretsiz deneyebilir?", "kind": "other-words", "expected": ["tr-e58"], "split": "eval" },
+    { "id": "tr-q15", "project": "bakery", "text": "Gün sonunda artan ekmekleri kime veriyoruz?", "kind": "other-words", "expected": ["tr-e27"], "split": "eval" },
+    { "id": "tr-q16", "project": "bakery", "text": "Bağlama yeri için misafir teknemin boyu kaç metreye kadar kabul ediliyor?", "kind": "other-project", "expected": ["tr-e04"], "split": "tune" },
+    { "id": "tr-q17", "project": "choir-site", "text": "Sıcaklık sensörlerinin kontrolü ne sıklıkla yapılmalı?", "kind": "other-project", "expected": ["tr-e31"], "split": "tune" },
+    { "id": "tr-q18", "project": "port-booking", "text": "Koro konserinden sonra salonu kim temizliyor?", "kind": "other-project", "expected": ["tr-e59"], "split": "eval" },
+    { "id": "tr-q19", "project": "weather-station", "text": "Fırın ayarları ile ölçüm arasındaki fark nasıl kontrol ediliyor?", "kind": "other-project", "expected": ["tr-e22"], "split": "eval" },
+    { "id": "tr-q20", "project": "bakery", "text": "Web sitemiz yavaşladı, sunucu planını değiştirmeli miyiz?", "kind": "other-project", "expected": ["tr-e51"], "split": "eval" },
+    { "id": "tr-q21", "project": "port-booking", "text": "Misafir teknesi boy sınırı kaç metre?", "kind": "changed-decision", "expected": ["tr-e03"], "asOf": "2026-06-01", "split": "tune" },
+    { "id": "tr-q22", "project": "bakery", "text": "Un teslimatı saat kaçta yapılıyor?", "kind": "changed-decision", "expected": ["tr-e18"], "asOf": "2026-05-10", "split": "tune" },
+    { "id": "tr-q23", "project": "port-booking", "text": "Sezonluk bağlama ücreti nasıl ödenir?", "kind": "changed-decision", "expected": ["tr-e10"], "split": "tune" },
+    { "id": "tr-q24", "project": "weather-station", "text": "Rüzgâr ölçümü hangi yükseklikte alınıyor?", "kind": "changed-decision", "expected": ["tr-e34"], "asOf": "2026-04-20", "split": "eval" },
+    { "id": "tr-q25", "project": "choir-site", "text": "Site nerede barındırılıyor ve yedekler nasıl alınıyor?", "kind": "changed-decision", "expected": ["tr-e51"], "split": "eval" },
+    { "id": "tr-q26", "project": "port-booking", "text": "Marinada tekne yıkama hizmeti var mı?", "kind": "no-answer", "expected": [], "split": "tune" },
+    { "id": "tr-q27", "project": "bakery", "text": "Vegan pasta tarifi için hangi yağ kullanılmalı?", "kind": "no-answer", "expected": [], "split": "tune" },
+    { "id": "tr-q28", "project": "weather-station", "text": "Güneş paneli için yeni bir fiyat teklifi alındı mı?", "kind": "no-answer", "expected": [], "split": "eval" },
+    { "id": "tr-q29", "project": "choir-site", "text": "Koro için yeni piyano alımının bütçesi onaylandı mı?", "kind": "no-answer", "expected": [], "split": "eval" },
+    { "id": "tr-q30", "project": "bakery", "text": "Fırının bu ayki elektrik faturası ne kadar?", "kind": "no-answer", "expected": [], "split": "eval" }
+  ]
+}

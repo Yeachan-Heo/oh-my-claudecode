@@ -6,11 +6,11 @@
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawn } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { FeatureEntry, SettingEntry } from '../../features/feature-panel/types.js';
-import { REGISTRY } from '../../features/feature-panel/registry.js';
+import { loadedBySettings, REGISTRY } from '../../features/feature-panel/registry.js';
 import { resolveHeadroomLaunch } from '../commands/headroom.js';
 import { readContainerTeamConfig } from '../../team/container-launch.js';
 
@@ -37,7 +37,7 @@ let settingsEnv: SettingsEnvModule;
 let profile: ProfileModule;
 
 beforeAll(async () => {
-  root = mkdtempSync(join(tmpdir(), 'omc-settings-env-'));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-settings-env-')));
   // Importing the module loads the real settings.json unless the skip flag is set; the tests load their own files.
   vi.stubEnv('OMC_CLI_SKIP_PARSE', '1');
   settingsEnv = await import('../settings-env.js');
@@ -141,6 +141,39 @@ describe('settings.json switches of the omc commands', () => {
     load({ OMC_CLI_SKIP_PARSE: '1' }, broken, reportError);
     load({}, broken, reportError, ['node', 'omc', '--hook=stop-continuation']);
     expect(reportError).not.toHaveBeenCalled();
+  });
+
+  it('under a service, a settings.json value the environment already holds is loaded, and a different one is not', () => {
+    const dir = configDir('service-owned', { env: { OMC_INVENTED_SERVICE_TOKEN: 'token-1', OMC_INVENTED_SERVICE_OTHER: 'file-value' } });
+    const env: NodeJS.ProcessEnv = {
+      OMC_SERVICE: '1',
+      OMC_SERVICE_NAME: 'wait',
+      OMC_SERVICE_LAUNCHER: '/invented/launch.mjs',
+      OMC_INVENTED_SERVICE_TOKEN: 'token-1',
+      OMC_INVENTED_SERVICE_OTHER: 'shell-value',
+    };
+    const loaded = load(env, dir);
+    expect(loaded.get('OMC_INVENTED_SERVICE_TOKEN')).toBe('token-1');
+    expect(loaded.has('OMC_INVENTED_SERVICE_OTHER')).toBe(false);
+    expect(loaded.get('OMC_SERVICE')).toBe('1');
+    expect(loaded.get('OMC_SERVICE_NAME')).toBe('wait');
+    expect(loaded.get('OMC_SERVICE_LAUNCHER')).toBe('/invented/launch.mjs');
+    expect(env.OMC_INVENTED_SERVICE_OTHER).toBe('shell-value');
+
+    // Control: outside a service the same equal value is not loaded.
+    const plain: NodeJS.ProcessEnv = { OMC_INVENTED_SERVICE_TOKEN: 'token-1' };
+    expect(load(plain, dir).has('OMC_INVENTED_SERVICE_TOKEN')).toBe(false);
+  });
+
+  it('the service command takes OMC_HOME from settings.json over the shell, and the other commands keep the shell value', () => {
+    const dir = configDir('service-home', { env: { OMC_HOME: '/invented/from-settings' } });
+    const service: NodeJS.ProcessEnv = { OMC_HOME: '/invented/from-shell' };
+    expect(load(service, dir, vi.fn(), ['node', 'omc', 'service', 'install', 'wait']).has('OMC_HOME')).toBe(false);
+    expect(service.OMC_HOME).toBe('/invented/from-settings');
+
+    const wait: NodeJS.ProcessEnv = { OMC_HOME: '/invented/from-shell' };
+    expect(load(wait, dir, vi.fn(), ['node', 'omc', 'wait']).has('OMC_HOME')).toBe(false);
+    expect(wait.OMC_HOME).toBe('/invented/from-shell');
   });
 });
 
@@ -288,6 +321,76 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     },
   );
 
+  it.each(['memory-guard', 'memory-publish', 'auto-memory', 'private-tags', 'secrets-helper', 'secrets-op', 'off-record'])(
+    'loads the %s switch from settings.json now that its surface is both, and a shell value wins',
+    (id) => {
+      const sw = envSwitchOf(id);
+      const dir = configDir(`both-moved-${id}`, { env: { [sw.env]: sw.on } });
+      expect(loadRegistry({}, dir).get(sw.env)).toBe(sw.on);
+
+      // Control: a value the registry does not know is not loaded.
+      const unknown = configDir(`both-moved-${id}-unknown`, { env: { [sw.env]: 'not-a-known-value' } });
+      expect(loadRegistry({}, unknown).has(sw.env)).toBe(false);
+
+      // A shell value wins over the file, also the off value.
+      const shell: NodeJS.ProcessEnv = { [sw.env]: sw.off };
+      expect(loadRegistry(shell, dir).has(sw.env)).toBe(false);
+      expect(shell[sw.env]).toBe(sw.off);
+    },
+  );
+
+  it('does not load a token of a both feature from settings.json, since it is not a readByOmc value', () => {
+    const dir = configDir('both-token', { env: { OMC_NOTION_TOKEN: 'ntn_invented_token' } });
+    const env: NodeJS.ProcessEnv = {};
+    expect(loadRegistry(env, dir).has('OMC_NOTION_TOKEN')).toBe(false);
+    expect(env.OMC_NOTION_TOKEN).toBeUndefined();
+  });
+
+  it('loads the publish switch, its targets and its exclude list for omc memory publish from settings.json, but not the Notion token', () => {
+    const values = {
+      OMC_MEMORY_PUBLISH: '1',
+      OMC_MEMORY_PUBLISH_GBRAIN: '1',
+      OMC_GBRAIN_BIN: '/invented/bin/gbrain',
+      OMC_GBRAIN_SLUG_PREFIX: 'invented',
+      OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT: '/invented/vault',
+      OMC_NOTION_DATABASE_ID: 'invented-database',
+      OMC_MEMORY_PUBLISH_EXCLUDE: 'invented-project',
+      OMC_MEMORY_CONFLICT_POLICY: 'newest_wins',
+    };
+    const dir = configDir('publish-drain', { env: { ...values, OMC_NOTION_TOKEN: 'ntn_invented_token' } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = settingsEnv.loadSettingsSwitches({
+      env, argv: ['node', 'omc', 'memory', 'publish', 'drain'], configDir: dir, features: REGISTRY.features, settings: REGISTRY.settings, reportError: vi.fn(),
+    });
+    expect(Object.fromEntries(loaded)).toEqual(values);
+    expect(env).toMatchObject(values);
+    expect(env.OMC_NOTION_TOKEN).toBeUndefined();
+  });
+
+  it('a shell value wins over the exclude list, and the vault from settings.json is still loaded', () => {
+    const dir = configDir('publish-shell-wins', {
+      env: { OMC_MEMORY_PUBLISH: '1', OMC_MEMORY_PUBLISH_EXCLUDE: 'invented-project', OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT: '/invented/vault' },
+    });
+    const shell: NodeJS.ProcessEnv = { OMC_MEMORY_PUBLISH_EXCLUDE: 'shell-project' };
+    const loaded = loadRegistry(shell, dir);
+    expect(loaded.get('OMC_MEMORY_PUBLISH_OBSIDIAN_VAULT')).toBe('/invented/vault');
+    expect(loaded.has('OMC_MEMORY_PUBLISH_EXCLUDE')).toBe(false);
+    expect(shell.OMC_MEMORY_PUBLISH_EXCLUDE).toBe('shell-project');
+  });
+
+  it('loads the public boundary switch and its rules file from settings.json, and a shell value wins', () => {
+    const dir = configDir('public-boundary', { env: { OMC_PUBLIC_BOUNDARY: '1', OMC_PUBLIC_BOUNDARY_CONFIG: '/invented/public-rules.json' } });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = loadRegistry(env, dir);
+    expect(loaded.get('OMC_PUBLIC_BOUNDARY')).toBe('1');
+    expect(loaded.get('OMC_PUBLIC_BOUNDARY_CONFIG')).toBe('/invented/public-rules.json');
+    expect(env.OMC_PUBLIC_BOUNDARY).toBe('1');
+
+    const shell: NodeJS.ProcessEnv = { OMC_PUBLIC_BOUNDARY: '0' };
+    expect(loadRegistry(shell, dir).has('OMC_PUBLIC_BOUNDARY')).toBe(false);
+    expect(shell.OMC_PUBLIC_BOUNDARY).toBe('0');
+  });
+
   it.each(['preserve-dirty', 'auto-checkpoint'])('passes an opt-out of %s in settings.json on to the container of a team worker', (id) => {
     const sw = envSwitchOf(id);
     const env: NodeJS.ProcessEnv = { OMC_TEAM_CONTAINER_IMAGE: 'worker:1' };
@@ -323,6 +426,57 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     expect(shell[name]).toBe('bypass');
   });
 
+  it('loads OMC_RTK_CHECK from settings.json, the switch of omc rtk-check, and a shell value wins', () => {
+    const name = 'OMC_RTK_CHECK';
+    const dir = configDir('rtk-check-on', { env: { [name]: '1' } });
+    const env: NodeJS.ProcessEnv = {};
+    expect(loadRegistry(env, dir).get(name)).toBe('1');
+    expect(env[name]).toBe('1');
+
+    // Control: a value the registry does not know is not loaded, and a readable file reports nothing.
+    const unknown = configDir('rtk-check-unknown', { env: { [name]: 'yes' } });
+    const reportError = vi.fn();
+    expect(loadRegistry({}, unknown, reportError).has(name)).toBe(false);
+    expect(reportError).not.toHaveBeenCalled();
+
+    const shell: NodeJS.ProcessEnv = { [name]: '0' };
+    expect(loadRegistry(shell, dir).has(name)).toBe(false);
+    expect(shell[name]).toBe('0');
+  });
+
+  it('loads a value from settings.json exactly when the feature panel counts it as loaded', () => {
+    const cases: Array<[string, string, boolean]> = [
+      ['OMC_RTK_CHECK', '1', true],
+      ['OMC_RTK_CHECK', '0', true],
+      ['OMC_RTK_CHECK', 'yes', false],
+      ['OMC_RTK_CHECK', '', false],
+      ['OMC_TEAM_PR_FLOW', '1', true],
+      ['OMC_TEAM_PR_FLOW', 'not-a-known-value', false],
+      ['OMC_TEAM_WORKER_PERMISSIONS', 'probe', true],
+      ['OMC_TEAM_WORKER_PERMISSIONS', 'not-a-known-value', false],
+      ['OMC_TEAM_TASK_LEASE_MS', '900000', true],
+      ['OMC_TEAM_TASK_LEASE_MS', '   ', false],
+    ];
+    cases.forEach(([name, value, expected], index) => {
+      const dir = configDir(`panel-agrees-${index}`, { env: { [name]: value } });
+      const loaded = loadRegistry({}, dir).has(name);
+      expect(loaded, `${name}=${JSON.stringify(value)} loaded by omc`).toBe(expected);
+      expect(loadedBySettings(REGISTRY, name, value), `${name}=${JSON.stringify(value)} counted by the panel`).toBe(expected);
+    });
+  });
+
+  it('does not load a credential from settings.json, even under a name the registry knows', () => {
+    const names = ['OMC_TEAMS_WEBHOOK_URL', 'OMC_INJECTION_CLASSIFIER_TOKEN', 'OMC_SMITHERY_API_KEY'];
+    const dir = configDir('credentials', { env: Object.fromEntries(names.map((name) => [name, 'invented-credential'])) });
+    const env: NodeJS.ProcessEnv = {};
+    const loaded = loadRegistry(env, dir);
+    for (const name of names) {
+      expect(loaded.has(name), name).toBe(false);
+      expect(env[name], name).toBeUndefined();
+      expect(loadedBySettings(REGISTRY, name, 'invented-credential'), name).toBe(false);
+    }
+  });
+
   it('loads the container image of team workers from settings.json', () => {
     const name = 'OMC_TEAM_CONTAINER_IMAGE';
     const image = 'ghcr.io/example/worker:1';
@@ -343,6 +497,20 @@ describe('switches of the both surface and readByOmc values that omc loads at st
     expect(loadRegistry({}, empty).has(name)).toBe(false);
     const blank = configDir('readbyomc-blank', { env: { [name]: '   ' } });
     expect(loadRegistry({}, blank).has(name)).toBe(false);
+  });
+
+  it('loads the Jev log directory from settings.json, so omc sees the off-record markers, and a shell value wins', () => {
+    const name = 'OMC_JEV_LOG_DIR';
+    const dir = configDir('jev-log-dir', { env: { [name]: '/invented/jev' } });
+    expect(loadRegistry({}, dir).get(name)).toBe('/invented/jev');
+
+    // Control: a blank value is not loaded.
+    const blank = configDir('jev-log-dir-blank', { env: { [name]: '   ' } });
+    expect(loadRegistry({}, blank).has(name)).toBe(false);
+
+    const shell: NodeJS.ProcessEnv = { [name]: '/invented/shell-jev' };
+    expect(loadRegistry(shell, dir).has(name)).toBe(false);
+    expect(shell[name]).toBe('/invented/shell-jev');
   });
 
   it('loads the engaged pane recheck limit of team-runtime from settings.json', () => {

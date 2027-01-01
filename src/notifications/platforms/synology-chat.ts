@@ -9,7 +9,7 @@
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { PlatformAdapter } from "./registry.js";
-import { safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
+import { pairRefusedSender, safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
 
 export const SYNOLOGY_CHAT_PATH = "/synology-chat-webhook";
 const DEFAULT_PORT = 8648;
@@ -108,6 +108,7 @@ export const synologyChatAdapter: PlatformAdapter = {
         host: settings.host,
         port: settings.port,
         allowed: (message) => senderAllowed("synology-chat", message.senderId),
+        refused: pairRefusedSender(synologyChatAdapter, log),
         onMessage,
         log,
       },

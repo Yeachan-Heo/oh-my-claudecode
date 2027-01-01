@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os';
 import { join } from 'path';
 import type { IntakeRunner } from '../intake.js';
-import { appendHistoryRow, type CronHistoryRow, missedRuns, readHistoryRows } from '../cron-history.js';
+import { appendHistoryRow, type CronHistoryRow, missedRuns, readHistoryRows, unrecordedRuns } from '../cron-history.js';
 
 // Dispatcher-level fake: the test never sends anything to a real channel.
 const dispatchNotifications = vi.fn(async (_config: unknown, event: string) => ({
@@ -118,6 +118,19 @@ describe('missed runs', () => {
 
   it('is null for an expression that does not parse', () => {
     expect(missedRuns([], { cron: '61 * * * *', addedAt: new Date(2026, 11, 1).toISOString(), platform: 'linux' }, new Date(2026, 11, 31))).toBeNull();
+  });
+});
+
+describe('missed runs before a new run starts', () => {
+  it('keeps a scheduled time that is less than 2 minutes before the run that starts now', () => {
+    // The 12:01 time had no run; the run at 12:02:30 is the late one for 12:02, so the 12:01 time is still missed.
+    const timing = { cron: '* * * * *', addedAt: new Date(2026, 11, 30, 11).toISOString(), platform: 'linux' as const };
+    const rows: CronHistoryRow[] = [{ event: 'started', run: 'a', at: new Date(2026, 11, 30, 12, 0, 10).toISOString() }];
+
+    const gap = unrecordedRuns(rows, timing, new Date(2026, 11, 30, 12, 2, 30));
+
+    expect(gap?.count).toBe(1);
+    expect(gap?.last).toEqual(new Date(2026, 11, 30, 12, 1));
   });
 });
 

@@ -1,6 +1,6 @@
-import { lstat, open } from 'node:fs/promises';
-import { basename, isAbsolute } from 'node:path';
+import { open } from 'node:fs/promises';
 import { atomicWriteJsonSync } from '../lib/atomic-write.js';
+import { readCodexRolloutTail, type CodexRolloutTail } from './codex-rollout-tail.js';
 import { absPath, assertTeamStatePathSafe, TeamPaths } from './state-paths.js';
 import { readWorkerConversation } from './worker-conversation.js';
 
@@ -29,9 +29,6 @@ const PROVIDER_STATE_MAX_FUTURE_MS = 60_000;
 const PROVIDER_STATE_KINDS: readonly ProviderStateKind[] = ['working', 'waiting', 'idle', 'failed'];
 const PROVIDER_STATE_SOURCES: readonly ProviderStateSource[] = ['hook', 'rollout', 'acp'];
 const PROVIDER_STATE_REASON = /^[a-z][a-z0-9_]{0,63}$/;
-/** The newest part of a Codex rollout that is read; a longer rollout is read from its last bytes. */
-const CODEX_TURN_WINDOW_BYTES = 1024 * 1024;
-const ROLLOUT_FILE = /^rollout-.*\.jsonl$/;
 
 /**
  * Read a worker's provider state for the given launch attempt. Returns null for
@@ -56,7 +53,7 @@ export async function readProviderState(
   if (hook !== null && (hook.source === 'acp' || hook.provider !== 'codex')) return hook;
   const transcriptPath = hook?.transcript_path ?? (await conversationTranscriptPath(teamName, workerName, cwd, launchAttemptId));
   if (transcriptPath === null) return hook;
-  const turn = await readTurnWithinLimit(transcriptPath, Date.now());
+  const turn = readTurnWithinLimit(transcriptPath, Date.now());
   return mergeProviderState(hook, turn, transcriptPath, launchAttemptId);
 }
 
@@ -133,8 +130,8 @@ async function conversationTranscriptPath(
 }
 
 /** The rollout's turn, unless its time is further ahead than a record may be. */
-async function readTurnWithinLimit(path: string, nowMs: number): Promise<CodexTurn | null> {
-  const turn = await readCodexTurn(path);
+function readTurnWithinLimit(path: string, nowMs: number): CodexTurn | null {
+  const turn = readCodexTurn(path);
   return turn === null || Date.parse(turn.updated_at) > nowMs + PROVIDER_STATE_MAX_FUTURE_MS ? null : turn;
 }
 
@@ -183,109 +180,32 @@ interface CodexTurn {
   updated_at: string;
 }
 
-/** The last turn event read from a rollout: how the turn stands, its id, and the time of the record that says so. */
-interface CodexTurnEvent {
-  state: CodexTurn['state'];
-  reason?: string;
-  turn_id?: string;
-  at?: string;
-}
-
 /**
- * The turn a Codex rollout is in, from its last trusted turn event. Only the last 1 MiB is read. Never throws, never writes.
- * A working turn is dated by the newest record read; an ended turn by its own record. Without either, the file's mtime stands in.
+ * The turn a Codex rollout is in, read through the shared rollout reader. A running turn is dated by the newest record
+ * read; an ended turn by its own record. Without either, the file's mtime stands in. Never throws, never writes.
  */
-async function readCodexTurn(path: string): Promise<CodexTurn | null> {
-  if (!isAbsolute(path) || !ROLLOUT_FILE.test(basename(path))) return null;
-  try {
-    if (!(await lstat(path)).isFile()) return null;
-    const handle = await open(path, 'r');
-    try {
-      const info = await handle.stat();
-      if (!info.isFile()) return null;
-      const windowStart = Math.max(0, info.size - CODEX_TURN_WINDOW_BYTES);
-      // The byte before the window tells whether the window's first line starts a line; that line is dropped unless it is whole.
-      const from = windowStart > 0 ? windowStart - 1 : 0;
-      const buffer = Buffer.alloc(info.size - from);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, from);
-      const lines = buffer.toString('utf8', 0, bytesRead).split('\n');
-      if (windowStart > 0) lines.shift();
-      return turnOf(lines, windowStart > 0, info.mtime);
-    } finally {
-      await handle.close();
-    }
-  } catch {
-    return null;
-  }
+function readCodexTurn(path: string): CodexTurn | null {
+  const tail = readCodexRolloutTail(path);
+  return tail === null ? null : turnOf(tail);
 }
 
-function turnOf(lines: string[], truncated: boolean, mtime: Date): CodexTurn | null {
-  let newestAt: string | undefined;
-  let started: { turnId?: string } | undefined;
-  let event: CodexTurnEvent | undefined;
-  for (const line of lines) {
-    const record = parseLine(line);
-    if (record === undefined) continue;
-    const at = validTimestamp(record.timestamp);
-    newestAt = at ?? newestAt;
-    if (record.type !== 'event_msg' || !isRecord(record.payload)) continue;
-    const payload = record.payload;
-    const turnId = typeof payload.turn_id === 'string' ? payload.turn_id : undefined;
-    if (payload.type === 'task_started' || payload.type === 'turn_started') {
-      started = { turnId };
-      event = { state: 'working', turn_id: turnId };
-      continue;
-    }
-    const end = endOf(payload);
-    // The end of another turn than the one started last does not end this turn.
-    const otherTurn = turnId !== undefined && started?.turnId !== undefined && started.turnId !== turnId;
-    if (end === undefined || otherTurn) continue;
-    event = { ...end, turn_id: turnId, at };
+/** A rollout's end as a Codex turn: an aborted turn is idle, a failed one keeps its error (or a generic one). */
+function turnOf(tail: CodexRolloutTail): CodexTurn | null {
+  if (tail.state === null) return tail.truncated ? turnRecord('working', undefined, null, tail.lastAt ?? tail.mtime) : null;
+  if (tail.state === 'running') return turnRecord('working', undefined, tail.turnId, tail.lastAt ?? tail.mtime);
+  const updatedAt = tail.at ?? tail.mtime;
+  if (tail.state === 'completed') return turnRecord('idle', undefined, tail.turnId, updatedAt);
+  if (tail.state === 'aborted') {
+    return turnRecord('idle', tail.abortReason === 'interrupted' ? 'interrupted' : undefined, tail.turnId, updatedAt);
   }
-  const fallback = mtime.toISOString();
-  if (event === undefined) return truncated ? { state: 'working', updated_at: newestAt ?? fallback } : null;
-  return turnRecord(event, event.state === 'working' ? (newestAt ?? fallback) : (event.at ?? fallback));
+  return turnRecord('failed', tail.error ?? 'provider_error', tail.turnId, updatedAt);
 }
 
-function turnRecord(event: CodexTurnEvent, updatedAt: string): CodexTurn {
-  const turn: CodexTurn = { state: event.state, updated_at: updatedAt };
-  if (event.reason !== undefined) turn.reason = event.reason;
-  if (event.turn_id !== undefined) turn.turn_id = event.turn_id;
+function turnRecord(state: CodexTurn['state'], reason: string | undefined, turnId: string | null, updatedAt: string): CodexTurn {
+  const turn: CodexTurn = { state, updated_at: updatedAt };
+  if (reason !== undefined) turn.reason = reason;
+  if (turnId !== null) turn.turn_id = turnId;
   return turn;
-}
-
-/** How a record ends a turn, or undefined when it does not end one. */
-function endOf(payload: Record<string, unknown>): { state: CodexTurn['state']; reason?: string } | undefined {
-  if (payload.type === 'turn_aborted') {
-    return payload.reason === 'interrupted' ? { state: 'idle', reason: 'interrupted' } : { state: 'idle' };
-  }
-  if (payload.type !== 'task_complete' && payload.type !== 'turn_complete') return undefined;
-  if (payload.error === undefined || payload.error === null) return { state: 'idle' };
-  return { state: 'failed', reason: errorReason(payload.error) };
-}
-
-/** The named error of a failed turn when it is a reason, else a generic one. */
-function errorReason(error: unknown): string {
-  const info = isRecord(error) ? error.codex_error_info : undefined;
-  const name = typeof info === 'string' ? info : isRecord(info) ? Object.keys(info)[0] : undefined;
-  return name !== undefined && PROVIDER_STATE_REASON.test(name) ? name : 'provider_error';
-}
-
-function parseLine(line: string): Record<string, unknown> | undefined {
-  try {
-    const value: unknown = JSON.parse(line);
-    return isRecord(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function validTimestamp(value: unknown): string | undefined {
-  return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function writeProviderStateSync(path: string, record: ProviderStateRecord): void {

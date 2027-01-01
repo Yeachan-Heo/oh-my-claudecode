@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { getNotificationConfig } from "../config.js";
 import { chatConfigFor, chatTarget } from "../chat-delivery.js";
 
 const WEBHOOK_URL = "https://discord.example/api/webhooks/123/SECRET-TOKEN";
@@ -39,6 +40,11 @@ describe("chatTarget", () => {
     const target = chatTarget("telegram", { enabled: true, botToken: "123456:SECRET-TAIL", chatId: "-1001" });
     expect(target).toBe("123456:-1001");
     expect(target).not.toContain("SECRET");
+  });
+
+  it("names a Telegram chat whose id is a number in the config", () => {
+    const config = { enabled: true, botToken: "123456:SECRET-TAIL", chatId: -1001 } as unknown as { enabled: true; botToken: string; chatId: string };
+    expect(chatTarget("telegram", config)).toBe("123456:-1001");
   });
 
   it("returns undefined for a Telegram config without a token colon or a chat id", () => {
@@ -98,6 +104,38 @@ describe("chatConfigFor", () => {
     expect(chatConfigFor("discord-bot", "555", "session-end")).toMatchObject({ channelId: "555" });
     expect(chatConfigFor("discord-bot", "999", "session-end")).toBeUndefined();
     expect(chatConfigFor("telegram", "111:1", "session-end")).toMatchObject({ chatId: "1" });
+  });
+
+  it("finds the Telegram block whose chat id is a number in the config", () => {
+    writeConfig({
+      notifications: { enabled: true, telegram: { enabled: true, botToken: "123:a", chatId: 1 } },
+    });
+    expect(chatConfigFor("telegram", "123:1", "session-end")).toMatchObject({ chatId: 1 });
+  });
+
+  it("finds the default notifications section while OMC_NOTIFY_PROFILE selects a profile", () => {
+    vi.stubEnv("OMC_NOTIFY_PROFILE", "work");
+    writeConfig({
+      notifications: { enabled: true, telegram: { enabled: true, botToken: "111:a", chatId: "1" } },
+      notificationProfiles: {
+        work: { enabled: true, "discord-bot": { enabled: true, botToken: "x", channelId: "555" } },
+      },
+    });
+    expect(chatConfigFor("telegram", "111:1", "session-end")).toMatchObject({ chatId: "1" });
+    expect(chatConfigFor("discord-bot", "555", "session-end")).toMatchObject({ channelId: "555" });
+  });
+
+  it("keeps the selected profile as the regular notification config while the default section is also read", () => {
+    vi.stubEnv("OMC_NOTIFY_PROFILE", "work");
+    writeConfig({
+      notifications: { enabled: true, telegram: { enabled: true, botToken: "111:a", chatId: "1" } },
+      notificationProfiles: {
+        work: { enabled: true, "discord-bot": { enabled: true, botToken: "x", channelId: "555" } },
+      },
+    });
+    const config = getNotificationConfig();
+    expect(config?.["discord-bot"]).toMatchObject({ channelId: "555" });
+    expect(config?.telegram).toBeUndefined();
   });
 
   it("skips a block that is switched off", () => {

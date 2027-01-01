@@ -171,6 +171,17 @@ describe('collectPalaceData', () => {
     expect(data.people?.cochanges.length).toBeGreaterThan(0);
   });
 
+  it('lists a non-ASCII file name as written, not quoted and escaped', async () => {
+    commitFile(tempDir, 'zażółć.md', 'accents\n', 'Accented name');
+    commitFile(tempDir, 'ascii.md', 'plain\n', 'Plain name');
+
+    const data = await collectPalaceData(tempDir, { people: false });
+
+    const files = data.history.commits.flatMap(commit => commit.files);
+    expect(files).toHaveLength(2);
+    expect(files).toEqual(expect.arrayContaining(['zażółć.md', 'ascii.md']));
+  });
+
   it('keeps the commits when the patches exceed the output limit, and marks the patches unavailable', async () => {
     commitFile(tempDir, 'small.txt', 'small\n', 'Small change');
     // About 8.7 MB of text: its patch (about 9 MB) is above the 8 MiB output limit, the name-only log is not.

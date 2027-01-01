@@ -1,0 +1,739 @@
+{
+  "language": "ja",
+  "entries": [
+    {
+      "id": "ja-e01",
+      "project": "port-booking",
+      "title": "係留枠の予約締切",
+      "body": "予約は到着日の前日十八時までに入れる。当日の空き枠は管理棟の窓口で先着順に受け付けるが、確約はしない。",
+      "tags": ["予約", "締切"],
+      "created": "2026-01-14"
+    },
+    {
+      "id": "ja-e02",
+      "project": "port-booking",
+      "title": "個人予約のキャンセル料",
+      "body": "個人の予約は到着の三日前まで無料。それ以降は係留料の半額をいただく。",
+      "tags": ["キャンセル", "料金"],
+      "created": "2026-02-10",
+      "validFrom": "2026-02-10"
+    },
+    {
+      "id": "ja-e03",
+      "project": "port-booking",
+      "title": "個人予約のキャンセル料の改定",
+      "body": "個人の予約は到着の七日前まで無料。それ以降は係留料の半額をいただく。冬期も例外はない。",
+      "tags": ["キャンセル", "料金"],
+      "created": "2026-08-20",
+      "validFrom": "2026-09-01",
+      "supersedes": "ja-e02"
+    },
+    {
+      "id": "ja-e04",
+      "project": "port-booking",
+      "title": "強風警報の日の返金",
+      "body": "強風警報が出た日の予約は全額を返金する。警報の解除は気象台の発表を基準にする。",
+      "tags": ["返金", "天候"],
+      "created": "2026-03-02"
+    },
+    {
+      "id": "ja-e05",
+      "project": "port-booking",
+      "title": "鍵の受け取り",
+      "body": "鍵は管理棟の箱から取り出す。暗証番号は予約確定メールに書いてある。紛失時の再発行は一万円。",
+      "tags": ["鍵", "手続き"],
+      "created": "2026-01-20"
+    },
+    {
+      "id": "ja-e06",
+      "project": "port-booking",
+      "title": "船の長さの上限",
+      "body": "係留できる船は全長十二メートルまで。超える船は別の区画になるので、事前に相談してほしい。",
+      "tags": ["船", "制限"],
+      "created": "2026-01-22"
+    },
+    {
+      "id": "ja-e07",
+      "project": "port-booking",
+      "title": "支払い方法",
+      "body": "現金は受け付けない。クレジットカードか銀行振込のみ。振込は予約から四十八時間以内に済ませる。",
+      "tags": ["支払い"],
+      "created": "2026-01-25"
+    },
+    {
+      "id": "ja-e08",
+      "project": "port-booking",
+      "title": "停電時の台帳運用",
+      "body": "状況: 八月に停電し、予約システムが止まった。対応: 紙の台帳に切り替え、重複する予約を電話で確認した。結果: 二件の重複が出たが、当日中に解消した。教訓: 台帳の写しを毎晩持ち帰る。",
+      "tags": ["障害", "台帳"],
+      "created": "2026-08-14"
+    },
+    {
+      "id": "ja-e09",
+      "project": "port-booking",
+      "title": "予約の変更",
+      "body": "日付の変更は一回まで無料。二回目からは手数料がかかる。枠の大きさを変える場合は、空きを確認してから確定する。",
+      "tags": ["変更"],
+      "created": "2026-02-02"
+    },
+    {
+      "id": "ja-e10",
+      "project": "port-booking",
+      "title": "団体予約の扱い",
+      "body": "十台以上の団体は管理者に直接連絡する。料金は別途見積もりで、キャンセル条件も個別に決める。",
+      "tags": ["団体"],
+      "created": "2026-03-18"
+    },
+    {
+      "id": "ja-e11",
+      "project": "port-booking",
+      "title": "夜間の出入り",
+      "body": "夜九時から朝六時までは門を閉める。出入りが必要な場合は前日までに管理者へ連絡する。",
+      "tags": ["時間", "門"],
+      "created": "2026-01-28"
+    },
+    {
+      "id": "ja-e12",
+      "project": "port-booking",
+      "title": "ごみと排水",
+      "body": "船上のごみは持ち帰る。排水は桟橋の専用の口で行う。違反した場合は利用停止になることがある。",
+      "tags": ["ルール", "環境"],
+      "created": "2026-02-06"
+    },
+    {
+      "id": "ja-e13",
+      "project": "port-booking",
+      "title": "電源の使い方",
+      "body": "電源柱は一枠につき一本。容量は三十アンペアまで。延長コードは使わないこと。",
+      "tags": ["電源"],
+      "created": "2026-02-11"
+    },
+    {
+      "id": "ja-e14",
+      "project": "port-booking",
+      "title": "予約画面の空き表示",
+      "body": "予約画面の空き表示は一時間ごとに更新される。表示と実際の空きが違うときは、窓口の記録を優先する。",
+      "tags": ["予約", "表示"],
+      "created": "2026-03-05"
+    },
+    {
+      "id": "ja-e15",
+      "project": "port-booking",
+      "title": "北側桟橋の開放",
+      "body": "二〇二六年の秋から、北側の桟橋Cを一般利用に開放する。桟橋Cには大型船の枠は含まれない。",
+      "tags": ["桟橋"],
+      "created": "2026-07-01"
+    },
+    {
+      "id": "ja-e16",
+      "project": "bakery",
+      "title": "予約注文の締切",
+      "body": "特注ケーキは受け渡し日の三日前の正午まで受け付ける。文字入れの内容は前日に確定する。",
+      "tags": ["予約", "注文"],
+      "created": "2026-01-09"
+    },
+    {
+      "id": "ja-e17",
+      "project": "bakery",
+      "title": "アレルゲン表示",
+      "body": "店頭の表示は小麦、卵、乳、ナッツの四品目。製造ラインは共用なので、完全に除去できるとは保証しない。",
+      "tags": ["表示", "アレルギー"],
+      "created": "2026-02-04"
+    },
+    {
+      "id": "ja-e18",
+      "project": "bakery",
+      "title": "営業時間",
+      "body": "平日は七時から十九時、日曜は八時から十六時。祝日も休まない。",
+      "tags": ["営業"],
+      "created": "2026-02-12",
+      "validFrom": "2026-02-12"
+    },
+    {
+      "id": "ja-e19",
+      "project": "bakery",
+      "title": "営業時間の変更",
+      "body": "平日は七時から十八時半、日曜は八時から十五時。毎月第一と第三の月曜日は休む。",
+      "tags": ["営業"],
+      "created": "2026-09-15",
+      "validFrom": "2026-10-01",
+      "supersedes": "ja-e18"
+    },
+    {
+      "id": "ja-e20",
+      "project": "bakery",
+      "title": "発酵の失敗記録",
+      "body": "状況: 冬の仕込みで生地が膨らまなかった。対応: 室温を測り、種の仕込み時間を一時間延ばした。結果: 翌日からは安定した。教訓: 室温計の値を仕込み表に書く。",
+      "tags": ["障害", "発酵"],
+      "created": "2026-01-30"
+    },
+    {
+      "id": "ja-e21",
+      "project": "bakery",
+      "title": "売れ残りと廃棄",
+      "body": "売れ残りは当日中に廃棄する。翌日の販売はしない。寄付は受け付けていない。",
+      "tags": ["廃棄"],
+      "created": "2026-02-20"
+    },
+    {
+      "id": "ja-e22",
+      "project": "bakery",
+      "title": "配達の範囲",
+      "body": "配達は半径五キロまで。最低注文額は三千円。雨の日は配達を止める。",
+      "tags": ["配達"],
+      "created": "2026-03-03"
+    },
+    {
+      "id": "ja-e23",
+      "project": "bakery",
+      "title": "小麦粉の仕入れ",
+      "body": "全粒粉は産地を指定して仕入れる。仕入れ先を変えるときは、試作を三回行う。",
+      "tags": ["仕入れ"],
+      "created": "2026-04-10"
+    },
+    {
+      "id": "ja-e24",
+      "project": "bakery",
+      "title": "ケーキの保存期間",
+      "body": "生クリームのケーキは当日中に売り切る。冷凍した商品は一か月を過ぎたら廃棄する。",
+      "tags": ["保存"],
+      "created": "2026-01-17"
+    },
+    {
+      "id": "ja-e25",
+      "project": "bakery",
+      "title": "レジの現金の差額",
+      "body": "閉店時の現金が合わないときは、翌朝まで記録を残して確認する。原因のわからない差額は店主が記録する。",
+      "tags": ["レジ", "会計"],
+      "created": "2026-05-22"
+    },
+    {
+      "id": "ja-e26",
+      "project": "bakery",
+      "title": "オーブンの定期点検",
+      "body": "オーブンは毎月第一水曜日に点検する。温度のずれが五度を超えたら業者を呼ぶ。",
+      "tags": ["設備"],
+      "created": "2026-02-27"
+    },
+    {
+      "id": "ja-e27",
+      "project": "bakery",
+      "title": "アルバイトのシフト",
+      "body": "シフトは毎月二十日に翌月分を確定する。急な欠勤は前日までに店長へ連絡する。",
+      "tags": ["人員"],
+      "created": "2026-03-12"
+    },
+    {
+      "id": "ja-e28",
+      "project": "bakery",
+      "title": "試食の衛生",
+      "body": "試食品は一人一つずつ使い捨ての包みで出す。トングは試食用と販売用で分けて使う。",
+      "tags": ["衛生"],
+      "created": "2026-06-04"
+    },
+    {
+      "id": "ja-e29",
+      "project": "bakery",
+      "title": "季節限定の販売期間",
+      "body": "旬の果物を使う菓子は、旬の期間だけ販売する。期間外の注文には、代わりの品を提案する。",
+      "tags": ["商品"],
+      "created": "2026-04-02"
+    },
+    {
+      "id": "ja-e30",
+      "project": "bakery",
+      "title": "ネット注文の取り消し",
+      "body": "ネット注文は支払い後の取り消しを受け付けない。ただし店舗側の都合で欠品した場合は全額返金する。",
+      "tags": ["注文", "返金"],
+      "created": "2026-05-30"
+    },
+    {
+      "id": "ja-e31",
+      "project": "weather-station",
+      "title": "センサーの校正",
+      "body": "温度計は春と秋に氷水と沸騰水で校正する。ずれが0.5度を超えたら記録を残して交換する。",
+      "tags": ["校正", "センサー"],
+      "created": "2026-01-11"
+    },
+    {
+      "id": "ja-e32",
+      "project": "weather-station",
+      "title": "データの保存先",
+      "body": "観測値は一時間ごとに記録し、毎晩バックアップを取る。保存期間は五年。",
+      "tags": ["データ"],
+      "created": "2026-01-13"
+    },
+    {
+      "id": "ja-e33",
+      "project": "weather-station",
+      "title": "風速計の設置高さ",
+      "body": "風速計は地上十メートルに置く。近くの建物が屋根より高い場合は、記録に注記する。",
+      "tags": ["風速"],
+      "created": "2026-02-03"
+    },
+    {
+      "id": "ja-e34",
+      "project": "weather-station",
+      "title": "降水量の集計",
+      "body": "降水量は前日九時から当日九時までを集計する。",
+      "tags": ["降水量", "集計"],
+      "created": "2026-02-15"
+    },
+    {
+      "id": "ja-e35",
+      "project": "weather-station",
+      "title": "雨量計の詰まり",
+      "body": "雨量計の穴に落ち葉が詰まると、降水量が少なく出る。月に一度、漏斗を掃除する。",
+      "tags": ["雨量計", "保守"],
+      "created": "2026-06-10"
+    },
+    {
+      "id": "ja-e36",
+      "project": "weather-station",
+      "title": "停電と欠測の失敗記録",
+      "body": "状況: 落雷で電源が落ち、三時間分の記録が欠けた。対応: 予備のバッテリーに替え、欠測を注記した。結果: 以後は欠測を週に一度確認する。教訓: 欠測の期間は必ず記録する。",
+      "tags": ["障害", "電源"],
+      "created": "2026-07-21"
+    },
+    {
+      "id": "ja-e37",
+      "project": "weather-station",
+      "title": "送信の再試行",
+      "body": "データの送信に失敗したら、十分後に三回まで再試行する。それでも失敗したら次の正時に送る。",
+      "tags": ["通信"],
+      "created": "2026-03-20"
+    },
+    {
+      "id": "ja-e38",
+      "project": "weather-station",
+      "title": "観測小屋の掃除",
+      "body": "観測小屋の掃除は月に一度。ガラス窓の鳥の糞は、布で拭く前に水で流す。",
+      "tags": ["保守"],
+      "created": "2026-04-05"
+    },
+    {
+      "id": "ja-e39",
+      "project": "weather-station",
+      "title": "気圧の表示単位",
+      "body": "気圧はヘクトパスカルで表示する。古い表で使われた水銀柱ミリメートルは換算して記録する。",
+      "tags": ["気圧", "単位"],
+      "created": "2026-02-24"
+    },
+    {
+      "id": "ja-e40",
+      "project": "weather-station",
+      "title": "公開データの遅れ",
+      "body": "公開サイトのデータは観測から十五分遅れて表示する。緊急の値は管理者だけが見られる。",
+      "tags": ["公開"],
+      "created": "2026-03-27"
+    },
+    {
+      "id": "ja-e41",
+      "project": "weather-station",
+      "title": "太陽光パネルの清掃",
+      "body": "太陽光パネルは雨の後に清掃する。洗剤は使わず、水で流す。",
+      "tags": ["電源", "保守"],
+      "created": "2026-05-02"
+    },
+    {
+      "id": "ja-e42",
+      "project": "weather-station",
+      "title": "予報を出す基準",
+      "body": "予報を公開するのは、三時間以内の的中率が八割を超えるときだけ。低いときは公開しない。",
+      "tags": ["予報"],
+      "created": "2026-06-18"
+    },
+    {
+      "id": "ja-e43",
+      "project": "weather-station",
+      "title": "台風シーズンの点検",
+      "body": "台風の季節は週に一度、配線と接地を点検する。異常があれば写真を撮って記録する。",
+      "tags": ["点検"],
+      "created": "2026-07-08"
+    },
+    {
+      "id": "ja-e44",
+      "project": "weather-station",
+      "title": "湿度センサーの寿命",
+      "body": "湿度センサーは二年で交換する。交換の前後一週間は、並行して記録する。",
+      "tags": ["センサー", "交換"],
+      "created": "2026-08-03"
+    },
+    {
+      "id": "ja-e45",
+      "project": "weather-station",
+      "title": "近隣の観測所との比較",
+      "body": "近くの公共の観測所と毎月比べる。差が二度を超えた月は、原因を調べて記録する。",
+      "tags": ["比較"],
+      "created": "2026-09-12"
+    },
+    {
+      "id": "ja-e46",
+      "project": "choir-site",
+      "title": "練習日の告知",
+      "body": "練習日の変更は前週の金曜日の夜までに、サイトとメールで告知する。",
+      "tags": ["練習", "告知"],
+      "created": "2026-01-07"
+    },
+    {
+      "id": "ja-e47",
+      "project": "choir-site",
+      "title": "会費",
+      "body": "会費は月三千円。学生は月千五百円。",
+      "tags": ["会費"],
+      "created": "2026-01-30",
+      "validFrom": "2026-02-01"
+    },
+    {
+      "id": "ja-e48",
+      "project": "choir-site",
+      "title": "会費の改定",
+      "body": "会費は月三千五百円。学生は月千八百円。四月からは年度初めの一括払いも選べる。",
+      "tags": ["会費"],
+      "created": "2026-03-22",
+      "validFrom": "2026-04-01",
+      "supersedes": "ja-e47"
+    },
+    {
+      "id": "ja-e49",
+      "project": "choir-site",
+      "title": "楽譜の貸し出し",
+      "body": "楽譜は一人二冊まで貸し出す。返却が遅れたら次の練習に持ってくる。",
+      "tags": ["楽譜"],
+      "created": "2026-02-17"
+    },
+    {
+      "id": "ja-e50",
+      "project": "choir-site",
+      "title": "演奏会の受付",
+      "body": "演奏会の受付は開演の四十五分前から。チケットは当日、名前で確認する。",
+      "tags": ["演奏会"],
+      "created": "2026-03-01"
+    },
+    {
+      "id": "ja-e51",
+      "project": "choir-site",
+      "title": "写真の掲載許可",
+      "body": "団員の写真をサイトに載せるのは、本人の同意を得てから。同意は書面かメールで残す。",
+      "tags": ["写真", "個人情報"],
+      "created": "2026-04-14"
+    },
+    {
+      "id": "ja-e52",
+      "project": "choir-site",
+      "title": "配信の途切れの失敗記録",
+      "body": "状況: 演奏会の配信が三度途切れた。対応: 有線回線に替え、予備の機材を用意した。結果: 次の回は途切れなし。教訓: 配信の前に通信量を測る。",
+      "tags": ["障害", "配信"],
+      "created": "2026-10-05"
+    },
+    {
+      "id": "ja-e53",
+      "project": "choir-site",
+      "title": "新入団員の見学",
+      "body": "見学は練習日の前に一度だけ。見学後、入団を決めるまで会費は請求しない。",
+      "tags": ["入団"],
+      "created": "2026-03-25"
+    },
+    {
+      "id": "ja-e54",
+      "project": "choir-site",
+      "title": "パートの決め方",
+      "body": "パートは本人の希望を聞いて、指揮者が決める。音域が合わない場合は替わってもらう。",
+      "tags": ["パート"],
+      "created": "2026-02-09"
+    },
+    {
+      "id": "ja-e55",
+      "project": "choir-site",
+      "title": "練習会場の予約",
+      "body": "練習会場は三か月前から予約する。地域の施設は一度に二か月分まで確保できる。",
+      "tags": ["会場"],
+      "created": "2026-01-26"
+    },
+    {
+      "id": "ja-e56",
+      "project": "choir-site",
+      "title": "サイトの更新担当",
+      "body": "サイトの更新は広報係が行う。更新の前に、演奏会の日程を指揮者と確認する。",
+      "tags": ["サイト", "担当"],
+      "created": "2026-05-11"
+    },
+    {
+      "id": "ja-e57",
+      "project": "choir-site",
+      "title": "欠席の連絡",
+      "body": "欠席は前日の夜までに専用フォームで連絡する。当日の遅刻は練習の開始前に口頭で伝える。",
+      "tags": ["出欠"],
+      "created": "2026-02-21"
+    },
+    {
+      "id": "ja-e58",
+      "project": "choir-site",
+      "title": "寄付の受け付け",
+      "body": "寄付は年に一度、年末に募る。金額は公開せず、受領証を出す。",
+      "tags": ["寄付"],
+      "created": "2026-11-03"
+    },
+    {
+      "id": "ja-e59",
+      "project": "choir-site",
+      "title": "練習の録音",
+      "body": "練習の録音は指揮者の許可がある場合だけ。録音は団内に限り、外部には公開しない。",
+      "tags": ["録音"],
+      "created": "2026-06-20"
+    },
+    {
+      "id": "ja-e60",
+      "project": "choir-site",
+      "title": "合宿の日程",
+      "body": "合宿は毎年夏の二日間。参加費は会費とは別に集める。",
+      "tags": ["合宿"],
+      "created": "2026-07-15"
+    }
+  ],
+  "queries": [
+    {
+      "id": "ja-q01",
+      "project": "port-booking",
+      "text": "係留枠の予約締切はいつ",
+      "kind": "same-words",
+      "expected": ["ja-e01"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q02",
+      "project": "bakery",
+      "text": "予約注文の締切はいつまで",
+      "kind": "same-words",
+      "expected": ["ja-e16"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q03",
+      "project": "weather-station",
+      "text": "降水量の集計ルール",
+      "kind": "same-words",
+      "expected": ["ja-e34"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q04",
+      "project": "choir-site",
+      "text": "会費の金額",
+      "kind": "same-words",
+      "expected": ["ja-e48"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q05",
+      "project": "port-booking",
+      "text": "鍵の受け取り方法",
+      "kind": "same-words",
+      "expected": ["ja-e05"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q06",
+      "project": "port-booking",
+      "text": "とうじつのあきわくは、まどぐちでうけつけていますか",
+      "kind": "inflection-typo",
+      "expected": ["ja-e01"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q07",
+      "project": "port-booking",
+      "text": "電源につなぐのにえんちょうコードを使ってもいいですか",
+      "kind": "inflection-typo",
+      "expected": ["ja-e13"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q08",
+      "project": "bakery",
+      "text": "凍らせたケーキは、ほぞんできる期間はどれくらい",
+      "kind": "inflection-typo",
+      "expected": ["ja-e24"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q09",
+      "project": "weather-station",
+      "text": "しつどセンサーは、何年ごとにこうかんする",
+      "kind": "inflection-typo",
+      "expected": ["ja-e44"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q10",
+      "project": "choir-site",
+      "text": "かいひは、つき、いくら払うんでしたっけ",
+      "kind": "inflection-typo",
+      "expected": ["ja-e48"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q11",
+      "project": "port-booking",
+      "text": "大きめの船だと、長さの限度はどのくらい",
+      "kind": "other-words",
+      "expected": ["ja-e06"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q12",
+      "project": "bakery",
+      "text": "売れ残った商品は次の日に売ってもいいの",
+      "kind": "other-words",
+      "expected": ["ja-e21"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q13",
+      "project": "weather-station",
+      "text": "雨の量を数える時間の区切りはいつ",
+      "kind": "other-words",
+      "expected": ["ja-e34"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q14",
+      "project": "choir-site",
+      "text": "練習の予定が変わったら、どうやって知らせる",
+      "kind": "other-words",
+      "expected": ["ja-e46"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q15",
+      "project": "port-booking",
+      "text": "台風で予約を取りやめたら、お金は戻ってくる",
+      "kind": "other-words",
+      "expected": ["ja-e04"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q16",
+      "project": "bakery",
+      "text": "合唱団の会費は月にいくら",
+      "kind": "other-project",
+      "expected": ["ja-e48"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q17",
+      "project": "port-booking",
+      "text": "演奏会の受付は開演の何分前から",
+      "kind": "other-project",
+      "expected": ["ja-e50"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q18",
+      "project": "weather-station",
+      "text": "パンの配達はどのくらいの距離まで",
+      "kind": "other-project",
+      "expected": ["ja-e22"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q19",
+      "project": "choir-site",
+      "text": "電源柱は一枠につき何アンペアまで",
+      "kind": "other-project",
+      "expected": ["ja-e13"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q20",
+      "project": "bakery",
+      "text": "係留できる船の長さの上限は",
+      "kind": "other-project",
+      "expected": ["ja-e06"],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q21",
+      "project": "port-booking",
+      "text": "個人の予約は、到着の何日前まで取り消し無料",
+      "kind": "changed-decision",
+      "expected": ["ja-e02"],
+      "asOf": "2026-05-10",
+      "split": "tune"
+    },
+    {
+      "id": "ja-q22",
+      "project": "port-booking",
+      "text": "個人の予約をキャンセルするなら、何日前までなら無料",
+      "kind": "changed-decision",
+      "expected": ["ja-e03"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q23",
+      "project": "bakery",
+      "text": "平日は何時から何時まで営業している",
+      "kind": "changed-decision",
+      "expected": ["ja-e18"],
+      "asOf": "2026-03-10",
+      "split": "eval"
+    },
+    {
+      "id": "ja-q24",
+      "project": "bakery",
+      "text": "今、平日は何時まで開いている",
+      "kind": "changed-decision",
+      "expected": ["ja-e19"],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q25",
+      "project": "choir-site",
+      "text": "会費は月にいくら払うことになっている",
+      "kind": "changed-decision",
+      "expected": ["ja-e47"],
+      "asOf": "2026-02-15",
+      "split": "eval"
+    },
+    {
+      "id": "ja-q26",
+      "project": "port-booking",
+      "text": "団体の予約を三日前に取り消したら、料金はいくら",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q27",
+      "project": "bakery",
+      "text": "グルテンフリーの菓子は日曜日にも作っている",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "tune"
+    },
+    {
+      "id": "ja-q28",
+      "project": "weather-station",
+      "text": "雷の前に警報は何分前に出る",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q29",
+      "project": "choir-site",
+      "text": "演奏会のチケットはネットで買える",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "eval"
+    },
+    {
+      "id": "ja-q30",
+      "project": "port-booking",
+      "text": "冬の間、船を預かってもらえる",
+      "kind": "no-answer",
+      "expected": [],
+      "split": "eval"
+    }
+  ]
+}

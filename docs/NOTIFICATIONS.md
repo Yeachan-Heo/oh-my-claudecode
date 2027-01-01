@@ -27,11 +27,13 @@ code reads. `whatsapp-cloud` is described in `docs/REFERENCE.md`.
 Which events an active adapter receives is set by the verbosity (`OMC_NOTIFY_VERBOSITY`, or `verbosity` in the
 notifications block; default `session`). At `minimal` and `session` it receives session-start, session-end, session-idle,
 approval-request, escalation, human-ask and cron-output. `agent` adds agent-call, and `verbose` sends every event except
-compact-start. Three events are sent at any verbosity once they are switched on: `ask-user-question` with
+compact-start. Four events are sent at any verbosity once they are switched on: `ask-user-question` with
 `events.ask-user-question.enabled: true`, and `compact-start` with `OMC_NOTIFY_COMPACTION=1` or
-`events.compact-start.enabled: true`, and `session-stop` with `events.session-stop.enabled: true`. An `events` entry with `enabled: false` turns its event off.
+`events.compact-start.enabled: true`, and `session-stop` with `events.session-stop.enabled: true`, and `turn-failed` with `events.turn-failed.enabled: true`. An `events` entry with `enabled: false` turns its event off.
 
 `session-stop` is sent when the Stop hook keeps a ralph or autopilot run going, with a session id, once per run; the message names the mode and the iteration (`Iteration: n/max`). It is sent only when the event is enabled under `events` in the notification config (`{"events": {"session-stop": {"enabled": true}}}`); an enabled platform alone does not send it.
+
+`turn-failed` is sent when a turn ends in an API error (the `StopFailure` hook, see [HOOKS.md](HOOKS.md#turn-failed-alert-opt-in-eventsturn-failedenabled)). The message is a `# Turn Failed` heading, the error reason and the project footer. It is sent only when the event is enabled under `events` (`{"events": {"turn-failed": {"enabled": true}}}`); an enabled platform alone does not send it. An agent whose whole process dies does not run the hook, so no alert comes for that. The same session and error code are not sent again for 10 minutes (the key is the team name, `OMC_TEAM_NAME`, or the session id, then the code); the record is `<state root>/state/turn-failed-notified.json`, and entries older than a day are removed. No alert is sent for an off-record session, for an account pool worker (`OMC_ACCOUNTS_WORKER_ID`), or with `OMC_NOTIFY=0`. A chat the session streams to is left out only when all three hold: the failing session has `OMC_CHANNEL_STREAM` set, the reply daemon runs, and that platform's configured chat is one of the stream's targets. An unreadable daemon state leaves every chat in. Other platforms still get the alert.
 
 ## Who can answer
 
@@ -58,6 +60,7 @@ compact-start. Three events are sent at any verbosity once they are switched on:
 - Neither command prints tokens or other secrets. A config part that does not parse is reported on stderr and exits 1.
   `list` still prints the environment entries and the other parts; `revoke` names the places that still list the sender,
   but changes nothing while any pairing file or config part does not parse.
+- Twitch does not pair; see its section.
 
 ## Handoff gate
 
@@ -70,8 +73,8 @@ An adapter's notifications can be held while the user is at the terminal. This i
 With the settings present, the rules are:
 
 - Screen unlocked: the notification is not sent, and it is not sent later.
-- Screen locked: the notification is sent at once. On Linux the lock is read from `loginctl` (`LockedHint=yes`).
-  On macOS it is read from `ioreg`.
+- Screen locked: the notification is sent at once. On Linux the lock is read from `loginctl` (`LockedHint=yes`) of the user's graphical session
+  (`Type=x11`, `wayland` or `mir`); any other session type is unknown. On macOS it is read from `ioreg`.
 - Screen state unknown: the notification is sent.
 - `IDLE_SECONDS` only switches the gate on. Its value is not read, and there is no countdown.
 
@@ -88,6 +91,13 @@ Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or 
 - Activation of a route is `mention` by default: only messages that mention the bot, or reply to its message, are
   injected. `always` injects every message. The first id in `allowFrom` changes the mode with `/activation mention` or
   `/activation always` until the daemon restarts.
+- Files on a route: a photo, video, text or Office file in a message the route takes is saved in `<project>/.omc/inbox/<message id>/`,
+  the project's `.omc` root (or `OMC_STATE_DIR` when it is set), and the path is given to the session in the text. Only the senders
+  in the route's `allowFrom` get their files fetched; any other sender's files are not fetched. Audio is not downloaded on a
+  route. A route with `visibleReplies` set to `message_tool` (a room) takes no files and gets `[attachment: omitted]`.
+- A refusal for a file on a route (for example `File not taken: this type is not supported. Send an image, MP4, PDF, text or Office file.`)
+  is sent only when the activation injects the message: with `mention`, when the message mentions the bot or replies to its message;
+  with `always`, for every message. A photo in a group without a mention of the bot gets no reply from the bot, and no refusal.
 
 Example for ntfy, in `.omc-config.json` in the Claude config directory. Start with `OMC_REPLY_ROUTES=1`, and also set `OMC_NTFY=1`, `OMC_NTFY_TOPIC` and `OMC_NTFY_TOKEN` (inbound does not start without the token). Put the topic in `OMC_NTFY_ALLOWED_USERS` too: the sender of an ntfy message is its topic, and that list is checked before any route. The route's `allowFrom` does not replace it. For ntfy the chat and the sender are both the topic. `target` takes exactly one of `pane` (a tmux pane id) or `session` (a Claude session id):
 
@@ -490,6 +500,7 @@ With `OMC_NOTIFY_OUTBOX=1`, a notice that cannot be sent now is kept and sent ag
 **What is queued**
 
 - Chat messages to Telegram, Discord (link or bot) and Slack (link or bot) when the platform answers with a failure that may be repeated: a rate limit (HTTP 429 or Slack `ratelimited`), an outage (503, Slack `service_unavailable`), a timeout or 5xx answer, a lost connection, or a refused key (HTTP 401, Slack `invalid_auth`, `token_revoked`, `account_inactive`). Parts that were not sent are kept.
+- Text blocks of the channel stream (`OMC_CHANNEL_STREAM`) to Telegram, Discord and Slack. A part the chat refused in a way that may be repeated is kept with the parts after it, and waits the wait the chat gave. After an unknown outcome only the parts after the uncertain one are kept, and they are sent at once. A block that goes out while a queued reply to the same chat is waiting is queued whole, behind that reply. With the queue on, a session that turns off the record during a send has the rest of its block dropped, not queued. After the daemon starts, a turn that ended in the last hour is answered too, once: an end row only with `OMC_NOTIFY_OUTBOX=1`, an error row with or without it when it came after the stream started. A turn already answered is not sent again. When a later hook keeps the turn going (another hook blocked Stop), the turn's next end row is answered once, with the text written after the earlier answer, with or without `OMC_NOTIFY_OUTBOX`. When agents still running in the background use tools after the answer, the chat shows that work as the turn going on: the progress draft and the typing action come back until the next end row.
 - Session-end messages to these chat platforms are queued at once, whether or not the send would fail. The hook does not wait for the network; the queue sends them. A platform the queue does not take is sent directly, as before.
 - Webhook deliveries that fail with a network error, HTTP 401, 403, 408, 429 or 5xx. A webhook with custom headers (they may hold credentials) or with `retry: false` is not queued.
 - Relay messages the connector did not accept, except HTTP 400, which is the connector refusing the send.
@@ -546,6 +557,20 @@ A queued entry that is not accepted stays in the queue, so a later try can still
 
 The question notice for `AskUserQuestion` is sent by a detached child process. The `PreToolUse` hook waits at most 500 ms for the child to take the message, never for the network, whether or not `OMC_NOTIFY_OUTBOX` is set. If the send then fails with the switch on, the rules above apply.
 
+With `OMC_NOTIFY_OUTBOX=1` the open question is recorded under its session, and its chat messages get a note when the question is settled. The note is added below the question text after a blank line:
+
+| Settled by | Note |
+|------------|------|
+| the answer to the `AskUserQuestion` (`post-tool-verifier.mjs`) | `✅ Answered. No reply is needed.` |
+| a failed `AskUserQuestion` call (`post-tool-use-failure.mjs`), an interrupt (`pending-ask.mjs`), or the end of the session | `Closed. No reply is needed.` |
+
+- Telegram edits carry no formatting, so `**` and backticks are removed from the question text first. A text longer than the platform's limit is cut before the note, so the note always stays.
+- An edit that fails is tried three times, two and five seconds apart. A message that still fails is logged as one line without its text.
+- The edits run in a detached child process, so no hook and no session end waits for the chat. A record older than a day is removed when the next question is sent.
+- A new prompt of the session removes the `session-idle` notices the session still has queued, and nothing else (`keyword-detector.mjs`). A queued notice whose lock is held is skipped at once and stays queued. A lock left behind by a dead process is not taken over, so that notice stays queued too.
+
+Without `OMC_NOTIFY_OUTBOX=1` nothing is recorded and no note is added: the question stays as it was sent.
+
 ## Other adapters
 
 Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives. The listener runs only with `OMC_REPLY_ENABLED=true` (or `notifications.reply.enabled: true`), and a reply is injected only into a session that runs in tmux or Herdr. A `notifications` block in `.omc-config.json`, when present, must also have `enabled: true` for listening: with `enabled: false` there, `OMC_REPLY_ENABLED=true` starts no listener.
@@ -579,6 +604,7 @@ Switch: `OMC_TEAMS=1`.
 - Sending needs those three and `OMC_TEAMS_HOME_CHANNEL` (a conversation id). The text is posted as an activity to the conversation's service URL. The service URL comes from a stored conversation reference, which exists only after a message from that conversation has reached the listener; until then a send fails with "a message from the conversation is needed first". An approval request is sent as an Adaptive Card.
 - Listening needs the three login variables. Bot Framework posts activities to `/api/messages` on `OMC_TEAMS_HOST`:`OMC_TEAMS_PORT` (default 127.0.0.1:8650). An activity is accepted only with a token for `OMC_TEAMS_APP_ID` whose service URL claim matches the activity. `GET /health` answers `ok`.
 - `OMC_TEAMS_REQUIRE_MENTION` (default 1; `0` or `false` turns it off): in a group a message counts only when it mentions the bot.
+- Pairing: the code for an unknown sender goes to `OMC_TEAMS_HOME_CHANNEL`, not to the sender; without that variable no code is sent. The code can reach that conversation only after a message from it has passed the sender gate, from an allowed sender or not, because the listener stores the conversation's reference then. In a group chat or channel the message must mention the bot unless `OMC_TEAMS_REQUIRE_MENTION` is off; a message without a mention never reaches the gate. Until the reference exists the send fails and the log says so, and the sender's next message can start pairing again.
 
 ### ClickClack
 
@@ -586,6 +612,7 @@ Switch: `OMC_CLICKCLACK=1`.
 
 - Sending needs `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_TOKEN` and `OMC_CLICKCLACK_HOME_CHANNEL`. The text is posted as Markdown to `<URL>/api/channels/<channel>/messages`, with the token as a Bearer token.
 - Listening needs `OMC_CLICKCLACK_URL`, `OMC_CLICKCLACK_TOKEN` and `OMC_CLICKCLACK_WORKSPACE`. It opens `/api/realtime/ws` for the workspace with the token in the `Authorization` header (`wss` for an https URL). `message.created` and `thread.reply_created` events are read. The bot's own messages are dropped when `OMC_CLICKCLACK_BOT_USER_ID` (optional) names it.
+- Pairing: an unknown sender's message starts pairing only when `OMC_CLICKCLACK_BOT_USER_ID` is set, because without it the bot cannot tell its own messages from a stranger's. With it set, the code is posted to `OMC_CLICKCLACK_HOME_CHANNEL` whatever channel or direct conversation the message came from, so that variable must be set too. Whether the socket replays messages sent while it was closed was not checked; a replayed message from an unknown sender would start pairing as well, limited to one code per sender per hour.
 
 ### Twitch
 
@@ -594,6 +621,7 @@ Switch: `OMC_TWITCH=1`.
 - Sending and listening both need `OMC_TWITCH_TOKEN` (the OAuth token, with or without the `oauth:` prefix), `OMC_TWITCH_NICK` (the bot's login) and `OMC_TWITCH_CHANNEL` (with or without `#`).
 - Sending opens a short IRC-over-TLS session to `OMC_TWITCH_HOST` (default `irc.chat.twitch.tv`) on `OMC_TWITCH_PORT` (default 6697). It logs in, joins the channel, waits for its own JOIN, posts the text as PRIVMSG lines, and quits. The session is bounded by 10 seconds.
 - Listening keeps the connection open and reads the channel's PRIVMSG lines. The sender id is the login in lower case.
+- Pairing is off (`allowsPairing: false`). Notifications go to the public chat that every viewer reads, so a pairing code posted there would be seen by all of them. A chat message from a sender outside the allow list is dropped without a reply.
 
 ### QQ Bot
 
@@ -664,7 +692,7 @@ Behaviour:
   reconnects after its pause, and that reconnect can replace the send connection if it is still open. Inbound is down
   during that pause; whether messages sent in that window arrive after reconnect was not checked. Neither was the conflict
   on a live account. OMC has no IPC between sends and the
-  listener, so sends and inbound share one session without coordination.
+  listener, so sends and inbound share one session without coordination. Repeated sends do not stop the listener: each reconnect waits longer, up to one minute, and one WARN in the log says another client may use the session.
 
 ## Zalo personal (zca-js)
 

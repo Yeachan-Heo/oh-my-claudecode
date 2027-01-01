@@ -46,12 +46,14 @@ function delay(ms: number): Promise<void> {
 
 /**
  * Reports why a team config forbids changing a worker's provider or launch record.
- * A recovery or scale-down record blocks while present; a scale-up blocks unless it is committed.
+ * A recovery or scale-down record blocks while present; a scale-up blocks unless it is committed;
+ * a sleep blocks in every phase, because the sleep owns the workers' providers until the team wakes.
  */
 export function teamMutationBlocker(config: TeamConfig): TeamMutationBlock | null {
   const busy = Boolean(config.active_recovery)
     || Boolean(config.active_scale_down)
-    || (config.active_scale_up !== undefined && config.active_scale_up.phase !== 'committed');
+    || (config.active_scale_up !== undefined && config.active_scale_up.phase !== 'committed')
+    || config.sleep !== undefined;
   if (busy) return 'team_mutation_busy';
   if (config.lifecycle_state === 'shutting_down' || config.lifecycle_state === 'stopped') {
     return 'team_shutting_down';

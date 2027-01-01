@@ -1,6 +1,9 @@
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { InboundMessage } from "../../inbound-router.js";
 import { isAdapterActivated, platformAdapter } from "../../platforms/registry.js";
 import { runTlonInbound, sendTlon, tlonDirectMessage, tlonSettings } from "../../platforms/tlon.js";
@@ -17,13 +20,22 @@ interface FakeShip {
   actions: Action[];
   /** Queues one chat firehose event; it is written at once when the event stream is open. */
   pushDiff(json: unknown): void;
+  /** Event streams the ship still holds open. */
+  openStreams(): number;
   close(): Promise<void>;
 }
 
 const servers: FakeShip[] = [];
+let stateRoot: string;
+
+beforeEach(() => {
+  stateRoot = realpathSync.native(mkdtempSync(join(tmpdir(), "omc-tlon-")));
+});
 
 afterEach(async () => {
   await Promise.all(servers.splice(0).map((ship) => ship.close()));
+  vi.restoreAllMocks();
+  rmSync(stateRoot, { recursive: true, force: true });
 });
 
 function readBody(request: IncomingMessage): Promise<string> {
@@ -96,6 +108,7 @@ async function startFakeShip(pokeResult: (action: Action) => Record<string, unkn
     url: `http://127.0.0.1:${port}`,
     actions,
     pushDiff: (json) => emit({ id: 1, response: "diff", json }),
+    openStreams: () => streams.length,
     close: () =>
       new Promise<void>((resolve) => {
         for (const stream of streams) stream.end();
@@ -119,11 +132,11 @@ function startShip(pokeResult: (action: Action) => Record<string, unknown> = dot
   });
 }
 
-/** A chat firehose event: `whom` is the partner of a direct message, `author` the ship that wrote it. */
-const dm = (id: string, author: string, text: string): Record<string, unknown> => ({
+/** A chat firehose event: `whom` is the partner of a direct message, `author` the ship that wrote it, `sent` when it was written. */
+const dm = (id: string, author: string, text: string, sent = 1): Record<string, unknown> => ({
   id,
   whom: author,
-  response: { add: { essay: { author, content: [{ inline: [text] }], sent: 1 } } },
+  response: { add: { essay: { author, content: [{ inline: [text] }], sent } } },
 });
 
 describe("tlon settings and registration", () => {
@@ -191,6 +204,7 @@ describe("tlon inbound", () => {
       signal: controller.signal,
       log: () => {},
       senderAllowed: (senderId) => senderId === "~nec",
+      stateRoot,
     });
     await waitFor(() => ship.actions.some((action) => action.action === "subscribe"));
     ship.pushDiff(dm("~nec/1", "~nec", "hi there"));
@@ -225,6 +239,7 @@ describe("tlon inbound", () => {
         logs.push(message);
       },
       senderAllowed: () => true,
+      stateRoot,
     });
     await waitFor(() => logs.length > 0);
     controller.abort();
@@ -232,6 +247,69 @@ describe("tlon inbound", () => {
 
     expect(logs[0]).toContain("401");
     expect(logs.join("\n")).not.toContain("wrong-code");
+  });
+
+  it("starts pairing for a refused message written up to 60 s before the subscription, and not for an older one", async () => {
+    // The ship's clock runs behind this host: 60 s is the margin, measured from the subscription at `now`.
+    const now = 1_700_000_000_000;
+    vi.spyOn(Date, "now").mockReturnValue(now);
+    const ship = await startShip();
+    const refused: string[] = [];
+    const controller = new AbortController();
+    const run = runTlonInbound({
+      settings: { url: ship.url, ship: "~zod", code: CODE },
+      onMessage: () => {},
+      signal: controller.signal,
+      log: () => {},
+      senderAllowed: () => false,
+      refused: (senderId) => {
+        refused.push(senderId);
+      },
+      stateRoot,
+    });
+    await waitFor(() => ship.actions.some((action) => action.action === "subscribe"));
+    ship.pushDiff(dm("~nec/1", "~nec", "30 s late clock", now - 30_000));
+    ship.pushDiff(dm("~bus/2", "~bus", "61 s old", now - 61_000));
+    await waitFor(() => ship.actions.filter((action) => action.action === "ack").length === 2);
+    controller.abort();
+    await run;
+
+    expect(refused).toEqual(["~nec"]);
+  });
+
+  it("hands a message replayed after a restart to the handler once", async () => {
+    const ship = await startShip();
+    const received: InboundMessage[] = [];
+    const options = {
+      settings: { url: ship.url, ship: "~zod", code: CODE },
+      onMessage: (message: InboundMessage) => {
+        received.push(message);
+      },
+      log: () => {},
+      senderAllowed: () => true,
+      stateRoot,
+    };
+
+    const first = new AbortController();
+    const firstRun = runTlonInbound({ ...options, signal: first.signal });
+    await waitFor(() => ship.actions.some((action) => action.action === "subscribe"));
+    ship.pushDiff(dm("~nec/1", "~nec", "run this once"));
+    await waitFor(() => received.length === 1);
+    first.abort();
+    await firstRun;
+    await waitFor(() => ship.openStreams() === 0);
+
+    // A restarted process: the ship replays the message on connect, and a new message follows it.
+    const second = new AbortController();
+    const secondRun = runTlonInbound({ ...options, signal: second.signal });
+    await waitFor(() => ship.actions.filter((action) => action.action === "subscribe").length === 2);
+    ship.pushDiff(dm("~nec/1", "~nec", "run this once"));
+    ship.pushDiff(dm("~nec/2", "~nec", "new"));
+    await waitFor(() => received.length === 2);
+    second.abort();
+    await secondRun;
+
+    expect(received.map((message) => message.messageId)).toEqual(["~nec/1", "~nec/2"]);
   });
 });
 

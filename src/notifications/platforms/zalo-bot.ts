@@ -9,12 +9,14 @@
 import type { NotificationPayload, NotificationResult } from "../types.js";
 import type { InboundMessage } from "../inbound-router.js";
 import type { PlatformAdapter } from "./registry.js";
-import { safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
+import { pairRefusedSender, safeEqual, serveWebhookUntil, type WebhookRoute } from "./webhook-channel.js";
 
 export const ZALO_BOT_PATH = "/zalo-bot-webhook";
 const API_BASE = "https://bot-api.zaloplatforms.com";
 /** A send gives up after this long, as the other adapters' sends do. */
 const SEND_TIMEOUT_MS = 10_000;
+/** sendMessage takes at most this many characters; a longer message is sent as several messages. */
+const ZALO_BOT_MAX_TEXT_CHARS = 2000;
 const TEXT_EVENT = "message.text.received";
 const DEFAULT_PORT = 8649;
 const DEFAULT_HOST = "127.0.0.1";
@@ -79,7 +81,43 @@ export function zaloBotRoute(secret: string): WebhookRoute {
   };
 }
 
-/** sendMessage of the Zalo Bot API to the home chat. The token stays in the URL and out of every message. */
+/** The text in parts of at most ZALO_BOT_MAX_TEXT_CHARS characters, never inside a code point. An empty text is still sent once. */
+function splitForZaloBot(text: string): string[] {
+  const characters = Array.from(text);
+  const parts: string[] = [];
+  for (let i = 0; i < characters.length; i += ZALO_BOT_MAX_TEXT_CHARS) {
+    parts.push(characters.slice(i, i + ZALO_BOT_MAX_TEXT_CHARS).join(""));
+  }
+  return parts.length > 0 ? parts : [text];
+}
+
+/** The answer of sendMessage. Only `ok: true` confirms a message was sent. */
+interface ZaloSendResult {
+  ok?: unknown;
+  error_code?: unknown;
+  description?: unknown;
+}
+
+/** The reason one part was not sent, or undefined when the API confirmed it (HTTP 2xx and ok: true in the JSON). */
+async function sendPart(text: string, token: string, chat: string, fetchImpl: typeof fetch): Promise<string | undefined> {
+  try {
+    const response = await fetchImpl(`${API_BASE}/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chat, text }),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
+    if (!response.ok) return `HTTP ${response.status}`;
+    const result = (await response.json().catch(() => null)) as ZaloSendResult | null;
+    if (result?.ok === true) return undefined;
+    if (result === null) return "no JSON in the response";
+    return `error_code ${String(result.error_code)}: ${String(result.description)}`;
+  } catch (error) {
+    return String(error);
+  }
+}
+
+/** sendMessage of the Zalo Bot API to the home chat, one call per part. The token stays in the URL and out of every message. */
 export async function sendZaloBot(
   payload: NotificationPayload,
   env: NodeJS.ProcessEnv = process.env,
@@ -89,18 +127,12 @@ export async function sendZaloBot(
   if (!token || !homeChannel) {
     return { platform: "zalo-bot", success: false, error: "OMC_ZALO_BOT_TOKEN and OMC_ZALO_BOT_HOME_CHANNEL must be set" };
   }
-  try {
-    const response = await fetchImpl(`${API_BASE}/bot${token}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: homeChannel, text: payload.message }),
-      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      return { platform: "zalo-bot", success: false, error: `Zalo Bot send failed: HTTP ${response.status}` };
+  for (const part of splitForZaloBot(payload.message)) {
+    const reason = await sendPart(part, token, homeChannel, fetchImpl);
+    // A part that was not sent ends the send: the parts after it are not sent.
+    if (reason !== undefined) {
+      return { platform: "zalo-bot", success: false, error: `Zalo Bot send failed: ${reason}`.split(token).join("[redacted]") };
     }
-  } catch (error) {
-    return { platform: "zalo-bot", success: false, error: `Zalo Bot send failed: ${String(error).split(token).join("[redacted]")}` };
   }
   return { platform: "zalo-bot", success: true };
 }
@@ -123,6 +155,7 @@ export const zaloBotAdapter: PlatformAdapter = {
         host: settings.host,
         port: settings.port,
         allowed: (message) => senderAllowed("zalo-bot", message.senderId),
+        refused: pairRefusedSender(zaloBotAdapter, log),
         onMessage,
         log,
       },

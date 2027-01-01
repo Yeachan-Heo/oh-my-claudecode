@@ -56,9 +56,13 @@ function setAgents(rows: unknown[]): void {
   fakeBin('claude', `echo "$@" >> "${claudeLog}"\ncat "${agentsFile}"\nexit 0`);
 }
 
-/** A tmux that lists the given panes as `list-panes -F '#{pane_id} #{pane_dead}'`. */
+/** The pid of the tmux server the team config records: the fake tmux answers for this server. */
+const TMUX_SERVER_PID = 4242;
+
+/** A tmux that lists the given panes of the recorded server as `list-panes -a -F '#{pid} #{pane_id} #{pane_dead}'`; text holds `pane_id pane_dead` lines. */
 function setPanes(text: string): void {
-  writeFileSync(panesFile, text);
+  const rows = text.split('\n').filter((line) => line !== '').map((line) => `${TMUX_SERVER_PID} ${line}`);
+  writeFileSync(panesFile, `${rows.join('\n')}\n`);
   fakeBin('tmux', `cat "${panesFile}"\nexit 0`);
 }
 
@@ -297,6 +301,37 @@ describe('sharedCheckoutRefusal: sessions in the checkout', () => {
     expect(await sharedCheckoutRefusal({ changes: switchTo('other'), directory: repo, env: guardEnv() })).toBeNull();
     expect(existsSync(claudeLog)).toBe(false);
   });
+
+  it('keeps a name that is absent in a later refusal, so it is not named again when it returns', async () => {
+    const real = realpathSync(repo);
+    setAgents([row(OTHER, 'api-fix', 4242, repo)]);
+    expect(await refuse(switchTo('other'))).toBe(switchText(real, '"api-fix" (busy, pid 4242)', 'other'));
+    setAgents([row(THIRD, 'docs', 4300, repo, 'idle')]);
+    expect(await refuse(switchTo('other'))).toBe(switchText(real, '"docs" (idle, pid 4300)', 'other'));
+    setAgents([]);
+    expect(await refuse(switchTo('other'))).toBeNull();
+    setAgents([row(OTHER, 'api-fix', 4242, repo), row(THIRD, 'docs', 4300, repo, 'idle')]);
+    expect(await refuse(switchTo('other'))).toBeNull();
+  });
+
+  it('lets the command through when the hook deadline leaves no time for the call', async () => {
+    setAgents([row(OTHER, 'api-fix', 4242, repo)]);
+    // The hook runner kills the hook at OMC_HOOK_DEADLINE_MS: a call with no time left before it passes the command.
+    expect(await refuse(switchTo('other'), guardEnv({ OMC_HOOK_DEADLINE_MS: String(Date.now() + 400) }))).toBeNull();
+    expect(await refuse(switchTo('other'))).not.toBeNull();
+  });
+
+  it('treats a name that is neither a commit nor a remote branch as a path, and HEAD as no change', async () => {
+    setAgents([row(OTHER, 'api-fix', 4242, repo)]);
+    expect(await refuse(switchTo('gone.md'))).toBeNull();
+    expect(await refuse(switchTo('HEAD'))).toBeNull();
+  });
+
+  it('a remote branch that git checks out by its name is a branch change', async () => {
+    git(repo, 'update-ref', 'refs/remotes/origin/remote-only', 'main');
+    setAgents([row(OTHER, 'api-fix', 4242, repo)]);
+    expect(await refuse(switchTo('remote-only'))).not.toBeNull();
+  });
 });
 
 describe('sharedCheckoutRefusal: team workers', () => {
@@ -307,7 +342,8 @@ describe('sharedCheckoutRefusal: team workers', () => {
   async function writeConfig(workers: unknown[]): Promise<string> {
     const dir = join(await resolveOmcStateRoot(repo), 'state', 'team', 'api');
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'config.json'), JSON.stringify({ name: 'api', workers }));
+    const tmux_server_identity = { socket_path: join(root, 'tmux.sock'), server_pid: TMUX_SERVER_PID, process_started_at: 'fixture-start' };
+    writeFileSync(join(dir, 'config.json'), JSON.stringify({ name: 'api', workers, tmux_server_identity }));
     return dir;
   }
 
@@ -354,6 +390,14 @@ describe('sharedCheckoutRefusal: team workers', () => {
     await writeConfig([worker({ pane_id: undefined, pid: undefined })]);
     expect(await refuseAs(THIRD, switchTo('other'))).toBeNull();
     writeHeartbeat(dir, new Date());
+    expect(await refuseAs(THIRD, switchTo('other'))).toBe(switchText(realpathSync(repo), codexLabel, 'other'));
+  });
+
+  it('reads the panes only from the tmux server the team recorded: another server with the same pane id is not trusted', async () => {
+    setAgents([]);
+    await writeConfig([worker({ pid: process.pid })]);
+    // Pane %9 is dead on another server (pid 9999). The recorded server does not answer, so the live process decides.
+    fakeBin('tmux', 'echo "9999 %9 1"\nexit 0');
     expect(await refuseAs(THIRD, switchTo('other'))).toBe(switchText(realpathSync(repo), codexLabel, 'other'));
   });
 });

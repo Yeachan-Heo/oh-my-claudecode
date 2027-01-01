@@ -52,6 +52,9 @@ export interface MemoryRecordInput {
   now?: number;
 }
 
+/** The largest memory file, in bytes, whose changes are recorded. */
+export const MAX_FILE_BYTES: number;
+
 /** True only when OMC_MEMORY_HISTORY is exactly '1'. */
 export function memoryHistoryOn(env?: Env): boolean;
 
@@ -66,6 +69,13 @@ export function readChanges(memoryDir: string, now?: number): MemoryChangeRow[];
 
 /** Removes the rows more than 90 days old at `now` from the history on disk, under the index lock. */
 export function pruneChanges(memoryDir: string, now?: number): void;
+
+/**
+ * Merges the rows of the history of `oldMemoryDir` into the history of `newMemoryDir`: a row whose id is already there is
+ * skipped, the rest are sorted by `at` and held to the same limits. The old history is left as it is. Throws when the new
+ * history is busy.
+ */
+export function mergeHistory(oldMemoryDir: string, newMemoryDir: string): void;
 
 /**
  * The text a Write or Edit leaves in its file, given the tool input and the text before the write; undefined when it

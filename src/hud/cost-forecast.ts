@@ -112,9 +112,9 @@ function positiveUsd(value: unknown): number | null {
 }
 
 /**
- * The switch is OMC_COST_FORECAST=1 or showCostForecast. The ceiling is
- * OMC_BUDGET_CEILING, else thresholds.budgetWarning. The model hint threshold
- * is OMC_COST_THRESHOLD (default 5.00 USD).
+ * OMC_COST_FORECAST=1 turns the element on and OMC_COST_FORECAST=0 turns it off, whatever showCostForecast says;
+ * unset, showCostForecast decides. The ceiling is OMC_BUDGET_CEILING, else thresholds.budgetWarning. The model hint
+ * threshold is OMC_COST_THRESHOLD (default 5.00 USD).
  */
 export function resolveCostForecastSettings(
   env: NodeJS.ProcessEnv,
@@ -124,7 +124,7 @@ export function resolveCostForecastSettings(
   const ceilingUsd = positiveUsd(env.OMC_BUDGET_CEILING) ?? positiveUsd(thresholds.budgetWarning);
   const thresholdUsd = positiveUsd(env.OMC_COST_THRESHOLD) ?? DEFAULT_COST_THRESHOLD_USD;
   return {
-    enabled: env.OMC_COST_FORECAST === "1" || elements.showCostForecast === true,
+    enabled: env.OMC_COST_FORECAST === "1" || (env.OMC_COST_FORECAST !== "0" && elements.showCostForecast === true),
     ceilingCents: ceilingUsd === null ? null : toCents(ceilingUsd),
     thresholdCents: toCents(thresholdUsd),
   };
