@@ -5,9 +5,8 @@ import { join } from 'node:path';
 import { forgetContainerLaunches, recordContainerLaunch } from '../container-launch-record.js';
 import { readRevisionedTeamConfig, saveTeamConfigAtRevision } from '../monitor.js';
 import { readRemoteSpec, remoteSpecPath, writeRemoteSpec } from '../remote-launch.js';
-import { writeRemoteLink } from '../remote-link.js';
 import { REMOTE_ATTACH_ARGS, remoteWorkerId, type RemoteLaunchSpec } from '../remote-protocol.js';
-import { waitForRemoteConnection, writeRecoveryRemoteSpec } from '../runtime-v2.js';
+import { writeRecoveryRemoteSpec } from '../runtime-v2.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { teamRebindRemoteClaims } from '../team-ops.js';
 import type { TeamConfig, WorkerInfo, WorkerLaunchDescriptor } from '../types.js';
@@ -69,52 +68,6 @@ function remoteSpec(): RemoteLaunchSpec {
     base_commit: 'a'.repeat(40),
   };
 }
-
-function writeLink(launchAttemptId: string, state: 'connected' | 'reconnecting' | 'ended', lastError: string | null = null): Promise<void> {
-  return writeRemoteLink(TEAM, WORKER, cwd, {
-    host: HOST_NAME,
-    state,
-    since: new Date().toISOString(),
-    launch_attempt_id: launchAttemptId,
-    fetched_head: null,
-    last_error: lastError,
-  });
-}
-
-describe('waitForRemoteConnection', () => {
-  it('ends at once when the host shows the new launch attempt connected', async () => {
-    await writeLink('attempt-new', 'connected');
-
-    await expect(waitForRemoteConnection(TEAM, WORKER, cwd, 'attempt-new', 60_000)).resolves.toEqual({ outcome: 'connected' });
-  });
-
-  it('waits through a reconnecting link and ends when the link connects', async () => {
-    await writeLink('attempt-new', 'reconnecting');
-    const connects = new Promise<void>((resolve) => setTimeout(resolve, 100)).then(() => writeLink('attempt-new', 'connected'));
-
-    await expect(waitForRemoteConnection(TEAM, WORKER, cwd, 'attempt-new', 5_000)).resolves.toEqual({ outcome: 'connected' });
-    await connects;
-  });
-
-  it('ends with the host reason when the link of this launch attempt ended', async () => {
-    await writeLink('attempt-new', 'ended', 'remote_agent_ended');
-
-    await expect(waitForRemoteConnection(TEAM, WORKER, cwd, 'attempt-new', 60_000)).resolves.toEqual({
-      outcome: 'ended',
-      reason: 'remote_agent_ended',
-    });
-  });
-
-  it('does not take a connection of an earlier launch attempt', async () => {
-    await writeLink('attempt-old', 'connected');
-
-    await expect(waitForRemoteConnection(TEAM, WORKER, cwd, 'attempt-new', 50)).resolves.toEqual({ outcome: 'timeout' });
-  });
-
-  it('times out when the link record does not exist', async () => {
-    await expect(waitForRemoteConnection(TEAM, WORKER, cwd, 'attempt-new', 50)).resolves.toEqual({ outcome: 'timeout' });
-  });
-});
 
 describe('writeRecoveryRemoteSpec', () => {
   beforeEach(() => {
