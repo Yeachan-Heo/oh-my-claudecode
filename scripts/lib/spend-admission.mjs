@@ -16,6 +16,8 @@
  * the spend of its subagents.
  * Unmeasured spend is not zero: a transcript or a ledger row that cannot be read refuses the launch. A ceiling variable
  * that is set but is not a positive number refuses the launch in hard mode and warns in soft mode.
+ * A USD ceiling prices each row as the usage ledger does (pricesFor: the bundled table plus the models of OMC_PRICING_FILE).
+ * A damaged price file refuses the launch, and so does a model without a price.
  * A USD ceiling has no token bound, so it never reserves tokens and cannot be enforced on a subagent; in hard mode
  * a USD ceiling refuses every launch (spend_usd_hard_unsupported), because nothing can stop a launch by dollars.
  *
@@ -28,7 +30,7 @@
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, sep } from 'node:path';
-import { costOf, loadPricing, millisOf, readUsageRows, scanTranscript, sessionKey, SUBAGENT_FOLDER, subagentFolderOf, sumRows, sumSince, usageDir, walkSubagents } from './usage-ledger.mjs';
+import { costOf, millisOf, pricesFor, readUsageRows, scanTranscript, sessionKey, SUBAGENT_FOLDER, subagentFolderOf, sumRows, sumSince, usageDir, walkSubagents } from './usage-ledger.mjs';
 
 const HOUR_MS = 60 * 60 * 1000;
 const WINDOW_MS = { '24h': 24 * HOUR_MS, '7d': 7 * 24 * HOUR_MS };
@@ -44,7 +46,9 @@ const MESSAGES = {
   spend_launch_bound_exceeded: (r) => `this agent spent ${r.spent} tokens, its bound is ${r.bound}`,
   spend_measurement_unreadable: (r) => (r.name ? `the usage ledger or the transcript cannot be read: ${r.name}` : 'the usage ledger or the transcript cannot be read'),
   spend_measurement_incomplete: () => 'workers of this CLI are not measured by the usage ledger',
-  spend_price_unknown: (r) => `${r.model ? `model ${r.model} has no price` : 'a model has no price'}: set OMC_PRICING_FILE with a price for every model`,
+  spend_price_unknown: (r) => (r.model
+    ? `model ${r.model} has no price: set a price for it in OMC_PRICING_FILE`
+    : 'OMC_PRICING_FILE cannot be read, or a model has no price: fix the file or set a price for each model in it'),
   spend_usd_hard_unsupported: () => 'a USD ceiling cannot be enforced in hard mode: use OMC_SPEND_CEILING_TOKENS',
   spend_pool_lock_busy: () => 'the agent pool is busy with another launch: retry this one',
 };
@@ -261,13 +265,13 @@ export function measureSpend({ stateRoot, policy, sessionId = null, transcriptPa
   }
   const since = nowMs - policy.windowMs;
   if (policy.unit === 'tokens') return { observed: sumSince(rows, since, Number.POSITIVE_INFINITY) };
-  let prices = null;
+  let prices;
   try {
-    prices = env?.OMC_PRICING_FILE ? loadPricing(env.OMC_PRICING_FILE) : null;
+    prices = pricesFor(env?.OMC_PRICING_FILE || undefined);
   } catch {
-    prices = null;
+    // A damaged price file refuses the launch; the bundled prices alone would not count the models it was meant to price.
+    return { error: 'spend_price_unknown' };
   }
-  if (prices === null) return { error: 'spend_price_unknown' };
   let usd = 0;
   for (const row of rows) {
     const ms = millisOf(row.ts);
