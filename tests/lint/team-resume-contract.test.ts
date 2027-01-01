@@ -127,6 +127,18 @@ describe('Canonical cancellation contract', () => {
     expect(flow).toContain('uncaptured Team roots remain protected');
   });
 
+  it('keeps the paused autopilot runs out of the global pass', () => {
+    const start = flow.indexOf('The explicit compatibility set is:');
+    const rule = flow.indexOf('Autopilot is not in this set.');
+    const names = flow.indexOf('These names expand to the following legacy records');
+    const end = flow.indexOf('Shared database compatibility records');
+    expect([start, rule, names, end].every((at, index, all) => at > (all[index - 1] ?? 0))).toBe(true);
+    expect(flow.slice(start, rule)).not.toMatch(/autopilot/i);
+    expect(flow.slice(names, end)).not.toMatch(/autopilot/i);
+    expect(flow.slice(rule, names)).toMatch(/Never call `state_clear\(mode="autopilot"\)` without a\s+`session_id`/);
+    expect(flow.slice(rule, names)).toMatch(/still has `active: true` after\s+step 3[\s\S]*count it as unresolved and report its path/);
+  });
+
   it('keeps the Team-specific safety dependencies', () => {
     expect(flow).toContain('Autopilot (primary first)');
     expect(flow).toContain('stop this session\'s dependent cleanup');
