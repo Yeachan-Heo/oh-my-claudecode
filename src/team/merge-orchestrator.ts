@@ -2095,7 +2095,17 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Prove a worker tip reached only by commits and amendments on its branch from originalSha.
+   * Whether an entry only made or amended a commit on the tip it left. `git revert` makes one as well, but a reset can carry that name
+   * through GIT_REFLOG_ACTION, so the new commit must have the old tip as its only parent.
+   */
+  function isPlainCommitEntry({ oldSha, newSha, message }: HeadReflogEntry): boolean {
+    if (/^commit(?::| \((?:initial|amend)\):)/.test(message)) return true;
+    return message.startsWith('revert:')
+      && gitOutput(config.repoRoot, 'rev-list', '--max-count=1', '--parents', newSha).trim() === `${newSha} ${oldSha}`;
+  }
+
+  /**
+   * Prove a worker tip reached only by commits, reverts and amendments on its branch from originalSha.
    * The reflog must be contiguous to the current tip; any reset, checkout, merge, pull, cherry-pick or
    * unknown entry breaks the proof, and so does a rebase unless the caller checked its targets. Amending a merge commit
    * is never proof.
@@ -2128,7 +2138,7 @@ export async function startMergeOrchestrator(
         && /(?:^| )\(reset\)$/.test(entry.message.slice(0, entry.message.indexOf(':')));
       const rebased = rebasesChecked && !['none', 'ambiguous'].includes(phase)
         && (phase !== 'reset' || topologyReset);
-      if (!rebased && !/^commit(?::| \((?:initial|amend)\):)/.test(entry.message)) return false;
+      if (!rebased && !isPlainCommitEntry(entry)) return false;
       if (entry.message.startsWith('commit (amend):') && isMergeCommit(entry.oldSha)) return false;
       cursor = entry.newSha;
     }
@@ -2326,7 +2336,7 @@ export async function startMergeOrchestrator(
       const { originalSha, leaderSha: savedLeaderSha, leaderLog } = evidence;
       if (savedLeaderSha && !options?.skipPublicationCheck && !isAncestor(originalSha, leaderSha)) {
         const at = entries.map((entry) => entry.newSha).lastIndexOf(landed);
-        const onlyNew = at >= 0 && entries.slice(at + 1).every((entry) => /^commit(?::| \(amend\):)/.test(entry.message))
+        const onlyNew = at >= 0 && entries.slice(at + 1).every(isPlainCommitEntry)
           && !hasWorkAgain(originalSha, landed, workerSha);
         if (!onlyNew && (publicationHidden
           || workerWasPublishedAndRemoved({ originalSha, ontoSha: savedLeaderSha, leaderLog }, leaderSha))) return { unproven: true };
@@ -2544,7 +2554,7 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * The base of a worker that, by its HEAD reflog, only committed or amended since originalSha. A rebase that was aborted
+   * The base of a worker that, by its HEAD reflog, only committed, reverted or amended since originalSha. A rebase that was aborted
    * changed nothing. A reset, checkout or fast-forward to a commit the leader still has discards what came before, so that
    * commit is the base if only commits follow, and `landed` is set. Any other move is unproven; `rewound` tells that it went
    * back to an own commit that the leader does not have: one between the base and originalSha, or one made since. Undefined when the reflog cannot reach originalSha
@@ -2575,16 +2585,15 @@ export async function startMergeOrchestrator(
       else if (phase === 'finish') start = undefined;
       rest.push(entry);
     }
-    const isPlain = (entry: HeadReflogEntry): boolean => /^commit(?::| \((?:initial|amend)\):)/.test(entry.message);
     const reachesWorker = (from: string, made: HeadReflogEntry[]): boolean => {
       let cursor = from;
       for (const entry of made) {
-        if (!isPlain(entry) || entry.oldSha !== cursor) return false;
+        if (!isPlainCommitEntry(entry) || entry.oldSha !== cursor) return false;
         cursor = entry.newSha;
       }
       return cursor === workerSha;
     };
-    const others = rest.filter((entry) => !isPlain(entry));
+    const others = rest.filter((entry) => !isPlainCommitEntry(entry));
     if (others.length === 0) return reachesWorker(originalSha, rest) ? { base: baseSha } : { unproven: true };
     if (others.every((entry) => !['none', 'reset', 'ambiguous'].includes(parseRebaseReflogPhase(entry.message)))) return undefined;
     const lastMove = others[others.length - 1]!;
@@ -2597,7 +2606,7 @@ export async function startMergeOrchestrator(
       let onOwn = true;
       for (const entry of rest.slice(0, rest.indexOf(lastMove))) {
         onOwn &&= entry.oldSha === cursor;
-        if (!isPlain(entry)) onOwn = isOwn(entry.newSha);
+        if (!isPlainCommitEntry(entry)) onOwn = isOwn(entry.newSha);
         else if (onOwn) made.add(entry.newSha);
         cursor = entry.newSha;
       }

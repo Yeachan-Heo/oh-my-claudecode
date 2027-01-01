@@ -118,6 +118,31 @@ describe('pending registration bases after worker amendments', () => {
     expect(readFileSync(join(repoRoot, 'worker.txt'), 'utf-8')).toBe('amended result\n');
   }, 30_000);
 
+  it.each([
+    ['amended the saved tip and reverted it', true],
+    ['only reverted the saved tip', false],
+  ])('merges new work of a worker that %s between owners', async (_name, amends) => {
+    const teamName = `pending-amend-revert-${randomUUID().slice(0, 12)}`;
+    const { repoRoot, base, worker, config } = await setup(teamName);
+    await fixture.commitFile(worker.name, 'worker.txt', 'original\n');
+    await saveUnmergedTip(config, worker.name, base);
+    if (amends) amendsWorkerTip(worker, 'amended result');
+    git(worker.worktreePath, 'revert', '--no-edit', 'HEAD');
+    const replaced = await fixture.commitFile(worker.name, 'replacement.txt', 'replacement\n');
+
+    const successor = await startMergeOrchestrator(config);
+    active = successor;
+    await successor.registerWorker(worker.name, base);
+    await successor.pollOnce();
+    const drained = await successor.drainAndStop();
+    active = undefined;
+
+    expect(drained.unmerged).toEqual([]);
+    expect(isAncestorOfLeader(replaced)).toBe(true);
+    expect(existsSync(join(repoRoot, 'worker.txt'))).toBe(false);
+    expect(readFileSync(join(repoRoot, 'replacement.txt'), 'utf-8')).toBe('replacement\n');
+  }, 30_000);
+
   it.each([false, true])('holds an amended saved tip that was published and undone between owners, with the leader reflog expired: %s', async (expired) => {
     const teamName = `pending-amend-undone-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, worker, config } = await setup(teamName);
@@ -322,7 +347,7 @@ describe('pending registration bases after worker amendments', () => {
     expect(pendingBases(repoRoot, teamName)[worker.name]?.baseSha).toBe(base);
   }, 30_000);
 
-  it('keeps an amended worker held when it reset to a removed leader commit first', async () => {
+  it.each(['reset', 'revert'])('keeps an amended worker held when it reset to a removed leader commit first, recorded as %s', async (action) => {
     const teamName = `pending-amend-reset-${randomUUID().slice(0, 12)}`;
     const { repoRoot, base, worker, config } = await setup(teamName);
     await fixture.commitFile(worker.name, 'worker.txt', 'original\n');
@@ -331,7 +356,9 @@ describe('pending registration bases after worker amendments', () => {
     git(repoRoot, 'add', 'removed.txt');
     git(repoRoot, 'commit', '-qm', 'leader commit later removed');
     const removedLeader = fixture.getBranchSha(fixture.leaderBranch);
+    vi.stubEnv('GIT_REFLOG_ACTION', action);
     git(worker.worktreePath, 'reset', '--hard', removedLeader);
+    vi.stubEnv('GIT_REFLOG_ACTION', undefined);
     writeFileSync(join(worker.worktreePath, 'removed.txt'), 'amended removed leader work\n');
     git(worker.worktreePath, 'add', 'removed.txt');
     git(worker.worktreePath, 'commit', '--amend', '-qm', 'amended removed leader commit');
