@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { leaderProcessOf } from '../team/team-leader.js';
 
 const REPO = join(__dirname, '..', '..');
 const SCRIPT_HOOK = join(REPO, 'scripts', 'session-start.mjs');
@@ -19,6 +20,8 @@ interface Team {
   messages?: Record<string, unknown>[];
   tasks?: Record<string, unknown>[];
   mailboxRaw?: string;
+  leaderProcess?: Record<string, unknown>;
+  sleep?: 'asleep';
 }
 
 function ago(ms: number): string {
@@ -46,6 +49,8 @@ function writeTeam(project: string, team: Team): void {
     name: team.name,
     workers: [{ name: 'worker-1' }],
     leader_session_id: team.leaderSession,
+    ...(team.leaderProcess ? { leader_process: team.leaderProcess } : {}),
+    ...(team.sleep ? { sleep: { phase: team.sleep } } : {}),
   }));
   writeFileSync(
     join(dir, 'mailbox', 'leader-fixed.json'),
@@ -236,5 +241,88 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
 
     const context = runHook(hook, project, hookEnv(), 'startup');
     expect(context).not.toContain('[TEAM MAIL]');
+  });
+
+  /** The leader record this test process would be recorded with: observed alive while the test runs. */
+  function liveLeader(): Record<string, unknown> {
+    const leader = leaderProcessOf(process.pid);
+    if (leader === undefined) throw new Error('The start identity of the test process cannot be read');
+    return { ...leader };
+  }
+
+  /** A leader record whose process has already exited: observed dead. */
+  function endedLeader(): Record<string, unknown> {
+    const child = spawnSync(process.execPath, ['-e', '0'], { encoding: 'utf8' });
+    if (child.pid === undefined) throw new Error('The child process did not start');
+    return { ...liveLeader(), pid: child.pid };
+  }
+
+  /** The hook environment. The template finds the leader reader through the plugin root; the script uses its own build. */
+  function observedEnv(): NodeJS.ProcessEnv {
+    return hookEnv(kind === 'template' ? { CLAUDE_PLUGIN_ROOT: REPO } : {});
+  }
+
+  it('shows nothing for a team of another session whose leader is alive', () => {
+    writeTeam(project, {
+      name: 'alive-leader',
+      leaderSession: OTHER_SESSION,
+      leaderProcess: liveLeader(),
+      messages: [report('r-1', ago(HOUR))],
+    });
+
+    const context = runHook(hook, project, observedEnv(), 'startup');
+    expect(context).not.toContain('[TEAM MAIL]');
+  });
+
+  it('shows a five-minute-old report of a team whose leader is gone at once, with the takeover command', () => {
+    writeTeam(project, {
+      name: 'dead-leader',
+      leaderSession: OTHER_SESSION,
+      leaderProcess: endedLeader(),
+      messages: [report('r-1', ago(5 * MINUTE))],
+    });
+
+    const context = runHook(hook, project, observedEnv(), 'startup');
+    expect(context).toContain('[TEAM MAIL]');
+    expect(context).toContain(
+      'dead-leader (1 unread report, oldest 5m, its leader session is gone; to lead it here: omc team takeover dead-leader)',
+    );
+  });
+
+  it('shows a team of unknown leader state only after thirty minutes, as led by another session', () => {
+    writeTeam(project, {
+      name: 'unknown-leader',
+      leaderSession: OTHER_SESSION,
+      messages: [report('r-1', ago(HOUR))],
+    });
+
+    const context = runHook(hook, project, observedEnv(), 'startup');
+    expect(context).toContain('unknown-leader (1 unread report, oldest 1h, led by another session)');
+  });
+
+  it('names how to continue an asleep team of another session', () => {
+    writeTeam(project, {
+      name: 'asleep-other',
+      leaderSession: OTHER_SESSION,
+      sleep: 'asleep',
+      messages: [report('r-1', ago(HOUR))],
+    });
+
+    const context = runHook(hook, project, observedEnv(), 'startup');
+    expect(context).toContain(
+      'asleep-other (1 unread report, oldest 1h, asleep; to continue it here: omc team takeover asleep-other, then omc team wake asleep-other)',
+    );
+  });
+
+  it('names how to wake an asleep team of this session', () => {
+    writeTeam(project, {
+      name: 'asleep-own',
+      leaderSession: SESSION,
+      sleep: 'asleep',
+      messages: [report('r-1', ago(5 * MINUTE))],
+    });
+
+    const context = runHook(hook, project, observedEnv(), 'startup');
+    expect(context).toContain('asleep-own (1 unread report, oldest 5m, asleep; to wake it: omc team wake asleep-own)');
   });
 });

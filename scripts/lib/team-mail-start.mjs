@@ -1,7 +1,9 @@
 // SessionStart block: the team work that waits in this project. A team shows when its leader has unread reports or open questions
 // from the last 14 days, and when its completed tasks carry a result from the same window. A finished result is shown once: the
 // newest one shown is recorded per team in state/team/<team>/start-notice.json, and the next start shows only newer results. A team
-// led by another session shows only when its oldest shown item is older than 30 minutes. Reading a report does not mark it handled.
+// led by another session shows only when its oldest shown item is older than 30 minutes, at once when its leader process is gone, and
+// never while its leader is alive. A team asleep in its config names how to continue it. Reading a report does not mark it handled.
+import { spawnSync } from 'child_process';
 import { existsSync, readdirSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
@@ -24,6 +26,11 @@ const WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 const OTHER_SESSION_MS = 30 * 60 * 1000;
 const SHORT_MAX_CHARS = 200;
 const NOTICE_FILE = 'start-notice.json';
+// The whole leader reading of the teams another session leads, one child process bounded by this budget.
+const OBSERVE_BUDGET_MS = 300;
+const LEADER_STATES = new Set(['alive', 'dead', 'unknown']);
+// The child reads the teams' configs from stdin and prints each team's observed leader state. A team whose read throws is unknown.
+const OBSERVE_SCRIPT = "import { readFileSync } from 'node:fs'; import { pathToFileURL } from 'node:url'; const teams = JSON.parse(readFileSync(0, 'utf8')); const { observeTeamLeader } = await import(pathToFileURL(process.argv[1]).href); const states = {}; for (const { team, config } of teams) { try { states[team] = observeTeamLeader(config); } catch { states[team] = 'unknown'; } } process.stdout.write(JSON.stringify(states));";
 
 function teamsDir(omcRoot) {
   return join(omcRoot, 'state', 'team');
@@ -62,8 +69,34 @@ function counted(n, singular, plural) {
 }
 
 /**
+ * The leader state of each team led by another session, from the leader module of the plugin build. The reads run in one child process,
+ * because observeTeamLeader is synchronous and its probes can block on their own; the budget bounds them all together. A team without a
+ * state (no module, a failed read, a timeout) is absent from the map, which the caller reads as unknown.
+ */
+function observeOtherLeaders(items, leaderModule) {
+  const states = new Map();
+  if (items.length === 0 || !leaderModule || !existsSync(leaderModule)) return states;
+  try {
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', OBSERVE_SCRIPT, leaderModule], {
+      input: JSON.stringify(items.map((item) => ({ team: item.team, config: item.leaderConfig }))),
+      encoding: 'utf8',
+      timeout: OBSERVE_BUDGET_MS,
+      windowsHide: true,
+    });
+    if (result.status !== 0 || typeof result.stdout !== 'string') return states;
+    const read = JSON.parse(result.stdout);
+    for (const item of items) {
+      if (LEADER_STATES.has(read[item.team])) states.set(item.team, read[item.team]);
+    }
+  } catch {
+    // A child that cannot run or answer leaves every team unknown.
+  }
+  return states;
+}
+
+/**
  * What one team adds to the block, or null when it shows nothing. Unreadable files give nothing for that part; the caller skips a team
- * whose reader throws.
+ * whose reader throws. The leader state of a team led by another session is read by the caller, which applies the rules for it.
  */
 function summarizeTeam(omcRoot, team, sessionId, now) {
   const since = now - WINDOW_MS;
@@ -77,24 +110,37 @@ function summarizeTeam(omcRoot, team, sessionId, now) {
     .filter((item) => inWindow(item.at) && (hasMail || item.at > through));
   if (!hasMail && results.length === 0) return null;
 
+  const config = readJson(join(teamsDir(omcRoot), team, 'config.json')) ?? {};
   const leader = teamLeaderSession(omcRoot, team);
   const other = leader !== '' && leader !== sessionId;
   const mailTimes = [...reports, ...questions].map((item) => Date.parse(item.createdAt));
   const shownTimes = [...mailTimes, ...results.map((item) => item.at)];
-  if (other && now - Math.min(...shownTimes) <= OTHER_SESSION_MS) return null;
 
   const newest = results.reduce((best, item) => (best === null || item.at > best.at ? item : best), null);
   return {
     team,
     other,
+    asleep: config.sleep?.phase === 'asleep',
+    leaderConfig: { host_boot: config.host_boot, leader_process: config.leader_process },
     reports: reports.length,
     questions: questions.length,
     oldestMail: hasMail ? Math.min(...mailTimes) : null,
+    oldestShown: Math.min(...shownTimes),
     results: results.length,
     newest: newest === null ? null : newest.completedAt,
     newestAt: newest === null ? 0 : newest.at,
     through,
   };
+}
+
+/** What the entry says about who leads the team; null when nothing is said (this session's team, awake). */
+function leadershipNote(item) {
+  if (item.other) {
+    if (item.asleep) return `asleep; to continue it here: omc team takeover ${item.team}, then omc team wake ${item.team}`;
+    if (item.leaderState === 'dead') return `its leader session is gone; to lead it here: omc team takeover ${item.team}`;
+    return 'led by another session';
+  }
+  return item.asleep ? `asleep; to wake it: omc team wake ${item.team}` : null;
 }
 
 function teamEntry(item, now) {
@@ -103,7 +149,8 @@ function teamEntry(item, now) {
   if (item.questions > 0) parts.push(counted(item.questions, 'open question', 'open questions'));
   if (item.oldestMail !== null) parts.push(`oldest ${formatAge(now - item.oldestMail)}`);
   if (item.results > 0) parts.push(`${counted(item.results, 'finished task', 'finished tasks')} with results`);
-  if (item.other) parts.push('led by another session');
+  const note = leadershipNote(item);
+  if (note !== null) parts.push(note);
   return `${item.team} (${parts.join(', ')})`;
 }
 
@@ -159,22 +206,34 @@ function writeResultsThrough(omcRoot, team, newest) {
 
 /**
  * The team-mail block of a SessionStart, or null when the switch is off or no team has work to show. The caller checks that the
- * session is a top-level one that starts, resumes or clears. `teams` names the teams shown; `commit()` records the shown results and
- * runs only once the block is in the final context. Reading does not mark any report as handled.
+ * session is a top-level one that starts, resumes or clears. `leaderModule` is the path of the plugin's dist/team/team-leader.js, or
+ * null when there is no plugin build; without it every team led by another session is unknown. `teams` names the teams shown;
+ * `commit()` records the shown results and runs only once the block is in the final context. Reading does not mark any report as handled.
  */
-export function teamMailStartBlock({ omcRoot, sessionId = '', now = Date.now(), env = process.env }) {
+export function teamMailStartBlock({ omcRoot, sessionId = '', now = Date.now(), env = process.env, leaderModule = null }) {
   if (env.OMC_TEAM_MAIL_REMINDERS === '0') return null;
   try {
     const deadline = Date.now() + TIME_BUDGET_MS;
-    const shown = [];
+    const found = [];
     for (const team of listTeams(omcRoot)) {
       if (Date.now() >= deadline) break;
       try {
         const item = summarizeTeam(omcRoot, team, sessionId, now);
-        if (item) shown.push(item);
+        if (item) found.push(item);
       } catch {
         // A team that cannot be read is left out; the other teams still show.
       }
+    }
+
+    const leaders = observeOtherLeaders(found.filter((item) => item.other), leaderModule);
+    const shown = [];
+    for (const item of found) {
+      if (item.other) {
+        item.leaderState = leaders.get(item.team) ?? 'unknown';
+        if (item.leaderState === 'alive') continue;
+        if (item.leaderState !== 'dead' && now - item.oldestShown <= OTHER_SESSION_MS) continue;
+      }
+      shown.push(item);
     }
     if (shown.length === 0) return null;
 
