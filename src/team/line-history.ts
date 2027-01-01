@@ -126,6 +126,15 @@ const NEW_CALL = /(?:^|=>|[(=,:!&|?{};[]|\b(?:await|case|default|delete|do|else|
 /** A call of an expression, such as `(slow ?? fast)();`, or an import as a call. */
 const OTHER_CALL = /^(?:(?:await|return|void|yield|new)\s+|[!;])*\(.*\)(?:\?\.|!)?\(|\bimport\(/u;
 
+/**
+ * A name with a space before its opening bracket where a statement or a value begins, such as `await enableFast ();`, or with empty brackets
+ * anywhere. In a text such as `the other mode (fast)`, other words come before it.
+ */
+const SPACED_CALL = new RegExp(
+  '(?:(?:^(?:else\\s+)?(?:if|for|while)\\s*\\(.*\\)|^\\}?|=>|[(!{;?]|&&|\\|\\||\\?[^?:]*:)\\s*(?:(?:await|else|new|return|throw|typeof|void|yield)\\s+)*'
+  + '(NAME(?:\\??\\.NAME)*)(?:<[^()]*>)?\\s+\\(|(NAME)(?:<[^()]*>)?\\s+\\(\\s*\\))'.replaceAll('NAME', '[\\p{L}_$][\\p{L}\\p{N}_$]*'), 'gu',
+);
+
 /** Whether a line calls a function with a template. Behind an odd number of backticks, the next one ends a text, such as in a Markdown line. */
 const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TAGGED))
   .some(({ index, 1: name }) => !KEYWORDS.has(name!) && code.slice(0, index).split('`').length % 2 === 1);
@@ -137,7 +146,9 @@ const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TA
 export const hasCall = (line: string): boolean => {
   const code = assignedIn(withoutComments(line));
   if (isNaming(code) || (METHOD.test(code) && !CONTROL.test(code))) return false;
-  return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || NEW_CALL.test(code) || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!));
+  return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || NEW_CALL.test(code)
+    || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!))
+    || Array.from(code.matchAll(SPACED_CALL)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with|catch)$/.test(first ?? name!));
 };
 
 /** Whether a line has a name, also one of a single letter, or calls something. Signs, numbers and keywords alone are in many places by chance. */
