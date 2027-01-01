@@ -128,6 +128,8 @@ const STANDALONE_HOOK_LIB_FILES = [
   'state-root.mjs',
   'stdin.mjs',
   'team-api-text-command.mjs',
+  'team-mail-start.mjs',
+  'team-mail.mjs',
   'team-worker-reports.mjs',
   'tool-groups.mjs',
   'tool-output-redact.mjs',

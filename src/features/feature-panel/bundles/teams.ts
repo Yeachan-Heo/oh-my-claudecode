@@ -37,6 +37,10 @@ export const bundles: readonly BundleEntry[] = [
         without: 'Closed teams leave no record for omc team list and show.',
       },
       {
+        feature: 'team-mail-reminders',
+        without: 'Reports left by a stopped session stay unread, and nobody tells Claude about them.',
+      },
+      {
         feature: 'file-locks',
         without: 'Claude gets no warning when another agent is editing the same file.',
       },

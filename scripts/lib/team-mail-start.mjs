@@ -1,0 +1,205 @@
+// SessionStart block: the team work that waits in this project. A team shows when its leader has unread reports or open questions
+// from the last 14 days, and when its completed tasks carry a result from the same window. A finished result is shown once: the
+// newest one shown is recorded per team in state/team/<team>/start-notice.json, and the next start shows only newer results. A team
+// led by another session shows only when its oldest shown item is older than 30 minutes. Reading a report does not mark it handled.
+import { existsSync, readdirSync } from 'fs';
+import { join } from 'path';
+import { atomicWriteFileSync } from './atomic-write.mjs';
+import {
+  LEADER_WORKER,
+  TEAM_NAME,
+  clearCommand,
+  finishedResults,
+  omcPrefix,
+  openLeaderQuestions,
+  readJson,
+  teamLeaderSession,
+  unreadLeaderReports,
+} from './team-mail.mjs';
+
+const TIME_BUDGET_MS = 200;
+const TEAM_LIMIT = 50;
+const SHOWN_TEAMS = 3;
+const WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
+const OTHER_SESSION_MS = 30 * 60 * 1000;
+const SHORT_MAX_CHARS = 200;
+const NOTICE_FILE = 'start-notice.json';
+
+function teamsDir(omcRoot) {
+  return join(omcRoot, 'state', 'team');
+}
+
+/** The team directories to read: the first TEAM_LIMIT entries in name order, with a valid team name. */
+function listTeams(omcRoot) {
+  let names;
+  try {
+    names = readdirSync(teamsDir(omcRoot), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return [];
+  }
+  return names.slice(0, TEAM_LIMIT).filter((name) => TEAM_NAME.test(name));
+}
+
+/** The time up to which the team's finished results have been shown, in milliseconds; 0 when nothing was recorded. */
+function resultsThroughOf(omcRoot, team) {
+  const through = Date.parse(readJson(join(teamsDir(omcRoot), team, NOTICE_FILE))?.results_through);
+  return Number.isFinite(through) ? through : 0;
+}
+
+/** The age of a message in the short form of the status: minutes below an hour, hours below a day, then days. */
+function formatAge(ms) {
+  const minutes = Math.max(0, Math.floor(ms / 60_000));
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  return hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
+
+function counted(n, singular, plural) {
+  return `${n} ${n === 1 ? singular : plural}`;
+}
+
+/**
+ * What one team adds to the block, or null when it shows nothing. Unreadable files give nothing for that part; the caller skips a team
+ * whose reader throws.
+ */
+function summarizeTeam(omcRoot, team, sessionId, now) {
+  const since = now - WINDOW_MS;
+  const inWindow = (time) => Number.isFinite(time) && time >= since;
+  const reports = unreadLeaderReports(omcRoot, team).filter((item) => inWindow(Date.parse(item.createdAt)));
+  const questions = openLeaderQuestions(omcRoot, team).filter((item) => inWindow(Date.parse(item.createdAt)));
+  const hasMail = reports.length + questions.length > 0;
+  const through = resultsThroughOf(omcRoot, team);
+  const results = finishedResults(omcRoot, team)
+    .map((item) => ({ at: Date.parse(item.completedAt), completedAt: item.completedAt }))
+    .filter((item) => inWindow(item.at) && (hasMail || item.at > through));
+  if (!hasMail && results.length === 0) return null;
+
+  const leader = teamLeaderSession(omcRoot, team);
+  const other = leader !== '' && leader !== sessionId;
+  const mailTimes = [...reports, ...questions].map((item) => Date.parse(item.createdAt));
+  const shownTimes = [...mailTimes, ...results.map((item) => item.at)];
+  if (other && now - Math.min(...shownTimes) <= OTHER_SESSION_MS) return null;
+
+  const newest = results.reduce((best, item) => (best === null || item.at > best.at ? item : best), null);
+  return {
+    team,
+    other,
+    reports: reports.length,
+    questions: questions.length,
+    oldestMail: hasMail ? Math.min(...mailTimes) : null,
+    results: results.length,
+    newest: newest === null ? null : newest.completedAt,
+    newestAt: newest === null ? 0 : newest.at,
+    through,
+  };
+}
+
+function teamEntry(item, now) {
+  const parts = [];
+  if (item.reports > 0) parts.push(counted(item.reports, 'unread report', 'unread reports'));
+  if (item.questions > 0) parts.push(counted(item.questions, 'open question', 'open questions'));
+  if (item.oldestMail !== null) parts.push(`oldest ${formatAge(now - item.oldestMail)}`);
+  if (item.results > 0) parts.push(`${counted(item.results, 'finished task', 'finished tasks')} with results`);
+  if (item.other) parts.push('led by another session');
+  return `${item.team} (${parts.join(', ')})`;
+}
+
+/** The command that reads the tasks of a team; the same shape the worker-facing commands use. */
+function tasksCommand(prefix, team) {
+  return `${prefix} team api list-tasks --input '${JSON.stringify({ team_name: team })}' --json`;
+}
+
+/** The command that reads the leader's mailbox without delivered messages, as leaderMailboxListCommand in src/team/mailbox-unread.ts. */
+function mailboxListCommand(prefix, team) {
+  const input = JSON.stringify({ team_name: team, worker: LEADER_WORKER, include_delivered: false });
+  return `${prefix} team api mailbox-list --input '${input}' --json`;
+}
+
+/** The full form: one line, at most SHOWN_TEAMS teams, then the count of the rest. Only the commands of the shown teams appear. */
+function fullText(shown, prefix, now) {
+  const head = shown.slice(0, SHOWN_TEAMS);
+  const more = shown.length - head.length;
+  const teamsText = head.map((item) => teamEntry(item, now)).join('; ') + (more > 0 ? `; and ${more} more teams` : '');
+  const reads = [];
+  const marks = [];
+  for (const item of head) {
+    if (item.reports + item.questions > 0) {
+      reads.push(mailboxListCommand(prefix, item.team));
+      marks.push(clearCommand(prefix, item.team, '<message_id>'));
+    }
+    if (item.results > 0) reads.push(tasksCommand(prefix, item.team));
+  }
+  const sentences = [`[TEAM MAIL] Team work is waiting in this project: ${teamsText}.`];
+  if (reads.length > 0) sentences.push(`Before assigning this work again, read it: ${reads.join('; ')}.`);
+  if (marks.length > 0) sentences.push(`If you lead the team, mark each report you have handled: ${marks.join('; ')}.`);
+  return sentences.join(' ');
+}
+
+/** The short form: as many team names as fit in SHORT_MAX_CHARS, or null when not even the first one does. */
+function shortText(shown) {
+  const names = shown.map((item) => item.team);
+  for (let kept = names.length; kept >= 1; kept -= 1) {
+    const listed = names.slice(0, kept);
+    const more = names.length - kept;
+    const text = `[TEAM MAIL] Team work is waiting in: ${listed.join(', ')}${more > 0 ? `, and ${more} more` : ''}. Run omc team status ${listed[0]}.`;
+    if (text.length <= SHORT_MAX_CHARS) return text;
+  }
+  return null;
+}
+
+/** Records the newest shown result of a team. The team directory must exist already: this never creates it. */
+function writeResultsThrough(omcRoot, team, newest) {
+  const dir = join(teamsDir(omcRoot), team);
+  if (!existsSync(dir)) return;
+  atomicWriteFileSync(join(dir, NOTICE_FILE), JSON.stringify({ results_through: newest }));
+}
+
+/**
+ * The team-mail block of a SessionStart, or null when the switch is off or no team has work to show. The caller checks that the
+ * session is a top-level one that starts, resumes or clears. `teams` names the teams shown. `commit(text)` records the results of the
+ * teams the full text names, and only when `text` is that full text; it runs only once the block is in the final context. Reading does
+ * not mark any report as handled.
+ */
+export function teamMailStartBlock({ omcRoot, sessionId = '', now = Date.now(), env = process.env }) {
+  if (env.OMC_TEAM_MAIL_REMINDERS === '0') return null;
+  try {
+    const deadline = Date.now() + TIME_BUDGET_MS;
+    const shown = [];
+    for (const team of listTeams(omcRoot)) {
+      if (Date.now() >= deadline) break;
+      try {
+        const item = summarizeTeam(omcRoot, team, sessionId, now);
+        if (item) shown.push(item);
+      } catch {
+        // A team that cannot be read is left out; the other teams still show.
+      }
+    }
+    if (shown.length === 0) return null;
+
+    const prefix = omcPrefix(env);
+    const full = fullText(shown, prefix, now);
+    // The short text names teams without their results, so only the teams the full text names can be recorded, and only for the full text.
+    const named = shown.slice(0, SHOWN_TEAMS).filter((item) => item.newestAt > item.through);
+    return {
+      id: 'team-mail',
+      full,
+      short: shortText(shown),
+      teams: shown.map((item) => item.team),
+      commit(text) {
+        if (text !== full) return;
+        for (const item of named) {
+          try {
+            writeResultsThrough(omcRoot, item.team, item.newest);
+          } catch {
+            // A failed write only repeats the results at the next start.
+          }
+        }
+      },
+    };
+  } catch {
+    return null;
+  }
+}
