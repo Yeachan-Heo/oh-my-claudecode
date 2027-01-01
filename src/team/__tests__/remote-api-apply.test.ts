@@ -404,13 +404,12 @@ describe('applyRemoteApi', () => {
     const start = Date.now();
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(start);
-    const claimed = await apply(cwd, 1, 'b8000000-0000-4000-8000-000000000001', 'claim-task', { team_name: TEAM, task_id: taskId, worker: WORKER });
-    if (!claimed.ok) throw new Error(`claim failed: ${claimed.error.message}`);
-    const token = (claimed.data as { claimToken: string }).claimToken;
+    const claimed = await teamClaimTask(TEAM, taskId, WORKER, null, cwd);
+    if (!claimed.ok) throw new Error(`claim failed: ${claimed.error}`);
 
     vi.setSystemTime(start + 60 * MINUTE_MS);
-    const late = await apply(cwd, 2, 'b8000000-0000-4000-8000-000000000002', 'transition-task-status', {
-      team_name: TEAM, task_id: taskId, from: 'in_progress', to: 'completed', claim_token: token,
+    const late = await apply(cwd, 1, 'b8000000-0000-4000-8000-000000000001', 'transition-task-status', {
+      team_name: TEAM, task_id: taskId, from: 'in_progress', to: 'completed', claim_token: claimed.claimToken,
     });
 
     expect(late).toMatchObject({ ok: true, data: { ok: false, error: 'lease_expired' } });

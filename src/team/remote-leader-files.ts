@@ -8,7 +8,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { dirname, join } from 'path';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { parseCliWorkerVerdict } from './cli-worker-contract.js';
-import { isWirePath, resolveInside, writeJsonAtomic } from './remote-files.js';
+import { isWirePath, resolveInside, sha256Of, sha256OfFile, writeJsonAtomic } from './remote-files.js';
 import { isRemoteHostFile, REMOTE_FILE_MAX_BYTES } from './remote-protocol.js';
 import { HOST_JSON_MAX_BYTES, PROVIDER_STATE_MAX_BYTES } from './remote-sync-wire.js';
 
@@ -50,10 +50,17 @@ const HOST_JSON_KINDS: ReadonlyMap<string, HostFileKind> = new Map<string, HostF
   ['provider-state.json', 'provider-state'],
 ]);
 
-/** One file the leader sends: its wire path and its bytes. */
+/**
+ * The hash of a file the leader has read, with the size and mtime it had then. The hash is reused while both are unchanged. One cache
+ * belongs to one worker: a scan drops the entries of the files it does not send.
+ */
+export type LeaderFileCache = Map<string, { size: number; mtimeMs: number; sha256: string }>;
+
+/** One file the leader sends: its wire path, the sha256 of its bytes, and read() for the bytes, which are read only when they are sent. */
 export interface LeaderFile {
   path: string;
-  bytes: Buffer;
+  sha256: string;
+  read(): Buffer;
 }
 
 /** The leader's paths in instruction files, and the host's paths for the same places. */
@@ -77,6 +84,8 @@ export interface LeaderFilesInput {
   /** True only for the first sync of a worker start, which also sends the start files. */
   firstSync: boolean;
   rewrite: RemoteTextRewrite;
+  /** The hashes kept from the last scan of this worker. Created with new Map(); without it every file is hashed on each scan. */
+  cache?: LeaderFileCache;
 }
 
 export interface LeaderFiles {
@@ -111,29 +120,30 @@ export interface HostFileAnswer {
  * worker's own messages go out as a copy of leader-fixed.json. inbox.md and AGENTS.md get the host's paths.
  */
 export function leaderFilesFor(input: LeaderFilesInput): LeaderFiles {
-  const { teamRoot, worker, rewrite } = input;
+  const { teamRoot, worker, rewrite, cache } = input;
   const workerDir = `workers/${worker}`;
   const files: LeaderFile[] = [];
   const problems: string[] = [];
 
-  addRegular(files, teamRoot, 'config.json');
-  addRegular(files, teamRoot, 'manifest.json');
-  addRegular(files, teamRoot, `mailbox/${worker}.json`);
+  addRegular(files, teamRoot, 'config.json', cache);
+  addRegular(files, teamRoot, 'manifest.json', cache);
+  addRegular(files, teamRoot, `mailbox/${worker}.json`, cache);
   addLeaderFixed(files, problems, teamRoot, worker);
   addTasks(files, problems, teamRoot, worker, input.assignedTasks);
 
   const inbox = readRegular(join(teamRoot, workerDir, 'inbox.md'));
   if (inbox !== null) {
     const rewritten = rewriteText(inbox.toString('utf8'), rewrite);
-    files.push({ path: `${workerDir}/inbox.md`, bytes: Buffer.from(`Read $OMC_TEAM_STATE_ROOT/${workerDir}/AGENTS.md first.\n${rewritten}`) });
+    files.push(derivedFile(`${workerDir}/inbox.md`, Buffer.from(`Read $OMC_TEAM_STATE_ROOT/${workerDir}/AGENTS.md first.\n${rewritten}`)));
   }
   addText(files, teamRoot, `${workerDir}/AGENTS.md`, rewrite);
-  addRegular(files, teamRoot, `${workerDir}/shutdown-request.json`);
-  collectFilesIn(join(teamRoot, workerDir, 'files', 'in'), `${workerDir}/files/in`, files, problems);
+  addRegular(files, teamRoot, `${workerDir}/shutdown-request.json`, cache);
+  collectFilesIn(join(teamRoot, workerDir, 'files', 'in'), `${workerDir}/files/in`, files, problems, cache);
 
   if (input.firstSync) {
-    for (const name of FIRST_SYNC_FILES) addRegular(files, teamRoot, `${workerDir}/${name}`);
+    for (const name of FIRST_SYNC_FILES) addRegular(files, teamRoot, `${workerDir}/${name}`, cache);
   }
+  if (cache !== undefined) pruneCache(cache, files);
   return { files, problems };
 }
 
@@ -148,6 +158,8 @@ export function acceptHostFile(input: HostFileInput): HostFileAnswer {
     return {};
   } catch (error) {
     if (error instanceof RemoteError) return { rejected: error.message };
+    const code = pathRefusalCode(error);
+    if (code !== undefined) return { rejected: `the leader cannot store this path (${code})` };
     throw error;
   }
 }
@@ -160,7 +172,7 @@ function storeHostFile(input: HostFileInput): void {
 
   if (kind === 'out') {
     if (bytes.length > REMOTE_FILE_MAX_BYTES) refuse('the file is larger than 64 MiB');
-    if (!existsSync(target) && entryCount(dirname(target)) >= REMOTE_DIR_MAX_ENTRIES) refuse('the directory already holds 200 entries');
+    refuseIfOutFull(join(teamRoot, `workers/${worker}/files/out`), path.slice(`workers/${worker}/files/out/`.length).split('/'));
     mkdirSync(dirname(target), { recursive: true });
     writeBytesAtomic(target, bytes);
     return;
@@ -183,6 +195,24 @@ function storeHostFile(input: HostFileInput): void {
   checkShape(kind, record, jsonText(record), input.nowMs);
   mkdirSync(dirname(target), { recursive: true });
   writeJsonAtomic(target, record);
+}
+
+/**
+ * Refuses a file under files/out that would add an entry to a directory which already holds the limit. A directory that the file needs
+ * and that does not exist yet is an entry of the directory above it, and everything below it is new and empty, so the walk stops there.
+ */
+function refuseIfOutFull(directory: string, names: readonly string[]): void {
+  const [name, ...rest] = names;
+  if (name === undefined) return;
+  const child = join(directory, name);
+  const stat = lstatOrNull(child);
+  if (stat === null) {
+    if (entryCount(directory) >= REMOTE_DIR_MAX_ENTRIES) refuse(`the directory already holds ${REMOTE_DIR_MAX_ENTRIES} entries`);
+    return;
+  }
+  // The last name is a file that replaces the one there; a file in the way of a directory is refused when the directory is made.
+  if (rest.length === 0 || !stat.isDirectory()) return;
+  refuseIfOutFull(child, rest);
 }
 
 function hostFileKind(worker: string, path: string): HostFileKind {
@@ -306,9 +336,12 @@ function isTimestamp(value: unknown): boolean {
   return typeof value === 'string' && Number.isFinite(Date.parse(value));
 }
 
-/** Writes bytes through a temporary file in the same directory, so a reader sees the old file or the new one, never half. */
+/**
+ * Writes bytes through a temporary file in the same directory, so a reader sees the old file or the new one, never half. The temporary
+ * name has the same length whatever the target name is, so a long target name does not make the staging write fail.
+ */
 function writeBytesAtomic(path: string, bytes: Buffer): void {
-  const staging = `${path}.${randomUUID()}.tmp`;
+  const staging = join(dirname(path), `.${randomUUID()}.tmp`);
   try {
     writeFileSync(staging, bytes, { mode: 0o600 });
     renameSync(staging, path);
@@ -320,6 +353,17 @@ function writeBytesAtomic(path: string, bytes: Buffer): void {
 
 function entryCount(directory: string): number {
   return existsSync(directory) ? readdirSync(directory).length : 0;
+}
+
+/**
+ * The errno codes that mean the leader cannot store a host file under its path: a name too long, a file or a directory in the way, or a
+ * name this system does not accept. Such a file is refused; every other failure of the disk is still raised.
+ */
+const PATH_REFUSAL_CODES: ReadonlySet<string> = new Set(['EEXIST', 'EINVAL', 'EISDIR', 'ENAMETOOLONG', 'ENOENT', 'ENOTDIR']);
+
+function pathRefusalCode(error: unknown): string | undefined {
+  const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
+  return typeof code === 'string' && PATH_REFUSAL_CODES.has(code) ? code : undefined;
 }
 
 function refuse(message: string): never {
@@ -351,14 +395,41 @@ function readRegular(path: string): Buffer | null {
   return stat !== null && stat.isFile() ? readFileSync(path) : null;
 }
 
-function addRegular(files: LeaderFile[], teamRoot: string, path: string): void {
-  const bytes = readRegular(join(teamRoot, path));
-  if (bytes !== null) files.push({ path, bytes });
+/** A file made from the leader's state. Its bytes are kept until they are sent. */
+function derivedFile(path: string, bytes: Buffer): LeaderFile {
+  return { path, sha256: sha256Of(bytes), read: () => bytes };
+}
+
+/**
+ * A file of the leader's state. Its hash comes from the cache while its size and mtime are unchanged, and its bytes are read only when it
+ * is sent. The stat is taken before the hash, so a change during the hash is seen by the next scan.
+ */
+function diskFile(path: string, absolute: string, stat: Stats, cache: LeaderFileCache | undefined): LeaderFile {
+  const read = (): Buffer => readFileSync(absolute);
+  const cached = cache?.get(path);
+  if (cached !== undefined && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return { path, sha256: cached.sha256, read };
+  const sha256 = sha256OfFile(absolute);
+  cache?.set(path, { size: stat.size, mtimeMs: stat.mtimeMs, sha256 });
+  return { path, sha256, read };
+}
+
+/** Drops the hashes of the files this scan does not send, so the cache keeps only the files the worker still has. */
+function pruneCache(cache: LeaderFileCache, files: readonly LeaderFile[]): void {
+  const sent = new Set(files.map((file) => file.path));
+  for (const path of Array.from(cache.keys())) {
+    if (!sent.has(path)) cache.delete(path);
+  }
+}
+
+function addRegular(files: LeaderFile[], teamRoot: string, path: string, cache: LeaderFileCache | undefined): void {
+  const absolute = join(teamRoot, path);
+  const stat = lstatOrNull(absolute);
+  if (stat !== null && stat.isFile()) files.push(diskFile(path, absolute, stat, cache));
 }
 
 function addText(files: LeaderFile[], teamRoot: string, path: string, rewrite: RemoteTextRewrite): void {
   const bytes = readRegular(join(teamRoot, path));
-  if (bytes !== null) files.push({ path, bytes: Buffer.from(rewriteText(bytes.toString('utf8'), rewrite)) });
+  if (bytes !== null) files.push(derivedFile(path, Buffer.from(rewriteText(bytes.toString('utf8'), rewrite))));
 }
 
 /** The leader's copy of the mailbox with only the messages the worker sent. The rest of the file is kept. */
@@ -371,7 +442,7 @@ function addLeaderFixed(files: LeaderFile[], problems: string[], teamRoot: strin
     return;
   }
   const messages = parsed.messages.filter((message) => isRecord(message) && message.from_worker === worker);
-  files.push({ path: LEADER_FIXED_MAILBOX, bytes: Buffer.from(jsonText({ ...parsed, messages })) });
+  files.push(derivedFile(LEADER_FIXED_MAILBOX, Buffer.from(jsonText({ ...parsed, messages }))));
 }
 
 /**
@@ -394,12 +465,12 @@ function addTasks(files: LeaderFile[], problems: string[], teamRoot: string, wor
     if (task.owner !== worker && !assigned) continue;
     const claim = task.claim;
     if (isRecord(claim) && claim.owner !== worker) delete claim.token;
-    files.push({ path: `tasks/${name}`, bytes: Buffer.from(jsonText(task)) });
+    files.push(derivedFile(`tasks/${name}`, Buffer.from(jsonText(task))));
   }
 }
 
 /** The regular files under a directory. A directory holds at most REMOTE_DIR_MAX_ENTRIES entries, and a file at most 64 MiB. */
-function collectFilesIn(directory: string, prefix: string, files: LeaderFile[], problems: string[]): void {
+function collectFilesIn(directory: string, prefix: string, files: LeaderFile[], problems: string[], cache: LeaderFileCache | undefined): void {
   const stat = lstatOrNull(directory);
   if (stat === null || !stat.isDirectory()) return;
   const names = readdirSync(directory).sort();
@@ -415,12 +486,12 @@ function collectFilesIn(directory: string, prefix: string, files: LeaderFile[], 
     const entry = join(directory, name);
     const entryStat = lstatSync(entry);
     if (entryStat.isDirectory()) {
-      collectFilesIn(entry, path, files, problems);
+      collectFilesIn(entry, path, files, problems, cache);
     } else if (entryStat.isFile()) {
       if (entryStat.size > REMOTE_FILE_MAX_BYTES) {
         problems.push(`${path}: larger than 64 MiB, not sent`);
       } else {
-        files.push({ path, bytes: readFileSync(entry) });
+        files.push(diskFile(path, entry, entryStat, cache));
       }
     }
   }

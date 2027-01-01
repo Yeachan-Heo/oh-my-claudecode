@@ -2,7 +2,8 @@
  * The panel program of one remote worker, `omc team remote-attach --spec <file>`. It checks that the host is the host of the spec,
  * prepares the worker's copy there, and starts the sync of the bridge. The agent starts only once the host has stored the start files,
  * and then the agent's screen is shown. The sync goes on after the screen ends, until the host has drained the run. While the link is
- * down, keys are dropped, and Ctrl+C stops the sync.
+ * down, keys are dropped, and Ctrl+C stops the sync. When the screen ends while the sync goes on, it is shown again once the link is
+ * back.
  */
 import { spawn } from 'child_process';
 import { readFileSync } from 'fs';
@@ -81,6 +82,11 @@ function attemptOf(info: { launch_attempt_id?: string }): string {
   const attempt = fromPanel !== '' ? fromPanel : (info.launch_attempt_id ?? '');
   if (attempt === '') throw new RemoteError('attempt_missing', 'the worker has no launch attempt to start');
   return attempt;
+}
+
+/** Whether the host's state of the worker holds a run that started under this attempt. The run may have ended since. */
+function ranAttempt(state: HostReply, attempt: string): boolean {
+  return typeof state.run === 'number' && state.run > 0 && state.launch_attempt_id === attempt;
 }
 
 /** One short call to the host, which answers with one event. An `error` event, or no event at all, is a RemoteError. */
@@ -210,17 +216,26 @@ function holdTerminal(onInterrupt: () => void): () => void {
   };
 }
 
-/** Waits for the sync to end. While it runs with the link down, Ctrl+C stops it and ends with the interrupt code. */
-async function waitWhileDisconnected(end: Promise<SyncEnd>, stop: () => void): Promise<SyncEnd> {
+/**
+ * Holds the terminal until the link is back or the sync ends. While the link is down, Ctrl+C stops the sync and ends with the interrupt
+ * code; while it is up, the keys are dropped.
+ */
+async function waitWhileDisconnected(
+  end: Promise<SyncEnd>,
+  linked: Promise<'linked'>,
+  isLinked: () => boolean,
+  stop: () => void,
+): Promise<SyncEnd | 'linked'> {
   let release = (): void => undefined;
   const interrupted = new Promise<SyncEnd>((resolve) => {
     release = holdTerminal(() => {
+      if (isLinked()) return;
       stop();
       resolve({ code: INTERRUPT_CODE });
     });
   });
   try {
-    return await Promise.race([end, interrupted]);
+    return await Promise.race([end, linked, interrupted]);
   } finally {
     release();
   }
@@ -242,7 +257,7 @@ async function attach(specPath: string, cwd: string): Promise<number> {
   await probe(host, spec, remote.workspace);
   await prepare(host, spec);
 
-  const sync = { ended: false };
+  const sync = { ended: false, linked: false };
   const controller = new AbortController();
   let markFirstSync = (): void => undefined;
   const firstSync = new Promise<'synced'>((resolve) => {
@@ -250,13 +265,20 @@ async function attach(specPath: string, cwd: string): Promise<number> {
       resolve('synced');
     };
   });
+  let wakeLinked = (): void => undefined;
   const end = syncRemoteWorker(specPath, {
     cwd,
+    launchAttemptId: attempt,
     signal: controller.signal,
     onFirstSync: () => {
       markFirstSync();
     },
+    onConnected: () => {
+      sync.linked = true;
+      wakeLinked();
+    },
     onRetry: (retry) => {
+      sync.linked = false;
       // The first loss of a connection is shown at once, even while the screen is up.
       if (retry.attempt === 1) process.stdout.write(`[omc] connection to ${spec.host} lost, retrying\n`);
     },
@@ -274,16 +296,34 @@ async function attach(specPath: string, cwd: string): Promise<number> {
   const early = await Promise.race([firstSync, end]);
   if (early !== 'synced') return exitCodeOf(early);
 
-  const state = await start(host, spec, attempt);
-  if (state.alive !== true) {
-    await markEnded(spec, cwd, attempt, `no agent of attempt ${attempt} is running`);
-    process.stdout.write(`[omc] no agent of attempt ${attempt} is running for ${spec.worker}; the link is ended\n`);
-    return 0;
+  let state: HostReply;
+  try {
+    state = await start(host, spec, attempt);
+    if (state.alive !== true && !ranAttempt(state, attempt)) {
+      throw new RemoteError('start_failed', `no agent of attempt ${attempt} is running for ${spec.worker}`);
+    }
+  } catch (error) {
+    // Nothing is left to follow: the sync is stopped and its end awaited, so the link does not stay connected.
+    controller.abort();
+    await end;
+    await markEnded(spec, cwd, attempt, messageOf(error));
+    throw error;
   }
+  // The agent of this attempt has run and ended: the sync ends once the host has drained the run, with the agent's exit code.
+  if (state.alive !== true) return exitCodeOf(await end);
 
-  await attachScreen(host, spec.worker_id);
-  if (sync.ended) return exitCodeOf(await end);
-  return exitCodeOf(await waitWhileDisconnected(end, () => controller.abort()));
+  for (;;) {
+    await attachScreen(host, spec.worker_id);
+    if (sync.ended) return exitCodeOf(await end);
+    // The screen ended while the sync goes on. It is shown again once the link is back.
+    const linked = new Promise<'linked'>((resolve) => {
+      wakeLinked = () => {
+        resolve('linked');
+      };
+    });
+    const outcome = await waitWhileDisconnected(end, linked, () => sync.linked, () => controller.abort());
+    if (outcome !== 'linked') return exitCodeOf(outcome);
+  }
 }
 
 /**

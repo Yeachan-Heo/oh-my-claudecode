@@ -4,7 +4,7 @@
  * fires a timer by hand and never waits for a real interval. Each test runs with HOME, USERPROFILE and OMC_HOME in a temporary
  * directory; the tests that need a branch create a real git repository in it.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
@@ -12,11 +12,21 @@ import { tmpdir } from 'os';
 import { delimiter, dirname, join } from 'path';
 import { userSshHostsPath } from '../../lib/ssh-hosts.js';
 import { getBranchName } from '../git-worktree.js';
+import { fetchRemoteBranch } from '../remote-branch.js';
 import { readRemoteLink } from '../remote-link.js';
 import { type BridgeClock, type BridgeRetry, syncRemoteWorker } from '../remote-bridge.js';
 import { remoteWorkerId } from '../remote-protocol.js';
 import { teamListMailbox } from '../team-ops.js';
 import { absPath, TeamPaths, teamStateRoot } from '../state-paths.js';
+
+vi.mock('../team-ops.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../team-ops.js')>();
+  return { ...actual, teamListMailbox: vi.fn(actual.teamListMailbox) };
+});
+vi.mock('../remote-branch.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../remote-branch.js')>();
+  return { ...actual, fetchRemoteBranch: vi.fn(actual.fetchRemoteBranch) };
+});
 
 const SKIP_ON_WINDOWS = process.platform === 'win32';
 const ENV_KEYS = [
@@ -41,11 +51,13 @@ const ATTEMPT = 'attempt-1';
 const TOKEN = 'claim-token-1';
 const API_ID = '3b1f7c2e-1111-4222-8333-444455556666';
 const SEND_ID = '3b1f7c2e-1111-4222-8333-444455557777';
+const SECOND_SEND_ID = '3b1f7c2e-1111-4222-8333-444455559999';
 const CHECKPOINT_ID = '3b1f7c2e-1111-4222-8333-444455558888';
 const RETRY_MS = 1000;
 const PING_MS = 15_000;
 const SCAN_MS = 1_000;
 const MESSAGE_ID = '3b1f7c2e-1111-4222-8333-444455550000';
+const SECOND_MESSAGE_ID = '3b1f7c2e-1111-4222-8333-444455551111';
 const PROGRESS_MS = 7000;
 const PART_BYTES = 32 * 1024;
 const GIT_ENV = {
@@ -125,6 +137,7 @@ process.stdin.on('data', (chunk) => {
     const end = pending.indexOf('\n');
     if (end === -1) return;
     head = JSON.parse(pending.slice(0, end));
+    if (head.op === 'worker_sync') log(pending.slice(0, end + 1));
     const rest = pending.slice(end + 1);
     pending = '';
     serve(rest);
@@ -184,12 +197,8 @@ async function until(ready: () => boolean): Promise<void> {
 }
 
 /** Waits until the bridge has lost its connection and set the pause before the next one, then lets that pause pass. */
-async function passRetryPause(
-  fire: (ms: number) => boolean,
-  active: (ms: number) => boolean,
-  cancelled: (ms: number) => boolean,
-): Promise<void> {
-  await until(() => active(RETRY_MS) && cancelled(RETRY_MS));
+async function passRetryPause(fire: (ms: number) => boolean, active: (ms: number) => boolean): Promise<void> {
+  await until(() => !active(PING_MS) && active(RETRY_MS));
   expect(fire(RETRY_MS)).toBe(true);
 }
 
@@ -201,21 +210,21 @@ async function scanUntil(fire: (ms: number) => boolean, active: (ms: number) => 
   });
 }
 
-/** Fires the scan tick of the open connection `times` times. Each firing is one scan of the leader's files and mailbox. */
-function fireScans(fire: (ms: number) => boolean, times: number): void {
-  for (let index = 0; index < times; index += 1) expect(fire(SCAN_MS)).toBe(true);
+/** How many times the leader has read the mailbox of the worker. A nudge check reads it, and a nudge check runs with each scan. */
+function mailboxReads(): number {
+  return vi.mocked(teamListMailbox).mock.calls.length;
 }
 
-/** Writes one message to the worker that the worker has not read yet. */
-function writeWaitingMessage(): void {
+/** Writes the messages to the worker, none of them read yet. */
+function writeWaitingMessages(ids: string[]): void {
   writeFileSync(join(teamStateRoot(base, TEAM), 'mailbox', `${WORKER}.json`), JSON.stringify({
-    messages: [{
-      message_id: MESSAGE_ID,
+    messages: ids.map((id, index) => ({
+      message_id: id,
       from_worker: 'leader-fixed',
       to_worker: WORKER,
-      body: 'Start the next task',
+      body: index === 0 ? 'Start the next task' : 'Another task',
       created_at: new Date(START).toISOString(),
-    }],
+    })),
   }));
 }
 
@@ -245,10 +254,17 @@ function hostLines(lines: object[]): void {
   connections({ lines });
 }
 
-function state(fields: { run: number; alive: boolean; drained: boolean; head?: string; exit?: { code: number | null; reason: string } }): object {
+function state(fields: {
+  run: number;
+  launch_attempt_id?: string;
+  alive: boolean;
+  drained: boolean;
+  head?: string;
+  exit?: { code: number | null; reason: string };
+}): object {
   return {
     event: 'state',
-    launch_attempt_id: fields.run > 0 ? ATTEMPT : '',
+    launch_attempt_id: fields.launch_attempt_id ?? (fields.run > 0 ? ATTEMPT : ''),
     dirty: false,
     now: new Date(START).toISOString(),
     ...fields,
@@ -351,7 +367,6 @@ function writeTeam(): void {
     created_at: new Date(START).toISOString(),
     next_task_id: 1,
   }, null, 2));
-  writeFileSync(join(root, 'config.json'), '{"name":"bridge-team"}\n');
 }
 
 /** The task 1 of the worker, in the given status, claimed with TOKEN. */
@@ -366,6 +381,20 @@ function writeTask(status: string): void {
     created_at: new Date(START).toISOString(),
     version: 1,
   }, null, 2));
+}
+
+/** Starts or ends the recovery of the worker in the team config: while it runs, the host's team API requests of the worker wait. */
+function setRecovery(active: boolean): void {
+  const path = absPath(base, TeamPaths.config(TEAM));
+  const config = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+  if (active) config.active_recovery = { worker_name: WORKER };
+  else delete config.active_recovery;
+  writeFileSync(path, JSON.stringify(config));
+}
+
+/** The inbox of the worker: the file the nudge names. */
+function writeInbox(text: string): void {
+  writeFileSync(join(teamStateRoot(base, TEAM), 'workers', WORKER, 'inbox.md'), text);
 }
 
 function taskStatus(): string {
@@ -433,6 +462,8 @@ beforeEach(() => {
   process.env.FAKE_SSH_SCRIPT = join(base, 'script.json');
   process.env.FAKE_SSH_PROBE = JSON.stringify({ event: 'worker_probe', protocol: 1, omc_version: 'test', host_id: HOST_ID, base: null, warnings: [] });
   setWorkerState({});
+  vi.mocked(teamListMailbox).mockClear();
+  vi.mocked(fetchRemoteBranch).mockClear();
   delete process.env.FAKE_SSH_FILE;
   delete process.env.OMC_TEAM_REMOTE_HOME;
   mkdirSync(dirname(userSshHostsPath()), { recursive: true });
@@ -518,10 +549,10 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       { lines: [], exit: true },
       { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
     );
-    const { clock, fire, active, cancelled } = manualClock();
+    const { clock, fire, active } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock });
-    await passRetryPause(fire, active, cancelled);
+    await passRetryPause(fire, active);
 
     expect(await run).toBe(0);
     expect(readFileSync(process.env.FAKE_SSH_COUNT ?? '', 'utf8')).toBe('2');
@@ -544,10 +575,10 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       { lines: apiLines(1, SEND_ID, 'send-message', args), exit: true },
       { lines: [...apiLines(1, SEND_ID, 'send-message', args), state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
     );
-    const { clock, fire, active, cancelled } = manualClock();
+    const { clock, fire, active } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock });
-    await passRetryPause(fire, active, cancelled);
+    await passRetryPause(fire, active);
 
     expect(await run).toBe(0);
     const messages = (await teamListMailbox(TEAM, WORKER, base)).filter((message) => message.body === 'hello');
@@ -563,10 +594,10 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       { lines: [], exit: true },
       { lines: [...apiLines(1, API_ID, 'transition-task-status', args), state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
     );
-    const { clock, fire, active, cancelled } = manualClock();
+    const { clock, fire, active } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock });
-    await passRetryPause(fire, active, cancelled);
+    await passRetryPause(fire, active);
 
     expect(await run).toBe(0);
     expect(replyEnvelope(API_ID)).toMatchObject({ ok: true });
@@ -605,6 +636,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
   });
 
   it('does not let a 60 KiB checkpoint block the next message', async () => {
+    writeTask('in_progress');
     const checkpoint = { team_name: TEAM, task_id: '1', worker: WORKER, claim_token: TOKEN, task_version: 1, sequence: 1, resume_payload: 'x'.repeat(60 * 1024) };
     hostLines([
       ...apiLines(1, CHECKPOINT_ID, 'write-task-checkpoint', checkpoint),
@@ -614,8 +646,8 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     const { clock } = manualClock();
 
     expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
-    expect(repliesTo(CHECKPOINT_ID)).toHaveLength(1);
-    expect(repliesTo(SEND_ID)).toHaveLength(1);
+    expect(replyEnvelope(CHECKPOINT_ID)).toMatchObject({ ok: true });
+    expect(replyEnvelope(SEND_ID)).toMatchObject({ ok: true });
   });
 
   it('downloads an out file through the host and keeps the bytes the out line names', async () => {
@@ -639,7 +671,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
       { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
     );
-    const { clock, fire, active, cancelled } = manualClock();
+    const { clock, fire, active } = manualClock();
     let firstSyncs = 0;
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, onFirstSync: () => { firstSyncs += 1; } });
@@ -647,7 +679,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     expect(sentLines().some((line) => line !== 'input_ended' && line.event === 'file')).toBe(true);
     await until(() => active(PING_MS));
     expect(fire(PING_MS)).toBe(true);
-    await passRetryPause(fire, active, cancelled);
+    await passRetryPause(fire, active);
 
     expect(await run).toBe(0);
     expect(firstSyncs).toBe(1);
@@ -680,7 +712,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
       { lines: [], exit: true },
       { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
     );
-    const { clock, fire, active, cancelled } = manualClock();
+    const { clock, fire, active } = manualClock();
     const retries: BridgeRetry[] = [];
 
     const run = syncRemoteWorker(writeSpec(), {
@@ -690,7 +722,7 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
         retries.push(retry);
       },
     });
-    await passRetryPause(fire, active, cancelled);
+    await passRetryPause(fire, active);
 
     expect(await run).toBe(0);
     expect(retries).toEqual([{ attempt: 1, delayMs: RETRY_MS, message: expect.stringContaining('ssh ended with exit code 1') }]);
@@ -713,27 +745,252 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
   });
 
   it('nudges the agent once for each connection while a message waits, and not on the ticks between', async () => {
-    writeWaitingMessage();
+    writeWaitingMessages([MESSAGE_ID]);
     connections(
       { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
       { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
       { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
     );
-    const { clock, fire, active, cancelled } = manualClock();
+    const { clock, fire, active } = manualClock();
 
     const run = syncRemoteWorker(writeSpec(), { cwd: base, clock });
     await scanUntil(fire, active, () => nudgeCount() === 1);
-    fireScans(fire, 3);
+    const readsAfterNudge = mailboxReads();
+    await scanUntil(fire, active, () => mailboxReads() >= readsAfterNudge + 3);
     expect(fire(PING_MS)).toBe(true);
-    await passRetryPause(fire, active, cancelled);
+    await passRetryPause(fire, active);
 
     await scanUntil(fire, active, () => nudgeCount() === 2);
-    fireScans(fire, 3);
+    const readsAfterSecond = mailboxReads();
+    await scanUntil(fire, active, () => mailboxReads() >= readsAfterSecond + 3);
     expect(fire(PING_MS)).toBe(true);
-    await passRetryPause(fire, active, cancelled);
+    await passRetryPause(fire, active);
 
     expect(await run).toBe(0);
     expect(nudgeCount()).toBe(2);
     expect(sentLines()).toContainEqual(expect.objectContaining({ event: 'nudge', text: expect.stringContaining('inbox.md') }));
+  });
+
+  it('announces a message that arrives while the inbox stays the same', async () => {
+    writeWaitingMessages([MESSAGE_ID]);
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock });
+    await scanUntil(fire, active, () => nudgeCount() === 1);
+    writeWaitingMessages([MESSAGE_ID, SECOND_MESSAGE_ID]);
+    await scanUntil(fire, active, () => nudgeCount() === 2);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+  });
+
+  it('announces an inbox change made while the link was down, even with no message waiting', async () => {
+    writeInbox('first version');
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: true, drained: false })], echoStored: true, exitOnPing: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    let firstSyncs = 0;
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, onFirstSync: () => { firstSyncs += 1; } });
+    await until(() => firstSyncs === 1);
+    const readsAtFirstSync = mailboxReads();
+    await scanUntil(fire, active, () => mailboxReads() > readsAtFirstSync);
+    expect(nudgeCount()).toBe(0);
+    writeInbox('second version');
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    await scanUntil(fire, active, () => nudgeCount() === 1);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(nudgeCount()).toBe(1);
+  });
+
+  it('does not end a panel on a run that ended before the panel launched its own', async () => {
+    hostLines([
+      state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } }),
+      state({ run: 2, launch_attempt_id: 'attempt-2', alive: false, drained: true, exit: { code: 5, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock, launchAttemptId: 'attempt-2' })).toBe(5);
+  });
+
+  it('calls onConnected after the first state of each connection', async () => {
+    connections(
+      { lines: [state({ run: 1, alive: true, drained: false })], exitOnPing: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    let connected = 0;
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, onConnected: () => { connected += 1; } });
+    await until(() => connected === 1);
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(connected).toBe(2);
+  });
+
+  it('holds a deferred team request and the ones behind it, and applies them in seq order after the recovery', async () => {
+    setRecovery(true);
+    const first = { team_name: TEAM, from_worker: WORKER, to_worker: WORKER, body: 'first' };
+    const second = { team_name: TEAM, from_worker: WORKER, to_worker: WORKER, body: 'second' };
+    connections(
+      {
+        lines: [
+          ...apiLines(1, SEND_ID, 'send-message', first),
+          ...apiLines(2, SECOND_SEND_ID, 'send-message', second),
+          state({ run: 1, alive: true, drained: false }),
+        ],
+        echoStored: true,
+        exitOnPing: true,
+      },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    let firstSyncs = 0;
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, onFirstSync: () => { firstSyncs += 1; } });
+    await until(() => firstSyncs === 1);
+    expect(repliesTo(SEND_ID)).toHaveLength(0);
+    expect(repliesTo(SECOND_SEND_ID)).toHaveLength(0);
+
+    setRecovery(false);
+    await scanUntil(fire, active, () => repliesTo(SECOND_SEND_ID).length === 1);
+    const replyOrder = sentLines().flatMap((line) => (line !== 'input_ended' && line.event === 'reply' ? [line.id] : []));
+    expect(replyOrder).toEqual([SEND_ID, SECOND_SEND_ID]);
+    expect(replyEnvelope(SEND_ID)).toMatchObject({ ok: true });
+    expect(fire(PING_MS)).toBe(true);
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect((await teamListMailbox(TEAM, WORKER, base)).filter((message) => message.body === 'first')).toHaveLength(1);
+  });
+
+  it('ends on a superseded line at once, ahead of a slow step that waits in the queue', async () => {
+    const bytes = Buffer.from('slow bytes\n');
+    writeFileSync(join(base, 'served.txt'), bytes);
+    process.env.FAKE_SSH_FILE = join(base, 'served.txt');
+    const path = `workers/${WORKER}/files/out/slow.txt`;
+    connections({
+      lines: [
+        state({ run: 1, alive: true, drained: false }),
+        { event: 'out', path, size: bytes.length, sha256: sha256Of(bytes) },
+        { event: 'superseded' },
+      ],
+      exit: true,
+    });
+    const { clock } = manualClock();
+    const retries: BridgeRetry[] = [];
+
+    await expect(
+      syncRemoteWorker(writeSpec(), {
+        cwd: base,
+        clock,
+        onRetry: (retry) => {
+          retries.push(retry);
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'superseded' });
+    expect(retries).toEqual([]);
+  });
+
+  it('ends the sync with remote_branch_switched and does not store the verdict it names', async () => {
+    const message = 'the worker works on another branch on the host';
+    vi.mocked(fetchRemoteBranch).mockResolvedValueOnce({ fetched_head: null, error: { code: 'remote_branch_switched', message } });
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    hostLines([
+      ...fileLines(verdictPath, verdict),
+      state({ run: 1, alive: false, drained: true, head: 'c'.repeat(40), exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    await expect(syncRemoteWorker(writeSpec(), { cwd: base, clock })).rejects.toMatchObject({ code: 'remote_branch_switched' });
+    expect(existsSync(join(teamStateRoot(base, TEAM), 'workers', WORKER, `verdict-1-${ATTEMPT}.json`))).toBe(false);
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({ last_error: message });
+  });
+
+  it('refuses a completion again after the history was rewritten: the head is not taken as fetched', async () => {
+    const { second } = setupRepo();
+    git(join(base, 'worktree'), ['commit', '-q', '--allow-empty', '-m', 'leader commit']);
+    writeTask('in_progress');
+    setWorkerState({ head: second });
+    const args = { team_name: TEAM, task_id: '1', from: 'in_progress', to: 'completed', claim_token: TOKEN };
+    hostLines([
+      ...apiLines(1, API_ID, 'transition-task-status', args),
+      ...apiLines(2, SEND_ID, 'transition-task-status', args),
+      state({ run: 1, alive: false, drained: true, head: second, exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(replyEnvelope(API_ID)).toMatchObject({ ok: false });
+    expect(replyEnvelope(SEND_ID)).toMatchObject({ ok: false });
+    expect(taskStatus()).toBe('in_progress');
+  });
+
+  it('keeps counting the lost connections while a connection drops after its first state', async () => {
+    connections(
+      { lines: [], exit: true },
+      { lines: [state({ run: 1, alive: true, drained: false })], exit: true },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    const retries: BridgeRetry[] = [];
+
+    const run = syncRemoteWorker(writeSpec(), {
+      cwd: base,
+      clock,
+      onRetry: (retry) => {
+        retries.push(retry);
+      },
+    });
+    await passRetryPause(fire, active);
+    await until(() => active(RETRY_MS * 2));
+    expect(fire(RETRY_MS * 2)).toBe(true);
+
+    expect(await run).toBe(0);
+    expect(retries.map((retry) => retry.delayMs)).toEqual([RETRY_MS, RETRY_MS * 2]);
+  });
+
+  it('retries a host error that is not a refusal', async () => {
+    connections(
+      { lines: [{ event: 'error', code: 'internal', message: 'the host hiccupped' }] },
+      { lines: [state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })] },
+    );
+    const { clock, fire, active } = manualClock();
+    const retries: BridgeRetry[] = [];
+
+    const run = syncRemoteWorker(writeSpec(), {
+      cwd: base,
+      clock,
+      onRetry: (retry) => {
+        retries.push(retry);
+      },
+    });
+    await passRetryPause(fire, active);
+
+    expect(await run).toBe(0);
+    expect(retries).toEqual([{ attempt: 1, delayMs: RETRY_MS, message: 'the host hiccupped' }]);
+  });
+
+  it('ends on a host error that refuses the sync', async () => {
+    hostLines([{ event: 'error', code: 'bad_request', message: 'the sync request is malformed' }]);
+    const { clock } = manualClock();
+
+    await expect(syncRemoteWorker(writeSpec(), { cwd: base, clock })).rejects.toMatchObject({ code: 'bad_request' });
   });
 });

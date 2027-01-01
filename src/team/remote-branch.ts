@@ -33,7 +33,11 @@ export interface RemoteBranchSpec {
   saveFetchedHead: (head: string) => Promise<void>;
 }
 
-export type RemoteBranchErrorCode = 'remote_result_not_fetched' | 'remote_history_rewritten' | 'remote_merge_failed';
+export type RemoteBranchErrorCode =
+  | 'remote_result_not_fetched'
+  | 'remote_branch_switched'
+  | 'remote_history_rewritten'
+  | 'remote_merge_failed';
 
 export interface RemoteBranchError {
   code: RemoteBranchErrorCode;
@@ -58,24 +62,29 @@ interface GitRun {
  * taken without the host. The branch moves only by a fast-forward; a head that does not continue the branch is reported.
  */
 export async function fetchRemoteBranch(spec: RemoteBranchSpec, head: string): Promise<RemoteBranchResult> {
+  let held: RemoteBranchError | undefined;
   try {
-    await holdCommit(spec, head);
+    held = await holdCommit(spec, head);
   } catch (error) {
     return { fetched_head: spec.fetchedHead, error: failure('remote_result_not_fetched', messageOf(error)) };
   }
+  if (held !== undefined) return { fetched_head: spec.fetchedHead, error: held };
   await spec.saveFetchedHead(head);
   const error = await moveBranch(spec, head);
   return error === undefined ? { fetched_head: head } : { fetched_head: head, error };
 }
 
-/** Puts the commit into refs/omc/remote/<worker_id>: by the ref when the repository has the commit, else from a bundle of the host. */
-async function holdCommit(spec: RemoteBranchSpec, head: string): Promise<void> {
+/**
+ * Puts the commit into refs/omc/remote/<worker_id>: by the ref when the repository has the commit, else from a bundle of the host. Returns
+ * why the host's worker branch does not hold the commit when it does not; a transfer that breaks throws.
+ */
+async function holdCommit(spec: RemoteBranchSpec, head: string): Promise<RemoteBranchError | undefined> {
   if (!REMOTE_WORKER_ID_PATTERN.test(spec.workerId)) throw new Error('the worker id is not a remote worker id');
   if (!COMMIT_PATTERN.test(head)) throw new Error('the host sent no valid head');
   const leaderRef = leaderRefOf(spec.workerId);
   if ((await runGit(spec.repo, ['cat-file', '-e', `${head}^{commit}`])).status === 0) {
     await gitText(spec.repo, ['update-ref', leaderRef, head]);
-    return;
+    return undefined;
   }
   const dir = await mkdtemp(join(tmpdir(), 'omc-remote-branch-'));
   try {
@@ -84,10 +93,10 @@ async function holdCommit(spec: RemoteBranchSpec, head: string): Promise<void> {
     if (spec.fetchedHead !== null) request.since = spec.fetchedHead;
     const reply = await transfer(spec.host, request, { sink: bundle, maxBytes: REMOTE_BUNDLE_MAX_BYTES, timeoutMs: BUNDLE_TIMEOUT_MS });
     if (reply.event === 'error') throw new Error(`the host could not send the bundle: ${String(reply.code)}`);
-    if (reply.event !== 'file' || reply.missing === true) throw new Error('the host has no bundle for this worker');
+    if (reply.event !== 'file' || reply.missing === true) return branchSwitched(spec.workerId);
     await gitText(spec.repo, ['fetch', '--no-tags', bundle, `+${hostBranchRef(spec.workerId)}:${leaderRef}`]);
     const fetched = (await gitText(spec.repo, ['rev-parse', '--verify', `${leaderRef}^{commit}`])).trim();
-    if (fetched !== head) throw new Error('the bundle does not hold the head the host reported');
+    return fetched === head ? undefined : branchSwitched(spec.workerId);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -125,6 +134,14 @@ function leaderRefOf(workerId: string): string {
 
 function failure(code: RemoteBranchErrorCode, message: string): RemoteBranchError {
   return { code, message };
+}
+
+/** The host's worker branch does not hold the worker's commits: another branch is checked out there, or the head is detached. */
+function branchSwitched(workerId: string): RemoteBranchError {
+  return failure(
+    'remote_branch_switched',
+    `The host's worker branch does not hold the worker's commits. On the host, run git switch omc-remote/${workerId}, then run the same command again.`,
+  );
 }
 
 function messageOf(error: unknown): string {

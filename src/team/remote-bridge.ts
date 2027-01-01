@@ -15,9 +15,15 @@ import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
 import type { TeamApiEnvelope } from './api-interop.js';
 import { getBranchName } from './git-worktree.js';
 import { isUndelivered } from './mailbox-unread.js';
-import { applyRemoteApi, ensureRemoteLeases, type RemoteApiContext, type RemoteApiOutcome } from './remote-api-apply.js';
+import {
+  applyRemoteApi,
+  ensureRemoteLeases,
+  type RemoteApiContext,
+  type RemoteApiOutcome,
+  type RemoteApiRequest,
+} from './remote-api-apply.js';
 import { fetchRemoteBranch, type RemoteBranchResult, type RemoteBranchSpec } from './remote-branch.js';
-import { acceptHostFile, leaderFilesFor, type RemoteTextRewrite } from './remote-leader-files.js';
+import { acceptHostFile, leaderFilesFor, type LeaderFileCache, type RemoteTextRewrite } from './remote-leader-files.js';
 import { readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from './remote-link.js';
 import { resolveInside, sha256Of } from './remote-files.js';
 import { isRemoteHostFile, REMOTE_FILE_MAX_BYTES, REMOTE_WORKER_ID_PATTERN, type RemoteLaunchSpec } from './remote-protocol.js';
@@ -70,6 +76,10 @@ export interface SyncRemoteWorkerOptions {
   /** Stops the sync when aborted: the connection and the timers are closed, and the sync rejects with an `aborted` RemoteError. */
   signal?: AbortSignal;
   clock?: BridgeClock;
+  /** The launch attempt of the panel that runs the sync. Absent, the panel's environment is read, then the team config. */
+  launchAttemptId?: string;
+  /** Called after the first state of each connection: the host has answered on it. */
+  onConnected?: () => void;
 }
 
 const PING_MS = 15_000;
@@ -78,6 +88,10 @@ const LEASE_MS = 5 * 60_000;
 const KILL_AFTER_MS = 5_000;
 const PROBE_TIMEOUT_MS = 60_000;
 const OUT_TIMEOUT_MS = 10 * 60_000;
+/** How long a connection must stay up before its lost-connection attempts start again from the first pause. */
+const STABLE_MS = 60_000;
+/** The host's error codes that refuse the sync for good. Any other host error is a fault that the next connection may not have. */
+const FATAL_HOST_CODES: ReadonlySet<string> = new Set(['bad_request', 'host_id_invalid', 'op_not_allowed', 'unsupported_op']);
 const STDERR_MAX_CHARS = 2048;
 const LOG_FILE = 'remote.log';
 const LOG_MAX_BYTES = 1024 * 1024;
@@ -92,10 +106,29 @@ const SYSTEM_CLOCK: BridgeClock = {
 };
 
 type HostLine<E extends WireLine['event']> = Extract<WireLine, { event: E }>;
+/** A team API request of the host that is held until it is applied. */
+type HeldApi = RemoteApiRequest;
 /** Host lines that name a file or a removal. They are applied only once the host state has arrived. */
 type HostFileLine = HostLine<'file' | 'out' | 'gone'>;
 
 const fatalErrors = new WeakSet<Error>();
+
+/** A host line that ends the sync: it is read as it arrives, ahead of the steps that wait in the queue. */
+function urgentHostError(text: string): RemoteError | undefined {
+  if (!text.includes('"superseded"') && !text.includes('"error"')) return undefined;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(value)) return undefined;
+  if (value.event === 'superseded') return fatal('superseded', 'a newer connection to the worker took over');
+  if (value.event !== 'error') return undefined;
+  const code = typeof value.code === 'string' ? value.code : 'host_refused';
+  const message = typeof value.message === 'string' ? value.message : 'the host refused the sync';
+  return FATAL_HOST_CODES.has(code) ? fatal(code, message) : new RemoteError(code, message);
+}
 
 /** An error that ends the sync for good: the connection is not opened again. */
 function fatal(code: string, message: string): RemoteError {
@@ -220,6 +253,8 @@ class RemoteBridge {
   private readonly untilDrained: boolean;
   private readonly timeoutMs: number | undefined;
   private readonly firstSyncCallback: (() => void) | undefined;
+  private readonly connectedCallback: (() => void) | undefined;
+  private readonly launchAttemptOption: string | undefined;
   private readonly retryCallback: ((retry: BridgeRetry) => void) | undefined;
   private readonly signal: AbortSignal | undefined;
   private readonly clock: BridgeClock;
@@ -251,8 +286,20 @@ class RemoteBridge {
   private queue: Promise<void> = Promise.resolve();
   /** The inbox version that the last nudge announced on this connection. */
   private nudgedInbox: string | undefined;
-  /** The inbox version seen first on this connection; an inbox change after it is news even with no message waiting. */
+  /** The inbox version seen first by the bridge, kept across connections: an inbox change after it is news even with no message waiting. */
   private inboxBaseline: string | undefined;
+  /** The ids of the messages of the worker that the current connection has announced. */
+  private readonly nudgedMessages = new Set<string>();
+  /** The team API requests of the host that are not applied yet, in seq order. */
+  private readonly heldApi: HeldApi[] = [];
+  /** A scan waits in the queue; a tick that falls meanwhile does not queue another scan. */
+  private scanWaiting = false;
+  /** Set when the worker's branch is on another branch on the host: the sync ends once the step that found it is done. */
+  private branchSwitched: RemoteError | undefined;
+  /** The launch attempt of the panel: a run has ended for the panel when the host reports this attempt. */
+  private panelAttempt = '';
+  /** The sha256 of the leader files by path, so a scan reads only the files that may have changed. */
+  private readonly leaderCache: LeaderFileCache = new Map();
 
   constructor(spec: RemoteLaunchSpec, host: SshHost, options: SyncRemoteWorkerOptions) {
     this.spec = spec;
@@ -261,6 +308,8 @@ class RemoteBridge {
     this.untilDrained = options.untilDrained ?? false;
     this.timeoutMs = options.timeoutMs;
     this.firstSyncCallback = options.onFirstSync;
+    this.connectedCallback = options.onConnected;
+    this.launchAttemptOption = options.launchAttemptId;
     this.retryCallback = options.onRetry;
     this.signal = options.signal;
     this.clock = options.clock ?? SYSTEM_CLOCK;
@@ -275,12 +324,13 @@ class RemoteBridge {
 
   async start(): Promise<number> {
     const worker = await readWorker(this.spec, this.cwd);
+    this.panelAttempt = this.launchAttemptOption || process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID || worker.info.launch_attempt_id || '';
     const previous = await readRemoteLink(this.spec.team, this.spec.worker, this.cwd);
     this.link = {
       host: this.spec.host,
       state: 'reconnecting',
       since: this.nowIso(),
-      launch_attempt_id: worker.info.launch_attempt_id ?? '',
+      launch_attempt_id: this.panelAttempt,
       fetched_head: previous?.fetched_head ?? null,
       last_error: previous?.last_error ?? null,
     };
@@ -320,8 +370,10 @@ class RemoteBridge {
     this.sent.clear();
     this.awaiting.clear();
     this.sentSinceOpen = false;
+    this.scanWaiting = false;
     this.nudgedInbox = undefined;
-    this.inboxBaseline = undefined;
+    this.nudgedMessages.clear();
+    this.heldApi.splice(0);
     const child = spawn('ssh', [...SSH_LIFE_ARGS, ...sshTargetArgs(this.host)], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
     const reader = new LineReader();
@@ -339,9 +391,14 @@ class RemoteBridge {
     child.stdin.write(`${JSON.stringify({ op: 'worker_sync', worker_id: this.spec.worker_id })}\n`);
     this.log('connection opened');
     this.connectionStops.push(this.repeat(gen, PING_MS, () => this.write({ event: 'ping' })));
-    this.connectionStops.push(this.repeat(gen, SCAN_MS, () => this.enqueue(gen, () => this.scan())));
+    this.connectionStops.push(this.repeat(gen, SCAN_MS, () => this.requestScan(gen)));
     this.connectionStops.push(this.repeat(gen, LEASE_MS, () => this.enqueue(gen, () => this.maintain())));
-    this.enqueue(gen, () => this.scan());
+    this.connectionStops.push(
+      this.clock.setTimer(() => {
+        this.attempt = 0;
+      }, STABLE_MS),
+    );
+    this.requestScan(gen);
     this.enqueue(gen, () => this.renewLeases());
   }
 
@@ -355,6 +412,16 @@ class RemoteBridge {
     };
     cancel = this.clock.setTimer(tick, ms);
     return () => cancel();
+  }
+
+  /** Queues a scan unless one already waits: the scan that runs then covers the ticks that fell while it waited. */
+  private requestScan(gen: number): void {
+    if (this.scanWaiting) return;
+    this.scanWaiting = true;
+    this.enqueue(gen, async () => {
+      this.scanWaiting = false;
+      await this.scan();
+    });
   }
 
   /** Runs one step after the steps before it, so the host's lines and the leader's work never interleave. */
@@ -376,7 +443,14 @@ class RemoteBridge {
       this.reportFrom(gen, error);
       return;
     }
-    for (const text of lines) this.enqueue(gen, () => this.handleText(text));
+    for (const text of lines) {
+      const urgent = urgentHostError(text);
+      if (urgent !== undefined) {
+        this.reportFrom(gen, urgent);
+        return;
+      }
+      this.enqueue(gen, () => this.handleText(text));
+    }
   }
 
   private reportFrom(gen: number | undefined, error: unknown): void {
@@ -423,6 +497,13 @@ class RemoteBridge {
     this.link = { ...this.link, state: 'ended', since: this.nowIso(), last_error: messageOf(error) };
     void this.saveLinkQuietly();
     this.rejectDone(error);
+  }
+
+  /** Ends the sync when the worker is on another branch on the host: a retry cannot bring its head in. Returns whether it ended. */
+  private endIfBranchSwitched(): boolean {
+    if (this.branchSwitched === undefined) return false;
+    this.fail(this.branchSwitched);
+    return true;
   }
 
   /** Stops the sync at the request of its caller: the connection and the timers are closed, and the sync rejects. */
@@ -488,13 +569,6 @@ class RemoteBridge {
   }
 
   private async handleText(text: string): Promise<void> {
-    const value = parseJson(text);
-    if (isRecord(value) && value.event === 'error') {
-      throw fatal(
-        typeof value.code === 'string' ? value.code : 'host_refused',
-        typeof value.message === 'string' ? value.message : 'the host refused the sync',
-      );
-    }
     await this.handle(parseWireLine(text));
   }
 
@@ -516,16 +590,15 @@ class RemoteBridge {
         return;
       case 'ping':
         return;
-      case 'superseded':
-        throw fatal('superseded', 'a newer connection to the worker took over');
       default:
         throw fatal('bad_line', `the host sent a ${line.event} line, which the leader does not take`);
     }
   }
 
   private async onState(line: HostLine<'state'>): Promise<void> {
+    const first = this.state === undefined;
     this.state = line;
-    this.attempt = 0;
+    if (first) this.connectedCallback?.();
     let changed = false;
     if (this.link.state !== 'connected') {
       this.link = { ...this.link, state: 'connected', since: this.nowIso() };
@@ -537,8 +610,11 @@ class RemoteBridge {
     }
     if (changed) await this.saveLinkQuietly();
     for (const item of this.deferred.splice(0)) await this.onHostFile(item);
-    if (runStarted(line) && !line.alive && line.drained) {
+    if (this.endIfBranchSwitched()) return;
+    // A panel ends its sync on the run of its own launch. Another run is one that ended before the panel started it.
+    if (runStarted(line) && !line.alive && line.drained && (this.untilDrained || line.launch_attempt_id === this.panelAttempt)) {
       await this.finalFetch(line.head);
+      if (this.endIfBranchSwitched()) return;
       await this.complete(exitCodeOf(line.exit));
       return;
     }
@@ -574,6 +650,7 @@ class RemoteBridge {
     if (rejected === undefined) rejected = await this.store(line.path, bytes, state);
     this.write({ event: 'stored', path: line.path, sha256: line.sha256, ...(rejected === undefined ? {} : { rejected }) });
     if (rejected === undefined) this.progress();
+    this.endIfBranchSwitched();
   }
 
   private async onOut(line: HostLine<'out'>, state: WireState): Promise<void> {
@@ -631,14 +708,14 @@ class RemoteBridge {
 
   /** Stores a file of the host in the leader state. The answer is the reason it was refused, or undefined when it was stored. */
   private async store(path: string, bytes: Buffer, state: WireState): Promise<string | undefined> {
-    const worker = await readWorker(this.spec, this.cwd);
+    await readWorker(this.spec, this.cwd);
     const answer = acceptHostFile({
       teamRoot: this.teamRoot,
       worker: this.spec.worker,
       path,
       bytes,
       hostState: { now: state.now, launch_attempt_id: state.launch_attempt_id },
-      panelLaunchAttemptId: worker.info.launch_attempt_id ?? '',
+      panelLaunchAttemptId: this.panelAttempt,
       nowMs: this.clock.now(),
     });
     if (answer.rejected !== undefined) this.log(`${path} was not stored: ${answer.rejected}`);
@@ -663,19 +740,39 @@ class RemoteBridge {
   private async onApi(line: HostLine<'api'>): Promise<void> {
     const bytes = this.joinParts(`api:${line.seq}:${line.id}`, line, API_MAX_BYTES);
     if (bytes === undefined) return;
-    const args = parseArgs(bytes);
-    const worker = await readWorker(this.spec, this.cwd);
-    const context: RemoteApiContext = {
-      teamName: this.spec.team,
-      workerName: this.spec.worker,
-      cwd: this.cwd,
-      launchAttemptId: worker.info.launch_attempt_id ?? '',
-      untilDrained: this.untilDrained,
-      checkBranch: () => this.checkBranch(),
-    };
-    const outcome: RemoteApiOutcome = await applyRemoteApi({ seq: line.seq, id: line.id, op: line.op, args }, context);
-    if (outcome.kind === 'reply') this.sendReply(line.id, outcome.reply);
+    this.holdApi({ seq: line.seq, id: line.id, op: line.op, args: parseArgs(bytes) });
+    await this.drainApi();
     this.progress();
+  }
+
+  /** Keeps a request in seq order until it is applied. A request the queue already holds is the host's resend, and is not added again. */
+  private holdApi(request: HeldApi): void {
+    if (this.heldApi.some((held) => held.seq === request.seq)) return;
+    const at = this.heldApi.findIndex((held) => held.seq > request.seq);
+    if (at === -1) this.heldApi.push(request);
+    else this.heldApi.splice(at, 0, request);
+  }
+
+  /** Applies the held requests from the front, in seq order, and stops at the first one that is deferred: later requests wait behind it. */
+  private async drainApi(): Promise<void> {
+    while (this.heldApi.length > 0) {
+      const request = this.heldApi[0];
+      if (request === undefined) return;
+      await readWorker(this.spec, this.cwd);
+      const context: RemoteApiContext = {
+        teamName: this.spec.team,
+        workerName: this.spec.worker,
+        cwd: this.cwd,
+        launchAttemptId: this.panelAttempt,
+        untilDrained: this.untilDrained,
+        checkBranch: () => this.checkBranch(),
+      };
+      const outcome: RemoteApiOutcome = await applyRemoteApi(request, context);
+      if (outcome.kind === 'deferred') return;
+      this.heldApi.shift();
+      if (outcome.kind === 'reply') this.sendReply(request.id, outcome.reply);
+      if (this.endIfBranchSwitched()) return;
+    }
   }
 
   private sendReply(id: string, reply: TeamApiEnvelope): void {
@@ -697,13 +794,14 @@ class RemoteBridge {
     if (result.error !== undefined) throw new RemoteError(result.error.code, result.error.message);
   }
 
-  /** The branch of the worker brought up to `head`. A head that is already fetched is not fetched again. */
+  /** The branch of the worker brought up to `head`. Every call checks the head, even one that was fetched before: the leader's branch may have moved since. */
   private async fetchHead(head: string): Promise<RemoteBranchResult> {
-    if (head === '' || head === this.link.fetched_head) return { fetched_head: this.link.fetched_head };
+    if (head === '') return { fetched_head: this.link.fetched_head };
     const worker = await readWorker(this.spec, this.cwd);
     const result = await fetchRemoteBranch(this.branchSpec(worker.info), head);
     if (result.error !== undefined) {
       this.link = { ...this.link, last_error: result.error.message };
+      if (result.error.code === 'remote_branch_switched') this.branchSwitched = fatal(result.error.code, result.error.message);
       await this.saveLinkQuietly();
     }
     return result;
@@ -762,6 +860,7 @@ class RemoteBridge {
 
   /** Sends the leader files that differ from the version sent on this connection. */
   private async scan(): Promise<void> {
+    await this.drainApi();
     const worker = await readWorker(this.spec, this.cwd);
     const files = leaderFilesFor({
       teamRoot: this.teamRoot,
@@ -769,6 +868,7 @@ class RemoteBridge {
       assignedTasks: worker.info.assigned_tasks,
       firstSync: !this.firstSyncDone,
       rewrite: this.rewrite(worker.workspace),
+      cache: this.leaderCache,
     });
     const problems = files.problems.join('; ');
     if (problems !== this.lastProblems) {
@@ -776,11 +876,10 @@ class RemoteBridge {
       if (problems !== '') this.log(`not sent: ${problems}`);
     }
     for (const file of files.files) {
-      const sha256 = sha256Of(file.bytes);
-      if (this.sent.get(file.path) === sha256) continue;
-      this.sent.set(file.path, sha256);
-      this.awaiting.set(file.path, sha256);
-      for (const fields of encodeParts(file.bytes)) this.write({ event: 'file', path: file.path, sha256, ...fields });
+      if (this.sent.get(file.path) === file.sha256) continue;
+      this.sent.set(file.path, file.sha256);
+      this.awaiting.set(file.path, file.sha256);
+      for (const fields of encodeParts(file.read())) this.write({ event: 'file', path: file.path, sha256: file.sha256, ...fields });
     }
     this.sentSinceOpen = true;
     this.maybeFirstSync();
@@ -789,17 +888,20 @@ class RemoteBridge {
 
   /**
    * Sends a nudge line, which types a short text into the agent, when the agent runs, the leader's files are stored and either a message
-   * of the worker waits or the inbox has changed. Each inbox version is announced once per connection. A new connection announces it
-   * again, since a line sent on a lost connection may never arrive.
+   * of the worker waits that the connection has not announced, or the inbox has changed. Each inbox version is announced once per
+   * connection. A new connection announces it again, since a line sent on a lost connection may never arrive.
    */
   private async nudge(): Promise<void> {
     if (!this.firstSyncDone || this.state?.alive !== true || this.awaiting.size > 0) return;
     const inbox = this.inboxVersion();
     if (this.inboxBaseline === undefined) this.inboxBaseline = inbox;
     const messages = await teamListMailbox(this.spec.team, this.spec.worker, this.cwd);
-    const waiting = messages.some((message) => message.to_worker === this.spec.worker && isUndelivered(message));
-    if (inbox === this.nudgedInbox || (!waiting && inbox === this.inboxBaseline)) return;
+    const waiting = messages.filter((message) => message.to_worker === this.spec.worker && isUndelivered(message));
+    const newMessage = waiting.some((message) => !this.nudgedMessages.has(message.message_id ?? ''));
+    const newInbox = inbox !== this.nudgedInbox && (waiting.length > 0 || inbox !== this.inboxBaseline);
+    if (!newMessage && !newInbox) return;
     this.nudgedInbox = inbox;
+    for (const message of waiting) this.nudgedMessages.add(message.message_id ?? '');
     this.write({ event: 'nudge', text: `Read $OMC_TEAM_STATE_ROOT/workers/${this.spec.worker}/inbox.md, execute now.` });
   }
 
