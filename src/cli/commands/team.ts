@@ -102,6 +102,7 @@ Examples:
   omc team 2:codex:architect "design auth system"
   omc team 1:gemini:executor "implement feature"
   omc team 1:codex,1:gemini "compare approaches"
+  omc team 1:claude,1:codex@build "fix the login tests"
   omc team 1:cursor:executor "apply the implementation"
   omc team 1:antigravity:executor "apply the implementation"
   omc team 1:openhands:executor "apply the implementation"
@@ -382,6 +383,8 @@ export function resolveAvailableTeamName(baseName: string, cwd: string): string 
 export interface ParsedWorkerSpec {
   agentType: string;
   role?: string;
+  /** The SSH host the worker runs on, from `@host[:/abs/path]`. Absent for a local worker. */
+  host?: { name: string; workspace?: string };
 }
 
 export interface ParsedTeamArgs {
@@ -406,6 +409,7 @@ interface NormalizedWorkerSpecSegment {
   count: number;
   agentType: string;
   role?: string;
+  host?: ParsedWorkerSpec['host'];
 }
 
 function isTeamStateLive(config: { tmux_session?: string } | null): boolean {
@@ -487,8 +491,20 @@ function workerLimitHint(maxWorkers: number): string {
   return maxWorkers < MAX_WORKER_COUNT ? ' The maximum is set by team.ops.maxAgents.' : '';
 }
 
-/** Regex for a single worker spec segment: N[:type[:role]] */
-const SINGLE_SPEC_RE = /^(\d+)(?::([a-z][a-z0-9-]*)(?::([a-z][a-z0-9-]*))?)?$/i;
+/** Regex for a single worker spec segment: N[:type[:role]][@host[:/abs/path]] */
+const SINGLE_SPEC_RE = /^(\d+)(?::([a-z][a-z0-9-]*)(?::([a-z][a-z0-9-]*))?)?(?:@([A-Za-z0-9_-]{1,64})(?::(\/[^\s,]+))?)?$/i;
+
+/**
+ * A first argument that reads like a worker spec with a host but does not parse. It has no spaces, so a task that
+ * mentions an e-mail address stays task text.
+ */
+const HOST_SPEC_LOOKALIKE_RE = /^\d+(?::[a-z][a-z0-9-]*){0,2}@\S*$/i;
+
+/** The host named by the `@host[:/abs/path]` part of a worker spec segment, if any. */
+function workerHostOf(match: RegExpMatchArray): ParsedWorkerSpec['host'] {
+  if (match[4] === undefined) return undefined;
+  return { name: match[4], ...(match[5] !== undefined ? { workspace: match[5] } : {}) };
+}
 
 function normalizeWorkerSpecSegment(
   match: RegExpMatchArray,
@@ -501,10 +517,11 @@ function normalizeWorkerSpecSegment(
     throw new Error(`Invalid worker count "${match[1]}". Expected ${MIN_WORKER_COUNT}-${maxWorkers}.${hint}`);
   }
 
+  const host = workerHostOf(match);
   const token = match[2]?.toLowerCase();
   const explicitRole = match[3]?.toLowerCase();
   if (!token) {
-    return { count, agentType: defaultAgentType };
+    return { count, agentType: defaultAgentType, host };
   }
 
   if (explicitRole) {
@@ -515,14 +532,14 @@ function normalizeWorkerSpecSegment(
         `For a role-only shorthand on the default agent, use "${count}:${explicitRole}".`,
       );
     }
-    return { count, agentType: token, role: explicitRole };
+    return { count, agentType: token, role: explicitRole, host };
   }
 
   if (isKnownProvider(token)) {
-    return { count, agentType: token };
+    return { count, agentType: token, host };
   }
 
-  return { count, agentType: defaultAgentType, role: token };
+  return { count, agentType: defaultAgentType, role: token, host };
 }
 
 const TEAM_REPOS_USAGE = 'Usage: omc team --repos <dir,dir> [N:agent-type[:role]] "<task description>"';
@@ -602,7 +619,11 @@ export function parseTeamArgs(
         workerCount += seg.count;
         for (let i = 0; i < seg.count; i++) {
           agentTypes.push(seg.agentType);
-          workerSpecs.push({ agentType: seg.agentType, ...(seg.role ? { role: seg.role } : {}) });
+          workerSpecs.push({
+            agentType: seg.agentType,
+            ...(seg.role ? { role: seg.role } : {}),
+            ...(seg.host ? { host: seg.host } : {}),
+          });
         }
       }
       // If every segment specifies the same role, use it; otherwise leave undefined
@@ -626,10 +647,20 @@ export function parseTeamArgs(
       workerSpecs = Array.from({ length: workerCount }, () => ({
         agentType: normalized.agentType,
         ...(role ? { role } : {}),
+        ...(normalized.host ? { host: normalized.host } : {}),
       }));
       explicitWorkerSpec = true;
       filteredArgs.shift();
     }
+  }
+
+  // A spec with a host that did not parse ("1@build:", "1:codex@") fails loudly as well, never as task text.
+  if (!explicitWorkerSpec && HOST_SPEC_LOOKALIKE_RE.test(first)) {
+    throw new Error(
+      `Invalid worker spec "${first}". Expected "N[:agent-type[:role]]@host[:/abs/path]" ` +
+      `(e.g. "1:codex@build" or "1:codex@build:/srv/app"). The host is 1-64 letters, digits, "_" or "-"; ` +
+      `the path is absolute.`,
+    );
   }
 
   // A token that clearly looks like a worker spec ("N:<word>...") but failed to
@@ -678,6 +709,12 @@ export function parseTeamArgs(
     workerCount, agentTypes, workerSpecs, role, task, teamName, json, newWindow, autoMerge, explicitWorkerSpec, noDecompose, dryRun,
     ...(repos !== undefined ? { repos } : {}),
   };
+}
+
+/** The host of each worker by worker index, for the first `workerCount` workers; undefined when every one of them is local. */
+function workerHostsOf(parsed: ParsedTeamArgs, workerCount: number): Array<ParsedWorkerSpec['host']> | undefined {
+  const hosts = parsed.workerSpecs.slice(0, workerCount).map((spec) => spec.host);
+  return hosts.some((host) => host !== undefined) ? hosts : undefined;
 }
 
 export interface TeamLaunchTask {
@@ -976,6 +1013,7 @@ async function startupPlanOf(parsed: ParsedTeamArgs, tasks: TeamLaunchTask[], wo
   const { resolveTeamStartupPlan, resolveLeaderBranch } = await import('../../team/runtime-v2.js');
   const { resolvePreflightBinaryPath } = await import('../../team/cli-detection.js');
   const { loadTeamRoutingState } = await import('../../team/routing-state.js');
+  const workerHosts = workerHostsOf(parsed, workerCount);
   const config = {
     teamName,
     workerCount,
@@ -985,6 +1023,7 @@ async function startupPlanOf(parsed: ParsedTeamArgs, tasks: TeamLaunchTask[], wo
     workerRoles: parsed.workerSpecs.map((spec) => spec.role ?? spec.agentType),
     ...(parsed.autoMerge ? { autoMerge: true } : {}),
     ...(parsed.repos !== undefined ? { repos: parsed.repos } : {}),
+    ...(workerHosts !== undefined ? { workerHosts } : {}),
   };
   const plan = resolveTeamStartupPlan(config, {
     pluginConfig: loadConfig(),
@@ -1220,6 +1259,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
   for (const warning of spend.warnings) console.error(warning);
   await prepareProviderHooks(agentTypes, cwd);
 
+  const workerHosts = workerHostsOf(parsed, effectiveWorkerCount);
   let runtime: Awaited<ReturnType<typeof startTeamV2>>;
   try {
     runtime = await startTeamV2({
@@ -1233,6 +1273,7 @@ async function handleTeamStart(parsed: ParsedTeamArgs, cwd: string): Promise<voi
       ...rolePromptOptions,
       ...(parsed.autoMerge ? { autoMerge: true } : {}),
       ...(parsed.repos !== undefined ? { repos: parsed.repos } : {}),
+      ...(workerHosts !== undefined ? { workerHosts } : {}),
     });
   } catch (error) {
     // Only this start's reservation: a parallel start of the same team name may be running.

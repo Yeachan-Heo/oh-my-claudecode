@@ -16,8 +16,6 @@ const mocks = vi.hoisted(() => ({
   shutdownTeamV2: vi.fn(),
   startTeamV2: vi.fn(),
   monitorTeamV2: vi.fn(),
-  /** Hosts added to the config the plan is resolved from; the CLI does not parse the `@host` argument yet. */
-  extraWorkerHosts: undefined as Array<{ name: string; workspace?: string } | undefined> | undefined,
 }));
 
 vi.mock('../../team/runtime-v2.js', async (importOriginal) => {
@@ -27,10 +25,6 @@ vi.mock('../../team/runtime-v2.js', async (importOriginal) => {
     shutdownTeamV2: mocks.shutdownTeamV2,
     startTeamV2: mocks.startTeamV2,
     monitorTeamV2: mocks.monitorTeamV2,
-    resolveTeamStartupPlan: (
-      config: Parameters<typeof actual.resolveTeamStartupPlan>[0],
-      deps: Parameters<typeof actual.resolveTeamStartupPlan>[1],
-    ) => actual.resolveTeamStartupPlan(mocks.extraWorkerHosts === undefined ? config : { ...config, workerHosts: mocks.extraWorkerHosts }, deps),
   };
 });
 
@@ -86,7 +80,6 @@ describe('team cli', () => {
     mocks.shutdownTeamV2.mockReset();
     mocks.startTeamV2.mockReset();
     mocks.monitorTeamV2.mockReset();
-    mocks.extraWorkerHosts = undefined;
     process.exitCode = 0;
     for (const projectDir of projectDirs.splice(0)) rmSync(projectDir, { recursive: true, force: true });
   });
@@ -415,6 +408,55 @@ describe('team cli', () => {
     expect(() => parseTeamArgs(['--repos', '--json', '1:claude', 'add a logging line'])).toThrow(usage);
   });
 
+  it('parses a host and an optional workspace on each worker spec, in worker order', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const parsed = parseTeamArgs(['1:claude,1:codex@build:/srv/app', 'add a logging line']);
+    expect(parsed.workerCount).toBe(2);
+    expect(parsed.workerSpecs).toEqual([
+      { agentType: 'claude' },
+      { agentType: 'codex', host: { name: 'build', workspace: '/srv/app' } },
+    ]);
+  });
+
+  it('gives every worker of a count the host, with the default agent type when none is named', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const parsed = parseTeamArgs(['2@build', 'add a logging line']);
+    expect(parsed.agentTypes).toEqual(['claude', 'claude']);
+    expect(parsed.workerSpecs).toEqual([
+      { agentType: 'claude', host: { name: 'build' } },
+      { agentType: 'claude', host: { name: 'build' } },
+    ]);
+    expect(parsed.workerSpecs[0]?.host).not.toHaveProperty('workspace');
+  });
+
+  it('refuses a host spec that does not parse instead of taking it as the task', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    expect(() => parseTeamArgs(['1@build:', 'add a logging line'])).toThrow('Invalid worker spec "1@build:"');
+    expect(() => parseTeamArgs(['1:codex@', 'add a logging line'])).toThrow('Invalid worker spec "1:codex@"');
+    expect(() => parseTeamArgs(['1:codex@build:srv/app', 'add a logging line'])).toThrow('Invalid worker spec "1:codex@build:srv/app"');
+  });
+
+  it('keeps a task that mentions an e-mail address as task text', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const parsed = parseTeamArgs(['1@example.com reported the login bug, fix it']);
+    expect(parsed.explicitWorkerSpec).toBe(false);
+    expect(parsed.task).toBe('1@example.com reported the login bug, fix it');
+  });
+
+  it('leaves the host out of worker specs without an @host', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    const parsed = parseTeamArgs(['1:claude,1:codex', 'add a logging line']);
+    expect(parsed.workerSpecs.every((spec) => !('host' in spec))).toBe(true);
+  });
+
+  it('shows a host example in the help', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await teamCommand(['--help']);
+    const logged = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(logged).toContain('omc team 1:claude,1:codex@build "fix the login tests"');
+  });
+
   it('gives the start the repositories named by --repos in a workspace folder', async () => {
     const { teamCommand } = await import('../commands/team.js');
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
@@ -479,9 +521,8 @@ describe('team cli', () => {
     vi.stubEnv('OMC_HOME', registry);
     vi.stubEnv('PATH', `${fakeBin}${delimiter}${process.env.PATH ?? ''}`);
     vi.stubEnv('OMC_RUNTIME_V2', '1');
-    mocks.extraWorkerHosts = [undefined, { name: 'build', workspace: '/srv/app' }];
 
-    await teamCommand(['--dry-run', '--json', '1:claude,1:codex', 'add a logging line']);
+    await teamCommand(['--dry-run', '--json', '1:claude,1:codex@build:/srv/app', 'add a logging line']);
 
     const preview = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { configured_agents: Array<Record<string, unknown>> };
     expect(preview.configured_agents).toEqual([
@@ -492,5 +533,31 @@ describe('team cli', () => {
     expect(mocks.startTeamV2).not.toHaveBeenCalled();
     // The fake ssh is a shell script, so only POSIX hosts can run it.
     if (process.platform !== 'win32') expect(existsSync(marker)).toBe(false);
+  });
+
+  it('passes the host of each remote worker to the start, by worker order', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    enterProject('omc-team-cli-start-host-');
+    const registry = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-cli-registry-')));
+    projectDirs.push(registry);
+    writeFileSync(join(registry, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com' }]));
+    vi.stubEnv('OMC_HOME', registry);
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+    vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
+    vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
+    mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
+      teamName: options.teamName,
+      sessionName: `${options.teamName}:0`,
+      instanceId: INSTANCE_ID,
+      config: { worker_count: 2 },
+      startupFailures: [],
+    }));
+
+    await teamCommand(['1:claude,1:claude@build:/srv/app', 'add a logging line']);
+
+    const options = mocks.startTeamV2.mock.calls[0]?.[0] as { workerHosts?: unknown } | undefined;
+    expect(options?.workerHosts).toEqual([undefined, { name: 'build', workspace: '/srv/app' }]);
   });
 });
