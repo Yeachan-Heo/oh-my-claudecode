@@ -13,17 +13,22 @@ describe('auto-merge configuration refresh', () => {
     ({ fixture, config } = context);
   });
 
-  it('uses repository config changed by the merger checkout hook for the candidate merge', async () => {
+  it.each([
+    ['uses repository config changed by the checkout hook that a merger of an older version runs', true],
+    ['does not run the checkout hook before the candidate merge', false],
+  ])('%s', async (_name, older) => {
     const { repoRoot, leaderBranch } = config;
+    const name = git(repoRoot, 'config', 'user.name');
     const handle = await start();
     const worker = fixture.workers[0];
     await handle.registerWorker(worker.name);
     const sha = await fixture.commitFile(worker.name, 'result.txt', 'worker\n');
+    if (older) git(handle.getState().mergerWorktreePath, 'symbolic-ref', 'HEAD', `refs/heads/${leaderBranch}`);
     installGitHook('post-checkout', 'git config --local user.name "Checkout Hook"');
 
     await handle.pollOnce();
     expect(ancestryStatus(sha)).toBe(0);
-    expect(git(repoRoot, 'log', '-1', '--format=%an', `refs/heads/${leaderBranch}`)).toBe('Checkout Hook');
+    expect(git(repoRoot, 'log', '-1', '--format=%an', `refs/heads/${leaderBranch}`)).toBe(older ? 'Checkout Hook' : name);
   });
 
   it('re-reads repository config changed by candidate merge hooks before advanceLeader', async () => {
