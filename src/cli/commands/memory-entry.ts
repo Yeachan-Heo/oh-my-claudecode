@@ -22,7 +22,7 @@ import {
 } from '../../features/memory/approvals.js';
 import { type EntryRecord, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
-import { isNotReviewed, removeNotReviewed, removeStoredNotReviewed } from '../../features/memory/transition.js';
+import { DamagedListError, isNotReviewed, notReviewedListGapOf, removeNotReviewed, removeStoredNotReviewed } from '../../features/memory/transition.js';
 import { assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { type EligibleItem, eligibleItemsOf } from '../../hooks/memory-recall/candidates.js';
@@ -314,8 +314,8 @@ interface ShownEntry {
  * Prints the shown entry, asks for consent unless --yes is given, then runs the write. Nothing is written without consent. A project
  * approval takes the entry off the not reviewed list when the list holds it, as `review` does; an entry the list does not hold is not given
  * a list of its own. Without OMC_MEMORY no list is taken, but a stored list still loses the entry. The approval is saved first, so a
- * failure to update the list is reported after it and does not undo it. `projectDirectory` is null for a library entry, which has no list
- * of the project.
+ * failure to update the list is reported after it and does not undo it. A damaged list does not block the approval: its gap is named
+ * instead. `projectDirectory` is null for a library entry, which has no list of the project.
  */
 async function approveShown(
   json: boolean,
@@ -344,20 +344,22 @@ async function approveShown(
     try {
       listedBefore = await isNotReviewed(projectRootOf(projectDirectory), shown.id, Date.now());
     } catch (error) {
-      listError = terminalText(error instanceof Error ? error.message : String(error));
+      if (!(error instanceof DamagedListError)) listError = terminalText(error instanceof Error ? error.message : String(error));
     }
   }
   const approval = write();
-  const data = { ...shown.data, approved: true, approvedAt: approval.approvedAt };
   const lines = [`Approved ${terminalText(shown.id)}. It may appear in automatic prompts on this computer until its text changes.`];
   if (projectDirectory !== null && !memoryOn) removeStoredNotReviewed(projectRootOf(projectDirectory), [shown.id]);
   if (projectDirectory !== null && listedBefore) {
     try {
       await removeNotReviewed(projectRootOf(projectDirectory), [shown.id], Date.now());
     } catch (error) {
-      listError = terminalText(error instanceof Error ? error.message : String(error));
+      if (!(error instanceof DamagedListError)) listError = terminalText(error instanceof Error ? error.message : String(error));
     }
   }
+  const gap = memoryOn && projectDirectory !== null ? notReviewedListGapOf() : null;
+  if (gap !== null) lines.push(terminalText(gap.detail), terminalText(gap.effect));
+  const data = { ...shown.data, approved: true, approvedAt: approval.approvedAt, ...(gap !== null ? { notReviewedGap: gap } : {}) };
   if (listError !== null) {
     if (!json) for (const line of lines) console.log(line);
     return refuse(json, 1, `not reviewed list not updated: ${listError}`, data);

@@ -19,6 +19,7 @@ import { type EntryApproval, approveEntries, approveGlobalEntries, approvedHashe
 import { readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
 import {
+  DamagedListError,
   NOT_REVIEWED_LABEL,
   notReviewedItemsReadOnlyOf,
   notReviewedListGapOf,
@@ -306,7 +307,8 @@ export async function memoryReviewCommand(options: MemoryReviewOptions, consent:
       try {
         await removeNotReviewed(projectRootOf(directory), removed, Date.now());
       } catch (error) {
-        listError = terminalText(messageOf(error));
+        // A damaged list is left unchanged and named by the gap above; it does not fail the approval.
+        if (!(error instanceof DamagedListError)) listError = terminalText(messageOf(error));
       }
     }
     if (listError !== null || result.libraryFailure !== null) {

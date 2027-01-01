@@ -4,6 +4,7 @@
  * order does not depend on the clock.
  */
 import { Command } from 'commander';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -45,10 +46,12 @@ const ENV_KEYS = [
 
 const saved: Record<string, string | undefined> = {};
 let base = '';
+let originalCwd = '';
 let logs: string[] = [];
 let errors: string[] = [];
 
 beforeEach(() => {
+  originalCwd = process.cwd();
   for (const key of ENV_KEYS) {
     saved[key] = process.env[key];
     delete process.env[key];
@@ -78,6 +81,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  process.chdir(originalCwd);
+  clearWorktreeCache();
   for (const key of ENV_KEYS) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
@@ -94,6 +99,18 @@ function at(minute: number): void {
 function project(name = 'repo'): string {
   const dir = join(base, name);
   mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * A project that is a git repository. Outside git a folder keeps its project memory in another file with the switch off, so the memory
+ * written under OMC_MEMORY=1 is not found without it. The working directory moves into the project, as a command run there would.
+ */
+function gitProject(): string {
+  const dir = project();
+  execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  process.chdir(dir);
+  clearWorktreeCache();
   return dir;
 }
 
@@ -577,6 +594,7 @@ describe('undo', () => {
     const from = createEntry(dir, { title: 'Port rule older', body: 'Reservations keep port 7000.' }).id;
     at(2);
     expect(await cli(['edit', to, '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(0);
+    clearOutput();
     supersedeAt(dir, to, from, 'supersede-dated', '2027-01-15T12:01:00.000Z');
 
     at(3);
@@ -915,7 +933,7 @@ describe('identifiers of every kind', () => {
   });
 
   it('approving a note without OMC_MEMORY=1 writes no not reviewed list', async () => {
-    const dir = project();
+    const dir = gitProject();
     await saveMemory(dir, { customNotes: [NOTE] });
     const shown = approvableOf({ kind: 'note', note: NOTE });
     delete process.env.OMC_MEMORY;
@@ -927,7 +945,7 @@ describe('identifiers of every kind', () => {
   });
 
   it('without OMC_MEMORY, an approval takes the entry off a stored list, so a revoke and a later start do not show it as not reviewed', async () => {
-    const dir = project();
+    const dir = gitProject();
     await saveMemory(dir, { customNotes: [NOTE] });
     const shown = approvableOf({ kind: 'note', note: NOTE });
     expect((await notReviewedItemsOf(dir, Date.now())).map(item => item.approvable.entryId)).toEqual([shown.entryId]);

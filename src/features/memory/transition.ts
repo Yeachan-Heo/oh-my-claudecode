@@ -4,7 +4,7 @@
  * project on this computer takes the list of its rules and notes that no approval covers. Later starts keep an entry while its item is
  * absent or unchanged, and drop it when the owner approves its text, dismisses it, or its identifier names other text. An item that is
  * not on the list, such as one written afterwards, stays hidden until it is approved. Approving or rejecting a listed item with
- * `omc memory review`, or approving one with `omc memory approve`, also takes the list when none is stored yet; approving an item the list
+ * `omc memory review`, or approving one with `omc memory approve`, also takes the list when none is stored yet under OMC_MEMORY=1; without it an approval only takes the entry off a stored list, and approving an item the list
  * does not hold does not create it. The list is kept in the computer's OMC state next to the approvals, so a copy of the project on
  * another computer carries no list of its own.
  *
@@ -44,6 +44,14 @@ export class TransitionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'TransitionError';
+  }
+}
+
+/** Thrown when the list file is not JSON of the list's shape. The list is left unchanged, and a caller names it as a gap instead of failing. */
+export class DamagedListError extends TransitionError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'DamagedListError';
   }
 }
 
@@ -94,7 +102,7 @@ export function transitionStorePath(): string {
 
 function readStore(): TransitionStore {
   const path = transitionStorePath();
-  const damaged = new TransitionError(`not-reviewed list is damaged; it is left unchanged and shows nothing new: ${path}`);
+  const damaged = new DamagedListError(`not-reviewed list is damaged; it is left unchanged and shows nothing new: ${path}`);
   let text: string;
   try {
     text = readFileSync(path, 'utf8');
@@ -209,7 +217,9 @@ function shownOf(snap: Snapshot, pending: readonly PendingEntry[]): EligibleItem
  */
 function pendingOf(snap: Snapshot): PendingEntry[] | null {
   try {
-    const entry: ProjectPending | undefined = snap.key === null ? undefined : readStore().projects[snap.key];
+    // The store is read even without a key, so a damaged list shows nothing, as it does for a registered project.
+    const store = readStore();
+    const entry: ProjectPending | undefined = snap.key === null ? undefined : store.projects[snap.key];
     return nextPending(entry?.pending, snap);
   } catch {
     return null;
@@ -272,7 +282,8 @@ export async function isNotReviewed(root: string, entryId: string, now: number):
   const key = project === null ? null : projectStorageKey(project);
   const snap = await snapshotOf(root, now, key);
   if (snap === null) throw new TransitionError('not-reviewed list cannot be taken: the memory file cannot be read');
-  const stored: ProjectPending | undefined = key === null ? undefined : readStore().projects[key];
+  const store = readStore();
+  const stored: ProjectPending | undefined = key === null ? undefined : store.projects[key];
   return nextPending(stored?.pending, snap).some(entry => entry.entryId === entryId);
 }
 

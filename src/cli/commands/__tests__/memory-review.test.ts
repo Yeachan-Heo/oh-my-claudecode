@@ -2,6 +2,7 @@
  * `omc memory review`, run against a temporary project: what it lists, which items it approves for each answer, and what it refuses.
  * The write gate is the real one. The approval writer is wrapped so a test can count its calls; it still writes.
  */
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -51,6 +52,7 @@ const EXPIRED: UserDirective = { timestamp: Date.UTC(2026, 0, 1), directive: 'Ex
 
 const saved: Record<string, string | undefined> = {};
 let base = '';
+let originalCwd = '';
 let logs: string[] = [];
 let errors: string[] = [];
 
@@ -84,6 +86,7 @@ function answering(...replies: string[]): ApproveConsent {
 }
 
 beforeEach(() => {
+  originalCwd = process.cwd();
   for (const key of ENV_KEYS) {
     saved[key] = process.env[key];
     delete process.env[key];
@@ -110,6 +113,8 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  process.chdir(originalCwd);
+  clearWorktreeCache();
   for (const key of ENV_KEYS) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
@@ -121,6 +126,18 @@ afterEach(() => {
 function project(name = 'repo'): string {
   const dir = join(base, name);
   mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * A project that is a git repository. Outside git a folder keeps its project memory in another file with the switch off, so the memory
+ * written under OMC_MEMORY=1 is not found without it. The working directory moves into the project, as a command run there would.
+ */
+function gitProject(): string {
+  const dir = project();
+  execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  process.chdir(dir);
+  clearWorktreeCache();
   return dir;
 }
 
@@ -617,7 +634,7 @@ describe('not reviewed', () => {
 
 describe('approvals and the not reviewed list', () => {
   it('--yes without OMC_MEMORY=1 approves the items and writes no not reviewed list', async () => {
-    const dir = project();
+    const dir = gitProject();
     await saveMemory(dir, { customNotes: [NOTE] });
     delete process.env.OMC_MEMORY;
 
@@ -686,7 +703,7 @@ describe('approvals and the not reviewed list', () => {
   });
 
   it('without OMC_MEMORY, an item approved with --yes leaves a stored list, so a revoke and a later start do not show it as not reviewed', async () => {
-    const dir = project();
+    const dir = gitProject();
     await saveMemory(dir, { customNotes: [NOTE] });
     expect(await notReviewedItemsOf(dir, Date.now())).toHaveLength(1);
     delete process.env.OMC_MEMORY;
