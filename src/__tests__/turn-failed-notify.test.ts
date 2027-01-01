@@ -366,11 +366,12 @@ describe('turn-failed-notify.mjs with the chat settings of a team worker', () =>
     const copy = join(tmp, 'copy');
     cpSync(join(process.cwd(), 'scripts'), join(copy, 'scripts'), { recursive: true });
     mkdirSync(join(copy, 'dist', 'notifications'), { recursive: true });
+    writeFileSync(join(copy, 'package.json'), JSON.stringify({ type: 'module' }));
     writeFileSync(
       join(copy, 'dist', 'notifications', 'index.js'),
       `import { appendFileSync } from 'node:fs';\n` +
         `export async function notify(event, payload) {\n` +
-        `  appendFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ event, payload, telegram: process.env.OMC_TELEGRAM ?? null, token: process.env.OMC_TELEGRAM_BOT_TOKEN ?? null }) + '\n');\n` +
+        `  appendFileSync(${JSON.stringify(markerFile)}, JSON.stringify({ event, payload, telegram: process.env.OMC_TELEGRAM ?? null, token: process.env.OMC_TELEGRAM_BOT_TOKEN ?? null }) + '\\n');\n` +
         `}\n`,
     );
     // The lead's environment holds the token; the launch specification gets the switches and settings only, and the worker process
