@@ -35,6 +35,8 @@ const ENV_KEYS = [
   'OMC_PANEL_QUOTA_WAIT',
   'FAKE_LOG',
   'FAKE_LINGER',
+  'OMC_TEAM_PREFLIGHT',
+  'OMC_AGENT_CLI_UPDATE_CHECK',
 ] as const;
 const UNIT_MARKER_LINE = '# Installed by omc service';
 
@@ -94,7 +96,7 @@ beforeEach(() => {
   process.env.CLAUDE_CONFIG_DIR = configDir;
   process.env.FAKE_LOG = callLog;
   process.env.FAKE_LINGER = 'no';
-  for (const key of ['OMC_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'CLAUDECODE', 'OMC_RECOVER', 'OMC_EVENT_WATCH', 'OMC_TELEGRAM', 'OMC_PANEL_QUOTA_WAIT']) {
+  for (const key of ['OMC_HOME', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'CLAUDECODE', 'OMC_RECOVER', 'OMC_EVENT_WATCH', 'OMC_TELEGRAM', 'OMC_PANEL_QUOTA_WAIT', 'OMC_TEAM_PREFLIGHT', 'OMC_AGENT_CLI_UPDATE_CHECK']) {
     delete process.env[key];
   }
   vi.mocked(stopDaemon).mockClear();

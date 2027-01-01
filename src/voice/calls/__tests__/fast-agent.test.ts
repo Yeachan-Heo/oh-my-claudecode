@@ -64,6 +64,7 @@ while IFS= read -r line; do
   fi
   respond "$n" &
   resp=$!
+  printf '%s\n' "$resp" >> "$dir/responders"
 done
 `;
 
@@ -132,7 +133,7 @@ describe('fast claude agent', () => {
     delete process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     for (const agent of agents) agent.close();
     if (savedPath === undefined) delete process.env.PATH;
     else process.env.PATH = savedPath;
@@ -143,6 +144,17 @@ describe('fast claude agent', () => {
     if (savedDisableClaudeMds === undefined) delete process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS;
     else process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = savedDisableClaudeMds;
     delete process.env.FAKE_CLAUDE_DIR;
+    // A responder of a turn outlives the claude process that started it, and it may still write into the directory: stop
+    // every process the fake started, and wait until none runs, before the directory is removed.
+    const fakeProcesses = [...lines('pids'), ...lines('responders')].map(Number);
+    for (const pid of fakeProcesses) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // Already gone.
+      }
+    }
+    await waitFor(() => fakeProcesses.every((pid) => !processAlive(pid)), 5000);
     rmSync(root, { recursive: true, force: true });
   });
 

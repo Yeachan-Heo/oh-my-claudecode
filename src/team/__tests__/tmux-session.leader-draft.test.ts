@@ -77,6 +77,8 @@ interface PaneState {
   copyMode: boolean;
   enters: number;
   literals: string[];
+  /** The draft has left the field; it is cleared once, not again on every screen read. */
+  draftGone: boolean;
 }
 
 const pane = vi.hoisted(() => ({ state: undefined as PaneState | undefined }));
@@ -134,8 +136,9 @@ function requireState(): PaneState {
 /** The visible screen: a Claude field between two rules, or a Codex composer. */
 function captureScreen(): string {
   const state = requireState();
-  if (state.scenario.clearDraftAtMs !== undefined && Date.now() - state.startedAt >= state.scenario.clearDraftAtMs) {
+  if (!state.draftGone && state.scenario.clearDraftAtMs !== undefined && Date.now() - state.startedAt >= state.scenario.clearDraftAtMs) {
     state.text = '';
+    state.draftGone = true;
   }
   const style = state.scenario.styled ? '\x1b[0m' : '';
   if (state.scenario.codex) return `› ${style}${state.text}\n`;
@@ -180,6 +183,7 @@ function setupPane(scenario: Scenario = {}): PaneState {
     copyMode: false,
     enters: 0,
     literals: [],
+    draftGone: false,
   };
   return pane.state;
 }

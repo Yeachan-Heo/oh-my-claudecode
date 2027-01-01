@@ -848,11 +848,11 @@ describe.skipIf(currentStrictProcessStartIdentity(process.pid) === null)('shutdo
     paneTreeSwitchMocks.captureRequired = false;
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
-      await withAcceptedProvider('pane-tree-unsaved-continues-team', async (_teamRoot, _provider, attempt) => {
+      await withAcceptedProvider('pane-tree-unsaved-team', async (_teamRoot, _provider, attempt) => {
         // the capture cannot be written: its path is a directory
         await mkdir(join(`${attempt.decisionPath}.retired.fenced-capture`, 'occupied'), { recursive: true });
         const { shutdownTeamV2 } = await import('../runtime-v2.js');
-        await expect(shutdownTeamV2('pane-tree-unsaved-continues-team', cwd, { timeoutMs: 0, force: true })).resolves.toMatchObject({ outcome: 'cleaned' });
+        await expect(shutdownTeamV2('pane-tree-unsaved-team', cwd, { timeoutMs: 0, force: true })).resolves.toMatchObject({ outcome: 'cleaned' });
         expect(tmuxSessionMocks.terminatePaneProcessTree.mock.calls.map((call) => call[0])).toContainEqual(FIXTURE_TREE);
       });
       expect(warn.mock.calls.map(([message]) => String(message))).toContain('[OMC] The process list of worker-1 could not be saved; closing continues.');

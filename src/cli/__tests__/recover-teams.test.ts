@@ -32,6 +32,13 @@ const DAY = 24 * 60 * 60;
 const BOOT = bootTimeNow();
 /** The boot the teams and their leaders were written in: two hours before this one. */
 const EARLIER = BOOT - 2 * 60 * 60;
+/** A boot id that is not this boot's. */
+const EARLIER_BOOT_ID = '00000000-0000-4000-8000-00000000beef';
+/** This machine in the boot the teams were written in. A boot id this machine cannot read stays unknown, and the boot times then decide. */
+function earlierHost(): Record<string, unknown> {
+  const now = hostBootNow();
+  return { ...now, boot_id: now.boot_id === null ? null : EARLIER_BOOT_ID, boot_time: EARLIER };
+}
 const NOW = new Date().toISOString();
 /** Alphanumeric, so the tmux session name of its resume is `omc-recover-alphalea`. */
 const LEADER = 'alphaleadersession';
@@ -164,7 +171,7 @@ function team(f: Fixture, name: string, leaderId: string, config: Record<string,
     instance_id: `${name}-instance`,
     lifecycle_state: 'active',
     leader_session_id: leaderId,
-    host_boot: { machine_id: hostBootNow().machine_id, hostname: hostnameNow(), boot_id: null, boot_time: EARLIER },
+    host_boot: earlierHost(),
     workers: ['worker-1', 'worker-2', 'worker-3'].map(helper),
     ...config,
   }));

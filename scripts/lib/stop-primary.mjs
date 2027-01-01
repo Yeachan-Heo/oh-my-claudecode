@@ -103,7 +103,7 @@ export function combineStopOutputs(results) {
   const dropsPersistent = winner.source === 'budget-guard';
   const deferredReasons = deferred
     .filter((block) => !(dropsPersistent && block.source === 'persistent-mode'))
-    .map(blockText)
+    .map((block) => blockText(block.output))
     .filter((text) => text.length > 0);
   const reason = [winnerReason, ...deferredReasons, deferredLine([...deferred.map((block) => block.source), ...held])].join('\n');
   // The winner's own fields stay, such as hookSpecificOutput, which can carry an instruction without a reason.

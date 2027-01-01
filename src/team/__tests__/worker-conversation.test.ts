@@ -390,7 +390,8 @@ describe('worker conversation', () => {
     it('returns a record of the same launch attempt as it is, without searching', async () => {
       startWorker();
       writeFileSync(recordFile(), JSON.stringify(HOOK_RECORD));
-      expect(await resolveWorkerConversation(config, workerInfo(), cwd)).toEqual(HOOK_RECORD);
+      // The record's provider is claude, so the worker runs claude: a record of another provider is not returned.
+      expect(await resolveWorkerConversation(config, workerInfo({ worker_cli: 'claude' }), cwd)).toEqual(HOOK_RECORD);
     });
 
     it('replaces the record of another launch attempt', async () => {

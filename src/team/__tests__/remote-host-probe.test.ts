@@ -116,17 +116,18 @@ afterEach(() => {
 });
 
 describe('the request shape', () => {
+  // The cases are functions: secondCommit is set in beforeEach, after this table is built.
   it.each([
-    ['a relative workspace', { workspace: 'repo' }],
-    ['no commits', { commits: [] }],
-    ['more than 500 commits', { commits: Array.from({ length: 501 }, () => secondCommit) }],
-    ['a short commit hash', { commits: [secondCommit.slice(0, 12)] }],
-    ['an upper-case commit hash', { commits: [secondCommit.toUpperCase()] }],
-    ['a check without an agent', { check: { model: null, effort: null, role: null } }],
-    ['an unknown agent', { check: { agent: 'no-such-agent', model: null, effort: null, role: null } }],
-    ['a model that is not a string', { check: { agent: 'claude', model: 3, effort: null, role: null } }],
+    ['a relative workspace', () => ({ workspace: 'repo' })],
+    ['no commits', () => ({ commits: [] })],
+    ['more than 500 commits', () => ({ commits: Array.from({ length: 501 }, () => secondCommit) })],
+    ['a short commit hash', () => ({ commits: [secondCommit.slice(0, 12)] })],
+    ['an upper-case commit hash', () => ({ commits: [secondCommit.toUpperCase()] })],
+    ['a check without an agent', () => ({ check: { model: null, effort: null, role: null } })],
+    ['an unknown agent', () => ({ check: { agent: 'no-such-agent', model: null, effort: null, role: null } })],
+    ['a model that is not a string', () => ({ check: { agent: 'claude', model: 3, effort: null, role: null } })],
   ])('refuses %s with bad_request', async (_name, overrides) => {
-    expect(await codeOf(workerProbe(probeRequest(overrides), deps()))).toBe('bad_request');
+    expect(await codeOf(workerProbe(probeRequest(overrides()), deps()))).toBe('bad_request');
   });
 });
 

@@ -2696,6 +2696,11 @@ const { appendFileSync } = require('node:fs');
 const args = process.argv.slice(2);
 if (process.env.OMC_FAKE_GIT_LOG) appendFileSync(process.env.OMC_FAKE_GIT_LOG, JSON.stringify(args) + '\\n');
 if (args[0] === 'rev-parse' && args.includes('--verify')) process.exit(0);
+// The hook reads the repository root with rev-parse --show-toplevel (dist/lib/worktree-paths.js); answer with the working directory.
+if (args[0] === 'rev-parse' && args.includes('--show-toplevel')) {
+  process.stdout.write(process.cwd() + '\\n');
+  process.exit(0);
+}
 if (args[0] === 'symbolic-ref') {
   process.stdout.write('refs/heads/main\\n');
   process.exit(0);
@@ -2763,6 +2768,8 @@ describe('keyword-detector push check (OMC_PUSH_CHECK=1)', () => {
   // The same hook through scripts/run.cjs, as Claude Code starts it. The output is parsed from run.cjs, and elapsedMs is the whole run.
   function runPushCheckThroughRunCjs(prompt: string, env: NodeJS.ProcessEnv, sessionId: string) {
     const cwd = realpathSync.native(mkdtempSync(join(root, 'project-')));
+    // Without a .git entry the hook does not treat cwd as a repository, and its state goes to the home directory.
+    execFileSync('git', ['init', '--quiet'], { cwd, stdio: 'pipe' });
     const home = realpathSync.native(mkdtempSync(join(root, 'home-')));
     const logPath = join(root, `${sessionId}-git.log`);
     const started = Date.now();
@@ -2829,11 +2836,11 @@ describe('keyword-detector push check (OMC_PUSH_CHECK=1)', () => {
   });
 
   it.each([
-    ['Host key verification failed.', '(the SSH host key is unknown or has changed).'],
-    ['git@github.com: Permission denied (publickey).', '(the server did not accept your SSH key).'],
-    ['fatal: could not read Username for https://github.com', '(not logged in).'],
-    ['remote: Permission to acme/app.git denied to someone.', '(this account may not push there).'],
-    ['fatal: unable to access: Could not resolve host: github.com', '(the server cannot be reached).'],
+    ['Host key verification failed.', ' (the SSH host key is unknown or has changed).'],
+    ['git@github.com: Permission denied (publickey).', ' (the server did not accept your SSH key).'],
+    ['fatal: could not read Username for https://github.com', ' (not logged in).'],
+    ['remote: Permission to acme/app.git denied to someone.', ' (this account may not push there).'],
+    ['fatal: unable to access: Could not resolve host: github.com', ' (the server cannot be reached).'],
     ['error: failed to push some refs', '. Run omc doctor push to check it again'],
   ])('gives the reason and the fixed text for the git message %j', (stderr, fragment) => {
     const { output } = runPushCheck(PROMPT, { OMC_FAKE_PUSH_CODE: '1', OMC_FAKE_PUSH_STDERR: stderr }, `session-push-row-${stderr.replace(/\W/g, '').slice(0, 40)}`);

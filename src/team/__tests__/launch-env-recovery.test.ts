@@ -339,7 +339,7 @@ describe('launch environment recorded on a worker, across recovery, start and sc
     it('gives a started worker the session-bus and keyring variables, never the token', async () => {
       assignAccount(cwd);
       const { startTeamV2 } = await import('../runtime-v2.js');
-      await startTeamV2({ teamName: `${TEAM}-account-start`, workerCount: 1, agentTypes: ['codex'], tasks: TASKS, cwd, pluginConfig: {} });
+      await startTeamV2({ teamName: `${TEAM}-acct-start`, workerCount: 1, agentTypes: ['codex'], tasks: TASKS, cwd, pluginConfig: {} });
 
       const envVars = spawnedEnvOf('worker-1');
       expect(envVars.XDG_RUNTIME_DIR).toBe(RUNTIME_DIR);
@@ -359,10 +359,10 @@ describe('launch environment recorded on a worker, across recovery, start and sc
       assignAccount(cwd);
       const { startTeamV2 } = await import('../runtime-v2.js');
       const { scaleUp } = await import('../scaling.js');
-      await startTeamV2({ teamName: `${TEAM}-account-scale`, workerCount: 1, agentTypes: ['codex'], tasks: TASKS, cwd, pluginConfig: {} });
+      await startTeamV2({ teamName: `${TEAM}-acct-scale`, workerCount: 1, agentTypes: ['codex'], tasks: TASKS, cwd, pluginConfig: {} });
 
       const scaleEnv = { ...SCALE_ENV, XDG_RUNTIME_DIR: RUNTIME_DIR } as NodeJS.ProcessEnv;
-      const result = await scaleUp(`${TEAM}-account-scale`, 1, 'codex', TASKS, cwd, scaleEnv);
+      const result = await scaleUp(`${TEAM}-acct-scale`, 1, 'codex', TASKS, cwd, scaleEnv);
       expect(result).toMatchObject({ ok: true, newWorkerCount: 2 });
 
       const envVars = spawnedEnvOf('worker-2');

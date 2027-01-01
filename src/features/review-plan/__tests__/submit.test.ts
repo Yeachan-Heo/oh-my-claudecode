@@ -4,7 +4,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { realpathSync } from 'node:fs';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { submitReview, type GhResult, type GhRunner, type SubmitOptions, type SubmitResult } from '../submit.js';
@@ -122,6 +122,8 @@ interface Run {
 }
 
 let dir: string;
+let home: string;
+let savedHome: { HOME: string | undefined; USERPROFILE: string | undefined };
 let reportFile: string;
 let artifactFile: string;
 let planFile: string;
@@ -252,12 +254,22 @@ function submitOptions({ dryRun = false, calls = [] }: { dryRun?: boolean; calls
 
 beforeEach(async () => {
   dir = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-review-submit-')));
+  // A project outside git keeps its review rounds under the home directory. Each test gets its own home, so no round carries over.
+  home = join(dir, 'home');
+  await mkdir(home);
+  savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
   process.env.OMC_ENABLE_REVIEW_SUBMIT = '1';
 });
 
 afterEach(async () => {
   delete process.env.OMC_ENABLE_REVIEW_SUBMIT;
   delete process.env.OMC_REVIEW_ROUNDS;
+  if (savedHome.HOME === undefined) delete process.env.HOME;
+  else process.env.HOME = savedHome.HOME;
+  if (savedHome.USERPROFILE === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = savedHome.USERPROFILE;
   await rm(dir, { recursive: true, force: true });
 });
 

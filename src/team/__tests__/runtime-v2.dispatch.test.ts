@@ -1737,6 +1737,9 @@ describe('runtime v2 startup inbox dispatch', () => {
     ['claude', false],
     ['gemini', true],
   ] as const)('gives a %s task instruction the question and mark-delivered protocol once, with the wait its agent takes', async (agentType, promptMode) => {
+    // The module mock answers false for every agent; the wait follows the agent's real prompt-mode contract.
+    const contract = await vi.importActual<typeof import('../model-contract.js')>('../model-contract.js');
+    modelContractMocks.isPromptModeAgent.mockImplementation(contract.isPromptModeAgent);
     const { buildV2TaskInstruction } = await import('../runtime-v2.js');
     const instruction = buildV2TaskInstruction(
       'dispatch-team',
