@@ -89,8 +89,11 @@ describe('dropped leader commits', () => {
     ['copied only an import of it', "import { leaderTool } from './leader-tool.js';", undefined, undefined, true],
     ['copied only a line with keywords of it', '  return undefined;', undefined, undefined, true],
     ['wrote the same line itself after it took the removal', undefined, undefined, BLOCK[2], true],
-  ] as Array<[string, string | undefined, string | undefined, string | undefined, boolean, string?, string?]>)(
-    'when the leader removes a block that it added, handles a worker that %s', async (_name, copied, merged, later, expected, renamed, file = 'own.ts') => {
+    ['renamed its file, copied one line of it', BLOCK[2], undefined, undefined, false, undefined, 'own.ts', 'moved.ts'],
+    ['renamed its file, copied one line of it and edited it later', BLOCK[2], undefined, '  const leaderSecond = items[2];', false, undefined, 'own.ts', 'moved.ts'],
+    ['renamed its file and wrote a similar line itself after it took the removal', undefined, undefined, '  const leaderSecond = items[2];', true, undefined, 'own.ts', 'moved.ts'],
+  ] as Array<[string, string | undefined, string | undefined, string | undefined, boolean, string?, string?, string?]>)(
+    'when the leader removes a block that it added, handles a worker that %s', async (_name, copied, merged, later, expected, renamed, file = 'own.ts', source = 'x.ts') => {
       const cwd = fixture.workers[0]!.worktreePath;
       const own = (line: string, rest = restoredText()): string => `export function own(items) {\n${line}\n}\n${file === 'x.ts' ? rest : ''}`;
       commit(config.repoRoot, 'x.ts', restoredText());
@@ -100,7 +103,11 @@ describe('dropped leader commits', () => {
       commit(config.repoRoot, 'x.ts', `${restoredText()}import { leaderTool } from './leader-tool.js';\n${BLOCK.join('\n')}\n  return undefined;\n`);
       git(cwd, 'merge', '--ff-only', config.leaderBranch);
       commit(config.repoRoot, 'x.ts', restoredText());
-      commit(cwd, file, own(copied ?? '  return 0;', git(cwd, 'show', 'HEAD:x.ts') + '\n'));
+      if (source !== 'x.ts') {
+        git(cwd, 'mv', 'x.ts', source);
+        git(cwd, 'commit', '-m', 'Rename the source');
+      }
+      commit(cwd, file, own(copied ?? '  return 0;', git(cwd, 'show', `HEAD:${source}`) + '\n'));
       git(cwd, 'merge', '--no-commit', '--no-ff', config.leaderBranch);
       if (merged) writeFileSync(join(cwd, file), own(merged));
       git(cwd, 'add', '-A', '.');

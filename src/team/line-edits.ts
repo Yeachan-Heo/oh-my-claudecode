@@ -1,5 +1,5 @@
 // Compares the lines that two changes add, to judge whether the worker's own work is an edited form of a dropped change.
-import { KEYWORDS, type Place } from './line-history.js';
+import { areWordless, KEYWORDS, type Place } from './line-history.js';
 
 /**
  * Whether the worker changed what the dropped commits had changed. Lines right next to each other are not the same place,
@@ -84,12 +84,18 @@ export function editedLinesOf(mine: Place, theirs: Place, known: Set<string>): s
   });
 }
 
-/** Whether both add binary content, or both only signs such as `=====`, but not the same: it has no words to compare. */
-export function editsWordless(mine: Place, theirs: Place): boolean {
-  const added = ({ text }: Place): string => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim()).join('\n').trim();
-  const [own, dropped] = [added(mine), added(theirs)];
-  if (own === dropped) return false;
-  return [own, dropped].every((text) => text.includes('\0')) || [own, dropped].every((text) => text !== '' && wordsOf(text).size === 0);
+const addedTo = ({ text }: Place): string[] => Array.from(text.matchAll(/^\+(.*)$/gm), ([, line]) => line!.trim());
+
+/** Whether both add binary content, but not the same: it has no lines to compare. */
+export function editsBinary(mine: Place, theirs: Place): boolean {
+  const [own, dropped] = [mine, theirs].map((place) => addedTo(place).join('\n').trim()) as [string, string];
+  return own !== dropped && own.includes('\0') && dropped.includes('\0');
+}
+
+/** The lines of `theirs` if both add only signs such as `=====`, but not the same: they have no words to compare. */
+export function wordlessEditsOf(mine: Place, theirs: Place): string[] {
+  const [own, dropped] = [mine, theirs].map((place) => addedTo(place).filter((line) => line !== '')) as [string[], string[]];
+  return areWordless(own) && areWordless(dropped) && own.join('\n') !== dropped.join('\n') ? dropped : [];
 }
 
 /**
