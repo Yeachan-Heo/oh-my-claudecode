@@ -5,12 +5,16 @@ import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runningDaemon, startBackground } from '../../../features/event-watch/daemon.js';
 import { ruleRunsFile } from '../../../features/event-rules/journal.js';
+import { addMessage } from '../../../features/event-rules/inbox.js';
 import { ruleRunOutputFile } from '../../../features/event-rules/run.js';
 import { addRule, listRules, enableRule } from '../../../features/event-rules/rules.js';
 import type { GhResult, GhRunner } from '../../../features/pr-watch/gh.js';
+import { prWatchRoot } from '../../../features/pr-watch/store.js';
 import { type EventRulesDeps, runEventRules } from '../event-rules.js';
 
 const NOT_LOGGED_IN = 'gh is not logged in: run gh auth login';
+const SESSION_LISTENS = 'The session must run with OMC_EVENT_WATCH=1. It listens for 12 hours after each turn.';
+const NOT_LISTENING_NOW = 'The session is not listening now. It starts listening after its next turn.';
 
 let root: string;
 let file: string;
@@ -89,6 +93,13 @@ function enabledState(): boolean {
   return listRules(file).rules[0]?.enabled === true;
 }
 
+function addSessionRule(name: string, sessionId: string): void {
+  addRule(
+    { name, repo: 'acme/shop', on: 'pr-merged', filter: { pr: 7 }, prompt: 'Review the change.', target: { kind: 'session', sessionId }, maxRunsPerDay: 10 },
+    file,
+  );
+}
+
 describe('omc event-rules enable', () => {
   it('refuses a pull request that is already merged, and saves and starts nothing', async () => {
     expect(await runEventRules({ action: 'enable', name: 'pr-rule' }, deps({ gh: prGh('2026-12-30T10:00:00Z') }))).toBe(1);
@@ -120,16 +131,36 @@ describe('omc event-rules enable', () => {
     expect(spawnCalls).toHaveLength(1);
   });
 
-  it('refuses a rule that resumes a session before it reads gh, and saves and starts nothing', async () => {
-    addRule(
-      { name: 'session-rule', repo: 'acme/shop', on: 'pr-merged', filter: { pr: 7 }, prompt: 'Review the change.', target: { kind: 'session', sessionId: 'sess-2' }, maxRunsPerDay: 10 },
-      file,
-    );
-    expect(await runEventRules({ action: 'enable', name: 'session-rule' }, deps())).toBe(1);
-    expect(errors).toEqual(['rule session-rule resumes a session, which the background watcher does not run: remove it and add it again with --new']);
-    expect(ghCalls).toHaveLength(0);
-    expect(listRules(file).rules.find((rule) => rule.name === 'session-rule')?.enabled).toBe(false);
-    expect(spawnCalls).toHaveLength(0);
+  it('enables a rule that resumes a session, and says the session is not listening yet', async () => {
+    addSessionRule('session-rule', 'sess-2');
+    expect(await runEventRules({ action: 'enable', name: 'session-rule' }, deps())).toBe(0);
+    expect(listRules(file).rules.find((rule) => rule.name === 'session-rule')?.enabled).toBe(true);
+    expect(logs).toEqual(expect.arrayContaining(['rule session-rule is on; the background watcher runs it', SESSION_LISTENS, NOT_LISTENING_NOW]));
+  });
+
+  it('says the session listens when its wake hook is running', async () => {
+    mkdirSync(prWatchRoot(), { recursive: true });
+    writeFileSync(join(prWatchRoot(), 'waiter-sess-3.json'), JSON.stringify({ pid: livePid }));
+    addSessionRule('session-rule', 'sess-3');
+    expect(await runEventRules({ action: 'enable', name: 'session-rule' }, deps())).toBe(0);
+    expect(logs).toContain(SESSION_LISTENS);
+    expect(logs).not.toContain(NOT_LISTENING_NOW);
+  });
+
+  it('add --session says what the session must do to receive events', async () => {
+    const options = { repo: 'acme/shop', on: 'pr-merged', prompt: 'Review the change.', session: 'sess-5', allowCommand: [] };
+    expect(await runEventRules({ action: 'add', name: 'session-add', options }, deps())).toBe(0);
+    expect(logs).toContain(SESSION_LISTENS);
+    expect(logs).toContain(NOT_LISTENING_NOW);
+  });
+
+  it('list counts the messages waiting for a session rule, and says when the session is not listening', async () => {
+    addSessionRule('session-rule', 'sess-4');
+    enableRule('session-rule', file);
+    addMessage('sess-4', { id: 'e1', rule: 'session-rule', prompt: 'Review the change.', event: '#7 pr-merged: Fix' });
+    expect(await runEventRules({ action: 'list' }, deps({ platform: 'linux' }))).toBe(0);
+    expect(logs).toContain('  waiting for the session: 1');
+    expect(logs).toContain('  session is not listening; it gets this at its next prompt');
   });
 
   it('leaves a running service that runs rules alone, and starts no second process', async () => {

@@ -869,12 +869,12 @@ const features: FeatureEntry[] = [
       {
         kind: 'runs-program',
         when: 'on',
-        text: 'omc event-watch start and omc event-rules enable run a detached daemon, and an enabled rule starts claude as a background program.',
+        text: 'omc event-watch start and omc event-rules enable run a detached daemon. An enabled rule with --new starts claude as a background program; a rule with --session sends its prompt to that session, whose Stop hook waits in the background for up to 11 hours 59 minutes after each turn.',
       },
       {
         kind: 'costs-money',
         when: 'on',
-        text: 'An enabled rule that starts a new session spends model money on each run, up to its --max-usd limit, and at most --max-runs-per-day runs a day.',
+        text: 'An enabled rule that starts a new session spends model money on each run, up to its --max-usd limit, and at most --max-runs-per-day runs a day. A rule with --session runs its prompt in that session, at the session\'s normal cost.',
       },
       {
         kind: 'sends-data',

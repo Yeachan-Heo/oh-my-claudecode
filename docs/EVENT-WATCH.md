@@ -101,8 +101,8 @@ A rule runs only when it is on and a watcher runs it:
   watchers above.
 - The watcher reads the rules file every minute. It starts the sessions that are due
   and never waits for one to end.
-- A rule with `--session` is stored and listed, but `enable` refuses it and the watcher
-  does not run it. Remove it and add it again with `--new`.
+- A rule with `--session` is not run by the watcher. The watcher writes each matching event
+  to the inbox of that session instead; see Rules that resume a session.
 - A watcher started before rules existed runs none. `enable` still turns the rule on,
   then exits with code 1 and asks you to restart the watcher: `OMC_EVENT_WATCH=1 omc event-watch stop`,
   then `OMC_EVENT_WATCH=1 omc event-watch start --rules-only` (Windows: the cmd and PowerShell forms).
@@ -177,7 +177,7 @@ Logins, labels and title text ignore case. Branch names do not.
 
 Exactly one of `--session` or `--new` is required.
 
-- `--session <id>` stores a session to resume. `--session current` reads
+- `--session <id>` stores the session that receives the events. `--session current` reads
   `CLAUDE_CODE_SESSION_ID`, which Claude Code sets. A session rule refuses `--cwd`,
   `--access`, `--max-usd`, `--model` and `--allow-command`.
 - `--new` stores a target for a new session: the directory from `--cwd` (default: the
@@ -213,7 +213,7 @@ Exactly one of `--session` or `--new` is required.
 
 ### Sessions
 
-Each run starts `claude -p` once with the rule's prompt. The event follows in an
+Each run of a `--new` rule starts `claude -p` once with the rule's prompt. The event follows in an
 untrusted envelope: its kind, number, title (at most 200 characters), author, branch
 and URL.
 
@@ -253,6 +253,48 @@ and URL.
   that script can run anything your user account can, including `git push` and
   `gh pr comment`. The worktree is the event's commit, so its scripts can come from a pull
   request author. Allow a command only when you trust what it runs.
+
+### Rules that resume a session
+
+A rule with `--session` starts no process. For each matching event the watcher writes a
+message to `event-watch/inbox/<session-id>.json` and then records the event as `delivered`,
+so the event is written once; a repeated write after a failure adds nothing. The message
+starts with `[omc event rule <name>] The user set this rule. Do the following now:`, then the
+rule's prompt (at most 4000 characters), then the event in an untrusted envelope. The hooks
+do not cut the message. Only the user's own session gets messages: a subagent or a team
+worker does not.
+
+The session receives a message in one of three ways. The message is removed only once the
+session has it:
+
+- After a tool call, the tool result carries the message.
+- At `SessionStart`, a resumed session shows the message once.
+- While the session is idle, its Stop hook wakes the session with the message. One message
+  goes into each wake, and there is at most one wake a minute.
+
+The session must run with `OMC_EVENT_WATCH=1` in its environment. Without it, its hooks read
+no inbox and its Stop hook does not wait for messages. With neither `OMC_EVENT_WATCH=1` nor
+`OMC_PR_WATCH=1`, the Stop hook `pr-watch-wake.mjs` starts no child process: `run.cjs`, which
+Claude Code starts for it, exits at once.
+
+After each turn, the Stop hook of a session that has a rule with `--session` for it, enabled
+or not, waits for messages. It also waits while a message is waiting. The wait ends 43 140
+seconds (11 hours 59 minutes) after the hook starts. The hook's timeout in `hooks/hooks.json`
+is 43 200 seconds (12 hours), so the hook ends on its own first. A session with no such rule
+and no waiting message is not waited for: its hook exits at once. A later turn's Stop hook
+replaces the wait of an earlier one, so a session listens for 11 hours 59 minutes after its
+last turn ends. A session that adds its rule with `--session current` listens from the end of
+that turn, before `enable`.
+
+`/clear` starts a new session with a new session id. The rule keeps the old id, so the new
+session gets no messages. Remove the rule and add it again with `--session current` in the
+new session.
+
+A message that waits for 2 minutes while its session is not listening gets one notice, sent
+only when a notification platform is set:
+`Rule <name>: <event>. The session is not listening; it gets this at its next prompt.`
+`omc event-rules list` shows `waiting for the session: N` for the rule, and a line that says the
+session is not listening when messages wait and no wait runs.
 
 ### Limits of a run
 
@@ -315,8 +357,8 @@ and URL.
 ### States and ends
 
 An event is `open` while one of its runs has no end, and `closed` for good when that run
-ends `ok`, `failed`, `stopped` or `unknown`, after its third `not-started` run, or when it
-expires. Otherwise it is free. A `waiting` event is free; it stays in the journal until it
+ends `ok`, `failed`, `stopped` or `unknown`, after its third `not-started` run, when it
+expires, or when its message is written to the inbox of a session (see Rules that resume a session). Otherwise it is free. A `waiting` event is free; it stays in the journal until it
 starts or expires.
 
 A run goes through these rows: `copying` (the copy is made), `spawning` (claude is about to

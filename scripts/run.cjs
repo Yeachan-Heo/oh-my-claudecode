@@ -1104,11 +1104,11 @@ function disableOmcPreCheck(targetPath, env = process.env) {
 }
 
 // post-tool-grep-context.mjs is off unless OMC_GREP_CONTEXT=1. Returns 0 to exit without starting it, or null to run it.
-// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH only after its own process starts.
-// With the switch off (anything but exactly 1) no child process is started for it.
+// The Stop hook pr-watch-wake.mjs is registered for every Stop, and it reads OMC_PR_WATCH and OMC_EVENT_WATCH only after its own
+// process starts. With both switches off (anything but exactly 1) no child process is started for it.
 function prWatchWakePreCheck(targetPath, env = process.env) {
   if (basename(targetPath) !== 'pr-watch-wake.mjs') return null;
-  return env.OMC_PR_WATCH === '1' ? null : 0;
+  return env.OMC_PR_WATCH === '1' || env.OMC_EVENT_WATCH === '1' ? null : 0;
 }
 
 // The hook is registered for every Bash and Grep call, so with the switch off no child process is started for it.
