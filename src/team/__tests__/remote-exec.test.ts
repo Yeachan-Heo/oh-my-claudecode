@@ -389,9 +389,12 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
 
     const running = runRemoteExec(home, optionsFor(agentScript('sleeps', 'exec sleep 1000')));
     await waitFor(() => runRecord() !== null, 'the run record');
+    // The search runs asynchronously: the record is written after the poll fires, so it is awaited.
     vi.advanceTimersByTime(30_000);
+    const recordPath = join(workerStateRoot(ID, TEAM), 'workers', WORKER, 'provider-session.json');
+    await waitFor(() => existsSync(recordPath), 'the conversation record');
 
-    const record = readJsonObjectOrNull(join(workerStateRoot(ID, TEAM), 'workers', WORKER, 'provider-session.json'), 'test');
+    const record = readJsonObjectOrNull(recordPath, 'test');
     expect(record).toMatchObject({
       schema_version: 1,
       provider: 'codex',

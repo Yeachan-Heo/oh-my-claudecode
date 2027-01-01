@@ -651,6 +651,10 @@ const file: GroupFile = {
   ],
   internal: [
     {
+      name: 'OMC_HOME',
+      reason: 'Folder of the global OMC config and state; scripts/lib/global-state-root.mjs reads it first. A settings.json env block sets it only for omc service (src/cli/settings-env.ts:44).',
+    },
+    {
       name: 'OMC_WORKSPACE',
       reason: 'Read by expandTokens in src/hooks/factcheck/config.ts only when the caller gives no workspace; every omc command passes its working directory, so the value changes nothing there.',
     },

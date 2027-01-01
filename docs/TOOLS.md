@@ -2201,7 +2201,7 @@ A path in `worker_put` and `worker_get` is a wire path: names separated by `/`, 
 
 An operation that takes the lock of a worker (all except `worker_probe` and `worker_state`) waits up to 30 s for another one on the same worker, then answers `worker_conflict`.
 
-#### `worker_probe`
+**`worker_probe`**
 
 Request: `workspace` (absolute), `commits` (1 to 500 full lower-case commit ids, 40 or 64 hex digits), and `check` with `agent` (a known agent type) and `model`, `effort` and `role` (each a string or null).
 
@@ -2209,7 +2209,7 @@ Checks, in order: the ceiling is `bypassPermissions`; `git` and `tmux` are on th
 
 Errors: `capability_unsupported` (a missing tool, or a build without the worker modules), `workspace_not_trusted`, `not_a_git_repository`, `agent_unavailable`, `worker_preflight_failed`, `worker_needs_bypass_ceiling`, `bad_request`.
 
-#### `worker_prepare`
+**`worker_prepare`**
 
 Request: `worker_id` and `spec` with `repo` (absolute, trusted, a git repository root), `team`, `worker`, `agent` (a known agent type), `model`, `effort`, `role` (each a string or null), `base_commit` (full commit id) and optional `initial_prompt`. The spec must not contain `grant`.
 
@@ -2217,7 +2217,7 @@ Answer `prepared`: `worker_id`, `branch` (`omc-remote/<worker_id>`), and `reused
 
 Errors: `workspace_not_trusted`, `not_a_git_repository`, `worker_needs_bypass_ceiling`, `worker_conflict`, `worker_not_found`, `repo_unrelated` (the base commit is in neither the repository nor the bundle), `worktree_failed`, `bundle_invalid`, `bad_request`.
 
-#### `worker_put`
+**`worker_put`**
 
 Request: `kind` (`bundle` or `file`), `size` (an integer number of bytes), `sha256` (64 lowercase hex digits) and, for `file`, `path` (`workers/<worker>/files/in/<path>`). Exactly `size` bytes follow the request line. Limits: a bundle is at most 512 MiB and a file at most 64 MiB; a larger `size` is refused before any byte is read.
 
@@ -2225,7 +2225,7 @@ Answer `stored` with `sha256`. The bytes are staged, then checked against `sha25
 
 Errors: `bad_request` (a field, a path outside `files/in`, or a body that ends early), `bundle_too_large`, `file_too_large`, `hash_mismatch`, `worker_not_found`, `worker_not_prepared`, `not_a_file` (a directory at the path), `worker_conflict`.
 
-#### `worker_get`
+**`worker_get`**
 
 Request: `kind` (`bundle` or `file`); for `file`, `path` (`workers/<worker>/files/out/<path>`); for `bundle`, optional `since` (full commit id).
 
@@ -2235,7 +2235,7 @@ Limits: a file is at most 64 MiB (`file_too_large`), a bundle at most 512 MiB (`
 
 Errors: `bad_request` (a path outside `files/out`, a link, or a `since` that is not a full commit id), `worker_not_found`, `worker_not_prepared`, `not_a_file`, `bundle_failed`, `worker_conflict`.
 
-#### `worker_state`
+**`worker_state`**
 
 Request: `worker_id`. It takes no lock and needs no ceiling. Answer `state`:
 
@@ -2249,7 +2249,7 @@ Request: `worker_id`. It takes no lock and needs no ceiling. Answer `state`:
 
 Errors: `worker_state_invalid` (a state file holds the wrong shape), `delivered_invalid`.
 
-#### `worker_start`
+**`worker_start`**
 
 Request: `worker_id`, `launch_attempt_id` (required), and optional `resume_session_id` and `expect_attempt_id`. Each id starts with a letter or digit, then letters, digits, `_` or `-`, at most 128 characters.
 
@@ -2257,7 +2257,7 @@ Under the worker lock, the worker needs its spec of this grant, the `bypassPermi
 
 Errors: `agent_unavailable` (tmux cannot start the agent, or neither a run nor an exit is recorded in time), `workspace_not_trusted`, `worker_needs_bypass_ceiling`, `worker_not_found`, `worker_not_prepared`, `worker_conflict`, `bad_request`.
 
-#### `worker_stop`
+**`worker_stop`**
 
 Request: `worker_id`, `mode` (`keep` or `remove`; another value is `bad_request`), and optional `fetched_head`, the head the leader has fetched.
 

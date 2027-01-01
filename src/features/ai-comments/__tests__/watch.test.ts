@@ -1,3 +1,4 @@
+import { GITHUB_TOKENS } from '../../../__tests__/helpers/credential-shapes.js';
 import { execFileSync, type SpawnSyncOptions } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -622,6 +623,18 @@ describe('startAiCommentWatch: git state and nested repositories', () => {
       await waitFor(() => deliveries.length === 1);
       expect(deliveries[0]).not.toContain('AKIAABCDEFGHIJKLMNOP');
       expect(deliveries[0]).toContain('█# AI! rename KEY');
+    } finally {
+      watch.close();
+    }
+  });
+
+  it('masks a GitHub token in the prompt and still delivers the request', async () => {
+    const watch = watchRepo();
+    try {
+      writeFileSync(join(repo, 'settings.py'), `client = connect("${GITHUB_TOKENS[0].value}")\n# AI! rename client\n`);
+      await waitFor(() => deliveries.length === 1);
+      expect(deliveries[0]).not.toContain(GITHUB_TOKENS[0].value);
+      expect(deliveries[0]).toContain('█# AI! rename client');
     } finally {
       watch.close();
     }

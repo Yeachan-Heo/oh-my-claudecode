@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
+import { describe, it, expect, afterEach, beforeEach, vi, type MockInstance } from 'vitest';
 import { teamCommand } from '../team.js';
 import type { ScaleReleaseResult } from '../../../team/scaling.js';
 
@@ -48,8 +48,8 @@ function releaseResult(overrides: Partial<ScaleReleaseResult>): ScaleReleaseResu
 }
 
 describe('teamCommand release', () => {
-  let logSpy: ReturnType<typeof vi.spyOn>;
-  let errorSpy: ReturnType<typeof vi.spyOn>;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
 
   const printed = () => logSpy.mock.calls.map((call) => call.map(String).join(' ')).join('\n');
   const refusals = () => errorSpy.mock.calls.map((call) => call.map(String).join(' '));
