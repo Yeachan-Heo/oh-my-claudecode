@@ -67,8 +67,8 @@ export const bundles: readonly BundleEntry[] = [
       },
       {
         feature: 'team-provider-hooks',
-        without: 'Codex permission questions are read from the screen, not reported exactly.',
-        startsOff: 'Set by hand: run omc team hooks install codex and answer y.',
+        without: 'The state of Codex and Cursor workers is read from the screen, not reported exactly.',
+        startsOff: 'Set by hand: run omc team hooks install codex (or cursor) and answer y.',
       },
     ],
     uses: [],

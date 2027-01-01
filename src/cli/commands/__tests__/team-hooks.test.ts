@@ -1,7 +1,7 @@
 /**
- * `omc team hooks status|install codex|remove codex`: routing, options, consent, passthrough, and exit codes. The
- * provider functions are fakes, and every Codex home is a temporary one. The start tests run a team start against a fake
- * runtime: they check the Codex hook script refresh at start and the hint for a project with no OMC hooks.
+ * `omc team hooks` for Codex and Cursor: routing, options, consent, passthrough, and exit codes. The provider functions
+ * are fakes, and every provider home is a temporary one. The start tests run a team start against a fake runtime: they
+ * check the hook script refresh at start and the Codex hint for a project with no OMC hooks.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
@@ -15,6 +15,8 @@ const hooksMocks = vi.hoisted(() => ({
   codexHooksStatus: vi.fn(),
   installCodexHooks: vi.fn(),
   removeCodexHooks: vi.fn(),
+  installCursorHooks: vi.fn(),
+  removeCursorHooks: vi.fn(),
 }));
 
 const runtimeV2Mocks = vi.hoisted(() => ({
@@ -37,6 +39,8 @@ vi.mock('../../../team/provider-hooks.js', () => ({
   codexHooksStatus: hooksMocks.codexHooksStatus,
   installCodexHooks: hooksMocks.installCodexHooks,
   removeCodexHooks: hooksMocks.removeCodexHooks,
+  installCursorHooks: hooksMocks.installCursorHooks,
+  removeCursorHooks: hooksMocks.removeCursorHooks,
 }));
 
 vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
@@ -120,6 +124,8 @@ beforeEach(() => {
   hooksMocks.codexHooksStatus.mockReset();
   hooksMocks.installCodexHooks.mockReset();
   hooksMocks.removeCodexHooks.mockReset();
+  hooksMocks.installCursorHooks.mockReset();
+  hooksMocks.removeCursorHooks.mockReset();
   runtimeV2Mocks.startTeamV2.mockReset();
   process.exitCode = undefined;
   vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
@@ -274,9 +280,10 @@ describe('omc team hooks', () => {
   });
 
   it('refuses an unknown provider or option without starting a team', async () => {
-    await teamCommand(['hooks', 'install', 'cursor', '--yes']);
+    await teamCommand(['hooks', 'install', 'gemini', '--yes']);
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain('Usage: omc team hooks install codex');
+    expect(errors[0]).toContain('| cursor');
     expect(process.exitCode).toBe(1);
 
     errors = [];
@@ -289,9 +296,85 @@ describe('omc team hooks', () => {
     expect(hooksMocks.codexHooksStatus).not.toHaveBeenCalled();
     expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
   });
+
+  it('install cursor --yes installs into ~/.cursor once and starts no team', async () => {
+    hooksMocks.installCursorHooks.mockReturnValue({ ok: true, message: 'Installed the OMC status hooks.' });
+
+    await teamCommand(['hooks', 'install', 'cursor', '--yes']);
+
+    expect(hooksMocks.installCursorHooks).toHaveBeenCalledTimes(1);
+    expect(hooksMocks.installCursorHooks).toHaveBeenCalledWith({ cursorHome: join(home, '.cursor') });
+    expect(hooksMocks.installCodexHooks).not.toHaveBeenCalled();
+    expect(logs).toEqual(['Installed the OMC status hooks.']);
+    expect(process.exitCode).toBeUndefined();
+    expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('install cursor exits 1 with the reason when the hooks cannot be written', async () => {
+    hooksMocks.installCursorHooks.mockReturnValue({ ok: false, message: 'hooks.json is not valid JSON; nothing was changed.' });
+
+    await teamCommand(['hooks', 'install', 'cursor', '--yes']);
+
+    expect(errors).toEqual(['hooks.json is not valid JSON; nothing was changed.']);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('remove cursor removes the hooks from ~/.cursor and starts no team', async () => {
+    hooksMocks.removeCursorHooks.mockReturnValue({ ok: true, message: 'Removed the OMC status hooks from hooks.json.' });
+
+    await teamCommand(['hooks', 'remove', 'cursor']);
+
+    expect(hooksMocks.removeCursorHooks).toHaveBeenCalledWith({ cursorHome: join(home, '.cursor') });
+    expect(logs).toEqual(['Removed the OMC status hooks from hooks.json.']);
+    expect(process.exitCode).toBeUndefined();
+    expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('install cursor without a terminal or --yes writes nothing and exits 1', async () => {
+    await teamCommand(['hooks', 'install', 'cursor']);
+
+    expect(hooksMocks.installCursorHooks).not.toHaveBeenCalled();
+    expect(readlineMock.questions).toEqual([]);
+    expect(errors).toEqual(['Not installed: run this in a terminal or add --yes.']);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('install cursor answered n writes nothing and exits 1', async () => {
+    setStdinTty(true);
+    readlineMock.answers.push('n');
+
+    await teamCommand(['hooks', 'install', 'cursor']);
+
+    expect(readlineMock.questions).toEqual([
+      `Add OMC status hooks to ${join(home, '.cursor', 'hooks.json')}? They run a small local script in every Cursor session, and it does nothing outside omc team workers. [y/N] `,
+    ]);
+    expect(hooksMocks.installCursorHooks).not.toHaveBeenCalled();
+    expect(errors).toEqual(['Not installed.']);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('install cursor refuses --codex-home and writes nothing', async () => {
+    await teamCommand(['hooks', 'install', 'cursor', '--yes', '--codex-home', codexHome()]);
+
+    expect(errors).toEqual(['Unknown option for omc team hooks install: --codex-home']);
+    expect(process.exitCode).toBe(1);
+    expect(hooksMocks.installCursorHooks).not.toHaveBeenCalled();
+    expect(runtimeV2Mocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it('install cursor works when the worker passthrough names CODEX_HOME', async () => {
+    process.env.OMC_TEAM_WORKER_ENV_PASSTHROUGH = 'CODEX_HOME';
+    hooksMocks.installCursorHooks.mockReturnValue({ ok: true, message: 'Installed the OMC status hooks.' });
+
+    await teamCommand(['hooks', 'install', 'cursor', '--yes']);
+
+    expect(hooksMocks.installCursorHooks).toHaveBeenCalledWith({ cursorHome: join(home, '.cursor') });
+    expect(errors).toEqual([]);
+    expect(process.exitCode).toBeUndefined();
+  });
 });
 
-describe('omc team start with a Codex worker', () => {
+describe('omc team start with a Codex or Cursor worker', () => {
   const originalCwd = process.cwd();
   let project: string;
   let hooksFile: string;
@@ -367,7 +450,7 @@ describe('omc team start with a Codex worker', () => {
     await teamCommand(['1:codex', 'fix the login bug']);
 
     expect(runtimeV2Mocks.startTeamV2).toHaveBeenCalledTimes(1);
-    expect(errors.some((line) => line.startsWith('warning: the Codex hook script was not refreshed'))).toBe(true);
+    expect(errors.some((line) => line.startsWith('warning: the provider hook script was not refreshed'))).toBe(true);
     expect(readFileSync(hookCopy, 'utf8')).toBe('old script\n');
     expect(process.exitCode).not.toBe(1);
   });
@@ -395,6 +478,28 @@ describe('omc team start with a Codex worker', () => {
     await teamCommand(['1:codex', 'fix the login bug']);
 
     expect(errors.some((line) => line === CODEX_HOOKS_HINT)).toBe(false);
+  });
+
+  it('a start with a Cursor worker refreshes an installed hook script and names no Codex hook command', async () => {
+    writeHookCopy('old script\n');
+    writeSourceScript('new script\n');
+
+    await teamCommand(['1:cursor', 'fix the login bug']);
+
+    expect(runtimeV2Mocks.startTeamV2).toHaveBeenCalledTimes(1);
+    expect(readFileSync(hookCopy, 'utf8')).toBe('new script\n');
+    expect(errors.some((line) => line === CODEX_HOOKS_HINT)).toBe(false);
+    expect(existsSync(join(project, '.omc', 'state', 'codex-hooks-hint.json'))).toBe(false);
+    expect(process.exitCode).not.toBe(1);
+  });
+
+  it('a start with a Cursor worker creates no hook script when none is installed', async () => {
+    writeSourceScript('new script\n');
+
+    await teamCommand(['1:cursor', 'fix the login bug']);
+
+    expect(runtimeV2Mocks.startTeamV2).toHaveBeenCalledTimes(1);
+    expect(existsSync(hookCopy)).toBe(false);
   });
 
   it('a start without a Codex worker refreshes nothing and names no hook command', async () => {

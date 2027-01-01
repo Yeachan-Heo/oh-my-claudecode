@@ -1,6 +1,7 @@
 /**
- * Codex status hooks for team workers. Installs the OMC hook script into a Codex home's hooks.json and asks Codex, over
- * its app-server, to trust the hooks, so they run without a review prompt. Each command returns a result and does not throw.
+ * Status hooks for team workers. Installs the OMC hook script into a Codex home's hooks.json and asks Codex, over its
+ * app-server, to trust the hooks, so they run without a review prompt. Cursor's hooks.json needs no trust step, so its
+ * install only writes the file. Each command returns a result and does not throw.
  */
 
 import { homedir } from 'node:os';
@@ -49,6 +50,9 @@ const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'Permissi
 /** The events whose hooks must be trusted for the status hooks to work. */
 const TRUSTED_EVENTS = ['UserPromptSubmit', 'PermissionRequest', 'PostToolUse', 'Stop'];
 const NODE_MISSING = 'node is not on PATH; Codex runs the hook with node on Windows. Put node on PATH, then run the command again.';
+const CURSOR_NODE_MISSING = 'node is not on PATH; Cursor runs the hook with node on Windows. Put node on PATH, then run the command again.';
+/** The events of Cursor's hooks.json that carry the state hook. */
+const CURSOR_HOOK_EVENTS = ['beforeSubmitPrompt', 'preToolUse', 'postToolUse', 'postToolUseFailure', 'stop'];
 const REMOVED_MESSAGE = 'Codex may ask you to review hooks that were added after these. config.toml may keep unused trust entries.';
 const BAD_HOOKS_LIST = 'unexpected hooks/list response from Codex';
 
@@ -76,6 +80,30 @@ function entriesFor(scriptPath: string): Record<string, unknown> {
       { hooks: [{ type: 'command', command, commandWindows, timeout: HOOK_TIMEOUT_SECONDS }] },
     ]),
   );
+}
+
+/**
+ * POSIX command for a Cursor event: runs the script for a team worker and drops the event otherwise. Cursor reads the
+ * answer from stdout, so the answer is printed here; `|| :` keeps a failing script from changing it.
+ */
+function cursorCommand(scriptPath: string, event: string): string {
+  const script = shellQuote(scriptPath);
+  const answer = event === 'beforeSubmitPrompt' ? '{"continue":true}' : '{}';
+  return `if [ -n "$OMC_TEAM_WORKER" ] && [ -f ${script} ]; then ${shellQuote(process.execPath)} ${script} cursor ${event} || :; else cat >/dev/null; fi; printf '%s' ${shellQuote(answer)}`;
+}
+
+/** One Cursor hooks.json entry. Cursor has a single command field, so Windows gets its own form; the script answers there. */
+function cursorEntry(scriptPath: string, event: string): Record<string, unknown> {
+  const command = process.platform === 'win32' ? `node "${scriptPath}" cursor ${event}` : cursorCommand(scriptPath, event);
+  return { command, timeout: HOOK_TIMEOUT_SECONDS };
+}
+
+function cursorEntriesFor(scriptPath: string): Record<string, unknown> {
+  return Object.fromEntries(CURSOR_HOOK_EVENTS.map((event): [string, unknown] => [event, cursorEntry(scriptPath, event)]));
+}
+
+function cursorHooksFile(cursorHome?: string): string {
+  return join(cursorHome ?? join(homedir(), '.cursor'), 'hooks.json');
 }
 
 function appServerEnv(codexHome: string): NodeJS.ProcessEnv {
@@ -229,6 +257,31 @@ export function removeCodexHooks(options: { codexHome: string }): CodexHooksResu
   try {
     writeHookFile(planHookRemoval({ path: hooksFile(options.codexHome), scriptPath: hookScriptPath() }));
     return { ok: true, message: REMOVED_MESSAGE };
+  } catch (error) {
+    return { ok: false, message: reasonOf(error) };
+  }
+}
+
+/** Installs the OMC status hooks into Cursor's hooks.json. Cursor asks for no trust, so nothing else is changed. */
+export function installCursorHooks(options?: { cursorHome?: string }): CodexHooksResult {
+  if (process.platform === 'win32' && !nodeOnPath()) return { ok: false, message: CURSOR_NODE_MISSING };
+  try {
+    const scriptPath = installHookScript();
+    const path = cursorHooksFile(options?.cursorHome);
+    const edit = planHookInstall({ path, scriptPath, entries: cursorEntriesFor(scriptPath), topLevel: { version: 1 } });
+    writeHookFile(edit);
+    return { ok: true, message: `Installed the OMC status hooks in ${path}.` };
+  } catch (error) {
+    return { ok: false, message: reasonOf(error) };
+  }
+}
+
+/** Removes only our hooks from Cursor's hooks.json. The script copy stays. */
+export function removeCursorHooks(options?: { cursorHome?: string }): CodexHooksResult {
+  const path = cursorHooksFile(options?.cursorHome);
+  try {
+    writeHookFile(planHookRemoval({ path, scriptPath: hookScriptPath() }));
+    return { ok: true, message: `Removed the OMC status hooks from ${path}.` };
   } catch (error) {
     return { ok: false, message: reasonOf(error) };
   }

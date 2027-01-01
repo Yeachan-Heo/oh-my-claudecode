@@ -1,10 +1,18 @@
+import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
 import { clearResolvedPathCache } from '../model-contract.js';
-import { codexHooksStatus, installCodexHooks, removeCodexHooks, type CodexHooksOptions } from '../provider-hooks.js';
+import {
+  codexHooksStatus,
+  installCodexHooks,
+  installCursorHooks,
+  removeCodexHooks,
+  removeCursorHooks,
+  type CodexHooksOptions,
+} from '../provider-hooks.js';
 
 // Fake `codex app-server`: one JSON object per line on stdin and stdout. Its hooks come from $CODEX_HOME/hooks.json and its
 // trust state from STUB_TRUST, so trust survives from one process to the next. STUB_LOG gets one line per request.
@@ -75,6 +83,8 @@ process.stdin.on('data', (chunk) => {
 const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_RUNTIME_CLI_PATH', 'PATH', 'STUB_MODE', 'STUB_LOG', 'STUB_TRUST'];
 const SCRIPT_NAME = 'provider-state-hook.mjs';
 const USER_GROUP = { hooks: [{ type: 'command', command: 'user-stop-script', timeout: 10 }] };
+const USER_CURSOR_ENTRY = { command: 'user-stop-script', timeout: 10 };
+const CURSOR_EVENTS = ['beforeSubmitPrompt', 'preToolUse', 'postToolUse', 'postToolUseFailure', 'stop'];
 const isWindows = process.platform === 'win32';
 
 let root = '';
@@ -324,5 +334,169 @@ describe('codexHooksStatus', () => {
 
     expect(result.ok).toBe(false);
     expect(result.message).toMatch(/^untrusted: /);
+  });
+});
+
+/** A directory standing in for a Cursor home. The real one is never touched. */
+function cursorHome(): string {
+  const dir = join(root, 'cursor-home');
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function cursorHooksPath(): string {
+  return join(cursorHome(), 'hooks.json');
+}
+
+interface CursorDocument {
+  version?: number;
+  hooks: Record<string, Array<{ command: string; timeout?: number }>>;
+}
+
+function readCursorDocument(): CursorDocument {
+  return JSON.parse(readFileSync(cursorHooksPath(), 'utf8')) as CursorDocument;
+}
+
+/** Runs `run` with process.platform reported as Windows. */
+function asWindows<T>(run: () => T): T {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+  try {
+    return run();
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+}
+
+/** Puts a stand-in `where` first on PATH. It prints `found` and exits 0, or exits 1 when `found` is null. */
+function fakeWhere(found: string | null): void {
+  const dir = join(root, 'where-bin');
+  mkdirSync(dir, { recursive: true });
+  const body = found === null ? 'exit 1' : `printf '%s\\n' '${found}'`;
+  writeFileSync(join(dir, 'where'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  process.env.PATH = dir;
+}
+
+/** Runs a hooks.json command with sh, as Cursor does outside Windows, and returns its stdout. */
+function runCursorCommand(command: string, env: NodeJS.ProcessEnv): string {
+  return execFileSync('sh', ['-c', command], { env, input: '', encoding: 'utf8' });
+}
+
+/** Stands in for the hook script: records each run in $STUB_RAN and exits with $STUB_EXIT. */
+const MARKER_SCRIPT = [
+  "import { appendFileSync } from 'node:fs';",
+  "appendFileSync(process.env.STUB_RAN, 'ran\\n');",
+  "process.exit(Number(process.env.STUB_EXIT ?? '0'));",
+  '',
+].join('\n');
+
+describe('installCursorHooks and removeCursorHooks', () => {
+  it('keeps the user entry first, appends one entry per event, and sets version 1 when the file has none', () => {
+    writeFileSync(cursorHooksPath(), `${JSON.stringify({ hooks: { stop: [USER_CURSOR_ENTRY] } }, null, 2)}\n`);
+
+    const result = installCursorHooks({ cursorHome: cursorHome() });
+
+    expect(result).toEqual({ ok: true, message: `Installed the OMC status hooks in ${cursorHooksPath()}.` });
+    const doc = readCursorDocument();
+    expect(doc.version).toBe(1);
+    expect(Object.keys(doc.hooks).sort()).toEqual([...CURSOR_EVENTS].sort());
+    expect(doc.hooks.stop).toHaveLength(2);
+    expect(doc.hooks.stop[0]).toEqual(USER_CURSOR_ENTRY);
+    expect(doc.hooks.stop[1]).toEqual({ command: expect.stringContaining(scriptPath()), timeout: 3 });
+    expect(existsSync(scriptPath())).toBe(true);
+  });
+
+  it('a second install leaves the bytes unchanged and adds no entries', () => {
+    writeFileSync(cursorHooksPath(), `${JSON.stringify({ hooks: { stop: [USER_CURSOR_ENTRY] } }, null, 2)}\n`);
+    installCursorHooks({ cursorHome: cursorHome() });
+    const first = readFileSync(cursorHooksPath());
+
+    expect(installCursorHooks({ cursorHome: cursorHome() }).ok).toBe(true);
+
+    expect(readFileSync(cursorHooksPath()).equals(first)).toBe(true);
+    expect(readCursorDocument().hooks.stop).toHaveLength(2);
+  });
+
+  it('keeps an existing version', () => {
+    writeFileSync(cursorHooksPath(), JSON.stringify({ version: 2, hooks: {} }));
+
+    installCursorHooks({ cursorHome: cursorHome() });
+
+    expect(readCursorDocument().version).toBe(2);
+  });
+
+  it('refuses unreadable JSON and leaves the file as it is', () => {
+    writeFileSync(cursorHooksPath(), '{ not json');
+
+    const result = installCursorHooks({ cursorHome: cursorHome() });
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain('not valid JSON');
+    expect(readFileSync(cursorHooksPath(), 'utf8')).toBe('{ not json');
+  });
+
+  it('removal keeps the user entry and the script copy', () => {
+    writeFileSync(cursorHooksPath(), `${JSON.stringify({ hooks: { stop: [USER_CURSOR_ENTRY] } }, null, 2)}\n`);
+    installCursorHooks({ cursorHome: cursorHome() });
+
+    const result = removeCursorHooks({ cursorHome: cursorHome() });
+
+    expect(result).toEqual({ ok: true, message: `Removed the OMC status hooks from ${cursorHooksPath()}.` });
+    expect(readCursorDocument().hooks).toEqual({ stop: [USER_CURSOR_ENTRY] });
+    expect(readFileSync(cursorHooksPath(), 'utf8')).not.toContain(scriptPath());
+    expect(existsSync(scriptPath())).toBe(true);
+  });
+
+  it('on Windows refuses when node is not on PATH, names Cursor, and writes nothing', () => {
+    const original = `${JSON.stringify({ hooks: { stop: [USER_CURSOR_ENTRY] } }, null, 2)}\n`;
+    writeFileSync(cursorHooksPath(), original);
+    fakeWhere(null);
+
+    const result = asWindows(() => installCursorHooks({ cursorHome: cursorHome() }));
+
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain('node is not on PATH');
+    expect(result.message).toContain('Cursor');
+    expect(result.message).not.toContain('Codex');
+    expect(readFileSync(cursorHooksPath(), 'utf8')).toBe(original);
+    expect(existsSync(scriptPath())).toBe(false);
+  });
+
+  it('on Windows writes a command that starts with node and uses no POSIX shell syntax', () => {
+    fakeWhere(process.execPath);
+
+    const result = asWindows(() => installCursorHooks({ cursorHome: cursorHome() }));
+
+    expect(result.ok).toBe(true);
+    for (const event of CURSOR_EVENTS) {
+      const command = readCursorDocument().hooks[event][0].command;
+      expect(command).toBe(`node "${scriptPath()}" cursor ${event}`);
+      expect(command).not.toMatch(/[;|&]|\bif\b|printf/);
+    }
+  });
+
+  it.skipIf(isWindows)('outside Windows the command answers Cursor and runs no script without a team worker', () => {
+    const ran = join(root, 'ran.log');
+    writeFileSync(join(root, 'scripts', SCRIPT_NAME), MARKER_SCRIPT);
+    installCursorHooks({ cursorHome: cursorHome() });
+    const env = { ...process.env, STUB_RAN: ran };
+    delete env.OMC_TEAM_WORKER;
+
+    for (const event of CURSOR_EVENTS) {
+      const command = readCursorDocument().hooks[event][0].command;
+      expect(runCursorCommand(command, env)).toBe(event === 'beforeSubmitPrompt' ? '{"continue":true}' : '{}');
+    }
+    expect(existsSync(ran)).toBe(false);
+  });
+
+  it.skipIf(isWindows)('a failing script inside a team worker still leaves the exact answer', () => {
+    const ran = join(root, 'ran.log');
+    writeFileSync(join(root, 'scripts', SCRIPT_NAME), MARKER_SCRIPT);
+    installCursorHooks({ cursorHome: cursorHome() });
+    const env = { ...process.env, OMC_TEAM_WORKER: '1', STUB_RAN: ran, STUB_EXIT: '1' };
+
+    expect(runCursorCommand(readCursorDocument().hooks.beforeSubmitPrompt[0].command, env)).toBe('{"continue":true}');
+    expect(runCursorCommand(readCursorDocument().hooks.stop[0].command, env)).toBe('{}');
+    expect(readFileSync(ran, 'utf8')).toBe('ran\nran\n');
   });
 });

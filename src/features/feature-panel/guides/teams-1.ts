@@ -105,10 +105,10 @@ export const guide: GuideFile = {
       ],
     },
     'team-provider-hooks': {
-      does: 'Codex workers of omc team report their state and permission questions through OMC status hooks in Codex\'s hooks.json. Without them, OMC reads Codex permission questions from the screen.',
-      when: 'A Codex worker asks for permission, and you want that question reported exactly, not read from the screen.',
-      example: 'Run omc team hooks install codex and answer y. omc team hooks status then prints trusted.',
-      after: 'The install asks Codex to trust the hooks, so they run without a review prompt. If Codex refuses them, hooks.json is restored. Remove them with omc team hooks remove codex; the script copy stays. On Windows node must be on PATH. Starting a team never changes hooks.json.',
+      does: 'Codex and Cursor workers of omc team report their state through OMC status hooks in the program\'s hooks.json. Codex also reports its permission questions. Without the hooks, OMC reads the worker\'s screen.',
+      when: 'You run Codex or Cursor workers and want a finished or failed turn reported exactly, not read from the screen.',
+      example: 'Run omc team hooks install codex, or omc team hooks install cursor, and answer y. For Codex, omc team hooks status then prints trusted.',
+      after: 'Codex is asked to trust the hooks; if it refuses, hooks.json is restored. Cursor has no such step. Remove them with omc team hooks remove codex or omc team hooks remove cursor; the script copy stays. On Windows node must be on PATH. Starting a team never changes hooks.json.',
       with: [],
     },
     'team-custom-providers': {

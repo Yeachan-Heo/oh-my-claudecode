@@ -1152,6 +1152,8 @@ A session that a takeover replaced is cut off from writes to the team: `create-t
 omc team hooks status [--codex-home <dir>]
 omc team hooks install codex [--codex-home <dir>] [--yes]
 omc team hooks remove codex [--codex-home <dir>]
+omc team hooks install cursor [--yes]
+omc team hooks remove cursor
 ```
 
 Codex status hooks let a Codex worker report its state, including its permission questions, from Codex's own hook events instead of reading the worker's screen. `install codex` sets them up in the Codex home, `~/.codex` unless `--codex-home <dir>` names another one:
@@ -1163,11 +1165,20 @@ Codex status hooks let a Codex worker report its state, including its permission
 - It asks `[y/N]` on a terminal. Without a terminal it needs `--yes`. Without either, nothing is written and the command exits 1.
 - A repeat install replaces OMC's groups in place, so each event keeps one group of OMC's.
 
-`status` prints `trusted`, `not installed`, or `untrusted: <events>`, changes nothing, and exits 1 unless the hooks are trusted. `remove codex` deletes only OMC's groups from `hooks.json`. The script copy stays, because another Codex home may use it. Codex may ask you to review hooks added after these, and `config.toml` may keep unused trust entries.
+`status` covers Codex only. It prints `trusted`, `not installed`, or `untrusted: <events>`, changes nothing, and exits 1 unless the hooks are trusted. `remove codex` deletes only OMC's groups from `hooks.json`. The script copy stays, because another Codex home may use it. Codex may ask you to review hooks added after these, and `config.toml` may keep unused trust entries.
 
 Workers get `CODEX_HOME` only through `OMC_TEAM_WORKER_ENV_PASSTHROUGH`, not from the leader. When that list names `CODEX_HOME` and `--codex-home` is missing, the command exits 1 and names the option.
 
-At team start, a Codex worker refreshes the installed script copy when there is one. The start never changes `hooks.json`. Once per project, when `~/.codex/hooks.json` holds no OMC hook, the start prints to stderr that Codex permission questions are read from the screen and names this command. The marker is `.omc/state/codex-hooks-hint.json`.
+At team start, a Codex or Cursor worker refreshes the installed script copy when there is one. The start never changes `hooks.json`. Once per project, when `~/.codex/hooks.json` holds no OMC hook, the start prints to stderr that Codex permission questions are read from the screen and names this command. The marker is `.omc/state/codex-hooks-hint.json`.
+
+Cursor status hooks do the same for a Cursor worker: its state comes from Cursor's own hook events instead of the worker's screen. `install cursor` writes them to `~/.cursor/hooks.json`; the Cursor home cannot be changed, and `--codex-home` is an unknown option for `cursor`. Consent works as for Codex: it asks `[y/N]` on a terminal, `--yes` is needed without one, and without either nothing is written and the command exits 1.
+
+- It copies the hook script to the same OMC state directory as for Codex and adds one hook, `{"command": ..., "timeout": 3}`, to each of five events in `hooks.json`: `beforeSubmitPrompt`, `preToolUse`, `postToolUse`, `postToolUseFailure` and `stop`. The hooks run in every Cursor session, and do nothing outside `omc team` workers.
+- Outside Windows the command runs the script only for `omc team` workers and only when the script file is present, then prints the answer. The answer is `{"continue":true}` for `beforeSubmitPrompt` and `{}` for the other four events. On Windows the command is `node "<script>" cursor <event>`, the script prints the answer, and `node` must be on `PATH`; otherwise the install exits 1 before any write and names Cursor.
+- It sets `version` to `1` when the file has none, keeps every other field and hook, and a repeat install changes no bytes. A `hooks.json` that is not valid JSON is refused without a write.
+- Cursor has no trust step: the install does not use an app-server and does not ask Cursor to trust the hooks. Cursor's hooks send no signal that a worker waits for approval, so OMC still reads such questions from the screen.
+
+`remove cursor` deletes only OMC's entries from `~/.cursor/hooks.json`. The script copy stays, because the other program may still use it.
 
 #### `omc team retry`
 

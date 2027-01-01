@@ -20,8 +20,9 @@ const BACKUP_SUFFIX = '.omc-backup';
 const CHANGED_DURING_INSTALL = 'hooks.json changed while installing; run the command again.';
 
 /**
- * Plan adding one group per event to a hooks file. A group is ours when one of its commands contains `scriptPath`.
- * An existing group of ours is replaced in place, and any extra ones are dropped; otherwise the group is appended.
+ * Plan adding one entry per event to a hooks file. An entry is ours when its command, or a command in its `hooks` list,
+ * contains `scriptPath`. An existing entry of ours is replaced in place, and any extra ones are dropped; otherwise the
+ * entry is appended. Codex wraps each entry in a `hooks` list; Cursor entries are flat.
  * `topLevel` fields are set only when the file does not have them. Every other field and hook is kept as it is.
  * Throws, without planning a write, when the file is not a JSON object or its hooks are not in the expected shape.
  */
@@ -47,8 +48,8 @@ export function planHookInstall(input: {
 }
 
 /**
- * Plan removing our groups from a hooks file. Event lists left empty by the removal are deleted. A file with no
- * group of ours is planned unchanged. Throws, without planning a write, when the file cannot be read as expected.
+ * Plan removing our entries from a hooks file. Event lists left empty by the removal are deleted. A file with no
+ * entry of ours is planned unchanged. Throws, without planning a write, when the file cannot be read as expected.
  */
 export function planHookRemoval(input: { path: string; scriptPath: string }): HookFileEdit {
   const before = readHookFile(input.path);
@@ -143,10 +144,16 @@ function hooksOf(doc: Record<string, unknown>, path: string): Record<string, unk
   return hooks;
 }
 
+/** An entry is ours when its own command, or a command in its `hooks` list, contains `scriptPath`. */
 function isOwnGroup(group: unknown, scriptPath: string): boolean {
-  return isPlainObject(group)
-    && Array.isArray(group.hooks)
-    && group.hooks.some((hook: unknown) => isPlainObject(hook) && typeof hook.command === 'string' && hook.command.includes(scriptPath));
+  if (!isPlainObject(group)) return false;
+  if (isOwnCommand(group.command, scriptPath)) return true;
+  return Array.isArray(group.hooks)
+    && group.hooks.some((hook: unknown) => isPlainObject(hook) && isOwnCommand(hook.command, scriptPath));
+}
+
+function isOwnCommand(command: unknown, scriptPath: string): boolean {
+  return typeof command === 'string' && command.includes(scriptPath);
 }
 
 function withGroup(groups: unknown[], group: unknown, scriptPath: string): unknown[] {
