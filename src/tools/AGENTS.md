@@ -104,12 +104,14 @@ ast_grep_replace({
 
 // Convert var to const
 ast_grep_replace({
-  pattern: "var $NAME = $VALUE",
-  replacement: "const $NAME = $VALUE",
+  pattern: "var $NAME = $VALUE;",
+  replacement: "const $NAME = $VALUE;",
   language: "typescript",
-  dryRun: false  // Apply changes
+  dryRun: true  // Read the preview, then set false to apply
 })
 ```
+
+Open each listed line before you apply: the preview shows at most 50 changes and does not show that a match is a loop counter. The `var` example is wrong for a variable that is assigned again later, and so for the counter of a `for` loop. Keep the semicolons in both strings: without them the pattern also matches `var a = 1, b = 2;`, and the replacement drops `b`.
 
 **Meta-variable syntax:**
 - `$NAME` - Matches any single AST node (identifier, expression, etc.)
