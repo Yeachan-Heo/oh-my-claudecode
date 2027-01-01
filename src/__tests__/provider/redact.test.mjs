@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest';
 import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
-import { GITHUB_TOKENS } from '../helpers/credential-shapes.js';
+import { GITHUB_TOKENS, OTHER_TOKENS } from '../helpers/credential-shapes.js';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('../../../scripts/provider/lib/redact.cjs');
@@ -105,13 +105,31 @@ describe('the secret scan of the advisor input', () => {
     expect(redactPatterns(text)).toBe('a [REDACTED] b [REDACTED] b [REDACTED] c');
   });
 
-  it.each(GITHUB_TOKENS)('finds and redacts a whole $name', ({ value }) => {
+  it.each([...GITHUB_TOKENS, ...OTHER_TOKENS])('finds and redacts a whole $name', ({ value }) => {
     const text = `a ${value} b`;
     expect(secretsInText(text)).toEqual([value]);
     expect(redactPatterns(text)).toBe('a [REDACTED] b');
   });
 
-  it.each(GITHUB_TOKENS)('finds the $name after an underscore and after an escaped character', ({ value }) => {
+  it('redacts a whole Slack cookie whose slashes JSON has escaped, and a Google key that holds the start of another key', () => {
+    const cookie = 'xoxd-' + ['a1'.repeat(4), 'b'.repeat(20), 'c'.repeat(8)].join('\\/');
+    expect(redactPatterns(`{"d":"${cookie.replace('\\/', '\\u002B').replace('\\/', '\\u002f')}"}`)).toBe('{"d":"[REDACTED]"}');
+    const json = `{"d":"${cookie}"}`;
+    expect(redactPatterns(json)).toBe('{"d":"[REDACTED]"}');
+    expect(redactPatterns(JSON.stringify({ stdin: json }))).toBe(JSON.stringify({ stdin: '{"d":"[REDACTED]"}' }));
+    expect(redactPatterns(`x AIza${'A'.repeat(12)}sk-${'b'.repeat(20)} y`)).toBe('x [REDACTED] y');
+    expect(redactPatterns(`x sk-proj-${'b'.repeat(20)}AIza${'A'.repeat(40)} y`)).toBe('x [REDACTED] y');
+  });
+
+  it('redacts a whole Google key behind a cut-off one', () => {
+    for (const cut of [10, 30]) expect(redactPatterns(`x AIza${'x'.repeat(cut)}_AIza${'B'.repeat(35)} y`)).toBe('x [REDACTED] y');
+  });
+
+  it('finds nothing in a short placeholder of GitLab, Slack or Google', () => {
+    expect(secretsInText('glpat-xxxxxxxxxx xoxb-your-token xoxp-xxxxxxxxxx AIzaXXXXXXXXXX /usr/share/doc/xapp-gtk3-module/changelog.gz tests/xoxb-test/fixtures/incoming-event.json tests/xoxd-test/fixtures/incoming-event.json tests/xoxo-microformat-roundtrip.test.ts')).toEqual([]);
+  });
+
+  it.each([...GITHUB_TOKENS, ...OTHER_TOKENS])('finds the $name after an underscore and after an escaped character', ({ value }) => {
     expect(secretsInText(`_${value} is the token`)).toEqual([value]);
     expect(secretsInText(JSON.stringify({ stdin: `octocat\n${value}\n` }))).toEqual([value]);
     for (const escape of ['%2F', '\\u003d', '\\t']) expect(redactPatterns(`a${escape}${value} b`)).toBe(`a${escape}[REDACTED] b`);
