@@ -134,7 +134,7 @@ export const guide: GuideFile = {
     'memory-history': {
       does: 'Claude Code rewrites its own memory files as it works. OMC keeps a copy of those files and the lines added and removed in each change it notices, including text you deleted on purpose. You can see what went missing and undo one change while keeping the later ones.',
       when: 'Claude shortened its memory file overnight, and a rule you rely on is gone.',
-      example: 'omc memory changes lists each change with its id, or writer unknown. --undo <id> takes one back, or refuses if a later change touches the same lines; for MEMORY.md, lines with no place go to its end.',
+      example: 'omc memory changes lists each change with its id and writer. --undo <id> takes one back, or refuses if a later change touches the same lines; for MEMORY.md, lines with no place go to its end.',
       after: 'Changes older than 90 days are hidden. In this project they leave the disk at the next Claude Code event with the switch on, at most once a day. --clear deletes this project\'s history, also with the switch off. If project settings pick the memory folder, nothing is recorded. Needs the OMC plugin.',
       with: [
         { feature: 'memory-backup', why: 'Copies the project notes OMC keeps; this history covers Claude Code\'s memory files.' },
@@ -247,7 +247,6 @@ export const guide: GuideFile = {
     },
   },
   options: {
-    OMC_MEMORY_EXTERNAL_CONFIG: 'For a claude-mem memory service with an autoRecall section. Set it to the full path of that administrator file. Each session start sends the service the repository folder name, even with recall off; no prompt or note is sent.',
     OMC_MEMORY_RECALL_DELIVERY: 'For when the note search delays your messages. Approved notes still come at once; other wiki pages are not searched. A background process per message may add notes after Claude\'s next tool use; if Claude uses no tool, they are lost.',
     OMC_MEMORY_RECALL_GATE: 'For people who want notes without writing remember or last time. local searches only this computer. escalate and always, with a judge or outside service, can send text out; always does it for every message. Off uses the default.',
     OMC_MEMORY_SELECTOR: 'Choose it when word matching misses notes; word matches are still added. Needs Pick notes in the background and the escalate or always gate, not local. Each search makes a Claude model call with your question and note summaries.',
