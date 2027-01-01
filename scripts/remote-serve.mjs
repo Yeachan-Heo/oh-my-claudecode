@@ -6,9 +6,10 @@
 // Its `op` is task (the default), overview, or a worker operation (worker_*). task and overview need their permission in
 // remote-grants.json; a worker operation needs the worker permission, and no other permission grants it.
 // A worker operation answers with NDJSON events. Its modules live in dist/team, so the built package is needed for them:
-// remote-host-probe.js (probe), remote-host.js (prepare and files), remote-host-run.js (start and state) and
-// remote-host-stop.js (stop). worker_put reads the bytes after its request line as its body, and writes them to a staged
-// file before the module places them.
+// remote-host-probe.js (probe), remote-host.js (prepare and files), remote-host-run.js (start and state),
+// remote-host-stop.js (stop) and remote-host-sync.js (sync). worker_put reads the bytes after its request line as its body, and writes
+// them to a staged file before the module places them. worker_sync reads the bytes after its request line and the rest of stdin as
+// its lines; its end is the end of stdin, and the agent it serves keeps running.
 // `worker-attach <worker_id>` in SSH_ORIGINAL_COMMAND attaches a terminal to the worker's tmux session.
 // remote-grants.json in the config root lists what each grant may run.
 // It writes NDJSON events to stdout. The caller keeps stdin open while the run lasts; closing stdin stops the run.
@@ -19,6 +20,7 @@ import { randomUUID } from 'crypto';
 import { createReadStream, createWriteStream, existsSync, rmSync } from 'fs';
 import { homedir } from 'os';
 import { dirname, isAbsolute, join } from 'path';
+import { PassThrough } from 'stream';
 import { pipeline } from 'stream/promises';
 import { isatty } from 'tty';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -45,6 +47,8 @@ hardenWindowsExeSearch();
 const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const KEEPALIVE_MS = 15_000;
 const KILL_GRACE_MS = 1_000;
+const SYNC_TICK_MS = 1_000;
+const SYNC_STATE_MS = 15_000;
 const MAX_REQUEST_BYTES = 64 * 1024;
 const STDERR_TAIL_CHARS = 2048;
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,99}$/;
@@ -85,6 +89,8 @@ let bodyWanted = false;
 let body;
 // The bytes after the request line that came before the body's file was open. Stdin is paused until then, so this is one chunk.
 let earlyBody;
+// The lines of worker_sync: the bytes after its request line, then the rest of stdin. Ending them ends the sync, not the agent.
+let syncInput;
 
 // A caller that has gone away must not fail the run's last write.
 process.stdout.on('error', () => {});
@@ -99,6 +105,7 @@ function finish() {
   clearInterval(keepaliveTimer);
   clearTimeout(killTimer);
   releaseSlot(slot, runId);
+  endSyncInput();
   process.stdin.destroy();
 }
 
@@ -349,8 +356,22 @@ function agentCommandOf(workerId) {
   };
 }
 
-/** Receives the bytes after a request line. Only the body of worker_put is kept; other requests leave them unread. */
+/** Ends the lines of worker_sync. The sync ends once it has read them; the agent it serves is not touched. */
+function endSyncInput() {
+  if (syncInput !== undefined && !syncInput.writableEnded) syncInput.end();
+}
+
+/**
+ * Receives the bytes after a request line. They are the lines of worker_sync or the body of worker_put; other requests leave them unread.
+ */
 function receive(chunk) {
+  if (syncInput !== undefined) {
+    if (!syncInput.writableEnded && !syncInput.write(chunk)) {
+      process.stdin.pause();
+      syncInput.once('drain', () => process.stdin.resume());
+    }
+    return;
+  }
   if (!bodyWanted) return;
   if (body === undefined) earlyBody = chunk;
   else body.take(chunk);
@@ -508,6 +529,19 @@ async function runWorkerOp(op, request) {
       }));
       break;
     }
+    case 'worker_sync': {
+      const host = await loadBuilt('remote-host-sync.js');
+      // Its lines go to stdout. It ends when its input ends, and the agent it serves keeps running.
+      await host.runHostSync({
+        grant,
+        worker_id: workerId,
+        input: syncInput,
+        output: process.stdout,
+        tickMs: SYNC_TICK_MS,
+        stateMs: SYNC_STATE_MS,
+      });
+      break;
+    }
     case 'worker_stop': {
       const host = await loadBuilt('remote-host-stop.js');
       emit(await host.workerStop({ grant, worker_id: workerId, mode: request.mode, fetched_head: request.fetched_head }));
@@ -574,6 +608,8 @@ function handleRequest(line) {
         bodyWanted = true;
         process.stdin.pause();
       }
+      // The bytes after the request line are the first lines of the sync: they are kept for it, not lost.
+      if (op === 'worker_sync') syncInput = new PassThrough();
       runWorkerOp(op, request).catch(failWith);
     } else if (op === 'overview') sendOverview();
     else startRun(request);
@@ -592,6 +628,11 @@ function onStdinGone() {
   // A body that ends early is refused; its operation closes and removes the file it was writing.
   if (body !== undefined) {
     body.abort(new RemoteError('bad_request', 'the request ended before its body'));
+    return;
+  }
+  // The leader closed worker_sync: the sync ends, and the agent it serves keeps running.
+  if (syncInput !== undefined) {
+    endSyncInput();
     return;
   }
   // A worker operation outlives its caller: the agent it started keeps running, so nothing is cancelled here.

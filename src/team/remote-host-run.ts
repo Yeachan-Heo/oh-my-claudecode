@@ -34,7 +34,8 @@ const START_POLL_MS = 50;
 /** How long stopWorkerProcess waits for the agent after SIGTERM before it sends SIGKILL. */
 const STOP_GRACE_MS = 5_000;
 const STOP_POLL_MS = 50;
-const TMUX_SOCKET = 'omc-remote';
+/** The tmux socket of the remote workers. The host sync types into the agent sessions on the same socket. */
+export const TMUX_SOCKET = 'omc-remote';
 /** The launch attempt and the provider session are names, never paths, so they use the same narrow set of characters. */
 const ATTEMPT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 /** An outbox entry is <12 digits>-<id>.json, and its reply is replies/<id>.json. */

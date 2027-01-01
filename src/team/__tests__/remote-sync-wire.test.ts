@@ -249,9 +249,21 @@ describe('LineReader', () => {
   });
 });
 
+describe('superseded line', () => {
+  it('encodes as one JSON line and reads back as the same line through the line reader and the parser', () => {
+    const text = encodeLine({ event: 'superseded' });
+    expect(text).toBe('{"event":"superseded"}\n');
+    expect(new LineReader().push(Buffer.from(text, 'utf8')).map(parseWireLine)).toEqual([{ event: 'superseded' }]);
+  });
+});
+
 describe('parseWireLine', () => {
   it('reads a line of a known kind', () => {
     expect(parseWireLine('{"event":"replied","id":"x"}')).toEqual({ event: 'replied', id: 'x' });
+  });
+
+  it('reads the superseded line that a host writes when a newer connection takes over', () => {
+    expect(parseWireLine('{"event":"superseded"}')).toEqual({ event: 'superseded' });
   });
 
   it('refuses a blank line, a line that is not an object, and an unknown kind', () => {

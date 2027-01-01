@@ -21,7 +21,19 @@ export const PROVIDER_STATE_MAX_BYTES = 16 * 1024;
 const LINE_END = 0x0a;
 /** A character takes at least a third of its UTF-8 bytes in UTF-16 units, so a line over this many bytes is too long. */
 const LINE_MAX_BYTES = 3 * WIRE_LINE_MAX_CHARS;
-const EVENTS: ReadonlySet<string> = new Set(['state', 'api', 'file', 'gone', 'out', 'ping', 'reply', 'nudge', 'stored', 'replied']);
+const EVENTS: ReadonlySet<string> = new Set([
+  'state',
+  'api',
+  'file',
+  'gone',
+  'out',
+  'ping',
+  'reply',
+  'nudge',
+  'stored',
+  'replied',
+  'superseded',
+]);
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** One part of a message or a file. `part` counts from 0; `data` is base64 of at most WIRE_PART_BYTES bytes. */
@@ -56,7 +68,8 @@ export type WireLine =
   | ({ event: 'reply'; id: string } & PartFields)
   | { event: 'nudge'; text: string }
   | { event: 'stored'; path: string; sha256?: string; rejected?: string }
-  | { event: 'replied'; id: string };
+  | { event: 'replied'; id: string }
+  | { event: 'superseded' };
 
 export interface PartJoinerOptions {
   /** The most bytes the whole message or file may hold. */

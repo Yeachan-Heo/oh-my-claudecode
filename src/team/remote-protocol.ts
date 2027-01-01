@@ -93,7 +93,8 @@ const HOST_STATUS_FILES = new Set([
   'provider-failure.json',
   'provider-state.json',
 ]);
-const VERDICT_FILE = /^verdict-[^/]*-[^/]*\.json$/;
+/** The name of a verdict file, verdict-<task>-<attempt>.json, or the plain verdict.json that a worker may write. */
+export const VERDICT_FILE = /^verdict(?:-[^/]*-[^/]*)?\.json$/;
 const FILES_OUT = 'files/out/';
 
 /**

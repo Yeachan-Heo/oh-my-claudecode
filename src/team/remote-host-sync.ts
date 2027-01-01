@@ -27,7 +27,7 @@ import { allowedOps, RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { withFileLock } from '../lib/file-lock.js';
 import { autoCommitWorkerWorktree, CLAUDE_HOOK_SETTINGS_PATH } from './git-worktree.js';
 import { fileVersion, readJsonObjectOrNull, resolveInside, sha256Of, writeJsonAtomic } from './remote-files.js';
-import { workerState } from './remote-host-run.js';
+import { TMUX_SOCKET, workerState } from './remote-host-run.js';
 import {
   readDelivered,
   recordDelivered,
@@ -37,7 +37,13 @@ import {
   touchContact,
   workerStateRoot,
 } from './remote-host-store.js';
-import { isRemoteHostFile, REMOTE_FILE_MAX_BYTES, type DeliveredEntry } from './remote-protocol.js';
+import {
+  isRemoteHostFile,
+  REMOTE_FILE_MAX_BYTES,
+  type DeliveredEntry,
+  type RemoteWorkerState,
+  VERDICT_FILE,
+} from './remote-protocol.js';
 import {
   API_MAX_BYTES,
   encodeLine,
@@ -62,8 +68,6 @@ const LOCK_TIMEOUT_MS = 30_000;
 const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
 const VERDICT_COMMIT_MESSAGE = 'Save remote worker changes before the verdict';
-/** The tmux socket of the remote workers, as remote-host-run.ts names it. That constant is private to that module. */
-const TMUX_SOCKET = 'omc-remote';
 /** An outbox entry is <12 digits>-<id>.json; its reply is replies/<id>.json. */
 const OUTBOX_ENTRY = /^\d{12}-(.+)\.json$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -72,10 +76,8 @@ const LEADER_WORKER_FILES: ReadonlySet<string> = new Set(['inbox.md', 'AGENTS.md
 const LEADER_SHARED_FILES: ReadonlySet<string> = new Set(['config.json', 'manifest.json', 'mailbox/leader-fixed.json']);
 const FILES_IN = 'files/in/';
 const TASK_FILE = /^tasks\/[^/]+\.json$/;
-const VERDICT_NAME = /^verdict(?:-[^/]*-[^/]*)?\.json$/;
 /** Codes of refusals that a leader file gets as a stored answer with the reason, instead of ending the sync. */
 const REFUSAL_CODES: ReadonlySet<string> = new Set(['bad_request', 'not_a_file', 'already_present']);
-const SUPERSEDED_LINE = '{"event":"superseded"}\n';
 
 /** How a sync ends: a newer connection took over, or the leader closed its input. Any other failure rejects the promise. */
 export type HostSyncEnd = 'superseded' | 'input_ended';
@@ -153,6 +155,8 @@ class HostSync {
   private lastStateKey: string | undefined;
   private lastStateAt = 0;
   private wasAlive = false;
+  /** The state read last. A tick reads it once; a verdict gate or a commit reads it again, and the state line sends this value. */
+  private latest!: RemoteWorkerState;
 
   constructor(options: HostSyncOptions, deps: HostSyncDeps) {
     this.workerId = options.worker_id;
@@ -230,7 +234,7 @@ class HostSync {
   /** Whether this connection still holds the token. When it does not, it writes the superseded line and ends. */
   private current(): boolean {
     if (readJsonObjectOrNull(join(this.home, SYNC_FILE), 'sync_invalid')?.token === this.token) return true;
-    this.output.write(SUPERSEDED_LINE);
+    this.write({ event: 'superseded' });
     this.finish('superseded');
     return false;
   }
@@ -267,7 +271,7 @@ class HostSync {
   private tick(): void {
     if (!this.current()) return;
     this.delivered = readDelivered(this.workerId);
-    const before = workerState(this.workerId, this.grant);
+    const before = this.refresh();
     // The agent has just ended: every file is read again, so the host does not report the worker drained over a change it skipped.
     if (this.wasAlive && !before.alive) this.memo.clear();
     this.wasAlive = before.alive;
@@ -277,9 +281,15 @@ class HostSync {
     this.emitState();
   }
 
+  /** Reads the state of the worker and keeps it as the latest one. */
+  private refresh(): RemoteWorkerState {
+    this.latest = workerState(this.workerId, this.grant);
+    return this.latest;
+  }
+
   /** Sends the state when it changed, and at least every stateMs. The clock is the host's. */
   private emitState(): void {
-    const state = workerState(this.workerId, this.grant);
+    const state = this.latest;
     // Before the first start the worker has no run, so run 0 and an empty launch attempt name no attempt of the leader.
     const body = {
       alive: state.alive,
@@ -417,10 +427,12 @@ class HostSync {
    * after the agent has ended, the verdict is recorded as rejected with the reason.
    */
   private verdictGate(rel: string, sha: string): 'send' | 'retry' | 'settled' {
-    const state = workerState(this.workerId, this.grant);
+    const state = this.refresh();
     if (state.dirty !== true) return 'send';
     const failure = autoCommitWorkerWorktree(this.worktree(), [CLAUDE_HOOK_SETTINGS_PATH], VERDICT_COMMIT_MESSAGE);
     if (failure === undefined) {
+      // The commit moved the head and cleaned the worktree, so the state is read again before it is sent.
+      this.refresh();
       this.emitState();
       return 'send';
     }
@@ -452,7 +464,7 @@ class HostSync {
   /** A rejected verdict is sent again when the head changes, so the head it was rejected at is kept in sync.json. */
   private rememberVerdictRejection(rel: string): void {
     if (!isVerdictPath(this.worker, rel)) return;
-    this.heads[rel] = workerState(this.workerId, this.grant).head ?? '';
+    this.heads[rel] = this.refresh().head ?? '';
     this.writeMarker();
   }
 
@@ -566,7 +578,7 @@ function leaderFileKind(worker: string, path: string): LeaderFileKind | null {
 
 function isVerdictPath(worker: string, rel: string): boolean {
   const prefix = `workers/${worker}/`;
-  return rel.startsWith(prefix) && VERDICT_NAME.test(rel.slice(prefix.length));
+  return rel.startsWith(prefix) && VERDICT_FILE.test(rel.slice(prefix.length));
 }
 
 /** The reason a host file is not sent, or undefined when it is sent. A file that is over its limit, a link, and a file past the count of its directory are refused. */
