@@ -81,6 +81,10 @@ jobs:
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
 
+      # The agent tests start bridge/cli.cjs, which the tsc step does not build.
+      - name: Build the CLI bundle for agent tests
+        run: node scripts/build-cli.mjs
+
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
         timeout-minutes: 5
@@ -120,6 +124,10 @@ jobs:
 
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
+
+      # The agent tests start bridge/cli.cjs, which the tsc step does not build.
+      - name: Build the CLI bundle for agent tests
+        run: node scripts/build-cli.mjs
 
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux

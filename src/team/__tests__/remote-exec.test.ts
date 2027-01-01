@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import {
   chmodSync,
   existsSync,
@@ -30,6 +31,8 @@ const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE', 'CODEX_HOME'] as const;
 const FAKE_TIMERS = ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] as const;
 /** A bound for waiting on a child process. It only ends a wait that never completes; no expectation depends on its length. */
 const WAIT_MS = 30_000;
+/** An agent that ignores the stop signals, as a stuck agent does: only SIGKILL ends it. */
+const STUCK_AGENT = "trap '' TERM HUP\nwhile :; do sleep 1; done";
 const savedEnv = new Map<string, string | undefined>();
 
 let root: string;
@@ -136,6 +139,24 @@ function refreshContact(): void {
   writeFileSync(path, '');
   const seconds = Date.now() / 1000;
   utimesSync(path, seconds, seconds);
+}
+
+/** Whether a process has ended. A zombie has ended too: it only waits for its parent to collect it. */
+function processGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch {
+    return true;
+  }
+  try {
+    return execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim().startsWith('Z');
+  } catch {
+    return true;
+  }
+}
+
+function processGroupOf(pid: number): string {
+  return execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim();
 }
 
 describe('omcCommandScript', () => {
@@ -253,6 +274,78 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec', () => {
 
     expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
     expect(slotFiles()).toEqual([]);
+  });
+
+  it('holds a slot that names the worker while the agent runs', async () => {
+    const running = runRemoteExec(home, optionsFor(agentScript('sleeps', 'exec sleep 1000')));
+    await waitFor(() => runRecord() !== null, 'the run record');
+
+    const records = slotFiles().map((name) => readJsonObjectOrNull(join(root, 'remote-runs', GRANT, name), 'test'));
+    expect(records).toEqual([expect.objectContaining({ id: ID })]);
+
+    process.emit('SIGTERM', 'SIGTERM');
+    await running;
+  });
+
+  it('gives the agent the OMC_HOME its caller had, or none', async () => {
+    const seen = join(root, 'seen-omc-home');
+    const program = agentScript('reports-home', `printf '%s' "\${OMC_HOME-unset}" > '${seen}'`);
+    const callerHome = join(root, 'caller-omc-home');
+    process.env.OMC_HOME = callerHome;
+    await runRemoteExec(home, optionsFor(program));
+    expect(readFileSync(seen, 'utf8')).toBe(callerHome);
+
+    delete process.env.OMC_HOME;
+    await runRemoteExec(home, optionsFor(program));
+    expect(readFileSync(seen, 'utf8')).toBe('unset');
+  });
+
+  it('kills an agent that ignores SIGTERM and SIGHUP when its grant is revoked', async () => {
+    vi.useFakeTimers({ toFake: [...FAKE_TIMERS] });
+    const running = runRemoteExec(home, optionsFor(agentScript('stuck', STUCK_AGENT)));
+    await waitFor(() => runRecord() !== null, 'the run record');
+
+    process.emit('SIGTERM', 'SIGTERM');
+    // Past the SIGKILL timer of the stop. Nothing before SIGKILL can end the agent.
+    vi.advanceTimersByTime(10_000);
+    await running;
+
+    expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
+    expect(slotFiles()).toEqual([]);
+  });
+
+  it('kills an agent that ignores SIGTERM and SIGHUP when the leader has gone', async () => {
+    vi.useFakeTimers({ toFake: [...FAKE_TIMERS] });
+    const running = runRemoteExec(home, optionsFor(agentScript('stuck', STUCK_AGENT), { contactLimitMs: 2_000, checkMs: 100 }));
+    await waitFor(() => runRecord() !== null, 'the run record');
+
+    // The leader is gone after 2 s of fake time; the SIGKILL timer starts at that stop and fires within this advance.
+    vi.advanceTimersByTime(10_000);
+    await running;
+
+    expect(exitRecord()).toEqual({ code: null, reason: 'leader_gone' });
+    expect(existsSync(worktree)).toBe(true);
+    expect(slotFiles()).toEqual([]);
+  });
+
+  it.skipIf(process.platform !== 'linux')('stops a descendant of the agent that runs in a process group of its own', async () => {
+    const pidFile = join(root, 'descendant.pid');
+    // The descendant starts a new session. The agent ends on SIGTERM and leaves the descendant behind, as a shell background job does.
+    const program = agentScript('spawns', `setsid sleep 1000 &\necho $! > '${pidFile}'\nwait`);
+    const running = runRemoteExec(home, optionsFor(program));
+    await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').trim() !== '', 'the descendant');
+    const descendant = Number(readFileSync(pidFile, 'utf8').trim());
+    try {
+      expect(processGroupOf(descendant)).not.toBe(processGroupOf(process.pid));
+
+      process.emit('SIGTERM', 'SIGTERM');
+      await running;
+
+      expect(processGone(descendant)).toBe(true);
+      expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
+    } finally {
+      if (!processGone(descendant)) process.kill(descendant, 'SIGKILL');
+    }
   });
 
   it('keeps the agent alive while the leader refreshes the contact every 500 ms under a 2 s limit', async () => {

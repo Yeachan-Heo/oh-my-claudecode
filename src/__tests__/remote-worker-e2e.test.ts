@@ -116,6 +116,12 @@ function agentLaunches(): string[] {
   return existsSync(agentLog()) ? readFileSync(agentLog(), 'utf8').split('\n').filter((text) => text !== '') : [];
 }
 
+/** The exit record of the last agent of the worker, or null while no agent has ended. */
+function exitRecord(): Record<string, unknown> | null {
+  const file = join(workerDir(), 'exit.json');
+  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>) : null;
+}
+
 /**
  * Runs the runner once for `grant`, with `input` on stdin, and returns what it wrote to stdout. Every run gets the same test home and
  * tmux socket, so the agent one run starts is the agent the next runs see.
@@ -173,12 +179,13 @@ function shellQuote(text: string): string {
 function writeFakeAgent(): void {
   const script = [
     '#!/bin/sh',
-    `echo "$OMC_WORKER_LAUNCH_ATTEMPT_ID" >> ${shellQuote(agentLog())}`,
     `omc team api send-message --input ${shellQuote(MESSAGE)} --json >> ${shellQuote(join(root, 'api.log'))} 2>&1 &`,
     'sender=$!',
     'sleep 3600 &',
     'waiter=$!',
     'trap \'kill "$sender" "$waiter" 2>/dev/null; exit 0\' TERM HUP INT',
+    // The launch line comes last: once a test reads it, the children and the trap are in place.
+    `echo "$OMC_WORKER_LAUNCH_ATTEMPT_ID" >> ${shellQuote(agentLog())}`,
     'wait "$waiter"',
     '',
   ].join('\n');
@@ -213,10 +220,15 @@ beforeEach(() => {
   mkdirSync(agentBin());
 });
 
-afterEach(() => {
+afterEach(async () => {
   endTmuxServer();
-  rmSync(root, { recursive: true, force: true });
-  rmSync(tmuxDir, { recursive: true, force: true });
+  try {
+    // Ending the tmux server stops the agent, and the host writes its exit record only once the agent has ended.
+    if (existsSync(join(workerDir(), 'run.json'))) await waitUntil(async () => exitRecord() !== null);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(tmuxDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
 });
 
 describe('remote worker end to end', () => {
@@ -288,14 +300,12 @@ describe.skipIf(!TMUX_AGENT)('remote worker with an agent in tmux', () => {
     await prepareWorker();
     const started = await serve(GRANT, line({ op: 'worker_start', worker_id: WORKER_ID, launch_attempt_id: ATTEMPT }));
     expect(eventsOf(started.out)).toEqual([expect.objectContaining({ event: 'state', alive: true })]);
+    await waitUntil(async () => agentLaunches().length > 0);
 
     execFileSync(process.execPath, [OMC_CLI, 'remote', 'revoke', GRANT], { env: hostEnv(), stdio: 'pipe' });
 
-    await waitUntil(async () => eventsOf((await serve(GRANT, line({ op: 'worker_state', worker_id: WORKER_ID }))).out)[0]?.alive === false);
-    const state = await serve(GRANT, line({ op: 'worker_state', worker_id: WORKER_ID }));
-    expect(eventsOf(state.out)).toEqual([
-      expect.objectContaining({ event: 'state', alive: false, exit: expect.objectContaining({ reason: 'terminated' }) }),
-    ]);
+    // The revoke removes the worker permission, so the host answers no worker operation now: the exit record shows the stop.
+    await waitUntil(async () => exitRecord()?.reason === 'terminated');
 
     const next = await serve(GRANT, line({ op: 'worker_start', worker_id: WORKER_ID, launch_attempt_id: 'attempt-2' }));
     expect(eventsOf(next.out)).toEqual([expect.objectContaining({ event: 'error', code: 'op_not_allowed' })]);
