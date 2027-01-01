@@ -104,7 +104,7 @@ const markerOf = (line: string): string => /^[^\p{L}\p{N}\s"'`_$]*/u.exec(line)!
  * as `enableFast(`. A method has a body after its closing bracket, so it is none.
  */
 const isCall = (line: string): boolean => {
-  const [, name, rest = ''] = /^(?:if\s*\(.*?\)\s*)?(?:(?:await|void|new|return|yield)\s+)*([\p{L}_$][\p{L}\p{N}_$.:]*)\s*(\(.*)$/u.exec(line) ?? [];
+  const [, name, rest = ''] = /^(?:if\s*\(.*?\)\s*)?(?:!|(?:await|void|new|return|yield|throw|delete|typeof)\s+)*([\p{L}_$][\p{L}\p{N}_$.:?!#<>[\]]*)\s*(\(.*)$/u.exec(line) ?? [];
   if (name === undefined || KEYWORDS.has(name)) return false;
   return /\)\s*[;,]?$/.test(rest) || rest.split('(').length > rest.split(')').length;
 };
