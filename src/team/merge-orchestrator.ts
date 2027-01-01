@@ -191,6 +191,8 @@ interface WorkerEntry {
   heldTipSha?: string;
   /** The last message about this held worker could not be written and is still owed to the leader. */
   noticeOwed?: boolean;
+  /** The dropped-commit evidence for a held worker could not be recorded and is still owed to Git. */
+  evidenceOwed?: boolean;
   consecutiveFailures: number;
 }
 
@@ -878,15 +880,18 @@ export async function startMergeOrchestrator(
   function recordCarriedCommits(entry: WorkerEntry, commits: string[]): void {
     const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
     const carriedDropped = commits.filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
-    if (carriedDropped.length > 0) {
-      try {
-        pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
-        for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
-        pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
-        carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
-      } catch {
-        entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
-      }
+    if (carriedDropped.length === 0) {
+      entry.evidenceOwed = false;
+      return;
+    }
+    try {
+      pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
+      for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
+      pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
+      carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
+      entry.evidenceOwed = false;
+    } catch {
+      entry.evidenceOwed = true; // the next poll records the evidence, although nothing moved
     }
   }
 
@@ -903,6 +908,7 @@ export async function startMergeOrchestrator(
       entry.lookalikeReported = undefined;
       entry.heldTipSha = undefined;
       entry.noticeOwed = false;
+      if (status !== 'withdrawn') entry.evidenceOwed = false;
       if (changed) persistState();
     }
     if (status !== 'withdrawn') {
@@ -1723,7 +1729,7 @@ export async function startMergeOrchestrator(
       const idle = !draining && workerSha === entry.lastObservedSha && !wasPaused;
       try {
         const tips = { workerSha, leaderSha: gitRevParseHead(config.repoRoot, leaderBranchName) };
-        if (idle && !entry.noticeOwed && tips.leaderSha === entry.lastCheckedLeaderSha) return;
+        if (idle && !entry.noticeOwed && !entry.evidenceOwed && tips.leaderSha === entry.lastCheckedLeaderSha) return;
 
         if (observeTip(entry, workerSha)) {
           await logEvent({ type: 'commit_observed', worker: entry.workerName, data: { sha: workerSha } });

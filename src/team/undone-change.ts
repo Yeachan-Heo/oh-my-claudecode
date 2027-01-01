@@ -486,11 +486,14 @@ function editsHunksOf(
   const leader = changedPaths(repoRoot, leaderSha, tip).get(path)?.from;
   const known = wordsOf(leader && /^100/.test(leader.mode) ? git(repoRoot, 'cat-file', 'blob', leader.sha).toString('utf-8') : '');
   const similar = (own: Place, theirs: Place): string[] => [...wordlessEditsOf(own, theirs), ...editedLinesOf(own, theirs, known)];
+  // A submodule pointer has no blob content for the history to follow, so the place alone decides as before.
+  const isGitlinkAt = (rev: string, file: string): boolean => entryAt(repoRoot, rev, file)?.mode === GITLINK_MODE;
+  const history = since !== undefined && !isGitlinkAt(leaderSha, path) && !isGitlinkAt(since.commit, since.path)
+    && !isGitlinkAt(tip, since.name) ? since : undefined;
   // New work can be where the commits had only added lines, so its place alone says nothing.
-  return pairs.some(([own, theirs]) => theirs.start < theirs.end
-    || editsBinary(own, theirs) || editsSpaces(own, theirs)
-    || (since === undefined && (similar(own, theirs).length > 0 || setsTheSame(own, theirs))))
-    || (since !== undefined && hasEditedLineOf(repoRoot, since.commit, since.path, tip, since.name, pairs, mine, hunks, similar));
+  return pairs.some(([own, theirs]) => editsBinary(own, theirs) || editsSpaces(own, theirs)
+    || (history === undefined && (theirs.start < theirs.end || similar(own, theirs).length > 0 || setsTheSame(own, theirs))))
+    || (history !== undefined && hasEditedLineOf(repoRoot, history.commit, history.path, tip, history.name, pairs, mine, hunks, similar));
 }
 
 /** The user's configuration must not change output that is parsed: log.showSignature adds the signature check of each commit. */
