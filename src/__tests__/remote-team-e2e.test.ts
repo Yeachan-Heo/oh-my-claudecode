@@ -13,6 +13,7 @@ import { once } from 'events';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync, type Dirent } from 'fs';
 import { tmpdir } from 'os';
 import { delimiter, isAbsolute, join, relative, sep } from 'path';
+import { removeWithPushGuards } from '../team/__tests__/push-guard-cleanup.js';
 import { readTeamConfig } from '../team/monitor.js';
 import { readRemoteLink } from '../team/remote-link.js';
 import { absPath, TeamPaths } from '../team/state-paths.js';
@@ -674,9 +675,17 @@ describe.skipIf(!TMUX_AGENT)('remote team end to end', () => {
     } catch {
       // No process listing: the fixture is removed below in any case.
     }
-    rmSync(f.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    rmSync(f.hostTmux, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    rmSync(f.leaderTmux, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    // The root holds the push guard directories of the leader and the host, which are read-only: removeWithPushGuards makes every
+    // directory under it writable before the removal. Each directory is removed even when an earlier removal fails.
+    try {
+      removeWithPushGuards(f.root);
+    } finally {
+      try {
+        rmSync(f.hostTmux, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      } finally {
+        rmSync(f.leaderTmux, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    }
   });
 
   it('starts a team with a claude here and a codex on the host, and the host runs one agent', async () => {
