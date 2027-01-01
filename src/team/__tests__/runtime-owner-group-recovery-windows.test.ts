@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { requestOwnerShutdown } from '../runtime-owner-shutdown.js';
 import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
+import { readWindowsOwnerTree } from '../runtime-owner-process-tree-windows.js';
 import { createTeamInstanceBinding } from '../team-instance.js';
 import { publishOwnerEpoch } from '../team-owner-epoch.js';
 import {
@@ -100,6 +101,32 @@ describe('Windows owner tree classification and recovery', () => {
       }
     },
   );
+
+  it.skipIf(process.platform === 'win32').each([
+    ['a live owner', ['2147483647|1|1000|1000|owner.exe|'], '3000', true],
+    ['an owner that has ended', [], '3000', true],
+    ['a live owner, but not another process that got its PID', ['2147483647|1|1000|1000|owner.exe|'], '9000', false],
+    ['an owner that has ended, but not another process that got its PID', [], '9000', false],
+  ] as const)('keeps a verified Windows helper whose Git parent exited, with its own child, for %s', (_name, owner, startTicks, isHelper) => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform');
+    const restorePowerShell = installFakeWindowsPowerShell([
+      '1|0|1|1|System|',
+      ...owner,
+      `2147483645|2147483646|${startTicks}|${startTicks}|node.exe|node helper.js`,
+      '2147483644|2147483645|9500|9500|git.exe|git update-ref',
+    ].join('\n') + '\n');
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const verified = new Set(['2147483646:2000', '2147483645:3000']);
+      const tree = readWindowsOwnerTree(2_147_483_647, '1000', ['C:\\repo'], verified);
+      const pids = 'members' in tree ? tree.members.map((member) => member.pid).sort() : [];
+      expect(pids).toEqual(isHelper ? [2_147_483_644, 2_147_483_645] : []);
+      expect(tree.status).toBe(isHelper || owner.length > 0 ? 'ours-running' : 'stopped');
+    } finally {
+      restorePowerShell();
+      if (original) Object.defineProperty(process, 'platform', original);
+    }
+  });
 
   it.skipIf(process.platform === 'win32')(
     'includes creation-bound Windows descendants while the owner is alive',

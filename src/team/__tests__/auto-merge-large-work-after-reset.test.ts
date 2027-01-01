@@ -1,9 +1,10 @@
 // An owner saves the worker's work. With no owner running, the worker throws it away with a hard reset onto the leader and commits new work.
-// That must merge, also when the old or the new work is a diff of more than 1 MiB. Work that the leader removed must not come back.
+// That must merge, also when the old or the new work is a diff of more than 1 MiB. Work that the leader removed must not come back,
+// also when the team runs in a subfolder and Git is set to leave changes outside of it out of a diff.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createGitFixture, type GitFixture } from './helpers/git-fixture.js';
 import { startMergeOrchestrator, type OrchestratorConfig, type OrchestratorHandle } from '../merge-orchestrator.js';
@@ -24,9 +25,11 @@ describe('large work after a reset', () => {
     { old: 0, own: 1.2, leaderDid: 'removed', then: 'new work' },
     { old: 1.2, own: 1.2, leaderDid: 'removed', then: 'old work again' },
     { old: 1.2, own: 1.2, leaderDid: 'never published', then: 'new work' },
-  ] as const;
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', folder: 'sub' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'new work', folder: 'sub' },
+  ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string }>;
 
-  it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then', async ({ old, own, leaderDid, then }) => {
+  it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then, in $folder', async ({ old, own, leaderDid, then, folder }) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -45,8 +48,11 @@ describe('large work after a reset', () => {
     git(repoRoot, 'add', 'leader.txt');
     git(repoRoot, 'commit', '-qm', 'leader');
     const leader = fixture.getBranchSha(leaderBranch);
+    const teamRoot = join(repoRoot, folder ?? '');
+    mkdirSync(teamRoot, { recursive: true });
+    if (folder) git(repoRoot, 'config', 'diff.relative', 'true');
     const config: OrchestratorConfig = {
-      teamName, instanceId: randomUUID(), repoRoot, leaderBranch, cwd: repoRoot, pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
+      teamName, instanceId: randomUUID(), repoRoot: teamRoot, leaderBranch, cwd: teamRoot, pollIntervalMs: 60_000, drainTimeoutMs: 5_000,
     };
     const first = active = await startMergeOrchestrator({ ...config, drainTimeoutMs: 0 });
     await first.registerWorker(worker.name, base);
@@ -56,6 +62,8 @@ describe('large work after a reset', () => {
     if (published) {
       git(repoRoot, 'merge', '-q', '--no-ff', '-m', 'publish worker', worker.branch);
       git(repoRoot, 'reset', '-q', '--hard', leader);
+      // Without the removal in the leader's reflog, only the repeated work shows it.
+      if (folder) git(repoRoot, 'reflog', 'expire', '--expire-unreachable=now', `refs/heads/${leaderBranch}`);
     }
     git(cwd, 'reset', '-q', '--hard', leaderBranch);
     if (then === 'old work again') git(cwd, 'checkout', '-q', saved, '--', 'worker.txt');
