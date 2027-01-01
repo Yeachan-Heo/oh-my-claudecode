@@ -547,6 +547,31 @@ const editsSymlink = (mine: Side, theirs: Side): boolean => (
   mine.mode === SYMLINK_MODE && theirs.mode === SYMLINK_MODE && mine.sha !== theirs.sha
 );
 
+const isFile = (entry: Side | undefined): entry is Side => entry !== undefined && entry.mode.startsWith('100');
+
+const isEmpty = (repoRoot: string, { sha }: Side): boolean => git(repoRoot, 'cat-file', '-s', sha).toString('utf-8').trim() === '0';
+
+/**
+ * Whether `tip` still has a file that this commit added and the leader does not have, where the lines cannot show it: the file was empty,
+ * whatever the worker wrote into it, or the worker emptied it. `names` are the names that the file can have now.
+ */
+const keepsEmptyFile = (repoRoot: string, commit: string, path: string, added: Side, names: Iterable<string>, leaderSha: string, tip: string): boolean => (
+  Array.from(names).some((name) => {
+    const mine = entryAt(repoRoot, tip, name);
+    return isFile(mine) && (isEmpty(repoRoot, added) || isEmpty(repoRoot, mine)) && !hasPath(repoRoot, leaderSha, name)
+      && linesSince(repoRoot, commit, path, new Map(), tip, name) !== undefined;
+  })
+);
+
+/** Whether `tip` still has a file that this commit added and the leader does not have, where no line can show it. */
+export function keepsEmptyFileOf(repoRoot: string, commit: string, leaderSha: string, tip: string): boolean {
+  const added = Array.from(changedPaths(repoRoot, `${commit}^`, commit))
+    .filter(([path, { from, to }]) => from.mode === NO_FILE && isFile(to) && !hasPath(repoRoot, leaderSha, path));
+  if (added.length === 0) return false;
+  const renames = renamesSince(repoRoot, commit, tip, added.map(([path]) => path));
+  return added.some(([path, { to }]) => keepsEmptyFile(repoRoot, commit, path, to, [path, ...(renames.get(path) ?? [])], leaderSha, tip));
+}
+
 /**
  * Whether `tip` differs from the leader in the place that this commit had changed, where a later commit up to `formerTip`
  * undid it. The worker can have kept an edited form of the change, which no comparison of lines finds. What differs
@@ -562,7 +587,6 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
   };
   let renames: Map<string, Set<string>> | undefined;
   let leaderRenames: Array<Map<string, Set<string>>> | undefined;
-  const isFile = (entry: Side | undefined): entry is Side => entry !== undefined && entry.mode.startsWith('100');
   const renamedByLeader = (path: string): Array<{ name: string; entry: Side }> => {
     leaderRenames ??= git(repoRoot, 'merge-base', '--all', commit, leaderSha).toString('utf-8').split('\n').filter(Boolean)
       .map((base) => renamesSince(repoRoot, base, leaderSha));
@@ -591,16 +615,9 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
       });
     }
     if (from.mode === NO_FILE && isFile(to) && !hasPath(repoRoot, leaderSha, path)) {
-      // An empty file has no lines to compare. Whatever the worker wrote into it, or if it emptied the file, it still has the dropped file.
-      const isEmpty = ({ sha }: Side): boolean => git(repoRoot, 'cat-file', '-s', sha).toString('utf-8').trim() === '0';
-      const wasEmpty = isEmpty(to);
       renames ??= renamesSince(repoRoot, commit, tip, touched);
-      const isKept = [path, ...(renames.get(path) ?? [])].some((name) => {
-        const mine = entryAt(repoRoot, tip, name);
-        return isFile(mine) && (wasEmpty || isEmpty(mine)) && !hasPath(repoRoot, leaderSha, name)
-          && linesSince(repoRoot, commit, path, new Map(), tip, name) !== undefined;
-      });
-      if (wasEmpty || isKept) return isKept;
+      const isKept = keepsEmptyFile(repoRoot, commit, path, to, [path, ...(renames.get(path) ?? [])], leaderSha, tip);
+      if (isKept || isEmpty(repoRoot, to)) return isKept;
     }
     const own = edited.get(path);
     // A worker that put a link or a submodule in place of the file has nothing of its content left, as if it had deleted the file.

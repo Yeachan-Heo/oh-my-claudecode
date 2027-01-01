@@ -90,7 +90,7 @@ import {
 import { leaderHasChangesOf, sameInPathsOf } from './restored-changes.js';
 import { copiesLinesOf, keepsEditedLinesOf } from './copied-lines.js';
 import {
-  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
+  addsLinesOf, addsOnlyLinesOf, dropsLinesOf, editsPlaceOf, keepsAddedLinesOf, keepsEmptyFileOf, keepsLinesOf, movesLinesOf, remerge, renamedAfterRestore, tookVersionOf,
 } from './undone-change.js';
 
 // ---------------------------------------------------------------------------
@@ -1333,11 +1333,12 @@ export async function startMergeOrchestrator(
     return Array.from(new Set(tips)).some((tip) => OBJECT_SHA.test(tip) && isAncestor(sha, tip));
   }
 
-  /** Whether the worker still adds an edited line of a dropped commit that it had when it was held, although it rewrote its branch since. */
+  /** Whether the worker still adds an edited line or an empty file of a dropped commit that it had when it was held, although it rewrote its branch since. */
   function keepsEditedWorkOfHeldTip(sha: string, bases: string[], workerBranch: string, { workerSha, leaderSha }: WorkerTips): boolean {
     const saved = loadCarryingTip(config.repoRoot, config.teamName, workerBranch);
-    return saved !== undefined && isAncestor(sha, saved) && !isAncestor(sha, workerSha)
-      && keepsEditedLinesOf(config.repoRoot, sha, carryingTipAt(config.repoRoot, saved, workerSha), bases, leaderSha, workerSha);
+    if (saved === undefined || !isAncestor(sha, saved) || isAncestor(sha, workerSha)) return false;
+    const tip = carryingTipAt(config.repoRoot, saved, workerSha);
+    return keepsEmptyFileOf(config.repoRoot, sha, leaderSha, tip) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
   }
 
   /**

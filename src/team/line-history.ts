@@ -24,7 +24,7 @@ export function parseHunks(diff: string): Place[] {
 /** The hunks between two file contents, also for a file that has another path on each side. */
 export function blobHunksOf(repoRoot: string, from: string, to: string): Place[] {
   return parseHunks(git(
-    repoRoot, 'diff', '--text', '--unified=0', '--inter-hunk-context=0', '--no-ext-diff', '--no-textconv', '--no-color', from, to,
+    repoRoot, 'diff', '--text', '--unified=0', '--inter-hunk-context=0', '--no-ext-diff', '--no-textconv', '--no-color', '--no-relative', from, to,
   ).toString('utf-8'));
 }
 
