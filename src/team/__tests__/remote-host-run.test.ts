@@ -38,7 +38,7 @@ function writeConfig(ops: string[], ceiling = 'bypassPermissions'): void {
 }
 
 function spec(): RemoteWorkerSpec {
-  return { grant: GRANT, repo: 'repo', team: TEAM, worker: WORKER, agent: 'claude', model: null, effort: null, role: null, base_commit: 'base' };
+  return { grant: GRANT, repo: join(root, 'repo'), team: TEAM, worker: WORKER, agent: 'claude', model: null, effort: null, role: null, base_commit: 'base' };
 }
 
 /** The id of the worker and its directory with a worktree and a stored spec, as worker_prepare leaves them. */
@@ -131,6 +131,8 @@ beforeEach(() => {
   process.env.TMUX_TMPDIR = tmuxDir;
   started = [];
   writeConfig(['task', 'worker']);
+  mkdirSync(join(root, 'repo'));
+  writeFileSync(join(root, 'remote-workspaces.json'), JSON.stringify([join(root, 'repo')]));
 });
 
 afterEach(async () => {
@@ -285,6 +287,14 @@ describe('worker_start refusals', () => {
     rmSync(join(dir, 'worktree'), { recursive: true, force: true });
     await expect(workerStart(startInput(id))).rejects.toHaveProperty('code', 'worker_not_prepared');
   });
+
+  it('refuses a worker whose repository was removed from the trusted list', async () => {
+    const { id, dir } = prepare();
+    writeFileSync(join(root, 'remote-workspaces.json'), JSON.stringify([]));
+    await expect(workerStart(startInput(id))).rejects.toHaveProperty('code', 'workspace_not_trusted');
+    expect(existsSync(join(dir, 'start.json'))).toBe(false);
+    expect(sessionExists(id)).toBe(false);
+  });
 });
 
 describe.skipIf(!hasTmux)('worker_start in tmux', () => {
@@ -375,6 +385,6 @@ describe('a reused pid is not the worker', () => {
 
     expect(workerState(id, GRANT)).toMatchObject({ alive: false, drained: true, run: 1 });
     await stopWorkerProcess(id, 1_000);
-    for (const [pid] of kill.mock.calls) expect([process.pid, -process.pid]).not.toContain(pid);
+    expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([]);
   });
 });

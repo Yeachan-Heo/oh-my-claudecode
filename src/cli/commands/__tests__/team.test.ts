@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, beforeEach, vi, type MockInstance } from 'vitest';
-import { existsSync } from 'fs';
+import { existsSync, realpathSync } from 'fs';
 import { mkdtemp, rm, mkdir, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { tmpdir } from 'os';
@@ -1516,5 +1516,69 @@ describe('omc team retry', () => {
     await teamCommand(['api', 'retry-task', '--help']);
     expect(logs[0]).toContain('Usage: omc team api retry-task');
     expect(logs[0]).toContain('override_reason');
+  });
+});
+
+describe('omc team reserved subcommands', () => {
+  let wd: string;
+  let previousCwd: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousRuntimeV2: string | undefined;
+  let logSpy: MockInstance<typeof console.log>;
+  let errorSpy: MockInstance<typeof console.error>;
+  let errors: string[];
+
+  beforeEach(async () => {
+    wd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-reserved-')));
+    previousCwd = process.cwd();
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousRuntimeV2 = process.env.OMC_RUNTIME_V2;
+    delete process.env.OMC_RUNTIME_V2;
+    process.env.HOME = wd;
+    process.env.USERPROFILE = wd;
+    process.chdir(wd);
+    errors = [];
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    errorSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => { errors.push(args.map(String).join(' ')); });
+    autoMergeMocks.startTeamV2.mockClear();
+    process.exitCode = undefined;
+  });
+
+  afterEach(async () => {
+    process.chdir(previousCwd);
+    logSpy.mockRestore();
+    errorSpy.mockRestore();
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousRuntimeV2 === undefined) delete process.env.OMC_RUNTIME_V2;
+    else process.env.OMC_RUNTIME_V2 = previousRuntimeV2;
+    process.exitCode = undefined;
+    await rm(wd, { recursive: true, force: true }).catch(() => {});
+  });
+
+  it.each<[string, string[]]>([
+    ['no further arguments', ['remote-exec']],
+    ['a directory argument', ['remote-exec', '/x']],
+    ['a flag after the directory', ['remote-exec', '/x', '--json']],
+    ['an upper-case name', ['REMOTE-EXEC', '/x']],
+  ])('refuses remote-exec with %s, exits 1 and starts no team', async (_label, args) => {
+    await teamCommand(args);
+
+    expect(errors).toEqual(['Unsupported team command "remote-exec".']);
+    expect(process.exitCode).toBe(1);
+    expect(autoMergeMocks.startTeamV2).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, string[]]>([
+    ['a task that mentions remote-exec after its first word', ['fix', 'remote-exec', 'bug']],
+    ['a task whose first word starts with remote-exec', ['remote-exec is broken']],
+  ])('does not refuse %s as a reserved subcommand', async (_label, args) => {
+    await teamCommand(args);
+
+    expect(errors.join('\n')).not.toContain('Unsupported team command');
   });
 });

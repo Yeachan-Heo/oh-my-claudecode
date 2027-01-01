@@ -9,6 +9,7 @@ import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { RemoteError, readCeiling, remoteRoot } from '../../scripts/lib/remote-runs.mjs';
 import { acquireFileLock, releaseFileLock } from '../lib/file-lock.js';
+import { OmcPaths } from '../lib/worktree-paths.js';
 import { readJsonObjectOrNull, writeJsonAtomic } from './remote-files.js';
 import { REMOTE_WORKER_ID_PATTERN, type DeliveredEntry, type RemoteWorkerSpec } from './remote-protocol.js';
 import { validateTeamName } from './team-name.js';
@@ -56,7 +57,7 @@ export function workerRef(workerId: string): string {
 
 /** The team state root of a worker: where the agent keeps its team files. */
 export function workerStateRoot(workerId: string, team: string): string {
-  return join(remoteWorkerDir(workerId), '.omc', 'state', 'team', checkedTeam(team));
+  return join(remoteWorkerDir(workerId), OmcPaths.STATE, 'team', checkedTeam(team));
 }
 
 function isStoredSpec(value: Record<string, unknown>): value is Record<string, unknown> & StoredWorkerSpec {

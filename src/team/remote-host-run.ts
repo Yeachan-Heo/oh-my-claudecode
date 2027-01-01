@@ -6,7 +6,7 @@
 import { execFileSync } from 'child_process';
 import { existsSync, readdirSync, rmSync } from 'fs';
 import { join, relative, sep } from 'path';
-import { allowedOps, RemoteError } from '../../scripts/lib/remote-runs.mjs';
+import { allowedOps, isTrustedWorkspace, RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { CLAUDE_HOOK_SETTINGS_PATH, workerWorktreeChangesOutside } from './git-worktree.js';
 import {
   readDelivered,
@@ -180,8 +180,11 @@ export async function workerStart(input: WorkerStartInput, waitMs = START_WAIT_M
     }
   }
   return withWorkerLock(workerId, async () => {
-    requireGrantSpec(workerId, grant);
+    const stored = requireGrantSpec(workerId, grant);
     requireWorkerCeiling();
+    if (!isTrustedWorkspace(stored.repo)) {
+      throw new RemoteError('workspace_not_trusted', 'the repository is not on the trusted list of this host');
+    }
     touchContact(workerId);
     const dir = remoteWorkerDir(workerId);
     const previous = readRun(dir);
