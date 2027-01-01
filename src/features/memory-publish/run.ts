@@ -66,7 +66,7 @@ function projectSinks(project: string, env: NodeJS.ProcessEnv, sourceId: string)
 export async function runMemoryPublishDrain(project: string, env: NodeJS.ProcessEnv = process.env): Promise<DrainReport> {
   if (!publishingOn(project, env)) return { published: 0, skipped: 0, stopped: {} };
   const sourceId = loadOrCreatePublishSourceId(publishSourceIdPath());
-  return drainPublishQueue(project, projectSinks(project, env, sourceId));
+  return drainPublishQueue(project, projectSinks(project, env, sourceId), { env });
 }
 
 /**
@@ -87,7 +87,7 @@ export async function runMemoryPublishDrainProcess(project: string, env: NodeJS.
     try {
       while (sinks.length > 0 && unseen()) {
         for (const name of listPublishQueue(project)) given.add(name);
-        const report = await drainPublishQueue(project, sinks);
+        const report = await drainPublishQueue(project, sinks, { env });
         sinks = sinks.filter(sink => report.stopped[sink.name] === undefined);
       }
     } finally {

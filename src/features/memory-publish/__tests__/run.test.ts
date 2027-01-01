@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getProcessStartIdentitySync } from '../../../platform/index.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { claimDrain, drainPidFile, publishRunModulePath, releaseDrain } from '../drainer.js';
-import { listPublishQueue, projectSegment } from '../queue.js';
+import { listPublishQueue, projectSegment, publishQueueDir } from '../queue.js';
 import { runMemoryPublishDrain, runMemoryPublishDrainProcess } from '../run.js';
 
 vi.mock('../drainer.js', async importOriginal => ({ ...(await importOriginal<typeof import('../drainer.js')>()), startPublishDrain: () => {} }));
@@ -94,6 +94,19 @@ function runDrainChild(dir: string): Promise<number | null> {
 }
 
 describe('runMemoryPublishDrain', () => {
+  it.each([runMemoryPublishDrain, runMemoryPublishDrainProcess])('reads the exclude list from the environment it is given: %o', async drain => {
+    storePage();
+    const [name] = listPublishQueue(project);
+    const file = join(publishQueueDir(project), name);
+    const sibling = join(root, 'sibling');
+    makeProject(sibling);
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), project: sibling }));
+    await drain(project, { ...process.env, OMC_MEMORY_PUBLISH_EXCLUDE: 'sibling' });
+    expect(listPublishQueue(project)).toEqual([name]);
+    await drain(project, process.env);
+    expect(listPublishQueue(project)).toEqual([]);
+  });
+
   it('turns a stored page into an Obsidian note in its project folder under the source id from the global OMC state root', async () => {
     storePage();
     const report = await runMemoryPublishDrain(project, process.env);
