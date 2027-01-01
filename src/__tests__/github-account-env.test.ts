@@ -1,10 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import {
+  accountPassthrough,
+  accountSpawnEnv,
   accountToken,
   ensureGithubAccountEnv,
   powershellMayRun,
@@ -67,7 +69,7 @@ function testEnv(extra: Record<string, string> = {}): Record<string, string> {
 }
 
 function tempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), `omc-github-account-${prefix}-`));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), `omc-github-account-${prefix}-`)));
   created.push(dir);
   return dir;
 }
@@ -525,5 +527,120 @@ describe('github-account lib', () => {
     for (const value of ['0', 'False', 'no', 'OFF']) expect(powershellMayRun({ CLAUDE_CODE_USE_POWERSHELL_TOOL: value }, 'win32')).toBe(false);
     expect(powershellMayRun({}, 'win32')).toBe(true);
     expect(powershellMayRun({}, 'linux')).toBe(false);
+  });
+});
+
+describe('accountPassthrough', () => {
+  it('passes the set addresses and directories of the account, never a token', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+    const env = {
+      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+      XDG_RUNTIME_DIR: '/run/user/1000',
+      XDG_CONFIG_HOME: '/home/u/.config',
+      GH_CONFIG_DIR: '/home/u/.config/gh',
+      GH_TOKEN: 'secret',
+      PATH: '/usr/bin',
+    };
+
+    expect(accountPassthrough(cwd, env)).toEqual({
+      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus',
+      XDG_RUNTIME_DIR: '/run/user/1000',
+      XDG_CONFIG_HOME: '/home/u/.config',
+      GH_CONFIG_DIR: '/home/u/.config/gh',
+    });
+  });
+
+  it('passes only the variables that are set', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+
+    expect(accountPassthrough(cwd, { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/x', XDG_CONFIG_HOME: '' })).toEqual({
+      DBUS_SESSION_BUS_ADDRESS: 'unix:path=/x',
+    });
+  });
+
+  it('is empty for a project without an account', () => {
+    const env = { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/x', XDG_RUNTIME_DIR: '/run/user/1000' };
+
+    expect(accountPassthrough(repo(), env)).toEqual({});
+    expect(accountPassthrough(tempDir('plain'), env)).toEqual({});
+  });
+
+  it('is empty when git cannot read the account', () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+    const gitBin = fakeBin('git', 'exit 2');
+
+    expect(withPathOnly(gitBin, () => accountPassthrough(cwd, { XDG_RUNTIME_DIR: '/run/user/1000' }))).toEqual({});
+  });
+});
+
+describe.skipIf(!POSIX)('accountSpawnEnv (posix)', () => {
+  function assignedRepo(host = 'github.com'): string {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'work');
+    setConfig(cwd, 'omc.githubHost', host);
+    return cwd;
+  }
+
+  function ghEnv(binDir: string, extra: Record<string, string> = {}): Record<string, string> {
+    return testEnv({ PATH: `${binDir}${delimiter}${process.env.PATH ?? ''}`, ...extra });
+  }
+
+  it('a project without an account gets {} and no gh call', async () => {
+    const { binDir, log } = fakeGhBin();
+
+    expect(await accountSpawnEnv(repo(), ghEnv(binDir), 3000)).toEqual({});
+    expect(existsSync(log)).toBe(false);
+  });
+
+  it('the account token goes in the variable of its host', async () => {
+    const { binDir } = fakeGhBin();
+
+    expect(await accountSpawnEnv(assignedRepo(), ghEnv(binDir), 3000)).toEqual({ GH_TOKEN: 'tok-work' });
+    expect(await accountSpawnEnv(assignedRepo('git.example.com'), ghEnv(binDir), 3000)).toEqual({ GH_ENTERPRISE_TOKEN: 'tok-work' });
+  });
+
+  it('a refused login gives the unavailable value, never the default account token', async () => {
+    const { binDir } = fakeGhBin();
+
+    expect(await accountSpawnEnv(assignedRepo(), ghEnv(binDir, { OMC_FAKE_GH_REFUSE: 'work' }), 3000)).toEqual({
+      GH_TOKEN: 'omc-account-unavailable',
+    });
+  });
+
+  it('gh that runs past the limit gives the unavailable value in time', async () => {
+    const binDir = fakeBin('gh', 'sleep 30');
+    const started = Date.now();
+
+    expect(await accountSpawnEnv(assignedRepo(), ghEnv(binDir), 300)).toEqual({ GH_TOKEN: 'omc-account-unavailable' });
+    expect(Date.now() - started).toBeLessThan(10_000);
+  });
+
+  it('an invalid account gives the unavailable value in both variables, with no gh call', async () => {
+    const cwd = repo();
+    setConfig(cwd, 'omc.githubAccount', 'a;touch PWN');
+    setConfig(cwd, 'omc.githubHost', 'github.com');
+    const { binDir, log } = fakeGhBin();
+
+    expect(await accountSpawnEnv(cwd, ghEnv(binDir), 3000)).toEqual({
+      GH_TOKEN: 'omc-account-unavailable',
+      GH_ENTERPRISE_TOKEN: 'omc-account-unavailable',
+    });
+    expect(existsSync(log)).toBe(false);
+  });
+
+  it('an account git cannot read gives {} and no gh call', async () => {
+    const cwd = assignedRepo();
+    const { binDir, log } = fakeGhBin();
+    const gitBin = fakeBin('git', 'exit 2');
+
+    // accountSpawnEnv reads git before its first await, so the PATH of the stand-in is in place for that read.
+    expect(await withPathOnly(gitBin, () => accountSpawnEnv(cwd, ghEnv(binDir), 3000))).toEqual({});
+    expect(existsSync(log)).toBe(false);
   });
 });

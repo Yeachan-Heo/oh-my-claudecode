@@ -19,12 +19,16 @@ import { parseWorkerLaunchBinaryAttestationFailure } from './runtime-record-sche
 import { isHerdrPaneId } from './pane-id.js';
 import { assertWorkerBinaryAttested, isWorkerBinaryAttestation, isWorkerBinaryAttestEnabled, type WorkerBinaryAttestation } from './binary-attestation.js';
 import { gzipSync } from 'node:zlib';
+import { accountSpawnEnv } from '../../scripts/lib/github-account.mjs';
+import { containerRuntimeOfBinary, resolveExecutionBackend } from './container-launch.js';
 
 const WORKER_LAUNCH_SCHEMA_VERSION = 1 as const;
 
 const DEFAULT_ACK_TIMEOUT_MS = 8_000;
 const DEFAULT_POLL_INTERVAL_MS = 25;
 const DEFAULT_DECISION_TIMEOUT_MS = 15_000;
+/** Bounds the GitHub account token call of a worker launch, well inside the start window of DEFAULT_ACK_TIMEOUT_MS. */
+const GITHUB_ACCOUNT_TOKEN_TIMEOUT_MS = 3_000;
 
 const WORKER_LAUNCH_TRANSPORT_OWNER_KIND = 'worker_launch_transport_owner' as const;
 const WORKER_LAUNCH_TRANSPORT_CLEANUP_KIND = 'worker_launch_transport_cleanup_complete' as const;
@@ -2289,11 +2293,19 @@ function buildBootstrapProviderEnvironment(
   };
 }
 
+/**
+ * `extraEnv` joins the provider environment only in the supervisor's payload, after the authority digest is computed from
+ * `spec.provider_env`. It carries values that must not reach the spec, such as a GitHub account token.
+ */
 export function buildWindowsSupervisorInvocation(
   spec: WorkerLaunchBootstrapSpec,
   sourceEnv: NodeJS.ProcessEnv = process.env,
+  extraEnv: Readonly<Record<string, string>> = {},
 ): MaterializedProviderSpawnInvocation {
-  const env = Object.fromEntries(Object.entries(buildBootstrapProviderEnvironment(spec, sourceEnv, 'win32')).sort(([a], [b]) => a.localeCompare(b)));
+  const env = Object.fromEntries(Object.entries({
+    ...buildBootstrapProviderEnvironment(spec, sourceEnv, 'win32'),
+    ...extraEnv,
+  }).sort(([a], [b]) => a.localeCompare(b)));
   const canonical_json = canonicalAuthorityJson({
     identity: spec as WorkerLaunchIdentity,
     providerArgv: spec.provider_argv,
@@ -2589,6 +2601,30 @@ export function workerSupervisorCommand(
   return { command, args, detached: platform !== 'win32' };
 }
 
+/**
+ * The provider a launch ends up running. A recovery launch runs the activation gate, whose spec names the real provider and its
+ * environment (see tmux-session and runtime-v2); that provider is the one the account token and the container check apply to.
+ */
+function launchedProvider(spec: WorkerLaunchBootstrapSpec): { argv: readonly string[]; env: Record<string, string> } {
+  const raw = spec.provider_env.OMC_RECOVERY_GATE_SPEC;
+  if (typeof raw !== 'string') return { argv: spec.provider_argv, env: {} };
+  const gate = JSON.parse(raw) as { providerArgv: string[]; env?: Record<string, string> };
+  return { argv: gate.providerArgv, env: gate.env ?? {} };
+}
+
+/**
+ * Whether this launch runs its provider inside a container: the provider binary is a container runtime, or the execution backend is not
+ * host. An unreadable backend counts as a container, so no account token is fetched for it.
+ */
+function launchRunsInContainer(providerArgv: readonly string[], env: NodeJS.ProcessEnv): boolean {
+  if (containerRuntimeOfBinary(providerArgv[0]) !== undefined) return true;
+  try {
+    return resolveExecutionBackend(env) !== 'host';
+  } catch {
+    return true;
+  }
+}
+
 export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLaunchBootstrapResult> {
   if (!isValidBootstrapSpec(value)) return { outcome: 'invalid_spec' };
   const spec = value;
@@ -2603,7 +2639,15 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
   // process group already captured and proven by this bootstrap. The marker
   // is injected after authority validation and is stripped by the gate before
   // the actual provider receives its environment.
-  const providerEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
+  const baseProviderEnv = buildBootstrapProviderEnvironment(spec, process.env, process.platform);
+  // The project's GitHub account token goes only to a host provider process: never into spec.provider_env, which is written to
+  // the launch files and sets the authority digest. Empty for a project without an account, and for a container launch.
+  // The provider's own environment (a recovery gate's env holds the keyring addresses gh needs) is what gh reads the token with.
+  const provider = launchedProvider(spec);
+  const accountEnv: Record<string, string> = launchRunsInContainer(provider.argv, process.env)
+    ? {}
+    : await accountSpawnEnv(spec.cwd, { ...baseProviderEnv, ...provider.env }, GITHUB_ACCOUNT_TOKEN_TIMEOUT_MS);
+  const providerEnv = { ...baseProviderEnv, ...accountEnv };
   const publishBinaryAttestationFailure = async (
     message: string,
     options: { providerSpawned?: boolean; cleanupVerified?: boolean } = {},
@@ -2635,7 +2679,7 @@ export async function runWorkerLaunchBootstrap(value: unknown): Promise<WorkerLa
         return { outcome: 'superseded' as const };
       }
       const invocation = process.platform === 'win32'
-        ? buildWindowsSupervisorInvocation(spec)
+        ? buildWindowsSupervisorInvocation(spec, process.env, accountEnv)
         : await materializeProviderSpawnInvocation(buildProviderSpawnInvocation(spec.provider_argv, process.platform, providerEnv), {
           superviseProcessTree: true,
           completionIdentity: spec,

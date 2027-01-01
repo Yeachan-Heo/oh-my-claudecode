@@ -117,6 +117,7 @@ import type { TeamPhase } from "./phase-controller.js";
 import { validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
 import { externalWorkerPushGuardEnv, removeTeamStateTree } from "./external-push-guard.js";
+import { accountPassthrough, accountToken, readGithubAccount } from "../../scripts/lib/github-account.mjs";
 import type { CliAgentType } from "./model-contract.js";
 import { isBuiltinAgentType, type BuiltinAgentType } from "./providers.js";
 import { registerCustomProviders } from "./custom-providers.js";
@@ -3223,6 +3224,9 @@ async function spawnV2Worker(
       inherited: envVars,
     }),
   );
+  if (resolveExecutionBackend(process.env) === "host") {
+    Object.assign(envVars, accountPassthrough(opts.cwd, process.env));
+  }
   const launchDescriptor = opts.launchDescriptor;
 
   if (opts.autoMerge && opts.worktreePath) {
@@ -4708,6 +4712,9 @@ export async function buildRecoveryPaneContext(
       inherited: providerEnv,
     }),
   );
+  if (resolveExecutionBackend(env) === "host") {
+    Object.assign(providerEnv, accountPassthrough(input.cwd, env));
+  }
   const conversation =
     input.resumeConversation === true
       ? await readOrCreateRecoveryConversation(
@@ -9928,6 +9935,28 @@ function explicitTaskFailureLimit(rawValue: string | undefined): number | undefi
   return resolveTaskFailureLimit(limit) === limit ? limit : undefined;
 }
 
+// Bounds the GitHub account token call of a team start, inside the bound the worker launch puts on the same call.
+const GITHUB_ACCOUNT_START_TIMEOUT_MS = 3_000;
+
+/**
+ * Refuses a start whose project has a GitHub account that gives no token. It runs before any team state, reservation or pane exists.
+ * A container worker never gets the account, so for it the start only says so on stderr.
+ */
+async function assertWorkerGithubAccount(cwd: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const account = readGithubAccount(cwd);
+  if (account === null || "unreadable" in account) return;
+  if (resolveExecutionBackend(env) !== "host") {
+    process.stderr.write("Workers in containers do not get the project's GitHub account.\n");
+    return;
+  }
+  if ("invalid" in account) {
+    throw new Error("github_account_unavailable: the GitHub account of this project is invalid. Run: omc github-account show, or omc github-account clear.");
+  }
+  if ((await accountToken(account, env, GITHUB_ACCOUNT_START_TIMEOUT_MS)) === null) {
+    throw new Error(`github_account_unavailable: GitHub account ${account.login} is not available in gh on ${account.host}. Run: gh auth login --hostname ${account.host}, or omc github-account clear.`);
+  }
+}
+
 /**
  * Start a team with the v2 event-driven runtime.
  * Creates state directories, writes config + task files, spawns workers via
@@ -9956,6 +9985,7 @@ export async function startTeamV2(
       .join(";");
     throw new Error(`cli_binary_preflight_failed:${missing}`);
   }
+  await assertWorkerGithubAccount(plan.leaderCwd, process.env);
   // Refuses a host the team cannot run on. Warnings are printed by the CLI start, not here.
   if (preflightEnabled(process.env)) {
     const input = preflightInput(plan);

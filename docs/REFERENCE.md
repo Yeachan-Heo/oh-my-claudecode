@@ -3670,6 +3670,7 @@ The assignment is kept in the clone's local git config as `omc.githubAccount` an
 - `show` also checks that `credential.https://<host>.helper` holds this account's helper directly after its empty reset, and that both `pushInsteadOf` rules are present. Otherwise it exits 1 and says to run `set` again. A helper written by an older OMC has other text and gets the same message.
 - At session start, when git cannot read the account within 2 s or fails, the session env file is left unchanged and the session warns that `gh` may use the default account; the user sees the warning too. When git is not on `PATH`, the session says nothing and leaves the file unchanged.
 - A team `config.json` that is not valid JSON makes `set` and `clear` exit 1 and names the file. The team check reads the `.omc` of each worktree and the `OMC_STATE_DIR` of the running process; a centralized team state that is set only in the `env` of `settings.json` is not seen by it.
+- Host workers of `omc team`, read-only roles included, get the token of the account in their environment. A team start is refused when gh gives no token. A worker whose token cannot be read at launch gets an unavailable value, never the default account. Workers in containers do not get the account.
 
 ## Session pull request binding (`omc pr`)
 
