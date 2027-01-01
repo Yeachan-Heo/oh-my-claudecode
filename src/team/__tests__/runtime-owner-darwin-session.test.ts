@@ -22,7 +22,10 @@ vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => 
   return {
     ...original,
     getNativeContainedFs: () => ({
-      ...(native.isMac ? original.getNativeContainedFs() : { processStartTime: () => ({ seconds: 1_700_000_000, microseconds: 123_456 }) }),
+      // The functions of the addon are not enumerable, so a spread would leave them out.
+      processStartTime: (pid: number) => (
+        native.isMac ? original.getNativeContainedFs().processStartTime(pid) : { seconds: 1_700_000_000, microseconds: 123_456 }
+      ),
       processSession: native.hasSession ? session : undefined,
     }),
   };
