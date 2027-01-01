@@ -1370,7 +1370,8 @@ function takeOverAutoMergeService(config: TeamConfig, cwd: string, descriptor: S
 
 /**
  * The unfinished active_scale_up fence that blocks shutdown and service repair: one whose owner is alive. A committed fence blocks
- * nothing, and a dead owner's fence is reconciled by the operation that reclaims it, as the scale-down fence is.
+ * nothing. A dead owner's fence blocks neither shutdown nor service repair; scale-up reclaims only a dead `reserved` or a `committed`
+ * fence, so `effects` and `failed` fences wait for explicit repair.
  */
 function blockingScaleUpFence(
   config: TeamConfig,
@@ -13774,6 +13775,8 @@ async function shutdownTeamState(
   const recordedWorkerPaneIds = config.workers
     .map((w) => w.pane_id)
     .filter((p): p is string => typeof p === "string" && p.trim().length > 0);
+  // The phase of an unfinished scale-up is read here, from the revalidated config, and not inside closeWorker.
+  const scaleUpPhase = config.active_scale_up?.phase;
   // Each worker is closed on its own (closeWorker): an error in one does not stop the others. The outcomes are read in config.workers order
   // below, so the lists of workers that were not closed do not depend on which worker finished first.
   type WorkerCloseOutcome = { name: string; providerFailed: boolean; pane: "alive" | "unknown" | null };
@@ -13785,7 +13788,11 @@ async function shutdownTeamState(
       // Issue #4261: No pane_id recorded means this worker never got a pane.
       // When --force is used, allow cleanup to proceed (nothing to verify).
       // Otherwise, preserve state (pane may have been orphaned).
-      outcome.providerFailed = !options.force;
+      // A starting row of a scale-up left in effects or failed may own a live pane whose id never reached disk: it is preserved even with --force.
+      const unrecordedPane =
+        worker.operational_state === "starting" &&
+        (scaleUpPhase === "effects" || scaleUpPhase === "failed");
+      outcome.providerFailed = !options.force || unrecordedPane;
       return outcome;
     }
     if (!worker.launch_attempt_id) {

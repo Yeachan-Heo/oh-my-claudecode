@@ -747,11 +747,15 @@ describe('shutdown behind a scale-up fence', () => {
     tmuxMocks.setPaneLiveness('%78', 'dead');
   });
 
-  /** A one-worker team whose scale-up fence is in `phase`. `proven` marks the worker's pane as one that never spawned a provider. */
+  /**
+   * A one-worker team whose scale-up fence is in `phase`. `proven` marks the worker's pane as one that never spawned a provider.
+   * `row` holds the worker's own pane and state fields.
+   */
   async function writeTeamWithScaleUp(
     teamName: string,
-    fence: { phase: 'reserved' | 'effects'; owner: { pid: number; process_started_at: string } },
+    fence: { phase: 'reserved' | 'effects' | 'failed'; owner: { pid: number; process_started_at: string } },
     proven: boolean,
+    row: { pane_id?: string; operational_state?: 'starting' } = { pane_id: '%78' },
   ): Promise<string> {
     await reserveFixtureInstance(teamName, cwd);
     const configPath = absPath(cwd, TeamPaths.config(teamName));
@@ -767,7 +771,7 @@ describe('shutdown behind a scale-up fence', () => {
       worker_count: 1,
       max_workers: 20,
       workers: [{
-        name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [], pane_id: '%78',
+        name: 'worker-2', index: 2, role: 'executor', assigned_tasks: [], ...row,
         ...(proven ? { proven_unspawned_pane: true } : {}),
       }],
       created_at: now,
@@ -791,6 +795,20 @@ describe('shutdown behind a scale-up fence', () => {
     await expect(shutdownTeamV2(teamName, cwd, { timeoutMs: 0, force: true }))
       .resolves.toEqual({ outcome: 'cleaned' });
     expect(existsSync(configPath)).toBe(false);
+  });
+
+  it.each(['effects', 'failed'] as const)('preserves a team whose scale-up in phase %s left a starting worker without a pane, even with force', async (phase) => {
+    const teamName = `shutdown-scale-up-${phase}-unrecorded-pane`;
+    const configPath = await writeTeamWithScaleUp(teamName, { phase, owner: deadOwnerFence() }, false,
+      { operational_state: 'starting' });
+
+    await expect(shutdownTeamV2(teamName, cwd, { timeoutMs: 0, force: true }))
+      .resolves.toEqual({ outcome: 'preserved', reason: 'provider_cleanup_unverified', workers: ['worker-2'] });
+    expect(JSON.parse(readFileSync(configPath, 'utf8'))).toMatchObject({
+      lifecycle_state: 'active',
+      workers: [{ name: 'worker-2', operational_state: 'starting' }],
+      active_scale_up: { operation_id: `scale-up-${phase}`, phase },
+    });
   });
 
   it('keeps the team and its dead-owner scale-up fence when the shutdown is preserved', async () => {
