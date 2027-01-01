@@ -5,7 +5,13 @@ import { join } from 'path';
 import { tmpdir } from 'os';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import type { DispatchOutcome } from '../mcp-comm.js';
-import type { TeamDispatchRequestInput } from '../types.js';
+import type { TeamDispatchRequestInput, TmuxServerIdentity } from '../types.js';
+import type { MailboxNotificationTarget } from '../mailbox-notification-guard.js';
+import {
+  invokeDirectMailboxEffect,
+  type DirectMailboxEffectDependencies,
+  type TmuxServerIdentityDependencies,
+} from '../tmux-session.js';
 
 const mailboxMocks = vi.hoisted(() => ({
   attempt: vi.fn(),
@@ -15,6 +21,112 @@ vi.mock('../mcp-comm.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../mcp-comm.js')>(),
   runMailboxNotificationAttempt: mailboxMocks.attempt,
 }));
+
+/** The fake leader pane of the one test that types into a pane. */
+interface FakePane {
+  text: string;
+  styled: boolean;
+  literals: string[];
+  enters: number;
+}
+
+const tmuxFake = vi.hoisted(() => ({ pane: undefined as FakePane | undefined }));
+
+vi.mock('../../cli/tmux-utils.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../cli/tmux-utils.js')>(),
+  tmuxExecAsync: vi.fn(async (args: string[]) => {
+    if (args.includes('list-panes')) return { stdout: '%2\n', stderr: '' };
+    if (args.includes('capture-pane')) return { stdout: fakeScreen(), stderr: '' };
+    return { stdout: '', stderr: '' };
+  }),
+  tmuxCmdAsync: vi.fn(async (args: string[]) => {
+    if (args.includes('if-shell')) return { stdout: applyGuardedInput(args), stderr: '' };
+    if (args.includes('capture-pane')) return { stdout: fakeScreen(), stderr: '' };
+    if (args.includes('#{pane_in_mode}')) return { stdout: '0\n', stderr: '' };
+    return { stdout: '4242\n', stderr: '' };
+  }),
+}));
+
+vi.mock('../../features/rate-limit-wait/tmux-detector.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../features/rate-limit-wait/tmux-detector.js')>(),
+  providerRunningInPane: () => true,
+}));
+
+const RULE = '─'.repeat(40);
+const LEADER_PANE = '%2';
+const redriveIdentity: TmuxServerIdentity = {
+  socket_path: '/tmp/omc-redrive-leader.sock',
+  server_pid: 4242,
+  process_started_at: process.platform === 'darwin' ? 'darwin:4242:123456' : 'linux:fixture:4242',
+};
+
+function fakeScreen(): string {
+  const pane = tmuxFake.pane;
+  if (!pane) return '';
+  return [RULE, `❯ ${pane.styled ? '\x1b[0m' : ''}${pane.text}`, RULE, ''].join('\n');
+}
+
+function shellWords(command: string): string[] {
+  return [...command.matchAll(/'((?:[^']|'"'"')*)'/gu)]
+    .map(match => (match[1] ?? '').replace(/'"'"'/gu, "'"));
+}
+
+function typeLiteral(text: string): void {
+  const pane = tmuxFake.pane;
+  if (!pane) return;
+  pane.literals.push(text);
+  pane.text += text;
+}
+
+function pressEnter(): void {
+  const pane = tmuxFake.pane;
+  if (!pane) return;
+  pane.enters += 1;
+  pane.text = '';
+}
+
+/** Plays a guarded `if-shell` command: its success branch sends the keys, then prints the marker. */
+function applyGuardedInput(args: string[]): string {
+  const success = args[args.indexOf('if-shell') + 2] ?? '';
+  const words = shellWords(success.split('; display-message')[0] ?? '');
+  if (words[0] === 'send-keys') {
+    if (words.includes('-l')) typeLiteral(words.at(-1) ?? '');
+    else if (words.at(-1) === 'Enter') pressEnter();
+  }
+  const marker = success.match(/OMC_TMUX_GUARD_OK_[A-Za-z0-9_]+/u)?.[0];
+  return marker ? `${marker}\n` : '';
+}
+
+function matchingServerIdentityDependencies(): TmuxServerIdentityDependencies {
+  return {
+    tmuxQuery: vi.fn(async () => ({ stdout: `${redriveIdentity.server_pid}\n`, stderr: '' })),
+    processIdentity: vi.fn(() => redriveIdentity.process_started_at),
+    processObservation: vi.fn(() => 'matching' as const),
+  };
+}
+
+function redriveDependencies(): DirectMailboxEffectDependencies & {
+  sendWorker: ReturnType<typeof vi.fn>;
+  sendLeader: ReturnType<typeof vi.fn>;
+} {
+  return {
+    sendWorker: vi.fn(async () => true),
+    sendLeader: vi.fn(async () => true),
+    serverIdentityDependencies: matchingServerIdentityDependencies(),
+  };
+}
+
+function leaderTarget(): MailboxNotificationTarget {
+  return {
+    provider: 'tmux',
+    providerTarget: 'dispatch-session:workers',
+    recipient: 'leader-fixed',
+    recipientRole: 'leader',
+    paneId: LEADER_PANE,
+    workerIndex: undefined,
+    tmuxServerIdentity: redriveIdentity,
+  };
+}
 
 import { redriveMailboxNotifications } from '../mailbox-redrive.js';
 import { enqueueDispatchRequest, listDispatchRequests, markDispatchRequestNotified } from '../dispatch-queue.js';
@@ -48,6 +160,7 @@ describe('mailbox redrive', () => {
   let previousHome: string | undefined;
   let previousUserProfile: string | undefined;
   let previousMailRetry: string | undefined;
+  let previousLeaderDraftGuard: string | undefined;
 
   async function writeTeamConfig(workers: Array<{ name: string; pane_id?: string }>, leaderPaneId?: string): Promise<void> {
     await writeFile(teamStatePath(cwd, 'config.json'), JSON.stringify({
@@ -91,9 +204,11 @@ describe('mailbox redrive', () => {
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousMailRetry = process.env.OMC_TEAM_MAIL_RETRY;
+    previousLeaderDraftGuard = process.env.OMC_TEAM_LEADER_DRAFT_GUARD;
     process.env.HOME = cwd;
     process.env.USERPROFILE = cwd;
     process.env.OMC_TEAM_MAIL_RETRY = '1';
+    delete process.env.OMC_TEAM_LEADER_DRAFT_GUARD;
 
     await mkdir(teamStatePath(cwd, 'tasks'), { recursive: true });
     await mkdir(teamStatePath(cwd, 'mailbox'), { recursive: true });
@@ -103,12 +218,15 @@ describe('mailbox redrive', () => {
 
   afterEach(async () => {
     vi.useRealTimers();
+    tmuxFake.pane = undefined;
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
     if (previousMailRetry === undefined) delete process.env.OMC_TEAM_MAIL_RETRY;
     else process.env.OMC_TEAM_MAIL_RETRY = previousMailRetry;
+    if (previousLeaderDraftGuard === undefined) delete process.env.OMC_TEAM_LEADER_DRAFT_GUARD;
+    else process.env.OMC_TEAM_LEADER_DRAFT_GUARD = previousLeaderDraftGuard;
     await rm(cwd, { recursive: true, force: true });
   });
 
@@ -220,8 +338,8 @@ describe('mailbox redrive', () => {
   });
 
   it('attempts the worker before the leader', async () => {
-    await writeTeamConfig([{ name: 'worker-1', pane_id: '%1' }], '%L');
-    await enqueueDispatchRequest(teamName, requestInput('leader-fixed', 'msg-leader', '%L', 'leader_draft_pending'), cwd);
+    await writeTeamConfig([{ name: 'worker-1', pane_id: '%1' }], LEADER_PANE);
+    await enqueueDispatchRequest(teamName, requestInput('leader-fixed', 'msg-leader', LEADER_PANE, 'leader_draft_pending'), cwd);
     await sleep(5);
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-worker', '%1', 'trust_prompt_pending'), cwd);
     mailboxMocks.attempt.mockResolvedValueOnce(failedOutcome);
@@ -260,5 +378,29 @@ describe('mailbox redrive', () => {
       await new Promise((resolve) => setImmediate(resolve));
     }
     expect(mailboxMocks.attempt).toHaveBeenCalledTimes(1);
+  });
+
+  it.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')('holds a leader message while its draft stays in the field, then types it once the draft is gone', async () => {
+    await writeTeamConfig([{ name: 'worker-1', pane_id: '%1' }], LEADER_PANE);
+    const pane: FakePane = { text: 'my draft', styled: true, literals: [], enters: 0 };
+    tmuxFake.pane = pane;
+    const deps = redriveDependencies();
+
+    const refused = await invokeDirectMailboxEffect(leaderTarget(), 'trigger-msg-leader', deps, { retry: true });
+    expect(refused).toEqual({ kind: 'not_attempted', reason: 'leader_draft_pending' });
+    expect(pane.literals).toEqual([]);
+    await enqueueDispatchRequest(teamName, requestInput('leader-fixed', 'msg-leader', LEADER_PANE, 'leader_draft_pending'), cwd);
+
+    pane.text = '';
+    mailboxMocks.attempt.mockImplementationOnce(async (params: { triggerMessage: string }) => {
+      const effect = await invokeDirectMailboxEffect(leaderTarget(), params.triggerMessage, deps, { mode: 'type_and_submit', retry: true });
+      return effect.kind === 'confirmed' ? okOutcome : failedOutcome;
+    });
+
+    const result = await redriveMailboxNotifications(teamName, cwd, { now: () => Date.now() + 31_000 });
+
+    expect(result).toEqual({ attempted: 1, notified: 1 });
+    expect(pane.literals).toEqual(['[OMC_TMUX_INJECT] trigger-msg-leader']);
+    expect(pane.enters).toBe(1);
   });
 });
