@@ -216,6 +216,8 @@ describe('dropped leader lines that the worker changed in several steps', () => 
     ['handlers["slow"]`now`;', 'held'],
     ['await import("./slow.js");', 'held'],
     ['new Slow;', 'held'],
+    ['/* use slow mode */ enableSlow();', 'held'],
+    ['/* use slow() mode */', 'merged'],
     ['See [slow](docs/slow.md).', 'merged'],
     ['Set `modes[0]` to slow.', 'merged'],
     ['import slow from "./slow.js";', 'merged'],

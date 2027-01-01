@@ -105,6 +105,8 @@ const isNaming = (line: string): boolean => (
 
 /** A comment at the end of a line, or one that is the whole line. */
 const COMMENT = /\s*(?:\/\/|\/\*).*$|(?:^|\s+)#.*$/;
+/** A line without its comments. Code can follow a block comment that is closed. */
+const withoutComments = (line: string): string => line.replace(/\/\*.*?\*\/\s*/g, '').replace(COMMENT, '');
 /** The head of a method, such as `stop(code) {`, also with its body. */
 const METHOD = /^(?:\p{L}+\s+)*[\p{L}_$#][\p{L}\p{N}_$]*\s*\([^()]*\)[^()=|&?]*\{/u;
 /** The head of a control-flow statement, such as `if (ready) {`, which has the shape of a method but is not a declaration. */
@@ -128,7 +130,7 @@ const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TA
  * that goes on below. The head of a function or method names something instead.
  */
 export const hasCall = (line: string): boolean => {
-  const code = assignedIn(line.replace(COMMENT, ''));
+  const code = assignedIn(withoutComments(line));
   if (isNaming(code) || (METHOD.test(code) && !CONTROL.test(code))) return false;
   return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || Array.from(code.matchAll(CALLED)).some(([, first, name]) => !KEYWORDS.has(first ?? name!) && !/^(?:foreach|with)$/.test(first ?? name!));
 };
@@ -310,7 +312,7 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         else if (name) groups = [[`has ${name}`, placesOf((next) => next.includes(name))]];
         else if (isEntry(text)) {
           const setting = settingOf(before);
-          const isFilled = (next: string | undefined): boolean => next !== undefined && next.replace(COMMENT, '') !== '';
+          const isFilled = (next: string | undefined): boolean => next !== undefined && withoutComments(next) !== '';
           if (entries.has(setting)) groups = [[`entry ${setting}`, () => entries.get(setting)!]];
           else {
             groups = before.endsWith(',') ? [['comma', placesOf((next) => next.endsWith(',') && isFilled(next))]] : [];
