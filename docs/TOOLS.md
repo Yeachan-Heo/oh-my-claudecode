@@ -80,7 +80,7 @@ State tools manage the state of OMC execution modes (autopilot, ralph, team, ult
 └── ultrawork-state.json      # legacy/retired fallback state; never invoke
 ```
 
-When a session ID is provided, the session-scoped path is used; otherwise the legacy path is used as a fallback.
+With a `session_id`, a tool works on the state of that session. Without one, `state_write` writes the legacy path, `state_read` reads the legacy state and the state of every session, and `state_clear` deletes them all.
 
 ### Tools
 
@@ -112,14 +112,13 @@ state_write(mode="ralph", state={
 
 #### `state_clear`
 
-Deletes the state file for a given mode.
+Deletes the state of a given mode.
 
 ```
-state_clear(mode="ralph")
 state_clear(mode="ralph", session_id="abc123")
 ```
 
-When called without a session ID, clears the legacy file.
+Without `session_id` it clears the mode in the legacy file and in every session, so a run of another session loses its state too. Pass your `session_id` to keep the runs of other live sessions. That call still removes a legacy file without an owner, and state that an ended session left active. No call stops the workers of a native team.
 
 #### `state_list_active`
 
@@ -177,7 +176,7 @@ state_write(mode="autopilot", state={
 **Deactivate a mode:**
 
 ```
-state_clear(mode="autopilot")
+state_clear(mode="autopilot", session_id="abc123")
 ```
 
 **Check active modes:**
