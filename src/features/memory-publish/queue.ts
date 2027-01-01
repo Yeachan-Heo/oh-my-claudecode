@@ -69,15 +69,20 @@ function statIfAny(stat: typeof statSync | typeof lstatSync, path: string): BigI
   }
 }
 
+/** Whether both file numbers are known. A volume without them reports 0 for everything, which says nothing about two entries being one. */
+function hasFileNumber(one: BigIntStats, other: BigIntStats): boolean {
+  return one.ino !== 0n && other.ino !== 0n;
+}
+
 /**
  * Whether two paths lead to the same folder. The volume and the file number decide: one folder can have two real paths, as with a bind mount.
- * Where the volume is unknown (0, on Windows) the real paths decide. Of two missing folders the text decides. Throws when a folder that exists
+ * Where either is unknown (0, as Windows and some network volumes report) the real paths decide. Of two missing folders the text decides. Throws when a folder that exists
  * cannot be resolved.
  */
 function samePlace(a: string, b: string): boolean {
   const [one, other] = [a, b].map(path => statIfAny(statSync, path));
   if (!one || !other) return !one && !other && resolve(a) === resolve(b);
-  if (one.dev !== 0n && other.dev !== 0n) return one.dev === other.dev && one.ino === other.ino;
+  if (one.dev !== 0n && other.dev !== 0n && hasFileNumber(one, other)) return one.dev === other.dev && one.ino === other.ino;
   const [real, otherReal] = [a, b].map(path => safeRealpath(path, { native: true, strict: true }));
   return real === otherReal;
 }
@@ -85,11 +90,18 @@ function samePlace(a: string, b: string): boolean {
 /**
  * Whether two names in one folder name the same entry of it: the file system decides whether another letter case or Unicode form does. The
  * entry itself is compared, not what a symlink leads to, so an unrelated entry beside the project never matches and is never followed.
+ * Without file numbers the folder listing decides: two names that it both has are two entries, and a name that exists but is not listed is
+ * another form of a listed one.
  */
 function sameName(folder: string, a: string, b: string): boolean {
   if (a === b) return true;
   const [one, other] = [a, b].map(name => statIfAny(lstatSync, `${folder}${sep}${name}`));
-  return one !== undefined && other !== undefined && sameFileIdentity(fileIdentityOf(one), fileIdentityOf(other));
+  if (!one || !other) return false;
+  if (hasFileNumber(one, other)) return sameFileIdentity(fileIdentityOf(one), fileIdentityOf(other));
+  const [form, otherForm] = [a, b].map(name => name.normalize('NFC').toUpperCase());
+  if (form !== otherForm) return false;
+  const listed = readdirSync(`${folder}${sep}`);
+  return !(listed.includes(a) && listed.includes(b));
 }
 
 /**

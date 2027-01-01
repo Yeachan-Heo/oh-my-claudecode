@@ -2,7 +2,7 @@
  * The publish queue: entries on disk, the drain with its retries, and the hooks that queue a stored page or note.
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -28,7 +28,7 @@ import {
 vi.mock('../drainer.js', async importOriginal => ({ ...(await importOriginal<typeof import('../drainer.js')>()), startPublishDrain: () => {} }));
 vi.mock('node:fs', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs')>();
-  return { ...actual, statSync: vi.fn(actual.statSync) };
+  return { ...actual, statSync: vi.fn(actual.statSync), lstatSync: vi.fn(actual.lstatSync) };
 });
 vi.mock('../../../lib/safe-realpath.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../../../lib/safe-realpath.js')>();
@@ -202,6 +202,7 @@ describe('OMC_MEMORY_PUBLISH_EXCLUDE', () => {
     ['one volume and file number: one folder under two real paths', [7n, 1n], [7n, 1n], false],
     ['one file number on two volumes: two folders', [7n, 1n], [8n, 1n], true],
     ['an unknown volume: the real paths differ', [0n, 1n], [0n, 1n], true],
+    ['unknown file numbers: the real paths differ', [7n, 0n], [7n, 0n], true],
   ])('compares %s', (_name, project_, entry_, enabled) => {
     const other = join(base, 'mount');
     mkdirSync(other);
@@ -214,6 +215,27 @@ describe('OMC_MEMORY_PUBLISH_EXCLUDE', () => {
       expect(enabledWith(other)).toBe(enabled);
     } finally {
       vi.mocked(statSync).mockImplementation(real);
+    }
+  });
+
+  it('compares names by the folder listing where the volume has no file numbers', () => {
+    const work = join(base, 'work');
+    mkdirSync(join(work, 'public'));
+    const real = vi.mocked(lstatSync).getMockImplementation()!;
+    // Every name in any letter case exists, as on a volume that ignores case, and none has a file number.
+    vi.mocked(lstatSync).mockImplementation(((path: string, options: object) => (
+      dirname(path) === work ? { dev: 7n, ino: 0n } : real(path, options as { bigint: true })
+    )) as unknown as typeof lstatSync);
+    try {
+      expect(enabledWith('public')).toBe(true);
+      expect(enabledWith('work/public')).toBe(true);
+      expect(enabledWith('SECRET')).toBe(false);
+      if (!existsSync(join(work, 'Secret'))) {
+        mkdirSync(join(work, 'Secret'));
+        expect(enabledWith('Secret')).toBe(true);
+      }
+    } finally {
+      vi.mocked(lstatSync).mockImplementation(real);
     }
   });
 
