@@ -65,7 +65,7 @@ const PROXY_ENV: readonly string[] = [
 const MARKER_ENV: readonly string[] = ['OMC_SERVICE', 'OMC_SERVICE_NAME', 'OMC_SERVICE_LAUNCHER'];
 
 /** Switches install never writes: the service reads them from settings.json, so a shell value stays out of the unit. */
-const NEVER_COPIED: readonly string[] = ['OMC_RECOVER'];
+const NEVER_COPIED: readonly string[] = ['OMC_RECOVER', 'OMC_EVENT_WATCH'];
 
 /** The GitHub host and config dir. event-watch reads them from settings.json; the other services do not look there. */
 const GITHUB_ENV: readonly string[] = ['GH_HOST', 'GH_CONFIG_DIR'];
@@ -124,7 +124,6 @@ export function recordedEnv(
   const notSaved: string[] = [];
   const overridden: string[] = [];
   const login = LOGIN_ENV[name] ?? [];
-  const written: readonly string[] = name === 'event-watch' ? [...MARKER_ENV, 'OMC_EVENT_WATCH'] : MARKER_ENV;
 
   const configDir = shell.CLAUDE_CONFIG_DIR?.trim() || shell.OMC_CLAUDE_CONFIG_DIR?.trim();
   if (configDir) values.CLAUDE_CONFIG_DIR = resolve(expandHome(configDir));
@@ -147,7 +146,7 @@ export function recordedEnv(
   ]);
   for (const key of candidates) {
     const value = shell[key];
-    if (value === undefined || value.trim() === '' || written.includes(key)) continue;
+    if (value === undefined || value.trim() === '' || MARKER_ENV.includes(key)) continue;
     if (settingsDecides(name, key) && Object.prototype.hasOwnProperty.call(settings, key)) {
       if (settings[key] !== value) overridden.push(key);
       continue;
@@ -165,6 +164,5 @@ export function recordedEnv(
     }
   }
 
-  if (name === 'event-watch') values.OMC_EVENT_WATCH = '1';
   return { values, fromShell, notSaved, overridden };
 }

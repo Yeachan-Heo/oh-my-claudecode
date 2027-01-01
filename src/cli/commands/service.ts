@@ -74,37 +74,49 @@ function lingerOff(): boolean {
   }
 }
 
-function sessionRecordingOn(): boolean {
-  try {
-    return loadPanelWith(withoutOldSessionValues(commandDeps()).deps).features.find((view) => view.id === 'recover')?.state === 'on';
-  } catch {
-    return false;
-  }
-}
+/** The switch of each service that has one. install turns it on in settings.json, the only file the service reads at every start. */
+const SWITCHES: Partial<Record<ServiceName, { variable: string; on: string }>> = {
+  recover: {
+    variable: 'OMC_RECOVER',
+    on: 'Session recording is on (OMC_RECOVER=1 in settings.json). Sessions that are already open are covered after you restart them.',
+  },
+  'event-watch': { variable: 'OMC_EVENT_WATCH', on: 'event-watch is on (OMC_EVENT_WATCH=1 in settings.json).' },
+};
 
 /**
- * `install recover` turns session recording on first, through the feature panel, the same way `omc features enable recover`
- * does. Returns false, after printing why, when recording is still off, so that no unit is written.
+ * Turns the switch of a service on in settings.json, through the feature panel, the same way `omc features enable` does. The shell
+ * and the project files do not count: the variable is left out of the deps, and the home directory stands in for the project. Returns
+ * false, after printing why, when settings.json does not hold `1` afterwards, so that no unit is written.
  */
-async function enableSessionRecording(): Promise<boolean> {
-  const deps = withoutOldSessionValues(commandDeps()).deps;
-  const before = loadPanelWith(deps).features.find((view) => view.id === 'recover');
+async function enableSwitch(name: ServiceName, { variable, on }: { variable: string; on: string }): Promise<boolean> {
+  if (name === 'recover' && commandDeps().env.OMC_RECOVER === '0') {
+    console.error(
+      'Session recording is still off here, so recover will find nothing. OMC_RECOVER=0 is set in this shell: unset it, then install again.',
+    );
+    return false;
+  }
+  const base = withoutOldSessionValues(commandDeps()).deps;
+  const env = { ...base.env };
+  delete env[variable];
+  const deps = { ...base, env, cwd: homedir() };
+  const before = loadPanelWith(deps).features.find((view) => view.id === name);
   if (before === undefined) {
-    console.error('The recover feature is not in the feature panel.');
+    console.error(`The ${name} feature is not in the feature panel.`);
     return false;
   }
   if (before.state !== 'on') {
-    const [result] = await applyChangesWith(deps, [{ target: { feature: 'recover' }, to: 'on', expected: before.revision }]);
+    const [result] = await applyChangesWith(deps, [{ target: { feature: name }, to: 'on', expected: before.revision }]);
     if (result.status === 'refused' || result.status === 'failed' || result.status === 'skipped') {
       console.error(result.message);
       return false;
     }
   }
-  if (!sessionRecordingOn()) {
-    console.error('Session recording is still off here, so recover will find nothing. See: omc features show recover');
+  // The file is read again: the value that the service will see is the one that was written.
+  if (userSettingsEnv().env[variable] !== '1') {
+    console.error(`settings.json does not hold ${variable}=1, so ${name} would not run. See: omc features show ${name}`);
     return false;
   }
-  console.log('Session recording is on (OMC_RECOVER=1 in settings.json). Sessions that are already open are covered after you restart them.');
+  console.log(on);
   return true;
 }
 
@@ -228,8 +240,11 @@ async function installServices(names: ServiceName[], childArgs: string[]): Promi
     console.error('event-watch is turned off in settings.json. Nothing was changed. Run: omc features enable event-watch');
     return 2;
   }
-  if (names.includes('recover') && !(await enableSessionRecording())) return 2;
-  // Session recording may have just been written to settings.json, so the values are read again.
+  for (const name of names) {
+    const switchOf = SWITCHES[name];
+    if (switchOf !== undefined && !(await enableSwitch(name, switchOf))) return 2;
+  }
+  // A switch may have just been written to settings.json, so the values are read again.
   const after = settingsForInstall();
   if (after === null) return 2;
   const plans = plansFor(names, launcher, after.env);
@@ -362,15 +377,14 @@ function uninstallServices(names: ServiceName[]): number {
 }
 
 function statusServices(json: boolean): number {
-  const recording = sessionRecordingOn();
-  const eventWatchOff = eventWatchOffIn(userSettingsEnv().env);
+  const settings = userSettingsEnv().env;
   const rows = NAMES.map((name) => {
     const status = serviceStatus(name);
-    if (name === 'recover' && status.state !== 'not installed' && !recording) {
+    if (name === 'recover' && status.state !== 'not installed' && settings.OMC_RECOVER !== '1') {
       return { name, ...status, reason: 'session recording is off; run omc features enable recover' };
     }
-    if (name === 'event-watch' && status.state !== 'not installed' && eventWatchOff) {
-      return { name, ...status, reason: 'turned off in settings.json; run omc features enable event-watch' };
+    if (name === 'event-watch' && status.state !== 'not installed' && settings.OMC_EVENT_WATCH !== '1') {
+      return { name, ...status, reason: 'event-watch is off in settings.json; run omc features enable event-watch' };
     }
     return { name, ...status };
   });

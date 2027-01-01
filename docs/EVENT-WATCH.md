@@ -5,7 +5,7 @@ status page and websocket subscriptions, and sends one notification per change
 through the notification platforms in `.omc-config.json`.
 
 It is off unless `OMC_EVENT_WATCH=1` is set. Without it the command exits with
-code 1 and starts no process. For `omc` commands run in a terminal, a value in your shell wins over settings.json; for a service, settings.json wins.
+code 1 and starts no process. For `omc` commands run in a terminal, a value in your shell wins over settings.json; for a service, only settings.json counts.
 
 ## Usage
 
@@ -467,9 +467,9 @@ the watcher keeps running.
 omc service install event-watch -- --git /home/you/src/app --gh owner/app --gh-status
 ```
 
-`omc service install event-watch` writes the user service (the systemd unit `omc-event-watch.service` on Linux, the launchd agent `com.oh-my-claudecode.event-watch` on macOS), starts it, and sets `OMC_EVENT_WATCH=1` in it; a value in settings.json wins over that. Words after `--` are the watcher options. Write each path in full: the unit runs without a shell, so `~` is not expanded. Repeat `--git` for each repository to watch.
+`omc service install event-watch` writes the user service (the systemd unit `omc-event-watch.service` on Linux, the launchd agent `com.oh-my-claudecode.event-watch` on macOS) and starts it. The unit does not carry `OMC_EVENT_WATCH`: install turns the switch on in settings.json, through the feature panel, and checks that it was saved. Words after `--` are the watcher options. Write each path in full: the unit runs without a shell, so `~` is not expanded. Repeat `--git` for each repository to watch.
 
-`omc features disable event-watch` pauses the service. It turns the switch off in settings.json. Within about 30 seconds the running watcher exits, or, while a rule session runs, when that session ends. The service then checks settings.json every 30 seconds and starts no watcher while the switch is off. `omc features enable event-watch` starts it again, without an install. `omc service install event-watch` refuses with exit code 2 while the switch is off in settings.json, and tells you to run `omc features enable event-watch`.
+`omc features disable event-watch` and `omc features reset event-watch` stop the service. Each one turns the switch off in settings.json; any value other than `1`, or no value, counts as off. Within about 30 seconds the running watcher exits, or, while a rule session runs, when that session ends. The service then checks settings.json every 30 seconds and starts no watcher while the switch is off. `omc features enable event-watch` starts it again, without an install.
 
 `omc service status` shows whether the service runs. `omc service uninstall event-watch` stops it and removes the unit. Restart rules and logs: see [Services](REFERENCE.md#services-omc-service).
 

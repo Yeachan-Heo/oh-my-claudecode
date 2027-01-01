@@ -131,6 +131,17 @@ describe.runIf(process.platform === 'linux')('omc service install recover', () =
     expect(printed(logSpy)).toContain('Session recording is on (OMC_RECOVER=1 in settings.json).');
   });
 
+  it('writes OMC_RECOVER=1 to settings.json when only the shell sets it, and the unit does not carry it', async () => {
+    process.env.OMC_RECOVER = '1';
+
+    const code = await serviceCommand(['install', 'recover']);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')).env.OMC_RECOVER).toBe('1');
+    expect(existsSync(unitPath('recover'))).toBe(true);
+    expect(readFileSync(unitPath('recover'), 'utf8')).not.toContain('OMC_RECOVER');
+  });
+
   it('writes no unit and exits 2 when the settings write is refused', async () => {
     writeFileSync(join(configDir, 'settings.json'), '{');
 
@@ -149,6 +160,19 @@ describe.runIf(process.platform === 'linux')('omc service install recover', () =
     expect(code).toBe(2);
     expect(existsSync(unitPath('recover'))).toBe(false);
     expect(printed(errorSpy)).toContain('Session recording is still off here, so recover will find nothing.');
+  });
+
+  it('warns in status when settings.json lacks OMC_RECOVER=1, even if the shell sets it', async () => {
+    await serviceCommand(['install', 'recover']);
+    writeSettings({});
+    process.env.OMC_RECOVER = '1';
+    logSpy.mockClear();
+
+    const code = await serviceCommand(['status', '--json']);
+
+    expect(code).toBe(0);
+    const rows = JSON.parse(printed(logSpy)) as { name: string; reason: string | null }[];
+    expect(rows.find((row) => row.name === 'recover')?.reason).toBe('session recording is off; run omc features enable recover');
   });
 
   it('keeps recording on after uninstall and says how to turn it off', async () => {
@@ -235,7 +259,7 @@ describe.runIf(process.platform === 'linux')('omc service install in a Claude Co
   it('installs when settings.json sets that switch', async () => {
     process.env.CLAUDECODE = '1';
     process.env.OMC_TELEGRAM = '1';
-    writeSettings({ OMC_TELEGRAM: '1' });
+    writeSettings({ OMC_TELEGRAM: '1', OMC_STATE_DIR: stateDir });
 
     const code = await serviceCommand(['install', 'wait']);
 
@@ -370,7 +394,32 @@ describe.runIf(process.platform === 'linux')('omc service event-watch arguments'
     expect(code).toBe(0);
     const unit = readFileSync(unitPath('event-watch'), 'utf8');
     expect(unit).toContain('event-watch --git /srv/app --gh-status');
-    expect(unit).toContain('OMC_EVENT_WATCH=1');
+    // The switch is not in the unit: settings.json holds it, and the program start reads it there at every start.
+    expect(unit).not.toContain('OMC_EVENT_WATCH');
+    expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')).env.OMC_EVENT_WATCH).toBe('1');
+  });
+
+  it('writes OMC_EVENT_WATCH=1 to settings.json when settings.json does not set it', async () => {
+    const code = await serviceCommand(['install', 'event-watch']);
+
+    expect(code).toBe(0);
+    expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')).env.OMC_EVENT_WATCH).toBe('1');
+    expect(existsSync(unitPath('event-watch'))).toBe(true);
+  });
+
+  it('warns in status when settings.json does not set OMC_EVENT_WATCH=1, even if the shell does', async () => {
+    await serviceCommand(['install', 'event-watch']);
+    writeSettings({});
+    process.env.OMC_EVENT_WATCH = '1';
+    logSpy.mockClear();
+
+    const code = await serviceCommand(['status', '--json']);
+
+    expect(code).toBe(0);
+    const rows = JSON.parse(printed(logSpy)) as { name: string; reason: string | null }[];
+    expect(rows.find((row) => row.name === 'event-watch')?.reason).toBe(
+      'event-watch is off in settings.json; run omc features enable event-watch',
+    );
   });
 
   it('refuses arguments for any other service and writes no unit', async () => {

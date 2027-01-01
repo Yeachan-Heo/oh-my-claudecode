@@ -47,7 +47,7 @@ const PROBE_TIMEOUT_MS = 3000;
 const NOTIFY_TIMEOUT_MS = 60_000;
 const SWITCH_POLL_MS = 30_000;
 
-/** The variable that switches a service on: without it the launcher does not run the child (recover exits 0, event-watch waits). */
+/** The variable that switches a service on. Only settings.json decides it: without it there the launcher does not run the child (recover exits 0, event-watch waits). */
 const SWITCH = { recover: 'OMC_RECOVER', 'event-watch': 'OMC_EVENT_WATCH' };
 
 const PROXY_NAMES = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
@@ -487,7 +487,7 @@ export async function runLaunch(argv, deps) {
       const env = { ...recorded, ...settings };
 
       const sw = SWITCH[name];
-      if (sw !== undefined && env[sw] !== '1') {
+      if (sw !== undefined && settings[sw] !== '1') {
         // recover runs once per start, so a switch that is off ends it with 0. event-watch is checked again every 30 s.
         if (name === 'recover') {
           Object.assign(state, { last_exit: 0, last_exit_at: nowIso() });

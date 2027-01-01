@@ -4501,6 +4501,13 @@ async function pollLoop(): Promise<void> {
 
   const config = await buildDaemonConfig();
   if (!config) {
+    // Under the service, no config means wait for a settings change: SERVICE_BUSY_EXIT restarts it without counting a failure.
+    if (process.env.OMC_SERVICE === "1") {
+      log(
+        "No notification config for the reply listener: nothing to listen to, the service waits for a settings change",
+      );
+      process.exit(SERVICE_BUSY_EXIT);
+    }
     log("ERROR: No notification config found for reply listener, exiting");
     process.exit(1);
   }

@@ -153,7 +153,7 @@ beforeEach(() => {
   delete env.OMC_RECOVER;
   delete env.HTTPS_PROXY;
   delete env.ANTHROPIC_API_KEY;
-  env.OMC_EVENT_WATCH = '1';
+  delete env.OMC_EVENT_WATCH;
 });
 
 afterEach(() => {
@@ -201,6 +201,19 @@ function recordNpm(root: string, name = 'wait'): void {
 
 function setPlan(steps: object[]): void {
   writeFileSync(planFile, JSON.stringify(steps));
+}
+
+/** Turns the event-watch switch on in settings.json, where the service reads it. */
+function enableEventWatch(): void {
+  writeFileSync(join(configDir, 'settings.json'), JSON.stringify({ env: { OMC_EVENT_WATCH: '1' } }));
+}
+
+/** A sleep that records the pause and then ends the run by rejecting, so a launcher that keeps pausing cannot loop forever. */
+function endAtPause(): (ms: number) => Promise<void> {
+  return async (ms: number): Promise<void> => {
+    sleeps.push(ms);
+    throw new Error('paused');
+  };
 }
 
 function childRuns(): ChildRun[] {
@@ -310,6 +323,7 @@ describe('the environment file and the way the program start is run', () => {
 describe('the arguments after the name', () => {
   it('passes every argument through when there is no environment file, with --restart-self first', async () => {
     pluginRoot('5.32.0');
+    enableEventWatch();
     setPlan([{ exit: 0 }]);
 
     expect(await runLaunch(['event-watch', '--restart-self', '--git', '/repo', '--rules-only'], deps())).toBe(0);
@@ -330,6 +344,7 @@ describe('the arguments after the name', () => {
     pluginRoot('5.32.0');
     const envFile = join(tmp, 'watch.env.json');
     writeFileSync(envFile, JSON.stringify({ LAUNCH_TEST_EXAMPLE: 'from-file' }));
+    enableEventWatch();
     setPlan([{ exit: 2 }, { exit: 0 }]);
 
     expect(await runLaunch(['event-watch', '--env-file', envFile, '--restart-self', '--rules-only'], deps())).toBe(0);
@@ -344,6 +359,7 @@ describe('the arguments after the name', () => {
     pluginRoot('5.32.0');
     const envFile = join(tmp, 'watch.env.json');
     writeFileSync(envFile, JSON.stringify({ LAUNCH_TEST_EXAMPLE: 'from-file' }));
+    enableEventWatch();
     setPlan([{ exit: 0 }]);
 
     expect(await runLaunch(['event-watch', '--rules-only', '--env-file', envFile, '--git', '/repo'], deps())).toBe(0);
@@ -441,9 +457,8 @@ describe('settings.json and the program start', () => {
     expect(stderr.split('\n').filter((line) => line.includes('settings.json'))).toHaveLength(1);
   });
 
-  it('does not run event-watch while OMC_EVENT_WATCH is not 1, and starts it when settings.json turns it on', async () => {
+  it('does not run event-watch while settings.json has no OMC_EVENT_WATCH=1, and starts it when settings.json turns it on', async () => {
     pluginRoot('5.32.0');
-    env.OMC_EVENT_WATCH = '0';
     setPlan([{ exit: 0 }]);
     const turnOn = async (ms: number): Promise<void> => {
       sleeps.push(ms);
@@ -453,6 +468,36 @@ describe('settings.json and the program start', () => {
     expect(await runLaunch(['event-watch'], { ...deps(), sleep: turnOn })).toBe(0);
     expect(sleeps).toEqual([30_000]);
     expect(childRuns().map((run) => run.args)).toEqual([['event-watch', '--foreground']]);
+  });
+
+  it('does not run event-watch when only the unit says OMC_EVENT_WATCH=1 and settings.json has no switch', async () => {
+    pluginRoot('5.32.0');
+    env.OMC_EVENT_WATCH = '1';
+    setPlan([{ exit: 0 }]);
+
+    await expect(runLaunch(['event-watch'], { ...deps(), sleep: endAtPause() })).rejects.toThrow('paused');
+    expect(sleeps).toEqual([30_000]);
+    expect(childRuns()).toEqual([]);
+  });
+
+  it('does not start event-watch again after 75 once settings.json no longer sets its switch', async () => {
+    pluginRoot('5.32.0');
+    env.OMC_EVENT_WATCH = '1';
+    enableEventWatch();
+    setPlan([{ exit: 75, settings: JSON.stringify({ env: {} }) }, { exit: 0 }]);
+
+    await expect(runLaunch(['event-watch'], { ...deps(), sleep: endAtPause() })).rejects.toThrow('paused');
+    expect(childRuns()).toHaveLength(1);
+    expect(sleeps).toEqual([30_000]);
+  });
+
+  it('runs no recover child when only the unit says OMC_RECOVER=1', async () => {
+    pluginRoot('5.32.0');
+    env.OMC_RECOVER = '1';
+    setPlan([{ exit: 0 }]);
+
+    expect(await runLaunch(['recover'], deps())).toBe(0);
+    expect(childRuns()).toEqual([]);
   });
 
   it('runs no recover child while settings.json sets OMC_RECOVER to 0, and exits 0', async () => {
@@ -472,7 +517,12 @@ describe('settings.json and the program start', () => {
     writeFileSync(
       join(configDir, 'settings.json'),
       JSON.stringify({
-        env: { OMC_RECOVER: '1', HTTPS_PROXY: 'http://user:pass@proxy:3128', ANTHROPIC_API_KEY: 'key-from-settings' },
+        env: {
+          OMC_RECOVER: '1',
+          OMC_EVENT_WATCH: '1',
+          HTTPS_PROXY: 'http://user:pass@proxy:3128',
+          ANTHROPIC_API_KEY: 'key-from-settings',
+        },
       }),
     );
     for (const name of ['recover', 'event-watch', 'reply-listener']) {
@@ -625,6 +675,7 @@ describe('what the child gets', () => {
 
   it('passes the arguments given after event-watch to its foreground command', async () => {
     pluginRoot('5.32.0');
+    enableEventWatch();
     setPlan([{ exit: 0 }]);
 
     expect(await runLaunch(['event-watch', '--rules-only'], deps())).toBe(0);

@@ -135,16 +135,17 @@ describe('recordedEnv', () => {
     expect(values.CLAUDE_CONFIG_DIR).toBe(join(home, 'x'));
   });
 
-  it('writes the service markers, and event-watch is on whatever the shell says', () => {
-    const eventWatch = record('event-watch', { OMC_EVENT_WATCH: '0' });
+  it('writes the service markers, and never copies the event-watch switch from the shell', () => {
+    const eventWatch = record('event-watch', { OMC_EVENT_WATCH: '1' });
     expect(eventWatch.values).toMatchObject({
       OMC_SERVICE: '1',
       OMC_SERVICE_NAME: 'event-watch',
       OMC_SERVICE_LAUNCHER: LAUNCHER,
-      OMC_EVENT_WATCH: '1',
     });
+    expect(eventWatch.values).not.toHaveProperty('OMC_EVENT_WATCH');
     expect(eventWatch.fromShell).toEqual([]);
-    expect(record('wait', {}).values).not.toHaveProperty('OMC_EVENT_WATCH');
+    expect(eventWatch.notSaved).toEqual(['OMC_EVENT_WATCH']);
+    expect(record('wait', { OMC_EVENT_WATCH: '1' }).notSaved).toEqual(['OMC_EVENT_WATCH']);
   });
 
   it('never copies OMC_RECOVER from the shell and names it in notSaved', () => {
