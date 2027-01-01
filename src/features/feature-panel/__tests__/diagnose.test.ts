@@ -1430,6 +1430,18 @@ describe('diagnosis of settings and config files', () => {
     expect(findings).toContainEqual({ status: 'ok', message: 'omc-jsonc:companyContext.name: set.' });
   });
 
+  it('reads finalize.commands of omc-jsonc from the project file only, as omc finalize does', async () => {
+    const setting: SettingEntry = { kind: 'value', name: 'omc-jsonc:finalize.commands', feature: 'finalizing' };
+    const registry = registryOf([feature({ id: 'finalizing' })], [setting]);
+    const finalizing = () => diagnoseFeatureWith(depsWith({ env: { PATH: '' }, registry }), 'finalizing', ctxWith());
+
+    writeJson(getConfigPaths().user, { finalize: { commands: ['npm test'] } });
+    expect(await finalizing()).toContainEqual({ status: 'ok', message: 'omc-jsonc:finalize.commands: not set.' });
+
+    writeJson(join(project, '.claude', 'omc.jsonc'), { finalize: { commands: ['npm test'] } });
+    expect(await finalizing()).toContainEqual({ status: 'ok', message: 'omc-jsonc:finalize.commands: set.' });
+  });
+
   it('does not judge the home settings file as a project file, even when it is not an object', async () => {
     const home = join(root, 'home');
     process.env.CLAUDE_CONFIG_DIR = join(home, '.claude');

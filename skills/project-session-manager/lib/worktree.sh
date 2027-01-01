@@ -621,6 +621,7 @@ psm_symref_branch() {
 }
 
 # Prints git's reason for a failed command from its output: the first `fatal:` or `error:` line, else the first line.
+# When the first line is not that reason, it follows the reason, so ssh's `Permission denied` line is kept.
 # Usage: psm_git_failure_reason <output>
 psm_git_failure_reason() {
     local line reason="" first=""
@@ -634,7 +635,12 @@ psm_git_failure_reason() {
     done <<< "$1"
     reason="${reason:-$first}"
     reason="${reason:-git failed}"
-    printf '%s\n' "${reason%.}"
+    reason="${reason%.}"
+    first="${first%.}"
+    if [[ -n "$first" && "$first" != "$reason" ]]; then
+        reason="${reason}. ${first}"
+    fi
+    printf '%s\n' "$reason"
 }
 
 # Chooses the repository and commit that a new branch starts from. Prints remote|base|sha: remote is a remote name or an
@@ -769,6 +775,14 @@ psm_base_source() {
         fi
         printf '%s|%s|%s\n' "$remote" "$base" "$sha"
     )
+}
+
+# Prints the base of a branch that already exists: its branch.<name>.psmBase when one is recorded, else the given base, else main.
+# Usage: psm_existing_branch_base <local_repo> <branch_name> [base]
+psm_existing_branch_base() {
+    local local_repo="$1" branch_name="$2" base="${3:-}" recorded=""
+    recorded=$(git -C "$local_repo" config --get "branch.${branch_name}.psmBase") || recorded=""
+    printf '%s\n' "${recorded:-${base:-main}}"
 }
 
 # Create a worktree for PR review

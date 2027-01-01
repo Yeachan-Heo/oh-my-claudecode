@@ -910,7 +910,7 @@ export async function teleportCommand(
         forkStart = { ...source, ...resolveBaseCommit(repoRoot, source.remote, requestedBase) };
       } catch (err) {
         const reason = fetchFailureReason(err);
-        const error = `Could not fetch ${requestedBase || 'the default branch'} from ${source.target}: ${reason}. No worktree was created. To start from origin instead, use --base origin/${base}, or run git config omc.baseRemote origin to keep it for this project.`;
+        const error = `Could not fetch ${requestedBase || 'the default branch'} from ${source.target}: ${reason}. No worktree was created. To start from origin instead, use --base origin/${requestedBase || '<branch>'}, or run git config omc.baseRemote origin to keep it for this project.`;
         if (!options.json) {
           console.error(chalk.red(error));
         }

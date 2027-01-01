@@ -147,6 +147,7 @@ async function retryUnderLock(input: RetryTeamTaskInput): Promise<RetryTeamTaskR
         value: String(settingError.value ?? ''),
         provider: String(settingError.provider ?? ''),
         allowed: typeof settingError.allowed === 'string' ? settingError.allowed : undefined,
+        reason: errorMessage(error),
       });
     }
     throw error;

@@ -688,6 +688,13 @@ export async function notifyMailboxTarget(params: {
   messageId: string;
   cwd: string;
 }): Promise<DispatchOutcome> {
+  // A remote worker's pane lives on its host, where the remote bridge announces the message. The local pane is not written.
+  // An unreadable config is left to the guarded attempt below, which reports it as a busy notification.
+  const recipient = await teamReadConfig(params.teamName, params.cwd)
+    .then((config) => config?.workers.find((worker) => worker.name === params.toWorker))
+    .catch(() => undefined);
+  if (recipient?.remote !== undefined) return { ok: true, transport: 'none', reason: 'remote_bridge' };
+
   return runMailboxNotificationAttempt({
     teamName: params.teamName,
     recipient: params.toWorker,

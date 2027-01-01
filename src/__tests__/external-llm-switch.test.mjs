@@ -205,8 +205,8 @@ async function runAutoMemory(box, env) {
   const transcript = join(claudeProjects, 'old.jsonl');
   const stamp = new Date().toISOString();
   writeFileSync(transcript, [
-    JSON.stringify({ type: 'user', timestamp: stamp, message: { role: 'user', content: 'Fix the build.' } }),
-    JSON.stringify({ type: 'assistant', timestamp: stamp, message: { role: 'assistant', content: [{ type: 'text', text: 'Done: the build uses tabs.' }] } }),
+    JSON.stringify({ type: 'user', timestamp: stamp, cwd: realpathSync(box.project), message: { role: 'user', content: 'Fix the build.' } }),
+    JSON.stringify({ type: 'assistant', timestamp: stamp, cwd: realpathSync(box.project), message: { role: 'assistant', content: [{ type: 'text', text: 'Done: the build uses tabs.' }] } }),
   ].join('\n') + '\n');
   const at = new Date(Date.now() - 20 * HOUR);
   utimesSync(transcript, at, at);

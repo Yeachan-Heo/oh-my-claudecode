@@ -483,7 +483,7 @@ async function trunkRefusal(
   const failure = await deleteTrunks(io, python, dir, answers.twilioToken, answers.secrets);
   if (failure === null) return `${cause} The trunks this run made were removed. Run setup again.`;
   undo.retain(phonePaths().root);
-  return `${cause} ${failure} The phone files are kept, so omc phone remove deletes the trunks; run it, then setup again. If it cannot, it deletes the files and names the trunks to delete by hand: ${TRUNKS_BY_HAND}.`;
+  return `${cause} ${failure} The phone files are kept, so omc phone remove deletes the trunks; run it, then setup again. If it cannot, it asks whether to delete the files and names the trunks to delete by hand: ${TRUNKS_BY_HAND}.`;
 }
 
 function secretValues(answers: Answers): string[] {

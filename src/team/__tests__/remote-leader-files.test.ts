@@ -5,13 +5,14 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, truncateSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { readShutdownAck } from '../monitor.js';
 import { readProviderState } from '../provider-state.js';
 import {
   acceptHostFile,
+  leaderFileMissing,
   leaderFilesFor,
   REMOTE_DIR_MAX_ENTRIES,
   type HostFileInput,
@@ -71,11 +72,22 @@ function accept(path: string, body: string | Buffer | object, overrides: HostOve
     worker: WORKER,
     path,
     bytes,
-    hostState: { now: iso(0), launch_attempt_id: HOST_ATTEMPT },
+    hostState: { now: iso(0), launch_attempt_id: HOST_ATTEMPT, received_ms: NOW },
     panelLaunchAttemptId: PANEL_ATTEMPT,
     nowMs: NOW,
     ...overrides,
   });
+}
+
+/** Whether the file system of a directory finds a name under another letter case, as the default macOS and Windows file systems do. */
+function ignoresLetterCase(directory: string): boolean {
+  const probe = join(directory, 'LetterCase.probe');
+  writeFileSync(probe, '');
+  try {
+    return existsSync(join(directory, 'lettercase.probe'));
+  } finally {
+    rmSync(probe, { force: true });
+  }
 }
 
 beforeEach(() => {
@@ -202,6 +214,42 @@ describe('leaderFilesFor', () => {
     );
   });
 
+  it('replaces the leader repository path only at a name boundary', () => {
+    const repo = join(base, 'repo');
+    put(`workers/${WORKER}/inbox.md`, `Repo: ${repo}. Old copy: ${repo}-old/src. Part: ${repo}/src.\n`);
+
+    const inbox = leaderFilesFor({
+      teamRoot,
+      worker: WORKER,
+      assignedTasks: [],
+      firstSync: false,
+      rewrite: { ...rewrite(), localRepo: repo },
+    }).files.find((file) => file.path === `workers/${WORKER}/inbox.md`);
+    if (inbox === undefined) throw new Error('inbox.md was not sent');
+
+    expect(inbox.read().toString('utf8')).toContain(`Repo: ${REMOTE_REPO}. Old copy: ${repo}-old/src. Part: ${REMOTE_REPO}/src.`);
+  });
+
+  it('replaces a repository path after a URL scheme, a short option or an equals sign, and leaves a longer name that starts with it', () => {
+    const repo = join(base, 'repo');
+    put(`workers/${WORKER}/inbox.md`, `Clone: file://${repo}/src. Build: -I${repo}/include. Root: --root=${repo}/src. Old: ${repo}-old/src.\n`);
+
+    const inbox = leaderFilesFor({
+      teamRoot,
+      worker: WORKER,
+      assignedTasks: [],
+      firstSync: false,
+      rewrite: { ...rewrite(), localRepo: repo },
+    }).files.find((file) => file.path === `workers/${WORKER}/inbox.md`);
+    if (inbox === undefined) throw new Error('inbox.md was not sent');
+
+    // The leader's path in a file URL, after a short option, or after `=` is a path to the leader's repository, so the host gets its own.
+    // A name that only begins with the repository path (`repo-old`) is a different name and stays.
+    expect(inbox.read().toString('utf8')).toContain(
+      `Clone: file://${REMOTE_REPO}/src. Build: -I${REMOTE_REPO}/include. Root: --root=${REMOTE_REPO}/src. Old: ${repo}-old/src.`,
+    );
+  });
+
   it('sends the first 200 entries of a directory and reports the rest', () => {
     seedLeaderState();
     const dir = join(teamRoot, `workers/${WORKER}/files/in/many`);
@@ -267,6 +315,34 @@ describe('leaderFilesFor', () => {
   });
 });
 
+describe('leaderFileMissing', () => {
+  it('is false for a file that is there and true for one that is not', () => {
+    put(`workers/${WORKER}/files/in/here.txt`, 'x');
+
+    expect(leaderFileMissing(teamRoot, `workers/${WORKER}/files/in/here.txt`)).toBe(false);
+    expect(leaderFileMissing(teamRoot, `workers/${WORKER}/files/in/gone.txt`)).toBe(true);
+  });
+
+  it('is true where a directory of the leader stands in place of the file', () => {
+    put(`workers/${WORKER}/files/in/folder/keep.txt`, 'x');
+
+    expect(leaderFileMissing(teamRoot, `workers/${WORKER}/files/in/folder`)).toBe(true);
+  });
+
+  it('is true under the old name of a file and a folder the leader renamed only in letter case, and false under the new one', () => {
+    const inbox = join(teamRoot, `workers/${WORKER}/files/in`);
+    put(`workers/${WORKER}/files/in/a.txt`, 'x');
+    put(`workers/${WORKER}/files/in/dir/x`, 'x');
+    renameSync(join(inbox, 'a.txt'), join(inbox, 'A.txt'));
+    renameSync(join(inbox, 'dir'), join(inbox, 'Dir'));
+
+    expect(leaderFileMissing(teamRoot, `workers/${WORKER}/files/in/a.txt`)).toBe(true);
+    expect(leaderFileMissing(teamRoot, `workers/${WORKER}/files/in/dir/x`)).toBe(true);
+    expect(leaderFileMissing(teamRoot, `workers/${WORKER}/files/in/A.txt`)).toBe(false);
+    expect(leaderFileMissing(teamRoot, `workers/${WORKER}/files/in/Dir/x`)).toBe(false);
+  });
+});
+
 describe('acceptHostFile', () => {
   const STATUS = `workers/${WORKER}/status.json`;
 
@@ -310,7 +386,7 @@ describe('acceptHostFile', () => {
       launch_attempt_id: HOST_ATTEMPT,
       updated_at: iso(FIVE_MINUTES),
       transcript_path: '/host/rollout.jsonl',
-    }, { hostState: { now: iso(FIVE_MINUTES), launch_attempt_id: HOST_ATTEMPT } });
+    }, { hostState: { now: iso(FIVE_MINUTES), launch_attempt_id: HOST_ATTEMPT, received_ms: NOW } });
 
     expect(answer).toEqual({});
     expect(json(path)).toEqual({
@@ -331,7 +407,7 @@ describe('acceptHostFile', () => {
   it('moves the clock fields of a heartbeat and a shutdown ack, as the leader readers see them', async () => {
     const heartbeat = `workers/${WORKER}/heartbeat.json`;
     const ack = `workers/${WORKER}/shutdown-ack.json`;
-    const hostState = { now: iso(FIVE_MINUTES), launch_attempt_id: HOST_ATTEMPT };
+    const hostState = { now: iso(FIVE_MINUTES), launch_attempt_id: HOST_ATTEMPT, received_ms: NOW };
 
     expect(accept(heartbeat, { pid: 7, last_turn_at: iso(FIVE_MINUTES), turn_count: 2, alive: true }, { hostState })).toEqual({});
     expect(accept(ack, { status: 'accept', reason: 'ok', updated_at: iso(FIVE_MINUTES) }, { hostState })).toEqual({});
@@ -340,9 +416,19 @@ describe('acceptHostFile', () => {
     await expect(readShutdownAck(TEAM, WORKER, base)).resolves.toEqual({ status: 'accept', reason: 'ok', updated_at: iso(0) });
   });
 
+  it('moves the clock fields by the time the host line arrived, not by the leader clock at the store', () => {
+    const path = `workers/${WORKER}/verdict.json`;
+    const answer = accept(path, {
+      role: 'critic', task_id: '1', verdict: 'approve', summary: 'ok', findings: [], recorded_at: iso(0),
+    }, { hostState: { now: iso(0), received_ms: NOW }, nowMs: NOW + 30_000 });
+
+    expect(answer).toEqual({});
+    expect(json(path)).toMatchObject({ recorded_at: iso(0) });
+  });
+
   it('leaves an empty or missing clock field alone and moves the others', () => {
     const path = `workers/${WORKER}/verdict.json`;
-    const hostState = { now: iso(FIVE_MINUTES) };
+    const hostState = { now: iso(FIVE_MINUTES), received_ms: NOW };
     expect(accept(path, {
       role: 'critic', task_id: '1', verdict: 'approve', summary: 'ok', findings: [], at: '', recorded_at: iso(FIVE_MINUTES),
     }, { hostState })).toEqual({});
@@ -489,6 +575,14 @@ describe('acceptHostFile', () => {
     expect(text(`${dir}/old-0.txt`)).toBe('replaced');
   });
 
+  it('stores a new file in a files/out directory that holds 200 subdirectories, because only files count toward the limit', () => {
+    const dir = `workers/${WORKER}/files/out`;
+    for (let index = 0; index < REMOTE_DIR_MAX_ENTRIES; index += 1) put(`${dir}/sub-${index}/keep.txt`, 'x');
+
+    expect(accept(`${dir}/new.txt`, 'x')).toEqual({});
+    expect(text(`${dir}/new.txt`)).toBe('x');
+  });
+
   it('refuses a new directory under files/out when the directory above it already holds 200 entries', () => {
     const dir = `workers/${WORKER}/files/out`;
     for (let index = 0; index < REMOTE_DIR_MAX_ENTRIES; index += 1) put(`${dir}/old-${index}.txt`, 'x');
@@ -520,11 +614,55 @@ describe('acceptHostFile', () => {
     expect(text(`${dir}/report.txt`)).toBe('kept');
   });
 
-  it.skipIf(process.platform === 'win32')('refuses a host file whose name is a directory the leader holds', () => {
+  it('refuses a host file whose name is a directory the leader holds, on every platform', () => {
     const dir = `workers/${WORKER}/files/out`;
     put(`${dir}/folder/keep.txt`, 'kept');
 
-    expect(accept(`${dir}/folder`, 'x').rejected).toEqual(expect.any(String));
+    expect(accept(`${dir}/folder`, 'x').rejected).toBe('the leader holds a directory at this path');
     expect(text(`${dir}/folder/keep.txt`)).toBe('kept');
+  });
+
+  it('refuses a name that differs from a held name only in letter case where the system ignores case, and stores both names where it does not', () => {
+    const dir = `workers/${WORKER}/files/out`;
+    put(`${dir}/a.txt`, 'kept');
+    put(`${dir}/dir/x`, 'kept');
+    const upper = accept(`${dir}/A.txt`, 'new');
+    const nested = accept(`${dir}/Dir/x`, 'new');
+
+    if (ignoresLetterCase(teamRoot)) {
+      expect(upper.rejected).toBe('the leader holds this file under another form of its name: a.txt');
+      expect(nested.rejected).toBe('the leader holds this file under another form of its name: dir');
+      expect(text(`${dir}/a.txt`)).toBe('kept');
+      expect(text(`${dir}/dir/x`)).toBe('kept');
+    } else {
+      expect(upper).toEqual({});
+      expect(nested).toEqual({});
+      expect(text(`${dir}/a.txt`)).toBe('kept');
+      expect(text(`${dir}/A.txt`)).toBe('new');
+      expect(text(`${dir}/dir/x`)).toBe('kept');
+      expect(text(`${dir}/Dir/x`)).toBe('new');
+    }
+  });
+
+  it.skipIf(process.platform !== 'win32')('refuses a name in another Unicode form when the system finds it by letter case, and keeps the file it holds', () => {
+    const dir = `workers/${WORKER}/files/out`;
+    // NTFS keeps the two forms apart, but its case folding finds the decomposed name at the upper-case entry, which the NFC entry must not stand for.
+    put(`${dir}/E\u0301.txt`, 'kept');
+    put(`${dir}/\u00e9.txt`, 'other');
+
+    expect(accept(`${dir}/e\u0301.txt`, 'new').rejected).toMatch(/^the leader holds this file under another form of its name: /);
+    expect(text(`${dir}/E\u0301.txt`)).toBe('kept');
+  });
+
+  it('replaces a stored file whose name is another Unicode form of the same name, where the system treats the two forms as one name', () => {
+    const dir = `workers/${WORKER}/files/out`;
+    const stored = `${dir}/cafe\u0301.txt`;
+    const sent = `${dir}/caf\u00e9.txt`;
+    put(stored, 'old');
+    const sameName = existsSync(join(teamRoot, sent));
+
+    expect(accept(sent, 'new')).toEqual({});
+    expect(text(sent)).toBe('new');
+    expect(readdirSync(join(teamRoot, dir))).toHaveLength(sameName ? 1 : 2);
   });
 });

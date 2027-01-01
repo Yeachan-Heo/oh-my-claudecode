@@ -70,6 +70,29 @@ describe('describeTurnFailure: rate limits', () => {
     ).toMatchObject({ reset: '9am', sentence: 'Turn stopped: session limit reached, resets 9am.' });
   });
 
+  it('keeps a relative reset time that counts hours from now', () => {
+    expect(describeTurnFailure({ error: 'rate_limit', last_assistant_message: "You've hit your session limit · resets in 5 hours" })).toEqual({
+      code: 'rate_limit',
+      reason: 'session limit reached',
+      reset: 'in 5 hours',
+      sentence: 'Turn stopped: session limit reached, resets in 5 hours.',
+    });
+  });
+
+  it('keeps a reset on the next day with a clock time', () => {
+    expect(describeTurnFailure({ error: 'rate_limit', last_assistant_message: "You've hit your session limit · resets tomorrow at 9am" }).sentence).toBe(
+      'Turn stopped: session limit reached, resets tomorrow at 9am.',
+    );
+  });
+
+  it.each(['midnight', 'noon'])('keeps a reset at %s', (time) => {
+    expect(describeTurnFailure({ error: 'rate_limit', last_assistant_message: `You've hit your session limit · resets ${time}` }).reset).toBe(time);
+  });
+
+  it('gives no reset when a rate limit says "in" without a number', () => {
+    expect(describeTurnFailure({ error: 'rate_limit', last_assistant_message: "You've hit your session limit · resets in the morning" }).reset).toBeNull();
+  });
+
   it('gives no reset when a rate limit names no time', () => {
     expect(describeTurnFailure({ error: 'rate_limit', last_assistant_message: "You've hit your session limit · resets soon" })).toEqual({
       code: 'rate_limit',

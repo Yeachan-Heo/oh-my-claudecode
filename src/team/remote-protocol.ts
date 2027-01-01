@@ -122,3 +122,21 @@ export function isRemoteHostFile(worker: string, path: string): boolean {
   if (rest.startsWith(FILES_OUT)) return rest.length > FILES_OUT.length;
   return HOST_STATUS_FILES.has(rest) || VERDICT_FILE.test(rest);
 }
+
+/** Why the host keeps a copy, as worker_stop names it, in words for the leader. */
+const KEPT_REASONS: ReadonlyMap<string, string> = new Map([
+  ['dirty', 'the copy has uncommitted changes'],
+  ['not_fetched', 'the copy has commits that the leader has not fetched'],
+  ['undelivered', 'a file or message is not confirmed by the leader'],
+  ['files_not_sent', 'the leader or the host refused a verdict or a file under files/out'],
+]);
+
+/**
+ * The line that tells the leader about a copy the host keeps. A missing path or reason is named in its place; a reason that is not
+ * in KEPT_REASONS is printed as it came, with a pointer to the host.
+ */
+export function keptCopyNotice(host: string | undefined, path: string | undefined, reason: string | undefined): string {
+  const where = path || 'path not reported';
+  const why = reason ? `${reason}: ${KEPT_REASONS.get(reason) ?? 'see the host'}` : 'reason not reported';
+  return `Unsaved work was kept on ${host || 'the host'}: ${where} (${why})\n`;
+}

@@ -16,6 +16,8 @@ const mocks = vi.hoisted(() => ({
   shutdownTeamV2: vi.fn(),
   startTeamV2: vi.fn(),
   monitorTeamV2: vi.fn(),
+  scaleDown: vi.fn(),
+  takeoverTeam: vi.fn(),
 }));
 
 vi.mock('../../team/runtime-v2.js', async (importOriginal) => {
@@ -26,6 +28,22 @@ vi.mock('../../team/runtime-v2.js', async (importOriginal) => {
     startTeamV2: mocks.startTeamV2,
     monitorTeamV2: mocks.monitorTeamV2,
   };
+});
+
+vi.mock('../../team/scaling.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../team/scaling.js')>()),
+  scaleDown: mocks.scaleDown,
+}));
+
+vi.mock('../../team/team-takeover.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../team/team-takeover.js')>()),
+  takeoverTeam: mocks.takeoverTeam,
+}));
+
+// Wraps the real reader so a test can count the reads of the closed records of a name.
+vi.mock('../../team/team-history.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../team/team-history.js')>();
+  return { ...actual, readTeamHistory: vi.fn(actual.readTeamHistory) };
 });
 
 // The start resolves the agent binary; the test machine may not have Claude Code installed.
@@ -56,6 +74,31 @@ function makeProject(prefix: string): string {
   return cwd;
 }
 
+/**
+ * Stubs a start the runtime accepts: a user registry with the host "build", an empty home folder so no Codex hooks are
+ * installed, the spend ceiling, and a runtime mock that reports a team of `workerCount` workers as started.
+ */
+function stubTeamStart(workerCount: number): void {
+  const registry = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-cli-registry-')));
+  projectDirs.push(registry);
+  writeFileSync(join(registry, 'ssh-hosts.json'), JSON.stringify([{ name: 'build', host: 'build.example.com' }]));
+  const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-cli-home-')));
+  projectDirs.push(home);
+  vi.stubEnv('HOME', home);
+  vi.stubEnv('USERPROFILE', home);
+  vi.stubEnv('OMC_HOME', registry);
+  vi.stubEnv('OMC_RUNTIME_V2', '1');
+  vi.stubEnv('OMC_SPEND_CEILING_TOKENS', '1000000');
+  vi.stubEnv('OMC_SPEND_LAUNCH_BOUND_TOKENS', '1000');
+  mocks.startTeamV2.mockImplementation(async (options: { teamName: string }) => ({
+    teamName: options.teamName,
+    sessionName: `${options.teamName}:0`,
+    instanceId: INSTANCE_ID,
+    config: { worker_count: workerCount },
+    startupFailures: [],
+  }));
+}
+
 describe('team cli', () => {
   let previousCwd: string | undefined;
 
@@ -80,6 +123,8 @@ describe('team cli', () => {
     mocks.shutdownTeamV2.mockReset();
     mocks.startTeamV2.mockReset();
     mocks.monitorTeamV2.mockReset();
+    mocks.scaleDown.mockReset();
+    mocks.takeoverTeam.mockReset();
     process.exitCode = 0;
     for (const projectDir of projectDirs.splice(0)) rmSync(projectDir, { recursive: true, force: true });
   });
@@ -436,11 +481,24 @@ describe('team cli', () => {
     expect(() => parseTeamArgs(['1:codex@build:srv/app', 'add a logging line'])).toThrow('Invalid worker spec "1:codex@build:srv/app"');
   });
 
+  it('refuses a host spec that does not parse, whether the path has a space or the count is a list', async () => {
+    const { parseTeamArgs } = await import('../commands/team.js');
+    expect(() => parseTeamArgs(['2@build:/a b/c', 'add a logging line'])).toThrow('the path is absolute and has no spaces or commas.');
+    expect(() => parseTeamArgs(['1:codex@build:/srv/my app', 'add a logging line'])).toThrow('Invalid worker spec "1:codex@build:/srv/my app"');
+    expect(() => parseTeamArgs(['1@gpu,1@build:/srv/my app', 'add a logging line'])).toThrow('Invalid worker spec "1@gpu,1@build:/srv/my app"');
+    expect(() => parseTeamArgs(['1,1@build:', 'add a logging line'])).toThrow('Invalid worker spec "1,1@build:"');
+    expect(() => parseTeamArgs(['2,1:codex@', 'add a logging line'])).toThrow('Invalid worker spec "2,1:codex@"');
+    expect(() => parseTeamArgs(['1:@build', 'add a logging line'])).toThrow('Invalid worker spec "1:@build"');
+  });
+
   it('keeps a task that mentions an e-mail address as task text', async () => {
     const { parseTeamArgs } = await import('../commands/team.js');
     const parsed = parseTeamArgs(['1@example.com reported the login bug, fix it']);
     expect(parsed.explicitWorkerSpec).toBe(false);
     expect(parsed.task).toBe('1@example.com reported the login bug, fix it');
+    const afterList = parseTeamArgs(['1@gpu,1@example.com reported the login bug, fix it']);
+    expect(afterList.explicitWorkerSpec).toBe(false);
+    expect(afterList.task).toBe('1@gpu,1@example.com reported the login bug, fix it');
   });
 
   it('leaves the host out of worker specs without an @host', async () => {
@@ -455,6 +513,332 @@ describe('team cli', () => {
     await teamCommand(['--help']);
     const logged = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
     expect(logged).toContain('omc team 1:claude,1:codex@build "fix the login tests"');
+  });
+
+  it('says in the help that --force keeps the team state of a starting worker with no recorded pane', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    await teamCommand(['--help']);
+    const logged = logSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(logged).toContain('A starting worker that an interrupted scale-up left with no recorded pane keeps the team state even with --force');
+  });
+
+  /** A team whose config holds the given worker rows, in its state root of this project. Returns that state root. */
+  async function writeTeamWithWorkers(teamName: string, workers: Record<string, unknown>[]): Promise<string> {
+    const { reserveTeamInstance } = await import('../../team/team-instance.js');
+    const cwd = enterProject('omc-team-cli-preserved-shutdown-');
+    const reservation = await reserveTeamInstance({ teamName, cwd, instanceId: INSTANCE_ID });
+    mkdirSync(reservation.state_root, { recursive: true });
+    writeFileSync(join(reservation.state_root, 'config.json'), JSON.stringify({
+      name: teamName,
+      instance_id: INSTANCE_ID,
+      task: 'demo',
+      agent_type: 'claude',
+      worker_launch_mode: 'interactive',
+      worker_count: workers.length,
+      max_workers: 20,
+      workers,
+      created_at: new Date().toISOString(),
+      tmux_session: `${teamName}:0`,
+      leader_pane_id: null,
+      hud_pane_id: null,
+      resize_hook_name: null,
+      resize_hook_target: null,
+      next_task_id: 1,
+    }));
+    return reservation.state_root;
+  }
+
+  it('names the starting worker, its tmux session and the team state folder when a shutdown is preserved', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const teamName = 'starting-team';
+    const stateRoot = await writeTeamWithWorkers(teamName, [
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'starting' },
+    ]);
+    mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'preserved', reason: 'provider_cleanup_unverified', workers: ['worker-1'] });
+
+    await teamCommand(['shutdown', teamName]);
+
+    const message = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(process.exitCode).toBe(1);
+    expect(message).toContain('Team shutdown preserved: provider_cleanup_unverified:worker-1');
+    expect(message).toContain('Starting worker(s) without a recorded pane: worker-1.');
+    expect(message).toContain(`Their pane may still be alive in tmux session ${teamName}:0.`);
+    expect(message).toContain(`remove the team state folder ${stateRoot}.`);
+  });
+
+  it('names the other preserved workers and says to stop them before the team state folder is removed', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const teamName = 'mixed-preserved-team';
+    const stateRoot = await writeTeamWithWorkers(teamName, [
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'starting' },
+      { name: 'worker-2', index: 2, role: 'executor', pane_id: '%4', operational_state: 'working' },
+    ]);
+    mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'preserved', reason: 'provider_cleanup_unverified', workers: ['worker-1', 'worker-2'] });
+
+    await teamCommand(['shutdown', teamName]);
+
+    const message = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(process.exitCode).toBe(1);
+    expect(message).toContain('Starting worker(s) without a recorded pane: worker-1.');
+    expect(message).toContain('Stop the other preserved worker(s) worker-2 by hand too. Then remove the team state folder ');
+    expect(message).toContain(`Then remove the team state folder ${stateRoot}.`);
+  });
+
+  it('gives no manual steps for a preserved shutdown whose starting worker has a recorded pane', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const teamName = 'plain-team';
+    await writeTeamWithWorkers(teamName, [
+      { name: 'worker-1', index: 1, role: 'executor', pane_id: '%3', operational_state: 'starting' },
+    ]);
+    mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'preserved', reason: 'provider_cleanup_unverified', workers: ['worker-1'] });
+
+    await teamCommand(['shutdown', teamName]);
+
+    const message = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(process.exitCode).toBe(1);
+    expect(message).toBe('Team shutdown preserved: provider_cleanup_unverified:worker-1');
+  });
+
+  it('names a remote worker outside the preserved list with its host and copy, and asks for its work to be fetched first', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const { remoteWorkerId } = await import('../../team/remote-protocol.js');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const teamName = 'remote-preserved-team';
+    const workerId = remoteWorkerId(teamName, 'worker-2', INSTANCE_ID);
+    const stateRoot = await writeTeamWithWorkers(teamName, [
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'starting' },
+      { name: 'worker-2', index: 2, role: 'executor', pane_id: '%4', operational_state: 'working', remote: { host: 'build', workspace: '/srv/app', worker_id: workerId } },
+    ]);
+    mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'preserved', reason: 'provider_cleanup_unverified', workers: ['worker-1'] });
+
+    await teamCommand(['shutdown', teamName]);
+
+    const message = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(process.exitCode).toBe(1);
+    expect(message).toContain(`Remote worker(s) not finished: worker-2 on build, copy in remote-workers/${workerId} on build.`);
+    expect(message).toContain('Fetch their work from the host before the team state folder is removed');
+    expect(message).toContain('remote.json in that folder is the only record of the copy.');
+    expect(message.indexOf('Remote worker(s) not finished')).toBeLessThan(message.indexOf(`Then remove the team state folder ${stateRoot}.`));
+  });
+
+  it('names a remote worker without telling the user to remove the team state folder when no starting worker is unrecorded', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const { remoteWorkerId } = await import('../../team/remote-protocol.js');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const teamName = 'remote-only-team';
+    const workerId = remoteWorkerId(teamName, 'worker-1', INSTANCE_ID);
+    await writeTeamWithWorkers(teamName, [
+      { name: 'worker-1', index: 1, role: 'executor', pane_id: '%3', operational_state: 'working', remote: { host: 'build', workspace: '/srv/app', worker_id: workerId } },
+    ]);
+    mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'preserved', reason: 'worker_panes_alive', workers: ['worker-1'] });
+
+    await teamCommand(['shutdown', teamName]);
+
+    const message = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
+    expect(process.exitCode).toBe(1);
+    expect(message).toContain(`Remote worker(s) not finished: worker-1 on build, copy in remote-workers/${workerId} on build.`);
+    expect(message).not.toContain('Then remove the team state folder');
+  });
+
+  it('finds a team whose name is longer than 30 characters under the slug the start stored it by, for status, release and shutdown', async () => {
+    process.exitCode = 0;
+    const { teamCommand } = await import('../commands/team.js');
+    const { sanitizeTeamName } = await import('../../team/team-name.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    // The start stores a team under its 30-character slug; the 33-character name as typed must resolve to that slug.
+    const typed = `${'abcdefghij'.repeat(3)}123`;
+    const slug = sanitizeTeamName(typed);
+    expect(typed).toHaveLength(33);
+    expect(slug).toHaveLength(30);
+    await writeTeamWithWorkers(slug, [
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+    ]);
+    vi.stubEnv('OMC_RUNTIME_V2', '1');
+
+    mocks.monitorTeamV2.mockResolvedValue(undefined);
+    await teamCommand(['status', typed]);
+    expect(mocks.monitorTeamV2).toHaveBeenCalledWith(slug, expect.any(String));
+
+    mocks.scaleDown.mockResolvedValue({
+      ok: true,
+      removedWorkers: ['worker-1'],
+      newWorkerCount: 0,
+      returnedTaskIds: [],
+      keptWorktrees: [],
+      releaseRecordPath: join(tmpdir(), 'release-record.json'),
+    });
+    await teamCommand(['release', typed, 'worker-1']);
+    expect(mocks.scaleDown).toHaveBeenCalledWith(slug, expect.any(String), expect.objectContaining({ workerNames: ['worker-1'], release: true }));
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Released worker-1.'));
+    expect(process.exitCode).toBe(0);
+
+    mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'cleaned' });
+    await teamCommand(['shutdown', typed]);
+    expect(mocks.shutdownTeamV2).toHaveBeenCalledWith(slug, expect.any(String), expect.objectContaining({ instanceId: INSTANCE_ID }));
+    expect(logSpy).toHaveBeenCalledWith(`Team shutdown complete: ${slug}`);
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('says under which stored name shutdown and release act when the name typed differs from it', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    process.exitCode = 0;
+    await writeTeamWithWorkers('gamma-team', [
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+    ]);
+    mocks.scaleDown.mockResolvedValue({
+      ok: true,
+      removedWorkers: ['worker-1'],
+      newWorkerCount: 0,
+      returnedTaskIds: [],
+      keptWorktrees: [],
+      releaseRecordPath: join(tmpdir(), 'release-record.json'),
+    });
+    mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'cleaned' });
+
+    await teamCommand(['release', 'Gamma-Team', 'worker-1']);
+    expect(errorSpy).toHaveBeenCalledWith('Team "Gamma-Team" is stored as "gamma-team".');
+    expect(mocks.scaleDown).toHaveBeenCalledWith('gamma-team', expect.any(String), expect.objectContaining({ workerNames: ['worker-1'], release: true }));
+
+    errorSpy.mockClear();
+    await teamCommand(['shutdown', 'Gamma-Team']);
+    expect(errorSpy).toHaveBeenCalledWith('Team "Gamma-Team" is stored as "gamma-team".');
+    expect(mocks.shutdownTeamV2).toHaveBeenCalledWith('gamma-team', expect.any(String), expect.objectContaining({ instanceId: INSTANCE_ID }));
+    expect(logSpy).toHaveBeenCalledWith('Team shutdown complete: gamma-team');
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('refuses shutdown --force of a name longer than 30 characters and names the stored name, which shutdown --force accepts in full', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    process.exitCode = 0;
+    const typed = `${'ABCDEFGHIJ'.repeat(3)}123`;
+    const stored = 'abcdefghij'.repeat(3);
+    expect(typed).toHaveLength(33);
+    await writeTeamWithWorkers(stored, [
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+    ]);
+    mocks.shutdownTeamV2.mockResolvedValue({ outcome: 'cleaned' });
+
+    await teamCommand(['shutdown', typed, '--force']);
+    expect(mocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(`omc team shutdown ${stored} --force`));
+
+    process.exitCode = 0;
+    await teamCommand(['shutdown', stored, '--force']);
+    expect(mocks.shutdownTeamV2).toHaveBeenCalledWith(stored, expect.any(String), expect.objectContaining({ force: true, instanceId: INSTANCE_ID }));
+    expect(logSpy).toHaveBeenCalledWith(`Team shutdown complete: ${stored}`);
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('refuses release --force of a name longer than 30 characters and names the stored name, which release --force accepts in full', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    process.exitCode = 0;
+    const typed = `${'ABCDEFGHIJ'.repeat(3)}123`;
+    const stored = 'abcdefghij'.repeat(3);
+    expect(typed).toHaveLength(33);
+    await writeTeamWithWorkers(stored, [
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+    ]);
+    mocks.scaleDown.mockResolvedValue({
+      ok: true,
+      removedWorkers: ['worker-1'],
+      newWorkerCount: 0,
+      returnedTaskIds: [],
+      keptWorktrees: [],
+      releaseRecordPath: join(tmpdir(), 'release-record.json'),
+    });
+
+    await teamCommand(['release', typed, 'worker-1', '--force']);
+    expect(mocks.scaleDown).not.toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(`omc team release ${stored} worker-1 --force`));
+    expect(process.exitCode).toBe(1);
+
+    process.exitCode = 0;
+    await teamCommand(['release', stored, 'worker-1', '--force']);
+    expect(mocks.scaleDown).toHaveBeenCalledWith(stored, expect.any(String), expect.objectContaining({ workerNames: ['worker-1'], force: true, release: true }));
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining('Released worker-1.'));
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('reads the closed records of a name at most once when show finds no team under it', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const { readTeamHistory } = await import('../../team/team-history.js');
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    enterProject('omc-team-cli-show-once-');
+    vi.mocked(readTeamHistory).mockClear();
+    process.exitCode = 0;
+
+    await teamCommand(['show', 'nobody-team']);
+
+    expect(errorSpy).toHaveBeenCalledWith('No open or closed team named nobody-team in this project.');
+    expect(vi.mocked(readTeamHistory).mock.calls.map(([, key]) => key)).toEqual(['nobody-team']);
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('shows a team typed in capitals under the name it is stored by', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    process.exitCode = 0;
+    await writeTeamWithWorkers('delta-team', [
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+    ]);
+
+    await teamCommand(['show', 'Delta-Team']);
+
+    expect(logSpy).toHaveBeenCalledWith('The team is still open: omc team status delta-team');
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('shows a team typed longer than 30 characters under the 30-character name it is stored by', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    process.exitCode = 0;
+    const typed = `${'ABCDEFGHIJ'.repeat(3)}123`;
+    const stored = 'abcdefghij'.repeat(3);
+    await writeTeamWithWorkers(stored, [
+      { name: 'worker-1', index: 1, role: 'executor', operational_state: 'working' },
+    ]);
+
+    await teamCommand(['show', typed]);
+
+    expect(logSpy).toHaveBeenCalledWith(`The team is still open: omc team status ${stored}`);
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(0);
+  });
+
+  it('takes over a team typed in capitals by its stored name, and names that stored name in the next step', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    process.exitCode = 0;
+    enterProject('omc-team-cli-takeover-capitals-');
+    mocks.takeoverTeam.mockResolvedValue({
+      outcome: 'taken_over',
+      moved_panes: [],
+      messages: [],
+      next_step: 'wake',
+      previous_leader: { session_id: null, state: 'none' },
+    });
+
+    await teamCommand(['takeover', 'Gamma-Team']);
+
+    expect(mocks.takeoverTeam).toHaveBeenCalledWith('gamma-team', expect.any(String), expect.any(Object));
+    expect(logSpy).toHaveBeenCalledWith('Next: omc team wake gamma-team');
+    expect(process.exitCode).toBe(0);
   });
 
   it('gives the start the repositories named by --repos in a workspace folder', async () => {
@@ -559,5 +943,51 @@ describe('team cli', () => {
 
     const options = mocks.startTeamV2.mock.calls[0]?.[0] as { workerHosts?: unknown } | undefined;
     expect(options?.workerHosts).toEqual([undefined, { name: 'build', workspace: '/srv/app' }]);
+  });
+
+  it('gives no leader hint for a team whose Claude and Codex workers all run on a remote host', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    enterProject('omc-team-cli-remote-only-hints-');
+    stubTeamStart(2);
+    vi.stubEnv('ANTHROPIC_API_KEY', 'sk-leader-key-not-printed');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
+
+    await teamCommand(['1:claude@build:/srv/app,1:codex@build:/srv/app', 'add a logging line']);
+
+    expect(mocks.startTeamV2).toHaveBeenCalledTimes(1);
+    const output = [...logSpy.mock.calls, ...errorSpy.mock.calls].flat().join('\n');
+    expect(output).not.toContain('Claude workers use their saved login');
+    expect(output).not.toContain('Codex permission questions are read from the screen');
+  });
+
+  it('gives the saved-login hint once for a mixed team with a local Claude worker', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    enterProject('omc-team-cli-mixed-hints-');
+    stubTeamStart(2);
+    vi.stubEnv('ANTHROPIC_API_KEY', 'sk-leader-key-not-printed');
+    vi.stubEnv('OMC_TEAM_WORKER_ENV_PASSTHROUGH', '');
+
+    await teamCommand(['1:claude,1:claude@build:/srv/app', 'add a logging line']);
+
+    const stdout = logSpy.mock.calls.flat().join('\n');
+    expect(stdout.match(/Claude workers use their saved login/g)).toHaveLength(1);
+    expect(stdout).not.toContain('sk-leader-key-not-printed');
+  });
+
+  it('gives the Codex hook hint once for a local Codex worker', async () => {
+    const { teamCommand } = await import('../commands/team.js');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    enterProject('omc-team-cli-local-codex-hint-');
+    stubTeamStart(1);
+
+    await teamCommand(['1:codex', 'add a logging line']);
+
+    const stderr = errorSpy.mock.calls.flat().join('\n');
+    expect(stderr.match(/Codex permission questions are read from the screen/g)).toHaveLength(1);
   });
 });

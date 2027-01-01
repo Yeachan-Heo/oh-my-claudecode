@@ -236,6 +236,32 @@ describe('worker_stop remove', () => {
     expect(existsSync(join(stateRootOf(), rel))).toBe(true);
   });
 
+  it('keeps a copy whose verdict the leader rejected and names files_not_sent as the reason', async () => {
+    await prepare();
+    const rel = `workers/${WORKER}/verdict.json`;
+    const bytes = Buffer.from('{"verdict":"approve"}\n');
+    mkdirSync(join(stateRootOf(), 'workers', WORKER), { recursive: true });
+    writeFileSync(join(stateRootOf(), rel), bytes);
+    recordDelivered(ID, { [rel]: { sha256: sha(bytes), rejected: 'merge_failed: the leader cannot move the branch' } });
+
+    expect(await stop('remove', base)).toEqual({ event: 'stopped', kept: remoteWorkerDir(ID), reason: 'files_not_sent' });
+    expect(existsSync(join(stateRootOf(), rel))).toBe(true);
+    expect(existsSync(worktreeOf())).toBe(true);
+  });
+
+  it('removes the copy when the leader accepted the verdict', async () => {
+    await prepare();
+    git(repo, ['update-ref', workerRef(ID), base]);
+    const rel = `workers/${WORKER}/verdict.json`;
+    const bytes = Buffer.from('{"verdict":"approve"}\n');
+    mkdirSync(join(stateRootOf(), 'workers', WORKER), { recursive: true });
+    writeFileSync(join(stateRootOf(), rel), bytes);
+    recordDelivered(ID, { [rel]: { sha256: sha(bytes) } });
+
+    expect(await stop('remove', base)).toEqual({ event: 'stopped' });
+    expect(existsSync(remoteWorkerDir(ID))).toBe(false);
+  });
+
   it('does not let a state file of the team in the worktree block the removal', async () => {
     await prepare();
     mkdirSync(join(worktreeOf(), '.omc', 'state'), { recursive: true });

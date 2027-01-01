@@ -6,10 +6,15 @@
 import { resolve as resolvePath } from 'node:path';
 import { createSwallowedErrorLogger } from '../lib/swallowed-error.js';
 import { notifyMailboxTarget, findWorkerDispatchTarget, mailboxTriggerFor } from './api-interop.js';
-import { enqueueDispatchRequest, listDispatchRequests, retargetPendingMailboxRequest } from './dispatch-queue.js';
+import {
+  enqueueDispatchRequest,
+  listDispatchRequests,
+  markDispatchRequestNotified,
+  retargetPendingMailboxRequest,
+} from './dispatch-queue.js';
 import { mailRetryEnabled, RETRYABLE_REASONS } from './mailbox-reasons.js';
 import { isUndelivered } from './mailbox-unread.js';
-import { teamListMailbox, teamReadConfig } from './team-ops.js';
+import { teamListMailbox, teamMarkMessageNotified, teamReadConfig } from './team-ops.js';
 import type { TeamConfig, TeamDispatchRequest, TeamMailboxMessage } from './types.js';
 
 export interface MailboxRedriveResult {
@@ -17,7 +22,7 @@ export interface MailboxRedriveResult {
   notified: number;
 }
 
-/** A request or unread message must be this old before it is redriven, and a recipient is not retried inside this gap. */
+/** A request no attempt has touched, or an unread message, must be this old before it is redriven; a recipient is not retried inside this gap. */
 const RETRY_GAP_MS = 30_000;
 /** A recipient that was notified within this window is not notified again: one notification makes it read the whole mailbox. */
 const SERIES_WINDOW_MS = 5 * 60_000;
@@ -26,6 +31,8 @@ const START_BUDGET_MS = 3_000;
 /** The caller waits at most this long; an attempt that is already running keeps going to its own end. */
 const WAIT_MS = 5_000;
 const LEADER_WORKER = 'leader-fixed';
+/** The reason a request carries from the moment it is queued until an attempt replaces it. */
+const QUEUED_REASON = 'notification_not_started';
 
 const logRedriveFailure = createSwallowedErrorLogger('team.mailbox-redrive redriveMailboxNotifications failed');
 const logRecipientFailure = createSwallowedErrorLogger('team.mailbox-redrive recipient redrive failed');
@@ -94,10 +101,16 @@ async function redriveRecipient(ctx: RedriveContext, config: TeamConfig, recipie
   if (!paneId) return;
 
   const requests = await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: recipient });
-  // The gap above sees only this process's attempts; an entry updated inside the gap means another process already acted.
-  if (requests.some((request) => nowMs - Date.parse(request.updated_at) < RETRY_GAP_MS)) return;
+  // The gap above sees only this process's attempts. An attempted request updated inside the gap means another process
+  // already acted; a request nobody has attempted yet does not hold back an older one.
+  if (requests.some((request) =>
+    request.status !== 'delivered'
+    && hasBeenAttempted(request)
+    && nowMs - Date.parse(request.updated_at) < RETRY_GAP_MS)) return;
   const pending = requests
-    .filter((request) => request.status === 'pending' && RETRYABLE_REASONS.has(request.last_reason ?? ''))
+    .filter((request) => request.status === 'pending'
+      && RETRYABLE_REASONS.has(request.last_reason ?? '')
+      && (hasBeenAttempted(request) || nowMs - Date.parse(request.created_at) >= RETRY_GAP_MS))
     .sort((left, right) => Date.parse(left.created_at) - Date.parse(right.created_at));
 
   const existing = pending[0];
@@ -122,7 +135,7 @@ async function redriveRecipient(ctx: RedriveContext, config: TeamConfig, recipie
     pane_id: paneId,
     trigger_message: await mailboxTriggerFor(teamName, config, recipient, target, cwd),
     message_id: message.message_id,
-    last_reason: 'notification_not_started',
+    last_reason: QUEUED_REASON,
   }, cwd);
   if (queued.deduped) return;
   await attempt(ctx, recipient, queued.request, attemptKey);
@@ -144,6 +157,14 @@ async function oldestUnreadWithoutRequest(
     && nowMs - Date.parse(message.created_at) >= RETRY_GAP_MS);
   unread.sort((left, right) => Date.parse(left.created_at) - Date.parse(right.created_at));
   return unread[0] ?? null;
+}
+
+/**
+ * Whether an attempt has touched the request. A failed attempt leaves attempt_count at 0 and replaces last_reason, so the
+ * reason tells a tried request from one that was queued and never tried.
+ */
+function hasBeenAttempted(request: TeamDispatchRequest): boolean {
+  return request.attempt_count > 0 || request.last_reason !== QUEUED_REASON;
 }
 
 /** Whether the recipient was notified after the reference time and within SERIES_WINDOW_MS of now. */
@@ -171,6 +192,17 @@ async function attempt(
     messageId: request.message_id ?? '',
     cwd: ctx.cwd,
   });
+  // The remote bridge announces the message on its host, so nothing else marks it. Mark the message and its request as
+  // queueDirectMailboxMessage does on a confirmed notification; otherwise the request stays pending and every later call redrives it.
+  if (outcome.ok && outcome.reason === 'remote_bridge') {
+    if (request.message_id) await teamMarkMessageNotified(ctx.teamName, recipient, request.message_id, ctx.cwd);
+    await markDispatchRequestNotified(
+      ctx.teamName,
+      request.request_id,
+      { message_id: request.message_id, last_reason: outcome.reason },
+      ctx.cwd,
+    );
+  }
   if (outcome.ok) ctx.result.notified += 1;
 }
 

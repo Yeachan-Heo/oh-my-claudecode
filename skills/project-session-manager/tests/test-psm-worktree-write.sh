@@ -1268,6 +1268,70 @@ assert_equals "existing feature branch, origin unreadable: HEAD is the existing 
 assert_equals "existing feature branch, origin unreadable: no base is recorded" "" "$(git -C "$repo" config --get branch.feature/oauth.psmBase)"
 
 echo ""
+echo "=== existing branch, fix: the metadata base is the recorded psmBase, else the argument, else main ==="
+
+case_dir="$(new_case "existing-issue-branch-psmbase")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" branch fix/1-fixture
+git -C "$repo" config branch.fix/1-fixture.psmBase dev
+run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "existing fix branch with psmBase: fix block succeeds" "0" "$BLOCK_RC"
+assert_equals "existing fix branch with psmBase: the metadata base is the recorded psmBase" "dev" "$(jq -r '.base' "${home}/.psm/worktrees/demo/issue-1/.psm-session.json")"
+
+case_dir="$(new_case "existing-issue-branch-argument")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" branch fix/1-fixture
+BLOCK_BASE=dev run_skill_block psm-fix-branch "$case_dir" "$home" "$repo"
+assert_equals "existing fix branch without psmBase: fix block succeeds" "0" "$BLOCK_RC"
+assert_equals "existing fix branch without psmBase: the metadata base is the argument dev" "dev" "$(jq -r '.base' "${home}/.psm/worktrees/demo/issue-1/.psm-session.json")"
+
+echo ""
+echo "=== existing branch, feature: psm-feature-send registers the base the branch has ==="
+
+case_dir="$(new_case "existing-feature-branch-argument")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+make_tmux_stub "${case_dir}/tmux-bin" "${case_dir}/tmux.log"
+git -C "$repo" branch feature/oauth
+BLOCK_FEATURE_NAME="oauth" run_skill_block psm-feature-branch "$case_dir" "$home" "$repo"
+assert_equals "existing feature branch without psmBase: branch block succeeds" "0" "$BLOCK_RC"
+BLOCK_FEATURE_NAME="oauth" BLOCK_BASE=dev BLOCK_PATH_PREFIX="${case_dir}/tmux-bin" run_skill_block psm-feature-send "$case_dir" "$home" "$repo"
+assert_equals "existing feature branch without psmBase: send block succeeds" "0" "$BLOCK_RC"
+assert_equals "existing feature branch without psmBase: sessions.json has the argument dev" "dev" "$(jq -r '.sessions["demo:feat-oauth"].base' "${home}/.psm/sessions.json")"
+
+echo ""
+echo "=== git's failure reason: the fatal line, with the first line when it differs ==="
+
+case_dir="$(new_case "failure-reason")"
+home="${case_dir}/home"
+mkdir -p "$home"
+reason_out="$(psm_in_home "$home" psm_git_failure_reason "$(printf '%s\n' 'git@example.invalid: Permission denied (publickey).' 'fatal: Could not read from remote repository.')")"
+assert_equals "failure reason: the fatal line, then the first line" "fatal: Could not read from remote repository. git@example.invalid: Permission denied (publickey)" "$reason_out"
+reason_out="$(psm_in_home "$home" psm_git_failure_reason 'fatal: repository not found.')"
+assert_equals "failure reason: a single fatal line is not repeated" "fatal: repository not found" "$reason_out"
+
+case_dir="$(new_case "base-ssh-permission-denied")"
+home="${case_dir}/home"
+repo="$(make_fork_fixture "$case_dir" main)"
+mkdir -p "$home"
+git -C "$repo" remote set-url origin "git@example.invalid:alice/demo.git"
+ssh_stub="${case_dir}/ssh-stub"
+cat > "$ssh_stub" << 'STUB'
+#!/usr/bin/env bash
+echo "git@example.invalid: Permission denied (publickey)." >&2
+exit 255
+STUB
+chmod +x "$ssh_stub"
+base_out="$(export GIT_SSH_COMMAND="$ssh_stub"; psm_in_home "$home" psm_base_source "$repo" 2>/dev/null)"
+assert_contains "ssh origin refused: the error says origin cannot be read" "error|Could not read from origin: fatal: " "$base_out"
+assert_contains "ssh origin refused: the ssh line Permission denied (publickey) is kept" "Permission denied (publickey)" "$base_out"
+
+echo ""
 echo "=== push address without a matching remote: origin's transport, SSH when origin is SSH ==="
 
 case_dir="$(new_case "push-url-transport")"

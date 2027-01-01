@@ -154,10 +154,17 @@ async function listHooks(client: AppServerClient): Promise<AppServerHook[]> {
   return parseHooksList(await client.request('hooks/list', { cwds: [homedir()] }));
 }
 
-/** Our hooks are the ones whose command, POSIX or Windows, runs the hook script. */
+/**
+ * Our hooks are the ones whose command, POSIX or Windows, runs the hook script. The POSIX command holds the path shell-quoted,
+ * so a path with an apostrophe appears in it only in that form.
+ */
 function ourHooks(hooks: AppServerHook[], scriptPath: string): AppServerHook[] {
+  const quotedPath = shellQuote(scriptPath);
   return hooks.filter(
-    (hook) => hook.command.includes(scriptPath) || (hook.commandWindows ?? '').includes(scriptPath),
+    (hook) =>
+      hook.command.includes(scriptPath) ||
+      hook.command.includes(quotedPath) ||
+      (hook.commandWindows ?? '').includes(scriptPath),
   );
 }
 

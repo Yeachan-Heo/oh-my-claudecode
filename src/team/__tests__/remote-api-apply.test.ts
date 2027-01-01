@@ -48,6 +48,7 @@ import {
   teamListMailbox,
   teamListTasks,
   teamReadTask,
+  teamReleaseTaskClaim,
 } from '../team-ops.js';
 
 const TEAM = 'apply-team';
@@ -318,6 +319,57 @@ describe('applyRemoteApi', () => {
     const repeated = await apply(cwd, 3, 'c3000000-0000-4000-8000-000000000003', 'transition-task-status', transition);
 
     expect(repeated).toMatchObject({ ok: true, data: { ok: true, task: { id: taskId, status: 'completed' } } });
+  });
+
+  it('answers a release cut off by a stop of the leader with success once the task has no claim', async () => {
+    const taskId = await createTask(cwd, 'Released task');
+    const peerTaskId = await createTask(cwd, 'Peer released task');
+    const claimed = await apply(cwd, 1, '1a000000-0000-4000-8000-000000000001', 'claim-task', { team_name: TEAM, task_id: taskId, worker: WORKER });
+    if (!claimed.ok) throw new Error(`claim failed: ${claimed.error.message}`);
+    const token = (claimed.data as { claimToken: string }).claimToken;
+    const peerClaimed = await teamClaimTask(TEAM, peerTaskId, PEER, null, cwd);
+    if (!peerClaimed.ok) throw new Error(`claim failed: ${peerClaimed.error}`);
+
+    // The release ran, then the leader stopped before it kept the reply: the journal still marks the request as applying.
+    await teamReleaseTaskClaim(TEAM, taskId, token, WORKER, cwd);
+    writeJournal(cwd, { ...readJournal(cwd), last_seq: 2, applying: { seq: 2, id: '1a000000-0000-4000-8000-000000000002', op: 'release-task-claim' } });
+    const released = await apply(cwd, 2, '1a000000-0000-4000-8000-000000000002', 'release-task-claim', {
+      team_name: TEAM, task_id: taskId, claim_token: token, worker: WORKER,
+    });
+    expect(released).toMatchObject({ ok: true, data: { ok: true, task: { id: taskId, status: 'pending' } } });
+
+    // A claim another worker holds is not released, even when the request is run again after a stop.
+    writeJournal(cwd, { ...readJournal(cwd), last_seq: 3, applying: { seq: 3, id: '1a000000-0000-4000-8000-000000000003', op: 'release-task-claim' } });
+    const foreign = await apply(cwd, 3, '1a000000-0000-4000-8000-000000000003', 'release-task-claim', {
+      team_name: TEAM, task_id: peerTaskId, claim_token: peerClaimed.claimToken, worker: WORKER,
+    });
+    expect(foreign).toMatchObject({ ok: false, error: { code: 'op_not_allowed' } });
+    expect(await teamReadTask(TEAM, peerTaskId, cwd)).toMatchObject({ status: 'in_progress', owner: PEER });
+
+    // A new request to release the task, which holds no claim now, is refused.
+    const repeated = await apply(cwd, 4, '1a000000-0000-4000-8000-000000000004', 'release-task-claim', {
+      team_name: TEAM, task_id: taskId, claim_token: token, worker: WORKER,
+    });
+    expect(repeated).toMatchObject({ ok: false, error: { code: 'op_not_allowed' } });
+  });
+
+  it('notifies the leader when a remote failure blocks the task', async () => {
+    await writeTeam(cwd, [WORKER, PEER, THIRD], { task_failure_limit: 1 });
+    const taskId = await createTask(cwd, 'Failing task');
+    const claimed = await apply(cwd, 1, '1b000000-0000-4000-8000-000000000001', 'claim-task', { team_name: TEAM, task_id: taskId, worker: WORKER });
+    if (!claimed.ok) throw new Error(`claim failed: ${claimed.error.message}`);
+    const token = (claimed.data as { claimToken: string }).claimToken;
+
+    const failed = await apply(cwd, 2, '1b000000-0000-4000-8000-000000000002', 'transition-task-status', {
+      team_name: TEAM, task_id: taskId, from: 'in_progress', to: 'failed', claim_token: token, error: 'tests red',
+    });
+
+    expect(failed).toMatchObject({ ok: true, data: { ok: true, task: { status: 'failed' } } });
+    expect(await teamListMailbox(TEAM, 'leader-fixed', cwd)).toEqual([expect.objectContaining({
+      from_worker: WORKER,
+      to_worker: 'leader-fixed',
+      body: expect.stringContaining(`Task ${taskId} failed 1 times and is not handed out again.`),
+    })]);
   });
 
   it('defers the request while a recovery of this worker runs, and writes no journal', async () => {

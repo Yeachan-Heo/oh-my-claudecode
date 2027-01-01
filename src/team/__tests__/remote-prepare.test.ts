@@ -59,7 +59,8 @@ const FAKE_SSH = [
   "  if (request.op === 'worker_probe') {",
   "    if (mode === 'refuse-probe') return reply({ event: 'error', code: 'agent_unavailable', message: 'codex: not installed on this host' });",
   '    const base = process.env.FAKE_SSH_BASE;',
-  "    return reply({ event: 'worker_probe', protocol: 1, omc_version: 'test', host_id: 'host-test', base: base ? base : null, warnings: [{ level: 'warning', code: 'test_warning', message: 'the test warning', fix: 'none' }] });",
+  "    const outdated = mode === 'outdated';",
+    "    return reply({ event: 'worker_probe', protocol: outdated ? 1 : 2, omc_version: outdated ? '4.9.1' : 'test', host_id: 'host-test', base: base ? base : null, warnings: [{ level: 'warning', code: 'test_warning', message: 'the test warning', fix: 'none' }] });",
   '  }',
   "  if (request.op === 'worker_put') {",
   "    if (mode === 'refuse-put') return reply({ event: 'error', code: 'bundle_too_large', message: 'the bundle is larger than the host allows' });",
@@ -309,6 +310,18 @@ describe.skipIf(SKIP_ON_WINDOWS)('remote worker preparation', () => {
       code: 'agent_unavailable',
       message: 'codex: not installed on this host',
     });
+  });
+
+  it('refuses a host that answers another worker protocol, before any bundle or prepare is sent', async () => {
+    const [head] = makeRepo(['only']);
+    fakeHost('outdated', head);
+
+    await expect(probeRemoteWorkers(repo, [target()])).rejects.toMatchObject({
+      code: 'host_outdated',
+      message:
+        'build runs OMC 4.9.1, which does not speak worker protocol 2. Update OMC on build with "npm i -g oh-my-claude-sisyphus@latest", then start the team again.',
+    });
+    expect(ops()).toEqual(['worker_probe']);
   });
 
   it('returns a refusal of the prepare with the code of the host', async () => {

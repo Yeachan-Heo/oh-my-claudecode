@@ -348,7 +348,7 @@ const PROJECT_AND_USER_PREFIXES = ['autopilot.', 'companyContext.', 'mcpServers.
  * there (omc finalize ignores the user file), in the git top-level file that finalize reads. The loader merges `.claude/omc.jsonc` of the
  * command's own directory over the user file, and a project value that is set wins, even when it holds nothing.
  */
-function configReadOf(context: NeedContext, file: ConfigFile, path: string): ConfigRead {
+export function configReadOf(context: NeedContext, file: ConfigFile, path: string): ConfigRead {
   if (file !== 'omc-jsonc') return context.config(file, path);
   if (path.startsWith('finalize.')) return projectConfigRead(path, context.cwd ?? process.cwd());
   if (!PROJECT_AND_USER_PREFIXES.some((prefix) => path.startsWith(prefix))) return context.config(file, path);

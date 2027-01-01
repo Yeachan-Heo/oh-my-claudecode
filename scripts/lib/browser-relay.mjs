@@ -119,6 +119,9 @@ function effectPayload(effect) {
     .replace(/^(?:Now at|Opened a new page|Download started|Load failed|Console error)(?::)?\s*/, '');
 }
 
+// A word without the brackets, quotes and final punctuation around it, at either end.
+const trimWord = (word) => word.replace(/^[(\[{<"'`]+|[)\]}>"'`.,;:!?]+$/g, '');
+
 // The words of the answer's text, without its snapshot section. The section runs from its heading line to the next `## ` line: a snapshot
 // repeats the links and names of the page, which the effects do not repeat.
 function answerWords(message) {
@@ -128,7 +131,7 @@ function answerWords(message) {
     if (line.startsWith('## ')) inSnapshot = line.trimEnd() === SNAPSHOT_HEADING;
     if (!inSnapshot) kept.push(line);
   }
-  return kept.join('\n').split(/\s+/);
+  return kept.join('\n').split(/\s+/).map(trimWord).filter((word) => word !== '');
 }
 
 // Whether `words` occur in `text` as whole words, one after another.
@@ -144,7 +147,7 @@ function hasWords(text, words) {
 function withEffects(line, message, effectLines) {
   const words = answerWords(message);
   const listed = effectLines.filter((effect) => {
-    const wanted = effectPayload(effect).split(/\s+/).filter((word) => word !== '');
+    const wanted = effectPayload(effect).split(/\s+/).map(trimWord).filter((word) => word !== '');
     return wanted.length === 0 || !hasWords(words, wanted);
   });
   if (listed.length === 0) return line;

@@ -12,6 +12,7 @@ const GIT_CONFIG_TIMEOUT_MS = 2_000;
 const NO_REPOSITORY = 'can only be used inside a git repository';
 const NO_ENV_FILE_WARNING = 'OMC: CLAUDE_ENV_FILE is not set, so the GitHub account of this project is not applied to gh in this session.';
 const UNREADABLE_WARNING = 'OMC: the GitHub account of this project could not be read from git config (git failed or took longer than 2 s). The session env file is left unchanged, so gh in this session may use the default account. Run: omc github-account show, then start the session again.';
+const UNREADABLE_WORKER_WARNING = 'OMC: the GitHub account of this project could not be read from git config (git failed or took longer than 2 s), so this worker gets no gh token: gh and git push stay blocked for it. Run: omc github-account show.';
 // The session-start lines this module owns. Found by their start, so a line written for another login is still ours.
 const OWN_LINE = /^(?:export (?:GH_TOKEN|GH_ENTERPRISE_TOKEN)=omc-account-unavailable$|if _omc_gh=\$\(env -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN -u GITHUB_ENTERPRISE_TOKEN gh auth token )/;
 
@@ -114,12 +115,16 @@ export function accountPassthrough(cwd, env) {
 
 // The environment that gives a worker the token of the project's GitHub account. Empty when the project has no account. When the account
 // is invalid or git could not say, the unavailable value goes in both token variables, without any gh call: the worker never gets the
-// default account. Otherwise the token goes in the variable for its host, or the unavailable value when gh gives no token within timeoutMs.
-// The token is returned, never logged or stored here.
+// default account. When git could not say, one line without the account goes to stderr. Otherwise the token goes in the variable for its
+// host, or the unavailable value when gh gives no token within timeoutMs. The token is returned, never logged or stored here.
 export async function accountSpawnEnv(cwd, env, timeoutMs) {
   const account = readGithubAccount(cwd);
   if (account === null) return {};
-  if (account.unreadable || account.invalid === true) return { GH_TOKEN: UNAVAILABLE, GH_ENTERPRISE_TOKEN: UNAVAILABLE };
+  if (account.unreadable) {
+    process.stderr.write(`${UNREADABLE_WORKER_WARNING}\n`);
+    return { GH_TOKEN: UNAVAILABLE, GH_ENTERPRISE_TOKEN: UNAVAILABLE };
+  }
+  if (account.invalid === true) return { GH_TOKEN: UNAVAILABLE, GH_ENTERPRISE_TOKEN: UNAVAILABLE };
   const token = await accountToken(account, env, timeoutMs);
   return { [tokenVariable(account.host)]: token ?? UNAVAILABLE };
 }

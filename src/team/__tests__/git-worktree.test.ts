@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, symlinkSync, lstatSync, unlinkSync } from 'fs';
-import { dirname, join } from 'path';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, mkdirSync, readdirSync, readFileSync, symlinkSync, lstatSync, unlinkSync, utimesSync } from 'fs';
+import { dirname, join, resolve } from 'path';
 import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import {
@@ -13,6 +13,7 @@ import {
   restoreWorktreeRootAgents,
   prepareWorkerWorktreeForRemoval,
   workerWorktreeChanged,
+  workerWorktreeChangesOutside,
   composeRootAgents,
 } from '../git-worktree.js';
 
@@ -370,6 +371,21 @@ describe('git-worktree', () => {
       expect(workerWorktreeChanged(repoDir, teamName, 'worker-task-baseline', info.path, taskBase)).toBe(false);
       writeFileSync(join(info.path, 'next.ts'), 'task B\n');
       expect(workerWorktreeChanged(repoDir, teamName, 'worker-task-baseline', info.path, taskBase)).toBe(true);
+    });
+  });
+
+  describe('workerWorktreeChangesOutside', () => {
+    it('reads the status without writing the index', () => {
+      const info = createWorkerWorktree(teamName, 'worker-status', repoDir);
+      const indexPath = resolve(info.path, execFileSync('git', ['rev-parse', '--git-path', 'index'], { cwd: info.path, encoding: 'utf-8' }).trim());
+      // A stat that differs from the index makes a plain status refresh the index and write it back.
+      const later = new Date(Date.now() + 3_600_000);
+      utimesSync(join(info.path, 'README.md'), later, later);
+      const before = readFileSync(indexPath);
+      const check = workerWorktreeChangesOutside(info.path, () => false);
+      // A failed git call writes nothing either, so the check must have run.
+      expect(check.error).toBeUndefined();
+      expect(readFileSync(indexPath).equals(before)).toBe(true);
     });
   });
 

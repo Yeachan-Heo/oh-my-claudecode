@@ -1,13 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { markWorktreeReady, recordDelivered, remoteWorkerDir, workerStateRoot } from '../remote-host-store.js';
 import { remoteWorkerId, type RemoteStart, type RemoteWorkerSpec, type RemoteWorkerState } from '../remote-protocol.js';
 import { stopWorkerProcess, workerDrained, workerStart, workerState, type WorkerStartInput } from '../remote-host-run.js';
+import { fileVersion } from '../remote-files.js';
 import { currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+
+// The real fileVersion stays in place; the spy only records which files the drained check hashes.
+vi.mock('../remote-files.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../remote-files.js')>();
+  return { ...actual, fileVersion: vi.fn(actual.fileVersion) };
+});
 
 const GRANT = 'grant-a';
 const OTHER_GRANT = 'grant-b';
@@ -232,6 +239,45 @@ describe('drained', () => {
     expect(workerDrained(id, spec(), false)).toBe(true);
   });
 
+  it('hashes a file again only after its size, mtime or ctime changed', () => {
+    const { id, stateRoot } = prepare();
+    const rel = `workers/${WORKER}/status.json`;
+    const path = join(stateRoot, rel);
+    mkdirSync(join(stateRoot, 'workers', WORKER), { recursive: true });
+    writeFileSync(path, '{"state":"idle"}\n');
+    recordDelivered(id, { [rel]: { sha256: sha('{"state":"idle"}\n') } });
+    expect(workerDrained(id, spec(), false)).toBe(true);
+
+    const hashed = vi.mocked(fileVersion);
+    hashed.mockClear();
+    expect(workerDrained(id, spec(), false)).toBe(true);
+    expect(hashed.mock.calls.map(([hashedPath]) => hashedPath)).not.toContain(path);
+
+    // The new content is longer, so its size differs whatever the clock resolution. Until delivered.json records it, the file is not settled.
+    writeFileSync(path, '{"state":"busy","since":"now"}\n');
+    expect(workerDrained(id, spec(), false)).toBe(false);
+    expect(hashed.mock.calls.filter(([hashedPath]) => hashedPath === path)).toHaveLength(1);
+
+    recordDelivered(id, { [rel]: { sha256: sha('{"state":"busy","since":"now"}\n') } });
+    expect(workerDrained(id, spec(), false)).toBe(true);
+  });
+
+  it('is false for a file whose content changed at the same size', () => {
+    const { id, stateRoot } = prepare();
+    const rel = `workers/${WORKER}/status.json`;
+    const path = join(stateRoot, rel);
+    mkdirSync(join(stateRoot, 'workers', WORKER), { recursive: true });
+    writeFileSync(path, '{"state":"idle"}\n');
+    recordDelivered(id, { [rel]: { sha256: sha('{"state":"idle"}\n') } });
+    expect(workerDrained(id, spec(), false)).toBe(true);
+
+    // Same size as the recorded content. The later mtime makes the change visible whatever the clock resolution.
+    writeFileSync(path, '{"state":"busy"}\n');
+    const later = new Date(Date.now() + 10_000);
+    utimesSync(path, later, later);
+    expect(workerDrained(id, spec(), false)).toBe(false);
+  });
+
   it('is false for a file in files/out that is not recorded in delivered.json', () => {
     const { id, stateRoot } = prepare();
     const rel = `workers/${WORKER}/files/out/report.txt`;
@@ -241,6 +287,15 @@ describe('drained', () => {
 
     recordDelivered(id, { [rel]: { sha256: sha('done\n') } });
     expect(workerDrained(id, spec(), false)).toBe(true);
+  });
+
+  it.skipIf(process.platform === 'win32')('stops at an undelivered file before a FIFO in files/out', () => {
+    const { id, stateRoot } = prepare();
+    const out = join(stateRoot, 'workers', WORKER, 'files', 'out');
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, 'a.txt'), 'undelivered\n');
+    execFileSync('mkfifo', [join(out, 'b')]);
+    expect(workerDrained(id, spec(), false)).toBe(false);
   });
 
   it('counts a rejected file as settled once its current version is recorded', () => {
@@ -346,6 +401,22 @@ describe.skipIf(!hasTmux)('worker_start in tmux', () => {
 
     expect([first, second].filter((state) => state.reused === true)).toHaveLength(1);
     expect(panePid(id)).toBe(JSON.parse(readFileSync(join(dir, 'run.json'), 'utf8')).pid);
+  });
+
+  it('starts no agent again for an attempt that has started here, once its agent has ended', async () => {
+    const { id } = prepare();
+    await startRecorded(startInput(id));
+    await stopWorkerProcess(id, 2_000);
+
+    const state = await workerStart(startInput(id));
+
+    expect(state).toMatchObject({ event: 'state', alive: false, run: 1, launch_attempt_id: 'attempt-1' });
+    expect(sessionExists(id)).toBe(false);
+
+    // A new attempt still starts an agent.
+    const next = await startRecorded(startInput(id, { launch_attempt_id: 'attempt-2' }));
+    expect(next).toMatchObject({ alive: true, launch_attempt_id: 'attempt-2' });
+    expect(sessionExists(id)).toBe(true);
   });
 
   it('leaves the agent running as a process of its own, not of the process that started it', async () => {

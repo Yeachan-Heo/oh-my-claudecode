@@ -23,6 +23,9 @@ import {
   teamMutationBlocker,
   updateWorkerLaunch,
 } from '../worker-restart.js';
+import { currentProcessStartIdentity } from '../team-owner-epoch.js';
+import { remoteSpecPath } from '../remote-launch.js';
+import { REMOTE_ATTACH_ARGS } from '../remote-protocol.js';
 
 vi.mock('../monitor.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../monitor.js')>()),
@@ -64,6 +67,17 @@ function descriptor(binary = 'codex'): WorkerLaunchDescriptor {
 
 function containerDescriptor(): WorkerLaunchDescriptor {
   return { schema_version: 1, provider: 'codex', model: null, binary: '/usr/bin/docker', args: ['run', '--name', 'x'] };
+}
+
+/** The launch of a remote worker's panel for worker-1, on the given binary: the shape buildRemoteLaunchDescriptor gives. */
+function panelDescriptor(binary: string): WorkerLaunchDescriptor {
+  return {
+    schema_version: 1,
+    provider: 'codex',
+    model: null,
+    binary,
+    args: ['cli.cjs', ...REMOTE_ATTACH_ARGS, remoteSpecPath(CWD, TEAM, 'worker-1')],
+  };
 }
 
 function worker(overrides: Partial<WorkerInfo> = {}): WorkerInfo {
@@ -124,6 +138,29 @@ function scaleUp(phase: TeamScaleUpAttempt['phase']): TeamScaleUpAttempt {
   return { operation_id: 'op-1', phase } as TeamScaleUpAttempt;
 }
 
+/** A scale-up fence whose owner is the given process. */
+function ownedScaleUp(
+  phase: TeamScaleUpAttempt['phase'],
+  owner: { pid: number; process_started_at: string },
+): TeamScaleUpAttempt {
+  return { ...scaleUp(phase), ...owner };
+}
+
+const UNCOMMITTED_SCALE_UP_PHASES: TeamScaleUpAttempt['phase'][] = ['reserved', 'effects', 'failed'];
+/** A pid that no process of the test run holds; the kill spy decides whether it is alive. */
+const DEAD_PID = 424242;
+
+/** The start identity of this test process, the only identity a live owner record can match. */
+function ownIdentity(): string {
+  const identity = currentProcessStartIdentity();
+  if (identity === null) throw new Error('process start identity is unavailable on this platform');
+  return identity;
+}
+
+function processError(code: string): Error {
+  return Object.assign(new Error(code), { code });
+}
+
 const SLEEP_PHASES: TeamSleepState['phase'][] = ['stopping', 'partial', 'asleep', 'waking'];
 
 function sleeping(phase: TeamSleepState['phase']): TeamSleepState {
@@ -145,6 +182,44 @@ describe('teamMutationBlocker', () => {
 
   it.each(SLEEP_PHASES)('blocks in sleep phase %s', phase => {
     expect(teamMutationBlocker(config({ sleep: sleeping(phase) }))).toBe('team_mutation_busy');
+  });
+
+  it.each(UNCOMMITTED_SCALE_UP_PHASES)('does not block on a %s scale-up whose owner process is dead', phase => {
+    killSpy.mockImplementation(() => {
+      throw processError('ESRCH');
+    });
+    const owner = { pid: DEAD_PID, process_started_at: ownIdentity() };
+    expect(teamMutationBlocker(config({ active_scale_up: ownedScaleUp(phase, owner) }))).toBeNull();
+  });
+
+  it.each(UNCOMMITTED_SCALE_UP_PHASES)('blocks on a %s scale-up whose owner process is alive', phase => {
+    killSpy.mockReturnValue(true);
+    const owner = { pid: process.pid, process_started_at: ownIdentity() };
+    expect(teamMutationBlocker(config({ active_scale_up: ownedScaleUp(phase, owner) }))).toBe('team_mutation_busy');
+  });
+
+  it('blocks on a scale-up whose owner state is unknown: a permission error or a malformed identity', () => {
+    killSpy.mockImplementation(() => {
+      throw processError('EPERM');
+    });
+    expect(teamMutationBlocker(config({
+      active_scale_up: ownedScaleUp('effects', { pid: DEAD_PID, process_started_at: ownIdentity() }),
+    }))).toBe('team_mutation_busy');
+
+    killSpy.mockImplementation(() => {
+      throw processError('ESRCH');
+    });
+    expect(teamMutationBlocker(config({
+      active_scale_up: ownedScaleUp('effects', { pid: DEAD_PID, process_started_at: 'malformed' }),
+    }))).toBe('team_mutation_busy');
+  });
+
+  it('blocks on a scale-down whose owner process is dead', () => {
+    killSpy.mockImplementation(() => {
+      throw processError('ESRCH');
+    });
+    const scaleDown = { phase: 'draining', pid: DEAD_PID, process_started_at: ownIdentity() } as TeamScaleDownAttempt;
+    expect(teamMutationBlocker(config({ active_scale_down: scaleDown }))).toBe('team_mutation_busy');
   });
 
   it('allows a committed scale-up and reports a shutting-down or stopped team', () => {
@@ -177,6 +252,20 @@ describe('stopWorkerProvider', () => {
     expect(terminateWorkerLaunchProvider).not.toHaveBeenCalled();
     expect(removeWorkerContainer).not.toHaveBeenCalled();
     expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  it('a scale-up whose owner process is dead does not refuse the stop of a dead provider', async () => {
+    killSpy.mockImplementation(() => {
+      throw processError('ESRCH');
+    });
+    const owner = { pid: DEAD_PID, process_started_at: ownIdentity() };
+    vi.mocked(readRevisionedTeamConfig).mockResolvedValue({
+      config: config({ active_scale_up: ownedScaleUp('effects', owner) }),
+      stateRevision: 4,
+    });
+    vi.mocked(observeWorkerLaunchProvider).mockResolvedValue('dead');
+    expect(await stopWorkerProvider(TEAM, CWD, config(), worker())).toEqual({ ok: true });
+    expect(terminateWorkerLaunchProvider).not.toHaveBeenCalled();
   });
 
   it('dead provider is accepted without sending a signal', async () => {
@@ -363,6 +452,11 @@ describe('updateWorkerLaunch against the host launch registry', () => {
   const NEW = { ...containerDescriptor(), args: ['run', '--name', 'y'] };
   const TAMPERED = { ...containerDescriptor(), args: ['run', '--privileged', '--name', 'x'] };
   const HOST = descriptor();
+  const REMOTE: NonNullable<WorkerInfo['remote']> = {
+    host: 'build',
+    workspace: '/srv/app',
+    worker_id: 'team-worker-1-0123456789abcdef',
+  };
   // The launches the registry holds for the worker: none, or one or two, as the real record keeps them.
   let registry: WorkerLaunchDescriptor[] | undefined;
   let stored: { config: TeamConfig; stateRevision: number };
@@ -548,5 +642,27 @@ describe('updateWorkerLaunch against the host launch registry', () => {
     expect(recordContainerLaunch).not.toHaveBeenCalled();
     expect(registry).toEqual([OLD]);
     expect(stored.config.workers[0]!.assigned_tasks).toEqual(['2', '1']);
+  });
+
+  it.each([
+    ['local', 'node'],
+    ['container', '/usr/bin/docker'],
+  ])('refuses the launch of a %s worker that has the shape of a remote panel, with no write', async (_kind, binary) => {
+    const panel = panelDescriptor(binary);
+    stored = { config: config({ workers: [worker({ launch_descriptor: panel })] }), stateRevision: 4 };
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: panel, to: NEW } }))
+      .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
+    expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(recordContainerLaunch).not.toHaveBeenCalled();
+    expect(stored.config.workers[0]!.launch_descriptor).toEqual(panel);
+  });
+
+  it('accepts the launch of a remote worker whose launch is its remote panel', async () => {
+    const panel = panelDescriptor('node');
+    stored = { config: config({ workers: [worker({ launch_descriptor: panel, remote: REMOTE })] }), stateRevision: 4 };
+
+    expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: panel, to: NEW } })).toEqual({ ok: true });
+    expect(stored.config.workers[0]!.launch_descriptor).toEqual(NEW);
   });
 });

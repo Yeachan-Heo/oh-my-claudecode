@@ -118,6 +118,7 @@ const SAVED_KEYS = [
   "OMC_CHANNELS_OPS",
   "OMC_CHAT_SESSIONS",
   "OMC_TELEGRAM_ALLOWED_USERS",
+  "OMC_REPLY_STOP",
 ] as const;
 // A PNG, a PDF-free MP4 and an unknown file, each starting with the bytes its type needs.
 const PNG_FILE = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("PNG-BYTES")]);
@@ -428,6 +429,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   delete process.env.OMC_REPLY_ROUTES;
+  delete process.env.OMC_REPLY_STOP;
   delete process.env.OMC_CHANNELS_OPS;
   delete process.env.OMC_CHAT_SESSIONS;
   delete process.env.OMC_TELEGRAM_ALLOWED_USERS;
@@ -831,6 +833,7 @@ describe("a Slack route keeps the order of its messages", () => {
 // retry's delay passes at once, and the chat tasks live in the sandbox store.
 describe("a routed message that failed keeps the recipient of its first attempt", () => {
   const CHAT_KEY: ChatTaskKey = { channel: "telegram", chatId: "-100", senderId: TG_USER };
+  const OTHER_USER = "43";
   const T0 = Date.UTC(2027, 0, 1, 12, 0, 0);
   const NOT_DELIVERED = "Your reply was not delivered to the agent. Send it again when the agent is idle.";
   const NO_LONGER_ACTIVE = "Task a is no longer active. Nothing was sent. Start it again with /session new a.";
@@ -845,8 +848,8 @@ describe("a routed message that failed keeps the recipient of its first attempt"
     return new reply.RateLimiter(60);
   }
 
-  function telegramMessage(messageId: number, text: string): InboundMessage {
-    return { platform: "telegram", chat: "-100", senderId: TG_USER, sender: "Ana", messageId: String(messageId), text };
+  function telegramMessage(messageId: number, text: string, senderId = TG_USER): InboundMessage {
+    return { platform: "telegram", chat: "-100", senderId, sender: "Ana", messageId: String(messageId), text };
   }
 
   /** Puts a message into the durable queue, as a webhook or an adapter does. */
@@ -867,6 +870,20 @@ describe("a routed message that failed keeps the recipient of its first attempt"
     const queue = queueModule.openIngressQueue(channelState.ingressQueuePath());
     try {
       return { ...queue.countByState() };
+    } finally {
+      queue.close();
+    }
+  }
+
+  /** The queue rows still pending, by the id of their message, with the recipient each one was first attempted for. */
+  function queuedRecipients(): Record<string, unknown> {
+    const queue = queueModule.openIngressQueue(channelState.ingressQueuePath());
+    try {
+      return Object.fromEntries(
+        queue
+          .due(Number.MAX_SAFE_INTEGER, 1000)
+          .map((row): [string, unknown] => [(row.payload as { message: InboundMessage }).message.messageId, row.recipient]),
+      );
     } finally {
       queue.close();
     }
@@ -989,6 +1006,7 @@ describe("a routed message that failed keeps the recipient of its first attempt"
   });
 
   it("does not type the text sent before /stop, and tells its sender that it was dropped", async () => {
+    process.env.OMC_REPLY_STOP = "1";
     delete process.env.OMC_CHAT_SESSIONS;
     reply.routeInbound(telegramMessage(541, "before stop"), config(), null);
     reply.routeInbound(telegramMessage(542, "/stop"), config(), null);
@@ -998,7 +1016,136 @@ describe("a routed message that failed keeps the recipient of its first attempt"
     expect(sentTexts().join("\n")).not.toContain("before stop");
     expect(telegramTexts()).toContain(STOPPED);
   });
+
+  it("types the text sent before /stop when OMC_REPLY_STOP is off, because that /stop does not interrupt", async () => {
+    delete process.env.OMC_CHAT_SESSIONS;
+    reply.routeInbound(telegramMessage(543, "before stop"), config(), null);
+    reply.routeInbound(telegramMessage(544, "/stop"), config(), null);
+
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+
+    expect(sentTexts().join("\n")).toContain("before stop");
+    expect(telegramTexts()).not.toContain(STOPPED);
+  });
+
+  it("keeps the recipient on the sender's own queued message, not on the context of another sender", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    const mentionConfig = telegramConfig(
+      telegramRoutes([{ target: { pane: "%7" }, activation: "mention", allowFrom: [TG_USER, OTHER_USER] }]),
+    );
+    process.env.OMC_TELEGRAM_ALLOWED_USERS = `${TG_USER},${OTHER_USER}`;
+    enqueueMessage(telegramMessage(551, "context", OTHER_USER));
+    enqueueMessage({ ...telegramMessage(552, "@omc_bot status"), mentionsBot: true });
+
+    await reply.drainIngressQueue(mentionConfig, daemonState(), newLimiter());
+    mockSendToPane.mockReturnValueOnce(false);
+    await reply.deliverRoutedMessages(mentionConfig, daemonState(), newLimiter());
+
+    const recipients = queuedRecipients();
+    expect(Object.keys(recipients).sort()).toEqual(["551", "552"]);
+    expect(recipients["552"]).toMatchObject({ kind: "task", name: "a", paneId: "%9" });
+    expect(recipients["551"]).toBeUndefined();
+  });
+
+  it("drops nothing when a queued /stop comes back after the rate limit deferred it", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    process.env.OMC_REPLY_STOP = "1";
+    mockTmuxExec.mockClear();
+    enqueueMessage(telegramMessage(561, "/stop"));
+    await reply.drainIngressQueue(config(), daemonState(), newLimiter());
+
+    // The rate limit is spent: the /stop is deferred, and its recipient stays on its row.
+    const spent = new reply.RateLimiter(1);
+    expect(spent.canProceed()).toBe(true);
+    await reply.deliverRoutedMessages(config(), daemonState(), spent);
+    expect(mockTmuxExec.mock.calls.some(([args]) => args.includes("Escape"))).toBe(false);
+
+    // A text sent after the /stop waits in the debounce when the deferred /stop comes back.
+    vi.setSystemTime(T0 + 1_000);
+    reply.routeInbound(telegramMessage(562, "after stop"), config(), null);
+    vi.setSystemTime(T0 + 61_000);
+    await reply.drainIngressQueue(config(), daemonState(), newLimiter());
+    await reply.deliverRoutedMessages(config(), daemonState(), newLimiter());
+
+    expect(telegramTexts()).not.toContain(STOPPED);
+    expect(mockTmuxExec.mock.calls.some(([args]) => args.join(" ") === "send-keys -t %9 Escape")).toBe(true);
+    expect(sentTexts()).toEqual([expect.stringContaining("after stop")]);
+    expect(queueCounts().pending).toBe(0);
+  });
 });
+
+/** A /stop on a mention route: the bot is addressed by a reply to its message, and the texts of two senders wait. */
+describe("a /stop on a mention route interrupts its conversation", () => {
+  const OTHER = "43";
+  const STOPPED = "Your text was not delivered to the agent: it came before /stop, so it was dropped.";
+  const MENTION_ROUTE = { target: { pane: "%7" }, activation: "mention", allowFrom: [TG_USER, OTHER], mentionPatterns: ["@omc_bot"] };
+
+  function config(): ReplyListenerDaemonConfig {
+    return telegramConfig(telegramRoutes([MENTION_ROUTE]));
+  }
+
+  function message(messageId: number, text: string, senderId = TG_USER, sender = "Ana"): InboundMessage {
+    return { platform: "telegram", chat: "-100", senderId, sender, messageId: String(messageId), text };
+  }
+
+  /** The texts the listener sent to the Telegram chat, each with the message it replies to. */
+  function telegramReplies(): Array<{ text: string; to: number }> {
+    return telegram.calls
+      .filter((call) => call.path.includes("/sendMessage"))
+      .map((call) => {
+        const body = JSON.parse(call.body) as { text: string; reply_to_message_id: number };
+        return { text: body.text, to: body.reply_to_message_id };
+      });
+  }
+
+  /** Whether Escape was sent to the pane: the interrupt of a /stop. */
+  function interruptsSent(paneId: string): boolean {
+    return mockTmuxExec.mock.calls.some(([args]) => args.join(" ") === `send-keys -t ${paneId} Escape`);
+  }
+
+  beforeEach(() => {
+    process.env.OMC_REPLY_ROUTES = "1";
+    process.env.OMC_REPLY_STOP = "1";
+    mockTmuxExec.mockClear();
+  });
+
+  it("interrupts the session on a /stop that is a reply to the bot, and keeps the context of the conversation", async () => {
+    reply.routeInbound(message(601, "earlier"), config(), null);
+    await reply.deliverRoutedMessages(config(), daemonState(), new reply.RateLimiter(60));
+
+    reply.routeInbound({ ...message(602, "/stop"), replyToBot: true }, config(), null);
+    await reply.deliverRoutedMessages(config(), daemonState(), new reply.RateLimiter(60));
+    expect(interruptsSent("%7")).toBe(true);
+    expect(sentTexts()).toEqual([]);
+
+    reply.routeInbound({ ...message(603, "@omc_bot status"), mentionsBot: true }, config(), null);
+    await reply.deliverRoutedMessages(config(), daemonState(), new reply.RateLimiter(60));
+    expect(sentTexts()).toHaveLength(1);
+    expect(sentTexts()[0]).toContain("earlier");
+  });
+
+  it("on a /stop drops only the sender's own text of a put-back injection, and gives the other sender's context back", async () => {
+    reply.routeInbound(message(611, "context", OTHER, "Bob"), config(), null);
+    await reply.deliverRoutedMessages(config(), daemonState(), new reply.RateLimiter(60));
+
+    reply.routeInbound({ ...message(612, "@omc_bot status"), mentionsBot: true }, config(), null);
+    mockSendToPane.mockReturnValueOnce(false);
+    await reply.deliverRoutedMessages(config(), daemonState(), new reply.RateLimiter(60));
+    expect(sentTexts()[0]).toContain("context");
+
+    reply.routeInbound({ ...message(613, "/stop"), replyToBot: true }, config(), null);
+    await reply.deliverRoutedMessages(config(), daemonState(), new reply.RateLimiter(60));
+    expect(telegramReplies()).toEqual([{ text: STOPPED, to: 612 }]);
+    expect(interruptsSent("%7")).toBe(true);
+
+    reply.routeInbound({ ...message(614, "@omc_bot again"), mentionsBot: true }, config(), null);
+    await reply.deliverRoutedMessages(config(), daemonState(), new reply.RateLimiter(60));
+    expect(sentTexts().at(-1)).toContain("Bob: context");
+  });
+});
+
 
 describe("the files of a message go to the project of its selected task", () => {
   it("saves a photo in the project of the selected task rather than in that of the route's session", async () => {

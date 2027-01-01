@@ -5670,7 +5670,8 @@ async function screenBlockReason(
   const read = await screen.read("startup-submit");
   if (!read.ok) return read.reason;
   if (!read.captured.trim()) return "capture_failed";
-  // Enter answers a resume offer that is still on screen, so the offer is read here as it is in the startup wait.
+  // A resume offer is read only when the caller resumes a conversation (resumeChoice); otherwise a focused Resume is not an offer.
+  // It blocks typing like a startup dialog: the startup wait answers it with one Enter on Resume, and sends no key to any other option.
   const startupDialog =
     screen.provider === "claude"
       ? detectClaudeStartupDialog(read.captured, { resumeChoice })

@@ -255,7 +255,13 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function createJournal(options: { dir?: string; clock?: () => number; log: (line: string) => void }): RunJournal {
+export function createJournal(options: {
+  dir?: string;
+  clock?: () => number;
+  log: (line: string) => void;
+  /** Called after the waiting rows are written, so that a fault the write ends can be told to the owner. */
+  onWrote?: () => void;
+}): RunJournal {
   const file = ruleRunsFile(options.dir);
   const clock = options.clock ?? Date.now;
   let pending: RuleRow[] = [];
@@ -268,11 +274,21 @@ export function createJournal(options: { dir?: string; clock?: () => number; log
     if (pending.length === 0) return 'idle';
     try {
       persist(pending, () => true);
-      pending = [];
-      return 'wrote';
     } catch (error) {
       options.log(`[event-rules] ${file} cannot be written: ${messageOf(error)}`);
       return 'waiting';
+    }
+    pending = [];
+    notifyWrote();
+    return 'wrote';
+  }
+
+  /** A failing callback is logged: a write that succeeded is not reported as failed. */
+  function notifyWrote(): void {
+    try {
+      options.onWrote?.();
+    } catch (error) {
+      options.log(`[event-rules] ${file}: ${messageOf(error)}`);
     }
   }
 

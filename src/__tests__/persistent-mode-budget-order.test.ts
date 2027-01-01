@@ -60,30 +60,31 @@ async function stateRoot(): Promise<string> {
   }
 }
 
-// A live ralph run of the session, started now.
-async function writeLiveRun(sid: string): Promise<void> {
+// A live ralph run of the session, started at `startedAt` (now by default).
+async function writeLiveRun(sid: string, startedAt: Date = new Date()): Promise<void> {
   const dir = path.join(await stateRoot(), "state", "sessions", sid);
   fs.mkdirSync(dir, { recursive: true });
   const now = new Date().toISOString();
   fs.writeFileSync(
     path.join(dir, "ralph-state.json"),
-    JSON.stringify({ active: true, session_id: sid, project_path: PROJECT, prompt: "write the report", iteration: 1, max_iterations: 100, started_at: now, updated_at: now }),
+    JSON.stringify({ active: true, session_id: sid, project_path: PROJECT, prompt: "write the report", iteration: 1, max_iterations: 100, started_at: startedAt.toISOString(), updated_at: now }),
   );
 }
 
-// A paused autopilot run that leads a live ralph loop of the session. The ledger names `ralphParent` as the parent of the loop.
-async function writePausedAutopilotChain(sid: string, ralphParent: string | null): Promise<void> {
+// A paused autopilot run that leads a live ralph loop of the session. The run was paused `pausedAgoMs` ago. The ledger names
+// `ralphParent` as the parent of the loop, whose slot started 30 s before the pause.
+async function writePausedAutopilotChain(sid: string, ralphParent: string | null, pausedAgoMs = 0): Promise<void> {
   const dir = path.join(await stateRoot(), "state", "sessions", sid);
   fs.mkdirSync(dir, { recursive: true });
-  const now = Date.now();
-  const iso = new Date(now).toISOString();
+  const pausedMs = Date.now() - pausedAgoMs;
+  const iso = new Date(pausedMs).toISOString();
   fs.writeFileSync(
     path.join(dir, "autopilot-state.json"),
     JSON.stringify({ active: true, session_id: sid, project_path: PROJECT, prompt: "build the parser", phase: "execution", iteration: 1, max_iterations: 10, started_at: iso, last_checked_at: iso, paused_at: iso }),
   );
-  const slot = (skillName: string, startedAgoMs: number, parentSkill: string | null) => ({
+  const slot = (skillName: string, startedBeforePauseMs: number, parentSkill: string | null) => ({
     skill_name: skillName,
-    started_at: new Date(now - startedAgoMs).toISOString(),
+    started_at: new Date(pausedMs - startedBeforePauseMs).toISOString(),
     completed_at: null,
     parent_skill: parentSkill,
     session_id: sid,
@@ -112,13 +113,14 @@ function writeTranscript(name: string, inputTokens: number, contextWindow?: numb
   return file;
 }
 
-function stopPayload(sid: string, transcript: string): string {
-  return JSON.stringify({ hook_event_name: "Stop", cwd: PROJECT, session_id: sid, transcript_path: transcript, stop_hook_active: false, last_assistant_message: "" });
+// `extra` adds fields to the Stop payload, such as a user abort or a stop reason.
+function stopPayload(sid: string, transcript: string, extra: Record<string, unknown> = {}): string {
+  return JSON.stringify({ hook_event_name: "Stop", cwd: PROJECT, session_id: sid, transcript_path: transcript, stop_hook_active: false, last_assistant_message: "", ...extra });
 }
 
-function runStop(sid: string, transcript: string, hook: string = PERSISTENT_MODE_HOOKS.script): Record<string, unknown> {
+function runStop(sid: string, transcript: string, hook: string = PERSISTENT_MODE_HOOKS.script, extra: Record<string, unknown> = {}): Record<string, unknown> {
   const r = spawnSync(process.execPath, [hook], {
-    input: stopPayload(sid, transcript),
+    input: stopPayload(sid, transcript, extra),
     env: hookEnv(),
     encoding: "utf8",
     timeout: 120000,
@@ -127,9 +129,9 @@ function runStop(sid: string, transcript: string, hook: string = PERSISTENT_MODE
   return JSON.parse(r.stdout) as Record<string, unknown>;
 }
 
-function runBudgetGuard(sid: string, transcript: string) {
+function runBudgetGuard(sid: string, transcript: string, extra: Record<string, unknown> = {}) {
   return spawnSync(process.execPath, [BUDGET_GUARD], {
-    input: stopPayload(sid, transcript),
+    input: stopPayload(sid, transcript, extra),
     env: hookEnv(),
     encoding: "utf8",
     timeout: 120000,
@@ -185,6 +187,42 @@ describe("budget-guard run budget at a full context", () => {
   }, TEST_TIMEOUT_MS);
 });
 
+// Stops that are never blocked at an exhausted run: the user aborted the turn, or the login failed. The next regular Stop is held.
+const RELEASED_STOPS: Array<[string, string, Record<string, unknown>]> = [
+  ["user abort", "user-abort", { user_requested: true }],
+  ["authentication error", "auth-error", { stop_reason: "authentication_error" }],
+];
+
+describe("budget-guard run budget after a user abort or an authentication error", () => {
+  it.each(RELEASED_STOPS)("releases a %s at an exhausted run, and the next regular Stop is blocked", async (_name, sid, extra) => {
+    await writeLiveRun(sid);
+    const transcript = writeTranscript(`guard-released-${sid}`, 1200, 200000);
+
+    const stopped = runBudgetGuard(sid, transcript, extra);
+    expect(stopped.status).toBe(0);
+    expect(stopped.stderr).toBe("");
+
+    const regular = runBudgetGuard(sid, transcript);
+    expect(regular.status).toBe(2);
+    expect(String(regular.stderr)).toMatch(/^Run budget exhausted/);
+  }, TEST_TIMEOUT_MS);
+});
+
+describe("persistent-mode run budget after a user abort or an authentication error", () => {
+  it.each(RELEASED_STOPS)("releases a %s at an exhausted run, and the next regular Stop is held", async (_name, sid, extra) => {
+    await writeLiveRun(sid);
+    const transcript = writeTranscript(`persistent-released-${sid}`, 1200, 200000);
+
+    const stopped = runStop(sid, transcript, PERSISTENT_MODE_HOOKS.script, extra);
+    expect(stopped.continue).toBe(true);
+    expect(stopped.decision).toBeUndefined();
+
+    const regular = runStop(sid, transcript);
+    expect(regular.decision).toBe("block");
+    expect(String(regular.reason)).toMatch(/^Run budget reached \(\d+%\) in ralph\./);
+  }, TEST_TIMEOUT_MS);
+});
+
 describe.each(Object.entries(PERSISTENT_MODE_HOOKS))("persistent-mode (%s) at a full context", (name, hook) => {
   it("releases an active Ralph loop when the context is full", async () => {
     const sid = `full-ralph-${name}`;
@@ -197,14 +235,24 @@ describe.each(Object.entries(PERSISTENT_MODE_HOOKS))("persistent-mode (%s) at a 
 });
 
 describe.each(Object.entries(PERSISTENT_MODE_HOOKS))("persistent-mode (%s) with a paused autopilot", (name, hook) => {
-  it("releases a Ralph loop under a paused autopilot, so the loop does not resume the paused run", async () => {
+  it("releases a Ralph loop that started before the autopilot paused, so the loop does not resume the paused run", async () => {
     const sid = `paused-ralph-${name}`;
-    await writePausedAutopilotChain(sid, null);
-    await writeLiveRun(sid);
+    await writePausedAutopilotChain(sid, null, 60_000);
+    await writeLiveRun(sid, new Date(Date.now() - 120_000));
     const out = runStop(sid, writeTranscript(`paused-ralph-${name}`, 10), hook);
 
     expect(out.continue).toBe(true);
     expect(out.decision).toBeUndefined();
+  }, TEST_TIMEOUT_MS);
+
+  it("keeps blocking a Ralph loop restarted after the autopilot paused, though its ledger slot predates the pause", async () => {
+    const sid = `paused-ralph-restarted-${name}`;
+    await writePausedAutopilotChain(sid, null, 60_000);
+    await writeLiveRun(sid);
+    const out = runStop(sid, writeTranscript(`paused-ralph-restarted-${name}`, 10), hook);
+
+    expect(out.decision).toBe("block");
+    expect(String(out.reason)).toMatch(/^\[RALPH LOOP - ITERATION 2\/100\]/);
   }, TEST_TIMEOUT_MS);
 
   it("keeps blocking a Ralph loop whose ledger names another parent", async () => {
@@ -216,6 +264,35 @@ describe.each(Object.entries(PERSISTENT_MODE_HOOKS))("persistent-mode (%s) with 
     expect(out.decision).toBe("block");
     expect(String(out.reason)).toMatch(/^\[RALPH LOOP - ITERATION 2\/100\]/);
   }, TEST_TIMEOUT_MS);
+});
+
+describe.each(Object.entries(PERSISTENT_MODE_HOOKS))("persistent-mode (%s) at the context threshold", (name, hook) => {
+  it("blocks an active Ralph loop at 94% and releases it at 95%", async () => {
+    const at94 = `threshold-94-${name}`;
+    await writeLiveRun(at94);
+    const blocked = runStop(at94, writeTranscript(at94, 94, 100), hook);
+    expect(blocked.decision).toBe("block");
+    expect(String(blocked.reason)).toMatch(/^\[RALPH LOOP/);
+
+    const at95 = `threshold-95-${name}`;
+    await writeLiveRun(at95);
+    const released = runStop(at95, writeTranscript(at95, 95, 100), hook);
+    expect(released.continue).toBe(true);
+    expect(released.decision).toBeUndefined();
+  }, TEST_TIMEOUT_MS);
+});
+
+describe("estimateContextPercent has one definition in scripts", () => {
+  it("is defined only in scripts/lib/context-usage.mjs", () => {
+    const dirs = [path.join(WORKTREE, "scripts"), path.join(WORKTREE, "scripts", "lib")];
+    const definitions = dirs.flatMap((dir) =>
+      fs.readdirSync(dir)
+        .filter((name) => name.endsWith(".mjs"))
+        .filter((name) => fs.readFileSync(path.join(dir, name), "utf8").includes("function estimateContextPercent("))
+        .map((name) => path.join(dir, name)),
+    );
+    expect(definitions.map((file) => path.relative(WORKTREE, file))).toEqual([path.join("scripts", "lib", "context-usage.mjs")]);
+  });
 });
 
 describe("Ralph loop under a paused autopilot in checkPersistentModes", () => {
@@ -243,16 +320,16 @@ describe("Ralph loop under a paused autopilot in checkPersistentModes", () => {
     return dir;
   }
 
-  /** Initializes an autopilot run in the session and pauses it. */
-  async function writePausedAutopilot(dir: string, sessionId: string): Promise<void> {
+  /** Initializes an autopilot run in the session and pauses it `pausedAgoMs` ago. */
+  async function writePausedAutopilot(dir: string, sessionId: string, pausedAgoMs = 0): Promise<void> {
     const { initAutopilot, readAutopilotState, writeAutopilotState } = await import("../hooks/autopilot/state.js");
     expect(initAutopilot(dir, "Build the parser", sessionId)).not.toBeNull();
     const state = readAutopilotState(dir, sessionId)!;
-    expect(writeAutopilotState(dir, { ...state, paused_at: new Date().toISOString() }, sessionId)).toBe(true);
+    expect(writeAutopilotState(dir, { ...state, paused_at: new Date(Date.now() - pausedAgoMs).toISOString() }, sessionId)).toBe(true);
   }
 
-  /** Writes an active Ralph loop in the session. */
-  function writeActiveRalph(dir: string, sessionId: string): void {
+  /** Writes an active Ralph loop in the session, started at `startedAt` (now by default). */
+  function writeActiveRalph(dir: string, sessionId: string, startedAt: Date = new Date()): void {
     const now = new Date().toISOString();
     const stateDir = path.join(dir, ".omc", "state", "sessions", sessionId);
     fs.mkdirSync(stateDir, { recursive: true });
@@ -262,7 +339,7 @@ describe("Ralph loop under a paused autopilot in checkPersistentModes", () => {
         active: true,
         iteration: 1,
         max_iterations: 10,
-        started_at: now,
+        started_at: startedAt.toISOString(),
         last_checked_at: now,
         prompt: "Build the parser",
         session_id: sessionId,
@@ -297,16 +374,28 @@ describe("Ralph loop under a paused autopilot in checkPersistentModes", () => {
     fs.writeFileSync(path.join(sessionDir, "skill-active-state.json"), payload);
   }
 
-  it("releases a Ralph loop whose ledger slot names no parent while the autopilot is paused", async () => {
+  it("releases a Ralph loop that started before the autopilot paused", async () => {
     const dir = makeProject();
-    const sessionId = "session-paused-ralph-no-parent";
+    const sessionId = "session-paused-ralph-before-pause";
     await writePausedAutopilot(dir, sessionId);
+    writeLedger(dir, sessionId, null);
+    writeActiveRalph(dir, sessionId, new Date(Date.now() - 120_000));
+
+    const result = await checkPersistentModes(sessionId, dir);
+
+    expect(result.shouldBlock).toBe(false);
+  });
+
+  it("keeps blocking a Ralph loop restarted after the autopilot paused, though its ledger slot predates the pause", async () => {
+    const dir = makeProject();
+    const sessionId = "session-paused-ralph-restarted";
+    await writePausedAutopilot(dir, sessionId, 10_000);
     writeLedger(dir, sessionId, null);
     writeActiveRalph(dir, sessionId);
 
     const result = await checkPersistentModes(sessionId, dir);
 
-    expect(result.shouldBlock).toBe(false);
+    expect(result.shouldBlock).toBe(true);
   });
 
   it("keeps blocking a Ralph loop whose ledger names another parent while the autopilot is paused", async () => {

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
 import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
@@ -10,6 +10,8 @@ import type { StartupScreen } from '../tmux-session.js';
 
 const COMMAND = 'Read inbox.md, execute now.';
 const PROMPT = '❯ ';
+const RESUME_OFFER = 'Resume this conversation?\n❯ 1. Resume\n  2. Start a new conversation\n';
+const OTHER_OFFER = 'Resume this conversation?\n  1. Resume\n❯ 2. Start a new conversation\n';
 const CORPUS = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'pane-frames');
 const NO_RESUBMIT = { resubmitAttempts: 0, resubmitBudgetMs: 0 };
 /** A bound for waiting on tmux. It only ends a wait that never completes; no expectation depends on its length. */
@@ -44,12 +46,13 @@ function fakeScreen(captures: string[], provider: 'claude' | 'codex' = 'claude')
 async function start(
   screen: StartupScreen,
   policy: { resubmitAttempts: number; resubmitBudgetMs: number } = NO_RESUBMIT,
+  resumeChoice = false,
 ): Promise<{ result: Awaited<ReturnType<typeof deliverRemoteStart>>; started: number }> {
   let started = 0;
   const result = await deliverRemoteStart({
     screen,
     message: COMMAND,
-    resumeChoice: false,
+    resumeChoice,
     policy,
     onStarted: () => {
       started += 1;
@@ -145,6 +148,49 @@ describe('deliverRemoteStart', () => {
     expect(actions).toEqual([]);
   });
 
+  it('does not keep the process alive while it waits before the next Enter', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+      const { screen } = fakeScreen([PROMPT, `${PROMPT}${COMMAND}`]);
+      const pending = start(screen, { resubmitAttempts: 1, resubmitBudgetMs: 60_000 });
+
+      // The short waits of the startup pass first on the fake clock; the pause before the Enter is the 60 s one.
+      let pause: NodeJS.Timeout | undefined;
+      while (pause === undefined) {
+        await vi.advanceTimersByTimeAsync(10);
+        const index = setTimeoutSpy.mock.calls.findIndex(([, ms]) => ms === 60_000);
+        if (index >= 0) pause = setTimeoutSpy.mock.results[index]!.value as NodeJS.Timeout;
+      }
+      expect(pause.hasRef()).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await expect(pending).resolves.toEqual({ result: { ok: true }, started: 1 });
+    } finally {
+      // Spies first: restoring them while the fake clock is still installed would leave the fake setTimeout in place.
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('answers a Resume offer with one Enter, then types the command', async () => {
+    // The second read is the prompt, so the wait ends on the first read after the Enter.
+    const { screen, actions } = fakeScreen([RESUME_OFFER, PROMPT]);
+
+    await expect(start(screen, NO_RESUBMIT, true)).resolves.toEqual({ result: { ok: true }, started: 1 });
+    expect(actions).toEqual(['key:Enter', `type:${COMMAND}`, 'key:Enter', 'key:Enter']);
+  });
+
+  it('sends no key to another option of the Resume offer, and names it', async () => {
+    const { screen, actions } = fakeScreen([OTHER_OFFER]);
+
+    await expect(start(screen, NO_RESUBMIT, true)).resolves.toEqual({
+      result: { ok: false, reason: 'claude_resume_choice_pending' },
+      started: 0,
+    });
+    expect(actions).toEqual([]);
+  });
+
   it('types nothing when the agent goes away while its screen is not ready', async () => {
     let gone = false;
     const actions: string[] = [];
@@ -183,8 +229,9 @@ describe('remoteAgentScreen on tmux', () => {
   let tmuxDir: string;
   let savedTmuxTmpdir: string | undefined;
 
+  /** Runs tmux on the test socket. `-f /dev/null` keeps the config of the user out of the test server. */
   function tmux(...args: string[]): string {
-    return execFileSync('tmux', ['-u', '-L', TMUX_SOCKET, ...args], { encoding: 'utf8' });
+    return execFileSync('tmux', ['-u', '-L', TMUX_SOCKET, '-f', '/dev/null', ...args], { encoding: 'utf8' });
   }
 
   function endSession(): void {

@@ -30,6 +30,8 @@ const SOURCES = [
   'code-simplifier',
 ];
 const SESSION_ID = 'sess-stop-dispatch';
+const TEAM = 'alpha';
+const TEAM_QUESTION = '[TEAM QUESTION] Which schema should the migration use?';
 
 type Output = Record<string, unknown>;
 
@@ -71,6 +73,7 @@ function runDispatch(env: NodeJS.ProcessEnv, extra: Record<string, unknown> = {}
     input: JSON.stringify({ ...stopInput(), ...extra }),
     encoding: 'utf-8',
     timeout: 45_000,
+    cwd: project,
     env,
   });
   const elapsedMs = Date.now() - started;
@@ -90,6 +93,38 @@ function enableCodeSimplifier(): void {
   writeFileSync(join(project, 'a.ts'), 'export const a = 2;\n', 'utf-8');
 }
 
+function gatePath(): string {
+  return join(project, '.omc', 'state', 'sessions', SESSION_ID, 'team-question-gate.json');
+}
+
+// Team alpha, led by this session, with one open question q1 from worker-2 asked four minutes ago.
+function writeOpenQuestion(): void {
+  const dir = join(project, '.omc', 'state', 'team', TEAM);
+  mkdirSync(join(dir, 'mailbox'), { recursive: true });
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ name: TEAM, leader: { session_id: SESSION_ID, worker_id: 'leader-fixed', role: 'leader' } }), 'utf-8');
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({ name: TEAM, workers: [{ name: 'worker-2' }] }), 'utf-8');
+  const askedAt = new Date(Date.now() - 4 * 60_000).toISOString();
+  writeFileSync(
+    join(dir, 'mailbox', 'leader-fixed.json'),
+    JSON.stringify({
+      worker: 'leader-fixed',
+      messages: [{ message_id: 'q1', from_worker: 'worker-2', to_worker: 'leader-fixed', kind: 'question', body: 'Which schema should the migration use?', created_at: askedAt }],
+    }),
+    'utf-8',
+  );
+}
+
+function writeActiveRalph(): void {
+  const dir = join(project, '.omc', 'state', 'sessions', SESSION_ID);
+  mkdirSync(dir, { recursive: true });
+  const now = new Date().toISOString();
+  writeFileSync(
+    join(dir, 'ralph-state.json'),
+    JSON.stringify({ active: true, session_id: SESSION_ID, iteration: 1, max_iterations: 100, prompt: 'ship it', started_at: now, updated_at: now, last_checked_at: now }),
+    'utf-8',
+  );
+}
+
 function decisionRows(): Array<Record<string, unknown>> {
   const log = join(realpathSync(project), '.omc', 'state', 'sessions', SESSION_ID, 'stop-primary.jsonl');
   expect(existsSync(log), log).toBe(true);
@@ -101,9 +136,9 @@ function decisionRows(): Array<Record<string, unknown>> {
 
 describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
   beforeEach(() => {
-    root = mkdtempSync(join(tmpdir(), 'stop-dispatch-root-'));
-    home = mkdtempSync(join(tmpdir(), 'stop-dispatch-home-'));
-    project = mkdtempSync(join(tmpdir(), 'stop-dispatch-project-'));
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'stop-dispatch-root-')));
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'stop-dispatch-home-')));
+    project = realpathSync.native(mkdtempSync(join(tmpdir(), 'stop-dispatch-project-')));
     mkdirSync(join(root, 'hooks'), { recursive: true });
     mkdirSync(join(root, 'scripts'), { recursive: true });
     copyFileSync(join(REPO, 'hooks', 'hooks.json'), join(root, 'hooks', 'hooks.json'));
@@ -240,6 +275,77 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     });
   }, 30_000);
 
+  it('shows the budget reason and the team question once, and records the question', () => {
+    writeOpenQuestion();
+    writeActiveRalph();
+    const transcript = join(project, 'transcript.jsonl');
+    writeFileSync(
+      transcript,
+      `${JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), message: { id: 'msg-1', usage: { input_tokens: 500, output_tokens: 500 } } })}\n`,
+      'utf-8',
+    );
+    // The real hooks, imported by stubs as in the test above.
+    writeStub('budget-guard', `await import(${JSON.stringify(pathToFileURL(BUDGET_GUARD).href)});\n`);
+    writeStub('persistent-mode', `await import(${JSON.stringify(pathToFileURL(PERSISTENT_MODE).href)});\n`);
+    const env = { ...dispatcherEnv(true), OMC_BUDGET_ENFORCE: 'active', OMC_RUN_BUDGET_TOKENS: '100' };
+    delete env.OMC_TEAM_WORKER;
+    delete env.OMC_TEAM_MAIL_REMINDERS;
+
+    const { output } = runDispatch(env, { transcript_path: transcript });
+
+    expect(output).toEqual({ decision: 'block', reason: expect.stringContaining('Run budget exhausted') });
+    const reason = String(output.reason);
+    expect(reason.split('[TEAM QUESTION]')).toHaveLength(2);
+    expect(reason).toContain('Deferred: persistent-mode');
+    expect(output).not.toHaveProperty('teamQuestion');
+    expect(JSON.parse(readFileSync(gatePath(), 'utf-8'))).toEqual({ message_ids: ['q1'] });
+  }, 60_000);
+
+  it('lets a stop of another source pass without the team question, and records nothing', () => {
+    writeOpenQuestion();
+    writeActiveRalph();
+    writeStub('persistent-mode', `await import(${JSON.stringify(pathToFileURL(PERSISTENT_MODE).href)});\n`);
+    emitStub('workflow-drift-guard', { continue: false, stopReason: 'X' });
+    const env = dispatcherEnv(true);
+    delete env.OMC_TEAM_WORKER;
+    delete env.OMC_TEAM_MAIL_REMINDERS;
+
+    const { output } = runDispatch(env);
+
+    expect(output).toEqual({ continue: false, stopReason: 'X' });
+    // persistent-mode really blocked: its block lost to the stop, so only the log shows it.
+    expect(decisionRows().at(-1)).toMatchObject({ outcome: 'stop', sources: { 'persistent-mode': 'block' } });
+    expect(existsSync(gatePath())).toBe(false);
+  }, 60_000);
+
+  it('shows a lone persistent-mode question once, records it, and keeps the field out of the answer', () => {
+    emitStub('persistent-mode', {
+      decision: 'block',
+      reason: `P\n${TEAM_QUESTION}`,
+      teamQuestion: { text: TEAM_QUESTION, path: gatePath(), messageIds: ['q1'] },
+    });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: `P\n${TEAM_QUESTION}` });
+    expect(JSON.parse(readFileSync(gatePath(), 'utf-8'))).toEqual({ message_ids: ['q1'] });
+  }, 30_000);
+
+  it('keeps the team question on the host when its record cannot be written, and passes no field', () => {
+    // A record path under a regular file cannot be created, so the write fails.
+    const blocker = join(project, 'blocker');
+    writeFileSync(blocker, '', 'utf-8');
+    emitStub('persistent-mode', {
+      decision: 'block',
+      reason: `P\n${TEAM_QUESTION}`,
+      teamQuestion: { text: TEAM_QUESTION, path: join(blocker, 'team-question-gate.json'), messageIds: ['q1'] },
+    });
+
+    const { output } = runDispatch(dispatcherEnv(true));
+
+    expect(output).toEqual({ decision: 'block', reason: `P\n${TEAM_QUESTION}` });
+  }, 30_000);
+
   it('answers continue when no source blocks', () => {
     const { output } = runDispatch(dispatcherEnv(true));
 
@@ -350,6 +456,27 @@ describe('stop dispatcher (OMC_STOP_PRIMARY)', () => {
     },
     60_000,
   );
+
+  // A full context, a user abort and an authentication error are released by each hook before its checks run. The payload claims
+  // completion over a TODO in the modified file, and code-simplifier has that file to block on, so without the release both hooks block.
+  it.each<[string, Record<string, unknown>]>([
+    ['a full context', { stop_reason: 'context_limit' }],
+    ['a user abort', { user_requested: true }],
+    ['an authentication error', { stop_reason: 'authentication_error' }],
+  ])('releases workflow-drift-guard and code-simplifier on %s', (_label, extra) => {
+    enableCodeSimplifier();
+    writeFileSync(join(project, 'a.ts'), 'export const a = 2; // TODO: implement follow-up\n', 'utf-8');
+    const env = dispatcherEnv(false);
+    const input = JSON.stringify({ ...stopInput(), last_assistant_message: 'Implemented and complete.', ...extra });
+
+    const drift = spawnSync(process.execPath, [WORKFLOW_DRIFT_GUARD], { input, encoding: 'utf-8', timeout: 30_000, cwd: project, env });
+    expect(drift.status).toBe(0);
+    expect(drift.stdout.trim()).toBe('{"suppressOutput":true}');
+
+    const simplifier = spawnSync(process.execPath, [CODE_SIMPLIFIER], { input, encoding: 'utf-8', timeout: 30_000, cwd: project, env });
+    expect(simplifier.status).toBe(0);
+    expect(simplifier.stdout.trim()).toBe('{"continue":true}');
+  }, 60_000);
 });
 
 describe('combineStopOutputs', () => {
@@ -436,5 +563,31 @@ describe('combineStopOutputs', () => {
     ]);
 
     expect(output).toEqual({ decision: 'block', reason: 'P', systemMessage: 'B\nC' });
+  });
+
+  it('strips the team question field and passes the question text once', () => {
+    const field = { teamQuestion: { text: TEAM_QUESTION, path: '/unused', messageIds: ['q1'] } };
+    expect(
+      combineStopOutputs([result('persistent-mode', 'block', { decision: 'block', reason: `P\n${TEAM_QUESTION}`, ...field })]),
+    ).toEqual({ decision: 'block', reason: `P\n${TEAM_QUESTION}` });
+    expect(
+      combineStopOutputs([
+        result('context-guard-stop', 'block', { decision: 'block', reason: 'X' }),
+        result('persistent-mode', 'block', { decision: 'block', reason: `P\n${TEAM_QUESTION}`, ...field }),
+      ]),
+    ).toEqual({ decision: 'block', reason: `X\nP\n${TEAM_QUESTION}\nDeferred: persistent-mode` });
+    // A budget stop keeps the question of persistent-mode and leaves out its own text.
+    expect(
+      combineStopOutputs([
+        result('budget-guard', 'block', { decision: 'block', reason: 'B' }),
+        result('persistent-mode', 'block', { decision: 'block', reason: `P\n${TEAM_QUESTION}`, ...field }),
+      ]),
+    ).toEqual({ decision: 'block', reason: `B\n${TEAM_QUESTION}\nDeferred: persistent-mode` });
+    expect(
+      combineStopOutputs([
+        result('persistent-mode', 'block', { decision: 'block', reason: `P\n${TEAM_QUESTION}`, ...field }),
+        result('workflow-drift-guard', 'stop', { continue: false, stopReason: 'S' }),
+      ]),
+    ).toEqual({ continue: false, stopReason: 'S' });
   });
 });

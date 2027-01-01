@@ -37,10 +37,11 @@ import { currentBlockerClassification, hasPlanId, isCappedReviewRefusalCurrent, 
 import { JEV_POINTS, LOOP_CONTINUATION_NOUL_YES_THRESHOLD } from "./lib/jev-points.mjs";
 import { isYesProbability } from "./lib/jev-answers.mjs";
 import { loadContextText } from './lib/context-text-loader.mjs';
+import { CRITICAL_CONTEXT_STOP_PERCENT, estimateContextPercent } from './lib/context-usage.mjs';
 import { isAuthenticationError, isContextLimitStop, isUserAbort, stopReasonValues } from './lib/stop-reasons.mjs';
 import { denialLogDir, keyHash, writeDenialRow } from "./lib/jev-denial-counter.mjs";
 import { DISCIPLINE_UNWRITTEN_MESSAGE, endGateShown, evaluateEndGates, settleEndGate, settledBlockOutput } from "./lib/end-gates.mjs";
-import { yieldToDispatcher } from "./lib/stop-primary.mjs";
+import { isStopPrimaryEnabled, yieldToDispatcher } from "./lib/stop-primary.mjs";
 import { advisorEnabled, advisorStopMode, markAdvisorDelivered, peekAdvisorStop, takeAdvisorStopBlock } from "./lib/advisor.mjs";
 import { nudgeThreshold, SERIES_WINDOW_MS } from "./lib/jev-failure-signature.mjs";
 import { scanSessionUsage, sessionKey } from "./lib/usage-ledger.mjs";
@@ -1470,11 +1471,12 @@ function isAuthoritativeModeActive(stateDir, mode, loaded, sessionId) {
 }
 
 /**
- * Whether the live Ralph slot of the session is a child of the autopilot run. The ledger names the parent of a slot; a slot with
- * no recorded parent (parent_skill null or absent) is taken as a child of the autopilot, since the autopilot is the workflow that
- * leads a session's Ralph loop.
+ * Whether the Ralph loop of the session is released because its autopilot parent is paused. Needs a Ralph slot in the ledger; a
+ * slot with no recorded parent (parent_skill null or absent) is taken as a child of the autopilot. The loop is released only if it
+ * started no later than the pause: a `/ralph` run after the pause is a new loop. The start is the later readable time of the ledger
+ * slot and of the loop state, since a restarted `/ralph` keeps the old slot time. Without a readable start the loop is not released.
  */
-function isRalphUnderAutopilot(stateDir, sessionId) {
+function isRalphReleasedWithPausedAutopilot(stateDir, sessionId, autopilotState, ralphState) {
   const safeSessionId = sanitizeSessionId(sessionId);
   const ledgerPath = safeSessionId
     ? join(stateDir, "sessions", safeSessionId, "skill-active-state.json")
@@ -1484,7 +1486,11 @@ function isRalphUnderAutopilot(stateDir, sessionId) {
   const parent = typeof slot.parent_skill === "string"
     ? slot.parent_skill.toLowerCase().replace(/^oh-my-claudecode:/, "")
     : "autopilot";
-  return parent === "autopilot";
+  if (parent !== "autopilot") return false;
+  const pausedAt = parseTimestamp(autopilotState?.paused_at);
+  if (pausedAt === null) return false;
+  const starts = [parseTimestamp(slot.started_at), parseTimestamp(ralphState?.started_at)].filter((value) => value !== null);
+  return starts.length > 0 && Math.max(...starts) <= pausedAt;
 }
 
 function normalizePhaseValue(value) {
@@ -1946,38 +1952,6 @@ function isValidSessionId(sessionId) {
   return typeof sessionId === "string" && SESSION_ID_ALLOWLIST.test(sessionId);
 }
 
-const CRITICAL_CONTEXT_STOP_PERCENT = 95;
-
-function estimateContextPercent(transcriptPath) {
-  if (!transcriptPath || !existsSync(transcriptPath)) return 0;
-  let fd = -1;
-  try {
-    const size = statSync(transcriptPath).size;
-    if (size === 0) return 0;
-
-    // Read only the last 4KB to avoid OOM on large transcripts (10-100MB)
-    const readSize = Math.min(4096, size);
-    const buf = Buffer.alloc(readSize);
-    fd = openSync(transcriptPath, "r");
-    readSync(fd, buf, 0, readSize, size - readSize);
-    closeSync(fd);
-    fd = -1;
-
-    const content = buf.toString("utf-8");
-    const windowMatch = content.match(/"context_window"\s{0,5}:\s{0,5}(\d+)/g);
-    const inputMatch = content.match(/"input_tokens"\s{0,5}:\s{0,5}(\d+)/g);
-    if (!windowMatch || !inputMatch) return 0;
-
-    const lastWindow = parseInt(windowMatch[windowMatch.length - 1].match(/(\d+)/)[1], 10);
-    const lastInput = parseInt(inputMatch[inputMatch.length - 1].match(/(\d+)/)[1], 10);
-    if (!Number.isFinite(lastWindow) || lastWindow <= 0 || !Number.isFinite(lastInput)) return 0;
-    return Math.round((lastInput / lastWindow) * 100);
-  } catch {
-    if (fd !== -1) try { closeSync(fd); } catch { /* best-effort */ }
-    return 0;
-  }
-}
-
 function isScheduledWakeupStop(data) {
   const stopPatterns = [
     "schedulewakeup",
@@ -2310,13 +2284,21 @@ function askStopMessage() {
 let teamQuestion = null;
 function withTeamQuestion(output) {
   if (!teamQuestion || (output?.decision !== "block" && output?.continue !== true)) return output;
-  const { text, commit } = teamQuestion;
+  const { text, path: recordPath, messageIds, commit } = teamQuestion;
   teamQuestion = null;
-  if (!commit()) return output;
-  if (output.decision === "block") return { ...output, reason: [output.reason, text].filter(Boolean).join("\n\n") };
+  // Under the dispatcher (scripts/stop-dispatch.mjs) the block carries the question for the dispatcher to record after it prints the
+  // answer, so a failed write still shows the question. Otherwise the question is recorded here, and a failed write releases the Stop.
+  let field = {};
+  if (isStopPrimaryEnabled()) {
+    const shownText = contextText ? contextText.cleanHookOutput({ reason: text }, { whole: wholeTexts }).reason : text;
+    field = { teamQuestion: { text: shownText, path: recordPath, messageIds } };
+  } else if (!commit()) {
+    return output;
+  }
+  if (output.decision === "block") return { ...output, reason: [output.reason, text].filter(Boolean).join("\n\n"), ...field };
   // A release turned into a block keeps its system message and the autopilot cap note, which emit() adds only to releases.
   const systemMessage = [output.systemMessage, autopilotCapNote].filter(Boolean).join("\n");
-  return { decision: "block", reason: text, ...(systemMessage ? { systemMessage } : {}) };
+  return { decision: "block", reason: text, ...(systemMessage ? { systemMessage } : {}), ...field };
 }
 
 function emit(output, { turnEnds = true } = {}) {
@@ -2538,16 +2520,6 @@ async function main() {
       return;
     }
 
-    // A run at its cost limit gets one Stop reminder to write its report; the next Stop of that run is released, so the loop ends.
-    // It comes after the context-limit checks: a stop at a full context is never blocked, and the reminder stays for a later Stop.
-    const { stopVerdict } = await import("./lib/run-budget.mjs");
-    const runBudget = await stopVerdict({ stateRoot: omcRoot, sessionId: stateSessionId, transcriptPath: data.transcript_path });
-    if (runBudget !== null) {
-      if (runBudget.remind) emit({ decision: "block", reason: runBudget.reason });
-      else emit({ continue: true });
-      return;
-    }
-
     // Respect user abort (Ctrl+C, cancel)
     if (isUserAbort(data)) {
       emit({ continue: true, suppressOutput: true });
@@ -2557,6 +2529,16 @@ async function main() {
     // Never block auth failures (401/403/expired OAuth): allow re-auth flow.
     if (isAuthenticationError(data)) {
       emit({ continue: true, suppressOutput: true });
+      return;
+    }
+
+    // A run at its cost limit gets one Stop reminder to write its report; the next Stop of that run is released, so the loop ends.
+    // It comes after the context-limit checks, the user abort and the authentication error: those Stops are never blocked, and the reminder stays for a later Stop.
+    const { stopVerdict } = await import("./lib/run-budget.mjs");
+    const runBudget = await stopVerdict({ stateRoot: omcRoot, sessionId: stateSessionId, transcriptPath: data.transcript_path });
+    if (runBudget !== null) {
+      if (runBudget.remind) emit({ decision: "block", reason: runBudget.reason });
+      else emit({ continue: true });
       return;
     }
 
@@ -2576,7 +2558,9 @@ async function main() {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
       // A running `omc team wait` counts as owned work here, so the team-wait refresh below must also run on this path.
       if (waitsOnTeam(data)) refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
-      if (question?.commit()) { emit({ decision: "block", reason: question.text }); return; }
+      teamQuestion = question;
+      const held = withTeamQuestion({ continue: true });
+      if (held.decision === "block") { emit(held); return; }
       // With the cadence switch, a running subagent gets the wait note. A release carries no reason for the model, so the note
       // is a system message here.
       emit(cadenceHintEnabled() && hasRunningSubagent(subagentTrackingPath)
@@ -2588,7 +2572,9 @@ async function main() {
     if (waitsOnTeam(data)) {
       await refreshAutoresearchHeartbeat(directory, stateSessionId);
       refreshTeamWaitHeartbeats(directory, omcRoot, stateDir, globalStateDir, sessionId, hasValidSessionId);
-      if (question?.commit()) { emit({ decision: "block", reason: question.text }); return; }
+      teamQuestion = question;
+      const held = withTeamQuestion({ continue: true });
+      if (held.decision === "block") { emit(held); return; }
       emit({ continue: true, suppressOutput: true }, { turnEnds: false });
       return;
     }
@@ -2804,9 +2790,9 @@ async function main() {
 
     // Priority 1: Ralph Loop (explicit persistence mode)
     // Skip if state is stale (older than 2 hours) - prevents blocking new sessions.
-    // A paused autopilot releases the Ralph loop under it, so the loop does not resume the paused run.
+    // A paused autopilot releases a Ralph loop under it that started before the pause, so the loop does not resume the paused run.
     const ralphReleasedWithAutopilot = isCurrentAutopilotState(autopilot.state, directory, autopilot.isGlobal, hasValidSessionId, sessionId) &&
-      isAutopilotPaused(autopilot.state) && isRalphUnderAutopilot(stateDir, sessionId);
+      isAutopilotPaused(autopilot.state) && isRalphReleasedWithPausedAutopilot(stateDir, sessionId, autopilot.state, ralph.state);
     ralphPriority: if (
       isAuthoritativeModeActive(stateDir, "ralph", ralph, sessionId) && !isAwaitingConfirmation(ralph.state) &&
       !ralphReleasedWithAutopilot && !isStaleState(ralph.state) &&

@@ -371,7 +371,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
   const clock = options.clock ?? Date.now;
   const runsFile = ruleRunsFile(stateDir);
   const worktreesDir = join(stateDir, 'worktrees');
-  const journal = createJournal({ dir: stateDir, clock, log });
+  const journal = createJournal({ dir: stateDir, clock, log, onWrote: () => resume('written') });
   const status = createRepoStatus(ruleStatusFile(stateDir), log);
 
   const repoStates = new Map<string, { events: EventsState; lastOkMs?: number }>();
@@ -415,9 +415,9 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     track(tell(`Rule sessions are paused: ${runsFile} cannot be ${what} (${reason}).`));
   }
 
-  /** A success ends a fault in force, and the owner is told once that the runs file works again. */
+  /** A success ends a fault in force. The owner is told once, when the last fault in force ends, that the runs file works again. */
   function resume(what: 'read' | 'written'): void {
-    if (!faults.delete(what)) return;
+    if (!faults.delete(what) || faults.size > 0) return;
     track(tell(`Rule sessions are running again: ${runsFile} can be ${what} again.`));
   }
 
@@ -910,7 +910,6 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
         pause('written', 'earlier rows are still waiting');
         return;
       }
-      if (flushed === 'wrote') resume('written');
       const run = randomUUID();
       let reserved: Admission;
       try {
@@ -936,9 +935,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
 
   async function runTick(): Promise<void> {
     pruneGroups();
-    const flushed = journal.flushReport();
-    if (flushed === 'waiting') pause('written', 'earlier rows are still waiting');
-    else if (flushed === 'wrote') resume('written');
+    if (journal.flushReport() === 'waiting') pause('written', 'earlier rows are still waiting');
     const state = readState();
     if (state !== null) await settleOpenRuns(state, clock());
     let rules: EventRule[];

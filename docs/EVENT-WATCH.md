@@ -400,14 +400,15 @@ first.
 - If `rule-runs.jsonl` cannot be read, the watcher starts no rule session and sends one
   notice, `Rule sessions are paused: <file> cannot be read (<reason>).` The rest of the watcher
   keeps running. When reading works again, one notice says `Rule sessions are running again:
-  <file> can be read again.`
+  <file> can be read again.` While a write fault also holds, this read sends no notice: one `running again`
+  notice comes only when both faults have ended, and it names the fault that ended last.
 - If it cannot be written, the rows wait in memory, in order. While any row waits, no session
   starts, and one notice says `Rule sessions are paused: <file> cannot be written (<reason>).`
   When writing works again, the waiting rows are written in order and sessions start again.
   A failed write does not use up a try. The notice `Rule sessions are running again: <file> can
   be written again.` comes with the first write that succeeds after the pause: the waiting
   rows, or the copy or spawn row of a session start. Until such a write, no notice is sent, even
-  when nothing waits.
+  when nothing waits. While a read fault also holds, this write sends no notice either: see above.
 - If the watcher dies with rows still waiting, the last row that reached the file decides the
   run: `spawning` ends as `unknown`, `started` as in the table above.
 

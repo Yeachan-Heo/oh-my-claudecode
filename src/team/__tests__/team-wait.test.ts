@@ -988,6 +988,88 @@ describe('team wait: remote links', () => {
       workers: [{ worker: 'worker-1', kind: 'remote_disconnected', new: false }],
     });
   });
+
+  const heldError = 'The leader\'s copy of the worker does not have omc-remote/w1 checked out';
+  const heldLink = (since: number): NonNullable<SnapshotWorker['remoteLink']> => ({ ...link('connected', since), held: heldError });
+
+  it('ends once with worker_remote_work_held for a held error, and stays quiet while that error is still reported', async () => {
+    const held = snapshotOf([worker('worker-1', { remoteLink: heldLink(T0 - 5 * MINUTE) })], [task('1', 'in_progress', 'worker-1')]);
+
+    const first = await runWait(cwd, { snapshot: () => held, workers: ['worker-1'] });
+
+    expect(first).toMatchObject({
+      ok: true,
+      reason: 'worker_remote_work_held',
+      waited_ms: 0,
+      workers: [{ worker: 'worker-1', kind: 'remote_work_held', reason: heldError, task_ids: ['1'], new: true }],
+      next: expect.stringContaining('The leader\'s worker branch'),
+    });
+    expect(Object.keys(readWaitStateFile().reported)).toEqual([`remote_work_held:worker-1:${heldError}`]);
+
+    const quiet = await runWait(cwd, { snapshot: () => held, workers: ['worker-1'], timeoutMinutes: 10 });
+    expect(quiet).toMatchObject({
+      ok: true,
+      reason: 'timeout',
+      workers: [{ worker: 'worker-1', kind: 'remote_work_held', new: false }],
+    });
+  });
+
+  it('alarms again with worker_remote_work_held once the held error has been gone for two rounds and is back', async () => {
+    const items = [task('1', 'in_progress', 'worker-1')];
+    seedWaitState({ reported: { [`remote_work_held:worker-1:${heldError}`]: iso(T0) } });
+    const clear = snapshotOf([worker('worker-1', { remoteLink: link('connected', T0 - 5 * MINUTE) })], items);
+    const held = snapshotOf([worker('worker-1', { remoteLink: heldLink(T0 - 5 * MINUTE) })], items);
+
+    const result = await runWait(cwd, {
+      snapshot: (at) => (at === T0 || at >= T0 + 3 * TEAM_WAIT_POLL_MS ? held : clear),
+      workers: ['worker-1'],
+    });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'worker_remote_work_held',
+      waited_ms: 3 * TEAM_WAIT_POLL_MS,
+      workers: [{ worker: 'worker-1', kind: 'remote_work_held', new: true }],
+    });
+  });
+
+  it('does not end with team_idle for a worker with held work and an idle pane', async () => {
+    seedWaitState({ reported: { [`remote_work_held:worker-1:${heldError}`]: iso(T0) } });
+    const held = snapshotOf([worker('worker-1', { remoteLink: heldLink(T0 - 5 * MINUTE), paneState: 'idle' })], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, { snapshot: () => held, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: 10 * MINUTE });
+  });
+
+  it('does not end with team_idle for held work whose blocked status hides the held entry and whose pane is idle', async () => {
+    seedWaitState({ reported: { 'blocked:worker-1:needs an answer': iso(T0) } });
+    const blockedAndHeld = snapshotOf(
+      [
+        worker('worker-1', {
+          remoteLink: heldLink(T0 - 5 * MINUTE),
+          paneState: 'idle',
+          status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) },
+        }),
+      ],
+      [task('1', 'in_progress', 'worker-1')],
+    );
+
+    const result = await runWait(cwd, { snapshot: () => blockedAndHeld, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: 10 * MINUTE });
+  });
+
+  it('reports team_idle three minutes after held work whose only open task cannot start', async () => {
+    seedWaitState({ reported: { [`remote_work_held:worker-1:${heldError}`]: iso(T0) } });
+    // Task 1 failed for good, so task 2 waits behind it: the worker has an open task, but none of its work can start.
+    const items = [task('1', 'failed', 'worker-1'), { ...task('2', 'pending', 'worker-1'), depends_on: ['1'] }];
+    const held = snapshotOf([worker('worker-1', { remoteLink: heldLink(T0 - 5 * MINUTE), paneState: 'idle' })], items);
+
+    const result = await runWait(cwd, { snapshot: () => held, workers: ['worker-1'], timeoutMinutes: 10 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'team_idle', waited_ms: 3 * MINUTE });
+  });
 });
 
 describe('team wait: takeover and state', () => {
@@ -998,14 +1080,14 @@ describe('team wait: takeover and state', () => {
     lockHooks.beforeLock = undefined;
   });
 
-  it.skipIf(live === null)('does not take over a dead waiter when a live wait takes the file before the takeover write', async () => {
+  it.skipIf(live === null)('ends superseded, without taking over the dead waiter, when a live wait takes the file before the takeover write', async () => {
     const busy = snapshotOf([worker('worker-1')], [task('1', 'in_progress', 'worker-1')]);
     seedWaitState({ waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null } });
     lockHooks.beforeLock = () => seedWaitState({ waiter: { token: 'newer-wait', pid: process.pid, process_started_at: live } });
 
-    const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'], timeoutMinutes: 1 });
+    const result = await runWait(cwd, { snapshot: () => busy, workers: ['worker-1'] });
 
-    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+    expect(result).toMatchObject({ ok: true, reason: 'superseded', waited_ms: 0 });
     expect(readWaitStateFile().waiter).toMatchObject({ token: 'newer-wait' });
   });
 
@@ -1048,7 +1130,7 @@ describe('team wait: takeover and state', () => {
     expect(seen[0]).not.toMatchObject({ token: 'old-wait' });
   });
 
-  it.skipIf(live === null)('ends with its reported merged into the file, and leaves a live waiter of another token in place', async () => {
+  it.skipIf(live === null)('ends superseded without merging its reported into the file, when a live wait takes the file before the startup write', async () => {
     lockHooks.beforeLock = () => seedWaitState({ waiter: { token: 'newer-wait', pid: process.pid, process_started_at: live } });
     const blocked = snapshotOf(
       [worker('worker-1', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } })],
@@ -1057,11 +1139,9 @@ describe('team wait: takeover and state', () => {
 
     const result = await runWait(cwd, { snapshot: () => blocked, workers: ['worker-1'] });
 
-    expect(result).toMatchObject({ ok: true, reason: 'worker_blocked' });
-    expect(readWaitStateFile()).toMatchObject({
-      waiter: { token: 'newer-wait' },
-      reported: { 'blocked:worker-1:needs an answer': iso(T0) },
-    });
+    expect(result).toMatchObject({ ok: true, reason: 'superseded', waited_ms: 0 });
+    expect(readWaitStateFile()).toMatchObject({ waiter: { token: 'newer-wait' } });
+    expect(readWaitStateFile().reported).toEqual({});
   });
 
   it('does not report superseded when the first takeover fails over a dead waiter', async () => {
@@ -1270,6 +1350,20 @@ describe('team wait: monitor failures, state and errors', () => {
       timeoutMinutes: 1,
     });
     expect(recovering).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('keeps a reported key that another writer added before a monitor failure, when the wait ends with that failure', async () => {
+    const result = await runWait(cwd, {
+      workers: ['worker-1'],
+      snapshot: (at) => {
+        if (at === T0) seedWaitState({ ...readWaitStateFile(), reported: { 'silent:worker-1': iso(T0) } });
+        return new Error('boom');
+      },
+    });
+
+    expect(result).toMatchObject({ ok: false, error: { code: 'monitor_failed' } });
+    expect(readWaitStateFile().reported).toEqual({ 'silent:worker-1': iso(T0) });
+    expect(readWaitStateFile().waiter).toBeUndefined();
   });
 
   it('reports a running wait only for a waiter with a valid process identity', async () => {
