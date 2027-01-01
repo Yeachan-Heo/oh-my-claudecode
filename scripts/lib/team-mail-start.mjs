@@ -70,17 +70,17 @@ function counted(n, singular, plural) {
 
 /**
  * The leader state of each team led by another session, from the leader module of the plugin build. The reads run in one child process,
- * because observeTeamLeader is synchronous and its probes can block on their own; the budget bounds them all together. A team without a
- * state (no module, a failed read, a timeout) is absent from the map, which the caller reads as unknown.
+ * because observeTeamLeader is synchronous and its probes can block on their own; the budget (`budgetMs`, in milliseconds) bounds them all
+ * together. A team without a state (no module, a failed read, a timeout) is absent from the map, which the caller reads as unknown.
  */
-function observeOtherLeaders(items, leaderModule) {
+function observeOtherLeaders(items, leaderModule, budgetMs) {
   const states = new Map();
   if (items.length === 0 || !leaderModule || !existsSync(leaderModule)) return states;
   try {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', OBSERVE_SCRIPT, leaderModule], {
       input: JSON.stringify(items.map((item) => ({ team: item.team, config: item.leaderConfig }))),
       encoding: 'utf8',
-      timeout: OBSERVE_BUDGET_MS,
+      timeout: budgetMs,
       windowsHide: true,
     });
     if (result.status !== 0 || typeof result.stdout !== 'string') return states;
@@ -210,8 +210,17 @@ function writeResultsThrough(omcRoot, team, newest) {
  * null when there is no plugin build; without it every team led by another session is unknown. `teams` names the teams shown.
  * `commit(text)` records the results of the teams the full text names, and only when `text` is that full text; it runs only once the
  * block is in the final context. Reading does not mark any report as handled.
+ * `observeBudgetMs` is the time limit in milliseconds of the whole leader reading of the teams led by another session. It defaults to
+ * OBSERVE_BUDGET_MS (300). A reading that runs past it leaves those teams unknown.
  */
-export function teamMailStartBlock({ omcRoot, sessionId = '', now = Date.now(), env = process.env, leaderModule = null }) {
+export function teamMailStartBlock({
+  omcRoot,
+  sessionId = '',
+  now = Date.now(),
+  env = process.env,
+  leaderModule = null,
+  observeBudgetMs = OBSERVE_BUDGET_MS,
+}) {
   if (env.OMC_TEAM_MAIL_REMINDERS === '0') return null;
   try {
     const deadline = Date.now() + TIME_BUDGET_MS;
@@ -226,7 +235,7 @@ export function teamMailStartBlock({ omcRoot, sessionId = '', now = Date.now(), 
       }
     }
 
-    const leaders = observeOtherLeaders(found.filter((item) => item.other), leaderModule);
+    const leaders = observeOtherLeaders(found.filter((item) => item.other), leaderModule, observeBudgetMs);
     const shown = [];
     for (const item of found) {
       if (item.other) {

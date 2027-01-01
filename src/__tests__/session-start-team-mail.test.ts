@@ -3,6 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+// @ts-expect-error Lib module is a JS module loaded directly by the tests; it has no declaration file.
+import { teamMailStartBlock } from '../../scripts/lib/team-mail-start.mjs';
 import { leaderProcessOf } from '../team/team-leader.js';
 
 const REPO = join(__dirname, '..', '..');
@@ -271,51 +273,10 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
     expect(context).not.toContain('[TEAM MAIL]');
   });
 
-  /** The leader record this test process would be recorded with: observed alive while the test runs. */
-  function liveLeader(): Record<string, unknown> {
-    const leader = leaderProcessOf(process.pid);
-    if (leader === undefined) throw new Error('The start identity of the test process cannot be read');
-    return { ...leader };
-  }
-
-  /** A leader record whose process has already exited: observed dead. */
-  function endedLeader(): Record<string, unknown> {
-    const child = spawnSync(process.execPath, ['-e', '0'], { encoding: 'utf8' });
-    if (child.pid === undefined) throw new Error('The child process did not start');
-    return { ...liveLeader(), pid: child.pid };
-  }
-
   /** The hook environment. The template finds the leader reader through the plugin root; the script uses its own build. */
   function observedEnv(): NodeJS.ProcessEnv {
     return hookEnv(kind === 'template' ? { CLAUDE_PLUGIN_ROOT: REPO } : {});
   }
-
-  it('shows nothing for a team of another session whose leader is alive', () => {
-    writeTeam(project, {
-      name: 'alive-leader',
-      leaderSession: OTHER_SESSION,
-      leaderProcess: liveLeader(),
-      messages: [report('r-1', ago(HOUR))],
-    });
-
-    const context = runHook(hook, project, observedEnv(), 'startup');
-    expect(context).not.toContain('[TEAM MAIL]');
-  });
-
-  it('shows a five-minute-old report of a team whose leader is gone at once, with the takeover command', () => {
-    writeTeam(project, {
-      name: 'dead-leader',
-      leaderSession: OTHER_SESSION,
-      leaderProcess: endedLeader(),
-      messages: [report('r-1', ago(5 * MINUTE))],
-    });
-
-    const context = runHook(hook, project, observedEnv(), 'startup');
-    expect(context).toContain('[TEAM MAIL]');
-    expect(context).toContain(
-      'dead-leader (1 unread report, oldest 5m, its leader session is gone; to lead it here: omc team takeover dead-leader)',
-    );
-  });
 
   it('shows a team of unknown leader state only after thirty minutes, as led by another session', () => {
     writeTeam(project, {
@@ -324,7 +285,8 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
       messages: [report('r-1', ago(HOUR))],
     });
 
-    const context = runHook(hook, project, observedEnv(), 'startup');
+    // No plugin root: the template has no leader module, and a team without a leader record is unknown either way.
+    const context = runHook(hook, project, hookEnv(), 'startup');
     expect(context).toContain('unknown-leader (1 unread report, oldest 1h, led by another session)');
   });
 
@@ -352,5 +314,90 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
 
     const context = runHook(hook, project, observedEnv(), 'startup');
     expect(context).toContain('asleep-own (1 unread report, oldest 5m, asleep; to wake it: omc team wake asleep-own)');
+  });
+});
+
+// The leader reading called directly, with a budget the child cannot run out of: alive and dead do not depend on how fast the machine starts it.
+describe('team mail leader reading at session start', () => {
+  const LARGE_BUDGET_MS = 60_000;
+  const LEADER_MODULE = join(REPO, 'dist', 'team', 'team-leader.js');
+  let root: string;
+  let project: string;
+
+  interface StartBlock {
+    full: string;
+    teams: string[];
+  }
+
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-team-mail-reading-')));
+    project = join(root, 'project');
+    mkdirSync(project, { recursive: true });
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  /** The leader record this test process would be recorded with: observed alive while the test runs. */
+  function liveLeader(): Record<string, unknown> {
+    const leader = leaderProcessOf(process.pid);
+    if (leader === undefined) throw new Error('The start identity of the test process cannot be read');
+    return { ...leader };
+  }
+
+  /** A leader record whose process has already exited: observed dead. */
+  function endedLeader(): Record<string, unknown> {
+    const child = spawnSync(process.execPath, ['-e', '0'], { encoding: 'utf8' });
+    if (child.pid === undefined) throw new Error('The child process did not start');
+    return { ...liveLeader(), pid: child.pid };
+  }
+
+  /** The team-mail block of the project, with the leader read by the plugin build and the given observation budget in milliseconds. */
+  function startBlock(observeBudgetMs: number): StartBlock | null {
+    return teamMailStartBlock({
+      omcRoot: join(project, '.omc'),
+      sessionId: SESSION,
+      env: {},
+      leaderModule: LEADER_MODULE,
+      observeBudgetMs,
+    }) as StartBlock | null;
+  }
+
+  it('shows nothing for a team of another session whose leader is alive', () => {
+    writeTeam(project, {
+      name: 'alive-leader',
+      leaderSession: OTHER_SESSION,
+      leaderProcess: liveLeader(),
+      messages: [report('r-1', ago(HOUR))],
+    });
+
+    expect(startBlock(LARGE_BUDGET_MS)).toBeNull();
+  });
+
+  it('shows a five-minute-old report of a team whose leader is gone at once, with the takeover command', () => {
+    writeTeam(project, {
+      name: 'dead-leader',
+      leaderSession: OTHER_SESSION,
+      leaderProcess: endedLeader(),
+      messages: [report('r-1', ago(5 * MINUTE))],
+    });
+
+    const block = startBlock(LARGE_BUDGET_MS);
+    expect(block?.teams).toEqual(['dead-leader']);
+    expect(block?.full).toContain(
+      'dead-leader (1 unread report, oldest 5m, its leader session is gone; to lead it here: omc team takeover dead-leader)',
+    );
+  });
+
+  it('reads a live leader as unknown when the observation budget is spent', () => {
+    writeTeam(project, {
+      name: 'budget-spent',
+      leaderSession: OTHER_SESSION,
+      leaderProcess: liveLeader(),
+      messages: [report('r-1', ago(HOUR))],
+    });
+
+    expect(startBlock(1)?.full).toContain('budget-spent (1 unread report, oldest 1h, led by another session)');
   });
 });
