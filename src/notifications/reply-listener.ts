@@ -205,6 +205,7 @@ import {
 import { loadSecretsHelper } from "./secrets-helper.js";
 import { keyShapesEnabled, redactedPrefix, redactedPreview, redactTokens } from "./redact.js";
 import { paneAcceptsReply } from "../team/pane-readiness.js";
+import { PANE_INPUT_BUSY, withPaneInputLock } from "../team/pane-input-lock.js";
 import { INGRESS_MAX_ATTEMPTS } from "./ingress-queue.js";
 import {
   getProcessStartIdentity,
@@ -1380,7 +1381,10 @@ export async function deliverRoutedMessages(
       }
       const outcome = await injectReplyOutcome(
         paneId,
-        composeInboundText(injection.text, []),
+        composeInboundText(
+          injection.text,
+          injection.messages.flatMap((message) => message.attachments ?? []),
+        ),
         label,
         injectionConfig,
         undefined,
@@ -2279,6 +2283,19 @@ export async function injectReplyResult(
   );
 }
 
+/** The socket path of the tmux server a pane belongs to, or null when tmux does not report it. */
+function paneSocketPath(paneId: string): string | null {
+  try {
+    const socket = tmuxExec(
+      ["display-message", "-p", "-t", paneId, "#{socket_path}"],
+      { stripTmux: true, timeout: 5000 },
+    ).trim();
+    return socket === "" ? null : socket;
+  } catch {
+    return null;
+  }
+}
+
 /** Sends one reply; `sendText` types the text into a tmux pane and reports how far it got. */
 async function injectReplyOutcome(
   paneId: string,
@@ -2301,51 +2318,63 @@ async function injectReplyOutcome(
       : "not_attempted";
   }
 
-  // 1. Verify pane has content (non-empty pane = active session per registry)
-  const content = capturePaneContent(paneId, 15);
+  // Reads the pane, checks it and types into it. Under the pane input lock when OMC_CHANNEL_MEDIA=1 (see below).
+  const typeIntoPane = async (): Promise<PaneSendOutcome> => {
+    // 1. Verify pane has content (non-empty pane = active session per registry)
+    const content = capturePaneContent(paneId, 15);
 
-  if (!content.trim()) {
-    log(
-      `WARN: Pane ${paneId} appears empty. Skipping injection, removing stale mapping.`,
-    );
-    removeMessagesByPane(paneId);
-    return "not_attempted";
-  }
+    if (!content.trim()) {
+      log(
+        `WARN: Pane ${paneId} appears empty. Skipping injection, removing stale mapping.`,
+      );
+      removeMessagesByPane(paneId);
+      return "not_attempted";
+    }
 
-  if (interrupt) return sendInterrupt();
+    if (interrupt) return sendInterrupt();
 
-  // Type only into a pane whose agent still runs: a pane whose agent exited shows its shell, which the screen
-  // cannot tell apart. A trust prompt or a choice dialog gets no reply, except the ask-user-question dialog that the reply answers.
-  if (
-    providerRunningInPane(paneId) !== true ||
-    !paneAcceptsReply(content, mapping?.event === "ask-user-question")
-  ) {
-    log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
-    return "not_attempted";
-  }
+    // Type only into a pane whose agent still runs: a pane whose agent exited shows its shell, which the screen
+    // cannot tell apart. A trust prompt or a choice dialog gets no reply, except the ask-user-question dialog that the reply answers.
+    if (
+      providerRunningInPane(paneId) !== true ||
+      !paneAcceptsReply(content, mapping?.event === "ask-user-question")
+    ) {
+      log(`WARN: Pane ${paneId} is not at the agent input field. Skipping injection.`);
+      return "not_attempted";
+    }
 
-  const typed = replyForPane(paneId, text, platform, config, mapping);
-  if (typed === null) return "not_attempted";
-  const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
-  const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
+    const typed = replyForPane(paneId, text, platform, config, mapping);
+    if (typed === null) return "not_attempted";
+    const steps = buildReplyInjectionSteps(typed, platform, config, mapping);
+    const preview = steps.find((step) => step.kind === "literal")?.value ?? "";
 
-  let outcome: PaneSendOutcome;
-  if (mapping?.event === "ask-user-question") {
-    // Several tmux calls: a failure can come after some keys were typed.
-    outcome = sendReplyInjectionSteps(paneId, steps) ? "delivered" : "unconfirmed";
-  } else {
-    outcome = sendText(paneId, preview);
-  }
+    let outcome: PaneSendOutcome;
+    if (mapping?.event === "ask-user-question") {
+      // Several tmux calls: a failure can come after some keys were typed.
+      outcome = sendReplyInjectionSteps(paneId, steps) ? "delivered" : "unconfirmed";
+    } else {
+      outcome = sendText(paneId, preview);
+    }
 
-  if (outcome === "delivered") {
-    log(
-      `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
-    );
-  } else {
-    log(`ERROR: Failed to inject reply into pane ${paneId}`);
-  }
+    if (outcome === "delivered") {
+      log(
+        `Injected reply from ${platform} into pane ${paneId}: "${replyLogPreview(typed, platform, config)}"`,
+      );
+    } else {
+      log(`ERROR: Failed to inject reply into pane ${paneId}`);
+    }
 
-  return outcome;
+    return outcome;
+  };
+
+  // /stop only sends Escape, so it takes no lock. A pane whose socket cannot be read is typed into without one.
+  if (interrupt || !channelMediaEnabled()) return typeIntoPane();
+  const socketPath = paneSocketPath(paneId);
+  if (socketPath === null) return typeIntoPane();
+  const locked = await withPaneInputLock(socketPath, paneId, 15_000, typeIntoPane);
+  if (locked !== PANE_INPUT_BUSY) return locked;
+  log(`WARN: Pane ${paneId} input lock is still busy, typing without it.`);
+  return typeIntoPane();
 }
 
 /**
