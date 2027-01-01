@@ -310,7 +310,7 @@ interface InitializeResult {
 }
 
 export class AcpConnection {
-  /** The config options of the latest session result, read only when the agent has no session/set_model. */
+  /** The config options of the latest session result; setModel selects the model through the model option when one is offered. */
   private configOptions: SessionResult['configOptions'];
 
   /** Resolves when the adapter process exits, whatever the reason. */
@@ -482,16 +482,21 @@ export class AcpConnection {
   }
 
   /**
-   * session/set_model. An agent without that method (OpenCode 2) gets the model as its model config option, when the session offered one.
-   * A model the agent rejects is an error; it is not retried with the other method.
+   * Selects the model. When the session offered a model config option, the plain model name goes through
+   * session/set_config_option. session/set_model is used when there is no such option, or when the agent answers
+   * METHOD_NOT_FOUND to session/set_config_option. A model the agent rejects is an error; it is not retried with the other method.
    */
   async setModel(sessionId: string, modelId: string): Promise<void> {
     try {
-      await this.peer.request('session/set_model', { sessionId, modelId }).catch((error: unknown) => {
-        const configId = this.configOptions?.find((option) => option.category === 'model' || option.id === 'model')?.id;
-        if (!(error instanceof AcpError) || error.rpcCode !== METHOD_NOT_FOUND || configId === undefined) throw error;
-        return this.peer.request('session/set_config_option', { sessionId, configId, value: modelId });
-      });
+      const configId = this.configOptions?.find((option) => option.category === 'model' || option.id === 'model')?.id;
+      if (configId === undefined) {
+        await this.peer.request('session/set_model', { sessionId, modelId });
+      } else {
+        await this.peer.request('session/set_config_option', { sessionId, configId, value: modelId }).catch((error: unknown) => {
+          if (!(error instanceof AcpError) || error.rpcCode !== METHOD_NOT_FOUND) throw error;
+          return this.peer.request('session/set_model', { sessionId, modelId });
+        });
+      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       throw new AcpError('ACP_MODEL_UNSUPPORTED', `Model option "${modelId}" is not supported by this agent: ${reason}`);

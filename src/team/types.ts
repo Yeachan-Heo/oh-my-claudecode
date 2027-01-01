@@ -376,12 +376,17 @@ export interface TeamRecoveryAttempt {
   updated_at: string;
 }
 
+/** How a team worker runs: over an ACP session of the runtime, or in its own screen (native). */
+export type WorkerTransport = 'acp' | 'native';
+
 export interface WorkerLaunchDescriptor {
   schema_version: 1;
   provider: CliAgentType;
   model: string | null;
   binary: string;
   args: string[];
+  /** Set for a worker that runs over ACP. Absent for a native worker. */
+  transport?: 'acp';
   /** Set for a custom provider: sha256 of its `team.customProviders` entry when the launch was built. */
   provider_config_sha256?: string;
   /** Identity of `binary` captured at preflight; present when OMC_WORKER_BINARY_ATTEST=1. */

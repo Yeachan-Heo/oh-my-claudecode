@@ -197,9 +197,12 @@ async function stopWorker(config: TeamConfig, instanceId: TeamInstanceId, worker
   if (worker.parked && !worker.pane_id) {
     return { name: worker.name, stopped: !worker.parked.cleanup_pending, resumable: worker.parked.conversation !== null, park: null };
   }
-  // The conversation a parked worker was parked with is kept; only a worker without one reads its conversation now.
+  // The conversation a parked worker was parked with is kept; only a worker without one reads its conversation now. An ACP
+  // worker has no provider conversation, so none is read for it.
   const conversation = worker.parked?.conversation
-    ?? conversationRecord(await resolveWorkerConversation(config, worker, cwd).catch(() => null));
+    ?? (worker.launch_descriptor?.transport === 'acp'
+      ? null
+      : conversationRecord(await resolveWorkerConversation(config, worker, cwd).catch(() => null)));
   const resumable = conversation !== null;
   // A worker that was never launched has neither a pane nor a launch attempt: nothing runs for it, so it is stopped already.
   if (!worker.pane_id && !worker.launch_attempt_id) return { name: worker.name, stopped: true, resumable, park: null };

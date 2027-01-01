@@ -40,6 +40,20 @@ vi.mock('../codex-usage-limit.js', () => ({
   readCodexWorkerLimit: codexLimit.read,
 }));
 
+// Counts the calls of the real conversation resolver; the monitor's background Codex lookup is the caller under test.
+const conversationResolves = vi.hoisted(() => ({ count: 0 }));
+
+vi.mock('../worker-conversation.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../worker-conversation.js')>();
+  return {
+    ...actual,
+    resolveWorkerConversation: (...args: Parameters<typeof actual.resolveWorkerConversation>) => {
+      conversationResolves.count += 1;
+      return actual.resolveWorkerConversation(...args);
+    },
+  };
+});
+
 describe('monitorTeamV2 pane-based stall inference', () => {
   let cwd: string;
   const fixture = createMonitorFixture(() => cwd);
@@ -47,6 +61,7 @@ describe('monitorTeamV2 pane-based stall inference', () => {
 
   beforeEach(() => {
     providerLiveness.override = null;
+    conversationResolves.count = 0;
     codexLimit.read.mockClear();
     codexLimit.read.mockResolvedValue({ limited: false });
   });
@@ -248,6 +263,32 @@ describe('monitorTeamV2 pane-based stall inference', () => {
     await writeConfigAndTask('in_progress', TEAM_INSTANCE_ID, true, 'codex');
     await setWorkerLaunchAttempt('attempt-a');
     if (recordedAttempt !== null) await writeConversation(recordedAttempt);
+    codexLimit.read.mockResolvedValue({ limited: true, at: '2026-12-31T10:00:00.000Z' });
+
+    const { monitorTeamV2 } = await import('../runtime-v2.js');
+    const snapshot = await monitorTeamV2('demo-team', cwd);
+
+    expect(codexLimit.read).not.toHaveBeenCalled();
+    expect(snapshot?.workers[0]?.providerFailure).toBeUndefined();
+  });
+
+  it('does not read the Codex limit of an ACP worker, whose session is not a Codex rollout', async () => {
+    cwd = await mkdtemp(join(tmpdir(), 'omc-runtime-v2-monitor-codex-limit-acp-'));
+    isolateFixtureRoot(cwd);
+    await writeConfigAndTask('in_progress', TEAM_INSTANCE_ID, true, 'codex');
+    await setWorkerLaunchAttempt('attempt-a');
+    const configPath = join(teamStateRoot(cwd, 'demo-team'), 'config.json');
+    const config = JSON.parse(await readFile(configPath, 'utf-8'));
+    config.workers[0].launch_descriptor = {
+      schema_version: 1,
+      provider: 'codex',
+      model: null,
+      binary: process.execPath,
+      args: ['/runtime-cli.cjs', '--acp-worker', '--provider', 'codex', '--origin', 'user', '--', '/usr/bin/codex'],
+      transport: 'acp',
+    };
+    await writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
+    await writeConversation('attempt-a');
     codexLimit.read.mockResolvedValue({ limited: true, at: '2026-12-31T10:00:00.000Z' });
 
     const { monitorTeamV2 } = await import('../runtime-v2.js');
@@ -806,6 +847,8 @@ describe('monitorTeamV2 pane-based stall inference', () => {
         withoutPane?: boolean;
         /** The worker's launch env: a known home, even when empty. Without it the worker has no known Codex home. */
         launchEnv?: Record<string, string>;
+        /** The worker's launch descriptor, as the launch recorded it. */
+        launchDescriptor?: Record<string, unknown>;
         /** Event payloads of a rollout the worker's conversation lives in; the monitor records it in the background. */
         rollout?: Array<Record<string, unknown>>;
         /** The task is completed, the worker still assigned to it. */
@@ -835,6 +878,7 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       if (options.assignedTasks) worker.assigned_tasks = options.assignedTasks;
       if (options.withoutPane) delete worker.pane_id;
       if (options.launchEnv) worker.launch_env = options.launchEnv;
+      if (options.launchDescriptor) worker.launch_descriptor = options.launchDescriptor;
       config.workers[0] = worker;
       if (options.sleeping) {
         const now = new Date().toISOString();
@@ -1107,6 +1151,35 @@ describe('monitorTeamV2 pane-based stall inference', () => {
 
       expect(snapshot?.workers[0]).toMatchObject({ alive: false });
       expect(snapshot?.workers[0]).not.toHaveProperty('providerState');
+    });
+
+    it('reads the state of an ACP worker and starts no Codex conversation lookup for it', async () => {
+      const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-acp-lookup-', '› \n', {
+        state: providerRecord('idle', { source: 'acp' }),
+        launchEnv: {},
+        launchDescriptor: {
+          schema_version: 1,
+          provider: 'codex',
+          model: null,
+          binary: process.execPath,
+          args: ['/runtime-cli.cjs', '--acp-worker', '--provider', 'codex', '--origin', 'user', '--', '/usr/bin/codex'],
+          transport: 'acp',
+        },
+      });
+      // The lookup runs in the background: give a started one time to call the resolver.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect(snapshot?.workers[0]?.providerState).toMatchObject({ state: 'idle', source: 'acp' });
+      expect(conversationResolves.count).toBe(0);
+    });
+
+    it('starts the Codex conversation lookup for a hook-reported worker without a launch descriptor', async () => {
+      await monitorCodexWorker('omc-runtime-v2-provider-hook-lookup-', '› \n', {
+        state: providerRecord('idle'),
+        launchEnv: {},
+      });
+
+      await vi.waitFor(() => expect(conversationResolves.count).toBe(1));
     });
   });
 

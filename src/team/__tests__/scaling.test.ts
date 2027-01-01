@@ -215,6 +215,7 @@ vi.mock('../../cli/tmux-utils.js', () => ({
 
 vi.mock('../model-contract.js', async (importOriginal) => ({
   assertSandboxAllowsWorktreeFlow: vi.fn(),
+  buildAcpWorkerLaunchDescriptor: (await importOriginal<typeof import('../model-contract.js')>()).buildAcpWorkerLaunchDescriptor,
   buildWorkerArgv: modelContractMocks.buildWorkerArgv,
   clearResolvedPathCache: modelContractMocks.clearResolvedPathCache,
   resolveValidatedBinaryPath: modelContractMocks.resolveValidatedBinaryPath,
@@ -556,6 +557,74 @@ describe('scaleUp duplicate worker guard', () => {
     expect(tmuxUtilsMocks.tmuxSpawn).toHaveBeenCalledWith([
       'split-window', '-v', '-t', '%1', '-d', '-P', '-F', '#{pane_id}', '-c', resolve(cwd),
     ]);
+  });
+
+  describe('ACP transport of a scaled-up worker', () => {
+    const tasks = [{ subject: 'demo', description: 'demo task' }];
+
+    function spawnedLaunch(): { launchArgs: string[]; launchBinary: string; envVars: Record<string, string> } {
+      return tmuxSessionMocks.spawnOwnedWorkerInPane.mock.calls[0]?.[2] as unknown as {
+        launchArgs: string[];
+        launchBinary: string;
+        envVars: Record<string, string>;
+      };
+    }
+
+    function workerTwo(): TeamConfig['workers'][number] | undefined {
+      return config.workers.find((worker) => worker.name === 'worker-2');
+    }
+
+    it('launches an ACP worker through the runtime CLI and marks its environment', async () => {
+      const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const launch = spawnedLaunch();
+      expect(launch.launchBinary).toBe(process.execPath);
+      expect(launch.launchArgs[0]).toBe('/runtime-cli.js');
+      expect(launch.launchArgs).toEqual(expect.arrayContaining(['--acp-worker', '--provider', 'gemini']));
+      expect(launch.envVars.OMC_TEAM_WORKER_TRANSPORT).toBe('acp');
+      expect(workerTwo()?.launch_descriptor).toMatchObject({ provider: 'gemini', transport: 'acp' });
+    });
+
+    it('sends no command into the pane of an ACP worker', async () => {
+      const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      expect(tmuxUtilsMocks.tmuxSpawn).not.toHaveBeenCalledWith(expect.arrayContaining(['send-keys']));
+    });
+
+    it('keeps a native worker and its environment unchanged without OMC_TEAM_ACP', async () => {
+      const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const launch = spawnedLaunch();
+      expect(launch.launchArgs).not.toContain('--acp-worker');
+      expect(launch.envVars).not.toHaveProperty('OMC_TEAM_WORKER_TRANSPORT');
+      expect(workerTwo()?.launch_descriptor).not.toHaveProperty('transport');
+    });
+
+    it('runs a refused ACP worker natively when its launch needs the worker screen', async () => {
+      const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'gemini', OMC_SANDBOX_MODE: 'workspace-write' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: true });
+      const launch = spawnedLaunch();
+      expect(launch.launchArgs).not.toContain('--acp-worker');
+      expect(launch.envVars).not.toHaveProperty('OMC_TEAM_WORKER_TRANSPORT');
+    });
+
+    it('refuses an unknown OMC_TEAM_ACP value before any worker is reserved or launched', async () => {
+      const result = await scaleUp('demo-team', 1, 'gemini', tasks, cwd,
+        { OMC_TEAM_SCALING_ENABLED: '1', OMC_TEAM_SKIP_READY_WAIT: '1', OMC_TEAM_ACP: 'claude' } as NodeJS.ProcessEnv);
+
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Invalid OMC_TEAM_ACP value "claude"') });
+      expect(tmuxSessionMocks.spawnOwnedWorkerInPane).not.toHaveBeenCalled();
+      expect(tmuxUtilsMocks.tmuxSpawn).not.toHaveBeenCalled();
+      expect(config.workers.map((worker) => worker.name)).toEqual(['worker-1']);
+    });
   });
 
   it('preserves a task created while scale-up is spawning its worker', async () => {

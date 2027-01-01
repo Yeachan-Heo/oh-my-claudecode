@@ -1725,6 +1725,27 @@ const settings: SettingEntry[] = [
     ],
   },
   {
+    kind: 'option',
+    name: 'OMC_TEAM_ACP',
+    feature: 'team-runtime',
+    title: 'Run team workers over ACP',
+    summary: 'Run the workers of the listed providers over an ACP session, not as their own CLI with a prompt.',
+    switch: {
+      kind: 'manual',
+      env: 'OMC_TEAM_ACP',
+      off: '0',
+      howTo: 'Set OMC_TEAM_ACP to a comma-separated list of gemini, opencode and codex before omc team starts, e.g. gemini,codex. 0 or an empty value turns it off. An unknown name stops the start before any pane opens. A worker stays native, as its own CLI, when the launch needs what only that CLI gives: OMC_TEAM_EXECUTION_BACKEND set to docker or podman, OMC_SANDBOX_MODE, OMC_WORKER_BINARY_ATTEST=1, an unreadable ACP config or, for Codex, OMC_TEAM_WORKER_PERMISSIONS set to guarded or probe. The start prints the reason once per provider.',
+    },
+    whenUnset: { state: 'off' },
+    effects: [
+      {
+        kind: 'runs-program',
+        when: 'on',
+        text: 'Each worker of a listed provider starts an ACP agent in its pane, and its tasks are sent to that agent over the session.',
+      },
+    ],
+  },
+  {
     kind: 'value',
     name: 'OMC_TEAM_TASK_LEASE_MS',
     feature: 'team-runtime',
@@ -1917,7 +1938,7 @@ const internal: GroupFile['internal'] = [
   },
   {
     name: 'OMC_TEAM_WORKER_TRANSPORT',
-    reason: 'Read by scripts/provider-state-hook.mjs: acp leaves the worker provider state to the ACP host, so the hook writes nothing. No file in src sets it.',
+    reason: 'Set by the team launch for a worker that runs over ACP.',
   },
   {
     name: 'OMC_TEAM_WORKTREE_PATH',

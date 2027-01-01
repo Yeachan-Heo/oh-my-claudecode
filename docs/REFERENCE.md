@@ -315,6 +315,7 @@ For configurable skill reviews in deep-interview, ralplan, and omc-review, see [
 | `OMC_SYNOLOGY_CHAT_TOKEN` | _(unset)_ | Token that inbound Synology Chat form posts must carry. |
 | `OMC_SYNOLOGY_CHAT_WEBHOOK_URL` | _(unset)_ | Synology Chat incoming webhook URL. It must be `https`. |
 | `OMC_TASK_EVENTS_HEARTBEAT_MS` | `20000` | Heartbeat interval of the task events stream in milliseconds. |
+| `OMC_TEAM_ACP` | _(unset)_ | Comma-separated list of the providers whose team workers run over an ACP session instead of their own CLI: `gemini`, `opencode` or `codex`. Unset, empty or `0` turns it off. An unknown name stops the start before any pane opens. A worker stays its own CLI when the launch uses a container backend (`OMC_TEAM_EXECUTION_BACKEND`), `OMC_SANDBOX_MODE`, `OMC_WORKER_BINARY_ATTEST=1`, an unreadable ACP config or, for Codex, `OMC_TEAM_WORKER_PERMISSIONS` set to `guarded` or `probe`; the start prints the reason once per provider. |
 | `OMC_TEAM_ALLOW_KILL_CURRENT_SESSION` | `0` | Set to `1` to let a team cleanup end the tmux session you work in. |
 | `OMC_TEAM_AUTO_INTERRUPT_RETRY` | `1` | Set to `0` to turn off resending a message that stayed unsent after a busy pane became ready. |
 | `OMC_TEAM_MAIL_RETRY` | `0` | Set to `1` to send again a team message that a worker pane did not take, when the cause can clear, such as a trust prompt. A message that may already have reached the pane is never sent twice. Any other value, or unset, turns it off. |

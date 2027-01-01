@@ -16,8 +16,8 @@
  * assignTask, resumeTeam as discrete operations driven by the caller.
  */
 
-import { dirname, join, resolve } from "path";
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync } from "fs";
+import { dirname, isAbsolute, join, resolve } from "path";
+import { appendFileSync, closeSync, existsSync, openSync, readFileSync, statSync } from "fs";
 import { execFileSync, spawn } from "child_process";
 import {
   link,
@@ -104,6 +104,7 @@ import type {
   TeamTaskDelegationPlan,
   WorkerInfo,
   WorkerLaunchDescriptor,
+  WorkerTransport,
   TaskRecoveryRequeueSidecar,
   WorkerStatus,
   WorkerHeartbeat,
@@ -118,20 +119,22 @@ import { validateTeamName } from "./team-name.js";
 import { TASK_ID_SAFE_PATTERN, WORKER_NAME_SAFE_PATTERN } from "./contracts.js";
 import { externalWorkerPushGuardEnv, removeTeamStateTree } from "./external-push-guard.js";
 import { accountPassthrough, accountToken, readGithubAccount } from "../../scripts/lib/github-account.mjs";
-import type { CliAgentType } from "./model-contract.js";
+import type { CliAgentType, WorkerLaunchConfig } from "./model-contract.js";
+import type { AcpWorkerProvider } from "./acp-worker.js";
 import { isBuiltinAgentType, type BuiltinAgentType } from "./providers.js";
 import { registerCustomProviders } from "./custom-providers.js";
 import {
+  buildAcpWorkerLaunchDescriptor,
   buildValidatedWorkerLaunchDescriptor,
   validateWorkerLaunchDescriptor,
   getWorkerEnv as getModelWorkerEnv,
   readGuardDecision,
   withPrFlowEnv,
-  isPromptModeAgent,
   getPromptModeArgs,
   recordableLaunchEnv,
   removeWorkerContainer,
   hostLaunchBinary,
+  resolveCliBinaryPath,
   resolveContainerRuntimeBinary,
   resolveDefaultWorkerModel,
   resolveExternalModelsDefaults,
@@ -147,6 +150,7 @@ import {
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
 import { refreshTeamAgentLink } from "./ssh-agent.js";
 import { stableAgentPath } from "../../scripts/lib/ssh-agent-link.mjs";
+import { parseTeamAcpSwitch, resolveWorkerTransport, usesPromptMode } from "./worker-transport.js";
 import {
   locateTranscript,
   readWorkerConversation,
@@ -2586,10 +2590,15 @@ const CUSTOM_PROVIDER_STARTUP_EVIDENCE_POLICY: WorkerStartupEvidencePolicy = {
 
 export function getWorkerStartupEvidencePolicy(
   agentType: CliAgentType,
+  transport?: WorkerTransport,
 ): WorkerStartupEvidencePolicy {
-  const policy = isBuiltinAgentType(agentType)
-    ? WORKER_STARTUP_EVIDENCE_POLICIES[agentType]
-    : CUSTOM_PROVIDER_STARTUP_EVIDENCE_POLICY;
+  // An ACP worker's pane is read by its busy line, so it gets the Codex window with its engaged recheck.
+  const policy =
+    transport === "acp"
+      ? WORKER_STARTUP_EVIDENCE_POLICIES.codex
+      : isBuiltinAgentType(agentType)
+        ? WORKER_STARTUP_EVIDENCE_POLICIES[agentType]
+        : CUSTOM_PROVIDER_STARTUP_EVIDENCE_POLICY;
   return {
     ...policy,
     engagedPaneRecheckBudgetMs: resolveEngagedPaneRecheckBudgetMs(
@@ -3155,7 +3164,10 @@ async function spawnV2Worker(
       opts.workerName,
     );
   }
-  const usePromptMode = isPromptModeAgent(opts.agentType);
+  const usePromptMode = usesPromptMode(
+    opts.agentType,
+    opts.launchDescriptor.transport,
+  );
 
   const injectContract = shouldInjectContract(
     opts.role ?? null,
@@ -3216,6 +3228,9 @@ async function spawnV2Worker(
     OMC_TEAM_LEADER_CWD: opts.cwd,
     ...(opts.worktreePath ? { OMC_TEAM_WORKTREE_PATH: opts.worktreePath } : {}),
     ...(opts.workerCwd ? { OMC_TEAM_WORKER_CWD: opts.workerCwd } : {}),
+    ...(opts.launchDescriptor.transport === "acp"
+      ? { OMC_TEAM_WORKER_TRANSPORT: "acp" }
+      : {}),
     ...containerForwardedEnv(process.env),
   };
   Object.assign(
@@ -3353,7 +3368,10 @@ async function spawnV2Worker(
         `worker_startup_cleanup_unverified:${opts.workerName}:${paneId}`,
       );
   };
-  const evidencePolicy = getWorkerStartupEvidencePolicy(opts.agentType);
+  const evidencePolicy = getWorkerStartupEvidencePolicy(
+    opts.agentType,
+    opts.launchDescriptor.transport,
+  );
   const waitForCurrentEvidence = (budgetMs: number) =>
     waitForWorkerStartupEvidence(
       opts.teamName,
@@ -3365,7 +3383,10 @@ async function spawnV2Worker(
       budgetMs,
       () => startupProviderExited(startupContext),
     );
-  const probeActivity = startupActivitySignal(opts.agentType)
+  const probeActivity = startupActivitySignal(
+    opts.agentType,
+    opts.launchDescriptor.transport,
+  )
     ? () =>
         probeStartupPaneActivity(startupContext, {
           attemptAlreadyFenced: true,
@@ -3549,7 +3570,7 @@ async function spawnV2Worker(
 
   // Records which Codex rollout the worker runs, for a reopen later. Only a read and, when found, one record write: the
   // start result is never changed, and a failure here is found again by the next resolve.
-  if (opts.agentType === "codex") {
+  if (opts.agentType === "codex" && opts.launchDescriptor.transport !== "acp") {
     try {
       await resolveWorkerConversation(
         { name: opts.teamName },
@@ -3577,6 +3598,7 @@ interface PendingRecoveryPane {
   gate: RecoveryActivationGate;
   promptMode: boolean;
   startupContext?: StartupPaneContext;
+  transport?: WorkerTransport;
   /** Present only for a recovery that asked to resume its conversation. */
   conversation?: RecoveryConversationDecision;
 }
@@ -3643,6 +3665,8 @@ async function decideRecoveryConversation(
     session_id: sessionId,
     transcript_path: null,
   });
+  // An ACP worker has no provider conversation to reopen: a resume argument would reach the runtime's program command.
+  if (descriptor.transport === "acp") return fresh("acp_worker");
   // A container launch runs the provider inside `docker run`: a resume argument appended there would reach the runtime.
   if (containerRuntimeOfDescriptor(descriptor, containerNameFor(teamName, workerName, leaderCwd)))
     return fresh("container");
@@ -4670,20 +4694,11 @@ export async function buildRecoveryPaneContext(
   const recoveryConfig = await readTeamConfig(input.teamName, input.cwd);
   // The team's leader_cwd may be a subdirectory of the recovery cwd: the container name and the worker's state root follow it.
   const leaderCwd = recoveryConfig?.leader_cwd ?? input.cwd;
-  const currentProviderPath = currentLaunchBinaryPath(
-    descriptor,
-    input.teamName,
-    sagaInput.workerName,
-    leaderCwd,
-  );
-  const sameProviderPath =
-    process.platform === "win32"
-      ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
-      : currentProviderPath === descriptor.binary;
-  if (!sameProviderPath) throw new Error("provider path changed");
+  if (!launchProgramUnchanged(descriptor, input.teamName, sagaInput.workerName, leaderCwd))
+    throw new Error("provider path changed");
   const agentType = descriptor.provider;
   const workerCwd = worker.working_dir ?? input.cwd;
-  const promptMode = isPromptModeAgent(agentType);
+  const promptMode = usesPromptMode(agentType, descriptor.transport);
   // The start-time environment recorded on the worker fills only the variables this process lacks: a current value wins.
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const [key, value] of Object.entries(worker.launch_env ?? {})) {
@@ -4699,6 +4714,7 @@ export async function buildRecoveryPaneContext(
       worker.read_guard ?? isReadOnlyTeamWorker(agentType, worker.permission_role),
     ),
     ...cliHomeEnv(worker.cli_home),
+    ...(descriptor.transport === "acp" ? { OMC_TEAM_WORKER_TRANSPORT: "acp" } : {}),
     OMC_TEAM_STATE_ROOT: teamStateRoot(leaderCwd, input.teamName),
     OMC_TEAM_LEADER_CWD: leaderCwd,
     ...(worker.worktree_path
@@ -4732,7 +4748,7 @@ export async function buildRecoveryPaneContext(
           leaderCwd,
         )
       : undefined;
-  let providerArgs: readonly string[] = descriptor.args;
+  let providerArgs: readonly string[] = currentLaunchArgs(descriptor);
   if (conversation?.conversation === "resumed") {
     const resumeArgs = withConversationResume(
       agentType,
@@ -4803,6 +4819,7 @@ export async function buildRecoveryPaneContext(
     agentType,
     gate,
     promptMode,
+    ...(descriptor.transport ? { transport: descriptor.transport } : {}),
     ...(startupContext ? { startupContext } : {}),
     ...(conversation ? { conversation } : {}),
   };
@@ -4825,6 +4842,46 @@ function currentLaunchBinaryPath(
   return runtime
     ? resolveContainerRuntimeBinary(runtime)
     : resolvePreflightBinaryPath(descriptor.provider).path;
+}
+
+/**
+ * Whether the program a recorded launch runs is still the one it recorded. A native launch runs its provider binary, which must
+ * resolve to the same path. An ACP worker's launch runs the runtime CLI; the program after its `--` must still exist, or still
+ * resolve when it is a bare name. A program that is gone or no longer resolves is a changed path. The runtime CLI file that
+ * launches the program must exist too.
+ */
+function launchProgramUnchanged(
+  descriptor: WorkerLaunchDescriptor,
+  teamName: string,
+  workerName: string,
+  leaderCwd: string,
+): boolean {
+  if (descriptor.transport !== "acp") {
+    const currentProviderPath = currentLaunchBinaryPath(descriptor, teamName, workerName, leaderCwd);
+    return process.platform === "win32"
+      ? currentProviderPath.toLowerCase() === descriptor.binary.toLowerCase()
+      : currentProviderPath === descriptor.binary;
+  }
+  try {
+    if (!statSync(descriptor.binary).isFile()) return false;
+    const separator = descriptor.args.indexOf("--");
+    const program = separator < 0 ? undefined : descriptor.args[separator + 1];
+    if (program === undefined) return false;
+    if (isAbsolute(program)) return statSync(program).isFile();
+    resolveCliBinaryPath(program);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The arguments a launch runs now. An ACP worker's runtime CLI is the one installed now, not the one its start recorded; every
+ * argument after it is the recorded one. `buildAcpWorkerLaunchDescriptor` puts the runtime CLI first.
+ */
+function currentLaunchArgs(descriptor: WorkerLaunchDescriptor): readonly string[] {
+  if (descriptor.transport !== "acp") return descriptor.args;
+  return [resolveRuntimeCliPath(), ...descriptor.args.slice(1)];
 }
 
 function recoveryError(
@@ -7881,18 +7938,15 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           };
         }
         try {
-          const currentProviderPath = currentLaunchBinaryPath(
-            launchDescriptor,
-            input.teamName,
-            sagaInput.workerName,
-            config.leader_cwd ?? input.cwd,
-          );
-          const sameProviderPath =
-            process.platform === "win32"
-              ? currentProviderPath.toLowerCase() ===
-                launchDescriptor.binary.toLowerCase()
-              : currentProviderPath === launchDescriptor.binary;
-          if (!sameProviderPath) throw new Error("provider path changed");
+          if (
+            !launchProgramUnchanged(
+              launchDescriptor,
+              input.teamName,
+              sagaInput.workerName,
+              config.leader_cwd ?? input.cwd,
+            )
+          )
+            throw new Error("provider path changed");
         } catch {
           return { ok: false, error: "launch_descriptor_unresolvable" };
         }
@@ -8549,6 +8603,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           );
         const evidencePolicy = getWorkerStartupEvidencePolicy(
           pending.agentType,
+          pending.transport,
         );
         const waitForCurrentEvidence = (budgetMs: number) =>
           primaryTaskId && startupBaseline
@@ -8571,7 +8626,10 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 budgetMs,
                 () => startupProviderExited(startupContext),
               );
-        const probeActivity = startupActivitySignal(pending.agentType)
+        const probeActivity = startupActivitySignal(
+          pending.agentType,
+          pending.transport,
+        )
           ? () =>
               probeStartupPaneActivity(startupContext, {
                 attemptAlreadyFenced: true,
@@ -9606,8 +9664,9 @@ export function resolveTeamStartupPlan(
   config: StartTeamV2Config,
   deps: TeamStartupPlanDeps,
 ): TeamStartupPlan {
-  // An invalid permission switch fails before any pane exists, not in the middle of the launches.
+  // An invalid permission or ACP switch fails before any pane exists, not in the middle of the launches.
   parseWorkerPermissionSwitch(process.env.OMC_TEAM_WORKER_PERMISSIONS);
+  parseTeamAcpSwitch(process.env.OMC_TEAM_ACP);
   if (!Array.isArray(config.agentTypes) || config.agentTypes.length === 0) {
     throw new Error("Invalid agent types. Expected at least one provider.");
   }
@@ -10020,6 +10079,18 @@ export async function startTeamV2(
     const attestation = attestWorkerBinary(agentType, hostLaunchBinary(binaryPath));
     if (attestation) resolvedBinaryAttestations.set(agentType, attestation);
   }
+  // Decided once per provider before any side effect. A provider that OMC_TEAM_ACP names but this launch cannot run over
+  // ACP says why, once.
+  const workerTransports = new Map<CliAgentType, WorkerTransport>();
+  for (const { agentType } of startupAssignments.values()) {
+    if (workerTransports.has(agentType)) continue;
+    const resolved = resolveWorkerTransport(agentType, process.env, leaderCwd);
+    workerTransports.set(agentType, resolved.transport);
+    if (resolved.reason !== undefined)
+      process.stderr.write(
+        `ACP is not used for ${agentType}: ${resolved.reason}; the worker runs in its own screen.\n`,
+      );
+  }
 
   // Clean up any stale reservations from dead processes BEFORE acquiring the lifecycle lock.
   // This prevents nested lock acquisition and ensures old dead-owner reservations don't block startup.
@@ -10213,8 +10284,9 @@ export async function startTeamV2(
           throw new Error(
             `No validated binary available for ${assignment.agentType}`,
           );
+        const transport = workerTransports.get(assignment.agentType);
         const startupPrompt =
-          taskIndex !== undefined && isPromptModeAgent(assignment.agentType)
+          taskIndex !== undefined && usesPromptMode(assignment.agentType, transport)
             ? generatePromptModeStartupPrompt(
                 sanitized,
                 workerName,
@@ -10231,24 +10303,34 @@ export async function startTeamV2(
         const promptArgs = transportPrompt
           ? getPromptModeArgs(assignment.agentType, transportPrompt)
           : [];
-        const builtDescriptor = buildValidatedWorkerLaunchDescriptor(
-          assignment.agentType,
-          {
-            teamName: sanitized,
-            workerName,
-            cwd: worktree?.path ?? leaderCwd,
-            leaderCwd,
-            resolvedBinaryPath: binary,
-            ...(process.env.OMC_SANDBOX_MODE ? { sandboxMode: process.env.OMC_SANDBOX_MODE } : {}),
-            model: assignment.model,
-            reasoningEffort: assignment.reasoningEffort,
-            ...(assignment.permissionRole ? { role: assignment.permissionRole } : {}),
-            ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
-            ...(outputFile ? { output_file: outputFile } : {}),
-            stateRoot: teamStateRoot(leaderCwd, sanitized),
-          },
-          promptArgs,
-        );
+        const launchConfig: WorkerLaunchConfig = {
+          teamName: sanitized,
+          workerName,
+          cwd: worktree?.path ?? leaderCwd,
+          leaderCwd,
+          resolvedBinaryPath: binary,
+          ...(process.env.OMC_SANDBOX_MODE ? { sandboxMode: process.env.OMC_SANDBOX_MODE } : {}),
+          model: assignment.model,
+          reasoningEffort: assignment.reasoningEffort,
+          ...(assignment.permissionRole ? { role: assignment.permissionRole } : {}),
+          ...(assignment.cliHome ? { cliHome: assignment.cliHome } : {}),
+          ...(outputFile ? { output_file: outputFile } : {}),
+          stateRoot: teamStateRoot(leaderCwd, sanitized),
+        };
+        // An ACP worker takes its task over the session, so it gets no prompt argument. resolveWorkerTransport answers
+        // acp only for a provider of AcpWorkerProvider.
+        const builtDescriptor =
+          transport === "acp"
+            ? buildAcpWorkerLaunchDescriptor(
+                assignment.agentType as AcpWorkerProvider,
+                launchConfig,
+                process.env,
+              )
+            : buildValidatedWorkerLaunchDescriptor(
+                assignment.agentType,
+                launchConfig,
+                promptArgs,
+              );
         const attestation = resolvedBinaryAttestations.get(assignment.agentType);
         const descriptor: WorkerLaunchDescriptor = attestation
           ? { ...builtDescriptor, binary_attestation: attestation }
@@ -12131,6 +12213,8 @@ const conversationLookupStartedMs = new Map<string, number>();
 function startCodexConversationLookup(cwd: string, teamName: string, worker: WorkerInfo): void {
   const attemptId = worker.launch_attempt_id;
   if (worker.worker_cli !== "codex" || attemptId === undefined) return;
+  // An ACP worker's session is not a Codex rollout of its own: there is no conversation to look up.
+  if (worker.launch_descriptor?.transport === "acp") return;
   const key = `${cwd}\0${teamName}\0${worker.name}\0${attemptId}`;
   const lastStartedMs = conversationLookupStartedMs.get(key);
   const nowMs = Date.now();
@@ -12267,6 +12351,7 @@ export async function monitorTeamV2(
       const providerName = worker.launch_descriptor?.provider ?? worker.worker_cli;
       const codexLimit =
         providerName === "codex" &&
+        worker.launch_descriptor?.transport !== "acp" &&
         !providerFailure &&
         inProgressByOwner.has(worker.name) &&
         (!observePane(paneCapture, providerName).busy || providerLiveness === "dead")

@@ -4,7 +4,7 @@ import { homedir } from 'os';
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep, win32 as win32Path } from 'path';
 import { validateTeamName } from './team-name.js';
 import { normalizeToCcAlias } from '../features/delegation-enforcer.js';
-import { isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
+import { BUILTIN_EXTERNAL_MODEL_DEFAULTS, isBedrock, isVertexAI, isProviderSpecificModelId } from '../config/models.js';
 import { REASONING_EFFORT_BY_PROVIDER } from '../config/loader.js';
 import { isAllowedLoopbackProxyUrl } from '../utils/ssrf-guard.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
@@ -38,6 +38,10 @@ import { recordContainerLaunch } from './container-launch-record.js';
 import { findWorkspaceRoot, WORKSPACE_MARKER } from '../lib/worktree-paths.js';
 import type { CliHome } from '../shared/types.js';
 import { isReadOnlyRole, isReadRoleGuarded, resolveWorkerPermission, type WorkerPermission } from './worker-permissions.js';
+import { loadAcpConfig } from '../acp/config.js';
+import { AcpError } from '../acp/jsonrpc.js';
+import type { AcpWorkerProvider } from './acp-worker.js';
+import { resolveRuntimeCliPath } from './runtime-owner-client.js';
 
 export type CliAgentType = BuiltinAgentType | CustomProviderName;
 
@@ -806,7 +810,8 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     || typeof descriptor.binary !== 'string' || descriptor.binary.length === 0 || descriptor.binary.includes('\0')
     || !(isAbsolute(descriptor.binary) || win32Path.isAbsolute(descriptor.binary))
     || !Array.isArray(descriptor.args) || descriptor.args.some(arg => typeof arg !== 'string' || arg.includes('\0'))
-    || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))) {
+    || (descriptor.binary_attestation !== undefined && !isWorkerBinaryAttestation(descriptor.binary_attestation))
+    || (descriptor.transport !== undefined && descriptor.transport !== 'acp')) {
     throw new Error('Invalid worker launch descriptor');
   }
   const provider = descriptor.provider as CliAgentType;
@@ -842,6 +847,7 @@ export function validateWorkerLaunchDescriptor(value: unknown): WorkerLaunchDesc
     args,
     ...(providerConfigSha256 !== undefined ? { provider_config_sha256: providerConfigSha256 } : {}),
     ...(descriptor.binary_attestation ? { binary_attestation: descriptor.binary_attestation } : {}),
+    ...(descriptor.transport === 'acp' ? { transport: 'acp' as const } : {}),
   };
 }
 
@@ -1038,6 +1044,71 @@ export function buildValidatedWorkerLaunchDescriptor(
   });
 }
 
+/**
+ * The model an ACP launch passes on. The built-in Codex default is not a choice of the user: the team config carries it for every
+ * Codex worker, and the Codex adapter may not know it. Without a model the agent keeps its own, so the launch names none.
+ */
+function acpLaunchModel(agentType: CliAgentType, model: string | undefined): string | undefined {
+  return agentType === 'codex' && model === BUILTIN_EXTERNAL_MODEL_DEFAULTS.codexModel ? undefined : model;
+}
+
+/**
+ * Launch descriptor for a team worker that runs over ACP. The descriptor starts the runtime CLI in its `--acp-worker` mode,
+ * and the program after `--` is the provider's verified binary, or the command of a user entry in acp.agents. Gemini and
+ * OpenCode run their installed program unless the user names another; Gemini takes its model as the program's own flag.
+ * The project's ACP config is read from the leader's directory.
+ */
+export function buildAcpWorkerLaunchDescriptor(
+  agentType: AcpWorkerProvider,
+  config: WorkerLaunchConfig,
+  env: NodeJS.ProcessEnv,
+): WorkerLaunchDescriptor {
+  const backend = resolveExecutionBackend(env);
+  if (backend !== 'host') {
+    throw new Error(`ACP workers run on the host; the ${backend} execution backend needs native workers`);
+  }
+  if (config.model !== undefined) assertValidLaunchModel(agentType, config.model);
+  const entry = loadAcpConfig(config.leaderCwd ?? config.cwd).agents[agentType];
+  if (entry === undefined) throw new AcpError('ACP_UNKNOWN_AGENT', `no ACP program is configured for ${agentType}`);
+  if (entry.origin === 'project') {
+    throw new AcpError(
+      'ACP_CONFIG_INVALID',
+      `acp.agents.${agentType} comes from the project .omc/config.json; a team worker takes its ACP program from the user config`,
+    );
+  }
+  const installed = entry.origin === 'default' && agentType !== 'codex';
+  let command = entry.command;
+  let programArgs = [...entry.args];
+  if (installed) {
+    const [binary, ...launchArgs] = buildWorkerArgv(agentType, config);
+    command = binary!;
+    programArgs = agentType === 'gemini' ? [...launchArgs, '--acp'] : ['acp'];
+  }
+  const model = acpLaunchModel(agentType, config.model);
+  const modelInProgram = installed && agentType === 'gemini';
+  const hostModel = model !== undefined && !modelInProgram ? ['--model', model] : [];
+  const origin = installed || entry.origin === 'user' ? 'user' : 'default';
+  return validateWorkerLaunchDescriptor({
+    schema_version: 1,
+    provider: agentType,
+    model: model ?? null,
+    binary: process.execPath,
+    args: [
+      resolveRuntimeCliPath(),
+      '--acp-worker',
+      '--provider',
+      agentType,
+      '--origin',
+      origin,
+      ...hostModel,
+      '--',
+      command,
+      ...programArgs,
+    ],
+    transport: 'acp',
+  });
+}
+
 export function buildWorkerCommand(agentType: CliAgentType, config: WorkerLaunchConfig): string {
   return buildWorkerArgv(agentType, config)
     .map((part) => `'${part.replace(/'/g, `'\"'\"'`)}'`)
@@ -1146,6 +1217,7 @@ export function withLaunchSettings(
   descriptor: WorkerLaunchDescriptor,
   settings: { model?: string; reasoningEffort?: string },
 ): WorkerLaunchDescriptor {
+  if (descriptor.transport === 'acp') return withAcpLaunchSettings(descriptor, settings);
   const { provider } = descriptor;
   const support = isBuiltinAgentType(provider) ? LAUNCH_SETTINGS[provider] : undefined;
   let modelOption: LaunchOption | undefined;
@@ -1154,9 +1226,7 @@ export function withLaunchSettings(
     if (!modelOf) {
       throw new LaunchSettingsError('model_unsupported', settings.model, provider, `${provider} takes no model from OMC`);
     }
-    if (settings.model.length === 0 || /[\s\0]/.test(settings.model) || settings.model.startsWith('-')) {
-      throw new LaunchSettingsError('invalid_model', settings.model, provider, `"${settings.model}" is not a valid model id`);
-    }
+    assertValidLaunchModel(provider, settings.model);
     modelOption = { flag: '--model', valuePrefix: '', value: modelOf(settings.model) };
   }
   let effortOption: LaunchOption | undefined;
@@ -1184,6 +1254,52 @@ export function withLaunchSettings(
   if (effortOption) args = setLaunchOption(args, start, promptFlag, effortOption);
   if (modelOption) args = setLaunchOption(args, start, promptFlag, modelOption);
   return { ...descriptor, model: settings.model ?? descriptor.model, args };
+}
+
+/** A model id a launch takes from OMC. An empty id, whitespace, a NUL, or a leading dash would read as another option. */
+function assertValidLaunchModel(provider: CliAgentType, model: string): void {
+  if (model.length === 0 || /[\s\0]/.test(model) || model.startsWith('-')) {
+    throw new LaunchSettingsError('invalid_model', model, provider, `"${model}" is not a valid model id`);
+  }
+}
+
+/**
+ * The settings of an ACP launch. The effort has no ACP option, so a change is refused with effort_unsupported. The model is the
+ * host `--model` the worker applies to its session; a Gemini launch that carries `--model` in the program's arguments keeps it there.
+ */
+function withAcpLaunchSettings(
+  descriptor: WorkerLaunchDescriptor,
+  settings: { model?: string; reasoningEffort?: string },
+): WorkerLaunchDescriptor {
+  const { provider } = descriptor;
+  if (settings.reasoningEffort !== undefined) {
+    throw new LaunchSettingsError('effort_unsupported', settings.reasoningEffort, provider, `${provider} over ACP takes no reasoning effort from OMC`);
+  }
+  if (settings.model === undefined) return descriptor;
+  assertValidLaunchModel(provider, settings.model);
+  return { ...descriptor, model: settings.model, args: setAcpModelArg(descriptor.args, provider, settings.model) };
+}
+
+/**
+ * The ACP launch arguments with the model set. The runtime CLI reads `--model` before the `--` that starts the program. Without one
+ * there, the model is added before the `--`.
+ */
+function setAcpModelArg(args: readonly string[], provider: CliAgentType, model: string): string[] {
+  const separator = args.indexOf('--');
+  if (separator < 0) throw new Error('Invalid worker launch descriptor');
+  const next = [...args];
+  const hostAt = args.slice(0, separator).indexOf('--model');
+  if (hostAt >= 0) {
+    if (hostAt + 1 >= separator) throw new Error('Invalid worker launch descriptor');
+    next[hostAt + 1] = model;
+    return next;
+  }
+  const programAt = provider === 'gemini' ? args.indexOf('--model', separator + 2) : -1;
+  if (programAt >= 0 && programAt + 1 < args.length) {
+    next[programAt + 1] = model;
+    return next;
+  }
+  return [...args.slice(0, separator), '--model', model, ...args.slice(separator)];
 }
 
 // The git and ssh prompt settings the leader may hold (CLAUDE_ENV_FILE, see scripts/lib/non-interactive-env.mjs). Copied to the worker only with OMC_GIT_NO_PROMPTS=1.

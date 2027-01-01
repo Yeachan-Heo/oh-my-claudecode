@@ -148,6 +148,7 @@ import {
   promptModeRecoveryRequiresProgressEvidence,
   waitForStartupEvidenceBudget,
 } from '../runtime-v2.js';
+import { startupActivitySignal } from '../pane-readiness.js';
 
 const ORIGINAL_INSTANCE_ID = '66666666-6666-4666-8666-666666666666';
 
@@ -403,6 +404,7 @@ vi.mock('../model-contract.js', async (importOriginal) => ({
   getWorkerEnv: modelContractMocks.getWorkerEnv,
   withPrFlowEnv: (env: NodeJS.ProcessEnv) => env,
   hostLaunchBinary: (await importOriginal<typeof import('../model-contract.js')>()).hostLaunchBinary,
+  buildAcpWorkerLaunchDescriptor: (await importOriginal<typeof import('../model-contract.js')>()).buildAcpWorkerLaunchDescriptor,
   launchSelection: (await importOriginal<typeof import('../model-contract.js')>()).launchSelection,
   readGuardDecision: (await importOriginal<typeof import('../model-contract.js')>()).readGuardDecision,
   recordableLaunchEnv: (await importOriginal<typeof import('../model-contract.js')>()).recordableLaunchEnv,
@@ -6670,6 +6672,151 @@ describe('runtime v2 startup inbox dispatch', () => {
     });
     expect(runtime.config.workers[0]?.assigned_tasks).toEqual(['1']);
     expect(mocks.sendToWorker).not.toHaveBeenCalled();
+  });
+
+  it('starts a gemini worker over ACP without the prompt flag and sends its startup trigger to the pane once', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-gemini-acp-');
+    const originalAcp = process.env.OMC_TEAM_ACP;
+    process.env.OMC_TEAM_ACP = 'gemini';
+    modelContractMocks.isPromptModeAgent.mockImplementation((agentType?: string) => agentType === 'gemini');
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+
+      await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['gemini'],
+        tasks: [{ subject: 'Dispatch test', description: 'Verify gemini over ACP' }],
+        cwd,
+      });
+
+      expect(modelContractMocks.getPromptModeArgs).not.toHaveBeenCalled();
+      expect(mocks.spawnWorkerInPane).toHaveBeenCalledTimes(1);
+      const config = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as {
+        launchBinary: string;
+        launchArgs: string[];
+        envVars: Record<string, string>;
+      };
+      expect(config.launchBinary).toBe(process.execPath);
+      expect(config.launchArgs).toEqual(expect.arrayContaining([
+        '--acp-worker',
+        '--provider',
+        'gemini',
+        '--',
+        '/usr/bin/gemini',
+        '--acp',
+      ]));
+      expect(config.envVars.OMC_TEAM_WORKER_TRANSPORT).toBe('acp');
+      expect(mocks.sendToWorker).toHaveBeenCalledTimes(1);
+    } finally {
+      if (originalAcp === undefined) delete process.env.OMC_TEAM_ACP;
+      else process.env.OMC_TEAM_ACP = originalAcp;
+    }
+  });
+
+  it('refuses an unknown OMC_TEAM_ACP name before any pane or team state exists', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-acp-unknown-');
+    const originalAcp = process.env.OMC_TEAM_ACP;
+    process.env.OMC_TEAM_ACP = 'foo';
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+
+      await expect(startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['gemini'],
+        tasks: [{ subject: 'Dispatch test', description: 'Verify unknown ACP name' }],
+        cwd,
+      })).rejects.toThrow(
+        'Invalid OMC_TEAM_ACP value "foo": use 0 or a comma-separated list of gemini, opencode, codex',
+      );
+      expect(mocks.createTeamSession).not.toHaveBeenCalled();
+      expect(mocks.spawnWorkerInPane).not.toHaveBeenCalled();
+    } finally {
+      if (originalAcp === undefined) delete process.env.OMC_TEAM_ACP;
+      else process.env.OMC_TEAM_ACP = originalAcp;
+    }
+  });
+
+  it('says once why an ACP-named provider runs in its own screen, and does not mark its worker as ACP', async () => {
+    cwd = await mkdtempFixture('omc-runtime-v2-acp-refused-');
+    const originalAcp = process.env.OMC_TEAM_ACP;
+    const originalSandbox = process.env.OMC_SANDBOX_MODE;
+    process.env.OMC_TEAM_ACP = 'codex';
+    process.env.OMC_SANDBOX_MODE = 'workspace-write';
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const { startTeamV2 } = await import('../runtime-v2.js');
+
+      await startTeamV2({
+        teamName: 'dispatch-team',
+        workerCount: 1,
+        agentTypes: ['codex'],
+        tasks: [{ subject: 'Dispatch test', description: 'Verify refused ACP reason' }],
+        cwd,
+      });
+
+      const acpLines = stderr.mock.calls
+        .map((call) => String(call[0]))
+        .filter((chunk) => chunk.startsWith('ACP is not used'));
+      expect(acpLines).toEqual([
+        'ACP is not used for codex: OMC_SANDBOX_MODE is set; the worker runs in its own screen.\n',
+      ]);
+      const config = mocks.spawnWorkerInPane.mock.calls[0]?.[2] as { envVars?: Record<string, string> };
+      expect(config.envVars?.OMC_TEAM_WORKER_TRANSPORT).toBeUndefined();
+    } finally {
+      stderr.mockRestore();
+      if (originalAcp === undefined) delete process.env.OMC_TEAM_ACP;
+      else process.env.OMC_TEAM_ACP = originalAcp;
+      if (originalSandbox === undefined) delete process.env.OMC_SANDBOX_MODE;
+      else process.env.OMC_SANDBOX_MODE = originalSandbox;
+    }
+  });
+
+  it('gives an ACP worker the Codex startup window and reads its busy line', () => {
+    expect(getWorkerStartupEvidencePolicy('gemini', 'acp')).toEqual(getWorkerStartupEvidencePolicy('codex'));
+    expect(getWorkerStartupEvidencePolicy('gemini')).toMatchObject({ engagedPaneRecheckBudgetMs: 0 });
+    expect(startupActivitySignal('gemini', 'acp')).toBe('busy_line');
+    expect(startupActivitySignal('gemini')).toBeNull();
+  });
+
+  it('accepts an ACP worker whose screen is busy when evidence lands at 40s', async () => {
+    vi.useFakeTimers();
+    const policy = getWorkerStartupEvidencePolicy('gemini', 'acp');
+    const startedAt = Date.now();
+    let hasEvidence = false;
+    setTimeout(() => { hasEvidence = true; }, 40_000);
+    const evidencePromise = settleStartupEvidence(
+      policy,
+      budgetMs => waitForStartupEvidenceBudget(async () => hasEvidence, budgetMs),
+      undefined,
+      async () => 'busy',
+    );
+
+    await vi.advanceTimersByTimeAsync(40_000);
+    await expect(evidencePromise).resolves.toEqual({ settled: true, paneBusy: true });
+    expect(Date.now() - startedAt).toBe(40_000);
+  });
+
+  it('fails an ACP worker whose screen is not busy when no evidence lands by 31s', async () => {
+    vi.useFakeTimers();
+    const policy = getWorkerStartupEvidencePolicy('gemini', 'acp');
+    const startedAt = Date.now();
+    const evidencePromise = settleStartupEvidence(
+      policy,
+      budgetMs => waitForStartupEvidenceBudget(async () => false, budgetMs),
+      undefined,
+      async () => 'idle',
+    );
+    let settled = false;
+    void evidencePromise.finally(() => { settled = true; });
+
+    await vi.advanceTimersByTimeAsync(30_999);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(evidencePromise).resolves.toEqual({ settled: false, paneBusy: false });
+    expect(Date.now() - startedAt).toBe(31_000);
   });
 
   describe.skipIf(process.platform === 'win32')('worker binary attestation (OMC_WORKER_BINARY_ATTEST)', () => {
