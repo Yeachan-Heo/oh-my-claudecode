@@ -11,9 +11,9 @@
  *
  * Without `scope` the entry goes to the project. In OMC_ONLY_TOOLS=memory it goes to the global library, which holds for every
  * project. A directory with no project is refused with the reason. The remember request of the session approves the saved entry, in
- * the project or in the library; without it the entry waits for approval. Approval is granted only when the entry read back has the
- * title and text that were written, and no recall summary the user has not seen. The result names the place, the text and the
- * commands that approve and revoke the entry.
+ * the project or in the library; without it the entry waits for approval. Approval is granted when the entry read back has the
+ * title and text that were written, and no recall summary the user has not seen. An identical entry that the user already approved
+ * as it is stays approved. The result names the place, the text and the commands that approve and revoke the entry.
  */
 
 import { randomUUID } from 'node:crypto';
@@ -170,9 +170,9 @@ function staleOf(place: Place, draft: Draft): SaveResult {
   return { status: 'stale_preview', preview: previewOf(place.target, draft, findAll(place.stores, draft)) };
 }
 
-/** True when the named entry is still active: it is among the similar entries, or its wiki page of the target is active. */
+/** True when the named entry of the target store is still active: it is among the similar entries of that store, or its wiki page is active. */
 function isActive(target: WikiRoot, found: Found[], id: string): boolean {
-  return found.some(f => f.entry.id === id) || readEntry(target, id)?.lifecycle === 'active';
+  return found.some(f => sameStore(f.root, target) && f.entry.id === id) || readEntry(target, id)?.lifecycle === 'active';
 }
 
 /**
@@ -220,9 +220,12 @@ function write(
  */
 function approveWritten(place: Place, id: string, draft: Draft): ApprovalOutcome {
   try {
+    const entry = readEntry(place.target, id);
+    if (!holdsText(entry, draft)) return { approved: false };
+    // An entry the user approved as it is is approved whatever its recall summary: the approval names its exact text.
+    if (isApprovedIn(place, id, entry.sha256)) return { approved: true };
     const sha256 = approvableSha256(place, id, draft);
     if (sha256 === null) return { approved: false };
-    if (isApprovedIn(place, id, sha256)) return { approved: true };
     if (!consumeUserRequest(place.project, process.env.CLAUDE_CODE_SESSION_ID)) return { approved: false };
     // The page is read again after the request is found: a change made in between is not approved.
     if (approvableSha256(place, id, draft) !== sha256) return { approved: false };
@@ -285,7 +288,9 @@ function save(place: Place, args: MemorySaveArgs): SaveResult {
     && holdsText(readEntry(place.target, f.entry.id), draft));
   if (identical !== undefined) {
     if (args.replaces !== undefined && args.replaces !== identical.entry.id && isActive(place.target, found, args.replaces)) {
-      throw new Error(`the text is already active as ${identical.entry.id}: name that entry in replaces, or leave replaces out`);
+      throw new Error(
+        `the text is already active as ${identical.entry.id}, so nothing was written. To retire ${args.replaces} too, withdraw it with memory_entry (action withdraw)`,
+      );
     }
     const entry = readEntry(place.target, identical.entry.id);
     if (!holdsText(entry, draft)) throw new Error(`the entry ${identical.entry.id} cannot be read after it was judged`);

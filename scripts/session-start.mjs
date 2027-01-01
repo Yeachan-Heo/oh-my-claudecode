@@ -904,6 +904,18 @@ function projectMemoryFrameEnabled() {
   return ['1', 'true'].includes(String(process.env.OMC_PROJECT_MEMORY_FRAME ?? '').trim().toLowerCase());
 }
 
+// The reference-only frame, read from the built formatter (PROJECT_MEMORY_FRAME). Null when the switch is off or the built formatter
+// does not export it (dist is rebuilt by release, not by feature commits).
+async function projectMemoryFrameText() {
+  if (!projectMemoryFrameEnabled()) return null;
+  try {
+    const formatter = await import(pathToFileURL(join(getRuntimeBaseDir(), 'dist', 'hooks', 'project-memory', 'formatter.js')).href);
+    return typeof formatter.PROJECT_MEMORY_FRAME === 'string' ? formatter.PROJECT_MEMORY_FRAME : null;
+  } catch {
+    return null;
+  }
+}
+
 // OMC_START_STABLE_FIRST: the predicate of the sections that held their hash for the last runs (scripts/lib/start-fingerprint.mjs),
 // or null when the switch is off and the order stays as it is.
 function startStableFirstPredicate(omcRoot) {
@@ -1426,13 +1438,13 @@ function selectSessionStartSections(messages, isStable = null) {
     /\[AUTOPILOT MODE RESTORED\]/,
     /\[RALPH LOOP RESTORED\]/,
     /\[OMC: work state from before the compaction, session journal\]/,
-    /\[MEMORY RULES\]/,
+    /^\[MEMORY RULES\]/,
     /\[PROJECT MEMORY\]/,
     /\[AUTO MEMORY\]/,
     /\[OBSERVATION INDEX\]/,
     /\[SESSION AUDIT\]/,
     /\[NOTEPAD - Priority Context\]/,
-    /\[MEMORY CONTEXT\]/,
+    /^<memory-context>/,
     /<repo-map>/,
     /The repo map refresh is off/,
     /\[PENDING TASKS DETECTED\]/,
@@ -2584,6 +2596,10 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
   const escalation = process.env.OMC_ESCALATION === '1' ? openEscalationsMessage(omcRoot) : null;
   // An off-record session (a resumed one can be) sends no request.
   const externalPending = offRecordMarkedSync(sessionId) ? null : settledStep(externalStartMessage(directory, deadline));
+  // The memory context starts before the rescan and runs beside it. The rescan can take its whole budget before it answers, which would
+  // leave a late start no time for the memory. The rescan only merges the project memory file under its lock (the directives and notes
+  // the memory context reads are kept), and the file is replaced atomically, so the memory read sees one version or the other.
+  const memoryPending = settledStep(memoryStartContext({ directory, sessionId, source: data.source }));
   const rescanChild = await absorbedRescan(directory, sessionId);
   const treeEnabled = workspaceTreeEnabled(data.source);
   const repoMapEnabled = repoMapStartEnabled();
@@ -2604,9 +2620,7 @@ async function workspaceAdvisoryMessages({ directory, omcRoot, data, sessionId, 
       refreshOffNotice = resolved === null ? null : repoMapRefreshOffNotice(runtimeBase, resolved);
     } catch { /* best-effort: the refresh never breaks SessionStart */ }
   }
-  // The memory context is read after the rescan, so the rules it shows are the ones the rescan saved. The project memory summary waits
-  // for it: its rules are left out only when the rules message is in the context.
-  const memoryPending = settledStep(memoryStartContext({ directory, sessionId, source: data.source }));
+  // The project memory summary waits for the memory context: its rules are left out only when the rules message is in the context.
   const [memory, wiki, summary, autoMemory, tree, repoMap, observations, external] = await Promise.all([
     memoryPending,
     settledStep(absorbedWikiIndex(data, rescanChild)),
@@ -2694,21 +2708,26 @@ async function workspaceTreeBlock(directory, projectRoot, projectMemoryModules) 
 }
 
 // The memory context at session start under OMC_MEMORY=1, from the memory module's sessionStartMemory. The module runs in an advisory
-// child (runAbsorbedStep), so it is ended at MEMORY_START_MAX_MS, and a module that never answers leaves the start as it is. Its answer
+// child (runAbsorbedStep), so it is ended at its budget (see memoryStartContext), and a module that never answers leaves the start as it is. Its answer
 // comes as blocks by kind. The rules go in their own message, ahead of the project memory summary and outside the untrusted-data
 // envelope. The approved pages go in one memory-context section, placed after the Priority Context and in the envelope when it is on.
 // The section names the pages still waiting for approval by count and never lists their titles. `rules` is null unless the module gave
 // rules; the summary then leaves them out. When the child gives no answer (no bundle, a failure, or the time limit) `notice` stands in
 // for the blocks and the summary keeps the rules. Without the switch nothing is read. `shown` and `input` are what commitMemoryStart records.
-const MEMORY_START_MAX_MS = 3000;
+// The most time the memory child may take. A module that never answers holds the memory context back up to this long, or to the time
+// left before the output reserve when that is shorter.
+const MEMORY_START_MAX_MS = 1500;
 const MEMORY_START_UNAVAILABLE_NOTICE = '[Memory: the memory context is left out at this start (time limit or unavailable bundle); use recall_search]';
 const NO_MEMORY_START = Object.freeze({ rules: null, pages: null, notice: null, shown: [], input: null });
 async function memoryStartContext({ directory, sessionId, source }) {
   if (!memorySwitch('memory', process.env)) return NO_MEMORY_START;
   const input = { cwd: directory, sessionId, source };
   const unavailable = { ...NO_MEMORY_START, notice: MEMORY_START_UNAVAILABLE_NOTICE, input };
+  // The child gets the time this start has left, less the output reserve, up to the limit. A start that began late still reads its memory.
+  const budgetMs = Math.min(MEMORY_START_MAX_MS, Math.floor(SESSION_START_INNER_MS - performance.now() - SESSION_START_OUTPUT_RESERVE_MS));
+  if (budgetMs <= 0) return unavailable;
   try {
-    const answer = await runAbsorbedStep('memory', { directory, sessionId, source }, MEMORY_START_MAX_MS);
+    const answer = await runAbsorbedStep('memory', { directory, sessionId, source }, budgetMs);
     if (!answer || !Array.isArray(answer.blocks)) return unavailable;
     const textOf = (kind) => cleanBlock(answer.blocks.filter((block) => block.kind === kind).map((block) => block.text).join('\n'));
     const rulesText = textOf('rules');
@@ -2716,13 +2735,14 @@ async function memoryStartContext({ directory, sessionId, source }) {
     const waiting = Number.isInteger(answer.waiting) && answer.waiting > 0 ? answer.waiting : 0;
     const waitingLine = waiting === 0
       ? ''
-      : `[Memory: ${waiting === 1 ? '1 page waits' : `${waiting} pages wait`} for approval; list them with \`omc memory list\` and approve one with \`omc memory approve <id>\`.]`;
+      : `[Memory: ${waiting === 1 ? '1 page waits' : `${waiting} pages wait`} for approval; list them with \`omc memory list\` (add \`--global\` for the shared library) and approve one with \`omc memory approve <id>\` (with \`--global\` for a library page).]`;
     const pageParts = [];
     if (pagesText) pageParts.push(envelopeText ? envelopeText.untrustedEnvelopeAround(pagesText, 'file-content') : pagesText);
     if (waitingLine) pageParts.push(waitingLine);
     const pages = pageParts.length > 0 ? `<memory-context>\n\n[MEMORY CONTEXT]\n${pageParts.join('\n')}\n\n</memory-context>\n\n---\n` : null;
     if (pages !== null && envelopeText) indivisibleMessages.add(pages);
-    const rules = rulesText ? `[MEMORY RULES]\n\n${rulesText}\n\n---\n` : null;
+    const rulesFrame = rulesText ? await projectMemoryFrameText() : null;
+    const rules = rulesText ? `[MEMORY RULES]\n\n${rulesFrame ? `${rulesFrame}\n\n` : ''}${rulesText}\n\n---\n` : null;
     const shown = Array.isArray(answer.shown) ? answer.shown : [];
     return { rules, pages, notice: null, shown, input };
   } catch {
@@ -3995,15 +4015,17 @@ ${framed}
     if (batchNotice) userMessages.push(boundMessages(batchNotice.line));
     if (advisories.length > 0) {
       // The blocks fitted before the advisories (restore, handoff, plan, branch note) stay whole with them. When the advisories push one of
-      // them out, the auto memory advisory (the largest) is dropped first; all advisories are dropped only when the blocks still
-      // do not fit without it.
+      // them out, the auto memory advisory (the largest) is dropped first, then the memory pages, then both. All advisories are dropped
+      // only when no such set fits.
       const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered, ...noteDelivered].filter((block) => block && messages.includes(block));
       const fittingWith = (texts) => {
         const candidate = [...messages, ...texts];
         const candidateContext = buildSessionStartAdditionalContext(candidate, isStable);
         return fittedBlocks.every((block) => candidateContext.includes(block)) ? { messages: candidate, additionalContext: candidateContext } : null;
       };
-      const kept = fittingWith(advisories) ?? fittingWith(advisories.filter((advisory) => advisory !== autoMemory));
+      const withoutAuto = (texts) => texts.filter((advisory) => advisory !== autoMemory);
+      const withoutPages = (texts) => texts.filter((advisory) => advisory !== memoryContext.pages);
+      const kept = fittingWith(advisories) ?? fittingWith(withoutAuto(advisories)) ?? fittingWith(withoutPages(advisories)) ?? fittingWith(withoutPages(withoutAuto(advisories)));
       if (kept) {
         messages = kept.messages;
         additionalContext = kept.additionalContext;

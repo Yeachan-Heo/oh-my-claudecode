@@ -4,7 +4,7 @@
  * Implements compaction-resilient memory persistence using notepad.md format.
  * Provides a three-tier memory system:
  * 1. Priority Context - Always loaded, critical discoveries (max 500 chars)
- * 2. Working Memory - Session notes, auto-pruned after 7 days
+ * 2. Working Memory - Session notes, removed only by notepad_prune
  * 3. MANUAL - User content, never auto-pruned
  *
  * Structure:

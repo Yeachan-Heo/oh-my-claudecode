@@ -151,7 +151,8 @@ function approvedHashesOrNone(root: string): ApprovedHashes {
  * The approved wiki pages of the project and of the global library as they are now, and how many servable pages still wait for
  * consent. This is the one consent filter of the session start and of the recall under OMC_MEMORY=1: a page is approved only while
  * the approval of this computer holds the sha256 of its current file. Its text is the recall summary, or the start of the page text.
- * The approvals are read once for the call. Unreadable approvals approve nothing, so every servable page waits.
+ * The approvals are read once for the call. Unreadable approvals approve nothing, so every servable page waits. A global library that
+ * cannot be read offers no pages; the project's pages are returned all the same.
  */
 export function consentedPagesOf(root: string, now: number): { pages: Candidate[]; waiting: number } {
   const approved = approvedHashesOrNone(root);
@@ -177,7 +178,11 @@ export function consentedPagesOf(root: string, now: number): { pages: Candidate[
     }
   };
   scan(wikiFilesOf(root), approved.project, 'wiki');
-  scan(wikiFilesOf(globalWikiOf(root)), approved.global, 'global');
+  try {
+    scan(wikiFilesOf(globalWikiOf(root)), approved.global, 'global');
+  } catch {
+    // The library is optional for a start and a recall: a library that cannot be listed or read adds no pages.
+  }
   return { pages, waiting };
 }
 

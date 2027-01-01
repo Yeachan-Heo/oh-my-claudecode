@@ -1487,6 +1487,15 @@ omc memory revoke <id> [--global] [--project <dir>] [--json]
 - `--global` addresses the global library that every project reads. A global entry has its own approval, apart from a project entry with the same identifier.
 - Exit codes: 0 done, 1 refused or failed, 2 a missing confirmation or a bad argument. With `--json` each command prints one object with an `ok` field.
 
+### Memory blacklist files (`OMC_MEMORY_GUARD=1`)
+
+With `OMC_MEMORY_GUARD=1`, a write whose text matches an entry of a blacklist is refused with `BLACKLISTED:<id>`. Each list is a JSON array of entries with the fields `id`, `pattern`, `kind` (`substring` or `regex`), `reason` and `createdAt`. There are two lists:
+
+- The project list, `memory/blacklist.json` under the OMC state root of the repository (`.omc/memory/blacklist.json` by default). Every worktree of the repository shares it. `memory_blacklist` (add, list, remove, with no `scope` or `scope: project`; see `docs/TOOLS.md`) reads and changes this list.
+- The library list, `blacklist.json` beside the wiki of the global library: `<OMC_HOME>/global-memory/blacklist.json`, or `~/.omc/global-memory/blacklist.json` without `OMC_HOME`. Every project reads it. `memory_blacklist` with `scope: global` reads and changes it; the file can also be edited by hand. A write to the library is checked against this list and against the list of the project the write comes from.
+
+A file that is not a JSON array makes the write check fail, so the write is refused; repair or remove the file. A refusal names the entry id; a refusal from the library list also names that file and the way out. When `memory_blacklist list` does not show the id, run it with `scope: global`.
+
 ### `omc memory` history
 
 ```bash

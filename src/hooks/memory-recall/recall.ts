@@ -569,10 +569,10 @@ export interface ShownPage {
 /**
  * Records the approved pages that the session start showed, so the prompts of the session do not show them again within the dedupe
  * window. The caller runs it once the blocks are in the hook output. A page whose approved text changed since the start read it is
- * not recorded. `afterClear` marks the records of a start after a compaction or a clear (see InjectedRecord.moment). Nothing is
- * recorded when the secret store is unreadable, because the recall then selects nothing either.
+ * not recorded. `afterCompact` marks the records of a start after a compaction (see InjectedRecord.moment); a clear is not marked,
+ * since no PostCompact follows it. Nothing is recorded when the secret store is unreadable, because the recall then selects nothing either.
  */
-export function recordShownApproved(root: string, sessionId: string, shown: ShownPage[], afterClear = false): void {
+export function recordShownApproved(root: string, sessionId: string, shown: ShownPage[], afterCompact = false): void {
   const secrets = loadSecretLiterals();
   if (secrets.notice || shown.length === 0) return;
   const pages = new Map(consentedPagesOf(root, Date.now()).pages.map(page => [page.id, page]));
@@ -581,7 +581,7 @@ export function recordShownApproved(root: string, sessionId: string, shown: Show
     const page = pages.get(id);
     if (page === undefined || page.sha256 !== sha256) continue;
     const record: InjectedRecord = { turn: state.turn, sha256, preview: cpSlice(maskMemoryText(page.text, secrets.literals), PREVIEW_CHARS) };
-    state.injected[id] = afterClear ? { ...record, moment: 'after-compact' } : record;
+    state.injected[id] = afterCompact ? { ...record, moment: 'after-compact' } : record;
   }
   writeState(root, sessionId, state);
 }

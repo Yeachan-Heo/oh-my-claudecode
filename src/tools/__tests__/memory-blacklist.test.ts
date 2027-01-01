@@ -8,10 +8,12 @@ import { memoryBlacklistTool } from '../memory-guard-tools.js';
 import { projectMemoryWriteTool } from '../memory-tools.js';
 import { addProjectNote } from './memory-note-fixture.js';
 import { notepadWritePriorityTool } from '../notepad-tools.js';
+import { createEntry, listEntries } from '../../features/memory/entries.js';
+import { globalWikiOf } from '../../features/memory/global.js';
 import { blacklistRootOf } from '../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 
-const GUARD_ENV = ['OMC_MEMORY_GUARD', 'OMC_WIKI_HISTORY'] as const;
+const GUARD_ENV = ['OMC_MEMORY_GUARD', 'OMC_WIKI_HISTORY', 'OMC_HOME'] as const;
 const SECRET_TEXT = 'Set api_key=abc for the deploy';
 
 describe('memory_blacklist', () => {
@@ -471,5 +473,83 @@ describe('memory_blacklist', () => {
     } finally {
       rmSync(holder, { recursive: true, force: true });
     }
+  });
+
+  describe('with scope global', () => {
+    let libraryBase: string;
+    let omcHome: string;
+
+    beforeEach(() => {
+      libraryBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-blacklist-library-')));
+      omcHome = join(libraryBase, 'omc-home');
+      process.env.OMC_HOME = omcHome;
+    });
+
+    afterEach(() => {
+      rmSync(libraryBase, { recursive: true, force: true });
+    });
+
+    const addTo = (scope: 'project' | 'global', pattern: string, extra: { sweep?: boolean } = {}) =>
+      memoryBlacklistTool.handler({ action: 'add', pattern, kind: 'substring', scope, workingDirectory: root, ...extra });
+    const listOf = (scope?: 'global') => memoryBlacklistTool.handler({ action: 'list', scope, workingDirectory: root });
+    const removeFrom = (scope: 'project' | 'global', id: string) =>
+      memoryBlacklistTool.handler({ action: 'remove', id, scope, workingDirectory: root });
+    const idOf = (text: string) => /bl-[0-9a-f]{8}/.exec(text)?.[0] ?? '';
+
+    it('adds to the library list with scope global and leaves the project list empty', async () => {
+      const added = await addTo('global', 'library-only phrase');
+
+      expect(added.isError).toBeUndefined();
+      expect(added.content[0].text).toContain('in the global library');
+      const id = idOf(added.content[0].text);
+      expect(id).not.toBe('');
+      expect((await listOf('global')).content[0].text).toContain(id);
+      expect((await listOf()).content[0].text).toBe('No blacklist entries.');
+    });
+
+    it('works on the project list without scope, and with scope project, and leaves the library list alone', async () => {
+      const projectAdded = await memoryBlacklistTool.handler({ action: 'add', pattern: 'project-only phrase', kind: 'substring', workingDirectory: root });
+      const projectId = idOf(projectAdded.content[0].text);
+      expect(projectAdded.content[0].text).not.toContain('global library');
+      expect((await listOf('global')).content[0].text).toBe('No blacklist entries in the global library.');
+
+      const libraryAdded = await addTo('global', 'library-only phrase');
+      const libraryId = idOf(libraryAdded.content[0].text);
+      const projectList = (await listOf()).content[0].text;
+      expect(projectList).toContain(projectId);
+      expect(projectList).not.toContain(libraryId);
+      const libraryList = (await listOf('global')).content[0].text;
+      expect(libraryList).toContain(libraryId);
+      expect(libraryList).not.toContain(projectId);
+
+      expect((await removeFrom('project', libraryId)).isError).toBe(true);
+      expect((await removeFrom('global', projectId)).isError).toBe(true);
+      const removed = await removeFrom('global', libraryId);
+      expect(removed.content[0].text).toBe(`Removed ${libraryId} in the global library.`);
+      expect((await listOf('global')).content[0].text).toBe('No blacklist entries in the global library.');
+      expect((await listOf()).content[0].text).toContain(projectId);
+    });
+
+    it('names the library list file and the way out when the library list refuses a library write', async () => {
+      const added = await addTo('global', 'library-only phrase');
+      const id = idOf(added.content[0].text);
+
+      expect(() => createEntry(globalWikiOf(root), { title: 'Notes', body: 'The library-only phrase holds.' })).toThrow(
+        `BLACKLISTED:${id} in ${join(omcHome, 'global-memory', 'blacklist.json')}. Remove the entry with memory_blacklist (remove, scope: global).`,
+      );
+    });
+
+    it('sweeps the matching library pages with scope global and keeps the project pages', async () => {
+      await wikiAddTool.handler({ title: 'Deploy', content: SECRET_TEXT, workingDirectory: root });
+      const libraryPage = createEntry(globalWikiOf(root), { title: 'Library deploy', body: SECRET_TEXT });
+      expect(listEntries(globalWikiOf(root)).map(entry => entry.id)).toEqual([libraryPage.id]);
+
+      const result = await addTo('global', 'api_key=', { sweep: true });
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content[0].text).toContain('Swept 1 stored items in the global library');
+      expect(listEntries(globalWikiOf(root)).map(entry => entry.id)).toEqual([]);
+      expect(existsSync(wikiFile('deploy.md'))).toBe(true);
+    });
   });
 });

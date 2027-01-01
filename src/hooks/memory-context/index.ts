@@ -13,6 +13,7 @@ import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 import { isTunerOn } from '../../features/tuner/state.js';
 import { consentedPagesOf, identifiedDirectivesOf, memoryMtimeOf, type Candidate } from '../memory-recall/candidates.js';
+import { cpSlice } from '../memory-recall/format.js';
 import { maskMemoryText } from '../memory-recall/gate.js';
 import { attenuatedIds, dedupedRecently, type ShownPage } from '../memory-recall/recall.js';
 import { emptyState, readState } from '../memory-recall/state.js';
@@ -28,11 +29,16 @@ import { charsOf, selectBlock, type BlockItem } from './select.js';
 /** The character limit of each block at a session start. Room a block leaves unused goes to the next block. */
 export const START_LIMITS = { rules: 700, pages: 1200 } as const;
 
+/** The most characters of one approved page line: a line that long fits the pages block with room left for its count line. */
+const PAGE_LINE_CHARS = START_LIMITS.pages - 100;
+/** The most characters of the title of an approved page on its line. */
+const PAGE_TITLE_CHARS = 200;
+
 /** The kind of a block a start shows: the caller labels each one by it. */
 export type MemoryBlockKind = 'rules' | 'pages';
 
 /** Whether a SessionStart source means the context was emptied: a compaction or a clear. */
-export function isAfterClear(source?: string): boolean {
+function isAfterClear(source?: string): boolean {
   return source === 'compact' || source === 'clear';
 }
 
@@ -83,16 +89,14 @@ function collapse(text: string): string {
 
 /**
  * The rules of the project, chosen as the project summary chooses them: the highest ranked active directives (critical first, then the
- * newest) and the highest ranked manual notes, at most three of each. A conflicted item is left out, as the recall leaves it out.
+ * newest) and the highest ranked manual notes, at most three of each. A conflicted item is shown, as the project summary shows it.
  * A directive with a correction waiting from the offline tuner shows the correction, marked, only while the tuner is on.
  */
 async function rulesOf(root: string, cwd: string, now: number, tunerOn: boolean): Promise<Rules> {
   const memory = await loadProjectMemory(root);
   if (memory === null) return { items: [], tail: null };
 
-  const directives = identifiedDirectivesOf(root, memory).filter(
-    ({ directive }) => !directive.conflicted && isDirectiveActive(directive, now),
-  );
+  const directives = identifiedDirectivesOf(root, memory).filter(({ directive }) => isDirectiveActive(directive, now));
   const pendingCorrections = directives.filter(({ directive }) => directive.provisional !== undefined).length;
   const context: ProjectMemoryContext = { workingDirectory: hotPathScopeOf(root, cwd), now, tunerOn };
 
@@ -113,7 +117,7 @@ async function rulesOf(root: string, cwd: string, now: number, tunerOn: boolean)
     if (typeof note.content !== 'string') return;
     const writtenAt = typeof note.timestamp === 'number' ? note.timestamp : mtime;
     const id = publicMemoryItemId(seenNoteIds, 'note', writtenAt, index);
-    if (note.conflicted || note.content.trim() === '') return;
+    if (note.content.trim() === '') return;
     notes.push({ id, note: { ...note, timestamp: writtenAt } });
   });
   const noteItems = notes
@@ -127,10 +131,15 @@ async function rulesOf(root: string, cwd: string, now: number, tunerOn: boolean)
   };
 }
 
-/** One approved page as a block item: its title (or its id when it has none), its id, and its approved text on one line. */
+/**
+ * One approved page as a block item: its title (or its id when it has none), its id, and its approved text on one line. The title and
+ * the text are cut to the room a line has, so one long page cannot keep the pages after it out of the block.
+ */
 function pageItem(page: Candidate, mask: (text: string) => string): BlockItem {
-  const title = collapse(mask(page.title));
-  return { line: `- ${title !== '' ? title : page.id} (${page.id}): ${collapse(mask(page.text))}` };
+  const title = cpSlice(collapse(mask(page.title)), PAGE_TITLE_CHARS);
+  const head = `- ${title !== '' ? title : page.id} (${page.id}): `;
+  const text = cpSlice(collapse(mask(page.text)), PAGE_LINE_CHARS - charsOf(head));
+  return { line: `${head}${text}` };
 }
 
 /**

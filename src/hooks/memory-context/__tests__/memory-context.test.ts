@@ -15,7 +15,8 @@ import { readEntry } from '../../../features/memory/entries.js';
 import { setTunerMode } from '../../../features/tuner/state.js';
 import { recordFeedback } from '../../memory-utility/record.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
-import { writePage } from '../../wiki/storage.js';
+import { globalWikiDir } from '../../wiki/memory-index.js';
+import { withWikiLock, writeEnvironmentUnsafe, writePage } from '../../wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { commitSessionStartMemory } from '../../memory-recall/bridge.js';
 import { loadApprovedCandidates } from '../../memory-recall/candidates.js';
@@ -83,6 +84,11 @@ function approve(filename: string): void {
   const entry = readEntry(root, filename);
   if (entry === null) throw new Error(`no entry ${filename}`);
   approveEntry(root, filename, entry.sha256);
+}
+
+/** Writes the environment page the way the wiki writes it: its writer takes no lock of its own, so the caller holds the wiki lock. */
+function writeEnvironment(page: WikiPage): void {
+  withWikiLock(root, () => writeEnvironmentUnsafe(root, page));
 }
 
 function projectMemory(overrides: Record<string, unknown>) {
@@ -346,7 +352,7 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
   });
 
   it('leaves out the environment page, even when it is approved', async () => {
-    writePage(root, pageOf('environment.md', 'Project Environment', 'Node 22 on Linux.', { category: 'environment', recall_summary: 'Node 22 on Linux.' }));
+    writeEnvironment(pageOf('environment.md', 'Project Environment', 'Node 22 on Linux.', { category: 'environment', recall_summary: 'Node 22 on Linux.' }));
     approve('environment.md');
     const start = await startOf();
     expect(textOf(start)).not.toContain('Node 22 on Linux.');
@@ -354,7 +360,7 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
   });
 
   it('does not count the environment page as waiting, whether or not it is approved', async () => {
-    writePage(root, pageOf('environment.md', 'Project Environment', 'Node 22 on Linux.', { category: 'environment', recall_summary: 'Node 22 on Linux.' }));
+    writeEnvironment(pageOf('environment.md', 'Project Environment', 'Node 22 on Linux.', { category: 'environment', recall_summary: 'Node 22 on Linux.' }));
     expect((await startOf()).waiting).toBe(0);
     approve('environment.md');
     expect((await startOf()).waiting).toBe(0);
@@ -385,10 +391,13 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
   });
 
   it('passes the room the rules do not use on to the pages', async () => {
-    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'y'.repeat(1500) }));
+    // Two lines of about 825 characters: together they are more than the pages limit, and fit in it plus the room the empty rules leave.
+    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'y'.repeat(800) }));
+    writePage(root, pageOf('release.md', 'Release', 'Release notes in full.', { recall_summary: 'z'.repeat(800) }));
     approve('deploy.md');
+    approve('release.md');
     const start = await startOf();
-    expect(start.shown.map(page => page.id)).toEqual(['wiki:deploy']);
+    expect(start.shown.map(page => page.id)).toEqual(['wiki:deploy', 'wiki:release']);
     expect(charsOf(blockOf(start, 'pages'))).toBeGreaterThan(START_LIMITS.pages);
   });
 
@@ -529,6 +538,64 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
     commitStart(await startOf());
     expect(textOf(await startOf())).not.toContain('(wiki:deploy)');
     expect(textOf(await startOf('compact'))).toContain('(wiki:deploy)');
+  });
+
+  it('after a compaction, a page the start wrote is offered again once a prompt ran after that start', async () => {
+    writePage(root, pageOf('deploy.md', 'Deploy schedule', 'Schedule notes in full.', { recall_summary: 'Deploy ships on Thursday after 14:00' }));
+    approve('deploy.md');
+    const question = 'What is the deploy schedule on Thursday?';
+    commitStart(await startOf('compact'), 'compact');
+    expect((await ask(question)).context ?? '').not.toContain('- wiki:deploy:');
+    postCompactClear(root, SESSION);
+    expect((await ask(question)).context).toContain('- wiki:deploy: Deploy ships on Thursday after 14:00');
+  });
+
+  it('marks the records of a start after a compaction, and not the records of a start after a clear', async () => {
+    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'Deploy on Thursday' }));
+    approve('deploy.md');
+    const compactSession = `${SESSION}-compact`;
+    const clearSession = `${SESSION}-clear`;
+    const compact = await startOf('compact', compactSession);
+    commitSessionStartMemory({ cwd: root, sessionId: compactSession, source: 'compact', shown: compact.shown });
+    const clear = await startOf('clear', clearSession);
+    commitSessionStartMemory({ cwd: root, sessionId: clearSession, source: 'clear', shown: clear.shown });
+    expect(readState(root, compactSession).injected['wiki:deploy']?.moment).toBe('after-compact');
+    expect(readState(root, clearSession).injected['wiki:deploy']).toBeDefined();
+    expect(readState(root, clearSession).injected['wiki:deploy']?.moment).toBeUndefined();
+  });
+
+  it('shows a conflicted directive and note, as the project summary does', async () => {
+    const written = Date.now() - 2 * HOUR_MS;
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Deploy only on Thursdays', source: 'explicit', priority: 'high', conflicted: true }],
+      customNotes: [{ timestamp: written, source: 'manual', category: 'deploy', content: 'Deploy notes fact', conflicted: true }],
+    }));
+    const rules = blockOf(await startOf(), 'rules');
+    expect(rules).toContain('- critical: Deploy only on Thursdays [directive:1]');
+    expect(rules).toContain('- note [deploy]: Deploy notes fact');
+  });
+
+  it('cuts a long approved page to one line, so it does not keep the pages after it out', async () => {
+    writePage(root, pageOf('aaa-long.md', 'Long', 'Long notes in full.', { recall_summary: 'q'.repeat(2000) }));
+    writePage(root, pageOf('bbb-short.md', 'Short', 'Short notes in full.', { recall_summary: 'Short on Monday' }));
+    approve('aaa-long.md');
+    approve('bbb-short.md');
+    const start = await startOf();
+    expect(start.shown.map(page => page.id)).toEqual(['wiki:aaa-long', 'wiki:bbb-short']);
+    const lines = blockOf(start, 'pages').split('\n');
+    expect(charsOf(lines[0])).toBeLessThanOrEqual(START_LIMITS.pages - 100);
+    expect(lines[0]).toMatch(/^- Long \(wiki:aaa-long\): q+$/);
+    expect(lines[1]).toBe('- Short (wiki:bbb-short): Short on Monday');
+  });
+
+  it('shows the project pages when the global library cannot be read', async () => {
+    process.env.OMC_HOME = path.join(home, 'omc-home');
+    await fsp.mkdir(path.dirname(globalWikiDir()), { recursive: true });
+    await fsp.writeFile(globalWikiDir(), 'a file, not a library');
+    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'Deploy only on Thursday' }));
+    approve('deploy.md');
+    const start = await startOf();
+    expect(blockOf(start, 'pages')).toContain('(wiki:deploy): Deploy only on Thursday');
   });
 });
 

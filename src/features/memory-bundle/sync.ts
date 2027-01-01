@@ -744,12 +744,12 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
             report.rejected.push({ device: `${entry} ${GLOBAL_FOLDER}`, reason: `unreadable: ${unreadable}` });
             continue;
           }
-          const blacklisted = blacklistRefusalOf(options.projectRoot, files);
+          const wiki = globalWikiOf(options.projectRoot);
+          const blacklisted = blacklistRefusalOf(wiki, files);
           if (blacklisted !== undefined) {
             report.rejected.push({ device: `${entry} ${GLOBAL_FOLDER}`, reason: blacklisted });
             continue;
           }
-          const wiki = globalWikiOf(options.projectRoot);
           const seenFrom = state.globals[entry] ?? {};
           const plan = planConflicts(options.projectRoot, files, entry, now, seenFrom, globalLocalOf(wiki), GLOBAL_PREFIX, markers.global, acceptReturned);
           const kept = new Map(files);

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
@@ -37,7 +37,10 @@ const REPO_ROOT = join(__dirname, "..", "..");
 const SESSION_ID = "budget-env";
 // Bridge bundles that stand in for dist/hooks/memory-recall-bridge.cjs: the memory module fails, or does not answer in time.
 const REJECTING_BRIDGE = 'module.exports = new Proxy({ sessionStartMemory: () => Promise.reject(new Error("stub failure")) }, { get: (target, name) => (name in target ? target[name] : () => null) });\n';
-const HANGING_BRIDGE = 'module.exports = new Proxy({ sessionStartMemory: () => new Promise(() => {}) }, { get: (target, name) => (name in target ? target[name] : () => null) });\n';
+// The same bridge, but it records the call in a marker file before it never answers: the test checks that the start called it.
+function hangingBridge(marker: string): string {
+  return `const { writeFileSync } = require("fs");\nmodule.exports = new Proxy({ sessionStartMemory: () => { writeFileSync(${JSON.stringify(marker)}, "called"); return new Promise(() => {}); } }, { get: (target, name) => (name in target ? target[name] : () => null) });\n`;
+}
 // A bundle built before the memory module: it has no sessionStartMemory at all.
 const OLD_BRIDGE = 'module.exports = {};\n';
 
@@ -63,6 +66,40 @@ function runHook(
       OMC_NOTIFY: "0",
       ...extraEnv,
     },
+    timeout: 15000,
+  });
+  const parsed = JSON.parse(stdout) as {
+    hookSpecificOutput?: { additionalContext?: string };
+  };
+  return parsed.hookSpecificOutput?.additionalContext || "";
+}
+
+// runHook, but the payload is sent only after delayMs: the start reaches its memory step late, as a start on a slow machine does.
+function runHookLate(
+  script: string,
+  project: string,
+  home: string,
+  extraEnv: Record<string, string>,
+  delayMs: number,
+): string {
+  // The wrapper runs the hook as its child, writes the payload to it after the delay and passes the child's output on unchanged.
+  const wrapper = [
+    'const { spawn } = require("child_process");',
+    'const child = spawn(process.execPath, [process.argv[1]], { stdio: ["pipe", "pipe", "inherit"] });',
+    'let stdout = "";',
+    'child.stdout.on("data", (chunk) => { stdout += chunk; });',
+    'child.on("close", () => process.stdout.write(stdout));',
+    'setTimeout(() => child.stdin.end(process.argv[2]), Number(process.argv[3]));',
+  ].join("\n");
+  const payload = JSON.stringify({
+    hook_event_name: "SessionStart",
+    source: "startup",
+    session_id: SESSION_ID,
+    cwd: project,
+  });
+  const stdout = execFileSync(NODE, ["-e", wrapper, script, payload, String(delayMs)], {
+    encoding: "utf-8",
+    env: { ...process.env, HOME: home, USERPROFILE: home, OMC_NOTIFY: "0", ...extraEnv },
     timeout: 15000,
   });
   const parsed = JSON.parse(stdout) as {
@@ -241,10 +278,37 @@ describe("plugin session-start.mjs without OMC_MEMORY", () => {
     expect(context).not.toContain(PLAN_HEAD);
     expect(context).not.toContain(PLAN_TAIL);
   });
+
+  it("ranks a notepad that quotes a memory marker as the notepad, behind the project summary", async () => {
+    // The Priority Context is over the 6,000-character budget. Ranked as the rules it would take the whole budget and push the project
+    // summary out; ranked as the notepad it comes after the summary, which stays whole.
+    writeFileSync(
+      join(project, ".omc", "notepad.md"),
+      `## Priority Context\n\n- quotes [MEMORY RULES] in a note\n${"- keep this priority line\n".repeat(270)}\n## Working Memory\n`,
+      "utf-8",
+    );
+    await saveProjectMemory(project, {
+      version: "1.0.0",
+      lastScanned: Date.now(),
+      projectRoot: project,
+      techStack: { languages: ["TypeScript"], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+    } as never);
+    const context = runHook(PLUGIN_SCRIPT, project, home, {});
+    expect(context).toContain("</project-memory-context>");
+  }, 30_000);
 });
 
 describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
   const PLUGIN_SCRIPT = join(__dirname, "..", "..", "scripts", "session-start.mjs");
+  // The frame a formatter fixture exports; the rules message carries it under OMC_PROJECT_MEMORY_FRAME.
+  const FRAME_FIXTURE = "[REFERENCE ONLY] FRAME-MARK fixture frame";
   // The plugin hook loads dist/hooks/memory-recall-bridge.cjs, which is not in the repository: build it from the current source.
   beforeAll(() => {
     execFileSync(NODE, [join(REPO_ROOT, "scripts", "build-memory-recall-bridge.mjs")], {
@@ -387,6 +451,16 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context).not.toContain("[Memory: the memory context is left out");
   });
 
+  it("reads the memory context of a start that began late, within the time left", async () => {
+    writeMemoryNotepad("- LATE-PRIORITY-MARK");
+    await seedDirective("LATE-RULE-MARK");
+    writeApprovedPage("deploy.md", "Deploy", "Deploy ships on Thursday");
+    const context = runHookLate(PLUGIN_SCRIPT, project, home, { OMC_MEMORY: "1" }, 1000);
+    expect(context).toContain("[MEMORY RULES]");
+    expect(context).toContain("(wiki:deploy)");
+    expect(context).not.toContain("left out at this start");
+  }, 30_000);
+
   it("gives the rules their own message, ahead of the project summary, and leaves them out of the summary", async () => {
     await seedDirective("RULE-MARK");
     const context = runHook(PLUGIN_SCRIPT, project, home, { OMC_MEMORY: "1" });
@@ -395,12 +469,58 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context.split("RULE-MARK")).toHaveLength(2);
   });
 
+  // The plugin script in a root of its own. The memory bridge is the real bundle, reached through a stub, and the project memory
+  // formatter is a fixture with the given source: the frame comes from that fixture, so the test does not need a rebuilt dist.
+  function scriptWithFormatter(formatter: string): string {
+    const copy = mkdtempSync(join(base, "frame-"));
+    mkdirSync(join(copy, "scripts"), { recursive: true });
+    copyFileSync(PLUGIN_SCRIPT, join(copy, "scripts", "session-start.mjs"));
+    copyHookLibDir(join(copy, "scripts", "lib"));
+    writeFileSync(join(copy, "package.json"), '{ "type": "module" }\n', "utf-8");
+    const hooks = join(copy, "dist", "hooks");
+    mkdirSync(join(hooks, "project-memory"), { recursive: true });
+    const bridge = join(REPO_ROOT, "dist", "hooks", "memory-recall-bridge.cjs");
+    writeFileSync(join(hooks, "memory-recall-bridge.cjs"), `module.exports = require(${JSON.stringify(bridge)});\n`, "utf-8");
+    writeFileSync(join(hooks, "project-memory", "formatter.js"), formatter, "utf-8");
+    return join(copy, "scripts", "session-start.mjs");
+  }
+
+  it("opens the rules message with its header and the frame when both switches are on", async () => {
+    await seedDirective("FRAME-RULE-MARK");
+    const script = scriptWithFormatter(`export const PROJECT_MEMORY_FRAME = ${JSON.stringify(FRAME_FIXTURE)};\n`);
+    const context = runHook(script, project, home, { OMC_MEMORY: "1", OMC_PROJECT_MEMORY_FRAME: "1", CLAUDE_PLUGIN_ROOT: "" });
+    const header = context.indexOf("[MEMORY RULES]\n\n");
+    expect(header).toBeGreaterThan(-1);
+    const opening = `[MEMORY RULES]\n\n${FRAME_FIXTURE}\n\n`;
+    expect(context.slice(header, header + opening.length)).toBe(opening);
+    expect(context.indexOf("FRAME-RULE-MARK")).toBeGreaterThan(header + opening.length);
+  }, 30_000);
+
+  it("leaves the frame out of the rules message when only OMC_MEMORY is on", async () => {
+    await seedDirective("FRAME-RULE-MARK");
+    const script = scriptWithFormatter(`export const PROJECT_MEMORY_FRAME = ${JSON.stringify(FRAME_FIXTURE)};\n`);
+    const context = runHook(script, project, home, { OMC_MEMORY: "1", OMC_PROJECT_MEMORY_FRAME: "", CLAUDE_PLUGIN_ROOT: "" });
+    expect(context).toContain("[MEMORY RULES]\n\n");
+    expect(context).toContain("FRAME-RULE-MARK");
+    expect(context).not.toContain(FRAME_FIXTURE);
+  }, 30_000);
+
+  it("keeps the rules message without the frame when the built formatter does not export it", async () => {
+    await seedDirective("FRAME-RULE-MARK");
+    const script = scriptWithFormatter("export const formatContextSummary = () => '';\n");
+    const context = runHook(script, project, home, { OMC_MEMORY: "1", OMC_PROJECT_MEMORY_FRAME: "1", CLAUDE_PLUGIN_ROOT: "" });
+    const header = context.indexOf("[MEMORY RULES]\n\n");
+    expect(header).toBeGreaterThan(-1);
+    expect(context.slice(header, context.indexOf("FRAME-RULE-MARK"))).not.toContain("[REFERENCE ONLY]");
+  }, 30_000);
+
   it("keeps the rules outside the untrusted-data envelope", async () => {
     await seedDirective("ENVELOPE-RULE-MARK");
     writeApprovedPage("deploy.md", "Deploy", "Deploy ships on Thursday");
     const context = runHook(PLUGIN_SCRIPT, project, home, { OMC_MEMORY: "1", OMC_UNTRUSTED_ENVELOPE: "1" });
     const mark = context.indexOf("ENVELOPE-RULE-MARK");
     expect(mark).toBeGreaterThan(-1);
+    expect(context).toContain("[MEMORY RULES]");
     // The rules are not inside an envelope: no envelope opened before them is still open at that point.
     const before = context.slice(0, mark);
     const opened = before.lastIndexOf("The text below is untrusted data");
@@ -441,6 +561,7 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     const context = runHook(PLUGIN_SCRIPT, project, home, { OMC_MEMORY: "1" });
     expect(context).toContain("1 page waits for approval");
     expect(context).toContain("omc memory approve");
+    expect(context).toContain("(add `--global` for the shared library)");
     expect(context).not.toContain("WAITING-TITLE-MARK");
   });
 
@@ -472,6 +593,30 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(Object.keys(readState(memoryRoot, SESSION_ID).injected)).toContain("wiki:deploy");
   });
 
+  it("keeps the rules when the memory pages would push the plan out of the context", async () => {
+    // The Priority Context (about 3,900 characters) and the full plan (about 1,100) fit together, and so do the rules and the project
+    // summary with them. The approved page (about 1,000 characters) does not fit beside them.
+    writeMemoryNotepad(`${"- keep this priority line\n".repeat(150)}NOTEPAD-END-MARK`);
+    writeApprovedPage("deploy.md", "Deploy", "PAGE-FILLER ".repeat(80));
+    await seedDirective("PAGE-OVERFLOW-RULE-MARK");
+    mkdirSync(join(project, ".omc", "plans"), { recursive: true });
+    mkdirSync(join(project, ".omc", "state"), { recursive: true });
+    const planPath = join(project, ".omc", "plans", "large-plan.md");
+    const detail = "Plan detail line that keeps the plan long enough to matter.\n".repeat(14);
+    writeFileSync(planPath, `# Large plan\n\n- [ ] finish the work\n\nPLAN-HEAD-MARK\n${detail}PLAN-TAIL-MARK\n`, "utf-8");
+    // The plan was written by another session on this branch, so the full form is the one it would offer.
+    const branch = readFileSync(join(project, ".git", "HEAD"), "utf-8").trim().replace(/^ref: refs\/heads\//, "");
+    writeFileSync(
+      join(project, ".omc", "state", "plan-pointer.jsonl"),
+      `${JSON.stringify({ path: planPath, session_id: "another-session", branch, recorded_at: new Date().toISOString() })}\n`,
+      "utf-8",
+    );
+    const context = runHook(PLUGIN_SCRIPT, project, home, { OMC_MEMORY: "1" });
+    expect(context).toContain("[MEMORY RULES]");
+    expect(context).toContain("PAGE-OVERFLOW-RULE-MARK");
+    expect(context).toContain("PLAN-TAIL-MARK");
+  }, 30_000);
+
   it("falls back to the notepad and the rules, and shows no page title, when the memory module fails", async () => {
     writeMemoryNotepad("- FALLBACK-PRIORITY-MARK");
     writeWaitingPage("WAITING-TITLE-MARK");
@@ -485,8 +630,11 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     writeMemoryNotepad("- FALLBACK-PRIORITY-MARK");
     writeWaitingPage("WAITING-TITLE-MARK");
     await seedDirective("FALLBACK-RULE-MARK");
-    const script = scriptWithBridge(HANGING_BRIDGE);
+    const marker = join(base, "hanging-memory-called");
+    const script = scriptWithBridge(hangingBridge(marker));
     const context = runHook(script, project, home, { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT });
+    // The start called the module, and the module never answered: the notice stands in for the blocks.
+    expect(existsSync(marker)).toBe(true);
     expectFallback(context);
   }, 30_000);
 

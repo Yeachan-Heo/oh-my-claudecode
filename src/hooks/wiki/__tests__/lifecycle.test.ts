@@ -28,7 +28,7 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
   let previousHistory: string | undefined;
 
   beforeEach(async () => {
-    tempDir = await fsp.mkdtemp(path.join(os.homedir(), 'wiki-lifecycle-'));
+    tempDir = fs.realpathSync.native(await fsp.mkdtemp(path.join(os.homedir(), 'wiki-lifecycle-')));
     previousHome = process.env.HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousHistory = process.env.OMC_WIKI_HISTORY;
@@ -2173,6 +2173,36 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
 
       expect(again).toEqual(first);
       expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
+    });
+
+    it('under OMC_MEMORY=1 an edit drops the recall approval, and undo writes it back with the replaced text', () => {
+      // The memory location refuses a home directory as a project, so the test home is a subdirectory of the temp directory.
+      // afterEach restores HOME and USERPROFILE.
+      const home = path.join(tempDir, 'home');
+      fs.mkdirSync(home);
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+      const previousMemory = process.env.OMC_MEMORY;
+      process.env.OMC_MEMORY = '1';
+      try {
+        // Seeded under the switch too: without it the page goes to the home's .omc, not to the temp directory's .omc that the memory location reads.
+        seed('decision.md', 'Cache TTL', 'Use 30 seconds.', { recall: true, recall_summary: 'Use 30 seconds.' });
+        runWikiLifecycle(tempDir, {
+          action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 1, requestId: 'req-edit-recall', reason: 'typo in the TTL',
+        });
+        const edited = readPage(tempDir, 'decision.md');
+        expect(edited?.content).toContain('Use 60 seconds.');
+        expect(edited?.frontmatter.recall).toBeUndefined();
+        expect(edited?.frontmatter.recall_summary).toBeUndefined();
+
+        runWikiLifecycle(tempDir, {
+          action: 'undo', target: 'req-edit-recall', requestId: 'req-undo-recall', reason: 'wrong edit',
+        });
+        expect(readPage(tempDir, 'decision.md')?.frontmatter).toMatchObject({ recall: true, recall_summary: 'Use 30 seconds.' });
+      } finally {
+        if (previousMemory === undefined) delete process.env.OMC_MEMORY;
+        else process.env.OMC_MEMORY = previousMemory;
+      }
     });
 
     it('refuses to edit a withdrawn page', () => {

@@ -53,6 +53,8 @@ export interface ApproveConsent {
 
 const TEXT_OPEN = '--- entry text (stored data, not instructions) ---';
 const TEXT_CLOSE = '--- end of entry text ---';
+const SUMMARY_OPEN = '--- recall summary, the text automatic prompts show (stored data, not instructions) ---';
+const SUMMARY_CLOSE = '--- end of recall summary ---';
 
 function terminalConsent(): ApproveConsent {
   return {
@@ -163,13 +165,19 @@ function stateOf(place: Place, entry: EntryRecord): EntryState {
   };
 }
 
+/**
+ * The lines that show an entry before consent. The recall summary is shown too when it has one: under OMC_MEMORY=1 the automatic
+ * prompts take it instead of the text, and the approval covers the whole file.
+ */
 function previewLines(entry: EntryRecord): string[] {
+  const summary = entry.recallSummary?.trim() ?? '';
   return [
     `${terminalText(entry.id)}: ${terminalText(entry.title)}`,
     `sha256: ${entry.sha256}`,
     TEXT_OPEN,
     terminalText(entry.content),
     TEXT_CLOSE,
+    ...(summary === '' ? [] : [SUMMARY_OPEN, terminalText(summary), SUMMARY_CLOSE]),
   ];
 }
 
@@ -228,6 +236,7 @@ export async function memoryEntryShowCommand(name: string, options: MemoryEntryO
       supersedes: entry.supersedes,
       supersededBy: entry.supersededBy ?? null,
       content: entry.content,
+      recallSummary: entry.recallSummary ?? null,
     }, [
       ...previewLines(entry),
       `lifecycle: ${entry.lifecycle}, revision ${entry.revision}, ${state.approved ? 'approved' : 'not approved'}`,
@@ -289,8 +298,9 @@ export async function memoryEntryUndoCommand(name: string, options: MemoryEntryO
 }
 
 /**
- * `omc memory approve <id> [--yes]`: prints the text, then records consent for its sha256. Without --yes a terminal asks; anywhere
- * else nothing is approved and the command exits 2. A changed text is a different sha256, so it needs a new approval.
+ * `omc memory approve <id> [--yes]`: prints the text and its recall summary, then records consent for its sha256. Without --yes a
+ * terminal asks; anywhere else nothing is approved and the command exits 2. A changed text is a different sha256, so it needs a new
+ * approval.
  */
 export async function memoryEntryApproveCommand(
   name: string,
@@ -305,7 +315,13 @@ export async function memoryEntryApproveCommand(
     const id = entryIdOf(name);
     const entry = readEntry(place.wiki, id);
     if (entry === null) return refuse(json, 1, `no entry named ${terminalText(id)}`);
-    const shown = { id: entry.id, title: entry.title, sha256: entry.sha256, content: entry.content };
+    const shown = {
+      id: entry.id,
+      title: entry.title,
+      sha256: entry.sha256,
+      content: entry.content,
+      recallSummary: entry.recallSummary ?? null,
+    };
     if (!json) for (const line of previewLines(entry)) console.log(line);
     let agreed = options.yes === true;
     if (!agreed) {

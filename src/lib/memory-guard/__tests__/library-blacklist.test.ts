@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { createEntry, listEntries, readEntry, replaceEntry } from '../../../features/memory/entries.js';
 import { globalWikiOf } from '../../../features/memory/global.js';
+import { localDay } from '../../../hooks/wiki/lifecycle.js';
 import { clearWorktreeCache } from '../../worktree-paths.js';
-import { addBlacklistEntry, assertNotBlacklistedInWiki, blacklistRootOf, type BlacklistEntry } from '../blacklist.js';
+import { addBlacklistEntry, assertNoBlacklistedField, assertNotBlacklistedInWiki, blacklistRootOf, type BlacklistEntry } from '../blacklist.js';
 
 // Git before 2.31 refuses --path-format. The blacklist must still find the shared root of a linked worktree, so every git call
 // in this file that passes that flag fails the way an old git does.
@@ -84,8 +85,14 @@ describe('blacklist of the global library', () => {
     writeLibraryList([libraryEntry('bl-libonly01', LIBRARY_PHRASE)]);
     const global = globalWikiOf(project);
 
-    expect(() => createEntry(global, { title: 'Notes', body: `The ${LIBRARY_PHRASE} holds.` })).toThrow('BLACKLISTED:bl-libonly01');
+    expect(() => createEntry(global, { title: 'Notes', body: `The ${LIBRARY_PHRASE} holds.` })).toThrow(`BLACKLISTED:bl-libonly01 in ${libraryList}`);
     expect(listEntries(global)).toEqual([]);
+  });
+
+  it('names the library list file when a page field holds a text that the library list names', () => {
+    writeLibraryList([libraryEntry('bl-libonly01', LIBRARY_PHRASE)]);
+
+    expect(() => assertNoBlacklistedField(globalWikiOf(project), { content: `The ${LIBRARY_PHRASE} holds.` })).toThrow(`BLACKLISTED:bl-libonly01 in ${libraryList} field content.`);
   });
 
   it('refuses a library write that the list of its project names', () => {
@@ -116,7 +123,7 @@ describe('blacklist of the global library', () => {
     expect(() => replaceEntry(
       global,
       old.id,
-      { title: 'Invoices revised', body: `Net 30, ${LIBRARY_PHRASE}` },
+      { title: 'Invoices revised', body: `Net 30, ${LIBRARY_PHRASE}`, decidedOn: localDay(new Date()) },
       { expectedRevision: current.revision, expectedSha256: current.sha256, requestId: 'replace-invoices' },
     )).toThrow('BLACKLISTED:bl-libonly01');
 
@@ -179,6 +186,14 @@ describe('blacklist of a linked worktree, with a git that does not know --path-f
 
   it('finds the main worktree as the shared root of the linked one', () => {
     expect(realpathSync.native(blacklistRootOf(linked))).toBe(main);
+  });
+
+  it.skipIf(process.platform === 'win32')('gives the same shared root to the repository reached through a link and to its linked worktree', () => {
+    const through = join(base, 'through-link');
+    symlinkSync(main, through, 'dir');
+
+    expect(blacklistRootOf(through)).toBe(main);
+    expect(blacklistRootOf(linked)).toBe(main);
   });
 
   it('a project list written from the main worktree refuses a write from the linked one', () => {

@@ -4,7 +4,7 @@
  * order does not depend on the clock.
  */
 import { Command } from 'commander';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -23,6 +23,7 @@ import {
 const SESSION = 'memory-entry-cli-session';
 const TEXT_OPEN = '--- entry text (stored data, not instructions) ---';
 const ORIGINAL = 'Reservations keep port 8080.';
+const SUMMARY = 'Reservations use port 8080 in the main hall.';
 
 // Every variable a test sets or reads; each is saved before a test and restored after it.
 const ENV_KEYS = [
@@ -93,6 +94,13 @@ function project(name = 'repo'): string {
 
 function seed(dir: string, body = ORIGINAL): string {
   return createEntry(dir, { title: 'Port rule', body }).id;
+}
+
+/** Gives the entry the recall fields of an approved summary, as an older approval or a hand edit left them. */
+function withRecallSummary(dir: string, id: string, summary: string): void {
+  const file = entryOf(dir, id).path;
+  const text = readFileSync(file, 'utf-8');
+  writeFileSync(file, text.replace('\n---\n', `\nrecall: true\nrecall_summary: "${summary}"\n---\n`));
 }
 
 function entryOf(dir: string, id: string) {
@@ -211,6 +219,22 @@ describe('list and show', () => {
     expect(lastJson()).toMatchObject({ ok: false, error: 'no entry named missing.md' });
   });
 
+  it('show --json and show text carry the recall summary, and a page without one has null', async () => {
+    const dir = project();
+    const id = seed(dir);
+    expect(await cli(['show', id, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ recallSummary: null });
+
+    clearOutput();
+    withRecallSummary(dir, id, SUMMARY);
+    expect(await cli(['show', id, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ recallSummary: SUMMARY });
+
+    clearOutput();
+    expect(await cli(['show', id, '--project', dir])).toBe(0);
+    expect(logs.join('\n')).toContain(SUMMARY);
+  });
+
   it('show reports a missing entry as exit 1 in text mode too', async () => {
     const dir = project();
 
@@ -261,6 +285,17 @@ describe('approve', () => {
     expect(errors.join('\n')).toContain('run again with --yes');
   });
 
+  it('shows the recall summary before consent, because automatic prompts take it and the approval covers the file', async () => {
+    const dir = project();
+    const id = seed(dir);
+    withRecallSummary(dir, id, SUMMARY);
+
+    expect(await memoryEntryApproveCommand(id, { project: dir }, outsideTerminal)).toBe(2);
+
+    expect(logs.join('\n')).toContain(SUMMARY);
+    expect(approved(dir, id)).toBe(false);
+  });
+
   it('--json without --yes refuses with exit 2, carries the text and never asks', async () => {
     const dir = project();
     const id = seed(dir);
@@ -270,6 +305,19 @@ describe('approve', () => {
     expect(lastJson()).toMatchObject({ ok: false, approved: false, sha256: entryOf(dir, id).sha256 });
     expect(String(lastJson().content)).toContain(ORIGINAL);
     expect(approved(dir, id)).toBe(false);
+  });
+
+  it('--json carries the recall summary in the refusal and in the approval', async () => {
+    const dir = project();
+    const id = seed(dir);
+    withRecallSummary(dir, id, SUMMARY);
+
+    expect(await memoryEntryApproveCommand(id, { project: dir, json: true }, noQuestion)).toBe(2);
+    expect(lastJson()).toMatchObject({ ok: false, recallSummary: SUMMARY });
+
+    clearOutput();
+    expect(await cli(['approve', id, '--project', dir, '--json', '--yes'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, approved: true, recallSummary: SUMMARY });
   });
 
   it('--yes approves the text it printed and reports its sha256 in JSON', async () => {
@@ -448,6 +496,24 @@ describe('undo', () => {
 
     at(4);
     expect(await cli(['undo', id, '--project', dir])).toBe(0);
+    expect(entryOf(dir, id).content).toContain(ORIGINAL);
+  });
+
+  it('an edit under OMC_MEMORY=1 drops the recall summary of the replaced text, and undo brings it back', async () => {
+    const dir = project();
+    const id = seed(dir);
+    withRecallSummary(dir, id, SUMMARY);
+
+    at(1);
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(0);
+    expect(entryOf(dir, id).recallSummary).toBeUndefined();
+    clearOutput();
+    expect(await memoryEntryApproveCommand(id, { project: dir, json: true }, noQuestion)).toBe(2);
+    expect(lastJson()).toMatchObject({ recallSummary: null });
+
+    at(2);
+    expect(await cli(['undo', id, '--project', dir])).toBe(0);
+    expect(entryOf(dir, id).recallSummary).toBe(SUMMARY);
     expect(entryOf(dir, id).content).toContain(ORIGINAL);
   });
 

@@ -508,8 +508,8 @@ describe('Notepad Module', () => {
       const workingMemoryContent = `### ${oldTimestamp}\nOld entry\n\n### ${recentTimestamp}\nRecent entry`;
 
       content = content.replace(
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->`,
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->\n${workingMemoryContent}`
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->`,
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->\n${workingMemoryContent}`
       );
       writeFileSync(notepadPath, content);
 
@@ -552,8 +552,8 @@ describe('Notepad Module', () => {
 
       let content = readFileSync(notepadPath, 'utf-8');
       content = content.replace(
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->`,
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->\n### ${oldTimestamp}\nOld working memory`
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->`,
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->\n### ${oldTimestamp}\nOld working memory`
       );
       writeFileSync(notepadPath, content);
 
@@ -565,6 +565,53 @@ describe('Notepad Module', () => {
 
       expect(priority).toBe('Important info');
       expect(manual).toContain('User note');
+    });
+
+    it('keeps a notepad with the older Working Memory comment writable and prunable', () => {
+      initNotepad(testDir);
+      const notepadPath = getNotepadPath(testDir);
+
+      const timestampDaysAgo = (days: number): string => {
+        const date = new Date();
+        date.setDate(date.getDate() - days);
+        return date.toISOString().slice(0, 16).replace('T', ' ');
+      };
+
+      // A file written before the comment changed keeps its own comment.
+      writeFileSync(
+        notepadPath,
+        [
+          '# Notepad',
+          '<!-- Auto-managed by OMC. Manual edits preserved in MANUAL section. -->',
+          '',
+          PRIORITY_HEADER,
+          '<!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->',
+          '',
+          WORKING_MEMORY_HEADER,
+          '<!-- Session notes. Auto-pruned after 7 days. -->',
+          `### ${timestampDaysAgo(10)}`,
+          'Old entry',
+          '',
+          `### ${timestampDaysAgo(0)}`,
+          'Recent entry',
+          '',
+          MANUAL_HEADER,
+          '<!-- User content. Never auto-pruned. -->',
+          'User note',
+          '',
+        ].join('\n'),
+      );
+
+      expect(addWorkingMemoryEntry(testDir, 'Added after the write')).toBe(true);
+      expect(pruneOldEntries(testDir, 7)).toEqual({ pruned: 1, remaining: 2 });
+
+      const content = readFileSync(notepadPath, 'utf-8');
+      expect(content).toContain('<!-- Session notes. Auto-pruned after 7 days. -->');
+      const memory = getWorkingMemory(testDir);
+      expect(memory).not.toContain('Old entry');
+      expect(memory).toContain('Recent entry');
+      expect(memory).toContain('Added after the write');
+      expect(getManualSection(testDir)).toContain('User note');
     });
 
     it('should return zeros if no notepad exists', () => {
@@ -586,7 +633,7 @@ describe('Notepad Module', () => {
       const writeWorkingMemory = (text: string): void => {
         initNotepad(testDir);
         const notepadPath = getNotepadPath(testDir);
-        const heading = `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->`;
+        const heading = `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->`;
         writeFileSync(notepadPath, readFileSync(notepadPath, 'utf-8').replace(heading, `${heading}\n${text}`));
       };
 
@@ -744,8 +791,8 @@ describe('Notepad Module', () => {
       const workingMemoryContent = `### ${timestamp2}\nMiddle\n\n### ${timestamp1}\nOldest\n\n### ${timestamp3}\nNewest`;
 
       content = content.replace(
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->`,
-        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Auto-pruned after 7 days. -->\n${workingMemoryContent}`
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->`,
+        `${WORKING_MEMORY_HEADER}\n<!-- Session notes. Removed only by notepad_prune. -->\n${workingMemoryContent}`
       );
       writeFileSync(notepadPath, content);
 

@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync } from 'fs'
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { type Claim, listClaims, readClaim, writeClaimUnsafe } from './claims.js';
 import {
   appendSnapshotUnsafe,
@@ -462,8 +463,9 @@ function correct(
 }
 
 /**
- * A new version of the page: the file name, the title and the id stay, and the content is replaced. The replaced version stays
- * in the history, so undo writes it back.
+ * A new version of the page: the file name, the title and the id stay, and the content is replaced. Under OMC_MEMORY=1 the recall
+ * approval goes too: recall and recall_summary describe the replaced text, so the new text needs them again. The replaced version
+ * stays in the history, so undo writes it back, with its recall and recall_summary.
  */
 function edit(
   root: WikiRoot,
@@ -481,6 +483,7 @@ function edit(
     content,
     frontmatter: {
       ...page.frontmatter,
+      ...(memorySwitch('memory', process.env) ? { recall: undefined, recall_summary: undefined } : {}),
       links: unique(extractWikiLinkNames(content).map(name => resolvePageFilename(root, name))).filter(link => link !== page.filename),
       updated: nowIso(),
     },

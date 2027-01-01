@@ -909,6 +909,26 @@ describe('omc memory sync with the consents, the global library and returned ent
     expect(globalPages(b).map((entry) => entry.content)).toEqual(['global rule\n']);
   });
 
+  it('refuses a global folder whose page holds a text that the library list names, and imports no global page', async () => {
+    const a = deviceNamed('library-list-a');
+    const b = deviceNamed('library-list-b');
+    onDevice(a, () => writePage(globalWikiOf(a.project), page('rule.md', 'rule with the library-only phrase\n', '2026-12-01T10:00:00.000Z')));
+    expect(await sync(a, { push: true, global: true })).toBe(0);
+
+    // The phrase is on the library's list of device b only, not on the list of its project.
+    vi.stubEnv('OMC_MEMORY_GUARD', '1');
+    onDevice(b, () => {
+      const libraryList = join(dirname(globalWikiDir()), 'blacklist.json');
+      mkdirSync(dirname(libraryList), { recursive: true });
+      writeFileSync(libraryList, JSON.stringify([{ id: 'bl-libonly01', pattern: 'library-only phrase', kind: 'substring', reason: 'test', createdAt: '2026-12-01T00:00:00.000Z' }]));
+      setConsent(b.project, { global: true });
+    });
+    const report = await onDevice(b, () => syncMemory({ projectRoot: b.project, dir: shared, push: false, pull: true }));
+
+    expect(report.rejected).toEqual([expect.objectContaining({ reason: expect.stringMatching(/^BLACKLISTED:bl-libonly01 in .*blacklist\.json field content\./) })]);
+    expect(globalPages(b)).toEqual([]);
+  });
+
   it('remembers the global consent for the project, and withdrawing it takes the global folder away', async () => {
     const a = deviceNamed('remember-a');
     onDevice(a, () => writePage(globalWikiOf(a.project), page('note.md', 'remembered\n', '2026-12-01T10:00:00.000Z')));

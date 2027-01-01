@@ -588,7 +588,7 @@ State is then stored at `~/.claude/omc/{project-identifier}/`. The project ident
 
 ### Persistent Memory Tags
 
-For critical information, agents write `<remember>` tags in their final report. For a foreground agent, OMC reads them from the result of the Task or agent call and writes each one to the project notepad; from the report of a background agent, the main session takes them itself. Tags are notepad notes, not long-term memory: the main session saves long-term facts with `memory_save` or the other places named in the memory rule in `CLAUDE.md`.
+For critical information, agents write `<remember>` tags in their final report. For a foreground agent, OMC reads them from the result of the Task or agent call and writes each one to the project notepad; from the report of a background agent, the main session takes them itself. Tags are notepad notes, not long-term memory: the main session saves long-term facts with `memory_save` or the other places named in the memory write rule (`MEMORY_WRITE_RULE` in `scripts/lib/memory-write-rule.mjs`).
 
 ```xml
 <remember>API endpoint changed to /v2</remember>

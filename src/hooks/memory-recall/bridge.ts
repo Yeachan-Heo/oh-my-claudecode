@@ -19,7 +19,7 @@ import { resolveMemoryUtilityRoot, resolveSessionMemoryRoot } from '../project-m
 import { refreshIndex } from '../wiki/memory-index.js';
 import { memoryEgress } from '../../lib/external-policy.js';
 import { recordUserRequest } from '../../features/memory/confirmation.js';
-import { composeMemoryContext, isAfterClear, type MemoryContext } from '../memory-context/index.js';
+import { composeMemoryContext, type MemoryContext } from '../memory-context/index.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
@@ -224,7 +224,7 @@ export function commitSessionStartMemory(input: { cwd: string; sessionId: string
   if (!memorySwitch('memory', process.env)) return;
   try {
     const root = hookMemoryRoot(input.cwd);
-    if (root !== null) recordShownApproved(root, input.sessionId, input.shown, isAfterClear(input.source));
+    if (root !== null) recordShownApproved(root, input.sessionId, input.shown, input.source === 'compact');
   } catch {
     // Fail-open: a store that cannot be written leaves the dedupe as it was.
   }

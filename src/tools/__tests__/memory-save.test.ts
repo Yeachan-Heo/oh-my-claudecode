@@ -3,7 +3,7 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import { approvalStorePath, isApproved, isGlobalApproved } from '../../features/memory/approvals.js';
+import { approvalStorePath, approveEntry, isApproved, isGlobalApproved } from '../../features/memory/approvals.js';
 import { recordUserRequest } from '../../features/memory/confirmation.js';
 import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
@@ -113,6 +113,8 @@ interface SaveBody {
     similar: Array<{
       id: string;
       source: string;
+      /** The store the similar entry is in */
+      scope: 'project' | 'global';
       title: string;
       revision: number | null;
       sha256: string;
@@ -627,6 +629,21 @@ describe('memory_save', () => {
     expect(other.body).toMatchObject({ status: 'saved', approved: true });
   });
 
+  it('an identical entry the user approved as it is stays approved when its recall summary differs from the text', async () => {
+    const first = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-10' });
+    const id = first.body?.id ?? '';
+    markRecall(readEntry(project, id)?.path ?? '', 'Pay by card');
+    approveEntry(project, id, readEntry(project, id)?.sha256 ?? '');
+    expect(readEntry(project, id)?.recallSummary).toBe('Pay by card');
+    rememberSession();
+
+    const again = await call({ title: 'Payment terms', content: 'Net 14', decided_at: '2027-01-15' });
+    expect(again.body).toMatchObject({ status: 'saved', unchanged: true, approved: true });
+
+    const other = await call({ title: 'Invoices', content: 'Net 30', decided_at: '2027-01-15' });
+    expect(other.body).toMatchObject({ status: 'saved', approved: true });
+  });
+
   it('a same-title replacement clears the recall approval of the replaced page', async () => {
     const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
     markRecall(readEntry(project, old.id)?.path ?? '', 'Pay by card');
@@ -687,8 +704,25 @@ describe('memory_save', () => {
 
     expect(outcome.isError).toBe(true);
     expect(outcome.text).toContain(same.id);
+    expect(outcome.text).toContain('memory_entry (action withdraw)');
     expect(wikiFiles()).toEqual(before);
     expect(readEntry(project, old.id)).toMatchObject({ lifecycle: 'active' });
+  });
+
+  it('a project entry superseded under a new title is not active, even when the library holds an entry with the same id', async () => {
+    const library = createEntry(globalWikiOf(project), { title: 'Payment terms', body: 'Net 30', decidedOn: '2027-01-10' });
+    const old = createEntry(project, { title: 'Payment terms', body: 'Net 14', decidedOn: '2027-01-10' });
+    expect(library.id).toBe(old.id);
+    const args = { title: 'Payment fees', content: 'Net 30', decided_at: '2027-01-15', replaces: old.id, expected_revision: 1 };
+
+    const first = await call(args);
+    expect(first.body).toMatchObject({ status: 'saved', replaces: { source: 'wiki', id: old.id } });
+    expect(readEntry(project, old.id)?.lifecycle).toBe('superseded');
+
+    const again = await call(args);
+
+    expect(again.isError).toBe(false);
+    expect(again.body).toMatchObject({ status: 'saved', id: first.body?.id, unchanged: true });
   });
 });
 
