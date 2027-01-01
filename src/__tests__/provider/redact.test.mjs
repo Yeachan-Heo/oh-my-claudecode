@@ -2,11 +2,13 @@
 // Redaction of secrets in provider messages: six
 // credential shapes, JSON fields, labels kept, plain texts unchanged, provider key shapes).
 import { describe, expect, it } from 'vitest';
+import { Buffer } from 'node:buffer';
 import { createRequire } from 'node:module';
+import { GITHUB_TOKENS } from '../helpers/credential-shapes.js';
 
 const require = createRequire(import.meta.url);
 const { mask } = require('../../../scripts/provider/lib/redact.cjs');
-const { redactPatterns, secretsInText } = require('../../../scripts/provider/lib/advisor-input.cjs');
+const { redactPatterns, secretsInText, maskSecrets } = require('../../../scripts/provider/lib/advisor-input.cjs');
 
 describe.skipIf(process.platform === 'win32')('mask (secret redaction)', () => {
   it('(17) masks the six credential shapes, JSON fields and provider keys; labels stay; plain texts are unchanged', () => {
@@ -99,8 +101,64 @@ describe('the secret scan of the advisor input', () => {
   it('finds and redacts Groq, xAI and temporary AWS keys', () => {
     const keys = [`gsk_${twenty}`, `xai-${twenty}_tail`, 'ASIAIOSFODNN7EXAMPLE'];
     const text = `a ${keys.join(' b ')} c`;
-    expect(secretsInText(text)).toEqual([keys[2], keys[0], keys[1]]);
+    expect(secretsInText(text).sort()).toEqual([...keys].sort());
     expect(redactPatterns(text)).toBe('a [REDACTED] b [REDACTED] b [REDACTED] c');
+  });
+
+  it.each(GITHUB_TOKENS)('finds and redacts a whole $name', ({ value }) => {
+    const text = `a ${value} b`;
+    expect(secretsInText(text)).toEqual([value]);
+    expect(redactPatterns(text)).toBe('a [REDACTED] b');
+  });
+
+  it.each(GITHUB_TOKENS)('finds the $name after an underscore and after an escaped character', ({ value }) => {
+    expect(secretsInText(`_${value} is the token`)).toEqual([value]);
+    expect(secretsInText(JSON.stringify({ stdin: `octocat\n${value}\n` }))).toEqual([value]);
+    for (const escape of ['%2F', '\\u003d', '\\t']) expect(redactPatterns(`a${escape}${value} b`)).toBe(`a${escape}[REDACTED] b`);
+  });
+
+  it('masks all parts of a GitHub installation token in the text of a webchat package', () => {
+    const part = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const jwt = [part({ alg: 'RS256', typ: 'JWT' }), part({ iss: '12345', exp: 1800000000 }), 'Sg1_-x'.repeat(50)].join('.');
+    for (const token of [`ghs_${jwt}`, `ghs_12345_${jwt}`]) {
+      expect(maskSecrets(`x ${token} y`)).toBe('x [REDACTED] y');
+      expect(maskSecrets(`x\\n${token}-${token} y`)).toMatch(/^x\\n(?:\[REDACTED\]){1,2} y$/);
+    }
+  });
+
+  it('redacts the value of a name that starts with a key', () => {
+    expect(redactPatterns(`ghp_${'a'.repeat(36)}_TOKEN="hunter2hunter2:Bearer ${twenty}"`)).toBe('[REDACTED]');
+  });
+
+  it('redacts a whole GitHub token that holds the start of another key', () => {
+    const token = ['ghs_123456_eyJ' + 'a'.repeat(17), 'b'.repeat(30), 'sk-' + 'c'.repeat(40)].join('.');
+    const joined = `ghp_${'a'.repeat(36)}`.repeat(2);
+    const outer = `sk-proj-ghp_${'a'.repeat(36)}-bcd`;
+    expect(secretsInText(`x ${outer} y`)[0]).toBe(outer);
+    const pat = `github_pat_${'a'.repeat(19)}ghp_${'b'.repeat(59)}`;
+    const mixed = `ghp_${'a'.repeat(36)}${token}`;
+    const partial = `ghp_${'a'.repeat(36)}sk-${'b'.repeat(32)}`;
+    expect(secretsInText(`x ${partial} y`)[0]).toBe(partial);
+    // The AI comment watcher replaces each hit wherever it stands, also where no pattern finds the key.
+    expect(secretsInText(`Bearer gsk_${twenty} "\\ngsk_${twenty}"`)).toEqual([`Bearer gsk_${twenty}`, `gsk_${twenty}`]);
+    expect(secretsInText(`AKIA${'A'.repeat(16)}gsk_${twenty}`)).toContain(`gsk_${twenty}`);
+    const many = Array.from({ length: 60 }, (_, i) => `Bearer ${i}${'b'.repeat(40)}`).join('\n');
+    expect(secretsInText(`${many}\nBearer gsk_${twenty}`)).toContain(`gsk_${twenty}`);
+    const short = 'sk-' + 'd'.repeat(20);
+    expect(secretsInText(`${short} ${short}${'e'.repeat(9)}`)).toEqual([`${short}${'e'.repeat(9)}`, short]);
+    const aws = 'AKIA' + 'A'.repeat(16);
+    for (const value of [`${aws}gsk_${twenty}`, `ghp_${'a'.repeat(36)}${aws}gsk_${twenty}`]) expect(redactPatterns(`x ${value} y`)).toBe('x [REDACTED] y');
+    expect(redactPatterns(`${aws}-based ${aws}Bearer ${twenty}`)).toBe('[REDACTED]-based [REDACTED][REDACTED]');
+    expect(redactPatterns(`x Bearer ${aws}_Bearer ${twenty}_Bearer ${twenty} y`)).toBe('x [REDACTED] y');
+    expect(redactPatterns(`ghp_${'a'.repeat(36)}_TOKEN=another${'S'.repeat(9)}`)).toBe('[REDACTED]');
+    for (const value of [joined, outer, mixed, partial, token, token.replace('123456_', ''), pat]) expect(redactPatterns(`x ${value} y`)).toBe('x [REDACTED] y');
+    for (const between of ['', '_', '-']) {
+      for (const jwt of [token, token.replace('123456_', '')]) expect(redactPatterns(`x ${jwt}${between}${jwt} y`)).toMatch(/^x (?:\[REDACTED\]){1,2} y$/);
+    }
+  });
+
+  it('finds nothing in a short GitHub placeholder or a name that holds the prefix', () => {
+    expect(secretsInText('ghp_xxxxxxxxxx github_pat_xxxxxxxxxx ghs_1_eyJx ghs_123456_eyJxxx.yyy.zzz highs_and_lows_of_the_users_and_their_open_pull_requests test_github_pat_authentication_falls_back_to_anonymous_access')).toEqual([]);
   });
 
   it('finds nothing in names that only start like them', () => {
