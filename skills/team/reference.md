@@ -147,6 +147,32 @@ Resolved routing is immutable per team. It selects each worker's initial startup
 
 An empty `team.roleRouting` preserves pre-patch behavior: every worker is Claude, model tiers follow `routing.tierModels`, and `/team 3:executor ...` still spawns three Claude Sonnet executors.
 
+## Leader mailbox
+
+The leader reads the reports and questions that workers send it, marks each report it has handled, and answers each open question. Read the mailbox in Phase 7, and whenever `omc team status` reports unread mail:
+
+```bash
+omc team api mailbox-list --input '{"team_name":"<team>","worker":"leader-fixed","include_delivered":false}' --json
+```
+
+The result lists the unread reports and the open questions. A question that the leader has read is still listed until the leader answers it. `data.next` names the command for each kind that is listed.
+
+Mark a report the leader has handled, by its `message_id`:
+
+```bash
+omc team api mailbox-mark-delivered --input '{"team_name":"<team>","worker":"leader-fixed","message_id":"<message_id>"}' --json
+```
+
+Answer a question in the text form. Reading or marking a question does not close it; the answer does:
+
+```bash
+omc team api send-message --input '{"team_name":"<team>","from_worker":"leader-fixed","to_worker":"<worker>"}' --text-stdin body --json <<'OMC_TEXT'
+<answer>
+OMC_TEXT
+```
+
+If you will not decide, answer that too: tell the worker to go on without it.
+
 ## Architecture
 
 ```

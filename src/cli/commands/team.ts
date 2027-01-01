@@ -1307,6 +1307,19 @@ async function redriveMailForStatus(teamName: string, cwd: string): Promise<Mail
   }
 }
 
+const logUnreadMailFailure = createSwallowedErrorLogger('team.status unread mail failed');
+
+/** Unread-mail lines are read-only. A failure is logged and leaves the status output as it is. */
+async function describeUnreadMailForStatus(teamName: string, cwd: string, now: number): Promise<string[]> {
+  try {
+    const { describeUnreadMail } = await import('../../team/mailbox-unread.js');
+    return await describeUnreadMail(teamName, cwd, now);
+  } catch (error: unknown) {
+    logUnreadMailFailure(error);
+    return [];
+  }
+}
+
 async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
   const { isRuntimeV2Enabled } = await import('../../team/runtime-v2.js');
   if (isRuntimeV2Enabled()) {
@@ -1356,6 +1369,9 @@ async function handleTeamStatus(teamName: string, cwd: string): Promise<void> {
     }
     if (mailRetry.attempted > 0) {
       console.log(`mail_retry attempted=${mailRetry.attempted} notified=${mailRetry.notified}`);
+    }
+    for (const line of await describeUnreadMailForStatus(teamName, cwd, now)) {
+      console.log(line);
     }
     console.log(`leader_next_action=${leaderGuidance.nextAction}`);
     console.log(`leader_guidance=${leaderGuidance.message}`);

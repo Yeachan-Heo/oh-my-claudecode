@@ -70,6 +70,7 @@ import {
 } from './mailbox-notification-guard.js';
 import { listDispatchRequests, markDispatchRequestDelivered, markDispatchRequestNotified } from './dispatch-queue.js';
 import { generateLeaderMailboxTriggerMessage, generateMailboxTriggerMessage } from './worker-bootstrap.js';
+import { leaderAnswerCommand, leaderMarkDeliveredCommand, listOpenLeaderQuestions, messageKind } from './mailbox-unread.js';
 import { shutdownTeamV2, recoverDeadWorkerV2, readRecoverDeadWorkerV2Outcome } from './runtime-v2.js';
 import { retryTeamTask } from './task-retry.js';
 import { notifyTaskBlocked } from './task-failure-notice.js';
@@ -854,6 +855,25 @@ function writesAsLeader(operation: TeamApiOperation, args: Record<string, unknow
   return (operation === 'send-message' || operation === 'broadcast') && String(args.from_worker || '').trim() === 'leader-fixed';
 }
 
+/**
+ * The next steps for the leader's mailbox listing: how to mark a report it has handled, and how to answer an open question.
+ * Nothing when only an ACK is unread. An open question is not a report, so it gets only the answer sentence.
+ */
+function leaderMailboxNext(
+  teamName: string,
+  messages: readonly TeamMailboxMessage[],
+  openIds: ReadonlySet<string>,
+): string | undefined {
+  const sentences: string[] = [];
+  if (messages.some((message) => !message.delivered_at && messageKind(message) !== 'ack' && !openIds.has(message.message_id))) {
+    sentences.push(`Mark each report you have handled: ${leaderMarkDeliveredCommand(teamName, '<message_id>')}`);
+  }
+  if (messages.some((message) => openIds.has(message.message_id))) {
+    sentences.push(`Answer each open question: ${leaderAnswerCommand(teamName, '<worker>')}. Reading or marking it does not close it.`);
+  }
+  return sentences.length > 0 ? sentences.join('\n') : undefined;
+}
+
 export async function executeTeamApiOperation(
   operation: TeamApiOperation,
   args: Record<string, unknown>,
@@ -1148,8 +1168,15 @@ export async function executeTeamApiOperation(
           return { ok: false, operation, error: { code: 'invalid_input', message: 'team_name and worker are required' } };
         }
         const all = await listMailboxMessages(teamName, worker, cwd);
-        const messages = includeDelivered ? all : all.filter((m) => !m.delivered_at);
-        return { ok: true, operation, data: { worker, count: messages.length, messages } };
+        if (worker !== 'leader-fixed') {
+          const messages = includeDelivered ? all : all.filter((m) => !m.delivered_at);
+          return { ok: true, operation, data: { worker, count: messages.length, messages } };
+        }
+        // A delivered question stays listed while it is open: the leader has read it but has not answered.
+        const openIds = new Set((await listOpenLeaderQuestions(teamName, cwd)).map((question) => question.messageId));
+        const listed = includeDelivered ? all : all.filter((m) => !m.delivered_at || openIds.has(m.message_id));
+        const next = leaderMailboxNext(teamName, all, openIds);
+        return { ok: true, operation, data: { worker, count: listed.length, messages: listed, ...(next === undefined ? {} : { next }) } };
       }
       case 'mailbox-mark-delivered': {
         const teamName = String(args.team_name || '').trim();
