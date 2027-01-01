@@ -174,6 +174,8 @@ interface HunkIndex {
   entries: Map<string | undefined, number[]>;
   /** Whether both sides have only lines without words. */
   wordless: boolean;
+  /** New lines that can be an expression in a list, once they were needed. */
+  expressions?: { withComma: number[]; others: number[] };
 }
 
 /** New lines that an old one can have become. Old lines with the same key have the same ones. */
@@ -205,6 +207,19 @@ function indexLines(lines: ReadonlyArray<readonly [number, string]>): NewLines {
     if (hasCall(line)) index.calls.push(place);
   }
   return index;
+}
+
+/** Whether a line has anything but a comment. */
+const isFilled = (line: string | undefined): boolean => line !== undefined && withoutComments(line) !== '';
+
+/** The new lines with a comma, and the ones with a word that the hunk did not have before. A statement with a semicolon is in no list. */
+function expressionsOf({ from, to }: HunkIndex): { withComma: number[]; others: number[] } {
+  const old = new Set(from.map(withoutComma));
+  const filled = to.flatMap((line, i) => (isFilled(line) ? [i] : []));
+  return {
+    withComma: filled.filter((i) => to[i]!.endsWith(',')),
+    others: filled.filter((i) => !areWordless([to[i]!]) && !withoutComments(to[i]!).trim().endsWith(';') && !old.has(withoutComma(to[i]!))),
+  };
 }
 
 function indexHunk(hunk: Place): HunkIndex {
@@ -303,6 +318,7 @@ function similarLines(index: NewLines, before: string, text: string): Group[] {
  * Where these lines are after the hunks. A line stays where its hunk has it again, or an edited form of it:
  * - For an entry, nothing shows which new one is the edited one and which was added next to it or edited from another, so each counts.
  *   Without a new entry, an expression in the list can be the edited one, such as `slowMode(),`: a line with a comma, or the one in its place.
+ *   Where neither shows it, as for a last entry with a new comment above it, each new line with a word counts.
  * - A setting such as `mode: fast` stays where a new line has its name, also in a comment.
  * - Any other line stays where a new one shares a word with it, or has the same marker or form, such as another heading or call.
  * - A line without words, such as `=====`, stays where its hunk has only such lines on both sides, or another one with such signs.
@@ -355,11 +371,12 @@ function moveLines(lines: Lines, hunks: Place[]): Lines {
         else if (name) groups = [[`has ${name}`, placesOf((next) => next.includes(name))]];
         else if (isEntry(text)) {
           const setting = settingOf(before);
-          const isFilled = (next: string | undefined): boolean => next !== undefined && withoutComments(next) !== '';
           if (entries.has(setting)) groups = [[`entry ${setting}`, () => entries.get(setting)!]];
           else {
-            groups = before.endsWith(',') ? [['comma', placesOf((next) => next.endsWith(',') && isFilled(next))]] : [];
+            const { withComma, others } = (index.expressions ??= expressionsOf(index));
+            groups = before.endsWith(',') && withComma.length > 0 ? [['comma', () => withComma]] : [];
             if (from.length === to.length && isFilled(to[at])) groups.push([`at ${at}`, () => [at]]);
+            if (groups.length === 0) groups = [['expression', () => others]];
           }
         }
         else if (before !== '' && index.wordless) groups = [['filled', placesOf((next) => next !== '')]];

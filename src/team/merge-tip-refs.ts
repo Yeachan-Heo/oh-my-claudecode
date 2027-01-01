@@ -244,8 +244,41 @@ export function loadCarryingTip(cwd: string, teamName: string, workerBranch: str
 }
 
 /**
- * The tip whose history leads from the saved tip to what the worker has now. After the worker rewrote its branch, that is a commit with
- * the worker's files and both as parents. It is always the same one for the same two tips, and no branch gets it.
+ * The worker's commits that follow the saved tip, which is not in its history, from the oldest. A squash or a rebase has the saved files again
+ * in one of its commits, so the history goes on there: with the same files, or else with the fewest changed lines against the saved ones.
+ */
+function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, workerSha: string): Array<[sha: string, tree: string]> {
+  const commits = gitOutput(cwd, 'log', '--first-parent', '--reverse', '--no-show-signature', '--format=%H %T %P', workerSha, `^${saved}`).split('\n').filter(Boolean)
+    .map((line) => line.split(' '));
+  const steps = commits.map(([sha, tree]): [string, string] => [sha!, tree!]);
+  const parent = commits[0]?.[2];
+  // The worker only went on with the commit that was saved.
+  if (parent !== undefined && gitOutput(cwd, 'rev-parse', '--verify', `${parent}^{tree}`) === savedTree) return steps;
+  const same = steps.findIndex(([, tree]) => tree === savedTree);
+  if (same >= 0) return steps.slice(same);
+  if (steps.length < 2) return steps;
+  const sizes = new Map<string, number>();
+  let current = '';
+  const output = execFileSync('git', ['diff-tree', '--stdin', '-r', '--numstat', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none'], {
+    cwd, input: steps.map(([, tree]) => `${savedTree} ${tree}\n`).join(''), encoding: 'utf-8', stdio: 'pipe', windowsHide: true, maxBuffer: 256 * 1024 * 1024,
+  });
+  for (const line of output.split('\n')) {
+    const [added, removed] = line.split('\t');
+    if (removed === undefined) current = line.split(' ')[1] ?? current;
+    // Git counts no lines of a binary file.
+    else sizes.set(current, (sizes.get(current) ?? 0) + (Number(added) || 0) + (Number(removed) || 0) + 1);
+  }
+  const counts = steps.map(([, tree]) => sizes.get(tree) ?? 0);
+  return steps.slice(counts.indexOf(counts.reduce((least, count) => Math.min(least, count))));
+}
+
+/** The joined tips that were made last, by the two tips. */
+const joinedTips = new Map<string, string>();
+
+/**
+ * The tip whose history leads from the saved tip to what the worker has now. After the worker rewrote its branch, that is a commit for each
+ * of the worker's commits since, with the same files and both the one before and the worker's as parents: so a line that the worker took out
+ * in one of them is gone. It is always the same one for the same two tips, and no branch gets it.
  */
 export function carryingTipAt(cwd: string, saved: string | undefined, workerSha: string): string {
   if (saved === undefined || saved === workerSha) return workerSha;
@@ -254,12 +287,22 @@ export function carryingTipAt(cwd: string, saved: string | undefined, workerSha:
   const treeOf = (sha: string): string => gitOutput(cwd, 'rev-parse', '--verify', `${sha}^{tree}`).trim();
   const tree = treeOf(workerSha);
   if (treeOf(saved) === tree && isIn(workerSha, saved)) return saved;
+  const key = `${cwd}\0${saved}\0${workerSha}`;
+  const known = joinedTips.get(key);
+  if (known !== undefined) return known;
   const who = { NAME: 'oh-my-claudecode', EMAIL: 'omc@localhost', DATE: '@0 +0000' };
   const env = { ...process.env };
   for (const [key, value] of Object.entries(who)) for (const role of ['AUTHOR', 'COMMITTER']) env[`GIT_${role}_${key}`] = value;
-  return execFileSync('git', ['commit-tree', tree, '-p', saved, '-p', workerSha, '-m', JOINED_HISTORY], {
-    cwd, env, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
-  }).trim();
+  const steps = commitsAfterRewrite(cwd, saved, treeOf(saved), workerSha);
+  // A worker that only went back has no commit of its own after the saved tip.
+  const tip = (steps.length > 0 ? steps : [[workerSha, tree] as const]).reduce((before, [sha, files]) => (
+    execFileSync('git', ['commit-tree', files, '-p', before, '-p', sha, '-m', JOINED_HISTORY], {
+      cwd, env, encoding: 'utf-8', stdio: 'pipe', windowsHide: true,
+    }).trim()
+  ), saved);
+  if (joinedTips.size >= 64) joinedTips.clear();
+  joinedTips.set(key, tip);
+  return tip;
 }
 
 /** Records that tip. Throws when Git refuses. */

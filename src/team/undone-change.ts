@@ -533,7 +533,7 @@ export function renamesSince(repoRoot: string, commit: string, tip: string, copi
   }
   for (const args of [['log', '-m', '--reverse', '--topo-order', '--format=', `${commit}..${tip}`], ['diff-tree', '-r', commit, tip]]) {
     const fields = git(
-      repoRoot, '--literal-pathspecs', ...LOG_CONFIG, args[0]!, ...detect, '-l0', '--name-status', '-z', ...args.slice(1), '--', ...paths,
+      repoRoot, '--literal-pathspecs', ...LOG_CONFIG, args[0]!, ...detect, '-l0', '--ignore-submodules=none', '--name-status', '-z', ...args.slice(1), '--', ...paths,
     ).toString('utf-8').split('\0').filter(Boolean);
     const steps = new Map<string, Set<string>>();
     for (let i = 0; i + 2 < fields.length; i += 3) {
@@ -588,7 +588,7 @@ const keepsOpaqueFile = (repoRoot: string, commit: string, path: string, added: 
  */
 function tookBack(repoRoot: string, commit: string, tip: string, name: string, contents: string[]): boolean {
   const gaveBack = (range: string): boolean => git(
-    repoRoot, '--literal-pathspecs', 'log', '--first-parent', '--diff-merges=first-parent', '--format=', '--raw', '--no-abbrev', '--no-renames', range, '--', name,
+    repoRoot, '--literal-pathspecs', 'log', '--first-parent', '--diff-merges=first-parent', '--format=', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', range, '--', name,
   ).toString('utf-8').split('\n').some((line) => contents.includes(line.split(' ')[3] ?? ''));
   for (let at = tip; ;) {
     const [parents, subject] = git(repoRoot, 'log', '-1', '--no-show-signature', '--format=%P%n%s', at).toString('utf-8').split('\n');
@@ -600,15 +600,29 @@ function tookBack(repoRoot: string, commit: string, tip: string, name: string, c
 }
 
 /**
+ * Whether `tip` still has a submodule that this commit added or changed, also one that the worker pointed to another commit since. A worker
+ * that took it out, or took the version before or the leader's in between, and then set another one has its own one.
+ */
+const keepsSubmodule = (repoRoot: string, commit: string, { from, to }: { from: Side; to: Side }, path: string, names: Iterable<string>, leaderSha: string, tip: string): boolean => (
+  Array.from(names).some((name) => {
+    const [mine, leader, before] = [entryAt(repoRoot, tip, name), entryAt(repoRoot, leaderSha, name), entryAt(repoRoot, leaderSha, path)];
+    if (mine?.mode !== GITLINK_MODE || mine.sha === leader?.sha) return false;
+    if (mine.sha === to.sha) return true;
+    return !tookBack(repoRoot, commit, tip, name, ['0'.repeat(to.sha.length), from.sha, leader?.sha, before?.sha].filter((sha) => sha !== undefined));
+  })
+);
+
+/**
  * Whether `tip` still has a file of this commit where no line can show it: one that the commit added and the leader does not have, or an
- * opaque one that it changed and the worker changed again without taking the version before or the leader's in between.
+ * opaque one that it changed and the worker changed again without taking the version before or the leader's in between. A submodule counts too.
  */
 export function keepsOpaqueFileOf(repoRoot: string, commit: string, leaderSha: string, tip: string): boolean {
-  const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit)).filter(([, { to }]) => isFile(to));
+  const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit)).filter(([, { to }]) => to.mode === GITLINK_MODE || isFile(to));
   if (files.length === 0) return false;
   const renames = renamesSince(repoRoot, commit, tip, files.map(([path]) => path));
   return files.some(([path, { from, to }]) => {
     const names = [path, ...(renames.get(path) ?? [])];
+    if (to.mode === GITLINK_MODE) return keepsSubmodule(repoRoot, commit, { from, to }, path, names, leaderSha, tip);
     if (from.mode === NO_FILE) return !hasPath(repoRoot, leaderSha, path) && keepsOpaqueFile(repoRoot, commit, path, to, names, leaderSha, tip);
     if (!isOpaque(repoRoot, to)) return false;
     return names.some((name) => {
@@ -647,6 +661,10 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
   return changes.some(([path, { from, to }]) => {
     // A file that the worker has is no edited form of its deletion.
     if (to.mode === NO_FILE) return false;
+    if (to.mode === GITLINK_MODE) {
+      renames ??= renamesSince(repoRoot, commit, tip, touched);
+      return keepsSubmodule(repoRoot, commit, { from, to }, path, [path, ...(renames.get(path) ?? [])], leaderSha, tip);
+    }
     const moved = isFile(to) && !hasPath(repoRoot, leaderSha, path) ? renamedByLeader(path) : [];
     if (moved.length > 0) {
       renames ??= renamesSince(repoRoot, commit, tip, touched);
