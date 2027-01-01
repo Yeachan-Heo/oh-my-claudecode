@@ -9,6 +9,7 @@ import { closeStore } from '../../scripts/lib/fts-store.mjs';
 import { captureObservation } from '../../scripts/lib/observation-capture.mjs';
 // @ts-expect-error the observer is a standalone JavaScript module without a declaration file
 import { IDLE_CLOSE_MS, runObserver } from '../../scripts/lib/observer.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import {
   fileObservationRows,
   HISTORY_CONTEXT_BYTES,
@@ -122,6 +123,26 @@ describe('read gate observation history (read-gate-history.mjs)', () => {
     await observe('one', file, file);
     expect(fileObservationRows({ omcRoot: root, absolutePath: file, env: ON })).toHaveLength(1);
     expect(fileObservationRows({ omcRoot: root, absolutePath: join(project, 'nope.ts'), env: ON })).toBeNull();
+  });
+
+  it('leaves the observations of an off-record session out', async () => {
+    const jev = join(holder, 'jev');
+    await observe('off record title', file, file);
+    setOffRecord({ sessionId: 'session off record title', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jev });
+    await observe('on record title', file, file);
+    const rows = fileObservationRows({ omcRoot: root, absolutePath: file, projectRoot: project, env: { ...ON, OMC_JEV_LOG_DIR: jev } });
+    expect(rows?.map((row) => row.title)).toEqual(['on record title']);
+  });
+
+  it('keeps the ten newest on-record observations when off-record ones are newer', async () => {
+    const jev = join(holder, 'jev');
+    for (let i = 0; i < 10; i++) await observe(`change ${i}`, file, file);
+    await observe('off one', file, file);
+    await observe('off two', file, file);
+    setOffRecord({ sessionId: 'session off one', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jev });
+    setOffRecord({ sessionId: 'session off two', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jev });
+    const rows = fileObservationRows({ omcRoot: root, absolutePath: file, projectRoot: project, env: { ...ON, OMC_JEV_LOG_DIR: jev } });
+    expect(rows?.map((row) => row.title)).toEqual(Array.from({ length: 10 }, (_, i) => `change ${9 - i}`));
   });
 
   it('gives mem_get the ids of the timeline, and each id reads the title of its observation', async () => {

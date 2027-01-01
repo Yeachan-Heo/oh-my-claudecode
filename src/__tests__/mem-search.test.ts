@@ -7,10 +7,11 @@
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { closeStore, openStore, search, upsert } from '../../scripts/lib/fts-store.mjs';
+import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import {
   getMem,
   indexMemSources,
@@ -315,6 +316,148 @@ describe('mem-search: private blocks', () => {
       indexMemSources(store, projectRoot);
       expect(searchMem(store, projectRoot, { query: 'PRIVWORD' })).toHaveLength(1);
     });
+    closeStore(store);
+  });
+});
+
+/** Runs `fn` with the off-record switch on and the Jev log directory (where the markers live) at `logDir`, then restores both. */
+function withOffRecordSwitch(logDir: string, fn: () => void): void {
+  const saved = { OMC_OFF_RECORD: process.env.OMC_OFF_RECORD, OMC_JEV_LOG_DIR: process.env.OMC_JEV_LOG_DIR };
+  process.env.OMC_OFF_RECORD = '1';
+  process.env.OMC_JEV_LOG_DIR = logDir;
+  try {
+    fn();
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+describe('mem-search: off-record sessions', () => {
+  let jevDir: string;
+
+  beforeEach(() => {
+    jevDir = mkdtempSync(join(realpathSync.native(tmpdir()), 'omc-mem-jev-'));
+    createdDirs.push(jevDir);
+    writeFileSync(join(transcriptDir, 'off-session.jsonl'), line('sess-off', '2026-12-06T08:00:00.000Z', 'user', 'OFFWORD kept before the switch') + '\n');
+  });
+
+  it('keeps the rows of a session switched off-record out of the index and of every read', () => {
+    const store = openMemStore(projectRoot)!;
+    withOffRecordSwitch(jevDir, () => {
+      expect(setOffRecord({ sessionId: 'sess-off', offRecord: true })).toBe(true);
+      indexMemSources(store, projectRoot);
+    });
+    expect(searchMem(store, projectRoot, { query: 'OFFWORD' })).toEqual([]);
+    expect(search(store, 'OFFWORD')).toEqual([]);
+    expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+    closeStore(store);
+  });
+
+  it('removes the rows indexed before the switch, though the transcript did not change', () => {
+    const store = openMemStore(projectRoot)!;
+    indexMemSources(store, projectRoot);
+    const [hit] = searchMem(store, projectRoot, { query: 'OFFWORD' });
+    expect(hit).toBeDefined();
+    withOffRecordSwitch(jevDir, () => {
+      expect(setOffRecord({ sessionId: 'sess-off', offRecord: true })).toBe(true);
+      expect(getMem(store, projectRoot, hit.id)).toBeNull();
+      expect(timelineMem(store, projectRoot, hit.id, { before: 1, after: 1 })).toBeNull();
+      indexMemSources(store, projectRoot);
+    });
+    expect(search(store, 'OFFWORD')).toEqual([]);
+    expect(readFileSync(join(transcriptDir, 'off-session.jsonl'), 'utf-8')).toContain('OFFWORD');
+    closeStore(store);
+  });
+
+  it('keeps the session out after omc: on-record, as session_search does', () => {
+    const store = openMemStore(projectRoot)!;
+    withOffRecordSwitch(jevDir, () => {
+      expect(setOffRecord({ sessionId: 'sess-off', offRecord: true })).toBe(true);
+      indexMemSources(store, projectRoot);
+      expect(setOffRecord({ sessionId: 'sess-off', offRecord: false })).toBe(true);
+      indexMemSources(store, projectRoot);
+    });
+    expect(searchMem(store, projectRoot, { query: 'OFFWORD' })).toEqual([]);
+    closeStore(store);
+  });
+
+  it('hides an observation row of that session from the readers', () => {
+    const store = openMemStore(projectRoot)!;
+    // The session's transcript is indexed first: an observation of a session without one is hidden anyway, so the test would pass
+    // without the off-record filter.
+    withOffRecordSwitch(jevDir, () => {
+      indexMemSources(store, projectRoot);
+      upsert(store, 'observation', 'obs-ref', [
+        { key: 'obsoff00001', pos: 1, text: 'OBSOFF observed in the off-record session', created: Date.now(), session: 'sess-off' },
+      ]);
+      expect(getMem(store, projectRoot, 'obsoff00001')).not.toBeNull();
+      expect(searchMem(store, projectRoot, { query: 'OBSOFF', kind: 'observation' })).toHaveLength(1);
+      expect(setOffRecord({ sessionId: 'sess-off', offRecord: true })).toBe(true);
+      expect(getMem(store, projectRoot, 'obsoff00001')).toBeNull();
+      expect(searchMem(store, projectRoot, { query: 'OBSOFF', kind: 'observation' })).toEqual([]);
+    });
+    closeStore(store);
+  });
+
+  it('leaves the rows of the other sessions in place when one is switched off-record', () => {
+    const store = openMemStore(projectRoot)!;
+    withOffRecordSwitch(jevDir, () => {
+      expect(setOffRecord({ sessionId: 'sess-off', offRecord: true })).toBe(true);
+      indexMemSources(store, projectRoot);
+    });
+    expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+    expect(searchMem(store, projectRoot, { query: 'unrelated' })).toHaveLength(1);
+    closeStore(store);
+  });
+
+  it('reads the session of a transcript row from session_id or message.sessionId, as session_search does', () => {
+    writeFileSync(join(transcriptDir, 'snake-session.jsonl'), [
+      JSON.stringify({
+        type: 'user', session_id: 'sess-snake', timestamp: '2026-12-06T09:00:00.000Z', cwd: projectRoot,
+        message: { role: 'user', content: 'SNAKEWORD under session_id' },
+      }),
+      JSON.stringify({
+        type: 'assistant', timestamp: '2026-12-06T09:00:01.000Z', cwd: projectRoot,
+        message: { role: 'assistant', sessionId: 'sess-snake', content: 'SNAKEWORD under message.sessionId' },
+      }),
+    ].join('\n') + '\n');
+    const store = openMemStore(projectRoot)!;
+    withOffRecordSwitch(jevDir, () => {
+      expect(setOffRecord({ sessionId: 'sess-snake', offRecord: true })).toBe(true);
+      indexMemSources(store, projectRoot);
+    });
+    expect(searchMem(store, projectRoot, { query: 'SNAKEWORD' })).toEqual([]);
+    closeStore(store);
+  });
+
+  it('brings the rows of a session back once its unreadable off-record trace reads again, without a change to the transcript', () => {
+    const store = openMemStore(projectRoot)!;
+    withOffRecordSwitch(jevDir, () => {
+      // A file where the trace directory belongs makes the trace unreadable: the session counts as off-record until it is gone.
+      writeFileSync(join(jevDir, 'off-record-seen'), '');
+      // The three transcripts on record are indexed (7 rows); the session with the unreadable trace adds nothing.
+      expect(indexMemSources(store, projectRoot)).toBe(7);
+      expect(searchMem(store, projectRoot, { query: 'OFFWORD' })).toEqual([]);
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+
+      rmSync(join(jevDir, 'off-record-seen'));
+      expect(indexMemSources(store, projectRoot)).toBe(1);
+      expect(searchMem(store, projectRoot, { query: 'OFFWORD' })).toHaveLength(1);
+    });
+    closeStore(store);
+  });
+
+  it('does not index again a session that stays off-record while its transcript is unchanged', () => {
+    const store = openMemStore(projectRoot)!;
+    withOffRecordSwitch(jevDir, () => {
+      expect(setOffRecord({ sessionId: 'sess-off', offRecord: true })).toBe(true);
+      indexMemSources(store, projectRoot);
+      expect(indexMemSources(store, projectRoot)).toBe(0);
+    });
+    expect(searchMem(store, projectRoot, { query: 'OFFWORD' })).toEqual([]);
     closeStore(store);
   });
 });

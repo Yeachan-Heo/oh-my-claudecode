@@ -615,10 +615,14 @@ interface MatchRetainer {
   readonly totalMatches: number;
 }
 
-/** Whether a session was ever switched off-record, memoized for one search: a session is checked once, not per line. */
-function offRecordChecker(): (sessionId: string) => boolean {
+/**
+ * Whether a session was ever switched off-record: the rule session_search and recall_search apply. Memoized for the caller, so a
+ * session is checked once, not per row. A row without a session is on record. Shared with mem-search.
+ */
+export function offRecordChecker(): (sessionId: string | null) => boolean {
   const known = new Map<string, boolean>();
   return (sessionId) => {
+    if (sessionId === null) return false;
     let left = known.get(sessionId);
     if (left === undefined) {
       left = offRecordEverSync(sessionId);

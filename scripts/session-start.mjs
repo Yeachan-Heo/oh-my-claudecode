@@ -34,7 +34,7 @@ import { isModelOverlayEnabled, prepareOverlay, recordsSessionModel, resolveSess
 import { clearReadDedupSession, readDedupEnabled } from './lib/read-dedup.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { quotaHorizonNote } from './lib/quota-horizon.mjs';
-import { offRecordMarkedSync } from './lib/off-record-gate.mjs';
+import { offRecordEverSync, offRecordMarkedSync } from './lib/off-record-gate.mjs';
 import { ensureBaseline, hookIntegrityMode, integrityStateDir } from './lib/hook-integrity.mjs';
 import { repoMapStartBudgetChars, repoMapStartEnabled, repoMapStartTokens } from './lib/repo-map-config.mjs';
 import {
@@ -72,7 +72,7 @@ import { startObserverInBackground } from './lib/observer-launch.mjs';
 import { startMemoryBackupInBackground, startWatchRootsInBackground } from './lib/memory-session-launch.mjs';
 import { observationIndexLines, INDEX_ROWS } from './lib/observation-index.mjs';
 import { clearBridgeContext } from './lib/memory-bridge.mjs';
-import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
+import { closeEvents, eventsDbPath, observationRowsOnRecord, observationsOn, openEvents, unmarkSessionEnded } from './lib/observation-store.mjs';
 import { shouldRegisterSkillCuratorSession, shouldSpawnSkillCuratorChild } from './lib/skill-curator-spawn.mjs';
 import { SEMANTIC_INDEX_BUILD_FLAG, startSemanticIndexBuild } from './lib/semantic-index-start.mjs';
 import { MEMORY_REFRESH_FLAG, requestMemoryRefresh, runMemoryRefresh } from './lib/memory-refresh.mjs';
@@ -2686,7 +2686,8 @@ async function externalStartMessage(directory, deadline) {
 
 const EXTERNAL_START_MAX_MS = 3000;
 
-// The observation index (OMC_OBSERVATIONS=1): the newest observations of the project. Null without the switch, the store or rows.
+// The observation index (OMC_OBSERVATIONS=1): the newest observations of the project, left out of sessions ever switched off-record.
+// Null without the switch, the store or rows.
 async function observationIndexMessage(omcRoot, directory) {
   if (!observationsOn(process.env)) return null;
   // The store opens inside the guard: a damaged or foreign events database leaves out the index, never the start context.
@@ -2694,7 +2695,7 @@ async function observationIndexMessage(omcRoot, directory) {
   try {
     db = openEvents(omcRoot, { create: false });
     if (!db) return null;
-    const rows = observationRows(db, INDEX_ROWS);
+    const rows = observationRowsOnRecord(db, INDEX_ROWS, offRecordEverSync);
     if (rows.length === 0) return null;
     const mode = explicitMode(await resolveMode({ cwd: directory, env: process.env }));
     return observationIndexLines(rows, { maxBytes: 2000, reference: eventsDbPath(omcRoot), mode: mode?.id ?? null });
