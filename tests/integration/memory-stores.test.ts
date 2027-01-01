@@ -13,12 +13,17 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+// @ts-expect-error branch-note.mjs has no declaration file
+import { recordBranchNote } from '../../scripts/lib/branch-note.mjs';
+import { recordMemoryChanges } from '../../scripts/lib/memory-history.mjs';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
+import { memoryPalaceCommand } from '../../src/cli/commands/memory-palace.js';
 import { TOOL_CATEGORIES } from '../../src/constants/index.js';
 import { MEMORY_STORES } from '../../src/features/memory/stores.js';
 import { notReviewedItemsOf } from '../../src/features/memory/transition.js';
 import { getNotepadPath } from '../../src/hooks/notepad/index.js';
-import { clearWorktreeCache } from '../../src/lib/worktree-paths.js';
+import { initProgress } from '../../src/hooks/ralph/progress.js';
+import { clearWorktreeCache, getOmcRoot } from '../../src/lib/worktree-paths.js';
 import { buildAllTools, type ToolDef } from '../../src/mcp/tool-registry.js';
 import { emptyState, writeState } from '../../src/hooks/memory-recall/state.js';
 import { appendInboxRows, withInboxLock } from '../../src/hooks/memory-capture/inbox.js';
@@ -34,7 +39,7 @@ import { wikiAddTool, wikiIngestTool, wikiLifecycleTool } from '../../src/tools/
 
 const ENV_KEYS = [
   'HOME', 'USERPROFILE', 'OMC_HOME', 'CLAUDE_CONFIG_DIR', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_STATE_DIR',
-  'OMC_ONLY_TOOLS', 'OMC_WIKI_HISTORY', 'CLAUDE_CODE_SESSION_ID',
+  'OMC_ONLY_TOOLS', 'OMC_WIKI_HISTORY', 'CLAUDE_CODE_SESSION_ID', 'OMC_MEMORY_PALACE',
 ] as const;
 
 interface Reply {
@@ -188,6 +193,52 @@ const RUNS: readonly Run[] = [
       return { content: [{ text: waiting.map((item) => item.text).join('\n') }] };
     },
   },
+  {
+    writer: 'module:memory-history',
+    store: 'claude-memory-history',
+    run: () => {
+      // One note in a Claude Code memory folder, recorded the way the prompt hook records it.
+      mkdirSync(join(base, 'claude-memory'), { recursive: true });
+      const memoryDir = realpathSync.native(join(base, 'claude-memory'));
+      writeFileSync(join(memoryDir, 'notes.md'), 'The build output lives in dist.\n');
+      recordMemoryChanges({ memoryDir, sessionId: 'register-history-session', event: 'prompt' });
+      return { content: [] };
+    },
+  },
+  {
+    writer: 'module:branch-note',
+    store: 'branch-notes',
+    run: (project) => {
+      recordBranchNote(getOmcRoot(project), {
+        directory: project,
+        sessionId: 'register-branch-session',
+        lastMessage: 'The register run ends here.',
+        env: { OMC_HANDOFF: '1' },
+      });
+      return { content: [] };
+    },
+  },
+  {
+    writer: 'module:ralph/progress',
+    store: 'ralph-progress',
+    run: (project) => {
+      initProgress(project);
+      return { content: [] };
+    },
+  },
+  {
+    writer: 'cli:omc memory palace',
+    store: 'memory-palace',
+    run: async (project) => {
+      process.env.OMC_MEMORY_PALACE = '1';
+      try {
+        const code = await memoryPalaceCommand(project, {}, { log: () => {}, error: () => {} });
+        return code === 0 ? { content: [] } : { isError: true, content: [{ text: `omc memory palace exited ${code}` }] };
+      } finally {
+        delete process.env.OMC_MEMORY_PALACE;
+      }
+    },
+  },
 ];
 
 /**
@@ -251,6 +302,13 @@ const UNRUN: Readonly<Record<string, string>> = {
   'skill:ralph': 'a skill run by the agent; not run here',
   'skill:team': 'a skill run by the agent; not run here',
   'skill:skillify': 'a skill run by the agent; not run here',
+  'script:keyword-detector.mjs': 'the UserPromptSubmit hook that records a memory change with OMC_MEMORY_HISTORY=1; the run above calls the same function, the hook itself is not run here',
+  'script:workflow-drift-guard.mjs': 'the Stop hook that saves the branch note with OMC_HANDOFF=1; the run above calls the same function, the hook itself is not run here',
+  'script:session-summary.mjs': 'a background script that writes the cached summary of a session through claude -p, a model call; not run here',
+  'cli:omc session import': 'needs a transcript in a supported format (a Claude Code or Codex rollout); the parsers are covered by src/features/session-import/__tests__',
+  'cli:omc memory corpus': 'needs OMC_OBSERVATIONS=1 and an events database with observation rows; not run here',
+  'module:learner/curator': 'needs OMC_SKILL_CURATOR=1 and a learned skill old enough to be archived; the curator tests cover it; not run here',
+  'module:tuner/skills': 'makes one model call per tuned skill; the tuner tests use a fake model; not run here',
 };
 
 /** Categories of the memory groups: the tools of these categories are checked against the register. */
