@@ -222,4 +222,11 @@ describe('dropped leader lines that the worker changed in several steps', () => 
       before: plain, dropped: text('first();', 'enableFast();', 'last();'), kept: edited, edits: [{ 'x.ts': edited }],
     })).toBe(result);
   });
+
+  it.each(['f();', 'g(1);'])('holds a worker that replaced a dropped single-letter call `%s` with another one', async (line) => {
+    const edited = text('first();', 'enableSlow();', 'last();');
+    expect(await run({
+      before: plain, dropped: text('first();', line, 'last();'), kept: edited, edits: [{ 'x.ts': edited }],
+    })).toBe('held');
+  });
 });

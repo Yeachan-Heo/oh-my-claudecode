@@ -210,13 +210,14 @@ function sharedCounts(index: NewLines, line: string): Map<number, number> {
 /** The new lines that share a word with `before` or `text`, the same line in the first commit, or have the marker or form of `before`. */
 function similarLines(index: NewLines, before: string, text: string): Set<number> {
   const places = new Set<number>();
-  if ([before, text].every((line) => topicsOf(line).size === 0)) return places;
   const add = (found: Iterable<number> = []): void => { for (const place of found) places.add(place); };
-  for (const line of new Set([before, text])) add(sharedCounts(index, line).keys());
-  if (markerOf(before) !== '') add(index.markers.get(markerOf(before)));
+  // A call or a form is structure of its own, even where all of its words are single letters.
+  if (hasCall(before)) add(index.calls);
   // Words alone have no form.
   if (!isNaming(before) && /[^x\s]/.test(formOf(before))) add(index.forms.get(formOf(before)));
-  if (hasCall(before)) add(index.calls);
+  if ([before, text].every((line) => topicsOf(line).size === 0)) return places;
+  for (const line of new Set([before, text])) add(sharedCounts(index, line).keys());
+  if (markerOf(before) !== '') add(index.markers.get(markerOf(before)));
   return places;
 }
 
