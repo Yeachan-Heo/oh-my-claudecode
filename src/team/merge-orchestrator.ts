@@ -947,13 +947,19 @@ export async function startMergeOrchestrator(
 
   /**
    * Forgets the dropped commits that a worker was held for: all of them once its work is in the leader. Before that, those whose change
-   * the leader has again stay: the merge can still fail, and the leader can drop the change once more. A commit that Git has pruned can no
-   * longer be compared.
+   * the leader has again stay: the merge can still fail, and the leader can drop the change once more. One that only takes something out
+   * stays while the worker keeps a part of that against the merge base. A commit that Git has pruned can no longer be compared.
    */
-  function releaseCarriedCommits(entry: WorkerEntry, leaderSha?: string): void {
+  function releaseCarriedCommits(entry: WorkerEntry, tips?: WorkerTips): void {
     const hadCommits = Array.from(carriedByBranch.get(entry.workerBranch) ?? []);
-    const released = hadCommits.filter((sha) => leaderSha === undefined || isMissingObject(sha) || isDroppedLeaderCommit(sha, leaderSha)
-      || !addsAnything(config.repoRoot, sha));
+    const keepsRemoval = (sha: string, { workerSha, leaderSha }: WorkerTips): boolean => {
+      const saved = loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch);
+      const bases = mergeBases(workerSha, leaderSha);
+      return saved !== undefined && bases.length > 0
+        && keepsRemovalOf(config.repoRoot, sha, carryingTipAt(config.repoRoot, saved, workerSha), bases, bases[0]!);
+    };
+    const released = hadCommits.filter((sha) => tips === undefined || isMissingObject(sha) || isDroppedLeaderCommit(sha, tips.leaderSha)
+      || (!addsAnything(config.repoRoot, sha) && !keepsRemoval(sha, tips)));
     if (released.length === 0) return;
     const kept = hadCommits.filter((sha) => !released.includes(sha));
     if (kept.length > 0) carriedByBranch.set(entry.workerBranch, new Set(kept));
@@ -982,7 +988,7 @@ export async function startMergeOrchestrator(
       if (status !== 'unknown' && heldWorkers.delete(sanitizeName(entry.workerName))) {
         unpinHeldWorker(config.repoRoot, config.teamName, entry.workerName);
       }
-      if (status !== 'unknown') releaseCarriedCommits(entry, status === 'integrated' ? undefined : tips.leaderSha);
+      if (status !== 'unknown') releaseCarriedCommits(entry, status === 'integrated' ? undefined : tips);
       if (status === 'unknown') {
         // The leader may be merging the tip it was told about while the worker commits more, so keep that tip
         // unless the worker rewrote its branch.
