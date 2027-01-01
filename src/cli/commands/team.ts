@@ -21,7 +21,7 @@ import type { MailboxRedriveResult } from '../../team/mailbox-redrive.js';
 import type { CliAgentType } from '../../team/model-contract.js';
 import type { PreflightFinding, PreflightWorker } from '../../team/start-preflight.js';
 import type { WakeReport, WakeReportWorker, WakeWorkerOutcome } from '../../team/team-wake.js';
-import type { TeamWaitResult } from '../../team/team-wait.js';
+import type { TeamWaitQuestion, TeamWaitResult } from '../../team/team-wait.js';
 import type { WorkerReadEntry, WorkerReadResult } from '../../team/worker-read.js';
 import { isValidTeamInstanceId, type TeamTaskDelegationPlan } from '../../team/types.js';
 import { loadConfig } from '../../config/loader.js';
@@ -1407,6 +1407,12 @@ function parseTeamWaitArgs(args: string[]): TeamWaitArgs {
   return { team, timeoutMs: timeoutMs ?? TEAM_WAIT_DEFAULT_TIMEOUT_MINUTES * 60_000, silenceMs, json };
 }
 
+/** One line per open question of `omc team wait`; line breaks and quotes in the worker's text are flattened onto the line. */
+function formatWaitQuestion(question: TeamWaitQuestion): string {
+  const flat = (value: string): string => value.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim();
+  return `question worker=${flat(question.worker)} message_id=${flat(question.message_id)} text="${flat(question.text).replace(/"/g, "'")}"`;
+}
+
 async function handleTeamWait(args: string[], cwd: string): Promise<void> {
   let parsed: TeamWaitArgs;
   try {
@@ -1450,6 +1456,7 @@ async function handleTeamWait(args: string[], cwd: string): Promise<void> {
       waited_ms: result.waited_ms,
       tasks: result.tasks,
       workers,
+      questions: result.questions,
       next: result.next,
     }));
     return;
@@ -1457,6 +1464,7 @@ async function handleTeamWait(args: string[], cwd: string): Promise<void> {
   console.log(`team=${result.team} reason=${result.reason} waited=${Math.floor(result.waited_ms / 60_000)}m`);
   const now = Date.parse(result.at);
   for (const entry of result.workers) console.log(formatWorkerAttention(entry, now));
+  for (const question of result.questions) console.log(formatWaitQuestion(question));
   if (result.tasks) {
     const counts = result.tasks;
     console.log(`tasks: total=${counts.total} pending=${counts.pending} blocked=${counts.blocked} in_progress=${counts.in_progress} completed=${counts.completed} failed=${counts.failed}`);
