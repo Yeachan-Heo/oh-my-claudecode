@@ -1,8 +1,11 @@
 import { blobHunksOf } from './line-history.js';
 import { JOINED_HISTORY, SYMLINK_MODE, changedPaths, entryAt, git, renamesSince } from './undone-change.js';
 
-/** What a held worker had when it was recorded, and in each of its commits after it rewrote its branch, the last one first. */
-function statesOf(repoRoot: string, tip: string): string[] {
+/**
+ * What a held worker had when it was recorded, and in each of its commits after it rewrote its branch, the last one first. Only what it had
+ * since it got `commit` counts: the one before, such as an earlier squash, cannot have kept or taken back anything of it.
+ */
+function statesOf(repoRoot: string, tip: string, commit: string): string[] {
   const states = [tip];
   for (const line of git(repoRoot, 'log', '--first-parent', '--no-show-signature', '--format=%P%x00%s', tip).toString('utf-8').split('\n')) {
     const [parents, subject] = line.split('\0');
@@ -10,7 +13,9 @@ function statesOf(repoRoot: string, tip: string): string[] {
     if (subject !== JOINED_HISTORY || !saved) break;
     states.push(saved);
   }
-  return states;
+  if (states.length === 1) return states;
+  const since = new Set(git(repoRoot, 'rev-list', '--ancestry-path', `${commit}..${tip}`).toString('utf-8').split('\n'));
+  return states.filter((state) => state === tip || state === commit || since.has(state));
 }
 
 /** The numbers of the lines of one file version that another does not have. */
@@ -31,7 +36,7 @@ export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, ba
   // Symlinks and submodules have no lines: only the whole entry can be removed.
   const links = changes.filter(([, { from, to }]) => (from.mode === SYMLINK_MODE || from.mode === '160000') && to.mode === '000000');
   if ((files.length === 0 && links.length === 0) || bases.length === 0) return false;
-  const states = statesOf(repoRoot, tip);
+  const states = statesOf(repoRoot, tip, commit);
   let renames: Map<string, Set<string>> | undefined;
   const renamed = (path: string): Set<string> | undefined => (renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path);
   const keepsFile = files.some(([path, { from, to }]) => {
@@ -76,7 +81,7 @@ export function keepsModeChangeOf(repoRoot: string, commit: string, tip: string,
   const changes = Array.from(changedPaths(repoRoot, `${commit}^`, commit))
     .filter(([, { from, to }]) => from.mode !== to.mode && from.mode.startsWith('100') && to.mode.startsWith('100'));
   if (changes.length === 0 || bases.length === 0) return false;
-  const states = statesOf(repoRoot, tip);
+  const states = statesOf(repoRoot, tip, commit);
   let renames: Map<string, Set<string>> | undefined;
   return changes.some(([path, { from, to }]) => {
     const others = [leaderSha, ...bases].map((sha) => entryAt(repoRoot, sha, path));
