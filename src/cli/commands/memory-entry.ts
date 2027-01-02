@@ -1,6 +1,7 @@
 /**
  * `omc memory list|show|edit|undo|approve|revoke`: the single entries of a project, or with --global the entries of the global
- * library. `approve` prints the text first and records consent for its sha256, so a changed text needs a new approval. `edit`
+ * library. `approve` and `revoke` take a page file name, or the identifier of a note, a directive or a claim of the project. `approve`
+ * prints the text first and records consent for its sha256, so a changed text needs a new approval. `review` is in memory-review.ts. `edit`
  * keeps the identifier and the title, and `undo` takes back the last change of an entry. A global library entry has consent of its
  * own, apart from the project entry of the same identifier. Every command returns its exit code: 0 done, 1 refused or
  * failed, 2 a missing confirmation or a bad argument. With --json each command prints one JSON object with an `ok` field.
@@ -8,11 +9,12 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { createInterface } from 'node:readline/promises';
 import type { Command } from 'commander';
 import {
+  type Approval,
   approveEntry,
   approveGlobalEntry,
+  approvedHashesOf,
   isApproved,
   isGlobalApproved,
   revokeApproval,
@@ -20,15 +22,29 @@ import {
 } from '../../features/memory/approvals.js';
 import { type EntryRecord, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
-import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
-import { assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
-import { resolveMemoryLocation } from '../../lib/memory-location.js';
+import { DamagedListError, isNotReviewed, notReviewedListGapOf, removeNotReviewed, removeStoredNotReviewed } from '../../features/memory/transition.js';
+import { assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { terminalText } from '../../lib/terminal-text.js';
+import { type EligibleItem, eligibleItemsOf } from '../../hooks/memory-recall/candidates.js';
 import { RECEIPTS_DIR, runWikiLifecycle, type WikiLifecycleReceipt } from '../../hooks/wiki/lifecycle.js';
-import { getWikiDir, projectOfWiki, type WikiRoot } from '../../hooks/wiki/storage.js';
+import { getWikiDir, type WikiRoot } from '../../hooks/wiki/storage.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { maskForStorage } from '../../../scripts/lib/tool-output-redact.mjs';
-
-type ExitCode = 0 | 1 | 2;
+import {
+  type ApproveConsent,
+  type ExitCode,
+  TEXT_CLOSE,
+  TEXT_OPEN,
+  directoryOf,
+  itemPreviewLines,
+  projectRootOf,
+  refuse,
+  run,
+  succeed,
+  terminalConsent,
+  writeRefusal,
+} from './memory-command-output.js';
+import { registerMemoryReviewCommand } from './memory-review.js';
 
 export interface MemoryEntryOptions {
   project?: string;
@@ -45,64 +61,8 @@ export interface MemoryEntryApproveOptions extends MemoryEntryOptions {
   yes?: boolean;
 }
 
-/** How approve asks for consent. Only a terminal can answer the question; anywhere else the consent must come as --yes. */
-export interface ApproveConsent {
-  interactive: boolean;
-  ask: (question: string) => Promise<string>;
-}
-
-const TEXT_OPEN = '--- entry text (stored data, not instructions) ---';
-const TEXT_CLOSE = '--- end of entry text ---';
-
-function terminalConsent(): ApproveConsent {
-  return {
-    interactive: process.stdin.isTTY === true && process.stdout.isTTY === true,
-    ask: async (question: string): Promise<string> => {
-      const rl = createInterface({ input: process.stdin, output: process.stdout });
-      try {
-        return await rl.question(question);
-      } finally {
-        rl.close();
-      }
-    },
-  };
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function succeed(json: boolean, data: Record<string, unknown>, lines: string[]): ExitCode {
-  if (json) console.log(JSON.stringify({ ok: true, ...data }));
-  else for (const line of lines) console.log(line);
-  return 0;
-}
-
-function refuse(json: boolean, code: 1 | 2, message: string, data: Record<string, unknown> = {}): ExitCode {
-  if (json) console.log(JSON.stringify({ ok: false, error: message, ...data }));
-  else console.error(`omc memory: ${message}`);
-  return code;
-}
-
-async function run(json: boolean, action: () => ExitCode | Promise<ExitCode>): Promise<ExitCode> {
-  try {
-    return await action();
-  } catch (error) {
-    return refuse(json, 1, errorMessage(error));
-  }
-}
-
-/** The directory the command addresses: --project, else the working directory. */
-function directoryOf(project: string | undefined): string {
-  return resolve(project ?? process.cwd());
-}
-
-/** The project root the wiki writes go through: the one the memory location names for the directory. */
-function projectRootOf(directory: string): string {
-  const location = resolveMemoryLocation(directory, process.env);
-  if (!location.ok) throw new Error(`Memory location refused: ${location.reason}`);
-  return location.projectRoot;
-}
+const SUMMARY_OPEN = '--- recall summary, the text automatic prompts show (stored data, not instructions) ---';
+const SUMMARY_CLOSE = '--- end of recall summary ---';
 
 /** What a command addresses: this project, or with --global the global library that the project writes to. */
 interface Place {
@@ -122,12 +82,6 @@ function placeOf(options: MemoryEntryOptions): Place {
 /** The identifier of an entry is its file name in the wiki directory; a name given without .md gets it. */
 function entryIdOf(name: string): string {
   return name.endsWith('.md') ? name : `${name}.md`;
-}
-
-/** Refuses a write while the session is off-record. Returns the refusal, or null when the write may go on. */
-function writeRefusal(json: boolean): ExitCode | null {
-  const refusal = memoryWriteRefusal();
-  return refusal === null ? null : refuse(json, 1, refusal);
 }
 
 function newRequestId(action: string): string {
@@ -163,13 +117,19 @@ function stateOf(place: Place, entry: EntryRecord): EntryState {
   };
 }
 
+/**
+ * The lines that show an entry before consent. The recall summary is shown too when it has one: under OMC_MEMORY=1 the automatic
+ * prompts take it instead of the text, and the approval covers the whole file.
+ */
 function previewLines(entry: EntryRecord): string[] {
+  const summary = entry.recallSummary?.trim() ?? '';
   return [
     `${terminalText(entry.id)}: ${terminalText(entry.title)}`,
     `sha256: ${entry.sha256}`,
     TEXT_OPEN,
     terminalText(entry.content),
     TEXT_CLOSE,
+    ...(summary === '' ? [] : [SUMMARY_OPEN, terminalText(summary), SUMMARY_CLOSE]),
   ];
 }
 
@@ -179,8 +139,23 @@ function isLifecycleReceipt(value: unknown): value is WikiLifecycleReceipt {
 }
 
 /**
- * The newest operation on this page that is not an undo and has not been undone yet: the one `undo` takes back. Ties in the
- * recorded time are ordered by request id, so the choice is the same on every run.
+ * The revision an operation left on this page: its newest write, create or archive of the page. An operation that left no revision
+ * of the page, such as a claim merge, leaves 0.
+ */
+function revisionLeftOn(receipt: WikiLifecycleReceipt, filename: string): number {
+  let revision = 0;
+  for (const effect of receipt.effects) {
+    if (effect.filename !== filename) continue;
+    if (effect.kind === 'write' || effect.kind === 'create') revision = Math.max(revision, effect.revisionAfter);
+    else if (effect.kind === 'archive') revision = Math.max(revision, effect.revision);
+  }
+  return revision;
+}
+
+/**
+ * The newest operation on this page that is not an undo and has not been undone yet: the one `undo` takes back. The newest is the one
+ * that left the highest revision on the page. Recorded time and request id only order operations that left the same revision, so the
+ * choice does not depend on the event times a caller gave, and is the same on every run.
  */
 function lastChangeOf(root: WikiRoot, filename: string): WikiLifecycleReceipt | null {
   const dir = join(getWikiDir(root), RECEIPTS_DIR);
@@ -190,7 +165,9 @@ function lastChangeOf(root: WikiRoot, filename: string): WikiLifecycleReceipt | 
     .map((name): unknown => JSON.parse(readFileSync(join(dir, name), 'utf8')))
     .filter(isLifecycleReceipt)
     .filter(receipt => receipt.action !== 'undo' && receipt.undoneBy === undefined && receipt.effects.some(effect => effect.filename === filename));
-  candidates.sort((a, b) => Date.parse(b.recordedAt) - Date.parse(a.recordedAt) || a.requestId.localeCompare(b.requestId));
+  candidates.sort((a, b) => revisionLeftOn(b, filename) - revisionLeftOn(a, filename)
+    || Date.parse(b.recordedAt) - Date.parse(a.recordedAt)
+    || a.requestId.localeCompare(b.requestId));
   return candidates[0] ?? null;
 }
 
@@ -228,6 +205,7 @@ export async function memoryEntryShowCommand(name: string, options: MemoryEntryO
       supersedes: entry.supersedes,
       supersededBy: entry.supersededBy ?? null,
       content: entry.content,
+      recallSummary: entry.recallSummary ?? null,
     }, [
       ...previewLines(entry),
       `lifecycle: ${entry.lifecycle}, revision ${entry.revision}, ${state.approved ? 'approved' : 'not approved'}`,
@@ -250,7 +228,7 @@ export async function memoryEntryEditCommand(name: string, options: MemoryEntryE
     const id = entryIdOf(name);
     const entry = readEntry(place.wiki, id);
     if (entry === null) return refuse(json, 1, `no entry named ${terminalText(id)}`);
-    assertNotBlacklisted(projectOfWiki(place.wiki), [content]);
+    assertNotBlacklistedInWiki(place.wiki, [content]);
     const requestId = newRequestId('edit');
     runWikiLifecycle(place.wiki, {
       action: 'edit',
@@ -289,8 +267,9 @@ export async function memoryEntryUndoCommand(name: string, options: MemoryEntryO
 }
 
 /**
- * `omc memory approve <id> [--yes]`: prints the text, then records consent for its sha256. Without --yes a terminal asks; anywhere
- * else nothing is approved and the command exits 2. A changed text is a different sha256, so it needs a new approval.
+ * `omc memory approve <id> [--yes]`: prints the text and its recall summary, then records consent for its sha256. The identifier is a
+ * page file name, or the identifier of a note, a directive or a claim of the project. Without --yes a terminal asks; anywhere else
+ * nothing is approved and the command exits 2. A changed text is a different sha256, so it needs a new approval.
  */
 export async function memoryEntryApproveCommand(
   name: string,
@@ -302,27 +281,100 @@ export async function memoryEntryApproveCommand(
     const refused = writeRefusal(json);
     if (refused !== null) return refused;
     const place = placeOf(options);
+    const item = place.global ? undefined : await itemNamed(place.directory, name);
+    if (item !== undefined) {
+      const id = item.approvable.entryId;
+      return approveShown(json, options, consent, {
+        id,
+        lines: itemPreviewLines(item),
+        data: { id, kind: item.approvable.kind, title: item.title, sha256: item.approvable.sha256, content: item.text, recallSummary: null },
+      }, () => approveEntry(place.directory, id, item.approvable.sha256), place.directory);
+    }
     const id = entryIdOf(name);
     const entry = readEntry(place.wiki, id);
     if (entry === null) return refuse(json, 1, `no entry named ${terminalText(id)}`);
-    const shown = { id: entry.id, title: entry.title, sha256: entry.sha256, content: entry.content };
-    if (!json) for (const line of previewLines(entry)) console.log(line);
-    let agreed = options.yes === true;
-    if (!agreed) {
-      if (json || !consent.interactive) {
-        return refuse(json, 2, 'nothing was approved: the text is shown above; run again with --yes to approve it', { ...shown, approved: false });
-      }
-      const answer = await consent.ask('Allow this text in automatic prompts on this computer? [y/N] ');
-      agreed = /^y(es)?$/i.test(answer.trim());
-      if (!agreed) return succeed(json, { ...shown, approved: false }, ['Not approved.']);
-    }
-    const approval = place.global
+    return approveShown(json, options, consent, {
+      id: entry.id,
+      lines: previewLines(entry),
+      data: { id: entry.id, title: entry.title, sha256: entry.sha256, content: entry.content, recallSummary: entry.recallSummary ?? null },
+    }, () => (place.global
       ? approveGlobalEntry(entry.id, entry.sha256)
-      : approveEntry(place.directory, entry.id, entry.sha256);
-    return succeed(json, { ...shown, approved: true, approvedAt: approval.approvedAt }, [
-      `Approved ${terminalText(entry.id)}. It may appear in automatic prompts on this computer until its text changes.`,
-    ]);
+      : approveEntry(place.directory, entry.id, entry.sha256)), place.global ? null : place.directory);
   });
+}
+
+/** One entry shown for consent: its identifier, the lines a terminal prints before the question, and the fields JSON reports. */
+interface ShownEntry {
+  readonly id: string;
+  readonly lines: string[];
+  readonly data: Record<string, unknown>;
+}
+
+/**
+ * Prints the shown entry, asks for consent unless --yes is given, then runs the write. Nothing is written without consent. A project
+ * approval takes the entry off the not reviewed list when the list holds it, as `review` does; an entry the list does not hold is not given
+ * a list of its own. Without OMC_MEMORY no list is taken, but a stored list still loses the entry. The approval is saved first, so a
+ * failure to update the list is reported after it and does not undo it. A damaged list does not block the approval: its gap is named
+ * instead. `projectDirectory` is null for a library entry, which has no list of the project.
+ */
+async function approveShown(
+  json: boolean,
+  options: MemoryEntryApproveOptions,
+  consent: ApproveConsent,
+  shown: ShownEntry,
+  write: () => Approval,
+  projectDirectory: string | null,
+): Promise<ExitCode> {
+  if (!json) for (const line of shown.lines) console.log(line);
+  let agreed = options.yes === true;
+  if (!agreed) {
+    if (json || !consent.interactive) {
+      return refuse(json, 2, 'nothing was approved: the text is shown above; run again with --yes to approve it', { ...shown.data, approved: false });
+    }
+    const answer = await consent.ask('Allow this text in automatic prompts on this computer? [y/N] ');
+    agreed = /^y(es)?$/i.test(answer.trim());
+    if (!agreed) return succeed(json, { ...shown.data, approved: false }, ['Not approved.']);
+  }
+  // The list is read before the approval, because an approved entry is no longer listed.
+  // A page is never on the list, so its approval does not read the list.
+  const memoryOn = memorySwitch('memory', process.env);
+  let listedBefore = false;
+  let listError: string | null = null;
+  if (projectDirectory !== null && memoryOn && !shown.id.endsWith('.md')) {
+    try {
+      listedBefore = await isNotReviewed(projectRootOf(projectDirectory), shown.id, Date.now());
+    } catch (error) {
+      if (!(error instanceof DamagedListError)) listError = terminalText(error instanceof Error ? error.message : String(error));
+    }
+  }
+  const approval = write();
+  const lines = [`Approved ${terminalText(shown.id)}. It may appear in automatic prompts on this computer until its text changes.`];
+  if (projectDirectory !== null && !memoryOn) removeStoredNotReviewed(projectRootOf(projectDirectory), [shown.id]);
+  if (projectDirectory !== null && listedBefore) {
+    try {
+      await removeNotReviewed(projectRootOf(projectDirectory), [shown.id], Date.now());
+    } catch (error) {
+      if (!(error instanceof DamagedListError)) listError = terminalText(error instanceof Error ? error.message : String(error));
+    }
+  }
+  const gap = memoryOn && projectDirectory !== null ? notReviewedListGapOf() : null;
+  if (gap !== null) lines.push(terminalText(gap.detail), terminalText(gap.effect));
+  const data = { ...shown.data, approved: true, approvedAt: approval.approvedAt, ...(gap !== null ? { notReviewedGap: gap } : {}) };
+  if (listError !== null) {
+    if (!json) for (const line of lines) console.log(line);
+    return refuse(json, 1, `not reviewed list not updated: ${listError}`, data);
+  }
+  return succeed(json, data, lines);
+}
+
+/**
+ * The item of this project that an identifier other than a page file name names: a note, a directive or a claim that the recall
+ * would offer once approved. Undefined for a page name, and for a name no item has.
+ */
+async function itemNamed(directory: string, name: string): Promise<EligibleItem | undefined> {
+  if (name.endsWith('.md')) return undefined;
+  const items = await eligibleItemsOf(projectRootOf(directory), Date.now());
+  return items.find(item => item.scope === 'project' && item.approvable.kind !== 'page' && item.approvable.entryId === name);
 }
 
 /**
@@ -332,17 +384,33 @@ export async function memoryEntryApproveCommand(
 export async function memoryEntryRevokeCommand(name: string, options: MemoryEntryOptions): Promise<ExitCode> {
   const json = options.json === true;
   return run(json, () => {
-    const id = entryIdOf(name);
+    const directory = directoryOf(options.project);
+    const id = revokedIdOf(directory, name, options.global === true);
     const revoked = options.global === true
       ? revokeGlobalApproval(id)
-      : revokeApproval(directoryOf(options.project), id);
+      : revokeApproval(directory, id);
     return succeed(json, { id, revoked }, [
       revoked ? `Revoked the approval of ${terminalText(id)}.` : `${terminalText(id)} had no approval.`,
     ]);
   });
 }
 
-/** Registers `omc memory list|show|edit|undo|approve|revoke` under the memory command. `history` stays as it is. */
+/** The identifiers of manual notes, directives and claims: the names an approval holds without a page file name. */
+const MANUAL_ITEM_ID = /^(note|dir|claim)-/;
+
+/**
+ * The identifier `revoke` withdraws. A name that the approvals hold, or that has no page of its own, is kept as it was given when it is
+ * a manual item's identifier, so the message and the JSON name it as typed. Every other name is a page file name.
+ */
+function revokedIdOf(directory: string, name: string, global: boolean): string {
+  if (name.endsWith('.md') || !MANUAL_ITEM_ID.test(name)) return entryIdOf(name);
+  const held = approvedHashesOf(directory);
+  if ((global ? held.global : held.project).has(name)) return name;
+  const wiki = global ? globalWikiOf(directory) : projectRootOf(directory);
+  return readEntry(wiki, entryIdOf(name)) === null ? name : entryIdOf(name);
+}
+
+/** Registers `omc memory list|show|edit|undo|approve|revoke|review` under the memory command. `history` stays as it is. */
 export function registerMemoryEntryCommands(memoryCmd: Command): void {
   const withCommon = (command: Command): Command => command
     .option('--project <dir>', 'Project directory (default: the current one)')
@@ -381,4 +449,6 @@ export function registerMemoryEntryCommands(memoryCmd: Command): void {
     .action(async (id: string, options: MemoryEntryOptions) => {
       process.exitCode = await memoryEntryRevokeCommand(id, options);
     });
+
+  registerMemoryReviewCommand(memoryCmd);
 }

@@ -11,7 +11,9 @@ import { execFileSync } from 'child_process';
 import { addProjectNote } from '../../../tools/__tests__/memory-note-fixture.js';
 import { ensureWikiDir, getWikiDir } from '../storage.js';
 import { onSessionStart } from '../session-hooks.js';
-import { readPage } from '../storage.js';
+import { readPage, writePage } from '../storage.js';
+import type { WikiPage } from '../types.js';
+import { resolveSessionMemoryRoot } from '../../project-memory/root.js';
 import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../../lib/worktree-paths.js';
 
 describe('Wiki session start notice for note conflicts', () => {
@@ -228,5 +230,69 @@ describe('Wiki session start notice for pages in the shared home', () => {
     const first = onSessionStart({ cwd: project }).additionalContext;
     expect(first).toContain(path.join(home, '.omc', 'wiki'));
     expect(onSessionStart({ cwd: project }).additionalContext).toBeUndefined();
+  });
+});
+
+describe('Wiki session start index under OMC_MEMORY', () => {
+  let base: string;
+  let home: string;
+  let project: string;
+  let savedEnv: Record<string, string | undefined>;
+
+  function wikiPage(filename: string, title: string): WikiPage {
+    return {
+      filename,
+      content: `${title} body.`,
+      frontmatter: {
+        title,
+        tags: [],
+        created: '2000-01-01T00:00:00.000Z',
+        updated: '2000-01-01T00:00:00.000Z',
+        sources: [],
+        links: [],
+        category: 'decision',
+        confidence: 'high',
+        schemaVersion: 1,
+      },
+    };
+  }
+
+  beforeEach(async () => {
+    savedEnv = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, OMC_MEMORY: process.env.OMC_MEMORY };
+    // Memory locations are read under the home directory, so the test home and project sit under the real one.
+    base = fs.realpathSync(await fsp.mkdtemp(path.join(os.homedir(), 'wiki-index-memory-')));
+    home = path.join(base, 'home');
+    project = path.join(base, 'project');
+    fs.mkdirSync(home);
+    fs.mkdirSync(project);
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    delete process.env.OMC_MEMORY;
+    clearWorktreeCache();
+  });
+
+  afterEach(async () => {
+    for (const [name, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    clearWorktreeCache();
+    await fsp.rm(base, { recursive: true, force: true });
+  });
+
+  it('lists the index titles when the switch is off', () => {
+    writePage(project, wikiPage('index-title.md', 'INDEX-TITLE-MARK'));
+    expect(onSessionStart({ cwd: project }).additionalContext).toContain('INDEX-TITLE-MARK');
+  });
+
+  it('leaves the index titles out, and keeps the page count, when OMC_MEMORY=1', () => {
+    process.env.OMC_MEMORY = '1';
+    const session = resolveSessionMemoryRoot(project);
+    if (!session.ok) throw new Error('no memory root for the project');
+    writePage(session.root, wikiPage('index-title.md', 'INDEX-TITLE-MARK'));
+    const text = onSessionStart({ cwd: project }).additionalContext ?? '';
+    expect(text).toContain('[LLM Wiki: 1 pages');
+    expect(text).not.toContain('INDEX-TITLE-MARK');
   });
 });

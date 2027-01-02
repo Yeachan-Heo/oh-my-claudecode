@@ -142,7 +142,7 @@ You have an active work plan with incomplete tasks. Continue working.
 RULES:
 - Proceed without asking for permission
 - Mark each checkbox [x] in the plan file when done
-- Use the notepad at .omc/notepads/{PLAN_NAME}/ to record learnings
+- Save learnings with notepad_write_working so they persist across compaction
 - Do not stop until all tasks are complete
 - If blocked, document the blocker and move to the next task`;
 

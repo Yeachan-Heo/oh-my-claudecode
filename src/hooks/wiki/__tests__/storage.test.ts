@@ -24,6 +24,7 @@ import {
   appendLog,
   titleToSlug,
   withWikiLock,
+  renderIndex,
   updateIndexUnsafe,
 } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
@@ -884,6 +885,38 @@ updated: 2025-01-01T00:00:00.000Z
       expect(index).toContain('## reference');
       expect(index).toContain('[Arch](arch.md)');
       expect(index).toContain('[Ref](ref.md)');
+    });
+  });
+
+  describe('renderIndex', () => {
+    it('marks a page whose lifecycle this version does not know, and leaves the other pages as they are', () => {
+      const known = makePage({
+        filename: 'known.md',
+        frontmatter: { ...makePage().frontmatter, title: 'Known', category: 'reference' },
+        content: 'Known summary.\n',
+      });
+      const unknown = makePage({
+        filename: 'unknown.md',
+        frontmatter: { ...makePage().frontmatter, title: 'Unknown', category: 'reference', extra: ['lifecycle: parked'] },
+        content: 'Unknown summary.\n',
+      });
+
+      const text = renderIndex([known, unknown], '2025-01-02T00:00:00.000Z');
+
+      expect(text).toContain('- [Known](known.md) — Known summary.\n');
+      expect(text).toContain('- [Unknown](unknown.md) — Unknown summary. (lifecycle this version does not know)\n');
+    });
+
+    it('renders a plain page exactly as before', () => {
+      const known = makePage({
+        filename: 'known.md',
+        frontmatter: { ...makePage().frontmatter, title: 'Known', category: 'reference' },
+        content: 'Known summary.\n',
+      });
+
+      expect(renderIndex([known], '2025-01-02T00:00:00.000Z')).toBe(
+        '# Wiki Index\n\n> 1 pages | Last updated: 2025-01-02T00:00:00.000Z\n\n## reference\n\n- [Known](known.md) — Known summary.\n',
+      );
     });
   });
 

@@ -7,28 +7,40 @@
  * Registered only when OMC_RECALL_SEARCH=1 is set when the server starts: in the standalone registry (tool-registry.ts), in the
  * in-process server (omc-tools-server.ts) and in the public aggregate `allCustomTools` (index.ts).
  * With OMC_MEMORY_INDEX=1 the notepad, project-memory and wiki scopes are answered by the memory index, whose hits are not counted again.
- * With OMC_MEMORY=1 the wiki scope is the memory groups, merged by mergeMemoryResults in this order: this project's wiki (and the
- * wiki of its linked worktree, labelled with its branch), its team folder, the global library, then other consented projects (at
- * most two). Claude Code notes come right after this project's wiki. A superseded or withdrawn page is read only to hide its copies.
+ * With OMC_MEMORY=1 the wiki scope is the memory groups: this project's wiki (and the wiki of its linked worktree, labelled with its
+ * branch), its notes and directives, its Claude Code notes, its team folder and the global library are ranked together by rankMemory,
+ * and mergeMemoryResults orders them in windows of score, newest day first; other consented projects come last (at most two). The
+ * project's pages, notes and directives and the library's pages come from one index search. Every index search of one call takes the same
+ * query vector, so the query is embedded once. A superseded or
+ * withdrawn page is read only to hide its copies.
+ * Under OMC_MEMORY=1 a reply keeps each hit's whole text up to 16 000 bytes; a hit that is cut names `memory_entry show` with its ref when that ref opens an entry.
+ * The refs of the memory groups are the kinds of entry-ref.ts, so each source has a ref of its own that memory_entry show opens.
  * The arguments about, as_of, refine and projects exist only with OMC_MEMORY=1.
  */
 
-import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, join } from 'node:path';
 import { z } from 'zod';
 import { readNotepad } from '../hooks/notepad/index.js';
 import { loadProjectMemory } from '../hooks/project-memory/index.js';
+import type { CustomNote, ProjectMemory, UserDirective } from '../hooks/project-memory/types.js';
+import { isDirectiveActive } from '../hooks/project-memory/directive-lifecycle.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
+import { stripPrivate } from '../../scripts/lib/private-tags.mjs';
+import { branchNameOf, encodeEntryRef, isLinkedWorktree, pageFileOf, parseEntryRef } from '../features/memory/entry-ref.js';
+import { isAutomaticNote } from '../hooks/memory-recall/candidates.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import { sha256Hex } from '../hooks/wiki/history.js';
 import { edgeLine, neighborsOf } from '../hooks/wiki/graph.js';
-import { type MemoryRankCandidate, rankMemory } from '../hooks/wiki/memory-rank.js';
-import { getWikiDir, isActivePage, readAllPages, readPageFile, serializePage, type GlobalWiki } from '../hooks/wiki/storage.js';
+import { type MemoryRankCandidate, type MemoryRankQuery, rankMemory } from '../hooks/wiki/memory-rank.js';
+import { getWikiDir, hasUnknownLifecycle, isActivePage, readAllPages, readPageFile, serializePage, type GlobalWiki } from '../hooks/wiki/storage.js';
 import type { WikiPage } from '../hooks/wiki/types.js';
 import { globalWikiOf } from '../features/memory/global.js';
 import { entriesAt } from '../features/memory/past.js';
+import { trustedDirectory } from '../lib/trusted-directory.js';
+import { approvedHashesOf, approvedHashesUnder, GLOBAL_STORAGE_KEY } from '../features/memory/approvals.js';
+import { approvableOf } from '../features/memory/approvable.js';
 import { otherHitKey, searchConsentedProjects } from '../features/memory/project-search.js';
 import { type MemoryCandidate, type MemoryGroup, type MemoryState, mergeMemoryResults } from '../features/memory/merge-results.js';
 import { readOtherTeamEntries, type TeamEntry } from '../features/memory/team.js';
@@ -36,13 +48,19 @@ import { TeamKeysError } from '../features/memory/team-link.js';
 import {
   foldText,
   memoryIndexEnabled,
+  type MemoryDoc,
   type MemoryKind,
   type MemoryMatchMode,
   type MemoryScope,
   type MemoryWikiMatch,
+  type MemoryWikiSearch,
   nativeMemoryDocs,
+  originWeight,
+  searchGlobalLibrary,
   searchMemoryWiki,
+  sharedQueryVector,
   tokensOf,
+  wikiOriginOf,
 } from '../hooks/wiki/memory-index.js';
 import { isSharedMemoryEnabled, listEntries, listNamespaces, readEntry } from '../lib/shared-memory.js';
 import {
@@ -52,6 +70,7 @@ import {
   validateWorkingDirectory,
   validateWorkingDirectoryOrLinkedWorktree,
 } from '../lib/worktree-paths.js';
+import { NO_PROJECT_REASON, type NoProject, noProjectOf } from '../lib/memory-location.js';
 import { searchSessionHistory } from '../features/session-history-search/index.js';
 import { maskSessionText } from './session-history-tools.js';
 import {
@@ -77,10 +96,12 @@ const STORE_FETCH_FACTOR = 4;
 const STORE_FETCH_MAX = 40;
 /** The longest reply, in bytes. */
 const REPLY_MAX_BYTES = 3000;
+/** The longest reply under OMC_MEMORY=1, in bytes: each hit keeps its whole text while the reply fits. */
+const MEMORY_REPLY_MAX_BYTES = 16000;
 /** The longest block of neighbour lines, in bytes, and how many edges it may name. Neighbours never take a hit's place. */
 const NEIGHBOR_MAX_BYTES = 600;
 const NEIGHBOR_MAX_LINES = 5;
-/** The order of scopes in the reply, lower first. Memory hits carry their own order (see MEMORY_TIER). */
+/** The order of scopes in the reply, lower first. Memory hits carry their own order (see mergeMemoryResults). */
 const SCOPE_RANK: Record<RecallScope, number> = {
   notepad: 0,
   'project-memory': 0,
@@ -91,17 +112,20 @@ const SCOPE_RANK: Record<RecallScope, number> = {
 };
 /** An output hit below half of the query words comes after session history. */
 const OUTPUT_LOW_RANK = 30;
-/** The order of the memory groups under OMC_MEMORY=1, lower first: this project, its Claude notes, team, library, other projects. */
-const MEMORY_TIER: Record<MemoryGroup['scope'], number> = { project: 0, team: 2, global: 3, 'other-project': 4, session: 5 };
+/** The order class of the project memory notes under OMC_MEMORY=1, after the wiki pages (lower first). */
 const NOTES_TIER = 1;
+/** The order class of a result of another consented project under OMC_MEMORY=1, after the notes (lower first). */
+const OTHER_PROJECT_TIER = 4;
+/** The notice of a reply whose query vector was not computed: its hits are keyword hits. */
+const QUERY_NOT_EMBEDDED_NOTICE = 'vector search: query not embedded';
+/** The notice of a reply whose library index did not answer: the library was not searched for it. */
+const LIBRARY_NOT_SEARCHED_NOTICE = 'global library not searched: its index did not answer';
 /** Top-level project memory fields that hold no recallable facts. */
 const PROJECT_MEMORY_METADATA = new Set(['version', 'lastScanned', 'projectRoot']);
 /** A session transcript holds a recall_search call as a tool_use block (its name, then its input), and its reply as a tool_result that starts with `recall_search:`. Tested on the start of the entry's text. */
 const RECALL_CALL = /^(?:\S*__)?recall_search[: ]/;
 const EPOCH_DAY = '1970-01-01';
 const NO_ORDER = Number.MAX_SAFE_INTEGER;
-/** The longest a git call may run, in milliseconds. */
-const GIT_TIMEOUT_MS = 5000;
 
 export interface RecallHit {
   scope: RecallScope;
@@ -116,8 +140,14 @@ export interface RecallHit {
   label?: string;
   /** Position of a memory hit in the merged order; hits without one keep their scope order. */
   order?: number;
-  /** Order class of a memory hit under OMC_MEMORY=1, lower first (see MEMORY_TIER); hits without one keep their scope order. */
+  /** Order class of a project memory note under OMC_MEMORY=1, lower first (see NOTES_TIER); hits without one keep their scope order. */
   tier?: number;
+  /** Under OMC_MEMORY=1: the day the page starts, YYYY-MM-DD. Absent when the day is not known. */
+  date?: string;
+  /** Under OMC_MEMORY=1: `not-approved` when the owner has not approved this text on this computer; `automatic` for a learned note. */
+  approval?: 'not-approved' | 'automatic';
+  /** Under OMC_MEMORY=1 a note, directive or Claude Code note of the project memory: left out when the wiki scope answers, as it ranks them too. */
+  wikiCovered?: true;
 }
 
 export interface RankedRecallHit extends RecallHit {
@@ -128,8 +158,10 @@ export interface RankedRecallHit extends RecallHit {
 export interface RecallContext {
   /** The project root, validated. */
   root: string;
-  /** The root the notepad, project-memory and wiki readers and their index address, resolved once per call: the memory location under OMC_MEMORY=1, else `root`. */
+  /** The root the notepad, project-memory and wiki readers and their index address, resolved once per call: the memory location under OMC_MEMORY=1, the directory itself in no project, else `root`. */
   memoryRoot: string;
+  /** The home directory or filesystem root of a call, or null. Its project memory is not read: the wiki scope reads the library alone. */
+  noProject: NoProject | null;
   workingDirectory?: string;
   query: string;
   limit: number;
@@ -143,6 +175,8 @@ export interface RecallContext {
   projects: boolean;
   /** Notices the readers add to the reply, such as a day no decision was recorded on. */
   notices: string[];
+  /** The query vector of the call: the first index search that asks for it embeds the query, and the others take the same vector. */
+  queryVector?: () => Promise<Float32Array | null>;
 }
 
 export type RecallReader = (ctx: RecallContext) => Promise<RecallHit[]>;
@@ -244,6 +278,24 @@ function leafStrings(value: unknown, path = ''): Array<{ ref: string; text: stri
   return [];
 }
 
+/** The query vector of the call, embedded by the first index search that asks for it: every index search of the call takes it from here. */
+function queryVectorOf(ctx: RecallContext): () => Promise<Float32Array | null> {
+  ctx.queryVector ??= sharedQueryVector(ctx.query, memoryEgress(ctx.workingDirectory || trustedDirectory(), ctx.memoryRoot));
+  return ctx.queryVector;
+}
+
+/** Under OMC_MEMORY=1 a reply whose query vector was not computed says so, once; without it the reply is the same as before that notice. */
+function noteQueryNotEmbedded(ctx: RecallContext, search: MemoryWikiSearch): void {
+  if (!search.queryVectorFailed || !memorySwitch('memory', process.env)) return;
+  if (!ctx.notices.includes(QUERY_NOT_EMBEDDED_NOTICE)) ctx.notices.push(QUERY_NOT_EMBEDDED_NOTICE);
+}
+
+/** Under OMC_MEMORY_SCOPE=project-tagged, a wiki reply whose library index did not answer says the library was not searched. */
+function noteLibraryNotSearched(ctx: RecallContext, search: MemoryWikiSearch): void {
+  if (!search.unanswered?.includes('global')) return;
+  if (!ctx.notices.includes(LIBRARY_NOT_SEARCHED_NOTICE)) ctx.notices.push(LIBRARY_NOT_SEARCHED_NOTICE);
+}
+
 /**
  * The memory index answers for the given kinds in `root`, and for `scopes` when given; null when it cannot be used, so the keyword
  * reader runs instead.
@@ -260,9 +312,12 @@ async function memoryIndexHits(
     scopes,
     limit: ctx.limit,
     mode: ctx.mode,
-    egress: memoryEgress(ctx.workingDirectory || process.cwd(), root),
+    egress: memoryEgress(ctx.workingDirectory || trustedDirectory(), root),
+    queryVector: queryVectorOf(ctx),
   });
   if (!search) return null;
+  noteQueryNotEmbedded(ctx, search);
+  if (kinds.includes('wiki')) noteLibraryNotSearched(ctx, search);
   // The index admitted each hit by a query word or fragment and ordered it, so the reply keeps the hit as it is.
   return search.matches.map((match) => ({
     scope,
@@ -274,11 +329,15 @@ async function memoryIndexHits(
 }
 
 async function notepadReader(ctx: RecallContext): Promise<RecallHit[]> {
-  if (memoryIndexEnabled()) {
+  // The index cuts a window out of the text, which can lose an opening private tag, so under OMC_PRIVATE_TAGS=1
+  // the whole text is stripped here instead.
+  const hidePrivate = memorySwitch('memory', process.env) && process.env.OMC_PRIVATE_TAGS === '1';
+  if (!hidePrivate && memoryIndexEnabled()) {
     const hits = await memoryIndexHits(ctx, ['notepad'], 'notepad', ctx.memoryRoot);
     if (hits) return hits;
   }
-  const lines = (readNotepad(ctx.memoryRoot) ?? '').split('\n').map((line) => line.trim());
+  const content = readNotepad(ctx.memoryRoot) ?? '';
+  const lines = (hidePrivate ? stripPrivate(content) : content).split('\n').map((line) => line.trim());
   return lines
     .map((text, index) => ({ scope: 'notepad' as const, ref: `notepad:line ${index + 1}`, text }))
     .filter((hit) => hit.text !== '' && !hit.text.startsWith('#'));
@@ -287,10 +346,11 @@ async function notepadReader(ctx: RecallContext): Promise<RecallHit[]> {
 /**
  * The memory root of a call, resolved once: under OMC_MEMORY=1 the memory location of the directory, as the wiki tools resolve it (the
  * root project_memory_* writes to, so a note written in a linked worktree is read back), or the reason it is refused, a foreign
- * repository included; otherwise the project root.
+ * repository included, or the reason a directory in no project has none; otherwise the project root.
  */
-function memoryRootOf(root: string, workingDirectory: string | undefined): { ok: true; root: string } | { ok: false; reason: string } {
+function memoryRootOf(root: string, workingDirectory: string | undefined, noProject: NoProject | null): { ok: true; root: string } | { ok: false; reason: string } {
   if (!memorySwitch('memory', process.env)) return { ok: true, root };
+  if (noProject !== null) return { ok: false, reason: NO_PROJECT_REASON[noProject.kind] };
   const resolved = resolveWikiRoot(workingDirectory);
   if (resolved.ok) return { ok: true, root: resolved.root };
   return { ok: false, reason: resolved.error instanceof MemoryLocationRefused ? resolved.error.reason : resolved.error.message };
@@ -300,24 +360,45 @@ function memoryRootOf(root: string, workingDirectory: string | undefined): { ok:
 const MEMORY_SCOPES: ReadonlySet<RecallScope> = new Set(['notepad', 'project-memory', 'wiki']);
 
 async function projectMemoryReader(ctx: RecallContext): Promise<RecallHit[]> {
-  const tier = memorySwitch('memory', process.env) ? NOTES_TIER : undefined;
-  if (memoryIndexEnabled()) {
+  const memoryOn = memorySwitch('memory', process.env);
+  const tier = memoryOn ? NOTES_TIER : undefined;
+  if (!memoryOn && memoryIndexEnabled()) {
     const hits = await memoryIndexHits(ctx, ['note', 'directive', 'native'], 'project-memory', ctx.memoryRoot);
     if (hits) return hits.map((hit) => ({ ...hit, tier }));
   }
   // Without OMC_MEMORY=1 the stored memory is read from the project memory root of the project root, as before.
-  const memory = await loadProjectMemory(memorySwitch('memory', process.env) ? ctx.memoryRoot : resolveProjectMemoryRoot(ctx.root));
-  const stored = memory ? leafStrings(memory).map((leaf) => ({ scope: 'project-memory' as const, ref: leaf.ref, text: leaf.text, tier })) : [];
-  // The Claude Code notes are read here too, for when the index does not answer; they are none without OMC_MEMORY=1.
+  const memory = await loadProjectMemory(memoryOn ? ctx.memoryRoot : resolveProjectMemoryRoot(ctx.root));
+  // Under OMC_MEMORY=1 the notes and directives are not facts: they are read below as the wiki groups read them.
+  const withoutEntries = memoryOn && memory ? { ...memory, customNotes: undefined, userDirectives: undefined } : memory;
+  const stored = withoutEntries ? leafStrings(withoutEntries).map((leaf) => ({ scope: 'project-memory' as const, ref: leaf.ref, text: leaf.text, tier })) : [];
+  // Under OMC_MEMORY=1 the notes and directives, and the Claude Code notes, are marked wikiCovered: recallSearch leaves them out when the wiki
+  // scope answers, and keeps them when it does not. Without OMC_MEMORY=1 the Claude Code notes are read here, for when the index does not answer.
+  const entries = memoryOn
+    ? entryItemsOf(memory, ctx.memoryRoot, approvalsOf(ctx.memoryRoot, ctx).project, ctx.asOf).map((item) => entryHitOf(item, tier))
+    : [];
   const notes = nativeMemoryDocs(ctx.memoryRoot).map((doc) => ({
     scope: 'project-memory' as const,
-    ref: doc.id,
+    ref: memoryOn ? encodeEntryRef({ kind: 'claude-note', id: doc.id }) : doc.id,
     text: `${doc.title}. ${doc.content}`,
     countText: `${doc.title}\n${doc.content}`,
     label: 'claude-notes',
     tier,
+    ...(memoryOn ? { wikiCovered: true as const } : {}),
   }));
-  return [...stored, ...notes];
+  return [...stored, ...entries, ...notes];
+}
+
+/** A note or directive of the memory file as a project-memory hit, with the day and the approval the wiki groups show it with. */
+function entryHitOf(item: MemoryItem, tier: number | undefined): RecallHit {
+  return {
+    scope: 'project-memory',
+    ref: item.ref,
+    text: item.text,
+    tier,
+    wikiCovered: true,
+    date: item.candidate.date === '' ? undefined : item.candidate.date,
+    approval: item.automatic ? 'automatic' : item.candidate.approved === false ? 'not-approved' : undefined,
+  };
 }
 
 /** A wiki page, team entry or library page of the memory groups: its candidate for mergeMemoryResults and its hit. */
@@ -332,8 +413,12 @@ interface MemoryItem {
   text: string;
   /** The files, issues and components the page is about. */
   about: readonly string[];
-  /** The score of the hit. */
-  score: number;
+  /** Origin weight of the page (memory-index.ts); absent for another project's result, whose search weighted it already. */
+  weight?: number;
+  /** A learned note: shown without approval, and labelled automatic. */
+  automatic?: true;
+  /** The score another project's search gave the result. Absent for the other items, which memory-rank.ts scores. */
+  score?: number;
 }
 
 const slugOf = (id: string): string => id.replace(/\.md$/, '');
@@ -344,7 +429,9 @@ function keyOf(scope: string, project: string, id: string, branch: string | null
   return [scope, project, id, branch ?? ''].join('\0');
 }
 
+/** The state of a page. A lifecycle value this version does not know is never active, so such a page is never a result. */
 function stateOf(page: WikiPage): MemoryState {
+  if (hasUnknownLifecycle(page)) return 'unknown';
   return page.frontmatter.lifecycle ?? 'active';
 }
 
@@ -355,7 +442,17 @@ function stateOf(page: WikiPage): MemoryState {
 function pageItem(
   page: WikiPage,
   path: string,
-  where: { scope: 'project' | 'global'; project: string; branch: string | null; state: MemoryState; dated: boolean },
+  where: {
+    scope: 'project' | 'global';
+    project: string;
+    branch: string | null;
+    state: MemoryState;
+    dated: boolean;
+    /** Whether the owner approved the text; null for a store that takes no approval. */
+    consent: ApprovalCheck | null;
+    /** Vector similarity of the query to the page, when the index gave one. */
+    meaning?: number;
+  },
   text?: string,
 ): MemoryItem {
   const fm = page.frontmatter;
@@ -363,6 +460,7 @@ function pageItem(
   const isGlobal = where.scope === 'global';
   const validUntil = dayOf(fm.valid_until);
   const validFrom = dayOf(fm.valid_from);
+  const sha256 = existsSync(path) ? sha256Hex(readFileSync(path)) : sha256Hex(serializePage(page));
   return {
     scope: isGlobal ? 'global' : 'project',
     candidate: {
@@ -372,9 +470,10 @@ function pageItem(
       branch: where.branch,
       title: fm.title,
       date: day,
-      origin: fm.origin ?? (fm.tags.includes('auto-captured') ? 'agent' : 'owner'),
+      origin: fm.origin ?? (fm.tags.includes('imported') ? 'imported' : fm.tags.includes('auto-captured') ? 'agent' : 'owner'),
       state: where.state,
-      sha256: existsSync(path) ? sha256Hex(readFileSync(path)) : sha256Hex(serializePage(page)),
+      sha256,
+      approved: where.consent === null ? null : where.consent(page.filename, sha256),
     },
     rank: {
       id: page.filename,
@@ -388,11 +487,14 @@ function pageItem(
       created: EPOCH_DAY,
       ...(where.dated && validFrom !== '' ? { validFrom } : {}),
       ...(validUntil === '' ? {} : { validUntil }),
+      ...(where.meaning === undefined ? {} : { meaning: where.meaning }),
     },
-    ref: `${isGlobal ? 'global' : 'wiki'}:${slugOf(page.filename)}`,
+    ref: encodeEntryRef(where.branch !== null
+      ? { kind: 'branch', branch: where.branch, slug: slugOf(page.filename) }
+      : { kind: isGlobal ? 'library' : 'project', slug: slugOf(page.filename) }),
     text: text ?? `${fm.title}. ${page.content}`,
     about: fm.about ?? [],
-    score: 0,
+    weight: originWeight(wikiOriginOf(fm)),
   };
 }
 
@@ -426,25 +528,38 @@ function teamItem(entry: TeamEntry, project: string, state: MemoryState, dated: 
       created: EPOCH_DAY,
       ...(dated && day !== '' ? { validFrom: day } : {}),
     },
-    ref: `team:${slugOf(entry.id)}`,
+    ref: encodeEntryRef({ kind: 'team', slug: slugOf(entry.id) }),
     text: `${entry.title}. ${entry.content}`,
     about: entry.about,
-    score: 0,
+    weight: originWeight('stated'),
   };
 }
 
-/** The items the word ranking of memory-rank.ts returns, in its order, each with its score. */
-function rankedItems(query: string, project: string, items: MemoryItem[], today: string, asOf: string | undefined): MemoryItem[] {
-  const byRank = new Map<MemoryRankCandidate, MemoryItem>();
-  for (const item of items) if (item.rank) byRank.set(item.rank, item);
-  const hits = rankMemory(
-    { text: query, project, today, ...(asOf === undefined ? {} : { asOf }) },
-    [...byRank.keys()],
-  );
-  return hits.flatMap((hit): MemoryItem[] => {
-    const item = byRank.get(hit.candidate);
-    return item === undefined ? [] : [{ ...item, score: hit.score }];
-  });
+/** Whether the owner approved an entry's text on this computer: the entry's identifier and the sha256 of its text. */
+type ApprovalCheck = (entryId: string, sha256: string) => boolean;
+
+/** The approval checks of this project and of the library. */
+interface ApprovalChecks {
+  project: ApprovalCheck;
+  global: ApprovalCheck;
+}
+
+/**
+ * The approval checks of this project and of the library. A store that cannot be read approves nothing, and the reply says why, so
+ * its pages are labelled not-approved.
+ */
+function approvalsOf(project: string, ctx: RecallContext): ApprovalChecks {
+  try {
+    const approved = approvedHashesOf(project);
+    return {
+      project: (entryId, sha256) => approved.project.get(entryId) === sha256,
+      global: (entryId, sha256) => approved.global.get(entryId) === sha256,
+    };
+  } catch (error) {
+    const notice = `approvals not read: ${errorText(error)}`;
+    if (!ctx.notices.includes(notice)) ctx.notices.push(notice);
+    return { project: () => false, global: () => false };
+  }
 }
 
 /** The items whose page is about the exact file, issue or component asked for; all of them when none is asked for. */
@@ -459,61 +574,244 @@ function wordsFilter(items: MemoryItem[], mode: MemoryMatchMode, words: string[]
   return items.filter((item) => countWords(item.text, words) === words.length);
 }
 
-/** The items the memory index returns for the scopes, each read again from its page; null when the index cannot answer. */
+/**
+ * A Claude Code note of this project as a memory item. Its day is the day it was written. The owner approves no note, so it has no
+ * approval state.
+ */
+function noteItem(doc: MemoryDoc, project: string): MemoryItem {
+  const day = new Date(doc.updatedAt).toISOString().slice(0, 10);
+  return {
+    scope: 'project',
+    candidate: {
+      id: doc.id.replace(/^native:/, ''),
+      project,
+      source: 'native',
+      branch: null,
+      title: doc.title,
+      date: day,
+      origin: 'agent',
+      state: 'active',
+      sha256: doc.sha256,
+    },
+    rank: {
+      id: doc.id,
+      project,
+      scope: 'project',
+      kind: 'claude',
+      title: doc.title,
+      aliases: [],
+      tags: [],
+      body: doc.content,
+      created: day,
+    },
+    ref: encodeEntryRef({ kind: 'claude-note', id: doc.id }),
+    text: `${doc.title}. ${doc.content}`,
+    about: [],
+    weight: originWeight(doc.origin),
+  };
+}
+
+/** The day of an epoch-millisecond time, YYYY-MM-DD in UTC; empty when the value is not a time. */
+const dayOfTime = (time: unknown): string => {
+  if (typeof time !== 'number' || !Number.isFinite(new Date(time).getTime())) return '';
+  return new Date(time).toISOString().slice(0, 10);
+};
+
+/**
+ * A project note as a memory item. A note that isAutomaticNote names needs no approval and is labelled automatic; any other note needs the
+ * owner's approval of its text. Null when the note has no text.
+ */
+function noteItemOf(note: CustomNote | undefined, project: string, consent: ApprovalCheck, meaning?: number): MemoryItem | null {
+  if (note === undefined || typeof note.content !== 'string') return null;
+  const automatic = isAutomaticNote(note);
+  const { entryId, sha256 } = approvableOf({ kind: 'note', note });
+  const title = typeof note.category === 'string' && note.category !== '' ? note.category : 'uncategorized';
+  return entryItem({
+    kind: 'note',
+    id: entryId,
+    sha256,
+    title,
+    text: `${title}. ${note.content}`,
+    tags: [title],
+    day: dayOfTime(note.timestamp),
+    inferred: note.source === 'learned',
+    automatic,
+  }, project, consent, meaning);
+}
+
+/**
+ * A project directive as a memory item, approved by its identifier and the sha256 of its text. Null when it has no text. Its end day is kept
+ * only for a day asked about (as_of): without one, the directive is in force until its end time, which the index and entryItemsOf check.
+ */
+function directiveItemOf(directive: UserDirective | undefined, project: string, consent: ApprovalCheck, meaning?: number, asOf?: string): MemoryItem | null {
+  if (directive === undefined || typeof directive.directive !== 'string') return null;
+  const { entryId, sha256 } = approvableOf({ kind: 'directive', directive });
+  // The approval holds the directive's text alone, so the context, which the owner did not approve, is not shown.
+  return entryItem({
+    kind: 'directive',
+    id: entryId,
+    sha256,
+    title: directive.directive,
+    text: directive.directive,
+    tags: [],
+    day: dayOfTime(directive.timestamp),
+    validUntil: asOf === undefined ? undefined : dayOfTime(directive.expiresAt) || undefined,
+    inferred: directive.source === 'inferred',
+    automatic: false,
+  }, project, consent, meaning);
+}
+
+/** The fields of a project note or directive that its memory item is made from. */
+interface EntryFields {
+  kind: 'note' | 'directive';
+  /** The approvable identifier: noteId or directiveId. */
+  id: string;
+  /** The sha256 of the text the approval holds for. */
+  sha256: string;
+  title: string;
+  text: string;
+  tags: string[];
+  /** The day it was written, YYYY-MM-DD; empty when not known. */
+  day: string;
+  validUntil?: string;
+  /** Written by the assistant (a learned note or an inferred directive), so the owner's approval is not asked for. */
+  inferred: boolean;
+  /** Shown without approval and labelled automatic. */
+  automatic: boolean;
+}
+
+function entryItem(fields: EntryFields, project: string, consent: ApprovalCheck, meaning: number | undefined): MemoryItem {
+  return {
+    scope: 'project',
+    candidate: {
+      id: fields.id,
+      project,
+      source: 'wiki',
+      branch: null,
+      title: fields.title,
+      date: fields.day,
+      origin: fields.inferred ? 'agent' : 'owner',
+      state: 'active',
+      sha256: fields.sha256,
+      approved: fields.automatic ? null : consent(fields.id, fields.sha256),
+    },
+    rank: {
+      id: fields.id,
+      project,
+      scope: 'project',
+      kind: fields.kind,
+      title: fields.title,
+      aliases: [],
+      tags: fields.tags,
+      body: fields.text,
+      created: fields.day === '' ? EPOCH_DAY : fields.day,
+      ...(fields.validUntil === undefined ? {} : { validUntil: fields.validUntil }),
+      ...(meaning === undefined ? {} : { meaning }),
+    },
+    ref: encodeEntryRef({ kind: fields.kind, id: fields.id }),
+    text: fields.text,
+    about: [],
+    weight: originWeight(fields.inferred ? 'inferred' : 'stated'),
+    ...(fields.automatic ? { automatic: true } : {}),
+  };
+}
+
+/**
+ * The project's notes and directives as memory items, for reading them from the memory file (the index answers for them when it can).
+ * With a day asked about, a note written after that day is left out, and so is a directive that started after it or had ended by it.
+ */
+function entryItemsOf(memory: ProjectMemory | null, project: string, consent: ApprovalCheck, asOf: string | undefined): MemoryItem[] {
+  if (memory === null) return [];
+  const notes = memory.customNotes.flatMap((note): MemoryItem[] => {
+    const item = noteItemOf(note, project, consent);
+    if (item === null || (asOf !== undefined && item.candidate.date > asOf)) return [];
+    return [item];
+  });
+  const now = Date.now();
+  const directives = memory.userDirectives.flatMap((directive): MemoryItem[] => {
+    // Without a day asked about, a directive whose end time has passed is not in force.
+    if (asOf === undefined && !isDirectiveActive(directive, now)) return [];
+    const item = directiveItemOf(directive, project, consent, undefined, asOf);
+    if (item === null) return [];
+    // A directive that ended on or before the day asked about is not in force on it, as memory-rank.ts has it.
+    const ended = item.rank?.validUntil;
+    if (asOf !== undefined && (item.candidate.date > asOf || (ended !== undefined && ended <= asOf))) return [];
+    return [item];
+  });
+  return [...notes, ...directives];
+}
+
+/**
+ * The items the memory index returns for this project and the library in one search, so the query is embedded once: the project's
+ * pages, notes and directives, and the library's pages. Each page is read again from its file, and each note or directive is taken from
+ * the memory file, where the index keeps it under its position. Null when the index cannot answer, and the files are read instead.
+ */
 async function indexedItems(
   ctx: RecallContext,
-  scope: 'project' | 'global',
-  scopes: MemoryScope[],
   project: string,
-): Promise<MemoryItem[] | null> {
+  library: GlobalWiki,
+  approvals: ApprovalChecks,
+  memory: ProjectMemory | null,
+): Promise<{ items: MemoryItem[]; meaningMin: number | null; unanswered: MemoryScope[] } | null> {
   const search = await searchMemoryWiki(ctx.memoryRoot, ctx.query, {
-    kinds: ['wiki'],
-    scopes,
+    kinds: ['wiki', 'note', 'directive'],
+    scopes: ['project', 'global'],
     mode: ctx.mode,
     limit: ctx.limit,
-    egress: memoryEgress(ctx.workingDirectory || process.cwd(), ctx.memoryRoot),
+    egress: memoryEgress(ctx.workingDirectory || trustedDirectory(), ctx.memoryRoot),
+    queryVector: queryVectorOf(ctx),
   });
   if (!search) return null;
-  return search.matches.flatMap((match: MemoryWikiMatch): MemoryItem[] => {
-    // The index holds active pages only. The page is read again for its fields; the hit keeps the index's excerpt and score.
-    const page = readPageFile(match.doc.path, basename(match.doc.path));
-    if (page === null || !isActivePage(page)) return [];
-    const item = pageItem(page, match.doc.path, { scope, project, branch: null, state: 'active', dated: false }, `${page.frontmatter.title}. ${match.preview.text}`);
-    return [{ ...item, score: match.score }];
+  noteQueryNotEmbedded(ctx, search);
+  const items = search.matches.flatMap((match: MemoryWikiMatch): MemoryItem[] => {
+    const item = indexedItemOf(match, project, library, approvals, memory);
+    if (item === null) return [];
+    // The index's utility factor (OMC_MEMORY_UTILITY=1) stays in the score that memory-rank.ts orders by.
+    return [{ ...item, weight: (item.weight ?? 1) * (match.factor ?? 1) }];
   });
+  return { items, meaningMin: search.meaningMin, unanswered: search.unanswered ?? [] };
 }
 
-/** The name of the branch a linked worktree checks out; its folder name when HEAD is detached. */
-function branchNameOf(root: string): string {
-  try {
-    const name = execFileSync('git', ['-C', root, 'symbolic-ref', '--short', '-q', 'HEAD'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: GIT_TIMEOUT_MS,
-    }).trim();
-    return name === '' ? basename(root) : name;
-  } catch {
-    // A detached HEAD has no branch name, so the folder of the checkout names it.
-    return basename(root);
-  }
+/**
+ * The note or directive of the memory file that an index document names. Its key is kind:timestamp:position: the entry at the position is
+ * taken when its timestamp still matches or is not a number (the index keys such an entry by the file's modification time), else the entry
+ * with that timestamp, so an index of an older file never answers with another entry.
+ */
+function entryAtKey<T extends { timestamp?: number }>(list: readonly T[], key: string): T | undefined {
+  const [, stamp = '', position = ''] = key.split(':');
+  const atPosition = list[Number(position)];
+  if (atPosition !== undefined && (typeof atPosition.timestamp !== 'number' || String(atPosition.timestamp) === stamp)) return atPosition;
+  return list.find((entry) => String(entry.timestamp) === stamp);
 }
 
-/** Whether a checkout is a linked worktree: its git directory is not the common one of its repository. A repository of its own is not. */
-function isLinkedWorktree(root: string): boolean {
-  try {
-    // Without --path-format, which git before 2.31 does not know. Git prints each path relative to `root` or absolute, so both are resolved against it.
-    const [gitDir = '', commonDir = ''] = execFileSync('git', ['rev-parse', '--git-dir', '--git-common-dir'], {
-      cwd: root,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: GIT_TIMEOUT_MS,
-    }).trim().split(/\r?\n/);
-    return gitDir !== '' && commonDir !== '' && !sameCanonicalPath(resolve(root, gitDir), resolve(root, commonDir));
-  } catch {
-    return false;
+/** One match of the memory index as a memory item; null when the item is no longer a result. */
+function indexedItemOf(
+  match: MemoryWikiMatch,
+  project: string,
+  library: GlobalWiki,
+  approvals: ApprovalChecks,
+  memory: ProjectMemory | null,
+): MemoryItem | null {
+  const { doc } = match;
+  if (doc.kind === 'note' || doc.kind === 'directive') {
+    if (memory === null) return null;
+    return doc.kind === 'note'
+      ? noteItemOf(entryAtKey(memory.customNotes, doc.key), project, approvals.project, match.meaning)
+      : directiveItemOf(entryAtKey(memory.userDirectives, doc.key), project, approvals.project, match.meaning);
   }
+  // The index holds active pages only. The page is read again for its fields; the similarity the index gave it ranks it.
+  const page = readPageFile(doc.path, basename(doc.path));
+  if (page === null || !isActivePage(page)) return null;
+  const global = doc.scope === 'global';
+  return pageItem(page, doc.path, {
+    scope: doc.scope,
+    project: global ? library.wikiDir : project,
+    branch: null,
+    state: 'active',
+    dated: false,
+    consent: global ? approvals.global : approvals.project,
+    meaning: match.meaning,
+  });
 }
 
 /**
@@ -531,11 +829,12 @@ function branchWikiOf(workingDirectory: string | undefined, memoryRoot: string):
 }
 
 /**
- * The memory groups of a wiki query under OMC_MEMORY=1, merged by mergeMemoryResults: this project's pages, the branch wiki, the team
- * folder, the global library and, when asked, other consented projects. Pages that are superseded or withdrawn, or that did not hold
- * on the day asked about, are not results; they are passed in only to hide their copies in the other groups. A team copy of one of
- * this project's own pages is not a result either, in any state: the page is the source of truth. Without SQLite the active pages
- * are ranked from their files.
+ * The memory groups of a wiki query under OMC_MEMORY=1: this project's pages, notes and directives, the branch wiki, its Claude Code notes,
+ * the team folder and the global library are ranked together by rankMemory, then merged by mergeMemoryResults, with other consented
+ * projects last. A note or directive without the owner's approval is labelled not-approved; a learned note is labelled automatic. Pages that are superseded or
+ * withdrawn, or of a lifecycle this version does not know, or that did not hold on the day asked about, are not results; they are passed
+ * in only to hide their copies in the other groups. A team copy of one of this project's own pages is not a result either, in any state:
+ * the page is the source of truth. Without the index the active pages are ranked from their files.
  */
 async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
   const now = Date.now();
@@ -546,6 +845,13 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
   const asOf = ctx.asOf;
   const dated = asOf !== undefined;
   const indexOn = !dated && memoryIndexEnabled();
+  const approvals = approvalsOf(project, ctx);
+  const memory = await loadProjectMemory(project);
+  // One index search answers for this project's pages, notes and directives and for the library's pages; null when it cannot, and the
+  // files are read instead. Not used for a day asked about, which the index does not date.
+  const indexed = indexOn ? await indexedItems(ctx, project, library, approvals, memory) : null;
+  // The similarity floor of the index, when it answered: memory-rank.ts admits an indexed page by similarity alone at this floor.
+  const meaningMin: number | null = indexed?.meaningMin ?? null;
 
   // This project: the pages in force now, or the pages that held on the day asked about.
   const own: MemoryItem[] = [];
@@ -555,15 +861,14 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
     const dir = getWikiDir(project);
     for (const page of pages) {
       if (!isActivePage(page)) {
-        hidden.push(pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: stateOf(page), dated: false }));
+        hidden.push(pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: stateOf(page), dated: false, consent: approvals.project }));
       }
     }
-    const indexed = indexOn ? await indexedItems(ctx, 'project', ['project'], project) : null;
     if (indexed !== null) {
-      own.push(...aboutFilter(indexed, ctx.about));
+      own.push(...aboutFilter(indexed.items.filter((item) => item.scope === 'project'), ctx.about));
     } else {
-      const active = pages.filter(isActivePage).map((page) => pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: 'active', dated: false }));
-      own.push(...rankedItems(ctx.query, project, wordsFilter(aboutFilter(active, ctx.about), ctx.mode, words), today, undefined));
+      const active = pages.filter(isActivePage).map((page) => pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: 'active', dated: false, consent: approvals.project }));
+      own.push(...wordsFilter(aboutFilter(active, ctx.about), ctx.mode, words));
     }
   } else {
     const past = entriesAt(project, asOf);
@@ -575,10 +880,10 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
     for (const page of pages) {
       if (heldFilenames.has(page.filename)) continue;
       const state = stateOf(page);
-      hidden.push(pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: state === 'active' ? 'superseded' : state, dated: true }));
+      hidden.push(pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: state === 'active' ? 'superseded' : state, dated: true, consent: approvals.project }));
     }
-    const held = past.entries.map((page) => pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: 'active', dated: true }));
-    own.push(...rankedItems(ctx.query, project, wordsFilter(aboutFilter(held, ctx.about), ctx.mode, words), today, asOf));
+    const held = past.entries.map((page) => pageItem(page, join(dir, page.filename), { scope: 'project', project, branch: null, state: hasUnknownLifecycle(page) ? 'unknown' : 'active', dated: true, consent: approvals.project }));
+    own.push(...wordsFilter(aboutFilter(held, ctx.about), ctx.mode, words));
   }
 
   // The wiki of a linked worktree, labelled with its branch, for the days in force now.
@@ -586,17 +891,11 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
   const branchAll: MemoryItem[] = [];
   if (branch !== null) {
     for (const page of readAllPages(branch.wiki)) {
-      branchAll.push(pageItem(page, join(branch.wiki.wikiDir, page.filename), { scope: 'project', project, branch: branch.name, state: stateOf(page), dated: false }));
+      branchAll.push(pageItem(page, join(branch.wiki.wikiDir, page.filename), { scope: 'project', project, branch: branch.name, state: stateOf(page), dated: false, consent: approvals.project }));
     }
   }
   const branchHidden = branchAll.filter((item) => item.candidate.state !== 'active');
-  const branchActive = rankedItems(
-    ctx.query,
-    project,
-    wordsFilter(aboutFilter(branchAll.filter((item) => item.candidate.state === 'active'), ctx.about), ctx.mode, words),
-    today,
-    undefined,
-  );
+  const branchActive = wordsFilter(aboutFilter(branchAll.filter((item) => item.candidate.state === 'active'), ctx.about), ctx.mode, words);
 
   // The team folder: copies of other people's entries. Copies of this project's own pages are left out before ranking, whatever their
   // state, since the page is the source of truth. Only active copies are ranked. Keys that cannot be read name the folder and skip it.
@@ -614,66 +913,170 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
     teamEntries = [];
   }
   const teamAll = teamEntries.map((entry) => teamItem(entry, project, entry.lifecycle, dated));
-  const teamActive = rankedItems(
-    ctx.query,
-    project,
-    wordsFilter(aboutFilter(teamAll.filter((item) => item.candidate.state === 'active'), ctx.about), ctx.mode, words),
-    today,
-    asOf,
-  );
+  const teamActive = wordsFilter(aboutFilter(teamAll.filter((item) => item.candidate.state === 'active'), ctx.about), ctx.mode, words);
 
-  // The global library, read-only, in force now or on the day asked about.
-  let globalItems: MemoryItem[];
-  const globalIndexed = indexOn ? await indexedItems(ctx, 'global', ['global'], library.wikiDir) : null;
-  if (globalIndexed !== null) {
-    globalItems = aboutFilter(globalIndexed, ctx.about);
+  // The global library, read-only, in force now or on the day asked about. Its files are read when the index did not answer for it,
+  // even when the project index did.
+  let globalActive: MemoryItem[];
+  if (indexed !== null && !indexed.unanswered.includes('global')) {
+    globalActive = aboutFilter(indexed.items.filter((item) => item.scope === 'global'), ctx.about);
   } else {
     const dir = getWikiDir(library);
-    const active = readAllPages(library).filter(isActivePage).map((page) => pageItem(page, join(dir, page.filename), { scope: 'global', project: library.wikiDir, branch: null, state: 'active', dated }));
-    globalItems = rankedItems(ctx.query, project, wordsFilter(aboutFilter(active, ctx.about), ctx.mode, words), today, asOf);
+    const active = readAllPages(library).filter(isActivePage).map((page) => pageItem(page, join(dir, page.filename), { scope: 'global', project: library.wikiDir, branch: null, state: 'active', dated, consent: approvals.global }));
+    globalActive = wordsFilter(aboutFilter(active, ctx.about), ctx.mode, words);
   }
 
   // Other consented projects: they are left out for a day and for a question about one file.
-  const other: MemoryItem[] = [];
-  if (ctx.projects && !dated && ctx.about === undefined) {
-    const search = await searchConsentedProjects(ctx.query, { currentDirectory: ctx.workingDirectory || ctx.root, now, mode: ctx.mode });
-    if (!search.otherProjectsSearched) ctx.notices.push('other projects: not searched');
-    for (const candidate of search.group.entries) {
-      const hit = search.hits.get(otherHitKey(candidate.project, candidate.id));
-      if (hit === undefined) continue;
-      other.push({ scope: 'other-project', candidate, ref: `wiki:${slugOf(candidate.id)}`, text: hit.text, about: [], score: hit.score });
-    }
-  }
+  const other = await otherProjectItemsOf(ctx, now, dated);
 
-  const items = [...own, ...branchActive, ...hidden, ...branchHidden, ...teamActive, ...globalItems, ...other];
+  // The notes and directives of this project, when the index did not answer, and the Claude Code notes: ranked with the rest, as the
+  // notes that memory-rank.ts admits. The index ranks its own notes and directives with the pages.
+  const entries = indexed === null ? entryItemsOf(memory, project, approvals.project, asOf) : [];
+  const notesActive = wordsFilter(aboutFilter([...entries, ...nativeMemoryDocs(project).map((doc) => noteItem(doc, project))], ctx.about), ctx.mode, words);
+
+  // One ranking for the candidates of this project, its branch, its notes, the team and the library: memory-rank.ts admits and orders
+  // them, and an indexed page carries its similarity. The origin weight, and the score another project's search gave, are applied here.
+  const ranking = [...own, ...branchActive, ...notesActive, ...teamActive, ...globalActive];
+  const hitOf = scoresOf({ text: ctx.query, project, today, ...(asOf === undefined ? {} : { asOf }), ...(meaningMin === null ? {} : { meaningMin }) }, ranking, other);
+  // The candidates the merge shows are the ones the ranking admitted, with their score. Hidden pages are passed only to hide their copies.
+  const shownOf = (list: readonly MemoryItem[]): MemoryCandidate[] => list.flatMap((item) => {
+    const hit = hitOf.get(item);
+    return hit === undefined ? [] : [{ ...item.candidate, score: hit.score, byWords: hit.byWords }];
+  });
+  const hiddenOf = (list: readonly MemoryItem[]): MemoryCandidate[] => list.map((item) => item.candidate);
+
+  const items = [...own, ...branchActive, ...notesActive, ...hidden, ...branchHidden, ...teamActive, ...globalActive, ...other];
   const groups: MemoryGroup[] = [
-    { scope: 'project', entries: [...own, ...branchActive, ...hidden, ...branchHidden].map((item) => item.candidate) },
-    { scope: 'team', entries: teamActive.map((item) => item.candidate) },
-    { scope: 'global', entries: globalItems.map((item) => item.candidate) },
-    { scope: 'other-project', entries: other.map((item) => item.candidate) },
+    { scope: 'project', entries: [...shownOf([...own, ...branchActive, ...notesActive]), ...hiddenOf([...hidden, ...branchHidden])] },
+    { scope: 'team', entries: shownOf(teamActive) },
+    { scope: 'global', entries: shownOf(globalActive) },
+    { scope: 'other-project', entries: shownOf(other) },
   ];
+  return mergedHitsOf(items, groups);
+}
+
+/** The other consented projects' wiki results as memory items: none for a day, or for a question about one file. */
+async function otherProjectItemsOf(ctx: RecallContext, now: number, dated: boolean): Promise<MemoryItem[]> {
+  if (!ctx.projects || dated || ctx.about !== undefined) return [];
+  const search = await searchConsentedProjects(ctx.query, { currentDirectory: ctx.workingDirectory || ctx.root, now, mode: ctx.mode });
+  if (!search.otherProjectsSearched) ctx.notices.push('other projects: not searched');
+  const other: MemoryItem[] = [];
+  for (const candidate of search.group.entries) {
+    const hit = search.hits.get(otherHitKey(candidate.project, candidate.id));
+    if (hit === undefined) continue;
+    other.push({ scope: 'other-project', candidate, ref: encodeEntryRef({ kind: 'other', project: candidate.project, slug: slugOf(candidate.id) }), text: hit.text, about: [], score: hit.score });
+  }
+  return other;
+}
+
+/**
+ * The score and the word match of each item the ranking admits: memory-rank.ts ranks the candidates of `ranking`, weighted by their origin;
+ * an item of `other` keeps the score its own project's search gave it.
+ */
+function scoresOf(query: MemoryRankQuery, ranking: readonly MemoryItem[], other: readonly MemoryItem[]): Map<MemoryItem, { score: number; byWords: boolean }> {
+  const byRank = new Map<MemoryRankCandidate, MemoryItem>();
+  for (const item of ranking) if (item.rank) byRank.set(item.rank, item);
+  const scores = new Map<MemoryItem, { score: number; byWords: boolean }>();
+  for (const hit of rankMemory(query, [...byRank.keys()])) {
+    const item = byRank.get(hit.candidate);
+    if (item !== undefined) scores.set(item, { score: hit.score * (item.weight ?? 1), byWords: hit.byWords });
+  }
+  for (const item of other) scores.set(item, { score: item.score ?? 0, byWords: true });
+  return scores;
+}
+
+/** The merged hits of the groups: each result takes its hit from the item with the same group, project, file name and branch. */
+function mergedHitsOf(items: readonly MemoryItem[], groups: readonly MemoryGroup[]): RecallHit[] {
   const byKey = new Map(items.map((item): [string, MemoryItem] => [
     keyOf(item.scope, item.candidate.project, item.candidate.id, item.candidate.branch),
     item,
   ]));
-  const results = mergeMemoryResults(groups, items.length);
-  return results.flatMap((result, order): RecallHit[] => {
+  return mergeMemoryResults(groups, items.length).flatMap((result, order): RecallHit[] => {
     const item = byKey.get(keyOf(result.scope, result.project, result.id, result.branch));
     if (item === undefined) return [];
     return [{
       scope: 'wiki',
       ref: item.ref,
       text: item.text,
-      storeScore: item.score,
+      storeScore: result.score ?? 0,
       label: result.label,
+      tier: result.scope === 'other-project' ? OTHER_PROJECT_TIER : undefined,
       order,
-      tier: MEMORY_TIER[result.scope],
+      date: result.date === '' ? undefined : result.date,
+      approval: item.automatic ? 'automatic' : result.approved === false ? 'not-approved' : undefined,
     }];
   });
 }
 
+/**
+ * Whether the owner approved a library page on this computer. Only the library's approvals are read: the project of the directory is not
+ * resolved. A store that cannot be read approves nothing, and the reply says why.
+ */
+function libraryApprovalOf(ctx: RecallContext): ApprovalCheck {
+  try {
+    const approved = approvedHashesUnder(GLOBAL_STORAGE_KEY);
+    return (entryId, sha256) => approved.get(entryId) === sha256;
+  } catch (error) {
+    const notice = `approvals not read: ${errorText(error)}`;
+    if (!ctx.notices.includes(notice)) ctx.notices.push(notice);
+    return () => false;
+  }
+}
+
+/**
+ * The wiki of a home directory or a filesystem root under OMC_MEMORY=1: the global library alone, and the other consented projects as in a project.
+ * The directory's own pages, notes, branch wiki and team copies are not read, and neither are its approvals. The library is read from the
+ * directory the call names, which the library's writes use; reads apply no blacklist.
+ */
+async function libraryWikiHits(ctx: RecallContext, noProject: NoProject): Promise<RecallHit[]> {
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const words = wordsOf(ctx.query);
+  const dated = ctx.asOf !== undefined;
+  const library = globalWikiOf(noProject.dir);
+  const consent = libraryApprovalOf(ctx);
+  // The library index answers when it can; null when it cannot, and the library's files are read instead. Not used for a day asked about,
+  // which the index does not date.
+  const search = !dated && memoryIndexEnabled()
+    ? await searchGlobalLibrary(ctx.query, {
+      mode: ctx.mode,
+      limit: ctx.limit,
+      egress: memoryEgress(ctx.workingDirectory || trustedDirectory(), ctx.memoryRoot),
+      queryVector: queryVectorOf(ctx),
+    })
+    : null;
+  if (search !== null) noteQueryNotEmbedded(ctx, search);
+  const meaningMin: number | null = search?.meaningMin ?? null;
+  let globalActive: MemoryItem[];
+  if (search !== null) {
+    globalActive = aboutFilter(search.matches.flatMap((match): MemoryItem[] => {
+      const item = indexedItemOf(match, noProject.dir, library, { project: () => false, global: consent }, null);
+      // The index's utility factor (OMC_MEMORY_UTILITY=1) stays in the score that memory-rank.ts orders by.
+      return item === null ? [] : [{ ...item, weight: (item.weight ?? 1) * (match.factor ?? 1) }];
+    }), ctx.about);
+  } else {
+    const dir = getWikiDir(library);
+    const active = readAllPages(library).filter(isActivePage).map((page) => pageItem(page, join(dir, page.filename), { scope: 'global', project: library.wikiDir, branch: null, state: 'active', dated, consent }));
+    globalActive = wordsFilter(aboutFilter(active, ctx.about), ctx.mode, words);
+  }
+
+  const other = await otherProjectItemsOf(ctx, now, dated);
+  const hitOf = scoresOf({ text: ctx.query, project: null, today, ...(ctx.asOf === undefined ? {} : { asOf: ctx.asOf }), ...(meaningMin === null ? {} : { meaningMin }) }, globalActive, other);
+  const shownOf = (list: readonly MemoryItem[]): MemoryCandidate[] => list.flatMap((item) => {
+    const hit = hitOf.get(item);
+    return hit === undefined ? [] : [{ ...item.candidate, score: hit.score, byWords: hit.byWords }];
+  });
+  const groups: MemoryGroup[] = [
+    { scope: 'global', entries: shownOf(globalActive) },
+    { scope: 'other-project', entries: shownOf(other) },
+  ];
+  return mergedHitsOf([...globalActive, ...other], groups);
+}
+
 async function wikiReader(ctx: RecallContext): Promise<RecallHit[]> {
-  // Under OMC_MEMORY=1 the wiki is read as the memory groups: this project, its branch, the team, the library and other projects.
+  // In no project the library alone is read: the project's pages, notes and branch wiki are not.
+  if (ctx.noProject !== null) return libraryWikiHits(ctx, ctx.noProject);
+  // Under OMC_MEMORY=1 the wiki is read as the memory groups: this project, its branch, its notes, the team, the library and other projects.
   if (memorySwitch('memory', process.env)) return memoryWikiHits(ctx);
   if (memoryIndexEnabled()) {
     const hits = await memoryIndexHits(ctx, ['wiki'], 'wiki', ctx.memoryRoot);
@@ -766,7 +1169,7 @@ async function runScope(reader: RecallReader, ctx: RecallContext): Promise<Recal
   }
 }
 
-/** The order of a hit: its memory tier, else its scope's rank, except an output hit below half of the query words, which comes last. */
+/** The order of a hit: its order class when it has one, else its scope's rank, except an output hit below half of the query words, which comes last. */
 function rankOf(hit: RankedRecallHit): number {
   if (hit.tier !== undefined) return hit.tier;
   return hit.scope === 'outputs' && hit.score < 0.5 ? OUTPUT_LOW_RANK : SCOPE_RANK[hit.scope];
@@ -776,8 +1179,9 @@ function rankOf(hit: RankedRecallHit): number {
 function neighborLines(memoryRoot: string, hits: RankedRecallHit[]): string[] {
   const lines = new Set<string>();
   for (const hit of hits) {
-    if (hit.scope !== 'wiki' || hit.label !== 'project' || !hit.ref.startsWith('wiki:')) continue;
-    for (const edge of neighborsOf(memoryRoot, `${hit.ref.slice('wiki:'.length)}.md`)) lines.add(edgeLine(edge));
+    const ref = hit.scope === 'wiki' && hit.label === 'project' ? parseEntryRef(hit.ref) : null;
+    if (ref?.kind !== 'project') continue;
+    for (const edge of neighborsOf(memoryRoot, pageFileOf(ref.slug))) lines.add(edgeLine(edge));
   }
   return [...lines].slice(0, NEIGHBOR_MAX_LINES);
 }
@@ -802,11 +1206,17 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
   // A page's `about` is set on wiki pages only, so with `about` only the wiki scope can answer.
   const scopes = about === undefined ? requested : requested.filter((scope) => scope === 'wiki');
   const readers = { ...DEFAULT_READERS, ...options.readers };
-  const memory = memoryRootOf(root, args.workingDirectory);
+  // Only a home directory or a filesystem root is in no project. A folder outside git is read as a project: its own memory, and the library.
+  const found = noProjectOf(args.workingDirectory);
+  const noProject = found?.kind === 'home' ? found : null;
+  const memory = memoryRootOf(root, args.workingDirectory, noProject);
   const notices: string[] = [];
+  // In no project the project memory is not searched, and the wiki scope reads the library alone: the reply says why.
+  if (noProject !== null && scopes.includes('wiki')) notices.push(`project memory not searched: ${NO_PROJECT_REASON[noProject.kind]}`);
   const ctx: RecallContext = {
     root,
-    memoryRoot: memory.ok ? memory.root : root,
+    memoryRoot: noProject?.dir ?? (memory.ok ? memory.root : root),
+    noProject,
     workingDirectory: args.workingDirectory,
     query: args.query,
     limit: Math.min(limit * STORE_FETCH_FACTOR, STORE_FETCH_MAX),
@@ -819,18 +1229,19 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
   const minimum = refine === undefined ? Math.ceil(queryWords.length / 2) : queryWords.length;
 
   const outcomes = await Promise.all(scopes.map(async (scope): Promise<ScopeOutcome> => {
-    if (!memory.ok && MEMORY_SCOPES.has(scope)) return { scope, kept: [], failed: true, refusal: memory.reason };
+    // The wiki scope of a directory in no project reads the library, so it is not refused with the project memory.
+    if (!memory.ok && MEMORY_SCOPES.has(scope) && !(scope === 'wiki' && noProject !== null)) return { scope, kept: [], failed: true, refusal: memory.reason };
     try {
       const hits = await runScope(readers[scope], ctx);
       const kept = hits.flatMap((hit): RankedRecallHit[] => {
         if (hit.storeScore !== undefined) {
           // Under refine an output hit must hold every query word: its store score is the share of them.
           if (refine !== undefined && scope === 'outputs' && hit.storeScore < 1) return [];
-          return [{ scope, ref: hit.ref, text: hit.text, score: hit.storeScore, label: hit.label, order: hit.order ?? NO_ORDER, tier: hit.tier }];
+          return [{ scope, ref: hit.ref, text: hit.text, score: hit.storeScore, label: hit.label, order: hit.order ?? NO_ORDER, tier: hit.tier, date: hit.date, approval: hit.approval }];
         }
         const matched = countWords(hit.countText ?? hit.text, queryWords);
         return matched >= minimum
-          ? [{ scope, ref: hit.ref, text: hit.text, score: matched / queryWords.length, label: hit.label, tier: hit.tier }]
+          ? [{ scope, ref: hit.ref, text: hit.text, score: matched / queryWords.length, label: hit.label, tier: hit.tier, date: hit.date, approval: hit.approval, wikiCovered: hit.wikiCovered }]
           : [];
       });
       return { scope, kept, failed: false };
@@ -839,8 +1250,11 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
     }
   }));
 
+  // The notes the wiki scope answers for are shown once, by the wiki groups, so they are left out when that scope answered.
+  const wikiAnswered = outcomes.some((outcome) => outcome.scope === 'wiki' && !outcome.failed);
   const ranked = outcomes
     .flatMap((outcome) => outcome.kept)
+    .filter((hit) => !(hit.wikiCovered && wikiAnswered))
     .sort((a, b) => rankOf(a) - rankOf(b) || (a.order ?? NO_ORDER) - (b.order ?? NO_ORDER) || b.score - a.score);
   const shown = new Set(refine ?? []);
   const seen = new Set<string>();
@@ -867,7 +1281,7 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
 }
 
 /**
- * The reply text: one block per hit with its scope, ref, label and score, then the notices, then scope_errors when a scope failed,
+ * The reply text: one block per hit with its scope, ref, label, approval and day under OMC_MEMORY=1, and score, then the notices, then scope_errors when a scope failed,
  * then the neighbour lines of the wiki pages among the hits.
  */
 export function formatRecall(query: string, result: RecallResult): string {
@@ -879,14 +1293,57 @@ export function formatRecall(query: string, result: RecallResult): string {
   }
   const lead = `recall_search: ${result.hits.length} hit(s) for "${query}"`;
   const neighbors = capBytes(result.neighbors.map((line) => `neighbor: ${line}`).join('\n'), NEIGHBOR_MAX_BYTES);
+  if (memorySwitch('memory', process.env)) return formatWholeHits(lead, notices, neighbors, result.hits);
   const reserved = bytes(lead) + (notices ? bytes(notices) + 1 : 0) + (neighbors ? bytes(neighbors) + 1 : 0);
   const share = Math.floor((REPLY_MAX_BYTES - reserved) / result.hits.length);
   const blocks = result.hits.map((hit, index) => {
     const label = hit.label === undefined ? '' : ` label=${hit.label}`;
-    const head = `[${index + 1}] scope=${hit.scope} ref=${hit.ref}${label} score=${hit.score.toFixed(2)}`;
+    const approval = hit.approval === undefined ? '' : ` ${hit.approval}`;
+    const day = hit.date === undefined ? '' : ` date=${hit.date}`;
+    const head = `[${index + 1}] scope=${hit.scope} ref=${hit.ref}${label}${approval}${day} score=${hit.score.toFixed(2)}`;
     return `${head}\n${capBytes(hit.text, Math.max(0, share - bytes(head) - 1))}`;
   });
   return capBytes([lead, notices, ...blocks, neighbors].filter(Boolean).join('\n'), REPLY_MAX_BYTES);
+}
+
+/**
+ * The reply under OMC_MEMORY=1: each hit keeps its whole text while the reply fits MEMORY_REPLY_MAX_BYTES. The room left is shared out
+ * shortest hit first, so a short hit keeps its text and the room it does not use goes to the longer hits, wherever they stand in the reply.
+ * A hit that does not fit is cut at a whole character and names how to open the whole text. With OMC_PRIVATE_TAGS=1 the private blocks are
+ * left out, as memory_entry show leaves them out.
+ */
+function formatWholeHits(lead: string, notices: string, neighbors: string, hits: RankedRecallHit[]): string {
+  const fixed = [lead, notices, neighbors].filter(Boolean);
+  // A line break separates each part from the next.
+  let remaining = MEMORY_REPLY_MAX_BYTES - fixed.reduce((sum, part) => sum + bytes(part), 0) - (fixed.length + hits.length - 1);
+  const entries = hits.map((hit, index) => {
+    const label = hit.label === undefined ? '' : ` label=${hit.label}`;
+    const approval = hit.approval === undefined ? '' : ` ${hit.approval}`;
+    const day = hit.date === undefined ? '' : ` date=${hit.date}`;
+    const head = `[${index + 1}] scope=${hit.scope} ref=${hit.ref}${label}${approval}${day} score=${hit.score.toFixed(2)}`;
+    const text = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(hit.text) : hit.text;
+    return { index, head, text, ref: hit.ref, size: bytes(`${head}\n${text}`) };
+  });
+  const blocks = new Array<string>(entries.length);
+  // Shortest first, so the room a short hit does not use reaches the longer hits wherever they stand.
+  [...entries].sort((a, b) => a.size - b.size).forEach((entry, done) => {
+    const share = Math.max(0, Math.floor(remaining / (entries.length - done)));
+    const block = entry.size <= share ? `${entry.head}\n${entry.text}` : cutBlock(entry.head, entry.text, entry.ref, share);
+    blocks[entry.index] = block;
+    remaining -= bytes(block);
+  });
+  return capBytes([lead, notices, ...blocks, neighbors].filter(Boolean).join('\n'), MEMORY_REPLY_MAX_BYTES);
+}
+
+/**
+ * A hit cut to `room` bytes: its head, as much of its text as fits at a whole character, then the notice that names how to open it when
+ * its ref opens an entry.
+ */
+function cutBlock(head: string, text: string, ref: string, room: number): string {
+  // memory_entry show opens only the refs of entry-ref.ts; a notepad, output, session or project-memory fact hit has none.
+  const notice = parseEntryRef(ref) === null ? '[truncated]' : `[truncated; full text: memory_entry show id=${ref}]`;
+  const textRoom = room - bytes(head) - bytes(notice) - 2;
+  return textRoom > 0 ? `${head}\n${capBytes(text, textRoom)}\n${notice}` : `${head}\n${notice}`;
 }
 
 /** The tool's reply for already-validated arguments: a hit list, or an error reply when the query has no words. */
@@ -913,7 +1370,7 @@ const recallMemorySchema = {
     .describe('Wiki pages about this exact file, issue number or component; other stores are left out'),
   as_of: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
     .describe('Answer for this day, YYYY-MM-DD: the decisions that held on it, not the newer ones'),
-  refine: z.array(z.string().min(1).max(200)).max(50).optional()
+  refine: z.array(z.string().min(1).max(1000)).max(50).optional()
     .describe('Refs of the hits already shown: they are left out, and every query word is required'),
   projects: z.boolean().optional()
     .describe('Also search other consented projects, at most two hits (default true)'),

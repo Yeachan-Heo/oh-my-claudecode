@@ -134,6 +134,22 @@ describe('session audit bundle', () => {
     expect(bundle.trace.map((e) => [e.tool, e.resultWithheld === true, e.resultChars])).toEqual([['Read', true, 0]]);
   });
 
+  it('withholds a Read by the key file names of the shared input, and keeps the other results', () => {
+    const sid = 'sess-key-names';
+    const keyWork = join(root, 'work-key-names');
+    mkdirSync(keyWork, { recursive: true });
+    const names = { '.env.local': true, '.envrc': true, '.env-prod': true, 'id_rsa_work': true, 'server.pem': true, 'id_rsa': true, 'id_rsa.bak': true, 'server.key': false, 'credentials.json': false };
+    for (const name of Object.keys(names)) writeFileSync(join(keyWork, name), 'x\n');
+    writeSessionTranscript(sid, Object.keys(names).flatMap((name, i) => [
+      line({ type: 'assistant', sessionId: sid, timestamp: ts(i + 1), message: { id: `k${i}`, role: 'assistant', content: [{ type: 'tool_use', id: `u${i}`, name: 'Read', input: { file_path: name } }] } }),
+      line({ type: 'user', sessionId: sid, timestamp: ts(i + 1), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: `u${i}`, content: 'file text' }] } }),
+    ]).join('\n') + '\n');
+    const r = run(['--session', sid, '--cwd', keyWork], { env: { OMC_STATE_DIR: join(root, 'state-key-names') } });
+    expect(r.status, r.stderr).toBe(0);
+    const bundle = JSON.parse(readFileSync(JSON.parse(r.stdout).bundlePath, 'utf8'));
+    expect(bundle.trace.map((e) => e.resultWithheld === true)).toEqual(Object.values(names));
+  });
+
   it('withholds a Read of a protected path outside the repository', () => {
     const sid = 'sess-cred-read-outside';
     const credWork = join(root, 'work-cred-outside');

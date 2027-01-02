@@ -6,18 +6,12 @@ import { buildAllTools, getEnabledTools, prepareOnlyToolsProcess, standaloneTool
 import { memoryEntryTool } from '../tools/memory-entry.js';
 import { memorySaveTool } from '../tools/memory-save.js';
 import { recallTools } from '../tools/recall-tools.js';
-import { resolveClientProject } from '../features/memory/projects.js';
 
 const { harden } = vi.hoisted(() => ({ harden: vi.fn() }));
 vi.mock('../utils/windows-search.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../utils/windows-search.js')>()),
   hardenWindowsExeSearch: harden,
 }));
-vi.mock('../features/memory/projects.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../features/memory/projects.js')>();
-  return { ...actual, resolveClientProject: vi.fn(actual.resolveClientProject) };
-});
-
 type Env = Record<string, string | undefined>;
 
 /** Tool names of the standalone MCP registry for an environment; the registry takes the environment as an argument. */
@@ -197,6 +191,7 @@ describe('OMC_MEMORY_PROJECT for a client of the memory group', () => {
   let base: string;
   let project: string;
   let work: string;
+  const launchCwd = process.cwd();
 
   beforeEach(() => {
     base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-client-project-')));
@@ -208,6 +203,7 @@ describe('OMC_MEMORY_PROJECT for a client of the memory group', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    process.chdir(launchCwd);
     rmSync(base, { recursive: true, force: true });
   });
 
@@ -242,15 +238,32 @@ describe('OMC_MEMORY_PROJECT for a client of the memory group', () => {
     expect(read).not.toHaveBeenCalled();
   });
 
-  it('leaves workingDirectory as the call gives it without OMC_ONLY_TOOLS, or without OMC_MEMORY_PROJECT', async () => {
+  it('leaves workingDirectory as the call gives it without OMC_ONLY_TOOLS', async () => {
     const save = vi.spyOn(memorySaveTool, 'handler').mockResolvedValue(REPLY);
     const args = { title: 'Cache', content: 'Use Redis.', workingDirectory: work };
 
     await toolNamed(standaloneTools({ OMC_MEMORY: '1', OMC_MEMORY_PROJECT: project }), 'memory_save').handler(args);
-    await toolNamed(standaloneTools(ONLY_MEMORY), 'memory_save').handler(args);
 
-    expect(save).toHaveBeenNthCalledWith(1, expect.objectContaining({ workingDirectory: work }));
-    expect(save).toHaveBeenNthCalledWith(2, expect.objectContaining({ workingDirectory: work }));
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ workingDirectory: work }));
+  });
+
+  it('runs a call of the group in the start directory without OMC_MEMORY_PROJECT, whatever workingDirectory the call gives', async () => {
+    const save = vi.spyOn(memorySaveTool, 'handler').mockResolvedValue(REPLY);
+    const args = { title: 'Cache', content: 'Use Redis.', workingDirectory: work };
+
+    await toolNamed(standaloneTools(ONLY_MEMORY, project), 'memory_save').handler(args);
+
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ workingDirectory: project }));
+  });
+
+  it('keeps the working directory of the process while a call of the group runs', async () => {
+    const save = vi.spyOn(memorySaveTool, 'handler').mockResolvedValue(REPLY);
+    process.chdir(work);
+
+    await toolNamed(standaloneTools(ONLY_MEMORY, project), 'memory_save').handler({ title: 'Cache', content: 'Use Redis.' });
+
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ workingDirectory: project }));
+    expect(process.cwd()).toBe(work);
   });
 
   it('lists memory_entry in the group, so it is bound to the project too', async () => {
@@ -325,12 +338,12 @@ describe('OMC_ONLY_TOOLS at process start', () => {
     expect(process.cwd()).toBe(startCwd);
   });
 
-  it('starts the process in the project that OMC_MEMORY_PROJECT names', () => {
+  it('does not change the working directory for the project that OMC_MEMORY_PROJECT names', () => {
     process.chdir(work);
 
     prepareOnlyToolsProcess({ OMC_ONLY_TOOLS: 'memory', OMC_MEMORY_PROJECT: project });
 
-    expect(process.cwd()).toBe(project);
+    expect(process.cwd()).toBe(work);
   });
 
   it('keeps the working directory when OMC_MEMORY_PROJECT names no project, so the tools refuse', () => {
@@ -341,16 +354,12 @@ describe('OMC_ONLY_TOOLS at process start', () => {
     expect(process.cwd()).toBe(work);
   });
 
-  it('hardens the Windows executable search before the project is resolved, for a named group with a project', () => {
+  it('hardens the Windows executable search for a named group, with or without a project', () => {
     harden.mockClear();
-    vi.mocked(resolveClientProject).mockClear();
 
-    prepareOnlyToolsProcess({ OMC_ONLY_TOOLS: 'memory', OMC_MEMORY_PROJECT: project });
+    prepareOnlyToolsProcess({ OMC_ONLY_TOOLS: 'memory' });
 
     expect(harden).toHaveBeenCalledTimes(1);
-    const [hardenAt] = harden.mock.invocationCallOrder;
-    const [resolveAt] = vi.mocked(resolveClientProject).mock.invocationCallOrder;
-    expect(hardenAt).toBeLessThan(resolveAt);
   });
 
   it('does not harden the Windows executable search without OMC_ONLY_TOOLS', () => {

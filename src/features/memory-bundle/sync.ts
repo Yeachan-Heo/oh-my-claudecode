@@ -230,8 +230,10 @@ function consentFile(projectRoot: string): string {
  * The file of the deletion markers of a scope: a project's markers stay in its memory folder, the global library's beside the library, so every
  * project of this device reads the same global markers.
  */
-function markersFileOf(projectRoot: string, scope: SyncScope): string {
-  return scope === 'global' ? join(dirname(globalWikiDir()), 'deleted.json') : join(syncDirOf(projectRoot), 'deleted.json');
+function markersFileOf(projectRoot: string | null, scope: SyncScope): string {
+  if (scope === 'global') return join(dirname(globalWikiDir()), 'deleted.json');
+  if (projectRoot === null) throw new Error('a project entry needs its project root');
+  return join(syncDirOf(projectRoot), 'deleted.json');
 }
 
 const NO_CONSENT: SyncConsent = { history: false, global: false };
@@ -304,8 +306,9 @@ function forgetMarkers(file: string, keys: readonly string[]): void {
  * Records that a page was deleted on this device. Call it before the page's files are removed. Its key and the digest of its masked version are kept,
  * never its text. A folder of another device that still holds the page then does not bring it back: the pull reports it as returned, and it is
  * imported only when the user accepts it (acceptReturned). A page that comes back with a different version is a new entry and is not held.
+ * A global entry needs no project, so its projectRoot is null: its marker sits beside the library.
  */
-export function recordDeletion(projectRoot: string, page: BundleElement, scope: SyncScope): void {
+export function recordDeletion(projectRoot: string | null, page: BundleElement, scope: SyncScope): void {
   const key = keyOfScope(page, scope);
   const version = markedVersionOf(maskElement(page));
   updateMarkers(markersFileOf(projectRoot, scope), (markers) => {
@@ -744,12 +747,12 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
             report.rejected.push({ device: `${entry} ${GLOBAL_FOLDER}`, reason: `unreadable: ${unreadable}` });
             continue;
           }
-          const blacklisted = blacklistRefusalOf(options.projectRoot, files);
+          const wiki = globalWikiOf(options.projectRoot);
+          const blacklisted = blacklistRefusalOf(wiki, files);
           if (blacklisted !== undefined) {
             report.rejected.push({ device: `${entry} ${GLOBAL_FOLDER}`, reason: blacklisted });
             continue;
           }
-          const wiki = globalWikiOf(options.projectRoot);
           const seenFrom = state.globals[entry] ?? {};
           const plan = planConflicts(options.projectRoot, files, entry, now, seenFrom, globalLocalOf(wiki), GLOBAL_PREFIX, markers.global, acceptReturned);
           const kept = new Map(files);

@@ -26,7 +26,8 @@ import {
   wikiFilenameOf,
   wikiIdOf,
 } from '../lib/memory-guard/items.js';
-import { deletePage, readAllPages } from '../hooks/wiki/storage.js';
+import { deletePage, readAllPages, type WikiRoot } from '../hooks/wiki/storage.js';
+import { globalWikiOf } from '../features/memory/global.js';
 import { loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../hooks/project-memory/storage.js';
 import { memoryRootOf } from '../hooks/project-memory/root.js';
 import { memoryWriteRefusal } from '../features/memory/write-gate.js';
@@ -127,11 +128,16 @@ export const memoryConflictsTool: ToolDefinition<{
   },
 };
 
-/** The stored wiki pages and memory items an entry matches, as ids. */
-async function matchingItems(root: string, memoryRoot: string, entry: BlacklistEntry): Promise<string[]> {
-  const wiki = readAllPages(root)
+/** The stored wiki pages an entry matches, as ids. */
+function matchingPages(wiki: WikiRoot, entry: BlacklistEntry): string[] {
+  return readAllPages(wiki)
     .filter(page => blacklistMatches(entry, `${page.frontmatter.title}\n${wikiBody(page.content)}`))
     .map(page => wikiIdOf(page.filename));
+}
+
+/** The stored wiki pages and memory items an entry matches, as ids. */
+async function matchingItems(root: string, memoryRoot: string, entry: BlacklistEntry): Promise<string[]> {
+  const wiki = matchingPages(root, entry);
   const memory = await loadProjectMemory(memoryRoot);
   const items = memory
     ? memoryItemsOf(memory)
@@ -164,6 +170,7 @@ interface MemoryBlacklistArgs {
   reason?: string;
   id?: string;
   sweep?: boolean;
+  scope?: 'project' | 'global';
   workingDirectory?: string;
 }
 
@@ -174,17 +181,19 @@ export const memoryBlacklistTool: ToolDefinition<{
   reason: z.ZodOptional<z.ZodString>;
   id: z.ZodOptional<z.ZodString>;
   sweep: z.ZodOptional<z.ZodBoolean>;
+  scope: z.ZodOptional<z.ZodEnum<['project', 'global']>>;
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'memory_blacklist',
-  description: 'Keep patterns out of memory. add refuses every later memory write and restore whose text matches the pattern (substring, case-insensitive; or regex, at most 256 characters and safe-regex clean). sweep: true on add also deletes the stored wiki pages, notes and directives that match. list shows the entries; remove deletes one by id.',
+  description: 'Keep patterns out of memory. add refuses every later memory write and restore whose text matches the pattern (substring, case-insensitive; or regex, at most 256 characters and safe-regex clean). sweep: true on add also deletes the stored wiki pages, notes and directives that match. list shows the entries; remove deletes one by id. scope: project (default) works on the project list; global works on the global library list, which library writes are checked against too, and its sweep deletes only the matching library pages.',
   schema: {
     action: z.enum(['add', 'list', 'remove']).describe('add, list or remove an entry'),
     pattern: z.string().max(1000).optional().describe('add: the text or regex to refuse'),
     kind: z.enum(['substring', 'regex']).optional().describe('add: how pattern matches (default: substring)'),
     reason: z.string().max(500).optional().describe('add: why the text is refused'),
     id: z.string().max(40).optional().describe('remove: the entry id, bl-<8 hex digits>'),
-    sweep: z.boolean().optional().describe('add: also delete the stored items that match'),
+    sweep: z.boolean().optional().describe('add: also delete the stored items that match (with scope global, only the matching library pages)'),
+    scope: z.enum(['project', 'global']).optional().describe('project (default): the project list and its stored items. global: the global library list; with sweep, the project items stay'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args: MemoryBlacklistArgs) => {
@@ -194,24 +203,31 @@ export const memoryBlacklistTool: ToolDefinition<{
       if (refusal !== null) return { content: [{ type: 'text' as const, text: refusal }], isError: true };
     }
     try {
+      // The list the call works on: the project's, or the global library's own list and pages.
+      const scope = args.scope ?? 'project';
       // The wiki root of the call, resolved as the wiki tools resolve it: a directory of another repository is refused,
-      // never read in its place. The blacklist file is shared by the worktrees of the repository (blacklistPath).
-      const resolved = resolveWikiRoot(args.workingDirectory);
+      // never read in its place. Only the library scope takes the home directory. The blacklist file is shared by the
+      // worktrees of the repository (blacklistPath).
+      const resolved = resolveWikiRoot(args.workingDirectory, { library: scope === 'global' });
       if (!resolved.ok) throw resolved.error;
       const root = resolved.root;
+      const target = scope === 'global' ? globalWikiOf(root) : root;
+      const where = scope === 'global' ? ' in the global library' : '';
 
       if (args.action === 'list') {
-        const entries = readBlacklist(root);
-        if (entries.length === 0) return { content: [{ type: 'text' as const, text: 'No blacklist entries.' }] };
+        const entries = readBlacklist(target);
+        if (entries.length === 0) {
+          return { content: [{ type: 'text' as const, text: scope === 'global' ? 'No blacklist entries in the global library.' : 'No blacklist entries.' }] };
+        }
         const lines = entries.map(entry => `- ${entry.id} ${entry.kind} ${JSON.stringify(entry.pattern)}${entry.reason ? ` (${entry.reason})` : ''}`);
         return { content: [{ type: 'text' as const, text: lines.join('\n') }] };
       }
 
       if (args.action === 'remove') {
         if (args.id === undefined) throw new Error('remove needs id');
-        const removed = removeBlacklistEntry(root, args.id);
+        const removed = removeBlacklistEntry(target, args.id);
         return {
-          content: [{ type: 'text' as const, text: removed ? `Removed ${args.id}.` : `No blacklist entry ${args.id}.` }],
+          content: [{ type: 'text' as const, text: removed ? `Removed ${args.id}${where}.` : `No blacklist entry ${args.id}${where}.` }],
           isError: removed ? undefined : true,
         };
       }
@@ -220,19 +236,26 @@ export const memoryBlacklistTool: ToolDefinition<{
       if (args.pattern === undefined) throw new Error('add needs pattern');
       const kind = args.kind ?? 'substring';
       if (kind === 'regex') assertSafeRegex(args.pattern);
-      const entry = addBlacklistEntry(root, {
+      const entry = addBlacklistEntry(target, {
         pattern: args.pattern,
         kind,
         reason: args.reason ?? '',
       });
-      let text = `Added blacklist entry ${entry.id} (${entry.kind}): ${JSON.stringify(entry.pattern)}`;
+      let text = `Added blacklist entry ${entry.id} (${entry.kind})${where}: ${JSON.stringify(entry.pattern)}`;
       if (args.sweep) {
         // The entry is stored before the sweep: a failed sweep is reported as such, and the entry stays.
         try {
-          const memoryRoot = memoryRootOf(args.workingDirectory);
-          const ids = await matchingItems(root, memoryRoot, entry);
-          await removeItems(root, memoryRoot, ids);
-          text += ids.length > 0 ? `\nSwept ${ids.length} stored items: ${ids.join(', ')}` : '\nSwept 0 stored items.';
+          let ids: string[];
+          if (scope === 'global') {
+            // The library's pages only: the project's notes, directives and pages are not judged by a library sweep.
+            ids = matchingPages(target, entry);
+            for (const id of ids) deletePage(target, wikiFilenameOf(id));
+          } else {
+            const memoryRoot = memoryRootOf(args.workingDirectory);
+            ids = await matchingItems(root, memoryRoot, entry);
+            await removeItems(root, memoryRoot, ids);
+          }
+          text += ids.length > 0 ? `\nSwept ${ids.length} stored items${where}: ${ids.join(', ')}` : `\nSwept 0 stored items${where}.`;
         } catch (error) {
           return {
             content: [{

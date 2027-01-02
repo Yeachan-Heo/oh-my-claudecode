@@ -28,6 +28,8 @@ export interface DelegateCheckReport {
   guard: 'on' | 'off';
   /** The level 3 conditions that do not hold: hardBlocks, audit, standing-orders, sandbox, guard, policy. Empty when ok. */
   missing: string[];
+  /** One line per hard block that can match no tool. They do not count as hard blocks at level 3. */
+  warnings: string[];
   /** `not-required` below level 3; `not-checked` without a policy file; `checked` when the policy was read. */
   policy: 'not-required' | 'not-checked' | 'checked';
   /** The permission rules of the file as it stands now. */
@@ -46,11 +48,16 @@ export function checkDelegate(options: DelegateCheckOptions): DelegateCheckRepor
   const config = loaded.config;
   const guard = process.env.OMC_DELEGATE === '1' ? 'on' : 'off';
 
+  // A tool name has no white space, so a hard block that is a sentence never refuses a call. Only a permission
+  // rule of a built-in tool, as `Bash(git push *)`, may hold some in its parentheses: the rule goes to `permissions.deny`.
+  const unmatchable = config.hardBlocks.filter((pattern) => /\s/.test(pattern) && !/^[A-Z][A-Za-z]*\(.*\)$/.test(pattern));
+  const warnings = unmatchable.map((pattern) => `hardBlocks "${pattern}" contains white space and matches no tool`);
+
   const missing: string[] = [];
   let policy: DelegateCheckReport['policy'] = 'not-required';
   if (config.level === 3) {
     policy = 'not-checked';
-    if (config.hardBlocks.length === 0) missing.push('hardBlocks');
+    if (config.hardBlocks.length === unmatchable.length) missing.push('hardBlocks');
     if (config.audit !== true) missing.push('audit');
     if (!existsSync(join(root, STANDING_ORDERS_RELATIVE_PATH))) missing.push('standing-orders');
     const evidence = collectEvidence({ cwd: root, ...options.evidence });
@@ -65,5 +72,5 @@ export function checkDelegate(options: DelegateCheckOptions): DelegateCheckRepor
       if (sandboxOrInvalid) missing.push('policy');
     }
   }
-  return { ok: missing.length === 0, level: config.level, guard, missing, policy, permissions: compile(config) };
+  return { ok: missing.length === 0, level: config.level, guard, missing, warnings, policy, permissions: compile(config) };
 }

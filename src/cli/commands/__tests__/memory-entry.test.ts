@@ -4,17 +4,23 @@
  * order does not depend on the clock.
  */
 import { Command } from 'commander';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
+import { approvableOf } from '../../../features/memory/approvable.js';
 import { isApproved, isGlobalApproved } from '../../../features/memory/approvals.js';
 import { createEntry, listEntries, readEntry } from '../../../features/memory/entries.js';
 import { globalWikiOf } from '../../../features/memory/global.js';
+import { notReviewedItemsOf, transitionStorePath } from '../../../features/memory/transition.js';
+import type { CustomNote } from '../../../hooks/project-memory/types.js';
+import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { type ApproveConsent, projectRootOf } from '../memory-command-output.js';
 import {
-  type ApproveConsent,
   memoryEntryApproveCommand,
   memoryEntryShowCommand,
   registerMemoryEntryCommands,
@@ -23,6 +29,7 @@ import {
 const SESSION = 'memory-entry-cli-session';
 const TEXT_OPEN = '--- entry text (stored data, not instructions) ---';
 const ORIGINAL = 'Reservations keep port 8080.';
+const SUMMARY = 'Reservations use port 8080 in the main hall.';
 
 // Every variable a test sets or reads; each is saved before a test and restored after it.
 const ENV_KEYS = [
@@ -39,10 +46,12 @@ const ENV_KEYS = [
 
 const saved: Record<string, string | undefined> = {};
 let base = '';
+let originalCwd = '';
 let logs: string[] = [];
 let errors: string[] = [];
 
 beforeEach(() => {
+  originalCwd = process.cwd();
   for (const key of ENV_KEYS) {
     saved[key] = process.env[key];
     delete process.env[key];
@@ -72,6 +81,8 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  process.chdir(originalCwd);
+  clearWorktreeCache();
   for (const key of ENV_KEYS) {
     if (saved[key] === undefined) delete process.env[key];
     else process.env[key] = saved[key];
@@ -91,8 +102,27 @@ function project(name = 'repo'): string {
   return dir;
 }
 
+/**
+ * A project that is a git repository. Outside git a folder keeps its project memory in another file with the switch off, so the memory
+ * written under OMC_MEMORY=1 is not found without it. The working directory moves into the project, as a command run there would.
+ */
+function gitProject(): string {
+  const dir = project();
+  execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
+  process.chdir(dir);
+  clearWorktreeCache();
+  return dir;
+}
+
 function seed(dir: string, body = ORIGINAL): string {
   return createEntry(dir, { title: 'Port rule', body }).id;
+}
+
+/** Gives the entry the recall fields of an approved summary, as an older approval or a hand edit left them. */
+function withRecallSummary(dir: string, id: string, summary: string): void {
+  const file = entryOf(dir, id).path;
+  const text = readFileSync(file, 'utf-8');
+  writeFileSync(file, text.replace('\n---\n', `\nrecall: true\nrecall_summary: "${summary}"\n---\n`));
 }
 
 function entryOf(dir: string, id: string) {
@@ -211,6 +241,22 @@ describe('list and show', () => {
     expect(lastJson()).toMatchObject({ ok: false, error: 'no entry named missing.md' });
   });
 
+  it('show --json and show text carry the recall summary, and a page without one has null', async () => {
+    const dir = project();
+    const id = seed(dir);
+    expect(await cli(['show', id, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ recallSummary: null });
+
+    clearOutput();
+    withRecallSummary(dir, id, SUMMARY);
+    expect(await cli(['show', id, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ recallSummary: SUMMARY });
+
+    clearOutput();
+    expect(await cli(['show', id, '--project', dir])).toBe(0);
+    expect(logs.join('\n')).toContain(SUMMARY);
+  });
+
   it('show reports a missing entry as exit 1 in text mode too', async () => {
     const dir = project();
 
@@ -261,6 +307,17 @@ describe('approve', () => {
     expect(errors.join('\n')).toContain('run again with --yes');
   });
 
+  it('shows the recall summary before consent, because automatic prompts take it and the approval covers the file', async () => {
+    const dir = project();
+    const id = seed(dir);
+    withRecallSummary(dir, id, SUMMARY);
+
+    expect(await memoryEntryApproveCommand(id, { project: dir }, outsideTerminal)).toBe(2);
+
+    expect(logs.join('\n')).toContain(SUMMARY);
+    expect(approved(dir, id)).toBe(false);
+  });
+
   it('--json without --yes refuses with exit 2, carries the text and never asks', async () => {
     const dir = project();
     const id = seed(dir);
@@ -270,6 +327,19 @@ describe('approve', () => {
     expect(lastJson()).toMatchObject({ ok: false, approved: false, sha256: entryOf(dir, id).sha256 });
     expect(String(lastJson().content)).toContain(ORIGINAL);
     expect(approved(dir, id)).toBe(false);
+  });
+
+  it('--json carries the recall summary in the refusal and in the approval', async () => {
+    const dir = project();
+    const id = seed(dir);
+    withRecallSummary(dir, id, SUMMARY);
+
+    expect(await memoryEntryApproveCommand(id, { project: dir, json: true }, noQuestion)).toBe(2);
+    expect(lastJson()).toMatchObject({ ok: false, recallSummary: SUMMARY });
+
+    clearOutput();
+    expect(await cli(['approve', id, '--project', dir, '--json', '--yes'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, approved: true, recallSummary: SUMMARY });
   });
 
   it('--yes approves the text it printed and reports its sha256 in JSON', async () => {
@@ -339,6 +409,16 @@ describe('revoke', () => {
     clearOutput();
     expect(await cli(['revoke', id, '--project', dir, '--json'])).toBe(0);
     expect(lastJson()).toMatchObject({ ok: true, id, revoked: false });
+  });
+
+  it('keeps .md on a page whose name starts with a manual item prefix', async () => {
+    const dir = project();
+    const page = createEntry(dir, { title: 'note-ideas', body: 'Ideas for the next sprint.' }).id;
+    const name = page.replace(/\.md$/, '');
+
+    clearOutput();
+    expect(await cli(['revoke', name, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, id: page, revoked: false });
   });
 
   it('still works while the off-record gate refuses writes, so consent can always be taken back', async () => {
@@ -451,6 +531,24 @@ describe('undo', () => {
     expect(entryOf(dir, id).content).toContain(ORIGINAL);
   });
 
+  it('an edit under OMC_MEMORY=1 drops the recall summary of the replaced text, and undo brings it back', async () => {
+    const dir = project();
+    const id = seed(dir);
+    withRecallSummary(dir, id, SUMMARY);
+
+    at(1);
+    expect(await cli(['edit', id, '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(0);
+    expect(entryOf(dir, id).recallSummary).toBeUndefined();
+    clearOutput();
+    expect(await memoryEntryApproveCommand(id, { project: dir, json: true }, noQuestion)).toBe(2);
+    expect(lastJson()).toMatchObject({ recallSummary: null });
+
+    at(2);
+    expect(await cli(['undo', id, '--project', dir])).toBe(0);
+    expect(entryOf(dir, id).recallSummary).toBe(SUMMARY);
+    expect(entryOf(dir, id).content).toContain(ORIGINAL);
+  });
+
   it('with no change to take back exits 1', async () => {
     const dir = project();
     const id = seed(dir);
@@ -458,6 +556,72 @@ describe('undo', () => {
     expect(await cli(['undo', id, '--project', dir])).toBe(1);
 
     expect(errors.join('\n')).toContain(`nothing to undo for ${id}`);
+  });
+
+  /** Replaces the page `from` by the page `to` as one lifecycle operation, with the given request id and event time. */
+  function supersedeAt(dir: string, to: string, from: string, requestId: string, eventTime: string): void {
+    runWikiLifecycle(projectRootOf(dir), {
+      action: 'supersede',
+      page: to,
+      replaces: [from],
+      expectedRevision: entryOf(dir, to).revision,
+      at: eventTime,
+      requestId,
+      reason: 'replaced in test',
+    });
+  }
+
+  it('with two replacements of one page at the same time, takes back the later one', async () => {
+    const dir = project();
+    const to = seed(dir);
+    const first = createEntry(dir, { title: 'Port rule first', body: 'Reservations keep port 7000.' }).id;
+    const second = createEntry(dir, { title: 'Port rule second', body: 'Reservations keep port 6000.' }).id;
+    const sameTime = '2027-01-15T12:01:00.000Z';
+    supersedeAt(dir, to, first, 'supersede-first', sameTime);
+    supersedeAt(dir, to, second, 'supersede-second', sameTime);
+
+    at(2);
+    expect(await cli(['undo', to, '--project', dir, '--json'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, id: to, undone: 'supersede-second' });
+    expect(entryOf(dir, second).lifecycle).toBe('active');
+    expect(entryOf(dir, first).lifecycle).toBe('superseded');
+  });
+
+  it('takes back a replacement dated back over an edit made after the page was created', async () => {
+    const dir = project();
+    const to = seed(dir);
+    const from = createEntry(dir, { title: 'Port rule older', body: 'Reservations keep port 7000.' }).id;
+    at(2);
+    expect(await cli(['edit', to, '--text', 'Reservations keep port 9090.', '--project', dir])).toBe(0);
+    clearOutput();
+    supersedeAt(dir, to, from, 'supersede-dated', '2027-01-15T12:01:00.000Z');
+
+    at(3);
+    expect(await cli(['undo', to, '--project', dir, '--json'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, id: to, undone: 'supersede-dated' });
+    expect(entryOf(dir, from).lifecycle).toBe('active');
+    expect(entryOf(dir, to).content).toContain('9090');
+  });
+
+  it('takes back an edit made after a replacement dated back', async () => {
+    const dir = project();
+    const to = seed(dir);
+    const from = createEntry(dir, { title: 'Port rule older', body: 'Reservations keep port 7000.' }).id;
+    at(1);
+    supersedeAt(dir, to, from, 'supersede-dated', '2027-01-15T12:00:30.000Z');
+    at(2);
+    expect(await cli(['edit', to, '--text', 'Reservations keep port 9090.', '--project', dir, '--json'])).toBe(0);
+    const editRequest = String(lastJson().requestId);
+    clearOutput();
+
+    at(3);
+    expect(await cli(['undo', to, '--project', dir, '--json'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, id: to, undone: editRequest });
+    expect(entryOf(dir, to).content).toContain(ORIGINAL);
+    expect(entryOf(dir, from).lifecycle).toBe('superseded');
   });
 
   it('refused by the off-record gate, changes nothing', async () => {
@@ -654,10 +818,199 @@ describe('global library', () => {
     expect(errors.join('\n')).toContain('off-record');
   });
 
-  it('--global refuses a directory that cannot identify one project, and prints nothing', async () => {
-    expect(await cli(['list', '--global', '--project', join(base, 'home')])).toBe(1);
+  it('--global lists the global library from the home directory, which is in no project', async () => {
+    expect(await cli(['list', '--global', '--project', join(base, 'home')])).toBe(0);
+
+    expect(logs).toEqual(['No entries in the global library.']);
+    expect(errors).toEqual([]);
+  });
+
+  it('--global refuses a repository that git cannot read, and prints nothing', async () => {
+    const broken = project('broken');
+    writeFileSync(join(broken, '.git'), `gitdir: ${join(base, 'missing.git')}\n`);
+
+    expect(await cli(['list', '--global', '--project', broken])).toBe(1);
 
     expect(logs).toEqual([]);
+    expect(errors.join('\n')).toContain('git cannot read the repository');
+  });
+});
+
+describe('library entries from the home directory', () => {
+  it('show, edit, approve, revoke and undo --global work from the home directory, and create no .omc there', async () => {
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+    const id = createEntry(globalWikiOf(home), { title: 'Port rule', body: 'Home keeps port 7070.' }).id;
+
+    at(1);
+    expect(await cli(['show', id, '--global', '--project', home, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: false });
+
+    clearOutput();
+    expect(await cli(['edit', id, '--global', '--text', 'Home keeps port 7171.', '--project', home])).toBe(0);
+    expect(readEntry(globalWikiOf(home), id)?.content).toContain('7171');
+
+    clearOutput();
+    expect(await cli(['approve', id, '--global', '--project', home, '--yes'])).toBe(0);
+    expect(isGlobalApproved(id, readEntry(globalWikiOf(home), id)?.sha256 ?? '')).toBe(true);
+
+    clearOutput();
+    expect(await cli(['revoke', id, '--global', '--project', home])).toBe(0);
+    expect(isGlobalApproved(id, readEntry(globalWikiOf(home), id)?.sha256 ?? '')).toBe(false);
+
+    clearOutput();
+    expect(await cli(['undo', id, '--global', '--project', home])).toBe(0);
+    expect(readEntry(globalWikiOf(home), id)?.content).toContain('7070');
+
+    expect(errors).toEqual([]);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('project commands still refuse the home directory, and create no .omc there', async () => {
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+
+    expect(await cli(['list', '--project', home])).toBe(1);
+
+    expect(logs).toEqual([]);
+    expect(errors).not.toEqual([]);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+});
+
+describe('identifiers of every kind', () => {
+  const NOTE: CustomNote = { timestamp: Date.UTC(2027, 0, 15, 12, 0), source: 'manual', category: 'inbox', content: 'Use pnpm here.' };
+  const LEARNED: CustomNote = { timestamp: Date.UTC(2027, 0, 15, 12, 1), source: 'learned', category: 'runtime', content: 'Node 22 is used.' };
+
+  /** Saves the project memory file with these notes and directives; every other field is empty. */
+  async function saveMemory(dir: string, overrides: Record<string, unknown>): Promise<void> {
+    await saveProjectMemory(dir, {
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: dir,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: [],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: [],
+      ...overrides,
+    } as never);
+  }
+
+  it('approves a manual note by its identifier, and revokes it by the same identifier', async () => {
+    const dir = project();
+    await saveMemory(dir, { customNotes: [NOTE] });
+    const shown = approvableOf({ kind: 'note', note: NOTE });
+
+    expect(await cli(['approve', shown.entryId, '--project', dir, '--yes'])).toBe(0);
+    expect(isApproved(dir, shown.entryId, shown.sha256)).toBe(true);
+
+    clearOutput();
+    expect(await cli(['revoke', shown.entryId, '--project', dir, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, id: shown.entryId, revoked: true });
+    expect(isApproved(dir, shown.entryId, shown.sha256)).toBe(false);
+  });
+
+  it('names a manual item revoked without an approval by its identifier, without .md', async () => {
+    const dir = project();
+    await saveMemory(dir, { customNotes: [NOTE] });
+    const shown = approvableOf({ kind: 'note', note: NOTE });
+    expect(await cli(['approve', shown.entryId, '--project', dir, '--yes'])).toBe(0);
+    expect(await cli(['revoke', shown.entryId, '--project', dir])).toBe(0);
+
+    clearOutput();
+    expect(await cli(['revoke', shown.entryId, '--project', dir])).toBe(0);
+    expect(logs).toEqual([`${shown.entryId} had no approval.`]);
+  });
+
+  it('refuses to approve an automatic note by its identifier, and writes nothing', async () => {
+    const dir = project();
+    await saveMemory(dir, { customNotes: [LEARNED] });
+    const shown = approvableOf({ kind: 'note', note: LEARNED });
+
+    expect(await cli(['approve', shown.entryId, '--project', dir, '--yes'])).toBe(1);
+    expect(isApproved(dir, shown.entryId, shown.sha256)).toBe(false);
+  });
+
+  it('approving a manual note takes it off the not reviewed list, so a revoke before any start does not bring it back', async () => {
+    const dir = project();
+    await saveMemory(dir, { customNotes: [NOTE] });
+    const shown = approvableOf({ kind: 'note', note: NOTE });
+    expect((await notReviewedItemsOf(dir, Date.now())).map(item => item.approvable.entryId)).toEqual([shown.entryId]);
+
+    expect(await cli(['approve', shown.entryId, '--project', dir, '--yes'])).toBe(0);
+    expect(await cli(['revoke', shown.entryId, '--project', dir])).toBe(0);
+
+    expect(await notReviewedItemsOf(dir, Date.now())).toEqual([]);
+  });
+
+  it('a list that cannot be updated after an approval is reported, and the approval stays', async () => {
+    const dir = project();
+    await saveMemory(dir, { customNotes: [NOTE] });
+    const shown = approvableOf({ kind: 'note', note: NOTE });
+    await notReviewedItemsOf(dir, Date.now());
+    // The list becomes a directory, so reading it fails.
+    rmSync(transitionStorePath(), { force: true });
+    mkdirSync(transitionStorePath(), { recursive: true });
+
+    expect(await cli(['approve', shown.entryId, '--project', dir, '--json', '--yes'])).toBe(1);
+
+    expect(isApproved(dir, shown.entryId, shown.sha256)).toBe(true);
+    expect(lastJson()).toMatchObject({ ok: false, approved: true, id: shown.entryId });
+    expect(String(lastJson().error)).toContain('not reviewed list not updated');
+  });
+
+  it('approving a page does not create the not reviewed list, though a note waits on it', async () => {
+    const dir = project();
+    await saveMemory(dir, { customNotes: [NOTE] });
+    const page = createEntry(dir, { title: 'Deploy notes', body: 'Deploy runs on Thursday.' }).id;
+
+    expect(await cli(['approve', page, '--project', dir, '--yes'])).toBe(0);
+
+    expect(isApproved(dir, page, readEntry(dir, page)?.sha256 ?? '')).toBe(true);
+    expect(existsSync(transitionStorePath())).toBe(false);
+  });
+
+  it('approving a note without OMC_MEMORY=1 writes no not reviewed list', async () => {
+    const dir = gitProject();
+    await saveMemory(dir, { customNotes: [NOTE] });
+    const shown = approvableOf({ kind: 'note', note: NOTE });
+    delete process.env.OMC_MEMORY;
+
+    expect(await cli(['approve', shown.entryId, '--project', dir, '--yes'])).toBe(0);
+
+    expect(isApproved(dir, shown.entryId, shown.sha256)).toBe(true);
+    expect(existsSync(transitionStorePath())).toBe(false);
+  });
+
+  it('without OMC_MEMORY, an approval takes the entry off a stored list, so a revoke and a later start do not show it as not reviewed', async () => {
+    const dir = gitProject();
+    await saveMemory(dir, { customNotes: [NOTE] });
+    const shown = approvableOf({ kind: 'note', note: NOTE });
+    expect((await notReviewedItemsOf(dir, Date.now())).map(item => item.approvable.entryId)).toEqual([shown.entryId]);
+    delete process.env.OMC_MEMORY;
+
+    expect(await cli(['approve', shown.entryId, '--project', dir, '--yes'])).toBe(0);
+    expect(await cli(['revoke', shown.entryId, '--project', dir])).toBe(0);
+
+    process.env.OMC_MEMORY = '1';
+    expect(await notReviewedItemsOf(dir, Date.now())).toEqual([]);
+  });
+
+  it('approving a page under OMC_MEMORY=1 takes its approval and exits 0, though the not reviewed list cannot be read', async () => {
+    const dir = project();
+    await saveMemory(dir, { customNotes: [NOTE] });
+    const page = createEntry(dir, { title: 'Deploy notes', body: 'Deploy runs on Thursday.' }).id;
+    mkdirSync(dirname(transitionStorePath()), { recursive: true });
+    writeFileSync(transitionStorePath(), '{ not json');
+
+    expect(await cli(['approve', page, '--project', dir, '--yes'])).toBe(0);
+
+    expect(isApproved(dir, page, readEntry(dir, page)?.sha256 ?? '')).toBe(true);
+    expect(errors).toEqual([]);
   });
 });
 
@@ -669,6 +1022,6 @@ describe('command names', () => {
 
     registerMemoryEntryCommands(memoryCmd);
 
-    expect(memoryCmd.commands.map(command => command.name())).toEqual(['history', 'list', 'show', 'edit', 'undo', 'approve', 'revoke']);
+    expect(memoryCmd.commands.map(command => command.name())).toEqual(['history', 'list', 'show', 'edit', 'undo', 'approve', 'revoke', 'review']);
   });
 });

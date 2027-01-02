@@ -9,15 +9,20 @@
  */
 
 import { spawn } from "child_process";
-import { accessSync, closeSync, constants as fsConstants, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from "fs";
+import { accessSync, closeSync, constants as fsConstants, existsSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from "fs";
 import { tmpdir } from "os";
-import { basename, delimiter, extname, join } from "path";
+import { basename, delimiter, dirname, extname, join, resolve } from "path";
+import { externalLlmDisabledIn } from "../../scripts/lib/external-llm.mjs";
+import { isLoopbackJevEndpoint } from "../../scripts/lib/jev-endpoint.mjs";
+import { writeOrigin } from "../lib/write-origin.js";
 import { killProcessTreeSync } from "../platform/process-utils.js";
 import { validateServiceUrl } from "../utils/ssrf-guard.js";
 import { engineEnv, splitArgv } from "./tts.js";
 
 export interface TranscribeOptions {
   env?: NodeJS.ProcessEnv;
+  /** The folders whose project config can set disableExternalLLM. By default the directory of the session, that of the process and CLAUDE_PROJECT_DIR. */
+  projectDirs?: Array<string | undefined>;
   lang?: string;
   timeoutMs?: number;
 }
@@ -30,6 +35,19 @@ export interface Transcript {
 }
 
 export const TRANSCRIBE_TIMEOUT_MS = 60_000;
+
+/** The code of the error `transcribe` throws when the switch keeps the recording on this machine. */
+const EXTERNAL_DISABLED_CODE = "EXTERNAL_LLM_DISABLED";
+
+/** `directory` and every folder above it, so a subfolder has the config of its repository. Where one of them is a link, its target and the folders above that too. */
+function configFolders(directory: string | undefined): string[] {
+  const withParents = (folder: string): string[] => (dirname(folder) === folder ? [folder] : [folder, ...withParents(dirname(folder))]);
+  if (!directory) return [];
+  const named = withParents(resolve(directory));
+  // `directory` itself is asked too: the system follows a link before a `..` after it, resolve() does not.
+  const real = [directory, ...named].filter((folder) => existsSync(folder)).flatMap((folder) => withParents(realpathSync.native(folder)));
+  return [...new Set([...named, ...real])];
+}
 
 /** Largest recognizer output, in bytes, that is kept: stdout is stopped beyond it, and a transcript file is cut to it. */
 const STT_OUTPUT_MAX_BYTES = 64 * 1024;
@@ -73,6 +91,11 @@ export async function transcribe(audioPath: string, options: TranscribeOptions =
   if (url) {
     const check = validateServiceUrl(url, { allowLoopbackHttp: true });
     if (!check.allowed) throw new Error(`OMC_VOICE_STT_URL ${check.reason}`);
+    // The config files are read on each call: a long-running process must see a switch that was set after its start.
+    if (!isLoopbackJevEndpoint(url) && externalLlmDisabledIn((options.projectDirs ?? [writeOrigin(), process.cwd(), env.CLAUDE_PROJECT_DIR]).flatMap(configFolders), env)) {
+      const message = "disableExternalLLM is set, so the recording is not sent to OMC_VOICE_STT_URL";
+      throw Object.assign(new Error(message), { code: EXTERNAL_DISABLED_CODE });
+    }
     const lang = options.lang ?? (env.OMC_VOICE_LANG?.trim() || "en");
     return { text: dropSilence(await postAudio(url, audioPath, env, lang, timeoutMs)) };
   }

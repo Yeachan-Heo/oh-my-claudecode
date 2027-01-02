@@ -439,7 +439,7 @@ state_write(mode="ralph", session_id="<current_session_id>", active=true, iterat
 4. If architect approves: both modes complete, run `/oh-my-claudecode:cancel`
 5. If `team-verify` fails OR architect rejects: team enters `team-fix`, then loops back to `team-exec -> team-verify`
 6. If fix loop exceeds `max_fix_loops`: Ralph increments iteration and retries the full pipeline
-7. If Ralph exceeds `max_iterations`: terminal `failed` state
+7. At `max_iterations` the Stop hook adds 10 and Ralph goes on. It does not end the run or set `failed`. The run ends when the lead runs `/oh-my-claudecode:cancel`, or at the hard limit `security.hardMaxIterations` (default 500, 200 with `OMC_SECURITY=strict`). The hard limit ends Ralph only: the Stop hook can still send the lead back to work for the team until `/oh-my-claudecode:cancel`
 
 ## Team verify
 

@@ -88,6 +88,7 @@ describe('memory evaluation data', () => {
         expect(entries.has(id), `${query.id} expects unknown entry ${id}`).toBe(true);
       }
       checkExpectedProjects(query, entries);
+      checkAnswer(query, entries);
       if (query.kind === 'changed-decision' && query.asOf === undefined) {
         for (const id of query.expected) {
           expect(successors.has(id), `${query.id} expects replaced entry ${id} without asOf`).toBe(false);
@@ -138,5 +139,23 @@ function checkExpectedProjects(query: EvalQuery, entries: Map<string, EvalEntry>
     } else {
       expect(entry?.project, `${query.id} expects an entry of another project`).toBe(query.project);
     }
+  }
+}
+
+/**
+ * A question with expected entries has an answer: a text that the body of each expected entry contains and the body of
+ * no other entry contains. A question without expected entries has no answer field.
+ */
+function checkAnswer(query: EvalQuery, entries: Map<string, EvalEntry>): void {
+  if (query.expected.length === 0) {
+    expect('answer' in query, `${query.id} has an answer without an expected entry`).toBe(false);
+    return;
+  }
+  const answer = query.answer ?? '';
+  expect(answer, `${query.id} has no answer`).not.toBe('');
+  for (const [id, entry] of entries) {
+    const contains = entry.body.includes(answer);
+    const expected = query.expected.includes(id);
+    expect(contains, `${query.id} answer ${contains ? 'is in' : 'is not in'} ${id}`).toBe(expected);
   }
 }

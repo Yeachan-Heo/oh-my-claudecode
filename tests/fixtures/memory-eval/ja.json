@@ -498,7 +498,8 @@
       "text": "係留枠の予約締切はいつ",
       "kind": "same-words",
       "expected": ["ja-e01"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "予約は到着日の前日十八時までに入れる"
     },
     {
       "id": "ja-q02",
@@ -506,7 +507,8 @@
       "text": "予約注文の締切はいつまで",
       "kind": "same-words",
       "expected": ["ja-e16"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "特注ケーキは受け渡し日の三日前の正午まで受け付ける"
     },
     {
       "id": "ja-q03",
@@ -514,7 +516,8 @@
       "text": "降水量の集計ルール",
       "kind": "same-words",
       "expected": ["ja-e34"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "降水量は前日九時から当日九時までを集計する"
     },
     {
       "id": "ja-q04",
@@ -522,7 +525,8 @@
       "text": "会費の金額",
       "kind": "same-words",
       "expected": ["ja-e48"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "会費は月三千五百円"
     },
     {
       "id": "ja-q05",
@@ -530,7 +534,8 @@
       "text": "鍵の受け取り方法",
       "kind": "same-words",
       "expected": ["ja-e05"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "鍵は管理棟の箱から取り出す"
     },
     {
       "id": "ja-q06",
@@ -538,7 +543,8 @@
       "text": "とうじつのあきわくは、まどぐちでうけつけていますか",
       "kind": "inflection-typo",
       "expected": ["ja-e01"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "当日の空き枠は管理棟の窓口で先着順に受け付ける"
     },
     {
       "id": "ja-q07",
@@ -546,7 +552,8 @@
       "text": "電源につなぐのにえんちょうコードを使ってもいいですか",
       "kind": "inflection-typo",
       "expected": ["ja-e13"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "延長コードは使わないこと"
     },
     {
       "id": "ja-q08",
@@ -554,7 +561,8 @@
       "text": "凍らせたケーキは、ほぞんできる期間はどれくらい",
       "kind": "inflection-typo",
       "expected": ["ja-e24"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "冷凍した商品は一か月を過ぎたら廃棄する"
     },
     {
       "id": "ja-q09",
@@ -562,7 +570,8 @@
       "text": "しつどセンサーは、何年ごとにこうかんする",
       "kind": "inflection-typo",
       "expected": ["ja-e44"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "湿度センサーは二年で交換する"
     },
     {
       "id": "ja-q10",
@@ -570,7 +579,8 @@
       "text": "かいひは、つき、いくら払うんでしたっけ",
       "kind": "inflection-typo",
       "expected": ["ja-e48"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "会費は月三千五百円"
     },
     {
       "id": "ja-q11",
@@ -578,7 +588,8 @@
       "text": "大きめの船だと、長さの限度はどのくらい",
       "kind": "other-words",
       "expected": ["ja-e06"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "係留できる船は全長十二メートルまで"
     },
     {
       "id": "ja-q12",
@@ -586,7 +597,8 @@
       "text": "売れ残った商品は次の日に売ってもいいの",
       "kind": "other-words",
       "expected": ["ja-e21"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "翌日の販売はしない"
     },
     {
       "id": "ja-q13",
@@ -594,7 +606,8 @@
       "text": "雨の量を数える時間の区切りはいつ",
       "kind": "other-words",
       "expected": ["ja-e34"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "降水量は前日九時から当日九時までを集計する"
     },
     {
       "id": "ja-q14",
@@ -602,7 +615,8 @@
       "text": "練習の予定が変わったら、どうやって知らせる",
       "kind": "other-words",
       "expected": ["ja-e46"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "前週の金曜日の夜までに、サイトとメールで告知する"
     },
     {
       "id": "ja-q15",
@@ -610,7 +624,8 @@
       "text": "台風で予約を取りやめたら、お金は戻ってくる",
       "kind": "other-words",
       "expected": ["ja-e04"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "強風警報が出た日の予約は全額を返金する"
     },
     {
       "id": "ja-q16",
@@ -618,7 +633,8 @@
       "text": "合唱団の会費は月にいくら",
       "kind": "other-project",
       "expected": ["ja-e48"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "会費は月三千五百円"
     },
     {
       "id": "ja-q17",
@@ -626,7 +642,8 @@
       "text": "演奏会の受付は開演の何分前から",
       "kind": "other-project",
       "expected": ["ja-e50"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "演奏会の受付は開演の四十五分前から"
     },
     {
       "id": "ja-q18",
@@ -634,7 +651,8 @@
       "text": "パンの配達はどのくらいの距離まで",
       "kind": "other-project",
       "expected": ["ja-e22"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "配達は半径五キロまで"
     },
     {
       "id": "ja-q19",
@@ -642,7 +660,8 @@
       "text": "電源柱は一枠につき何アンペアまで",
       "kind": "other-project",
       "expected": ["ja-e13"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "容量は三十アンペアまで"
     },
     {
       "id": "ja-q20",
@@ -650,7 +669,8 @@
       "text": "係留できる船の長さの上限は",
       "kind": "other-project",
       "expected": ["ja-e06"],
-      "split": "eval"
+      "split": "eval",
+      "answer": "係留できる船は全長十二メートルまで"
     },
     {
       "id": "ja-q21",
@@ -659,7 +679,8 @@
       "kind": "changed-decision",
       "expected": ["ja-e02"],
       "asOf": "2026-05-10",
-      "split": "tune"
+      "split": "tune",
+      "answer": "個人の予約は到着の三日前まで無料"
     },
     {
       "id": "ja-q22",
@@ -667,7 +688,8 @@
       "text": "個人の予約をキャンセルするなら、何日前までなら無料",
       "kind": "changed-decision",
       "expected": ["ja-e03"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "個人の予約は到着の七日前まで無料"
     },
     {
       "id": "ja-q23",
@@ -676,7 +698,8 @@
       "kind": "changed-decision",
       "expected": ["ja-e18"],
       "asOf": "2026-03-10",
-      "split": "eval"
+      "split": "eval",
+      "answer": "平日は七時から十九時"
     },
     {
       "id": "ja-q24",
@@ -684,7 +707,8 @@
       "text": "今、平日は何時まで開いている",
       "kind": "changed-decision",
       "expected": ["ja-e19"],
-      "split": "tune"
+      "split": "tune",
+      "answer": "平日は七時から十八時半"
     },
     {
       "id": "ja-q25",
@@ -693,7 +717,8 @@
       "kind": "changed-decision",
       "expected": ["ja-e47"],
       "asOf": "2026-02-15",
-      "split": "eval"
+      "split": "eval",
+      "answer": "会費は月三千円"
     },
     {
       "id": "ja-q26",

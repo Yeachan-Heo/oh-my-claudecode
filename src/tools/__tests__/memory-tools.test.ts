@@ -13,9 +13,13 @@ import {
 const TEST_DIR = '/tmp/memory-tools-test';
 
 describe('memory-tools descriptions', () => {
-  it('limits the directive tool to rules with an expiry or priority, or explicit requests', () => {
-    expect(projectMemoryAddDirectiveTool.description).toContain('Use only for a rule that has an expiry or a priority');
-    expect(projectMemoryAddDirectiveTool.description).toContain('Ordinary remember requests belong in Claude Code auto memory');
+  it('limits the directive tool to rules with an expiry or priority, and routes other facts to memory_save', () => {
+    expect(projectMemoryAddDirectiveTool.description).toContain('for a rule that has an expiry or a priority');
+    expect(projectMemoryAddDirectiveTool.description).toContain('Other facts go to memory_save, or to Claude Code auto memory when memory_save is not available');
+  });
+
+  it('says where a standing team rule goes when auto memory is off', () => {
+    expect(projectMemoryAddDirectiveTool.description).toContain('If auto memory is off, use CLAUDE.md when the user agrees');
   });
 });
 

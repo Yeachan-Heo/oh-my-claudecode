@@ -16,6 +16,7 @@ import {
   herdrWorkspaceIdFromPaneId,
 } from '../team/herdr-session.js';
 import { isHerdrPaneId, resolveTeamMultiplexer } from '../team/tmux-session.js';
+import { isExternalLLMDisabled } from '../lib/security-config.js';
 
 export type InteropMode = 'off' | 'observe' | 'active';
 
@@ -162,6 +163,10 @@ export async function launchInteropSession(cwd: string = process.cwd()): Promise
   if (!flagCheck.ok) {
     console.error(`Error: ${flagCheck.reason}`);
     console.error('Refusing to start interop in invalid flag configuration.');
+    process.exit(1);
+  }
+  if (isExternalLLMDisabled(cwd)) {
+    console.error('Error: External LLM provider "codex" is blocked by security policy (disableExternalLLM).');
     process.exit(1);
   }
 

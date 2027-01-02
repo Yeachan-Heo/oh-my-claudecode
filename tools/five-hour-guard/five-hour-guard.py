@@ -1377,6 +1377,8 @@ def other_commands(data, ours):
     return found
 
 
+READ_FAILED = [False]   # whether the last read of settings.json failed (empty, broken, unreadable): the programs it named are then known only from the reads before it, so a path that holds something else than this guard's own output is not written
+
 LAST_SCAN = [[]]   # what every readable settings.json gave since the start: neither a file that cannot be read (a rewrite in progress, a broken edit) nor a rewrite that removes an entry lifts the protection
 
 SCANNED = [False]   # whether settings.json was read to its end (or was not there) at least once since the start: until then nothing is known of the hooks that a session may have loaded, so nothing is written
@@ -1418,6 +1420,7 @@ def registered_runtime_files():
         env = data.get('env')   # the top-level env of settings.json reaches the hook processes, not this one: its values are values of the parameters of the commands
         env = {k: [v] for k, v in env.items() if isinstance(k, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) and isinstance(v, str)} if isinstance(env, dict) else {}
         SCANNED[0] = True   # the document was read and has the shape of a settings file: what the scan below finds is what it holds
+        READ_FAILED[0] = False
         generated = [t for t in command_tokens(ENTRY.entry_command(PAUSE_FILE, BUNDLED_HOOK, sys.executable, hook_log_setting())) if not is_operator(t)]
         own_text = lambda command: ' '.join(w for w in re.findall(r'\S+', command) if w.strip('\'"') not in generated)   # the entry without the words the guard generates: its own paths name no file that the session may run
         if entries:
@@ -1457,7 +1460,8 @@ def registered_runtime_files():
             except Exception:
                 continue   # one command that cannot be read must not hide the others
     except Exception as e:
-        SCANNED[0] = SCANNED[0] or isinstance(e, FileNotFoundError)   # no settings.json is a file without hooks; one that cannot be read is not known
+        READ_FAILED[0] = not isinstance(e, FileNotFoundError)   # no settings.json is a file without hooks; one that cannot be read now is not known
+        SCANNED[0] = SCANNED[0] or isinstance(e, FileNotFoundError)
         return list(LAST_SCAN[0])
     if any(x not in LAST_SCAN[0] for x in found):
         LOG_LOOK[0] = None   # a program that no earlier scan found: the look at the log, made before and kept for a second, did not know it
@@ -1781,9 +1785,11 @@ def log_is_program():
             blocked = True
         except Exception:
             blocked = False   # a look that fails never costs the log
-        unread = any(label == UNSCANNED for label, _ in LAST_SCAN[0])
+        unread = READ_FAILED[0] or any(label == UNSCANNED for label, _ in LAST_SCAN[0])
         LOG_LOOK[:] = [None if unread and not blocked else now, blocked]
-        if blocked:
+        if blocked and READ_FAILED[0]:
+            print(f'{ts()} nothing is appended to the log file {LOG}: {SETTINGS or default_settings()} cannot be read now, and the log holds something else than the lines of this guard, so a command there may run it', flush=True)
+        elif blocked:
             print(f'{ts()} the log file {LOG} is a program that a command in {SETTINGS or default_settings()} runs: nothing is appended to it (change "log_file", or run five-hour-guard-settings.py add again for a hook entry of this guard; while a command there is not read to its end, a log file that holds other text than the lines of this guard counts as such a program; a file of the guard that a PATH directory of a command comes before the program of its name in, existing or not, is one that the command would run)', flush=True)
     return LOG_LOOK[1]
 
@@ -1844,6 +1850,10 @@ def refuse_program_overwrite(*paths):
             raise OSError(f"{shadowed} is a file of this guard in a directory of the PATH of a command in {SETTINGS or default_settings()} that comes before the program of its name: nothing is written there (change the path of the guard file, or the PATH of that command)")
         if label == UNRESOLVED_PATH and any(same_file(shadowed, path) for path in paths):
             raise OSError(f"{shadowed} is a file of this guard that a command in {SETTINGS or default_settings()} cannot be read to its end and may name (by a path that only the session knows, by its name in a PATH directory, or in its text): nothing is written there (change the path of the guard file, or the command of that hook)")
+    if READ_FAILED[0]:   # settings.json cannot be read now: what its commands name is not known, so a path is written only where that destroys nothing of somebody else
+        for path in paths:
+            if not holds_own_output(path):
+                raise OSError(f'{SETTINGS or default_settings()} cannot be read now, and {path} holds something else than what this guard writes there, so the guard cannot tell whether a command there runs it: nothing is written until it can be read')
     unread = next((text for label, text in scanned if label == UNSCANNED), None)
     if unread is not None:   # what the command names is not known, so a file of the guard that holds something else may be among it
         for path in paths:
@@ -2254,6 +2264,7 @@ def check_wiring(where):
         matchers = [g.get('matcher') for g, _h in entries]
         handlers = [h for _g, h in entries]
     except Exception as e:
+        LOG_LOOK[0] = None   # the look at the log made before may have read settings.json when it was readable: the log is looked at again
         log(f'WARNING ({where}): cannot read the hook entries of {SETTINGS}: {e!r}')
         return
     if not ours:

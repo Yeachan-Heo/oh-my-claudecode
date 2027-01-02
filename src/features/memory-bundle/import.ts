@@ -29,7 +29,7 @@ import {
 } from '../../hooks/wiki/storage.js';
 import { type HistoryRow, historyDirFor, readHistoryRows, revisionAfterRows, sha256Hex, unsafePageFilename } from '../../hooks/wiki/history.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
-import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
+import { type BlacklistTarget, assertNoBlacklistedField, assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { checkoutIdentity } from '../../lib/memory-location.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
@@ -120,26 +120,27 @@ function fileOf(projectRoot: string, entry: { kind: string; id: string; location
  * text refuses the whole bundle. Notes and directives are checked as the project memory holds them, wiki pages as their frontmatter, body and
  * stored versions.
  */
-function assertBundleNotBlacklisted(projectRoot: string, elements: BundleElement[]): void {
+function assertBundleNotBlacklisted(target: BlacklistTarget, elements: BundleElement[]): void {
   for (const element of elements) {
-    if (element.kind === 'note') assertNoBlacklistedField(projectRoot, { category: element.meta.category, content: element.body });
-    else if (element.kind === 'directive') assertNoBlacklistedField(projectRoot, { ...element.meta, directive: element.body });
+    if (element.kind === 'note') assertNoBlacklistedField(target, { category: element.meta.category, content: element.body });
+    else if (element.kind === 'directive') assertNoBlacklistedField(target, { ...element.meta, directive: element.body });
     else if (element.kind === 'wiki') {
-      assertNoBlacklistedField(projectRoot, { ...(element.meta.frontmatter as object), content: element.body });
+      assertNoBlacklistedField(target, { ...(element.meta.frontmatter as object), content: element.body });
       for (const entry of historyOf(element) ?? []) {
-        if (entry.text !== undefined) assertNoBlacklistedField(projectRoot, { content: entry.text });
+        if (entry.text !== undefined) assertNoBlacklistedField(target, { content: entry.text });
       }
     }
-    else assertNotBlacklisted(projectRoot, [element.body, ...Object.values(element.meta).filter((value): value is string => typeof value === 'string')]);
+    else assertNotBlacklistedInWiki(target, [element.body, ...Object.values(element.meta).filter((value): value is string => typeof value === 'string')]);
   }
 }
 
 /**
- * Why the blacklist refuses the bundle, or undefined when it does not. The sync asks before it writes any conflict copy.
+ * Why the blacklist refuses the bundle, or undefined when it does not. The sync asks before it writes any conflict copy. A bundle written
+ * into the global library is checked against the library's list and the list of the project it comes from (see BlacklistTarget).
  */
-export function blacklistRefusalOf(projectRoot: string, files: Map<string, string>): string | undefined {
+export function blacklistRefusalOf(target: BlacklistTarget, files: Map<string, string>): string | undefined {
   try {
-    assertBundleNotBlacklisted(projectRoot, elementsOf(files));
+    assertBundleNotBlacklisted(target, elementsOf(files));
     return undefined;
   } catch (error) {
     return (error as Error).message;

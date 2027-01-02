@@ -191,7 +191,7 @@ export const notepadWriteWorkingTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'notepad_write_working',
-  description: 'Add an entry to Working Memory section. Entries are timestamped and auto-pruned after 7 days.',
+  description: 'Add a timestamped entry to the Working Memory section: the state of the current work, not long-term memory. Old entries are removed only when notepad_prune runs (7 days by default).',
   schema: {
     content: z.string().max(4000).describe('Content to add as a new entry'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
@@ -205,7 +205,7 @@ export const notepadWriteWorkingTool: ToolDefinition<{
       const root = notepadRootOf(workingDirectory);
 
       const decision = memoryGuardEnabled() ? await judgeMemoryWrite(guardWikiRoot(workingDirectory), memoryRootOf(workingDirectory), { kind: 'notepad', title: '', text: maskForStorage(content), tags: [] }, undefined, undefined, workingDirectory) : null;
-      const success = addWorkingMemoryEntry(root, maskForStorage(content));
+      const success = addWorkingMemoryEntry(root, maskForStorage(content), process.env.CLAUDE_CODE_SESSION_ID);
 
       if (!success) {
         return {
@@ -244,7 +244,7 @@ export const notepadWriteManualTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'notepad_write_manual',
-  description: '[DEPRECATED: use Claude Code auto memory or a manual edit of the notepad file] Add an entry to the MANUAL section. Content in this section is never auto-pruned.',
+  description: '[DEPRECATED: save a long-term fact with memory_save, or with Claude Code auto memory when memory_save is not available] Add an entry to the MANUAL section. Content in this section is never auto-pruned.',
   schema: {
     content: z.string().max(4000).describe('Content to add as a new entry'),
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),

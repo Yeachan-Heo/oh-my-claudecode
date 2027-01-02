@@ -3,6 +3,7 @@ import { existsSync, readdirSync, realpathSync } from 'fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { readTranscript, type TranscriptEntry } from '../../../scripts/lib/transcript-reader.mjs';
 import { resolveToWorktreeRoot, validateWorkingDirectory } from '../../lib/worktree-paths.js';
+import { trustedDirectory } from '../../lib/trusted-directory.js';
 import { buildAllProjectTargets, buildCurrentProjectTargets } from './index.js';
 import { uniqueSortedTargets } from '../session-targets.js';
 
@@ -68,7 +69,7 @@ function unknownScope(project: string): never {
 // Both paths are compared by their real paths, so a symlinked directory (macOS /var) is still found below the root.
 function currentProjectTargets(workingDirectory?: string) {
   const root = resolveToWorktreeRoot(validateWorkingDirectory(workingDirectory));
-  const directory = realPathOrSelf(resolve(workingDirectory ?? process.cwd()));
+  const directory = realPathOrSelf(resolve(trustedDirectory(), workingDirectory ?? '.'));
   const below = relative(realPathOrSelf(root), directory);
   const inside = below !== '' && below !== '..' && !below.startsWith(`..${sep}`) && !isAbsolute(below);
   return buildCurrentProjectTargets(root, inside ? [root, directory] : [root]);

@@ -106,6 +106,15 @@ describe("self-improve worktree, merge and trust doc-lint", () => {
     expect(commit).toBeLessThan(step7.indexOf("run the benchmark command"));
   });
 
+  it(`${SKILL_PATH}: rejects a candidate without a commit before the merge`, () => {
+    const step8 = SKILL.slice(SKILL.indexOf("### Step 8"), SKILL.indexOf("### Step 9"));
+    const check = step8.indexOf("reject when `git -C {repo_path} rev-list --count {base_sha}..experiment/{session_id}_round_{n}_executor_{id}` prints 0");
+    expect(check).toBeGreaterThan(-1);
+    expect(check).toBeLessThan(step8.indexOf("b. **Merge**"));
+    const contracts = readFileSync(join(REPO_ROOT, "skills/self-improve/data_contracts.md"), "utf-8");
+    expect(contracts).toMatch(/^- `no_winner` .*left its branch without a commit$/m);
+  });
+
   it(`${SKILL_PATH}: runs the seal check from the orchestrator, not the executor`, () => {
     expect(SKILL).toContain("seal check from the orchestrator's cwd, not the executor");
     expect(SKILL).toContain("git -C <exp-wt> diff --name-status -M {base_sha}");

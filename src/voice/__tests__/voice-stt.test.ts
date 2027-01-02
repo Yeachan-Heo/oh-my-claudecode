@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { execFileSync } from "node:child_process";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { createServer, type Server } from "http";
 import type { AddressInfo } from "net";
 import { tmpdir } from "os";
 import { join } from "path";
+import { withWriteOrigin } from "../../lib/write-origin.js";
 import { transcribe, transcribeQueued } from "../stt.js";
 
 describe("transcribe", () => {
@@ -446,5 +448,109 @@ describe("transcribeQueued order, empty text, limits and deadline", () => {
     await expect(transcribeQueued(audio, { env, deadlineAt: 1000, now })).rejects.toThrow(/deadline reached/);
     expect(calls("configured")).toBe(1);
     expect(calls("whisper")).toBe(0);
+  });
+});
+
+describe("speech recognition with disableExternalLLM", () => {
+  const REMOTE = "https://stt.example.com/v1/audio/transcriptions";
+  const REFUSED = "disableExternalLLM is set, so the recording is not sent to OMC_VOICE_STT_URL";
+  let dir: string;
+  let audio: string;
+  const fetchMock = vi.fn(async () => new Response(JSON.stringify({ text: "remote text" })));
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "omc-stt-strict-"));
+    audio = join(dir, "a.wav");
+    writeFileSync(audio, "RIFF");
+    fetchMock.mockClear();
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubEnv("OMC_SECURITY", "");
+    vi.stubEnv("CLAUDE_PROJECT_DIR", "");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it.each([REMOTE, "http://localhost:9000/v1/audio/transcriptions"])("sends no recording to %s", async (url) => {
+    await expect(transcribe(audio, { env: { OMC_SECURITY: "strict", OMC_VOICE_STT_URL: url } })).rejects.toThrow(REFUSED);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["http://127.0.0.1:9000/v1/audio/transcriptions", "http://[::1]:9000/v1/audio/transcriptions"])(
+    "still uses the loopback endpoint %s",
+    async (url) => {
+      await expect(transcribe(audio, { env: { OMC_SECURITY: "strict", OMC_VOICE_STT_URL: url } })).resolves.toEqual({ text: "remote text" });
+    },
+  );
+
+  it("uses a remote endpoint until the project file sets the switch", async () => {
+    await expect(transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE }, projectDirs: [dir] })).resolves.toEqual({ text: "remote text" });
+
+    mkdirSync(join(dir, ".claude"));
+    writeFileSync(join(dir, ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
+    await expect(transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE }, projectDirs: [dir] })).rejects.toMatchObject({
+      message: REFUSED,
+      code: "EXTERNAL_LLM_DISABLED",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reads the switch of the repository for the directory of the session, also through a link into or out of it", async () => {
+    const repo = join(dir, "repo");
+    for (const folder of [".claude", "sub"]) mkdirSync(join(repo, folder), { recursive: true });
+    writeFileSync(join(repo, ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
+    mkdirSync(join(dir, "outside"));
+    symlinkSync(join(repo, "sub"), join(dir, "link"));
+    symlinkSync(join(dir, "outside"), join(repo, "workspace"));
+    symlinkSync(join(dir, "outside"), join(repo, "sub", "out"));
+    for (const session of [join(repo, "sub"), join(dir, "link"), join(repo, "workspace"), join(dir, "link", "out"), `${join(dir, "link")}/..`]) {
+      const attempt = withWriteOrigin(session, () => transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE } }));
+      await expect(attempt).rejects.toThrow(REFUSED);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("reads the project file of the process directory when the session names another directory", async () => {
+    mkdirSync(join(dir, ".claude"));
+    writeFileSync(join(dir, ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
+    vi.spyOn(process, "cwd").mockReturnValue(dir);
+    const attempt = withWriteOrigin(tmpdir(), () => transcribe(audio, { env: { OMC_VOICE_STT_URL: REMOTE } }));
+    await expect(attempt).rejects.toThrow(REFUSED);
+  });
+
+  it("does not read the project file of the process directory for a recording of another project", async () => {
+    mkdirSync(join(dir, "listener", ".claude"), { recursive: true });
+    writeFileSync(join(dir, "listener", ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
+    vi.stubEnv("CLAUDE_PROJECT_DIR", join(dir, "listener"));
+    vi.spyOn(process, "cwd").mockReturnValue(join(dir, "listener"));
+    const env = { ...process.env, OMC_VOICE_STT_CMD: undefined, OMC_VOICE_STT_URL: REMOTE };
+    mkdirSync(join(dir, "other"));
+    await expect(transcribe(audio, { env, projectDirs: [join(dir, "other")] })).resolves.toEqual({ text: "remote text" });
+    await expect(transcribe(audio, { env })).rejects.toThrow(REFUSED);
+  });
+
+  it.skipIf(process.platform === "win32")("does not wait on a config file that is a named pipe", () => {
+    mkdirSync(join(dir, "sub", ".claude"), { recursive: true });
+    execFileSync("mkfifo", [join(dir, "sub", ".claude", "omc.jsonc")]);
+    mkdirSync(join(dir, ".claude"));
+    writeFileSync(join(dir, ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
+    const reader = new URL("../../../scripts/lib/external-llm.mjs", import.meta.url).href;
+    const script = `import { externalLlmDisabledIn } from ${JSON.stringify(reader)}; console.log(externalLlmDisabledIn(process.argv.slice(1)))`;
+    const args = ["--input-type=module", "-e", script, join(dir, "sub"), dir];
+    expect(execFileSync(process.execPath, args, { encoding: "utf8", timeout: 10_000 }).trim()).toBe("true");
+  });
+
+  it("goes on to a local recognizer in the queue", async () => {
+    const bin = join(dir, "whisper");
+    writeFileSync(bin, '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = "--output_dir" ] && out="$2"; shift; done\necho "local text" > "$out/a.txt"\n');
+    chmodSync(bin, 0o755);
+    const env = { PATH: `${dir}:/usr/bin:/bin`, OMC_SECURITY: "strict", OMC_VOICE_STT_URL: REMOTE };
+
+    await expect(transcribeQueued(audio, { env })).resolves.toEqual({ text: "local text" });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

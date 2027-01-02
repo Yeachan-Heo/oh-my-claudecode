@@ -119,6 +119,24 @@ describe('turn commit behaviour in a temporary repository', () => {
     expect(git(dir, ['status', '--porcelain'])).toContain('?? nested/');
   });
 
+  it('names no left-out file when git cannot read the status or HEAD, or the time is over', () => {
+    const dir = repo();
+    writeFileSync(join(dir, 'b.pem'), 'x\n');
+    expect(autoCommit.leftOutFiles(dir, {})).toEqual(['b.pem']);
+    const later = Date.now() + 60_000;
+    // A leading colon is pathspec syntax unless git is told to read names literally.
+    const many = Array.from({ length: 150 }, (_, n) => `k${n}.pem`);
+    expect(autoCommit.notInHead(dir, ['a.txt', ':a.txt', ...many, 'pages/d.ts'], later)).toEqual([':a.txt', ...many]);
+    expect(autoCommit.notInHead(dir, ['b.pem'], Date.now() - 1)).toEqual([]);
+
+    writeFileSync(join(dir, '.git', 'index'), 'not an index');
+    expect(autoCommit.leftOutFiles(dir, {})).toEqual([]);
+    writeFileSync(join(dir, '.git', 'HEAD'), 'ref: refs/heads/none\n');
+    expect(autoCommit.notInHead(dir, ['b.pem'], later)).toEqual(['b.pem']);
+    writeFileSync(join(dir, '.git', 'HEAD'), 'no ref');
+    expect(autoCommit.notInHead(dir, ['b.pem'], later)).toEqual([]);
+  });
+
   it('commits nothing and leaves the index alone during a merge', () => {
     const dir = repo();
     git(dir, ['checkout', '-q', '-b', 'other']);

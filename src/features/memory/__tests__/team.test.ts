@@ -50,6 +50,14 @@ const OTHER_SECRET = 'AKIAI44QH8DHBEXAMPLE';
 const BODY = 'Reservations keep port 8080.';
 // Stored as a secret value; its shape matches no credential pattern, so only the stored-value mask can hide it.
 const STORED_VALUE = 'plum-harbor-4471';
+// The record of the source entry an imported page was made from. Its digest must not reach a team copy.
+const IMPORTED_FROM = {
+  system: 'reverie',
+  id: 'rev-0001',
+  layer: 'l2',
+  source_digest: 'src-digest-0001',
+  page_digest: 'page-digest-0001',
+};
 
 const ENV_KEYS = [
   'CLAUDE_CODE_SESSION_ID',
@@ -268,6 +276,22 @@ describe('team entries', () => {
     const text = readFileSync(shared.path, 'utf-8');
     expect(text).not.toContain('recall');
     expect(text).not.toContain('Always show the port');
+  });
+
+  it('leaves the imported_from record of the personal page out of the copy, and keeps it on the page', () => {
+    const dir = project('imported-copy');
+    const ref = seed(dir);
+    const personal = entryOf(dir, ref.id).path;
+    writeFileSync(
+      personal,
+      readFileSync(personal, 'utf-8').replace('schemaVersion: 1\n', `schemaVersion: 1\nimported_from: ${JSON.stringify(IMPORTED_FROM)}\n`),
+    );
+
+    const shared = shareEntry(dir, ref.id);
+
+    expect(parseFrontmatter(readFileSync(personal, 'utf-8'))?.frontmatter.imported_from).toEqual(IMPORTED_FROM);
+    expect(readFileSync(shared.path, 'utf-8')).not.toContain('imported_from');
+    expect(readFileSync(shared.path, 'utf-8')).not.toContain(IMPORTED_FROM.source_digest);
   });
 
   it('drops the recall fields of a team file on read', () => {
@@ -613,7 +637,7 @@ describe('team entries', () => {
     expect(existsSync(sharedFolder(dir))).toBe(false);
   });
 
-  it('finds only the copies of its own project when two projects hold an entry with the same id', () => {
+  it('finds only the copies of its own project when two projects hold an entry with the same id, also after the copies cross over', () => {
     const mine = project('same-id-mine');
     const theirs = project('same-id-theirs');
     const mineRef = seed(mine);
@@ -624,6 +648,21 @@ describe('team entries', () => {
 
     expect(teamCopiesOfEntry(mine, mineRef.id)).toEqual([{ id: mineCopy.id, path: mineCopy.path }]);
     expect(teamCopiesOfEntry(theirs, theirsRef.id)).toEqual([{ id: theirsCopy.id, path: theirsCopy.path }]);
+
+    // Each project's copy also lands in the other project's folder: the two copies cross over, and each project keeps its own.
+    const mineBytes = readFileSync(mineCopy.path, 'utf-8');
+    const theirsBytes = readFileSync(theirsCopy.path, 'utf-8');
+    copyFileSync(theirsCopy.path, join(sharedFolder(mine), theirsCopy.id));
+    copyFileSync(mineCopy.path, join(sharedFolder(theirs), mineCopy.id));
+
+    expect(shareEntry(mine, mineRef.id)).toMatchObject({ id: mineCopy.id, removed: [], updated: [] });
+    expect(shareEntry(theirs, theirsRef.id)).toMatchObject({ id: theirsCopy.id, removed: [], updated: [] });
+    expect(teamCopiesOfEntry(mine, mineRef.id)).toEqual([{ id: mineCopy.id, path: mineCopy.path }]);
+    expect(teamCopiesOfEntry(theirs, theirsRef.id)).toEqual([{ id: theirsCopy.id, path: theirsCopy.path }]);
+    expect(readFileSync(mineCopy.path, 'utf-8')).toBe(mineBytes);
+    expect(readFileSync(theirsCopy.path, 'utf-8')).toBe(theirsBytes);
+    expect(readFileSync(join(sharedFolder(mine), theirsCopy.id), 'utf-8')).toBe(theirsBytes);
+    expect(readFileSync(join(sharedFolder(theirs), mineCopy.id), 'utf-8')).toBe(mineBytes);
   });
 
   it('returns no copies, and reads no keys, while there is no shared folder', () => {

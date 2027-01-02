@@ -82,7 +82,7 @@ describe('importing the registry with OMC_ONLY_TOOLS and OMC_MEMORY_PROJECT', ()
     vi.resetModules();
   });
 
-  it('does not change the working directory, which the server changes at start instead', async () => {
+  it('does not change the working directory', async () => {
     const start = realpathSync.native(join(base, 'start'));
     process.env.OMC_ONLY_TOOLS = 'memory';
     process.env.OMC_MEMORY_PROJECT = realpathSync.native(join(base, 'project'));

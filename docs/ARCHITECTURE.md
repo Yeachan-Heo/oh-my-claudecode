@@ -529,9 +529,10 @@ Notes can be saved using the `notepad_write_priority` tool for persistent notes.
 | `notepad_stats` | View notepad statistics |
 
 **How it works:**
-1. On `PreCompact` event, important information is saved to the notepad
-2. After compaction, notepad contents are re-injected into context
-3. Agents use the notepad to recover previous context
+1. Notes reach the notepad through the tools above, or through the `<remember>` tags of a subagent (see [Persistent Memory Tags](#persistent-memory-tags))
+2. At each session start, also after a compaction, the Priority Context section is added to the context
+3. With the plugin and `OMC_MEMORY=1`, the Working Memory notes that the session wrote are added after a compaction too
+4. Read everything else with `notepad_read`
 
 ### Project Memory
 
@@ -588,20 +589,20 @@ State is then stored at `~/.claude/omc/{project-identifier}/`. The project ident
 
 ### Persistent Memory Tags
 
-For critical information, use `<remember>` tags:
+For critical information, agents write `<remember>` tags in their final report. With the plugin, OMC reads the tags of every report, foreground or background, when the agent stops, and writes each one once to the working notes. Without the plugin, OMC writes a foreground agent's tags from the result of the Task or agent call, and the main session takes the tags of a background agent itself. Tags are notepad notes, not long-term memory: the main session saves long-term facts with `memory_save` or the other places named in the memory write rule (`MEMORY_WRITE_RULE` in `scripts/lib/memory-write-rule.mjs`).
 
 ```xml
-<!-- Retained for 7 days -->
 <remember>API endpoint changed to /v2</remember>
 
-<!-- Retained permanently -->
 <remember priority>Never access production DB directly</remember>
 ```
 
-| Tag | Retention |
-|-----|-----------|
-| `<remember>` | 7 days |
-| `<remember priority>` | Permanent |
+| Tag | Notepad section |
+|-----|-----------------|
+| `<remember>` | Working Memory; removed only by `notepad_prune` (7 days by default), never automatically |
+| `<remember priority>` | Priority Context, loaded in every session (500 characters); a note that does not fit goes to MANUAL |
+
+A tag in a reply of the main conversation is not read and stores nothing. Use `notepad_write_priority` or `notepad_write_working` there.
 
 ---
 

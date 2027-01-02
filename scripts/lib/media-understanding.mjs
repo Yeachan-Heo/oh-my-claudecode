@@ -32,6 +32,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MIN_AUDIO_BYTES = 1024;
 const VIDEO_MAX_BYTES = 50 * 1024 * 1024;
 const DEADLINE_LINE = '[Media] deadline reached';
+/** A time limit set to the time left can end a moment before the clock shows the deadline. */
+const DEADLINE_TOLERANCE_MS = 50;
+const isDeadlineReached = (deadlineAt) => Date.now() >= deadlineAt - DEADLINE_TOLERANCE_MS;
 const BLOCK_SEPARATOR = '\n\n';
 // Named when remote recognition is off and no local recognizer worked: the user switch that turns it on.
 const REMOTE_OFF_LINE = '[Media] remote recognition is off: set OMC_MEDIA_REMOTE=1 to send the audio to OMC_VOICE_STT_URL';
@@ -128,7 +131,7 @@ async function describeAudio(item, { settings, speech, deadlineAt, omcRoot, room
       const built = await loadBuilt();
       if (typeof built?.transcribeQueued !== 'function') throw new Error('the plugin build is missing');
       recognizing = true;
-      const transcript = await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env });
+      const transcript = await built.transcribeQueued(item.path, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env, projectDirs: speech.projectDirs });
       text = transcript.text;
       truncated = transcript.truncated === true;
       // Empty text is not cached, so a later prompt tries the recognizers again. A cut transcript is not cached either: the
@@ -136,7 +139,7 @@ async function describeAudio(item, { settings, speech, deadlineAt, omcRoot, room
       if (text !== '' && !truncated) cacheQuietly(omcRoot, sha, text);
     }
   } catch (error) {
-    if (Date.now() >= deadlineAt) return DEADLINE_LINE;
+    if (isDeadlineReached(deadlineAt)) return DEADLINE_LINE;
     const hint = recognizing && speech.blocked ? `\n${REMOTE_OFF_LINE}` : '';
     return `[Audio] transcription failed: ${oneLine(error)}${hint}`;
   }
@@ -162,7 +165,7 @@ async function describeVideo(item, { media, settings, speech, videoSpeech, deadl
     mkdirSync(dirname(sheetFile), { recursive: true });
     ({ duration } = await media.writeContactSheet(item.path, sheetFile, deadlineAt));
   } catch (error) {
-    if (Date.now() >= deadlineAt) return DEADLINE_LINE;
+    if (isDeadlineReached(deadlineAt)) return DEADLINE_LINE;
     return `[Video] ${item.path}: ${oneLine(error)}`;
   }
   const sheet = relative(project, sheetFile).split(sep).join('/');
@@ -195,14 +198,14 @@ async function videoTranscript(item, { media, settings, speech, deadlineAt, omcR
     const audioCut = await media.extractAudio(item.path, wav, deadlineAt);
     if (audioCut === null) return { silent: true };
     recognizing = true;
-    const transcript = await media.transcribeQueued(wav, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env });
+    const transcript = await media.transcribeQueued(wav, { maxBytes: settings.maxBytes, deadlineAt, env: speech.env, projectDirs: speech.projectDirs });
     const notes = [];
     if (audioCut) notes.push(AUDIO_CUT_NOTE);
     if (transcript.truncated === true) notes.push(TRUNCATED_NOTE);
     if (transcript.text !== '' && notes.length === 0) cacheQuietly(omcRoot, sha, transcript.text);
     return { text: transcript.text, notes };
   } catch (error) {
-    if (Date.now() >= deadlineAt) return { line: DEADLINE_LINE };
+    if (isDeadlineReached(deadlineAt)) return { line: DEADLINE_LINE };
     const hint = recognizing && speech.blocked ? `\n${REMOTE_OFF_LINE}` : '';
     return { line: `${VIDEO_SPEECH_LABEL} transcription failed: ${oneLine(error)}${hint}` };
   } finally {
@@ -244,7 +247,7 @@ export async function mediaContext(data, maxChars = Infinity) {
     }
     const settings = media.mediaSettings(process.env);
     // The speech environment is the process one unless OMC_MEDIA_ASK_REMOTE=1 holds back a remote recognizer without OMC_MEDIA_REMOTE=1.
-    const speech = media.speechEnv(process.env);
+    const speech = { ...media.speechEnv(process.env), projectDirs: [project, process.cwd(), process.env.CLAUDE_PROJECT_DIR] };
     const videoSpeech = process.env.OMC_MEDIA_VIDEO_SPEECH === '1';
     // The .omc of the repository or workspace, or of the project outside git (never the home directory).
     const omcRoot = await projectOmcRoot(project);
@@ -261,7 +264,7 @@ export async function mediaContext(data, maxChars = Infinity) {
       return true;
     };
     for (const [index, item] of items.entries()) {
-      if (Date.now() >= deadlineAt) {
+      if (isDeadlineReached(deadlineAt)) {
         place(DEADLINE_LINE, DEADLINE_LINE, roomLeft());
         break;
       }

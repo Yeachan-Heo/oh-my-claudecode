@@ -2481,6 +2481,51 @@ describe.skipIf(!HAS_PYTHON3).concurrent('five-hour guard', { timeout: 90000 }, 
     expect(existsSync(f.pause), 'and the pause is published beside it').toBe(true);
   });
 
+  it('an empty or broken settings.json from the start: a log that is a program of another tool stays intact, and the warning goes to stdout', async () => {
+    const f = fixture('foreign-log-unreadable-start');
+    const program = '# a hook of another tool\nprint("audit")\n';
+    writeFileSync(f.log, program, 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+    for (const bytes of ['', '{"hooks": {"PreToolUse": [']) {
+      writeFileSync(f.settings, bytes, 'utf8');
+      const r = await guardOnce(f);
+      expect(r.stdout, `settings ${JSON.stringify(bytes)}`).toMatch(/WARNING \(start\): cannot read the hook entries of/);
+      expect(readText(f.log), `settings ${JSON.stringify(bytes)}: the log of another tool is intact`).toBe(program);
+    }
+  });
+
+  it('a settings.json that becomes empty after the start: a log of another tool that no read of it named is intact, and the warning of the pause goes to stdout', async () => {
+    const f = fixture('foreign-log-unreadable-mid-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    const program = '# a hook of another tool\nprint("audit")\n';
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start in the log');
+      writeFileSync(f.log, program, 'utf8');
+      writeFileSync(f.settings, '', 'utf8');
+      writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
+      await waitFor(() => /WARNING \(pause start\): cannot read the hook entries of/.test(g.out), 20000, 'the warning of the pause');
+      await sleep(800);
+    } finally { await stopGuard(g); }
+    expect(readText(f.log), 'the log of another tool is intact').toBe(program);
+  });
+
+  it('a settings.json that becomes empty after the start: a log of this guard still gets the warning of the pause', async () => {
+    const f = fixture('own-log-unreadable-mid-run', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
+    const ours = { matcher: '*', hooks: [{ type: 'command', command: generatedCommand(f.pause, HOOK, PYBIN), timeout: 21600 }] };
+    writeFileSync(f.settings, JSON.stringify({ hooks: { PreToolUse: [ours] } }), 'utf8');
+    writeFileSync(f.cfg, JSON.stringify({ usage_cache: f.cache, pause_file: f.pause, state_file: f.state, log_file: f.log, settings_file: f.settings }), 'utf8');
+    const g = startGuard(f);
+    try {
+      await waitFor(() => /guard start/.test(readText(f.log)), 20000, 'the start in the log');
+      writeFileSync(f.settings, '', 'utf8');
+      writeCache(f, { pct: 98, resetMs: Date.now() + HOUR_MS });
+      await waitFor(() => /WARNING \(pause start\): cannot read the hook entries of/.test(readText(f.log)), 20000, 'the warning of the pause in the log');
+    } finally { await stopGuard(g); }
+  });
+
   it('a number is a word unless a descriptor is glued to the operator after it: `2 > out`, `2 >> out`, `2 >out`, `12 > out`, two blanks, a tab, and a quoted or escaped number are the program 2 or 12, refused where the PATH of the session is not known (with a PATH of the command the file is the same file, and a PATH directory that holds no file of the guard yet shadows it)', async () => {
     const f = fixture('foreign-descriptor-spaced', { cache: { pct: 50, resetMs: Date.now() + HOUR_MS } });
     const hooks = join(f.dir, 'hooks');

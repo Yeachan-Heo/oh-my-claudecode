@@ -116,7 +116,7 @@ import {
 import { isReadOnlyTeamWorker, parseWorkerPermissionSwitch } from "./worker-permissions.js";
 import { parseTeamAcpSwitch, resolveWorkerTransport } from "./worker-transport.js";
 import type { AcpWorkerProvider } from "./acp-worker.js";
-import { packagesNeedInstallNote, writeWorkerOverlay } from "./worker-bootstrap.js";
+import { packagesNeedInstallNote, workerMemoryText, writeWorkerOverlay } from "./worker-bootstrap.js";
 import {
   prFlowPublishBase,
   shouldInjectContract,
@@ -1428,6 +1428,14 @@ export async function scaleUpOwned(
 
       // One refusal line per provider for this call: the reason is the same for every worker of the provider.
       const acpRefusalReported = new Set<string>();
+      // Every worker this call adds has the same tasks, so the memory is read once for all of them. Scale-up takes local workers
+      // only (a remote agent type is refused above), so each overlay keeps the memory.
+      const overlayTasks = tasks.map((t, idx) => ({
+        id: String(idx + 1),
+        subject: t.subject,
+        description: t.description,
+      }));
+      const taskMemory = await workerMemoryText({ cwd: workCwd, tasks: overlayTasks });
       for (let i = 0; i < count; i++) {
         if (!(await assertScaleUpEffectsAuthority())) {
           return await rollbackScaleUp("scale_up_instance_authority_lost");
@@ -1863,11 +1871,7 @@ export async function scaleUpOwned(
               workerName,
               agentType: workerAgentType,
               transport: workerTransport,
-              tasks: tasks.map((t, idx) => ({
-                id: String(idx + 1),
-                subject: t.subject,
-                description: t.description,
-              })),
+              tasks: overlayTasks,
               cwd: workCwd,
               instructionStateRoot: "$OMC_TEAM_STATE_ROOT",
               // A reviewer role gets no publication step, as at team start (runtime-v2 startTeamV2 and spawnV2Worker).
@@ -1885,7 +1889,7 @@ export async function scaleUpOwned(
               ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
             };
             // The overlay and the read role's protocol files are written with or without a worktree, as at team start.
-            const overlayPath = await writeWorkerOverlay(workerOverlayParams);
+            const overlayPath = await writeWorkerOverlay(workerOverlayParams, taskMemory);
             if (worktree) {
               const overlayContent = await readFile(overlayPath, "utf-8");
               installWorktreeRootAgents(

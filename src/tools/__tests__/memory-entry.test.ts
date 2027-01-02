@@ -1,13 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
 import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
+import { encodeEntryRef, type EntryRef, parseEntryRef } from '../../features/memory/entry-ref.js';
 import { globalWikiOf } from '../../features/memory/global.js';
+import { grantProjectConsent, resolveProject, revokeProjectConsent } from '../../features/memory/projects.js';
+import { teamSharedFolderOf } from '../../features/memory/team.js';
+import { noteId } from '../../hooks/project-memory/note-id.js';
+import { getMemoryPath } from '../../hooks/project-memory/storage.js';
 import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
 import { deletePage, readPage } from '../../hooks/wiki/storage.js';
-import { clearWorktreeCache } from '../../lib/worktree-paths.js';
+import { clearWorktreeCache, getOmcRoot } from '../../lib/worktree-paths.js';
 import { memoryEntryTool } from '../memory-entry.js';
+import { recallSearch } from '../recall-tools.js';
 
 // The write gate is another step's module; these tests only set what it answers.
 const gate = vi.hoisted(() => ({ refusal: null as string | null }));
@@ -19,7 +27,7 @@ const REFUSAL = 'Memory writes are off. Turn them on with omc memory on, then st
 
 let base: string;
 let saved: Record<string, string | undefined>;
-const KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_WIKI_HISTORY', 'OMC_WIKI_GRAPH', 'OMC_MEMORY_GUARD', 'OMC_STATE_DIR'] as const;
+const KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_WIKI_HISTORY', 'OMC_WIKI_GRAPH', 'OMC_MEMORY_GUARD', 'OMC_STATE_DIR', 'CLAUDE_CODE_PROJECT_DIR_NAME'] as const;
 
 beforeEach(() => {
   saved = Object.fromEntries(KEYS.map(key => [key, process.env[key]]));
@@ -35,6 +43,8 @@ beforeEach(() => {
   delete process.env.OMC_WIKI_GRAPH;
   delete process.env.OMC_MEMORY_GUARD;
   delete process.env.OMC_STATE_DIR;
+  // A project name variable of a running Claude Code session names another memory folder, so the claude-note ref would find none.
+  delete process.env.CLAUDE_CODE_PROJECT_DIR_NAME;
   gate.refusal = null;
   clearWorktreeCache();
 });
@@ -47,9 +57,11 @@ afterEach(() => {
   rmSync(base, { recursive: true, force: true });
 });
 
+/** A project: a git repository, so its memory is in the repository and not in the folder memory of a directory outside git. */
 function project(name: string): string {
   const dir = join(base, name);
   mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['init', '-q'], { cwd: dir });
   return dir;
 }
 
@@ -648,9 +660,273 @@ describe('memory_entry on the global library', () => {
     expect(readFileSync(libraryFile(id))).toEqual(before);
   });
 
-  it('a global call from a directory that cannot identify a project is refused', async () => {
+  it('a global list from the home directory, which has no project, reads the library', async () => {
     const result = await memoryEntryTool.handler({ action: 'list', scope: 'global', workingDirectory: join(base, 'home') });
 
+    expect(result.isError).toBeUndefined();
+  });
+
+  it('a global call from a repository git cannot read is refused with the reason', async () => {
+    const foreign = join(base, 'foreign');
+    mkdirSync(foreign);
+    writeFileSync(join(foreign, '.git'), 'gitdir: /nonexistent-memory-entry-gitdir\n');
+    const result = await memoryEntryTool.handler({ action: 'list', scope: 'global', workingDirectory: foreign });
+
     expect(result.isError).toBe(true);
+    expect(textOf(result)).toContain('git cannot read the repository');
+  });
+});
+
+describe('memory_entry show opens a ref that recall_search prints', () => {
+  const slugOf = (id: string) => id.replace(/\.md$/, '');
+
+  /** A linked worktree of `dir` on a new branch. git adds a worktree only to a repository with a commit, so the repository gets an empty one. */
+  function linkedWorktree(dir: string, branch: string, name: string): string {
+    const path = join(base, name);
+    const identity = ['-c', 'user.name=memory-entry', '-c', 'user.email=memory-entry@example.invalid', '-c', 'commit.gpgsign=false'];
+    execFileSync('git', [...identity, 'commit', '-q', '--allow-empty', '-m', 'init'], { cwd: dir });
+    execFileSync('git', ['worktree', 'add', '-q', '-b', branch, path], { cwd: dir });
+    return path;
+  }
+
+  /** The project memory file of a project, with the notes and the directives given. */
+  function seedProjectMemory(dir: string, entries: { customNotes?: unknown[]; userDirectives?: unknown[] }): void {
+    const path = getMemoryPath(dir);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({
+      version: '1.0.0',
+      lastScanned: Date.now(),
+      projectRoot: dir,
+      techStack: { languages: [], frameworks: [], packageManager: null, runtime: null },
+      build: { buildCommand: null, testCommand: null, lintCommand: null, devCommand: null, scripts: {} },
+      conventions: { namingStyle: null, importStyle: null, testPattern: null, fileOrganization: null },
+      structure: { isMonorepo: false, workspaces: [], mainDirectories: [], gitBranches: null },
+      customNotes: entries.customNotes ?? [],
+      directoryMap: {},
+      hotPaths: [],
+      userDirectives: entries.userDirectives ?? [],
+    }));
+  }
+
+  it('opens a page of this project by its ref, and the same page by its file name', async () => {
+    const dir = project('ref-own');
+    const id = seedEntry(dir);
+
+    const byRef = await memoryEntryTool.handler({ action: 'show', id: `project:${slugOf(id)}`, workingDirectory: dir });
+    const byName = await memoryEntryTool.handler({ action: 'show', id, workingDirectory: dir });
+
+    expect(byRef.isError).toBeUndefined();
+    expect(textOf(byRef)).toBe(textOf(byName));
+    expect(textOf(byRef)).toContain('Use 30 seconds.');
+  });
+
+  it('opens a library page by its library ref from a project', async () => {
+    const dir = project('ref-library');
+    const library = createEntry(globalWikiOf(dir), { title: 'Library cache', body: 'Every project reads this page.', decidedOn: '2026-03-04' });
+
+    const result = await memoryEntryTool.handler({ action: 'show', id: `library:${slugOf(library.id)}`, workingDirectory: dir });
+
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('Every project reads this page.');
+  });
+
+  it('opens a team entry by its team ref', async () => {
+    const dir = project('ref-team');
+    const entry = createEntry({ wikiDir: teamSharedFolderOf(dir), project: dir }, { title: 'Team rule', body: 'The team reviews every migration.', decidedOn: '2026-03-04' });
+
+    const result = await memoryEntryTool.handler({ action: 'show', id: encodeEntryRef({ kind: 'team', slug: slugOf(entry.id) }), workingDirectory: dir });
+
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('The team reviews every migration.');
+  });
+
+  it('opens a page of a linked worktree by its branch ref, and refuses a branch no worktree has', async () => {
+    const dir = project('ref-branch');
+    const worktree = linkedWorktree(dir, 'feature/cache-ttl', 'ref-branch-wt');
+    const page = createEntry({ wikiDir: join(getOmcRoot(worktree), 'wiki'), project: worktree }, { title: 'Branch cache', body: 'The branch caches for five minutes.', decidedOn: '2026-03-04' });
+    const refOf = (branch: string) => encodeEntryRef({ kind: 'branch', branch, slug: slugOf(page.id) });
+
+    const shown = await memoryEntryTool.handler({ action: 'show', id: refOf('feature/cache-ttl'), workingDirectory: dir });
+    expect(shown.isError).toBeUndefined();
+    expect(textOf(shown)).toContain('The branch caches for five minutes.');
+
+    const missing = await memoryEntryTool.handler({ action: 'show', id: refOf('no-such-branch'), workingDirectory: dir });
+    expect(missing.isError).toBe(true);
+  });
+
+  it('opens a note of the project memory by its note ref', async () => {
+    const dir = project('ref-note');
+    const note = { timestamp: 1767225600000, source: 'manual', category: 'decision', content: 'Deploy on Thursdays.' };
+    seedProjectMemory(dir, { customNotes: [note] });
+
+    const result = await memoryEntryTool.handler({ action: 'show', id: encodeEntryRef({ kind: 'note', id: noteId(note) }), workingDirectory: dir });
+
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('Deploy on Thursdays.');
+  });
+
+  it('opens a directive of the project memory by its directive ref', async () => {
+    const dir = project('ref-directive');
+    seedProjectMemory(dir, {
+      userDirectives: [{ id: 'deploy-thursday', timestamp: 1767225600000, directive: 'Only deploy on Thursday.', context: 'the owner asked', source: 'explicit', priority: 'high' }],
+    });
+
+    const result = await memoryEntryTool.handler({ action: 'show', id: encodeEntryRef({ kind: 'directive', id: 'deploy-thursday' }), workingDirectory: dir });
+
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('Only deploy on Thursday.');
+  });
+
+  it('opens a note of the Claude Code memory by its claude-note ref', async () => {
+    const dir = project('ref-claude-note');
+    const memory = nativeMemoryDir(dir, process.env);
+    if (memory === null) throw new Error('the Claude Code memory of the project is off');
+    mkdirSync(memory, { recursive: true });
+    writeFileSync(join(memory, 'deploy-habit.md'), '---\nname: Deploy habit\n---\nWe deploy to staging on Mondays.\n');
+
+    const result = await memoryEntryTool.handler({ action: 'show', id: encodeEntryRef({ kind: 'claude-note', id: 'native:deploy-habit.md' }), workingDirectory: dir });
+
+    expect(result.isError).toBeUndefined();
+    expect(textOf(result)).toContain('Deploy habit');
+    expect(textOf(result)).toContain('We deploy to staging on Mondays.');
+  });
+
+  it('refuses every ref whose name would leave its wiki folder, and every text that is not a ref', async () => {
+    const dir = project('ref-escape');
+    seedEntry(dir);
+
+    for (const ref of ['project:..', 'project:.hidden', 'project:..%2F..%2Fsecret', 'library:a%2Fb', 'team:%2Fetc%2Fpasswd', 'project:%ZZ', 'nope:cache-ttl']) {
+      const result = await memoryEntryTool.handler({ action: 'show', id: ref, workingDirectory: dir });
+      expect(result.isError, ref).toBe(true);
+      expect(textOf(result), ref).toContain('Not a memory ref');
+    }
+  });
+
+  it('opens a page of another consented project only while that project stays consented', async () => {
+    const dir = project('ref-consent-own');
+    const other = project('ref-consent-other');
+    const page = createEntry(other, { title: 'Other rule', body: 'The other project keeps this rule.', decidedOn: '2026-03-04' });
+    grantProjectConsent(other);
+    const registered = resolveProject(other);
+    if (registered === null) throw new Error('the other project is not registered');
+    const ref = `other:${encodeURIComponent(registered.id)}:${slugOf(page.id)}`;
+    const show = () => memoryEntryTool.handler({ action: 'show', id: ref, workingDirectory: dir });
+
+    const granted = await show();
+    expect(granted.isError).toBeUndefined();
+    expect(textOf(granted)).toContain('The other project keeps this rule.');
+
+    revokeProjectConsent(other);
+    const revoked = await show();
+    expect(revoked.isError).toBe(true);
+    expect(textOf(revoked)).toContain('not consented');
+  });
+
+  it('leaves the private blocks out of the text only with OMC_PRIVATE_TAGS=1', async () => {
+    const dir = project('ref-private');
+    const page = createEntry(dir, { title: 'Gate rule', body: 'Open the gate. <private>gate-code-7</private>', decidedOn: '2026-03-04' });
+    const ref = `project:${slugOf(page.id)}`;
+
+    const kept = await memoryEntryTool.handler({ action: 'show', id: ref, workingDirectory: dir });
+    expect(textOf(kept)).toContain('gate-code-7');
+
+    process.env.OMC_PRIVATE_TAGS = '1';
+    try {
+      const hidden = await memoryEntryTool.handler({ action: 'show', id: ref, workingDirectory: dir });
+      expect(textOf(hidden)).not.toContain('gate-code-7');
+      expect(textOf(hidden)).toContain('Open the gate.');
+    } finally {
+      delete process.env.OMC_PRIVATE_TAGS;
+    }
+  });
+
+  it('refuses a page of another consented project once its owner withdraws it', async () => {
+    const dir = project('ref-withdrawn-own');
+    const other = project('ref-withdrawn-other');
+    const page = createEntry(other, { title: 'Other rule', body: 'The other project keeps this rule.', decidedOn: '2026-03-04' });
+    grantProjectConsent(other);
+    const registered = resolveProject(other);
+    if (registered === null) throw new Error('the other project is not registered');
+    const ref = `other:${encodeURIComponent(registered.id)}:${slugOf(page.id)}`;
+
+    const before = await memoryEntryTool.handler({ action: 'show', id: ref, workingDirectory: dir });
+    expect(before.isError).toBeUndefined();
+
+    const withdrawn = await memoryEntryTool.handler({
+      action: 'withdraw',
+      id: page.id,
+      expected_revision: 1,
+      request_id: 'req-other-withdraw',
+      reason: 'no longer true',
+      workingDirectory: other,
+    });
+    expect(withdrawn.isError).toBeUndefined();
+
+    const after = await memoryEntryTool.handler({ action: 'show', id: ref, workingDirectory: dir });
+    expect(after.isError).toBe(true);
+    expect(textOf(after)).not.toContain('The other project keeps this rule.');
+  });
+
+  it('refuses a branch ref that two linked worktrees answer to, and opens neither page', async () => {
+    const dir = project('ref-branch-twin');
+    const branchTree = linkedWorktree(dir, 'fix', 'ref-twin-branch');
+    // A detached checkout is named by its folder, so this folder is called fix too.
+    const folderTree = join(base, 'ref-twin-folder', 'fix');
+    mkdirSync(dirname(folderTree), { recursive: true });
+    execFileSync('git', ['worktree', 'add', '-q', '--detach', folderTree], { cwd: dir });
+    const onBranch = createEntry({ wikiDir: join(getOmcRoot(branchTree), 'wiki'), project: branchTree }, { title: 'Twin cache', body: 'Cache lives in the branch tree.', decidedOn: '2026-03-04' });
+    createEntry({ wikiDir: join(getOmcRoot(folderTree), 'wiki'), project: folderTree }, { title: 'Twin cache', body: 'Cache lives in the folder tree.', decidedOn: '2026-03-04' });
+
+    const shown = await memoryEntryTool.handler({ action: 'show', id: encodeEntryRef({ kind: 'branch', branch: 'fix', slug: slugOf(onBranch.id) }), workingDirectory: dir });
+
+    expect(shown.isError).toBe(true);
+    expect(textOf(shown)).not.toContain('Cache lives in');
+  });
+
+  it('opens every wiki page and note that recall_search prints for a query, by the ref the hit carries', async () => {
+    const dir = project('ref-recall');
+    const id = seedEntry(dir, 'Cache lives 30 seconds.');
+    const note = { timestamp: 1767225600000, source: 'manual', category: 'decision', content: 'Cache TTL is a deploy rule.' };
+    seedProjectMemory(dir, { customNotes: [note] });
+    // recall_search trusts the repository of the session, so the test runs inside the project.
+    const previous = process.cwd();
+    process.chdir(dir);
+    clearWorktreeCache();
+    try {
+      const result = await recallSearch({ query: 'cache ttl', scopes: ['wiki', 'project-memory'], workingDirectory: dir });
+
+      expect(result.hits.map((hit) => hit.ref)).toEqual(expect.arrayContaining([
+        `project:${slugOf(id)}`,
+        encodeEntryRef({ kind: 'note', id: noteId(note) }),
+      ]));
+      for (const hit of result.hits) {
+        const shown = await memoryEntryTool.handler({ action: 'show', id: hit.ref, workingDirectory: dir });
+        expect(shown.isError, hit.ref).toBeUndefined();
+      }
+    } finally {
+      // Windows cannot remove the current directory, so leave it before afterEach does.
+      process.chdir(previous);
+      clearWorktreeCache();
+    }
+  });
+
+  it('gives each kind of source its own ref, and parses each ref back to the source it names', () => {
+    const sources: EntryRef[] = [
+      { kind: 'project', slug: 'a' },
+      { kind: 'library', slug: 'a' },
+      { kind: 'team', slug: 'a' },
+      { kind: 'branch', branch: 'a', slug: 'a' },
+      { kind: 'other', project: 'a', slug: 'a' },
+      { kind: 'note', id: 'a' },
+      { kind: 'directive', id: 'a' },
+      { kind: 'claude-note', id: 'a' },
+      { kind: 'branch', branch: 'feature/x:y%', slug: 'page-1' },
+    ];
+    const refs = sources.map((source) => encodeEntryRef(source));
+
+    expect(new Set(refs).size).toBe(sources.length);
+    for (const [index, source] of sources.entries()) {
+      expect(parseEntryRef(refs[index] ?? '')).toEqual(source);
+    }
   });
 });

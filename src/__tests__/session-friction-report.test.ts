@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import fs, { createReadStream, mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'fs';
+import fs, { createReadStream, mkdtempSync, mkdirSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import * as artifacts from '../features/session-artifacts.js';
 import { formatSessionFrictionReport } from '../cli/commands/session-friction-report.js';
 import { generateSessionFrictionReport } from '../features/session-friction-report/index.js';
+import { withTrustedDirectory } from '../lib/trusted-directory.js';
 import { getOmcRoot } from '../lib/worktree-paths.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 
@@ -113,6 +114,23 @@ describe('session friction report', () => {
     const session = report.sessions.find((candidate) => candidate.sessionId === 'session-current');
     expect(session?.sources).toContain('omc-session-replay');
     expect(session?.replayToolCalls).toBe(1);
+  });
+
+  it('resolves a relative working directory against the trusted directory, not the process directory', async () => {
+    const trusted = join(realpathSync.native(tempRoot), 'trusted');
+    const trustedSub = join(trusted, 'sub');
+    const processSub = join(repoRoot, 'sub');
+    mkdirSync(trustedSub, { recursive: true });
+    writeJsonl(join(claudeDir, 'projects', encodeProjectPath(trustedSub), 'session-trusted.jsonl'), [
+      { sessionId: 'session-trusted', cwd: trustedSub, type: 'user', timestamp: '2026-03-09T11:00:00.000Z', message: { role: 'user', content: 'trusted prompt' } },
+    ]);
+    writeJsonl(join(claudeDir, 'projects', encodeProjectPath(processSub), 'session-process.jsonl'), [
+      { sessionId: 'session-process', cwd: processSub, type: 'user', timestamp: '2026-03-09T11:00:00.000Z', message: { role: 'user', content: 'process prompt' } },
+    ]);
+
+    const report = await withTrustedDirectory(trusted, () => generateSessionFrictionReport({ workingDirectory: 'sub' }));
+
+    expect(report.sessions.map((session) => session.sessionId)).toEqual(['session-trusted']);
   });
 
   it('counts a tool call once when the transcript and the replay trace both record it', async () => {

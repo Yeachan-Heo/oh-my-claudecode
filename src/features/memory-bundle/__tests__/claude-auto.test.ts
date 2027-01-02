@@ -2,7 +2,7 @@
  * Sub-step c: import of the host auto memory, the watch roots, and the session-start launch of the watch import.
  */
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, statSync, symlinkSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, statSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,9 +25,11 @@ describe('omc memory import --from claude-auto and watch roots', () => {
   let errored: string[];
 
   beforeEach(() => {
-    claudeDir = tempDir('omc-claude-config-');
+    claudeDir = realpathSync.native(tempDir('omc-claude-config-'));
     vi.stubEnv('CLAUDE_CONFIG_DIR', claudeDir);
-    project = tempDir('omc-auto-project-');
+    // Claude Code names a project by its real working directory: a temporary directory is spelled by its real path, which
+    // differs from the given one where macOS links /var to /private/var or Windows spells it with an 8.3 short name.
+    project = realpathSync.native(tempDir('omc-auto-project-'));
     memoryDir = join(claudeDir, 'projects', encodeProjectPath(project), 'memory');
     writeText(join(memoryDir, 'MEMORY.md'), '- [role](user_role.md)\n');
     writeText(join(memoryDir, 'user_role.md'), '---\nname: user role\n---\nThe user writes Polish and reads English.\n');
@@ -181,10 +183,10 @@ describe('omc memory import --from claude-auto and watch roots', () => {
   });
 
   it('reads the auto memory of the main checkout when the project is a git worktree', () => {
-    const main = tempDir('omc-claude-main-');
+    const main = realpathSync.native(tempDir('omc-claude-main-'));
     const git = (cwd: string, args: string[]) => execFileSync('git', ['-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', '-c', 'commit.gpgSign=false', ...args], { cwd, stdio: 'ignore', windowsHide: true });
     git(main, ['commit', '--quiet', '--allow-empty', '-m', 'init']);
-    const worktree = join(tempDir('omc-claude-worktrees-'), 'feature');
+    const worktree = join(realpathSync.native(tempDir('omc-claude-worktrees-')), 'feature');
     git(main, ['worktree', 'add', '--quiet', '-b', 'feature', worktree]);
     writeText(join(claudeDir, 'projects', encodeProjectPath(main), 'memory', 'deploy.md'), '---\nname: deploy\n---\nDeploy on Fridays.\n');
     expect(importClaudeAutoMemory({ projectRoot: worktree, dryRun: true })).toMatchObject({ seen: 1, wouldWrite: 1 });

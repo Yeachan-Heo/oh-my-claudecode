@@ -1,11 +1,12 @@
 /**
- * Provider choice. OMC_WEB_SEARCH_PROVIDER names one provider and it is the only one tried. Without it, every provider
- * whose key is set is tried in priority order, and the first that answers wins. When all of them fail, the error of
- * the first one is raised.
+ * Provider choice. OMC_WEB_SEARCH_PROVIDER names one provider and it is the only one tried. Without it, configured
+ * automatic providers are tried in priority order, and the first that answers wins. When all of them fail, the error
+ * of the first one is raised.
  */
 
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { searchBrave } from './providers/brave.js';
+import { searchContextDev } from './providers/contextdev.js';
 import { searchExa } from './providers/exa.js';
 import { searchPerplexity } from './providers/perplexity.js';
 import { searchSearxng } from './providers/searxng.js';
@@ -36,21 +37,28 @@ const PROVIDERS: readonly WebProvider[] = [
   { id: 'searxng', setup: 'SEARXNG_BASE_URL', configured: (env) => hasValue(env.SEARXNG_BASE_URL), search: searchSearxng },
 ];
 
+const CONTEXT_DEV: WebProvider = {
+  id: 'contextdev',
+  setup: 'CONTEXT_DEV_API_KEY',
+  configured: (env) => hasValue(env.CONTEXT_DEV_API_KEY),
+  search: searchContextDev,
+};
+
 export interface WebSearchResult {
   provider: WebProviderId;
   rows: WebRow[];
 }
 
-function namedProvider(env: NodeJS.ProcessEnv): string | undefined {
+export function namedProvider(env: NodeJS.ProcessEnv): string | undefined {
   return env.OMC_WEB_SEARCH_PROVIDER?.trim().toLowerCase() || undefined;
 }
 
 export async function webSearch(req: WebSearchRequest, ctx: ProviderContext): Promise<WebSearchResult> {
   const named = namedProvider(ctx.env);
   if (named) {
-    const provider = PROVIDERS.find((candidate) => candidate.id === named);
+    const provider = named === CONTEXT_DEV.id ? CONTEXT_DEV : PROVIDERS.find((candidate) => candidate.id === named);
     if (provider === undefined) {
-      throw new WebSearchError('select', `OMC_WEB_SEARCH_PROVIDER: unknown provider "${named}"; use one of ${PROVIDERS.map((p) => p.id).join(', ')}`);
+      throw new WebSearchError('select', `OMC_WEB_SEARCH_PROVIDER: unknown provider "${named}"; use one of ${PROVIDERS.map((p) => p.id).join(', ')}, ${CONTEXT_DEV.id}`);
     }
     if (!provider.configured(ctx.env)) {
       throw new WebSearchError('select', `${provider.id} is selected but ${provider.setup} is not set`);

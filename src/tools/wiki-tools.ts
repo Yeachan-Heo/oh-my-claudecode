@@ -41,6 +41,7 @@ import {
   type WikiLifecycleInput,
 } from '../hooks/wiki/lifecycle.js';
 import { historyEnabled, unsafePageFilename } from '../hooks/wiki/history.js';
+import { memoryItemIdOf } from '../hooks/memory-utility/record.js';
 import {
   formatPageHistory,
   isTimeText,
@@ -435,12 +436,16 @@ export const wikiQueryTool: ToolDefinition<{
         }));
 
       const pausedNote = search?.vectorPaused ? 'vector_paused: true\n\n' : '';
+      // A scope that did not answer contributed no hits, so an answer without them must say so, with or without matches.
+      const unansweredNote = search?.unanswered?.length
+        ? `not searched: ${search.unanswered.map(scope => (scope === 'global' ? 'global library' : 'project index')).join(', ')}\n\n`
+        : '';
       if (matches.length === 0) {
         const searched = search ? indexedSuffix(search.searched) : searchedSuffix(root, listPages(root).length);
         return {
           content: [{
             type: 'text' as const,
-            text: `${pausedNote}No wiki pages match "${args.query}".${searched}${notRetainedNote(root, args)}`,
+            text: `${pausedNote}${unansweredNote}No wiki pages match "${args.query}".${searched}${notRetainedNote(root, args)}`,
           }],
         };
       }
@@ -454,7 +459,7 @@ export const wikiQueryTool: ToolDefinition<{
       return {
         content: [{
           type: 'text' as const,
-          text: `## Wiki Query: "${args.query}"\n\n${pausedNote}${matches.length} results:\n\n${results.join('\n\n')}${notRetainedNote(root, args)}`,
+          text: `## Wiki Query: "${args.query}"\n\n${pausedNote}${unansweredNote}${matches.length} results:\n\n${results.join('\n\n')}${notRetainedNote(root, args)}`,
         }],
       };
     } catch (error) {
@@ -567,7 +572,7 @@ export const wikiAddTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'wiki_add',
-  description: 'Quick-add a wiki page. Simpler than wiki_ingest — creates a single page directly.',
+  description: 'Quick-add a descriptive wiki page. Simpler than wiki_ingest — creates a single page directly. A decision or a "remember this" goes to memory_save when it is available.',
   schema: {
     title: z.string().max(200).describe('Page title (max 200 chars)'),
     content: z.string().max(50_000).describe('Page content in markdown (max 50KB)'),
@@ -889,7 +894,7 @@ export const wikiReadTool: ToolDefinition<{
 const wikiReadIndexSchema = {
   page: z.string().optional().describe('Page filename or slug (e.g., "auth-architecture" or "auth-architecture.md")'),
   id: z.string().max(200).optional().describe(
-    'Id from wiki_query (its **Id:** line): wiki:<slug> or global:<slug>. Or note:<timestamp>, directive:<timestamp> or notepad:main, as omc memory search lists them.',
+    'Id from wiki_query (its **Id:** line): wiki:<slug> or global:<slug>. Or note:<timestamp>, directive:<timestamp> or notepad:main, as omc memory search lists them. Or a ref that recall_search prints: project:<slug> (same as wiki:<slug>) or library:<slug> (same as global:<slug>).',
   ),
   workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
 };
@@ -900,7 +905,7 @@ const wikiReadIndexSchema = {
  */
 export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
   ...wikiReadTool,
-  description: 'Read a wiki page by filename or slug, or any memory item by id (wiki:<slug>, global:<slug>, note:<timestamp>, directive:<timestamp>, notepad:main).',
+  description: 'Read a wiki page by filename or slug, or any memory item by id (wiki:<slug> or project:<slug>, global:<slug> or library:<slug>, note:<timestamp>, directive:<timestamp>, notepad:main).',
   schema: wikiReadIndexSchema,
   handler: async (args: { page?: string; id?: string; workingDirectory?: string } & WikiTimeArgs) => {
     if (args.id === undefined) {
@@ -912,8 +917,9 @@ export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
       }
       return wikiReadTool.handler({ ...args, page: args.page });
     }
-    if (args.id.startsWith('wiki:')) {
-      return wikiReadTool.handler({ ...args, page: args.id.slice('wiki:'.length) });
+    const id = memoryItemIdOf(args.id);
+    if (id.startsWith('wiki:')) {
+      return wikiReadTool.handler({ ...args, page: id.slice('wiki:'.length) });
     }
     if (hasTimeArgs(args)) {
       return {
@@ -935,17 +941,18 @@ export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
           isError: true,
         };
       }
-      const doc = await findMemoryDoc(resolved.root, args.id);
+      const doc = await findMemoryDoc(resolved.root, id);
       if (!doc) {
         return {
           content: [{ type: 'text' as const, text: `Memory item not found: ${args.id}` }],
           isError: true,
         };
       }
+      const updated = new Date(doc.updatedAt);
       return {
         content: [{
           type: 'text' as const,
-          text: `## ${doc.title}\n**Kind:** ${doc.kind} | **Origin:** ${doc.origin} | **Updated:** ${new Date(doc.updatedAt).toISOString()}\n\n${doc.content}`,
+          text: `## ${doc.title}\n**Kind:** ${doc.kind} | **Origin:** ${doc.origin} | **Updated:** ${Number.isNaN(updated.getTime()) ? 'unknown' : updated.toISOString()}\n\n${doc.content}`,
         }],
       };
     } catch (error) {
