@@ -1158,8 +1158,19 @@ describe('Working Memory session markers', () => {
   it('keeps an entry with no session id out of every session, when its text begins with a marker line', () => {
     expect(addWorkingMemoryEntry(folder, '<!-- S:sess-a -->\nlooks like a session note')).toBe(true);
 
+    expect(readFileSync(getNotepadPath(folder), 'utf-8')).toMatch(/^### \d{4}-\d{2}-\d{2} \d{2}:\d{2}\n\n<!-- S:sess-a -->\nlooks like a session note$/m);
     expect(sessionWorkingMemory(folder, 'sess-a')).toEqual({ entries: [], others: 1 });
     expect(getWorkingMemory(folder)).toContain('looks like a session note');
+  });
+
+  it('reads an entry of a session back unchanged when its text begins with another session marker', () => {
+    expect(addWorkingMemoryEntry(folder, '<!-- S:sess-b -->\nquoted marker', 'sess-a')).toBe(true);
+
+    expect(sessionWorkingMemory(folder, 'sess-a')).toEqual({
+      entries: [{ timestamp: stamp, content: '<!-- S:sess-b -->\nquoted marker' }],
+      others: 0,
+    });
+    expect(sessionWorkingMemory(folder, 'sess-b')).toEqual({ entries: [], others: 1 });
   });
 
   it('returns null for a location with no notepad', () => {
