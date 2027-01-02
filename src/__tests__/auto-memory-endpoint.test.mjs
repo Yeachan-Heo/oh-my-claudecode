@@ -10,6 +10,7 @@ import { URL, fileURLToPath } from 'node:url';
 import process from 'node:process';
 import { createHash } from 'node:crypto';
 import { afterAll, describe, expect, it } from 'vitest';
+import { closeEvents, insertSummary, openEvents } from '../../scripts/lib/observation-store.mjs';
 
 const PIPELINE = fileURLToPath(new URL('../../scripts/auto-memory.mjs', import.meta.url));
 const HOUR = 60 * 60 * 1000;
@@ -719,6 +720,22 @@ describe('auto memory with the endpoint backend', () => {
 });
 
 describe('auto memory with the endpoint backend: every directory of a session, the summary limit and the gaps', () => {
+  // Memory under OMC_MEMORY=1: the store and the events database are in the project's .omc folder.
+  const MEMORY = { OMC_MEMORY: '1' };
+  const memoryStoreOf = (box) => {
+    const hash = createHash('sha256').update(realpathSync(box.project)).digest('hex').slice(0, 16);
+    return join(box.project, '.omc', 'auto-memory', `${basename(box.project)}-${hash}`);
+  };
+  // An observer batch in the events database of the memory location, written as the observer writes it.
+  const seedObserver = (box, sid, text) => {
+    const db = openEvents(join(box.project, '.omc'));
+    try {
+      expect(insertSummary(db, sid, Date.now() - HOUR, { investigated: text, learned: '', completed: '', notes: '' }, box.project)).not.toBeNull();
+    } finally {
+      closeEvents(db);
+    }
+  };
+
   // A session that ran in `cwd` and then, after a `cd`, in `moved`: the records after the change name `moved`.
   function writeMovedSession(box, sid, idleMs, text, cwd, moved) {
     const dir = transcriptDir(box);
@@ -735,6 +752,49 @@ describe('auto memory with the endpoint backend: every directory of a session, t
     utimesSync(file, at, at);
     return file;
   }
+
+  it('an observer session that moved into a directory with the security switch is not sent to a remote endpoint, though its transcript is not read for extraction', async () => {
+    const box = sandbox();
+    const sealed = join(box.project, 'sealed');
+    mkdirSync(sealed, { recursive: true });
+    sealDir(sealed);
+    writeMovedSession(box, 'obs-moved', 20 * HOUR, 'Done: MOVED-OBS build.', realpathSync(box.project), realpathSync(sealed));
+    seedObserver(box, 'obs-moved', 'OBSERVER-SEALED-TEXT');
+    writeSession(box, 'plain', 21 * HOUR, 'Done: plain build.');
+    const srv = await endpoint();
+    try {
+      expect((await rebuild(box, [], remoteEnv(box, srv, MEMORY))).status).toBe(0);
+      expect(srv.hits.some((hit) => hit.raw.includes('OBSERVER-SEALED-TEXT'))).toBe(false);
+      expect(srv.hits.some((hit) => hit.raw.includes(SUMMARY_LINE))).toBe(true);
+      const index = readFileSync(join(memoryStoreOf(box), 'MEMORY.md'), 'utf8');
+      expect(index).toContain('- plain:');
+      expect(index).not.toContain('obs-moved');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
+
+  it('with no summary input left, the summary of an observer session stays, as nothing of it was deleted', async () => {
+    const box = sandbox();
+    const sub = join(box.project, 'sub');
+    mkdirSync(sub, { recursive: true });
+    writeMovedSession(box, 'obs-sub', 20 * HOUR, 'Done: SUB-OBS build.', realpathSync(sub), realpathSync(box.project));
+    seedObserver(box, 'obs-sub', 'OBSERVER-SUB-TEXT');
+    const srv = await endpoint();
+    try {
+      const env = remoteEnv(box, srv, MEMORY);
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(readFileSync(join(memoryStoreOf(box), 'MEMORY.md'), 'utf8')).toContain('- obs-sub:');
+      sealDir(sub);
+      const before = srv.hits.length;
+      expect((await rebuild(box, [], env)).status).toBe(0);
+      expect(srv.hits.slice(before)).toHaveLength(0);
+      expect(readFileSync(join(memoryStoreOf(box), 'memory_summary.md'), 'utf8')).toContain('Summary of the sessions.');
+      expect(readFileSync(join(memoryStoreOf(box), 'MEMORY.md'), 'utf8')).toContain('- obs-sub:');
+    } finally {
+      await srv.close();
+    }
+  }, 120000);
 
   it('a session that moved into a directory with the security switch is not sent to a remote endpoint, though its first directory is open', async () => {
     const box = sandbox();

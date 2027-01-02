@@ -263,7 +263,8 @@ export function readSummary(dir) {
 }
 
 // Registry of the sessions read so far: { [sessionId]: { mtimeMs, state, at, cwd } }. The optional cwd is the working directory the session ran in,
-// kept so that its extract can still be summarized once its transcript is gone (see auto-memory.mjs). A missing or damaged file is an empty registry.
+// kept so that its extract can still be summarized once its transcript is gone (see auto-memory.mjs). The observer's sessions also keep `owner`
+// ('observer'), their directories `cwds` and `dirsAt` (the transcript time they were read at), see gateObserverSessions. A missing or damaged file is an empty registry.
 export function readJobs(dir) {
   try {
     const value = JSON.parse(readFileSync(join(dir, 'jobs.json'), 'utf8'));

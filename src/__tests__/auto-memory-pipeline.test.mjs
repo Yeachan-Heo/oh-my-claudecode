@@ -1193,6 +1193,26 @@ describe('auto memory pipeline: one record per session, off-record, clear and th
     }
   }, 120000);
 
+  it('an observer session older than 30 days stays in the summary, from its batches, when the next extract is summarized', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'observed', { idleMs: 20 * HOUR, firstUser: 'OBSERVED-TRANSCRIPT' });
+    writeSession(box, box.project, 'plain', { idleMs: 21 * HOUR, firstUser: 'PLAIN-TRANSCRIPT' });
+    seedObserver(box, 'observed', 'OBSERVER-LONG-LIVED');
+    expect(rebuild(box, box.project, [], MEMORY).status).toBe(0);
+    expect(summaryCalls(box).at(-1).prompt).toContain('OBSERVER-LONG-LIVED');
+    // The transcript is 40 days old now: out of the window, while the observer still owns the session.
+    const old = new Date(Date.now() - 40 * 24 * HOUR);
+    utimesSync(join(transcriptDir(box, box.project), 'observed.jsonl'), old, old);
+    writeSession(box, box.project, 'next', { idleMs: 13 * HOUR, firstUser: 'NEXT-TRANSCRIPT' });
+    const summariesBefore = summaryCalls(box).length;
+    const result = rebuild(box, box.project, [], MEMORY);
+    expect(result.status, result.stderr).toBe(0);
+    expect(extractCalls(box).some((call) => call.prompt.includes('NEXT-TRANSCRIPT'))).toBe(true);
+    expect(summaryCalls(box)).toHaveLength(summariesBefore + 1);
+    expect(summaryCalls(box).at(-1).prompt).toContain('OBSERVER-LONG-LIVED');
+    expect(readFileSync(join(storeAt(box), 'MEMORY.md'), 'utf8')).toContain('- observed: OBSERVER-LONG-LIVED');
+  }, 120000);
+
   it('a session switched off-record while its model call runs is not written, and no summary is built from it', () => {
     const box = sandbox();
     writeSession(box, box.project, 'switching', { idleMs: 20 * HOUR });
