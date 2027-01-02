@@ -3,6 +3,10 @@
  * Schema version: 1.0.0
  */
 
+import { createHash } from 'crypto';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { isActivePage, readPage } from '../wiki/storage.js';
+
 export interface ProjectMemory {
   version: string;
   lastScanned: number;
@@ -78,6 +82,26 @@ export interface CustomNote {
    * was moved. While the text is that one, the note is not indexed; an edit brings it back.
    */
   moved?: { page: string; sha256: string };
+}
+
+/**
+ * Whether the text of a note is the one omc memory consolidate moved to a wiki page: the sha256 the move recorded is the sha256 of the
+ * note's text now. An edit after the move makes it false.
+ */
+export function isMovedText(note: CustomNote): boolean {
+  return note.moved !== undefined && typeof note.content === 'string'
+    && note.moved.sha256 === createHash('sha256').update(note.content).digest('hex');
+}
+
+/**
+ * Whether a moved note is shown through its wiki page, so the recall and the index leave it out: under OMC_MEMORY=1 only, when its text is
+ * the one moved and its page file exists and is active. A page that is withdrawn or deleted gives the note back.
+ */
+export function isServedByPage(root: string, note: CustomNote, env: NodeJS.ProcessEnv = process.env): boolean {
+  const moved = note.moved;
+  if (moved === undefined || typeof moved.page !== 'string' || !memorySwitch('memory', env) || !isMovedText(note)) return false;
+  const page = readPage(root, moved.page);
+  return page !== null && isActivePage(page);
 }
 
 export interface ConfigPattern {

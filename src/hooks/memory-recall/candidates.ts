@@ -30,7 +30,7 @@ import { getMemoryPath, loadProjectMemory, readableMemoryPath } from '../project
 import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
 import { isStopWord, type MemoryRankCandidate, type MemoryRankKind } from '../wiki/memory-rank.js';
 import type { WikiPage } from '../wiki/types.js';
-import type { CustomNote, ProjectMemory, UserDirective } from '../project-memory/types.js';
+import { isServedByPage, type CustomNote, type ProjectMemory, type UserDirective } from '../project-memory/types.js';
 import {
   ApprovalError, approvedHashesOf, approvedHashesUnder, GLOBAL_STORAGE_KEY, type ApprovedHashes,
 } from '../../features/memory/approvals.js';
@@ -435,10 +435,10 @@ function disputedClaimIdsOf(live: Claim[]): Set<string> {
 
 /**
  * The claims, directives and notes of the project as they are now, before consent. A claim is left out while it has no summary, is
- * expired, or is disputed (see disputedClaimIdsOf); a directive while it is conflicted or expired; a note while it is conflicted or
- * empty. An automatic note stays in the list, marked, because it is shown without approval.
+ * expired, or is disputed (see disputedClaimIdsOf); a directive while it is conflicted or expired; a note while it is conflicted, empty,
+ * or shown by the wiki page it was moved to (isServedByPage). An automatic note stays in the list, marked, because it is shown without approval.
  */
-function eligibleRecordsOf(root: string, now: number, memory: ProjectMemory | null): Eligible[] {
+function eligibleRecordsOf(root: string, now: number, memory: ProjectMemory | null, env: NodeJS.ProcessEnv = process.env): Eligible[] {
   const out: Eligible[] = [];
   const live = listLiveClaims(root);
   const disputed = disputedClaimIdsOf(live);
@@ -473,7 +473,7 @@ function eligibleRecordsOf(root: string, now: number, memory: ProjectMemory | nu
     });
   }
   for (const { id, note, writtenAt } of identifiedNotesOf(root, memory)) {
-    if (note.conflicted || note.content.trim() === '') continue;
+    if (note.conflicted || note.content.trim() === '' || isServedByPage(root, note, env)) continue;
     out.push({
       scope: 'project',
       id,
@@ -493,9 +493,9 @@ function eligibleRecordsOf(root: string, now: number, memory: ProjectMemory | nu
  * The claims, directives and notes of the project that the approvals of this computer hold, as they are now: the eligible items of
  * eligibleRecordsOf, each when the approvals hold the sha256 of its shown text. An automatic note is shown without approval.
  */
-async function consentedItemsOf(root: string, now: number, approved: ApprovedHashes): Promise<Candidate[]> {
+async function consentedItemsOf(root: string, now: number, approved: ApprovedHashes, env: NodeJS.ProcessEnv = process.env): Promise<Candidate[]> {
   const out: Candidate[] = [];
-  for (const item of eligibleRecordsOf(root, now, await loadProjectMemory(root))) {
+  for (const item of eligibleRecordsOf(root, now, await loadProjectMemory(root), env)) {
     if (item.automatic || approvedOf(item, approved)) out.push(candidateOf(item));
   }
   return out;
@@ -534,7 +534,7 @@ export async function loadApprovedCandidates(
   if (localApproval) {
     const approved = approvedHashesOrNone(root);
     const { pages } = consentedPagesWith(root, now, approved);
-    return [...pages, ...(root === null ? [] : await consentedItemsOf(root, now, approved))];
+    return [...pages, ...(root === null ? [] : await consentedItemsOf(root, now, approved, env))];
   }
   // Without OMC_MEMORY=1 a directory in no project has no memory to read.
   if (root === null) return [];

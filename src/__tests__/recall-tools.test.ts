@@ -15,6 +15,7 @@ import { basename, delimiter, dirname, join, parse } from 'node:path';
 
 import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
+import { loadApprovedCandidates } from '../hooks/memory-recall/candidates.js';
 import type { CustomNote, UserDirective } from '../hooks/project-memory/types.js';
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
@@ -2434,5 +2435,127 @@ describe('recall_search: the library notice without OMC_MEMORY=1', () => {
 
     expect(result.hits.map((hit) => hit.text).join('\n')).toContain('Reservations keep port 8080.');
     expect(result.notices).toEqual([]);
+  });
+});
+
+describe('recall_search and the recall: a note moved to a wiki page under OMC_MEMORY=1', () => {
+  const CONTENT = 'Carrier ports are reserved for the billing service.';
+  const EDITED = 'Carrier ports are reserved for the billing service, from Monday.';
+  const QUERY_MOVED = 'billing service ports';
+  let savedOmcHome: string | undefined;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+    process.env.OMC_MEMORY = '1';
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+  });
+
+  /** The memory file with the notes given, and the fields a memory file needs. */
+  function memoryFile(customNotes: CustomNote[]): Parameters<typeof saveProjectMemory>[1] {
+    return {
+      version: '1.0.0',
+      projectRoot: root,
+      lastScanned: '2026-12-10T10:00:00.000Z',
+      customNotes,
+      userDirectives: [],
+    } as unknown as Parameters<typeof saveProjectMemory>[1];
+  }
+
+  /**
+   * Moves a note to a wiki page as omc memory consolidate does: the page holds the text, and the note names the page and the sha256 of the
+   * text. Returns the note, the page's file name and the page's file.
+   */
+  async function moveNote(source: CustomNote['source'], category: string): Promise<{ note: CustomNote; page: string; file: string }> {
+    const entry = createEntry(root, { title: 'Billing ports', body: CONTENT, decidedOn: '2026-12-03' });
+    const note: CustomNote = {
+      timestamp: Date.parse('2026-12-03T10:00:00Z'),
+      source,
+      category,
+      content: CONTENT,
+      moved: { page: entry.id, sha256: sha256Hex(CONTENT) },
+    };
+    await saveProjectMemory(root, memoryFile([note]));
+    return { note, page: entry.id, file: entry.path };
+  }
+
+  /** Withdraws a page as the wiki does: its file is written again with the lifecycle withdrawn. */
+  function withdrawPage(file: string, page: string): void {
+    const stored = readPageFile(file, page);
+    if (stored === null) throw new Error('the page does not parse');
+    writeFileSync(file, serializePage({ ...stored, frontmatter: { ...stored.frontmatter, lifecycle: 'withdrawn' } }));
+  }
+
+  /** The hits of a search for the query that hold the text, for the scopes given. */
+  async function hitsHolding(text: string, scopes: RecallArgs['scopes']): Promise<RecallHit[]> {
+    const { recallSearch } = await recall();
+    const result = await recallSearch({ query: QUERY_MOVED, scopes, workingDirectory: root });
+    return result.hits.filter((hit) => hit.text.includes(text));
+  }
+
+  it('shows a moved note once, through its page', async () => {
+    await moveNote('manual', 'ops');
+
+    const hits = await hitsHolding(CONTENT, ['project-memory', 'wiki']);
+
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.scope).toBe('wiki');
+  });
+
+  it('shows the note again, once, when its page is withdrawn', async () => {
+    const { page, file } = await moveNote('manual', 'ops');
+    withdrawPage(file, page);
+
+    const hits = await hitsHolding(CONTENT, ['wiki']);
+
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.ref).toMatch(/^note:/);
+  });
+
+  it('shows the note again, once, when its page is deleted', async () => {
+    const { file } = await moveNote('manual', 'ops');
+    rmSync(file);
+
+    const hits = await hitsHolding(CONTENT, ['wiki']);
+
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.ref).toMatch(/^note:/);
+  });
+
+  it('shows a moved note edited after the move with its new text, and its page with the text it was moved with', async () => {
+    const { note } = await moveNote('manual', 'ops');
+    await saveProjectMemory(root, memoryFile([{ ...note, content: EDITED }]));
+
+    const edited = await hitsHolding(EDITED, ['project-memory', 'wiki']);
+    const moved = await hitsHolding(CONTENT, ['project-memory', 'wiki']);
+
+    expect(edited).toHaveLength(1);
+    expect(edited[0]?.text).toContain(EDITED);
+    expect(moved).toHaveLength(1);
+    expect(moved[0]?.scope).toBe('wiki');
+  });
+
+  it('reads a moved note from project memory without OMC_MEMORY=1, as before', async () => {
+    delete process.env.OMC_MEMORY;
+    await moveNote('manual', 'ops');
+
+    const hits = await hitsHolding(CONTENT, ['project-memory']);
+
+    expect(hits).toHaveLength(1);
+  });
+
+  it('leaves a moved automatic note out of the recall while its page serves it, and gives it back once the page is withdrawn', async () => {
+    const { page, file } = await moveNote('learned', 'env');
+    const shownCount = async (env: NodeJS.ProcessEnv): Promise<number> =>
+      (await loadApprovedCandidates(root, Date.now(), env)).filter((candidate) => candidate.text === CONTENT).length;
+
+    expect(await shownCount({})).toBe(1);
+    expect(await shownCount({ OMC_MEMORY: '1' })).toBe(0);
+    withdrawPage(file, page);
+    expect(await shownCount({ OMC_MEMORY: '1' })).toBe(1);
   });
 });

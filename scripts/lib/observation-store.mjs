@@ -2,7 +2,7 @@
  * Observation queue and observation store of one project: `<omcRoot>/state/observations/events.db` on better-sqlite3 (an
  * optional dependency, loaded on first use like the FTS index). Capture writes the raw tool events into `events`; the observer
  * turns batches of them into `observations` and `summaries`, and the FTS index (fts-store.mjs) is built from these tables. The autonomous
- * memory adds one extract per session to `summaries` (origin 'extract', see upsertExtract); the two kinds are told apart by `origin`.
+ * memory keeps one extract per session in `session_summaries`, which also records the producer that owns each session (see sessionSummaryAccess).
  * Text that is stored is cleaned first: private blocks are removed and credentials are masked (sanitizeText). The masking keeps commit
  * SHAs and long names readable, so it uses the credential patterns only: maskSpecific, then maskHighConfidenceSecrets (jev-mask.mjs),
  * which has no long-string rule.
@@ -72,19 +72,23 @@ CREATE TABLE IF NOT EXISTS summaries (
   investigated TEXT NOT NULL,
   learned TEXT NOT NULL,
   completed TEXT NOT NULL,
-  notes TEXT NOT NULL,
+  notes TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS summaries_session ON summaries (session, ts, id);
+CREATE TABLE IF NOT EXISTS session_summaries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session TEXT NOT NULL UNIQUE,
+  producer TEXT NOT NULL CHECK (producer IN ('observer', 'extract')),
   checkout TEXT NOT NULL DEFAULT '',
-  origin TEXT NOT NULL DEFAULT 'observer'
+  ts INTEGER NOT NULL,
+  extract TEXT NOT NULL DEFAULT '',
+  deleted_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
 
-// The columns summaries gained after the first schema. An older file gets them with their defaults, so its rows keep their values.
-const SUMMARY_COLUMNS = [
-  ['checkout', "TEXT NOT NULL DEFAULT ''"],
-  ['origin', "TEXT NOT NULL DEFAULT 'observer'"],
-];
-const EXTRACT_INDEX = 'summaries_extract_session';
+// Set once the observer records of the batches that predate session_summaries are written (see migrateSessionSummaries).
+const BACKFILL_KEY = 'session_summaries:backfilled';
 
 let engine = null;
 
@@ -138,23 +142,26 @@ export function memRowId(kind, reference, position) {
   return createHash('sha1').update(`${kind}:${reference}:${position}`).digest('hex').slice(0, 10);
 }
 
-// Adds the summary columns and the one-extract-per-session index to a file that lacks them. The check runs again inside an immediate
-// transaction, so of two processes that open an old file at once the second one finds the columns already there.
-function migrateSummaries(db) {
-  const missing = () => {
-    const have = new Set(db.prepare('PRAGMA table_info(summaries)').all().map((column) => column.name));
-    const indexed = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(EXTRACT_INDEX) !== undefined;
-    return SUMMARY_COLUMNS.some(([name]) => !have.has(name)) || !indexed;
-  };
-  if (!missing()) return;
+// Gives an observer record to every session (or to `session` only) that has observer batches and no record: those batches were written
+// before the records existed. Running it again changes nothing.
+function backfillRecords(db, session = null) {
+  db.prepare(
+    `INSERT INTO session_summaries (session, producer, checkout, ts, extract)
+     SELECT s.session, 'observer', '', MAX(s.ts), ''
+     FROM summaries s
+     WHERE NOT EXISTS (SELECT 1 FROM session_summaries r WHERE r.session = s.session)${session === null ? '' : ' AND s.session = ?'}
+     GROUP BY s.session`,
+  ).run(...(session === null ? [] : [session]));
+}
+
+// Runs once for a file: the observer records of its old batches are written in an immediate transaction, so of two processes that open an
+// old file at once the second one finds the work done.
+function migrateSessionSummaries(db) {
+  if (metaValue(db, BACKFILL_KEY) !== null) return;
   db.transaction(() => {
-    if (!missing()) return;
-    const have = new Set(db.prepare('PRAGMA table_info(summaries)').all().map((column) => column.name));
-    for (const [name, definition] of SUMMARY_COLUMNS) {
-      if (!have.has(name)) db.exec(`ALTER TABLE summaries ADD COLUMN ${name} ${definition}`);
-    }
-    // The unique key covers the extracts only: the observer stores one summary per batch, and those rows stay as they are.
-    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS ${EXTRACT_INDEX} ON summaries (session) WHERE origin = 'extract'`);
+    if (metaValue(db, BACKFILL_KEY) !== null) return;
+    backfillRecords(db);
+    setMetaValue(db, BACKFILL_KEY, '1');
   }).immediate();
 }
 
@@ -169,10 +176,11 @@ export function openEventsFile(file, { create = true } = {}) {
   mkdirSync(dirname(file), { recursive: true });
   const db = new Database(file);
   try {
-    db.pragma('journal_mode = WAL');
+    // The timeout comes first: the journal mode change and the schema wait for a writer of another process instead of failing.
     db.pragma('busy_timeout = 2000');
+    db.pragma('journal_mode = WAL');
     db.exec(SCHEMA);
-    migrateSummaries(db);
+    migrateSessionSummaries(db);
   } catch (error) {
     db.close();
     throw error;
@@ -344,35 +352,88 @@ export function insertObservation(db, session, ts, observation) {
   return Number(info.lastInsertRowid);
 }
 
-/** Stores one observer summary and returns its id. Fields are cleaned first. `checkout` is the working directory of the session. */
-export function insertSummary(db, session, ts, summary, checkout = '') {
-  const info = db.prepare(
-    'INSERT INTO summaries (session, ts, investigated, learned, completed, notes, checkout) VALUES (?, ?, ?, ?, ?, ?, ?)',
-  ).run(
-    session,
-    ts,
-    sanitizeText(summary.investigated),
-    sanitizeText(summary.learned),
-    sanitizeText(summary.completed),
-    sanitizeText(summary.notes),
-    String(checkout),
-  );
-  return Number(info.lastInsertRowid);
+// The record of a session, or null. Reads only the columns the writers need.
+function recordOf(db, session) {
+  return db.prepare('SELECT producer, deleted_at FROM session_summaries WHERE session = ?').get(session) ?? null;
+}
+
+// Gives a session to a writer, inside the writer's transaction. A session without a record gets one for the writer, unless its old observer
+// batches make it the observer's. Returns 'new' when the record was created, 'kept' when the writer owns the session, or null when another
+// producer owns it or it was deleted.
+function takeSession(db, session, producer, checkout, ts) {
+  let record = recordOf(db, session);
+  if (record === null) {
+    backfillRecords(db, session);
+    record = recordOf(db, session);
+  }
+  if (record === null) {
+    db.prepare('INSERT INTO session_summaries (session, producer, checkout, ts) VALUES (?, ?, ?, ?)').run(session, producer, String(checkout), ts);
+    return 'new';
+  }
+  return record.producer === producer && record.deleted_at === null ? 'kept' : null;
 }
 
 /**
- * Stores the extract of one session (the text of its raw file), or refreshes the row of that session: one extract per session, keyed by
- * the session id. The text is cleaned first. Storing the same values again changes nothing. Returns true when a row was written or changed.
+ * Whether `producer` ('observer' or 'extract') may write summaries of a session. The first producer that writes a session owns it, and a
+ * deleted session takes no writes. A caller that would call the model for a summary checks this first and skips the call when `allowed` is
+ * false. The write checks again, so a check that passed is not a promise. `owner` is the producer that owns the session, or null when no write
+ * has taken it yet.
+ */
+export function sessionSummaryAccess(db, session, producer) {
+  const record = recordOf(db, session);
+  if (record !== null) {
+    return { allowed: record.producer === producer && record.deleted_at === null, owner: record.producer, deleted: record.deleted_at !== null };
+  }
+  // Observer batches written before the record existed belong to the observer.
+  if (db.prepare('SELECT 1 FROM summaries WHERE session = ? LIMIT 1').get(session) !== undefined) {
+    return { allowed: producer === 'observer', owner: 'observer', deleted: false };
+  }
+  return { allowed: true, owner: null, deleted: false };
+}
+
+// Sets the time and the checkout of a session record. Returns true when the record changed.
+function touchRecord(db, session, ts, checkout) {
+  return db.prepare('UPDATE session_summaries SET ts = ?, checkout = ? WHERE session = ? AND (ts IS NOT ? OR checkout IS NOT ?)')
+    .run(ts, String(checkout), session, ts, String(checkout)).changes > 0;
+}
+
+/**
+ * Stores one observer summary and returns its id. Fields are cleaned first. `checkout` is the working directory of the session. Returns null,
+ * and stores nothing, when another producer owns the session or it was deleted (see sessionSummaryAccess).
+ */
+export function insertSummary(db, session, ts, summary, checkout = '') {
+  return db.transaction(() => {
+    if (takeSession(db, session, 'observer', checkout, ts) === null) return null;
+    touchRecord(db, session, ts, checkout);
+    const info = db.prepare(
+      'INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(
+      session,
+      ts,
+      sanitizeText(summary.investigated),
+      sanitizeText(summary.learned),
+      sanitizeText(summary.completed),
+      sanitizeText(summary.notes),
+    );
+    return Number(info.lastInsertRowid);
+  }).immediate();
+}
+
+/**
+ * Stores the extract of one session (the text of its raw file) in its session record, replacing the extract already there: one extract per
+ * session. The text is cleaned first. Storing the same values again changes nothing. Returns true when the record was created or changed, and
+ * false when another producer owns the session or it was deleted (see sessionSummaryAccess).
  */
 export function upsertExtract(db, session, ts, checkout, text) {
-  const info = db.prepare(
-    `INSERT INTO summaries (session, ts, investigated, learned, completed, notes, checkout, origin)
-     VALUES (?, ?, '', '', '', ?, ?, 'extract')
-     ON CONFLICT (session) WHERE origin = 'extract'
-     DO UPDATE SET ts = excluded.ts, notes = excluded.notes, checkout = excluded.checkout
-     WHERE summaries.ts IS NOT excluded.ts OR summaries.notes IS NOT excluded.notes OR summaries.checkout IS NOT excluded.checkout`,
-  ).run(session, ts, sanitizeText(text), String(checkout));
-  return info.changes > 0;
+  const clean = sanitizeText(text);
+  return db.transaction(() => {
+    const taken = takeSession(db, session, 'extract', checkout, ts);
+    if (taken === null) return false;
+    const changed = db.prepare(
+      'UPDATE session_summaries SET ts = ?, checkout = ?, extract = ? WHERE session = ? AND (ts IS NOT ? OR checkout IS NOT ? OR extract IS NOT ?)',
+    ).run(ts, String(checkout), clean, session, ts, String(checkout), clean).changes > 0;
+    return taken === 'new' || changed;
+  }).immediate();
 }
 
 const OBSERVATION_ROWS_SQL = 'SELECT id, session, ts, type, title, narrative, files, concepts FROM observations ORDER BY ts DESC, id DESC';
@@ -428,12 +489,52 @@ export function observationRowsForFile(db, files, limit, isOff) {
   return [...rows.values()].sort((a, b) => b.ts - a.ts || b.id - a.id).slice(0, limit);
 }
 
-/**
- * Observer summaries, newest first. The extracts of the autonomous memory (origin 'extract') are left out: export, sync and the mem index
- * read only these rows, and an extract does not leave the machine or enter the index without its own consent.
- */
+/** Observer summaries (one row per batch), newest first. An extract is not here: it is in session_summaries (see sessionSummaryRows). */
 export function summaryRows(db, limit = 1000) {
-  return db.prepare(
-    "SELECT id, session, ts, investigated, learned, completed, notes FROM summaries WHERE origin = 'observer' ORDER BY ts DESC, id DESC LIMIT ?",
-  ).all(limit);
+  return db.prepare('SELECT id, session, ts, investigated, learned, completed, notes FROM summaries ORDER BY ts DESC, id DESC LIMIT ?').all(limit);
+}
+
+const SESSION_RECORD_ROWS_SQL = 'SELECT id, session, producer, checkout, ts, extract FROM session_summaries WHERE deleted_at IS NULL ORDER BY ts DESC, id DESC';
+const BATCH_ROWS_SQL = 'SELECT id, ts, investigated, learned, completed, notes FROM summaries WHERE session = ? ORDER BY ts ASC, id ASC';
+
+/**
+ * One result per session, newest first: its record id, session, producer, checkout and time, its observer batches (oldest first, by ts and id)
+ * and its extract ('' when it has none). Nothing is cut short. `sessions` keeps only the named sessions when it is given, and `isOff` (asked
+ * once per session) leaves out the off-record ones. Both run before `limit`, which counts the kept sessions only.
+ */
+export function sessionSummaryRows(db, { limit = 1000, sessions = null, isOff = () => false } = {}) {
+  if (limit <= 0) return [];
+  const wanted = sessions === null ? null : new Set(sessions);
+  const kept = [];
+  for (const record of db.prepare(SESSION_RECORD_ROWS_SQL).iterate()) {
+    if (wanted !== null && !wanted.has(record.session)) continue;
+    if (isOff(record.session)) continue;
+    kept.push(record);
+    if (kept.length === limit) break;
+  }
+  const batches = db.prepare(BATCH_ROWS_SQL);
+  return kept.map((record) => ({
+    id: record.id,
+    session: record.session,
+    producer: record.producer,
+    checkout: record.checkout,
+    ts: record.ts,
+    batches: batches.all(record.session),
+    extract: record.extract,
+  }));
+}
+
+/**
+ * Deletes the summaries of one session: its observer batches and its extract are removed, and its record is marked deleted at `ts`, so a later
+ * import or summary of the session is refused. A session with no record gets one, owned by the observer, which is never written to once deleted.
+ * The raw file of the session and the project's summary file belong to the caller.
+ */
+export function deleteSessionSummary(db, session, ts = Date.now()) {
+  db.transaction(() => {
+    db.prepare('DELETE FROM summaries WHERE session = ?').run(session);
+    db.prepare(
+      `INSERT INTO session_summaries (session, producer, checkout, ts, extract, deleted_at) VALUES (?, 'observer', '', ?, '', ?)
+       ON CONFLICT (session) DO UPDATE SET extract = '', deleted_at = COALESCE(session_summaries.deleted_at, excluded.deleted_at)`,
+    ).run(session, ts, ts);
+  }).immediate();
 }

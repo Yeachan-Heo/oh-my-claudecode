@@ -27,7 +27,7 @@ import { basename, join } from 'node:path';
 import { z } from 'zod';
 import { readNotepad } from '../hooks/notepad/index.js';
 import { loadProjectMemory } from '../hooks/project-memory/index.js';
-import type { CustomNote, ProjectMemory, UserDirective } from '../hooks/project-memory/types.js';
+import { isServedByPage, type CustomNote, type ProjectMemory, type UserDirective } from '../hooks/project-memory/types.js';
 import { isDirectiveActive } from '../hooks/project-memory/directive-lifecycle.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
@@ -787,6 +787,8 @@ function entryItem(fields: EntryFields, project: string, consent: ApprovalCheck,
 function entryItemsOf(memory: ProjectMemory | null, project: string, consent: ApprovalCheck, asOf: string | undefined): MemoryItem[] {
   if (memory === null) return [];
   const notes = memory.customNotes.flatMap((note): MemoryItem[] => {
+    // A note the wiki page it was moved to serves is found through that page (isServedByPage).
+    if (isServedByPage(project, note)) return [];
     const item = noteItemOf(note, project, consent);
     if (item === null || (asOf !== undefined && item.candidate.date > asOf)) return [];
     return [item];
