@@ -2235,6 +2235,9 @@ describe('git-guardrails hook', () => {
   });
 
   it('OMC_GIT_GUARDRAILS=0 exits promptly while stdin remains open', async () => {
+    // A hook that reads its input waits 3000 ms for an open stdin, so a shorter run did not read it. Two Node processes
+    // start here, which can take more than a second on a busy machine.
+    const withoutReadingMs = 2900;
     const child = spawn('node', [runner, script], {
       cwd: root,
       env: childEnvironment({ OMC_GIT_GUARDRAILS: '0' }),
@@ -2259,7 +2262,7 @@ describe('git-guardrails hook', () => {
       timeoutId = setTimeout(() => {
         child.kill();
         reject(new Error('explicit opt-out waited for stdin to close'));
-      }, 1000);
+      }, withoutReadingMs);
     });
 
     child.stdin.write(
@@ -2276,7 +2279,7 @@ describe('git-guardrails hook', () => {
     }
     expect(result.code).toBe(0);
     expect(result.stderr).toBe('');
-    expect(result.elapsedMs).toBeLessThan(1000);
+    expect(result.elapsedMs).toBeLessThan(withoutReadingMs);
   });
 
   it('fails open within the hook deadline when no mode is active and stdin stays open', async () => {
