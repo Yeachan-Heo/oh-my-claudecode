@@ -1582,7 +1582,7 @@ describe('omc team retry', () => {
 
   it.each<[NodeJS.Platform, string]>([
     ['linux', `worker-1 is working on task 5. Wait for it or pass --worker <name>. If worker-1 is stopped, run: omc team api recover-worker --input '{"team_name":"retry-team","worker":"worker-1"}' --json`],
-    ['win32', `worker-1 is working on task 5. Wait for it or pass --worker <name>. If worker-1 is stopped, run in bash: omc team api recover-worker --input '{"team_name":"retry-team","worker":"worker-1"}' --json; in PowerShell: \$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"retry-team","worker":"worker-1"}' | omc team api recover-worker --input - --json`],
+    ['win32', `worker-1 is working on task 5. Wait for it or pass --worker <name>. If worker-1 is stopped, run in bash: omc team api recover-worker --input '{"team_name":"retry-team","worker":"worker-1"}' --json; in PowerShell: [Console]::InputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"retry-team","worker":"worker-1"}' | omc team api recover-worker --input - --json`],
   ])('prints the refusal text of a retry that the team refused on %s and exits 1', async (platform, expected) => {
     vi.mocked(retryTeamTask).mockResolvedValueOnce({
       ok: false,
@@ -1590,6 +1590,9 @@ describe('omc team retry', () => {
       context: { team: RETRY_TEAM, worker: 'worker-1', task: '5' },
     });
 
+    // The PowerShell form names omc through the plugin bridge when CLAUDE_PLUGIN_ROOT is set, so it is cleared for the command only.
+    const previousPluginRoot = process.env.CLAUDE_PLUGIN_ROOT;
+    process.env.CLAUDE_PLUGIN_ROOT = '';
     // The platform is faked for the command only; it is restored even when the command throws.
     const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
     Object.defineProperty(process, 'platform', { value: platform, configurable: true });
@@ -1597,6 +1600,8 @@ describe('omc team retry', () => {
       await teamCommand(['retry', RETRY_TEAM, '2']);
     } finally {
       Object.defineProperty(process, 'platform', originalPlatform);
+      if (previousPluginRoot === undefined) delete process.env.CLAUDE_PLUGIN_ROOT;
+      else process.env.CLAUDE_PLUGIN_ROOT = previousPluginRoot;
     }
 
     expect(errors).toEqual([expected]);

@@ -644,10 +644,15 @@ describe('team cli', () => {
     expect(message).not.toContain('Then remove the team state folder');
   });
 
-  it('gives the recover-worker step for the remote worker that holds an in_progress task when the shutdown gate blocks', async () => {
+  it.each<[NodeJS.Platform, string]>([
+    ['linux', `omc team api recover-worker --input '{"team_name":"remote-gate-team","worker":"worker-2"}' --json`],
+    ['win32', `in bash: omc team api recover-worker --input '{"team_name":"remote-gate-team","worker":"worker-2"}' --json; in PowerShell: [Console]::InputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"remote-gate-team","worker":"worker-2"}' | omc team api recover-worker --input - --json`],
+  ])('gives the recover-worker step for the remote worker that holds an in_progress task when the shutdown gate blocks, on %s', async (platform, recover) => {
     const { teamCommand } = await import('../commands/team.js');
     const { remoteWorkerId } = await import('../../team/remote-protocol.js');
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    // The PowerShell form names omc through the plugin bridge when CLAUDE_PLUGIN_ROOT is set, so it is cleared for the test.
+    vi.stubEnv('CLAUDE_PLUGIN_ROOT', '');
     const teamName = 'remote-gate-team';
     const workerId = remoteWorkerId(teamName, 'worker-2', INSTANCE_ID);
     const stateRoot = await writeTeamWithWorkers(teamName, [
@@ -660,12 +665,19 @@ describe('team cli', () => {
     }));
     mocks.shutdownTeamV2.mockRejectedValue(new Error('shutdown_gate_blocked:pending=0,blocked=0,in_progress=1,failed=0'));
 
-    await teamCommand(['shutdown', teamName]);
+    // The platform is faked for the command only; it is restored even when the command throws.
+    const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+    try {
+      await teamCommand(['shutdown', teamName]);
+    } finally {
+      Object.defineProperty(process, 'platform', originalPlatform);
+    }
 
     const message = errorSpy.mock.calls.map((call) => String(call[0])).join('\n');
     expect(process.exitCode).toBe(1);
     expect(message.startsWith('shutdown_gate_blocked:pending=0,blocked=0,in_progress=1,failed=0\n')).toBe(true);
-    expect(message).toContain(`Remote worker worker-2 on build still has in_progress task(s) 1. If its panel is not running, run: omc team api recover-worker --input '{"team_name":"${teamName}","worker":"worker-2"}' --json, then run omc team shutdown ${teamName} again.`);
+    expect(message).toContain(`Remote worker worker-2 on build still has in_progress task(s) 1. If its panel is not running, run: ${recover}, then run omc team shutdown ${teamName} again.`);
     expect(message).not.toContain('--force');
   });
 

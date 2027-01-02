@@ -3004,7 +3004,6 @@ function releaseRefusalText(teamName: string, workerName: string, code: string):
 async function returnedTaskLines(teamName: string, cwd: string, taskIds: string[]): Promise<string[]> {
   if (taskIds.length === 0) return [];
   const { readTeamConfig } = await import('../../team/monitor.js');
-  const { workerCommandShell } = await import('../../team/worker-bootstrap.js');
   const liveWorker = await firstLiveWorker(await readTeamConfig(teamName, cwd), teamName, cwd);
   const lines: string[] = [];
   for (const taskId of taskIds) {
@@ -3012,12 +3011,12 @@ async function returnedTaskLines(teamName: string, cwd: string, taskIds: string[
       lines.push(`Task ${taskId} has no worker now, and no running worker can take it.`);
       continue;
     }
-    const send = formatOmcTeamApiCommand('send-message', {
+    const send = terminalTeamApiCommand('send-message', {
       team_name: teamName,
       from_worker: 'leader-fixed',
       to_worker: liveWorker.name,
       body: `Claim task ${taskId} and do it.`,
-    }, workerCommandShell(liveWorker.worker_cli));
+    });
     lines.push(
       `Task ${taskId} has no worker now. Give it to ${liveWorker.name} with:`,
       `  ${send}`,
