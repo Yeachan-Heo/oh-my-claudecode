@@ -20,4 +20,7 @@ const AUTO_COMMIT = new RegExp(
 // The callers fold the name to lower case first.
 const SHARED_INPUT = /^\.env|\.pem$|^id_rsa/;
 
-module.exports = { AUTO_COMMIT, SHARED_INPUT };
+// Files that a publish refuses by name: the names above and the wider `.env*`, `id_rsa*`, `id_ecdsa*` and `id_ed25519*`.
+const PUBLISH = new RegExp(`${AUTO_COMMIT.source}|^(?:\\.env|id_(?:rsa|ecdsa|ed25519))`, 'is');
+
+module.exports = { AUTO_COMMIT, PUBLISH, SHARED_INPUT };

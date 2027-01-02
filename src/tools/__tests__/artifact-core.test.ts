@@ -281,12 +281,12 @@ describe('collectArtifactFiles refuses secret names and folders in any letter ca
     expect(collectArtifactFiles(join(root, 'site')).map((file) => file.path)).toEqual(['cert.txt', 'headers.txt', 'help.html', 'public.txt', 'sentence.txt', 'sentence2.txt', 'short.txt', 'start.html']);
   });
 
-  it.each(['index.html', 'design-tokens.json', 'environment.js'])('publishes the ordinary file %s', (name) => {
+  it.each(['index.html', 'design-tokens.json', 'environment.js', 'id_helper.js', 'secrets.html', 'credentials.html'])('publishes the ordinary file %s', (name) => {
     writeFiles(join(root, 'site'), { [name]: 'ok' });
     expect(collectArtifactFiles(join(root, 'site')).map((file) => file.path)).toEqual([name]);
   });
 
-  it.each(['private.PEM', 'ID_RSA', '.ENV', '.NPMRC', '.env.local', '.envrc', '.env-prod'])('refuses the secret file %s', (name) => {
+  it.each(['private.PEM', 'ID_RSA', '.ENV', '.NPMRC', '.env.local', '.envrc', '.env-prod', 'id_ed25519_work', 'id_dsa', 'credentials.json', 'secrets.yaml', 'server.key', 'store.p12', '.netrc', 'terraform.tfstate'])('refuses the secret file %s', (name) => {
     writeFiles(join(root, 'site'), { 'index.html': 'ok', [name]: 'x' });
     expect(() => collectArtifactFiles(join(root, 'site'))).toThrow('looks like a secret file');
   });

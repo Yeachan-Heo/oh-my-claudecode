@@ -12,6 +12,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, statSync, unlinkSync 
 import { join, posix, resolve } from 'path';
 import { z } from 'zod';
 import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
+import { PUBLISH } from '../../../scripts/provider/lib/secret-file-name.cjs';
 import { atomicWriteJsonSync, ensureDirSync } from '../../lib/atomic-write.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { redactTokens } from '../../notifications/redact.js';
@@ -150,9 +151,6 @@ export function contentTypeFor(path: string): string {
 const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 
-/** Names of files that hold secrets by convention. They are refused wherever they sit in the folder. */
-const SECRET_NAME = /^(\.env.*|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/i;
-
 /** The escapes that a JSON string or source code puts into a key, as the characters they stand for. */
 const KEY_ESCAPES = new Map([['r', '\n'], ['n', '\n'], ['t', ' '], ['u000a', '\n'], ['u000d', '\n'], ['u002b', '+'], ['u002f', '/']]);
 
@@ -247,8 +245,8 @@ export function collectArtifactFiles(root: string): ArtifactFile[] {
         continue;
       }
       if (!entry.isFile()) throw new Error(`${path} is not a regular file.`);
-      if (SECRET_NAME.test(entry.name)) {
-        throw new Error(`${path} looks like a secret file (.env*, .npmrc, *.pem or an SSH key) and is not published.`);
+      if (PUBLISH.test(entry.name)) {
+        throw new Error(`${path} looks like a secret file by its name and is not published; move it out of the folder, or rename it if it holds no secret.`);
       }
       const size = lstatSync(full).size;
       if (size > MAX_FILE_BYTES) throw new Error(`${path} is ${size} bytes; the limit is 25 MiB per file.`);
