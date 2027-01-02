@@ -139,6 +139,35 @@ describe.runIf(process.platform === 'linux')('what a process in the group of the
     expect(stateOf(childPid())).not.toMatch(/^[ZXT]$/);
   }, 40_000);
 
+  it('ends the rest of the group when the owner has ended right before the group is stopped', async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-stopped-group-')));
+    folders.push(root);
+    const pids = join(root, 'pids');
+    const script = `
+      const child = require('node:child_process').spawn('sleep', ['60'], { stdio: 'ignore' });
+      require('node:fs').writeFileSync(${JSON.stringify(pids)}, process.pid + ' ' + child.pid + '\\n');
+      setInterval(() => {}, 1000);
+    `;
+    // The shell waits for the owner, so nothing of an ended one is left.
+    started.push(spawn('sh', ['-c', 'setsid "$0" -e "$1" & wait', process.execPath, script], {
+      cwd: tmpdir(), env: { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE }, detached: true, stdio: 'ignore',
+    }).pid!);
+    await vi.waitFor(() => expect(readFileSync(pids, 'utf8')).toMatch(/\n$/), { timeout: 10_000 });
+    const [owner, child] = readFileSync(pids, 'utf8').trim().split(' ').map(Number) as [number, number];
+    started.push(owner, child);
+    const identity = [owner, currentProcessStartIdentity(owner)!, currentStrictProcessStartIdentity(owner)!] as const;
+    const kill = process.kill.bind(process);
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === -owner && signal === 'SIGSTOP' && readLinuxProcStat(owner)) {
+        kill(owner, 'SIGKILL');
+        for (let n = 0; n < 1_000 && readLinuxProcStat(owner); n += 1) pause(5);
+      }
+      return kill(pid, signal);
+    });
+    await expect(terminateServiceOwnerProcessGroup(...identity, 2_000, [root], INSTANCE)).resolves.toBe('terminated');
+    expect(stateOf(child)).toMatch(/^[ZX]$/);
+  }, 40_000);
+
   it('lets the owner go on when nobody can see what its hooks started', async () => {
     const { root, identity, childPid } = await startOwner('hook');
     const kill = vi.mocked(process.kill).getMockImplementation()!;

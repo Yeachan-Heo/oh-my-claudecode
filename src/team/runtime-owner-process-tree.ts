@@ -697,22 +697,18 @@ export async function terminateServiceOwnerProcessGroup(
       groupStopped = false;
       // A reused PID now names an unrelated process: never signal it, its group, or its session.
       // Only marked hooks verified by a scan and re-checked below by start time may be signalled.
-    } else if (initial.leaderAlive && process.platform === 'linux') {
-      if (!processStartedAt.startsWith('linux:')) return 'identity-mismatch';
-      const terminated = await terminateOwnedProcessGroup({
+    } else {
+      const hasLinuxLeader = initial.leaderAlive && process.platform === 'linux';
+      if (hasLinuxLeader && !processStartedAt.startsWith('linux:')) return 'identity-mismatch';
+      const terminated = !hasLinuxLeader ? 'already-dead' : await terminateOwnedProcessGroup({
         pid, processGroupId: pid, expectedStartIdentity: processStartedAt.slice('linux:'.length),
         deadlineAt: new Date(deadline).toISOString(), force: true,
       });
-      if (terminated === 'identity-mismatch' || terminated === 'unknown' || terminated === 'deadline-exceeded') return terminated;
-      if (terminated === 'terminated') {
-        groupStopped = false;
-        result = 'terminated';
-      }
-    } else {
-      // The leader is gone, a zombie, or a live Darwin session leader; the group was
+      if (terminated !== 'terminated' && terminated !== 'already-dead') return terminated;
+      // The leader is gone, perhaps only since the first look, a zombie, or a live Darwin session leader; the group was
       // already proven ours by inspectServiceOwnerGroup.
       try {
-        process.kill(-pid, 'SIGKILL');
+        if (terminated === 'already-dead') process.kill(-pid, 'SIGKILL');
         groupStopped = false;
         result = 'terminated';
       } catch (error) {
