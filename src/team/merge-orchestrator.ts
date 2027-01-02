@@ -63,7 +63,7 @@ import { mkdir, appendFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 
-import { linePartsToCompare } from './repeated-lines.js';
+import { EMPTY_BLOBS, linePartsToCompare } from './repeated-lines.js';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
@@ -2712,7 +2712,8 @@ export async function startMergeOrchestrator(
       for (let i = 0; i + 1 < raw.length; i += 2) {
         const blob = raw[i]!.split(' ')[3]!;
         yield `path ${raw[i + 1]}`;
-        if (!/^0+$/.test(blob)) yield `blob ${blob}`;
+        // Every empty file has the same blob, so it shows no repeated work.
+        if (!/^0+$/.test(blob) && !EMPTY_BLOBS.has(blob)) yield `blob ${blob}`;
       }
       let inHunk = false;
       // `--text`: a `-diff` attribute must not hide the lines.

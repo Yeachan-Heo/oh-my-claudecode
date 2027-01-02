@@ -49,3 +49,9 @@ export function* linePartsToCompare(line: string, step: number): Generator<strin
     if (isTellingLine(run)) yield `words ${run}`;
   }
 }
+
+/** The object ID of an empty file, in SHA-1 and in SHA-256 repositories. */
+export const EMPTY_BLOBS: ReadonlySet<string> = new Set([
+  'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+  '473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813',
+]);
