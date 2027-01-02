@@ -223,7 +223,7 @@ work without it, so a phone that is switched off can still be stopped, inspected
 | `omc phone service install` | On Linux, writes the systemd user unit of the phone and starts it, so the voice process runs without `omc phone start`. See [Running as a service](#running-as-a-service). | yes |
 | `omc phone service uninstall` | Stops the service and removes its unit. A call in progress ends first. | no |
 | `omc phone service status` | Shows whether the service runs, whether it starts at login, and whether its program still exists. | no |
-| `omc phone remove` | Ends the call and the session, turns the missed call off, deletes the trunks, removes your own LiveKit and deletes the files. It does not remove the service: run `omc phone service uninstall` first. | no |
+| `omc phone remove` | Stops and removes the service, when omc wrote its unit. Ends the call and the session, turns the missed call off, deletes the trunks, removes your own LiveKit and deletes the files. | no |
 
 ## Trial call
 
@@ -333,7 +333,7 @@ things lie outside it: the `phone` object of `calls.json`, and the transcript of
 | Trial | `session-try` and `run/try-bridge` in the phone folder | The session folder and the inbox of `omc phone try`. |
 | Call notes | `calls/notes` in the phone folder: a folder of mode 0700 with one file of mode 0600 per call | Written when `phone.callNote` is on. The words of a call are in them only with `storeText`. |
 | Your own LiveKit | `livekit` in the phone folder: the Compose file, the configuration files (mode 0600) and `redis-data` (mode 0700) | The keys of LiveKit are in `secrets.env`. |
-| Service unit | `~/.config/systemd/user/omc-phone.service` (Linux) | Written by `omc phone service install`, removed by `omc phone service uninstall`. It holds no keys. |
+| Service unit | `~/.config/systemd/user/omc-phone.service` (Linux) | Written by `omc phone service install`, removed by `omc phone service uninstall` and by `omc phone remove`. It holds no keys. |
 | Transcript of the session | `projects/` in the Claude config directory, in the folder named after `session/` | The words of both sides of each call, whatever `storeText` says. |
 
 **Keys.** The keys lie in `secrets.env`, in a file that your own account can read. The session is refused reading that file:
@@ -351,9 +351,9 @@ run `omc phone remove`.
 
 **LiveKit recording.** The phone turns off LiveKit's own recording of the call for its sessions, so LiveKit does not keep the sound or the transcript.
 
-**Switching the phone off.** Leave `OMC_PHONE` unset. Run `omc phone stop` to stop the voice process. If you installed the service, run `omc phone service uninstall` first, because remove does not remove it. Then run
-`omc phone remove` to delete all of it: it also turns the missed
-call off and removes your own LiveKit, so you do not need `omc phone missed-call off` or `omc phone livekit remove` first.
+**Switching the phone off.** Leave `OMC_PHONE` unset. Run `omc phone stop` to stop the voice process. Then run
+`omc phone remove` to delete all of it: it also stops and removes the service, turns the missed
+call off and removes your own LiveKit, so you do not need `omc phone service uninstall`, `omc phone missed-call off` or `omc phone livekit remove` first.
 
 ## Consent by voice
 
@@ -426,7 +426,7 @@ On Linux, `omc phone service install` runs the voice process as a systemd user s
 - **Uninstall:** `omc phone service uninstall` disables the unit, stops it and removes the file. A call in progress ends first;
   the stop can take up to about 90 minutes, as `omc phone stop` does. A unit that omc did not write is left as it is.
 - **Other systems:** on macOS and Windows every service command refuses, and names `omc phone start`.
-- **Remove:** `omc phone remove` does not stop or remove the service. Run `omc phone service uninstall` first.
+- **Remove:** `omc phone remove` stops and removes the service as its first step, when omc wrote the unit. See [Removing the phone](#removing-the-phone).
 
 ## Removing the phone
 
@@ -436,14 +436,15 @@ omc phone remove
 
 Remove does this, in order:
 
-1. Waits for a call in progress to end, and stops the voice process.
-2. Ends the session.
-3. Turns the missed call off, when it is on: the Twilio number gets the voice settings it had before, and the receiver stops. See [Missed call](#missed-call).
-4. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It takes the Twilio Auth Token from `OMC_TWILIO_AUTH_TOKEN`, then from `secrets.env`, and asks for it only when neither has it; it is not stored. The LiveKit trunk is deleted through LiveKit, so when your own LiveKit is installed and stopped, start it first with `OMC_PHONE=1 omc phone livekit start`.
-5. Removes your own LiveKit, when `omc phone livekit install` made one: its containers, their volumes and the `livekit/` folder.
-6. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
+1. Stops and removes the service of `omc phone service install`, when omc wrote its unit: it disables the unit, stops it and removes the file, as `omc phone service uninstall` does. A call in progress ends first. A unit that omc did not write is left as it is.
+2. Waits for a call in progress to end, and stops the voice process.
+3. Ends the session.
+4. Turns the missed call off, when it is on: the Twilio number gets the voice settings it had before, and the receiver stops. See [Missed call](#missed-call).
+5. Deletes the trunks, when setup may have made one: the Twilio trunk `omc-phone` with its credential list `omc-phone`, and the LiveKit trunk `omc-phone-twilio`. Setup may have made one when `calls.json` names a trunk or `runtime.json` exists, because setup writes `runtime.json` before it creates the trunk. Without either, this step is skipped and prints nothing. It takes the Twilio Auth Token from `OMC_TWILIO_AUTH_TOKEN`, then from `secrets.env`, and asks for it only when neither has it; it is not stored. The LiveKit trunk is deleted through LiveKit, so when your own LiveKit is installed and stopped, start it first with `OMC_PHONE=1 omc phone livekit start`.
+6. Removes your own LiveKit, when `omc phone livekit install` made one: its containers, their volumes and the `livekit/` folder.
+7. Deletes the phone folder, the bridge inbox in it, and the `phone` object of `calls.json`. Every other key of `calls.json` stays.
 
-Remove does not stop or remove the service of `omc phone service install`: run `omc phone service uninstall` first.
+When the service of `omc phone service install` does not stop, nothing in Twilio or on disk changes, and the message says so. Run `omc phone remove` again once the service has stopped.
 
 When a first setup fails after it has created a trunk and cannot remove that trunk itself, it keeps the phone files, so `omc phone remove` can delete the trunk. Until `omc phone remove` has removed those files, a new setup refuses to run, before it asks anything. Otherwise a failed setup removes the files it created and gives back the bytes of the files it changed.
 

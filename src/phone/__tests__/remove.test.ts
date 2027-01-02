@@ -1,13 +1,14 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { UNIT_MARKER } from '../../features/service/units.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
 import { readPhoneConfig, writePhoneConfig } from '../config.js';
 import { livekitDir, type LivekitIo } from '../livekit.js';
 import type { MissedCallReceiverProcess, NumberSettings, TwilioNumbers } from '../missed-call.js';
 import { phonePaths } from '../paths.js';
-import { callActive } from '../process.js';
+import { callActive, phoneUnitPath, systemctlUser } from '../process.js';
 import { ensurePythonEnv, type CommandResult, type RunCommand } from '../python-env.js';
 import { removePhone } from '../remove.js';
 import { writeSecrets } from '../secrets.js';
@@ -18,6 +19,7 @@ vi.mock('../process.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../process.js')>()),
   callActive: vi.fn(() => false),
   stopVoice: vi.fn(async () => {}),
+  systemctlUser: vi.fn(async () => {}),
 }));
 
 const ACCOUNT_SID = `AC${'a'.repeat(32)}`;
@@ -44,6 +46,8 @@ let tokens: string[];
 let numbers: Map<string, NumberSettings>;
 let root: string;
 let saved: Record<string, string | undefined>;
+/** Makes the systemctl stop of the phone unit fail, as a stop that does not finish does. */
+let serviceStopFails: boolean;
 
 const ok = (stdout: string): CommandResult => ({ code: 0, stdout, stderr: '' });
 
@@ -161,10 +165,12 @@ interface Faults {
   receiverStop?: boolean;
   trunkRemoval?: boolean;
   livekitDown?: boolean;
+  serviceStopFails?: boolean;
 }
 
 /** Runs the removal with fakes for Twilio, the receiver, the trunks and LiveKit. */
 async function removeNow(answers: string[] = [], faults: Faults = {}): Promise<{ code: number; io: RemoveIo }> {
+  serviceStopFails = faults.serviceStopFails === true;
   const io = new RemoveIo(answers, faults.trunkRemoval === true);
   const code = await removePhone({
     io,
@@ -209,6 +215,12 @@ function ownLivekitInstalled(): void {
   for (const name of LIVEKIT_FILES) writeFileSync(join(livekitDir(), name), '');
 }
 
+/** The unit of the service as `omc phone service install` writes it: the OMC marker on its first line. */
+function installedServiceUnit(): void {
+  mkdirSync(dirname(phoneUnitPath()), { recursive: true });
+  writeFileSync(phoneUnitPath(), `# ${UNIT_MARKER}\n[Unit]\nDescription=OMC phone (voice supervisor)\n`);
+}
+
 beforeEach(() => {
   saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
   root = realpathSync.native(mkdtempSync(join(tmpdir(), 'phone-remove-')));
@@ -227,6 +239,11 @@ beforeEach(() => {
     [FOREIGN_NUMBER, { sid: FOREIGN_SID, voiceUrl: FOREIGN_URL, voiceMethod: 'POST', appManaged: false }],
   ]);
   vi.mocked(callActive).mockReturnValue(false);
+  serviceStopFails = false;
+  vi.mocked(systemctlUser).mockImplementation(async (args) => {
+    events.push(`service ${args.join(' ')}`);
+    if (args[0] === 'stop' && serviceStopFails) throw new Error('systemctl --user stop failed');
+  });
 });
 
 afterEach(() => {
@@ -431,5 +448,73 @@ describe('the Twilio Auth Token of remove', () => {
     expect(io.removals[0]?.OMC_TWILIO_AUTH_TOKEN).toBe(TYPED_TOKEN);
     expect(io.text).not.toContain(TYPED_TOKEN);
     expect(existsSync(phonePaths().root)).toBe(false);
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc phone remove with the phone service', () => {
+  it('stops and removes the service before it changes the number, the trunks or the files', async () => {
+    await installedPhone({ missedCall: true, trunk: true });
+    savedNumberCopy();
+    ownLivekitInstalled();
+    installedServiceUnit();
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events).toEqual([
+      'service disable omc-phone.service',
+      'service stop omc-phone.service',
+      'service daemon-reload',
+      `twilio ${OUR_SID}`,
+      'receiver stop',
+      'trunks',
+      'livekit down',
+    ]);
+    expect(existsSync(phoneUnitPath())).toBe(false);
+    expect(existsSync(phonePaths().root)).toBe(false);
+    expect(io.text).toContain('the service is removed');
+  });
+
+  it('runs no systemctl command when no service is installed', async () => {
+    await installedPhone({ missedCall: true });
+    savedNumberCopy();
+
+    const { code } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events.some((event) => event.startsWith('service '))).toBe(false);
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('leaves a unit that omc did not write as it is, and still removes the phone', async () => {
+    await installedPhone({ missedCall: true });
+    savedNumberCopy();
+    mkdirSync(dirname(phoneUnitPath()), { recursive: true });
+    writeFileSync(phoneUnitPath(), '[Unit]\nDescription=written by hand\n');
+
+    const { code } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(readFileSync(phoneUnitPath(), 'utf8')).toBe('[Unit]\nDescription=written by hand\n');
+    expect(events.some((event) => event.startsWith('service '))).toBe(false);
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+
+  it('keeps the number, the trunks, the files and the saved settings when the service does not stop', async () => {
+    await installedPhone({ missedCall: true, trunk: true });
+    savedNumberCopy();
+    installedServiceUnit();
+
+    const { code, io } = await removeNow([], { serviceStopFails: true });
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('The phone service did not stop');
+    expect(io.text).toContain('Nothing is changed in Twilio or on disk.');
+    expect(events).toEqual(['service disable omc-phone.service', 'service stop omc-phone.service']);
+    expect(numbers.get(TWILIO_NUMBER)).toMatchObject({ voiceUrl: `${RECEIVER_ADDRESS}/voice/twilio` });
+    expect(existsSync(join(phonePaths().runDir, 'missed-call-number.json'))).toBe(true);
+    expect(existsSync(phonePaths().root)).toBe(true);
+    expect(existsSync(phoneUnitPath())).toBe(true);
+    expect(readPhoneConfig()).toMatchObject({ missedCall: true, trunkId: TRUNK_ID });
   });
 });

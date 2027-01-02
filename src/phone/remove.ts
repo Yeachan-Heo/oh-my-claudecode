@@ -1,7 +1,7 @@
 /**
- * `omc phone remove`: ends the call and the session, gives the Twilio number its saved voice settings back when the missed
- * call is on, deletes the Twilio and LiveKit trunks, removes your own LiveKit when it is installed, then deletes the files of
- * the phone.
+ * `omc phone remove`: stops and removes the phone service when omc wrote its unit, ends the call and the session, gives the
+ * Twilio number its saved voice settings back when the missed call is on, deletes the Twilio and LiveKit trunks, removes your
+ * own LiveKit when it is installed, then deletes the files of the phone.
  * The steps run in that order, and a failed step stops the rest. The settings stay in place, so a second remove can
  * finish the job, and the message names the step that failed. The one exception is an install that never finished: it has
  * no trunk id, so when its trunks cannot be removed the files go only after the operator agrees, and the message names the
@@ -18,9 +18,18 @@ import { CALLS_LOCK_TIMEOUT_MS, readPhoneConfig, type PhoneConfig } from './conf
 import { livekitDir, removeLivekit, type LivekitIo } from './livekit.js';
 import { disableMissedCall, missedCallDeps, type MissedCallDeps } from './missed-call.js';
 import { phonePaths } from './paths.js';
-import { callActive, callDriverContext, stopVoice, venvPythonOf, voiceVersionDir } from './process.js';
+import {
+  callActive,
+  callDriverContext,
+  PHONE_UNIT_NAME,
+  phoneUnitInstalled,
+  stopVoice,
+  venvPythonOf,
+  voiceVersionDir,
+} from './process.js';
 import { readSecrets } from './secrets.js';
 import type { SessionDriver } from './session-driver.js';
+import { disablePhoneService } from './service.js';
 import { deleteTrunks, TRUNKS_BY_HAND, type SetupIo } from './setup.js';
 
 /** The Twilio calls and the receiver of the missed call, for the Twilio Auth Token of this run. */
@@ -47,6 +56,19 @@ export async function removePhone({ io, driver, missedCall = missedCallDeps, liv
   }
 
   if (callActive()) io.print('A call is in progress. Waiting for it to end.');
+  // The service goes first; a failed stop ends remove before any change in Twilio or on disk.
+  let serviceRemoved = false;
+  if (phoneUnitInstalled()) {
+    try {
+      serviceRemoved = (await disablePhoneService()).removed;
+    } catch (error) {
+      return fail(
+        io,
+        `The phone service did not stop (${messageOf(error)}). Nothing is changed in Twilio or on disk. Run omc phone remove again after the service stops, or stop it with systemctl --user stop ${PHONE_UNIT_NAME}.`,
+      );
+    }
+  }
+
   try {
     await stopVoice();
   } catch {
@@ -107,6 +129,7 @@ export async function removePhone({ io, driver, missedCall = missedCallDeps, liv
     return 1;
   }
   const removed = ['the call and the session are ended'];
+  if (serviceRemoved) removed.push('the service is removed');
   if (missedOn) removed.push('the missed call is off');
   if (trunks) removed.push('the trunks are deleted');
   if (ownLivekit) removed.push('your own LiveKit is removed');
