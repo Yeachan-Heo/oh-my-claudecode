@@ -152,15 +152,20 @@ function getQuietLevel() {
  * Resolve the .omc root directory for a given starting directory.
  *
  * The anchored root of the workspace or git project (anchoredOmcRootSync, the synchronous resolver of the
- * state root: OMC_STATE_DIR, the workspace marker that stops at $HOME, and the superproject of a submodule),
- * else <dir>/.omc outside both.
+ * state root: OMC_STATE_DIR, the workspace marker that stops at $HOME, and the superproject of a submodule).
+ * Outside both, the state root is <OMC_STATE_DIR>/non-git when OMC_STATE_DIR is set, as resolveOmcStateRoot gives it,
+ * else <dir>/.omc.
  *
  * @param {string} startDir - Directory to resolve from (usually cwd from hook payload)
  * @returns {string} Absolute path to the .omc root directory
  */
 function resolveOmcRoot(startDir) {
   const dir = startDir || process.cwd();
-  return anchoredOmcRootSync(dir) ?? join(dir, '.omc');
+  const anchored = anchoredOmcRootSync(dir);
+  if (anchored !== null) return anchored;
+  const customDir = process.env.OMC_STATE_DIR;
+  if (customDir) return join(customDir, 'non-git');
+  return join(dir, '.omc');
 }
 
 function clampPercent(percent, fallback) {

@@ -1270,6 +1270,8 @@ export function withLaunchSettings(
   settings: { model?: string; reasoningEffort?: string },
 ): WorkerLaunchDescriptor {
   if (descriptor.transport === 'acp') return withAcpLaunchSettings(descriptor, settings);
+  // Without a model or effort nothing is inserted, so the program's position is not needed and a malformed container launch is not refused here.
+  if (settings.model === undefined && settings.reasoningEffort === undefined) return { ...descriptor, args: [...descriptor.args] };
   const { provider } = descriptor;
   const support = isBuiltinAgentType(provider) ? LAUNCH_SETTINGS[provider] : undefined;
   let modelOption: LaunchOption | undefined;

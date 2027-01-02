@@ -649,11 +649,12 @@ interface FeedbackApprovalRead {
 /**
  * A command as the user must see it before approving: every character that is invisible, reorders text, or is a space other
  * than U+0020 is shown as an escape. Stricter than `terminalText`, which other commands use for prose, where joiners belong to words and emoji.
+ * Invisible characters are escaped before `terminalText` runs, so they take the braced form; bidirectional controls keep `terminalText`'s form.
  */
 function commandText(value: string): string {
-  return terminalText(value).replace(/[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?!\u0020)\p{Zs}/gu, (character) => (
+  return terminalText(value.replace(/(?!\p{Bidi_Control})[\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]|(?!\u0020)\p{Zs}/gu, (character) => (
     `\\u{${character.codePointAt(0)!.toString(16)}}`
-  ));
+  )));
 }
 
 /**

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -90,7 +90,7 @@ let previousHome: string | undefined;
 let previousUserProfile: string | undefined;
 
 function project(): string {
-  const directory = mkdtempSync(join(tmpdir(), 'omc-session-end-worker-'));
+  const directory = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-session-end-worker-')));
   previousHome = process.env.HOME;
   previousUserProfile = process.env.USERPROFILE;
   process.env.HOME = directory;
@@ -120,17 +120,6 @@ function armActionsBeforeRun(directory: string, sessionId: string): void {
 function workerExitRecords(directory: string): string {
   const file = join(sessionEndJobsDirectory(directory), 'worker-exits.jsonl');
   return existsSync(file) ? readFileSync(file, 'utf8') : '';
-}
-
-/** Runs `run` as on a platform with no kernel boot id (macOS, Windows), where the boot identity of a job is null. */
-async function onPlatformWithoutBootId(run: () => Promise<void>): Promise<void> {
-  const original = Object.getOwnPropertyDescriptor(process, 'platform');
-  Object.defineProperty(process, 'platform', { configurable: true, value: 'darwin' });
-  try {
-    await run();
-  } finally {
-    if (original) Object.defineProperty(process, 'platform', original);
-  }
 }
 
 afterEach(() => {
@@ -1302,13 +1291,14 @@ describe('SessionEnd durable worker', () => {
     expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: ['old-team'] })).not.toBeNull();
     expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
     expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
-    // The job was written by a boot that began long before this one; the kernel gave no boot id then or now.
+    // The job was written by a boot that began long before this one, on a machine with no kernel boot id (macOS, Windows): its boot id is null.
+    // The boot times decide then, whatever boot id this machine reports now.
     expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
       job.boot = { id: null, time: 1, sessionStartedAt: null };
     })).not.toBeNull();
     armActionsBeforeRun(directory, sessionId);
 
-    await onPlatformWithoutBootId(() => processSessionEndWorker({ directory, sessionId }));
+    await processSessionEndWorker({ directory, sessionId });
 
     expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
     expect(workerExitRecords(directory)).toContain('"outcome":"team-cleanup-skipped"');

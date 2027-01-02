@@ -274,7 +274,8 @@ describe('merge-coordinator', () => {
       for (let i = 0; i < 6000; i += 1) writeFileSync(join(repoDir, `${'f'.repeat(180)}-${i}.txt`), 'base\n');
       writeFileSync(join(repoDir, 'file1.ts'), 'export const x = 200;\n');
       execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
-      execFileSync('git', ['commit', '-m', 'Main adds many files and changes file1'], { cwd: repoDir, stdio: 'pipe' });
+      // --quiet: git prints one `create mode` line per new file, and 6000 of them overflow execFileSync's default stdout buffer.
+      execFileSync('git', ['commit', '--quiet', '-m', 'Main adds many files and changes file1'], { cwd: repoDir, stdio: 'pipe' });
 
       mergeTree.unsupported = true;
       try {

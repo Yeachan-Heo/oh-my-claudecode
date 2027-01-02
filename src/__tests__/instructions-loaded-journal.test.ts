@@ -29,7 +29,7 @@ beforeAll(() => {
     stdio: 'ignore',
     timeout: 240000,
   });
-  root = mkdtempSync(join(tmpdir(), 'instructions-loaded-journal-'));
+  root = realpathSync.native(mkdtempSync(join(tmpdir(), 'instructions-loaded-journal-')));
   project = join(root, 'project');
   mkdirSync(join(project, '.git'), { recursive: true });
   mkdirSync(join(project, 'src'), { recursive: true });
@@ -52,7 +52,8 @@ beforeAll(() => {
 }, 300000);
 
 afterAll(() => {
-  rmSync(root, { recursive: true, force: true });
+  // Unset when the build in beforeAll failed: there is no directory to remove then.
+  if (root) rmSync(root, { recursive: true, force: true });
 });
 
 function freshSession(): string {
