@@ -4,7 +4,8 @@
  * Read-only unless --restart is given: it reads the session rows of `claude agents --json --all`, the records SessionStart
  * writes under mcp-lists (only when OMC_MCP_LIST_RECORD=1) and the config files. It prints server names and hashes only, never
  * env or header values. --restart closes the idle stale sessions and starts them again with their conversation (see
- * mcp-stale-restart.ts).
+ * mcp-stale-restart.ts). Its manual resume command shows the CLAUDE_CONFIG_DIR path and the flags it keeps, never the JSON
+ * given to --settings.
  */
 
 import { execFile } from 'node:child_process';
@@ -87,6 +88,8 @@ interface McpListRecord {
   tmuxPane: string | null;
   tmuxSocket: string | null;
   configDir: string | null;
+  /** Null when the record has no list of variable names: the names the session started with are unknown. */
+  envNames: string[] | null;
   servers: Map<string, ServerRecord>;
   disabled: Set<string>;
 }
@@ -166,6 +169,17 @@ function liveSessionsOf(rows: unknown[]): HostSession[] {
   return sessions;
 }
 
+/** The strings of a JSON array; null when the value is absent or is not an array of strings, which is an unknown list. */
+function stringsOf(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const strings: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') return null;
+    strings.push(item);
+  }
+  return strings;
+}
+
 /** The record SessionStart wrote for a session, or null when there is none or it does not have the expected shape. */
 function readRecord(sessionId: string): McpListRecord | null {
   if (!SESSION_ID.test(sessionId)) return null;
@@ -208,6 +222,7 @@ function readRecord(sessionId: string): McpListRecord | null {
     tmuxPane: typeof tmuxPane === 'string' ? tmuxPane : null,
     tmuxSocket: typeof tmuxSocket === 'string' ? tmuxSocket : null,
     configDir,
+    envNames: stringsOf(parsed.env_names),
     servers: serverRecords,
     disabled: new Set(disabled.filter((name): name is string => typeof name === 'string')),
   };
@@ -351,6 +366,8 @@ function restartCandidatesOf(entries: OpenSession[]): RestartCandidate[] {
       pluginsOnly: view.plugins_only,
       tmuxPane: record.tmuxPane,
       tmuxSocket: record.tmuxSocket,
+      configDir: record.configDir,
+      envNames: record.envNames,
     }];
   });
 }
@@ -392,7 +409,7 @@ function printHuman(result: McpStaleResult, showHint: boolean): void {
     const noun = stale.length === 1 ? 'session may' : 'sessions may';
     console.log(`${stale.length} open ${noun} have an old MCP server list (compared with their start):`);
     for (const session of stale) console.log(lineOf(session));
-    if (showHint && RESTART_PLATFORMS.has(process.platform)) {
+    if (showHint && stale.some((session) => session.restartable) && RESTART_PLATFORMS.has(process.platform)) {
       console.log('Run omc mcp stale --restart to restart the idle ones with the same conversation.');
       console.log('If you already reconnected a changed server in /mcp, that session is up to date.');
     }
@@ -405,15 +422,17 @@ function printHuman(result: McpStaleResult, showHint: boolean): void {
 
 /**
  * Runs a restart that an interrupt stops before the next session: the first SIGINT, SIGTERM or SIGHUP aborts the signal, and
- * the session in progress runs to the end of its restart. A second signal ends the process as usual.
+ * the sessions in progress finish their restart. The first signal removes the listeners of all three, so a second signal of
+ * any of them ends the process as usual.
  */
 async function withStopOnSignal<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
   const stop = (): void => {
+    for (const name of RESTART_SIGNALS) process.removeListener(name, stop);
     controller.abort();
-    process.stderr.write('omc: stopping: no other session is restarted; the session in progress finishes its restart\n');
+    process.stderr.write('omc: stopping: no other session is restarted; the sessions in progress finish their restart\n');
   };
-  for (const name of RESTART_SIGNALS) process.once(name, stop);
+  for (const name of RESTART_SIGNALS) process.on(name, stop);
   try {
     return await run(controller.signal);
   } finally {
@@ -421,9 +440,11 @@ async function withStopOnSignal<T>(run: (signal: AbortSignal) => Promise<T>): Pr
   }
 }
 
+/** The label of a result; a non-empty reason follows it after a colon. The reason names variables, never their values. */
 function labelOf(item: RestartResult): string {
-  if (item.outcome === 'restarted') return 'restarted';
-  if (item.outcome === 'would-restart') return 'would restart';
+  const withReason = (label: string): string => (item.reason === '' ? label : `${label}: ${item.reason}`);
+  if (item.outcome === 'restarted') return withReason('restarted');
+  if (item.outcome === 'would-restart') return withReason('would restart');
   if (item.outcome === 'skipped') return `skipped: ${item.reason}`;
   return item.reason;
 }

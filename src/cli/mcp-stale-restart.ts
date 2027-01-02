@@ -12,7 +12,7 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, normalize, parse, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { locationOf, readHost, rowSessionId } from '../features/attention/index.js';
 import { providerRunningInPaneAsync } from '../features/rate-limit-wait/tmux-detector.js';
@@ -47,6 +47,10 @@ export interface RestartCandidate {
   pluginsOnly: boolean;
   tmuxPane: string | null;
   tmuxSocket: string | null;
+  /** The config directory the session started with, from its record; null when the record has none. */
+  configDir: string | null;
+  /** The names of the variables the session started with, from its record, never their values; null when the record has none. */
+  envNames: string[] | null;
 }
 
 export interface RestartResult {
@@ -95,7 +99,7 @@ interface Plan {
   socket: string;
   /** `respawn`: Claude is the pane's last command, so the pane closes with it. `shell`: Claude runs in an interactive shell. */
   route: Route;
-  /** The shells between Claude and the pane, the pane's own shell last: a `shell` route is at its prompt when one of them holds the terminal. */
+  /** The shells between Claude and the pane that can hold a prompt, the pane's own shell last: a `shell` route is at its prompt when one of them holds the terminal. */
   shells: number[];
   /** The flags of the session that a restart keeps, without the conversation and the start. */
   flags: string[];
@@ -126,7 +130,7 @@ const TEAM_WORKER = 'team worker';
 /** Set in the environment of every team worker process. */
 const TEAM_WORKER_VARIABLE = 'OMC_TEAM_WORKER';
 const INTERRUPTED = 'restart interrupted before /exit; left as it is';
-const INTERRUPTED_BEFORE_ENTER = 'restart interrupted before Enter; the /exit typed into the pane was removed; left as it is';
+const INTERRUPTED_BEFORE_ENTER = 'restart interrupted before Enter';
 const NEEDS_TMUX = 'needs tmux 3.1 or newer';
 const NOT_FOREGROUND = 'claude is not in the foreground of its pane';
 const NOT_LAST = 'claude is not the last command of its pane';
@@ -134,10 +138,19 @@ const NO_DIRECTORY = 'the directory of the session is gone';
 const NO_PROGRAM = 'claude is not on the PATH of the session';
 const PROGRAM_FAILED = 'claude --version does not run';
 const NO_TRANSCRIPT = 'the conversation has no message yet';
+const START_UNRECORDED = 'its start record has no config directory or variable names, so its environment cannot be checked';
+const ACCOUNT_CHANGED = 'the config directory of the session differs from the one at its start';
+const VARIABLE_ADDED = 'the session has a variable that its start did not record';
+const NOT_SHELL_ABOVE = 'a script or a program that is not a shell runs above claude in its pane, so claude may not be its last command';
+const SHELL_KIND_UNKNOWN = 'the kind of a shell above claude is not known';
 /** Pane ids as tmux prints them, and the words a restart types into a shell: only these reach the pane without quoting. */
 const PANE_ID = /^%\d+$/;
 const SAFE_TYPED = /^[A-Za-z0-9_./-]+$/;
 const SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
+/** Linux: the flag of a process forked from its parent that has not exec'd, in field 9 of `/proc/<pid>/stat` (PF_FORKNOEXEC). */
+const PF_FORKNOEXEC = 0x40;
+/** macOS: the flag of a process that has called exec, in the flags `ps -o flags=` prints (P_EXEC). */
+const P_EXEC = 0x4000;
 
 /** Flags kept as they are. */
 const KEPT_FLAGS = new Set(['--dangerously-skip-permissions', '--allow-dangerously-skip-permissions']);
@@ -153,8 +166,11 @@ const DROPPED_FLAGS = new Set(['--continue', '-c', '--fork-session']);
 /** Flags dropped with their value. */
 const DROPPED_VALUE_FLAGS = new Set(['--resume', '-r', '--session-id']);
 const NODE_RUNNERS = new Set(['node', 'bun']);
-/** Names the shell sets itself in every session: a restart does not list them as not carried over. */
-const SHELL_SET_NAMES = new Set(['PPID', 'SHELLOPTS', 'BASHOPTS', 'BASH_VERSINFO']);
+/**
+ * Names the shell sets or removes itself in every session: a restart does not list them as not carried over, and the
+ * comparison with the start record does not take them into account.
+ */
+const SHELL_SET_NAMES = new Set(['PPID', 'SHELLOPTS', 'BASHOPTS', 'BASH_VERSINFO', '_', 'PWD', 'OLDPWD', 'SHLVL']);
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -410,13 +426,39 @@ async function inForeground(pid: number): Promise<boolean> {
   }
 }
 
+/**
+ * Whether the process was forked from its parent and has not exec'd: a subshell such as `( ... )` runs the shell's own code with
+ * no program of its own. Null when the flag cannot be read.
+ */
+async function forkedWithoutExec(pid: number): Promise<boolean | null> {
+  if (process.platform === 'linux') {
+    try {
+      // The fields after `comm` start at the state, so `flags` (field 9) is the seventh of them.
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const text = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[6];
+      if (text === undefined || !/^\d+$/.test(text)) return null;
+      return (Number(text) & PF_FORKNOEXEC) !== 0;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const { stdout } = await promisify(execFile)('ps', ['-o', 'flags=', '-p', String(pid)], { encoding: 'utf8', timeout: TMUX_TIMEOUT_MS });
+    const text = stdout.trim();
+    if (!/^[0-9a-fA-F]+$/.test(text)) return null;
+    return (parseInt(text, 16) & P_EXEC) === 0;
+  } catch {
+    return null;
+  }
+}
+
 /** The shell an ancestor is, and the script it runs with `-c` (null for an interactive shell). Null when the process is not a shell. */
 function shellOf(argv: string[]): { script: string | null } | null {
   if (argv.length === 0 || !SHELL_NAMES.has(basename(argv[0]).replace(/^-/, ''))) return null;
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index];
     if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg)) return { script: argv[index + 1] ?? '' };
-    if (SHELL_VALUE_OPTIONS.has(arg)) {
+    if (SHELL_VALUE_OPTIONS.has(arg) || SHELL_VALUE_GROUP.test(arg)) {
       index += 1;
       continue;
     }
@@ -427,8 +469,10 @@ function shellOf(argv: string[]): { script: string | null } | null {
   return { script: null };
 }
 
-/** Options of a shell that take the next argument as their value, so that argument is not read as a script. */
-const SHELL_VALUE_OPTIONS = new Set(['-o', '-O', '+o', '+O', '--rcfile', '--init-file']);
+/** Long options of a shell that take the next argument as their value, so that argument is not read as a script. */
+const SHELL_VALUE_OPTIONS = new Set(['--rcfile', '--init-file']);
+/** A group of short options that ends in `o` or `O` (`-o`, `+o`, `-euo`): the next argument is the option's value. */
+const SHELL_VALUE_GROUP = /^[-+][a-zA-Z]*[oO]$/;
 
 /** Whether `claude` is the last word of the script and nothing follows it: the pane's shell ends when Claude does. */
 function endsWithClaude(script: string): boolean {
@@ -439,9 +483,23 @@ function endsWithClaude(script: string): boolean {
 }
 
 /**
+ * The shells of a `shell` route that can hold a prompt. A subshell is forked from its shell and has not exec'd: a command the user
+ * typed in it runs while the shell above it waits, so it is not a prompt. Null when the kind of a shell is not known.
+ */
+async function promptShells(shells: number[]): Promise<number[] | null> {
+  const prompts: number[] = [];
+  for (const shell of shells) {
+    const forked = await forkedWithoutExec(shell);
+    if (forked === null) return null;
+    if (!forked) prompts.push(shell);
+  }
+  return prompts;
+}
+
+/**
  * How the session ends up in its pane. `respawn`: Claude is the pane's process, or each shell between Claude and the pane is
  * a `-c` script that ends with Claude, so the pane closes with the session. `shell`: every ancestor up to the pane is an
- * interactive shell at its prompt, so the restart command can be typed into it. Anything else is skipped.
+ * interactive shell, so the restart command can be typed into the pane's shell once it is at its prompt. Anything else is skipped.
  */
 async function routeOf(pid: number, panePid: number, table: ReadonlyMap<number, ProcessRow>): Promise<Checked<{ route: Route; shells: number[] }>> {
   if (pid === panePid) return { value: { route: 'respawn', shells: [] } };
@@ -458,10 +516,13 @@ async function routeOf(pid: number, panePid: number, table: ReadonlyMap<number, 
   for (const ancestor of shells) {
     const argv = await readArgv(ancestor);
     const shell = argv === null ? null : shellOf(argv);
-    if (shell === null) return skip(NOT_LAST);
+    if (shell === null) return skip(NOT_SHELL_ABOVE);
     scripts.push(shell.script);
   }
-  if (scripts.every((script) => script === null)) return { value: { route: 'shell', shells } };
+  if (scripts.every((script) => script === null)) {
+    const prompts = await promptShells(shells);
+    return prompts === null ? skip(SHELL_KIND_UNKNOWN) : { value: { route: 'shell', shells: prompts } };
+  }
   if (scripts.every((script) => script !== null && endsWithClaude(script))) return { value: { route: 'respawn', shells: [] } };
   return skip(NOT_LAST);
 }
@@ -528,6 +589,41 @@ function isDirectory(path: string): boolean {
 }
 
 /**
+ * Compares the environment of a session, read by `ps` on macOS, with the config directory and the variable names its start
+ * recorded. Returns the reason they differ, or null when they do not. The reason names no variable, since a name can be part of
+ * a secret. The names the shell sets or removes itself are not compared.
+ */
+export function environmentMismatchOf(
+  session: { env: Record<string, string>; omitted: string[] },
+  start: Pick<RestartCandidate, 'configDir' | 'envNames'>,
+): string | null {
+  if (start.configDir === null || start.envNames === null) return START_UNRECORDED;
+  if (accountDirOf(session.env) !== directoryOf(start.configDir)) return ACCOUNT_CHANGED;
+  const recorded = new Set(start.envNames);
+  for (const name of [...Object.keys(session.env), ...session.omitted]) {
+    if (!recorded.has(name) && !SHELL_SET_NAMES.has(name)) return VARIABLE_ADDED;
+  }
+  return null;
+}
+
+/** A directory as `getClaudeConfigDir` returns it: normalized, with no trailing separator unless it is a root. */
+function directoryOf(path: string): string {
+  const normal = normalize(path);
+  if (!normal.endsWith(sep)) return normal;
+  return normal === parse(normal).root ? normal : normal.slice(0, -1);
+}
+
+/** The config directory of a session with this environment, resolved as `getClaudeConfigDir` resolves it. */
+function accountDirOf(env: NodeJS.ProcessEnv): string {
+  const home = env.HOME || homedir();
+  const configured = env.CLAUDE_CONFIG_DIR?.trim() || env.OMC_CLAUDE_CONFIG_DIR?.trim();
+  if (!configured) return directoryOf(join(home, '.claude'));
+  if (configured === '~') return directoryOf(home);
+  if (configured.startsWith('~/') || configured.startsWith('~\\')) return directoryOf(join(home, configured.slice(2)));
+  return directoryOf(configured);
+}
+
+/**
  * Every check that reads only: nothing is typed and no option of the pane changes. The same checks run again under the pane
  * lock, before `/exit`.
  */
@@ -549,6 +645,11 @@ async function planOf(candidate: RestartCandidate, options: RestartOptions): Pro
   const sessionEnv = await readSessionEnvironment(candidate.pid, pane);
   if (!sessionEnv.ok) return skip(withHint(sessionEnv.reason, candidate));
   const env = sessionEnv.env;
+  // On macOS `ps` cuts a value at a word with `=` after a space, so the variables are compared with the start record there.
+  if (process.platform === 'darwin') {
+    const changed = environmentMismatchOf(sessionEnv, candidate);
+    if (changed !== null) return skip(withHint(changed, candidate));
+  }
   const omitted = sessionEnv.omitted.filter((name) => !SHELL_SET_NAMES.has(name));
   if (env[TEAM_WORKER_VARIABLE] !== undefined) return skip(TEAM_WORKER);
   const role = teamRoleOf(candidate.cwd, pane, env);
@@ -608,7 +709,8 @@ async function exitLeftNote(plan: Plan): Promise<string> {
 
 /**
  * Types `/exit` and submits it once the field holds exactly that. Returns the reason to stop, or null when Enter was sent.
- * The caller holds the pane lock. An interrupt stops it before `/exit` is typed, and before Enter with the text removed.
+ * The caller holds the pane lock. An interrupt stops it before `/exit` is typed, and before Enter: then the text is removed, and
+ * the reason says so only when the prompt is empty afterwards.
  */
 async function sendExit(candidate: RestartCandidate, plan: Plan, options: RestartOptions): Promise<string | null> {
   const stillIdle = await hostStateOf(candidate, options.env);
@@ -624,7 +726,10 @@ async function sendExit(candidate: RestartCandidate, plan: Plan, options: Restar
   }
   if (options.signal?.aborted) {
     await removeOwnExit(plan);
-    return INTERRUPTED_BEFORE_ENTER;
+    const note = await exitLeftNote(plan);
+    return note === ''
+      ? `${INTERRUPTED_BEFORE_ENTER}; the /exit typed into the pane was removed; left as it is`
+      : `${INTERRUPTED_BEFORE_ENTER}; left as it is${note}`;
   }
   await sendGuarded(plan.socket, plan.pane, 'Enter');
   return null;
@@ -817,7 +922,7 @@ async function restartLocked(candidate: RestartCandidate, pane: string, socket: 
         return resultOf(candidate, pane, 'skipped', 'remain-on-exit cannot be set');
       }
     }
-    process.stderr.write(`omc: restarting ${candidate.sessionId} in pane ${pane}; to resume it by hand: ${plan.manual}\n`);
+    process.stderr.write(`omc: restarting ${candidate.sessionId} in pane ${pane}; if it does not come back there and no session of it runs, resume it with: ${plan.manual}\n`);
     const note = omittedNote(plan.omitted);
     if (note !== '') process.stderr.write(`omc: ${candidate.sessionId}: ${note}\n`);
     typing = true;
@@ -851,8 +956,8 @@ async function restartLocked(candidate: RestartCandidate, pane: string, socket: 
     const stage: Stage = started ? 'started' : isProcessAlive(candidate.pid) ? 'running' : 'ended';
     return resultOf(candidate, pane, 'not-restarted', afterExit(`restart failed: ${message}`, plan, stage));
   } finally {
-    // Once a start was sent, the start file is the session's: it removes itself.
-    if (!started) removeLauncher(launcher);
+    // The start file holds the environment: it is removed whatever the result. A start that ran has already removed it itself.
+    removeLauncher(launcher);
   }
 }
 

@@ -1,13 +1,20 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+import { getGlobalOmcStatePath } from '../../../../scripts/lib/global-state-root.mjs';
 import { configuredServers } from '../../../../scripts/lib/mcp-config.mjs';
 import { recordMcpList } from '../../../../scripts/lib/mcp-list-record.mjs';
 import { getClaudeMcpConfigPath } from '../../../installer/mcp-registry.js';
+import { restartStaleSessions, type RestartResult } from '../../mcp-stale-restart.js';
 import { configuredServersFor } from '../mcp-call.js';
 import { findStaleSessions, printOpenSessionsReport, runMcpStale } from '../mcp-stale.js';
+
+vi.mock('../../mcp-stale-restart.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../mcp-stale-restart.js')>()),
+  restartStaleSessions: vi.fn(),
+}));
 
 const SESSION = 'a1b2c3d4-stale-session';
 const START = Date.parse('2026-12-30T10:00:00.000Z');
@@ -20,6 +27,11 @@ function httpServer(url: string, token = SECRET): Record<string, unknown> {
 /** A row of `claude agents --json --all` for a live session (the test process stands in for its pid). */
 function sessionRow(sessionId: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return { sessionId, status: 'idle', kind: 'interactive', pid: process.pid, startedAt: START, ...overrides };
+}
+
+/** A result of a restart, in the pane %1. */
+function restartResult(sessionId: string, outcome: RestartResult['outcome'], reason: string): RestartResult {
+  return { session_id: sessionId, pane: '%1', outcome, reason };
 }
 
 /** The pane and host process a clear needs to find the record of the session it replaces. */
@@ -357,6 +369,28 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
     expect(printed()).not.toContain('; or run');
   });
 
+  it('prints no --restart hint when the only changed server is a plugin server, which a restart does not apply', async () => {
+    installPlugin('https://demo.example.com/mcp');
+    recordStart();
+    installPlugin('https://demo.example.com/v2/mcp');
+    setHost([sessionRow(SESSION)]);
+
+    expect(await runMcpStale({})).toBe(1);
+    expect(printed()).toContain('~plugin:demo:demo');
+    expect(printed()).not.toContain('--restart');
+    expect(printed()).not.toContain('in /mcp');
+  });
+
+  it.skipIf(!['linux', 'darwin'].includes(process.platform))('prints the --restart hint and the /mcp sentence when a session has a restartable change', async () => {
+    recordStart();
+    writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
+    setHost([sessionRow(SESSION)]);
+
+    expect(await runMcpStale({})).toBe(1);
+    expect(printed()).toContain('Run omc mcp stale --restart to restart the idle ones with the same conversation.');
+    expect(printed()).toContain('If you already reconnected a changed server in /mcp, that session is up to date.');
+  });
+
   it('exits 2 when the host does not list its sessions', async () => {
     setHost('fail');
 
@@ -436,5 +470,131 @@ describe.skipIf(process.platform === 'win32')('omc mcp stale', () => {
 
     await expect(printOpenSessionsReport()).resolves.toBeUndefined();
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('Open sessions were not checked: stdout closed'));
+  });
+
+  it('prints the reason after restarted and would restart, and the bare label when the reason is empty', async () => {
+    recordStart();
+    setHost([sessionRow(SESSION)]);
+    const reason = 'not carried over to the new session: STALE_TEST_NAME';
+    vi.mocked(restartStaleSessions)
+      .mockResolvedValueOnce([restartResult('aaaa-1', 'restarted', reason), restartResult('bbbb-2', 'restarted', '')])
+      .mockResolvedValueOnce([restartResult('cccc-3', 'would-restart', reason), restartResult('dddd-4', 'would-restart', '')]);
+
+    expect(await runMcpStale({ restart: true })).toBe(0);
+    expect(await runMcpStale({ restart: true, dryRun: true })).toBe(0);
+
+    expect(printed().split('\n')).toEqual(
+      expect.arrayContaining([
+        `  aaaa...  %1  restarted: ${reason}`,
+        '  bbbb...  %1  restarted',
+        `  cccc...  %1  would restart: ${reason}`,
+        '  dddd...  %1  would restart',
+      ]),
+    );
+  });
+
+  it('never prints the value of a variable the new session does not get, only its name', async () => {
+    vi.stubEnv('STALE_TEST_UNCARRIED', 'value-that-must-not-print');
+    recordStart();
+    setHost([sessionRow(SESSION)]);
+    vi.mocked(restartStaleSessions).mockResolvedValueOnce([
+      restartResult(SESSION, 'restarted', 'not carried over to the new session: STALE_TEST_UNCARRIED'),
+    ]);
+
+    expect(await runMcpStale({ restart: true })).toBe(0);
+    expect(printed()).toContain('not carried over to the new session: STALE_TEST_UNCARRIED');
+    expect(printed()).not.toContain('value-that-must-not-print');
+  });
+
+  it('exits 1 when a restart is left or not confirmed, and 0 when it is skipped, which prints its reason', async () => {
+    recordStart();
+    setHost([sessionRow(SESSION)]);
+    vi.mocked(restartStaleSessions)
+      .mockResolvedValueOnce([restartResult('aaaa-1', 'left', 'left as it is')])
+      .mockResolvedValueOnce([restartResult('bbbb-2', 'not-restarted', 'restart not confirmed in pane %1')])
+      .mockResolvedValueOnce([restartResult('cccc-3', 'skipped', 'claude is not in the foreground of its pane')]);
+
+    expect(await runMcpStale({ restart: true })).toBe(1);
+    expect(await runMcpStale({ restart: true })).toBe(1);
+    expect(await runMcpStale({ restart: true })).toBe(0);
+    expect(printed()).toContain('  cccc...  %1  skipped: claude is not in the foreground of its pane');
+  });
+
+  it('hands the config directory and the variable names of the start record to the restart', async () => {
+    recordStart();
+    writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
+    setHost([sessionRow(SESSION)]);
+    vi.mocked(restartStaleSessions).mockClear();
+    vi.mocked(restartStaleSessions).mockResolvedValueOnce([]);
+
+    expect(await runMcpStale({ restart: true, dryRun: true })).toBe(0);
+
+    expect(restartStaleSessions).toHaveBeenCalledWith(
+      [expect.objectContaining({ sessionId: SESSION, configDir, envNames: expect.arrayContaining(['CLAUDE_CONFIG_DIR']) })],
+      expect.anything(),
+    );
+  });
+
+  it('hands no variable names to the restart for a start record that has none', async () => {
+    recordStart();
+    writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
+    setHost([sessionRow(SESSION)]);
+    const recordFile = join(getGlobalOmcStatePath('mcp-lists'), `${SESSION}.json`);
+    const record = JSON.parse(readFileSync(recordFile, 'utf-8')) as Record<string, unknown>;
+    delete record.env_names;
+    writeFileSync(recordFile, JSON.stringify(record));
+    vi.mocked(restartStaleSessions).mockClear();
+    vi.mocked(restartStaleSessions).mockResolvedValueOnce([]);
+
+    expect(await runMcpStale({ restart: true, dryRun: true })).toBe(0);
+
+    expect(restartStaleSessions).toHaveBeenCalledWith(
+      [expect.objectContaining({ sessionId: SESSION, envNames: null })],
+      expect.anything(),
+    );
+  });
+
+  it('prints the restart results under the key restart in the JSON output', async () => {
+    recordStart();
+    writeClaudeConfig({ github: httpServer('https://github.example.com/mcp'), linear: httpServer('https://linear.example.com/mcp') });
+    setHost([sessionRow(SESSION)]);
+    vi.mocked(restartStaleSessions).mockResolvedValueOnce([restartResult(SESSION, 'skipped', 'claude is not in the foreground of its pane')]);
+
+    expect(await runMcpStale({ json: true, restart: true })).toBe(0);
+    const output = JSON.parse(String(logSpy.mock.calls[0]?.[0])) as { sessions: unknown[]; restart: unknown[] };
+
+    expect(output.sessions).toHaveLength(1);
+    expect(output.restart).toEqual([expect.objectContaining({ session_id: SESSION, outcome: 'skipped' })]);
+  });
+
+  it('exits 2 and restarts nothing when the host does not list its sessions', async () => {
+    setHost('fail');
+    vi.mocked(restartStaleSessions).mockClear();
+
+    expect(await runMcpStale({ restart: true })).toBe(2);
+    expect(restartStaleSessions).not.toHaveBeenCalled();
+  });
+
+  it.each(['SIGINT', 'SIGTERM', 'SIGHUP'] as const)('a first %s lets the restart in progress finish, and leaves no stop listener behind', async (name) => {
+    recordStart();
+    setHost([sessionRow(SESSION)]);
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const before = (['SIGINT', 'SIGTERM', 'SIGHUP'] as const).map((signal) => process.listenerCount(signal));
+    let aborted = false;
+    let countsInRestart: number[] = [];
+    vi.mocked(restartStaleSessions).mockImplementationOnce(async (_candidates, options) => {
+      process.emit(name);
+      aborted = options.signal?.aborted === true;
+      countsInRestart = (['SIGINT', 'SIGTERM', 'SIGHUP'] as const).map((signal) => process.listenerCount(signal));
+      return [restartResult(SESSION, 'restarted', '')];
+    });
+
+    expect(await runMcpStale({ restart: true })).toBe(0);
+
+    expect(aborted).toBe(true);
+    expect(countsInRestart).toEqual(before);
+    expect((['SIGINT', 'SIGTERM', 'SIGHUP'] as const).map((signal) => process.listenerCount(signal))).toEqual(before);
+    expect(stderrSpy).toHaveBeenCalledWith('omc: stopping: no other session is restarted; the sessions in progress finish their restart\n');
+    expect(printed()).toContain('  a1b2...  %1  restarted');
   });
 });

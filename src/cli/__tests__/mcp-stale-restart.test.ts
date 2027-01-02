@@ -1,11 +1,12 @@
 import { execFileSync, spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runMcpStale } from '../commands/mcp-stale.js';
 import {
   claudeFlagsOf,
+  environmentMismatchOf,
   restartStaleSessions,
   type RestartCandidate,
   type RestartResult,
@@ -22,6 +23,8 @@ const AFTER_END = 'after that session ends, resume it with: ';
 const CHECK_PANE = 'only if Claude is not running there: ';
 /** Short waits for the cases that wait for a timeout. */
 const QUICK: Partial<RestartTiming> = { exitWaitMs: 3_000, shellWaitMs: 3_000, confirmWaitMs: 5_000 };
+/** Waits for a restart that is meant to succeed: the confirmation keeps its default, the exit and the shell get room on a slow machine. */
+const SUCCESS_WAITS: Partial<RestartTiming> = { exitWaitMs: 10_000, shellWaitMs: 10_000 };
 
 /** Whether the tmux binary runs here: the restart tests drive a real tmux server. */
 function tmuxRuns(): boolean {
@@ -35,15 +38,15 @@ function tmuxRuns(): boolean {
 
 const REAL_TMUX = process.platform !== 'win32' && tmuxRuns();
 
-// A stand-in for the claude CLI. It runs under node, so that tmux reads a provider and not a shell in the pane. `agents` prints
+// A stand-in for the claude CLI. It runs under the node that `bin/node` links to, so that tmux reads a provider and not a shell in the pane. `agents` prints
 // the live rows of FAKE_CLAUDE_STATE/rows, one file per running fake. `--version` prints a version. Any other call writes its
 // row, draws the input field, appends every byte it reads to `keys`, and ends on /exit. FAKE_RECORD_ENV names the variables
 // written to `env.json` at start. FAKE_BACKGROUND leaves background work running on /exit; FAKE_IGNORE_EXIT ignores /exit;
-// FAKE_EXIT_DELAY_MS ends after a delay; FAKE_APPEND_ON_EXIT adds text after /exit; FAKE_FAIL_RESUME exits at once on --resume;
+// FAKE_EXIT_DELAY_MS ends after a delay and holds its input until then; FAKE_APPEND_ON_EXIT adds text after /exit; FAKE_FAIL_RESUME exits at once on --resume;
 // FAKE_VANISH_ROW makes the row of a resumed process disappear on its first read. FAKE_SWALLOW_ENTER ignores Enter; FAKE_DIALOG
 // opens a dialog with text in its field on /exit, and background work stays running. Every start, exit and uncaught error is
 // appended to stand-in.log in the state folder.
-const FAKE_CLAUDE = `#!${process.execPath}
+const FAKE_CLAUDE = `#!/usr/bin/env node
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -139,8 +142,13 @@ function submit() {
     return;
   }
   const exitDelay = Number(process.env.FAKE_EXIT_DELAY_MS || 0);
-  if (exitDelay > 0) setTimeout(() => process.exit(0), exitDelay);
-  else process.exit(0);
+  if (exitDelay > 0) {
+    // The input is held until the exit: text typed meanwhile waits in the terminal for the shell.
+    process.stdin.pause();
+    setTimeout(() => process.exit(0), exitDelay);
+  } else {
+    process.exit(0);
+  }
 }
 process.stdin.on('data', (chunk) => {
   fs.appendFileSync(path.join(state, 'keys'), chunk);
@@ -176,8 +184,13 @@ let state: string;
 let cwd: string;
 let socket: string;
 let pane: string;
+/** The variable names of the pane's process at its start, as the start record would hold them. */
+let paneNames: string[] = [];
+let tmpDir: string;
+let stopAll: AbortController;
 let savedHome: string | undefined;
 let savedUserProfile: string | undefined;
+let savedTmpdir: string | undefined;
 
 function testEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
@@ -202,12 +215,18 @@ function testEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 }
 
 function tmux(args: string[], env: NodeJS.ProcessEnv = testEnv()): string {
-  return execFileSync('tmux', ['-S', socket, ...args], { encoding: 'utf8', env, windowsHide: true }).trim();
+  return execFileSync('tmux', ['-u', '-S', socket, ...args], { encoding: 'utf8', env, windowsHide: true }).trim();
 }
 
-/** Starts the pane's first command on the private server of the test; the server takes `extra` as its environment. */
+/**
+ * Starts the pane's first command on the private server of the test; the server takes `extra` as its environment. The server
+ * reads no configuration file, so the test does not depend on the developer's tmux.conf.
+ */
 function startPane(command: string, extra: Record<string, string> = {}): void {
-  pane = tmux(['new-session', '-d', '-s', 'work', '-c', cwd, '-P', '-F', '#{pane_id}', command], testEnv(extra));
+  const env = testEnv(extra);
+  // tmux adds these to the environment of the pane's process.
+  paneNames = [...Object.keys(env), 'TERM', 'TMUX', 'TMUX_PANE'];
+  pane = tmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'work', '-c', cwd, '-P', '-F', '#{pane_id}', command], env);
 }
 
 /** Types a line into the pane's program, then submits it. */
@@ -255,15 +274,15 @@ function paneScreen(paneId: string): string {
   }
 }
 
-/**
- * What the stand-in left behind: its own log, the PATH lookup of claude, and a direct run of its --version. The log is read
- * before the run, so the run's own lines do not hide the start that failed.
- */
 /** The stderr of a run, or a placeholder: a command that never started has no stderr at all, only an error. */
 function stderrText(result: SpawnSyncReturns<string>): string {
   return result.stderr?.trim() || '(empty)';
 }
 
+/**
+ * What the stand-in left behind: its own log, the PATH lookup of claude, and a direct run of its --version. The log is read
+ * before the run, so the run's own lines do not hide the start that failed.
+ */
 function standInReport(): string {
   const logFile = join(state, 'stand-in.log');
   const log = existsSync(logFile) ? readFileSync(logFile, 'utf8').trim() : '(none: the stand-in never started)';
@@ -349,10 +368,14 @@ function candidateFor(pid: number, overrides: Partial<RestartCandidate> = {}): R
     pluginsOnly: false,
     tmuxPane: pane,
     tmuxSocket: socket,
+    // The start record of the session: the default config directory, and the variables of the pane's process.
+    configDir: join(home, '.claude'),
+    envNames: paneNames,
     ...overrides,
   };
 }
 
+/** Restarts with the test's stop signal unless the test passes its own: afterEach stops what is still running. */
 function restart(
   candidates: RestartCandidate[],
   options: { dryRun?: boolean; timing?: Partial<RestartTiming>; env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
@@ -361,8 +384,46 @@ function restart(
     dryRun: options.dryRun ?? false,
     env: options.env ?? testEnv(),
     timing: options.timing,
-    signal: options.signal,
+    signal: options.signal ?? stopAll.signal,
   });
+}
+
+/** The launcher folders a restart left in a temporary folder: a failed restart must leave none. */
+function launcherLeftovers(dir = tmpDir): string[] {
+  return readdirSync(dir).filter((name) => name.startsWith('omc-restart-'));
+}
+
+/** A word of a POSIX shell that prints `text` unchanged. */
+function shellWord(text: string): string {
+  return `'${text.replace(/'/g, `'"'"'`)}'`;
+}
+
+/**
+ * Runs `run` with a tmux first on the PATH that fails every client call whose words contain `fragment`; with `silent` the call
+ * does nothing and succeeds instead. The server is the real one. PATH is restored when `run` ends.
+ */
+async function withTmuxFault<T>(fragment: string, silent: boolean, run: () => Promise<T>): Promise<T> {
+  const real = execFileSync('sh', ['-c', 'command -v tmux'], { encoding: 'utf8', windowsHide: true }).trim();
+  const faultBin = join(root, 'tmux-fault');
+  mkdirSync(faultBin, { recursive: true });
+  const onFault = silent ? 'exit 0' : "echo 'tmux: fault injected by the test' >&2; exit 1";
+  writeFileSync(join(faultBin, 'tmux'), [
+    '#!/bin/sh',
+    `fault=${shellWord(fragment)}`,
+    'case " $* " in',
+    '  *"$fault"*) ' + onFault + ';;',
+    'esac',
+    `exec ${shellWord(real)} "$@"`,
+    '',
+  ].join('\n'));
+  chmodSync(join(faultBin, 'tmux'), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${faultBin}${delimiter}${savedPath ?? ''}`;
+  try {
+    return await run();
+  } finally {
+    restoreEnv('PATH', savedPath);
+  }
 }
 
 function writeTeam(name: string, config: Record<string, unknown>): void {
@@ -421,6 +482,74 @@ describe('claudeFlagsOf', () => {
   });
 });
 
+describe('environmentMismatchOf', () => {
+  const homeDir = '/home/ana';
+  const start = { configDir: join(homeDir, '.claude'), envNames: ['HOME', 'PATH', 'TMUX_PANE'] };
+  const withConfigDir = { ...start, envNames: [...start.envNames, 'CLAUDE_CONFIG_DIR'] };
+  /** The environment of a session in the pane; `omitted` holds the names the launcher does not carry over. */
+  function sessionWith(env: Record<string, string>, omitted: string[] = []): { env: Record<string, string>; omitted: string[] } {
+    return { env: { HOME: homeDir, PATH: '/usr/bin', TMUX_PANE: '%1', ...env }, omitted };
+  }
+
+  it('accepts a session whose variables and config directory are the ones its start recorded', () => {
+    expect(environmentMismatchOf(sessionWith({}), start)).toBeNull();
+  });
+
+  it('refuses a start record with no variable names, as a record from before they were kept has', () => {
+    expect(environmentMismatchOf(sessionWith({}), { ...start, envNames: null })).toBe(
+      'its start record has no config directory or variable names, so its environment cannot be checked',
+    );
+  });
+
+  it('refuses a start record with no config directory', () => {
+    expect(environmentMismatchOf(sessionWith({}), { ...start, configDir: null })).toBe(
+      'its start record has no config directory or variable names, so its environment cannot be checked',
+    );
+  });
+
+  it('refuses a variable the start did not record, and does not name it', () => {
+    const reason = environmentMismatchOf(sessionWith({ StrictHostKeyChecking: 'no' }), start);
+
+    expect(reason).toBe('the session has a variable that its start did not record');
+    expect(reason).not.toContain('StrictHostKeyChecking');
+  });
+
+  it('refuses a variable that was set after the start', () => {
+    expect(environmentMismatchOf(sessionWith({ CLAUDE_TEST_LATE: 'value' }), start)).toBe(
+      'the session has a variable that its start did not record',
+    );
+  });
+
+  it('refuses a name the launcher does not carry over, when the start did not record it', () => {
+    expect(environmentMismatchOf(sessionWith({}, ['OMC.DOTTED']), start)).toBe(
+      'the session has a variable that its start did not record',
+    );
+  });
+
+  it('refuses a config directory other than the recorded one, and names no path', () => {
+    const reason = environmentMismatchOf(sessionWith({ CLAUDE_CONFIG_DIR: '/inny' }), withConfigDir);
+
+    expect(reason).toBe('the config directory of the session differs from the one at its start');
+    expect(reason).not.toContain('/inny');
+  });
+
+  it('accepts the recorded config directory written with a trailing separator', () => {
+    expect(environmentMismatchOf(sessionWith({ CLAUDE_CONFIG_DIR: `${join(homeDir, '.claude')}/` }), withConfigDir)).toBeNull();
+  });
+
+  it('reads a ~ in the config directory against HOME, as getClaudeConfigDir does', () => {
+    const recorded = { configDir: join(homeDir, 'work'), envNames: withConfigDir.envNames };
+
+    expect(environmentMismatchOf(sessionWith({ CLAUDE_CONFIG_DIR: '~/work' }), recorded)).toBeNull();
+  });
+
+  it('does not compare the names the shell sets or removes itself', () => {
+    const env = { _: '/usr/bin/claude', PWD: homeDir, OLDPWD: '/tmp', SHLVL: '2' };
+
+    expect(environmentMismatchOf(sessionWith(env, ['PPID', 'BASHOPTS']), start)).toBeNull();
+  });
+});
+
 describe('omc mcp stale --dry-run', () => {
   it('refuses --dry-run without --restart, with exit code 2, and reads nothing', async () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
@@ -441,7 +570,10 @@ describe.skipIf(!REAL_TMUX)('omc mcp stale --restart', () => {
     state = join(root, 'state');
     cwd = join(root, 'project');
     socket = join(root, 'tmux.sock');
-    for (const dir of [home, bin, state, cwd]) mkdirSync(dir, { recursive: true });
+    tmpDir = join(root, 'tmp');
+    for (const dir of [home, bin, state, cwd, tmpDir]) mkdirSync(dir, { recursive: true });
+    // The stand-in runs under node through `bin/node`, so the path of the node binary, which may hold a space, is not in its first line.
+    symlinkSync(process.execPath, join(bin, 'node'));
     writeFileSync(join(bin, 'claude'), FAKE_CLAUDE);
     chmodSync(join(bin, 'claude'), 0o755);
     writeFileSync(join(bin, 'fake-shell'), FAKE_SHELL);
@@ -451,11 +583,16 @@ describe.skipIf(!REAL_TMUX)('omc mcp stale --restart', () => {
     writeTranscript();
     savedHome = process.env.HOME;
     savedUserProfile = process.env.USERPROFILE;
+    savedTmpdir = process.env.TMPDIR;
     process.env.HOME = home;
     process.env.USERPROFILE = home;
+    process.env.TMPDIR = tmpDir;
+    stopAll = new AbortController();
   });
 
   afterEach(() => {
+    // A restart that a test left running stops before its next session, then the server of the test goes.
+    stopAll.abort();
     try {
       tmux(['kill-server']);
     } catch {
@@ -463,14 +600,15 @@ describe.skipIf(!REAL_TMUX)('omc mcp stale --restart', () => {
     }
     restoreEnv('HOME', savedHome);
     restoreEnv('USERPROFILE', savedUserProfile);
-    rmSync(root, { recursive: true, force: true });
+    restoreEnv('TMPDIR', savedTmpdir);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
   });
 
-  it('reports a stand-in that cannot start, and does not fail while reporting it', async () => {
+  it('reports a stand-in that cannot start, and does not fail while reporting it', () => {
     rmSync(join(bin, 'claude'));
-    // No pane runs claude: the wait ends with the report, which must name the failed start of the missing stand-in.
-    await expect(claudeReady(SESSION, 'no-such-pane')).rejects.toThrow(/stand-in --version: could not start: spawnSync \S+ ENOENT/);
-  }, 60_000);
+    // The report is read directly: it must name the failed start of the missing stand-in.
+    expect(standInReport()).toMatch(/stand-in --version: could not start: spawnSync \S+ ENOENT/);
+  });
 
   it('restarts an idle session with its conversation and keeps --model opus', async () => {
     startPane(`claude --session-id ${SESSION} --model opus`);
@@ -478,6 +616,7 @@ describe.skipIf(!REAL_TMUX)('omc mcp stale --restart', () => {
 
     expect(results[0]).toMatchObject({ session_id: SESSION, outcome: 'restarted' });
     expect(readFileSync(join(state, 'args'), 'utf8').trim()).toBe(`--model opus --resume ${SESSION}`);
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('restarts a session run by a script that sets a trap and ends with claude, with the shell still above claude', async () => {
@@ -593,7 +732,9 @@ describe.skipIf(!REAL_TMUX)('omc mcp stale --restart', () => {
     });
     const pid = await claudeReady(SESSION, pane);
 
-    const results = await restart([candidateFor(pid)]);
+    const results = await restart([
+      candidateFor(pid, { configDir: otherConfig, envNames: [...paneNames, 'CLAUDE_CONFIG_DIR', 'AWS_PROFILE'] }),
+    ]);
 
     expect(results[0]).toMatchObject({ outcome: 'restarted' });
     expect(startEnvRecord().env).toEqual({ CLAUDE_CONFIG_DIR: otherConfig, AWS_PROFILE: 'work' });
@@ -615,11 +756,12 @@ describe.skipIf(!REAL_TMUX)('omc mcp stale --restart', () => {
       return true;
     });
     try {
-      const dry = await restart([candidateFor(pid)], { dryRun: true });
+      const candidate = candidateFor(pid, { envNames: [...paneNames, 'OMC_TEST.DOTTED'] });
+      const dry = await restart([candidate], { dryRun: true });
       expect(dry[0]).toMatchObject({ outcome: 'would-restart' });
       expect(notCarriedNames(dry[0].reason)).toEqual(['OMC_TEST.DOTTED', 'UID']);
 
-      const results = await restart([candidateFor(pid)], { timing: QUICK });
+      const results = await restart([candidate], { timing: SUCCESS_WAITS });
 
       expect(results[0]).toMatchObject({ outcome: 'restarted' });
       expect(notCarriedNames(results[0].reason)).toEqual(['OMC_TEST.DOTTED', 'UID']);
@@ -670,6 +812,7 @@ describe.skipIf(!REAL_TMUX)('omc mcp stale --restart', () => {
     expect(results[0]).toMatchObject({ outcome: 'skipped', reason: 'session is busy' });
     expect(keysTyped()).toBe('');
     expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('skips the leader of a team, and types no key', async () => {
@@ -906,9 +1049,42 @@ exec '${realTmux}' "$@"
 
     expect(results[0]).toMatchObject({ outcome: 'not-restarted' });
     expect(results[0].reason).toContain('the shell of the pane did not come back to its prompt');
+    expect(launcherLeftovers()).toEqual([]);
     expect(keysTyped()).toContain('/exit\r');
     const task = existsSync(join(cwd, 'task.txt')) ? readFileSync(join(cwd, 'task.txt'), 'utf8') : '';
     expect(task).toBe('');
+  }, 60_000);
+
+  it('does not restart a session whose subshell runs a command after claude ends, and types no key into that command', async () => {
+    startPane('/bin/bash --norc --noprofile -i');
+    typeLine(`(claude --session-id ${SESSION} --model opus; cat > task.txt)`);
+    const pid = await claudeReady(SESSION, pane);
+
+    const results = await restart([candidateFor(pid)], { timing: QUICK });
+
+    expect(results[0]).toMatchObject({ outcome: 'not-restarted' });
+    expect(results[0].reason).toContain('the shell of the pane did not come back to its prompt');
+    expect(launcherLeftovers()).toEqual([]);
+    expect(keysTyped()).toContain('/exit\r');
+    // `cat` still reads the terminal: the line typed now reaches it, and no restart command reached it before.
+    typeLine('user line');
+    await waitFor(() => existsSync(join(cwd, 'task.txt')) && readFileSync(join(cwd, 'task.txt'), 'utf8').trim() === 'user line', 15_000);
+  }, 60_000);
+
+  it('does not restart a session whose subshell reads a line after claude ends, and types no key into the read', async () => {
+    startPane('/bin/bash --norc --noprofile -i');
+    typeLine(`(claude --session-id ${SESSION} --model opus; read -r line; printf %s "$line" > swallowed)`);
+    const pid = await claudeReady(SESSION, pane);
+
+    const results = await restart([candidateFor(pid)], { timing: QUICK });
+
+    expect(results[0]).toMatchObject({ outcome: 'not-restarted' });
+    expect(results[0].reason).toContain('the shell of the pane did not come back to its prompt');
+    expect(launcherLeftovers()).toEqual([]);
+    expect(keysTyped()).toContain('/exit\r');
+    // `read` still waits for the terminal: the line typed now is its input, and no restart command was typed before it.
+    typeLine('user line');
+    await waitFor(() => existsSync(join(cwd, 'swallowed')) && readFileSync(join(cwd, 'swallowed'), 'utf8') === 'user line', 15_000);
   }, 60_000);
 
   it('waits for a pane in copy mode after /exit to leave it, then restarts the session', async () => {
@@ -918,7 +1094,8 @@ exec '${realTmux}' "$@"
     const running = restart([candidateFor(pid)], { timing: { exitWaitMs: 15_000, shellWaitMs: 15_000 } });
     await waitFor(() => keysTyped().includes('\r'), 15_000);
     tmux(['copy-mode', '-t', pane]);
-    await delay(3_000);
+    // The session ends while the pane is in copy mode; the restart waits there until the mode is left.
+    await waitFor(() => !processAlive(pid), 15_000);
     tmux(['send-keys', '-t', pane, '-X', 'cancel']);
 
     const results = await running;
@@ -935,6 +1112,7 @@ exec '${realTmux}' "$@"
 
     expect(results[0]).toMatchObject({ outcome: 'skipped' });
     expect(results[0].reason).toContain('background work is running; restart cancelled');
+    expect(launcherLeftovers()).toEqual([]);
     expect(keysTyped()).toBe('/exit\r\x1b');
     expect(processAlive(pid)).toBe(true);
     expect(remainOnExit()).toBe('');
@@ -954,6 +1132,7 @@ exec '${realTmux}' "$@"
     expect(results[0].reason).toContain('remain-on-exit');
     expect(processAlive(pid)).toBe(true);
     expect(remainOnExit()).toBe('on');
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('types /exit once the field draws it late, and restarts the session', async () => {
@@ -978,6 +1157,7 @@ exec '${realTmux}' "$@"
     expect(keysTyped()).toBe('/exit');
     expect(capture()).toContain('/exit x');
     expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('does not restart a session that is not the process of its pane, and types no key', async () => {
@@ -1018,6 +1198,7 @@ exec '${realTmux}' "$@"
     expect(tmux(['display-message', '-p', '-t', pane, '#{pane_dead}'])).toBe('1');
     expect(remainOnExit()).toBe('on');
     expect(processAlive(pid)).toBe(false);
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('does not confirm a restart whose session row is gone after its first read, and keeps the pane option on', async () => {
@@ -1029,6 +1210,7 @@ exec '${realTmux}' "$@"
     expect(results[0]).toMatchObject({ outcome: 'not-restarted' });
     expect(results[0].reason).toContain(CHECK_PANE);
     expect(remainOnExit()).toBe('on');
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('sends the keys of /exit and Enter, and Escape only for background work', async () => {
@@ -1051,7 +1233,7 @@ exec '${realTmux}' "$@"
     const results = await restart([candidateFor(pid)]);
 
     expect(results[0]).toMatchObject({ outcome: 'skipped' });
-    expect(results[0].reason).toContain('claude is not the last command of its pane');
+    expect(results[0].reason).toContain('a script or a program that is not a shell runs above claude');
     expect(keysTyped()).toBe('');
     expect(processAlive(pid)).toBe(true);
   }, 60_000);
@@ -1062,7 +1244,7 @@ exec '${realTmux}' "$@"
     typeLine(`claude --session-id ${SESSION} --model opus`);
     const pid = await claudeReady(SESSION, pane);
 
-    const results = await restart([candidateFor(pid)], { timing: QUICK });
+    const results = await restart([candidateFor(pid)], { timing: SUCCESS_WAITS });
 
     expect(results[0]).toMatchObject({ outcome: 'restarted' });
     expect(readFileSync(join(state, 'args'), 'utf8').trim()).toBe(`--model opus --resume ${SESSION}`);
@@ -1073,8 +1255,8 @@ exec '${realTmux}' "$@"
     typeLine(`claude --session-id ${SESSION} --model opus`);
     const pid = await claudeReady(SESSION, pane);
     const running = restart([candidateFor(pid)], { timing: { exitWaitMs: 15_000, shellWaitMs: 15_000 } });
-    // The text lands on the shell's line once claude has ended, before the restart command is typed.
-    await waitFor(() => !processAlive(pid), 15_000);
+    // The fake holds its input from /exit on, so the text waits in the terminal for the shell and is typed while claude still runs.
+    await waitFor(() => keysTyped().includes('\r'), 15_000);
     tmux(['send-keys', '-t', pane, '-l', '--', ': > unfinished.txt;']);
 
     const results = await running;
@@ -1097,10 +1279,12 @@ exec '${realTmux}' "$@"
 
     expect(result).toMatchObject({ outcome: 'skipped' });
     expect(result.reason).toContain('restart interrupted before Enter');
+    expect(result.reason).toContain('the /exit typed into the pane was removed');
     expect(keysTyped()).not.toContain('\r');
     expect(capture()).not.toContain('/exit');
     expect(processAlive(pid)).toBe(true);
     expect(remainOnExit()).toBe('');
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('removes an /exit that the session did not take from the prompt, and does not say it is still there', async () => {
@@ -1114,11 +1298,14 @@ exec '${realTmux}' "$@"
     expect(results[0].reason).not.toContain('may still hold');
     expect(capture()).not.toContain('/exit');
     expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('sends no Enter when the pane enters copy mode after /exit is typed, and leaves the session', async () => {
     startPane(`claude --session-id ${SESSION} --model opus`, { FAKE_REDRAW_DELAY_MS: '1000' });
     const pid = await claudeReady(SESSION, pane);
+    // In vi mode Enter leaves copy mode, so an Enter sent there would show as the pane leaving it.
+    tmux(['set-option', '-w', '-t', pane, 'mode-keys', 'vi']);
     const running = restart([candidateFor(pid)], { timing: QUICK });
     await waitFor(() => keysTyped().includes('/exit'), 15_000);
     tmux(['copy-mode', '-t', pane]);
@@ -1128,7 +1315,9 @@ exec '${realTmux}' "$@"
     expect(results[0]).toMatchObject({ outcome: 'left' });
     expect(keysTyped()).toBe('/exit');
     expect(results[0].reason).toContain('may still hold /exit');
+    expect(tmux(['display-message', '-p', '-t', pane, '#{pane_in_mode}'])).toBe('1');
     expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('leaves a session whose exit opens a dialog with text in the prompt, and names the dialog', async () => {
@@ -1142,6 +1331,7 @@ exec '${realTmux}' "$@"
     expect(keysTyped()).toBe('/exit\r\x1b');
     expect(capture()).toContain('dialog text');
     expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 
   it('does not start a session after an interrupt, and leaves the session that was in progress to finish', async () => {
@@ -1162,5 +1352,196 @@ exec '${realTmux}' "$@"
     expect(next).toMatchObject({ outcome: 'skipped', reason: 'restart interrupted before /exit; left as it is' });
     expect(capture(second)).not.toContain('/exit');
     expect(processAlive(secondPid)).toBe(true);
+  }, 60_000);
+
+  it('prints the command that resumes the session by hand, with the condition that makes it needed, before /exit', async () => {
+    startPane(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+    const writes: string[] = [];
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      writes.push(String(chunk));
+      return true;
+    });
+    let results: RestartResult[];
+    try {
+      results = await restart([candidateFor(pid)]);
+    } finally {
+      stderr.mockRestore();
+    }
+
+    expect(results[0]).toMatchObject({ outcome: 'restarted' });
+    const line = writes.find((text) => text.startsWith(`omc: restarting ${SESSION} in pane ${pane};`));
+    expect(line).toContain('; if it does not come back there and no session of it runs, resume it with: cd ');
+    expect(line).toContain(`--resume '${SESSION}'`);
+  }, 60_000);
+
+  it('stops a restart at the line printed before /exit, sends no key, and leaves the session as it is', async () => {
+    startPane(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+    const controller = new AbortController();
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      // The interrupt lands after the restart has announced itself and before /exit is sent.
+      if (String(chunk).startsWith(`omc: restarting ${SESSION}`)) controller.abort();
+      return true;
+    });
+    let results: RestartResult[];
+    try {
+      results = await restart([candidateFor(pid)], { signal: controller.signal });
+    } finally {
+      stderr.mockRestore();
+    }
+
+    expect(results[0]).toMatchObject({ outcome: 'skipped', reason: 'restart interrupted before /exit; left as it is' });
+    expect(keysTyped()).toBe('');
+    expect(remainOnExit()).toBe('');
+    expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
+  }, 60_000);
+
+  it('stops a restart in a copy mode entered after /exit is typed, names /exit as possibly still there, and leaves no start file', async () => {
+    startPane(`claude --session-id ${SESSION} --model opus`, { FAKE_REDRAW_DELAY_MS: '1000' });
+    const pid = await claudeReady(SESSION, pane);
+    const controller = new AbortController();
+    const running = restart([candidateFor(pid)], { signal: controller.signal });
+    await waitFor(() => keysTyped().includes('/exit'), 15_000);
+    tmux(['copy-mode', '-t', pane]);
+    controller.abort();
+
+    const [result] = await running;
+
+    expect(result).toMatchObject({ outcome: 'skipped' });
+    expect(result.reason).toContain('restart interrupted before Enter');
+    expect(result.reason).toContain('may still hold /exit');
+    expect(result.reason).not.toContain('was removed');
+    expect(keysTyped()).toBe('/exit');
+    expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
+  }, 60_000);
+
+  it('restarts a session whose shell takes options with a value before its -c script', async () => {
+    startPane(`exec bash -euo pipefail -c 'trap : TERM; claude --session-id ${SESSION} --model opus'`);
+    const pid = await claudeReady(SESSION, pane);
+
+    const results = await restart([candidateFor(pid)], { timing: SUCCESS_WAITS });
+
+    expect(results[0]).toMatchObject({ session_id: SESSION, outcome: 'restarted' });
+    expect(readFileSync(join(state, 'args'), 'utf8').trim()).toBe(`--model opus --resume ${SESSION}`);
+    expect(launcherLeftovers()).toEqual([]);
+  }, 60_000);
+
+  it('skips a session when its remain-on-exit cannot be set, types no key, and leaves no start file', async () => {
+    startPane(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+
+    const results = await withTmuxFault('remain-on-exit on', false, () => restart([candidateFor(pid)], { timing: QUICK }));
+
+    expect(results[0]).toMatchObject({ outcome: 'skipped', reason: 'remain-on-exit cannot be set' });
+    expect(keysTyped()).toBe('');
+    expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
+  }, 60_000);
+
+  it('reports a pane that cannot be respawned, and leaves no start file', async () => {
+    startPane(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+
+    const results = await withTmuxFault('respawn-pane', false, () => restart([candidateFor(pid)], { timing: QUICK }));
+
+    expect(results[0]).toMatchObject({ outcome: 'not-restarted' });
+    expect(results[0].reason).toContain('the pane cannot be respawned');
+    expect(keysTyped()).toContain('/exit\r');
+    expect(launcherLeftovers()).toEqual([]);
+  }, 60_000);
+
+  it('reports a restart command that cannot be typed into the shell, and leaves no start file', async () => {
+    startPane('/bin/bash --norc --noprofile -i');
+    typeLine(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+
+    const results = await withTmuxFault('C-c', false, () => restart([candidateFor(pid)], { timing: QUICK }));
+
+    expect(results[0]).toMatchObject({ outcome: 'not-restarted' });
+    expect(results[0].reason).toContain('the restart command cannot be typed into the pane');
+    expect(launcherLeftovers()).toEqual([]);
+  }, 60_000);
+
+  it('reports a restart that fails on a tmux call as failed, types no key, and leaves no start file', async () => {
+    startPane(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+
+    const results = await withTmuxFault(`send-keys -t ${pane} -l --`, false, () => restart([candidateFor(pid)], { timing: QUICK }));
+
+    expect(results[0]).toMatchObject({ outcome: 'not-restarted' });
+    expect(results[0].reason).toContain('restart failed: ');
+    expect(keysTyped()).toBe('');
+    expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
+  }, 60_000);
+
+  it('removes the start file when the restart command never reaches the pane', async () => {
+    startPane('/bin/bash --norc --noprofile -i');
+    typeLine(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+
+    // The tmux call that types the start file does nothing and reports success, so the session never starts.
+    const results = await withTmuxFault('restart.sh', true, () => restart([candidateFor(pid)], { timing: QUICK }));
+
+    expect(results[0]).toMatchObject({ outcome: 'not-restarted' });
+    expect(results[0].reason).toContain('restart not confirmed in pane');
+    expect(launcherLeftovers()).toEqual([]);
+  }, 60_000);
+
+  it('skips a session whose start file cannot be written, before /exit', async () => {
+    startPane(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+
+    process.env.TMPDIR = join(root, 'missing');
+    let results: RestartResult[];
+    try {
+      results = await restart([candidateFor(pid)], { timing: QUICK });
+    } finally {
+      process.env.TMPDIR = tmpDir;
+    }
+
+    expect(results[0]).toMatchObject({ outcome: 'skipped', reason: 'the restart file cannot be written' });
+    expect(keysTyped()).toBe('');
+    expect(processAlive(pid)).toBe(true);
+  }, 60_000);
+
+  it('skips a session in a shell pane whose start file path has a space, before /exit, and leaves no start file', async () => {
+    const spaced = join(root, 'tmp with space');
+    mkdirSync(spaced, { recursive: true });
+    startPane('/bin/bash --norc --noprofile -i');
+    typeLine(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+
+    process.env.TMPDIR = spaced;
+    let results: RestartResult[];
+    try {
+      results = await restart([candidateFor(pid)], { timing: QUICK });
+    } finally {
+      process.env.TMPDIR = tmpDir;
+    }
+
+    expect(results[0]).toMatchObject({ outcome: 'skipped', reason: 'the restart file path cannot be typed into the pane' });
+    expect(keysTyped()).toBe('');
+    expect(launcherLeftovers(spaced)).toEqual([]);
+  }, 60_000);
+
+  it('removes the start file when the pane is synchronized while the session exits, so no restart key reaches the shell', async () => {
+    startPane('/bin/bash --norc --noprofile -i', { FAKE_EXIT_DELAY_MS: '2000' });
+    typeLine(`claude --session-id ${SESSION} --model opus`);
+    const pid = await claudeReady(SESSION, pane);
+    const running = restart([candidateFor(pid)], { timing: { exitWaitMs: 15_000, shellWaitMs: 15_000, confirmWaitMs: 5_000 } });
+    // Enter is sent, and the session is still running for its delay: the pane is synchronized before the restart command is typed.
+    await waitFor(() => keysTyped().includes('\r'), 15_000);
+    tmux(['set-option', '-w', '-t', pane, 'synchronize-panes', 'on']);
+    await waitFor(() => !processAlive(pid), 15_000);
+
+    const [result] = await running;
+
+    expect(result).toMatchObject({ outcome: 'not-restarted' });
+    expect(result.reason).toContain('restart not confirmed in pane');
+    expect(launcherLeftovers()).toEqual([]);
   }, 60_000);
 });
