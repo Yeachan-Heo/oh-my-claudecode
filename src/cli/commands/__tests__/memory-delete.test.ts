@@ -251,6 +251,20 @@ describe('memory delete: backup copies', () => {
     expect(logged()).toContain('Removed the text and the claims of the entry from 1 backup copy(ies).');
   });
 
+  it('under OMC_MEMORY=1 a global entry names only the text in the copies it removes, since library snapshots hold no claims', async () => {
+    const id = createEntry(globalWikiOf(project), { title: 'Port rule', body: ENTRY_TEXT }).id;
+    copies({ removable: [SNAPSHOT] });
+    vi.mocked(removesClaimsFromCopies).mockReturnValue(true);
+    try {
+      expect(await memoryDeleteCommand(id, { project, yes: true, alsoBackups: true, global: true })).toBe(0);
+    } finally {
+      vi.mocked(removesClaimsFromCopies).mockReturnValue(false);
+    }
+    expect(logged()).toContain('Removed the text from 1 backup copy(ies).');
+    expect(logged()).not.toContain('the text and the claims of the entry');
+    expect(readEntry(globalWikiOf(project), id)).toBeNull();
+  });
+
   it('exits 1 and lists what is left when the copy removal fails, after the entry is gone', async () => {
     const id = seed();
     copies({ removable: [SNAPSHOT] });
