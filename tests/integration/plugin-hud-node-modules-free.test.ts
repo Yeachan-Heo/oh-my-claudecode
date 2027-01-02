@@ -49,7 +49,8 @@ function getPluginDistEntrypoints(pluginRoot: string): string[] {
     join(pluginRoot, "dist", "features", "session-recovery", "offers-read.js"),
     // Loaded by the wiki hook scripts through a dynamic import inside try/catch, so a load failure would go unseen.
     join(pluginRoot, "dist", "hooks", "wiki", "storage.js"),
-    // Loaded by the pre-tool enforcer and the subagent tracker through an import inside try/catch, so a load failure would go unseen.
+    // Loaded by the pre-tool enforcer through a path built from its own location, which the literal scan below does not see, and by the
+    // subagent tracker through an import inside try/catch, so a load failure would go unseen.
     join(pluginRoot, "dist", "hooks", "memory-context", "index.js"),
   ]);
   for (const hookScript of hookScripts) {

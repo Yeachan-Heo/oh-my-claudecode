@@ -3575,7 +3575,10 @@ async function taskDecisionBlock(cwd, prompt) {
   if (!memorySwitch('memory', process.env) || prompt.trim() === '') return '';
   let timer;
   try {
-    const step = import('../dist/hooks/memory-context/index.js').then((memory) => memory.taskDecisionsText({ cwd, task: prompt }));
+    // The path is built from this script's location with literal segments after dist, so scripts/plugin-shipping-surface.mjs lists the module
+    // and skips it while dist lacks it.
+    const step = import(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'dist', 'hooks', 'memory-context', 'index.js')).href)
+      .then((memory) => memory.taskDecisionsText({ cwd, task: prompt }));
     const limit = new Promise((resolve) => {
       timer = setTimeout(() => resolve(null), TASK_DECISIONS_LIMIT_MS);
     });
