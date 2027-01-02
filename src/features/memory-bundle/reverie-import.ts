@@ -17,6 +17,10 @@
  * excluded by a tag, skipped by the reader or left out by the mapping, keeps its page and its journal entry (held). Pages are written in
  * batches under the wiki lock with the wiki write functions; states are set one at a time through runWikiLifecycle.
  *
+ * A row that is the copy of a page of this library (its id is the `ownRowId` of the page, as the OMC export gives it) is not imported, so
+ * no second page is made. The row is reported as a conflict when it changed in the reverie database since the export wrote it. A row the
+ * export wrote that still holds what it wrote did not change in reverie, so its source is not compared with the page's.
+ *
  * A new page takes the owner's origin with `asOwner` only when the preview listed it (`shown`), and the origin of a page is kept by every
  * later import. With `approve`, the pages written with the sums in `shown` are approved in one write of the approvals file, after the states
  * are set; nothing is approved without `approve`.
@@ -55,10 +59,11 @@ import {
 import type { WikiImportedFrom, WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { approveGlobalEntries, type EntryApproval } from '../memory/approvals.js';
 import { globalWikiOf } from '../memory/global.js';
+import { listProjects } from '../memory/projects.js';
 import { memoryWriteRefusal } from '../memory/write-gate.js';
 import { maskValue } from './collect.js';
 import { importText, normalizedDigest } from './imported.js';
-import { readReverieDb, type ReverieSnapshot, type ReverieSupersession, stableKey } from './reverie-db.js';
+import { readReverieDb, type ReverieSnapshot, type ReverieSupersession, rowKey, stableKey, toUtcIso } from './reverie-db.js';
 import { mapReverieSnapshot, type ReverieJournalEntry, type ReverieMapping } from './reverie-map.js';
 import { nextState, type SourceState, type StateInput, type StateStep } from './reverie-state.js';
 
@@ -83,6 +88,8 @@ const HISTORY_REASON = 'withdrawals, restores, replacements and updates need OMC
 const EMBED_WARNING = 'the index build sends page text to the embedding service at OMC_EMBED_URL, including the entries with a secret';
 /** The source table of each layer of a page. */
 const LAYER_OF_TABLE: Record<string, string> = { facts: 'fact', episodes: 'episode', entities: 'entity' };
+/** Digest characters of the row id the export gives an OMC page. */
+const OWN_ID_DIGEST_CHARS = 32;
 /** Omission fields that name a whole row of a link or a mention: the row is not carried over. */
 const ROW_FIELDS: readonly string[] = ['memory_id', 'entity_id', 'src_id', 'fact_id'];
 
@@ -196,10 +203,10 @@ interface WriteCounts {
 }
 
 /** The state change the import has started and not yet seen finished. It is kept in the journal until it is complete. */
-type Pending = { key: string; request: Extract<WikiLifecycleInput, { action: 'restate' }> };
+export type Pending = { key: string; request: Extract<WikiLifecycleInput, { action: 'restate' }> };
 
 /** The import journal: the entries of each database path, the state the import last set for each entry, and the pending change. */
-type Journal = {
+export type Journal = {
   databases: Record<string, Record<string, ReverieJournalEntry>>;
   states: Record<string, PageState>;
   pending: Pending | null;
@@ -275,6 +282,16 @@ interface PlanInput {
   supersessions: ReverieSupersession[];
   /** Whether a new page with this file name takes the owner's origin instead of `imported`. */
   asOwner: (filename: string) => boolean;
+  /** The export records of the database: whether each row the OMC export wrote still holds its digest. */
+  exportRecords: ReadonlyMap<string, boolean>;
+  /** The pages of the registered projects: the export writes rows for them too. Read only for a copy of an export. */
+  projectPages: readonly WikiPage[];
+}
+
+/** A page the user wrote, in this library or in a registered project, that the export gives a row. */
+interface OwnPage {
+  readonly filename: string;
+  readonly place: 'this library' | 'a registered project';
 }
 
 function errorMessage(error: unknown): string {
@@ -294,8 +311,18 @@ function requestIdOf(step: string, ...parts: Array<string | number>): string {
   return `reverie-${normalizedDigest([step, ...parts.map(String)].join('\n')).slice(0, 24)}`;
 }
 
+/**
+ * The row id of a page the user wrote in OMC: a digest of its file name and creation time, so it is the same on every run and on every
+ * machine. The export gives the row of the page this id.
+ */
+export function ownRowId(page: WikiPage): string {
+  const created = toUtcIso(page.frontmatter.created) ?? page.frontmatter.created;
+  const digest = createHash('sha256').update(`${page.filename}\n${created}`).digest('hex');
+  return `omc-${digest.slice(0, OWN_ID_DIGEST_CHARS)}`;
+}
+
 /** The key of a stored page that was imported from reverie: its layer, id and creation time. Null for any other page. */
-function identityOf(page: WikiPage): string | null {
+export function identityOf(page: WikiPage): string | null {
   const from = page.frontmatter.imported_from;
   if (from?.system !== 'reverie' || from.created_at === undefined) return null;
   const layer = from.layer;
@@ -317,7 +344,7 @@ function ownDigest(page: WikiPage): string {
   return normalizedDigest(serializePage({ filename: page.filename, frontmatter, content: page.content }));
 }
 
-function changedByHand(page: WikiPage): boolean {
+export function changedByHand(page: WikiPage): boolean {
   const digest = page.frontmatter.imported_from?.page_digest;
   return digest === undefined || digest !== ownDigest(page);
 }
@@ -361,10 +388,6 @@ function secretOf(page: WikiPage): boolean {
 
 function sameEntry(a: ReverieJournalEntry | undefined, b: ReverieJournalEntry): boolean {
   return a !== undefined && a.key === b.key && a.sourceDigest === b.sourceDigest && a.page === b.page && a.accessedAt === b.accessedAt;
-}
-
-function rowKey(layer: string, id: string): string {
-  return `${layer}\n${id}`;
 }
 
 /** The reason an entry's row is still in the database and is held, or undefined when the row is not in the database. */
@@ -447,8 +470,38 @@ function asOwnerPage(page: WikiPage): WikiPage {
   return { ...page, frontmatter: { ...page.frontmatter, origin: 'owner' } };
 }
 
+/**
+ * The item of a row that is the copy of a page of this library. The row is not imported, so no second page is made for it. It is a
+ * conflict when it changed in the reverie database since the export wrote it, or when the export did not record it.
+ */
+function ownCopyItem(
+  item: PlanItem,
+  from: WikiImportedFrom,
+  own: OwnPage,
+  exportRecords: ReadonlyMap<string, boolean>,
+): PlanItem {
+  const recorded = exportRecords.get(rowKey(from.layer, from.id));
+  if (recorded === true) return { ...item, action: 'unchanged', reason: `the page ${own.filename} of ${own.place} holds the row` };
+  const reason = recorded === false
+    ? `the row is the copy of the page ${own.filename} of ${own.place} and changed in the reverie database; the page is kept and the row is not imported`
+    : `the row is the copy of the page ${own.filename} of ${own.place}, and the export did not record it, so a change cannot be ruled out; the row is not imported`;
+  return { ...item, action: 'conflict', reason };
+}
+
 /** Plans the writes, states and replacements without touching the files. */
-function planImport({ mapping, library, names, entries, states, removals, presence, supersessions, asOwner }: PlanInput): Plan {
+function planImport({
+  mapping,
+  library,
+  names,
+  entries,
+  states,
+  removals,
+  presence,
+  supersessions,
+  asOwner,
+  exportRecords,
+  projectPages,
+}: PlanInput): Plan {
   const pages = new Map<string, WikiPage>(library.map((page) => [page.filename, page]));
   const find = (filename: string): WikiPage | null => pages.get(filename) ?? null;
   const stored = new Map<string, WikiPage[]>();
@@ -456,11 +509,30 @@ function planImport({ mapping, library, names, entries, states, removals, presen
     const key = identityOf(page);
     if (key !== null) stored.set(key, [...(stored.get(key) ?? []), page]);
   }
+  // The pages the user wrote in this library or in a registered project, by the row id the export gives them: a row with one of these ids
+  // is their copy.
+  const ownPages = new Map<string, OwnPage>(
+    [
+      ...library.map((page) => ({ page, place: 'this library' as const })),
+      ...projectPages.map((page) => ({ page, place: 'a registered project' as const })),
+    ]
+      .filter(({ page }) => page.frontmatter.imported_from?.system !== 'reverie')
+      .map(({ page, place }): [string, OwnPage] => [ownRowId(page), { filename: page.filename, place }]),
+  );
+  // The library page that holds the copy of each of its pages, by the mapped name of the row: a replacement may name that row.
+  const ownFile = new Map<string, string>();
   const items: PlanItem[] = [];
   const mappedKeys = new Set(mapping.journal.map((entry) => entry.key));
 
   mapping.pages.forEach((page, index) => {
     const meta = mapping.journal[index];
+    const importedFrom = page.frontmatter.imported_from;
+    const own = importedFrom === undefined ? undefined : ownPages.get(importedFrom.id);
+    if (importedFrom !== undefined && own !== undefined) {
+      if (own.place === 'this library') ownFile.set(page.filename, own.filename);
+      items.push(ownCopyItem(baseItem(importedFrom.id, meta.key, page.filename), importedFrom, own, exportRecords));
+      return;
+    }
     const found = stored.get(meta.key) ?? [];
     const draft: PlanItem = {
       ...baseItem(page.frontmatter.imported_from?.id ?? '', meta.key, page.filename),
@@ -478,9 +550,22 @@ function planImport({ mapping, library, names, entries, states, removals, presen
     }
     if (found.length === 1) {
       const current = found[0];
-      const sourceChanged = current.frontmatter.imported_from?.source_digest !== meta.sourceDigest;
+      const sourceFrom = current.frontmatter.imported_from;
+      const edited = changedByHand(current);
+      // A row the export wrote that still holds what it wrote did not change in reverie: its source is not compared. The record does not
+      // cover the links of the row, so they are compared here: a link that reverie changed makes the source count as changed.
+      const wroteRow = sourceFrom !== undefined && exportRecords.get(rowKey(sourceFrom.layer, sourceFrom.id)) === true;
+      const linksDiffer = canonical([current.frontmatter.about ?? [], sourceFrom?.edges ?? []])
+        !== canonical([page.frontmatter.about ?? [], page.frontmatter.imported_from?.edges ?? []]);
+      const exported = wroteRow && !linksDiffer;
+      const sourceChanged = !exported && sourceFrom?.source_digest !== meta.sourceDigest;
       const state = journalFor(current.filename);
-      if (changedByHand(current)) {
+      // The row holds what the export wrote and the page does not, and the page was not edited: neither side is written, so it is reported.
+      if (exported && !edited && (current.content.trim() !== page.content.trim() || current.frontmatter.title !== page.frontmatter.title)) {
+        items.push({ ...draft, action: 'conflict', reason: 'the row holds what an export wrote and the page does not; neither is changed', current, file: current.filename });
+        return;
+      }
+      if (edited) {
         items.push(sourceChanged
           ? { ...draft, action: 'conflict', reason: 'the page was changed by hand and its source changed; not written', current, file: current.filename }
           : { ...draft, action: 'changed-by-hand', reason: 'the page was changed by hand; kept as it is', current, file: current.filename });
@@ -582,7 +667,9 @@ function planImport({ mapping, library, names, entries, states, removals, presen
       if (toId !== undefined) {
         const toName = replacementTo.get(item.mapped);
         const to = toName === undefined ? undefined : byName.get(toName);
-        item.source = { kind: 'replaced', toId, by: to?.file ?? null };
+        // A replacement that names the copy of a page of this library is replaced by that page.
+        const by = to?.file ?? (toName === undefined ? undefined : ownFile.get(toName));
+        item.source = { kind: 'replaced', toId, by: by ?? null };
       }
     }
     item.step = nextState(stateInputOf(item, item.current, find));
@@ -611,6 +698,12 @@ function planImport({ mapping, library, names, entries, states, removals, presen
 /** Reads the library and plans the run from the journal's states, the entries and the database. Read only. */
 function planFrom(root: GlobalWiki, input: Omit<PlanInput, 'library' | 'names'>): Plan {
   return planImport({ ...input, library: readAllPages(root), names: new Set(listPages(root)) });
+}
+
+/** The pages of the registered projects whose folder exists. The export writes rows for them too. */
+function registeredPages(): WikiPage[] {
+  return listProjects().flatMap((project) =>
+    project.paths.flatMap((checkout) => (existsSync(checkout.path) ? readAllPages(checkout.path) : [])));
 }
 
 /** The rows of the source database, with the ones excluded by a tag or skipped by the reader. */
@@ -680,7 +773,7 @@ function heldOf(item: PlanItem, presence: Presence): Array<{ id: string; reason:
 }
 
 /** The snapshot the mapping reads: private blocks removed from the text when OMC_PRIVATE_TAGS=1, and the entries with an excluded tag left out. */
-function selectSnapshot(source: ReverieSnapshot, env: NodeJS.ProcessEnv, excludeTags: string[]): ReverieSnapshot {
+export function selectSnapshot(source: ReverieSnapshot, env: NodeJS.ProcessEnv, excludeTags: string[]): ReverieSnapshot {
   const text = (value: string): string => importText(value, env);
   const optional = (value: string | null): string | null => (value === null ? null : text(value));
   const kept = (tags: string[]): boolean => !tags.some((tag) => excludeTags.includes(tag));
@@ -705,7 +798,7 @@ export function reverieJournalFile(): string {
   return join(dirname(globalWikiDir()), 'state', 'memory-import', 'reverie.json');
 }
 
-function readJournal(file: string): Journal {
+export function readJournal(file: string): Journal {
   if (!existsSync(file)) return { databases: {}, states: {}, pending: null };
   let parsed: unknown;
   try {
@@ -838,7 +931,7 @@ function writePages(
  * True when the state change of a pending request has landed: its receipt exists, or the page has the state and its history holds the
  * restate write of the request.
  */
-function pendingLanded(root: GlobalWiki, pending: Pending): boolean {
+export function pendingLanded(root: GlobalWiki, pending: Pending): boolean {
   const { request } = pending;
   if (readReceipt(root, request.requestId) !== null) return true;
   const page = readPage(root, request.page);
@@ -1067,6 +1160,9 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
   const excludeTags = options.excludeTags ?? [];
   const mapping = mapReverieSnapshot(selectSnapshot(source, env, excludeTags));
   const presence = presenceOf(source, excludeTags);
+  const exportRecords = source.exportRecords ?? new Map<string, boolean>();
+  // Only a copy of an export has records, so the registered projects are read only for it.
+  const projectPages = exportRecords.size === 0 ? [] : registeredPages();
   const journalFile = options.journalFile ?? reverieJournalFile();
   const store: JournalStore = { file: journalFile, pathKey, data: readJournal(journalFile) };
   // The preview passes no list, so every new page takes the owner's origin in it; a write takes it only for the pages the preview showed.
@@ -1084,6 +1180,8 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
       presence,
       supersessions: source.supersessions,
       asOwner: ownerOf,
+      exportRecords,
+      projectPages,
     });
   };
 

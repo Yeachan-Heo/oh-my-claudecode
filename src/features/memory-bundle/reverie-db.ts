@@ -1,14 +1,15 @@
 /**
  * Read-only source for the import from a reverie memory database (schema versions 1 to 5).
  *
- * The original is never opened. The database and its log (when there is one) are copied into a private temporary directory, the
+ * The original is never opened. The database, its log and its journal (when there are any) are copied into a private temporary directory, the
  * copy is read inside one deferred transaction, and the directory is removed afterwards. The copy is kept only when neither file
  * changed while it was copied, so a writer that commits during the read makes the read retry, and a read that keeps racing fails
  * as `busy`. Nothing is created, changed or checkpointed beside the original, and committed rows that are only in its log are
  * read. A table the import reads that is missing, or lacks a column, refuses the database as `unknown-schema`. Rows that cannot be
  * converted are skipped and listed in `skipped` with a reason; a value that is kept but wrong is listed in `notes`. Tables that are
  * absent, or too old for the schema version, are listed in `absent`. Vectors, clusters, counters, the decay clock and session state
- * are not read; only their row counts are reported in `omitted`.
+ * are not read; only their row counts are reported in `omitted`. The table `omc_export`, which only an OMC copy holds, is read when it is
+ * there: each row it records is reported as still holding its digest, or as changed.
  */
 
 import { createHash } from 'node:crypto';
@@ -30,7 +31,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { sqliteErrorCode } from '../../../scripts/lib/sqlite-engine.mjs';
-import { openFtsDatabaseReadOnly, type FtsDatabase } from '../../lib/fts-store.js';
+import { openFtsDatabase, openFtsDatabaseReadOnly, type FtsDatabase } from '../../lib/fts-store.js';
 
 type Db = FtsDatabase['db'];
 
@@ -40,9 +41,20 @@ const COPY_ATTEMPTS = 5;
 const COPY_RETRY_MS = 100;
 const TRANSIENT_FS_CODES: ReadonlySet<string> = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOENT']);
 const COPY_DIR_PREFIX = 'omc-reverie-read-';
+/** The files SQLite keeps beside a database: its write-ahead log and its rollback journal. */
+const SIDE_SUFFIXES: readonly string[] = ['-wal', '-journal'];
 const STALE_COPY_MS = 60 * 60 * 1000;
 const PRIVATE_FILE_MODE = 0o600;
 const COMPARE_CHUNK_BYTES = 1024 * 1024;
+/** The table the OMC export keeps in its copy: the digest it wrote for each row. Only a copy has it. */
+const EXPORT_RECORDS_TABLE = 'omc_export';
+/** The table of each layer's rows, by the layer name a record uses. */
+const TABLE_OF_LAYER: Readonly<Record<string, string>> = { fact: 'facts', episode: 'episodes', entity: 'entities' };
+/** The columns a row's digest covers: its text and its metadata, not its vector or the time it was last read. */
+const RECORDED_COLUMNS: readonly string[] = [
+  'content', 'situation', 'action', 'outcome', 'preemptive', 'name', 'entity_type', 'subtype', 'source', 'confidence', 'valid_from',
+  'superseded_by', 'created_at', 'tags',
+];
 
 const FACT_COLUMNS: readonly string[] = [
   'id', 'content', 'content_hash', 'subtype', 'source', 'confidence', 'valid_from', 'superseded_by', 'created_at', 'accessed_at',
@@ -193,6 +205,11 @@ export interface ReverieSnapshot {
   absent: ReverieAbsent[];
   /** A DELETE in reverie leaves no row, so this database holds no record of deleted entries. */
   deletedEntries: 'not-recorded';
+  /**
+   * The rows the OMC export wrote into a copy, by `rowKey(layer, id)`: true while the row still holds the digest the export recorded, false
+   * once it changed. Empty when the database has no export table. Optional, because a snapshot that is not read from a database has none.
+   */
+  exportRecords?: ReadonlyMap<string, boolean>;
 }
 
 interface FactRow {
@@ -248,6 +265,12 @@ interface LegacyLinkRow {
   link_type: unknown;
 }
 
+interface ExportRecordRow {
+  layer: string;
+  id: string;
+  digest: string;
+}
+
 /** A row that cannot be imported. Thrown by the converters and turned into a `ReverieSkipped` entry. */
 class RowSkip extends Error {}
 
@@ -265,6 +288,7 @@ export function readReverieDb(path: string): ReverieSnapshot {
   try {
     const copy = join(dir, 'reverie.db');
     copyStable(source, copy);
+    rollBackHotJournal(copy);
     const opened = openReadOnly(copy);
     try {
       return opened.db.transaction(() => readAll(opened.db)).deferred();
@@ -343,22 +367,23 @@ function removeStaleCopies(now: number): void {
 }
 
 /**
- * Copies the database and its log to `copy` and `${copy}-wal`, and keeps the copy only when its bytes equal the source's once the
- * copy is made. A writer that commits in between makes the attempt repeat. The last failing attempt decides the error: a file error
- * other than EBUSY is `unreadable` with its code, and a copy that kept changing is `busy`.
+ * Copies the database with its log and journal to `copy`, `${copy}-wal` and `${copy}-journal`, and keeps the copy only when its bytes equal
+ * the source's once the copy is made. A writer that commits in between makes the attempt repeat. The last failing attempt decides the
+ * error: a file error other than EBUSY is `unreadable` with its code, and a copy that kept changing is `busy`.
  */
-function copyStable(source: string, copy: string): void {
+export function copyStable(source: string, copy: string): void {
   let lastError: string | undefined;
   for (let attempt = 1; attempt <= COPY_ATTEMPTS; attempt += 1) {
     lastError = undefined;
     try {
+      for (const suffix of SIDE_SUFFIXES) rmSync(`${copy}${suffix}`, { force: true });
       rmSync(copy, { force: true });
-      rmSync(`${copy}-wal`, { force: true });
       copyFileSync(source, copy);
       chmodSync(copy, PRIVATE_FILE_MODE);
-      if (existsSync(`${source}-wal`)) {
-        copyFileSync(`${source}-wal`, `${copy}-wal`);
-        chmodSync(`${copy}-wal`, PRIVATE_FILE_MODE);
+      for (const suffix of SIDE_SUFFIXES) {
+        if (!existsSync(`${source}${suffix}`)) continue;
+        copyFileSync(`${source}${suffix}`, `${copy}${suffix}`);
+        chmodSync(`${copy}${suffix}`, PRIVATE_FILE_MODE);
       }
       if (matchesSource(source, copy)) return;
     } catch (error) {
@@ -381,9 +406,9 @@ function unreadableCopy(copy: string, code: string | undefined): ReverieDbError 
   return new ReverieDbError('unreadable', `the reverie database cannot be copied to ${dirname(copy)}${reason}`);
 }
 
-/** True when the database and its log are the same bytes in the copy as in the source. An absent log must be absent in both. */
+/** True when the database, its log and its journal are the same bytes in the copy as in the source. An absent file must be absent in both. */
 function matchesSource(source: string, copy: string): boolean {
-  return sameFile(source, copy) && sameFile(`${source}-wal`, `${copy}-wal`);
+  return sameFile(source, copy) && SIDE_SUFFIXES.every((suffix) => sameFile(`${source}${suffix}`, `${copy}${suffix}`));
 }
 
 function sameFile(a: string, b: string): boolean {
@@ -442,6 +467,19 @@ export function toUtcIso(raw: string): string | null {
 function openReadOnly(path: string): FtsDatabase {
   try {
     return openFtsDatabaseReadOnly(path);
+  } catch (error) {
+    throw asDbError(error);
+  }
+}
+
+/**
+ * A hot rollback journal is rolled back by a writable open; a read-only open cannot do it and fails with SQLITE_READONLY_ROLLBACK. The copy
+ * is private, so the rollback does not touch the original.
+ */
+function rollBackHotJournal(copy: string): void {
+  if (!existsSync(`${copy}-journal`)) return;
+  try {
+    openFtsDatabase(copy, 'DELETE').close();
   } catch (error) {
     throw asDbError(error);
   }
@@ -632,6 +670,7 @@ function readAll(db: Db): ReverieSnapshot {
   if (optionalTable(db, 'sessions', ['id'], absent)) {
     omitted.sessions = countRows(db, 'SELECT COUNT(*) AS n FROM sessions');
   }
+  const exportRecords = readExportRecords(db, absent);
 
   return {
     schemaVersion: version,
@@ -648,7 +687,36 @@ function readAll(db: Db): ReverieSnapshot {
     notes,
     absent,
     deletedEntries: 'not-recorded',
+    exportRecords,
   };
+}
+
+/**
+ * The export records of a copy made by the OMC export: for each row the export wrote, whether the row still holds the digest it recorded.
+ * A database without the table has none, and a record whose row is gone is not reported.
+ */
+function readExportRecords(db: Db, absent: ReverieAbsent[]): Map<string, boolean> {
+  const records = new Map<string, boolean>();
+  const found = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(EXPORT_RECORDS_TABLE);
+  if (found === undefined || !optionalTable(db, EXPORT_RECORDS_TABLE, ['layer', 'id', 'digest'], absent)) return records;
+  for (const record of db.prepare(`SELECT layer, id, digest FROM ${EXPORT_RECORDS_TABLE}`).all() as ExportRecordRow[]) {
+    const table: string | undefined = TABLE_OF_LAYER[record.layer];
+    if (table === undefined) continue;
+    const row = db.prepare(`SELECT * FROM ${table} WHERE id = ?`).get(record.id) as Record<string, unknown> | undefined;
+    if (row === undefined) continue;
+    records.set(rowKey(record.layer, record.id), rowDigest(row) === record.digest);
+  }
+  return records;
+}
+
+/** The key of a row in the export records: its layer and its id. */
+export function rowKey(layer: string, id: string): string {
+  return `${layer}\n${id}`;
+}
+
+/** The digest of the recorded columns of a raw row: the same row has the same digest in a copy and in the reverie database it came from. */
+export function rowDigest(row: Readonly<Record<string, unknown>>): string {
+  return createHash('sha256').update(JSON.stringify(RECORDED_COLUMNS.map((column) => row[column] ?? null))).digest('hex');
 }
 
 function skipOf(table: string, id: unknown, error: unknown): ReverieSkipped {
