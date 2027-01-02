@@ -5,13 +5,13 @@
  * The table there is the only vocabulary of typed relations for ingest in graph mode.
  * Graph mode is on only when OMC_WIKI_GRAPH=1 and that section exists.
  *
- * Explicit links (memory_entry link and unlink) work without graph mode. Their vocabulary is the table when it has a
- * relation, and the built-in relations otherwise.
+ * Explicit links (memory_entry link, unlink) work without graph mode. A link may name any relation; the table's tags
+ * apply only to a name the table has.
  */
 
 import { existsSync, readFileSync } from 'fs';
 import { join } from 'path';
-import { getWikiDir, readPage, resolvePageReference, SCHEMA_FILE, withWikiLock, writePageUnsafe } from './storage.js';
+import { getWikiDir, readPage, resolvePageReference, SCHEMA_FILE, withWikiLock, writePageUnsafe, type WikiRoot } from './storage.js';
 import type { WikiPage, WikiRejectedRelation, WikiRelation, WikiRelationInput } from './types.js';
 
 export interface WikiRelationType {
@@ -33,12 +33,12 @@ const RELATION_NAME = /^[A-Z][A-Z0-9_]*$/;
 const REJECTED_RELATION_NAMES = new Set(['RELATED_TO']);
 
 /** A domain or range of a relation type that any page may take. */
-const ANY_TAG = '*';
+export const ANY_TAG = '*';
 
 /** Source recorded on a relation that an entry gets from the memory_entry link action. */
 const LINK_SOURCE = 'memory_entry';
 
-/** The relations an explicit link may use when the wiki has no SCHEMA.md Relations table of its own. */
+/** The relations of a wiki with no SCHEMA.md Relations table of its own; its tags are any, as an explicit link needs. */
 const BUILT_IN_RELATIONS: WikiRelationType[] = [
   { rel: 'CAUSES', from: ANY_TAG, to: ANY_TAG, notes: 'The subject led to the target' },
   { rel: 'SUPPORTS', from: ANY_TAG, to: ANY_TAG, notes: 'The subject is evidence for the target' },
@@ -79,7 +79,7 @@ export function parseRelationSchema(text: string): WikiRelationSchema | null {
 }
 
 /** Read the relation schema of a wiki root. Null when there is no SCHEMA.md or no Relations section. */
-export function readRelationSchema(root: string): WikiRelationSchema | null {
+export function readRelationSchema(root: WikiRoot): WikiRelationSchema | null {
   const schemaPath = join(getWikiDir(root), SCHEMA_FILE);
   if (!existsSync(schemaPath)) return null;
   return parseRelationSchema(readFileSync(schemaPath, 'utf-8'));
@@ -110,10 +110,10 @@ export function readGraphSchema(root: string): WikiRelationSchema | null {
 }
 
 /**
- * The relation vocabulary of explicit links: the wiki's own Relations table when it has a relation, otherwise the
- * built-in relations. Needs no environment switch.
+ * The relation table of the wiki: its own Relations table when it has a relation, otherwise the built-in relations.
+ * Needs no environment switch.
  */
-export function activeRelationSchema(root: string): WikiRelationSchema {
+export function activeRelationSchema(root: WikiRoot): WikiRelationSchema {
   const own = readRelationSchema(root);
   return own && own.relations.length > 0 ? own : { relations: BUILT_IN_RELATIONS };
 }
@@ -124,7 +124,7 @@ export function activeRelationSchema(root: string): WikiRelationSchema {
  * `page` is the page as it will be written, so its tags and content are the merged ones.
  */
 export function checkRelations(
-  root: string,
+  root: WikiRoot,
   schema: WikiRelationSchema,
   page: WikiPage,
   inputs: WikiRelationInput[],
@@ -141,7 +141,7 @@ export function checkRelations(
 }
 
 function checkRelation(
-  root: string,
+  root: WikiRoot,
   schema: WikiRelationSchema,
   page: WikiPage,
   input: WikiRelationInput,
@@ -187,10 +187,19 @@ function relationKey(relation: WikiRelation): string {
   return JSON.stringify([relation.rel, relation.to, relation.evidence]);
 }
 
+/**
+ * The schema an explicit link is checked against. A link may name any relation: a name the wiki's table has keeps the table's
+ * domain and range tags, and any other name has none.
+ */
+function linkSchema(schema: WikiRelationSchema, rel: string): WikiRelationSchema {
+  if (schema.relations.some(type => type.rel === rel)) return schema;
+  return { relations: [...schema.relations, { rel, from: ANY_TAG, to: ANY_TAG, notes: 'Any name an explicit link gives' }] };
+}
+
 export interface RelationLinkInput {
   /** Filename of the entry the relation is stored on */
   page: string;
-  /** Relation name, case-insensitive: causes, supports, contradicts, depends_on, or a name of the wiki's own table */
+  /** Relation name, case-insensitive: any name of uppercase letters, digits and underscores, e.g. causes or contradicts */
   rel: string;
   /** Title or filename of the target entry */
   to: string;
@@ -213,7 +222,7 @@ export function unreadableRelationsReason(page: WikiPage): string | undefined {
  * Store one relation on an entry, under the wiki lock. Throws with the reason when the relation is refused.
  * Returns added: false, and writes nothing, when the same relation is already stored.
  */
-export function linkPage(root: string, input: RelationLinkInput): { relation: WikiRelation; added: boolean } {
+export function linkPage(root: WikiRoot, input: RelationLinkInput): { relation: WikiRelation; added: boolean } {
   return withWikiLock(root, () => {
     const page = readRelationPage(root, input.page);
     const unreadable = unreadableRelationsReason(page);
@@ -222,9 +231,12 @@ export function linkPage(root: string, input: RelationLinkInput): { relation: Wi
     if (target === page.filename) throw new Error('an entry cannot relate to itself');
 
     const rel = normalizeRelationName(input.rel);
+    if (!RELATION_NAME.test(rel) || REJECTED_RELATION_NAMES.has(rel)) {
+      throw new Error(`relation name not allowed: ${rel}`);
+    }
     const { accepted, rejected } = checkRelations(
       root,
-      activeRelationSchema(root),
+      linkSchema(activeRelationSchema(root), rel),
       page,
       [{ rel, to: input.to, evidence: input.evidence }],
       LINK_SOURCE,
@@ -244,7 +256,7 @@ export function linkPage(root: string, input: RelationLinkInput): { relation: Wi
  * already: it is matched by the filename stored with the relation. Throws when the entry has no such relation.
  * Returns how many were removed.
  */
-export function unlinkPage(root: string, input: Omit<RelationLinkInput, 'evidence'>): number {
+export function unlinkPage(root: WikiRoot, input: Omit<RelationLinkInput, 'evidence'>): number {
   return withWikiLock(root, () => {
     const page = readRelationPage(root, input.page);
     const unreadable = unreadableRelationsReason(page);
@@ -264,14 +276,14 @@ function normalizeRelationName(rel: string): string {
   return rel.trim().toUpperCase();
 }
 
-function readRelationPage(root: string, filename: string): WikiPage {
+function readRelationPage(root: WikiRoot, filename: string): WikiPage {
   const page = readPage(root, filename);
   if (!page) throw new Error(`entry not found: ${filename}`);
   return page;
 }
 
 /** Write the page with the given relations; MUST be called inside withWikiLock. */
-function writeRelationsUnsafe(root: string, page: WikiPage, relations: WikiRelation[], op: string): void {
+function writeRelationsUnsafe(root: WikiRoot, page: WikiPage, relations: WikiRelation[], op: string): void {
   writePageUnsafe(root, {
     ...page,
     frontmatter: { ...page.frontmatter, relations, updated: new Date().toISOString() },
