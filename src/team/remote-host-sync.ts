@@ -468,6 +468,7 @@ class HostSync {
     if (this.isKnown(rel, version, forced)) return true;
     if (!this.stateBeforeFile()) return false;
     this.pending.set(rel, { sha256: version });
+    this.clearErrorOf(rel);
     this.write({ event: 'out', path: rel, size: stat.size, sha256: version });
     return true;
   }
@@ -487,6 +488,7 @@ class HostSync {
     }
     // The gate has just read the head that the leader gets in the state line before the verdict: a refusal is answered against it.
     this.pending.set(rel, verdict ? { sha256: version, head: this.latest.head ?? '' } : { sha256: version });
+    this.clearErrorOf(rel);
     for (const fields of encodeParts(bytes)) this.write({ event: 'file', path: rel, sha256: version, ...fields });
     return true;
   }

@@ -618,7 +618,8 @@ describe('leader file names', () => {
 
 describe('worker files', () => {
   it('sends the files of the worker, and an output file as out, and records the version that is stored', async () => {
-    const { id, stateRoot } = prepare();
+    const { id, dir, stateRoot } = prepare();
+    writeAgentRun(dir, true);
     const status = writeWorkerFile(stateRoot, 'status.json', '{"state":"working"}\n');
     const report = join(stateRoot, 'workers', WORKER, 'files', 'out', 'report.txt');
     mkdirSync(dirname(report), { recursive: true });
@@ -1121,6 +1122,21 @@ describe('host refusals', () => {
       rejected: 'larger than 65536 bytes',
       host_refused: true,
     });
+    conn.close();
+  });
+
+  it('drops the refusal of a file once the file is sent, and no state line after the send names it', async () => {
+    const { id, stateRoot } = prepare();
+    const path = `workers/${WORKER}/heartbeat.json`;
+    writeWorkerFile(stateRoot, 'heartbeat.json', oversized);
+    const conn = connect(id);
+    await waitUntil(() => errorsOf(conn).length > 0);
+
+    writeWorkerFile(stateRoot, 'heartbeat.json', '{"beat":2}\n');
+    await waitUntil(() => fileLinesAt(conn, path).length === 1);
+    const sent = conn.lines().findIndex((line) => line.event === 'file' && line.path === path);
+    await waitUntil(() => conn.lines().slice(sent).some((line) => line.event === 'state'));
+    expect(conn.lines().slice(sent).filter((line) => line.event === 'state' && line.error !== undefined)).toEqual([]);
     conn.close();
   });
 
