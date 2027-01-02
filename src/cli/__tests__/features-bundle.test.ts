@@ -238,6 +238,12 @@ describe('omc features bundle enable', () => {
     });
   });
 
+  it('a save with a change that applies after a restart says so, in the sentence that omc features enable prints', async () => {
+    await run('bundle', 'enable', 'chat-notifications', '--pick', 'telegram', '--yes');
+    expect(exitCodeNow()).toBe(0);
+    expect(output()).toContain('A change applies to the next Claude Code session.');
+  });
+
   it('--json with --yes prints the saved result, the code and the undo commands', async () => {
     await run('bundle', 'enable', 'chat-notifications', '--pick', 'telegram', '--yes', '--json');
     expect(exitCodeNow()).toBe(0);

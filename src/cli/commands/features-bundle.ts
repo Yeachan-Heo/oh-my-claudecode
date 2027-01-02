@@ -46,6 +46,8 @@ const CONSENT_TITLE: Record<ConsentKind, string> = {
   'costs-money': 'This bundle costs money:',
   'removes-protection': 'This change removes protection:',
 };
+/** The sentence that `omc features enable` prints for a change that applies in the next Claude Code session. */
+const RESTART_NOTE = 'A change applies to the next Claude Code session.';
 const ROLE_LABEL: Record<PlanRow['role'], string> = {
   uses: 'uses',
   core: 'core',
@@ -471,6 +473,14 @@ function undoOf(model: PanelModel, row: PlanRow, settingsHad: ReadonlySet<string
   return `omc features reset ${row.id}`;
 }
 
+/** The `appliesAfter` of the feature that a plan row changes: the feature itself, or the feature that owns the setting. */
+function appliesAfterOfRow(model: PanelModel, row: PlanRow | undefined): FeatureView['appliesAfter'] | undefined {
+  if (row === undefined) return undefined;
+  if (!row.id.startsWith('option:')) return model.features.find((feature) => feature.id === row.id)?.appliesAfter;
+  const name = row.id.slice('option:'.length);
+  return model.features.find((feature) => feature.settings.some((setting) => setting.name === name))?.appliesAfter;
+}
+
 function resultLine(row: PlanRow | undefined, result: ChangeResult): string {
   const title = row?.title ?? ('feature' in result.target ? result.target.feature : result.target.option);
   if (result.status === 'changed') return `${title}: saved`;
@@ -578,6 +588,10 @@ async function planCommand(host: BundleHost, id: string, to: 'on' | 'off', optio
       else host.warn(line);
     });
     host.say(`Saved ${results.filter((result) => result.status === 'changed').length} of ${plan.changes.length} changes.`);
+    const restarts = results.some(
+      (result, index) => result.status === 'changed' && appliesAfterOfRow(model, plan.rows[index]) === 'restart',
+    );
+    if (restarts) host.say(RESTART_NOTE);
     if (undo.length > 0) host.say(['To undo:', ...undo.map((command) => `  ${command}`)].join('\n'));
   }
 

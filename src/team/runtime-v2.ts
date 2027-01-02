@@ -454,6 +454,7 @@ import {
   observeWorkerLaunchProvider,
   retireAndCleanupCurrentWorkerLaunchAttempt,
   withWorkerLaunchAttemptFence,
+  WORKER_LAUNCH_RECORD_CORRUPT,
   WORKER_LAUNCH_RECORD_UNREADABLE,
   type WorkerLaunchAttempt,
 } from "./worker-launch-ack.js";
@@ -4758,6 +4759,10 @@ async function refuseRecordedRecoveryPanes(
  * Stops every split pane an earlier attempt of this recovery left behind, for a refusal that ends the recovery before any
  * provider starts. Each pane is stopped and its marker cleared only when that is proven. Null when all are stopped;
  * worker_cleanup_incomplete while a stop or a marker read is not proven, so the refusal stays transient.
+ *
+ * Only the split markers of this recovery are visited, and a pane whose identity does not adopt is kept unless the provider
+ * proves it dead. A committed pane has its marker cleared at commit, so it is not visited; `keptPaneAttemptId` names the pane
+ * the caller is using now, which is never stopped even when its marker is still there.
  */
 async function discardRecordedRecoveryPanes(
   instance: TeamInstanceBinding,
@@ -4765,10 +4770,12 @@ async function discardRecordedRecoveryPanes(
   recoveryId: string,
   adopt: (paneId: string) => Promise<WorkerPaneOwnership | null>,
   unadopted: (paneId: string) => WorkerPaneOwnership | null,
+  keptPaneAttemptId?: string,
 ): Promise<RecoverDeadWorkerV2Error | null> {
   const splits = await readRecoveryPaneSplits(input, recoveryId);
   if (!splits) return "worker_cleanup_incomplete";
   for (const split of splits) {
+    if (split.paneAttemptId === keptPaneAttemptId) continue;
     const ownership = await adopt(split.paneId);
     if (!ownership) {
       if (!(await paneProvenDead(unadopted(split.paneId))))
@@ -4965,8 +4972,32 @@ function launchRecordUnreadable(error: unknown): boolean {
 }
 
 /**
+ * A read that failed with a system error (EMFILE, EIO, and so on) is not a broken record: the next attempt may read it. Such a
+ * failure retries the recovery and stops nothing.
+ */
+function transientReadFailure(error: unknown): boolean {
+  return (
+    launchRecordUnreadable(error) ||
+    typeof (error as NodeJS.ErrnoException | null)?.code === "string"
+  );
+}
+
+/**
+ * A persisted record whose content is broken: a start record that is not JSON, or a decision record that does not parse or validate.
+ * Reading it again gives the same content, so the recovery ends instead of retrying.
+ */
+function persistedRecordCorrupt(error: unknown): boolean {
+  return (
+    (error instanceof Error && error.message === WORKER_LAUNCH_RECORD_CORRUPT) ||
+    error instanceof SyntaxError ||
+    (error instanceof Error && error.message === "invalid_persisted_state")
+  );
+}
+
+/**
  * `requireReadableLaunch` is set for a committed pane, which is adopted only with its recorded start: a start that cannot be read now throws
- * WORKER_LAUNCH_RECORD_UNREADABLE, and the caller retries. Otherwise such a start is read as no start, as a fresh spawn does.
+ * WORKER_LAUNCH_RECORD_UNREADABLE, and the caller retries; a start that is not JSON throws WORKER_LAUNCH_RECORD_CORRUPT, and the caller ends
+ * the recovery. Otherwise such a start is read as no start, as a fresh spawn does.
  */
 export async function buildRecoveryPaneContext(
   input: RecoverDeadWorkerOwnerInput,
@@ -4998,7 +5029,7 @@ export async function buildRecoveryPaneContext(
         attemptId: worker.launch_attempt_id,
         runtimeCliPath: resolveRuntimeCliPath(),
       },
-      { throwIfUnreadable: requireReadableLaunch },
+      { throwIfUnreadable: requireReadableLaunch, throwIfMalformed: requireReadableLaunch },
     );
     if (attempt) startupContext = { ownership, attempt, provider: agentType };
   }
@@ -8130,6 +8161,16 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
         };
         const unadoptedRecordedPane = (paneId: string) =>
           configuredPaneOwnership(owner.config, { pane_id: paneId });
+        // A corrupt record ends the recovery as a refusal does: the split panes it left are stopped, and the pane in use is kept.
+        const endCorruptRecord = async (keptPaneAttemptId: string): Promise<RecoverDeadWorkerV2Error> =>
+          (await discardRecordedRecoveryPanes(
+            instance,
+            input,
+            sagaInput.recoveryId,
+            adoptRecordedPane,
+            unadoptedRecordedPane,
+            keptPaneAttemptId,
+          )) ?? "invalid_persisted_state";
         const settleRecordedRecoveryPanes = (error: unknown) =>
           refuseRecordedRecoveryPanes(
             instance,
@@ -8248,12 +8289,15 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 pendingRecoveryPanes.set(sagaInput.recoveryId, pending);
               } catch (error) {
                 // A transient read failure keeps the committed pane untouched: nothing is stopped, and the next run retries.
-                return {
-                  ok: false,
-                  error: launchRecordUnreadable(error)
-                    ? "worker_cleanup_incomplete"
-                    : "launch_descriptor_unresolvable",
-                };
+                if (transientReadFailure(error))
+                  return { ok: false, error: "worker_cleanup_incomplete" };
+                // A corrupt record ends the recovery; the committed pane has no split marker and is never stopped here.
+                if (persistedRecordCorrupt(error))
+                  return {
+                    ok: false,
+                    error: await endCorruptRecord(committedPane.paneAttemptId),
+                  };
+                return { ok: false, error: "launch_descriptor_unresolvable" };
               }
             }
             // Every adopted pane is checked, including one this owner process already holds: its provider was started by
@@ -8409,8 +8453,13 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 true,
               );
             } catch (error) {
-              if (launchRecordUnreadable(error))
+              if (transientReadFailure(error))
                 return { ok: false, error: "worker_cleanup_incomplete" };
+              if (persistedRecordCorrupt(error))
+                return {
+                  ok: false,
+                  error: await endCorruptRecord(context.pane_attempt_id),
+                };
               throw error;
             }
             resumed.startupContext = {
@@ -8659,10 +8708,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
           }))
         )
           return { ok: false, error: "worker_activation_failed" };
-        // The decision record is read before any pane is split for this recovery. One that cannot be read ends the recovery
-        // here, and the panes an earlier attempt of it split are stopped.
+        // The decision record is read before any pane is split for this recovery. A corrupt one ends the recovery here, and the
+        // panes an earlier attempt of it split are stopped. A read that fails with a system error stops nothing and is retried.
         if (input.resumeConversation === true) {
-          let readable = true;
           try {
             await readRecoveryConversation(
               input.cwd,
@@ -8672,10 +8720,9 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                 (worker) => worker.name === sagaInput.workerName && worker.remote !== undefined,
               ),
             );
-          } catch {
-            readable = false;
-          }
-          if (!readable)
+          } catch (error) {
+            if (transientReadFailure(error))
+              return { ok: false, error: "worker_cleanup_incomplete" };
             return {
               ok: false,
               error:
@@ -8687,6 +8734,7 @@ async function runRecoverDeadWorkerV2OwnerAttempt(
                   unadoptedRecordedPane,
                 )) ?? "invalid_persisted_state",
             };
+          }
         }
         try {
           await recordRecoveryPaneSplit(
@@ -13583,11 +13631,14 @@ export async function monitorTeamV2(
       );
     }
     // cursor-agent prints its workspace trust notice and exits; there is nothing to answer.
-    const paneWaitsAt = !paneWaitsAtTrust
-      ? "idle at prompt"
-      : paneState.trust === "cursor_workspace_trust"
+    // A screen that shows neither a prompt nor a trust dialog is unknown, not idle: the provider's own state may still read idle.
+    const paneWaitsAt = paneWaitsAtTrust
+      ? paneState.trust === "cursor_workspace_trust"
         ? "stopped at the Cursor workspace trust notice"
-        : "waiting at a trust dialog";
+        : "waiting at a trust dialog"
+      : paneState.kind === "unknown"
+        ? "screen unknown"
+        : "idle at prompt";
     // Pane activity: the digest covers what the pane shows and what the worker reports.
     // The heartbeat time is left out: a periodic heartbeat without new turns is not activity.
     // An unchanged digest keeps its first-seen time across cycles. A failed read (empty capture)
@@ -13672,7 +13723,7 @@ export async function monitorTeamV2(
       } else if (stallReason === "no_work_start_evidence") {
         stallDetail = `assigned work but no work-start evidence; pane is ${paneWaitsAt}`;
       } else if (stallReason === "stale_or_missing_worker_reports") {
-        stallDetail = `pane is ${paneWaitsAtTrust ? paneWaitsAt : "idle"} while status/heartbeat are stale or missing`;
+        stallDetail = `pane is ${paneWaitsAt === "idle at prompt" ? "idle" : paneWaitsAt} while status/heartbeat are stale or missing`;
       } else {
         stallDetail = `no meaningful turn progress and pane is ${paneWaitsAt}`;
       }

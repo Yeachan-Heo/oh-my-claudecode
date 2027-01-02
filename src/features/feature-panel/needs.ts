@@ -447,15 +447,16 @@ export function featureChoices(need: Need): string[][] {
 /**
  * The features that the active needs of a feature depend on, as alternative lists, for `requires`. A need of features alone gives one
  * list. A need that mixes features with other needs gives its list only while those other needs are unmet: then turning the features
- * off stops the feature; while one of them holds, it does not.
+ * off stops the feature; while one of them holds, it does not. An env need that names variables of both kinds is handled the same way.
  */
 export function requiredChoices(needs: readonly Need[], context: NeedContext, registry: Registry = REGISTRY): string[][] {
   return needs.flatMap((need) => {
     if (!needActive(need, context)) return [];
     if (need.kind === 'feature') return [need.anyOf];
+    if (need.kind === 'env') return envChoices(need, context, registry);
     if (need.kind !== 'any') {
       // A variable, list item or check that the switch of another feature sets: that feature carries the need.
-      const ids = switchesOf(need, registry).filter((id) => !id.startsWith('option:'));
+      const ids = featureIdsOf(need, registry);
       return ids.length > 0 ? [ids] : [];
     }
     const leaves = activeLeafNeeds([need], context);
@@ -464,6 +465,29 @@ export function requiredChoices(needs: readonly Need[], context: NeedContext, re
     const others = leaves.filter((leaf) => leaf.kind !== 'feature');
     return others.every((leaf) => missingOf(leaf, context, registry).length > 0) ? [features] : [];
   });
+}
+
+/** The ids of the features whose switch meets a need. An option is not a feature, so its id is left out. */
+function featureIdsOf(need: Need, registry: Registry): string[] {
+  return switchesOf(need, registry).filter((id) => !id.startsWith('option:'));
+}
+
+/**
+ * The alternatives of an env need: the features whose switches set its variables, as one list. A variable that no feature switches (a
+ * value the user types, or only an option sets it) is checked on its own: the list is given only while every such variable is unmet,
+ * since while one of them holds, turning the features off does not stop the need.
+ */
+function envChoices(need: Extract<Need, { kind: 'env' }>, context: NeedContext, registry: Registry): string[][] {
+  const features = new Set<string>();
+  const unswitched: Need[] = [];
+  for (const name of need.anyOf) {
+    const leaf: Need = { kind: 'env', anyOf: [name], ...(need.values === undefined ? {} : { values: need.values }) };
+    const ids = featureIdsOf(leaf, registry);
+    if (ids.length === 0) unswitched.push(leaf);
+    for (const id of ids) features.add(id);
+  }
+  if (features.size === 0) return [];
+  return unswitched.every((leaf) => missingOf(leaf, context, registry).length > 0) ? [[...features]] : [];
 }
 
 /** The variable a switch reads through `env`, `list` or `command`. */
