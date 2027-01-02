@@ -302,6 +302,7 @@ describe('omc phone: command surface', () => {
       'status',
       'call',
       'prompt',
+      'check',
       'try',
       'missed-call',
       'incoming-call',
@@ -579,7 +580,23 @@ describe('registration in the CLI', () => {
     try {
       const { buildProgram } = await import('../../index.js');
       const phone = buildProgram().commands.find((command) => command.name() === 'phone');
-      expect(phone?.commands.map((command) => command.name())).toEqual(['setup', 'start', 'stop', 'status', 'call', 'remove', 'supervise']);
+      expect(phone?.commands.map((command) => command.name())).toEqual([
+        'setup',
+        'start',
+        'stop',
+        'status',
+        'call',
+        'prompt',
+        'check',
+        'try',
+        'missed-call',
+        'incoming-call',
+        'livekit',
+        'call-note',
+        'service',
+        'remove',
+        'supervise',
+      ]);
     } finally {
       if (skip === undefined) delete process.env.OMC_CLI_SKIP_PARSE;
       else process.env.OMC_CLI_SKIP_PARSE = skip;
@@ -1052,6 +1069,7 @@ describe('omc phone missed-call', () => {
     expect(io.asked).toEqual(['Twilio Auth Token']);
     expect(vi.mocked(missedCallDeps)).toHaveBeenCalledWith(expect.anything(), 'typed-token-0000000000000001');
     expect(logs.join('\n')).toContain('A token typed here is not stored.');
+    expect(logs.join('\n')).toContain('omc phone service install');
     expect(logs.join('\n')).toContain('missed-call off');
     expect(logs.join('\n')).toContain('omc phone start');
     expect(allText()).not.toContain('typed-token-0000000000000001');
@@ -1116,6 +1134,18 @@ describe('omc phone incoming-call', () => {
     expect(JSON.parse(readFileSync(phonePaths().runtimeFile, 'utf8'))).toMatchObject({ incomingCall: false });
     expect(stopVoice).toHaveBeenCalledTimes(1);
     expect(startVoice).toHaveBeenCalledTimes(1);
+  });
+
+  it('says on success when the trunk the number had is gone, and does not move the number back to it', async () => {
+    writePhoneConfig({ incomingCall: true });
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().runDir, 'incoming-call-number.json'), JSON.stringify({ sid: NUMBER_SID, trunkSid: OLD_TRUNK }));
+    deps.twilio.number.mockResolvedValueOnce({ sid: NUMBER_SID, trunkSid: TRUNK_SID, appManaged: false });
+    deps.twilio.trunkExists.mockResolvedValueOnce(false);
+
+    expect(await runPhone('incoming-call', 'off')).toBe(0);
+    expect(deps.twilio.attach).not.toHaveBeenCalledWith(OLD_TRUNK, NUMBER_SID);
+    expect(logs.join('\n')).toContain('The incoming calls are off. The trunk the number was on before the incoming calls is no longer in Twilio');
   });
 
   it('refuses the on without the PIN, with exit 3, before anything changes', async () => {

@@ -248,6 +248,7 @@ class BridgeTest(unittest.TestCase):
         self.phone.close()
 
     def test_sentences_not_said_before_a_question_go_out_later_in_order(self) -> None:
+        self.session.wait(0)
         self._ask_permission()
         (self.directory / "part-2-1").write_text("Sprawdzam.", encoding="utf-8")
         (self.directory / "answer-2").write_text("Gotowe.", encoding="utf-8")
@@ -255,6 +256,15 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.pool.submit(self.phone.read_turn).result(timeout=10), "")
         self.assertEqual(self._pending_later(), ["Sprawdzam.", "Gotowe."])
         self.assertFalse((self.directory / "answer-2").exists())
+        self.phone.close()
+
+    def test_tool_call_left_unsaid_before_a_question_is_not_read_later(self) -> None:
+        self.session.wait(0)
+        self._ask_permission()
+        (self.directory / "answer-2").write_text(END_CALL, encoding="utf-8")
+        self.phone.turn("Usuń build.")
+        self.assertEqual(self.pool.submit(self.phone.read_turn).result(timeout=10), "")
+        self.assertEqual(self._pending_later(), [])
         self.phone.close()
 
 

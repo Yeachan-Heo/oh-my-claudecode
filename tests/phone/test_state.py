@@ -28,13 +28,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 import lang as lang_mod  # noqa: E402
 import state as state_mod  # noqa: E402
-from state import ScreenUnmasked, State, ToolMissing, screen  # noqa: E402
+from state import CommandExited, ScreenUnmasked, State, ToolMissing, screen  # noqa: E402
 
 REAL_RUN = state_mod._run  # the real runner: node is run for real, so the masking is checked as it is
 # The directory of the one background session the fake host lists by default; its repository is the fake `gh` one.
 PR_DIR = os.path.realpath(tempfile.mkdtemp(prefix="telefon-pr-"))
 atexit.register(shutil.rmtree, PR_DIR, ignore_errors=True)
 PR_REPO = "Yeachan-Heo/oh-my-claudecode"
+# The output of `git remote -v` for a directory whose remote is the fake repository on github.com.
+GITHUB_REMOTES = f"origin\thttps://github.com/{PR_REPO}.git (fetch)\norigin\thttps://github.com/{PR_REPO}.git (push)\n"
 
 
 class FakeLang:
@@ -77,7 +79,12 @@ def _row(
 
 
 class FakeCommands:
-    """Stands in for every command the state runs: `claude agents --json`, `claude logs <address>`, `gh api graphql`."""
+    """Stands in for every command the state runs: `claude agents --json`, `claude logs <address>`, `git remote -v`,
+    `gh repo view`, `gh api graphql`.
+
+    `remotes` is the output of `git remote -v`, None for a directory that is no git repository. `repo` None makes
+    `gh repo view` fail.
+    """
 
     def __init__(
         self,
@@ -86,6 +93,7 @@ class FakeCommands:
         pr: dict | None = None,
         missing: tuple[str, ...] = (),
         repo: str | None = PR_REPO,
+        remotes: str | None = GITHUB_REMOTES,
     ) -> None:
         # By default the host lists one background session that works in PR_DIR, so its repository is read.
         if rows is None:
@@ -94,6 +102,7 @@ class FakeCommands:
         self.screen_text = screen_text
         self.pr = pr
         self.repo = repo
+        self.remotes = remotes
         self.missing = set(missing)
         self.calls: list[tuple[str, ...]] = []
         self.cwds: list[str | None] = []  # the directory each command ran in, in the order of calls
@@ -109,9 +118,13 @@ class FakeCommands:
             return json.dumps(self.rows)
         if argv[:2] == ("claude", "logs"):
             return self.screen_text
+        if argv[:3] == ("git", "remote", "-v"):
+            if self.remotes is None:
+                raise CommandExited(128)
+            return self.remotes
         if argv[:3] == ("gh", "repo", "view"):
             if self.repo is None:
-                raise RuntimeError("not a GitHub repository")
+                raise RuntimeError("gh failed")
             return self.repo + "\n"
         if argv[:3] == ("gh", "api", "graphql"):
             if self.pr is None:
@@ -475,6 +488,13 @@ class DziennikTest(unittest.IsolatedAsyncioTestCase):
         with open(self.plik, "w", encoding="utf-8") as f:
             f.write(tekst)
 
+    async def test_sekret_na_kilku_liniach_jest_maskowany_w_calosci(self):
+        # The body lines of a key block match no rule alone; the block is masked as one text, so its lines do not leak.
+        self._zapisz("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----\nkoniec\n")
+        entries = (await state_mod._read_journal_file(self.plik))["entries"]
+        self.assertNotIn("MIIEvQIBADANBgkqhkiG9w0BAQEF", "\n".join(entries))
+        self.assertEqual(entries[-1], "koniec")
+
     async def test_krotszy_dziennik_bez_pustych_linii(self):
         # Non-empty entries are l1, l3, ..., l19 (ten of them), well under 40: all are kept.
         self._zapisz("\n".join(f"l{i}" if i % 2 else "" for i in range(1, 21)))
@@ -482,14 +502,15 @@ class DziennikTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entries, [f"l{i}" for i in range(1, 20, 2)])
 
     async def test_najnowsze_szesc_do_500_znakow_starsze_do_200(self):
-        self._zapisz("\n".join(f"- 10:{i:02d} " + "x" * 700 for i in range(10)))
+        # Words with spaces between them: a run of 40 characters without a space is a token the masking takes out.
+        self._zapisz("\n".join(f"- 10:{i:02d} " + "ab " * 250 for i in range(10)))
         entries = (await state_mod._read_journal_file(self.plik))["entries"]
         self.assertEqual([len(e) for e in entries], [200] * 4 + [500] * 6)
         self.assertTrue(entries[0].startswith("- 10:00 "))
         self.assertTrue(entries[-1].startswith("- 10:09 "))
 
     async def test_40_wpisow_z_dwiema_dlugosciami(self):
-        self._zapisz("\n".join(f"- 10:{i:02d} " + "x" * 700 for i in range(50)))
+        self._zapisz("\n".join(f"- 10:{i:02d} " + "ab " * 250 for i in range(50)))
         entries = (await state_mod._read_journal_file(self.plik))["entries"]
         self.assertEqual(len(entries), 40)
         self.assertEqual([len(e) for e in entries], [200] * 34 + [500] * 6)
@@ -497,7 +518,7 @@ class DziennikTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(entries[-1].startswith("- 10:49 "))
 
     async def test_kazdy_wpis_ucinany_do_500_znakow(self):
-        self._zapisz("x" * 600 + "\n")
+        self._zapisz("ab " * 200 + "\n")
         self.assertEqual(len((await state_mod._read_journal_file(self.plik))["entries"][0]), 500)
 
     async def test_czyta_ogon_duzego_pliku(self):
@@ -674,12 +695,13 @@ class CyklTest(unittest.IsolatedAsyncioTestCase):
             f.write("wpis z dziennika\n")
 
         st = State(FakeLang(), journal=dziennik)
-        commands = FakeCommands([_row("t1", name="praca")])
+        # The session works in PR_DIR, so its repository is asked of gh, and the failure of gh shows in the section.
+        commands = FakeCommands([_row("t1", name="praca", cwd=PR_DIR)])
 
-        async def polecenie(*argv: str) -> str:
+        async def polecenie(*argv: str, **kwargs: object) -> str:
             if argv[0] == "gh":
                 raise RuntimeError("gh failed")
-            return await commands(*argv)
+            return await commands(*argv, **kwargs)
 
         with mock.patch.object(state_mod, "_run", side_effect=polecenie):
             await st.start()
@@ -693,17 +715,41 @@ class CyklTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_bez_dziennika_dwie_petle(self):
         st = State(FakeLang())
-        commands = FakeCommands([_row("t1", name="praca")])
+        commands = FakeCommands([_row("t1", name="praca", cwd=PR_DIR)])
 
-        async def polecenie(*argv: str) -> str:
+        async def polecenie(*argv: str, **kwargs: object) -> str:
             if argv[0] == "gh":
                 raise RuntimeError("gh failed")
-            return await commands(*argv)
+            return await commands(*argv, **kwargs)
 
         with mock.patch.object(state_mod, "_run", side_effect=polecenie):
             await st.start()
             self.assertEqual(len(st._tasks), 2)
             await st.stop()
+
+    async def test_pull_requests_wait_for_the_first_session_read(self):
+        # The session list is read slowly: the pull requests come after it, never from an empty list.
+        commands = FakeCommands(
+            [_row("t1", name="praca", cwd=PR_DIR)],
+            pr=_gh_answer("moj", [_pr_node(7, "moj")], "2000-01-01T00:00:00Z"),
+        )
+        order: list[str] = []
+
+        async def polecenie(*argv: str, **kwargs: object) -> str:
+            if argv[:3] == ("claude", "agents", "--json"):
+                await asyncio.sleep(0.3)
+                order.append("sessions")
+            elif argv[:3] == ("gh", "api", "graphql"):
+                order.append("pull requests")
+            return await commands(*argv, **kwargs)
+
+        st = State(FakeLang())
+        with mock.patch.object(state_mod, "_run", side_effect=polecenie):
+            await st.start()
+            await asyncio.sleep(0.6)
+            await st.stop()
+        self.assertEqual(order, ["sessions", "pull requests"])
+        self.assertIn("<state_pr_line number=7 ", st.text())
 
 
 class EkranTest(unittest.IsolatedAsyncioTestCase):
@@ -887,6 +933,7 @@ STATE_FIELDS = {
     "state_reason_waiting": (),
     "state_reason_not_background": (),
     "state_reason_unknown": (),
+    "state_reason_not_running": (),
     "state_pr_author": ("author", "count"),
     "state_pr_line": ("number", "title", "summary"),
     "state_pr_summary": ("draft", "conflict", "tests"),
@@ -960,6 +1007,23 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st.refusal("t1"), "busy")
         self.assertEqual(st.refusal("t2"), "waiting")
         self.assertIn("<state_not_sendable reason=<state_reason_waiting>>", st.text())
+
+    async def test_background_session_in_a_state_that_is_not_running_gives_session_not_running(self):
+        st = State(FakeLang())
+        await _read_sessions(
+            st,
+            FakeCommands(
+                [
+                    _row("t1", name="praca", state="failed"),
+                    _row("t2", name="druga", state="stopped"),
+                    _row("t3", name="trzecia", state="idle"),
+                ]
+            ),
+        )
+        self.assertEqual(st.refusal("t1"), "session_not_running")
+        self.assertEqual(st.refusal("t2"), "session_not_running")
+        self.assertEqual(st.refusal("t3"), "session_not_running")
+        self.assertIn("<state_not_sendable reason=<state_reason_not_running>>", st.text())
 
     async def test_interactive_session_is_listed_and_cannot_take_a_command(self):
         st = State(FakeLang())
@@ -1053,11 +1117,54 @@ class RepoTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("state_pr_head", st.text())
         self.assertFalse(any(c[:3] == ("gh", "api", "graphql") for c in commands.calls))
 
-    async def test_directory_that_is_not_a_github_repository_is_skipped(self):
+    async def test_directory_that_is_not_a_git_repository_is_skipped_without_asking_gh(self):
+        dirs = self._dirs(1)
+        commands = FakeCommands(
+            [_row("s1", name="n", cwd=dirs[0], state="done")],
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+            remotes=None,
+        )
         st = State(FakeLang())
-        await _read_pr(st, FakeCommands(pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"), repo=None))
+        await _read_pr(st, commands)
+        self.assertFalse(st._pr.failed)
         self.assertEqual(st._pr.data, [])
-        self.assertNotIn("state_pr_head", st.text())
+        self.assertFalse(any(c[:3] == ("gh", "repo", "view") for c in commands.calls))
+
+    async def test_directory_without_a_github_remote_is_skipped_without_asking_gh(self):
+        dirs = self._dirs(1)
+        commands = FakeCommands(
+            [_row("s1", name="n", cwd=dirs[0], state="done")],
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+            remotes="origin\thttps://example.com/moj/projekt.git (fetch)\n",
+        )
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        self.assertFalse(st._pr.failed)
+        self.assertEqual(st._pr.data, [])
+        self.assertFalse(any(c[:3] == ("gh", "repo", "view") for c in commands.calls))
+
+    async def test_ssh_github_remote_is_a_github_repository(self):
+        commands = FakeCommands(
+            pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"),
+            remotes=f"origin\tgit@github.com:{PR_REPO}.git (fetch)\n",
+        )
+        st = State(FakeLang())
+        await _read_pr(st, commands)
+        self.assertEqual([d["repo"] for d in st._pr.data], [PR_REPO])
+
+    async def test_gh_failure_on_a_github_remote_keeps_the_last_data_and_says_so(self):
+        st = State(FakeLang())
+        await _read_pr(st, FakeCommands(pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z")))
+        self.assertEqual(len(st._pr.data), 1)
+        await _read_pr(st, FakeCommands(pr=_gh_answer("moj", [], "2000-01-01T00:00:00Z"), repo=None))
+        self.assertTrue(st._pr.failed)
+        self.assertEqual(len(st._pr.data), 1)
+        self.assertIn("<state_read_failed seconds=", st.text())
+
+    async def test_pull_requests_say_so_when_the_sessions_were_not_read(self):
+        st = State(FakeLang())
+        await _read_pr(st, FakeCommands(missing=("claude",)))
+        self.assertIn("<state_section_nodata section=<state_pr_section> status=<state_read_error>>", st.text())
 
 
 @unittest.skipUnless(shutil.which("node"), "node runs redact.cjs")

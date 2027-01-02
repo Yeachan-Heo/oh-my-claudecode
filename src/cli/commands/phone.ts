@@ -50,7 +50,7 @@ import {
 import { writeRuntimeFile } from '../../phone/python-env.js';
 import { removePhone } from '../../phone/remove.js';
 import { checkSession, PROMPT_DEFAULT_WAIT_MS, promptSession } from '../../phone/sessions.js';
-import { secretForRun, type SecretSource } from '../../phone/secrets.js';
+import { secretForRun } from '../../phone/secrets.js';
 import { disablePhoneService, enablePhoneService, phoneServiceStatus } from '../../phone/service.js';
 import { runSetup, terminalSetupIo, type SetupIo } from '../../phone/setup.js';
 import type { Readiness, SessionDriver } from '../../phone/session-driver.js';
@@ -68,7 +68,8 @@ const NOT_INSTALLED = 'The phone is not installed. Run omc phone setup.';
 const TOKEN_NEEDED = 'The Twilio Auth Token is needed. Set OMC_TWILIO_AUTH_TOKEN, keep it in secrets.env, or type it when asked.';
 /** Said after missed-call on: a restart starts the receiver on its own only from a token that is stored, never from a typed one. */
 const RESTART_TOKEN =
-  'After a restart of the computer the receiver starts by itself only when the token is in secrets.env or the secrets helper. A token typed here is not stored.';
+  'After a restart of the computer the receiver starts by itself only when the token is in secrets.env or the secrets helper, and the phone service is installed (omc phone service install, Linux only). ' +
+  'A token typed here is not stored.';
 const VOICE_NEEDED = 'The voice process does not run, and a callback needs it. Run omc phone start.';
 /** The call ids that writeCallNote accepts. A turn record with another id gets no note. */
 const CALL_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -478,16 +479,12 @@ async function checkCommand(flags: { session?: string }): Promise<number> {
  * The Twilio Auth Token as setup and remove take it: the environment, then secrets.env, then a hidden question. It is used
  * for this run only and is never printed or stored. An empty answer gives an empty string.
  */
-async function twilioTokenRun(io: SetupIo): Promise<{ value: string; source: SecretSource }> {
-  return secretForRun(io, 'OMC_TWILIO_AUTH_TOKEN', 'OMC_TWILIO_AUTH_TOKEN', 'Twilio Auth Token');
-}
-
 async function twilioTokenOrAsk(io: SetupIo): Promise<string> {
-  return (await twilioTokenRun(io)).value;
+  return (await secretForRun(io, 'OMC_TWILIO_AUTH_TOKEN', 'OMC_TWILIO_AUTH_TOKEN', 'Twilio Auth Token')).value;
 }
 
 async function missedCallOn(address: string, io: SetupIo): Promise<number> {
-  const { value: token } = await twilioTokenRun(io);
+  const token = await twilioTokenOrAsk(io);
   if (token === '') {
     console.error(TOKEN_NEEDED);
     return EXIT_REFUSED;
@@ -566,7 +563,8 @@ async function incomingCallOff(io: SetupIo): Promise<number> {
     console.error(outcome.hint);
     return EXIT_REFUSED;
   }
-  return applyIncomingCall('The incoming calls are off.');
+  const done = outcome.hint === '' ? 'The incoming calls are off.' : `The incoming calls are off. ${outcome.hint}`;
+  return applyIncomingCall(done);
 }
 
 /**

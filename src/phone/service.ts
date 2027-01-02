@@ -12,7 +12,8 @@ import { dirname, resolve } from 'node:path';
 import { stableNodePath, UNIT_MARKER } from '../features/service/units.js';
 import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { isExternalLLMDisabled } from '../lib/security-config.js';
-import { phoneEnabled } from './config.js';
+import { phoneEnabled, readPhoneConfig } from './config.js';
+import { servicePinProblem } from './incoming-call.js';
 import {
   EXTERNAL_REFUSED,
   PHONE_UNIT_NAME,
@@ -31,7 +32,11 @@ const UNSUPPORTED =
   'The phone service is a systemd user service and runs on Linux only. On macOS and Windows, start the phone with omc phone start.';
 const QUERY_TIMEOUT_MS = 30_000;
 const SAFE_WORD = /^[A-Za-z0-9_./:=@+,-]+$/;
-/** Shell variables the unit carries: the ones the voice process and the session read through their environment. */
+/**
+ * Shell variables the unit carries: the ones the voice process and the session read through their environment. The secrets
+ * switches and the folder names are not secrets: the helper reads its command from the config folder, and 1Password reads its
+ * token file from OMC_HOME. No secret value belongs in this list.
+ */
 const CARRIED_ENV = [
   'PATH',
   'HOME',
@@ -43,6 +48,9 @@ const CARRIED_ENV = [
   'XDG_CONFIG_HOME',
   'XDG_STATE_HOME',
   'CLAUDE_CONFIG_DIR',
+  'OMC_CLAUDE_CONFIG_DIR',
+  'OMC_SECRETS_HELPER',
+  'OMC_SECRETS_OP',
   'OMC_COORDINATOR_MCP_ROOTS',
 ] as const;
 
@@ -54,6 +62,8 @@ export interface EnableResult {
   restarting: boolean;
   /** True when lingering is on, so the service also starts at boot; otherwise it starts at login. */
   startsAtBoot: boolean;
+  /** Set when the incoming calls are on and the PIN the service reads is missing from secrets.env; null otherwise. */
+  warning: string | null;
 }
 
 export interface DisableResult {
@@ -169,7 +179,7 @@ function staleProgramOf(unit: string): string | null {
  * unit is restarted, and the restart returns at once while the call in progress, if any, ends first. Refused on macOS and
  * Windows, when the phone is off, when external models are disabled, when the phone is not installed, when a voice process
  * from omc phone start runs (it would run twice), and when the unit path holds a file that omc did not write. A failure
- * puts back the file it replaced.
+ * puts back the file it replaced. With the incoming calls on, the result carries a warning when secrets.env has no PIN.
  */
 export async function enablePhoneService(): Promise<EnableResult> {
   assertLinux();
@@ -189,6 +199,7 @@ export async function enablePhoneService(): Promise<EnableResult> {
   if (existsSync(path) && !phoneUnitInstalled()) {
     throw new Error(`${path} was not written by omc; left as it is.`);
   }
+  const warning = readPhoneConfig().incomingCall ? servicePinProblem() : null;
   const text = unitText(stableNodePath(), resolve(program), unitEnvironment(process.env));
   const previous = existsSync(path) ? readFileSync(path, 'utf8') : null;
   const changed = previous !== text;
@@ -204,7 +215,7 @@ export async function enablePhoneService(): Promise<EnableResult> {
     await undoInstall(path, previous);
     throw error;
   }
-  return { unit: path, changed, restarting, startsAtBoot: lingerOn() };
+  return { unit: path, changed, restarting, startsAtBoot: lingerOn(), warning };
 }
 
 /**

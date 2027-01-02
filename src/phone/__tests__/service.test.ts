@@ -4,9 +4,11 @@ import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { getRuntimePackageVersion } from '../../lib/version.js';
+import { writePhoneConfig } from '../config.js';
 import { phonePaths } from '../paths.js';
 import { venvPythonOf } from '../process.js';
 import { disablePhoneService, enablePhoneService, phoneServiceStatus } from '../service.js';
+import { writeSecrets } from '../secrets.js';
 
 vi.mock('../../lib/security-config.js', () => ({ isExternalLLMDisabled: vi.fn(() => false) }));
 
@@ -29,6 +31,9 @@ const TOUCHED_ENV = [
   'FAKE_FAIL',
   'OPENAI_API_KEY',
   'LIVEKIT_API_SECRET',
+  'OMC_SECRETS_HELPER',
+  'OMC_SECRETS_OP',
+  'OMC_CLAUDE_CONFIG_DIR',
 ] as const;
 
 /** Records each call; a stop also records whether the unit file is still there; FAKE_FAIL makes matching calls fail. */
@@ -151,7 +156,7 @@ describe.runIf(process.platform === 'linux')('phone service on Linux', () => {
 
     const result = await enablePhoneService();
 
-    expect(result).toEqual({ unit: unitPath(), changed: true, restarting: false, startsAtBoot: false });
+    expect(result).toEqual({ unit: unitPath(), changed: true, restarting: false, startsAtBoot: false, warning: null });
     const unit = readFileSync(unitPath(), 'utf8');
     expect(unit.split('\n')[0]).toBe('# Installed by omc service');
     expect(unit).toMatch(/^ExecStart=\S.* phone supervise$/m);
@@ -187,6 +192,41 @@ describe.runIf(process.platform === 'linux')('phone service on Linux', () => {
     const unit = readFileSync(unitPath(), 'utf8');
     expect(unit).toContain('Restart=always\n');
     expect(unit).toContain('RestartPreventExitStatus=78\n');
+  });
+
+  it('carries the secrets switches and the config folder names, which are not secrets, so a restarted service finds its helper and token', async () => {
+    installPhone();
+    process.env.OMC_SECRETS_HELPER = '1';
+    process.env.OMC_SECRETS_OP = '1';
+    process.env.OMC_CLAUDE_CONFIG_DIR = '/srv/claude-config';
+
+    await enablePhoneService();
+
+    const unit = readFileSync(unitPath(), 'utf8');
+    expect(unit).toContain('Environment="OMC_SECRETS_HELPER=1"');
+    expect(unit).toContain('Environment="OMC_SECRETS_OP=1"');
+    expect(unit).toContain('Environment="OMC_CLAUDE_CONFIG_DIR=/srv/claude-config"');
+  });
+
+  it('warns at install when the incoming calls are on and secrets.env has no PIN', async () => {
+    installPhone();
+    writePhoneConfig({ incomingCall: true });
+
+    const result = await enablePhoneService();
+
+    expect(result.warning).toContain('secrets.env');
+    expect(result.changed).toBe(true);
+  });
+
+  it('gives no warning when secrets.env holds the PIN, and keeps the PIN out of the unit', async () => {
+    installPhone();
+    writePhoneConfig({ incomingCall: true });
+    writeSecrets({ OMC_PHONE_INCOMING_PIN: '918273645' });
+
+    const result = await enablePhoneService();
+
+    expect(result.warning).toBeNull();
+    expect(readFileSync(unitPath(), 'utf8')).not.toContain('918273645');
   });
 
   it('carries the coordinator roots the shell sets, so the voice process and its sessions see them', async () => {

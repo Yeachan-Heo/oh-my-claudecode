@@ -7,6 +7,7 @@ import {
   disableIncomingCall,
   enableIncomingCall,
   incomingCallDeps,
+  incomingCallPending,
   incomingTwilio,
   sipAddressOf,
   type IncomingCallDeps,
@@ -163,6 +164,13 @@ function writeCopy(value: unknown): void {
   writeFileSync(copyFile(), JSON.stringify(value));
 }
 
+/** A unit that omc wrote, which makes the phone service count as installed. */
+function writeServiceUnit(): void {
+  const unit = join(root, '.config', 'systemd', 'user', 'omc-phone.service');
+  mkdirSync(dirname(unit), { recursive: true });
+  writeFileSync(unit, '# Installed by omc service\n');
+}
+
 describe('enableIncomingCall', () => {
   it('creates the rule, routes the number to the phone trunk, moves it, and only then writes the setting', async () => {
     const world = new World(OLD_TRUNK);
@@ -267,7 +275,7 @@ describe('enableIncomingCall', () => {
   });
 
   it('refuses without the owner number, before anything changes', async () => {
-    writePhoneConfig({ ownerNumber: '' });
+    writePhoneConfig({ ownerNumber: undefined });
     const world = new World();
 
     expect(await enableIncomingCall(world.deps())).toMatchObject({ ok: false, reason: 'not_set' });
@@ -298,6 +306,36 @@ describe('enableIncomingCall', () => {
     expect(world.log).toEqual([]);
   });
 
+  it.runIf(process.platform === 'linux')(
+    'refuses with the phone service installed while the PIN is only in the environment, and names secrets.env but no value',
+    async () => {
+      writeServiceUnit();
+      const world = new World();
+
+      const result = await enableIncomingCall(world.deps());
+
+      expect(result).toMatchObject({ ok: false, reason: 'pin' });
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.hint).toContain('secrets.env');
+        expect(result.hint).not.toContain(PIN);
+      }
+      expect(JSON.stringify(result)).not.toContain(PIN);
+      expect(world.log).toEqual([]);
+      expect(incomingCallPending()).toBe(false);
+      expect(readPhoneConfig().incomingCall).toBe(false);
+    },
+  );
+
+  it.runIf(process.platform === 'linux')('takes the PIN from secrets.env when the phone service is installed', async () => {
+    writeServiceUnit();
+    delete process.env.OMC_PHONE_INCOMING_PIN;
+    writeSecrets({ OMC_PHONE_INCOMING_PIN: PIN });
+
+    expect(await enableIncomingCall(new World(OLD_TRUNK).deps())).toEqual({ ok: true, hint: '' });
+    expect(readPhoneConfig().incomingCall).toBe(true);
+  });
+
   it('takes the PIN from secrets.env when the environment has none', async () => {
     delete process.env.OMC_PHONE_INCOMING_PIN;
     mkdirSync(dirname(phonePaths().secretsFile), { recursive: true, mode: 0o700 });
@@ -316,6 +354,31 @@ describe('enableIncomingCall', () => {
     expect(world.rule).toBe(false);
     expect(readPhoneConfig().incomingCall).toBe(false);
     expect(() => readFileSync(copyFile(), 'utf8')).toThrow();
+  });
+
+  it('a LiveKit step that fails and cannot be undone drops the copy this run saved, and says the rule may remain', async () => {
+    const world = new World(OLD_TRUNK).fail('ensure').fail('remove');
+
+    const result = await enableIncomingCall(world.deps());
+
+    expect(result).toMatchObject({ ok: false, reason: 'livekit' });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.hint).toContain('omc-phone-incoming');
+    expect(world.log).toEqual(['number', 'trunk', 'ensure', 'remove']);
+    expect(world.onTrunk).toBe(OLD_TRUNK);
+    expect(() => readFileSync(copyFile(), 'utf8')).toThrow();
+    expect(incomingCallPending()).toBe(false);
+    expect(readPhoneConfig().incomingCall).toBe(false);
+  });
+
+  it('a kept copy stays when the LiveKit step and its undo fail, since an earlier run may have moved the number', async () => {
+    const first = new World(OLD_TRUNK).fail('attach').fail('remove');
+    await enableIncomingCall(first.deps());
+
+    const rerun = new World(OMC_TRUNK).fail('ensure').fail('remove');
+
+    expect(await enableIncomingCall(rerun.deps())).toMatchObject({ ok: false, reason: 'restore' });
+    expect(JSON.parse(readFileSync(copyFile(), 'utf8'))).toEqual({ sid: NUMBER_SID, trunkSid: OLD_TRUNK });
   });
 
   it('undoes a failed attach: the rule goes, the number goes back to its trunk, and the copy goes', async () => {

@@ -229,7 +229,8 @@ def _unheard(before: int) -> str:
 
 
 def _close_for_question(number: int, spoken: int) -> None:
-    """Closes turn `number` for a permission question. Its sentences not said yet and its answer go out as later texts.
+    """Closes turn `number` for a permission question. Its sentences not said yet and its answer go out as later texts,
+    except a `@@` tool call.
 
     The voice process cuts off the model's reply when it asks the question, so the turn must end here: a reply that
     waits for the question would never finish. The session's later `answer` sees the closed turn and writes a later text.
@@ -247,7 +248,8 @@ def _close_for_question(number: int, spoken: int) -> None:
     for path in unsaid:
         text = path.read_text(encoding="utf-8").strip()
         path.unlink(missing_ok=True)
-        if text:
+        # A text starting with `@@` is a tool call (the hang-up), not words to say: _aside leaves it out the same way.
+        if text and not text.startswith("@@"):
             _write(f"later-{time.time_ns()}", text)
 
 

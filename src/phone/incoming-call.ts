@@ -4,7 +4,8 @@
  * `enableIncomingCall` needs the PIN and the SIP address of the LiveKit Cloud project, checks the number and the trunk, and saves
  * a copy of the number's trunk before anything changes. Then it creates the LiveKit trunk and rule of the owner's number
  * (incoming_rule.py), routes the number to the phone's Twilio trunk, and only then writes incomingCall to calls.json. A failed
- * step undoes the steps before it. When the undo fails too, the copy stays, and `disableIncomingCall` finishes the job.
+ * step undoes the steps before it. When the undo fails too, the copy stays, and `disableIncomingCall` finishes the job, unless
+ * the failure came before Twilio changed anything (see `undoEnable`).
  * `disableIncomingCall` removes the LiveKit rule first, puts the number back on the trunk its copy names, and writes incomingCall
  * off. Twilio, LiveKit and the Python step are injected, so the tests run without them.
  */
@@ -14,6 +15,7 @@ import { atomicWriteJsonSync } from '../lib/atomic-write.js';
 import { readPhoneConfig, writePhoneConfig } from './config.js';
 import { keysForLivekit } from './livekit.js';
 import { phonePaths } from './paths.js';
+import { phoneUnitInstalled } from './process.js';
 import { runProgram } from './python-env.js';
 import { INCOMING_PIN_NAME, INCOMING_PIN_RULE, readSecrets } from './secrets.js';
 
@@ -44,6 +46,9 @@ const HINT_PIN_MISSING =
   `The incoming calls need a PIN of 6 to 12 digits in ${INCOMING_PIN_NAME}. Set it in the environment or in secrets.env of the phone, ` +
   'then run omc phone incoming-call on again.';
 const HINT_PIN_FORMAT = `${INCOMING_PIN_NAME} must be 6 to 12 digits. Set it in the environment or in secrets.env of the phone, then run omc phone incoming-call on again.`;
+const HINT_PIN_SERVICE =
+  `The phone service reads ${INCOMING_PIN_NAME} only from secrets.env of the phone, not from the shell, and it needs a PIN of 6 to 12 ` +
+  'digits there. Put the PIN in secrets.env; its value is not printed.';
 
 export type IncomingCallRefusal =
   | 'pin'
@@ -139,8 +144,18 @@ export function sipAddressOf(livekitUrl: string, livekitSipUri: string): string 
   return `${livekitSipUri};transport=tcp`;
 }
 
+/**
+ * Why the PIN of the phone service is not usable, or null when it is. The installed unit starts the voice process without the
+ * variables of a shell, so the PIN must be in secrets.env. Its value is never part of the text.
+ */
+export function servicePinProblem(): string | null {
+  const value = readSecrets()[INCOMING_PIN_NAME]?.trim() ?? '';
+  return INCOMING_PIN_RULE.test(value) ? null : HINT_PIN_SERVICE;
+}
+
 /** Why the PIN of the incoming calls is not usable, or null when it is. It is read from the environment, then from secrets.env. */
 function incomingPinProblem(): string | null {
+  if (phoneUnitInstalled()) return servicePinProblem();
   const fromEnvironment = process.env[INCOMING_PIN_NAME]?.trim();
   const value = fromEnvironment !== undefined && fromEnvironment !== '' ? fromEnvironment : readSecrets()[INCOMING_PIN_NAME]?.trim();
   if (value === undefined || value === '') return HINT_PIN_MISSING;
@@ -191,9 +206,9 @@ export async function enableIncomingCall(deps: IncomingCallDeps): Promise<Incomi
 
   // Saved before the LiveKit rule or the number changes, so an interrupted run leaves it for off or a rerun. A copy for this number
   // is kept, so a rerun saves no trunk that this run set; a copy for another number is replaced.
-  const saved: NumberCopy =
-    copy !== null && copy.sid === number.sid ? copy : { sid: number.sid, trunkSid: number.trunkSid === trunk ? '' : number.trunkSid };
-  if (saved !== copy) {
+  const kept = copy !== null && copy.sid === number.sid ? copy : null;
+  const saved: NumberCopy = kept ?? { sid: number.sid, trunkSid: number.trunkSid === trunk ? '' : number.trunkSid };
+  if (kept === null) {
     try {
       writeNumberCopy(saved);
     } catch (error) {
@@ -212,14 +227,16 @@ export async function enableIncomingCall(deps: IncomingCallDeps): Promise<Incomi
     }
     writePhoneConfig({ incomingCall: true });
   } catch (error) {
-    return undoEnable(deps, before.from, saved, step, reasonOf(error));
+    return undoEnable(deps, before.from, saved, step, reasonOf(error), kept !== null);
   }
   return { ok: true, hint: '' };
 }
 
 /**
  * Undoes the steps of an enable that failed: the LiveKit rule goes, the number gets its copy back, the origination URL goes. The
- * copy goes only when the undo succeeds; otherwise it stays, and the next off or enable finishes the undo.
+ * copy goes only when the undo succeeds; otherwise it stays, and the next off or enable finishes the undo. The one exception: a
+ * LiveKit step that fails before Twilio is changed, with a copy this run saved, leaves nothing to restore, so the copy goes even
+ * when the LiveKit rule cannot be removed. A kept copy may belong to a run that did change Twilio, so it always stays.
  */
 async function undoEnable(
   deps: IncomingCallDeps,
@@ -227,16 +244,29 @@ async function undoEnable(
   saved: NumberCopy,
   reason: IncomingCallRefusal,
   problem: string,
+  copyKept: boolean,
 ): Promise<IncomingCallOutcome> {
-  try {
-    await deps.livekit.remove();
-    await restoreNumber(deps.twilio, from, saved);
-  } catch (error) {
-    return refuse(
+  const undoFailed = (error: unknown): IncomingCallOutcome =>
+    refuse(
       'restore',
       `The incoming calls were not turned on (${problem}), and the steps already done could not be undone (${reasonOf(error)}). ` +
         'Run omc phone incoming-call off to finish.',
     );
+  try {
+    await deps.livekit.remove();
+  } catch (error) {
+    if (reason !== 'livekit' || copyKept) return undoFailed(error);
+    removeNumberCopy();
+    return refuse(
+      'livekit',
+      `The incoming calls were not turned on (${problem}), and the LiveKit rule was not removed (${reasonOf(error)}). ` +
+        'Twilio was not changed. An entry named omc-phone-incoming may remain in the LiveKit project: remove it there by hand.',
+    );
+  }
+  try {
+    await restoreNumber(deps.twilio, from, saved);
+  } catch (error) {
+    return undoFailed(error);
   }
   removeNumberCopy();
   return refuse(reason, `The incoming calls were not turned on (${problem}). The steps already done were undone.`);

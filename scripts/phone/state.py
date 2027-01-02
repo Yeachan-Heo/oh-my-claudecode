@@ -3,8 +3,8 @@ user in the repositories those sessions work in, and an optional OMC journal. Re
 
 State.start() refreshes the sources in the background until State.stop(). Each command is a fixed argument
 list, run without a shell and with a time limit. A failed read keeps the last good data and says so; it stops
-neither the loop nor the other sources, and one broken session row does not drop the others. A missing `claude`
-or `gh` is reported as a sentence with its reason, never as an empty list.
+neither the loop nor the other sources, and one broken session row does not drop the others. A missing `claude`,
+`git` or `gh` is reported as a sentence with its reason, never as an empty list.
 
 Sentences come from the language pack: every text is lang.Language.text(key, **fields), so this module holds
 keys and values only.
@@ -16,10 +16,11 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
 from typing import Any, Awaitable, Callable
@@ -83,11 +84,17 @@ STATE_KEYS = {
 }
 # The state of an interactive session has only a status, which is read as the state of the same meaning.
 STATUS_STATE = {"busy": "working", "waiting": "blocked", "idle": "idle"}
+# Known background states that are not running: no command goes to them. Any other state that is not working,
+# blocked or done is unknown.
+NOT_RUNNING_STATES = ("idle", "failed", "stopped")
+# A GitHub remote in the output of `git remote -v`: the host is github.com over https or over ssh.
+GITHUB_REMOTE = re.compile(r"[@/]github\.com[:/]")
 # The reason a command cannot go to a session, said to the owner.
 REASON_KEYS = {
     "busy": "state_reason_busy",
     "waiting": "state_reason_waiting",
     "not_background": "state_reason_not_background",
+    "session_not_running": "state_reason_not_running",
     "unknown": "state_reason_unknown",
 }
 
@@ -100,12 +107,21 @@ class ToolMissing(RuntimeError):
         self.tool = tool
 
 
+class CommandExited(RuntimeError):
+    """A program ran and ended with a failure code. Carries the code only: its output may carry private data."""
+
+    def __init__(self, code: int | None) -> None:
+        super().__init__(f"exit code {code}")
+        self.code = code
+
+
 @dataclass
 class _Reading:
     data: Any = None  # last good result
     at: float = 0.0  # time.monotonic() of the last good result
     failed: bool = False  # whether the last attempt failed
     missing: str | None = None  # program that was missing at the last attempt
+    first_read: asyncio.Event = field(default_factory=asyncio.Event)  # set after the first attempt, good or failed
 
 
 async def _mask(texts: list[str]) -> list[str]:
@@ -145,7 +161,7 @@ async def _run(*argv: str, stdin: str | None = None, cwd: str | None = None) -> 
         process.kill()
         raise
     if process.returncode != 0:
-        raise RuntimeError(f"exit code {process.returncode}")
+        raise CommandExited(process.returncode)
     return output.decode(errors="replace")
 
 
@@ -220,6 +236,7 @@ def _refusal_of(s: dict) -> str | None:
     """Why no command can go to this session, as a code from REASON_KEYS, or None when its state allows one.
 
     A command goes only to a background session that is done: an interactive session has no background turn to take it.
+    A known background state that is not running gives session_not_running; any other state gives unknown.
     """
     if s["failed"]:
         return "unknown"
@@ -229,7 +246,9 @@ def _refusal_of(s: dict) -> str | None:
         return "waiting"
     if not s["background"]:
         return "not_background" if s["state"] == "idle" else "unknown"
-    return None if s["state"] == "done" else "unknown"
+    if s["state"] == "done":
+        return None
+    return "session_not_running" if s["state"] in NOT_RUNNING_STATES else "unknown"
 
 
 def _directory(session: dict) -> str:
@@ -343,15 +362,20 @@ def _session_directories(sessions: list[dict]) -> list[str]:
 
 
 async def _repo_of(directory: str) -> str | None:
-    """The GitHub repository `owner/name` of a directory, or None when it is not one. Without gh, ToolMissing is raised."""
+    """The GitHub repository `owner/name` of a directory, or None when it has no GitHub remote (or is no git repository).
+
+    Only a directory with a GitHub remote is asked of gh, and then a failed gh call is raised: the caller keeps the last
+    good data. Without git or gh, ToolMissing is raised.
+    """
     if not os.path.isdir(directory):
         return None
     try:
-        text = await _run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner", cwd=directory)
-    except ToolMissing:
-        raise
-    except RuntimeError:
+        remotes = await _run("git", "remote", "-v", cwd=directory)
+    except CommandExited:
         return None
+    if GITHUB_REMOTE.search(remotes) is None:
+        return None
+    text = await _run("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner", cwd=directory)
     name = text.strip()
     return name if name.count("/") == 1 else None
 
@@ -423,8 +447,11 @@ def _journal_entries(lines: list[str]) -> list[str]:
 async def _read_journal_file(path: str) -> dict:
     """The journal entries, masked, and the file's modification time. Without masking there is no journal text at all."""
     data = await asyncio.to_thread(_read_journal, path)
-    masked = await _mask(data["lines"])
-    return {"entries": _journal_entries(masked), "mtime": data["mtime"]}
+    entries: list[str] = []
+    if data["lines"]:
+        # Masked as one text, so a secret over several lines (a key block) is found whole; the lines come back in place.
+        entries = (await _mask(["\n".join(data["lines"])]))[0].split("\n")
+    return {"entries": _journal_entries(entries), "mtime": data["mtime"]}
 
 
 def _matches_pr_author(pr: dict, login: str) -> bool:
@@ -453,7 +480,12 @@ class State:
         self._tasks = [asyncio.create_task(self._loop(reading, fetch, every)) for reading, fetch, every in sources]
 
     async def _fetch_prs(self) -> list[dict]:
-        return await _read_prs(self._sessions.data or [])
+        # The repositories come from the sessions, so the first session read comes first. Without sessions the section
+        # says the read failed, instead of showing no pull requests.
+        await self._sessions.first_read.wait()
+        if self._sessions.data is None:
+            raise RuntimeError("the sessions were not read")
+        return await _read_prs(self._sessions.data)
 
     async def stop(self) -> None:
         for task in self._tasks:
@@ -483,6 +515,7 @@ class State:
             reading.failed = False
             reading.missing = None
             reading.at = time.monotonic()
+        reading.first_read.set()
 
     def text(self) -> str:
         """Snapshot for the model. Every source has its age, or says that its read failed."""
@@ -512,8 +545,8 @@ class State:
         """Why no command can go to the session at this address now, as a code, or None when its state allows one.
 
         Codes: unread (the last sessions read failed or never came), not_listed, and the codes of _refusal_of. A command
-        must not go out on a guess, so every case that is not a known idle background session gives a code. The checks of
-        the coordinator come after this one, in send.check().
+        must not go out on a guess, so every case that is not a done background session gives a code. The checks of the
+        coordinator come after this one, in send.check().
         """
         reading = self._sessions
         if reading.failed or reading.data is None:
