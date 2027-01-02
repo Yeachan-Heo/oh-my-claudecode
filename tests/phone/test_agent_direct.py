@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import hashlib
 import json
 import os
 import re
@@ -157,9 +158,14 @@ class DirectToolsTest(DirectCase):
         self.assertIn(f"Speak {PACK.text('model_language')}.", self._assistant().instructions)
 
     def test_direct_instruction_carries_no_name_of_the_owner_or_of_the_session_agent(self):
-        for name in ("Bruno", "Maciej", "ACTIO"):
-            with self.subTest(name=name):
-                self.assertNotIn(name, agent.DIRECT_INSTRUCTION)
+        # The names are kept as SHA-256 hashes of their lower-cased form, so this file does not spell them out.
+        name_hashes = {
+            "ccc68482d9e0eee0789e64c7674421076738f8836857ea89bcd0afb832bf3fc3",
+            "39c967ef901a2934ebc93ccedb62843768529dbd2e1646996948926f6a589f62",
+            "2ab819d8b9a45ec5e5e5e64cc11548d1c13c47b52fcb52dee13aedef74e2fc2e",
+        }
+        words = re.findall(r"\w+", agent.DIRECT_INSTRUCTION.lower())
+        self.assertFalse({hashlib.sha256(w.encode("utf-8")).hexdigest() for w in words} & name_hashes)
 
     def test_direct_instruction_assumes_no_work_on_omc_and_no_session_screen(self):
         self.assertNotIn("owner of OMC", agent.DIRECT_INSTRUCTION)
@@ -558,7 +564,7 @@ class OutgoingDirectTest(unittest.IsolatedAsyncioTestCase):
         self.session.generate_reply = mock.Mock()
         with mock.patch.object(agent, "SILENCE_GUARD_S", 0.01):
             await agent._outgoing(make_context({"call": True}), make_config(model="direct"))
-            self.session.emit("conversation_item_added", item=SimpleNamespace(type="message", role="user"))
+            self.session.emit("conversation_item_added", item=SimpleNamespace(type="message", role="user", metrics={}))
             await asyncio.sleep(0.05)
         self.session.generate_reply.assert_called_once()
 
@@ -732,13 +738,13 @@ class SilenceGuardTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_model_error_disarms_the_guard(self):
         self._owner_spoke()
-        self.session.emit("error", error=SimpleNamespace(error=_llm_error()))
+        self.session.emit("error", error=_llm_error())
         await asyncio.sleep(0.05)
         self.session.generate_reply.assert_not_called()
 
     async def test_a_recoverable_model_error_keeps_the_guard(self):
         self._owner_spoke()
-        self.session.emit("error", error=SimpleNamespace(error=_llm_error(recoverable=True)))
+        self.session.emit("error", error=_llm_error(recoverable=True))
         await asyncio.sleep(0.05)
         self.session.generate_reply.assert_called_once()
 

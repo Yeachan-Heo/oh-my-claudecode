@@ -353,29 +353,32 @@ class TrialDirectModelTest(unittest.IsolatedAsyncioTestCase):
         source = SimpleNamespace(capture_frame=AsyncMock(), wait_for_playout=AsyncMock())
         session = FakeAgentSession()
 
-        with (
-            mock.patch.dict(os.environ, {config.RUNTIME_ENV: os.path.join(tempfile.gettempdir(), "runtime.json")}),
-            mock.patch.object(try_call.api, "LiveKitAPI", return_value=lk),
-            mock.patch.object(try_call.rtc, "Room", side_effect=[agent_room, caller_room]),
-            mock.patch.object(try_call.rtc, "AudioSource", return_value=source),
-            mock.patch.object(try_call.rtc, "LocalAudioTrack"),
-            mock.patch.object(try_call.rtc, "TrackPublishOptions"),
-            mock.patch.object(try_call.rtc, "TrackSource"),
-            mock.patch.object(try_call.rtc, "AudioFrame"),
-            mock.patch.object(try_call.fishaudio, "TTS", _FakeTTS),
-            mock.patch.object(try_call, "_token", side_effect=lambda room, identity: f"{room}:{identity}"),
-            mock.patch.object(agent, "_session", return_value=session),
-            mock.patch.object(agent, "_vad"),
-            mock.patch.object(agent, "_on_close"),
-            mock.patch.object(agent, "_silence_guard"),
-            mock.patch.object(agent, "_call_limit", autospec=True) as call_limit,
-            mock.patch.object(agent, "_start_call_tasks") as start_tasks,
-            mock.patch.object(agent, "Assistant") as assistant_cls,
-            mock.patch.object(agent.State, "start", new=AsyncMock()),
-            mock.patch.object(agent.State, "stop", new=AsyncMock()),
-            mock.patch.object(Caller, "wait_for_quiet", new=AsyncMock()),
-            mock.patch.object(try_call, "run_steps", new=AsyncMock(return_value=([0.5], 0))),
-        ):
+        # One ExitStack: a with statement with this many patches is too deeply nested for Python 3.13.
+        with contextlib.ExitStack() as stack:
+            runtime = os.path.join(tempfile.gettempdir(), "runtime.json")
+            stack.enter_context(mock.patch.dict(os.environ, {config.RUNTIME_ENV: runtime}))
+            stack.enter_context(mock.patch.object(try_call.api, "LiveKitAPI", return_value=lk))
+            stack.enter_context(mock.patch.object(try_call.rtc, "Room", side_effect=[agent_room, caller_room]))
+            stack.enter_context(mock.patch.object(try_call.rtc, "AudioSource", return_value=source))
+            stack.enter_context(mock.patch.object(try_call.rtc, "LocalAudioTrack"))
+            stack.enter_context(mock.patch.object(try_call.rtc, "TrackPublishOptions"))
+            stack.enter_context(mock.patch.object(try_call.rtc, "TrackSource"))
+            stack.enter_context(mock.patch.object(try_call.rtc, "AudioFrame"))
+            stack.enter_context(mock.patch.object(try_call.fishaudio, "TTS", _FakeTTS))
+            stack.enter_context(
+                mock.patch.object(try_call, "_token", side_effect=lambda room, identity: f"{room}:{identity}")
+            )
+            stack.enter_context(mock.patch.object(agent, "_session", return_value=session))
+            stack.enter_context(mock.patch.object(agent, "_vad"))
+            stack.enter_context(mock.patch.object(agent, "_on_close"))
+            stack.enter_context(mock.patch.object(agent, "_silence_guard"))
+            call_limit = stack.enter_context(mock.patch.object(agent, "_call_limit", autospec=True))
+            start_tasks = stack.enter_context(mock.patch.object(agent, "_start_call_tasks"))
+            assistant_cls = stack.enter_context(mock.patch.object(agent, "Assistant"))
+            stack.enter_context(mock.patch.object(agent.State, "start", new=AsyncMock()))
+            stack.enter_context(mock.patch.object(agent.State, "stop", new=AsyncMock()))
+            stack.enter_context(mock.patch.object(Caller, "wait_for_quiet", new=AsyncMock()))
+            stack.enter_context(mock.patch.object(try_call, "run_steps", new=AsyncMock(return_value=([0.5], 0))))
             await try_call._converse(cfg, pack, steps)
 
         context, built_pack, direct, consent = assistant_cls.call_args.args

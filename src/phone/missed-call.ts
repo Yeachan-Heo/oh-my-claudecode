@@ -353,7 +353,7 @@ export class TwilioRejectedError extends Error {}
 export function twilioNumbers(accountSid: string, authToken: string, fetchFn: typeof fetch = fetch): TwilioNumbers {
   const account = `${TWILIO_API}/2010-04-01/Accounts/${encodeURIComponent(accountSid)}`;
   const authorization = `Basic ${Buffer.from(`${accountSid}:${authToken}`).toString('base64')}`;
-  const call = async (url: string, method: 'GET' | 'POST', body?: URLSearchParams): Promise<unknown> => {
+  const call = async (url: string, method: 'GET' | 'POST', body?: URLSearchParams): Promise<Response> => {
     const response = await fetchFn(url, {
       method,
       headers: body === undefined ? { Authorization: authorization } : { Authorization: authorization, 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -366,11 +366,12 @@ export function twilioNumbers(accountSid: string, authToken: string, fetchFn: ty
       if (response.status >= 400 && response.status < 500) throw new TwilioRejectedError(message);
       throw new Error(message);
     }
-    return response.json();
+    return response;
   };
   return {
     async find(number) {
-      const data = await call(`${account}/IncomingPhoneNumbers.json?PhoneNumber=${encodeURIComponent(number)}`, 'GET');
+      const response = await call(`${account}/IncomingPhoneNumbers.json?PhoneNumber=${encodeURIComponent(number)}`, 'GET');
+      const data: unknown = await response.json();
       const list = isRecord(data) && Array.isArray(data.incoming_phone_numbers) ? (data.incoming_phone_numbers as unknown[]) : [];
       const found = list[0];
       if (!isRecord(found) || typeof found.sid !== 'string') throw new Error('the number is not in this Twilio account');

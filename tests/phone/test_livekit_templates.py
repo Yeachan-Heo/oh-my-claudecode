@@ -40,6 +40,11 @@ def read(name):
         return handle.read()
 
 
+def uncommented(text):
+    """The text without its comment lines: a comment may say what the rendered files are called."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
 def service_blocks(compose_text):
     """Map each service name to its block text, using the two-space indentation of compose."""
     blocks = {}
@@ -169,7 +174,8 @@ class TemplatesTest(unittest.TestCase):
                 text = read(name)
                 self.assertEqual(text.count("{{"), len(PLACEHOLDER.findall(text)))
                 self.assertEqual(text.count("}}"), len(PLACEHOLDER.findall(text)))
-                self.assertIsNone(re.search(r"\{[A-Z_]+\}", text))
+                # A single brace pair only: the {{NAME}} placeholders contain one, and are not other placeholders.
+                self.assertIsNone(re.search(r"(?<!\{)\{[A-Z_]+\}(?!\})", text))
                 if name != COMPOSE:
                     self.assertNotIn("${", text)
 
@@ -211,7 +217,7 @@ class TemplatesTest(unittest.TestCase):
         self.assertEqual(sip, {"sip_port": "5060", "rtp_port": "10000-10500"})
 
     def test_compose_names_the_rendered_files_not_templates(self):
-        self.assertNotRegex(read(COMPOSE), r"\.tpl")
+        self.assertNotRegex(uncommented(read(COMPOSE)), r"\.tpl")
         for rendered in ("livekit.yaml", "sip.yaml", "redis.conf"):
             with self.subTest(file=rendered):
                 self.assertIn("./" + rendered + ":", read(COMPOSE))

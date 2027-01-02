@@ -198,14 +198,14 @@ describe.runIf(process.platform === 'linux')('phone service on Linux', () => {
     installPhone();
     process.env.OMC_SECRETS_HELPER = '1';
     process.env.OMC_SECRETS_OP = '1';
-    process.env.OMC_CLAUDE_CONFIG_DIR = '/srv/claude-config';
+    process.env.OMC_CLAUDE_CONFIG_DIR = '/opt/claude-config';
 
     await enablePhoneService();
 
     const unit = readFileSync(unitPath(), 'utf8');
     expect(unit).toContain('Environment="OMC_SECRETS_HELPER=1"');
     expect(unit).toContain('Environment="OMC_SECRETS_OP=1"');
-    expect(unit).toContain('Environment="OMC_CLAUDE_CONFIG_DIR=/srv/claude-config"');
+    expect(unit).toContain('Environment="OMC_CLAUDE_CONFIG_DIR=/opt/claude-config"');
   });
 
   it('warns at install when the incoming calls are on and secrets.env has no PIN', async () => {
@@ -231,11 +231,11 @@ describe.runIf(process.platform === 'linux')('phone service on Linux', () => {
 
   it('carries the coordinator roots the shell sets, so the voice process and its sessions see them', async () => {
     installPhone();
-    process.env.OMC_COORDINATOR_MCP_ROOTS = '/srv/projects';
+    process.env.OMC_COORDINATOR_MCP_ROOTS = '/opt/projects';
 
     await enablePhoneService();
 
-    expect(readFileSync(unitPath(), 'utf8')).toContain('Environment="OMC_COORDINATOR_MCP_ROOTS=/srv/projects"');
+    expect(readFileSync(unitPath(), 'utf8')).toContain('Environment="OMC_COORDINATOR_MCP_ROOTS=/opt/projects"');
   });
 
   it('keeps every key out of the unit', async () => {

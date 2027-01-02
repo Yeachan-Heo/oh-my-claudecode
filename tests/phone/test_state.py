@@ -55,7 +55,7 @@ def _row(
     address: str,
     name: str | None = None,
     title: str = "",
-    cwd: str | None = "/root/inne",
+    cwd: str | None = "/work/inne",
     state: str | None = "working",
     message: str | None = None,
     since_s: float | None = 120,
@@ -249,19 +249,19 @@ class SesjeTest(unittest.IsolatedAsyncioTestCase):
             FakeCommands(
                 [
                     _row("t1", name="praca"),
-                    _row("t2", title="GJC: przeglad", cwd="/root/barak"),
+                    _row("t2", title="GJC: przeglad", cwd="/work/zeta"),
                 ]
             ),
         )
         self.assertEqual(st.find_address("praca"), "t1")
         self.assertEqual(st.find_address("t1"), "t1")
         self.assertEqual(st.find_address("GJC: przeglad"), "t2")
-        self.assertEqual(st.find_address("barak"), "t2")
+        self.assertEqual(st.find_address("zeta"), "t2")
         self.assertIsNone(st.find_address("nie ma takiej"))
 
     async def test_adres_po_temacie_bez_wielkosci_liter(self):
         st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t14n", topic="OMC", cwd="/root/inne"), _row("t2", name="druga")]))
+        await _read_sessions(st, FakeCommands([_row("t14n", topic="OMC", cwd="/work/inne"), _row("t2", name="druga")]))
         self.assertEqual(st.find_address("OMC"), "t14n")
         self.assertEqual(st.find_address("omc"), "t14n")
         self.assertEqual(st.find_address("Omc"), "t14n")
@@ -275,7 +275,7 @@ class SesjeTest(unittest.IsolatedAsyncioTestCase):
     async def test_katalog_wspolny_dla_dwoch_sesji_daje_none(self):
         st = State(FakeLang())
         await _read_sessions(
-            st, FakeCommands([_row("t1", name="a", cwd="/root/inne"), _row("t2", name="b", cwd="/root/inne")])
+            st, FakeCommands([_row("t1", name="a", cwd="/work/inne"), _row("t2", name="b", cwd="/work/inne")])
         )
         self.assertIsNone(st.find_address("inne"))
 
@@ -325,12 +325,12 @@ class NazwaTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_katalog_gdy_brak_tematu_i_name(self):
         st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t1", title="GJC: cos", cwd="/root/inne")]))
+        await _read_sessions(st, FakeCommands([_row("t1", title="GJC: cos", cwd="/work/inne")]))
         self.assertEqual(st.speech_name("t1"), "inne")
 
     async def test_katalog_z_koncowym_separatorem(self):
         st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t1", cwd="/root/inne/")]))
+        await _read_sessions(st, FakeCommands([_row("t1", cwd="/work/inne/")]))
         self.assertEqual(st.speech_name("t1"), "inne")
 
     async def test_kolizja_katalogu_dopisuje_tytul_bez_przedrostka(self):
@@ -339,8 +339,8 @@ class NazwaTest(unittest.IsolatedAsyncioTestCase):
             st,
             FakeCommands(
                 [
-                    _row("t1", title="GJC: Obiektywna ocena rozmowy z Adrianem", cwd="/root/inne"),
-                    _row("t2", title="GJC: Zapoznanie się z przekazaniem", cwd="/root/inne"),
+                    _row("t1", title="GJC: Obiektywna ocena rozmowy z Adrianem", cwd="/work/inne"),
+                    _row("t2", title="GJC: Zapoznanie się z przekazaniem", cwd="/work/inne"),
                 ]
             ),
         )
@@ -353,8 +353,8 @@ class NazwaTest(unittest.IsolatedAsyncioTestCase):
             st,
             FakeCommands(
                 [
-                    _row("t1", topic="OMC", cwd="/root/inne"),
-                    _row("t2", title="GJC: X", cwd="/root/inne"),
+                    _row("t1", topic="OMC", cwd="/work/inne"),
+                    _row("t2", title="GJC: X", cwd="/work/inne"),
                 ]
             ),
         )
@@ -363,7 +363,7 @@ class NazwaTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_nazwa_do_czytania_nigdy_nie_jest_adresem(self):
         st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t14n", name=None, title="", cwd="/root/inne")]))
+        await _read_sessions(st, FakeCommands([_row("t14n", name=None, title="", cwd="/work/inne")]))
         name = st.speech_name("t14n")
         self.assertNotEqual(name, "t14n")
         self.assertEqual(name, "inne")
@@ -373,7 +373,7 @@ class NazwaTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_adres_po_tytule_bez_przedrostka(self):
         st = State(FakeLang())
-        await _read_sessions(st, FakeCommands([_row("t2", title="GJC: Zapoznanie się z przekazaniem", cwd="/root/inne")]))
+        await _read_sessions(st, FakeCommands([_row("t2", title="GJC: Zapoznanie się z przekazaniem", cwd="/work/inne")]))
         self.assertEqual(st.find_address("Zapoznanie się z przekazaniem"), "t2")
 
     async def test_bez_katalogu_i_nazwy_jest_bez_nazwy(self):
@@ -716,7 +716,9 @@ class CyklTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(state_mod, "_run", side_effect=polecenie):
             await st.start()
             self.assertEqual(len(st._tasks), 3)
-            await asyncio.sleep(0.2)
+            # Each source is read before the snapshot is checked; the journal read runs node, so no fixed time is enough.
+            for reading in (st._sessions, st._pr, st._journal_reading):
+                await asyncio.wait_for(reading.first_read.wait(), 5)
             await st.stop()
         self.assertEqual(st._tasks, [])
         self.assertEqual(st.find_address("praca"), "t1")
@@ -983,7 +985,7 @@ class StateTextTest(unittest.TestCase):
         for code in ("pl-PL", "en-US"):
             texts = lang_mod.load(code).texts
             for key in STATE_FIELDS:
-                plain = re.sub(r"\{\w+\}", "", texts[key])
+                plain = re.sub(r"\{\w+(?::\w+)?\}", "", texts[key])
                 with self.subTest(code=code, key=key):
                     self.assertFalse(set(plain) & set("#%*/=<>|[]`@&_"))
                     self.assertIsNone(re.search(r"\b(min|sek|godz|np|tzn|itd|itp|sec|hrs|etc)\b", plain))
@@ -991,7 +993,7 @@ class StateTextTest(unittest.TestCase):
 
 def _interactive(address: str, status: str, name: str | None = None, waiting: str | None = None) -> dict:
     """A row of an interactive session: the host gives its sessionId and a status, and no id and no state."""
-    row = {"sessionId": address, "name": name, "cwd": "/root/inne", "status": status}
+    row = {"sessionId": address, "name": name, "cwd": "/work/inne", "status": status}
     if waiting is not None:
         row["waitingFor"] = waiting
     return row
@@ -1069,7 +1071,7 @@ class RefusalTest(unittest.IsolatedAsyncioTestCase):
         full = "7c5dcf5d-1111-4222-8333-444455556666"
         st = State(FakeLang())
         await _read_sessions(
-            st, FakeCommands([{"id": "7c5dcf5d", "sessionId": full, "name": "alpha", "state": "done", "cwd": "/root/inne"}])
+            st, FakeCommands([{"id": "7c5dcf5d", "sessionId": full, "name": "alpha", "state": "done", "cwd": "/work/inne"}])
         )
         self.assertEqual([s["address"] for s in st._sessions.data], [full])
         self.assertIsNone(st.refusal(full))

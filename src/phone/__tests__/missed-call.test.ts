@@ -151,7 +151,10 @@ describe('enabling the missed call', () => {
   it('does not change the number when the address check fails, and stops the receiver it started', async () => {
     const log: string[] = [];
     const { deps, update, probe, isUp } = fakes(log);
-    probe.mockRejectedValueOnce(new Error('the address answered HTTP 200 to a bad signature'));
+    probe.mockImplementationOnce(async () => {
+      log.push('probe');
+      throw new Error('the address answered HTTP 200 to a bad signature');
+    });
 
     const outcome = await enableMissedCall(PUBLIC, deps);
 
