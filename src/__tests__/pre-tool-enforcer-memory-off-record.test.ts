@@ -222,8 +222,7 @@ describe('pre-tool-enforcer: without OMC_MEMORY the memory tools keep their old 
   // The session of the hook input decides: the server of media_read can hold the id of an earlier session.
   it.each([
     ['a remote address', {}, true],
-    ['a remote address and consent', { OMC_MEDIA_ASK_REMOTE: '1', OMC_MEDIA_REMOTE: '1' }, true],
-    ['a remote address without the consent it needs', { OMC_MEDIA_ASK_REMOTE: '1' }, false],
+    ['localhost, which can be another machine', { OMC_VOICE_STT_URL: 'http://localhost:9000/v1', OMC_MEDIA_ASK_REMOTE: '1' }, true],
     ['a loopback address', { OMC_VOICE_STT_URL: 'http://127.0.0.1:9000/v1' }, false],
     ['a recognizer command in place of the address', { OMC_VOICE_STT_CMD: 'whisper {audio_path}' }, false],
   ])('media_read with %s', (_name, env, refused) => {

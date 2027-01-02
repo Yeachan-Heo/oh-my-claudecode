@@ -4865,18 +4865,13 @@ function offRecordEgressRefusal(data) {
   if (memoryWrite) return `[OFF-RECORD] this session is off-record: ${tool} writes memory, so the call is refused. Send "omc: on-record" to write again.`;
   return `[OFF-RECORD] this session is off-record: ${tool} sends nothing out, so the call is refused.`;
 }
-// Whether media_read would send the audio to a remote OMC_VOICE_STT_URL: the rules of transcribe (src/voice/stt.ts) and speechEnv
-// (src/tools/media-frames.ts).
-function sendsSpeechOut(env) {
-  const url = env.OMC_VOICE_STT_URL?.trim();
-  if (!url || env.OMC_VOICE_STT_CMD?.trim() || isLoopbackJevEndpoint(url)) return false;
-  return env.OMC_MEDIA_ASK_REMOTE !== '1' || env.OMC_MEDIA_REMOTE === '1';
-}
-// The refusal of media_read in an off-record session while it would send the audio out. The tool checks the session too, but its
-// server can hold the id of an earlier session, so the session of the hook input decides here.
+// The refusal of media_read in an off-record session with a remote OMC_VOICE_STT_URL, by the rule of transcribe (src/voice/stt.ts).
+// The tool checks the session too, but its server can hold the id of an earlier session, so the session of the hook input decides here.
 function offRecordSpeechRefusal(data) {
-  if (offRecordEgressToolName(data?.tool_name ?? data?.toolName) !== 'media_read' || !sendsSpeechOut(process.env)) return undefined;
-  if (!offRecordMarkedSync(data?.session_id ?? data?.sessionId)) return undefined;
+  if (offRecordEgressToolName(data?.tool_name ?? data?.toolName) !== 'media_read') return undefined;
+  const url = process.env.OMC_VOICE_STT_URL?.trim();
+  if (!url || process.env.OMC_VOICE_STT_CMD?.trim() || isLoopbackJevEndpoint(url)) return undefined;
+  if (!offRecordMarkedSync(data?.session_id || data?.sessionId)) return undefined;
   return '[OFF-RECORD] this session is off-record: media_read can send the audio to OMC_VOICE_STT_URL, so the call is refused. media_frame still takes single frames.';
 }
 // The PreToolUse output that refuses an egress call, or undefined when the call may go on.

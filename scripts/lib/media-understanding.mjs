@@ -253,7 +253,7 @@ export async function mediaContext(data, maxChars = Infinity) {
     // The prompt is read too: when it is the off-record command, the marker may not be there yet. The session and the command are
     // read as keyword-detector.mjs reads them when it writes the marker.
     const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(data.prompt) : data.prompt;
-    speech.offRecord = isOffRecordEgress({ sessionId: data.session_id ?? data.sessionId, prompt });
+    speech.offRecord = isOffRecordEgress({ sessionId: data.session_id || data.sessionId, prompt });
     // In an off-record session OMC_MEDIA_REMOTE=1 would not help, so no line names it.
     if (speech.offRecord) speech.blocked = false;
     const videoSpeech = process.env.OMC_MEDIA_VIDEO_SPEECH === '1';
