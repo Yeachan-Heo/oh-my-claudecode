@@ -149,6 +149,7 @@ import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   commandGlobalWiki,
   commandMemoryRoot,
+  registerMemoryConsolidateCommand,
   memoryDiagnoseCommand,
   memoryHistoryCommand,
   memoryReportCommand,
@@ -2332,6 +2333,7 @@ registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 registerMemoryChangesCommand(memoryCmd);
 registerMemoryRelocateCommand(memoryCmd);
+registerMemoryConsolidateCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
 registerMemoryEntryCommands(memoryCmd);
 registerMemoryProjectsCommands(memoryCmd);

@@ -1772,6 +1772,29 @@ omc memory palace [--out <file>] [--people]
 
 Writes the memory as one local HTML page (`OMC_MEMORY_PALACE=1`): wiki pages and claims, project memory, the notepad, the inbox candidates (with `OMC_MEMORY_CAPTURE=1`), open conflicts, utility conclusions and the last 500 git commits with their last 50 patches. The default file is `.omc/memory/palace/palace-<date>.html`, mode `0600`, in a `0700` directory. The page has no external references and a Content-Security-Policy that allows only its own inline script and style. `--people` adds git author names and files changed together; e-mail addresses are never read. The command prints the path and counts only, never memory text.
 
+### `omc memory consolidate`
+
+```bash
+omc memory consolidate [--project <dir>]
+omc memory consolidate --apply <run> [--project <dir>]
+omc memory consolidate --undo <run> [--project <dir>]
+```
+
+Moves the manual project notes into wiki pages, one page per note. It needs `OMC_MEMORY=1`, and wiki history must not be switched off: `OMC_WIKI_HISTORY` unset or `1` (with `OMC_MEMORY=1`, history is on while it is unset). `--project` names the project; by default it is the current directory, and a linked worktree uses the memory of its main worktree.
+
+- With no option the command previews. It lists each manual note that has text, is not marked conflicted, and has not moved yet, as `<note id>  approved|not approved  <title>`, then prints the run id. The title is the first non-empty line of the note, at most 80 characters. The preview moves nothing and writes no wiki page, but it does write one run file, `state/consolidate/<run>.json` under the folder that holds `project-memory.json`. The run file holds the note ids and text hashes, never the text. With no candidate the command prints `No manual project notes to move.` and writes no run file.
+- `--apply <run>` writes the pages of the run, one note at a time. For each note it creates the page with the note's text and records the note as the page's source (`moved-note:<note id>`), reads the page back and checks it, gives the page the note's approval only when the note is approved for exactly this text, and then marks the note as moved. A note that changed after the preview is not moved. Nothing is approved by the move itself; a page that does not take an approval waits for one before recall uses it.
+- `--undo <run>` unmarks the notes of the run that name one of its pages, so they return to the memory index, and withdraws each active page of the run. A withdrawn page keeps its text in the wiki history, and nothing is deleted. Undo does not remove approvals. Undo unmarks first and withdraws second, so an interrupted undo can leave a note and its page both active, but never a note that is in neither. Running the undo again finishes it. After an undo, `--apply` restates the withdrawn page instead of writing a second one.
+- The note itself is never removed from `project-memory.json`. A moved note keeps its text and gets a `moved` mark with its page and the hash of its text. While the text is the marked one, the note is left out of the memory index and its page is indexed instead. An edit to the note changes the hash, so the note is indexed again and its page is not touched.
+- Each line of `--apply` output is one note:
+  - `moved <note id> to <page>, approval kept` or `..., waits for approval`: the page was written (or an existing page was used, or a withdrawn one restated), and the note is now marked.
+  - `already moved <note id>`: the note was marked by an earlier run; nothing is written.
+  - `changed <note id>: the note changed after the preview, so it was not moved`: the note is left as it is, and it stays in the index. Run the preview again to get a new run.
+  - `conflict <note id>: <reason>`: nothing is overwritten and the note stays unmarked, so it stays in the index. The reason names the cause, for example a page that holds other text, more than one page for the note, or an existing entry with the same title (`an entry already exists: <file>`). Resolve the conflict by hand and apply again.
+  - The last line counts them: `moved N, already N, changed N, conflict N`.
+- `--undo` prints `unmarked N notes; withdrew M pages: <pages>`, or `none` when no page was withdrawn.
+- Exit codes: `0` for a preview, an apply or an undo, even when some notes are changed or in conflict, since each one is listed. `1` when `OMC_MEMORY=1` is not set, when wiki history is off, when both `--apply` and `--undo` are given, when the session is off-record, when the memory location is refused (`Memory location refused: ...`), when the run id is not one or has no run file (`run the preview first`), when the run file is damaged, or on any other error. Errors go to stderr.
+
 ### External memory service (`OMC_MEMORY_EXTERNAL_CONFIG`, opt-in)
 
 Set `OMC_MEMORY_EXTERNAL_CONFIG` to the absolute path of an administrator configuration file (JSON, at most 64 KiB). Empty or unset means off. The file is read once per process. An invalid part (unknown key, bad value, invalid dialect) turns the whole feature off, so nothing is searched or deleted.
