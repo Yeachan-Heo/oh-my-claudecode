@@ -28,6 +28,11 @@ import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { historyEnabled } from './history.js';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
 
+// relations.ts keeps the source of an explicit link private; these are the same values. A link checks its kind as a relation name,
+// so a kind the table lacks is not an error when the link made it. The reverie import writes its links with no quote.
+const LINK_SOURCE = 'memory_entry';
+const REVERIE_SOURCE = 'reverie';
+
 /**
  * Run health checks on the wiki.
  *
@@ -197,8 +202,8 @@ function detectUtilityIssues(root: string, pages: WikiPage[], issues: WikiLintIs
 
 /**
  * Graph checks for typed relations:
- * - relation-invalid: relation type outside the schema, tags that break its domain or range,
- *   a missing target, or missing evidence or source
+ * - relation-invalid: relation type outside the schema (unless an explicit link or the reverie import made it), tags that break its
+ *   domain or range, a missing target, or missing evidence or source (a reverie link has no evidence by design)
  * - relation-dead: the evidence quote is no longer in the subject page
  * - alias-shared: two or more pages with the same alias (merge candidates; never merged automatically)
  * - relation-vocab-drift: ontology.json relation_types differs from the SCHEMA.md table
@@ -213,13 +218,14 @@ function detectGraphIssues(
   for (const page of pages) {
     for (const relation of page.frontmatter.relations ?? []) {
       const type = schema.relations.find(r => r.rel === relation.rel);
+      const linked = relation.source === LINK_SOURCE || relation.source === REVERIE_SOURCE;
       const target = pagesByFilename.get(relation.to);
       let problem: string | null = null;
-      if (!type) problem = `relation type not in schema: ${relation.rel}`;
-      else if (type.from !== ANY_TAG && !page.frontmatter.tags.includes(type.from)) problem = `domain: "${page.frontmatter.title}" lacks tag ${type.from}`;
+      if (!type && !linked) problem = `relation type not in schema: ${relation.rel}`;
+      else if (type && type.from !== ANY_TAG && !page.frontmatter.tags.includes(type.from)) problem = `domain: "${page.frontmatter.title}" lacks tag ${type.from}`;
       else if (!target) problem = `target page not found: ${relation.to}`;
-      else if (type.to !== ANY_TAG && !target.frontmatter.tags.includes(type.to)) problem = `range: "${target.frontmatter.title}" lacks tag ${type.to}`;
-      else if (!relation.evidence || !relation.source) problem = 'missing evidence or source';
+      else if (type && type.to !== ANY_TAG && !target.frontmatter.tags.includes(type.to)) problem = `range: "${target.frontmatter.title}" lacks tag ${type.to}`;
+      else if (!relation.source || (!relation.evidence && relation.source !== REVERIE_SOURCE)) problem = 'missing evidence or source';
 
       if (problem) {
         issues.push({

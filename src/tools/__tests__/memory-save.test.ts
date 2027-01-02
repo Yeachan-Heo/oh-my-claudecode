@@ -9,7 +9,8 @@ import { createEntry, listEntries, readEntry } from '../../features/memory/entri
 import { globalWikiOf } from '../../features/memory/global.js';
 import { findSimilar, type SimilarEntry } from '../../features/memory/similar.js';
 import { HISTORY_DIR, historyDirFor, readHistoryRows, sha256Hex } from '../../hooks/wiki/history.js';
-import { getWikiDir, isPageFilename, type WikiRoot } from '../../hooks/wiki/storage.js';
+import { lintWiki } from '../../hooks/wiki/lint.js';
+import { getWikiDir, isPageFilename, readPage, SCHEMA_FILE, type WikiRoot } from '../../hooks/wiki/storage.js';
 import { addBlacklistEntry } from '../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { memoryEntryTool } from '../memory-entry.js';
@@ -123,6 +124,8 @@ interface SaveBody {
   unavailable?: string[];
   /** Set when the entry went to the global library */
   scope?: 'global';
+  /** The links the call made, one per linked id */
+  links?: Array<{ to: string; rel: string; added: boolean }>;
   preview?: {
     place: string;
     title: string;
@@ -148,7 +151,7 @@ interface Outcome {
 }
 
 const SESSION = 'memory-save-session-1';
-const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_STATE_DIR', 'OMC_WIKI_HISTORY', 'OMC_MEMORY_GUARD', 'OMC_ONLY_TOOLS', 'CLAUDE_CODE_SESSION_ID'] as const;
+const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_STATE_DIR', 'OMC_WIKI_HISTORY', 'OMC_WIKI_GRAPH', 'OMC_MEMORY_GUARD', 'OMC_ONLY_TOOLS', 'CLAUDE_CODE_SESSION_ID'] as const;
 
 let base: string;
 let project: string;
@@ -1296,5 +1299,101 @@ describe('memory_save with the rules, notes and notepad of the project', () => {
     const shown = await call({ title: 'Payment fees', content: '2 percent late fee', preview: true });
 
     expect(shown.body?.preview?.unavailable).toEqual(['project-memory']);
+  });
+});
+
+describe('memory_save links', () => {
+  /** A saved entry with one active entry to link to, which the links of the call name. */
+  function target(): string {
+    return createEntry(project, { title: 'Retry budget', body: 'Three retries per request.' }).id;
+  }
+
+  it('linked_ids write one link per id with the saved entry, in the kind in upper case and with the evidence quote', async () => {
+    const retry = target();
+
+    const outcome = await call({
+      title: 'Cache TTL',
+      content: 'Use 30 seconds for the cache. Retries reuse it.',
+      linked_ids: [retry],
+      link_kind: 'causes',
+      evidence: 'Use 30 seconds',
+    });
+
+    expect(outcome.isError).toBe(false);
+    expect(outcome.body).toMatchObject({ status: 'saved', links: [{ to: retry, rel: 'CAUSES', added: true }] });
+    const id = outcome.body?.id ?? '';
+    expect(readPage(project, id)?.frontmatter.relations).toEqual([
+      { rel: 'CAUSES', to: retry, source: 'memory_entry', evidence: 'Use 30 seconds' },
+    ]);
+  });
+
+  it('a link to an id that is not an active entry refuses the call before any preview, and writes nothing', async () => {
+    const retry = target();
+    const before = wikiFiles();
+    const args = { title: 'Cache TTL', content: 'Use 30 seconds.', linked_ids: [retry, 'missing-entry.md'], link_kind: 'causes', evidence: '30 seconds' };
+
+    const shown = await call({ ...args, preview: true });
+    const saved = await call(args);
+
+    expect(shown).toMatchObject({ isError: true });
+    expect(shown.text).toContain('missing-entry.md');
+    expect(saved).toMatchObject({ isError: true });
+    expect(wikiFiles()).toEqual(before);
+    expect(readPage(project, retry)?.frontmatter.relations).toBeUndefined();
+  });
+
+  it('linked_ids need a kind and a quote that is in the text, and a kind must be a relation name; all are checked before the preview', async () => {
+    const retry = target();
+    const before = wikiFiles();
+    const base = { title: 'Cache TTL', content: 'Use 30 seconds.', linked_ids: [retry], preview: true };
+
+    const missingKind = await call({ ...base, evidence: '30 seconds' });
+    const missingQuote = await call({ ...base, link_kind: 'causes' });
+    const quoteNotInText = await call({ ...base, link_kind: 'causes', evidence: '60 seconds' });
+    const vagueKind = await call({ ...base, link_kind: 'RELATED_TO', evidence: '30 seconds' });
+    const phraseKind = await call({ ...base, link_kind: 'is part of', evidence: '30 seconds' });
+    const replacedLink = await call({ ...base, link_kind: 'causes', evidence: '30 seconds', replaces: retry });
+
+    expect(missingKind.text).toContain('link_kind');
+    expect(missingQuote.text).toContain('evidence');
+    expect(quoteNotInText.text).toContain('not in the text');
+    expect(vagueKind.text).toContain('not a relation name');
+    expect(phraseKind.text).toContain('not a relation name');
+    expect(replacedLink.text).toContain('replaces');
+    for (const outcome of [missingKind, missingQuote, quoteNotInText, vagueKind, phraseKind, replacedLink]) {
+      expect(outcome.isError).toBe(true);
+    }
+    expect(wikiFiles()).toEqual(before);
+  });
+
+  it('a save of a text that is already active is refused for a link: the link is made with memory_entry link', async () => {
+    const first = await call({ title: 'Cache TTL', content: 'Use 30 seconds.' });
+    const id = first.body?.id ?? '';
+
+    const again = await call({ title: 'Cache TTL', content: 'Use 30 seconds.', linked_ids: [id], link_kind: 'causes', evidence: '30 seconds' });
+
+    expect(again.isError).toBe(true);
+    expect(again.text).toContain('already active');
+    expect(readPage(project, id)?.frontmatter.relations).toBeUndefined();
+  });
+
+  it('a link of a kind the Relations table lacks is not reported by lint, since the link made it', async () => {
+    const retry = target();
+    writeFileSync(
+      join(getWikiDir(project), SCHEMA_FILE),
+      '# Schema\n\n## Relations\n\n| Relation | From | To | Notes |\n|---|---|---|---|\n| CAUSES | * | * | The subject led to the target |\n',
+    );
+    process.env.OMC_WIKI_GRAPH = '1';
+
+    const outcome = await call({
+      title: 'Cache TTL',
+      content: 'Use 30 seconds for the cache.',
+      linked_ids: [retry],
+      link_kind: 'supports',
+      evidence: '30 seconds',
+    });
+
+    expect(outcome.isError).toBe(false);
+    expect(lintWiki(project).filter(issue => issue.type === 'relation-invalid')).toEqual([]);
   });
 });

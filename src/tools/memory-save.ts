@@ -8,6 +8,8 @@
  * changed with the command the result gives for it, and nothing here removes it. A source that could not be read is named in
  * `unavailable` and does not stop the save. An identical active entry of the target store is not written again: the call returns it
  * with `unchanged: true`.
+ * linked_ids with link_kind and evidence link the saved entry to active entries of its store, once the entry is written; a link is refused
+ * before anything is judged when an id is not an active entry, the kind is not a relation name, or the evidence is not in the text.
  * Similar entries are judged before the wiki lock is taken, because the lock does not nest; the replacement then checks the revision,
  * the file hash and that the entry is still active under the lock, and a change makes the call return stale_preview with a new
  * preview and write nothing.
@@ -44,6 +46,7 @@ import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { parseOnlyTools } from '../mcp/disable-tools.js';
 import { NO_PROJECT_REASON, type NoProject, noProjectOf } from '../lib/memory-location.js';
 import { localDay } from '../hooks/wiki/lifecycle.js';
+import { linkPage } from '../hooks/wiki/relations.js';
 import { getWikiDir, projectOfWiki, type WikiRoot } from '../hooks/wiki/storage.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
@@ -75,6 +78,8 @@ const memorySaveShape = {
   preview: z.boolean().optional(),
   replaces: z.string().optional(),
   keep_both: z.boolean().optional(),
+  linked_ids: z.array(z.string()).optional().describe('Active entries of the store this entry goes to that it links to; needs link_kind and evidence'),
+  link_kind: z.string().max(64).optional().describe('Relation name of every link of this save, e.g. causes, supports, contradicts or depends_on'),
   scope: z.enum(['project', 'global']).optional(),
   expected_revision: z.number().int().nonnegative().optional(),
   expected_sha256: z
@@ -137,6 +142,20 @@ interface ApprovalOutcome {
   approval_error?: string;
 }
 
+/** The links a save makes: the relation name, the quote of the entry that states them, and the active entries they go to. */
+interface LinkRequest {
+  kind: string;
+  evidence: string;
+  ids: string[];
+}
+
+/** What one link of a saved entry did: added is false when the relation was already stored. */
+interface LinkOutcome {
+  to: string;
+  rel: string;
+  added: boolean;
+}
+
 type SaveResult =
   | {
       status: 'saved';
@@ -153,6 +172,8 @@ type SaveResult =
       /** The sources that could not be read; the save went on without them */
       unavailable: UnavailableSource[];
       replaces: { source: SimilarEntry['source']; id: string } | null;
+      /** The links the call made, one per linked id. Empty when the call linked nothing. */
+      links: LinkOutcome[];
       /** Set when the entry went to the global library */
       scope?: 'global';
       /** Set when the directory is in no project: why the entry went to the library */
@@ -401,6 +422,7 @@ function savedOf(
   replaced: SimilarEntry | null,
   unchanged: boolean,
   unavailable: UnavailableSource[],
+  links: LinkOutcome[],
 ): SaveResult {
   const approval = approveWritten(place, id, draft);
   return {
@@ -414,13 +436,59 @@ function savedOf(
     unchanged,
     unavailable,
     replaces: replaced === null ? null : { source: replaced.source, id: replaced.id },
+    links,
     ...(typeof place.target === 'string' ? {} : { scope: 'global' as const }),
     ...(place.reason === null ? {} : { reason: place.reason }),
     commands: commandsOf(place.target, id),
   };
 }
 
-function save(place: Place, args: MemorySaveArgs, mirror: string | undefined): SaveResult {
+/** The relation name a link is made with: the rule of the link action in relations.ts, without the vague RELATED_TO. */
+const LINK_KIND = /^[A-Z][A-Z0-9_]*$/;
+const VAGUE_LINK_KIND = 'RELATED_TO';
+
+/**
+ * The links a call asks for, checked before anything is judged or written: each linked id is an active entry of the store the save goes
+ * to and is not the entry it replaces, the kind is a relation name, and the evidence is a quote of the text the entry is saved with.
+ * Null when the call links nothing. Throws with the reason when the call is refused.
+ */
+function linkRequestOf(place: Place, args: MemorySaveArgs): LinkRequest | null {
+  if (args.linked_ids === undefined || args.linked_ids.length === 0) {
+    if (args.link_kind !== undefined) throw new Error('link_kind needs linked_ids: name the entries it links to');
+    return null;
+  }
+  if (args.link_kind === undefined) {
+    throw new Error('linked_ids needs link_kind: the relation name of the links, e.g. causes, supports, contradicts or depends_on');
+  }
+  const kind = args.link_kind.trim().toUpperCase();
+  if (!LINK_KIND.test(kind) || kind === VAGUE_LINK_KIND) {
+    throw new Error(`link_kind is not a relation name: ${args.link_kind}. Use letters, digits and underscores, e.g. causes, supports, contradicts or depends_on`);
+  }
+  if (args.evidence === undefined || toLf(args.evidence).trim() === '') {
+    throw new Error('linked_ids needs evidence: a quote from the text of the entry that states the links');
+  }
+  const evidence = toLf(args.evidence);
+  if (!args.content.includes(evidence)) throw new Error('evidence is not in the text of the entry, so the links have no quote');
+  const ids = [...new Set(args.linked_ids)];
+  for (const id of ids) {
+    if (id === args.replaces) throw new Error(`an entry cannot link to the entry it replaces: ${id}`);
+    if (readEntry(place.target, id)?.lifecycle !== 'active') {
+      throw new Error(`no active entry ${id} in the store the entry goes to`);
+    }
+  }
+  return { kind, evidence, ids };
+}
+
+/** Stores the links of a save on its entry, one per linked id. A link that is already stored is not added again. */
+function linkEntry(root: WikiRoot, id: string, request: LinkRequest): LinkOutcome[] {
+  return request.ids.map(to => ({
+    to,
+    rel: request.kind,
+    added: linkPage(root, { page: id, rel: request.kind, to, evidence: request.evidence }).added,
+  }));
+}
+
+function save(place: Place, args: MemorySaveArgs, mirror: string | undefined, links: LinkRequest | null): SaveResult {
   if (args.replaces !== undefined && args.keep_both === true) {
     throw new Error('give replaces or keep_both, not both');
   }
@@ -434,6 +502,9 @@ function save(place: Place, args: MemorySaveArgs, mirror: string | undefined): S
     if (hasNewFields(args)) {
       throw new Error(`the text is already active as ${identical.entry.id}, so nothing was written; change its fields with memory_entry edit`);
     }
+    if (links !== null) {
+      throw new Error(`the text is already active as ${identical.entry.id}, so nothing was written; link it with memory_entry link`);
+    }
     if (args.replaces !== undefined && args.replaces !== identical.entry.id && isActive(place.target, found, args.replaces)) {
       throw new Error(
         `the text is already active as ${identical.entry.id}, so nothing was written. To retire ${args.replaces} too, withdraw it with memory_entry (action withdraw)`,
@@ -441,7 +512,7 @@ function save(place: Place, args: MemorySaveArgs, mirror: string | undefined): S
     }
     const entry = readEntry(place.target, identical.entry.id);
     if (!holdsText(entry, draft)) throw new Error(`the entry ${identical.entry.id} cannot be read after it was judged`);
-    return savedOf(place, draft, entry.id, entry.path, null, true, judged.unavailable);
+    return savedOf(place, draft, entry.id, entry.path, null, true, judged.unavailable, []);
   }
 
   if (args.replaces === undefined && args.keep_both !== true && found.length > 0) {
@@ -488,7 +559,9 @@ function save(place: Place, args: MemorySaveArgs, mirror: string | undefined): S
     if (error instanceof EntryChangedError) return staleOf(place, draft);
     throw error;
   }
-  return savedOf(place, draft, ref.id, ref.path, replaced?.entry ?? null, false, judged.unavailable);
+  // The links go on the written entry before it is approved, so the approval names the text that is stored, links included.
+  const outcomes = links === null ? [] : linkEntry(place.target, ref.id, links);
+  return savedOf(place, draft, ref.id, ref.path, replaced?.entry ?? null, false, judged.unavailable, outcomes);
 }
 
 /**
@@ -530,6 +603,7 @@ export const memorySaveTool: ToolDefinition<typeof memorySaveShape> = {
     + 'When the entry changed since the preview, the result is stale_preview with a new preview and nothing is written. '
     + 'Without scope the entry goes to this project, or to the global library when the server runs only the memory tools. '
     + 'A directory in no project (the home directory, a filesystem root, or a folder outside git) saves to the global library, and the result gives the reason; scope project is refused in the home directory and a filesystem root. '
+    + 'linked_ids with link_kind (a relation name) and evidence (a quote from the text) link the saved entry to active entries of the same store; a refused link refuses the call before any preview. '
     + 'Optional fields: type (one tag type:<value>), tags, aliases, source, confidence, movedFromNote, mirrors (an absolute file of the project that the entry mirrors; the save is refused unless that file is there now), and the four episode_ parts, which replace content. '
     + 'scope "global" saves to the global library, which holds for every project.',
   schema: memorySaveShape,
@@ -556,12 +630,14 @@ export const memorySaveTool: ToolDefinition<typeof memorySaveShape> = {
       const draft: Draft = { title: args.title, content: args.content };
       // A mirror is checked here, also for a preview, so a file that cannot be mirrored is reported before anything is judged.
       const mirror = args.mirrors === undefined ? undefined : mirrorSource(args.mirrors, place.mirrorDir);
+      // The links are checked here, also for a preview: a refused link refuses the call before anything is judged.
+      const links = linkRequestOf(place, args);
       if (args.preview === true) {
         return reply({ status: 'needs_choice', preview: previewOf(place, draft, findAll(place.stores, draft)) });
       }
       const refusal = memoryWriteRefusal();
       if (refusal !== null) return failure(refusal);
-      return reply(save(place, args, mirror));
+      return reply(save(place, args, mirror, links));
     } catch (error) {
       return failure(`Error saving memory: ${errorText(error)}`);
     }

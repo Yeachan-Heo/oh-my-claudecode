@@ -26,6 +26,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { getWikiDir, listPages, readAllPages, writePage, writePageUnsafe } from '../../../hooks/wiki/storage.js';
 import { RECEIPTS_DIR, readReceipt, runWikiLifecycle, type WikiLifecycleInput } from '../../../hooks/wiki/lifecycle.js';
+import { linkPage } from '../../../hooks/wiki/relations.js';
 import { globalIndexPath, searchGlobalLibrary } from '../../../hooks/wiki/memory-index.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../../hooks/wiki/types.js';
 import { approvedHashesUnder, GLOBAL_STORAGE_KEY } from '../../memory/approvals.js';
@@ -38,7 +39,7 @@ import {
   type ReverieSupersession,
   stableKey,
 } from '../reverie-db.js';
-import { importReverieDb, type ReverieImportOptions, type ReverieImportReport, reverieJournalFile } from '../reverie-import.js';
+import { changedByHand, importReverieDb, type ReverieImportOptions, type ReverieImportReport, reverieJournalFile } from '../reverie-import.js';
 import { mapReverieSnapshot } from '../reverie-map.js';
 
 type Restate = Extract<WikiLifecycleInput, { action: 'restate' }>;
@@ -1293,3 +1294,153 @@ describe('omc memory import --from reverie: origin and approvals', () => {
 function shaOfLibraryFile(filename: string): string {
   return createHash('sha256').update(readFileSync(join(getWikiDir(libraryRoot()), filename))).digest('hex');
 }
+
+describe('links of the database', () => {
+  type Edge = ReverieSnapshot['edges'][number];
+
+  function edge(srcId: string, dstId: string, edgeType: string, createdAt = CREATED_A1): Edge {
+    return { srcId, dstId, edgeType, weight: null, createdAt };
+  }
+
+  /** Fact a1 and fact a2 with the given edges. */
+  function linked(edges: Edge[]): ReverieSnapshot {
+    return { ...snapshot([a1(), a2()]), edges };
+  }
+
+  /** The relations a page holds, found by the reverie id of the page. */
+  function relationsOf(id: string) {
+    return pageById(id).frontmatter.relations ?? [];
+  }
+
+  beforeEach(() => {
+    process.env.OMC_WIKI_HISTORY = '1';
+  });
+
+  it('a link is a relation of its source page, with source reverie and no quote, and the text of the page is still the imported text', async () => {
+    const source = linked([edge('a1', 'a2', 'supports')]);
+
+    const report = await run(source, { apply: true, verify: true });
+
+    expect(relationsOf('a1')).toEqual([{ rel: 'SUPPORTS', to: pageById('a2').filename, source: 'reverie', evidence: '' }]);
+    expect(relationsOf('a2')).toEqual([]);
+    expect(changedByHand(pageById('a1'))).toBe(false);
+    expect(report.verifyDiffs).toEqual([]);
+    expect(report.links).toEqual({
+      source: 1,
+      linked: 1,
+      created: 1,
+      removed: 0,
+      notLinked: { missingEnd: 0, selfLink: 0, unknownKind: 0, notSynced: 0, duplicate: 0, failed: 0 },
+    });
+    await expectRepeatChangesNothing(source);
+  });
+
+  it('a loop of links keeps both links, and a link from an entry to itself is not written', async () => {
+    const source = linked([edge('a1', 'a2', 'supports'), edge('a2', 'a1', 'supports'), edge('a2', 'a2', 'supports')]);
+
+    const report = await run(source, { apply: true });
+
+    expect(relationsOf('a1')).toEqual([expect.objectContaining({ rel: 'SUPPORTS', to: pageById('a2').filename })]);
+    expect(relationsOf('a2')).toEqual([expect.objectContaining({ rel: 'SUPPORTS', to: pageById('a1').filename })]);
+    expect(report.links).toMatchObject({ source: 3, linked: 2, notLinked: { selfLink: 1 } });
+  });
+
+  it('a link to a row the database does not hold is written nowhere and is counted as a missing end', async () => {
+    const source = linked([edge('a1', 'ghost', 'supports')]);
+
+    const report = await run(source, { apply: true });
+
+    expect(relationsOf('a1')).toEqual([]);
+    expect(report.failures).toEqual([]);
+    expect(report.links).toMatchObject({ source: 1, linked: 0, notLinked: { missingEnd: 1 } });
+  });
+
+  it('a second import writes no second link', async () => {
+    const source = linked([edge('a1', 'a2', 'supports')]);
+    await run(source, { apply: true });
+
+    const again = await run(source, { apply: true });
+
+    expect(relationsOf('a1')).toHaveLength(1);
+    expect(again.links).toMatchObject({ source: 1, linked: 1, created: 0, removed: 0 });
+    expect(again.written).toBe(0);
+  });
+
+  it('a link the database no longer holds is removed, and a link made in OMC on another page is kept', async () => {
+    await run(linked([edge('a1', 'a2', 'supports')]), { apply: true });
+    // The link is made on a2: a memory_entry link sets `updated` on its page, which the import reads as a change by hand.
+    linkPage(libraryRoot(), {
+      page: pageById('a2').filename,
+      rel: 'contradicts',
+      to: pageById('a1').filename,
+      evidence: 'Beta fact text',
+    });
+
+    const report = await run(linked([]), { apply: true });
+
+    expect(relationsOf('a1')).toEqual([]);
+    expect(relationsOf('a2')).toEqual([
+      expect.objectContaining({ rel: 'CONTRADICTS', source: 'memory_entry', evidence: 'Beta fact text' }),
+    ]);
+    expect(report.links).toMatchObject({ source: 0, removed: 1 });
+  });
+
+  it('a kind that is not a relation name is not linked: it stays in imported_from.edges and is counted', async () => {
+    const source = linked([edge('a1', 'a2', 'is part of'), edge('a1', 'a2', 'RELATED_TO')]);
+
+    const report = await run(source, { apply: true });
+
+    expect(relationsOf('a1')).toEqual([]);
+    expect(JSON.stringify(pageById('a1').frontmatter.imported_from?.edges)).toContain('is part of');
+    expect(report.links).toMatchObject({ source: 2, linked: 0, notLinked: { unknownKind: 2 } });
+  });
+
+  it('the report counts every link of the database once: linked, or the reason it is not', async () => {
+    const source: ReverieSnapshot = {
+      ...snapshot([a1(), a2()]),
+      edges: [
+        edge('a1', 'a2', 'supports'),
+        edge('a1', 'a2', 'supports', CREATED_A2),
+        edge('a2', 'a2', 'supports'),
+        edge('a1', 'ghost', 'supports'),
+        edge('a1', 'a2', 'is part of'),
+      ],
+      legacyLinks: [{ factId: 'a1', episodeId: 'ep1', linkType: 'evidence' }],
+    };
+
+    const report = await run(source, { apply: true });
+
+    expect(report.links).toEqual({
+      source: 6,
+      linked: 1,
+      created: 1,
+      removed: 0,
+      notLinked: { missingEnd: 2, selfLink: 1, unknownKind: 1, notSynced: 0, duplicate: 1, failed: 0 },
+    });
+    const { linked: holds, notLinked } = report.links;
+    expect(holds + Object.values(notLinked).reduce((sum, count) => sum + count, 0)).toBe(report.links.source);
+  });
+
+  it('a link whose end was changed by hand is not written, and is counted as not in sync', async () => {
+    await run(linked([]), { apply: true });
+    const path = join(getWikiDir(libraryRoot()), pageById('a2').filename);
+    writeFileSync(path, `${readFileSync(path, 'utf-8')}\nEdited by hand.\n`);
+
+    const report = await run(linked([edge('a1', 'a2', 'supports')]), { apply: true });
+
+    expect(relationsOf('a1')).toEqual([]);
+    expect(report.links).toMatchObject({ linked: 0, notLinked: { notSynced: 1 } });
+  });
+
+  it('an update of the text keeps the links of the page', async () => {
+    const source = linked([edge('a1', 'a2', 'supports')]);
+    await run(source, { apply: true });
+    const revised: ReverieSnapshot = { ...snapshot([fact('a1', 'Alpha fact revised', CREATED_A1), a2()]), edges: source.edges };
+
+    const report = await run(revised, { apply: true, verify: true });
+
+    expect(actionOf(report, 'a1')).toBe('update');
+    expect(relationsOf('a1')).toHaveLength(1);
+    expect(report.verifyDiffs).toEqual([]);
+  });
+});

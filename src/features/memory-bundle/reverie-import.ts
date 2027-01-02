@@ -24,6 +24,12 @@
  * A new page takes the owner's origin with `asOwner` only when the preview listed it (`shown`), and the origin of a page is kept by every
  * later import. With `approve`, the pages written with the sums in `shown` are approved in one write of the approvals file, after the states
  * are set; nothing is approved without `approve`.
+ *
+ * The links of the database (memory edges and legacy fact links) are relations of their source page, with the source `reverie` and no
+ * quote, since the database has none. They are written after every page of the run, and only between pages this run keeps in sync. A
+ * link is kept only while the database holds it: a link that is gone is removed, and a relation with any other source is never touched.
+ * A kind that is not a relation name (for example one with a space, or RELATED_TO) is not linked; it stays in `imported_from.edges` and
+ * is counted in `links.notLinked.unknownKind`. Relations are library fields, so they do not change the digest of the imported text.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -42,6 +48,7 @@ import {
   type WikiLifecycleInput,
 } from '../../hooks/wiki/lifecycle.js';
 import { globalWikiDir, refreshGlobalIndex, refreshIndex } from '../../hooks/wiki/memory-index.js';
+import { unreadableRelationsReason } from '../../hooks/wiki/relations.js';
 import {
   appendLogUnsafe,
   type GlobalWiki,
@@ -56,7 +63,7 @@ import {
   withWikiLock,
   writePageUnsafe,
 } from '../../hooks/wiki/storage.js';
-import type { WikiImportedFrom, WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
+import type { WikiImportedFrom, WikiPage, WikiPageFrontmatter, WikiRelation } from '../../hooks/wiki/types.js';
 import { approveGlobalEntries, type EntryApproval } from '../memory/approvals.js';
 import { globalWikiOf } from '../memory/global.js';
 import { listProjects } from '../memory/projects.js';
@@ -71,11 +78,12 @@ import { nextState, type SourceState, type StateInput, type StateStep } from './
 export const REVERIE_IMPORT_BATCH_ITEMS = 50;
 
 /**
- * Frontmatter fields the library writes itself: lifecycle operations and the write guard. They are left out of the digest that tells an
- * unchanged page from one changed by hand, and an update keeps them from the stored page.
+ * Frontmatter fields the library writes itself: lifecycle operations, the write guard and the links. They are left out of the digest that
+ * tells an unchanged page from one changed by hand, and an update keeps them from the stored page.
  */
 const LIBRARY_FIELDS = [
   'revision', 'lifecycle', 'lifecycle_at', 'lifecycle_reason', 'superseded_by', 'supersedes', 'valid_until', 'conflicted', 'conflict_with',
+  'relations',
 ] as const;
 const WITHDRAW_REASON = 'no longer in the reverie database';
 const SUPERSEDE_REASON = 'replaced in the reverie database';
@@ -92,6 +100,11 @@ const LAYER_OF_TABLE: Record<string, string> = { facts: 'fact', episodes: 'episo
 const OWN_ID_DIGEST_CHARS = 32;
 /** Omission fields that name a whole row of a link or a mention: the row is not carried over. */
 const ROW_FIELDS: readonly string[] = ['memory_id', 'entity_id', 'src_id', 'fact_id'];
+/** The source of a relation the import writes: a link of the database, which has no quote. */
+const REVERIE_SOURCE = 'reverie';
+/** A relation name as the link rules read it: uppercase letters, digits and underscores, and not the vague RELATED_TO. */
+const RELATION_NAME = /^[A-Z][A-Z0-9_]*$/;
+const REJECTED_RELATION_NAMES = new Set(['RELATED_TO']);
 
 export type ReverieAction =
   | 'create'
@@ -184,8 +197,36 @@ export interface ReverieImportReport {
   sums: ReverieSum[];
   /** Pages this run approved. */
   approved: number;
-  /** True when this run updates a page or sets a state, or finishes an interrupted state change: each needs OMC_WIKI_HISTORY=1. */
+  /** True when this run updates a page or sets a state, or finishes an interrupted state change: each of those needs OMC_WIKI_HISTORY=1. */
   historyRequired: boolean;
+  /** The links of the database and what became of each. `source` equals `linked` plus every count in `notLinked`. */
+  links: ReverieLinkReport;
+}
+
+/** The links of the database: memory edges and legacy fact links. Every link is counted once, as linked or as one reason it is not. */
+export interface ReverieLinkReport {
+  /** Links in the database. */
+  source: number;
+  /** Links that hold after the run: written now, or already there. */
+  linked: number;
+  /** Links written by this run. */
+  created: number;
+  /** Reverie relations of this run's pages that the database no longer names; removed by this run. */
+  removed: number;
+  notLinked: {
+    /** One end is not an entry of the database's import: it is missing, excluded by a tag, or left out by the mapping. */
+    missingEnd: number;
+    /** The link runs from an entry to itself. */
+    selfLink: number;
+    /** The kind is not a relation name; the kind stays in imported_from.edges. */
+    unknownKind: number;
+    /** One end is a page this run does not keep in sync: changed by hand, in conflict, or refused. */
+    notSynced: number;
+    /** The same kind from and to an entry is listed again. */
+    duplicate: number;
+    /** The page that holds the link could not be written. */
+    failed: number;
+  };
 }
 
 /** A page this run wrote: its content sum as the preview shows it, and the digest of its imported text, which tells a change made since. */
@@ -366,6 +407,7 @@ function withStoredState(page: WikiPage, stored: WikiPage): WikiPage {
     valid_until: fm.valid_until,
     conflicted: fm.conflicted,
     conflict_with: fm.conflict_with,
+    relations: fm.relations,
   };
   for (const field of LIBRARY_FIELDS) {
     if (frontmatter[field] === undefined) delete frontmatter[field];
@@ -1147,6 +1189,185 @@ function approveWritten(
   return approvals.length;
 }
 
+/** One link of the database as the rows give it: the two ids and the kind the database gives it. */
+interface LinkRow {
+  from: string;
+  to: string;
+  type: string;
+}
+
+/** The links the database holds: its memory edges, then its legacy fact links. */
+function linkRowsOf(snapshot: ReverieSnapshot): LinkRow[] {
+  return [
+    ...snapshot.edges.map((edge): LinkRow => ({ from: edge.srcId, to: edge.dstId, type: edge.edgeType })),
+    ...snapshot.legacyLinks.map((link): LinkRow => ({ from: link.factId, to: link.episodeId, type: link.linkType })),
+  ];
+}
+
+/** The relation name a kind of the database stands for, or null when the link rules do not accept it. */
+function relationNameOf(type: string): string | null {
+  const rel = type.trim().toUpperCase();
+  return RELATION_NAME.test(rel) && !REJECTED_RELATION_NAMES.has(rel) ? rel : null;
+}
+
+function relationKeyOf(rel: string, to: string): string {
+  return `${rel}\n${to}`;
+}
+
+/** A page this run keeps in sync: written or kept by the import, so its links are set from the database. */
+function inSync(item: PlanItem | undefined): item is PlanItem & { file: string } {
+  return item !== undefined && item.mapped !== null && item.file !== null
+    && (item.action === 'create' || item.action === 'update' || item.action === 'unchanged');
+}
+
+/** The links one page of this run should hold from the database, by relation key, and the reverie relations it keeps for other reasons. */
+interface LinkWish {
+  wanted: Map<string, WikiRelation>;
+  /** Reverie relations the page keeps although their link is not written this run: an end is not in sync, so the link is not judged. */
+  retained: Set<string>;
+}
+
+interface LinkPlan {
+  /** Every page this run keeps in sync, by file name. */
+  pages: Map<string, LinkWish>;
+  /** The links that did not become a relation, by reason; `failed` is counted when they are written. */
+  notLinked: Omit<ReverieLinkReport['notLinked'], 'failed'>;
+  /** The links in the database. */
+  source: number;
+}
+
+/** Which links of the database become relations of this run's pages, and why the others do not. */
+function planLinks(snapshot: ReverieSnapshot, mapping: ReverieMapping, items: PlanItem[]): LinkPlan {
+  const fileOf = new Map<string, string>();
+  for (const page of mapping.pages) {
+    const id = page.frontmatter.imported_from?.id;
+    if (id !== undefined && !fileOf.has(id)) fileOf.set(id, page.filename);
+  }
+  const itemOf = new Map<string, PlanItem>();
+  for (const item of items) {
+    if (item.mapped !== null) itemOf.set(item.mapped, item);
+  }
+  const pages = new Map<string, LinkWish>();
+  for (const item of items) {
+    if (inSync(item)) pages.set(item.file, { wanted: new Map(), retained: new Set() });
+  }
+  const rows = linkRowsOf(snapshot);
+  const notLinked = { missingEnd: 0, selfLink: 0, unknownKind: 0, notSynced: 0, duplicate: 0 };
+  for (const row of rows) {
+    const fromFile = fileOf.get(row.from);
+    const toFile = fileOf.get(row.to);
+    if (fromFile === undefined || toFile === undefined) {
+      notLinked.missingEnd += 1;
+      continue;
+    }
+    if (row.from === row.to) {
+      notLinked.selfLink += 1;
+      continue;
+    }
+    const rel = relationNameOf(row.type);
+    if (rel === null) {
+      notLinked.unknownKind += 1;
+      continue;
+    }
+    const owner = itemOf.get(fromFile);
+    const target = itemOf.get(toFile);
+    const wish = inSync(owner) ? pages.get(owner.file) : undefined;
+    if (wish === undefined || !inSync(target)) {
+      notLinked.notSynced += 1;
+      const targetFile = target?.file ?? null;
+      if (wish !== undefined && targetFile !== null) wish.retained.add(relationKeyOf(rel, targetFile));
+      continue;
+    }
+    const key = relationKeyOf(rel, target.file);
+    if (wish.wanted.has(key)) {
+      notLinked.duplicate += 1;
+      continue;
+    }
+    wish.wanted.set(key, { rel, to: target.file, source: REVERIE_SOURCE, evidence: '' });
+  }
+  return { pages, notLinked, source: rows.length };
+}
+
+/** The relations a page holds once this run's links are set: the kept ones, then the new ones. Counts what is added and removed. */
+function mergeLinks(existing: WikiRelation[], wish: LinkWish): { relations: WikiRelation[]; added: number; removed: number } {
+  const keep = new Set([...wish.wanted.keys(), ...wish.retained]);
+  const kept = existing.filter((relation) => relation.source !== REVERIE_SOURCE || keep.has(relationKeyOf(relation.rel, relation.to)));
+  const have = new Set(kept.filter((relation) => relation.source === REVERIE_SOURCE).map((relation) => relationKeyOf(relation.rel, relation.to)));
+  const added = [...wish.wanted].filter(([key]) => !have.has(key)).map(([, relation]) => relation);
+  return { relations: [...kept, ...added], added: added.length, removed: existing.length - kept.length };
+}
+
+interface LinkWrites {
+  linked: number;
+  created: number;
+  removed: number;
+  failed: number;
+}
+
+/** Sets one page's links. A page that cannot take them counts its links as failed, and the run goes on. */
+function linkFile(
+  root: GlobalWiki,
+  file: string,
+  wish: LinkWish,
+  apply: boolean,
+  writes: LinkWrites,
+  failures: Array<{ id: string; action: string; reason: string }>,
+): void {
+  const total = wish.wanted.size;
+  try {
+    const page = readPage(root, file);
+    if (apply && page === null) throw new Error('the page is not in the library');
+    const unreadable = page === null ? undefined : unreadableRelationsReason(page);
+    if (unreadable !== undefined) throw new Error(unreadable);
+    const merged = mergeLinks(page?.frontmatter.relations ?? [], wish);
+    if (apply && page !== null && (merged.added > 0 || merged.removed > 0)) {
+      const frontmatter: WikiPageFrontmatter = { ...page.frontmatter };
+      if (merged.relations.length > 0) frontmatter.relations = merged.relations;
+      else delete frontmatter.relations;
+      writePageUnsafe(root, { ...page, frontmatter }, { op: 'import' });
+    }
+    writes.linked += total;
+    writes.created += merged.added;
+    writes.removed += merged.removed;
+  } catch (error) {
+    writes.failed += total;
+    if (apply) failures.push({ id: file, action: 'link', reason: errorMessage(error) });
+  }
+}
+
+/**
+ * Sets the links of every page in `pages`, or only counts them (apply false). A batch of pages is written under one wiki lock, as the
+ * pages are. A read that has no page (a page this preview would create) holds no relation.
+ */
+function syncLinks(
+  root: GlobalWiki,
+  pages: Map<string, LinkWish>,
+  apply: boolean,
+  failures: Array<{ id: string; action: string; reason: string }>,
+): LinkWrites {
+  const writes: LinkWrites = { linked: 0, created: 0, removed: 0, failed: 0 };
+  const entries = [...pages];
+  for (let start = 0; start < entries.length; start += REVERIE_IMPORT_BATCH_ITEMS) {
+    const batch = entries.slice(start, start + REVERIE_IMPORT_BATCH_ITEMS);
+    const each = (): void => {
+      for (const [file, wish] of batch) linkFile(root, file, wish, apply, writes, failures);
+    };
+    if (apply) withWikiLock(root, each);
+    else each();
+  }
+  return writes;
+}
+
+function linkReportOf(plan: LinkPlan, writes: LinkWrites): ReverieLinkReport {
+  return {
+    source: plan.source,
+    linked: writes.linked,
+    created: writes.created,
+    removed: writes.removed,
+    notLinked: { ...plan.notLinked, failed: writes.failed },
+  };
+}
+
 /**
  * Imports the reverie database into the global library. Nothing is written unless `apply` is set. Throws when the database cannot be read,
  * when the journal cannot be read, or when the run is refused (off-record, or a write that needs OMC_WIKI_HISTORY=1 without it).
@@ -1158,7 +1379,8 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
   const source = (options.read ?? readReverieDb)(options.dbPath);
   const removals = source.facts.length + source.episodes.length + source.entities.length > 0;
   const excludeTags = options.excludeTags ?? [];
-  const mapping = mapReverieSnapshot(selectSnapshot(source, env, excludeTags));
+  const snapshot = selectSnapshot(source, env, excludeTags);
+  const mapping = mapReverieSnapshot(snapshot);
   const presence = presenceOf(source, excludeTags);
   const exportRecords = source.exportRecords ?? new Map<string, boolean>();
   // Only a copy of an export has records, so the registered projects are read only for it.
@@ -1187,6 +1409,7 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
 
   const preview = planNow();
   const secretIds = [...new Set(preview.items.filter((item) => item.secret).map((item) => item.id))];
+  const linkPlan = planLinks(snapshot, mapping, preview.items);
   const warnings: string[] = [];
   if (secretIds.length > 0 && env.OMC_EMBED_URL?.trim()) warnings.push(EMBED_WARNING);
   const report: ReverieImportReport = {
@@ -1206,6 +1429,7 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
     sums: sumsOf(preview),
     approved: 0,
     historyRequired: needsHistory(preview) || store.data.pending !== null,
+    links: linkReportOf(linkPlan, syncLinks(root, linkPlan.pages, false, [])),
   };
 
   let executed = preview;
@@ -1228,6 +1452,9 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
     try {
       writePages(root, executed, store, counts, options.batchItems ?? REVERIE_IMPORT_BATCH_ITEMS, options.afterBatch, failures);
       applied = applyStates(root, executed, store, blocked, failures);
+      // The links come after every page and state of the run, and before the approval: the approval names the file as it stands.
+      const writtenLinks = planLinks(snapshot, mapping, executed.items);
+      report.links = linkReportOf(writtenLinks, syncLinks(root, writtenLinks.pages, true, failures));
     } finally {
       // Approved last, and also when the run stops: a replacement writes the back link into the replacing page, so the sum is
       // taken after the states are set. A page whose replacing entry is left out by an excluded tag is not approved.
