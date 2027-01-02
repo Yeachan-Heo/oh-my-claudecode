@@ -13,6 +13,7 @@ import {
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
 
 const NOW = Date.parse('2026-12-30T21:00:00.000Z');
+const MINUTE_MS = 60_000;
 const minutesAgo = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
 
 function worker(overrides: Partial<SnapshotWorker> & Pick<SnapshotWorker, 'name'>): SnapshotWorker {
@@ -64,7 +65,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'the worker process has exited',
         since: minutesAgo(5),
         task_ids: ['1'],
-        key: 'dead:worker-1:1',
+        key: 'dead:worker-1::1',
       },
     ]);
   });
@@ -81,7 +82,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'needs API decision',
         since: minutesAgo(10),
         task_ids: ['2'],
-        key: 'blocked:worker-2:needs API decision',
+        key: `blocked:worker-2:needs API decision:${minutesAgo(10)}`,
       },
     ]);
   });
@@ -98,7 +99,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'the worker reported failed without a reason',
         since: null,
         task_ids: ['2'],
-        key: 'blocked:worker-2:the worker reported failed without a reason',
+        key: 'blocked:worker-2:the worker reported failed without a reason:',
       },
     ]);
   });
@@ -339,7 +340,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'the worker process has exited',
         since: minutesAgo(5),
         task_ids: ['11'],
-        key: 'dead:worker-10:11',
+        key: 'dead:worker-10::11',
       },
     ]);
   });
@@ -462,7 +463,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'the worker reported blocked without a reason',
         since: null,
         task_ids: ['2'],
-        key: 'blocked:worker-2:the worker reported blocked without a reason',
+        key: 'blocked:worker-2:the worker reported blocked without a reason:',
       },
     ]);
     expect(entries.map((entry) => formatWorkerAttention(entry, NOW))).toEqual([
@@ -1126,6 +1127,92 @@ describe('deriveWorkerAttention: remote link', () => {
         key: 'silent:worker-1',
       },
     ]);
+  });
+
+  // Fails on the previous code: a stall reason that is an array reached the reason, and formatWorkerAttention threw on it.
+  it('a stall reason that is not text gives the fixed reason text, and the line still formats', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-11',
+          stallReason: ['no_work_start_evidence'] as unknown as SnapshotWorker['stallReason'],
+          unchangedSince: minutesAgo(10),
+          status: { state: 'working', updated_at: minutesAgo(12) },
+          assignedTasks: ['12'],
+        }),
+      ],
+      [task('12', 'pending', { owner: 'worker-11' })],
+    );
+    const entries = deriveWorkerAttention(snapshot, { now: NOW, stallGraceMs: 0 });
+    expect(entries).toEqual([
+      {
+        worker: 'worker-11',
+        kind: 'not_reporting',
+        reason: 'the worker stopped reporting without a reason',
+        since: minutesAgo(12),
+        task_ids: ['12'],
+        key: 'not_reporting:worker-11:unknown',
+      },
+    ]);
+    expect(formatWorkerAttention(entries[0], NOW)).toBe(
+      `attention worker=worker-11 kind=not_reporting tasks=1 since=${minutesAgo(12)} for=12m reason="the worker stopped reporting without a reason"`,
+    );
+  });
+
+  // Fails on the previous code: the dead and blocked keys named no launch and no report, so a new launch had the same key.
+  it('a new launch of a worker with the same tasks gets new dead and blocked keys', () => {
+    const deadKeys = (attempt: string): string[] =>
+      deriveWorkerAttention(
+        snapshotOf(
+          [
+            worker({
+              name: 'worker-1',
+              liveness: 'dead',
+              providerLiveness: 'dead',
+              assignedTasks: ['1'],
+              status: { state: 'working', updated_at: minutesAgo(20), launch_attempt_id: attempt },
+            }),
+          ],
+          [task('1', 'in_progress', { owner: 'worker-1' })],
+        ),
+        { now: NOW },
+      ).map((entry) => entry.key);
+    expect(deadKeys('attempt-1')).toEqual(['dead:worker-1:attempt-1:1']);
+    expect(deadKeys('attempt-2')).toEqual(['dead:worker-1:attempt-2:1']);
+
+    const blockedKeys = (updatedAt: string): string[] =>
+      deriveWorkerAttention(
+        snapshotOf(
+          [worker({ name: 'worker-2', status: { state: 'blocked', reason: 'needs API decision', updated_at: updatedAt }, assignedTasks: ['2'] })],
+          [task('2', 'blocked', { owner: 'worker-2' })],
+        ),
+        { now: NOW },
+      ).map((entry) => entry.key);
+    expect(blockedKeys(minutesAgo(20))).toEqual([`blocked:worker-2:needs API decision:${minutesAgo(20)}`]);
+    expect(blockedKeys(minutesAgo(5))).not.toEqual(blockedKeys(minutesAgo(20)));
+  });
+
+  // Fails on the previous code: the kind did not exist, so a worker whose screen stayed unreadable never ended a wait.
+  it('an unreadable screen gives unreadable_screen once the wait has seen it unreadable for the silence threshold', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-7', paneState: undefined, assignedTasks: ['8'] })],
+      [task('8', 'in_progress', { owner: 'worker-7' })],
+    );
+    const unreadableFor = (minutes: number) => new Map([['worker-7', NOW - minutes * MINUTE_MS]]);
+
+    expect(deriveWorkerAttention(snapshot, { now: NOW, unreadableSince: unreadableFor(29) })).toEqual([]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW, unreadableSince: unreadableFor(30) })).toEqual([
+      {
+        worker: 'worker-7',
+        kind: 'unreadable_screen',
+        reason: 'the screen has not been readable for 30m',
+        since: minutesAgo(30),
+        task_ids: ['8'],
+        key: 'unreadable_screen:worker-7',
+      },
+    ]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW, silenceMs: 0, unreadableSince: unreadableFor(60) })).toEqual([]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
   });
 });
 

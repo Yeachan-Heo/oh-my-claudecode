@@ -431,7 +431,7 @@ describe('team wait: idle teams and blocked workers', () => {
   const idleAfterThreeMinutes = 3 * MINUTE;
 
   it('reports team_idle for a reported dead worker and a free partner after three minutes', async () => {
-    seedWaitState({ reported: { 'dead:worker-1:1': iso(T0) } });
+    seedWaitState({ reported: { 'dead:worker-1::1': iso(T0) } });
     const items = [task('1', 'in_progress', 'worker-1'), task('2', 'completed', 'worker-2')];
     const idle = snapshotOf([dead('worker-1'), worker('worker-2', { paneState: 'idle' })], items);
 
@@ -458,7 +458,7 @@ describe('team wait: idle teams and blocked workers', () => {
   });
 
   it('keeps a reported blocked worker with a busy pane out of team_idle', async () => {
-    seedWaitState({ reported: { 'blocked:worker-1:needs an answer': iso(T0) } });
+    seedWaitState({ reported: { 'blocked:worker-1:needs an answer:2026-12-31T08:00:00.000Z': iso(T0) } });
     const blocked = worker('worker-1', {
       status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) },
       paneState: 'busy',
@@ -471,7 +471,7 @@ describe('team wait: idle teams and blocked workers', () => {
   });
 
   it('counts a reported blocked worker with an idle pane as free, so team_idle ends the wait', async () => {
-    seedWaitState({ reported: { 'blocked:worker-1:needs an answer': iso(T0) } });
+    seedWaitState({ reported: { 'blocked:worker-1:needs an answer:2026-12-31T08:00:00.000Z': iso(T0) } });
     const blocked = worker('worker-1', {
       status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) },
       paneState: 'idle',
@@ -848,7 +848,7 @@ describe('team wait: leader questions', () => {
   });
 
   it('after the answer, a blocked worker alarms at once, also when its blockage was reported before the question', async () => {
-    seedWaitState({ reported: { 'blocked:worker-1:needs an answer': iso(T0) } });
+    seedWaitState({ reported: { 'blocked:worker-1:needs an answer:2026-12-31T08:00:00.000Z': iso(T0) } });
     const blocked = worker('worker-1', { status: { state: 'blocked', reason: 'needs an answer', updated_at: iso(T0) } });
     const items = [task('1', 'in_progress', 'worker-1')];
 
@@ -931,7 +931,7 @@ describe('team wait: leader questions', () => {
   });
 
   it('counts a dead worker with an open question as free, so team_idle still ends the wait', async () => {
-    seedWaitState({ reported: { 'dead:worker-1:1': iso(T0), 'question:q1': iso(T0) } });
+    seedWaitState({ reported: { 'dead:worker-1::1': iso(T0), 'question:q1': iso(T0) } });
     const items = [task('1', 'in_progress', 'worker-1'), task('2', 'completed', 'worker-2')];
 
     const result = await runWait(cwd, {
@@ -1083,7 +1083,7 @@ describe('team wait: remote links', () => {
   });
 
   it('does not end with team_idle for held work whose blocked status hides the held entry and whose pane is idle', async () => {
-    seedWaitState({ reported: { 'blocked:worker-1:needs an answer': iso(T0) } });
+    seedWaitState({ reported: { 'blocked:worker-1:needs an answer:2026-12-31T08:00:00.000Z': iso(T0) } });
     const blockedAndHeld = snapshotOf(
       [
         worker('worker-1', {
@@ -1136,7 +1136,7 @@ describe('team wait: takeover and state', () => {
     seedWaitState({ waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null } });
     lockHooks.beforeLock = () => seedWaitState({
       waiter: { token: 'dead-wait', pid: 999_999, process_started_at: null },
-      reported: { 'blocked:worker-1:needs an answer': iso(T0) },
+      reported: { 'blocked:worker-1:needs an answer:2026-12-31T08:00:00.000Z': iso(T0) },
     });
     const seen: Array<Record<string, string>> = [];
 
@@ -1148,7 +1148,7 @@ describe('team wait: takeover and state', () => {
     });
 
     expect(result).toMatchObject({ ok: true, reason: 'timeout' });
-    expect(seen[0]).toEqual({ 'blocked:worker-1:needs an answer': iso(T0) });
+    expect(seen[0]).toEqual({ 'blocked:worker-1:needs an answer:2026-12-31T08:00:00.000Z': iso(T0) });
   });
 
   it.skipIf(live === null)('takes over the live waiter seen at startup when the startup write failed', async () => {
@@ -1435,7 +1435,66 @@ describe('team wait: monitor failures, state and errors', () => {
     const result = await runWait(cwd, { snapshot: (at) => (at === T0 ? busy : blocked), workers: ['worker-1'] });
 
     expect(result).toMatchObject({ ok: true, reason: 'worker_blocked', waited_ms: TEAM_WAIT_POLL_MS });
-    expect(readWaitStateFile().reported).toEqual({ 'blocked:worker-1:needs an answer': iso(T0 + TEAM_WAIT_POLL_MS) });
+    expect(readWaitStateFile().reported).toEqual({
+      'blocked:worker-1:needs an answer:2026-12-31T08:00:00.000Z': iso(T0 + TEAM_WAIT_POLL_MS),
+    });
+  });
+
+  // Fails on the previous code: --timeout was not checked while the state could not be read, so the wait ran to monitor_failed.
+  it('ends with timeout when the monitor keeps failing and --timeout has passed', async () => {
+    const result = await runWait(cwd, { workers: ['worker-1'], snapshot: () => new Error('boom'), timeoutMinutes: 1 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+  });
+
+  it('ends with timeout when the team state cannot be read and --timeout has passed', async () => {
+    const result = await runWait(cwd, {
+      workers: ['worker-1'],
+      snapshot: () => busy,
+      config: (at) => {
+        if (at > T0) throw new Error('state gone');
+        return config(['worker-1']);
+      },
+      timeoutMinutes: 1,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout', waited_ms: MINUTE });
+  });
+
+  // Fails on the previous code: an unreadable screen had no attention entry, so only --timeout could end the wait.
+  it('reports worker_unreadable_screen once the screen has been unreadable for 30 minutes', async () => {
+    const unreadable = snapshotOf([worker('worker-1', { paneState: undefined, unchangedSince: undefined })], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, { snapshot: () => unreadable, workers: ['worker-1'], timeoutMinutes: 120 });
+
+    expect(result).toMatchObject({
+      ok: true,
+      reason: 'worker_unreadable_screen',
+      waited_ms: 30 * MINUTE,
+      workers: [{ worker: 'worker-1', kind: 'unreadable_screen', new: true }],
+    });
+  });
+
+  it('never reports an unreadable screen while the silence alarm is off', async () => {
+    const unreadable = snapshotOf([worker('worker-1', { paneState: undefined, unchangedSince: undefined })], [task('1', 'in_progress', 'worker-1')]);
+
+    const result = await runWait(cwd, { snapshot: () => unreadable, workers: ['worker-1'], silenceMinutes: 0, timeoutMinutes: 40 });
+
+    expect(result).toMatchObject({ ok: true, reason: 'timeout' });
+  });
+
+  it('counts the unreadable time again after the screen has been readable', async () => {
+    const items = [task('1', 'in_progress', 'worker-1')];
+    const unreadable = snapshotOf([worker('worker-1', { paneState: undefined, unchangedSince: undefined })], items);
+    const readable = snapshotOf([worker('worker-1')], items);
+
+    const result = await runWait(cwd, {
+      workers: ['worker-1'],
+      snapshot: (at) => (at >= T0 + 20 * MINUTE && at < T0 + 25 * MINUTE ? readable : unreadable),
+      timeoutMinutes: 120,
+    });
+
+    expect(result).toMatchObject({ ok: true, reason: 'worker_unreadable_screen', waited_ms: 55 * MINUTE });
   });
 
   it('reports team_not_found when the team has no config', async () => {

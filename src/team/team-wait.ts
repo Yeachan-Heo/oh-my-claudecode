@@ -20,6 +20,7 @@ import {
   DEFAULT_SILENCE_MS,
   STALL_GRACE_MS,
   deriveWorkerAttention,
+  isScreenUnreadable,
   isWorkerDead,
   silenceStartMs,
   workableTaskIds,
@@ -55,7 +56,13 @@ const QUESTION_TEXT_MAX_CHARS = 500;
  * Attention kinds that a worker with an open question does not end the wait with: it waits for the leader's answer.
  * Their keys are not reported either, so the blockage alarms at once after the answer.
  */
-const SILENCED_WHILE_ASKING: ReadonlySet<WorkerAttentionKind> = new Set(['blocked', 'waiting', 'not_reporting', 'silent']);
+const SILENCED_WHILE_ASKING: ReadonlySet<WorkerAttentionKind> = new Set([
+  'blocked',
+  'waiting',
+  'not_reporting',
+  'silent',
+  'unreadable_screen',
+]);
 
 /** Reasons that end a wait, in the order they are checked. */
 export const TEAM_WAIT_REASONS = [
@@ -74,6 +81,7 @@ export const TEAM_WAIT_REASONS = [
   'worker_remote_work_held',
   'worker_not_reporting',
   'worker_silent',
+  'worker_unreadable_screen',
   'team_idle',
   'timeout',
 ] as const;
@@ -97,6 +105,7 @@ const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
   remote_work_held: 'worker_remote_work_held',
   not_reporting: 'worker_not_reporting',
   silent: 'worker_silent',
+  unreadable_screen: 'worker_unreadable_screen',
 };
 
 /** Attention reasons in table order; the first new one ends the wait. */
@@ -110,6 +119,7 @@ const ATTENTION_REASON_ORDER: readonly TeamWaitReason[] = [
   'worker_remote_work_held',
   'worker_not_reporting',
   'worker_silent',
+  'worker_unreadable_screen',
 ];
 
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
@@ -390,6 +400,7 @@ function isFreeWorker(
   if (
     attention &&
     attention.kind !== 'silent' &&
+    attention.kind !== 'unreadable_screen' &&
     attention.kind !== 'remote_disconnected' &&
     worker.paneState !== 'busy'
   ) {
@@ -479,6 +490,7 @@ function reasonStep(reason: TeamWaitReason, team: string, blockedIds: string[], 
       return `The leader's worker branch does not take the worker's commits. Do what the worker's reason in this result says, then run ${waitAgain()}.`;
     case 'worker_not_reporting':
     case 'worker_silent':
+    case 'worker_unreadable_screen':
       return `Look at the worker pane before you act; nothing was stopped. Then run ${waitAgain()}.`;
     case 'team_idle':
       return 'Open tasks remain but no worker is on them. Assign, unblock or recover them before you wait again.';
@@ -568,6 +580,8 @@ export async function waitForTeam(
 
   let failures = 0;
   let lastError = '';
+  // When each worker's screen was first seen unreadable in this wait; a readable screen starts over.
+  const unreadableSince = new Map<string, number>();
   // Keys and dead keys of the previous successful round; null or empty after a failed round.
   let previousKeys: Set<string> | null = null;
   let previousDeadKeys = new Set<string>();
@@ -615,6 +629,12 @@ export async function waitForTeam(
         await release();
         return failure('monitor_failed', lastError);
       }
+      // The timeout ends the wait even while the state cannot be read: no round is left to check it in.
+      const failedAt = now();
+      if (options.timeoutMs !== undefined && failedAt - startedAt >= options.timeoutMs) {
+        await release();
+        return done('timeout', failedAt, null, [], []);
+      }
       await sleep(TEAM_WAIT_POLL_MS);
       continue;
     }
@@ -644,7 +664,11 @@ export async function waitForTeam(
 
     const recovering = recoveringWorker(cfg, at);
     const sleeping = sleepInProgress(cfg);
-    const attention = deriveWorkerAttention(snap, { now: at, silenceMs: options.silenceMs }).filter(
+    for (const worker of snap.workers) {
+      if (!isScreenUnreadable(worker)) unreadableSince.delete(worker.name);
+      else if (!unreadableSince.has(worker.name)) unreadableSince.set(worker.name, at);
+    }
+    const attention = deriveWorkerAttention(snap, { now: at, silenceMs: options.silenceMs, unreadableSince }).filter(
       (entry) => !(entry.kind === 'dead' && (entry.worker === recovering || sleeping)),
     );
     const attentionByWorker = new Map(attention.map((entry) => [entry.worker, entry] as const));
