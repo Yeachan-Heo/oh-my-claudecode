@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { ConfigJson } from '../config-store.js';
 import { missingNeeds, type NeedContext } from '../needs.js';
-import type { Need } from '../types.js';
+import { readsSessionLayers, REGISTRY } from '../registry.js';
+import type { FeatureEntry, Need } from '../types.js';
 
 let dir: string;
 
@@ -111,5 +112,38 @@ describe('env needs read a 0 as the program does', () => {
     const roots: Need = { kind: 'env', anyOf: ['OMC_COORDINATOR_MCP_ROOTS'] };
     const token: Need = { kind: 'env', anyOf: ['OMC_TOOLS_HTTP_TOKEN'] };
     expect(missingNeeds([roots, token], contextWithEnv({ OMC_COORDINATOR_MCP_ROOTS: '0', OMC_TOOLS_HTTP_TOKEN: '0' }))).toEqual([]);
+  });
+});
+
+/** The registry entry with this id. */
+function entryOf(id: string): FeatureEntry {
+  const entry = REGISTRY.features.find((candidate) => candidate.id === id);
+  if (entry === undefined) throw new Error(`no registry entry ${id}`);
+  return entry;
+}
+
+describe('session-read and endpoint-profile needs', () => {
+  it('counts OMC_JEV_ENDPOINT_PROFILE as the Jev endpoint that jev-onnx asks for', () => {
+    const endpoint = entryOf('jev-onnx').needs.filter((need) => need.kind === 'env');
+    expect(missingNeeds(endpoint, contextWithEnv({ OMC_JEV_ENDPOINT_PROFILE: 'local' }))).toEqual([]);
+    expect(missingNeeds(endpoint, contextWithEnv({}))).toEqual(['Set OMC_JEV_ENDPOINT or OMC_JEV_ENDPOINT_PROFILE.']);
+  });
+
+  it('has the session read both Jev endpoint variables of jev-onnx, so settings.json values count', () => {
+    expect(readsSessionLayers(entryOf('jev-onnx'), 'OMC_JEV_ENDPOINT_PROFILE')).toBe(true);
+    expect(readsSessionLayers(entryOf('jev-onnx'), 'OMC_JEV_ENDPOINT')).toBe(true);
+  });
+
+  it('has the session read the suggestion switch of review-suggest-units, which the review skill checks', () => {
+    expect(readsSessionLayers(entryOf('review-suggest-units'), 'OMC_REVIEW_SUGGEST_UNITS')).toBe(true);
+  });
+
+  it('asks for git, jq and gh, which the PR consent review runs on', () => {
+    const context = { ...contextWith({}), processEnv: { PATH: '' } };
+    expect(missingNeeds(entryOf('psm-pr-consent').needs, context)).toEqual([
+      'git is not on PATH.',
+      'jq is not on PATH.',
+      'gh is not on PATH.',
+    ]);
   });
 });

@@ -23,7 +23,8 @@ const file: GroupFile = {
         },
       ],
       surface: 'session',
-      needs: [],
+      // psm.sh checks git and jq on every run (check_dependencies) and gh in review and approve (cmd_review, cmd_approve).
+      needs: [{ kind: 'program', anyOf: ['git'] }, { kind: 'program', anyOf: ['jq'] }, { kind: 'program', anyOf: ['gh'] }],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -34,7 +35,8 @@ const file: GroupFile = {
       switch: { kind: 'env', env: 'OMC_REVIEW_SUGGEST_UNITS', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],
-      surface: 'cli',
+      // skills/review/SKILL.md makes Claude check it in the session and run the plan command; src/cli/commands/review.ts reads it as well.
+      surface: 'both',
       needs: [],
       docs: 'docs/REFERENCE.md',
     },

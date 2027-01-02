@@ -5,6 +5,7 @@
  * shared import store. The account and the key are the caller's; nothing here is sent to any other host.
  */
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
+import { getGitTopLevel } from '../../lib/worktree-paths.js';
 import { importText, importedVersions, isImported, normalizedDigest, storeImported, type ImportItem } from './imported.js';
 
 export type ImportProvider = 'mem0' | 'supermemory';
@@ -165,7 +166,8 @@ function keptText(provider: ImportProvider, row: Row, documents: boolean, now: n
  * before any request is sent, dry run included.
  */
 export async function importProviderMemories(options: ProviderImportOptions): Promise<ProviderImportReport> {
-  if (isExternalLLMDisabled(options.projectRoot)) {
+  // The project file that can set the switch is the one at the top of the git checkout of the process directory.
+  if (isExternalLLMDisabled(getGitTopLevel() ?? process.cwd())) {
     throw new Error(`import from ${options.provider} is refused: security.disableExternalLLM is set, so no request is sent to the ${options.provider} service`);
   }
   validateProviderImport(options);

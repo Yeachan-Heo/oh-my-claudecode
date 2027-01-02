@@ -2,10 +2,12 @@
  * Sub-step d: import from Mem0 and Supermemory through their HTTP APIs, tested against a local HTTP server.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryImportFromCommand } from '../../../cli/commands/memory-bundle.js';
 import { readAllPages } from '../../../hooks/wiki/storage.js';
+import { clearSecurityConfigCache } from '../../../lib/security-config.js';
 import { tempDir, writeText } from './test-helpers.js';
 
 interface Recorded { method: string; url: string; body: string; authorization: string }
@@ -68,12 +70,17 @@ function mem0Handler(total = 405): (req: IncomingMessage, res: ServerResponse) =
 
 describe('omc memory import --from mem0|supermemory', () => {
   let project: string;
+  let previousCwd: string;
   let logged: string[];
   let errored: string[];
   let fakes: Fake[];
 
   beforeEach(() => {
-    project = tempDir('omc-provider-project-');
+    project = realpathSync.native(tempDir('omc-provider-project-'));
+    // The switch is read from the checkout of the process directory, so the process runs in the test project.
+    previousCwd = process.cwd();
+    process.chdir(project);
+    clearSecurityConfigCache();
     logged = [];
     errored = [];
     fakes = [];
@@ -83,6 +90,8 @@ describe('omc memory import --from mem0|supermemory', () => {
 
   afterEach(async () => {
     await Promise.all(fakes.map((fake) => fake.close()));
+    process.chdir(previousCwd);
+    clearSecurityConfigCache();
     vi.unstubAllEnvs();
     vi.restoreAllMocks();
   });
@@ -164,6 +173,17 @@ describe('omc memory import --from mem0|supermemory', () => {
     expect(errored.join('\n')).toContain('import from supermemory is refused: security.disableExternalLLM is set');
     expect(fake.requests).toHaveLength(0);
     expect(await readAllPages(project)).toHaveLength(0);
+  });
+
+  it('refuses a Mem0 import when only the process checkout sets disableExternalLLM, not the --project directory', async () => {
+    writeText(join(project, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    const other = tempDir('omc-provider-other-');
+    const fake = await startFake(mem0Handler());
+    fakes.push(fake);
+    expect(await memoryImportFromCommand('mem0', { project: other, sourceAccount: 'a', user: 'user1', baseUrl: fake.baseUrl, env: key })).toBe(1);
+    expect(errored.join('\n')).toContain('import from mem0 is refused: security.disableExternalLLM is set');
+    expect(fake.requests).toHaveLength(0);
+    expect(await readAllPages(other)).toHaveLength(0);
   });
 
   it('keeps records with the same ID from two accounts apart', async () => {
