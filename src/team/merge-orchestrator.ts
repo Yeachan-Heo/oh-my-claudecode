@@ -764,7 +764,7 @@ export async function startMergeOrchestrator(
   }
 
   /** Keeps the dropped leader commits that a held worker has, so the hold outlasts the leader's reflog. False if Git refused: that is owed. */
-  function recordCarriedCommits(entry: WorkerEntry, commits: string[], workerSha: string): boolean {
+  function recordCarriedCommits(entry: WorkerEntry, commits: string[], { workerSha, leaderSha }: WorkerTips): boolean {
     const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
     const carriedDropped = commits.filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
     if (carriedDropped.length > 0) {
@@ -782,7 +782,7 @@ export async function startMergeOrchestrator(
       // After a rewrite, only the history of the tip before leads from a dropped line to an edited one, so the record has both.
       if (commits.length > 0) {
         const saved = loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch);
-        const tip = carryingTipAt(config.repoRoot, saved, workerSha);
+        const tip = carryingTipAt(config.repoRoot, saved, workerSha, leaderSha);
         if (tip !== saved) pinCarryingTip(config.repoRoot, config.teamName, entry.workerBranch, tip);
       }
     } catch {
@@ -803,7 +803,7 @@ export async function startMergeOrchestrator(
       const saved = loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch);
       const bases = mergeBases(workerSha, leaderSha);
       if (saved === undefined || bases.length === 0) return false;
-      const tip = carryingTipAt(config.repoRoot, saved, workerSha);
+      const tip = carryingTipAt(config.repoRoot, saved, workerSha, leaderSha);
       return keepsRemovalOf(config.repoRoot, sha, tip, bases, bases[0]!) || keepsModeChangeOf(config.repoRoot, sha, tip, bases, bases[0]!);
     };
     const released = hadCommits.filter((sha) => tips === undefined || isMissingObject(sha) || isDroppedLeaderCommit(sha, tips.leaderSha)
@@ -849,7 +849,7 @@ export async function startMergeOrchestrator(
           if (changed) persistState();
         }
         // The worker's base can be one that both still have. Without this record it would count again once the reflog has expired.
-        const recorded = recordCarriedCommits(entry, droppedCommitsToRecord(entry.workerBranch, tips), tips.workerSha);
+        const recorded = recordCarriedCommits(entry, droppedCommitsToRecord(entry.workerBranch, tips), tips);
         await reportUnknownBase(entry, tips);
         if (!recorded) entry.noticeOwed = true; // the message does not settle the evidence
       }
@@ -862,7 +862,7 @@ export async function startMergeOrchestrator(
       heldWorkers.set(heldName, saved);
       if (!saved) entry.noticeOwed = true; // the next poll checks the worker again, although nothing moved
     }
-    recordCarriedCommits(entry, droppedCommitsToRecord(entry.workerBranch, tips), tips.workerSha);
+    recordCarriedCommits(entry, droppedCommitsToRecord(entry.workerBranch, tips), tips);
     if (entry.withdrawnReported) return;
     const told = await tellLeader(entry, formatWorkerWithdrawnMessage({
       workerName: entry.workerName,
@@ -1588,7 +1588,7 @@ export async function startMergeOrchestrator(
   function keepsEditedWorkOfHeldTip(sha: string, bases: string[], workerBranch: string, { workerSha, leaderSha }: WorkerTips): boolean {
     const saved = loadCarryingTip(config.repoRoot, config.teamName, workerBranch);
     if (saved === undefined || !isAncestor(sha, saved) || isAncestor(sha, workerSha)) return false;
-    const tip = carryingTipAt(config.repoRoot, saved, workerSha);
+    const tip = carryingTipAt(config.repoRoot, saved, workerSha, leaderSha);
     return keepsOpaqueFileOf(config.repoRoot, sha, leaderSha, tip) || keepsRemovalOf(config.repoRoot, sha, tip, bases, leaderSha)
       || keepsModeChangeOf(config.repoRoot, sha, tip, bases, leaderSha) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
   }

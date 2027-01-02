@@ -1,4 +1,4 @@
-import { blobHunksOf } from './line-history.js';
+import { blobHunksOf, withoutComments } from './line-history.js';
 import { JOINED_HISTORY, SYMLINK_MODE, changedPaths, entryAt, git, renamesSince } from './undone-change.js';
 
 /**
@@ -18,10 +18,36 @@ function statesOf(repoRoot: string, tip: string, commit: string): string[] {
   return states.filter((state) => state === tip || state === commit || since.has(state));
 }
 
+/** Finds a file of the version before `commit` in each of these commits, also where one renamed it and then has another file at its old path. */
+function entriesIn(repoRoot: string, commit: string, shas: string[]): (path: string) => Array<ReturnType<typeof entryAt>> {
+  const renames = new Map<string, ReturnType<typeof renamesSince>>();
+  return (path) => shas.map((sha) => {
+    if (!renames.has(sha)) renames.set(sha, renamesSince(repoRoot, `${commit}^`, sha));
+    return [...(renames.get(sha)!.get(path) ?? []), path].map((name) => entryAt(repoRoot, sha, name)).find((entry) => entry !== undefined);
+  });
+}
+
 /** The numbers of the lines of one file version that another does not have. */
 function lacked(repoRoot: string, from: string, to: string): Set<number> {
   const lines = new Set<number>();
   for (const { start, end } of blobHunksOf(repoRoot, from, to)) for (let line = start; line < end; line += 1) lines.add(line);
+  return lines;
+}
+
+/** The same for a version of the worker, where a line that only got another comment in its place is still there. */
+function takenOut(repoRoot: string, from: string, to: string): Set<number> {
+  const lines = new Set<number>();
+  for (const { start, end, text } of blobHunksOf(repoRoot, from, to)) {
+    const codeWith = (sign: string): string[] => text.split('\n').filter((line) => line.startsWith(sign)).map((line) => withoutComments(line.slice(1)).trim());
+    const added = codeWith('+');
+    const removed = codeWith('-');
+    for (let line = start; line < end; line += 1) {
+      const code = removed[line - start];
+      const at = code ? added.indexOf(code) : -1;
+      if (at < 0) lines.add(line);
+      else added.splice(at, 1);
+    }
+  }
   return lines;
 }
 
@@ -37,10 +63,11 @@ export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, ba
   const links = changes.filter(([, { from, to }]) => (from.mode === SYMLINK_MODE || from.mode === '160000') && to.mode === '000000');
   if ((files.length === 0 && links.length === 0) || bases.length === 0) return false;
   const states = statesOf(repoRoot, tip, commit);
+  const othersAt = entriesIn(repoRoot, commit, [leaderSha, ...bases]);
   let renames: Map<string, Set<string>> | undefined;
   const renamed = (path: string): Set<string> | undefined => (renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path);
   const keepsFile = files.some(([path, { from, to }]) => {
-    const others = [leaderSha, ...bases].map((sha) => entryAt(repoRoot, sha, path));
+    const others = othersAt(path);
     if (others.some((entry) => !entry?.mode.startsWith('100'))) return false;
     if (!to.mode.startsWith('100')) {
       return states.every((state) => entryAt(repoRoot, state, path) === undefined)
@@ -50,21 +77,21 @@ export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, ba
     const left = lacked(repoRoot, from.sha, to.sha);
     for (const entry of others) for (const line of lacked(repoRoot, from.sha, entry!.sha)) left.delete(line);
     if (left.size === 0) return false;
-    const names = [path, ...(renamed(path) ?? [])];
+    const names = [...(renamed(path) ?? []), path];
     const seen = new Set<string>();
     for (const state of states) {
       const entry = names.map((name) => entryAt(repoRoot, state, name)).find((found) => found?.mode.startsWith('100'));
       if (!entry) return false;
       if (seen.has(entry.sha)) continue;
       seen.add(entry.sha);
-      const gone = lacked(repoRoot, from.sha, entry.sha);
+      const gone = takenOut(repoRoot, from.sha, entry.sha);
       for (const line of left) if (!gone.has(line)) left.delete(line);
       if (left.size === 0) return false;
     }
     return true;
   });
   const keepsLink = links.some(([path, { from }]) => {
-    const others = [leaderSha, ...bases].map((sha) => entryAt(repoRoot, sha, path));
+    const others = othersAt(path);
     if (others.some((entry) => entry?.mode !== from.mode)) return false;
     return states.every((state) => entryAt(repoRoot, state, path) === undefined)
       // A worker that has the entry under a new name did not keep its removal.
@@ -82,11 +109,12 @@ export function keepsModeChangeOf(repoRoot: string, commit: string, tip: string,
     .filter(([, { from, to }]) => from.mode !== to.mode && from.mode.startsWith('100') && to.mode.startsWith('100'));
   if (changes.length === 0 || bases.length === 0) return false;
   const states = statesOf(repoRoot, tip, commit);
+  const othersAt = entriesIn(repoRoot, commit, [leaderSha, ...bases]);
   let renames: Map<string, Set<string>> | undefined;
   return changes.some(([path, { from, to }]) => {
-    const others = [leaderSha, ...bases].map((sha) => entryAt(repoRoot, sha, path));
+    const others = othersAt(path);
     if (others.some((entry) => entry?.mode !== from.mode)) return false;
-    const names = [path, ...((renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path) ?? [])];
+    const names = [...((renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path) ?? []), path];
     return states.every((state) => {
       const entry = names.map((name) => entryAt(repoRoot, state, name)).find((found) => found?.mode.startsWith('100'));
       return entry?.mode === to.mode;
