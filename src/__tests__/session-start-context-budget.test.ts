@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
+import { createHash } from "crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, join } from "path";
@@ -877,6 +878,57 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     const script = scriptWithBridge(OLD_BRIDGE);
     const context = runHook(script, project, home, { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT });
     expectFallback(context);
+  }, 30_000);
+
+  // The summary of the project memory with the given notes, in a copy whose storage stub returns them. The formatter writes the text of each note,
+  // so the test sees which notes the summary shows. The bridge is the stand-in given (the memory module).
+  function scriptWithNotes(bridge: string, notes: unknown[]): string {
+    const script = scriptWithBridge(bridge);
+    const copy = dirname(dirname(script));
+    writeFileSync(join(copy, "package.json"), '{ "type": "module" }\n', "utf-8");
+    const hooks = join(copy, "dist", "hooks");
+    mkdirSync(join(hooks, "project-memory"), { recursive: true });
+    mkdirSync(join(hooks, "rules-injector"), { recursive: true });
+    const memory = { version: "1.0.0", userDirectives: [], customNotes: notes, hotPaths: [] };
+    writeFileSync(join(hooks, "project-memory", "storage.js"), `export async function loadProjectMemory() { return ${JSON.stringify(memory)}; }\n`, "utf-8");
+    writeFileSync(
+      join(hooks, "project-memory", "formatter.js"),
+      "export function formatContextSummary(memory) { return memory.customNotes.map((note) => note.content).join('\\n'); }\n",
+      "utf-8",
+    );
+    writeFileSync(join(hooks, "rules-injector", "finder.js"), "export function findProjectRoot(directory) { return directory; }\n", "utf-8");
+    return script;
+  }
+
+  // Three notes: a plain one, one moved to a wiki page with its text unchanged, and one moved whose text was edited after the move.
+  function notesWithMoved(): unknown[] {
+    const moved = "MOVED-NOTE-MARK moved text";
+    const edited = "EDITED-NOTE-MARK text";
+    return [
+      { timestamp: 1, source: "manual", category: "general", content: "PLAIN-NOTE-MARK plain text" },
+      { timestamp: 2, source: "manual", category: "general", content: moved, moved: { page: "moved.md", sha256: createHash("sha256").update(moved).digest("hex") } },
+      { timestamp: 3, source: "manual", category: "general", content: `${edited} changed`, moved: { page: "edited.md", sha256: createHash("sha256").update(edited).digest("hex") } },
+    ];
+  }
+
+  it("leaves the notes moved to a wiki page out of the summary when the memory module does not answer under OMC_MEMORY=1", () => {
+    const marker = join(base, "hanging-memory-called");
+    const script = scriptWithNotes(hangingBridge(marker), notesWithMoved());
+    const context = runHook(script, project, home, { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: "" });
+    expect(existsSync(marker)).toBe(true);
+    expect(context).toContain("PLAIN-NOTE-MARK");
+    // The text changed after the move, so the note is shown again.
+    expect(context).toContain("EDITED-NOTE-MARK");
+    expect(context).not.toContain("MOVED-NOTE-MARK");
+  }, 30_000);
+
+  it("shows the notes moved to a wiki page in the summary without the memory switch when the memory module does not answer", () => {
+    const marker = join(base, "hanging-memory-called");
+    const script = scriptWithNotes(hangingBridge(marker), notesWithMoved());
+    const context = runHook(script, project, home, { CLAUDE_PLUGIN_ROOT: "" });
+    expect(context).toContain("PLAIN-NOTE-MARK");
+    expect(context).toContain("EDITED-NOTE-MARK");
+    expect(context).toContain("MOVED-NOTE-MARK");
   }, 30_000);
 
   it("says the project rules are not shown when the memory module gives no answer outside a project", () => {
