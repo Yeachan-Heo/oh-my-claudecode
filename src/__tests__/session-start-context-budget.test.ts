@@ -643,7 +643,7 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context).not.toContain("[MEMORY CONTEXT]");
   });
 
-  it("counts a page as shown only when the output carries its memory section whole", () => {
+  it("counts a page as shown only when the output carries its line", () => {
     writeApprovedPage("deploy.md", "Deploy", "Deploy ships on Thursday");
     const memoryRoot = resolvedMemoryRoot();
     // A budget that cannot hold the memory section: the section is left out, so its page is not recorded.
@@ -654,6 +654,113 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context).toContain("(wiki:deploy)");
     expect(Object.keys(readState(memoryRoot, SESSION_ID).injected)).toContain("wiki:deploy");
   });
+
+  // Eight approved pages, one line each, as the memory module gives them. Each line is about 180 characters.
+  const PAGE_LINES = Array.from({ length: 8 }, (_, index) => `- Page ${index} (wiki:page-${index}): PAGE-${index}-MARK ${"filler ".repeat(20)}`);
+
+  function pagesAnswer(lines: string[]): unknown {
+    return {
+      blocks: [{ kind: "pages", text: lines.join("\n") }],
+      shown: lines.map((_, index) => ({ id: `wiki:page-${index}`, sha256: `page-sha-${index}`, preview: `PAGE-${index}-MARK` })),
+      waitingLine: null,
+    };
+  }
+
+  function emptyAnswer(): unknown {
+    return { blocks: [], shown: [], waitingLine: null };
+  }
+
+  // The indexes of the pages whose line the context carries.
+  function visiblePages(context: string): number[] {
+    return PAGE_LINES.map((_, index) => index).filter((index) => context.includes(`(wiki:page-${index}): `));
+  }
+
+  function committedIds(marker: string): string[] {
+    return (JSON.parse(readFileSync(marker, "utf-8")) as { shown: Array<{ id: string }> }).shown.map((item) => item.id);
+  }
+
+  // A plan of this branch, written by another session, so the start offers its full form as the plan test above does.
+  function writeBranchPlan(): void {
+    const planPath = join(project, ".omc", "plans", "small-plan.md");
+    mkdirSync(dirname(planPath), { recursive: true });
+    mkdirSync(join(project, ".omc", "state"), { recursive: true });
+    writeFileSync(planPath, "# Small plan\n\n- [ ] finish the work\n\nPLAN-TAIL-MARK\n", "utf-8");
+    const branch = readFileSync(join(project, ".git", "HEAD"), "utf-8").trim().replace(/^ref: refs\/heads\//, "");
+    writeFileSync(
+      join(project, ".omc", "state", "plan-pointer.jsonl"),
+      `${JSON.stringify({ path: planPath, session_id: "another-session", branch, recorded_at: new Date().toISOString() })}\n`,
+      "utf-8",
+    );
+  }
+
+  // A PreCompact checkpoint of this project, restored by a compaction start.
+  function writeCheckpoint(): void {
+    const checkpoints = join(project, ".omc", "state", "checkpoints");
+    mkdirSync(checkpoints, { recursive: true });
+    writeFileSync(
+      join(checkpoints, "checkpoint-small-budget.json"),
+      JSON.stringify({ session_id: "budget-env", created_at: new Date().toISOString(), trigger: "auto", active_modes: {} }),
+      "utf-8",
+    );
+  }
+
+  it("keeps the pages that fit at a small budget, counts the rest, and keeps the plan", () => {
+    writeBranchPlan();
+    const env = { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT };
+    const baseContext = runHook(scriptWithBridge(answeringBridge(emptyAnswer(), join(base, "pages-base"))), project, home, env);
+    expect(baseContext).toContain("PLAN-TAIL-MARK");
+    // About three of the eight pages fit beside the start without them.
+    const budget = baseContext.length + 4 * 180;
+    const marker = join(base, "pages-small");
+    const context = runHook(scriptWithBridge(answeringBridge(pagesAnswer(PAGE_LINES), marker)), project, home, {
+      ...env,
+      OMC_SESSION_START_CONTEXT_BUDGET: String(budget),
+    });
+    expect(context.length).toBeLessThanOrEqual(budget);
+    const visible = visiblePages(context);
+    expect(visible.length).toBeGreaterThan(0);
+    expect(visible.length).toBeLessThan(PAGE_LINES.length);
+    // The pages that fit are the first ones, in order.
+    expect(visible).toEqual(visible.map((_, position) => position));
+    expect(context).toContain(`${PAGE_LINES.length - visible.length} memory items omitted; use recall_search`);
+    expect(context).toContain("PLAN-TAIL-MARK");
+    // Only the pages whose line is in the output count as shown.
+    expect(committedIds(marker)).toEqual(visible.map((index) => `wiki:page-${index}`));
+  }, 30_000);
+
+  it("keeps the checkpoint restore at a small budget, and the pages that fit beside it", () => {
+    writeCheckpoint();
+    const env = { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT };
+    const baseContext = runHook(scriptWithBridge(answeringBridge(emptyAnswer(), join(base, "checkpoint-base"))), project, home, env, "compact");
+    expect(baseContext).toContain("[PRECOMPACT CHECKPOINT RESTORED]");
+    const budget = baseContext.length + 4 * 180;
+    const marker = join(base, "checkpoint-small");
+    const context = runHook(
+      scriptWithBridge(answeringBridge(pagesAnswer(PAGE_LINES), marker)),
+      project,
+      home,
+      { ...env, OMC_SESSION_START_CONTEXT_BUDGET: String(budget) },
+      "compact",
+    );
+    expect(context.length).toBeLessThanOrEqual(budget);
+    expect(context).toContain("[PRECOMPACT CHECKPOINT RESTORED]");
+    const visible = visiblePages(context);
+    expect(visible.length).toBeGreaterThan(0);
+    expect(visible.length).toBeLessThan(PAGE_LINES.length);
+    expect(context).toContain(`${PAGE_LINES.length - visible.length} memory items omitted; use recall_search`);
+    expect(committedIds(marker)).toEqual(visible.map((index) => `wiki:page-${index}`));
+  }, 30_000);
+
+  it("shows every approved page, with no count, at the default budget", () => {
+    const marker = join(base, "pages-large");
+    const context = runHook(scriptWithBridge(answeringBridge(pagesAnswer(PAGE_LINES), marker)), project, home, {
+      OMC_MEMORY: "1",
+      CLAUDE_PLUGIN_ROOT: REPO_ROOT,
+    });
+    for (const line of PAGE_LINES) expect(context).toContain(line);
+    expect(context).not.toContain("memory items omitted");
+    expect(committedIds(marker)).toEqual(PAGE_LINES.map((_, index) => `wiki:page-${index}`));
+  }, 30_000);
 
   it("keeps the rules when the memory pages would push the plan out of the context", async () => {
     // The Priority Context (about 3,900 characters) and the full plan (about 1,100) fit together, and so do the rules and the project

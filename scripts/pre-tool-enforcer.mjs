@@ -34,7 +34,7 @@ import { evaluateReadBudget, evaluateReadHistoryContext, skeletonMayShow } from 
 import { readDedupDenial } from './lib/read-dedup.mjs';
 import { fileObservationRows, HISTORY_CONTEXT_BYTES, timelineText } from './lib/read-gate-history.mjs';
 import { writeReadSkeleton } from './lib/code-skeleton.mjs';
-import { findWorkspaceRoot, projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { projectRootOf, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { readStdin } from './lib/stdin.mjs';
 import { isBackgroundCall } from './lib/background-call.mjs';
 import { loadSecretLiterals } from './lib/secret-literals.mjs';
@@ -2026,55 +2026,6 @@ function getQuietLevel() {
 }
 
 /**
- * Resolve the .omc root directory for a given starting directory.
- *
- * Resolution order (mirrors src/lib/worktree-paths.ts getOmcRoot):
- *   1) OMC_STATE_DIR env — log a warning and fall through (full project-id
- *      derivation lives in the TS layer; use resolveOmcStateRoot() for async
- *      TS-backed OMC_STATE_DIR support in main()).
- *   2) Walk up from startDir looking for a .omc-workspace marker file.
- *      The first directory containing that file is the workspace anchor.
- *   3) git rev-parse --show-toplevel from startDir.
- *   4) Fallback to startDir itself.
- *
- * @param {string} startDir - Directory to resolve from (usually cwd from hook payload)
- * @returns {string} Absolute path to the .omc root directory
- */
-function resolveOmcRoot(startDir) {
-  const dir = startDir || process.cwd();
-
-  // 1) OMC_STATE_DIR: full project-id derivation is TS-only; warn and fall through.
-  if (process.env.OMC_STATE_DIR) {
-    process.stderr.write(
-      '[omc] OMC_STATE_DIR is set; resolveOmcRoot() falling through to workspace-marker ' +
-      'resolution. Use resolveOmcStateRoot() for full OMC_STATE_DIR support.\n'
-    );
-  }
-
-  // 2) The .omc-workspace marker, found by the shared walk that stops at $HOME before it tests a marker
-  const workspaceRoot = findWorkspaceRoot(dir);
-  if (workspaceRoot) return join(workspaceRoot, '.omc');
-
-  // 3) git rev-parse --show-toplevel
-  try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: dir,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: BOUNDED_GIT_TIMEOUT_MS,
-      windowsHide: true,
-    }).trim();
-    if (top) return join(top, '.omc');
-  } catch {
-    // not in a git repo — fall through
-  }
-
-  // 4) Fallback to startDir
-  return join(dir, '.omc');
-}
-
-
-/**
  * Resolve transcript path in worktree environments.
  * Mirrors logic used by context safety/guard hooks.
  */
@@ -2980,6 +2931,13 @@ function isSkillOffByState(name, directory) {
   return skillStatesEnabled() && skillStateOf(name, skillStateListsForHook(directory)).state === 'off';
 }
 
+// True for a bare skill name or one in the OMC namespace (oh-my-claudecode: or omc:), case-insensitive.
+function isOmcSkillReference(rawSkillName) {
+  if (typeof rawSkillName !== 'string') return false;
+  const lower = rawSkillName.toLowerCase();
+  return !lower.includes(':') || lower.startsWith('oh-my-claudecode:') || lower.startsWith('omc:');
+}
+
 // The skill name a Skill tool call gives, as the call gives it; undefined when it gives none.
 function rawSkillNameOf(data) {
   const toolInput = data.toolInput || data.tool_input || {};
@@ -3104,6 +3062,8 @@ function clearAwaitingConfirmationFlag(stateDir, stateName, sessionId) {
       if (pathHasSymbolicLink(stateDir, statePath) || !existsSync(statePath)) continue;
       const state = JSON.parse(readFileSync(statePath, 'utf-8'));
       if (!state || typeof state !== 'object' || !state.awaiting_confirmation) continue;
+      // A state tagged with another session belongs to that session: it is left as it is.
+      if (state.session_id && state.session_id !== safeSessionId) continue;
       delete state.awaiting_confirmation;
       atomicWriteFileSync(statePath, JSON.stringify(state, null, 2));
     } catch {
@@ -4833,8 +4793,8 @@ function endsOrReadsVoiceCall(input) {
   if (input?.action === 'get_status') return true;
   return input?.action === 'end_call' && input.text === undefined && input.task === undefined && input.pane === undefined;
 }
-// Whether a call to a memory tool writes. memory_save previews with preview: true; wiki_evidence writes on attach and on reconcile
-// with dryRun false (its default is a report); wiki_graph writes on export, wiki_merge on apply, wiki_relation_audit with verdicts and
+// Whether a call to a memory tool writes. memory_save previews with preview: true; wiki_evidence reads with get and with reconcile unless
+// dryRun is false, so any other action writes; wiki_graph writes on export, wiki_merge on apply, wiki_relation_audit with verdicts and
 // wiki_lint with writeReports. Everything else reads.
 function isMemoryWriteCall(tool, toolInput) {
   const input = toolInput !== null && typeof toolInput === 'object' ? toolInput : {};
@@ -4842,7 +4802,7 @@ function isMemoryWriteCall(tool, toolInput) {
   if (MEMORY_READ_ACTIONS.has(tool)) return !MEMORY_READ_ACTIONS.get(tool).includes(input.action);
   switch (tool) {
     case 'memory_save': return input.preview !== true;
-    case 'wiki_evidence': return input.action === 'attach' || (input.action === 'reconcile' && input.dryRun === false);
+    case 'wiki_evidence': return !(input.action === 'get' || (input.action === 'reconcile' && input.dryRun !== false));
     case 'wiki_graph': return input.op === 'export';
     case 'wiki_merge': return input.op === 'apply';
     case 'wiki_relation_audit': return Array.isArray(input.verdicts);
@@ -5590,7 +5550,8 @@ async function main() {
         // Pass rawSkillName to distinguish OMC skills from project custom skills (issue #1581)
         const rawSkillName = rawSkillNameOf(data);
         writeSkillActiveState(stateDir, skillName, sid, rawSkillName);
-        confirmSkillModeStates(stateDir, skillName, sid);
+        // Only a bare name or an OMC-namespaced one confirms the mode; another plugin's skill named alike does not.
+        if (isOmcSkillReference(rawSkillName)) confirmSkillModeStates(stateDir, skillName, sid);
       }
     }
 

@@ -12,6 +12,8 @@
  *
  * The module records nothing: the caller records the items it wrote out with commitSessionStartMemory (memory-recall/bridge.ts).
  * The waiting count is returned as waitingLine, outside the blocks: the hook writes it after the untrusted-data envelope.
+ * A directory in no project (the home directory, under OMC_MEMORY=1) gets the approved library pages alone: no project rules, no
+ * not-reviewed list and no waiting count.
  */
 
 import { loadContextText, loadEnvelope } from '../../../scripts/lib/context-text-loader.mjs';
@@ -22,12 +24,14 @@ import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 import { approvableOf, type Approvable } from '../../features/memory/approvable.js';
 import { NOT_REVIEWED_LABEL, notReviewedItemsOf, notReviewedItemsReadOnlyOf } from '../../features/memory/transition.js';
 import { isTunerOn } from '../../features/tuner/state.js';
+import { noProjectOf } from '../../lib/memory-location.js';
 import {
   AUTOMATIC_LABEL,
   type EligibleItem,
   identifiedDirectivesOf,
   identifiedNotesOf,
   isAutomaticNote,
+  loadApprovedCandidates,
   overlapScore,
   shownTextOf,
   startReadingOf,
@@ -275,42 +279,57 @@ function workingNotesOf(directory: string, sessionId: string): string | null {
 }
 
 /**
+ * The memory scope of a directory: its project memory root, or null for the home directory, which is in no project and has only the approved
+ * library entries. Null when the location is refused: nothing is read or written there.
+ */
+export function memoryScopeOf(cwd: string): { root: string | null } | null {
+  const session = resolveSessionMemoryRoot(cwd);
+  if (session.ok) return { root: session.root };
+  return noProjectOf(cwd)?.kind === 'home' ? { root: null } : null;
+}
+
+/**
  * The memory context of a session start. Without OMC_MEMORY=1, or when the memory location is refused, there are no blocks.
  */
 export async function composeMemoryContext(input: MemoryContextInput): Promise<MemoryContext> {
   const env = input.env ?? process.env;
-  if (!memorySwitch('memory', env)) return { blocks: [], shown: [], waiting: 0, waitingLine: null, working: null };
-  const session = resolveSessionMemoryRoot(input.cwd);
-  if (!session.ok) return { blocks: [], shown: [], waiting: 0, waitingLine: null, working: null };
-  const root = session.root;
+  const scope = memorySwitch('memory', env) ? memoryScopeOf(input.cwd) : null;
+  if (scope === null) return { blocks: [], shown: [], waiting: 0, waitingLine: null, working: null };
+  const root = scope.root;
   const now = input.now ?? Date.now();
 
   const secrets = loadSecretLiterals();
   const mask = (text: string): string => maskMemoryText(text, secrets.literals);
   // After a compaction or a clear the context that showed a page is gone, so the dedupe window holds nothing back.
   const recorded = isAfterClear(input.source) ? emptyState() : readState(root, input.sessionId);
-  const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.cwd), env);
+  const attenuated = attenuatedIds(root === null ? null : resolveMemoryUtilityRoot(input.cwd), env);
   // One read: the project memory, the approvals and the pages are read once, and the rules, the pages and the count come from it.
-  const reading = await startReadingOf(root, now);
+  // A directory in no project has no project memory: it reads the approved library pages alone.
+  const reading = root === null ? null : await startReadingOf(root, now);
+  const approvedPages = reading === null ? await loadApprovedCandidates(null, now, env) : reading.pages;
   // As the recall does: with an unreadable secret store no page is shown.
   const pages: Candidate[] = secrets.notice
     ? []
-    : reading.pages.filter(page => !attenuated.has(page.id) && !dedupedRecently(recorded, page.id, page.sha256));
+    : approvedPages.filter(page => !attenuated.has(page.id) && !dedupedRecently(recorded, page.id, page.sha256));
 
   // Taking the not-reviewed list writes it, so an off-record session only reads it: it shows the same items and writes nothing.
-  const notReviewedReads = { memory: reading.memory, approved: reading.approvals?.project ?? null };
-  const notReviewed: EligibleItem[] = offRecordMarkedSync(input.sessionId, env)
-    ? await notReviewedItemsReadOnlyOf(root, now, notReviewedReads)
-    : await notReviewedItemsOf(root, now, notReviewedReads);
-  const rules = rulesOf(
-    reading.memory,
-    root,
-    input.cwd,
-    now,
-    isTunerOn(input.cwd),
-    reading.records,
-    new Set(notReviewed.map(item => reviewKeyOf(item.approvable))),
-  );
+  const notReviewedReads = reading === null ? null : { memory: reading.memory, approved: reading.approvals?.project ?? null };
+  const notReviewed: EligibleItem[] = root === null || notReviewedReads === null
+    ? []
+    : offRecordMarkedSync(input.sessionId, env)
+      ? await notReviewedItemsReadOnlyOf(root, now, notReviewedReads)
+      : await notReviewedItemsOf(root, now, notReviewedReads);
+  const rules: Rules = reading === null || root === null
+    ? { items: [], tail: null }
+    : rulesOf(
+      reading.memory,
+      root,
+      input.cwd,
+      now,
+      isTunerOn(input.cwd),
+      reading.records,
+      new Set(notReviewed.map(item => reviewKeyOf(item.approvable))),
+    );
   const pageItems = pages.map(page => pageItem(page, mask));
   const packed = packBlocks([
     { kind: 'rules', items: rules.items, tail: rules.tail, limit: START_LIMITS.rules },
@@ -326,8 +345,11 @@ export async function composeMemoryContext(input: MemoryContextInput): Promise<M
     ...rules.items.flatMap(item => (item.candidate !== null && packed.placed.has(item) ? [shownOf(item.candidate)] : [])),
     ...pages.flatMap((page, index) => (packed.placed.has(pageItems[index]) ? [shownOf(page)] : [])),
   ];
-  const working = input.source === 'compact' ? workingNotesOf(input.cwd, input.sessionId) : null;
-  // Without the approvals the approved items were left out, so the count of the waiting items would name the approved ones.
+  // The working notes belong to the project's notepad: a directory in no project has none.
+  const working = input.source === 'compact' && root !== null ? workingNotesOf(input.cwd, input.sessionId) : null;
+  // Without the approvals the approved items were left out, so the count of the waiting items would name the approved ones. The library
+  // alone is not counted: its waiting items are not shown at a start in a directory in no project.
+  if (reading === null) return { blocks: packed.blocks, shown, waiting: 0, waitingLine: null, working };
   const waitingLine = reading.approvals === null ? APPROVALS_UNREADABLE_LINE : waitingLineOf(reading.waiting);
   return { blocks: packed.blocks, shown, waiting: reading.waiting, waitingLine, working };
 }
@@ -351,7 +373,8 @@ export interface TaskMemoryContext {
 /**
  * The memory of a task start: the rules, as a session start shows them, and up to MAX_ITEMS approved pages whose words share at least
  * MIN_HIT word with the task. Read only: nothing is recorded, nothing is approved and no dedupe window is read, because a subagent has
- * its own context. Without OMC_MEMORY=1, or when the memory location is refused, there are no blocks.
+ * its own context. A directory in no project (the home directory) gets the approved library pages alone: no project rules. Without
+ * OMC_MEMORY=1, or when the memory location is refused, there are no blocks.
  */
 export async function composeTaskMemoryContext(
   input: TaskMemoryInput,
@@ -359,19 +382,21 @@ export async function composeTaskMemoryContext(
 ): Promise<TaskMemoryContext> {
   const env = input.env ?? process.env;
   if (!memorySwitch('memory', env)) return { blocks: [] };
-  const session = resolveSessionMemoryRoot(input.cwd);
-  if (!session.ok) return { blocks: [] };
-  const root = session.root;
+  const scope = memoryScopeOf(input.cwd);
+  if (scope === null) return { blocks: [] };
+  const root = scope.root;
   const now = input.now ?? Date.now();
 
   const secrets = loadSecretLiterals();
   const mask = (text: string): string => maskMemoryText(text, secrets.literals);
-  const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.cwd), env);
-  const reading = await startReadingOf(root, now);
+  // A directory in no project has no project memory: its pages are the approved library pages alone, as a session start reads them.
+  const attenuated = attenuatedIds(root === null ? null : resolveMemoryUtilityRoot(input.cwd), env);
+  const reading = root === null ? null : await startReadingOf(root, now);
+  const approvedPages = reading === null ? await loadApprovedCandidates(null, now, env) : reading.pages;
   // As the session start does: with an unreadable secret store no page is shown.
-  const pages: Candidate[] = secrets.notice ? [] : reading.pages.filter(page => !attenuated.has(page.id));
+  const pages: Candidate[] = secrets.notice ? [] : approvedPages.filter(page => !attenuated.has(page.id));
   let rules: Rules = { items: [], tail: null };
-  if (want.includes('rules')) {
+  if (root !== null && reading !== null && want.includes('rules')) {
     const notReviewedReads = { memory: reading.memory, approved: reading.approvals?.project ?? null };
     const notReviewed = await notReviewedItemsReadOnlyOf(root, now, notReviewedReads);
     rules = rulesOf(

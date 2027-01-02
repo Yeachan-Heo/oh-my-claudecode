@@ -3,14 +3,15 @@
  * history). Covers the registration behind OMC_RECALL_SEARCH=1 and OMC_DISABLE_TOOLS=recall, the labelled hits of each scope,
  * the relevance threshold, the de-duplication by normalized text, the precedence of project scopes over session history,
  * the partial result when a scope fails or runs past 3 s, the 3 000-byte bound of a reply, the memory index switch, and under
- * OMC_MEMORY=1 the memory groups: their order and labels, as_of, refine, about, consented projects and the schema.
+ * OMC_MEMORY=1 the memory groups: their order and labels, as_of, refine, about, consented projects and the schema, and the other
+ * phrasings fused by reciprocal rank fusion with the type and tag filter.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createServer, type Server } from 'node:http';
-import { delimiter, dirname, join, parse } from 'node:path';
+import { basename, delimiter, dirname, join, parse } from 'node:path';
 
 import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 import { saveProjectMemory } from '../hooks/project-memory/storage.js';
@@ -36,7 +37,23 @@ import { createEntry, readEntry, replaceEntry } from '../features/memory/entries
 import { readTeamEntries, shareEntry } from '../features/memory/team.js';
 import { globalWikiOf } from '../features/memory/global.js';
 import { linkPage } from '../hooks/wiki/relations.js';
-import { grantProjectConsent } from '../features/memory/projects.js';
+import { grantProjectConsent, setNotesConsent } from '../features/memory/projects.js';
+import { parseEntryRef } from '../features/memory/entry-ref.js';
+import { searchConsentedProjects } from '../features/memory/project-search.js';
+import { mirrorPresence, mirrorSource } from '../features/memory/source-presence.js';
+import type { RecallArgs, RecallHit, RecallOptions } from '../tools/recall-tools.js';
+
+// The consented projects are searched for real; a test may replace one answer, to name a checkout whose memory location is refused.
+vi.mock('../features/memory/project-search.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../features/memory/project-search.js')>();
+  return { ...actual, searchConsentedProjects: vi.fn(actual.searchConsentedProjects) };
+});
+
+// The mirrored files are checked for real; a test counts the checks of a mirror to see how often a call reads it.
+vi.mock('../features/memory/source-presence.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../features/memory/source-presence.js')>();
+  return { ...actual, mirrorPresence: vi.fn(actual.mirrorPresence) };
+});
 
 const REPLY_MAX_BYTES = 3000;
 const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CONFIG_DIR'] as const;
@@ -724,6 +741,169 @@ describe('recall_search: typos, empty answers and Claude Code notes', () => {
   });
 });
 
+describe('recall_search: other phrasings and the type and tag filter under OMC_MEMORY=1', () => {
+  let savedOmcHome: string | undefined;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+    process.env.OMC_MEMORY = '1';
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+  });
+
+  /** A notepad line with its ref, and the tags it carries. */
+  const line = (number: number, text: string, tags?: string[]): RecallHit => ({ scope: 'notepad', ref: `notepad:line ${number}`, text, tags });
+
+  /** A notepad reader that answers each query with the hits given for that exact query, and with none for any other query. */
+  function answeredBy(answers: Record<string, RecallHit[]>): RecallOptions {
+    return { readers: { notepad: async (ctx) => answers[ctx.query] ?? [] } };
+  }
+
+  async function search(args: RecallArgs, options?: RecallOptions) {
+    const { recallSearch } = await recall();
+    return recallSearch({ workingDirectory: root, scopes: ['notepad'], ...args }, options);
+  }
+
+  it('finds an entry by a phrasing in another language, and lists the entries of both', async () => {
+    const result = await search(
+      { query: 'wdrożenie niebiesko-zielone', phrasings: ['blue green deploy'] },
+      answeredBy({
+        'wdrożenie niebiesko-zielone': [line(1, 'Wdrożenie niebiesko-zielone wybrane w marcu.')],
+        'blue green deploy': [line(2, 'Deploy with blue green rollout.')],
+      }),
+    );
+    expect(result.hits.map((hit) => hit.text)).toEqual([
+      'Wdrożenie niebiesko-zielone wybrane w marcu.',
+      'Deploy with blue green rollout.',
+    ]);
+  });
+
+  it('finds an entry by a Chinese phrasing', async () => {
+    const result = await search(
+      { query: 'blue green deploy', phrasings: ['蓝绿部署'] },
+      answeredBy({ '蓝绿部署': [line(3, '蓝绿部署 rollout on the API.')] }),
+    );
+    expect(result.hits.map((hit) => hit.text)).toEqual(['蓝绿部署 rollout on the API.']);
+  });
+
+  it('finds an entry by a Cyrillic phrasing next to a Latin query', async () => {
+    const result = await search(
+      { query: 'blue green deploy', phrasings: ['сине-зелёный деплой'] },
+      answeredBy({
+        'blue green deploy': [line(1, 'Deploy with blue green rollout.')],
+        'сине-зелёный деплой': [line(4, 'Деплой сине-зелёный в марте.')],
+      }),
+    );
+    expect(result.hits.map((hit) => hit.text)).toEqual(['Deploy with blue green rollout.', 'Деплой сине-зелёный в марте.']);
+  });
+
+  it('lists an entry once when several phrasings find it', async () => {
+    const same = line(1, 'Deploy with blue green rollout.');
+    const result = await search(
+      { query: 'blue green deploy', phrasings: ['deploy blue green', 'blue-green deploy', 'blue green deploy'] },
+      answeredBy({ 'blue green deploy': [same], 'deploy blue green': [same], 'blue-green deploy': [same] }),
+    );
+    expect(result.hits.map((hit) => hit.ref)).toEqual(['notepad:line 1']);
+  });
+
+  it('replies that there is no hit when no phrasing finds an entry', async () => {
+    const { recallSearchReply } = await recall();
+    const reply = await recallSearchReply(
+      { query: 'blue green deploy', phrasings: ['zielone wdrożenie'], workingDirectory: root, scopes: ['notepad'] },
+      answeredBy({}),
+    );
+    expect(replyText(reply)).toContain('no hit for "blue green deploy"');
+  });
+
+  it('keeps at most the limit after fusing, and interleaves the two lists by rank', async () => {
+    const primary = Array.from({ length: 10 }, (_, i) => line(i + 1, `blue green deploy step ${i + 1}`));
+    const other = Array.from({ length: 10 }, (_, i) => line(i + 11, `deploy blue green step ${i + 11}`));
+    const result = await search(
+      { query: 'blue green deploy', phrasings: ['deploy blue green'], limit: 8 },
+      answeredBy({ 'blue green deploy': primary, 'deploy blue green': other }),
+    );
+    expect(result.hits.map((hit) => hit.ref)).toEqual([1, 11, 2, 12, 3, 13, 4, 14].map((n) => `notepad:line ${n}`));
+  });
+
+  it('keeps the order of the query alone when a phrasing finds nothing', async () => {
+    const hits = [line(1, 'blue green deploy step 1'), line(2, 'blue green deploy step 2'), line(3, 'blue green deploy step 3')];
+    const alone = await search({ query: 'blue green deploy' }, answeredBy({ 'blue green deploy': hits }));
+    const withPhrasing = await search(
+      { query: 'blue green deploy', phrasings: ['zielone wdrożenie'] },
+      answeredBy({ 'blue green deploy': hits }),
+    );
+    expect(alone.hits.map((hit) => hit.ref)).toEqual(['notepad:line 1', 'notepad:line 2', 'notepad:line 3']);
+    expect(withPhrasing.hits.map((hit) => hit.ref)).toEqual(alone.hits.map((hit) => hit.ref));
+  });
+
+  it('refuses a fifth phrasing with a clear error, and accepts four', async () => {
+    const handler = await recallHandler();
+    const phrasings = ['zielone', 'vert', 'verde', 'зелёный'];
+    const accepted = await handler({ query: 'blue green deploy', phrasings, scopes: ['notepad'], workingDirectory: root }) as Reply;
+    expect(accepted.isError).toBeUndefined();
+    const refused = await handler({ query: 'blue green deploy', phrasings: [...phrasings, 'verde 2'], scopes: ['notepad'], workingDirectory: root }) as Reply;
+    expect(refused.isError).toBe(true);
+    expect(replyText(refused)).toContain('phrasings: at most 4 other phrasings: a fifth one is refused');
+  });
+
+  it('keeps only the entries of the type asked for, in the query and in every phrasing', async () => {
+    const result = await search(
+      { query: 'blue green deploy', phrasings: ['deploy blue green'], type: 'user' },
+      answeredBy({
+        'blue green deploy': [
+          line(1, 'Deploy with blue green rollout.', ['type:user']),
+          line(2, 'Blue green deploy for the API.', ['type:feedback']),
+          line(3, 'Blue green deploy notes.'),
+        ],
+        'deploy blue green': [
+          line(2, 'Blue green deploy for the API.', ['type:feedback']),
+          line(4, 'Deploy blue green by the owner.', ['type:user']),
+        ],
+      }),
+    );
+    expect(result.hits.map((hit) => hit.text)).toEqual(['Deploy with blue green rollout.', 'Deploy blue green by the owner.']);
+  });
+
+  it('keeps the entries that carry one of the tags asked for, and an empty tag list names none', async () => {
+    const answers = {
+      'blue green deploy': [
+        line(1, 'Deploy with blue green rollout.', ['deploy', 'infra']),
+        line(2, 'Blue green deploy for the API.', ['ops']),
+        line(3, 'Blue green deploy notes.'),
+      ],
+    };
+    const some = await search({ query: 'blue green deploy', tags: ['Rollback', 'INFRA'] }, answeredBy(answers));
+    const none = await search({ query: 'blue green deploy', tags: [] }, answeredBy(answers));
+    expect(some.hits.map((hit) => hit.ref)).toEqual(['notepad:line 1']);
+    expect(none.hits.map((hit) => hit.ref)).toEqual(['notepad:line 1', 'notepad:line 2', 'notepad:line 3']);
+  });
+
+  it('replies that there is no hit when the filter matches no entry', async () => {
+    const { recallSearchReply } = await recall();
+    const reply = await recallSearchReply(
+      { query: 'blue green deploy', type: 'reference', workingDirectory: root, scopes: ['notepad'] },
+      answeredBy({ 'blue green deploy': [line(1, 'Deploy with blue green rollout.', ['type:user'])] }),
+    );
+    expect(replyText(reply)).toContain('no hit for "blue green deploy"');
+  });
+
+  it('ignores the phrasings and the filters without OMC_MEMORY=1', async () => {
+    delete process.env.OMC_MEMORY;
+    const result = await search(
+      { query: 'blue green deploy', phrasings: ['deploy blue green'], type: 'reference', tags: ['ops'] },
+      answeredBy({
+        'blue green deploy': [line(1, 'Deploy with blue green rollout.')],
+        'deploy blue green': [line(2, 'Deploy blue green by the owner.', ['type:user'])],
+      }),
+    );
+    expect(result.hits.map((hit) => hit.text)).toEqual(['Deploy with blue green rollout.']);
+  });
+});
+
 describe('recall_search: the reply', () => {
   it('returns the default five hits and at most limit hits, within 3 000 bytes', async () => {
     const { recallSearchReply } = await recall();
@@ -1306,6 +1486,26 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
     expect(result.notices).toEqual(['as_of: no decision was recorded on or before 2026-11-09']);
   });
 
+  it('says that the history of a day is no longer kept when the day comes before the versions kept', async () => {
+    const ref = createEntry(root, { title: 'Port rule', body: 'Reservations keep port 8080.', decidedOn: '2025-12-01' });
+    for (let step = 0; step < 60; step++) {
+      const before = readEntry(root, ref.id);
+      if (before === null) throw new Error('the decision was not written');
+      const decidedOn = new Date(Date.UTC(2026, 0, 2 + step)).toISOString().slice(0, 10);
+      replaceEntry(
+        root,
+        ref.id,
+        { title: 'Port rule', body: `Reservations keep port ${8100 + step}.`, decidedOn },
+        { expectedRevision: before.revision, expectedSha256: before.sha256, requestId: `replace-fold-${step}` },
+      );
+    }
+
+    const result = await search(QUERY_PORT, { asOf: '2025-12-15' });
+
+    expect(result.hits).toEqual([]);
+    expect(result.notices).toEqual(['as_of: the history of 2025-12-15 is no longer kept for 1 page(s)']);
+  });
+
   it('with refine leaves out the refs already shown and keeps only hits with every query word', async () => {
     createEntry(root, { title: 'Reservations port', body: 'Reservations keep port 8080.', decidedOn: '2026-12-01' });
     createEntry(root, { title: 'Deploy rule', body: 'Deploy keeps the reservations port 443.', decidedOn: '2026-12-01' });
@@ -1353,6 +1553,40 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
 
     expect(labelled?.text).toContain('5555');
     expect(consented.notices).toEqual([]);
+  });
+
+  it('names a consented project whose memory location is refused, also when another project was searched', async () => {
+    vi.mocked(searchConsentedProjects).mockResolvedValueOnce({
+      group: { scope: 'other-project', entries: [] },
+      library: { scope: 'global', entries: [] },
+      otherProjectsSearched: true,
+      hits: new Map(),
+      skipped: [{ name: 'alpha', reason: 'refused by the test' }],
+    });
+
+    const result = await search(QUERY_PORT);
+
+    expect(result.notices).toContain('other projects: alpha skipped, memory location refused: refused by the test');
+    expect(result.notices).not.toContain('other projects: not searched');
+  });
+
+  it('applies the type and tag filter to a result of another consented project', async () => {
+    const foreign = realpathSync.native(mkdtempSync(join(tempRoot, 'foreign-')));
+    execFileSync('git', ['init', '-q'], { cwd: foreign });
+    createEntry(foreign, { title: 'Foreign port', body: 'Reservations of a foreign client use port 5555.', decidedOn: '2026-12-01', tags: ['type:user', 'infra'] });
+    await refreshIndex(foreign);
+    grantProjectConsent(foreign);
+    const { recallSearch } = await recall();
+    const texts = (result: { hits: Array<{ text: string }> }) => result.hits.map((hit) => hit.text).join('\n');
+
+    const typed = await recallSearch({ query: QUERY_PORT, workingDirectory: root, type: 'user' });
+    expect(texts(typed)).toContain('5555');
+
+    const otherType = await recallSearch({ query: QUERY_PORT, workingDirectory: root, type: 'reference' });
+    expect(texts(otherType)).not.toContain('5555');
+
+    const tagged = await recallSearch({ query: QUERY_PORT, workingDirectory: root, tags: ['INFRA'] });
+    expect(texts(tagged)).toContain('5555');
   });
 
   it('names the pages linked to a hit on their own lines, and a neighbour takes no place of a hit', async () => {
@@ -1596,6 +1830,209 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
 
     expect(texts).toContain('Reservations keep port 7070.');
     expect(texts).not.toContain('Reservations keep port 8080.');
+  });
+});
+
+describe('recall_search: a page whose mirrored file is missing under OMC_MEMORY=1', () => {
+  const QUERY_REFUND = 'refunds card';
+  // Removing read access is not possible as root, and Windows has no read bit to remove.
+  const canLoseReadAccess = process.platform !== 'win32' && process.getuid?.() !== 0;
+  let savedOmcHome: string | undefined;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+    process.env.OMC_MEMORY = '1';
+    vi.mocked(mirrorPresence).mockClear();
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+  });
+
+  /** Writes the file an entry mirrors, then makes the entry with that mirror, as memory_save does. Returns the file and the entry's page. */
+  function mirroredEntry(name: string): { file: string; page: string } {
+    const file = join(root, 'docs', `${name}.md`);
+    mkdirSync(join(root, 'docs'), { recursive: true });
+    writeFileSync(file, 'Refunds go to the card.');
+    const entry = createEntry(root, {
+      title: `Refund ${name}`, body: 'Refunds go to the card.', decidedOn: '2026-11-10', sources: [mirrorSource(file, root)],
+    });
+    return { file, page: entry.path };
+  }
+
+  async function search(query: string = QUERY_REFUND, extra: Partial<RecallArgs> = {}) {
+    const { recallSearch } = await recall();
+    return recallSearch({ query, workingDirectory: root, ...extra });
+  }
+
+  it('leaves an entry out when its mirrored file is missing, counts it, and names how to open it', async () => {
+    const { file } = mirroredEntry('rule');
+    createEntry(root, { title: 'Refund policy', body: 'Refunds go to the card within 30 days.', decidedOn: '2026-11-10' });
+    rmSync(file);
+
+    const result = await search();
+    expect(result.hits.map((hit) => hit.text).join('\n')).not.toContain('Refund rule');
+    expect(result.hits.map((hit) => hit.text).join('\n')).toContain('Refund policy');
+    expect(result.notices.join('\n')).toContain('1 entry left out');
+    const { recallSearchReply } = await recall();
+    const reply = replyText(await recallSearchReply({ query: QUERY_REFUND, workingDirectory: root }));
+    expect(reply).toContain('1 entry left out');
+    expect(reply).toContain('memory_entry show id=');
+  });
+
+  it('shows the entry again when its file comes back, and writes nothing to the entry or the file', async () => {
+    const { file, page } = mirroredEntry('rule');
+    const pageBefore = readFileSync(page, 'utf-8');
+    rmSync(file);
+    expect((await search()).hits.map((hit) => hit.text).join('\n')).not.toContain('Refund rule');
+
+    writeFileSync(file, 'Refunds go to the card.');
+    const back = await search();
+    expect(back.hits.map((hit) => hit.text).join('\n')).toContain('Refund rule');
+    expect(back.notices.join('\n')).not.toContain('left out');
+    expect(readFileSync(page, 'utf-8')).toBe(pageBefore);
+    expect(readFileSync(file, 'utf-8')).toBe('Refunds go to the card.');
+  });
+
+  it.skipIf(!canLoseReadAccess)('keeps an entry whose mirrored file cannot be read', async () => {
+    const { file } = mirroredEntry('rule');
+    chmodSync(file, 0o000);
+    try {
+      const result = await search();
+      expect(result.hits.map((hit) => hit.text).join('\n')).toContain('Refund rule');
+      expect(result.notices.join('\n')).not.toContain('left out');
+    } finally {
+      chmodSync(file, 0o644);
+    }
+  });
+
+  it('keeps an entry whose mirror lies outside the project: it is refused, not taken for a missing file', async () => {
+    createEntry(root, {
+      title: 'Refund rule', body: 'Refunds go to the card.', decidedOn: '2026-11-10', sources: [`mirror:${join(tempRoot, 'outside-rule.md')}`],
+    });
+
+    const result = await search();
+    expect(result.hits.map((hit) => hit.text).join('\n')).toContain('Refund rule');
+    expect(result.notices.join('\n')).not.toContain('left out');
+  });
+
+  it('checks the mirrored file of an entry once per call, however many phrasings the call has', async () => {
+    const { file } = mirroredEntry('rule');
+    rmSync(file);
+    vi.mocked(mirrorPresence).mockClear();
+
+    const result = await search(QUERY_REFUND, { phrasings: ['card refunds', 'refunds to the card'] });
+    expect(vi.mocked(mirrorPresence)).toHaveBeenCalledTimes(1);
+    expect(result.notices.join('\n')).toContain('1 entry left out');
+  });
+
+  it('reads no mirrored file for an entry that mirrors none', async () => {
+    createEntry(root, { title: 'Refund policy', body: 'Refunds go to the card within 30 days.', decidedOn: '2026-11-10' });
+
+    const result = await search();
+    expect(result.hits.map((hit) => hit.text).join('\n')).toContain('Refund policy');
+    expect(vi.mocked(mirrorPresence)).not.toHaveBeenCalled();
+  });
+});
+
+describe('recall_search: notes of allowed Claude Code folders under OMC_MEMORY=1', () => {
+  const QUERY_PORT = 'reservations port';
+  let savedOmcHome: string | undefined;
+  let savedHome: Record<'HOME' | 'USERPROFILE', string | undefined>;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    savedHome = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+    process.env.OMC_MEMORY = '1';
+    // The home directory is a folder of the test, so the notes folder it names is the test's and not the machine's.
+    process.env.HOME = join(tempRoot, 'home');
+    process.env.USERPROFILE = join(tempRoot, 'home');
+    mkdirSync(join(tempRoot, 'home'), { recursive: true });
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+    for (const key of ['HOME', 'USERPROFILE'] as const) {
+      if (savedHome[key] === undefined) delete process.env[key];
+      else process.env[key] = savedHome[key];
+    }
+  });
+
+  async function search(query: string) {
+    const { recallSearch } = await recall();
+    return recallSearch({ query, workingDirectory: root });
+  }
+
+  // A notes folder of the test's Claude Code config directory with one note. Returns its memory folder.
+  function notesFolder(name: string, file: string, body: string): string {
+    const dir = join(claudeDir, 'projects', name, 'memory');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, file), `---\nname: Port note\n---\n\n${body}\n`);
+    return dir;
+  }
+
+  it('answers with a note of an allowed folder, labelled with the folder, and a ref that names the folder and the note', async () => {
+    notesFolder('alpha-notes', 'port.md', 'Reservations keep port 5555.');
+    setNotesConsent('alpha-notes', true);
+
+    const result = await search(QUERY_PORT);
+    const hit = result.hits.find((candidate) => candidate.label === 'project:alpha-notes');
+
+    expect(hit?.text).toContain('5555');
+    expect(parseEntryRef(hit?.ref ?? '')).toEqual({ kind: 'notes', folder: 'alpha-notes', id: 'port.md' });
+  });
+
+  it('names no note of a folder that is not allowed', async () => {
+    notesFolder('alpha-notes', 'port.md', 'Reservations keep port 5555.');
+
+    const result = await search(QUERY_PORT);
+
+    expect(result.hits.map((hit) => hit.text).join('\n')).not.toContain('5555');
+    expect(result.notices.join('\n')).not.toContain('alpha-notes');
+  });
+
+  it('stops showing a note at the next search once its allowance is withdrawn', async () => {
+    notesFolder('alpha-notes', 'port.md', 'Reservations keep port 5555.');
+    setNotesConsent('alpha-notes', true);
+    expect((await search(QUERY_PORT)).hits.map((hit) => hit.text).join('\n')).toContain('5555');
+
+    setNotesConsent('alpha-notes', false);
+
+    expect((await search(QUERY_PORT)).hits.map((hit) => hit.text).join('\n')).not.toContain('5555');
+  });
+
+  it('places the notes of the home directory folder with the library, labelled global', async () => {
+    const homeDir = nativeMemoryDir(join(tempRoot, 'home'), process.env) as string;
+    const homeFolder = basename(dirname(homeDir));
+    mkdirSync(homeDir, { recursive: true });
+    writeFileSync(join(homeDir, 'home.md'), '---\nname: Home port\n---\n\nReservations keep port 4444.\n');
+    setNotesConsent(homeFolder, true);
+
+    const result = await search(QUERY_PORT);
+    const hit = result.hits.find((candidate) => candidate.text.includes('4444'));
+
+    expect(hit?.label).toBe('global');
+    expect(parseEntryRef(hit?.ref ?? '')).toEqual({ kind: 'notes', folder: homeFolder, id: 'home.md' });
+  });
+
+  it('keeps the other projects to two hits together, the notes included', async () => {
+    for (const name of ['alpha', 'beta']) {
+      const foreign = realpathSync.native(mkdtempSync(join(tempRoot, `${name}-`)));
+      execFileSync('git', ['init', '-q'], { cwd: foreign });
+      createEntry(foreign, { title: `${name} port`, body: `Reservations of ${name} use port 5555.`, decidedOn: '2026-12-01' });
+      await refreshIndex(foreign);
+      grantProjectConsent(foreign);
+    }
+    notesFolder('gamma-notes', 'port.md', 'Reservations keep port 6666.');
+    setNotesConsent('gamma-notes', true);
+
+    const result = await search(QUERY_PORT);
+
+    expect(result.hits.filter((hit) => hit.label?.startsWith('project:'))).toHaveLength(2);
   });
 });
 

@@ -33,9 +33,9 @@ export const BUNDLE_OKF_VERSION = '1';
 /** Format tag of the one-file JSON form of a bundle. */
 export const BUNDLE_JSON_FORMAT = 'omc-memory-bundle-json/1';
 
-export type ElementKind = 'note' | 'directive' | 'wiki' | 'skill' | 'notepad' | 'observation' | 'summary';
+export type ElementKind = 'note' | 'directive' | 'wiki' | 'claim' | 'skill' | 'notepad' | 'observation' | 'summary';
 
-/** One element of the memory set: a note, a directive, a wiki page, a skill, the notepad, an observation or a summary. */
+/** One element of the memory set: a note, a directive, a wiki page or claim, a skill, the notepad, an observation or a summary. */
 export interface BundleElement {
   kind: ElementKind;
   id: string;
@@ -47,12 +47,13 @@ export interface BundleElement {
   meta: Record<string, unknown>;
 }
 
-/** The folder of each kind. The notepad and the notes share `notes/`. */
+/** The folder of each kind. The notepad and the notes share `notes/`; the claims share the wiki folder, and their ids carry a prefix. */
 export const KIND_DIR: Record<ElementKind, string> = {
   note: 'notes',
   notepad: 'notes',
   directive: 'directives',
   wiki: 'wiki',
+  claim: 'wiki',
   skill: 'skills',
   observation: 'observations',
   summary: 'observations',

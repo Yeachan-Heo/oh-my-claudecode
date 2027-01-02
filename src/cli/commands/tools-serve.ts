@@ -2,7 +2,7 @@
  * `omc tools` - the HTTP tool invoke endpoint from the command line. `call` runs one tool through the same policy as
  * POST /tools/invoke and prints the response envelope; `serve` starts that endpoint on 127.0.0.1 until interrupted.
  * The tool registry and the policy are built from the same environment. They load only when a command runs, so the other
- * omc commands do not pay for every tool module.
+ * omc commands do not pay for every tool module. OMC_ONLY_TOOLS picks the same group as the standalone MCP server does.
  */
 import type { Server } from 'node:http';
 import { Command } from 'commander';
@@ -16,6 +16,17 @@ export interface ToolsCommandOptions {
   env?: NodeJS.ProcessEnv;
   /** Registry to serve; defaults to the registry built from `env`. */
   tools?: readonly ToolDef[];
+}
+
+/**
+ * The tools a command runs: the list the standalone server lists for env, or the list a test passes in. OMC_ONLY_TOOLS picks its group
+ * and binds each call of the group to its project. An unknown group throws, so the command stops before it runs or listens.
+ */
+async function toolsFor(env: NodeJS.ProcessEnv, injected: readonly ToolDef[] | undefined): Promise<readonly ToolDef[]> {
+  if (injected !== undefined) return injected;
+  const { prepareOnlyToolsProcess, standaloneTools } = await import('../../mcp/tool-registry.js');
+  prepareOnlyToolsProcess(env);
+  return standaloneTools(env);
 }
 
 export function toolsCommand(options: ToolsCommandOptions = {}): Command {
@@ -36,11 +47,17 @@ export function toolsCommand(options: ToolsCommandOptions = {}): Command {
         process.exitCode = 1;
         return;
       }
-      const { buildAllTools } = await import('../../mcp/tool-registry.js');
       const { invokeTool, policyFromEnv } = await import('../../tools/http-invoke.js');
       const { disconnectAll } = await import('../../tools/lsp/client.js');
+      let tools: readonly ToolDef[];
       try {
-        const tools = options.tools ?? buildAllTools(env);
+        tools = await toolsFor(env, options.tools);
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+        return;
+      }
+      try {
         const outcome = await invokeTool({ tool: name, args }, policyFromEnv(env, tools));
         console.log(JSON.stringify(outcome.body, null, 2));
         // A tool that ran and answered an error result is a failed call too.
@@ -58,9 +75,15 @@ export function toolsCommand(options: ToolsCommandOptions = {}): Command {
     .option('--port <n>', 'port to listen on (0 picks a free port)', integerOption(0, 65535), DEFAULT_PORT)
     .action(async (serveOptions: { port: number }) => {
       const env = options.env ?? process.env;
-      const { buildAllTools } = await import('../../mcp/tool-registry.js');
       const { policyFromEnv, startToolsHttpServer, tokenFromEnv } = await import('../../tools/http-invoke.js');
-      const tools = options.tools ?? buildAllTools(env);
+      let tools: readonly ToolDef[];
+      try {
+        tools = await toolsFor(env, options.tools);
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exitCode = 1;
+        return;
+      }
       let server: Server;
       try {
         server = await startToolsHttpServer({

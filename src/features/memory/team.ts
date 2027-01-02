@@ -33,6 +33,7 @@ import {
   readPage,
   serializePage,
   titleToSlug,
+  type WikiRoot,
   withWikiLock,
 } from '../../hooks/wiki/storage.js';
 import { WIKI_SCHEMA_VERSION, type WikiCategory, type WikiLifecycle, type WikiPage } from '../../hooks/wiki/types.js';
@@ -79,7 +80,12 @@ interface SharedFile {
   path: string;
   page: WikiPage | null;
   tag: string | null;
+  /** True when a line starts a git conflict marker. Such a file is never rewritten: its text belongs to the merge. */
+  conflicted: boolean;
 }
+
+/** A line that starts a git conflict marker. */
+const CONFLICT_START = /^<<<<<<< /m;
 
 function rootOf(project: string): string {
   if (project.trim() === '') throw new Error('team entries need a project directory, not an empty path');
@@ -154,11 +160,11 @@ function sharedFilesIn(dir: string): SharedFile[] {
       try {
         text = readFileSync(path, 'utf-8');
       } catch {
-        return { name, path, page: null, tag: null };
+        return { name, path, page: null, tag: null, conflicted: false };
       }
       const parsed = parseFrontmatter(text);
       const page = parsed === null ? null : { filename: name, frontmatter: parsed.frontmatter, content: parsed.content };
-      return { name, path, page, tag: teamTagIn(text) };
+      return { name, path, page, tag: teamTagIn(text), conflicted: CONFLICT_START.test(text) };
     });
 }
 
@@ -185,7 +191,7 @@ function copyNameOf(maskedTitle: string, tag: string): string {
  * the same file (a system that ignores case). Otherwise the id as given. A copy's tag is computed from this name, so the same entry
  * keeps its tag whatever case the name was typed in.
  */
-function storedIdOf(root: string, id: string): string {
+export function storedIdOf(root: WikiRoot, id: string): string {
   const wikiDir = getWikiDir(root);
   for (const dir of [wikiDir, join(wikiDir, ARCHIVE_DIR)]) {
     if (!existsSync(dir)) continue;
@@ -226,10 +232,11 @@ function maskForRepository(text: string, literals: string[]): string {
 }
 
 /**
- * Marks the own copies of the superseded and withdrawn entries of the project with their state. A page that a merge removed (its
- * name is in merged_from of a page that stays) counts as superseded. Each copy is matched by its tag under every key, so a copy of
- * another project is never changed. Only a copy in another state is written; a copy that does not parse, or has a lifecycle this
- * version does not know, is left as it is. Nothing is set back to active. Returns the copies it wrote.
+ * Marks the own copies of the superseded and withdrawn entries of the project with their state. A page that a merge removed counts as
+ * superseded: a name in merged_from of a page that stays, and a page of wiki/archive that the wiki does not hold. Each copy is matched
+ * by its tag under every key, so a copy of another project is never changed. Only a copy in another state is written; a copy that does
+ * not parse, holds a git conflict marker, or has a lifecycle this version does not know, is left as it is. Nothing is set back to
+ * active. Returns the copies it wrote.
  */
 function markInactive(root: string, dir: string, keys: readonly string[]): EntryRef[] {
   const states = new Map<string, { lifecycle: WikiLifecycle; validUntil: string | undefined }>();
@@ -240,6 +247,13 @@ function markInactive(root: string, dir: string, keys: readonly string[]): Entry
       if (!pageFileExists(root, name)) states.set(name, { lifecycle: 'superseded', validUntil: undefined });
     }
   }
+  // Without OMC_MEMORY=1 a merge does not carry the merged_from names of an earlier merge, so an archived page can be in no merged_from.
+  const archiveDir = join(getWikiDir(root), ARCHIVE_DIR);
+  if (existsSync(archiveDir)) {
+    for (const name of readdirSync(archiveDir)) {
+      if (isPageFilename(name) && !pageFileExists(root, name)) states.set(name, { lifecycle: 'superseded', validUntil: undefined });
+    }
+  }
   const now = new Date().toISOString();
   const updated: EntryRef[] = [];
   const files = sharedFilesIn(dir);
@@ -247,7 +261,7 @@ function markInactive(root: string, dir: string, keys: readonly string[]): Entry
     const tags = teamTagsOf(keys, [id]);
     for (const file of files) {
       const page = file.page;
-      if (file.tag === null || !tags.has(file.tag) || page === null || hasUnknownLifecycle(page)) continue;
+      if (file.tag === null || !tags.has(file.tag) || page === null || file.conflicted || hasUnknownLifecycle(page)) continue;
       if (page.frontmatter.lifecycle === state.lifecycle) continue;
       const frontmatter = {
         ...page.frontmatter,
@@ -263,17 +277,23 @@ function markInactive(root: string, dir: string, keys: readonly string[]): Entry
 }
 
 /**
- * A superseded or withdrawn entry gets no copy. Its own copy, if there is one, is marked with the state of the entry, and the other
- * copies of the project are marked by their entries. Without a copy the share is refused and nothing is created.
+ * A superseded or withdrawn entry gets no copy. Its copies are marked with the state of the entry, and the other copies of the project
+ * are marked by their entries. Without a copy the share is refused and nothing is created. Every copy of the entry must carry the state
+ * afterwards; a copy that cannot be marked refuses the share, with its path.
  */
 function shareInactive(root: string, entry: EntryRecord): ShareResult {
   return withWikiLock(root, () => {
     requireUnchanged(entry);
     const dir = sharedDirOf(root, false);
     const keys = dir === null ? [] : readTeamKeys(root);
-    const copy = dir === null ? undefined : linkedFiles(sharedFilesIn(dir), keys, entry.id)[0];
+    const [copy] = dir === null ? [] : linkedFiles(sharedFilesIn(dir), keys, entry.id);
     if (dir === null || copy === undefined) throw new Error(`${entry.id} is ${entry.lifecycle}: only an active entry is shared`);
     const updated = markInactive(root, dir, keys);
+    for (const file of linkedFiles(sharedFilesIn(dir), keys, entry.id)) {
+      if (file.page?.frontmatter.lifecycle !== entry.lifecycle) {
+        throw new Error(`team entries refused: ${file.path} is not marked ${entry.lifecycle}; fix or remove it, then share again`);
+      }
+    }
     return { id: copy.name, path: copy.path, lifecycle: entry.lifecycle, removed: [], updated };
   });
 }

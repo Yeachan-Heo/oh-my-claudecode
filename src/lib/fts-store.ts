@@ -8,7 +8,7 @@
 
 import { existsSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
-import { loadSqliteEngine } from '../../scripts/lib/sqlite-engine.mjs';
+import { loadSqliteEngine, type SqliteEngine } from '../../scripts/lib/sqlite-engine.mjs';
 
 type Database = import('better-sqlite3').Database;
 
@@ -25,9 +25,7 @@ export interface FtsDatabase {
   close(): void;
 }
 
-type OpenOptions = { readonly?: boolean; fileMustExist?: boolean };
-
-function engineConstructor(): new (path: string, options?: OpenOptions) => Database {
+function engineConstructor(): NonNullable<SqliteEngine['Database']> {
   const { Database: DatabaseConstructor, reason } = loadSqliteEngine();
   if (!DatabaseConstructor) throw new FtsUnavailableError(reason ?? 'no SQLite engine with FTS5 is available');
   return DatabaseConstructor;
@@ -52,9 +50,10 @@ export function openFtsDatabase(path: string, journalMode: 'WAL' | 'DELETE' = 'W
 
 /**
  * Open an existing database for reading. A missing file is an error: neither the file nor its directory is created, and the
- * journal mode is not touched. The file is opened read-only by the engine, on both engines, so a write is refused. A WAL index
- * can still gain its -wal and -shm files while the handle is open, because SQLite creates them for a reader when the directory
- * is writable.
+ * journal mode is not touched. The file is opened read-only by the engine, and a write is refused on both engines: node:sqlite
+ * also sets `query_only`, because Node releases before 22.12 ignore the read-only option. A WAL index can gain its -wal and -shm
+ * files while the handle is open, because SQLite creates them for a reader when the directory is writable, and they may stay
+ * after the handle is closed.
  */
 export function openFtsDatabaseReadOnly(path: string): FtsDatabase {
   const DatabaseConstructor = engineConstructor();

@@ -1,16 +1,20 @@
 import { execFileSync } from 'child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
-import { approveEntry } from '../../../features/memory/approvals.js';
+import { approveEntry, approveGlobalEntry } from '../../../features/memory/approvals.js';
 import { readEntry } from '../../../features/memory/entries.js';
+import { globalWikiOf } from '../../../features/memory/global.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { writePage } from '../../wiki/storage.js';
 import type { WikiPage } from '../../wiki/types.js';
 import { recallHandlePath, runRecallWorker, startRecallWorker } from '../async.js';
+import {
+  commitSessionStartMemory, recallAsyncCancel, recallAsyncDeliver, recallAsyncRun, recallAsyncStart, recallAsyncWait, sessionStartMemory,
+} from '../bridge.js';
 import { sha256Of } from '../candidates.js';
 import type { ModelRunner } from '../selector.js';
 import { readState, writeState } from '../state.js';
@@ -72,8 +76,8 @@ const PROMPT = 'jak ustaliliśmy wcześniej, kiedy robimy deploy?';
 
 // The environment the worker reads. A run sets what it needs and every other name is unset, so no run depends on the machine.
 const ENV_NAMES = [
-  'HOME', 'OMC_HOME', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_RECALL_GATE', 'OMC_MEMORY_SELECTOR',
-  'OMC_PRIVATE_TAGS', 'OMC_MEMORY_EXTERNAL_CONFIG', 'OMC_TEST_CMEM_TOKEN',
+  'HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_ENABLE_TOOLS', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_RECALL', 'OMC_MEMORY_RECALL_DELIVERY',
+  'OMC_MEMORY_RECALL_GATE', 'OMC_MEMORY_SELECTOR', 'OMC_PRIVATE_TAGS', 'OMC_MEMORY_EXTERNAL_CONFIG', 'OMC_TEST_CMEM_TOKEN',
 ];
 const RUN_SESSION = 'worker-run-1';
 
@@ -104,18 +108,20 @@ function approveSaved(project: string, filename: string): void {
   approveEntry(project, filename, entry.sha256);
 }
 
-// Runs body in a fresh project with its own HOME and OMC_HOME, under the given environment, and restores the environment after.
-async function inProject<T>(env: Record<string, string>, body: (project: string) => Promise<T>): Promise<T> {
+// Runs body in a fresh home directory and a fresh project, with its own HOME, USERPROFILE and OMC_HOME, under the given environment,
+// and restores the environment after. The home directory is in no project: a prompt typed there reads the library alone.
+async function inFreshDirs<T>(env: Record<string, string>, body: (homeDir: string, project: string) => Promise<T>): Promise<T> {
   const saved: Record<string, string | undefined> = {};
   for (const name of ENV_NAMES) saved[name] = process.env[name];
-  const homeDir = await fsp.mkdtemp(path.join(os.homedir(), 'async-mask-home-'));
-  const project = await fsp.mkdtemp(path.join(os.homedir(), 'async-mask-root-'));
+  const homeDir = realpathSync.native(await fsp.mkdtemp(path.join(os.homedir(), 'async-mask-home-')));
+  const project = realpathSync.native(await fsp.mkdtemp(path.join(os.homedir(), 'async-mask-root-')));
   try {
     for (const name of ENV_NAMES) delete process.env[name];
     process.env.HOME = homeDir;
+    process.env.USERPROFILE = homeDir;
     process.env.OMC_HOME = path.join(homeDir, 'omc-home');
     Object.assign(process.env, env);
-    return await body(project);
+    return await body(homeDir, project);
   } finally {
     for (const name of ENV_NAMES) {
       const value = saved[name];
@@ -125,6 +131,11 @@ async function inProject<T>(env: Record<string, string>, body: (project: string)
     await fsp.rm(project, { recursive: true, force: true });
     await fsp.rm(homeDir, { recursive: true, force: true });
   }
+}
+
+// Runs body in a fresh project, under the environment inFreshDirs gives.
+function inProject<T>(env: Record<string, string>, body: (project: string) => Promise<T>): Promise<T> {
+  return inFreshDirs(env, (_homeDir, project) => body(project));
 }
 
 // Runs one worker over a project whose approved page has the summary, with the secret store readable or corrupt, and returns
@@ -361,5 +372,151 @@ describe('runRecallWorker keeps a switch of the working directory out of the bac
 
   it('calls no model when a switch in the working directory alone forbids the external service', async () => {
     expect(await modelCalls(true)).toBe(0);
+  });
+});
+
+describe('a prompt in the home directory, which is in no project', () => {
+  const SID = 'home-worker-1';
+  const HOME_ENV = { OMC_MEMORY: '1', OMC_MEMORY_RECALL: 'on', OMC_MEMORY_RECALL_DELIVERY: 'async' };
+  const HOME_PROMPT = 'What is the deploy schedule on Thursday?';
+  const RULE = 'Ship on Thursday everywhere.';
+  const DRAFT = 'Ship on Thursday from a draft.';
+  const WORKER_SCRIPT = path.join(process.cwd(), 'scripts', 'lib', 'memory-recall-worker.mjs');
+  const BUILD_BRIDGE = path.join(process.cwd(), 'scripts', 'build-memory-recall-bridge.mjs');
+
+  // The worker file loads dist/hooks/memory-recall-bridge.cjs, which the repository does not contain: build it from the current source.
+  beforeAll(() => {
+    execFileSync(process.execPath, [BUILD_BRIDGE], { cwd: process.cwd(), stdio: 'ignore', timeout: 120_000 });
+  }, 120_000);
+
+  /** Writes a page of the library, which belongs to no project. */
+  function writeLibrary(home: string, page: WikiPage): void {
+    writePage(globalWikiOf(home), page);
+  }
+
+  /** Approves a library page by the sha256 of its file, as the library approval does. */
+  function approveLibrary(home: string, filename: string): void {
+    const entry = readEntry(globalWikiOf(home), filename);
+    if (entry === null) throw new Error(`no library entry ${filename}`);
+    approveGlobalEntry(filename, entry.sha256);
+  }
+
+  /** Settles the worker of one prompt in the home directory and returns the items of its handle. */
+  async function homeItems(home: string, prompt: string): Promise<SettledItem[]> {
+    const runId = startRecallWorker({
+      cwd: home, root: null, sessionId: SID, prompt, workerScript: path.join(home, 'unused-worker.mjs'), env: {},
+    });
+    await runRecallWorker({ cwd: home, root: null, sessionId: SID, prompt, runId });
+    const handle = JSON.parse(readFileSync(recallHandlePath(null, SID), 'utf-8')) as { items: SettledItem[] };
+    return handle.items;
+  }
+
+  /**
+   * Starts the prompt through the hook's functions. The fake child runs the worker when its prompt is written, so the handle settles
+   * before the hook waits for it.
+   */
+  async function startHomePrompt(home: string, prompt: string) {
+    const workers: Promise<void>[] = [];
+    fake.onStdinEnd = (data: string) => {
+      const request = JSON.parse(data) as { cwd: string; sessionId: string; prompt: string; runId: string };
+      workers.push(recallAsyncRun(request));
+    };
+    const target = { cwd: home, sessionId: SID };
+    const runId = recallAsyncStart({ ...target, prompt, workerScript: path.join(home, 'unused-worker.mjs'), env: {} });
+    await Promise.all(workers);
+    return { target, runId };
+  }
+
+  it('settles the approved library entry for a prompt in the home directory, and not an unapproved one', async () => {
+    await inFreshDirs(HOME_ENV, async (home) => {
+      writeLibrary(home, approvedPage(RULE, 'rule.md', 'Schedule rule'));
+      writeLibrary(home, approvedPage('Ship on Thursday from a draft.', 'draft.md', 'Schedule draft'));
+      approveLibrary(home, 'rule.md');
+      expect(ids(await homeItems(home, HOME_PROMPT))).toEqual(['global:rule']);
+    });
+  });
+
+  it('keeps the handle of a home prompt in global-memory/state', async () => {
+    await inFreshDirs(HOME_ENV, async (home) => {
+      writeLibrary(home, approvedPage(RULE, 'rule.md', 'Schedule rule'));
+      approveLibrary(home, 'rule.md');
+      await homeItems(home, HOME_PROMPT);
+      expect(recallHandlePath(null, SID).startsWith(path.join(home, 'omc-home', 'global-memory', 'state') + path.sep)).toBe(true);
+      expect(existsSync(recallHandlePath(null, SID))).toBe(true);
+    });
+  });
+
+  it('answers the async hook with the approved library entry, once', async () => {
+    await inFreshDirs(HOME_ENV, async (home) => {
+      writeLibrary(home, approvedPage(RULE, 'rule.md', 'Schedule rule'));
+      approveLibrary(home, 'rule.md');
+      const { target, runId } = await startHomePrompt(home, HOME_PROMPT);
+      expect(await recallAsyncWait({ ...target, runId, waitMs: 1000 })).toEqual({ ready: true });
+      expect(recallAsyncDeliver(target) ?? '').toContain(RULE);
+      expect(recallAsyncDeliver(target)).toBeNull();
+    });
+  });
+
+  it('settles the approved library entry through the real worker file, whose root is null, and not the unapproved one', async () => {
+    await inFreshDirs(HOME_ENV, async (home) => {
+      writeLibrary(home, approvedPage(RULE, 'rule.md', 'Schedule rule'));
+      writeLibrary(home, approvedPage(DRAFT, 'draft.md', 'Schedule draft'));
+      approveLibrary(home, 'rule.md');
+      // The fake child runs the real worker file with the prompt it is given, as the detached child would read it from stdin.
+      fake.onStdinEnd = (data: string) => {
+        execFileSync(process.execPath, [WORKER_SCRIPT], {
+          input: data, cwd: home, env: { ...process.env, OMC_RECALL_WORKER: '1' }, stdio: ['pipe', 'ignore', 'ignore'],
+        });
+      };
+      const target = { cwd: home, sessionId: SID };
+      const runId = recallAsyncStart({ ...target, prompt: HOME_PROMPT, workerScript: WORKER_SCRIPT, env: {} });
+      expect(await recallAsyncWait({ ...target, runId, waitMs: 1000 })).toEqual({ ready: true });
+      const handle = JSON.parse(readFileSync(recallHandlePath(null, SID), 'utf-8')) as { items: SettledItem[] };
+      expect(ids(handle.items)).toEqual(['global:rule']);
+      expect(JSON.stringify(handle)).not.toContain('from a draft');
+    });
+  });
+
+  it('does not repeat in the first prompt an entry the session start showed in the home directory', async () => {
+    await inFreshDirs(HOME_ENV, async (home) => {
+      writeLibrary(home, approvedPage(RULE, 'rule.md', 'Schedule rule'));
+      writeLibrary(home, approvedPage(DRAFT, 'draft.md', 'Schedule draft'));
+      approveLibrary(home, 'rule.md');
+      const start = await sessionStartMemory({ cwd: home, sessionId: SID });
+      if (start === null) throw new Error('no start answer');
+      const startText = start.blocks.map(block => block.text).join('\n');
+      expect(startText).toContain(RULE);
+      expect(startText).not.toContain('from a draft');
+      expect(start.shown.map(item => item.id)).toEqual(['global:rule']);
+      commitSessionStartMemory({ cwd: home, sessionId: SID, shown: start.shown });
+      const { target, runId } = await startHomePrompt(home, HOME_PROMPT);
+      expect(await recallAsyncWait({ ...target, runId, waitMs: 1000 })).toEqual({ ready: true });
+      expect(recallAsyncDeliver(target)).toBeNull();
+    });
+  });
+
+  it('drops the handle of a home prompt when the next prompt is not served', async () => {
+    await inFreshDirs(HOME_ENV, async (home) => {
+      writeLibrary(home, approvedPage(RULE, 'rule.md', 'Schedule rule'));
+      approveLibrary(home, 'rule.md');
+      const { target, runId } = await startHomePrompt(home, HOME_PROMPT);
+      recallAsyncCancel(target);
+      expect(existsSync(recallHandlePath(null, SID))).toBe(false);
+      expect(await recallAsyncWait({ ...target, runId, waitMs: 0 })).toEqual({ ready: false });
+      expect(recallAsyncDeliver(target)).toBeNull();
+    });
+  });
+
+  it('keeps a project prompt as it was: its handle stays in the project, and global-memory/state is not written', async () => {
+    await inProject(LOCAL, async (project) => {
+      writePage(project, approvedPage(DEPLOYMENT_WINDOW, 'deploy.md', 'Deployment window'));
+      approveSaved(project, 'deploy.md');
+      const runId = startRecallWorker({
+        cwd: project, root: project, sessionId: SID, prompt: GERMAN_QUESTION, workerScript: path.join(project, 'unused-worker.mjs'), env: {},
+      });
+      await runRecallWorker({ cwd: project, root: project, sessionId: SID, prompt: GERMAN_QUESTION, runId });
+      expect(existsSync(recallHandlePath(project, SID))).toBe(true);
+      expect(existsSync(path.join(process.env.OMC_HOME ?? '', 'global-memory', 'state'))).toBe(false);
+    });
   });
 });

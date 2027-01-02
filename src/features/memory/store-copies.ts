@@ -19,8 +19,14 @@
  *
  * A copy is the whole text of the entry (`exact`) when the text is MIN_LINE characters or more, or one of its lines of at least
  * MIN_LINE characters (`partial`). A shorter text is only a possible copy (`partial`), since a short text occurs by chance. Each
- * text is also matched in its JSON-escaped form, so a copy inside a JSON line is found. A summary, or a text reworded so that it
- * keeps no such line, is not found: the search does not claim to find it.
+ * text is also matched in its JSON-escaped form, so a copy inside a JSON line is found. A line that keeps most of the entry's words is a
+ * possible copy (`similar`). A summary that keeps fewer words, or a text in another language, is not found: the search does not claim
+ * to find it.
+ *
+ * The rows of a copy are the places the purge can change: each line of a plain text file, as its number and its text without the
+ * line break and a carriage return; each row of a database, as its table, rowid, column and the column's text. A gzip file, a table
+ * without a rowid (WITHOUT ROWID, or a column named rowid), a virtual table (such as an FTS index) and the tables it keeps its index in
+ * have no rows: their copies are listed without one, so they are not removable here.
  */
 
 import { existsSync, lstatSync, readdirSync, readFileSync, type Stats } from 'node:fs';
@@ -32,7 +38,7 @@ import { noProjectOf } from '../../lib/memory-location.js';
 import { sameCanonicalPath } from '../../lib/worktree-paths.js';
 import { readEntry } from './entries.js';
 import { globalWikiOf } from './global.js';
-import { entryIdOf, type PurgeScope } from './purge.js';
+import { type CopyRow, entryIdOf, type PurgeScope } from './purge.js';
 import { listProjects, type ProjectEntry, resolveProject } from './projects.js';
 import { MEMORY_STORES, type MemoryStore } from './stores.js';
 
@@ -44,30 +50,51 @@ export const STORE_READ_BUDGET_BYTES = 64 * 1024 * 1024;
 export const MAX_FILES_PER_STORE = 5000;
 /** The shortest line of an entry that counts as a partial copy; shorter lines are too common to mean a copy. */
 export const MIN_LINE = 30;
+/** The fewest letters a word needs to count for a summary or a reworded text: shorter words are too common to mean a copy. */
+const MIN_WORD_LETTERS = 4;
+/** The fewest words an entry needs before its lines are checked for a summary or a reworded text. */
+const SIMILAR_MIN_WORDS = 4;
+/** A line is a possible copy when it keeps this many of the entry's words, and at least this share of them. */
+const SIMILAR_MIN_SHARED = 3;
+const SIMILAR_SHARE = 0.5;
+/** Scripts whose words are often two characters long and unspaced: two characters count as a word there. */
+const SHORT_WORD_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
+/** Splits text into words for the summary check. */
+const WORDS = new Intl.Segmenter('und', { granularity: 'word' });
+/** The rows read at a time when a database is checked for a summary or a reworded text. */
+const ROW_PAGE = 500;
 
 const READ_LIMIT_TEXT = sizeText(READ_LIMIT_BYTES);
 const FILE_LIMIT_REASON = `more than ${MAX_FILES_PER_STORE} files: the rest is not read`;
 const DATABASE_FILE = /\.(db|sqlite3?)$/i;
 const DATABASE_SIDE_FILE = /\.(db|sqlite3?)-(wal|shm)$/i;
 const GZIP_FILE = /\.gz$/i;
+const VIRTUAL_TABLE = /^\s*CREATE\s+VIRTUAL\s+TABLE\b/i;
 /** The most column tests one query holds. SQLite limits the depth of an expression, so a longer list is asked in several queries. */
 const MAX_TERMS_PER_QUERY = 500;
 /** The order the kinds of needle are asked in: a copy of the whole text is the stronger result, so it is asked first. */
-const MATCH_ORDER: readonly CopyMatch[] = ['exact', 'partial'];
+const MATCH_ORDER: readonly NeedleMatch[] = ['exact', 'partial'];
 
 /** A size for a reason: in MiB when it is at least one MiB, else in bytes. */
 function sizeText(bytes: number): string {
   return bytes >= 1024 * 1024 ? `${bytes / (1024 * 1024)} MiB` : `${bytes} bytes`;
 }
 
-/** `exact`: the whole text is in the place. `partial`: one of its lines is. */
-export type CopyMatch = 'exact' | 'partial';
+/** `exact`: the whole text is in the place. `partial`: one of its lines is, or a short text is. `similar`: a line keeps most of its words. */
+export type CopyMatch = 'exact' | 'partial' | 'similar';
 
-/** A place that holds the text of the entry, as a whole or in part. Nothing is changed in it. */
+/** The matches a search for the needles gives: the needles are looked for as they are. */
+type NeedleMatch = 'exact' | 'partial';
+
+/**
+ * A place that holds the text of the entry, as a whole or in part. Nothing is changed in it. `rows` are the rows of the place that hold
+ * the copy; it is empty when none can be named, as with a gzip file or a table without a rowid.
+ */
 export interface StoreCopy {
   storeId: string;
   path: string;
   match: CopyMatch;
+  rows: CopyRow[];
 }
 
 /** A place the search did not read, with the reason. Its text is not known to be free of the entry. */
@@ -136,7 +163,19 @@ const READ_STORES: ReadonlySet<string> = new Set([
 
 interface Needle {
   text: string;
-  match: CopyMatch;
+  match: NeedleMatch;
+}
+
+/** The words of an entry, and how many of them a line must hold to be a possible copy. */
+interface SimilarWords {
+  words: ReadonlySet<string>;
+  need: number;
+}
+
+/** What a store is searched for: the needles, and the words of the entry for a summary or a reworded text. */
+interface Pattern {
+  needles: readonly Needle[];
+  similar: SimilarWords | null;
 }
 
 /** How a store is read: the paths the purge changes, which are left out, and the most bytes of plain files read in the store. */
@@ -145,7 +184,14 @@ interface ReadOptions {
   readBudget: number;
 }
 
-type Outcome = { match: CopyMatch | null } | { reason: string };
+type Outcome = { match: CopyMatch | null; rows: CopyRow[] } | { reason: string };
+
+/** A table of a database with its columns. `plain` is false for a virtual table and for the tables it keeps its index in. */
+interface TableInfo {
+  name: string;
+  columns: string[];
+  plain: boolean;
+}
 
 /** The stores the search must read: content stores the purge does not change, other than the ones outside OMC. */
 function needsSearch(store: MemoryStore): boolean {
@@ -160,8 +206,8 @@ export function uncoveredStores(stores: readonly MemoryStore[] = MEMORY_STORES):
 /** Searches the stores for the text of an entry. Reads only: a place that fails is listed as not checked, and the rest goes on. */
 export function findTextCopies(project: string, text: SearchedText, search: TextSearch = {}): StoreCopyList {
   const result: StoreCopyList = { copies: [], unchecked: [] };
-  const needles = needlesOf(text);
-  if (needles.length === 0) return result;
+  const pattern = patternOf(text);
+  if (pattern.needles.length === 0) return result;
   const projects = search.projects ?? [project];
   const options: ReadOptions = { handled: search.handled ?? [], readBudget: search.readBudget ?? STORE_READ_BUDGET_BYTES };
   for (const store of search.stores ?? MEMORY_STORES) {
@@ -170,7 +216,7 @@ export function findTextCopies(project: string, text: SearchedText, search: Text
       result.unchecked.push({ storeId: store.id, path: project, reason: 'the search does not read this store yet' });
       continue;
     }
-    searchStore(store, store.scope === 'computer' ? [project] : projects, needles, result, options);
+    searchStore(store, store.scope === 'computer' ? [project] : projects, pattern, result, options);
   }
   // A project searched both from a subfolder and from its checkout root lists the same place twice.
   result.unchecked = [...new Map(result.unchecked.map((place): [string, UncheckedPlace] => [`${place.storeId}\n${place.path}\n${place.reason}`, place])).values()];
@@ -251,14 +297,14 @@ function storageOf(project: string): ProjectEntry[] {
   return entry === null ? [] : [entry];
 }
 
-/** The needles of a text: the whole text, and its lines of at least MIN_LINE characters; each also in its JSON-escaped form. */
-function needlesOf(text: SearchedText): Needle[] {
+/** The search of a text: the whole text, and its lines of at least MIN_LINE characters, each also in its JSON-escaped form; and its words. */
+function patternOf(text: SearchedText): Pattern {
   const body = text.body.trim();
   const whole = body !== '' ? body : text.title.trim();
-  if (whole === '') return [];
+  if (whole === '') return { needles: [], similar: null };
   const needles: Needle[] = [];
   const seen = new Set<string>();
-  const add = (value: string, match: CopyMatch): void => {
+  const add = (value: string, match: NeedleMatch): void => {
     for (const variant of [value, JSON.stringify(value).slice(1, -1)]) {
       if (seen.has(variant)) continue;
       seen.add(variant);
@@ -271,7 +317,7 @@ function needlesOf(text: SearchedText): Needle[] {
     const trimmed = line.trim();
     if (trimmed.length >= MIN_LINE) add(trimmed, 'partial');
   }
-  return needles;
+  return { needles, similar: similarWordsOf(text) };
 }
 
 /** The strongest match among the needles: `exact` as soon as the whole text is found, `partial` for a line, null for none. */
@@ -288,7 +334,7 @@ function bestMatch(needles: readonly Needle[], contains: (text: string) => boole
 function searchStore(
   store: MemoryStore,
   roots: readonly string[],
-  needles: readonly Needle[],
+  pattern: Pattern,
   result: StoreCopyList,
   options: ReadOptions,
 ): void {
@@ -314,11 +360,11 @@ function searchStore(
       }
       budget -= size;
     }
-    const outcome = scanFile(path, size, needles);
+    const outcome = scanFile(path, size, pattern);
     if ('reason' in outcome) {
       result.unchecked.push({ storeId: store.id, path, reason: outcome.reason });
     } else if (outcome.match !== null) {
-      result.copies.push({ storeId: store.id, path, match: outcome.match });
+      result.copies.push({ storeId: store.id, path, match: outcome.match, rows: outcome.rows });
     }
   }
   // One line for every file the budget did not reach: the first is named, and the count says how many there are.
@@ -377,8 +423,8 @@ function limitReached(storeId: string, path: string, unchecked: UncheckedPlace[]
   }
 }
 
-function scanFile(path: string, size: number, needles: readonly Needle[]): Outcome {
-  if (DATABASE_FILE.test(path)) return scanDatabase(path, needles);
+function scanFile(path: string, size: number, pattern: Pattern): Outcome {
+  if (DATABASE_FILE.test(path)) return scanDatabase(path, pattern);
   if (size > READ_LIMIT_BYTES) return { reason: `larger than the read limit of ${READ_LIMIT_TEXT}: not read` };
   let text: Buffer;
   try {
@@ -391,10 +437,29 @@ function scanFile(path: string, size: number, needles: readonly Needle[]): Outco
     }
     return { reason: `cannot be read: ${errorMessage(error)}` };
   }
-  return { match: bestMatch(needles, needle => text.includes(needle)) };
+  const needleMatch = bestMatch(pattern.needles, needle => text.includes(needle));
+  const similar = pattern.similar;
+  if (needleMatch === null && similar === null) return { match: null, rows: [] };
+  const lines = text.toString('utf8').split('\n');
+  const rows = lineRows(lines, line =>
+    needleMatch !== null ? pattern.needles.some(needle => line.includes(needle.text)) : similar !== null && isSimilarLine(line, similar),
+  );
+  const match = needleMatch ?? (rows.length > 0 ? 'similar' : null);
+  if (match === null) return { match: null, rows: [] };
+  // A gzip file has no rows the purge can change: its lines are in the archive, not in the file.
+  return { match, rows: GZIP_FILE.test(path) ? [] : rows };
 }
 
-function scanDatabase(path: string, needles: readonly Needle[]): Outcome {
+/** The lines that hold a copy, each as a row: its number from 1, and its text without the line break and a carriage return. */
+function lineRows(lines: readonly string[], holds: (line: string) => boolean): CopyRow[] {
+  const rows: CopyRow[] = [];
+  lines.forEach((line, index) => {
+    if (holds(line)) rows.push({ kind: 'line', line: index + 1, text: line.replace(/\r$/, '') });
+  });
+  return rows;
+}
+
+function scanDatabase(path: string, pattern: Pattern): Outcome {
   let database: FtsDatabase;
   try {
     database = openFtsDatabaseReadOnly(path);
@@ -402,7 +467,9 @@ function scanDatabase(path: string, needles: readonly Needle[]): Outcome {
     return { reason: `database cannot be opened: ${errorMessage(error)}` };
   }
   try {
-    return { match: matchInDatabase(database.db, needles) };
+    const tables = tablesOf(database.db);
+    const match = matchInDatabase(database.db, tables, pattern);
+    return { match, rows: match === null ? [] : rowsInDatabase(database.db, tables, pattern, match) };
   } catch (error) {
     return { reason: `database cannot be read: ${errorMessage(error)}` };
   } finally {
@@ -410,20 +477,156 @@ function scanDatabase(path: string, needles: readonly Needle[]): Outcome {
   }
 }
 
-/** Looks for the needles in every column of every table: a row that holds the text is a copy. */
-function matchInDatabase(db: FtsDatabase['db'], needles: readonly Needle[]): CopyMatch | null {
-  const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Array<{
-    name: string;
-  }>;
+/**
+ * Looks for the needles in every column of every table: a row that holds the text is a copy. When no row holds it, the rows are read
+ * for a line that keeps most of the entry's words.
+ */
+function matchInDatabase(db: FtsDatabase['db'], tables: readonly TableInfo[], pattern: Pattern): CopyMatch | null {
   let best: CopyMatch | null = null;
   for (const table of tables) {
-    const columns = db.prepare('SELECT name FROM pragma_table_info(?)').all(table.name) as Array<{ name: string }>;
-    if (columns.length === 0) continue;
-    const match = matchInTable(db, table.name, columns.map(column => column.name), needles);
+    const match = matchInTable(db, table.name, table.columns, pattern.needles);
     if (match === 'exact') return match;
     if (match !== null) best = match;
   }
-  return best;
+  if (best !== null || pattern.similar === null) return best;
+  return similarInRows(db, tables, pattern.similar) ? 'similar' : null;
+}
+
+/**
+ * The tables of a database with their columns. A table without columns is left out. A virtual table (such as an FTS index) is not plain, and
+ * neither is a table named after one with an underscore: a virtual table keeps its index in such tables, and the purge does not change them.
+ */
+function tablesOf(db: FtsDatabase['db']): TableInfo[] {
+  const tables = db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Array<{
+    name: string;
+    sql: string | null;
+  }>;
+  const virtual = tables.filter(table => VIRTUAL_TABLE.test(table.sql ?? '')).map(table => table.name.toLowerCase());
+  return tables.flatMap(table => {
+    const columns = db.prepare('SELECT name FROM pragma_table_info(?)').all(table.name) as Array<{ name: string }>;
+    if (columns.length === 0) return [];
+    const lower = table.name.toLowerCase();
+    const plain = !virtual.some(name => lower === name || lower.startsWith(`${name}_`));
+    return [{ name: table.name, columns: columns.map(column => column.name), plain }];
+  });
+}
+
+/**
+ * The rows that hold the copy. A row is named by its rowid, so a table the purge cannot name by rowid, or one it does not change, has none:
+ * its copy is listed without a row. The rows of a match by needle hold one of the needles; the rows of a summary hold a line like the entry.
+ */
+function rowsInDatabase(db: FtsDatabase['db'], tables: readonly TableInfo[], pattern: Pattern, match: CopyMatch): CopyRow[] {
+  let rows: CopyRow[] = [];
+  for (const table of tables) {
+    if (!table.plain || !hasRowid(db, table)) continue;
+    if (match !== 'similar') {
+      for (const column of table.columns) rows = rows.concat(needleRowsOf(db, table.name, column, pattern.needles));
+    } else if (pattern.similar !== null) {
+      rows = rows.concat(similarRowsOf(db, table, pattern.similar));
+    }
+  }
+  return rows;
+}
+
+/**
+ * True when the table has a rowid the purge can name. A WITHOUT ROWID table has none, and a column named rowid takes the name, so `rowid`
+ * would be that column and not the row.
+ */
+function hasRowid(db: FtsDatabase['db'], table: TableInfo): boolean {
+  if (table.columns.some(column => column.toLowerCase() === 'rowid')) return false;
+  try {
+    db.prepare(`SELECT rowid FROM ${quoteName(table.name)} LIMIT 0`).all();
+    return true;
+  } catch (error) {
+    if (/no such column/i.test(errorMessage(error))) return false;
+    throw error;
+  }
+}
+
+/** The rows of one column that hold one of the needles, in rowid order. Each query holds MAX_TERMS_PER_QUERY needles. */
+function needleRowsOf(db: FtsDatabase['db'], table: string, column: string, needles: readonly Needle[]): CopyRow[] {
+  const found = new Map<number, string>();
+  for (let start = 0; start < needles.length; start += MAX_TERMS_PER_QUERY) {
+    const group = needles.slice(start, start + MAX_TERMS_PER_QUERY);
+    const params: Record<string, string> = {};
+    group.forEach((needle, index) => {
+      params[`n${index}`] = needle.text;
+    });
+    const where = group.map((_, index) => `instr(CAST(${quoteName(column)} AS TEXT), @n${index}) > 0`).join(' OR ');
+    const select = db.prepare(`SELECT rowid AS rid, ${quoteName(column)} AS value FROM ${quoteName(table)} WHERE ${where}`);
+    for (const row of select.all(params) as Array<{ rid: number; value: unknown }>) found.set(row.rid, String(row.value));
+  }
+  return [...found].sort(([a], [b]) => a - b).map(([rowid, text]): CopyRow => ({ kind: 'row', table, rowid, column, text }));
+}
+
+/** The rows of a table that have a column whose text has a line that keeps most of the entry's words, in rowid order. */
+function similarRowsOf(db: FtsDatabase['db'], table: TableInfo, similar: SimilarWords): CopyRow[] {
+  const columns = table.columns.map((column, index) => `${quoteName(column)} AS c${index}`).join(', ');
+  const select = db.prepare(`SELECT rowid AS rid, ${columns} FROM ${quoteName(table.name)} ORDER BY rowid LIMIT ? OFFSET ?`);
+  const rows: CopyRow[] = [];
+  for (let offset = 0; ; offset += ROW_PAGE) {
+    const page = select.all(ROW_PAGE, offset) as Array<Record<string, unknown>>;
+    for (const row of page) {
+      table.columns.forEach((column, index) => {
+        const value = row[`c${index}`];
+        if (typeof value === 'string' && similarInLines(value.split('\n'), similar)) {
+          rows.push({ kind: 'row', table: table.name, rowid: Number(row.rid), column, text: value });
+        }
+      });
+    }
+    if (page.length < ROW_PAGE) break;
+  }
+  return rows;
+}
+
+/** Reads the rows of the tables a page at a time: true when a text in a row has a line that keeps most of the entry's words. */
+function similarInRows(db: FtsDatabase['db'], tables: readonly TableInfo[], similar: SimilarWords): boolean {
+  for (const table of tables) {
+    const select = db.prepare(`SELECT ${table.columns.map(quoteName).join(', ')} FROM ${quoteName(table.name)} LIMIT ? OFFSET ?`);
+    for (let offset = 0; ; offset += ROW_PAGE) {
+      const rows = select.all(ROW_PAGE, offset) as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        for (const value of Object.values(row)) {
+          if (typeof value === 'string' && similarInLines(value.split('\n'), similar)) return true;
+        }
+      }
+      if (rows.length < ROW_PAGE) break;
+    }
+  }
+  return false;
+}
+
+/** The words of a text, lower-cased. A word shorter than MIN_WORD_LETTERS is left out, except a short word of a script that has them. */
+function wordsOf(text: string): Set<string> {
+  const words = new Set<string>();
+  for (const { segment, isWordLike } of WORDS.segment(text)) {
+    if (isWordLike !== true) continue;
+    const word = segment.toLowerCase();
+    const letters = [...word].length;
+    if (letters >= MIN_WORD_LETTERS || (letters >= 2 && SHORT_WORD_SCRIPT.test(word))) words.add(word);
+  }
+  return words;
+}
+
+/** The words a summary check needs: none when the entry has fewer than SIMILAR_MIN_WORDS, else the words and how many a line must keep. */
+function similarWordsOf(text: SearchedText): SimilarWords | null {
+  const words = wordsOf(`${text.title}\n${text.body}`);
+  if (words.size < SIMILAR_MIN_WORDS) return null;
+  return { words, need: Math.max(SIMILAR_MIN_SHARED, Math.ceil(words.size * SIMILAR_SHARE)) };
+}
+
+/** True when the line keeps at least the number of the entry's words that a possible copy needs. */
+function isSimilarLine(line: string, similar: SimilarWords): boolean {
+  let shared = 0;
+  for (const word of wordsOf(line)) {
+    if (similar.words.has(word)) shared += 1;
+  }
+  return shared >= similar.need;
+}
+
+/** True when one of the lines keeps at least the number of the entry's words that a possible copy needs. */
+function similarInLines(lines: readonly string[], similar: SimilarWords): boolean {
+  return lines.some(line => isSimilarLine(line, similar));
 }
 
 /**

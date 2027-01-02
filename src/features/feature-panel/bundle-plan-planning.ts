@@ -37,6 +37,22 @@ const DEPENDS_NOTE = 'back to its default';
 /** The row of a switch that the user set off by hand, which the bundle turns on. */
 const OFF_BY_YOU_NOTE = 'off, set by you; the bundle turns it on';
 
+/** The note of a plan that turns on OMC_MEMORY: what waits for approval is reviewed first, and refusing the plan writes nothing. */
+const MEMORY_REVIEW_NOTE = 'Run omc memory review first to approve what waits for you. Refusing this plan writes nothing.';
+
+/** Bundles that an earlier version had under another id, with the bundle that holds their features now. */
+const RETIRED_BUNDLES = new Map<string, string>([
+  ['project-recall', 'project-memory'],
+  ['decision-memory', 'project-memory'],
+]);
+
+/** The problem to show for an id that a bundle had before; undefined for every other id. Nothing is turned on for the user by it. */
+export function retiredBundleProblem(id: string): string | undefined {
+  const next = RETIRED_BUNDLES.get(id);
+  if (next === undefined) return undefined;
+  return `${id} is now part of ${next}; plan it with: omc features bundle enable ${next}`;
+}
+
 function offByYouNoteOf(view: SwitchView): string | undefined {
   return view.offByUser ? OFF_BY_YOU_NOTE : undefined;
 }
@@ -255,6 +271,9 @@ export function planOn(model: PanelModel, catalog: Catalog, b: BundleEntry, opti
   const units: Unit[] = [];
   const byHand: PlanByHand[] = [];
   let order = 0;
+  if (b.core.some((item) => item.feature === 'memory')) {
+    byHand.push({ id: 'memory', title: viewOf(model, 'memory').title, howTo: MEMORY_REVIEW_NOTE });
+  }
 
   for (const item of b.core) units.push(freeUnit(model, { role: 'core', feature: item.feature, spec: item, mode: item.mode }, order++));
 

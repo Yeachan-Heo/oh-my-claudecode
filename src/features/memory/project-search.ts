@@ -1,20 +1,25 @@
 /**
- * Search of the memory of other projects. Only projects whose consent is set in the registry are read, and only their wiki pages.
+ * Search of the memory of other projects. Only projects whose consent is set in the registry are read, and only their wiki pages, and
+ * the Claude Code notes of the notes folders the user allowed (memory projects allow). The notes folder of the home directory is the
+ * library's: its notes are returned apart, in `library`, and are not limited with the other projects.
  * Each live checkout is searched through its index with readOnly and localOnly: nothing is built, refreshed or sent. Without an
  * index (no SQLite engine) the active pages of the checkout are ranked from their files with the same word ranking. A project
  * without consent is never opened, and neither is a checkout that no longer exists, is refused, or has a refused memory location:
  * its index and its pages stay untouched. The result is one group in the shape mergeMemoryResults takes, with the text of each
  * result and whether the owner of that project approved the page's text. Names and counts of other projects are visible only when
- * the user consented to them.
+ * the user consented to them. A checkout left out for a refused memory location is named with its reason, and only for a consented project.
  */
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { sha256Hex } from '../../hooks/wiki/history.js';
 import {
   foldText,
   type MemoryMatchMode,
   type MemoryWikiMatch,
+  originWeight,
   searchMemoryWiki,
   tokensOf,
 } from '../../hooks/wiki/memory-index.js';
@@ -24,7 +29,15 @@ import type { WikiOrigin, WikiPage } from '../../hooks/wiki/types.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { ApprovalError, approvedHashesOf } from './approvals.js';
 import { type MemoryCandidate, type MemoryGroup, MAX_OTHER_PROJECT_RESULTS } from './merge-results.js';
-import { listProjects, type ProjectEntry, ProjectRegistryError, projectStorageKey, resolveProject } from './projects.js';
+import { readNotesFolderEntries, type NativeMemoryEntry } from './native-source.js';
+import {
+  listNotesFolders,
+  listProjects,
+  type ProjectEntry,
+  ProjectRegistryError,
+  projectStorageKey,
+  resolveProject,
+} from './projects.js';
 
 export interface OtherProjectsOptions {
   /** Directory of the current session. Its own project is left out here, because it is searched as the project's memory. */
@@ -35,19 +48,30 @@ export interface OtherProjectsOptions {
   readonly mode?: MemoryMatchMode;
 }
 
-/** The text and the score of one result of the group. */
+/** The text, the score and the tags of one result of the group. The tags are the entry's own, with its `type:<value>` tag among them. */
 export interface OtherProjectHit {
   readonly text: string;
   readonly score: number;
+  tags: string[];
+}
+
+/** A checkout of a consented project that was left out, and why. `name` is the project's name. */
+export interface SkippedCheckout {
+  readonly name: string;
+  readonly reason: string;
 }
 
 export interface OtherProjectsSearch {
-  /** Results of consented projects, at most MAX_OTHER_PROJECT_RESULTS, in the shape mergeMemoryResults takes. */
+  /** Results of consented projects, at most MAX_OTHER_PROJECT_RESULTS together, in the shape mergeMemoryResults takes. */
   readonly group: MemoryGroup;
+  /** Notes of the home directory's notes folder, when the user allowed it. Scope global: they belong to the library. */
+  readonly library: MemoryGroup;
   /** True only when at least one consented project was searched. It carries no names and no counts. */
   readonly otherProjectsSearched: boolean;
-  /** The text and score of each result, by otherHitKey. */
+  /** The text, score and tags of each result, by otherHitKey. */
   readonly hits: ReadonlyMap<string, OtherProjectHit>;
+  /** Checkouts of consented projects left out because their memory location is refused. */
+  readonly skipped: readonly SkippedCheckout[];
 }
 
 /** The key of a result of the group: its project identifier and its file name. */
@@ -64,9 +88,9 @@ const DAY = /^\d{4}-\d{2}-\d{2}/;
 const EPOCH_DAY = '1970-01-01';
 
 /**
- * Searches the wiki pages of every consented project, except the project of `currentDirectory`. Nothing is searched when the
- * query is blank, when the current directory cannot be identified, or when the registry is damaged: a damaged registry grants
- * no consent.
+ * Searches the wiki pages of every consented project, except the project of `currentDirectory`, and the notes of every allowed notes
+ * folder except that project's own. Nothing is searched when the query is blank, when the current directory cannot be identified, or
+ * when the registry is damaged: a damaged registry grants no consent.
  */
 export async function searchConsentedProjects(query: string, options: OtherProjectsOptions): Promise<OtherProjectsSearch> {
   if (query.trim() === '') return nothingSearched();
@@ -78,11 +102,17 @@ export async function searchConsentedProjects(query: string, options: OtherProje
   const now = options.now ?? Date.now();
 
   const found: Found[] = [];
+  const homeFound: Found[] = [];
+  const skipped: SkippedCheckout[] = [];
   let otherProjectsSearched = false;
   for (const project of projects) {
     if (!project.consent || projectStorageKey(project) === currentKey) continue;
     for (const checkout of liveCheckouts(project)) {
-      if (locationRefused(checkout)) continue;
+      const refusal = locationRefusal(checkout);
+      if (refusal !== null) {
+        skipped.push({ name: project.name, reason: refusal });
+        continue;
+      }
       const search = await searchMemoryWiki(checkout, query, {
         kinds: ['wiki'],
         scopes: ['project'],
@@ -106,21 +136,138 @@ export async function searchConsentedProjects(query: string, options: OtherProje
     }
   }
 
+  const notes = consentedNotesOf(options.currentDirectory);
+  if (notes.some((read) => !read.home)) otherProjectsSearched = true;
+  for (const { read, score } of rankedNotes(notes, query, now, mode)) {
+    (read.home ? homeFound : found).push(noteFound(read, score));
+  }
+
   found.sort((a, b) => b.hit.score - a.hit.score);
-  const entries: MemoryCandidate[] = [];
+  homeFound.sort((a, b) => b.hit.score - a.hit.score);
   const hits = new Map<string, OtherProjectHit>();
+  const entries = takeHits(found, MAX_OTHER_PROJECT_RESULTS, hits);
+  const library = takeHits(homeFound, Number.POSITIVE_INFINITY, hits);
+  return {
+    group: { scope: 'other-project', entries },
+    library: { scope: 'global', entries: library },
+    otherProjectsSearched,
+    hits,
+    skipped,
+  };
+}
+
+// The entries of the ordered candidates, at most `max`, each one once by its key; each kept entry's hit goes into `hits`.
+function takeHits(found: readonly Found[], max: number, hits: Map<string, OtherProjectHit>): MemoryCandidate[] {
+  const entries: MemoryCandidate[] = [];
   for (const { candidate, hit } of found) {
-    if (entries.length === MAX_OTHER_PROJECT_RESULTS) break;
+    if (entries.length === max) break;
     const key = otherHitKey(candidate.project, candidate.id);
     if (hits.has(key)) continue;
     hits.set(key, hit);
     entries.push(candidate);
   }
-  return { group: { scope: 'other-project', entries }, otherProjectsSearched, hits };
+  return entries;
 }
 
 function nothingSearched(): OtherProjectsSearch {
-  return { group: { scope: 'other-project', entries: [] }, otherProjectsSearched: false, hits: new Map() };
+  return {
+    group: { scope: 'other-project', entries: [] },
+    library: { scope: 'global', entries: [] },
+    otherProjectsSearched: false,
+    hits: new Map(),
+    skipped: [],
+  };
+}
+
+/** A note of a consented notes folder as read now. `home` is true for the notes folder of the home directory. */
+interface NoteRead {
+  readonly folder: string;
+  readonly home: boolean;
+  readonly note: NativeMemoryEntry;
+}
+
+// The notes of the notes folders the user allowed, read now. The folder of the current directory is left out: its notes are that
+// project's own memory. Without memory switched on, nothing is read. A projects folder that cannot be read has no allowed folder.
+function consentedNotesOf(currentDirectory: string): NoteRead[] {
+  if (!memorySwitch('memory', process.env)) return [];
+  const current = folderNameOf(nativeMemoryDir(currentDirectory, process.env));
+  const home = folderNameOf(nativeMemoryDir(homedir(), process.env));
+  let folders: ReturnType<typeof listNotesFolders>;
+  try {
+    folders = listNotesFolders();
+  } catch (error) {
+    if (error instanceof ProjectRegistryError) return [];
+    throw error;
+  }
+  return folders
+    .filter((folder) => folder.consent && folder.name !== current)
+    .flatMap((folder): NoteRead[] => readNotesFolderEntries(folder.memoryDir).map((note) => ({
+      folder: folder.name,
+      home: folder.name === home,
+      note,
+    })));
+}
+
+// The name of the notes folder a Claude Code memory folder belongs to, or null.
+function folderNameOf(memoryDir: string | null): string | null {
+  return memoryDir === null ? null : basename(dirname(memoryDir));
+}
+
+// The notes that memory-rank.ts admits, with their score weighted by the origin of this project's own notes (inferred). A note of the home
+// directory ranks as a library entry; any other note ranks as another project's entry. The rank is the same for every mode, except that
+// `all` keeps only the notes that hold every query word.
+function rankedNotes(
+  reads: readonly NoteRead[],
+  query: string,
+  now: number,
+  mode: MemoryMatchMode,
+): Array<{ read: NoteRead; score: number }> {
+  const ranks = reads.map((read): [MemoryRankCandidate, NoteRead] => [rankOfNote(read), read]);
+  const readOf = new Map(ranks);
+  const ranked = rankMemory(
+    { text: query, project: '', today: new Date(now).toISOString().slice(0, 10) },
+    ranks.map(([rank]) => rank),
+  );
+  return ranked.flatMap((hit): Array<{ read: NoteRead; score: number }> => {
+    const read = readOf.get(hit.candidate);
+    if (read === undefined) return [];
+    if (mode === 'all' && !holdsEveryWord(`${read.note.title}. ${read.note.body}`, query)) return [];
+    return [{ read, score: hit.score * originWeight('inferred') }];
+  });
+}
+
+// The memory-rank.ts candidate of a note. Its id is unique across folders, so two notes with one file name are two candidates.
+function rankOfNote({ folder, home, note }: NoteRead): MemoryRankCandidate {
+  return {
+    id: `${folder}\0${note.id}`,
+    project: home ? null : folder,
+    scope: home ? 'global' : 'project',
+    kind: 'claude',
+    title: note.title,
+    aliases: [],
+    tags: [],
+    body: note.body,
+    created: note.date,
+  };
+}
+
+// A note as a candidate and its hit. The folder's owner allowed it as a whole, so its text counts as approved.
+function noteFound({ folder, note }: NoteRead, score: number): Found {
+  return {
+    candidate: {
+      id: note.id,
+      project: folder,
+      source: 'native',
+      branch: null,
+      title: note.title,
+      date: note.date,
+      origin: 'agent',
+      state: 'active',
+      sha256: sha256Hex(note.body),
+      approved: true,
+    },
+    hit: { text: `${note.title}. ${note.body}`, score, tags: [] },
+  };
 }
 
 // The registered projects, and the key of the current project (null when it is not registered). Null when the current directory
@@ -138,10 +285,12 @@ function readConsentScope(currentDirectory: string): { projects: ProjectEntry[];
   }
 }
 
-// A checkout whose memory location OMC_MEMORY=1 refuses has no wiki to read. Only that checkout is skipped: the others are still
-// searched, and any other error still propagates. The gate is the one searchMemoryWiki applies.
-function locationRefused(checkout: string): boolean {
-  return memorySwitch('memory', process.env) && !resolveMemoryLocation(checkout, process.env).ok;
+// The reason OMC_MEMORY=1 refuses the memory location of a checkout, or null. A refused checkout has no wiki to read. Only that checkout is
+// skipped: the others are still searched, and any other error still propagates. The gate is the one searchMemoryWiki applies.
+function locationRefusal(checkout: string): string | null {
+  if (!memorySwitch('memory', process.env)) return null;
+  const location = resolveMemoryLocation(checkout, process.env);
+  return location.ok ? null : location.reason;
 }
 
 // The pages this checkout's owner approved, by file name and the sha256 of the file. A store that cannot be read approves nothing, so
@@ -193,7 +342,7 @@ function candidateOf(project: ProjectEntry, match: MemoryWikiMatch, approved: Re
       sha256,
       approved: approved.get(file) === sha256,
     },
-    hit: { text: `${page.frontmatter.title}. ${page.content}`, score: match.score },
+    hit: { text: `${page.frontmatter.title}. ${page.content}`, score: match.score, tags: [...page.frontmatter.tags] },
   };
 }
 
@@ -253,7 +402,7 @@ function rankedPages(
         sha256,
         approved: approved.get(page.filename) === sha256,
       },
-      hit: { text, score: hit.score },
+      hit: { text, score: hit.score, tags: [...page.frontmatter.tags] },
     }];
   });
 }
@@ -282,8 +431,10 @@ function holdsEveryWord(text: string, query: string): boolean {
   return tokensOf(foldText(query)).every((token) => have.has(token));
 }
 
-// A page without an origin is the owner's, unless an agent captured it. The index weights the same pages the same way.
+// The origin of a page: its origin field; else `imported` for the imported tag, as the importers write no origin field; else `agent` for
+// the auto-captured tag; else `owner`. The same order as the origin of this project's own pages in recall-tools.ts.
 function originOf(page: WikiPage): WikiOrigin {
   if (page.frontmatter.origin !== undefined) return page.frontmatter.origin;
+  if (page.frontmatter.tags.includes('imported')) return 'imported';
   return page.frontmatter.tags.includes('auto-captured') ? 'agent' : 'owner';
 }

@@ -2600,6 +2600,33 @@ async function mediaStartBlock(stateRoot) {
 let envelopeText = null;
 // Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
 const indivisibleMessages = new Set();
+// Every message of the memory pages section: the whole section and each cut of it (pagesMessageOf).
+const memoryPagesMessages = new Set();
+// The line the memory module ends its pages with when it left pages out. The count is read back from it, and pagesMessageOf writes the same wording.
+const PAGES_OMITTED_LINE = /^(\d+) memory items? omitted; use recall_search$/;
+
+// The memory pages section: one line per approved page, and the count of the pages left out, inside the untrusted envelope when it is on.
+// A page is one line, so a section cut to fewer pages keeps whole pages only.
+function pagesMessageOf(lines, omitted) {
+  const body = omitted > 0 ? [...lines, `${omitted} memory item${omitted === 1 ? '' : 's'} omitted; use recall_search`] : lines;
+  const text = body.join('\n');
+  const message = `<memory-context>\n\n[MEMORY CONTEXT]\n${envelopeText ? envelopeText.untrustedEnvelopeAround(text, 'file-content') : text}\n\n</memory-context>\n\n---\n`;
+  indivisibleMessages.add(message);
+  memoryPagesMessages.add(message);
+  return message;
+}
+
+// The memory pages as the most whole pages that `tryWith` accepts, from all of them down to one. It returns the first non-null result of
+// `tryWith`, called with the section of that many pages, or null when no count is accepted.
+function fitMemoryPages(memory, tryWith) {
+  const lines = memory.pagesLines;
+  for (let count = lines.length; count >= 1; count -= 1) {
+    const message = count === lines.length ? memory.pages : pagesMessageOf(lines.slice(0, count), memory.pagesOmitted + lines.length - count);
+    const fit = tryWith(message);
+    if (fit) return fit;
+  }
+  return null;
+}
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories and the change window line. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
@@ -2730,7 +2757,8 @@ async function workspaceTreeBlock(directory, projectRoot, projectMemoryModules) 
 // The memory context at session start under OMC_MEMORY=1, from the memory module's sessionStartMemory. The module runs in an advisory
 // child (runAbsorbedStep), so it is ended at its budget (see memoryStartContext), and a module that never answers leaves the start as it is. Its answer
 // comes as blocks by kind. The rules go in their own message, ahead of the project memory summary and outside the untrusted-data
-// envelope. The approved pages go in one memory-context section, placed after the Priority Context and in the envelope when it is on.
+// envelope. The approved pages go in one memory-context section, placed after the Priority Context and in the envelope when it is on. When the
+// budget is short, the section keeps the whole pages that fit (fitMemoryPages) and counts the rest.
 // The waiting line counts the items still waiting for approval; it is appended after the envelope and never lists their titles. `rules` is null
 // unless the module gave rules. `answered` is true for any answer of the module, with or without rules, and the summary then leaves the rules out.
 // `working` is the session's working notes on a compaction start (their own block, after the Priority Context), or null.
@@ -2744,7 +2772,7 @@ function memoryStartUnavailableNotice(summaryKeepsRules) {
   const rules = summaryKeepsRules ? 'Any rules under PROJECT MEMORY were not checked for approval.' : 'Project rules are not shown at this start.';
   return `[Memory: the memory context is left out at this start (time limit, unavailable bundle, or the project memory file cannot be read); use recall_search. ${rules}]`;
 }
-const NO_MEMORY_START = Object.freeze({ rules: null, pages: null, waiting: null, working: null, notice: null, shown: [], input: null, answered: false });
+const NO_MEMORY_START = Object.freeze({ rules: null, pages: null, pagesLines: [], pagesOmitted: 0, waiting: null, working: null, notice: null, shown: [], input: null, answered: false });
 async function memoryStartContext({ directory, sessionId, source, summaryKeepsRules }) {
   if (!memorySwitch('memory', process.env)) return NO_MEMORY_START;
   const input = { cwd: directory, sessionId, source };
@@ -2759,9 +2787,12 @@ async function memoryStartContext({ directory, sessionId, source, summaryKeepsRu
     const rulesText = textOf('rules');
     const pagesText = textOf('pages');
     const waitingLine = typeof answer.waitingLine === 'string' && answer.waitingLine !== '' ? answer.waitingLine : null;
-    const pagesBody = pagesText ? (envelopeText ? envelopeText.untrustedEnvelopeAround(pagesText, 'file-content') : pagesText) : '';
-    const pages = pagesBody ? `<memory-context>\n\n[MEMORY CONTEXT]\n${pagesBody}\n\n</memory-context>\n\n---\n` : null;
-    if (pages !== null) indivisibleMessages.add(pages);
+    // The module's pages are one line each. Its count line, when it left pages out, is read back, so the section can be cut to whole pages.
+    const pagesLines = pagesText ? pagesText.split('\n').filter((line) => line !== '') : [];
+    const omittedMatch = pagesLines.length > 0 ? PAGES_OMITTED_LINE.exec(pagesLines[pagesLines.length - 1]) : null;
+    const pagesOmitted = omittedMatch ? Number(omittedMatch[1]) : 0;
+    if (omittedMatch) pagesLines.pop();
+    const pages = pagesLines.length > 0 || pagesOmitted > 0 ? pagesMessageOf(pagesLines, pagesOmitted) : null;
     // The waiting line is the module's own text, not page content, so it stays outside the envelope, in a message of its own after the pages.
     // The budget drops the pages without it, so it stays in the context as long as the working notes do.
     const waiting = waitingLine === null ? null : `<memory-context>\n\n[MEMORY CONTEXT]\n${waitingLine}\n\n</memory-context>\n\n---\n`;
@@ -2774,7 +2805,7 @@ async function memoryStartContext({ directory, sessionId, source, summaryKeepsRu
       : null;
     if (working !== null && envelopeText) indivisibleMessages.add(working);
     const shown = Array.isArray(answer.shown) ? answer.shown : [];
-    return { rules, pages, waiting, working, notice: null, shown, input, answered: true };
+    return { rules, pages, pagesLines, pagesOmitted, waiting, working, notice: null, shown, input, answered: true };
   } catch {
     // The memory context is advisory: a failure leaves the notice in place of the blocks, and the summary keeps the rules.
     return unavailable;
@@ -2782,12 +2813,12 @@ async function memoryStartContext({ directory, sessionId, source, summaryKeepsRu
 }
 
 // Records the approved pages and rules of the memory context as shown, once the output is written. It runs in the hook process, through the
-// bridge's commitSessionStartMemory. Each kind counts only when its own section is in the final context whole: a section cut by the start
-// budget records nothing, so its items are offered again at the next start.
+// bridge's commitSessionStartMemory. A rule counts only when its section is in the final context whole. A page counts only when its own
+// line is, so a page the start budget left out records nothing and is offered again at the next start.
 function commitMemoryStart(memory, additionalContext) {
-  const pagesShown = memory.pages !== null && additionalContext.includes(memory.pages);
+  const pageShown = (id) => memory.pagesLines.some((line) => line.includes(`(${id}): `) && additionalContext.includes(line));
   const rulesShown = memory.rules !== null && additionalContext.includes(memory.rules);
-  const shown = memory.shown.filter(item => (item.id.startsWith('wiki:') || item.id.startsWith('global:') ? pagesShown : rulesShown));
+  const shown = memory.shown.filter(item => (item.id.startsWith('wiki:') || item.id.startsWith('global:') ? pageShown(item.id) : rulesShown));
   if (shown.length === 0) return;
   try {
     loadRecallBridge()?.commitSessionStartMemory({ ...memory.input, shown });
@@ -3140,9 +3171,12 @@ async function main() {
       const noWorkspaceNotepadBlock = noWorkspaceNotepadRoot === null ? null : notepadPriorityMessage(join(noWorkspaceNotepadRoot, 'notepad.md'));
       // The memory context of a directory outside a workspace, read only under OMC_MEMORY=1. Without the switch none is read.
       const noWorkspaceMemory = await memoryStartContext({ directory: rawDirectory, sessionId: noWorkspaceSessionId, source: data.source, summaryKeepsRules: false });
-      const beforeMedia = [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', noWorkspaceNotepadBlock, noWorkspaceMemory.working, noWorkspaceMemory.rules, noWorkspaceMemory.pages, noWorkspaceMemory.waiting, noWorkspaceMemory.notice, noWorkspaceAutoMemory, ...advisories].filter(Boolean);
+      const noWorkspaceBefore = (pagesMessage) => [outsidePendingBlock, journalText ? cleanBlock(journalText) : '', noWorkspaceNotepadBlock, noWorkspaceMemory.working, noWorkspaceMemory.rules, pagesMessage, noWorkspaceMemory.waiting, noWorkspaceMemory.notice, noWorkspaceAutoMemory, ...advisories].filter(Boolean);
       // The project references do not need a workspace: their clones are started here too (OMC_REFERENCES=1).
       const afterMedia = [await whatsNewNoticeMessage(), referencesMessage(rawDirectory)].filter(Boolean);
+      // The memory pages keep the most whole pages that fit beside the sections before them, before the team mail and the media notice.
+      const noWorkspacePages = fitMemoryPages(noWorkspaceMemory, (pagesMessage) => (buildSessionStartAdditionalContext([...noWorkspaceBefore(pagesMessage), ...afterMedia], startStableFirstPredicate(unscopedOmcRoot)).includes(pagesMessage) ? pagesMessage : null));
+      const beforeMedia = noWorkspaceBefore(noWorkspacePages);
       // The media notice is delivered only when it fits the final context, as in the workspace path.
       const teamMailDelivered = teamMailBlock ? fitStartBlocks([...beforeMedia, ...afterMedia], [teamMailBlock], resolveSessionStartContextBudget()) : [];
       const mediaDelivered = mediaBlock ? fitStartBlocks([...beforeMedia, ...teamMailDelivered, ...afterMedia], [mediaBlock], resolveSessionStartContextBudget()) : [];
@@ -4049,18 +4083,22 @@ ${framed}
     if (batchNotice) userMessages.push(boundMessages(batchNotice.line));
     if (advisories.length > 0) {
       // The blocks fitted before the advisories (restore, handoff, plan, branch note) stay whole with them. When the advisories push one of
-      // them out, the auto memory advisory (the largest) is dropped first, then the memory pages alone, then the pages with the working notes, then
+      // them out, the auto memory advisory (the largest) is dropped first, then the memory pages are cut to the whole pages that fit (or dropped), then the pages with the working notes, then
       // both with the auto memory advisory. The waiting line is kept by these steps; all advisories are dropped only when no such set fits.
+      // A candidate must also keep each memory pages section whole that it carries, so a section the budget cuts is never shown partly.
       const fittedBlocks = [pendingRestoreMessage, ...handoffDelivered, ...planDelivered, ...noteDelivered].filter((block) => block && messages.includes(block));
       const fittingWith = (texts) => {
         const candidate = [...messages, ...texts];
         const candidateContext = buildSessionStartAdditionalContext(candidate, isStable);
-        return fittedBlocks.every((block) => candidateContext.includes(block)) ? { messages: candidate, additionalContext: candidateContext } : null;
+        const required = [...fittedBlocks, ...texts.filter((text) => memoryPagesMessages.has(text))];
+        return required.every((block) => candidateContext.includes(block)) ? { messages: candidate, additionalContext: candidateContext } : null;
       };
       const withoutAuto = (texts) => texts.filter((advisory) => advisory !== autoMemory);
       const withoutPages = (texts) => texts.filter((advisory) => advisory !== memoryContext.pages);
       const withoutMemoryPages = (texts) => texts.filter((advisory) => advisory !== memoryContext.pages && advisory !== memoryContext.working);
-      const kept = fittingWith(advisories) ?? fittingWith(withoutAuto(advisories)) ?? fittingWith(withoutPages(advisories)) ?? fittingWith(withoutPages(withoutAuto(advisories))) ?? fittingWith(withoutMemoryPages(advisories)) ?? fittingWith(withoutMemoryPages(withoutAuto(advisories)));
+      // The memory pages cut to the most whole pages that a candidate keeps with the blocks; when no page fits, the pages are left out.
+      const fittingWithPagesCut = (texts) => fitMemoryPages(memoryContext, (pagesMessage) => fittingWith(texts.map((text) => (text === memoryContext.pages ? pagesMessage : text)))) ?? fittingWith(withoutPages(texts));
+      const kept = fittingWith(advisories) ?? fittingWith(withoutAuto(advisories)) ?? fittingWithPagesCut(advisories) ?? fittingWithPagesCut(withoutAuto(advisories)) ?? fittingWith(withoutMemoryPages(advisories)) ?? fittingWith(withoutMemoryPages(withoutAuto(advisories)));
       if (kept) {
         messages = kept.messages;
         additionalContext = kept.additionalContext;
@@ -4238,7 +4276,7 @@ ${framed}
     } else {
       console.log(JSON.stringify({ continue: true, suppressOutput: true }));
     }
-    // The pages of the memory context count as shown only after the output is written, and only when it carries them whole.
+    // The pages of the memory context count as shown only after the output is written, and only the pages whose line it carries.
     commitMemoryStart(memoryContext, additionalContext);
     // Last, after the output: the context is already written, so a timeout here loses none of it. The probe leaves a reserve for the write.
     await recordMcpListAtStart(directory, sessionId, data.source, sessionStartDeadline, occupancyResolution);

@@ -11,6 +11,13 @@ import {
   runMemoryBackup,
   runMemoryBackupIfDue,
 } from '../../features/memory-bundle/backup.js';
+import {
+  libraryBackedUp,
+  listLibraryBackups,
+  restoreLibraryBackup,
+  runLibraryBackup,
+  runLibraryBackupIfDue,
+} from '../../features/memory-bundle/library-backup.js';
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -26,22 +33,28 @@ export interface MemoryBackupScope {
   otherProject?: boolean;
   /** Restore the events database and skills of the snapshot too, also when it was taken in another checkout. */
   wholeSet?: boolean;
+  /** Restore the global library from a library snapshot instead of the project's memory set. */
+  library?: boolean;
 }
 
 function projectOf(scope: MemoryBackupScope): string {
   return resolve(scope.project ?? process.cwd());
 }
 
-/** `omc memory backup run [--if-due]`: writes a snapshot now (or when due) and applies the retention. */
+/** `omc memory backup run [--if-due]`: writes a snapshot now (or when due) of the project and, when the registry takes it, of the library; applies the retention. */
 export async function memoryBackupRunCommand(scope: MemoryBackupScope = {}): Promise<number> {
   try {
     const options = { projectRoot: projectOf(scope), env: scope.env, now: scope.now };
     const result = scope.ifDue ? runMemoryBackupIfDue(options) : runMemoryBackup(options);
-    if (result === null) {
-      console.log('backup skipped: the newest snapshot is within the interval');
-      return 0;
+    if (result === null) console.log('backup skipped: the newest snapshot is within the interval');
+    else console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
+    if (libraryBackedUp()) {
+      const library = scope.ifDue
+        ? runLibraryBackupIfDue({ env: scope.env, now: scope.now })
+        : runLibraryBackup({ env: scope.env, now: scope.now });
+      if (library === null) console.log('library backup skipped: the newest library snapshot is within the interval');
+      else console.log(`library backup ${library.name}: ${library.files} files, ${library.records} records`);
     }
-    console.log(`backup ${result.name}: ${result.files} files, ${result.records} records`);
     return 0;
   } catch (error) {
     console.error(`memory backup failed: ${errorMessage(error)}`);
@@ -54,6 +67,9 @@ export async function memoryBackupListCommand(scope: MemoryBackupScope = {}): Pr
   try {
     for (const snapshot of listMemoryBackups(projectOf(scope))) {
       console.log(`${snapshot.name} ${snapshot.bad ? 'BAD' : 'ok'}${snapshot.reason ? ` (${snapshot.reason})` : ''}, checkout ${snapshot.checkout}${snapshot.otherProject ? ', other project' : ''}`);
+    }
+    for (const snapshot of listLibraryBackups()) {
+      console.log(`library ${snapshot.name} ${snapshot.bad ? 'BAD' : 'ok'}${snapshot.reason ? ` (${snapshot.reason})` : ''}`);
     }
     return 0;
   } catch (error) {
@@ -80,6 +96,12 @@ export async function memoryBackupStatusCommand(scope: MemoryBackupScope = {}): 
 /** `omc memory restore <snapshot>`: a pre-restore snapshot first, then the snapshot's memory set replaces the current one. */
 export async function memoryRestoreCommand(name: string, scope: MemoryBackupScope = {}): Promise<number> {
   try {
+    if (scope.library === true) {
+      const library = restoreLibraryBackup({ name, env: scope.env, now: scope.now });
+      console.log(`restored ${library.restored} library files from ${name}, removed ${library.removed}`);
+      console.log(`pre-restore snapshot: ${library.preRestore}`);
+      return 0;
+    }
     const result = await restoreMemoryBackup({
       projectRoot: projectOf(scope),
       name,
@@ -120,7 +142,8 @@ export function registerMemoryBackupCommands(memoryCmd: Command): void {
   withProject(memoryCmd.command('restore <snapshot>').description('Restore the memory set from a snapshot (a pre-restore snapshot is taken first)'))
     .option('--other-project', 'Restore a snapshot taken in another project (refused otherwise)')
     .option('--whole-set', 'Restore the events database and skills of the snapshot too, also from another checkout or a removed worktree')
-    .action(async (snapshot: string, options: { project?: string; otherProject?: boolean; wholeSet?: boolean }) => {
-      process.exitCode = await memoryRestoreCommand(snapshot, { project: options.project, otherProject: options.otherProject, wholeSet: options.wholeSet });
+    .option('--library', 'Restore the global library from a library snapshot')
+    .action(async (snapshot: string, options: { project?: string; otherProject?: boolean; wholeSet?: boolean; library?: boolean }) => {
+      process.exitCode = await memoryRestoreCommand(snapshot, { project: options.project, otherProject: options.otherProject, wholeSet: options.wholeSet, library: options.library });
     });
 }

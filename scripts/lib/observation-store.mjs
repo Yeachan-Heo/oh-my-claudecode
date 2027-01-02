@@ -1,7 +1,8 @@
 /**
  * Observation queue and observation store of one project: `<omcRoot>/state/observations/events.db` on better-sqlite3 (an
  * optional dependency, loaded on first use like the FTS index). Capture writes the raw tool events into `events`; the observer
- * turns batches of them into `observations` and `summaries`, and the FTS index (fts-store.mjs) is built from these tables.
+ * turns batches of them into `observations` and `summaries`, and the FTS index (fts-store.mjs) is built from these tables. The autonomous
+ * memory adds one extract per session to `summaries` (origin 'extract', see upsertExtract); the two kinds are told apart by `origin`.
  * Text that is stored is cleaned first: private blocks are removed and credentials are masked (sanitizeText). The masking keeps commit
  * SHAs and long names readable, so it uses the credential patterns only: maskSpecific, then maskHighConfidenceSecrets (jev-mask.mjs),
  * which has no long-string rule.
@@ -71,10 +72,19 @@ CREATE TABLE IF NOT EXISTS summaries (
   investigated TEXT NOT NULL,
   learned TEXT NOT NULL,
   completed TEXT NOT NULL,
-  notes TEXT NOT NULL
+  notes TEXT NOT NULL,
+  checkout TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT 'observer'
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
+
+// The columns summaries gained after the first schema. An older file gets them with their defaults, so its rows keep their values.
+const SUMMARY_COLUMNS = [
+  ['checkout', "TEXT NOT NULL DEFAULT ''"],
+  ['origin', "TEXT NOT NULL DEFAULT 'observer'"],
+];
+const EXTRACT_INDEX = 'summaries_extract_session';
 
 let engine = null;
 
@@ -128,6 +138,26 @@ export function memRowId(kind, reference, position) {
   return createHash('sha1').update(`${kind}:${reference}:${position}`).digest('hex').slice(0, 10);
 }
 
+// Adds the summary columns and the one-extract-per-session index to a file that lacks them. The check runs again inside an immediate
+// transaction, so of two processes that open an old file at once the second one finds the columns already there.
+function migrateSummaries(db) {
+  const missing = () => {
+    const have = new Set(db.prepare('PRAGMA table_info(summaries)').all().map((column) => column.name));
+    const indexed = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(EXTRACT_INDEX) !== undefined;
+    return SUMMARY_COLUMNS.some(([name]) => !have.has(name)) || !indexed;
+  };
+  if (!missing()) return;
+  db.transaction(() => {
+    if (!missing()) return;
+    const have = new Set(db.prepare('PRAGMA table_info(summaries)').all().map((column) => column.name));
+    for (const [name, definition] of SUMMARY_COLUMNS) {
+      if (!have.has(name)) db.exec(`ALTER TABLE summaries ADD COLUMN ${name} ${definition}`);
+    }
+    // The unique key covers the extracts only: the observer stores one summary per batch, and those rows stay as they are.
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS ${EXTRACT_INDEX} ON summaries (session) WHERE origin = 'extract'`);
+  }).immediate();
+}
+
 /**
  * Opens the events database file, creating it unless `create` is false. Returns null when better-sqlite3 cannot be loaded, or
  * when the file is missing and `create` is false. Throws when the directory cannot be created.
@@ -142,6 +172,7 @@ export function openEventsFile(file, { create = true } = {}) {
     db.pragma('journal_mode = WAL');
     db.pragma('busy_timeout = 2000');
     db.exec(SCHEMA);
+    migrateSummaries(db);
   } catch (error) {
     db.close();
     throw error;
@@ -313,10 +344,10 @@ export function insertObservation(db, session, ts, observation) {
   return Number(info.lastInsertRowid);
 }
 
-/** Stores one summary and returns its id. Fields are cleaned first. */
-export function insertSummary(db, session, ts, summary) {
+/** Stores one observer summary and returns its id. Fields are cleaned first. `checkout` is the working directory of the session. */
+export function insertSummary(db, session, ts, summary, checkout = '') {
   const info = db.prepare(
-    'INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES (?, ?, ?, ?, ?, ?)',
+    'INSERT INTO summaries (session, ts, investigated, learned, completed, notes, checkout) VALUES (?, ?, ?, ?, ?, ?, ?)',
   ).run(
     session,
     ts,
@@ -324,8 +355,24 @@ export function insertSummary(db, session, ts, summary) {
     sanitizeText(summary.learned),
     sanitizeText(summary.completed),
     sanitizeText(summary.notes),
+    String(checkout),
   );
   return Number(info.lastInsertRowid);
+}
+
+/**
+ * Stores the extract of one session (the text of its raw file), or refreshes the row of that session: one extract per session, keyed by
+ * the session id. The text is cleaned first. Storing the same values again changes nothing. Returns true when a row was written or changed.
+ */
+export function upsertExtract(db, session, ts, checkout, text) {
+  const info = db.prepare(
+    `INSERT INTO summaries (session, ts, investigated, learned, completed, notes, checkout, origin)
+     VALUES (?, ?, '', '', '', ?, ?, 'extract')
+     ON CONFLICT (session) WHERE origin = 'extract'
+     DO UPDATE SET ts = excluded.ts, notes = excluded.notes, checkout = excluded.checkout
+     WHERE summaries.ts IS NOT excluded.ts OR summaries.notes IS NOT excluded.notes OR summaries.checkout IS NOT excluded.checkout`,
+  ).run(session, ts, sanitizeText(text), String(checkout));
+  return info.changes > 0;
 }
 
 const OBSERVATION_ROWS_SQL = 'SELECT id, session, ts, type, title, narrative, files, concepts FROM observations ORDER BY ts DESC, id DESC';
@@ -381,9 +428,12 @@ export function observationRowsForFile(db, files, limit, isOff) {
   return [...rows.values()].sort((a, b) => b.ts - a.ts || b.id - a.id).slice(0, limit);
 }
 
-/** Summaries, newest first. */
+/**
+ * Observer summaries, newest first. The extracts of the autonomous memory (origin 'extract') are left out: export, sync and the mem index
+ * read only these rows, and an extract does not leave the machine or enter the index without its own consent.
+ */
 export function summaryRows(db, limit = 1000) {
   return db.prepare(
-    'SELECT id, session, ts, investigated, learned, completed, notes FROM summaries ORDER BY ts DESC, id DESC LIMIT ?',
+    "SELECT id, session, ts, investigated, learned, completed, notes FROM summaries WHERE origin = 'observer' ORDER BY ts DESC, id DESC LIMIT ?",
   ).all(limit);
 }

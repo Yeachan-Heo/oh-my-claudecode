@@ -12,7 +12,7 @@ import { openFtsDatabase } from '../../../lib/fts-store.js';
 import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { createEntry } from '../entries.js';
 import { MEMORY_STORES, type MemoryStore } from '../stores.js';
-import { findEntryCopies, findTextCopies, MIN_LINE, READ_LIMIT_BYTES, uncoveredStores } from '../store-copies.js';
+import { findEntryCopies, findTextCopies, MIN_LINE, READ_LIMIT_BYTES, type StoreCopy, uncoveredStores } from '../store-copies.js';
 
 // Links need a privilege on Windows, so the link case runs on the other systems only.
 const itWithLinks = process.platform === 'win32' ? it.skip : it;
@@ -95,6 +95,11 @@ function seedStore(store: MemoryStore, text: string): void {
 /** One line of a long text: unique, and at least MIN_LINE characters. */
 function lineOf(index: number): string {
   return `Line ${index}: the reservation for port ${8000 + index} is kept for the team.`;
+}
+
+/** The copies of a body in one store, searched with a title that is not a copy of anything. */
+function copiesIn(storeId: string, body: string): StoreCopy[] {
+  return findTextCopies(project, { title: 'Port', body }).copies.filter(copy => copy.storeId === storeId);
 }
 
 /** Writes a file at the first place of a store, creating its folder. */
@@ -190,7 +195,7 @@ describe('copies of an entry in the other stores', () => {
     );
   });
 
-  it('counts one line of the text as a partial copy, and a summary that keeps no line as no copy', () => {
+  it('counts one line of the text as a partial copy, and a text that shares no line and no words with the entry as no copy', () => {
     const body = `${FIRST_LINE}\n${SECOND_LINE}`;
     expect(SECOND_LINE.length).toBeGreaterThanOrEqual(MIN_LINE);
     const path = writeAt(registered('notepad'), `A note about ports.\n${SECOND_LINE}\n`);
@@ -270,6 +275,31 @@ describe('copies of an entry in the other stores', () => {
     expect(copies).toEqual([expect.objectContaining({ match: 'partial' })]);
   });
 
+  it('names a summary or a reworded text that keeps most of the words of the entry as a possible copy', () => {
+    const body = `${FIRST_LINE}\n${SECOND_LINE}`;
+    writeAt(registered('notepad'), 'The port rule: the first line states it; the second keeps the reservation.\n');
+
+    expect(findTextCopies(project, { title: 'Port', body }).copies).toContainEqual(
+      expect.objectContaining({ storeId: 'notepad', match: 'similar' }),
+    );
+  });
+
+  it('names a text that keeps fewer than half of the words of the entry as no copy', () => {
+    const body = `${FIRST_LINE}\n${SECOND_LINE}`;
+    writeAt(registered('notepad'), 'Port 8080 stays reserved for the team.\n');
+
+    expect(findTextCopies(project, { title: 'Port', body }).copies.filter(copy => copy.storeId === 'notepad')).toEqual([]);
+  });
+
+  it('names a summary in a database row as a possible copy', () => {
+    const body = `${FIRST_LINE}\n${SECOND_LINE}`;
+    seedStore(registered('observations'), 'The port rule: the first line states it; the second keeps the reservation.');
+
+    expect(findTextCopies(project, { title: 'Port', body }).copies).toContainEqual(
+      expect.objectContaining({ storeId: 'observations', match: 'similar' }),
+    );
+  });
+
   it('lists the files the read budget does not reach as one line for the store, with the budget it was given', () => {
     const folder = firstPathOf(registered('notepad'));
     mkdirSync(folder, { recursive: true });
@@ -312,5 +342,100 @@ describe('copies of an entry in the other stores', () => {
     expect(findTextCopies(project, { title: '', body }).copies).toContainEqual(
       expect.objectContaining({ storeId: 'observations', match: 'partial' }),
     );
+  });
+
+  it('gives a line of a text file its number and its text without the line break, at LF and CRLF ends', () => {
+    const body = `${FIRST_LINE}\n${SECOND_LINE}`;
+
+    writeAt(registered('notepad'), `Intro line.\n${SECOND_LINE}\nLast line.\n`);
+    expect(copiesIn('notepad', body)).toEqual([
+      expect.objectContaining({ match: 'partial', rows: [{ kind: 'line', line: 2, text: SECOND_LINE }] }),
+    ]);
+
+    writeAt(registered('notepad'), `${FIRST_LINE}\r\nIntro line.\r\n${SECOND_LINE}\r\n`);
+    expect(copiesIn('notepad', body)).toEqual([
+      expect.objectContaining({
+        match: 'partial',
+        rows: [
+          { kind: 'line', line: 1, text: FIRST_LINE },
+          { kind: 'line', line: 3, text: SECOND_LINE },
+        ],
+      }),
+    ]);
+  });
+
+  it('gives a row of a database its table, rowid, column and text', () => {
+    seedStore(registered('observations'), TEXT);
+
+    expect(copiesIn('observations', TEXT)).toEqual([
+      expect.objectContaining({ match: 'exact', rows: [{ kind: 'row', table: 'notes', rowid: 1, column: 'body', text: TEXT }] }),
+    ]);
+  });
+
+  it('gives no rows to a gzip file, whose lines are not in the file the purge changes', () => {
+    const folder = firstPathOf(registered('transcripts'));
+    mkdirSync(folder, { recursive: true });
+    const archive = join(folder, 'session.jsonl.gz');
+    writeFileSync(archive, gzipSync(`${TEXT}\n`));
+
+    expect(copiesIn('transcripts', TEXT)).toEqual([
+      expect.objectContaining({ path: archive, match: 'exact', rows: [] }),
+    ]);
+  });
+
+  it('gives no row for a table without a rowid, and names the rows of a table with one in the same database', () => {
+    const path = firstPathOf(registered('observations'));
+    mkdirSync(dirname(path), { recursive: true });
+    const database = openFtsDatabase(path);
+    try {
+      database.db.exec('CREATE TABLE keyed (k TEXT PRIMARY KEY, body TEXT) WITHOUT ROWID');
+      database.db.prepare('INSERT INTO keyed (k, body) VALUES (?, ?)').run('a', TEXT);
+      database.db.exec('CREATE TABLE notes (body TEXT)');
+      database.db.prepare('INSERT INTO notes (body) VALUES (?)').run(TEXT);
+    } finally {
+      database.close();
+    }
+
+    expect(copiesIn('observations', TEXT)).toEqual([
+      expect.objectContaining({ match: 'exact', rows: [{ kind: 'row', table: 'notes', rowid: 1, column: 'body', text: TEXT }] }),
+    ]);
+  });
+
+  it('gives no row where the purge cannot name one: a column named rowid, a virtual table, or the tables of its index', () => {
+    const path = firstPathOf(registered('observations'));
+    mkdirSync(dirname(path), { recursive: true });
+    const database = openFtsDatabase(path);
+    try {
+      database.db.exec('CREATE TABLE shadowed (rowid TEXT, body TEXT)');
+      database.db.prepare('INSERT INTO shadowed (rowid, body) VALUES (?, ?)').run('a', TEXT);
+      database.db.exec('CREATE VIRTUAL TABLE docs USING fts5(body)');
+      database.db.prepare('INSERT INTO docs (body) VALUES (?)').run(TEXT);
+    } finally {
+      database.close();
+    }
+
+    expect(copiesIn('observations', TEXT)).toEqual([expect.objectContaining({ match: 'exact', rows: [] })]);
+  });
+
+  it('gives no row to a copy whose text spans short lines, since no line of the file holds the text', () => {
+    const body = 'Use pnpm for the team.\nRun it twice a day.';
+    writeAt(registered('notepad'), `${body}\n`);
+
+    expect(copiesIn('notepad', body)).toEqual([expect.objectContaining({ match: 'exact', rows: [] })]);
+  });
+
+  it('gives the rows of a possible copy that keeps most of the words of the entry, in a file and in a database', () => {
+    const body = `${FIRST_LINE}\n${SECOND_LINE}`;
+    const summary = 'The port rule: the first line states it; the second keeps the reservation.';
+
+    writeAt(registered('notepad'), `Intro line.\n${summary}\n`);
+    expect(copiesIn('notepad', body)).toEqual([
+      expect.objectContaining({ match: 'similar', rows: [{ kind: 'line', line: 2, text: summary }] }),
+    ]);
+
+    seedStore(registered('observations'), summary);
+    expect(copiesIn('observations', body)).toEqual([
+      expect.objectContaining({ match: 'similar', rows: [{ kind: 'row', table: 'notes', rowid: 1, column: 'body', text: summary }] }),
+    ]);
   });
 });

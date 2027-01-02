@@ -9,7 +9,8 @@ import { memoryDeleteCommand } from '../../../cli/commands/memory-delete.js';
 import { memoryExportCommand, memoryImportCommand, memorySyncCommand } from '../../../cli/commands/memory-bundle.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
-import { deletePage, getWikiDir, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
+import { deletePage, getWikiDir, readAllPages, readPage, withWikiLock, writePage } from '../../../hooks/wiki/storage.js';
+import { type Claim, readClaim, writeClaimUnsafe } from '../../../hooks/wiki/claims.js';
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { readHistoryRows } from '../../../hooks/wiki/history.js';
@@ -17,9 +18,10 @@ import type { WikiImportedFrom } from '../../../hooks/wiki/types.js';
 import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
 import { globalWikiOf } from '../../memory/global.js';
 import { readBundleDir, refreshBundleIndex, rootIndexData, versionOf, writeBundleDir } from '../bundle.js';
-import { maskElement, memoryOmcRootOf, pageElement } from '../collect.js';
+import { collectElements, maskElement, memoryOmcRootOf, pageElement } from '../collect.js';
 import { importMemoryBundle } from '../import.js';
-import { consentOf, recordDeletion, setConsent, syncMemory } from '../sync.js';
+import { consentOf, deviceIdOf, recordDeletion, setConsent, syncMemory } from '../sync.js';
+import { MEMORY_STORES } from '../../memory/stores.js';
 import { shareEntry, teamCopiesOfEntry } from '../../memory/team.js';
 import { readTeamKeys, TEAM_KEYS_FILE, teamTagOf } from '../../memory/team-link.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
@@ -955,7 +957,7 @@ describe('omc memory sync with the consents, the global library and returned ent
     expect(globalFolders()).toEqual([]);
     expect(await sync(b, { pull: true })).toBe(0);
     expect(globalPages(b)).toEqual([]);
-    expect(onDevice(a, () => consentOf(a.project))).toEqual({ history: false, global: false });
+    expect(onDevice(a, () => consentOf(a.project))).toEqual({ history: false, claims: false, global: false });
 
     expect(await sync(a, { push: true, global: true })).toBe(0);
     expect(globalFolders()).toHaveLength(1);
@@ -988,7 +990,7 @@ describe('omc memory sync with the consents, the global library and returned ent
     onDevice(a, () => writePage(globalWikiOf(a.project), page('note.md', 'remembered\n', '2026-12-01T10:00:00.000Z')));
 
     expect(await sync(a, { push: true, global: true })).toBe(0);
-    expect(onDevice(a, () => consentOf(a.project))).toEqual({ history: false, global: true });
+    expect(onDevice(a, () => consentOf(a.project))).toEqual({ history: false, claims: false, global: true });
     expect(await sync(a, { push: true })).toBe(0);
     expect(globalFolders()).toHaveLength(1);
 
@@ -1280,11 +1282,23 @@ describe('omc memory sync with the team keys', () => {
     await syncAll(a, b, a, b);
     expect(readTeamKeys(a).slice().sort()).toEqual(readTeamKeys(b).slice().sort());
     expect(readTeamKeys(a)).toHaveLength(2);
+
+    // Both files are pinned to a time long past before the second round. A write then leaves the time of the write, which differs from the
+    // pinned time whatever the clock resolution of the file system, so a rewrite with the same bytes is seen too.
+    const pinned = new Date('2000-01-01T00:00:00.000Z');
+    const files = [a, b].flatMap((project) => [join(getWikiDir(project), TEAM_KEYS_FILE), join(getWikiDir(project), 'index.md')]);
+    for (const file of files) utimesSync(file, pinned, pinned);
+    const before = files.map((file) => readFileSync(file));
+
     for (const project of [a, b]) {
       logged.length = 0;
       expect(await memorySyncCommand({ project, dir: shared })).toBe(0);
       expect(logged.join('\n')).toContain('changed 0');
     }
+    files.forEach((file, index) => {
+      expect(readFileSync(file)).toEqual(before[index]);
+      expect(statSync(file).mtime.toISOString()).toBe(pinned.toISOString());
+    });
   });
 
   it('exports the memory to a folder and to a JSON file without any team key', async () => {
@@ -1376,5 +1390,139 @@ describe('omc memory sync with the team keys', () => {
     expect(await memorySyncCommand({ project: d, dir: shared, pull: true })).toBe(0);
     expect(readTeamKeys(d)).toEqual(own);
     expect((await loadProjectMemory(d))?.customNotes.map((entry) => entry.content)).toEqual(['from an earlier device']);
+  });
+});
+
+describe('omc memory sync of wiki claims', () => {
+  const CLAIM_TEXT = 'The build uses pnpm';
+  let shared: string;
+
+  beforeEach(() => {
+    shared = tempDir('omc-sync-claims-shared-');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function claimOf(id: string, text: string, extra: Partial<Claim['frontmatter']> = {}): Claim {
+    return {
+      text,
+      frontmatter: {
+        format: 1, id, revision: 1, lifecycle: 'active', subject: 'shared.md', claim_kind: 'fact', assertion_origin: 'source',
+        evidence: ['ev-1'], recorded_at: '2026-12-01T10:00:00.000Z', updated_at: '2026-12-01T10:00:00.000Z', ...extra,
+      },
+    };
+  }
+
+  function writeClaim(project: string, claim: Claim): void {
+    withWikiLock(project, () => writeClaimUnsafe(project, claim));
+  }
+
+  /** The folder that a device pushed to the shared folder. */
+  function folderOfDevice(project: string): string {
+    return join(shared, deviceIdOf(project).id);
+  }
+
+  /** The claim files of a device folder, by file name. */
+  function claimFilesIn(folder: string): string[] {
+    const dir = join(folder, 'wiki');
+    return existsSync(dir) ? readdirSync(dir).filter((name) => name.startsWith('claim-')).sort() : [];
+  }
+
+  it('keeps claims out of the device folder and out of the other device without the claims consent', async () => {
+    const a = tempDir('omc-sync-claims-off-a-');
+    const b = tempDir('omc-sync-claims-off-b-');
+    writeClaim(a, claimOf('c1', CLAIM_TEXT));
+
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(claimFilesIn(folderOfDevice(a))).toEqual([]);
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(readClaim(b, 'c1')).toBeNull();
+  });
+
+  it('sends a claim only with the claims consent, and the other device takes it only with its own consent', async () => {
+    const a = tempDir('omc-sync-claims-consent-a-');
+    const b = tempDir('omc-sync-claims-consent-b-');
+    writeClaim(a, claimOf('c1', CLAIM_TEXT));
+    setConsent(a, { claims: true });
+
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(claimFilesIn(folderOfDevice(a))).toEqual(['claim-c1.md']);
+
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(readClaim(b, 'c1')).toBeNull();
+
+    setConsent(b, { claims: true });
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(readClaim(b, 'c1')?.text).toBe(CLAIM_TEXT);
+    expect(readClaim(b, 'c1')?.frontmatter).toMatchObject({ subject: 'shared.md', claim_kind: 'fact', lifecycle: 'active' });
+  });
+
+  it('masks a secret in a claim before it leaves the device, and sends no recall approval', async () => {
+    const a = tempDir('omc-sync-claims-mask-a-');
+    const b = tempDir('omc-sync-claims-mask-b-');
+    writeClaim(a, claimOf('c2', `The key is ${SECRET}`, { recall_summary: 'approved on A' }));
+    setConsent(a, { claims: true });
+    setConsent(b, { claims: true });
+
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    const sent = readFileSync(join(folderOfDevice(a), 'wiki', 'claim-c2.md'), 'utf8');
+    expect(sent).not.toContain(SECRET);
+    expect(sent).not.toContain('approved on A');
+
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(readClaim(b, 'c2')?.text).not.toContain(SECRET);
+    expect(readClaim(b, 'c2')?.frontmatter.recall_summary).toBeUndefined();
+  });
+
+  it('stops sending claims on the next push after the consent is revoked', async () => {
+    const a = tempDir('omc-sync-claims-revoke-a-');
+    writeClaim(a, claimOf('c1', CLAIM_TEXT));
+    setConsent(a, { claims: true });
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(claimFilesIn(folderOfDevice(a))).toEqual(['claim-c1.md']);
+
+    setConsent(a, { claims: false });
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(claimFilesIn(folderOfDevice(a))).toEqual([]);
+  });
+
+  it('does not bring back a claim this device deleted while another device folder still holds it', async () => {
+    const a = tempDir('omc-sync-claims-deleted-a-');
+    const b = tempDir('omc-sync-claims-deleted-b-');
+    writeClaim(a, claimOf('c1', CLAIM_TEXT));
+    setConsent(a, { claims: true });
+    setConsent(b, { claims: true });
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(readClaim(b, 'c1')).not.toBeNull();
+
+    const element = (await collectElements(b, { masked: false, events: false, includeClaims: true })).find((entry) => entry.kind === 'claim');
+    if (element === undefined) throw new Error('the claim is not in the bundle of B');
+    recordDeletion(b, element, 'project');
+    rmSync(join(getWikiDir(b), 'claims', 'c1.md'));
+
+    const report = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false });
+    expect(report.returned).toEqual([{ device: deviceIdOf(a).id, key: 'claim:claim-c1' }]);
+    expect(readClaim(b, 'c1')).toBeNull();
+  });
+
+  it('loads a bundle written without claims on a device that has the claims consent', async () => {
+    const a = tempDir('omc-sync-claims-old-a-');
+    const b = tempDir('omc-sync-claims-old-b-');
+    await writeProjectMemory(a, [note('note without claims')]);
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    setConsent(b, { claims: true });
+
+    const report = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false });
+    expect(report.rejected).toEqual([]);
+    expect((await loadProjectMemory(b))?.customNotes.map((entry) => entry.content)).toEqual(['note without claims']);
+  });
+
+  it('has the register list the wiki claims as a store that needs the consent', () => {
+    expect(MEMORY_STORES.find((store) => store.id === 'wiki-claims')?.sync.kind).toBe('ask');
   });
 });

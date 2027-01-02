@@ -20,9 +20,13 @@ import {
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
-import { dirname, join } from 'node:path';
-import { memoryRelocateCommand, shellWordOf } from '../memory-relocate.js';
+import { dirname, join, win32 } from 'node:path';
+import { memoryRelocateCommand, movedMirrorSource, relinkPageText, shellWordOf } from '../memory-relocate.js';
 import { memoryChangesListCommand, memoryChangesUndoCommand } from '../memory-changes.js';
+import { approveEntry, approvedHashesOf, isApproved } from '../../../features/memory/approvals.js';
+import { readHistoryRows, sha256Hex } from '../../../hooks/wiki/history.js';
+import { parseFrontmatter } from '../../../hooks/wiki/storage.js';
+import { escapeYamlString } from '../../../utils/frontmatter.js';
 import { getMemoryPath } from '../../../hooks/project-memory/storage.js';
 import {
   autoMemoryDir,
@@ -49,6 +53,8 @@ import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
 const hooks = vi.hoisted(() => ({
   beforeVacuum: null as (() => void) | null,
   linkFails: null as ((to: string) => void) | null,
+  // Runs before each atomic write; a throw stops the write, as an interrupted run would.
+  beforeWrite: null as ((to: string) => void) | null,
   storeRefused: false,
 }));
 
@@ -59,6 +65,17 @@ vi.mock('../../../../scripts/lib/observation-store.mjs', async (importOriginal) 
     vacuumEventsInto: (from: string, to: string) => {
       hooks.beforeVacuum?.();
       actual.vacuumEventsInto(from, to);
+    },
+  };
+});
+
+vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteFileSync: (...args: Parameters<typeof actual.atomicWriteFileSync>) => {
+      hooks.beforeWrite?.(String(args[0]));
+      return actual.atomicWriteFileSync(...args);
     },
   };
 });
@@ -89,6 +106,8 @@ const HISTORY_ON = { OMC_MEMORY_HISTORY: '1' };
 // Team keys of two memories; both have the same length, so neither text is a cut-short copy of the other.
 const KEYS_A = `${JSON.stringify({ keys: ['a'.repeat(64)] })}\n`;
 const KEYS_B = `${JSON.stringify({ keys: ['b'.repeat(64)] })}\n`;
+// The keys of B, then the key of A that B lacks: the file of the new place after the merge.
+const KEYS_B_THEN_A = `${JSON.stringify({ keys: ['b'.repeat(64), 'a'.repeat(64)] })}\n`;
 // Switches and variables the command reads; each test starts without them.
 const CLEARED = [
   'OMC_STATE_DIR',
@@ -223,6 +242,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   hooks.beforeVacuum = null;
   hooks.linkFails = null;
+  hooks.beforeWrite = null;
   hooks.storeRefused = false;
   rmSync(root, { recursive: true, force: true });
   for (const [name, value] of Object.entries(savedEnv)) setEnv(name, value);
@@ -541,7 +561,7 @@ describe('omc memory relocate', () => {
     expect(stdoutText()).toContain('copied wiki/.team-keys.json');
   });
 
-  it('keeps the team keys file the new place has, and names the old one', async () => {
+  it('appends the team keys of the old place after the keys the new place has, so the first key stays first', async () => {
     setEnv('OMC_STATE_DIR', state);
     const project = gitProject('shop-api');
     withOrigin(project);
@@ -553,10 +573,82 @@ describe('omc memory relocate', () => {
     write(join(newState, 'wiki', '.team-keys.json'), KEYS_B);
 
     expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_B_THEN_A);
+    expect(read(join(oldState, 'wiki', '.team-keys.json'))).toBe(KEYS_A);
+    expect(stdoutText()).toContain('merged wiki/.team-keys.json');
+  });
+
+  it('leaves the team keys file of the new place as it is when it has every old key', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    write(join(oldState, 'wiki', '.team-keys.json'), KEYS_A);
+    write(join(newState, 'wiki', '.team-keys.json'), KEYS_B_THEN_A);
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_B_THEN_A);
+    expect(stdoutText()).not.toContain('team keys');
+  });
+
+  it('names the team keys merge in dry-run and writes it only on the next run', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    write(join(oldState, 'wiki', '.team-keys.json'), KEYS_A);
+    write(join(newState, 'wiki', '.team-keys.json'), KEYS_B);
+
+    expect(await run({ project, from: oldPath, dryRun: true })).toBe(0);
     expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_B);
-    expect(stdoutText()).toContain(
-      `kept the current wiki/.team-keys.json; the old one is at ${join(oldState, 'wiki', '.team-keys.json')}`,
-    );
+    expect(stdoutText()).toContain('merged wiki/.team-keys.json');
+    stdout.length = 0;
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_B_THEN_A);
+  });
+
+  it('keeps an unreadable old team keys file as it is, names it, and writes no team keys', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    const oldKeys = join(oldState, 'wiki', '.team-keys.json');
+    write(oldKeys, '{"keys": [');
+    write(join(newState, 'wiki', '.team-keys.json'), KEYS_B);
+
+    expect(await run({ project, from: oldPath })).toBe(1);
+    expect(stderrText()).toContain('could not copy wiki/.team-keys.json');
+    expect(stderrText()).toContain(`team keys cannot be read: ${oldKeys}`);
+    expect(read(oldKeys)).toBe('{"keys": [');
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_B);
+  });
+
+  it('keeps an unreadable team keys file of the new place as it is, and names it', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    const newKeys = join(newState, 'wiki', '.team-keys.json');
+    write(join(oldState, 'wiki', '.team-keys.json'), KEYS_A);
+    write(newKeys, '{"keys": [');
+
+    expect(await run({ project, from: oldPath })).toBe(1);
+    expect(stderrText()).toContain(`team keys cannot be read: ${newKeys}`);
+    expect(read(newKeys)).toBe('{"keys": [');
+    expect(read(join(oldState, 'wiki', '.team-keys.json'))).toBe(KEYS_A);
   });
 
   it('writes no team keys file in dry-run, and copies it on the next run', async () => {
@@ -883,6 +975,165 @@ describe('omc memory relocate', () => {
 
     expect(await run({ project, from: oldPath })).toBe(0);
     expect(readdirSync(ccMemoryOf(project))).toEqual(['x.md']);
+  });
+});
+
+// A wiki page as memory_save stores it, with the sources it is given.
+function pageText(sources: string[], title = 'Spec'): string {
+  return [
+    '---',
+    `title: "${title}"`,
+    'tags: []',
+    'created: 2027-01-01T00:00:00.000Z',
+    'updated: 2027-01-01T00:00:00.000Z',
+    `sources: [${sources.map((source) => `"${escapeYamlString(source)}"`).join(', ')}]`,
+    'links: []',
+    'category: reference',
+    'confidence: medium',
+    'schemaVersion: 1',
+    '---',
+    '',
+    `# ${title}`,
+    '',
+    'Text.',
+    '',
+  ].join('\n');
+}
+
+// A project named with its origin, moved from `shop` to `shop-api` under OMC_STATE_DIR: the two state folders share one identifier.
+function wikiMove(): { project: string; oldPath: string; oldWiki: string; newWiki: string } {
+  setEnv('OMC_STATE_DIR', state);
+  const project = gitProject('shop-api');
+  withOrigin(project);
+  const hash = sha16(REMOTE);
+  return {
+    project,
+    oldPath: join(work, 'shop'),
+    oldWiki: join(state, `shop-${hash}`, 'wiki'),
+    newWiki: join(state, `shop-api-${hash}`, 'wiki'),
+  };
+}
+
+describe('omc memory relocate: mirror sources of the wiki', () => {
+  it('moves the mirror sources under the old folder to the new one, and keeps the others', async () => {
+    const { project, oldPath, oldWiki, newWiki } = wikiMove();
+    const spec = pageText(['session-1', `mirror:${join(oldPath, 'docs', 'spec.md')}`, `mirror:${join(work, 'shop-archive', 'x.md')}`]);
+    write(join(oldWiki, 'spec.md'), spec);
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newWiki, 'spec.md'))).toBe(
+      pageText(['session-1', `mirror:${join(project, 'docs', 'spec.md')}`, `mirror:${join(work, 'shop-archive', 'x.md')}`]),
+    );
+    expect(read(join(oldWiki, 'spec.md'))).toBe(spec);
+    expect(stdoutText()).toContain('Rewrote 1 mirror link.');
+  });
+
+  it('keeps an approved page approved under its new text, and leaves an unapproved page unapproved', async () => {
+    const { project, oldPath, oldWiki, newWiki } = wikiMove();
+    const approvedText = pageText([`mirror:${join(oldPath, 'a.md')}`]);
+    write(join(oldWiki, 'a.md'), approvedText);
+    write(join(oldWiki, 'b.md'), pageText([`mirror:${join(oldPath, 'b.md')}`], 'Waiting'));
+    approveEntry(project, 'a.md', sha256Hex(approvedText));
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    const moved = read(join(newWiki, 'a.md'));
+    expect(moved).toBe(pageText([`mirror:${join(project, 'a.md')}`]));
+    expect(isApproved(project, 'a.md', sha256Hex(moved))).toBe(true);
+    expect(approvedHashesOf(project).project.has('b.md')).toBe(false);
+  });
+
+  it('writes nothing in dry-run, and says how many mirror links it would rewrite', async () => {
+    const { project, oldPath, newWiki, oldWiki } = wikiMove();
+    const spec = pageText([`mirror:${join(oldPath, 'docs', 'spec.md')}`, `mirror:${join(oldPath, 'docs', 'api.md')}`]);
+    write(join(oldWiki, 'spec.md'), spec);
+    approveEntry(project, 'spec.md', sha256Hex(spec));
+
+    expect(await run({ project, from: oldPath, dryRun: true })).toBe(0);
+    expect(stdoutText()).toContain('Would rewrite 2 mirror links.');
+    expect(existsSync(join(newWiki, 'spec.md'))).toBe(false);
+    expect(isApproved(project, 'spec.md', sha256Hex(spec))).toBe(true);
+  });
+
+  it('a run stopped while it writes a page keeps the page approved, and the next run writes it', async () => {
+    const { project, oldPath, oldWiki, newWiki } = wikiMove();
+    const page = pageText([`mirror:${join(oldPath, 'docs', 'spec.md')}`]);
+    const moved = pageText([`mirror:${join(project, 'docs', 'spec.md')}`]);
+    write(join(oldWiki, 'spec.md'), page);
+    approveEntry(project, 'spec.md', sha256Hex(page));
+    hooks.beforeWrite = (to) => {
+      if (to.endsWith('spec.md')) throw new Error('interrupted');
+    };
+
+    expect(await run({ project, from: oldPath })).toBe(1);
+    expect(stderrText()).toContain('could not copy spec.md: interrupted');
+    expect(read(join(newWiki, 'spec.md'))).toBe(page);
+    expect(isApproved(project, 'spec.md', sha256Hex(moved))).toBe(true);
+
+    hooks.beforeWrite = null;
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newWiki, 'spec.md'))).toBe(moved);
+    expect(isApproved(project, 'spec.md', sha256Hex(moved))).toBe(true);
+  });
+
+  it('a repeated run changes no link again', async () => {
+    const { project, oldPath, oldWiki, newWiki } = wikiMove();
+    write(join(oldWiki, 'spec.md'), pageText([`mirror:${join(oldPath, 'docs', 'spec.md')}`]));
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    const once = read(join(newWiki, 'spec.md'));
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newWiki, 'spec.md'))).toBe(once);
+    expect(stdoutText()).not.toContain('mirror link');
+  });
+
+  it('moves the mirror sources of the versions kept in the history, and the checksums of their rows', async () => {
+    const { project, oldPath, newWiki } = wikiMove();
+    const stored = pageText([`mirror:${join(oldPath, 'docs', 'spec.md')}`], 'Old spec');
+    const moved = pageText([`mirror:${join(project, 'docs', 'spec.md')}`], 'Old spec');
+    write(join(newWiki, '.history', 'spec', '1.md'), stored);
+    write(
+      join(newWiki, '.history', 'spec', 'index.jsonl'),
+      `${JSON.stringify({ revision: 1, recordedAt: '2027-01-01T00:00:00.000Z', supersededAt: '2027-01-02T00:00:00.000Z', op: 'correct', sha256: sha256Hex(stored) })}\n`,
+    );
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newWiki, '.history', 'spec', '1.md'))).toBe(moved);
+    expect(readHistoryRows(newWiki, 'spec.md')).toEqual([expect.objectContaining({ revision: 1, sha256: sha256Hex(moved) })]);
+    expect(stdoutText()).toContain('Rewrote 1 mirror link.');
+  });
+});
+
+describe('movedMirrorSource and relinkPageText', () => {
+  it('moves a mirror under the old folder, and keeps one in a folder whose name only starts with the old name', () => {
+    expect(movedMirrorSource('mirror:/work/shop/docs/spec.md', ['/work/shop'], '/work/shop-api')).toBe('mirror:/work/shop-api/docs/spec.md');
+    expect(movedMirrorSource('mirror:/work/shop-archive/spec.md', ['/work/shop'], '/work/shop-api')).toBeUndefined();
+    expect(movedMirrorSource('mirror:/work/shop', ['/work/shop'], '/work/shop-api')).toBeUndefined();
+    expect(movedMirrorSource('mirror:/elsewhere/spec.md', ['/work/shop'], '/work/shop-api')).toBeUndefined();
+    expect(movedMirrorSource('session-1', ['/work/shop'], '/work/shop-api')).toBeUndefined();
+  });
+
+  it('leaves a mirror already inside the new folder, even when the new folder lies under the old one', () => {
+    expect(movedMirrorSource('mirror:/work/shop/new/spec.md', ['/work/shop'], '/work/shop/new')).toBeUndefined();
+  });
+
+  it('moves a Windows mirror through path.win32 on every system, matching the old folder without its case', () => {
+    expect(movedMirrorSource('mirror:C:\\work\\shop\\docs\\spec.md', ['C:\\work\\shop'], 'D:\\moved\\shop-api', win32)).toBe(
+      'mirror:D:\\moved\\shop-api\\docs\\spec.md',
+    );
+    expect(movedMirrorSource('mirror:c:\\WORK\\Shop\\docs\\spec.md', ['C:\\work\\shop'], 'D:\\moved\\shop-api', win32)).toBe(
+      'mirror:D:\\moved\\shop-api\\docs\\spec.md',
+    );
+    expect(movedMirrorSource('mirror:C:\\work\\shop-archive\\spec.md', ['C:\\work\\shop'], 'D:\\moved\\shop-api', win32)).toBeUndefined();
+  });
+
+  it('rewrites only the sources line of a Windows page, reads back the moved sources, and finds nothing to move the second time', () => {
+    const text = pageText(['session-1', 'mirror:C:\\work\\shop\\docs\\spec.md']);
+    const result = relinkPageText(text, ['C:\\work\\shop'], 'D:\\moved\\shop-api', win32);
+
+    expect(result?.mirrors).toBe(1);
+    expect(result?.text).toBe(pageText(['session-1', 'mirror:D:\\moved\\shop-api\\docs\\spec.md']));
+    expect(parseFrontmatter(result!.text)?.frontmatter.sources).toEqual(['session-1', 'mirror:D:\\moved\\shop-api\\docs\\spec.md']);
+    expect(relinkPageText(result!.text, ['C:\\work\\shop'], 'D:\\moved\\shop-api', win32)).toBeNull();
   });
 });
 

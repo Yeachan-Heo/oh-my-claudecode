@@ -36,6 +36,12 @@ import {
 } from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
 import { memoryWriteRefusal } from '../features/memory/write-gate.js';
+import { approvableOf, type Approvable } from '../features/memory/approvable.js';
+import { approveEntries } from '../features/memory/approvals.js';
+import { consumeUserRequest } from '../features/memory/confirmation.js';
+import { noteId } from '../hooks/project-memory/note-id.js';
+import type { CustomNote } from '../hooks/project-memory/types.js';
+import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { guardWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
@@ -43,6 +49,40 @@ import { ToolDefinition } from './types.js';
 /** A memory location refused under OMC_MEMORY=1 is reported as an error with its reason. */
 function isRefusal(error: unknown): boolean {
   return error instanceof Error && error.message.startsWith('Memory location refused: ');
+}
+
+/** The consent of the items one write stored: approved for automatic prompts, or not, and why the approval store refused. */
+export interface WriteConsent {
+  approved: boolean;
+  approvalError?: string;
+}
+
+/**
+ * Approves the items a write stored when the remember sign of the session is there. The sign is spent once for all of them, so a second
+ * write in the same turn is not approved. Nothing is approved without a sign or without an item. The items are stored already, so a
+ * failure of the approval store is returned, not thrown.
+ */
+export function approveWithSign(root: string, items: readonly Approvable[]): WriteConsent {
+  if (items.length === 0) return { approved: false };
+  try {
+    if (!consumeUserRequest(root, process.env.CLAUDE_CODE_SESSION_ID)) return { approved: false };
+    approveEntries(root, items);
+    return { approved: true };
+  } catch (error) {
+    return { approved: false, approvalError: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** The reply line that says whether the stored items are approved, and why they wait or why the approval was not saved. */
+function approvedLine(consent: WriteConsent): string {
+  if (consent.approved) return '\n- **Approved:** yes';
+  if (consent.approvalError === undefined) return '\n- **Approved:** no; it waits for approval';
+  return `\n- **Approved:** no; the approval was not saved: ${consent.approvalError}`;
+}
+
+/** The notes of a memory, or none when there is no memory or it has no list. */
+function notesOf(memory: ProjectMemory | null): CustomNote[] {
+  return memory !== null && Array.isArray(memory.customNotes) ? memory.customNotes : [];
 }
 
 // ============================================================================
@@ -147,6 +187,7 @@ export const projectMemoryWriteTool: ToolDefinition<{
       ensureOmcDir('', root);
 
       let decisions: GuardDecision[] = [];
+      let newNotes: CustomNote[] = [];
       await withProjectMemoryLock(root, async () => {
         let finalMemory: ProjectMemory;
         const previous = await loadProjectMemory(root);
@@ -167,6 +208,9 @@ export const projectMemoryWriteTool: ToolDefinition<{
         // with it both roots are the session root. The notes and directives are the memory root's.
         const wikiRoot = memoryGuardEnabled() ? guardWikiRoot(workingDirectory) : root;
         decisions = await settleChangedMemoryItems(wikiRoot, root, previous, finalMemory, workingDirectory);
+        // A note the write adds is a note whose identifier the previous memory did not have: a changed note is a new one.
+        const previousNotes = new Set(notesOf(previous).map(note => noteId(note)));
+        newNotes = notesOf(finalMemory).filter(note => !previousNotes.has(noteId(note)));
         // Ensure required fields
         if (!finalMemory.version) finalMemory.version = '1.0.0';
         if (!finalMemory.lastScanned) finalMemory.lastScanned = Date.now();
@@ -174,10 +218,14 @@ export const projectMemoryWriteTool: ToolDefinition<{
         await saveProjectMemory(root, finalMemory);
       });
 
+      // With the memory switch the reply names the new notes and whether they are approved. The notes are stored: a failed approval is reported.
+      const consent = memorySwitch('memory', process.env) && newNotes.length > 0
+        ? approveWithSign(root, newNotes.map(note => approvableOf({ kind: 'note', note })))
+        : null;
       return {
         content: [{
           type: 'text' as const,
-          text: `Successfully ${merge ? 'merged' : 'wrote'} project memory.\nPath: ${getWorktreeProjectMemoryPath(root)}${decisions.map(guardLine).join('')}`
+          text: `Successfully ${merge ? 'merged' : 'wrote'} project memory.\nPath: ${getWorktreeProjectMemoryPath(root)}${decisions.map(guardLine).join('')}${consent === null ? '' : `\n- **New notes:** ${newNotes.length}${approvedLine(consent)}`}`
         }]
       };
     } catch (error) {
@@ -275,10 +323,21 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
         settleMemoryWrite(wikiRoot, memory, guardId, decision);
         await saveProjectMemory(root, memory, { throwOnError: true });
 
+        // With the memory switch the reply names the place and whether the directive is approved. A directive the list dropped is
+        // not stored, so it is neither approved nor named.
+        const reported = memorySwitch('memory', process.env);
+        const kept = (memory.userDirectives ?? []).find((listed) => directiveId(listed) === id);
+        const consent = reported && kept !== undefined
+          ? approveWithSign(root, [approvableOf({ kind: 'directive', directive: kept })])
+          : null;
+        const placeText = reported
+          ? `\n- **Place:** ${getWorktreeProjectMemoryPath(root)}${consent === null ? '' : approvedLine(consent)}`
+          : '';
+
         return {
           content: [{
             type: 'text' as const,
-            text: `Successfully added directive to project memory.\n\n- **Directive:** ${directive}\n- **Id:** ${id}\n- **Expires:** ${formatExpiry(expiry)}\n- **Priority:** ${priority}\n- **Context:** ${context || '(none)'}${guardLine(decision)}`
+            text: `Successfully added directive to project memory.\n\n- **Directive:** ${directive}\n- **Id:** ${id}\n- **Expires:** ${formatExpiry(expiry)}\n- **Priority:** ${priority}\n- **Context:** ${context || '(none)'}${guardLine(decision)}${placeText}`
           }]
         };
       });

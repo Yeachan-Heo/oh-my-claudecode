@@ -721,9 +721,9 @@ What disabling a bundle does not take away by itself. The plan turns off every s
 
 Inside a Claude Code session, a bundle command uses the settings file and not a value that the shell sets differently. A session that started before the change still holds the old value; start a new session, and if your shell sets the switch, change it in the shell.
 
-**The bundle `decision-memory` (Remember decisions between sessions).** It has one core feature, `memory`, whose switch is `OMC_MEMORY`. It is off by default and is not one of the bundles to start with.
+**The bundle `project-memory` (Project memory).** It has one core feature, `memory`, whose switch is `OMC_MEMORY`. It is off by default and is the starter at place 6. It replaces the bundles `project-recall` and `decision-memory`; an update changes no switch, and the plan shows the differences before anything is saved.
 
-- Turn it on: `omc features enable memory`, or `omc features bundle enable decision-memory --yes`. Then start a new session.
+- Turn it on: `omc features enable memory`, or `omc features bundle enable project-memory --yes`. Run `omc memory review` first to approve what waits, then start a new session.
 - What you get: Claude can save a decision with its date, find it, correct it and undo a change (`memory_save`, `memory_entry` and `recall_search`). With each message, OMC looks for matching saved pages on this computer. Approved pages give Claude their text; others give only titles. This last part needs the OMC plugin.
 - What is written to disk: the decisions and their earlier versions in `.omc/wiki` in the project, and a search index with a copy of their text in `.omc/state/index`. The index also holds the text of the project notes, the notepad and the notes of Claude Code. A decision for all projects goes to `~/.omc/global-memory/wiki`, and only when that is asked for. `OMC_STATE_DIR` and `OMC_HOME` change these places.
 - What leaves the computer: nothing by default. Text is sent only when you set up a search service (`OMC_EMBED_URL`) or an outside memory service.

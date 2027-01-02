@@ -11,10 +11,12 @@ import { buildMemoryBundle, skillPathOf } from '../collect.js';
 import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { readHistoryRows, readSnapshotBytes, sha256Hex } from '../../../hooks/wiki/history.js';
-import { deletePage, getWikiDir, parseFrontmatter, readAllPages, readPage, writePage } from '../../../hooks/wiki/storage.js';
+import { deletePage, getWikiDir, parseFrontmatter, readAllPages, readPage, withWikiLock, writePage } from '../../../hooks/wiki/storage.js';
+import { type Claim, readClaim, writeClaimUnsafe } from '../../../hooks/wiki/claims.js';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { elementsOf, KIND_DIR, parseDocument, refreshBundleIndex, renderConcept, rootIndexData, sha256, writeBundleDir } from '../bundle.js';
 import { importMemoryBundle } from '../import.js';
+import { lintBundle } from '../lint.js';
 import { readBundleDir } from '../index.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
@@ -82,6 +84,96 @@ function fixtureProject(root: string): Promise<void> {
     });
   });
 }
+
+describe('wiki claims in the memory bundle', () => {
+  let src: string;
+
+  beforeEach(() => {
+    src = tempDir('omc-bundle-claims-src-');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  function claimOf(id: string, text: string, extra: Partial<Claim['frontmatter']> = {}): Claim {
+    return {
+      text,
+      frontmatter: {
+        format: 1, id, revision: 1, lifecycle: 'active', subject: 'shared.md', claim_kind: 'fact', assertion_origin: 'source',
+        evidence: ['ev-1'], recorded_at: '2026-12-01T10:00:00.000Z', updated_at: '2026-12-01T10:00:00.000Z', ...extra,
+      },
+    };
+  }
+
+  function writeClaim(project: string, claim: Claim): void {
+    withWikiLock(project, () => writeClaimUnsafe(project, claim));
+  }
+
+  it('carries no claim by default, and carries each claim as a claim element when the claims are included', async () => {
+    writeClaim(src, claimOf('c1', 'The build uses pnpm'));
+
+    const plain = await buildMemoryBundle({ projectRoot: src, bundleId: 'plain' });
+    expect([...plain.keys()].filter((path) => path.startsWith('wiki/claim-'))).toEqual([]);
+
+    const included = await buildMemoryBundle({ projectRoot: src, bundleId: 'claims', includeClaims: true });
+    expect(elementsOf(included).filter((element) => element.kind === 'claim').map((element) => element.id)).toEqual(['claim-c1']);
+    expect(lintBundle(included).issues.filter((issue) => issue.severity === 'critical')).toEqual([]);
+  });
+
+  it('imports a claim as its record, and takes no recall summary from the bundle', async () => {
+    writeClaim(src, claimOf('c1', 'The build uses pnpm', { recall_summary: 'approved on the source device' }));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'claims', includeClaims: true });
+
+    const dest = tempDir('omc-bundle-claims-dest-');
+    const report = await importMemoryBundle({ projectRoot: dest, files });
+    expect(report.refused).toBeUndefined();
+    expect(readClaim(dest, 'c1')?.text).toBe('The build uses pnpm');
+    expect(readClaim(dest, 'c1')?.frontmatter).toMatchObject({ subject: 'shared.md', claim_kind: 'fact', lifecycle: 'active' });
+    expect(readClaim(dest, 'c1')?.frontmatter.recall_summary).toBeUndefined();
+  });
+
+  it('keeps the local recall summary of a claim that the bundle changes', async () => {
+    writeClaim(src, claimOf('c1', 'old text'));
+    const dest = tempDir('omc-bundle-claims-local-');
+    writeClaim(dest, claimOf('c1', 'old text', { recall_summary: 'local summary' }));
+    writeClaim(src, claimOf('c1', 'new text'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'claims', includeClaims: true });
+
+    expect((await importMemoryBundle({ projectRoot: dest, files })).refused).toBeUndefined();
+    expect(readClaim(dest, 'c1')?.text).toBe('new text');
+    expect(readClaim(dest, 'c1')?.frontmatter.recall_summary).toBe('local summary');
+  });
+
+  it('refuses a bundle whose claim record does not parse, before it writes anything', async () => {
+    await writeProjectMemory(src, [note('written only if the bundle is accepted')]);
+    writeClaim(src, claimOf('c1', 'The build uses pnpm'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'claims', includeClaims: true });
+    const broken = new Map(files);
+    broken.set('wiki/claim-c1.md', files.get('wiki/claim-c1.md')?.replace('"id":"c1"', '"id":"x y"') ?? '');
+
+    const dest = tempDir('omc-bundle-claims-broken-');
+    const report = await importMemoryBundle({ projectRoot: dest, files: broken });
+    expect(report.code).toBe(2);
+    expect(report.refused).toMatch(/claim/);
+    expect(readClaim(dest, 'c1')).toBeNull();
+    expect((await loadProjectMemory(dest))?.customNotes ?? []).toEqual([]);
+  });
+
+  it('lints an element of a kind this version does not know as critical, which is how an older version refuses a claim', async () => {
+    writeClaim(src, claimOf('c1', 'The build uses pnpm'));
+    const files = await buildMemoryBundle({ projectRoot: src, bundleId: 'claims', includeClaims: true });
+    const future = new Map(files);
+    future.set('wiki/claim-c1.md', files.get('wiki/claim-c1.md')?.replace('  kind: "claim"', '  kind: "claim-from-a-later-version"') ?? '');
+
+    const lint = lintBundle(future);
+    expect(lint.code).toBe(2);
+    expect(lint.issues).toContainEqual(expect.objectContaining({ code: 'frontmatter', severity: 'critical', path: 'wiki/claim-c1.md' }));
+  });
+});
 
 describe('omc memory export, lint and import', () => {
   let logged: string[];

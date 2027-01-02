@@ -10,7 +10,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 // @ts-expect-error branch-note.mjs has no declaration file
@@ -25,6 +25,7 @@ import { getNotepadPath } from '../../src/hooks/notepad/index.js';
 import { initProgress } from '../../src/hooks/ralph/progress.js';
 import { clearWorktreeCache, getOmcRoot } from '../../src/lib/worktree-paths.js';
 import { buildAllTools, type ToolDef } from '../../src/mcp/tool-registry.js';
+import { recallForPrompt } from '../../src/hooks/memory-recall/bridge.js';
 import { emptyState, writeState } from '../../src/hooks/memory-recall/state.js';
 import { appendInboxRows, withInboxLock } from '../../src/hooks/memory-capture/inbox.js';
 import { resolveSessionMemoryRoot } from '../../src/hooks/project-memory/root.js';
@@ -243,6 +244,20 @@ const RUNS: readonly Run[] = [
       }
     },
   },
+  {
+    writer: 'module:memory-recall/state',
+    store: 'global-recall-state',
+    // A prompt turn in the home directory, which is in no project: the recall takes the approved library entries only and
+    // writes its state under the global state folder, as the recall hook does.
+    run: async () => {
+      await recallForPrompt({
+        cwd: homedir(),
+        sessionId: 'register-global-session',
+        prompt: 'What did the team decide about the orders cache?',
+      });
+      return { content: [] };
+    },
+  },
 ];
 
 /**
@@ -305,7 +320,7 @@ const UNRUN: Readonly<Record<string, string>> = {
   'module:media-understanding': 'caches the understanding text of a media file under state/media-cache; not run here',
   'hook:observer': 'a hook with a model call; not run here',
   'script:auto-memory.mjs': 'a script with a model call; not run here',
-  'script:memory-recall.mjs': 'a hook script; not run here',
+  'script:memory-recall.mjs': 'a hook script that loads the bridge bundle dist/hooks/memory-recall-bridge.cjs, which this harness does not build; the run above calls recallForPrompt, the function the script calls through that bundle',
   'skill:ralph': 'a skill run by the agent; not run here',
   'skill:team': 'a skill run by the agent; not run here',
   'skill:skillify': 'a skill run by the agent; not run here',

@@ -2,15 +2,16 @@
  * Sub-step b: memory snapshots (retention, verification, restore, status and the session-start launch).
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryBackupListCommand, memoryBackupRunCommand, memoryBackupStatusCommand, memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { encodeBackup, parseBackup } from '../../backup/format.js';
-import { listMemoryBackups, memoryBackupStatus, restoreMemoryBackup, runMemoryBackup, runMemoryBackupIfDue, snapshotDir, snapshotName, snapshotRootOf } from '../backup.js';
+import { collectMemorySet, listMemoryBackups, memoryBackupStatus, restoreMemoryBackup, runMemoryBackup, runMemoryBackupIfDue, snapshotDir, snapshotName, snapshotRootOf } from '../backup.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
-import { writePage } from '../../../hooks/wiki/storage.js';
+import { getNotepadPath } from '../../../hooks/notepad/index.js';
+import { getWikiDir, writePage } from '../../../hooks/wiki/storage.js';
 import { checkoutIdentity } from '../../../lib/memory-location.js';
 import { clearWorktreeCache, getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
 import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
@@ -1394,5 +1395,140 @@ describe('omc memory backup of the repositories of a workspace under OMC_MEMORY=
     expect(result).toMatchObject({ scope: 'shared', skipped: 1 });
     expect(readFileSync(join(repoB, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill of B v2\n');
     expect(readFileSync(join(repoB, '.omc', 'skills', 'only-b.md'), 'utf8')).toBe('only B\n');
+  });
+});
+
+describe('omc memory backup of every store the registry takes', () => {
+  let project: string;
+  let omc: string;
+  const at = (hours: number) => new Date(T0 + hours * HOUR);
+
+  beforeEach(() => {
+    project = realpathSync.native(tempDir('omc-backup-every-store-'));
+    omc = getOmcRoot(project);
+    writePage(project, wikiPage('alpha.md', 'alpha v1\n'));
+  });
+
+  afterEach(() => {
+    copy.vanishing = '';
+  });
+
+  /** One file for each kind of store the registry takes. */
+  function storeFiles(): Array<{ store: string; path: string }> {
+    return [
+      { store: 'wiki', path: join(getWikiDir(project), 'alpha.md') },
+      { store: 'wiki', path: join(getWikiDir(project), '.history', 'alpha', 'v1.md') },
+      { store: 'wiki-claims', path: join(getWikiDir(project), 'claims', 'c1.md') },
+      { store: 'notepad', path: getNotepadPath(project) },
+      { store: 'observations', path: eventsDbPath(omc) },
+      { store: 'skills', path: join(project, '.omc', 'skills', 'review.md') },
+      { store: 'skills', path: join(project, '.omc', 'skills', 'folder', 'SKILL.md') },
+      { store: 'skills', path: join(project, '.agents', 'skills', 'tool', 'SKILL.md') },
+      { store: 'session-summaries', path: join(omc, 'sessions', 's1.json') },
+      { store: 'session-summaries', path: join(omc, 'state', 'session-summary-s1.json') },
+    ];
+  }
+
+  it('names the areas it takes in the manifest, which leads the snapshot', () => {
+    const [manifest] = collectMemorySet(project);
+    expect(manifest.path).toBe('manifest.json');
+    expect(JSON.parse(manifest.data.toString('utf8'))).toEqual({
+      areas: ['wiki-pages', 'wiki-history', 'wiki-claims', 'project-memory', 'notepad', 'observations', 'skills', 'agents-skills', 'session-summaries', 'session-summary-cache'],
+    });
+  });
+
+  it('restores each store from a snapshot, and removes what was written after it', async () => {
+    const files = storeFiles();
+    files.forEach((entry, i) => writeText(entry.path, `${entry.store} v1 ${i}\n`));
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    for (const entry of files) unlinkSync(entry.path);
+    const later = [join(getWikiDir(project), 'claims', 'c2.md'), join(project, '.omc', 'skills', 'later', 'SKILL.md'), join(omc, 'sessions', 's2.json')];
+    for (const path of later) writeText(path, 'written after the snapshot\n');
+
+    const result = await restoreMemoryBackup({ projectRoot: project, name: snap.name, now: at(1) });
+
+    expect(result.removed).toBe(later.length);
+    files.forEach((entry, i) => expect(readFileSync(entry.path, 'utf8')).toBe(`${entry.store} v1 ${i}\n`));
+    for (const path of later) expect(existsSync(path)).toBe(false);
+  });
+
+  it('leaves the areas a snapshot does not name as they are', async () => {
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'skill now\n');
+    mkdirSync(snapshotDir(omc), { recursive: true });
+    const name = snapshotName(at(0));
+    writeFileSync(join(snapshotDir(omc), `${name}.ndjson`), encodeBackup({ createdAt: at(0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(project, process.env) }, [
+      { path: 'manifest.json', mode: 0o600, data: Buffer.from('{"areas":["wiki-pages"]}\n') },
+      { path: 'wiki/alpha.md', mode: 0o600, data: Buffer.from('alpha old\n') },
+    ]).text);
+
+    await restoreMemoryBackup({ projectRoot: project, name, now: at(1) });
+
+    expect(readFileSync(join(getWikiDir(project), 'alpha.md'), 'utf8')).toBe('alpha old\n');
+    expect(readFileSync(join(project, '.omc', 'skills', 'review.md'), 'utf8')).toBe('skill now\n');
+  });
+
+  it('restores a snapshot written before the manifest, and keeps the claims and skill folders it never held', async () => {
+    writeText(join(getWikiDir(project), 'claims', 'c1.md'), 'claim now\n');
+    writeText(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'folder skill now\n');
+    writeText(join(project, '.omc', 'skills', 'review.md'), 'review now\n');
+    mkdirSync(snapshotDir(omc), { recursive: true });
+    const name = snapshotName(at(0));
+    writeFileSync(join(snapshotDir(omc), `${name}.ndjson`), encodeBackup({ createdAt: at(0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(project, process.env) }, [
+      { path: 'wiki/alpha.md', mode: 0o600, data: Buffer.from('alpha legacy\n') },
+      { path: 'skills/review.md', mode: 0o600, data: Buffer.from('review legacy\n') },
+    ]).text);
+
+    await restoreMemoryBackup({ projectRoot: project, name, now: at(1) });
+
+    expect(readFileSync(join(getWikiDir(project), 'alpha.md'), 'utf8')).toBe('alpha legacy\n');
+    expect(readFileSync(join(project, '.omc', 'skills', 'review.md'), 'utf8')).toBe('review legacy\n');
+    expect(readFileSync(join(getWikiDir(project), 'claims', 'c1.md'), 'utf8')).toBe('claim now\n');
+    expect(readFileSync(join(project, '.omc', 'skills', 'folder', 'SKILL.md'), 'utf8')).toBe('folder skill now\n');
+  });
+
+  it('does not take a file that a link inside a store folder points to', () => {
+    const outside = join(realpathSync.native(tempDir('omc-outside-store-')), 'secret.md');
+    writeText(outside, 'OUTSIDE-SECRET\n');
+    writeText(join(project, '.omc', 'skills', 'own.md'), 'own\n');
+    symlinkSync(outside, join(project, '.omc', 'skills', 'linked.md'));
+    symlinkSync(outside, join(getWikiDir(project), 'linked.md'));
+
+    const snap = runMemoryBackup({ projectRoot: project, now: at(0) });
+    const parsed = parseBackup(readFileSync(join(snapshotDir(omc), `${snap.name}.ndjson`), 'utf8'));
+    const paths = parsed.files.map((file) => file.path);
+
+    expect(paths).toContain('skills/own.md');
+    expect(paths).not.toContain('skills/linked.md');
+    expect(paths).not.toContain('wiki/linked.md');
+    expect(parsed.files.some((file) => file.data.toString('utf8').includes('OUTSIDE-SECRET'))).toBe(false);
+  });
+
+  it('refuses to restore a file under a link inside a store folder, and writes nothing through it', async () => {
+    const outsideDir = realpathSync.native(tempDir('omc-outside-restore-'));
+    writeText(join(project, '.omc', 'skills', 'own.md'), 'own\n');
+    symlinkSync(outsideDir, join(project, '.omc', 'skills', 'linked'));
+    mkdirSync(snapshotDir(omc), { recursive: true });
+    const name = snapshotName(at(0));
+    writeFileSync(join(snapshotDir(omc), `${name}.ndjson`), encodeBackup({ createdAt: at(0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(project, process.env) }, [
+      { path: 'skills/linked/escape.md', mode: 0o600, data: Buffer.from('escaped\n') },
+    ]).text);
+
+    await expect(restoreMemoryBackup({ projectRoot: project, name, now: at(1) })).rejects.toThrow(/is a link/);
+    expect(readdirSync(outsideDir)).toEqual([]);
+  });
+
+  it('keeps the last good snapshot when a backup is interrupted or fails while it reads the memory set', async () => {
+    const good = runMemoryBackup({ projectRoot: project, now: at(0) });
+    const goodPath = join(snapshotDir(omc), `${good.name}.ndjson`);
+    const goodText = readFileSync(goodPath, 'utf8');
+    // An interrupted run leaves its temporary file behind; no list or restore reads it as a snapshot.
+    writeFileSync(join(snapshotDir(omc), `${snapshotName(at(1))}.ndjson.tmp-interrupted`), 'half of a snapshot');
+    // A run that fails while it reads a page writes no snapshot.
+    copy.vanishing = join(getWikiDir(project), 'alpha.md');
+    expect(() => runMemoryBackup({ projectRoot: project, now: at(2) })).toThrow();
+
+    expect(listMemoryBackups(project).map((snapshot) => [snapshot.name, snapshot.bad])).toEqual([[good.name, false]]);
+    expect(readFileSync(goodPath, 'utf8')).toBe(goodText);
+    await expect(restoreMemoryBackup({ projectRoot: project, name: good.name, now: at(3) })).resolves.toMatchObject({ scope: 'all' });
   });
 });

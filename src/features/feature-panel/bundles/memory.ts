@@ -2,20 +2,25 @@ import type { BundleEntry, StandaloneEntry } from '../types.js';
 
 export const bundles: readonly BundleEntry[] = [
   {
-    id: 'project-recall',
-    title: 'Recall saved project notes',
-    summary: 'When you write words like remember or last time, Claude also gets the matching saved project notes.',
+    id: 'project-memory',
+    title: 'Project memory',
+    summary: 'Save decisions and notes for this project, so Claude can find them in later sessions.',
     group: 'memory',
     starter: 6,
     core: [
       {
-        feature: 'memory-recall',
-        mode: 'on',
-        onBecause: 'Text goes to an outside service only if you set one up for searching or choosing notes.',
+        feature: 'memory',
+        onBecause: 'Your notes go to another service only if you set up a search or memory service yourself.',
       },
     ],
     choices: [],
     addons: [
+      {
+        feature: 'memory-recall',
+        mode: 'on',
+        without: 'Claude is not reminded of saved notes when you ask about the past.',
+        onBecause: 'Text goes to an outside service only if you set one up for searching or choosing notes.',
+      },
       {
         feature: 'memory-index',
         without: 'Wiki pages that match but are not approved for recall are not mentioned to Claude.',
@@ -37,6 +42,15 @@ export const bundles: readonly BundleEntry[] = [
       {
         feature: 'recall-search',
         without: 'Claude cannot search notes, saved output and past sessions with one tool.',
+      },
+      {
+        feature: 'memory-history',
+        without: 'Changes to the memory Claude Code saves for a project are not recorded, so you cannot undo them.',
+      },
+      {
+        feature: 'off-record',
+        without: 'You cannot mark a session with omc: off-record, so OMC sends nothing from it and its memory learns nothing.',
+        onBecause: 'It acts only in a session you mark with omc: off-record.',
       },
       {
         feature: 'project-memory-frame',
@@ -64,24 +78,6 @@ export const bundles: readonly BundleEntry[] = [
     ],
   },
   {
-    id: 'decision-memory',
-    title: 'Remember decisions between sessions',
-    summary: 'Save decisions with their dates as files in your project, so Claude can find them in later sessions.',
-    group: 'memory',
-    core: [
-      {
-        feature: 'memory',
-        onBecause: 'Your notes go to another service only if you set up a search or memory service yourself.',
-      },
-    ],
-    choices: [],
-    addons: [],
-    uses: [],
-    skills: [
-      'remember',
-    ],
-  },
-  {
     id: 'memory-copies',
     title: 'Back up and share memory',
     summary: 'Keep copies of your project notes, sync them between computers, or send them to other apps.',
@@ -106,9 +102,6 @@ export const bundles: readonly BundleEntry[] = [
           },
           {
             feature: 'memory-palace',
-          },
-          {
-            feature: 'memory-history',
           },
           {
             feature: 'project-move',

@@ -1589,21 +1589,6 @@ const group: GroupFile = {
     },
     {
       kind: 'value',
-      name: 'OMC_EMBED_KEY_ENV',
-      feature: 'semantic-index',
-    },
-    {
-      kind: 'value',
-      name: 'OMC_EMBED_MODEL',
-      feature: 'semantic-index',
-    },
-    {
-      kind: 'value',
-      name: 'OMC_EMBED_URL',
-      feature: 'semantic-index',
-    },
-    {
-      kind: 'value',
       name: 'OMC_EXTERNAL_MODELS_DEFAULT_CURSOR_MODEL',
       feature: 'external-models',
     },

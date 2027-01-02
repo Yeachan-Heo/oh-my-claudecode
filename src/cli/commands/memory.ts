@@ -24,6 +24,7 @@ import { writeLintReport } from '../../hooks/wiki/lint-report.js';
 import { formatPageHistory, isTimeText, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import {
   collectMemoryDocs,
+  countVectorTexts,
   globalIndexPath,
   globalWikiDir,
   IndexBusyError,
@@ -36,6 +37,7 @@ import {
   openGlobalIndex,
   openMemoryIndex,
   searchMemoryWiki,
+  type MemoryDoc,
   type MemoryKind,
   type MemoryVectorState,
 } from '../../hooks/wiki/memory-index.js';
@@ -45,7 +47,14 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { globalWikiOf } from '../../features/memory/global.js';
-import { memoryStatus, type MemoryStatus, type MemoryStoreState, type StoreContent } from '../../features/memory/status.js';
+import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
+import {
+  memoryStatus,
+  type MemoryIndexFile,
+  type MemoryStatus,
+  type MemoryStoreState,
+  type StoreContent,
+} from '../../features/memory/status.js';
 import type { Rule } from '../../features/memory/stores.js';
 import { stripAnsi } from '../../utils/string-width.js';
 
@@ -145,6 +154,12 @@ function storeStateText(state: MemoryStoreState): string {
   return contentText(state);
 }
 
+/** A derived index file as `omc memory status` prints it: absent, or present with its size. */
+function indexFileText(file: MemoryIndexFile): string {
+  if (!file.present) return 'absent';
+  return file.bytes === null ? 'present, size unknown' : `present, ${file.bytes} bytes`;
+}
+
 /** A store's consent rule, or none with its reason, as `omc memory status` prints it. */
 function consentText(consent: Rule): string {
   return 'rule' in consent ? consent.rule : `none (${consent.none})`;
@@ -181,6 +196,7 @@ function memoryStatusLines(status: MemoryStatus): string[] {
   // The library is listed apart from the project; it is counted under OMC_MEMORY=1 only, and unknown when it cannot be read.
   if (status.switches.some(sw => sw.name === 'memory' && sw.value === true)) {
     lines.push(`  global library pages: ${counts.globalWikiPages ?? 'unknown'}`);
+    lines.push(`  global library index: ${terminalText(status.libraryIndex.path)} (${indexFileText(status.libraryIndex)})`);
     if (counts.waitingForConsentGlobal === null) {
       lines.push('  global library waiting for consent: unknown');
     } else {
@@ -270,14 +286,52 @@ async function buildNamedIndex(
   return true;
 }
 
-/** `omc memory index [--force]`: build or refresh the index, print the counts. With --force the library index is rebuilt too, when it exists. */
+/**
+ * `omc memory index --dry-run`: the documents each index would hold, read from the sources, and the texts a build would send to the vector
+ * endpoint (see countVectorTexts). Nothing is written and no embedding request is sent.
+ */
+async function memoryIndexDryRun(root: string, force: boolean, logger: LoggerLike): Promise<number> {
+  let documents: MemoryDoc[];
+  try {
+    documents = await collectMemoryDocs(root);
+  } catch (error) {
+    logger.error(`memory index failed while listing its documents: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  logger.log('dry run: nothing is written and no embedding request is sent');
+  const project = documents.filter(doc => doc.scope === 'project').length;
+  logger.log(`memory index: ${project} documents at ${memoryIndexPath(root)}`);
+  const refreshLibrary = (force || memorySwitch('memory', process.env)) && existsSync(globalWikiDir());
+  if (refreshLibrary) {
+    const library = documents.filter(doc => doc.scope === 'global').length;
+    logger.log(`library index: ${library} documents at ${globalIndexPath()}`);
+  } else {
+    logger.log('library index: left alone');
+  }
+  let texts: number;
+  try {
+    texts = await countVectorTexts(root, { force, library: refreshLibrary, egress: memoryEgress(process.cwd(), root) });
+  } catch (error) {
+    logger.error(`memory index failed while counting the texts for vectors: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  logger.log(`texts to send to the vector endpoint: ${texts}`);
+  return 0;
+}
+
+/**
+ * `omc memory index [--force] [--dry-run]`: build or refresh the project index and the library index, and print the counts. The library is
+ * refreshed under OMC_MEMORY=1 and with --force; without either it is left alone. With --force both indexes are rebuilt from nothing.
+ * With --dry-run nothing is built, written or sent (see memoryIndexDryRun).
+ */
 export async function memoryIndexCommand(
   root: string,
-  options: { force?: boolean },
+  options: { force?: boolean; dryRun?: boolean },
   logger: LoggerLike = console,
 ): Promise<number> {
-  const egress = memoryEgress(process.cwd(), root);
   const force = options.force === true;
+  if (options.dryRun === true) return memoryIndexDryRun(root, force, logger);
+  const egress = memoryEgress(process.cwd(), root);
   const project = await buildNamedIndex(
     'memory index',
     '',
@@ -285,7 +339,8 @@ export async function memoryIndexCommand(
     () => openMemoryIndex(root, { force, egress }),
     logger,
   );
-  const library = !force || !existsSync(globalWikiDir()) || await buildNamedIndex(
+  const refreshLibrary = (force || memorySwitch('memory', process.env)) && existsSync(globalWikiDir());
+  const library = !refreshLibrary || await buildNamedIndex(
     'library index',
     'library index: ',
     globalIndexPath(),
@@ -295,11 +350,14 @@ export async function memoryIndexCommand(
   return project && library ? 0 : 1;
 }
 
-/** `omc memory reset`: delete the index file and its temporary copies. The wiki pages and the notes stay. */
+/**
+ * `omc memory reset`: delete the project index file and its temporary copies. The global library, its index, the wiki pages and
+ * the notes stay.
+ */
 export async function memoryResetCommand(root: string, logger: LoggerLike = console): Promise<number> {
   const dbPath = memoryIndexPath(root);
   removeIndexFiles(root);
-  logger.log(`removed ${dbPath}`);
+  logger.log(`removed the project index ${dbPath}. Only the project index is reset: the global library, its index and the wiki pages stay.`);
   return 0;
 }
 
@@ -465,6 +523,11 @@ export async function memoryHistoryCommand(
 export async function memoryReportCommand(root: string, logger: LoggerLike = console): Promise<number> {
   if (!claimsEnabled()) {
     logger.error('omc memory report needs OMC_WIKI_CLAIMS=1');
+    return 1;
+  }
+  const refusal = memoryWriteRefusal();
+  if (refusal !== null) {
+    logger.error(refusal);
     return 1;
   }
   logger.log(writeLintReport(root, lintWiki(root)));

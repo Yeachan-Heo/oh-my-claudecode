@@ -1,7 +1,8 @@
 /**
  * `omc memory relocate` - copies the memory of this project from the path it had before a rename or move. Nothing is
  * overwritten and nothing is removed from the old place. The old path comes from OMC's record of moves (OMC_PROJECT_MOVE=1)
- * or from --from. Copies, merges and history rows are recorded with OMC_MEMORY_HISTORY=1.
+ * or from --from. Copies, merges and history rows are recorded with OMC_MEMORY_HISTORY=1. The mirror sources of the wiki that name
+ * the old folder are moved to the new one, in the pages and in their history.
  */
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -17,14 +18,20 @@ import {
   rmSync,
   statSync,
 } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve, type PlatformPath, win32 } from 'node:path';
 import type { Command } from 'commander';
 import { atomicWriteFileSync, atomicWriteJson } from '../../lib/atomic-write.js';
 import { terminalText } from '../../lib/terminal-text.js';
 import { getProjectIdentifier } from '../../lib/worktree-paths.js';
 import { getMemoryPath, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
-import { TEAM_KEYS_FILE } from '../../features/memory/team-link.js';
+import {
+  addTeamKeys,
+  keysPathOf,
+  readTeamKeys,
+  readTeamKeysFile,
+  TEAM_KEYS_FILE,
+} from '../../features/memory/team-link.js';
 import { autoMemoryProjectOf, carryConsent, movedProjectName, storeLocationOf } from '../../../scripts/lib/auto-memory-store.mjs';
 import { gitRoot } from '../../../scripts/lib/auto-checkpoint-switch.mjs';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
@@ -42,11 +49,18 @@ import {
   type MemoryWrittenPair,
 } from '../../../scripts/lib/memory-history.mjs';
 import { resolveOmcStateRoot } from '../../../scripts/lib/state-root.mjs';
+import { approveEntry, approvedHashesOf } from '../../features/memory/approvals.js';
+import { isInsideDirectory, MIRROR_SOURCE_PREFIX } from '../../features/memory/source-presence.js';
+import { filenameFromHistorySlug, HISTORY_DIR, type HistoryRow, readHistoryRows, sha256Hex } from '../../hooks/wiki/history.js';
+import { getWikiDir, isPageFilename, parseFrontmatter, withWikiLock } from '../../hooks/wiki/storage.js';
+import { escapeYamlString } from '../../utils/frontmatter.js';
 
 const MEMORY_INDEX = 'MEMORY.md';
 const EVENTS_LABEL = 'state/observations/events.db';
 // The session the command names when it settles a move: it has no session of its own.
 const CLI_SESSION = 'cli';
+// The index of the stored versions of a wiki page, in its history folder.
+const HISTORY_INDEX = 'index.jsonl';
 // Errors of a file system that has no hard links; the copy then goes through an exclusive copy instead. libuv reports FAT and exFAT
 // as EISDIR.
 const NO_HARD_LINKS = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EISDIR']);
@@ -101,6 +115,8 @@ interface Tally {
   same: number;
   /** The automatic memory consent was carried to the new name: the old path held data. */
   consent: boolean;
+  /** Mirror sources of the wiki that named the old folder and now name the new one, in pages and in their history. */
+  mirrors: number;
   failed: boolean;
 }
 
@@ -487,8 +503,38 @@ async function copyProjectMemory(source: ProjectPlace, run: Run, ctx: Context): 
   }
 }
 
-// The state of the source folder: the notes, wiki pages and their team keys, plans and backups, and the events database when the new
-// place has none.
+// The team keys of the old folder are added after the keys of the new one, so the first key stays first and the copies that an old key
+// signs count as this memory's own. The old key file is only read. A key file that cannot be read is named and nothing is written.
+function mergeTeamKeys(from: string, run: Run, ctx: Context): void {
+  const label = `wiki/${TEAM_KEYS_FILE}`;
+  const fromPath = join(from, 'wiki', TEAM_KEYS_FILE);
+  if (isLinkAt(fromPath)) {
+    skipLink(label);
+    return;
+  }
+  if (!isFileAt(fromPath)) return;
+  const toPath = keysPathOf(ctx.root);
+  if (isLinkAt(toPath)) {
+    keep(run, label, fromPath);
+    return;
+  }
+  try {
+    const incoming = readTeamKeysFile(fromPath);
+    const current = readTeamKeys(ctx.root);
+    if (incoming.every((key) => current.includes(key))) {
+      run.tally.same += 1;
+      return;
+    }
+    const created = !existsSync(toPath);
+    if (!run.dryRun) addTeamKeys(ctx.root, incoming);
+    note(run, created ? 'copied' : 'merged', label);
+  } catch (error) {
+    fail(run, label, error);
+  }
+}
+
+// The state of the source folder: the notes, wiki pages, plans and backups, and the events database when the new place has none. The
+// team keys are merged, not copied.
 function copyOmcState(source: ProjectPlace, run: Run, ctx: Context): void {
   const from = source.omcRoot;
   if (from === null || sameDir(from, ctx.omcRoot)) return;
@@ -497,12 +543,12 @@ function copyOmcState(source: ProjectPlace, run: Run, ctx: Context): void {
     items = relItems(from, ctx.omcRoot, [
       'notepad.md',
       ...listed(join(from, 'wiki'), '.md', 'wiki/').map((name) => `wiki/${name}`),
-      `wiki/${TEAM_KEYS_FILE}`,
       ...listed(join(from, 'plans'), '.md', 'plans/').map((name) => `plans/${name}`),
       ...listed(join(from, 'backups', 'memory'), '.ndjson', 'backups/memory/').map((name) => `backups/memory/${name}`),
     ]);
   });
   copyMissing(run, items);
+  mergeTeamKeys(from, run, ctx);
   copyEvents(from, ctx.omcRoot, run);
 }
 
@@ -574,6 +620,159 @@ async function copyFromSource(source: ProjectPlace, run: Run, ctx: Context): Pro
   }
 }
 
+// The platform's path rules: a Windows mirror source keeps its drive letter and is matched without the case of its folder names.
+const platformPaths = (): PlatformPath => (process.platform === 'win32' ? win32 : posix);
+
+/**
+ * The mirror source that names `source` under the new folder, or undefined when it names no file under one of the old folders. A file
+ * already inside the new folder is moved already, so it is left as it is: a repeated run changes nothing.
+ */
+export function movedMirrorSource(
+  source: string,
+  oldDirs: readonly string[],
+  newDir: string,
+  pathApi: PlatformPath = platformPaths(),
+): string | undefined {
+  if (!source.startsWith(MIRROR_SOURCE_PREFIX)) return undefined;
+  const file = source.slice(MIRROR_SOURCE_PREFIX.length);
+  if (!pathApi.isAbsolute(file) || isInsideDirectory(file, newDir, pathApi)) return undefined;
+  const oldDir = oldDirs.find((dir) => isInsideDirectory(file, dir, pathApi));
+  if (oldDir === undefined) return undefined;
+  return `${MIRROR_SOURCE_PREFIX}${pathApi.join(newDir, pathApi.relative(oldDir, file))}`;
+}
+
+interface RelinkedText {
+  text: string;
+  /** Mirror sources of the text that named an old folder and now name the new one. */
+  mirrors: number;
+}
+
+/**
+ * The text of a stored page or version with its mirror sources moved to the new folder; null when none moves. Only the sources line of
+ * the frontmatter changes. The result is read back: a text whose sources are not on that line in the form OMC writes is refused.
+ */
+export function relinkPageText(
+  text: string,
+  oldDirs: readonly string[],
+  newDir: string,
+  pathApi: PlatformPath = platformPaths(),
+): RelinkedText | null {
+  const parsed = parseFrontmatter(text);
+  if (parsed === null) return null;
+  const { sources } = parsed.frontmatter;
+  const moves = new Map<string, string>();
+  for (const source of sources) {
+    const moved = movedMirrorSource(source, oldDirs, newDir, pathApi);
+    if (moved !== undefined) moves.set(source, moved);
+  }
+  if (moves.size === 0) return null;
+
+  const fence = /^(\uFEFF?---\r?\n[\s\S]*?\r?\n---\r?\n)/.exec(text);
+  const lines = fence?.[1].split('\n') ?? [];
+  const index = lines.findIndex((line) => line.startsWith('sources: ['));
+  if (fence === null || index === -1) throw new Error('the sources of the page are not on one line of its frontmatter');
+  let line = lines[index];
+  for (const [from, to] of moves) line = line.split(`"${escapeYamlString(from)}"`).join(`"${escapeYamlString(to)}"`);
+  lines[index] = line;
+  const next = `${lines.join('\n')}${text.slice(fence[1].length)}`;
+
+  const expected = sources.map((source) => moves.get(source) ?? source);
+  if (JSON.stringify(parseFrontmatter(next)?.frontmatter.sources) !== JSON.stringify(expected)) {
+    throw new Error('the sources of the page are not written as OMC writes them');
+  }
+  return { text: next, mirrors: sources.filter((source) => moves.has(source)).length };
+}
+
+// The page files of the wiki by name, and the file that holds each text. The first directory that holds a name gives it, so the new
+// wiki comes before the old ones a dry run would copy from.
+function pageFilesOf(dirs: readonly string[]): Map<string, string> {
+  const files = new Map<string, string>();
+  for (const dir of dirs) {
+    if (!isDirAt(dir)) continue;
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      if (!isPageFilename(name) || files.has(name) || !isFileAt(path) || isLinkAt(path)) continue;
+      files.set(name, path);
+    }
+  }
+  return files;
+}
+
+// Moves the mirror sources of the pages. The approval of a page holds the sha256 of its bytes, so an approval of the old bytes becomes
+// an approval of the new bytes before the page is written. A run stopped in between leaves the page waiting; the next run writes it.
+function relinkPages(
+  pages: ReadonlyMap<string, string>,
+  wikiDir: string,
+  oldDirs: readonly string[],
+  ctx: Context,
+  run: Run,
+  approved: ReadonlyMap<string, string>,
+): void {
+  for (const [name, file] of pages) {
+    try {
+      const before = readFileSync(file);
+      const change = relinkPageText(before.toString('utf8'), oldDirs, ctx.root);
+      if (change === null) continue;
+      if (!run.dryRun) {
+        if (approved.get(name) === sha256Hex(before)) approveEntry(ctx.root, name, sha256Hex(change.text));
+        atomicWriteFileSync(join(wikiDir, name), change.text);
+      }
+      run.tally.mirrors += change.mirrors;
+    } catch (error) {
+      fail(run, name, error);
+    }
+  }
+}
+
+// Moves the mirror sources of the versions a page kept in its history. Each such row gets the sha256 of the new bytes. The index goes
+// first: a run stopped before a version is written finds its old text again, and the next run moves it.
+function relinkHistory(wikiDir: string, oldDirs: readonly string[], newDir: string, run: Run): void {
+  const historyRoot = join(wikiDir, HISTORY_DIR);
+  if (!isDirAt(historyRoot)) return;
+  for (const slug of readdirSync(historyRoot).sort()) {
+    const dir = join(historyRoot, slug);
+    if (!isDirAt(dir)) continue;
+    const rows = readHistoryRows(wikiDir, filenameFromHistorySlug(slug));
+    const stored = new Map<number, Buffer>();
+    let mirrors = 0;
+    const next = rows.map((row): HistoryRow => {
+      const file = join(dir, `${row.revision}.md`);
+      if (row.sha256 === undefined || !isFileAt(file)) return row;
+      const change = relinkPageText(readFileSync(file).toString('utf8'), oldDirs, newDir);
+      if (change === null) return row;
+      const bytes = Buffer.from(change.text, 'utf8');
+      stored.set(row.revision, bytes);
+      mirrors += change.mirrors;
+      return { ...row, sha256: sha256Hex(bytes) };
+    });
+    run.tally.mirrors += mirrors;
+    if (run.dryRun || stored.size === 0) continue;
+    atomicWriteFileSync(join(dir, HISTORY_INDEX), next.map((row) => `${JSON.stringify(row)}\n`).join(''));
+    for (const [revision, bytes] of stored) atomicWriteFileSync(join(dir, `${revision}.md`), bytes);
+  }
+}
+
+// The mirror sources of the wiki that name an old folder now name the new one: the pages, then the versions in the history of the new
+// place. The history of an old place is not copied, so its versions stay. A dry run reads the pages a copy would bring.
+function relinkWiki(sources: ProjectPlace[], run: Run, ctx: Context): void {
+  const oldDirs = sources.map((source) => source.path).filter((dir) => !sameDir(dir, ctx.root));
+  if (oldDirs.length === 0) return;
+  attempt(run, 'the wiki', () => {
+    const wikiDir = getWikiDir(ctx.root);
+    if (run.dryRun) {
+      const oldWikis = sources.flatMap((source) => (source.omcRoot === null ? [] : [join(source.omcRoot, 'wiki')]));
+      relinkPages(pageFilesOf([wikiDir, ...oldWikis]), wikiDir, oldDirs, ctx, run, approvedHashesOf(ctx.root).project);
+      relinkHistory(wikiDir, oldDirs, ctx.root, run);
+      return;
+    }
+    if (!isDirAt(wikiDir)) return;
+    withWikiLock(ctx.root, () => {
+      relinkPages(pageFilesOf([wikiDir]), wikiDir, oldDirs, ctx, run, approvedHashesOf(ctx.root).project);
+      relinkHistory(wikiDir, oldDirs, ctx.root, run);
+    });
+  });
+}
+
 /** `omc memory relocate`: copies the memory of the project from its old path. Returns the exit code. */
 export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Promise<number> {
   const env = scope.env ?? process.env;
@@ -616,17 +815,18 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
     dryRun,
     history: memoryHistoryOn(env),
     memoryDir: blocked ? null : (located.dir ?? defaultMemoryDir(directory, env)),
-    tally: { copied: 0, merged: 0, kept: 0, same: 0, consent: false, failed: false },
+    tally: { copied: 0, merged: 0, kept: 0, same: 0, consent: false, mirrors: 0, failed: false },
   };
 
   // The newest source first: nothing is overwritten, so the first one to supply a file wins.
   const newestFirst = [...sources].reverse();
   for (const source of newestFirst) await copyFromSource(source, run, ctx);
+  relinkWiki(sources, run, ctx);
   if (run.tally.failed) return report(1, 'Run the command again to finish the rest.');
 
-  // Copied, merged, kept or already the same files, or a carried consent, is data found under the old path.
-  const { copied, merged, kept, same, consent } = run.tally;
-  const found = copied + merged + kept + same > 0 || consent;
+  // Copied, merged, kept or already the same files, a carried consent, or a mirror link that named the old path: data found under it.
+  const { copied, merged, kept, same, consent, mirrors } = run.tally;
+  const found = copied + merged + kept + same > 0 || consent || mirrors > 0;
   // Blocked memory is not searched for, so the copy does not say the memory is missing.
   if (!found && blocked) return report(1, NOTHING_COPIED);
   if (namedPath !== null && !found) {
@@ -663,11 +863,13 @@ export async function memoryRelocateCommand(scope: MemoryRelocateScope = {}): Pr
     .join('');
   // An open move means its memory was not copied, so that memory is not already here.
   const nothingLeft = unsettled.length > 0 ? NOTHING_ELSE : NOTHING_LEFT;
-  if (copied + merged + kept === 0 && !consent) return report(0, `${nothingLeft}${stateLeft}`);
+  if (copied + merged + kept === 0 && !consent && mirrors === 0) return report(0, `${nothingLeft}${stateLeft}`);
+  const mirrorNote =
+    mirrors === 0 ? '' : ` ${dryRun ? 'Would rewrite' : 'Rewrote'} ${mirrors} mirror ${mirrors === 1 ? 'link' : 'links'}.`;
   if (dryRun) {
-    return report(0, `Dry run, nothing was written. Would copy ${copied} files, merge ${merged}, keep ${kept}.${stateLeft}`);
+    return report(0, `Dry run, nothing was written. Would copy ${copied} files, merge ${merged}, keep ${kept}.${mirrorNote}${stateLeft}`);
   }
-  return report(0, `Copied ${copied} files, merged ${merged}, kept ${kept}. ${DONE_TAIL}${stateLeft}`);
+  return report(0, `Copied ${copied} files, merged ${merged}, kept ${kept}.${mirrorNote} ${DONE_TAIL}${stateLeft}`);
 }
 
 interface MemoryRelocateOptions {

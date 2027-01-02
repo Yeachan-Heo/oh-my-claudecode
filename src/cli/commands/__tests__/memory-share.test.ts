@@ -250,11 +250,44 @@ describe('memory share', () => {
 
     expect(logs[0]).toBe(`${ref.id} is withdrawn: its team copy now says so.`);
   });
+
+  it('names the active copy of a withdrawn entry once in the files to add', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const dir = project('withdrawn-copy');
+    const ref = seed(dir);
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
+    const [file] = sharedFiles(dir);
+    const path = sharedPath(dir, file);
+    const revision = readEntry(dir, ref.id)?.revision ?? 1;
+    runWikiLifecycle(dir, { action: 'withdraw', page: ref.id, expectedRevision: revision, requestId: 'withdraw-copy', reason: 'test' });
+    logs = [];
+
+    expect(await cli(['share', ref.id, '--project', dir])).toBe(0);
+
+    expect(logs).toContain(`Marked ${path} as no longer in force.`);
+    expect(logs[logs.length - 1]).toBe(`Nothing is committed. Add the file to the repository with: git -C "${dir}" add "${path}"`);
+  });
 });
 
 /** Runs git in the folder and returns its result. No identity is needed: the tests never commit. */
 function git(dir: string, args: string[]) {
   return spawnSync('git', ['-C', dir, ...args], { encoding: 'utf-8', windowsHide: true });
+}
+
+/** Records an empty commit, so a linked worktree can be added. The identity comes from the environment, not from git config. */
+function commitEmpty(dir: string): void {
+  const identity = {
+    GIT_AUTHOR_NAME: 'OMC Test',
+    GIT_AUTHOR_EMAIL: 'omc-test@example.invalid',
+    GIT_COMMITTER_NAME: 'OMC Test',
+    GIT_COMMITTER_EMAIL: 'omc-test@example.invalid',
+  };
+  const result = spawnSync('git', ['-C', dir, 'commit', '-q', '--allow-empty', '--no-gpg-sign', '-m', 'init'], {
+    encoding: 'utf-8',
+    env: { ...process.env, ...identity },
+    windowsHide: true,
+  });
+  expect(result.status).toBe(0);
 }
 
 /** The OMC block as an older version wrote it: no rule for the shared folder. */
@@ -308,5 +341,20 @@ describe('memory share in a git repository', () => {
     const output = logs.join('\n');
     expect(output).toContain('.gitignore:1:.omc/');
     expect(output).not.toContain('Add the file to the repository');
+  });
+
+  it('names the main worktree in the add command when the entry is shared from a linked worktree', async () => {
+    const dir = project('main-tree');
+    expect(git(dir, ['init', '-q']).status).toBe(0);
+    commitEmpty(dir);
+    const linked = join(base, 'linked-tree');
+    expect(git(dir, ['worktree', 'add', '-q', '--detach', linked]).status).toBe(0);
+    const ref = seed(dir);
+
+    expect(await cli(['share', ref.id, '--project', linked])).toBe(0);
+
+    const [file] = sharedFiles(dir);
+    const path = sharedPath(dir, file);
+    expect(logs[logs.length - 1]).toBe(`Nothing is committed. Add the file to the repository with: git -C "${dir}" add "${path}"`);
   });
 });

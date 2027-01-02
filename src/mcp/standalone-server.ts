@@ -15,7 +15,12 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
   CallToolRequestSchema,
+  ErrorCode,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
   ListToolsRequestSchema,
+  McpError,
+  RootsListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import type { CallToolRequest, CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { registerStandaloneShutdownHandlers } from './standalone-shutdown.js';
@@ -23,6 +28,14 @@ import { cleanupOwnedBridgeSessions } from '../tools/python-repl/bridge-manager.
 import { terminateActiveGhProcesses } from '../lib/gh-process.js';
 import { stopAllResearchRunners } from '../lib/research-runner.js';
 import { builtinToolNames, getEnabledTools, prepareOnlyToolsProcess, standaloneTools, type ToolDef } from './tool-registry.js';
+import { ClientRoots, connectClientRoots } from './client-project.js';
+import {
+  getMemoryPrompt,
+  listMemoryPrompts,
+  MemoryPromptError,
+  memoryPromptsEnabled,
+  type MemoryPromptContext,
+} from './memory-prompts.js';
 import { closeLspOnShutdown } from '../tools/lsp/shutdown.js';
 import { shutdownDebugSessions } from '../tools/debug/session.js';
 import { optInInstructions } from '../tools/opt-in-tools.js';
@@ -57,12 +70,14 @@ import type { Sdk2Connection } from './sdk2/server.js';
 
 hardenWindowsExeSearch();
 // Before the tool list is built. prepareOnlyToolsProcess does not change the directory; the group's calls run in the
-// project OMC_MEMORY_PROJECT names (client-project.ts), or in the start directory without it.
+// project OMC_MEMORY_PROJECT names, the project the client's roots name, or the start directory (client-project.ts).
 prepareOnlyToolsProcess();
 installCrashHandlers('mcp');
 
+// The client's roots, read for the calls of the memory group. Connected to the server below, on either SDK path.
+const clientRoots = new ClientRoots();
 // The built-in tools, and the custom tools once main() has loaded them. Built after the start-up above.
-let serverTools: ToolDef[] = standaloneTools();
+let serverTools: ToolDef[] = standaloneTools(process.env, undefined, clientRoots);
 
 type StandaloneCallToolHandler = (
   request: CallToolRequest,
@@ -91,6 +106,9 @@ const customToolsEnabled = isToolGroupEnabled(
 const extManagerEnabled = isExtManagerEnabled(process.env);
 const announcesListChanges = customToolsEnabled || extManagerEnabled;
 const sessionResources = sessionResourcesEnabled();
+// The memory prompts exist only with OMC_MEMORY=1; without it the server declares none and answers as before.
+const memoryPrompts = memoryPromptsEnabled(process.env);
+const memoryPromptContext: MemoryPromptContext = { env: process.env, startDirectory: process.cwd(), roots: clientRoots };
 // Resolved on first use, so a server without session resources does not run git at start.
 let projectRootCache: string | undefined;
 function sessionProjectRoot(): string {
@@ -105,14 +123,35 @@ const server = new Server(
     version: '1.0.0',
   },
   {
-    capabilities: standaloneCapabilities({ toolListChanged: sshGroupEnabled || announcesListChanges, resources: sessionResources }),
+    capabilities: {
+      ...standaloneCapabilities({ toolListChanged: sshGroupEnabled || announcesListChanges, resources: sessionResources }),
+      ...(memoryPrompts ? { prompts: {} } : {}),
+    },
     ...(instructions ? { instructions } : {}),
   }
 );
+// SDK 1.x speaks only the 2025 revisions, whose clients list their roots when they declare the capability.
+connectClientRoots(clientRoots, server, () => true);
+server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
+  clientRoots.changed();
+});
 
 // Session transcripts of the current project as resources (OMC_SESSION_RESOURCES=1).
 if (sessionResources) {
   registerSessionResources(server, sessionProjectRoot(), process.env.CLAUDE_PROJECT_DIR);
+}
+
+// The memory prompts, with the capability declared above. The same definitions serve the SDK 2.x path (sdk2/server.ts).
+if (memoryPrompts) {
+  server.setRequestHandler(ListPromptsRequestSchema, async () => listMemoryPrompts());
+  server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+    try {
+      return await getMemoryPrompt(request.params.name, request.params.arguments, memoryPromptContext);
+    } catch (error) {
+      if (error instanceof MemoryPromptError) throw new McpError(ErrorCode.InvalidParams, error.message);
+      throw error;
+    }
+  });
 }
 
 // The start-up load of the custom tools, started once the host has initialized the session.
@@ -127,7 +166,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => listStandaloneTools
 // Sends the host the new tool list after a change to the custom tools or to the enabled extension servers.
 const notifyToolListChanged = (): void => {
   // The list keeps the OMC_ONLY_TOOLS group and its project, as the server started with them.
-  serverTools = standaloneTools();
+  serverTools = standaloneTools(process.env, undefined, clientRoots);
   if (sdk2) {
     sdk2.notifyToolListChanged();
     return;
@@ -285,8 +324,10 @@ async function main() {
       version: '1.0.0',
       ...(instructions ? { instructions } : {}),
       toolListChanged: sshGroupEnabled || announcesListChanges,
+      clientRoots,
       listTools: () => listStandaloneTools(serverTools),
       callTool: callServerTool,
+      ...(memoryPrompts ? { memoryPrompts: memoryPromptContext } : {}),
       ...(sessionResources
         ? {
             sessionResources: {

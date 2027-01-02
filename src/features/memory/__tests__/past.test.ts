@@ -184,7 +184,7 @@ describe('decisions in force on a day (OMC_MEMORY=1)', () => {
   it('says nothing was recorded before the first decision day, and names a page whose file cannot be read', () => {
     seed('later.md', 'Later', { valid_from: '2026-03-10' });
 
-    expect(entriesAt(project, '2026-03-09')).toEqual({ asOf: '2026-03-09', entries: [], recorded: false, unreadable: [] });
+    expect(entriesAt(project, '2026-03-09')).toEqual({ asOf: '2026-03-09', entries: [], recorded: false, unreadable: [], notRetained: [] });
 
     writeFileSync(join(getWikiDir(project), 'broken.md'), 'no frontmatter here\n');
 
@@ -193,11 +193,12 @@ describe('decisions in force on a day (OMC_MEMORY=1)', () => {
       entries: [expect.objectContaining({ filename: 'later.md' })],
       recorded: true,
       unreadable: ['broken.md'],
+      notRetained: [],
     });
   });
 
   it('answers with no decision and nothing recorded when the project has no wiki yet', () => {
-    expect(entriesAt(project, '2026-03-10')).toEqual({ asOf: '2026-03-10', entries: [], recorded: false, unreadable: [] });
+    expect(entriesAt(project, '2026-03-10')).toEqual({ asOf: '2026-03-10', entries: [], recorded: false, unreadable: [], notRetained: [] });
   });
 
   it('refuses a day that is not YYYY-MM-DD or not a calendar day, and names the text it got', () => {
@@ -211,7 +212,7 @@ describe('decisions in force on a day (OMC_MEMORY=1)', () => {
   it('counts a withdrawn decision as recorded but never lists it', () => {
     seed('gone.md', 'Gone', { lifecycle: 'withdrawn', valid_from: '2026-03-01', lifecycle_reason: 'wrong source' });
 
-    expect(entriesAt(project, '2026-03-10')).toEqual({ asOf: '2026-03-10', entries: [], recorded: true, unreadable: [] });
+    expect(entriesAt(project, '2026-03-10')).toEqual({ asOf: '2026-03-10', entries: [], recorded: true, unreadable: [], notRetained: [] });
   });
 
   it('answers nothing for a replacement an undo removed, and the decision it replaced holds again without a gap', () => {
@@ -244,6 +245,7 @@ describe('decisions in force on a day (OMC_MEMORY=1)', () => {
       entries: [expect.objectContaining({ filename: 'auth.md' })],
       recorded: true,
       unreadable: [],
+      notRetained: [],
     });
     expect(filenamesOn('2026-03-25')).toEqual(['auth.md']);
   });
@@ -341,5 +343,57 @@ describe('decisions in force on a day (OMC_MEMORY=1)', () => {
 
     expect(filenamesOn('2026-03-09')).toEqual(['old.md']);
     expect(filenamesOn('2026-03-10')).toEqual(['new.md', 'old.md']);
+  });
+
+  it('keeps a page with its own valid_from on the days it held, when a supersede later takes over its decision', () => {
+    seed('old.md', 'Old', { valid_from: '2026-01-01' });
+    seed('new.md', 'New', { valid_from: '2026-01-01' });
+
+    runWikiLifecycle(project, {
+      action: 'supersede',
+      page: 'new.md',
+      replaces: ['old.md'],
+      decidedAt: '2026-03-10',
+      expectedRevision: 1,
+      requestId: 'req-supersede-own-from',
+      reason: 'newer source',
+    });
+
+    expect(filenamesOn('2026-03-09')).toEqual(['new.md', 'old.md']);
+    expect(filenamesOn('2026-03-10')).toEqual(['new.md']);
+  });
+
+  it('keeps an archived decision on the day before its merge, also when a later page takes over its name', () => {
+    seed('main.md', 'Main');
+    seed('dup.md', 'Duplicate');
+    vi.setSystemTime(new Date(noon('2026-03-10')));
+    runWikiLifecycle(project, {
+      action: 'merge',
+      page: 'main.md',
+      other: 'dup.md',
+      requestId: 'req-merge-takeover',
+      reason: 'same decision',
+    });
+    vi.setSystemTime(new Date(noon('2026-03-12')));
+    seed('dup.md', 'Duplicate', { valid_from: '2026-03-20', supersedes: ['main.md'] });
+
+    expect(filenamesOn('2026-03-09')).toEqual(['dup.md', 'main.md']);
+    expect(filenamesOn('2026-03-15')).toEqual(['main.md']);
+  });
+
+  it('reports a day before the kept history as not retained, and names the page', () => {
+    seed('auth.md', 'Auth', { valid_from: '2025-12-01' });
+    for (let step = 0; step < 60; step++) {
+      const decidedOn = new Date(Date.UTC(2026, 0, 2 + step)).toISOString().slice(0, 10);
+      replaceSameFile('auth.md', `Text ${step}.`, decidedOn, `req-fold-${step}`);
+    }
+
+    expect(entriesAt(project, '2025-12-15')).toEqual({
+      asOf: '2025-12-15',
+      entries: [],
+      recorded: false,
+      unreadable: [],
+      notRetained: ['auth.md'],
+    });
   });
 });

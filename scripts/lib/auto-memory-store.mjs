@@ -14,6 +14,8 @@ import { withStateFileLockSync } from './state-lock.mjs';
 import { memorySwitch } from './memory-switch.cjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { memoryOmcRoot, memoryProjectRootOf } from './memory-root.mjs';
+import { offRecordEverSync } from './off-record-gate.mjs';
+import { upsertExtract } from './observation-store.mjs';
 
 export const SUMMARY_CHARS = 1500;
 export const MAX_SESSIONS_PER_RUN = 8;
@@ -258,6 +260,28 @@ export function readJobs(dir) {
 // keeps its entry, and the sessions of this rebuild take their new entries.
 export function writeJobs(dir, jobs) {
   atomicWriteFileSync(join(dir, 'jobs.json'), `${JSON.stringify({ ...readJobs(dir), ...jobs }, null, 2)}\n`);
+}
+
+// Stores the extracts of the store (raw/<session>.md) in the events database, one summary row per session, with the session's working
+// directory as its checkout (the registry keeps it). A session that was ever off-record is skipped (see off-record-gate.mjs). The raw files
+// stay. The import is repeatable: a second run over the same files changes nothing. Returns the number of rows written or changed.
+export function importExtracts(db, dir, env = process.env) {
+  const rawDir = join(dir, 'raw');
+  if (!existsSync(rawDir)) return 0;
+  const jobs = readJobs(dir);
+  let changed = 0;
+  db.transaction(() => {
+    for (const name of readdirSync(rawDir).sort()) {
+      if (!name.endsWith('.md')) continue;
+      const session = name.slice(0, -'.md'.length);
+      if (!SESSION_ID_PATTERN.test(session) || offRecordEverSync(session, env)) continue;
+      const file = join(rawDir, name);
+      const ts = Math.trunc(statSync(file).mtimeMs);
+      const checkout = typeof jobs[session]?.cwd === 'string' ? jobs[session].cwd : '';
+      if (upsertExtract(db, session, ts, checkout, readFileSync(file, 'utf8'))) changed += 1;
+    }
+  })();
+  return changed;
 }
 
 // A new owner id for the lease of one process.

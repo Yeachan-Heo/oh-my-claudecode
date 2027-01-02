@@ -7,7 +7,8 @@
 import { appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { acquireLease, newLeaseOwner, releaseLease, renewLease } from './auto-memory-store.mjs';
-import { offRecordMarkedSync } from './off-record-gate.mjs';
+import { offRecordEverSync, offRecordMarkedSync } from './off-record-gate.mjs';
+import { memorySwitch } from './memory-switch.cjs';
 import { explicitMode, languageLine, resolveMode } from './memory-modes.mjs';
 import { providerLib } from './provider-lib.mjs';
 import {
@@ -170,6 +171,13 @@ function logLine(dir, record) {
   appendFileSync(join(dir, 'observer.log'), `${JSON.stringify({ at: new Date().toISOString(), ...record })}\n`);
 }
 
+// Under OMC_MEMORY=1 a session that was ever off-record is left alone, also after `on-record` (see off-record-gate.mjs). Without it only a
+// standing marker counts.
+function offRecordCheckOf(env) {
+  if (memorySwitch('memory', env)) return (session) => offRecordEverSync(session, env);
+  return (session) => offRecordMarkedSync(session, env);
+}
+
 /**
  * One observer run over the project of `omcRoot`. `exclude` is a session that is still running; off-record sessions are left
  * alone. Returns { status: 'off' | 'unavailable' | 'idle' | 'busy' } or { status: 'done', ... } with the counts of the run.
@@ -181,7 +189,7 @@ export async function runObserver({
   env = process.env,
   now = Date.now(),
   runModel = defaultRunModel,
-  isOff = offRecordMarkedSync,
+  isOff = offRecordCheckOf(env),
 }) {
   if (!observationsOn(env)) return { status: 'off' };
   const reason = observationStoreUnavailableReason();
@@ -264,7 +272,7 @@ export async function runObserver({
         const at = batch[batch.length - 1].ts;
         db.transaction(() => {
           for (const observation of kept) insertObservation(db, session, at, observation);
-          if (parsed.summary) insertSummary(db, session, at, parsed.summary);
+          if (parsed.summary) insertSummary(db, session, at, parsed.summary, String(directory ?? ''));
           markEventsProcessed(db, batch.map((event) => event.id));
         })();
         if (parsed.summaryStatus === 'missing_progress_content') {

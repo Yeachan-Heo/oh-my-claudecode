@@ -20,13 +20,15 @@ import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
 import { type Claim, writeClaimUnsafe } from '../../../hooks/wiki/claims.js';
-import { withWikiLock } from '../../../hooks/wiki/storage.js';
+import { readPage, withWikiLock } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { approveEntry, approveGlobalEntry, isApproved, isGlobalApproved } from '../approvals.js';
 import { createEntry, type EntryRecord, readEntry, replaceEntry, type ReplaceOptions } from '../entries.js';
 import { globalWikiOf } from '../global.js';
 import { registerProject } from '../projects.js';
-import { planPurge, PurgeError, purgeEntry } from '../purge.js';
+import { copyRowKey, type CopyRowChoice, planPurge, PurgeError, purgeEntry, removeCopyRows } from '../purge.js';
+import { lockPathFor } from '../../../lib/file-lock.js';
+import { openFtsDatabase } from '../../../lib/fts-store.js';
 import { TEAM_KEYS_FILE } from '../team-link.js';
 import { shareEntry } from '../team.js';
 
@@ -628,11 +630,11 @@ describe('purge of a memory entry', () => {
     expect(planPurge(dir, merged).items).toEqual([]);
   });
 
-  it('keeps a team file another person wrote under the entry name, in this run and the next', () => {
+  it('keeps a team file another person wrote under the name of the own copy of this entry, in this run and the next', () => {
     const dir = project('team-same-name');
     const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
     const copy = shareEntry(dir, id).path;
-    // A colleague shared an entry with the same title and creation time; their copy sits under the same name.
+    // A colleague shared an entry with the same title and creation time; their copy is put under the name of the own copy here.
     const colleague = project('team-same-name-colleague');
     const theirs = shareEntry(colleague, createEntry(colleague, { title: 'Bakery hours', body: 'Bakery opens at seven.', decidedOn: '2027-01-02' }).id).path;
     const theirText = readFileSync(theirs, 'utf8');
@@ -795,6 +797,7 @@ describe('purge of a memory entry', () => {
     const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
     const copy = shareEntry(dir, id).path;
     const keys = join(wikiOf(dir), TEAM_KEYS_FILE);
+    const savedKeys = readFileSync(keys, 'utf8');
     writeText(keys, '{"keys": ');
 
     const plan = planPurge(dir, id);
@@ -807,6 +810,14 @@ describe('purge of a memory entry', () => {
     expect(existsSync(join(wikiOf(dir), id))).toBe(false);
     expect(existsSync(copy)).toBe(true);
     expect(readFileSync(keys, 'utf8')).toBe('{"keys": ');
+
+    // The keys are repaired: the next plan holds only the team copy, and its run removes it.
+    writeText(keys, savedKeys);
+    const repaired = planPurge(dir, id);
+    expect(repaired.items.map(item => item.kind)).toEqual(['shared']);
+    expect(repaired.skipped).toEqual([]);
+    expect(purgeEntry(repaired).remaining).toEqual([]);
+    expect(existsSync(copy)).toBe(false);
   });
 
   it('keeps the team copy of a project entry when the library entry with the same id is purged', () => {
@@ -860,6 +871,27 @@ describe('purge of a memory entry', () => {
     expect(requireEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded' });
     expect(requireEntry(dir, old.id).supersededBy).toBeUndefined();
     expect(existsSync(history) ? filesContaining(history, next.id) : []).toEqual([]);
+  });
+
+  it('keeps the updated time of the predecessor when its replacement is removed', () => {
+    const dir = project('predecessor-updated');
+    const old = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' });
+    const next = replaceEntry(
+      dir,
+      old.id,
+      { title: 'Cache TTL v2', body: 'Cache TTL is 60 seconds.', decidedOn: '2027-01-03' },
+      optionsFor(requireEntry(dir, old.id), 'req-predecessor-updated'),
+    );
+    const updated = readPage(dir, old.id)?.frontmatter.updated;
+    expect(updated).toBeDefined();
+    // A later clock: a purge that stamps the page now would change its updated time.
+    vi.setSystemTime(new Date(2027, 0, 20, 12));
+
+    purgeEntry(planPurge(dir, next.id));
+
+    expect(existsSync(join(wikiOf(dir), next.id))).toBe(false);
+    expect(readPage(dir, old.id)?.frontmatter.superseded_by).toBeUndefined();
+    expect(readPage(dir, old.id)?.frontmatter.updated).toBe(updated);
   });
 
   it('removes from a pending recall handle only the items that name the entry', () => {
@@ -1003,5 +1035,170 @@ describe('purge of a memory entry', () => {
     expect(result.done.map(item => item.kind)).not.toContain('page');
     expect(result.remaining.map(item => item.kind)).toEqual(expect.arrayContaining(['recall', 'page']));
     expect(existsSync(join(wikiOf(dir), id))).toBe(true);
+  });
+
+  it('removes a library entry from the recall state of the library, the sessions included, and keeps the other entries', () => {
+    const dir = project('library-recall');
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
+    const otherId = createEntry(globalWikiOf(dir), { title: 'Other rule', body: `Other rule keeps port 7070. ${BETA}` }).id;
+    const library = dirname(globalWikiDir());
+    const legacy = join(library, 'state', 'memory-recall.json');
+    const session = join(library, 'state', 'sessions', 'library-session', 'memory-recall.json');
+    const both = recallState({ [`global:${stem(libraryId)}`]: ALPHA, [`global:${stem(otherId)}`]: BETA });
+    writeText(legacy, both);
+    writeText(session, both);
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.items.map(item => item.path)).toEqual(expect.arrayContaining([legacy, session]));
+    const result = purgeEntry(plan);
+
+    expect(result.error).toBeUndefined();
+    for (const path of [legacy, session]) {
+      const text = readFileSync(path, 'utf8');
+      expect(text).not.toContain(`global:${stem(libraryId)}`);
+      expect(text).toContain(`global:${stem(otherId)}`);
+    }
+  });
+
+  it('removes a library entry from its pending recall handle, and leaves the handle of another entry byte for byte', () => {
+    const dir = project('library-handles');
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
+    const otherId = createEntry(globalWikiOf(dir), { title: 'Other rule', body: `Other rule keeps port 7070. ${BETA}` }).id;
+    const state = join(dirname(globalWikiDir()), 'state');
+    const mine = join(state, 'recall', 'library-digest.json');
+    const other = join(state, 'recall', 'other-digest.json');
+    writeText(mine, handleText([{ id: `global:${stem(libraryId)}`, text: ALPHA }]));
+    writeText(other, handleText([{ id: `global:${stem(otherId)}`, text: BETA }]));
+    const otherBefore = readFileSync(other, 'utf8');
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.items).toContainEqual({ kind: 'recall-handle', path: mine });
+    const result = purgeEntry(plan);
+
+    expect(result.error).toBeUndefined();
+    expect(filesContaining(state, ALPHA)).toEqual([]);
+    expect(readFileSync(other, 'utf8')).toBe(otherBefore);
+  });
+
+  it('removes a home directory library entry from its pending recall handle', () => {
+    const home = process.env.HOME as string;
+    const libraryId = createEntry(globalWikiOf(home), { title: 'Home rule', body: `Home keeps the shared rule. ${ALPHA}` }).id;
+    const state = join(dirname(globalWikiDir()), 'state');
+    writeText(join(state, 'recall', 'home-digest.json'), handleText([{ id: `global:${stem(libraryId)}`, text: ALPHA }]));
+
+    const result = purgeEntry(planPurge(home, libraryId, 'global'));
+
+    expect(result.remaining).toEqual([]);
+    expect(filesContaining(state, ALPHA)).toEqual([]);
+  });
+
+  it('refuses a link among the pending recall handles of the library, and removes nothing', () => {
+    const dir = project('library-handle-link');
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
+    const handles = join(dirname(globalWikiDir()), 'state', 'recall');
+    const outside = join(base, 'outside-handle.json');
+    writeText(outside, handleText([{ id: `global:${stem(libraryId)}`, text: ALPHA }]));
+    mkdirSync(handles, { recursive: true });
+    symlinkSync(outside, join(handles, 'linked.json'));
+
+    expect(() => planPurge(dir, libraryId, 'global')).toThrow(PurgeError);
+    expect(readFileSync(outside, 'utf8')).toContain(ALPHA);
+    expect(readEntry(globalWikiOf(dir), libraryId)).not.toBeNull();
+  });
+});
+
+describe('removing the chosen copy rows', () => {
+  const TEXT = 'Reservations keep port 8080 for the team rule.';
+
+  function lineChoice(path: string, line: number, text: string): CopyRowChoice {
+    return { storeId: 'notepad', path, row: { kind: 'line', line, text } };
+  }
+
+  it('removes only the chosen line and keeps its neighbours', () => {
+    const dir = project('rows-lines');
+    const path = join(dir, 'notes.md');
+    writeText(path, `first line\n${TEXT}\nlast line\n`);
+
+    const result = removeCopyRows([lineChoice(path, 2, TEXT)]);
+
+    expect(result.refused).toEqual([]);
+    expect(result.done).toHaveLength(1);
+    expect(readFileSync(path, 'utf8')).toBe('first line\nlast line\n');
+  });
+
+  it('removes the chosen lines of one file in one change, and keeps the others in their order', () => {
+    const dir = project('rows-many');
+    const path = join(dir, 'notes.md');
+    writeText(path, `keep a\n${TEXT}\nkeep b\n${TEXT}\nkeep c\n`);
+
+    const result = removeCopyRows([lineChoice(path, 2, TEXT), lineChoice(path, 4, TEXT)]);
+
+    expect(result.refused).toEqual([]);
+    expect(readFileSync(path, 'utf8')).toBe('keep a\nkeep b\nkeep c\n');
+  });
+
+  it('refuses a line whose text changed after the list was shown, and changes nothing', () => {
+    const dir = project('rows-changed');
+    const path = join(dir, 'notes.md');
+    writeText(path, `first line\n${TEXT} Edited later.\nlast line\n`);
+
+    const result = removeCopyRows([lineChoice(path, 2, TEXT)]);
+
+    expect(result.done).toEqual([]);
+    expect(result.refused).toEqual([expect.objectContaining({ reason: expect.stringContaining('changed since the list was shown') })]);
+    expect(readFileSync(path, 'utf8')).toContain('Edited later.');
+  });
+
+  it('refuses a file a running process holds a lock beside, and changes nothing', () => {
+    const dir = project('rows-lock');
+    const path = join(dir, 'notes.md');
+    writeText(path, `${TEXT}\n`);
+    writeText(lockPathFor(path), '{}');
+
+    const result = removeCopyRows([lineChoice(path, 1, TEXT)]);
+
+    expect(result.done).toEqual([]);
+    expect(result.refused).toEqual([expect.objectContaining({ reason: expect.stringContaining('in use') })]);
+    expect(readFileSync(path, 'utf8')).toBe(`${TEXT}\n`);
+  });
+
+  it('refuses a JSON file, which is never edited line by line', () => {
+    const dir = project('rows-json');
+    const path = join(dir, 'store.json');
+    writeText(path, `{\n  "text": "${TEXT}"\n}\n`);
+
+    const result = removeCopyRows([lineChoice(path, 2, `  "text": "${TEXT}"`)]);
+
+    expect(result.done).toEqual([]);
+    expect(result.refused).toEqual([expect.objectContaining({ reason: 'a JSON file is not edited line by line' })]);
+  });
+
+  it('removes only the chosen database row, and refuses a row whose value changed', () => {
+    const dir = project('rows-db');
+    const path = join(dir, 'store.db');
+    const handle = openFtsDatabase(path);
+    handle.db.exec('CREATE TABLE notes (body TEXT)');
+    for (const body of ['first', 'middle', 'last']) handle.db.prepare('INSERT INTO notes (body) VALUES (?)').run(body);
+    handle.close();
+    const choices: CopyRowChoice[] = [
+      { storeId: 'observations', path, row: { kind: 'row', table: 'notes', rowid: 2, column: 'body', text: 'middle' } },
+      { storeId: 'observations', path, row: { kind: 'row', table: 'notes', rowid: 3, column: 'body', text: 'not the last' } },
+    ];
+
+    const result = removeCopyRows(choices);
+
+    expect(result.done).toHaveLength(1);
+    expect(result.refused).toEqual([expect.objectContaining({ reason: expect.stringContaining('changed since the list was shown') })]);
+    const reopened = openFtsDatabase(path);
+    const left = reopened.db.prepare('SELECT body FROM notes ORDER BY rowid').all() as Array<{ body: string }>;
+    reopened.close();
+    expect(left.map(row => row.body)).toEqual(['first', 'last']);
+  });
+
+  it('gives a key that changes with the text, and the same key for the same row', () => {
+    const row = { kind: 'line' as const, line: 2, text: TEXT };
+    expect(copyRowKey('/notes.md', row)).toBe(copyRowKey('/notes.md', { ...row }));
+    expect(copyRowKey('/notes.md', row)).not.toBe(copyRowKey('/notes.md', { ...row, text: `${TEXT} Edited.` }));
+    expect(copyRowKey('/notes.md', row)).toMatch(/^[0-9a-f]{12}$/);
   });
 });

@@ -120,10 +120,14 @@ export function insertObservation(
   observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
 ): number;
 
-/** Stores one summary (its text is cleaned first) and returns its row id. */
+/** Stores one summary (its text is cleaned first) and returns its row id. `checkout` is the working directory of the session. */
 export function insertSummary(
   db: EventsDb,
   session: string,
   ts: number,
   summary: { investigated: string; learned: string; completed: string; notes: string },
+  checkout?: string,
 ): number;
+
+/** Stores the extract of one session, or refreshes its row (one extract per session). Returns true when a row was written or changed. */
+export function upsertExtract(db: EventsDb, session: string, ts: number, checkout: string, text: string): boolean;

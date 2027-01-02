@@ -19,7 +19,7 @@ import {
   isActivePage,
   resolveStoredLinks,
 } from './storage.js';
-import { readGraphSchema, readOntologyRelationTypes, type WikiRelationSchema } from './relations.js';
+import { ANY_TAG, readGraphSchema, readOntologyRelationTypes, type WikiRelationSchema } from './relations.js';
 import { claimsEnabled } from './claims.js';
 import { detectClaimIssues } from './claim-lint.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
@@ -27,9 +27,6 @@ import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { historyEnabled } from './history.js';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
-
-/** A domain or range of a relation type that any page may take; the same token relations.ts accepts. */
-const ANY_TAG = '*';
 
 /**
  * Run health checks on the wiki.

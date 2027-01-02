@@ -300,6 +300,28 @@ describe('memory index: score and reasons, typos, empty answers, age and Claude 
     expect(reply.content[0].text).not.toMatch(/^### \d+\./m);
   });
 
+  it('weighs a word by the whole index: three of thirty pages with a title word are returned for a long question', async () => {
+    for (let i = 1; i <= 30; i++) {
+      if (i <= 3) writePage(root, page(`deploy-${i}.md`, `Deploy runbook ${i}`, 'Steps to ship the release.', '2025-12-31'));
+      else writePage(root, page(`coffee-${i}.md`, `Coffee note ${i}`, 'Coffee beans roast daily in the bakery.', '2025-12-31'));
+    }
+
+    const search = await searchMemoryWiki(root, 'deploy zqxjvk plinthic fornax quillbrook wendrowic kazmierz', { kinds: ['wiki'], limit: 5, now: NOW });
+
+    expect(search?.matches.map(match => match.doc.title).sort()).toEqual(['Deploy runbook 1', 'Deploy runbook 2', 'Deploy runbook 3']);
+  });
+
+  it('weighs a CJK word by the whole index, counting its characters and bigrams over the pages', async () => {
+    for (let i = 1; i <= 30; i++) {
+      if (i <= 3) writePage(root, page(`kanji-${i}.md`, `話題 ${i}`, 'Steps to ship the release.', '2025-12-31'));
+      else writePage(root, page(`coffee-${i}.md`, `Coffee note ${i}`, 'Coffee beans roast daily in the bakery.', '2025-12-31'));
+    }
+
+    const search = await searchMemoryWiki(root, '話題 zqxjvk plinthic fornax quillbrook wendrowic kazmierz', { kinds: ['wiki'], limit: 5, now: NOW });
+
+    expect(search?.matches.map(match => match.doc.title).sort()).toEqual(['話題 1', '話題 2', '話題 3']);
+  });
+
   it('scores a decision the same a year later: a wiki page loses no score with age', async () => {
     writePage(root, page('rollout-decision.md', 'Rollout decision', 'Rollout goes through the billing service on Fridays.', '2025-12-31'));
     const scoreAt = async (now: number) =>

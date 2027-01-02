@@ -43,6 +43,7 @@ import {
   cutAtLine,
   setConsent,
   markStartedToday,
+  importExtracts,
   newLeaseOwner,
   readJobs,
   readSummary,
@@ -53,7 +54,7 @@ import {
   storeLocationOf,
   writeJobs,
 } from './lib/auto-memory-store.mjs';
-import { OBSERVER_LINE } from './lib/observation-store.mjs';
+import { closeEvents, openEvents, OBSERVER_LINE } from './lib/observation-store.mjs';
 import { explicitMode, languageLine, resolveMode } from './lib/memory-modes.mjs';
 
 hardenWindowsExeSearch();
@@ -662,9 +663,23 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
       markStartedToday(dir, now);
     }
     const mode = explicitMode(await resolveMode({ cwd: project, env }));
-    return await rebuildStore({ dir, sessions, env, now, limit, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, egress, permitted, permits });
+    const report = await rebuildStore({ dir, sessions, env, now, limit, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, egress, permitted, permits });
+    // Under OMC_MEMORY=1 the extracts also go into the events database of the memory location; the raw files stay where they are.
+    if (memorySwitch('memory', env)) report.imported = importExtractsInto(omcRoot, dir, env);
+    return report;
   } finally {
     releaseLease(dir, owner);
+  }
+}
+
+// The extracts of the store imported into the events database of the memory location. 0 when that database cannot be opened.
+function importExtractsInto(omcRoot, dir, env) {
+  const db = openEvents(omcRoot);
+  if (db === null) return 0;
+  try {
+    return importExtracts(db, dir, env);
+  } finally {
+    closeEvents(db);
   }
 }
 

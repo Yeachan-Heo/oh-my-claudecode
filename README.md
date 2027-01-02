@@ -360,7 +360,7 @@ Project-scoped OMC-authored skills are stored in `.omc/skills/` and are intended
 
 ### Decision memory (opt-in: `OMC_MEMORY=1`)
 
-Claude can keep the decisions you save and find them in later sessions. It is off by default: installing or updating OMC does not turn it on. One command turns it on:
+Claude can keep the decisions you save and find them in later sessions. It is off by default: installing or updating OMC does not turn it on. The `omc` command needs the npm install with `-g` (`npm i -g oh-my-claude-sisyphus@latest`) or a local checkout. If you use only the plugin, answer Yes to Decision memory in `/oh-my-claudecode:omc-setup`, Step 2.9 (Optional Features). With the `omc` command, one command turns it on:
 
 ```bash
 omc features enable memory
@@ -384,8 +384,6 @@ What works in each setup:
 | OMC plugin, SQLite available | yes | yes |
 | OMC plugin, no SQLite | yes for approved pages, read from their files; no titles of other matches | exits with code 1 |
 | No OMC plugin | no: the Claude Code hooks do not run | yes, if SQLite is available; the `omc memory` commands still work |
-
-The `omc` command needs the npm install with `-g` (`npm i -g oh-my-claude-sisyphus@latest`) or a local checkout.
 
 Optional, each one a separate decision:
 

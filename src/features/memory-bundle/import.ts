@@ -1,6 +1,6 @@
 /**
  * Import of a memory bundle into a project. The bundle is linted first and a critical issue refuses it. Each element is written
- * through the existing paths (project memory, wiki pages, skill and notepad files, the events database) only when the live element
+ * through the existing paths (project memory, wiki pages, wiki claim records, skill and notepad files, the events database) only when the live element
  * differs from the bundle once both are masked the same way. A live element that holds a secret or a private block, and that the bundle
  * changes, is kept as it is: the bundle's version goes to the sync conflicts folder and the import warns with the element's name. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
  * locally since that import is spared. An element that cannot be read is spared too, with a warning. Under OMC_MEMORY=1 a skill is per checkout:
@@ -27,6 +27,7 @@ import {
   withWikiLock,
   writePageUnsafe,
 } from '../../hooks/wiki/storage.js';
+import { CLAIM_ID_PATTERN, type Claim, type ClaimFrontmatter, parseClaim, readClaim, serializeClaim, writeClaimUnsafe } from '../../hooks/wiki/claims.js';
 import { type HistoryRow, historyDirFor, readHistoryRows, revisionAfterRows, sha256Hex, unsafePageFilename } from '../../hooks/wiki/history.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { type BlacklistTarget, assertNoBlacklistedField, assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
@@ -124,6 +125,7 @@ function assertBundleNotBlacklisted(target: BlacklistTarget, elements: BundleEle
   for (const element of elements) {
     if (element.kind === 'note') assertNoBlacklistedField(target, { category: element.meta.category, content: element.body });
     else if (element.kind === 'directive') assertNoBlacklistedField(target, { ...element.meta, directive: element.body });
+    else if (element.kind === 'claim') assertNoBlacklistedField(target, { ...(element.meta.frontmatter as object), content: element.body });
     else if (element.kind === 'wiki') {
       assertNoBlacklistedField(target, { ...(element.meta.frontmatter as object), content: element.body });
       for (const entry of historyOf(element) ?? []) {
@@ -515,6 +517,81 @@ function importWikiElements(
   return outcome;
 }
 
+/** A claim element as the record it stands for. */
+function claimOf(element: BundleElement): Claim {
+  return { frontmatter: element.meta.frontmatter as ClaimFrontmatter, text: element.body };
+}
+
+/**
+ * The recall summary of a claim is an approval: a claim from a bundle takes none, and keeps the one it has here (a new claim has none).
+ */
+function withLocalClaimRecall(frontmatter: ClaimFrontmatter, live: ClaimFrontmatter | null): ClaimFrontmatter {
+  const next: ClaimFrontmatter = { ...frontmatter };
+  delete next.recall_summary;
+  if (live?.recall_summary !== undefined) next.recall_summary = live.recall_summary;
+  return next;
+}
+
+/**
+ * Throws unless a claim element holds a record the import can write and read back with the id it names. Checked before the first write.
+ */
+function checkClaim(element: BundleElement): void {
+  const id = (element.meta.frontmatter as Partial<ClaimFrontmatter> | undefined)?.id;
+  if (typeof id !== 'string' || !CLAIM_ID_PATTERN.test(id)) throw new Error(`claim ${element.id} has no valid id`);
+  if (parseClaim(serializeClaim(claimOf(element)))?.frontmatter.id !== id) throw new Error(`claim ${id} does not parse as a claim record`);
+}
+
+/**
+ * The claim records of the bundle: written when the live record differs once masked, or is missing. A record that exists but cannot be read is not
+ * replaced. A live record that holds a secret or a private block the bundle changes is kept whole. Written under the wiki lock, as the pages are.
+ */
+function importClaimElements(
+  projectRoot: string,
+  elements: BundleElement[],
+  dryRun: boolean,
+  kept: KeptLocal[],
+  warnings: string[],
+): Map<string, Outcome> {
+  const outcome = new Map<string, Outcome>();
+  const toWrite: Claim[] = [];
+  for (const element of elements) {
+    const key = keyOf(element);
+    const incoming = claimOf(element);
+    const id = incoming.frontmatter.id;
+    const live = readClaim(projectRoot, id);
+    if (live === null && existsSync(join(getWikiDir(projectRoot), 'claims', `${id}.md`))) {
+      warnings.push(`claim ${id} was not imported: it cannot be read or its record is not valid`);
+      continue;
+    }
+    if (live === null) {
+      outcome.set(key, 'created');
+      toWrite.push({ text: incoming.text, frontmatter: withLocalClaimRecall(incoming.frontmatter, null) });
+      continue;
+    }
+    // Compared masked, as the bundle carries it.
+    const masked = maskValue(live.frontmatter) as ClaimFrontmatter;
+    const sameText = maskBundleText(live.text) === incoming.text;
+    const sameFrontmatter = canonicalJson(masked) === canonicalJson(withLocalClaimRecall(incoming.frontmatter, masked));
+    if (sameText && sameFrontmatter) {
+      outcome.set(key, 'unchanged');
+      continue;
+    }
+    if (holdsPrivate(live.text) || holdsPrivate(live.frontmatter)) {
+      outcome.set(key, 'unchanged');
+      kept.push({ key, label: `claim ${id}` });
+      continue;
+    }
+    outcome.set(key, 'updated');
+    toWrite.push({ text: incoming.text, frontmatter: withLocalClaimRecall(incoming.frontmatter, live.frontmatter) });
+  }
+  if (!dryRun && toWrite.length > 0) {
+    withWikiLock(projectRoot, () => {
+      for (const claim of toWrite) writeClaimUnsafe(projectRoot, claim);
+    });
+  }
+  return outcome;
+}
+
 /** The skill files and the notepad: written when the live file differs once masked, keeping its lines that only masking changed. */
 function importFileElements(
   projectRoot: string,
@@ -761,6 +838,7 @@ export function unreadableReason(files: Map<string, string>): string | undefined
     const elements = elementsOf(files);
     for (const element of elements) if (element.kind === 'skill') skillSegmentsOf(element.meta.location);
     for (const element of elements) if (element.kind === 'wiki') historyOfPage(element);
+    for (const element of elements) if (element.kind === 'claim') checkClaim(element);
     const unframed = elements.find((element) => element.kind === 'wiki' && !element.meta.frontmatter);
     return unframed ? `wiki page ${unframed.id} has no frontmatter` : undefined;
   } catch (error) {
@@ -829,6 +907,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   if (memory.warning !== undefined) warnings.push(memory.warning);
   for (const [key, value] of memory.outcome) outcome.set(key, value);
   for (const [key, value] of importWikiElements(projectRoot, byKind(['wiki']), dryRun, kept, warnings)) outcome.set(key, value);
+  for (const [key, value] of importClaimElements(projectRoot, byKind(['claim']), dryRun, kept, warnings)) outcome.set(key, value);
   for (const [key, value] of importFileElements(projectRoot, byKind(['skill', 'notepad']), dryRun, kept, warnings, failed)) outcome.set(key, value);
   for (const [key, value] of importEventElements(stateRoot, byKind(['observation', 'summary']), dryRun, warnings)) outcome.set(key, value);
   // A kept element is not replaced. Its bundle version goes to the conflicts folder, as the sync keeps it, and the warning names it.

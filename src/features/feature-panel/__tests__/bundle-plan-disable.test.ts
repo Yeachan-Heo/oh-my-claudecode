@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { getUserConfigPath } from '../../../utils/paths.js';
 import { ADAPTERS } from '../adapters/index.js';
 import { planBundle } from '../bundle-plan.js';
+import { REGISTRY } from '../registry.js';
 import { applyChangesWith, loadPanelWith } from '../panel.js';
 import {
   ALL_CAT, AUTO_CHECK_CORE, AUTO_CHECK_REPOS, bundleOf, catalogOf, changeIds, CHAT, depsWith, DISCIPLINE_CORE,
@@ -350,5 +351,28 @@ describe('disable with a second source', () => {
   it('preserve-dirty is turned on by git-safety even with auto-checkpoint off', () => {
     const d = depsWith({ PATH: process.env.PATH ?? '' }, { OMC_AUTO_CHECKPOINT: '0' });
     expect(changeIds(planBundle(loadPanelWith(d), CHAT, 'git-safety', 'on'))).toContain('preserve-dirty');
+  });
+
+  it('a memory component that OMC_MEMORY=1 turns on is set off with 0, not reset, so it stays off in a new session', async () => {
+    const d = depsWith({}, { OMC_MEMORY: '1' });
+    const cat = catalogOf([bundleOf('memory-index-off', { addons: [{ feature: 'memory-index', without: 'w' }] })]);
+    const plan = planBundle(loadPanelWith(d), cat, 'memory-index-off', 'off');
+    expect(plan.rows.map((row) => [row.id, row.from, row.to])).toEqual([['memory-index', 'on', 'off']]);
+    await applyChangesWith(d, plan.changes);
+    expect(userEnv()).toEqual({ OMC_MEMORY: '1', OMC_MEMORY_INDEX: '0' });
+    expect(viewOf(loadPanelWith(d), 'memory-index').state).toBe('off');
+  });
+});
+
+describe('the embedding service variables', () => {
+  it('each OMC_EMBED_* variable has one owner: the search index, which OMC_MEMORY=1 also turns on', () => {
+    const owners = REGISTRY.settings
+      .filter((setting) => setting.name.startsWith('OMC_EMBED_'))
+      .map((setting) => [setting.name, setting.feature]);
+    expect(owners).toEqual([
+      ['OMC_EMBED_KEY_ENV', 'memory-index'],
+      ['OMC_EMBED_MODEL', 'memory-index'],
+      ['OMC_EMBED_URL', 'memory-index'],
+    ]);
   });
 });

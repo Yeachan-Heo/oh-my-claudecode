@@ -15,6 +15,7 @@ import { detectAnnouncedBackgroundLaunch, detectBashFailure, detectWriteFailure,
 import { acquireStateFileLockAtPathSync, releaseStateFileLockSync } from '../../scripts/lib/state-lock.mjs';
 import { claimAdvisoryMark, sweepSessionAdvisories } from '../../scripts/lib/advisory-marks.mjs';
 import { memoryOmcRoot } from '../../scripts/lib/memory-root.mjs';
+import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 const TEMPLATE_ROOT = mkdtempSync(join(tmpdir(), 'post-tool-template-'));
 const TEMPLATE_HOOK_PATH = join(TEMPLATE_ROOT, 'hooks', 'post-tool-use.mjs');
 cpSync(join(process.cwd(), 'scripts', 'lib'), join(TEMPLATE_ROOT, 'hooks', 'lib'), { recursive: true });
@@ -1531,6 +1532,56 @@ describe('Skill active state cleanup on PostToolUse (issue #2103)', () => {
       expect(out).toEqual({ continue: true });
       expect(existsSync(skillStatePath(tempDir, sessionId))).toBe(false);
       expect(existsSync(legacySkillStatePath(tempDir))).toBe(false);
+    });
+  });
+});
+
+describe('skill and ralplan state live in the state root of the project', () => {
+  it('clears the skill state and deactivates the ralplan state under OMC_STATE_DIR', async () => {
+    await withRepoAndHome(async ({ repo, home }) => {
+      const stateDir = join(home, 'omc-state');
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      const omcRoot = await withProcessEnv({ OMC_STATE_DIR: stateDir, CLAUDE_PLUGIN_ROOT: '' }, () => resolveOmcStateRoot(repo));
+      expect(omcRoot.startsWith(stateDir)).toBe(true);
+
+      const sessionId = 'skill-state-dir-ralplan';
+      const sessionDir = join(omcRoot, 'state', 'sessions', sessionId);
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(join(sessionDir, 'skill-active-state.json'), JSON.stringify({ active: true, skill_name: 'ralplan', session_id: sessionId }));
+      writeFileSync(join(sessionDir, 'ralplan-state.json'), JSON.stringify({ active: true, session_id: sessionId, current_phase: 'ralplan' }));
+
+      runPostToolVerifier({
+        tool_name: 'Skill',
+        tool_input: { skill: 'oh-my-claudecode:ralplan' },
+        tool_response: { ok: true },
+        session_id: sessionId,
+        cwd: repo,
+      }, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude'), OMC_STATE_DIR: stateDir });
+
+      expect(existsSync(join(sessionDir, 'skill-active-state.json'))).toBe(false);
+      const ralplan = JSON.parse(readFileSync(join(sessionDir, 'ralplan-state.json'), 'utf-8'));
+      expect(ralplan.active).toBe(false);
+      expect(ralplan.current_phase).toBe('complete');
+    });
+  });
+
+  it('clears the skill state in the repository .omc when a workspace marker sits in HOME', async () => {
+    await withRepoAndHome(async ({ repo, home }) => {
+      execFileSync('git', ['init', '--quiet'], { cwd: repo, stdio: 'pipe' });
+      writeFileSync(join(home, '.omc-workspace'), '{}');
+      const sessionId = 'skill-home-marker';
+      writeSkillStateFixtures(repo, sessionId, 'deep-interview');
+
+      runPostToolVerifier({
+        tool_name: 'Skill',
+        tool_input: { skill: 'oh-my-claudecode:deep-interview' },
+        tool_response: { ok: true },
+        session_id: sessionId,
+        cwd: repo,
+      }, { HOME: home, USERPROFILE: home, CLAUDE_CONFIG_DIR: join(home, '.claude') });
+
+      expect(existsSync(skillStatePath(repo, sessionId))).toBe(false);
+      expect(existsSync(legacySkillStatePath(repo))).toBe(false);
     });
   });
 });

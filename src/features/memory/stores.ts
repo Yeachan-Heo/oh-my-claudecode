@@ -10,7 +10,7 @@
  */
 
 import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { autoMemoryDir, autoMemoryProjectOf } from '../../../scripts/lib/auto-memory-store.mjs';
 import { getGlobalOmcStatePath } from '../../../scripts/lib/global-state-root.mjs';
 import { eventsDbPath } from '../../../scripts/lib/observation-store.mjs';
@@ -118,7 +118,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
   },
   {
     id: 'wiki-claims',
-    role: 'Claims of the wiki: dated facts with evidence, in the claims folder of the wiki (the wiki store lists the same folder too)',
+    role: 'Claims of the wiki: dated facts with evidence, in the claims folder of the wiki (the wiki store lists the same folder too); omc memory sync shares them only with the claims consent (omc memory sync --claims on)',
     scope: 'project',
     content: true,
     locate: (project) => [join(getWikiDir(project), 'claims')],
@@ -129,7 +129,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     recall: { kind: 'yes', condition: 'under OMC_MEMORY=1 only the claims the approval of this computer names by sha256 (approvable.ts); without it the claims with a recall_summary' },
     purge: YES,
     backup: no('the daily backup takes the top-level .md pages of the wiki, not the claims folder'),
-    sync: no('the sync bundle has no claim kind'),
+    sync: { kind: 'ask' },
   },
   {
     id: 'global-library',
@@ -611,6 +611,25 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
       ];
     },
     writers: ['script:memory-recall.mjs', 'module:memory-recall/async', 'script:memory-utility-posttool.mjs'],
+    consent: none('a record of what was shown, not an approval'),
+    offRecord: rule('scripts/memory-recall.mjs answers nothing for an off-record session before the recall and its state writes (memory-recall.mjs:110)'),
+    expiry: none('no expiry found in the code'),
+    recall: no('recall_search does not read it'),
+    purge: YES,
+    backup: no('the daily backup does not take it'),
+    sync: no('the sync bundle does not take it'),
+  },
+  {
+    id: 'global-recall-state',
+    role: 'Automatic recall state of a session in the home directory, which is in no project (a folder without git keeps a memory of its own): which entries the session already showed and the recalled ids, and the pending handles of async recall runs with their delivery claim files, kept in the state folder of the global library',
+    scope: 'computer',
+    content: true,
+    // The handles of async recall runs of a directory in no project are written under the library state folder too (recallHandlePath, null root).
+    locate: () => {
+      const state = join(dirname(globalWikiDir()), 'state');
+      return [join(state, 'memory-recall.json'), join(state, 'recall'), ...sessionFilesOf(state, 'memory-recall.json')];
+    },
+    writers: ['script:memory-recall.mjs', 'module:memory-recall/state', 'module:memory-recall/async'],
     consent: none('a record of what was shown, not an approval'),
     offRecord: rule('scripts/memory-recall.mjs answers nothing for an off-record session before the recall and its state writes (memory-recall.mjs:110)'),
     expiry: none('no expiry found in the code'),

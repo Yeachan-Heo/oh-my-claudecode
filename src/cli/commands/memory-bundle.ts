@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import type { Command } from 'commander';
+import { type Command, InvalidArgumentError } from 'commander';
 import {
   buildMemoryBundle,
   bundleFromJson,
@@ -345,11 +345,11 @@ export interface MemoryImportFromOptions {
   retry?: boolean;
   /** codex: cancel the condensing job; a later run needs --retry. */
   cancel?: boolean;
-  /** gbrain, jsonl, reverie: write the new pages or entries; without it only the preview runs. */
+  /** gbrain, jsonl, reverie, and claude-auto with --global: write the new pages or entries; without it only the preview runs. */
   apply?: boolean;
   /** jsonl: the JSON Lines file to import. reverie: the reverie database to read (read only). */
   file?: string;
-  /** reverie: import into the global library (required). */
+  /** reverie: import into the global library (required). claude-auto: import into the global library, with a preview unless apply is given. */
   global?: boolean;
   /** reverie: compare the library with the database after the run. */
   verify?: boolean;
@@ -531,19 +531,23 @@ function parseSectionList(value: string | undefined): number[] | undefined {
 }
 
 /**
- * The reason an import command is refused before anything is read or written, or null when its flags fit. `--global`, `--verify` and
- * `--exclude-tag` belong to `--from reverie` alone. A reverie import names its database once: by the target or by `--file`, not both.
+ * The reason an import command is refused before anything is read or written, or null when its flags fit. `--verify`, `--exclude-tag`,
+ * `--as-owner` and `--approve` belong to `--from reverie` alone; `--global` also belongs to `--from claude-auto`. A reverie import names its
+ * database once: by the target or by `--file`, not both.
  */
 function importFlagProblem(target: string | undefined, file: string | undefined, options: MemoryImportFromOptions & { from?: string }): string | null {
   if (options.from !== 'reverie') {
+    const globalForClaude = options.from === 'claude-auto';
     const given = [
-      ...(options.global === true ? ['--global'] : []),
+      ...(options.global === true && !globalForClaude ? ['--global'] : []),
       ...(options.verify === true ? ['--verify'] : []),
       ...(options.excludeTag !== undefined && options.excludeTag.length > 0 ? ['--exclude-tag'] : []),
       ...(options.asOwner === true ? ['--as-owner'] : []),
       ...(options.approve === true ? ['--approve'] : []),
     ];
-    return given.length === 0 ? null : `${given.join(', ')} ${given.length === 1 ? 'works' : 'work'} only with --from reverie`;
+    if (given.length === 0) return null;
+    const note = given.includes('--global') ? '; --global also works with --from claude-auto' : '';
+    return `${given.join(', ')} ${given.length === 1 ? 'works' : 'work'} only with --from reverie${note}`;
   }
   if (target !== undefined && file !== undefined && resolve(target) !== resolve(file)) {
     return `two different databases given: ${target} and --file ${file}; give one`;
@@ -566,13 +570,20 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
       return importJsonl(options.file, projectRoot, options.apply === true);
     }
     if (from === 'claude-auto') {
-      const counts = importClaudeAutoMemory({ projectRoot, source: options.source, all: options.all === true, dryRun });
+      if (options.apply === true && dryRun) throw new Error('--apply and --dry-run cannot be given together');
+      // The library is written only by --apply, so a --global run shows its preview first, as the reverie import does.
+      const preview = dryRun || (options.global === true && options.apply !== true);
+      const counts = importClaudeAutoMemory({ projectRoot, source: options.source, all: options.all === true, global: options.global === true, dryRun: preview });
+      const stale = counts.pending.filter((note) => note.stale).length;
+      const staleNote = stale > 0 ? ` (${stale} changed since the import)` : '';
       const ignored = `${counts.ignoredIndex ? ', MEMORY.md ignored' : ''}${counts.refusedSources.length > 0 ? `, ${counts.refusedSources.length} source(s) refused` : ''}`;
       for (const dir of counts.refusedSources) console.error(`refused (outside the projects directory): ${dir}`);
-      if (dryRun) {
-        console.log(`${counts.seen} files seen, ${counts.wouldWrite} would be stored, ${counts.skipped} skipped (empty)${ignored}`);
+      if (preview) {
+        for (const note of counts.pending) console.log(`${note.stale ? 'stale (changed since the import)' : 'new'}: ${note.path}`);
+        console.log(`${counts.seen} files seen, ${counts.wouldWrite} would be stored${staleNote}, ${counts.skipped} skipped (empty)${ignored}`);
+        if (options.global === true) console.log('nothing written; add --apply to write');
       } else {
-        console.log(`${counts.seen} files seen, ${counts.written} new, ${counts.unchanged} already imported, ${counts.skipped} skipped (empty)${ignored}`);
+        console.log(`${counts.seen} files seen, ${counts.written} new${staleNote}, ${counts.unchanged} already imported, ${counts.skipped} skipped (empty)${ignored}`);
       }
       return 0;
     }
@@ -743,6 +754,8 @@ export interface MemorySyncOptions {
   history?: boolean;
   /** The global library: true keeps the consent to share it for this project, false withdraws it. */
   global?: boolean;
+  /** The wiki claims: true keeps the consent to share them for this project, false withdraws it. */
+  claims?: boolean;
   /** Takes the entries this device deleted that a folder carries again, instead of holding them. */
   acceptReturned?: boolean;
   allowProjectRemote?: boolean;
@@ -756,10 +769,18 @@ function rememberConsent(projectRoot: string, options: MemorySyncOptions): SyncC
   const change: Partial<SyncConsent> = {};
   if (options.history !== undefined) change.history = options.history;
   if (options.global !== undefined) change.global = options.global;
+  if (options.claims !== undefined) change.claims = options.claims;
   if (Object.keys(change).length === 0) return consentOf(projectRoot);
   const consent = setConsent(projectRoot, change);
-  console.log(`consent kept for this project: history ${consent.history ? 'on' : 'off'}, global library ${consent.global ? 'on' : 'off'}`);
+  console.log(`consent kept for this project: history ${consent.history ? 'on' : 'off'}, global library ${consent.global ? 'on' : 'off'}, claims ${consent.claims ? 'on' : 'off'}`);
   return consent;
+}
+
+/** The value of an on|off flag, as a boolean. */
+function parseOnOff(value: string): boolean {
+  if (value === 'on') return true;
+  if (value === 'off') return false;
+  throw new InvalidArgumentError(`must be on or off, got "${value}"`);
 }
 
 const SYNC_USAGE = 'memory sync: give exactly one of --dir <folder> or --git <remote>';
@@ -902,6 +923,7 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .option('--no-history', 'Stop sharing the version history of the wiki pages; kept for this project')
     .option('--global', 'Share the global library, as a folder of its own; kept for this project (with --dir or --git)')
     .option('--no-global', 'Stop sharing the global library; kept for this project')
+    .option('--claims <on|off>', 'Share the wiki claims (on), or stop sharing them (off); kept for this project (with --dir or --git)', parseOnOff)
     .option('--accept-returned', 'Take the deleted entries that a folder carries again, instead of holding them (with --dir or --git)')
     .option('--allow-project-remote', 'Allow an address that is a remote of this project (with --git)')
     .option('--allow-non-private', 'Allow an address that is public or not confirmed private on GitHub (with --git)')
@@ -934,9 +956,9 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .option('--from <source>', 'claude-auto, watch, mem0, supermemory, codex, gbrain, jsonl or reverie: import host, provider, gbrain, JSON Lines or reverie memories as wiki pages')
     .option('--source <dir>', 'claude-auto: the auto memory directory to import (under the projects directory or autoMemoryDirectory)')
     .option('--all', 'claude-auto: import the auto memory of every project; gbrain: take in every new page')
-    .option('--apply', 'gbrain, jsonl, reverie: take in the new pages or entries (without it only the preview runs)')
+    .option('--apply', 'gbrain, jsonl, reverie, and claude-auto with --global: take in the new pages or entries (without it only the preview runs)')
     .option('--file <db>', 'reverie: the reverie database to read (read only); jsonl: the file, as the target also gives it')
-    .option('--global', 'reverie: import into the global library (required)')
+    .option('--global', 'reverie: import into the global library (required); claude-auto: import into the global library, preview unless --apply')
     .option('--verify', 'reverie: compare the library with the database after the run; reports what still differs')
     .option('--exclude-tag <tag>', 'reverie: leave out the entries with this tag; repeat for more', (value: string, previous: string[]) => [...previous, value], [] as string[])
     .option('--as-owner', 'reverie: give the new pages the owner origin instead of imported; asks first (with --apply)')

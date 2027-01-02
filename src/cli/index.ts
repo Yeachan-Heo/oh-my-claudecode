@@ -2128,10 +2128,11 @@ memoryCmd
   .command('index')
   .description('Build or refresh the memory index')
   .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
+  .option('--dry-run', 'Print the documents each index would hold; write nothing and send no embedding request')
   .action(async (options) => {
     const root = commandMemoryRoot(memoryProjectRoot);
     if (root === null) process.exit(1);
-    const exitCode = await memoryIndexCommand(root, { force: options.force });
+    const exitCode = await memoryIndexCommand(root, { force: options.force, dryRun: options.dryRun });
     if (exitCode !== 0) process.exit(exitCode);
   });
 

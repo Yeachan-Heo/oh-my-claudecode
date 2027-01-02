@@ -82,6 +82,30 @@ const memory: GroupFile = {
       docs: 'docs/REFERENCE.md#omc-memory-changes-omc_memory_history1',
     },
     {
+      id: 'off-record',
+      group: 'memory',
+      title: 'Keep a session off the record',
+      summary: 'Mark a session with omc: off-record, and OMC sends nothing from it and learns nothing from it.',
+      switch: { kind: 'env', env: 'OMC_OFF_RECORD', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      reader: 'MEMORY_OFF_RECORD',
+      effects: [
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'Sends from a marked session are skipped: notifications, memory publishing, remote memory, the tuner and the JEV judgment point. OMC send tools such as github_publish, telegram_send_file and remote_task are refused, and journal rows are not written. Bash, WebFetch, ssh_exec, team workers and claude -p still send. The project memory learns nothing and no crash-log rows are written for the marked session.',
+        },
+        {
+          kind: 'removes-protection',
+          when: 'off',
+          text: 'Marked sessions send and record as usual.',
+        },
+      ],
+      surface: 'both',
+      needs: [],
+      docs: 'docs/HOOKS.md',
+    },
+    {
       id: 'project-move',
       group: 'memory',
       title: 'Notice a moved project folder',
@@ -921,6 +945,9 @@ const memory: GroupFile = {
     { kind: 'value', name: 'OMC_MEMORY_WEIGHT_TOOL', feature: 'memory-index' },
     { kind: 'value', name: 'OMC_MEMORY_WEIGHT_UNKNOWN', feature: 'memory-index' },
     { kind: 'value', name: 'OMC_MEMORY_WEIGHT_IMPORTED', feature: 'memory-index' },
+    { kind: 'value', name: 'OMC_EMBED_KEY_ENV', feature: 'memory-index' },
+    { kind: 'value', name: 'OMC_EMBED_MODEL', feature: 'memory-index' },
+    { kind: 'value', name: 'OMC_EMBED_URL', feature: 'memory-index' },
     { kind: 'value', name: 'OMC_MEMORY_BACKUP_INTERVAL_HOURS', feature: 'memory-backup' },
     { kind: 'value', name: 'OMC_MEMORY_BACKUP_RETAIN', feature: 'memory-backup' },
     {

@@ -2250,6 +2250,82 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
       expect(sha256Hex(fs.readFileSync(wikiPath('decision.md')))).toBe(before);
     });
 
+    it('refuses to undo the first edit when a later edit went back to the same text, and changes nothing', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 45 seconds.', expectedRevision: 1, requestId: 'req-edit-x', reason: 'first',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 2, requestId: 'req-edit-y', reason: 'second',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 45 seconds.', expectedRevision: 3, requestId: 'req-edit-back', reason: 'back to the first',
+      });
+      const before = sha256Hex(fs.readFileSync(wikiPath('decision.md')));
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-x', requestId: 'req-undo-x', reason: 'undo first',
+      })).toThrow(/decision\.md changed since req-edit-x; undo refused/);
+
+      expect(sha256Hex(fs.readFileSync(wikiPath('decision.md')))).toBe(before);
+      expect(readPage(tempDir, 'decision.md')?.content).toContain('Use 45 seconds.');
+      expect(JSON.parse(fs.readFileSync(wikiPath('.receipts/req-edit-x.json'), 'utf-8')).undoneBy).toBeUndefined();
+    });
+
+    it('refuses to undo an edit when another write stored the text the edit left again, and changes nothing', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 45 seconds.', expectedRevision: 1, requestId: 'req-edit-again', reason: 'first',
+      });
+      writePage(tempDir, readPage(tempDir, 'decision.md')!);
+      const before = sha256Hex(fs.readFileSync(wikiPath('decision.md')));
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'undo', target: 'req-edit-again', requestId: 'req-undo-again', reason: 'undo the edit',
+      })).toThrow(/decision\.md changed since req-edit-again; undo refused/);
+
+      expect(sha256Hex(fs.readFileSync(wikiPath('decision.md')))).toBe(before);
+      expect(readPage(tempDir, 'decision.md')?.content).toContain('Use 45 seconds.');
+    });
+
+    it('undoes an edit after a withdraw that was undone, and a repeated undo returns the same receipt', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 45 seconds.', expectedRevision: 1, requestId: 'req-edit-w', reason: 'first',
+      });
+      runWikiLifecycle(tempDir, {
+        action: 'withdraw', page: 'decision.md', expectedRevision: 2, requestId: 'req-withdraw-w', reason: 'gone',
+      });
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-withdraw-w', requestId: 'req-undo-withdraw', reason: 'not gone' });
+      const undo = { action: 'undo' as const, target: 'req-edit-w', requestId: 'req-undo-edit-w', reason: 'wrong first edit' };
+
+      const receipt = runWikiLifecycle(tempDir, undo);
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.lifecycle).toBeUndefined();
+      expect(readPage(tempDir, 'decision.md')?.content).toContain('Use 30 seconds.');
+      expect(runWikiLifecycle(tempDir, undo)).toEqual(receipt);
+      expect(readPage(tempDir, 'decision.md')?.content).toContain('Use 30 seconds.');
+    });
+
+    it('undoes two replacements under one title made on different days, and a repeated undo returns the same receipt', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
+      runWikiLifecycle(tempDir, {
+        action: 'correct', page: 'decision.md', title: 'Cache Policy', content: 'Use 60 seconds.', decidedAt: '2026-01-11',
+        expectedRevision: 1, requestId: 'req-replace-day1', reason: 'first policy',
+      });
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-replace-day1', requestId: 'req-undo-day1', reason: 'not yet' });
+      runWikiLifecycle(tempDir, {
+        action: 'correct', page: 'decision.md', title: 'Cache Policy', content: 'Use 60 seconds.', decidedAt: '2026-01-12',
+        expectedRevision: 3, requestId: 'req-replace-day2', reason: 'second policy',
+      });
+      const undo = { action: 'undo' as const, target: 'req-replace-day2', requestId: 'req-undo-day2', reason: 'undo the second' };
+
+      const receipt = runWikiLifecycle(tempDir, undo);
+      expect(listPages(tempDir)).toEqual(['decision.md']);
+      expect(readPage(tempDir, 'decision.md')?.content).toContain('Use 30 seconds.');
+      expect(runWikiLifecycle(tempDir, undo)).toEqual(receipt);
+      expect(listPages(tempDir)).toEqual(['decision.md']);
+    });
+
     it('repeats a request id with the same receipt and adds no version', () => {
       seed('decision.md', 'Cache TTL', 'Use 30 seconds.');
       const input = {
@@ -2584,6 +2660,78 @@ describe('wiki lifecycle operations (OMC_WIKI_HISTORY=1)', () => {
         requestId: 'req-edit-withdrawn',
         reason: 'typo in the TTL',
       })).toThrow(/not active/);
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
+    });
+  });
+
+  describe('moved note source', () => {
+    it('a correct writes the note a page was moved from as a source, and a repeat with the same request id returns the same receipt', () => {
+      seed('auth.md', 'Auth', 'old text');
+      const input = {
+        action: 'correct' as const,
+        page: 'auth.md',
+        title: 'Auth v2',
+        content: 'new text',
+        movedFromNote: 'note:1',
+        expectedRevision: 1,
+        requestId: 'req-correct-moved',
+        reason: 'moved from the project notes',
+      };
+
+      const receipt = runWikiLifecycle(tempDir, input);
+      expect(readPage(tempDir, 'auth-v2.md')?.frontmatter.sources).toEqual(['moved-note:note:1']);
+      expect(runWikiLifecycle(tempDir, input)).toEqual(receipt);
+      expect(() => runWikiLifecycle(tempDir, { ...input, movedFromNote: 'note:2' }))
+        .toThrow(/requestId req-correct-moved was already used for a different request/);
+    });
+
+    it('an edit keeps the note a page was moved from, and undo brings back the note an edit cleared', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.', { sources: ['moved-note:note:1'] });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', sources: ['session-2'], expectedRevision: 1, requestId: 'req-edit-moved-keep', reason: 'new source',
+      });
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.sources).toEqual(['session-2', 'moved-note:note:1']);
+
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 90 seconds.', movedFromNote: null, expectedRevision: 2, requestId: 'req-edit-moved-clear', reason: 'not moved',
+      });
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.sources).toEqual(['session-2']);
+
+      runWikiLifecycle(tempDir, { action: 'undo', target: 'req-edit-moved-clear', requestId: 'req-undo-moved-clear', reason: 'undo the clear' });
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.sources).toEqual(['session-2', 'moved-note:note:1']);
+    });
+
+    it('an edit that names another note replaces the one the page was moved from and keeps its other sources', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.', { sources: ['session-1', 'moved-note:note:1'] });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', movedFromNote: 'note:2', expectedRevision: 1, requestId: 'req-edit-moved-other', reason: 'moved again',
+      });
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.sources).toEqual(['session-1', 'moved-note:note:2']);
+    });
+
+    it('an edit of a page without the field changes none of its sources', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.', { sources: ['session-1'] });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 1, requestId: 'req-edit-no-moved', reason: 'typo',
+      });
+      const page = readPage(tempDir, 'decision.md');
+      expect(page?.frontmatter.sources).toEqual(['session-1']);
+      expect(fs.readFileSync(wikiPath('decision.md'), 'utf-8')).not.toContain('moved-note:');
+    });
+
+    it('keeps a moved-note source this version cannot read, and refuses an id that would not read back', () => {
+      seed('decision.md', 'Cache TTL', 'Use 30 seconds.', { sources: ['moved-note:note 1'] });
+      runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 60 seconds.', expectedRevision: 1, requestId: 'req-edit-broken-moved', reason: 'typo',
+      });
+      expect(readPage(tempDir, 'decision.md')?.frontmatter.sources).toEqual(['moved-note:note 1']);
+
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 90 seconds.', movedFromNote: 'note 2', expectedRevision: 2, requestId: 'req-edit-space', reason: 'r',
+      })).toThrow(/movedFromNote: use 1 to 128 characters/);
+      expect(() => runWikiLifecycle(tempDir, {
+        action: 'edit', page: 'decision.md', content: 'Use 90 seconds.', sources: ['moved-note:note:3'], expectedRevision: 2, requestId: 'req-edit-given', reason: 'r',
+      })).toThrow(/is given as movedFromNote/);
       expect(readPage(tempDir, 'decision.md')?.frontmatter.revision).toBe(2);
     });
   });

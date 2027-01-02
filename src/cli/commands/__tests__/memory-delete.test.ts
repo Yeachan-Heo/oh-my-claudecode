@@ -23,10 +23,12 @@ import { registerProject } from '../../../features/memory/projects.js';
 import { TEAM_KEYS_FILE } from '../../../features/memory/team-link.js';
 import { shareEntry } from '../../../features/memory/team.js';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
+import { lockPathFor } from '../../../lib/file-lock.js';
 import { memoryStateRoot } from '../../../lib/memory-location.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { MEMORY_STORES } from '../../../features/memory/stores.js';
+import { findTextCopies } from '../../../features/memory/store-copies.js';
 import { type DeleteConsent, memoryDeleteCommand, registerMemoryDeleteCommand } from '../memory-delete.js';
 
 vi.mock('../../../features/memory/purge-copies.js', () => ({
@@ -310,6 +312,20 @@ describe('memory delete: partial failure', () => {
     expect(readEntry(project, id)).not.toBeNull();
   });
 
+  it('does not say the entry is deleted when the removal removed nothing, and exits 1', async () => {
+    const id = seed();
+    const other = join(base, 'other-memory');
+    vi.mocked(purgeEntry).mockImplementationOnce(() => ({
+      done: [],
+      remaining: [{ kind: 'recall', path: join(other, 'state', 'memory-recall.json') }],
+      skipped: [{ kind: 'failed', path: other, reason: 'EACCES: permission denied' }],
+    }));
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+    expect(logged()).not.toContain('Deleted entry');
+    expect(errored()).toContain('Projects where the change failed:');
+    expect(readEntry(project, id)).not.toBeNull();
+  });
+
   it('lists each other project whose memory could not be changed, finishes the rest of the run, and exits 1', async () => {
     const id = seed();
     const copy = shareEntry(project, id).path;
@@ -330,6 +346,8 @@ describe('memory delete: partial failure', () => {
     expect(logged()).toContain('Removed the text from 1 backup copy(ies).');
     expect(errored()).toContain('Projects where the change failed:');
     expect(errored()).toContain(`  ${other}: EACCES: permission denied`);
+    expect(logged()).toContain('Deleted entry ');
+    expect(logged()).toContain('in the places that could be changed.');
     expect(errored()).toContain('The change failed in the places listed above: the entry is still in them.');
     expect(errored()).not.toContain('Not everything was checked');
     expect(errored()).not.toContain('memory delete failed');
@@ -743,7 +761,35 @@ describe('memory delete: copies in other stores', () => {
     expect(readEntry(project, id)).toBeNull();
     expect(readFileSync(notes, 'utf8')).toContain(ENTRY_TEXT);
     expect(logged()).toContain('Copies in other stores, not changed by this command:');
-    expect(logged()).toContain('a summary or a reworded text is not found');
+    expect(logged()).toContain('a summary that keeps fewer words, or a text in another language, is not found');
+  });
+
+  it('names a summary or a reworded text that keeps most of the words of the entry as a possible copy, and leaves it', async () => {
+    const id = seed();
+    const notes = seedNotepad('Reservations keep port 8080 for the rule, as the summary says.');
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+
+    expect(readEntry(project, id)).toBeNull();
+    expect(readFileSync(notes, 'utf8')).toContain('Reservations keep port 8080 for the rule');
+    expect(logged()).toContain('notepad: possible copy: a summary or a reworded text that keeps most of its words');
+  });
+
+  it('with a unique text, deletes the entry, names each copy left in a store the purge does not change, and the store not checked', async () => {
+    const unique = 'Unique-handover-7f3a2c keeps the rule for the team.';
+    const id = createEntry(project, { title: 'Unique rule', body: unique }).id;
+    const notes = seedNotepad(unique);
+    breakObservations();
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+
+    expect(readEntry(project, id)).toBeNull();
+    const left = findTextCopies(project, { title: '', body: unique });
+    expect(left.copies.map(copy => copy.storeId)).toEqual(['notepad']);
+    expect(left.unchecked.map(place => place.storeId)).toContain('observations');
+    expect(logged()).toContain(notes);
+    expect(logged()).toContain('Stores not checked:');
+    expect(logged()).toContain('Not promised gone');
   });
 
   it('changes no store when the answer is no: the copy stays as it was and the entry stays', async () => {
@@ -756,7 +802,7 @@ describe('memory delete: copies in other stores', () => {
 
     expect(readFileSync(notes, 'utf8')).toBe(before);
     expect(readEntry(project, id)).not.toBeNull();
-    expect(logged()).toContain('Copies in other stores, not changed by this command:');
+    expect(logged()).toContain('Copies in other stores. Nothing is removed unless a row key is given with --copy:');
     expect(logged()).toContain('Nothing was deleted.');
   });
 
@@ -782,7 +828,7 @@ describe('memory delete: copies in other stores', () => {
     expect(logged()).toContain(`Entry ${id} in project`);
     expect(logged()).not.toContain('Copies in other stores');
     expect(logged()).not.toContain('Stores not checked');
-    expect(logged()).not.toContain('a summary or a reworded text is not found');
+    expect(logged()).not.toContain('a summary that keeps fewer words, or a text in another language, is not found');
     expect(readFileSync(notes, 'utf8')).toBe(before);
   });
 
@@ -802,8 +848,110 @@ describe('memory delete: copies in other stores', () => {
 
     expect(readEntry(globalWikiOf(home), id)).toBeNull();
     expect(readFileSync(notes, 'utf8')).toContain(text);
-    expect(logged()).toContain('Copies in other stores, not changed by this command:');
-    expect(logged()).toContain(`notepad: copy of the whole text in ${notes}`);
+    expect(logged()).toContain('Copies in other stores. Nothing is removed unless a row key is given with --copy:');
+    expect(logged()).toContain(`notepad: copy of the whole text at line 1 in ${notes}`);
+  });
+});
+
+describe('memory delete: choosing copy rows from the list', () => {
+  const NEIGHBOUR_FIRST = 'Unrelated first line of the notes.';
+  const NEIGHBOUR_LAST = 'Unrelated last line of the notes.';
+
+  /** Writes the lines into the notepad, a store the purge does not change, and returns its file. */
+  function seedNotepadLines(lines: string[]): string {
+    const path = getNotepadPath(project);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${lines.join('\n')}\n`);
+    return path;
+  }
+
+  /** The key the list shows for the row whose preview is `text`. */
+  function keyShownFor(text: string): string {
+    const shown = logs.find(line => line.startsWith('[') && line.includes(`"${text}"`));
+    const key = /^\[([0-9a-f]{12})\]/.exec(shown ?? '')?.[1];
+    if (key === undefined) throw new Error(`no row with this text in the list: ${logged()}`);
+    return key;
+  }
+
+  it('with no row chosen, changes no line of the other store and deletes only the entry', async () => {
+    const id = seed();
+    const notes = seedNotepadLines([NEIGHBOUR_FIRST, ENTRY_TEXT, NEIGHBOUR_LAST]);
+    const before = readFileSync(notes, 'utf8');
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+
+    expect(readFileSync(notes, 'utf8')).toBe(before);
+    expect(readEntry(project, id)).toBeNull();
+  });
+
+  it('removes only the chosen line, keeps its neighbours, and lists the key before the choice', async () => {
+    const id = seed();
+    const notes = seedNotepadLines([NEIGHBOUR_FIRST, ENTRY_TEXT, NEIGHBOUR_LAST]);
+
+    expect(await memoryDeleteCommand(id, { project }, noTerminal().consent)).toBe(2);
+    expect(readFileSync(notes, 'utf8')).toContain(ENTRY_TEXT);
+    const key = keyShownFor(ENTRY_TEXT);
+
+    await memoryDeleteCommand(id, { project, yes: true, copy: [key] });
+
+    expect(readFileSync(notes, 'utf8')).toBe(`${NEIGHBOUR_FIRST}\n${NEIGHBOUR_LAST}\n`);
+    expect(readEntry(project, id)).toBeNull();
+    expect(logged()).toContain('Removed the copy row');
+  });
+
+  it('does not remove a line whose text changed between the list and the choice, and keeps the entry', async () => {
+    const id = seed();
+    const notes = seedNotepadLines([NEIGHBOUR_FIRST, ENTRY_TEXT, NEIGHBOUR_LAST]);
+    expect(await memoryDeleteCommand(id, { project }, noTerminal().consent)).toBe(2);
+    const key = keyShownFor(ENTRY_TEXT);
+    writeFileSync(notes, `${NEIGHBOUR_FIRST}\nReservations keep port 8080, edited after the list.\n${NEIGHBOUR_LAST}\n`);
+
+    expect(await memoryDeleteCommand(id, { project, yes: true, copy: [key] })).toBe(1);
+
+    expect(readFileSync(notes, 'utf8')).toContain('edited after the list');
+    expect(readEntry(project, id)).not.toBeNull();
+    expect(errored()).toContain(`no removable copy row with key ${key}`);
+  });
+
+  it('names a chosen row that a running process holds a lock on, keeps it, and keeps the entry', async () => {
+    const id = seed();
+    const notes = seedNotepadLines([NEIGHBOUR_FIRST, ENTRY_TEXT, NEIGHBOUR_LAST]);
+    expect(await memoryDeleteCommand(id, { project }, noTerminal().consent)).toBe(2);
+    const key = keyShownFor(ENTRY_TEXT);
+    const before = readFileSync(notes, 'utf8');
+    writeFileSync(lockPathFor(notes), '{}');
+
+    expect(await memoryDeleteCommand(id, { project, yes: true, copy: [key] })).toBe(1);
+
+    expect(readFileSync(notes, 'utf8')).toBe(before);
+    expect(readEntry(project, id)).not.toBeNull();
+    expect(errored()).toContain('in use: a running process holds a lock beside this file');
+  });
+
+  it('names a key that is not in the list, and deletes nothing', async () => {
+    const id = seed();
+    const notes = seedNotepadLines([NEIGHBOUR_FIRST, ENTRY_TEXT, NEIGHBOUR_LAST]);
+    const before = readFileSync(notes, 'utf8');
+
+    expect(await memoryDeleteCommand(id, { project, yes: true, copy: ['0123456789ab'] })).toBe(1);
+
+    expect(readFileSync(notes, 'utf8')).toBe(before);
+    expect(readEntry(project, id)).not.toBeNull();
+    expect(errored()).toContain('no removable copy row with key 0123456789ab');
+  });
+
+  it('repeated after the entry is gone, changes nothing and names why it stops', async () => {
+    const id = seed();
+    const notes = seedNotepadLines([NEIGHBOUR_FIRST, ENTRY_TEXT, NEIGHBOUR_LAST]);
+    expect(await memoryDeleteCommand(id, { project }, noTerminal().consent)).toBe(2);
+    const key = keyShownFor(ENTRY_TEXT);
+    await memoryDeleteCommand(id, { project, yes: true, copy: [key] });
+    const after = readFileSync(notes, 'utf8');
+
+    expect(await memoryDeleteCommand(id, { project, yes: true, copy: [key] })).toBe(1);
+
+    expect(readFileSync(notes, 'utf8')).toBe(after);
+    expect(errored()).toContain('--copy needs the entry in memory');
   });
 });
 
@@ -813,7 +961,7 @@ describe('registerMemoryDeleteCommand', () => {
     registerMemoryDeleteCommand(memory);
     const deleteCmd = memory.commands.find((command) => command.name() === 'delete');
     expect(deleteCmd).toBeDefined();
-    expect(deleteCmd?.options.map((option) => option.long)).toEqual(['--project', '--yes', '--also-backups', '--global']);
+    expect(deleteCmd?.options.map((option) => option.long)).toEqual(['--project', '--yes', '--also-backups', '--global', '--copy']);
   });
 
   it('runs through commander: --also-backups reaches the copy removal', async () => {

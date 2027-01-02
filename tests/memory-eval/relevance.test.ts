@@ -196,10 +196,11 @@ describe('topicQueryOf and wordsOf read the auxiliary and the pronoun of a quest
     expect(wordsOf('Remember the CAN speed?')).toEqual(new Set(['can', 'speed']));
   });
 
-  it('drops CAN and IT as stop words under OMC_MEMORY=1', () => {
+  it('drops a plain can and it as stop words under OMC_MEMORY=1 but keeps the all-caps acronym CAN', () => {
     vi.stubEnv('OMC_MEMORY', '1');
     expect(topicQueryOf('Can you cancel it?')).toBe('cancel');
     expect(topicQueryOf('Can it cancel the booking?')).toBe('cancel booking');
-    expect(wordsOf('Remember the CAN speed?')).toEqual(new Set(['speed']));
+    expect(wordsOf('Remember the CAN speed?')).toEqual(new Set(['can', 'speed']));
+    expect(wordsOf('Remember the can speed?')).toEqual(new Set(['speed']));
   });
 });
