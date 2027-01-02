@@ -435,7 +435,8 @@ export function addPriorityNote(
 
 /**
  * Add entry to Working Memory with timestamp. Under OMC_MEMORY=1 an entry written with a valid session id carries a hidden
- * marker of that session, so the session's entries can be read back after a compaction. Any other entry has no marker.
+ * marker of that session, so the session's entries can be read back after a compaction. Any other entry has no marker,
+ * and its text never reads as a marker of a session.
  */
 export function addWorkingMemoryEntry(
   directory: string,
@@ -476,7 +477,12 @@ function appendEntry(directory: string, header: string, content: string, owner?:
       const { body, eol } = section;
       const timestamp = new Date().toISOString().slice(0, 16).replace("T", " ");
       const marker = owner === undefined ? "" : `<!-- S:${owner} -->${eol}`;
-      const entry = `### ${timestamp}${eol}${marker}${keepInsideNote(content)}`;
+      const text = keepInsideNote(content);
+      // Without an owner, a first line that is a session marker would be read as the marker of a session. A blank line
+      // under the heading keeps it as text; the read trims that blank line. Only Working Memory entries are read for markers.
+      const guard =
+        header === WORKING_MEMORY_HEADER && owner === undefined && SESSION_MARKER.test(text.split(/\r?\n/, 1)[0]) ? eol : "";
+      const entry = `### ${timestamp}${eol}${marker}${guard}${text}`;
       atomicWriteFileSync(notepadPath, section.replace(body ? body + eol + entry : entry));
       return true;
     }, { timeoutMs: 5000 });

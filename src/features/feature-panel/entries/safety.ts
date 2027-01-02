@@ -499,30 +499,6 @@ const group: GroupFile = {
       docs: 'docs/HOOKS.md',
     },
     {
-      id: 'off-record',
-      group: 'safety',
-      title: 'Keep a session off the record',
-      summary: 'Mark a session with omc: off-record, and OMC sends nothing from it and learns nothing from it.',
-      switch: { kind: 'env', env: 'OMC_OFF_RECORD', on: '1', off: '0' },
-      whenUnset: { state: 'off' },
-      reader: 'MEMORY_OFF_RECORD',
-      effects: [
-        {
-          kind: 'blocks',
-          when: 'on',
-          text: 'Sends from a marked session are skipped: notifications, memory publishing, remote memory, the tuner and the JEV judgment point. OMC send tools such as github_publish, telegram_send_file and remote_task are refused, and journal rows are not written. Bash, WebFetch, ssh_exec, team workers and claude -p still send. The project memory learns nothing and no crash-log rows are written for the marked session.',
-        },
-        {
-          kind: 'removes-protection',
-          when: 'off',
-          text: 'Marked sessions send and record as usual.',
-        },
-      ],
-      surface: 'both',
-      needs: [],
-      docs: 'docs/HOOKS.md',
-    },
-    {
       id: 'content-rules',
       group: 'safety',
       title: 'Your own text rules',

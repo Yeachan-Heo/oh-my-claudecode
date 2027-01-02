@@ -116,11 +116,13 @@ function nodeSqliteConstructor() {
     throw new Error('simulated node:sqlite load failure');
   }
   const { DatabaseSync } = require('node:sqlite');
-  // `readonly` is better-sqlite3's option name; node:sqlite calls it `readOnly`. Both open the file read-only at the engine level.
+  // `readonly` is better-sqlite3's option name; node:sqlite calls it `readOnly`. From Node 22.12 the option opens the file read-only
+  // at the engine level; older node:sqlite releases ignore it, so a read-only handle also sets query_only below, on every version.
   return function openNodeSqlite(file, { readonly = false } = {}) {
     const raw = new DatabaseSync(file, { readOnly: readonly });
     // better-sqlite3 waits up to 5 s for a lock by default; node:sqlite does not, so the same wait is set before any other pragma.
     raw.exec('PRAGMA busy_timeout = 5000');
+    if (readonly) raw.exec('PRAGMA query_only = ON');
     return new NodeSqliteDatabase(raw);
   };
 }

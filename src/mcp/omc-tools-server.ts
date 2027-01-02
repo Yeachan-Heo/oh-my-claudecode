@@ -17,8 +17,8 @@ import { createSshFileTools } from "../tools/ssh-file-tools.js";
 import { createOutputTools } from "../tools/output-tools.js";
 import { createCompressTools } from "../tools/compress-tools.js";
 import { createSandboxTools } from "../tools/sandbox/sandbox-tools.js";
-import { allTools as registryTools } from "./tool-registry.js";
-import { filterDisabledTools, tagCategory } from "./disable-tools.js";
+import { allTools as registryTools, prepareOnlyToolsProcess, standaloneTools } from "./tool-registry.js";
+import { filterDisabledTools, parseOnlyTools, tagCategory } from "./disable-tools.js";
 import { withWriteOrigin } from "../lib/write-origin.js";
 export { DISABLE_TOOLS_GROUP_MAP, parseDisabledGroups } from "./disable-tools.js";
 
@@ -44,8 +44,13 @@ function workingDirectoryOf(args: unknown): string | undefined {
   return typeof workingDirectory === "string" && workingDirectory.length > 0 ? workingDirectory : undefined;
 }
 
+// OMC_ONLY_TOOLS names the same group as in the standalone server, which lists only that group. The process is prepared the way the
+// standalone server prepares it (the memory switch, the Windows executable search). With a group, interop tools are not listed.
+const onlyToolsGroup = parseOnlyTools(process.env.OMC_ONLY_TOOLS);
+prepareOnlyToolsProcess();
+
 // Aggregate all custom tools with category metadata (full list, unfiltered)
-const interopToolsEnabled = process.env.OMC_INTEROP_TOOLS_ENABLED === '1';
+const interopToolsEnabled = process.env.OMC_INTEROP_TOOLS_ENABLED === '1' && onlyToolsGroup === undefined;
 const interopTools: ToolDef[] = interopToolsEnabled
   ? tagCategory(getInteropTools() as unknown as ToolDef[], TOOL_CATEGORIES.INTEROP)
   : [];
@@ -66,6 +71,13 @@ export const allTools: ToolDef[] = [
 
 // Read OMC_DISABLE_TOOLS once at startup and filter tools accordingly
 const enabledTools: ToolDef[] = filterDisabledTools(allTools);
+
+// The tools one server lists. Without a group these are the module's tools. With a group they are the group's tools of the standalone
+// registry built for the server's directory, so each call of them runs in that directory (client-project.ts), not in the host's.
+function toolsForDirectory(workingDirectory: string | undefined): ToolDef[] {
+  if (onlyToolsGroup === undefined || workingDirectory === undefined) return enabledTools;
+  return filterDisabledTools(standaloneTools(process.env, workingDirectory) as unknown as ToolDef[]);
+}
 
 // A session-scoped tool reads its project from the session directory, so bind that directory into the tool itself:
 // CodeGraph, the mem, output, compress and sandbox tools resolve their project from it, and the ssh tools read that project's ssh host registry.
@@ -97,7 +109,7 @@ export function createOmcToolsServer(context?: OmcToolContext) {
 
   // ListTools reads a registered tool's description on every request. A tool with describe() changes while the server
   // runs (ssh_exec lists the hosts of the registry), so keep description a getter instead of a string from startup.
-  for (const t of enabledTools) {
+  for (const t of toolsForDirectory(context?.workingDirectory)) {
     const def = bindToSession(t, context);
     const registered = server.instance.registerTool(
       def.name,

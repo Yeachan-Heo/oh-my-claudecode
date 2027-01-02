@@ -3,6 +3,9 @@
  * Schema version: 1.0.0
  */
 
+import { createHash } from 'crypto';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+
 export interface ProjectMemory {
   version: string;
   lastScanned: number;
@@ -73,6 +76,30 @@ export interface CustomNote {
   conflicted?: boolean;
   /** Ids of the memory items this note conflicts with */
   conflict_with?: string[];
+  /**
+   * Set by `omc memory consolidate` when the note was moved to a wiki page: the page file name, and the sha256 of the text that
+   * was moved. While the text is that one, the note is not indexed; an edit brings it back.
+   */
+  moved?: { page: string; sha256: string };
+}
+
+/**
+ * Whether the text of a note is the one omc memory consolidate moved to a wiki page: the sha256 the move recorded is the sha256 of the
+ * note's text now. An edit after the move makes it false.
+ */
+export function isMovedText(note: CustomNote): boolean {
+  return note.moved !== undefined && typeof note.content === 'string'
+    && note.moved.sha256 === createHash('sha256').update(note.content).digest('hex');
+}
+
+/**
+ * Whether a moved note is left out of the recall, the index and the session start, because it was moved to a wiki page: under
+ * OMC_MEMORY=1 only, while its text is the one moved. The state of that page does not matter: a page that is replaced, merged,
+ * withdrawn or deleted keeps the note out. Only undoing the move (which clears `moved`) or changing the note's text brings it back.
+ * Every reader calls this one check; `root` is kept in the signature for those callers.
+ */
+export function isServedByPage(root: string, note: CustomNote, env: NodeJS.ProcessEnv = process.env): boolean {
+  return note.moved !== undefined && typeof note.moved.page === 'string' && memorySwitch('memory', env) && isMovedText(note);
 }
 
 export interface ConfigPattern {

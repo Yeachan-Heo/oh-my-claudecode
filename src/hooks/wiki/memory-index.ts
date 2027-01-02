@@ -34,6 +34,7 @@ import { isOffRecordEgress } from '../../../scripts/lib/off-record-gate.mjs';
 import { getNotepadPath } from '../notepad/index.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { getMemoryPath, loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
+import { isMovedText, isServedByPage } from '../project-memory/types.js';
 import { listEntries } from '../../features/memory/entries.js';
 import { readModelThreshold } from '../../features/memory/calibration-store.js';
 import { readNativeMemoryEntries } from '../../features/memory/native-source.js';
@@ -42,6 +43,7 @@ import {
   type MemoryRankCandidate,
   type MemoryRankKind,
   type MemoryRankReason,
+  queryWordsOf,
   rankMemory,
   searchedTagsOf,
 } from './memory-rank.js';
@@ -565,6 +567,9 @@ async function projectMemoryDocs(root: string): Promise<MemoryDoc[]> {
       warnOnce(`project-memory-note:${index}`, `[omc] project memory note ${index} has no text and is skipped`);
       return;
     }
+    // A note moved to a wiki page by omc memory consolidate is left out while its text is the one moved, whatever state the page is in.
+    // Without OMC_MEMORY=1 that is the text check alone, as before.
+    if (memorySwitch('memory', process.env) ? isServedByPage(root, note) : isMovedText(note)) return;
     const timestamp = typeof note.timestamp === 'number' ? note.timestamp : mtime;
     const category = typeof note.category === 'string' && note.category !== '' ? note.category : 'uncategorized';
     docs.push({
@@ -982,6 +987,14 @@ function configuredEmbedding(egress: MemoryEgress | undefined): EmbedConfig | nu
 }
 
 /**
+ * Whether fillVectors may request vectors for the model: the stored model is the model or none, and no vector size is paused.
+ * countVectorTexts applies the same gate.
+ */
+function fillAllowed(storedModel: string | null, paused: string | null, model: string): boolean {
+  return (storedModel === null || storedModel === model) && paused === null;
+}
+
+/**
  * Embed the documents in the index that have no vector yet for the configured model. It runs on every
  * open, so a vector missing after a failed or skipped fill, or after the endpoint was configured later,
  * is filled by the next query or `omc memory index`. A stored model that differs from the configured one
@@ -992,9 +1005,7 @@ function configuredEmbedding(egress: MemoryEgress | undefined): EmbedConfig | nu
 async function fillVectors(db: FtsDatabase['db'], egress: MemoryEgress | undefined, signal?: AbortSignal): Promise<void> {
   const config = configuredEmbedding(egress);
   if (!config || signal?.aborted) return;
-  const storedModel = metaValue(db, 'embed_model');
-  if (storedModel !== null && storedModel !== config.model) return;
-  if (metaValue(db, DIM_PAUSED_KEY) !== null) return;
+  if (!fillAllowed(metaValue(db, 'embed_model'), metaValue(db, DIM_PAUSED_KEY), config.model)) return;
 
   const rows = db.prepare(`
     SELECT d.text_sha256 AS sha, d.title AS title, d.aliases AS aliases, d.tags AS tags, d.content AS content
@@ -1492,6 +1503,76 @@ export async function refreshGlobalIndex(egress?: MemoryEgress): Promise<void> {
   library.close();
 }
 
+/** What an index file of this schema keeps for the vector fill of one model, read without writes (see storedVectorsOf). */
+interface StoredVectors {
+  /** The model the stored vectors were made with, or null when there are none. */
+  storedModel: string | null;
+  /** The paused vector size, or null when the search is not paused. */
+  paused: string | null;
+  /** Hashes of the texts with a vector or a refusal for the model: these texts are not sent again. */
+  covered: Set<string>;
+}
+
+/**
+ * What an index file of this schema keeps for the model, read only. Null for a missing, older or damaged file: a build starts such a file
+ * from nothing (see writeIndexFile), so it keeps no vectors.
+ */
+function storedVectorsOf(dbPath: string, model: string): StoredVectors | null {
+  if (readState(dbPath, true)?.version !== MEMORY_INDEX_SCHEMA_VERSION) return null;
+  let store: FtsDatabase;
+  try {
+    store = openIndexDatabaseReadOnly(dbPath);
+  } catch (error) {
+    if (isDamage(error)) return null;
+    throw error;
+  }
+  try {
+    const rows = store.db.prepare(`
+      SELECT text_sha256 AS sha FROM vectors WHERE model = ?
+      UNION
+      SELECT text_sha256 AS sha FROM rejected WHERE model = ?
+    `).all(model, model) as Array<{ sha: string }>;
+    return {
+      storedModel: metaValue(store.db, 'embed_model'),
+      paused: metaValue(store.db, DIM_PAUSED_KEY),
+      covered: new Set(rows.map(row => row.sha)),
+    };
+  } catch (error) {
+    if (isDamage(error)) return null;
+    throw error;
+  } finally {
+    store.close();
+  }
+}
+
+/**
+ * The texts of one index that a build sends to the vector endpoint for the model: the distinct texts of its documents with no vector and
+ * no refusal for the model, under the gate of fillVectors. A forced build starts the file from nothing; otherwise a file of this schema
+ * keeps its vectors and refusals (see writeInPlace).
+ */
+async function textsToSendOf(source: IndexSource, model: string, force: boolean): Promise<number> {
+  const stored = force ? null : storedVectorsOf(source.dbPath, model);
+  if (stored !== null && !fillAllowed(stored.storedModel, stored.paused, model)) return 0;
+  const shas = new Set((await source.documents()).map(doc => sha256Hex(embeddingText(doc))));
+  return [...shas].filter(sha => !stored?.covered.has(sha)).length;
+}
+
+/**
+ * The texts `omc memory index` would send to the vector endpoint: those of the project index and, with `library`, those of the library
+ * index, under the rules of fillVectors. Read only: nothing is written and no request is made. Zero when no vector is requested (see
+ * configuredEmbedding). Not counted: a build that stops early, after an answer with another vector size, a failed request or a busy lock.
+ */
+export async function countVectorTexts(
+  root: string,
+  options: { force: boolean; library: boolean; egress: MemoryEgress | undefined },
+): Promise<number> {
+  const config = configuredEmbedding(options.egress);
+  if (!config) return 0;
+  let total = await textsToSendOf(projectSource(root), config.model, options.force);
+  if (options.library) total += await textsToSendOf(librarySource(), config.model, options.force);
+  return total;
+}
+
 /**
  * The index at a path as it is on disk: no build, no refresh and no write, whatever its sources. Null when there is no index of
  * this schema version. Its fingerprint is not compared, so an index older than its sources is searched as it is.
@@ -1875,6 +1956,25 @@ function poolOf(
 }
 
 /**
+ * The entries of one index that hold each query word, for the word weights of memory-rank.ts (its MemoryRankCorpus). The index
+ * stores the search tokens of each field (see ftsTextOf), so one MATCH on a token counts the entries that hold that word exactly,
+ * as the ranker does. One query per word, each as long as the word's entries.
+ */
+function corpusWordCounts(
+  db: FtsDatabase['db'],
+  where: { sql: string; params: unknown[] },
+  words: readonly string[],
+): Map<string, number> {
+  const byWord = db.prepare(`
+    SELECT COUNT(*) AS n FROM memory_fts JOIN documents d ON d.key = memory_fts.doc_key
+    WHERE memory_fts MATCH ? AND ${where.sql}
+  `);
+  const counts = new Map<string, number>();
+  for (const word of words) counts.set(word, (byWord.get(`"${word}"`, ...where.params) as { n: number }).n);
+  return counts;
+}
+
+/**
  * The similarity a vector needs to make a hit on its own: the threshold readModelThreshold holds for the model and dimension,
  * raised to `floor` when the caller asks for a higher one. Null when the model has no calibrated threshold.
  */
@@ -1941,6 +2041,10 @@ async function rankOpenedIndexes(
     ? meaningThreshold(config.model, queryVector.length, options.meaningMin)
     : null;
   const docs: MemoryDoc[] = [];
+  // The word weights count the whole index of each store that answers, not the pool of its hits (see MemoryRankCorpus).
+  const words = queryWordsOf(queryText);
+  const corpusWords = new Map<string, number>();
+  let corpusEntries = 0;
   const vectorOf = new Map<string, { cos: number; vector: Float32Array }>();
   let searched = 0;
   let vectorPaused = false;
@@ -1975,7 +2079,12 @@ async function rankOpenedIndexes(
           .map(([key]) => key)
         : [];
       for (const [key, found] of vectors ?? []) vectorOf.set(key, found);
-      docs.push(...poolOf(store.db, { text: queryText, match, mode }, where, poolSize, meaningKeys).map(docFromRow));
+      const pool = poolOf(store.db, { text: queryText, match, mode }, where, poolSize, meaningKeys).map(docFromRow);
+      // A store counts as a whole or not at all: its hits and its counts are both taken only when both read.
+      const counts = corpusWordCounts(store.db, where, words);
+      docs.push(...pool);
+      for (const [word, n] of counts) corpusWords.set(word, (corpusWords.get(word) ?? 0) + n);
+      corpusEntries += passing;
       searched += passing;
     } catch (error) {
       if (isBusy(error)) {
@@ -2033,6 +2142,7 @@ async function rankOpenedIndexes(
       today: utcDay(now),
       ...(meaningMin === null ? {} : { meaningMin }),
       ...(options.memory === undefined ? {} : { memory: options.memory }),
+      corpus: { entries: corpusEntries, words: corpusWords },
     },
     docs.map(doc => rankCandidateOf(doc, root ?? '', vectorOf.get(doc.key)?.cos)),
   );

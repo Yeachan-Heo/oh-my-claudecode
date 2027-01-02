@@ -26,6 +26,7 @@ const { resolveSessionStatePathsForHook, resolveOmcStateRoot } = await import(pa
 const { memoryOmcRoot } = await import(pathToFileURL(join(__dirname, 'lib', 'memory-root.mjs')).href);
 const { memorySwitch } = createRequire(import.meta.url)('./lib/memory-switch.cjs');
 const { clearFailureSeriesOnSuccess } = await import(pathToFileURL(join(__dirname, 'lib', 'jev-failure-series.mjs')).href);
+const { offRecordMarkedSync } = await import(pathToFileURL(join(__dirname, 'lib', 'off-record-gate.mjs')).href);
 
 // The stored secret values (secret-literals.mjs, read the way the PostToolUse verifier reads them). Without the file, with the store
 // empty or with the secrets group off, nothing is masked and the hook answers as it always did. With the group on and no usable
@@ -497,7 +498,8 @@ async function main() {
 
     // Check for remember tags in the agent's text (masked), never in the prompt of the result
     const rememberText = agentResultText(maskedResponse);
-    if (!rememberText.includes('<remember')) {
+    // An off-record session saves no tag, as the SubagentStop path does (scripts/lib/remember-tags.mjs).
+    if (!rememberText.includes('<remember') || offRecordMarkedSync(sessionId)) {
       answerHook({ continue: true, suppressOutput: true }, answerNotice, replacement);
       return;
     }

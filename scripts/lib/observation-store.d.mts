@@ -28,6 +28,28 @@ export interface SummaryRow {
   notes: string;
 }
 
+export type SummaryProducer = 'observer' | 'extract';
+
+/** One session of sessionSummaryRows: its observer batches and its extract, as one result. */
+export interface SessionSummaryRow {
+  id: number;
+  session: string;
+  producer: SummaryProducer;
+  checkout: string;
+  /** Milliseconds since the epoch. */
+  ts: number;
+  /** The observer batches of the session, oldest first. */
+  batches: Array<{ id: number; ts: number; investigated: string; learned: string; completed: string; notes: string }>;
+  /** The extract of the session, or '' when it has none. */
+  extract: string;
+}
+
+export interface SessionSummaryAccess {
+  allowed: boolean;
+  owner: SummaryProducer | null;
+  deleted: boolean;
+}
+
 /** The text that says why the observation store is off, or null. */
 export function observationStoreUnavailableReason(): string | null;
 
@@ -81,8 +103,35 @@ export function observationRowsForFile(
   isOff: (session: string) => boolean,
 ): ObservationRow[];
 
-/** Summaries, newest first. */
+/** Observer summaries (one row per batch), newest first. An extract is not here. */
 export function summaryRows(db: EventsDb, limit?: number): SummaryRow[];
+
+/**
+ * One result per session, newest first, at most `limit` sessions: its observer batches and its extract. `sessions` keeps only the named sessions,
+ * and `isOff` (asked once per session) leaves out the off-record ones. Both run before `limit`.
+ */
+export function sessionSummaryRows(
+  db: EventsDb,
+  options?: { limit?: number; sessions?: readonly string[] | null; isOff?: (session: string) => boolean },
+): SessionSummaryRow[];
+
+/**
+ * Whether `producer` may write summaries of a session: the first producer that writes a session owns it, and a deleted session takes no writes.
+ * A caller that would call the model for a summary checks this first and skips the call when `allowed` is false.
+ */
+export function sessionSummaryAccess(db: EventsDb, session: string, producer: SummaryProducer): SessionSummaryAccess;
+
+/**
+ * Deletes the summaries of a session (its observer batches and its extract) and marks it deleted at `ts`: a later import or summary of it is refused.
+ * The raw file of the session and the project's summary file belong to the caller.
+ */
+export function deleteSessionSummary(db: EventsDb, session: string, ts?: number): void;
+
+/**
+ * Deletes the extract of a session and marks it deleted at `ts`, on the same rules as deleteSessionSummary. The observer batches of the session
+ * stay in `summaries`. The raw file of the session belongs to the caller.
+ */
+export function deleteSessionExtract(db: EventsDb, session: string, ts?: number): void;
 
 /** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
 export function sanitizeText(text: unknown): string;
@@ -120,10 +169,20 @@ export function insertObservation(
   observation: { type: string; title: string; narrative?: string; files?: string; concepts?: string },
 ): number;
 
-/** Stores one summary (its text is cleaned first) and returns its row id. */
+/**
+ * Stores one observer summary (its text is cleaned first) and returns its row id. `checkout` is the working directory of the session. Returns
+ * null, and stores nothing, when another producer owns the session or it was deleted.
+ */
 export function insertSummary(
   db: EventsDb,
   session: string,
   ts: number,
   summary: { investigated: string; learned: string; completed: string; notes: string },
-): number;
+  checkout?: string,
+): number | null;
+
+/**
+ * Stores the extract of one session in its session record, replacing the extract already there. Returns true when the record was created or
+ * changed, and false when another producer owns the session or it was deleted.
+ */
+export function upsertExtract(db: EventsDb, session: string, ts: number, checkout: string, text: string): boolean;

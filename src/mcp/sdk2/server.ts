@@ -12,6 +12,8 @@ import { McpServer, ProtocolError, ProtocolErrorCode, type StandardSchemaV1 } fr
 import { serveStdio, type ServeStdioOptions } from '@modelcontextprotocol/server/stdio';
 import { declaresTasksExtension, TasksExtension } from '@modelcontextprotocol/server/ext/tasks';
 import { SessionResourceError } from '../session-resources.js';
+import { connectClientRoots, listsRootsAt, type ClientRoots } from '../client-project.js';
+import { getMemoryPrompt, listMemoryPrompts, MemoryPromptError, type MemoryPromptContext } from '../memory-prompts.js';
 import type { StandaloneToolResult } from '../standalone-handlers.js';
 import { FileTaskStore } from './task-store.js';
 
@@ -33,9 +35,13 @@ export interface Sdk2ServerOptions {
   version: string;
   instructions?: string;
   toolListChanged: boolean;
+  /** The client's roots for the calls of the memory group, connected to each connection this server accepts. */
+  clientRoots?: ClientRoots;
   listTools(): { tools: unknown[] };
   callTool(name: string, args: unknown, signal?: AbortSignal): Promise<StandaloneToolResult>;
   sessionResources?: Sdk2SessionResources;
+  /** The memory prompts and their context, present only when the server serves them (OMC_MEMORY=1). */
+  memoryPrompts?: MemoryPromptContext;
   tasks?: Sdk2TaskPolicy;
   /** Called once the client has sent notifications/initialized, with the capabilities it declared at initialize. */
   onInitialized?: (clientCapabilities: unknown) => void;
@@ -63,12 +69,24 @@ export function createSdk2Server(options: Sdk2ServerOptions): McpServer {
       capabilities: {
         tools: options.toolListChanged ? { listChanged: true } : {},
         ...(options.sessionResources ? { resources: {} } : {}),
+        ...(options.memoryPrompts ? { prompts: {} } : {}),
       },
       ...(options.instructions ? { instructions: options.instructions } : {}),
       extensions: tasks ? [tasks] : [],
     },
   );
   const server = mcp.server;
+  const clientRoots = options.clientRoots;
+  if (clientRoots) {
+    // A 2025-era client lists its roots; a 2026-07-28 client has none and its calls use the start directory.
+    connectClientRoots(clientRoots, server, () => {
+      const version = server.getNegotiatedProtocolVersion();
+      return version !== undefined && listsRootsAt(version);
+    });
+    server.setNotificationHandler('notifications/roots/list_changed', () => {
+      clientRoots.changed();
+    });
+  }
   const onInitialized = options.onInitialized;
   if (onInitialized) server.oninitialized = () => onInitialized(server.getClientCapabilities());
 
@@ -99,6 +117,20 @@ export function createSdk2Server(options: Sdk2ServerOptions): McpServer {
         if (error instanceof SessionResourceError) {
           throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message);
         }
+        throw error;
+      }
+    });
+  }
+
+  const prompts = options.memoryPrompts;
+  if (prompts) {
+    server.setRequestHandler('prompts/list', anySchemas, async () => listMemoryPrompts());
+    server.setRequestHandler('prompts/get', anySchemas, async (params) => {
+      const { name, arguments: args } = params as { name: unknown; arguments?: unknown };
+      try {
+        return await getMemoryPrompt(name, args, prompts);
+      } catch (error) {
+        if (error instanceof MemoryPromptError) throw new ProtocolError(ProtocolErrorCode.InvalidParams, error.message);
         throw error;
       }
     });

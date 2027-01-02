@@ -27,7 +27,7 @@ import { fileURLToPath } from 'url';
 import { atomicWriteFileSync } from './atomic-write.mjs';
 import { BOUNDED_GIT_TIMEOUT_MS } from './bounded-git-timeout.mjs';
 import { openRegularFile } from './regular-file.mjs';
-import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
+import { gitCommonDirOf, resolveOmcStateRoot, resolveSessionStatePathsForHook } from './state-root.mjs';
 import { classifyPrivateText, compileExpressions, PUBLIC_BOUNDARY_CATEGORIES } from './public-safe-text.mjs';
 import { absoluteClaimTargets, absoluteWriteTargets, REMOVAL_TARGET, tddProjectRoot } from './tdd-guard.mjs';
 import { RESERVED_BEFORE_COMMAND, tokenizeBash, tokenizePowerShell, wordValue } from './shell-parse.mjs';
@@ -1892,16 +1892,8 @@ export function rulesFingerprint({ configPath, env = process.env }) {
 // that runs in a worktree reads the snapshot its SessionStart wrote; resolveOmcStateRoot alone gives each worktree its own root.
 // Outside git, or for a submodule, it is the directory itself.
 function primaryCheckout(directory) {
-  try {
-    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      cwd: directory,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: BOUNDED_GIT_TIMEOUT_MS,
-    }).trim();
-    if (basename(commonDir) === '.git') return dirname(commonDir);
-  } catch {}
+  const commonDir = gitCommonDirOf(directory, BOUNDED_GIT_TIMEOUT_MS);
+  if (commonDir !== null && basename(commonDir) === '.git') return dirname(commonDir);
   return directory;
 }
 

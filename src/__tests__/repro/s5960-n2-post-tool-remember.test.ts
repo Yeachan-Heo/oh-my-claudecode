@@ -113,6 +113,24 @@ async function repoWithPriority(name: string): Promise<{ dir: string; notepad: N
   return { dir, notepad };
 }
 
+// The verifier after the launch of a background agent: the result carries the launch only, and the report comes with the stop of the agent.
+function runVerifierAfterBackgroundLaunch(repo: string, agentId: string) {
+  const payload = JSON.stringify({
+    session_id: SESSION,
+    cwd: repo,
+    tool_name: 'Agent',
+    tool_input: { subagent_type: 'executor', prompt: `<remember>${AGENT_NOTE}</remember>`, run_in_background: true },
+    tool_response: { status: 'async_launched', agentId, content: [{ type: 'text', text: `Async agent launched.\n<remember>${AGENT_NOTE}</remember>` }] },
+  });
+  return spawnSync(process.execPath, [VERIFIER], {
+    input: payload,
+    env: hookEnv(),
+    encoding: 'utf8',
+    stdio: 'pipe',
+    timeout: 20_000,
+  });
+}
+
 function occurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
@@ -152,6 +170,15 @@ describe('[D00875] remember tags of a subagent report', () => {
     expect(occurrences(notepad.readNotepad(dir) ?? '', AGENT_NOTE), 'the Task result must not save a tag').toBe(0);
     runStop(dir, { agent_id: 'repro-single', last_assistant_message: `done\n<remember>${AGENT_NOTE}</remember>` });
     expect(occurrences(notepad.readNotepad(dir) ?? '', AGENT_NOTE), 'the stop saves the tag once').toBe(1);
+  }, 60_000);
+
+  it('a background agent saves its tags when it stops, not at its launch', async () => {
+    const { dir, notepad } = await repoWithPriority('d00875-background');
+    const launch = runVerifierAfterBackgroundLaunch(dir, 'repro-background');
+    expect(launch.status, 'the launch hook must exit cleanly').toBe(0);
+    expect(occurrences(notepad.readNotepad(dir) ?? '', AGENT_NOTE), 'the launch of a background agent must not save its tag').toBe(0);
+    runStop(dir, { agent_id: 'repro-background', last_assistant_message: `done\n<remember>${AGENT_NOTE}</remember>` });
+    expect(occurrences(notepad.readNotepad(dir) ?? '', AGENT_NOTE), 'the stop of the background agent saves the tag once').toBe(1);
   }, 60_000);
 
   it('[D00875] a stop blocked by the verdict gate saves nothing; the stop that follows saves the report once', async () => {
@@ -270,9 +297,13 @@ describe('remember tags from agent results in the standalone template hook', () 
     templateHook = join(templateRoot, 'hooks', 'post-tool-use.mjs');
   });
 
-  function runTemplateAfterAgent(repo: string, toolResponse: unknown) {
+  function runTemplateAfterAgent(
+    repo: string,
+    toolResponse: unknown,
+    { sessionId = SESSION, env = {} }: { sessionId?: string; env?: Record<string, string> } = {},
+  ) {
     const payload = JSON.stringify({
-      session_id: SESSION,
+      session_id: sessionId,
       cwd: repo,
       tool_name: 'Agent',
       tool_input: { subagent_type: 'executor', prompt: 'repro' },
@@ -280,7 +311,7 @@ describe('remember tags from agent results in the standalone template hook', () 
     });
     return spawnSync(process.execPath, [templateHook], {
       input: payload,
-      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home },
+      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...env },
       encoding: 'utf8',
       stdio: 'pipe',
       timeout: 60_000,
@@ -308,6 +339,17 @@ describe('remember tags from agent results in the standalone template hook', () 
     const notepad = notepadOf(dir);
     expect(notepad, 'the agent text must be stored').toContain(AGENT_NOTE);
     expect(notepad, 'the prompt of the result must not be stored').not.toContain(PROMPT_NOTE);
+  }, 60_000);
+
+  it('an off-record session saves no tag through the template hook; a session on the record does', () => {
+    const dir = freshRepo('template-off-record');
+    const env = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(root, 'template-off-record-jev') };
+    expect(setOffRecord({ sessionId: OFF_SESSION, offRecord: true }, env)).toBe(true);
+    const response = { prompt: 'repro', content: [{ type: 'text', text: `done\n<remember>${AGENT_NOTE}</remember>` }] };
+    runTemplateAfterAgent(dir, response, { sessionId: OFF_SESSION, env });
+    expect(notepadOf(dir), 'an off-record session must save no tag').not.toContain(AGENT_NOTE);
+    runTemplateAfterAgent(dir, response, { env });
+    expect(notepadOf(dir), 'a session on the record must save the tag').toContain(AGENT_NOTE);
   }, 60_000);
 
   it('a multi-line note from the content text keeps its line ends and quotes', () => {

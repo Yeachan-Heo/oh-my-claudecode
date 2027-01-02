@@ -1,9 +1,13 @@
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { globalWikiOf } from '../../../features/memory/global.js';
+import { type ReverieFact, type ReverieSnapshot, stableKey } from '../../../features/memory-bundle/reverie-db.js';
+import type * as ReverieImport from '../../../features/memory-bundle/reverie-import.js';
 import { importReverieDb, type ReverieImportReport } from '../../../features/memory-bundle/reverie-import.js';
+import { getWikiDir } from '../../../hooks/wiki/storage.js';
 import { memoryImportFromCommand, registerMemoryBundleCommands } from '../memory-bundle.js';
 
 // The reverie module is replaced: these tests cover the command's flags, its output and its exit codes only.
@@ -26,7 +30,15 @@ function reportOf(overrides: Partial<ReverieImportReport> = {}): ReverieImportRe
     failures: [],
     sums: [],
     approved: 0,
+    approvalsKept: 0,
     historyRequired: false,
+    links: {
+      source: 0,
+      linked: 0,
+      created: 0,
+      removed: 0,
+      notLinked: { missingEnd: 0, selfLink: 0, unknownKind: 0, notSynced: 0, duplicate: 0, failed: 0 },
+    },
     ...overrides,
   };
 }
@@ -128,6 +140,22 @@ describe('omc memory import --from reverie (CLI)', () => {
     expect(out).toContain('preview: create 1');
     expect(out).toContain('nothing written; add --apply to write');
     expect(importReverieDb).toHaveBeenCalledWith(expect.objectContaining({ dbPath: dbPath(), apply: false, verify: false }));
+  });
+
+  it('prints the links of the database, and each link not made with its reason, so that they add up to the source', async () => {
+    vi.mocked(importReverieDb).mockResolvedValue(reportOf({
+      applied: true,
+      links: {
+        source: 6,
+        linked: 1,
+        created: 1,
+        removed: 0,
+        notLinked: { missingEnd: 2, selfLink: 1, unknownKind: 1, notSynced: 0, duplicate: 1, failed: 0 },
+      },
+    }));
+
+    expect(await run('--from', 'reverie', '--file', dbPath(), '--global', '--apply')).toBe(0);
+    expect(lines.join('\n')).toContain('links: 6 in the database, linked 1 (created 1, removed 0), not linked 5: missing end 2, self link 1, kind not a relation 1, end not in sync 0, duplicate 1, write failed 0');
   });
 
   it('lists each dropped row, held page and failed write with its id and reason, and exits 1 for dropped rows and failures', async () => {
@@ -285,6 +313,89 @@ describe('omc memory import --from reverie (CLI)', () => {
     expect(importReverieDb).toHaveBeenNthCalledWith(1, expect.objectContaining({ apply: false, asOwner: true }));
     expect(importReverieDb).toHaveBeenLastCalledWith(expect.objectContaining({ apply: true, asOwner: true, approve: true, shown: sums }));
     expect(lines.join('\n')).toContain('approved 1 pages, as shown');
+  });
+
+  it('asks about --approve only for the pages that are not held, and marks a held page in the list', async () => {
+    const sums = [{ filename: 'f1.md', sha256: 'a'.repeat(64) }, { filename: 'f2.md', sha256: 'b'.repeat(64), held: true }];
+    vi.mocked(importReverieDb)
+      .mockResolvedValueOnce(reportOf({ items: [{ id: 'f1', action: 'create', reason: 'new entry' }], sums }))
+      .mockResolvedValueOnce(reportOf({ applied: true, written: 2, approved: 1 }));
+    const confirm = vi.fn(async (_question: string) => true);
+
+    expect(await memoryImportFromCommand('reverie', { project: root, file: dbPath(), global: true, apply: true, approve: true, confirm })).toBe(0);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('Approve the 1 pages shown above'));
+    expect(lines).toContain(`sum f1.md ${'a'.repeat(64)}`);
+    expect(lines).toContain(`sum f2.md ${'b'.repeat(64)} (not approved)`);
+    expect(importReverieDb).toHaveBeenLastCalledWith(expect.objectContaining({ apply: true, approve: true, shown: sums }));
+  });
+
+  it('asks nothing about --approve when every page in the preview is held, and the write still gets the sums', async () => {
+    const sums = [{ filename: 'f2.md', sha256: 'c'.repeat(64), held: true }];
+    vi.mocked(importReverieDb)
+      .mockResolvedValueOnce(reportOf({ items: [{ id: 'f2', action: 'held', reason: 'excluded by --exclude-tag' }], sums }))
+      .mockResolvedValueOnce(reportOf({ applied: true }));
+    const confirm = vi.fn(async (_question: string) => false);
+
+    expect(await memoryImportFromCommand('reverie', { project: root, file: dbPath(), global: true, apply: true, approve: true, confirm })).toBe(0);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(importReverieDb).toHaveBeenLastCalledWith(expect.objectContaining({ apply: true, approve: true, shown: sums }));
+  });
+
+  it('the error of the write reaches the caller when the plan cannot be read after it, and nothing is approved', async () => {
+    // The import module is loaded unmocked here: the error is raised inside it, after the write and before the plan is read again.
+    const real = await vi.importActual<typeof ReverieImport>('../../../features/memory-bundle/reverie-import.js');
+    // The library is replaced in the scratch OMC home, so no real library is touched.
+    vi.stubEnv('OMC_HOME', scratch('omc-import-reverie-library-'));
+    const wikiDir = getWikiDir(globalWikiOf(root));
+    const created = '2026-01-02T03:04:05.000Z';
+    const fact: ReverieFact = {
+      id: 'a1',
+      key: stableKey('fact', 'a1', created),
+      content: 'Alpha fact text',
+      contentHash: 'hash-a1',
+      subtype: 'project',
+      source: 'test',
+      confidence: 0.9,
+      validFrom: created,
+      createdAt: created,
+      accessedAt: null,
+      supersededBy: null,
+      tags: [],
+    };
+    const source: ReverieSnapshot = {
+      schemaVersion: 5,
+      facts: [fact],
+      episodes: [],
+      entities: [],
+      mentions: [],
+      edges: [],
+      legacyLinks: [],
+      supersessions: [],
+      chains: { broken: [], cycles: [] },
+      omitted: { vectors: 0, groups: 0, counters: 0, clock: 0, sessions: 0 },
+      skipped: [],
+      notes: [],
+      absent: [],
+      deletedEntries: 'not-recorded',
+    };
+
+    await expect(real.importReverieDb({
+      projectRoot: root,
+      dbPath: dbPath(),
+      apply: true,
+      verify: false,
+      read: () => source,
+      refusal: () => null,
+      journalFile: join(root, 'reverie-journal.json'),
+      batchItems: 1,
+      afterBatch: () => {
+        // The library folder becomes a file, so the plan read after the write fails too.
+        rmSync(wikiDir, { recursive: true, force: true });
+        writeFileSync(wikiDir, 'not a folder');
+        throw new Error('interrupted');
+      },
+    })).rejects.toThrow('interrupted');
   });
 
   it('--as-owner asks nothing when the preview lists no new page, and the write gets the sums the preview showed', async () => {

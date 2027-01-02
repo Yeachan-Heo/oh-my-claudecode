@@ -360,7 +360,7 @@ Project-scoped OMC-authored skills are stored in `.omc/skills/` and are intended
 
 ### Decision memory (opt-in: `OMC_MEMORY=1`)
 
-Claude can keep the decisions you save and find them in later sessions. It is off by default: installing or updating OMC does not turn it on. One command turns it on:
+Claude can keep the decisions you save and find them in later sessions. It is off by default: installing or updating OMC does not turn it on. The `omc` command needs the npm install with `-g` (`npm i -g oh-my-claude-sisyphus@latest`) or a local checkout. If you use only the plugin, answer Yes to Decision memory in `/oh-my-claudecode:omc-setup`, Step 2.9 (Optional Features). With the `omc` command, one command turns it on:
 
 ```bash
 omc features enable memory
@@ -371,7 +371,7 @@ This prints what it will write and saves `OMC_MEMORY=1` to `settings.json`. It a
 The first run:
 
 1. **Save.** Start a message with `omc: remember`, for example `omc: remember we keep prices in cents`. Claude saves the decision, and the entry is approved for automatic prompts on this computer. Without that first line, the saved entry waits until you run `omc memory approve <id>` or `omc memory review`.
-2. **Start a new session and ask** in your own words, for example `how do we store prices?`. Approved entries are searched locally for every message, and up to three matches are added to it.
+2. **Start a new session and ask** in your own words, for example `how do we keep prices?`. Approved entries are searched locally for every message, and up to three matches are added to it.
 3. **Change.** Write the new decision with `omc: remember`. If a similar entry exists, Claude either names it to replace or keeps both, so a decision is never replaced by similarity alone. The replaced version stays in the history: `omc memory history <slug>` needs `OMC_WIKI_HISTORY=1`, which `OMC_MEMORY=1` sets.
 4. **Delete.** `omc memory delete <id>` lists the entry and its copies, then asks. `--yes` skips the question when there is no terminal.
 
@@ -384,8 +384,6 @@ What works in each setup:
 | OMC plugin, SQLite available | yes | yes |
 | OMC plugin, no SQLite | yes for approved pages, read from their files; no titles of other matches | exits with code 1 |
 | No OMC plugin | no: the Claude Code hooks do not run | yes, if SQLite is available; the `omc memory` commands still work |
-
-The `omc` command needs the npm install with `-g` (`npm i -g oh-my-claude-sisyphus@latest`) or a local checkout.
 
 Optional, each one a separate decision:
 

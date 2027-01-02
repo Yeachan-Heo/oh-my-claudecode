@@ -9,7 +9,7 @@
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { memoryIndexPath, refreshIndex, searchMemoryWiki } from '../../../hooks/wiki/memory-index.js';
@@ -20,7 +20,8 @@ import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { wikiAddTool } from '../../../tools/wiki-tools.js';
 import { mergeMemoryResults } from '../merge-results.js';
 import { otherHitKey, searchConsentedProjects } from '../project-search.js';
-import { grantProjectConsent, projectRegistryPath, resolveProject, revokeProjectConsent } from '../projects.js';
+import { grantProjectConsent, projectRegistryPath, resolveProject, revokeProjectConsent, setNotesConsent } from '../projects.js';
+import { nativeMemoryDir } from '../../../../scripts/lib/native-memory-dir.mjs';
 
 vi.mock('../../../hooks/wiki/memory-index.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../hooks/wiki/memory-index.js')>();
@@ -70,6 +71,7 @@ const ENV_KEYS = [
   'OMC_EMBED_URL',
   'OMC_STATE_DIR',
   'OMC_TEST_SQLITE_NO_FTS5',
+  'CLAUDE_CONFIG_DIR',
 ] as const;
 const saved: Record<string, string | undefined> = {};
 let base = '';
@@ -86,6 +88,7 @@ beforeEach(() => {
   process.env.HOME = join(base, 'home');
   process.env.USERPROFILE = join(base, 'home');
   process.env.OMC_HOME = join(base, 'omc');
+  process.env.CLAUDE_CONFIG_DIR = join(base, 'claude');
   process.env.OMC_MEMORY = '1';
   process.env.OMC_MEMORY_INDEX = '1';
   clearWorktreeCache();
@@ -122,18 +125,34 @@ async function inDirectory<T>(dir: string, fn: () => Promise<T>): Promise<T> {
 }
 
 // A git project with one wiki page, and its index built on disk. The page write must succeed: a refused write would leave no page.
-async function project(name: string, title: string, content: string): Promise<string> {
+async function project(name: string, title: string, content: string, tags: string[] = []): Promise<string> {
   const dir = join(base, name);
   mkdirSync(dir, { recursive: true });
   execFileSync('git', ['init', '-q'], { cwd: dir });
-  const outcome = await inDirectory(dir, () => wikiAddTool.handler({ title, content, workingDirectory: dir }));
+  const outcome = await inDirectory(dir, () => wikiAddTool.handler({ title, content, tags, workingDirectory: dir }));
   expect(outcome.isError).toBeUndefined();
   expect(outcome.content[0]?.text).toMatch(/^Wiki page created: /);
   await refreshIndex(dir);
   return dir;
 }
 
-const NOTHING = { group: { scope: 'other-project', entries: [] }, otherProjectsSearched: false, hits: new Map() };
+const NOTHING = {
+  group: { scope: 'other-project', entries: [] },
+  library: { scope: 'global', entries: [] },
+  otherProjectsSearched: false,
+  hits: new Map(),
+  skipped: [],
+};
+
+// A Claude Code notes folder of the test's config directory, named `name`, holding the notes given by file name. Returns its memory folder.
+function notesFolder(name: string, notes: Record<string, string>): string {
+  const dir = join(base, 'claude', 'projects', name, 'memory');
+  mkdirSync(dir, { recursive: true });
+  for (const [file, text] of Object.entries(notes)) writeFileSync(join(dir, file), text);
+  return dir;
+}
+
+const noteText = (title: string, body: string) => `---\nname: ${title}\n---\n\n${body}\n`;
 
 describe('searching consented projects', () => {
   it(
@@ -478,6 +497,44 @@ describe('searching consented projects', () => {
       expect(search.otherProjectsSearched).toBe(true);
       expect(search.group.entries.map((entry) => entry.title)).toEqual(['Beta rollout']);
       expect(JSON.stringify(search)).not.toContain('Alpha rollout');
+      expect(search.skipped).toEqual([{ name: 'alpha', reason: 'refused by the test' }]);
+    },
+    SLOW,
+  );
+
+  it(
+    'keeps the tags of each result, from the index and from the files',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.', ['type:user', 'infra']);
+      grantProjectConsent(alpha);
+      const alphaId = resolveProject(alpha)?.id ?? '';
+
+      const indexed = await searchConsentedProjects('alpha rollout', { currentDirectory: current });
+      const [fromIndex] = indexed.group.entries;
+      expect(indexed.hits.get(otherHitKey(alphaId, fromIndex.id))?.tags).toEqual(['type:user', 'infra']);
+
+      process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+      const fromFiles = await searchConsentedProjects('alpha rollout', { currentDirectory: current });
+      const [ranked] = fromFiles.group.entries;
+      expect(fromFiles.hits.get(otherHitKey(alphaId, ranked.id))?.tags).toEqual(['type:user', 'infra']);
+    },
+    SLOW,
+  );
+
+  it(
+    'reads a page with the imported tag and no origin field as imported, from the index and from the files',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.', ['imported']);
+      grantProjectConsent(alpha);
+
+      const indexed = await searchConsentedProjects('alpha rollout', { currentDirectory: current });
+      expect(indexed.group.entries.map((entry) => entry.origin)).toEqual(['imported']);
+
+      process.env.OMC_TEST_SQLITE_NO_FTS5 = '1';
+      const fromFiles = await searchConsentedProjects('alpha rollout', { currentDirectory: current });
+      expect(fromFiles.group.entries.map((entry) => entry.origin)).toEqual(['imported']);
     },
     SLOW,
   );
@@ -547,6 +604,166 @@ describe('searching consented projects', () => {
 
       expect(search).toEqual(NOTHING);
       expect(searchMemoryWiki).not.toHaveBeenCalled();
+    },
+    SLOW,
+  );
+});
+
+describe('searching the notes of allowed Claude Code folders', () => {
+  it(
+    'reads an allowed folder, with the title, day and text of each note',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      notesFolder('alpha-notes', { 'deploy.md': noteText('Deploy rule', 'Deploy with blue green swaps.') });
+      setNotesConsent('alpha-notes', true);
+
+      const search = await searchConsentedProjects('blue green', { currentDirectory: current });
+
+      expect(search.otherProjectsSearched).toBe(true);
+      expect(search.group.entries).toEqual([
+        expect.objectContaining({ project: 'alpha-notes', id: 'deploy.md', title: 'Deploy rule', source: 'native', origin: 'agent', approved: true }),
+      ]);
+      expect(search.group.entries[0]?.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+      expect(search.hits.get(otherHitKey('alpha-notes', 'deploy.md'))?.text).toBe('Deploy rule. Deploy with blue green swaps.');
+    },
+    SLOW,
+  );
+
+  it(
+    'reads no note of a folder that is not allowed, and does not name the folder',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      notesFolder('alpha-notes', { 'deploy.md': noteText('Deploy rule', 'Deploy with blue green swaps.') });
+
+      const search = await searchConsentedProjects('blue green', { currentDirectory: current });
+
+      expect(search).toEqual(NOTHING);
+      expect(JSON.stringify(search)).not.toContain('alpha-notes');
+    },
+    SLOW,
+  );
+
+  it(
+    'stops reading a folder at the next search once its allowance is withdrawn',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      notesFolder('alpha-notes', { 'deploy.md': noteText('Deploy rule', 'Deploy with blue green swaps.') });
+      setNotesConsent('alpha-notes', true);
+      const before = await searchConsentedProjects('blue green', { currentDirectory: current });
+      expect(before.group.entries).toHaveLength(1);
+
+      setNotesConsent('alpha-notes', false);
+      const after = await searchConsentedProjects('blue green', { currentDirectory: current });
+
+      expect(after.group.entries).toEqual([]);
+      expect(after.otherProjectsSearched).toBe(false);
+    },
+    SLOW,
+  );
+
+  it(
+    'shows an edited note with its new text, and no note that was deleted',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const dir = notesFolder('alpha-notes', { 'deploy.md': noteText('Deploy rule', 'Blue green swaps, first wording.') });
+      setNotesConsent('alpha-notes', true);
+
+      writeFileSync(join(dir, 'deploy.md'), noteText('Deploy rule', 'Blue green swaps, second wording.'));
+      const edited = await searchConsentedProjects('blue green', { currentDirectory: current });
+      expect(edited.hits.get(otherHitKey('alpha-notes', 'deploy.md'))?.text).toContain('second wording');
+
+      rmSync(join(dir, 'deploy.md'));
+      const deleted = await searchConsentedProjects('blue green', { currentDirectory: current });
+      expect(deleted.group.entries).toEqual([]);
+      expect(JSON.stringify(deleted)).not.toContain('wording');
+    },
+    SLOW,
+  );
+
+  it(
+    'reads the notes of the -root folder as another project\'s notes',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      notesFolder('-root', { 'rule.md': noteText('Root rule', 'Blue green swaps from root.') });
+      setNotesConsent('-root', true);
+
+      const search = await searchConsentedProjects('blue green', { currentDirectory: current });
+
+      expect(search.group.entries.map((entry) => [entry.project, entry.title])).toEqual([['-root', 'Root rule']]);
+    },
+    SLOW,
+  );
+
+  it(
+    'keeps the other projects to two results together, wiki pages and notes alike',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      const beta = await project('beta', 'Beta rollout', 'Beta rollout steps.');
+      grantProjectConsent(alpha);
+      grantProjectConsent(beta);
+      notesFolder('gamma-notes', { 'a.md': noteText('Gamma rollout', 'Gamma rollout steps.') });
+      setNotesConsent('gamma-notes', true);
+
+      const search = await searchConsentedProjects('rollout steps', { currentDirectory: current });
+
+      expect(search.group.entries).toHaveLength(2);
+    },
+    SLOW,
+  );
+
+  it(
+    'places the notes of the home directory folder with the library, outside the two other-project results',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const alpha = await project('alpha', 'Alpha rollout', 'Alpha rollout steps.');
+      const beta = await project('beta', 'Beta rollout', 'Beta rollout steps.');
+      grantProjectConsent(alpha);
+      grantProjectConsent(beta);
+      const homeDir = nativeMemoryDir(join(base, 'home'), process.env) as string;
+      mkdirSync(homeDir, { recursive: true });
+      writeFileSync(join(homeDir, 'home.md'), noteText('Home rule', 'Rollout steps live in the home folder.'));
+      const homeFolder = basename(dirname(homeDir));
+      setNotesConsent(homeFolder, true);
+
+      const search = await searchConsentedProjects('rollout steps', { currentDirectory: current });
+
+      expect(search.library.entries).toEqual([expect.objectContaining({ project: homeFolder, id: 'home.md', source: 'native' })]);
+      expect(search.group.entries.map((entry) => entry.project)).not.toContain(homeFolder);
+      expect(search.group.entries.length).toBeLessThanOrEqual(2);
+    },
+    SLOW,
+  );
+
+  it(
+    'does not read the notes folder of the current project as another project',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const own = nativeMemoryDir(current, process.env) as string;
+      mkdirSync(own, { recursive: true });
+      writeFileSync(join(own, 'own.md'), noteText('Own rule', 'Rollout steps of the current project.'));
+      setNotesConsent(basename(dirname(own)), true);
+
+      const search = await searchConsentedProjects('rollout steps', { currentDirectory: current });
+
+      expect(search).toEqual(NOTHING);
+    },
+    SLOW,
+  );
+
+  it(
+    'searches only the notes that hold every query word when refine is asked',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      notesFolder('alpha-notes', {
+        'one.md': noteText('One', 'Blue swaps only.'),
+        'two.md': noteText('Two', 'Blue green swaps.'),
+      });
+      setNotesConsent('alpha-notes', true);
+
+      const search = await searchConsentedProjects('blue green', { currentDirectory: current, mode: 'all' });
+
+      expect(search.group.entries.map((entry) => entry.id)).toEqual(['two.md']);
     },
     SLOW,
   );

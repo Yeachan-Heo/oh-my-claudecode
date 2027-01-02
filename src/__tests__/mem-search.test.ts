@@ -1,17 +1,20 @@
 /**
  * The memory index (src/features/mem-search): the transcripts of a project are indexed incrementally into the `mem-v2` FTS
  * store, searched by a short row id, walked in time order and read in full. Only rows whose cwd lies inside the project are
- * indexed, and a project never reads the rows of another one. Secrets are masked before they are stored. The tool tests call
+ * indexed, and a project never reads the rows of another one. Under OMC_MEMORY=1 a deleted transcript drops out of the reads, and a
+ * transcript moved to the archive is found once. Secrets are masked before they are stored. The tool tests call
  * the mem handlers of an in-process server bound to a directory, the way a session gets them.
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { closeStore, openStore, search, upsert } from '../../scripts/lib/fts-store.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
+import { memoryOmcRoot } from '../../scripts/lib/memory-root.mjs';
+import { closeEvents, eventsDbPath, insertObservation, insertSummary, memRowId, openEvents, upsertExtract } from '../../scripts/lib/observation-store.mjs';
 import {
   getMem,
   indexMemSources,
@@ -19,7 +22,10 @@ import {
   searchMem,
   timelineMem,
 } from '../features/mem-search/index.js';
+import { archiveTranscripts, listTranscripts } from '../features/session-archive/store.js';
+import { AUTO_EXTRACT_LABEL, eventsDbShared, eventsOmcRootOf } from '../features/session-history-search/index.js';
 import { createMemTools } from '../tools/mem-tools.js';
+import { resolveMemoryLocation } from '../lib/memory-location.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 
@@ -318,6 +324,31 @@ describe('mem-search: private blocks', () => {
     });
     closeStore(store);
   });
+
+  it('stores no privateTags in the state of a reference while OMC_PRIVATE_TAGS is not set', () => {
+    writeFileSync(join(transcriptDir, 'p-session.jsonl'), privateRow());
+    const store = openMemStore(projectRoot)!;
+    withPrivateTags(false, () => indexMemSources(store, projectRoot));
+    closeStore(store);
+    expect(storedFileBytes().includes(Buffer.from('privateTags'))).toBe(false);
+  });
+
+  it('hides the private block of a transcript that is gone once OMC_PRIVATE_TAGS is switched on', () => {
+    writeFileSync(join(transcriptDir, 'p-session.jsonl'), privateRow());
+    const store = openMemStore(projectRoot)!;
+    withPrivateTags(false, () => indexMemSources(store, projectRoot));
+    // Without OMC_MEMORY=1 the rows of a deleted transcript stay in the index, so the row is still found, without its private block.
+    rmSync(join(transcriptDir, 'p-session.jsonl'));
+    withPrivateTags(true, () => {
+      indexMemSources(store, projectRoot);
+      const [hit] = searchMem(store, projectRoot, { query: 'VISIBLEWORD' });
+      expect(hit.session).toBe('sess-p');
+      expect(hit.title).not.toContain('PRIVWORD');
+      expect(getMem(store, projectRoot, hit.id)?.text).toContain('then ship VISIBLEWORD');
+      expect(getMem(store, projectRoot, hit.id)?.text).not.toContain('PRIVWORD');
+    });
+    closeStore(store);
+  });
 });
 
 /** Runs `fn` with the off-record switch on and the Jev log directory (where the markers live) at `logDir`, then restores both. */
@@ -334,6 +365,292 @@ function withOffRecordSwitch(logDir: string, fn: () => void): void {
     }
   }
 }
+
+/** The events database of the memory location of `dir`: where the observer writes the events under OMC_MEMORY=1. */
+function memoryEventsRootOf(dir: string): string {
+  const location = resolveMemoryLocation(dir, process.env);
+  if (!location.ok) throw new Error(location.reason);
+  return location.omcRoot;
+}
+
+/** The events database an observation row of `dir` is indexed under: the reference the index checks a row against. */
+function eventsRefOf(dir: string): string {
+  const events = eventsOmcRootOf(dir);
+  if (events === null) throw new Error('the memory location of the directory is refused');
+  return eventsDbPath(events);
+}
+
+/** Runs `fn` with OMC_MEMORY set to `value`, or unset when `value` is undefined, then restores it. */
+function withMemorySwitch(value: string | undefined, fn: () => void): void {
+  const saved = process.env.OMC_MEMORY;
+  if (value === undefined) delete process.env.OMC_MEMORY;
+  else process.env.OMC_MEMORY = value;
+  try {
+    fn();
+  } finally {
+    if (saved === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = saved;
+  }
+}
+
+describe('mem-search: summaries under OMC_MEMORY=1', () => {
+  beforeEach(() => {
+    const db = openEvents(memoryEventsRootOf(projectRoot), { create: true });
+    try {
+      insertSummary(db!, 'sess-a', Date.parse('2026-12-04T08:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMMARYWORD: the pool was resized',
+      }, projectRoot);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('indexes the summary of a project session only under OMC_MEMORY=1', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch(undefined, () => indexMemSources(store, projectRoot));
+    withMemorySwitch('1', () => {
+      expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' })).toEqual([]);
+    });
+
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const [hit] = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' });
+      expect(hit?.kind).toBe('summary');
+      expect(getMem(store, projectRoot, hit.id)?.text).toContain('the pool was resized');
+    });
+    closeStore(store);
+  });
+
+  it('drops the summary of a session switched off-record after it was indexed', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const [hit] = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' });
+      expect(hit).toBeDefined();
+
+      const jevDir = mkdtempSync(join(realpathSync.native(tmpdir()), 'omc-mem-jev-'));
+      createdDirs.push(jevDir);
+      withOffRecordSwitch(jevDir, () => {
+        expect(setOffRecord({ sessionId: 'sess-a', offRecord: true })).toBe(true);
+        expect(getMem(store, projectRoot, hit.id)).toBeNull();
+        // The off-record marker is read from the Jev directory of the switch, so the search runs inside it as well.
+        expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' })).toEqual([]);
+      });
+    });
+    closeStore(store);
+  });
+
+  it('finds the summary of a session whose transcript is gone, by default under OMC_MEMORY=1', () => {
+    rmSync(join(transcriptDir, 'a-session.jsonl'));
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD' }).map((hit) => hit.session)).toEqual(['sess-a']);
+    });
+    closeStore(store);
+  });
+
+  it('leaves out the summaries of sessions without a transcript of the project in a shared database', () => {
+    // Outside git, without OMC_MEMORY=1, the events database is $OMC_STATE_DIR/non-git, which every folder outside git shares.
+    const db = openEvents(getOmcRoot(projectRoot), { create: true });
+    try {
+      insertSummary(db!, 'sess-a', Date.parse('2026-12-04T08:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMMARYWORD in the shared database',
+      }, projectRoot);
+      insertSummary(db!, 'sess-other', Date.parse('2026-12-04T09:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMMARYWORD in another folder',
+      }, join(tempRoot, 'elsewhere'));
+      insertSummary(db!, 'sess-nock', Date.parse('2026-12-04T09:30:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMMARYWORD without a checkout',
+      });
+    } finally {
+      closeEvents(db);
+    }
+    expect(eventsDbShared(getOmcRoot(projectRoot))).toBe(true);
+
+    const store = openMemStore(projectRoot)!;
+    const savedObservations = process.env.OMC_OBSERVATIONS;
+    process.env.OMC_OBSERVATIONS = '1';
+    try {
+      withMemorySwitch(undefined, () => {
+        indexMemSources(store, projectRoot);
+        expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary', limit: 20 }).map((hit) => hit.session)).toEqual(['sess-a']);
+      });
+    } finally {
+      if (savedObservations === undefined) delete process.env.OMC_OBSERVATIONS;
+      else process.env.OMC_OBSERVATIONS = savedObservations;
+    }
+    closeStore(store);
+  });
+
+  it('finds a summary under OMC_MEMORY=1 when more transcript rows than the candidate limit match the query', () => {
+    // The transcript rows are short, so each ranks above the long summary: 60 of them exceed the 50 candidates of one search.
+    writeFileSync(join(transcriptDir, 'rollout-session.jsonl'), Array.from({ length: 60 }, (_, index) => line(
+      'sess-r', new Date(Date.UTC(2026, 11, 10, 8, index)).toISOString(), 'user', `ROLLOUTWORD step ${index}`,
+    )).join('\n') + '\n');
+    const db = openEvents(memoryEventsRootOf(projectRoot), { create: true });
+    try {
+      insertSummary(db!, 'sess-roll', Date.parse('2026-12-10T12:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: `ROLLOUTWORD ${'the filler of a long summary '.repeat(200)}`,
+      }, projectRoot);
+    } finally {
+      closeEvents(db);
+    }
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'ROLLOUTWORD', kind: 'summary' }).map((hit) => hit.session)).toEqual(['sess-roll']);
+    });
+    closeStore(store);
+  });
+
+  it('finds an extract only while the autonomous memory is on, labelled as generated automatically', () => {
+    const db = openEvents(memoryEventsRootOf(projectRoot), { create: true });
+    try {
+      upsertExtract(db!, 'sess-ext', Date.parse('2026-12-04T10:00:00.000Z'), projectRoot, 'SUMMARYWORD extract of the session');
+    } finally {
+      closeEvents(db);
+    }
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const savedAuto = process.env.OMC_AUTO_MEMORY;
+      try {
+        process.env.OMC_AUTO_MEMORY = '0';
+        expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' }).map((hit) => hit.session)).toEqual(['sess-a']);
+        process.env.OMC_AUTO_MEMORY = '1';
+        const hits = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary', limit: 20 });
+        expect(hits.map((hit) => hit.session).sort()).toEqual(['sess-a', 'sess-ext']);
+        expect(hits.find((hit) => hit.session === 'sess-ext')?.title.startsWith(AUTO_EXTRACT_LABEL)).toBe(true);
+      } finally {
+        if (savedAuto === undefined) delete process.env.OMC_AUTO_MEMORY;
+        else process.env.OMC_AUTO_MEMORY = savedAuto;
+      }
+    });
+    closeStore(store);
+  });
+});
+
+describe('mem-search: transcripts deleted or moved to the archive', () => {
+  let savedOmcHome: string | undefined;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+  });
+
+  it('drops the rows of a deleted transcript from the results and the reads under OMC_MEMORY=1', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const [hit] = searchMem(store, projectRoot, { query: 'ECONNREFUSED' });
+      expect(hit.session).toBe('sess-a');
+      rmSync(join(transcriptDir, 'a-session.jsonl'));
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toEqual([]);
+      expect(getMem(store, projectRoot, hit.id)).toBeNull();
+      expect(timelineMem(store, projectRoot, hit.id, { before: 1, after: 1 })).toBeNull();
+    });
+    closeStore(store);
+  });
+
+  it('keeps the row of a deleted transcript as before without OMC_MEMORY=1', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch(undefined, () => {
+      indexMemSources(store, projectRoot);
+      rmSync(join(transcriptDir, 'a-session.jsonl'));
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+    });
+    closeStore(store);
+  });
+
+  it('keeps the row of a transcript whose file fails for another reason than a missing file', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      // A file where the project folder belongs: the path of each row then fails with ENOTDIR, not ENOENT.
+      rmSync(transcriptDir, { recursive: true, force: true });
+      writeFileSync(transcriptDir, 'not a folder');
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+    });
+    closeStore(store);
+  });
+
+  it('skips the rows of a deleted transcript before the result limit is applied', () => {
+    // The deleted rows hold the word more often, so they rank first.
+    writeFileSync(join(transcriptDir, 'gone-session.jsonl'), [
+      line('sess-g', '2026-12-09T08:00:00.000Z', 'user', 'LIMITWORD LIMITWORD LIMITWORD in the deleted transcript'),
+      line('sess-g', '2026-12-09T08:00:01.000Z', 'user', 'LIMITWORD LIMITWORD LIMITWORD again in the deleted transcript'),
+    ].join('\n') + '\n');
+    writeFileSync(join(transcriptDir, 'live-session.jsonl'), line('sess-l', '2026-12-09T09:00:00.000Z', 'user', 'LIMITWORD once in the live transcript') + '\n');
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      rmSync(join(transcriptDir, 'gone-session.jsonl'));
+      expect(searchMem(store, projectRoot, { query: 'LIMITWORD', limit: 1 }).map((hit) => hit.session)).toEqual(['sess-l']);
+    });
+    closeStore(store);
+  });
+
+  it('keeps a transcript moved to the archive once, as its archive copy', () => {
+    const file = join(transcriptDir, 'a-session.jsonl');
+    const original = readFileSync(file);
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const old = new Date(Date.now() - 24 * 60 * 60_000);
+      utimesSync(file, old, old);
+      archiveTranscripts(listTranscripts().filter((transcript) => transcript.sessionId === 'a-session'), { move: true });
+      expect(existsSync(file)).toBe(false);
+
+      indexMemSources(store, projectRoot);
+      const hits = searchMem(store, projectRoot, { query: 'ECONNREFUSED' });
+      expect(hits.map((hit) => hit.session)).toEqual(['sess-a']);
+      expect(getMem(store, projectRoot, hits[0].id)?.text).toContain('ECONNREFUSED');
+
+      // The live file is back: its archive copy is left out while the live transcript of its session exists.
+      writeFileSync(file, original);
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+    });
+    closeStore(store);
+  });
+
+  it('does not list a deleted transcript in mem_search under OMC_MEMORY=1', async () => {
+    const tools = memTools(projectRoot);
+    const saved = process.env.OMC_MEMORY;
+    process.env.OMC_MEMORY = '1';
+    try {
+      expect((await tools.mem_search.handler({ query: 'ECONNREFUSED' }, {})).content[0].text).toContain('ECONNREFUSED');
+      rmSync(join(transcriptDir, 'a-session.jsonl'));
+      expect((await tools.mem_search.handler({ query: 'ECONNREFUSED' }, {})).content[0].text).toContain('no rows match');
+    } finally {
+      if (saved === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = saved;
+    }
+  });
+});
 
 describe('mem-search: off-record sessions', () => {
   let jevDir: string;
@@ -390,7 +707,7 @@ describe('mem-search: off-record sessions', () => {
     // without the off-record filter.
     withOffRecordSwitch(jevDir, () => {
       indexMemSources(store, projectRoot);
-      upsert(store, 'observation', 'obs-ref', [
+      upsert(store, 'observation', eventsRefOf(projectRoot), [
         { key: 'obsoff00001', pos: 1, text: 'OBSOFF observed in the off-record session', created: Date.now(), session: 'sess-off' },
       ]);
       expect(getMem(store, projectRoot, 'obsoff00001')).not.toBeNull();
@@ -521,7 +838,7 @@ describe('mem tools through the server bound to a directory', () => {
       })]);
       const store = openMemStore(plain)!;
       indexMemSources(store, plain);
-      upsert(store, 'observation', 'obs-ref', [
+      upsert(store, 'observation', eventsRefOf(plain), [
         { key: 'obsown00001', pos: 1, text: 'OBSWORD of the own session', created: Date.now(), session: 'sess-own' },
         { key: 'obsforeign1', pos: 1, text: 'OBSWORD of a foreign session', created: Date.now(), session: 'sess-foreign' },
       ]);
@@ -546,7 +863,7 @@ describe('mem tools through the server bound to a directory', () => {
       })]);
       const store = openMemStore(real)!;
       indexMemSources(store, real);
-      upsert(store, 'observation', 'obs-ref', [
+      upsert(store, 'observation', eventsRefOf(real), [
         { key: 'obsforeign2', pos: 1, text: 'OBSWORD of a foreign session', created: Date.now(), session: 'sess-foreign' },
       ]);
       expect(getMem(store, real, 'obsforeign2')).toBeNull();
@@ -573,5 +890,140 @@ describe('mem tools through the server bound to a directory', () => {
     writeFileSync(join(transcriptDir, 'long.jsonl'), [long, ...shorts].join('\n') + '\n');
     const found = await memTools(projectRoot).mem_search.handler({ query: 'needle', limit: 3 }, {});
     expect(idsOf(found.content[0].text)).toHaveLength(3);
+  });
+});
+
+describe('mem-search: the events of the memory location under OMC_MEMORY=1', () => {
+  beforeEach(() => {
+    // The memory location of a repository is its own .omc, where the observer writes the events: no state directory is set.
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_OBSERVATIONS', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** Stores one observation in the events database under `omcRoot`, as the observer does, and returns its row id. */
+  function storeObservation(omcRoot: string, title: string): number {
+    const db = openEvents(omcRoot, { create: true })!;
+    try {
+      return insertObservation(db, 'sess-obs', Date.UTC(2026, 11, 21, 9), { type: 'decision', title, narrative: 'n', files: 'src/x.ts', concepts: 'x' });
+    } finally {
+      closeEvents(db);
+    }
+  }
+
+  /** A git repository with one linked worktree. */
+  function repositoryWithWorktree(): { main: string; worktree: string } {
+    const main = tempDirUnderHome('omc-mem-obs-main-');
+    execFileSync('git', ['init', '-q', main]);
+    execFileSync('git', ['-C', main, '-c', 'user.name=omc', '-c', 'user.email=omc@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    const worktree = tempDirUnderHome('omc-mem-obs-linked-');
+    execFileSync('git', ['-C', main, 'worktree', 'add', '-q', worktree, '-b', 'omc-mem-obs-linked']);
+    return { main, worktree };
+  }
+
+  it('finds an observation of the repository memory from a linked worktree, under the row id the hooks write', async () => {
+    const { main, worktree } = repositoryWithWorktree();
+    // The observer writes to the memory location of the main worktree; the hook names each row from that same database path.
+    const root = await memoryOmcRoot(main);
+    const rowId = storeObservation(root!, 'OBSWORD chosen for the cache');
+
+    expect(await memoryOmcRoot(worktree)).toBe(root);
+    const found = await memTools(worktree).mem_search.handler({ query: 'OBSWORD', layer: 'observation' }, {});
+    expect(found.isError).toBeFalsy();
+    expect(found.content[0].text).toContain('OBSWORD chosen for the cache');
+    expect(idsOf(found.content[0].text)).toEqual([memRowId('observation', eventsDbPath(root!), rowId)]);
+  });
+
+  it('names the same row id through a symlink to the linked worktree', async () => {
+    const { main, worktree } = repositoryWithWorktree();
+    const link = join(tempDirUnderHome('omc-mem-obs-link-'), 'worktree');
+    symlinkSync(worktree, link);
+    const root = await memoryOmcRoot(main);
+    const rowId = storeObservation(root!, 'LINKWORD observed through a link');
+
+    expect(await memoryOmcRoot(link)).toBe(root);
+    const found = await memTools(link).mem_search.handler({ query: 'LINKWORD', layer: 'observation' }, {});
+    expect(idsOf(found.content[0].text)).toEqual([memRowId('observation', eventsDbPath(root!), rowId)]);
+  });
+
+  it('finds a summary of the repository memory from a linked worktree, when its checkout is the worktree', async () => {
+    const { main, worktree } = repositoryWithWorktree();
+    const db = openEvents((await memoryOmcRoot(main))!, { create: true })!;
+    try {
+      insertSummary(db, 'sess-sum', Date.parse('2026-12-04T08:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMWORD of the linked worktree',
+      }, realpathSync.native(worktree));
+    } finally {
+      closeEvents(db);
+    }
+
+    const found = await memTools(worktree).mem_search.handler({ query: 'SUMWORD', layer: 'summary' }, {});
+    expect(found.content[0].text).toContain('SUMWORD of the linked worktree');
+  });
+
+  it('leaves out the rows of an events database that is no longer the memory location', async () => {
+    const { main, worktree } = repositoryWithWorktree();
+    const checkout = realpathSync.native(worktree);
+    // Before OMC_MEMORY=1 the worktree kept its events in its own .omc, and the index holds their rows under that database.
+    vi.stubEnv('OMC_MEMORY', '0');
+    storeObservation(getOmcRoot(worktree), 'STALEWORD observed in the worktree');
+    const stale = openEvents(getOmcRoot(worktree), { create: true })!;
+    try {
+      insertSummary(stale, 'sess-same', Date.parse('2026-12-04T08:00:00.000Z'), { investigated: '', learned: '', completed: '', notes: 'STALESUM of the worktree' }, checkout);
+    } finally {
+      closeEvents(stale);
+    }
+    const store = openMemStore(worktree)!;
+    try {
+      indexMemSources(store, worktree);
+      expect(searchMem(store, worktree, { query: 'STALEWORD', kind: 'observation' })).toHaveLength(1);
+      expect(searchMem(store, worktree, { query: 'STALESUM', kind: 'summary' })).toHaveLength(1);
+
+      // Under OMC_MEMORY=1 the memory location is the .omc of the main worktree, another database with its own rows.
+      vi.stubEnv('OMC_MEMORY', '1');
+      const memoryRoot = (await memoryOmcRoot(main))!;
+      storeObservation(memoryRoot, 'CURRENTWORD observed in the memory location');
+      const current = openEvents(memoryRoot, { create: true })!;
+      try {
+        insertSummary(current, 'sess-same', Date.parse('2026-12-04T09:00:00.000Z'), { investigated: '', learned: '', completed: '', notes: 'CURRENTSUM of the memory location' }, checkout);
+      } finally {
+        closeEvents(current);
+      }
+      indexMemSources(store, worktree);
+
+      expect(searchMem(store, worktree, { query: 'STALEWORD', kind: 'observation' })).toEqual([]);
+      expect(searchMem(store, worktree, { query: 'STALESUM', kind: 'summary' })).toEqual([]);
+      expect(searchMem(store, worktree, { query: 'CURRENTWORD', kind: 'observation' })).toHaveLength(1);
+      expect(searchMem(store, worktree, { query: 'CURRENTSUM', kind: 'summary' })).toHaveLength(1);
+    } finally {
+      closeStore(store);
+    }
+  });
+
+  it('reads no events from a directory whose memory location is refused', async () => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-mem-refused-')));
+    createdDirs.push(home);
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('USERPROFILE', home);
+    // The events of the home directory sit in its default state root, which a refused memory location does not read.
+    storeObservation(getOmcRoot(home), 'REFUSEDWORD observed in the home directory');
+    expect(await memoryOmcRoot(home)).toBeNull();
+
+    const store = openMemStore(home)!;
+    try {
+      indexMemSources(store, home);
+      expect(searchMem(store, home, { query: 'REFUSEDWORD', kind: 'observation' })).toEqual([]);
+    } finally {
+      closeStore(store);
+    }
+    const found = await memTools(home).mem_search.handler({ query: 'REFUSEDWORD', layer: 'observation' }, {});
+    expect(found.content[0].text).toContain('no rows match');
   });
 });

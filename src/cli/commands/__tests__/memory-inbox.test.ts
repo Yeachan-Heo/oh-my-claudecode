@@ -10,6 +10,10 @@ import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
 import { inboxPathOf, readInbox, type InboxRow } from '../../../hooks/memory-capture/inbox.js';
 import { getWikiDir, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
+import { sha256Hex } from '../../../hooks/wiki/history.js';
+import { approvableOf } from '../../../features/memory/approvable.js';
+import { approveEntry, approvalStorePath, isApproved } from '../../../features/memory/approvals.js';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand } from '../memory-inbox.js';
 
 // A failed write of the project memory file on demand. saveProjectMemory only logs such a failure, so only a write that
@@ -285,6 +289,14 @@ describe('omc memory inbox', () => {
     expect(readInbox(project)).toEqual([]);
   });
 
+  it('accept without --as stores a note when OMC_MEMORY is off, and approves nothing', async () => {
+    const { logs, logger } = captureLogger();
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { workingDirectory: project }, logger)).toBe(0);
+
+    expect((await loadProjectMemory(project))?.customNotes.map(note => note.content)).toEqual([CANDIDATE.text]);
+    expect(logs.join('\n')).toContain(`Accepted ${CANDIDATE.id} as note.`);
+  });
+
   it('logs the unreadable tags that an accept replaces on an existing wiki page', async () => {
     ingestKnowledge(project, { title: CANDIDATE.text, content: 'Earlier text.', tags: ['memory-inbox'], category: 'reference', sources: [CANDIDATE.session] });
     const file = join(getWikiDir(project), resolvePageFilename(project, CANDIDATE.text));
@@ -294,5 +306,196 @@ describe('omc memory inbox', () => {
     expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'wiki', workingDirectory: project }, logger)).toBe(0);
     expect(logs.join('\n')).toMatch(/Warning: \S+: unreadable tags replaced by this ingest/);
     expect(logs.join('\n')).toContain(JSON.stringify(['tags:', '  key: value']));
+  });
+});
+
+describe('omc memory inbox with OMC_MEMORY=1', () => {
+  const ENV_KEYS = ['CLAUDE_CODE_SESSION_ID', 'HOME', 'OMC_HOME', 'OMC_JEV_LOG_DIR', 'OMC_MEMORY', 'OMC_STATE_DIR', 'USERPROFILE'] as const;
+  const saved: Record<string, string | undefined> = {};
+  let tempDir = '';
+  let project = '';
+
+  beforeEach(async () => {
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-inbox-memory-')));
+    process.env.HOME = join(tempDir, 'home');
+    process.env.USERPROFILE = process.env.HOME;
+    mkdirSync(process.env.HOME, { recursive: true });
+    process.env.OMC_HOME = join(tempDir, 'omc-home');
+    process.env.OMC_JEV_LOG_DIR = join(tempDir, 'jev');
+    process.env.OMC_MEMORY = '1';
+    project = join(tempDir, 'project');
+    mkdirSync(project, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
+    clearWorktreeCache();
+
+    // The memory switch moves the memory and the inbox, so both are written again under it.
+    await saveProjectMemory(project, createMemory(project));
+    mkdirSync(dirname(inboxPathOf(project)), { recursive: true });
+    writeFileSync(inboxPathOf(project), `${JSON.stringify(CANDIDATE)}\n`);
+  });
+
+  afterEach(() => {
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    clearWorktreeCache();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('accept without --as makes an approved wiki page, and names its place and consent', async () => {
+    const { logs, logger } = captureLogger();
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { workingDirectory: project }, logger)).toBe(0);
+
+    const filename = resolvePageFilename(project, CANDIDATE.text);
+    const file = join(getWikiDir(project), filename);
+    expect(isApproved(project, filename, sha256Hex(readFileSync(file)))).toBe(true);
+    expect(logs.join('\n')).toContain(`Accepted ${CANDIDATE.id} as wiki in ${file}. Approved: yes.`);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('accept into an existing wiki page approves it when the text it had was approved', async () => {
+    ingestKnowledge(project, { title: CANDIDATE.text, content: 'Earlier text.', tags: ['memory-inbox'], category: 'reference', sources: [CANDIDATE.session] });
+    const filename = resolvePageFilename(project, CANDIDATE.text);
+    const file = join(getWikiDir(project), filename);
+    approveEntry(project, filename, sha256Hex(readFileSync(file)));
+    const { logs, logger } = captureLogger();
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'wiki', workingDirectory: project }, logger)).toBe(0);
+
+    expect(readFileSync(file, 'utf-8')).toContain(CANDIDATE.text);
+    expect(isApproved(project, filename, sha256Hex(readFileSync(file)))).toBe(true);
+    expect(logs.join('\n')).toContain(`Accepted ${CANDIDATE.id} as wiki in ${file}. Approved: yes.`);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('accept into an existing wiki page is not approved when the text it had was not approved', async () => {
+    ingestKnowledge(project, { title: CANDIDATE.text, content: 'Earlier text.', tags: ['memory-inbox'], category: 'reference', sources: [CANDIDATE.session] });
+    const filename = resolvePageFilename(project, CANDIDATE.text);
+    const file = join(getWikiDir(project), filename);
+    const { logs, logger } = captureLogger();
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'wiki', workingDirectory: project }, logger)).toBe(0);
+
+    expect(readFileSync(file, 'utf-8')).toContain(CANDIDATE.text);
+    expect(isApproved(project, filename, sha256Hex(readFileSync(file)))).toBe(false);
+    expect(logs.join('\n')).toContain(`Accepted ${CANDIDATE.id} as wiki in ${file}. Approved: no.`);
+    expect(logs.join('\n')).toContain(`omc memory approve ${filename}`);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('accept as a note approves the note it stores', async () => {
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, captureLogger().logger)).toBe(0);
+
+    const note = (await loadProjectMemory(project))?.customNotes[0];
+    if (note === undefined) throw new Error('the note was not stored');
+    const approvable = approvableOf({ kind: 'note', note });
+    expect(isApproved(project, approvable.entryId, approvable.sha256)).toBe(true);
+  });
+
+  it('keeps the stored note, leaves the candidate out of the inbox, and reports the approval the store could not save', async () => {
+    mkdirSync(dirname(approvalStorePath()), { recursive: true });
+    writeFileSync(approvalStorePath(), '{ not json');
+    const { logs, logger } = captureLogger();
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, logger)).toBe(0);
+    expect((await loadProjectMemory(project))?.customNotes.map(note => note.content)).toEqual([CANDIDATE.text]);
+    expect(readInbox(project)).toEqual([]);
+    expect(logs.join('\n')).toContain('its approval was not saved');
+  });
+
+  it('refuses an accept in an off-record session, and keeps the candidate and the project memory as they were', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'inbox-off-record';
+    expect(setOffRecord({ sessionId: 'inbox-off-record', offRecord: true }, process.env)).toBe(true);
+    const { logs, logger } = captureLogger();
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, logger)).toBe(1);
+    expect(logs.join('\n')).toContain('off-record');
+    expect(readInbox(project)).toEqual([CANDIDATE]);
+    expect((await loadProjectMemory(project))?.customNotes).toEqual([]);
+  });
+});
+
+describe('omc memory inbox accept through the command', () => {
+  const ENV_KEYS = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_SESSION_ID', 'HOME', 'OMC_CLI_SKIP_PARSE', 'OMC_HOME', 'OMC_MEMORY', 'OMC_STATE_DIR', 'USERPROFILE'] as const;
+  const saved: Record<string, string | undefined> = {};
+  let originalCwd = '';
+  let tempDir = '';
+  let project = '';
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    for (const key of ENV_KEYS) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+    tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-inbox-command-')));
+    process.env.HOME = join(tempDir, 'home');
+    process.env.USERPROFILE = process.env.HOME;
+    process.env.CLAUDE_CONFIG_DIR = join(tempDir, 'claude');
+    process.env.OMC_HOME = join(tempDir, 'omc-home');
+    process.env.OMC_CLI_SKIP_PARSE = '1';
+    mkdirSync(process.env.HOME, { recursive: true });
+    project = join(tempDir, 'project');
+    mkdirSync(project, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
+    process.chdir(project);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    for (const key of ENV_KEYS) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+    clearWorktreeCache();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  /** Stores the candidate in the inbox of the project, under the memory switch that is set now. */
+  async function seed(): Promise<void> {
+    await saveProjectMemory(project, createMemory(project));
+    mkdirSync(dirname(inboxPathOf(project)), { recursive: true });
+    writeFileSync(inboxPathOf(project), `${JSON.stringify(CANDIDATE)}\n`);
+  }
+
+  /** Runs `omc memory inbox accept <id>` through the real command program, and returns the lines it printed. */
+  async function acceptThroughCommand(): Promise<string[]> {
+    const { buildProgram } = await import('../../index.js');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await buildProgram().parseAsync(['node', 'omc', 'memory', 'inbox', 'accept', CANDIDATE.id], { from: 'node' });
+      return log.mock.calls.map(call => String(call[0]));
+    } finally {
+      log.mockRestore();
+    }
+  }
+
+  it('without --as makes an approved wiki page when OMC_MEMORY=1', async () => {
+    process.env.OMC_MEMORY = '1';
+    await seed();
+
+    const printed = await acceptThroughCommand();
+
+    const filename = resolvePageFilename(project, CANDIDATE.text);
+    const file = join(getWikiDir(project), filename);
+    expect(isApproved(project, filename, sha256Hex(readFileSync(file)))).toBe(true);
+    expect(printed.join('\n')).toContain(`Accepted ${CANDIDATE.id} as wiki in ${file}. Approved: yes.`);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('without --as stores a note when OMC_MEMORY is off', async () => {
+    await seed();
+
+    const printed = await acceptThroughCommand();
+
+    expect((await loadProjectMemory(project))?.customNotes.map(note => note.content)).toEqual([CANDIDATE.text]);
+    expect(printed.join('\n')).toContain(`Accepted ${CANDIDATE.id} as note.`);
+    expect(readInbox(project)).toEqual([]);
   });
 });

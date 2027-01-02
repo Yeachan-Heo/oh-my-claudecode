@@ -50,7 +50,7 @@ import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, filterOnlyTools, parseOnlyTools, tagCategory } from './disable-tools.js';
-import { callDirectoryOf, inCallDirectory } from './client-project.js';
+import { ClientRoots, inCallDirectory, resolveCallDirectory } from './client-project.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
@@ -201,27 +201,34 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
 /**
  * The tools the standalone server lists and calls. Without OMC_ONLY_TOOLS these are all the built-in tools. With it, only the
  * tools of the named group remain, and each call of them runs in its own directory (client-project.ts). An unknown group throws,
- * so a server started with it does not start. The environment and the start directory are passed in so tests can build the list
- * for any setting without changing process.env or the working directory.
+ * so a server started with it does not start. The environment, the start directory and the client's roots are passed in so tests can
+ * build the list for any setting without changing process.env or the working directory.
  */
-export function standaloneTools(env: OptInEnv = process.env, startDirectory?: string): ToolDef[] {
+export function standaloneTools(env: OptInEnv = process.env, startDirectory?: string, roots: ClientRoots = new ClientRoots()): ToolDef[] {
   const group = parseOnlyTools(env.OMC_ONLY_TOOLS);
   const built = buildAllTools(group === undefined ? env : onlyToolsEnv(env));
   const tools = filterOnlyTools(built, group);
   if (group === undefined) return tools;
   const start = startDirectory ?? process.cwd();
-  return tools.map((tool) => bindToCallDirectory(tool, env, start));
+  return tools.map((tool) => bindToCallDirectory(tool, env, start, roots));
 }
 
 /**
- * A tool of the memory group, run in the directory of its call. The directory is settled when the call starts; a call whose directory
- * is refused is answered with the reason. The workingDirectory of the call is replaced, so it cannot move the call to another directory.
+ * A tool of the memory group, run in the directory of its call. The directory is settled when the call starts, from the client's roots
+ * (client-project.ts); a call whose directory is refused is answered with the reason. The workingDirectory of the call is replaced, so
+ * it cannot move the call to another directory.
  */
-function bindToCallDirectory(tool: ToolDef, env: OptInEnv, startDirectory: string): ToolDef {
+function bindToCallDirectory(tool: ToolDef, env: OptInEnv, startDirectory: string, roots: ClientRoots): ToolDef {
   return {
     ...tool,
     handler: async (args, options) => {
-      const directory = callDirectoryOf(env, startDirectory);
+      const requested = typeof args === 'object' && args !== null ? (args as { workingDirectory?: unknown }).workingDirectory : undefined;
+      const directory = await resolveCallDirectory(
+        env,
+        startDirectory,
+        roots,
+        typeof requested === 'string' && requested !== '' ? requested : undefined,
+      );
       if (!directory.ok) {
         return { content: [{ type: 'text' as const, text: `Memory refused: ${directory.reason}` }], isError: true };
       }

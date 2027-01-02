@@ -261,6 +261,7 @@ export function fixtureModel(): PanelModel {
     feature('hand-core', 'sessions', { canToggle: false, offeredByHand: true, howTo: 'Run `omc sample init` in your shell.' }),
     feature('extras-core', 'cost'),
     feature('paid-side', 'cost', { effects: [COSTS] }),
+    feature('memory', 'memory', { title: 'Decision memory' }),
     ...fillers().map((bundle) => feature(bundle.core[0]?.feature ?? bundle.id, bundle.group)),
   ];
   return { groups: GROUPS, features };

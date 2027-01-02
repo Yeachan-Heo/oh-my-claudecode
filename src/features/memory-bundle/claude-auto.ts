@@ -9,6 +9,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
+import { globalWikiOf } from '../memory/global.js';
+import { memoryWriteRefusal } from '../memory/write-gate.js';
 import { type ImportItem, importText, importedVersions, isImported, normalizedDigest, storeImported } from './imported.js';
 
 /** A watched file larger than this is skipped. */
@@ -177,21 +179,31 @@ function sourcesFor(projectRoot: string, source: string | undefined, all: boolea
   return { dirs: existsSync(own) ? [checkAutoMemorySource(own)] : [], refused: [] };
 }
 
+/** A note the import would store. `stale` when the target already holds an earlier version of the same source. */
+export interface PendingNote {
+  path: string;
+  stale: boolean;
+}
+
 export interface ClaudeAutoOptions {
   projectRoot: string;
   source?: string;
   all?: boolean;
+  /** Store into the global library instead of the project's wiki. */
+  global?: boolean;
   dryRun?: boolean;
 }
 
 /**
  * Imports the Claude auto memory files as reference pages tagged `imported` and `claude-auto`. A file whose normalised text was
- * imported before is skipped. A dry run reports what would be stored and writes nothing.
+ * imported before is skipped. A dry run reports what would be stored and writes nothing. With `global` the pages go to the global
+ * library; the state keeps the path and the sum of each note.
  */
-export function importClaudeAutoMemory(options: ClaudeAutoOptions): ImportCounts & { ignoredIndex: boolean; refusedSources: string[] } {
-  const counts = { ...emptyCounts(), ignoredIndex: false, refusedSources: [] as string[] };
+export function importClaudeAutoMemory(options: ClaudeAutoOptions): ImportCounts & { ignoredIndex: boolean; refusedSources: string[]; pending: PendingNote[] } {
+  const target = options.global === true ? globalWikiOf(options.projectRoot) : options.projectRoot;
+  const counts = { ...emptyCounts(), ignoredIndex: false, refusedSources: [] as string[], pending: [] as PendingNote[] };
   const items: ImportItem[] = [];
-  const known = importedVersions(options.projectRoot, 'claude-auto');
+  const known = importedVersions(target, 'claude-auto');
   const sources = sourcesFor(options.projectRoot, options.source, options.all === true);
   counts.refusedSources = sources.refused;
   for (const dir of sources.dirs) {
@@ -209,19 +221,24 @@ export function importClaudeAutoMemory(options: ClaudeAutoOptions): ImportCounts
         tags: ['imported', 'claude-auto'],
         content: file.body,
         source: `import:claude-auto:${normalizedDigest(file.path).slice(0, 12)}`,
+        path: file.path,
       };
       if (isImported(known, item)) {
         counts.unchanged++;
         continue;
       }
       items.push(item);
+      counts.pending.push({ path: file.path, stale: known.has(item.source) });
     }
   }
   if (options.dryRun === true) {
     counts.wouldWrite = items.length;
     return counts;
   }
-  const stored = storeImported(options.projectRoot, 'claude-auto', items);
+  // Refused in an off-record session, as every memory write is, before anything is stored.
+  const refusal = memoryWriteRefusal();
+  if (refusal !== null) throw new Error(refusal);
+  const stored = storeImported(target, 'claude-auto', items);
   counts.written = stored.written;
   return counts;
 }

@@ -384,6 +384,17 @@ describe('approvable entries', () => {
     expect(approvableOf({ kind: 'claim', claim: claimOf('claim.1', 'x') }).entryId).toMatch(/^claim-[0-9a-f]{24}$/);
   });
 
+  it('holds the approval of a claim only for the recall summary that was approved', () => {
+    const dir = plainDir('claims');
+    const approved = approvableOf({ kind: 'claim', claim: claimOf('claim-1', 'Deploy is on Thursday') });
+    approveEntry(dir, approved.entryId, approved.sha256);
+
+    expect(isApproved(dir, approved.entryId, approved.sha256)).toBe(true);
+    const changed = approvableOf({ kind: 'claim', claim: claimOf('claim-1', 'Deploy is on Friday') });
+    expect(changed.entryId).toBe(approved.entryId);
+    expect(isApproved(dir, changed.entryId, changed.sha256)).toBe(false);
+  });
+
   it('accepts the identifiers an approval stores, and refuses any other name', () => {
     for (const id of ['deploy.md', 'note-0123456789ab', 'dir-a1b2c3d4', `claim-${'a'.repeat(24)}`]) {
       expect(isApprovableEntryId(id), id).toBe(true);

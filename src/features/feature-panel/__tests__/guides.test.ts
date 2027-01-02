@@ -241,6 +241,43 @@ describe('guides: the team and browser wording', () => {
   });
 });
 
+describe('guides: first use of memory', () => {
+  const recall = guides.features['memory-recall'];
+
+  it('names the remember request and the approval command in the after text', () => {
+    expect(recall?.after).toContain('omc: remember');
+    expect(recall?.after).toContain('omc memory approve <id>');
+  });
+
+  it('says that notes and claims come back with OMC_MEMORY=1, not only without it, and names no rules', () => {
+    const does = recall?.does ?? '';
+    expect(does).toMatch(/with OMC_MEMORY=1[^.]*\bnotes\b/i);
+    expect(does).not.toMatch(/without OMC_MEMORY=1[^.]*\bnotes\b/i);
+    expect(does).not.toMatch(/\brules?\b/i);
+  });
+});
+
+describe('guides: the memory sets', () => {
+  it('names the change record in the project memory guide, and not in the copies guide', () => {
+    const copies = guides.bundles['memory-copies'];
+    const copiesText = [copies?.does, copies?.after, copies?.youNeed].join(' ');
+    expect(copiesText).not.toMatch(/change record|record of changes/i);
+    expect(guides.bundles['project-memory']?.after).toContain('the change record');
+  });
+});
+
+describe('guides: the protection set and off-record', () => {
+  const protection = guides.bundles['private-data'];
+
+  it('does not name off-record in what the protection set does', () => {
+    expect(protection?.does ?? '').not.toMatch(/off[- ](the )?record/i);
+  });
+
+  it('points from the protection set to the project memory set for off-record', () => {
+    expect(protection?.after ?? '').toMatch(/off-record[^.]*Project memory set/);
+  });
+});
+
 describe('guides: names and imports', () => {
   it('names only OMC_ variables that the registry or the code reads', async () => {
     const inputs = await readInputs(REPO_ROOT);

@@ -85,6 +85,15 @@ describe('administrator configuration', () => {
     expect(loadProviderConfig(rawConfig({ provider: { type: 'mem0', baseUrl: 'https://memory.example.com/api', tokenEnv: TOKEN_ENV, dialectPath: join(dir, 'dialect.json') } }))).toBeNull();
   });
 
+  it('limits the baseUrl to 512 characters', () => {
+    const providerAt = (baseUrl: string) => ({ type: 'mem0', baseUrl, tokenEnv: TOKEN_ENV, dialectPath: join(dir, 'dialect.json') });
+    // The scheme takes 8 characters and the domain suffix 12: 492 letters fill the limit exactly.
+    const atLimit = `https://${'a'.repeat(492)}.example.com`;
+    expect(atLimit).toHaveLength(512);
+    expect(loadProviderConfig(rawConfig({ provider: providerAt(atLimit) }))).not.toBeNull();
+    expect(loadProviderConfig(rawConfig({ provider: providerAt(`https://${'a'.repeat(493)}.example.com`) }))).toBeNull();
+  });
+
   it('accepts http only for the literal loopback addresses', () => {
     mkdirSync(dir, { recursive: true });
     const v4 = rawConfig({ provider: { type: 'http', baseUrl: 'http://127.0.0.1:8080', tokenEnv: TOKEN_ENV, dialectPath: join(dir, 'dialect.json') } });
@@ -110,6 +119,12 @@ describe('administrator configuration', () => {
     expect(loadProviderConfig(env, project)).toBeNull();
     symlinkSync(join(project, 'external-memory.json'), join(dir, 'link.json'));
     expect(loadProviderConfig({ ...env, OMC_MEMORY_EXTERNAL_CONFIG: join(dir, 'link.json') }, project)).toBeNull();
+    // Loopback addresses are refused inside the project too: the location decides, not the address.
+    // The control written outside the project loads, so the refusal comes from the location.
+    expect(loadProviderConfig(writeProviderFiles(dir, 'http://[::1]:1'), project)).not.toBeNull();
+    for (const origin of ['http://127.0.0.1:1', 'http://[::1]:1']) {
+      expect(loadProviderConfig(writeProviderFiles(project, origin), project)).toBeNull();
+    }
   });
 
   it('takes the whole repository as the project when the given directory is inside it', () => {
@@ -646,6 +661,22 @@ describe('disableExternalLLM at the provider', () => {
       expect(result.content.map(part => part.text).join('')).toContain('"content":"alpha"');
     });
     expect(service.requests).toHaveLength(1);
+  });
+
+  it('lists the search tool at an IPv4 or IPv6 loopback address under the switch, and not at a remote one', async () => {
+    const project = join(dir, 'project');
+    mkdirSync(project);
+    for (const origin of ['http://127.0.0.1:1', 'http://[::1]:1']) {
+      const env = writeProviderFiles(dir, origin, { autoRecall: false });
+      await inDirectory(project, async () => {
+        writeSwitch(project);
+        expect(externalMemoryToolsFor(env)).toHaveLength(1);
+      });
+    }
+    const remote = writeProviderFiles(dir, 'https://memory.example.com', { autoRecall: false });
+    await inDirectory(project, async () => {
+      expect(externalMemoryToolsFor(remote)).toEqual([]);
+    });
   });
 });
 

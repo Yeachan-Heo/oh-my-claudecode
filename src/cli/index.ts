@@ -149,6 +149,7 @@ import { resolveSessionStateAnchor } from '../lib/worktree-paths.js';
 import {
   commandGlobalWiki,
   commandMemoryRoot,
+  registerMemoryConsolidateCommand,
   memoryDiagnoseCommand,
   memoryHistoryCommand,
   memoryReportCommand,
@@ -2128,10 +2129,11 @@ memoryCmd
   .command('index')
   .description('Build or refresh the memory index')
   .option('--force', 'Rebuild from nothing, which also re-embeds after a model change')
+  .option('--dry-run', 'Print the documents each index would hold; write nothing and send no embedding request')
   .action(async (options) => {
     const root = commandMemoryRoot(memoryProjectRoot);
     if (root === null) process.exit(1);
-    const exitCode = await memoryIndexCommand(root, { force: options.force });
+    const exitCode = await memoryIndexCommand(root, { force: options.force, dryRun: options.dryRun });
     if (exitCode !== 0) process.exit(exitCode);
   });
 
@@ -2269,8 +2271,8 @@ memoryInboxCmd
 memoryInboxCmd
   .command('accept <id>')
   .description('Move a candidate into project memory as a note or directive, or into the wiki')
-  .addOption(new Option('--as <kind>', 'Where the candidate goes').choices(['note', 'directive', 'wiki']).default('note'))
-  .action(async (id: string, options: { as: InboxKind }) => {
+  .addOption(new Option('--as <kind>', 'Where the candidate goes (default: a wiki page with OMC_MEMORY=1, else a note)').choices(['note', 'directive', 'wiki']))
+  .action(async (id: string, options: { as?: InboxKind }) => {
     const exitCode = await memoryInboxAcceptCommand(id, { as: options.as, workingDirectory: process.cwd() });
     if (exitCode !== 0) process.exit(exitCode);
   });
@@ -2331,6 +2333,7 @@ registerMemoryPublishCommands(memoryCmd);
 registerMemoryBackupCommands(memoryCmd);
 registerMemoryChangesCommand(memoryCmd);
 registerMemoryRelocateCommand(memoryCmd);
+registerMemoryConsolidateCommand(memoryCmd);
 registerMemoryModeCommand(memoryCmd);
 registerMemoryEntryCommands(memoryCmd);
 registerMemoryProjectsCommands(memoryCmd);

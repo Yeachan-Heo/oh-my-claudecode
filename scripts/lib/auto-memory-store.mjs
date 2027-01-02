@@ -14,6 +14,8 @@ import { withStateFileLockSync } from './state-lock.mjs';
 import { memorySwitch } from './memory-switch.cjs';
 import { resolveOmcStateRoot } from './state-root.mjs';
 import { memoryOmcRoot, memoryProjectRootOf } from './memory-root.mjs';
+import { offRecordEverSync } from './off-record-gate.mjs';
+import { upsertExtract } from './observation-store.mjs';
 
 export const SUMMARY_CHARS = 1500;
 export const MAX_SESSIONS_PER_RUN = 8;
@@ -234,8 +236,25 @@ export function draftCount(dir) {
   }
 }
 
-// The summary text of the store, or '' when there is none.
+// True when the index of the summary (MEMORY.md, one `- <session>: ` line per session) names a session that was ever off-record: the summary then
+// holds that session's text. False when there is no index.
+export function summaryNamesOffRecord(dir, env = process.env) {
+  let text;
+  try {
+    text = readFileSync(join(dir, 'MEMORY.md'), 'utf8');
+  } catch {
+    return false;
+  }
+  return text.split('\n').some((line) => {
+    const sid = /^- (.+?): /.exec(line)?.[1];
+    return sid !== undefined && offRecordEverSync(sid, env);
+  });
+}
+
+// The summary text of the store, or '' when there is none, or when it names an off-record session (see summaryNamesOffRecord): the session start
+// reads it, so it must not carry that session's text until the next rebuild writes the summary again.
 export function readSummary(dir) {
+  if (summaryNamesOffRecord(dir)) return '';
   try {
     return readFileSync(join(dir, 'memory_summary.md'), 'utf8').trim();
   } catch {
@@ -244,7 +263,8 @@ export function readSummary(dir) {
 }
 
 // Registry of the sessions read so far: { [sessionId]: { mtimeMs, state, at, cwd } }. The optional cwd is the working directory the session ran in,
-// kept so that its extract can still be summarized once its transcript is gone (see auto-memory.mjs). A missing or damaged file is an empty registry.
+// kept so that its extract can still be summarized once its transcript is gone (see auto-memory.mjs). The observer's sessions also keep `owner`
+// ('observer'), their directories `cwds` and `dirsAt` (the transcript time they were read at), see gateObserverSessions. A missing or damaged file is an empty registry.
 export function readJobs(dir) {
   try {
     const value = JSON.parse(readFileSync(join(dir, 'jobs.json'), 'utf8'));
@@ -258,6 +278,39 @@ export function readJobs(dir) {
 // keeps its entry, and the sessions of this rebuild take their new entries.
 export function writeJobs(dir, jobs) {
   atomicWriteFileSync(join(dir, 'jobs.json'), `${JSON.stringify({ ...readJobs(dir), ...jobs }, null, 2)}\n`);
+}
+
+// Imports the extracts of the store (raw/<session>.md) into the session records of the events database: one extract per session, with the
+// session's working directory as its checkout (the registry keeps it). The raw files are read before the transaction, so the write lock is held
+// for the writes only. A session that was ever off-record is skipped before it is read and again before it is written (see off-record-gate.mjs).
+// The raw files stay. The import is repeatable: a second run over the same files changes nothing. Returns the number of records written or changed.
+// A database error throws; the next run imports again.
+export function importExtracts(db, dir, env = process.env) {
+  const rawDir = join(dir, 'raw');
+  if (!existsSync(rawDir)) return 0;
+  const jobs = readJobs(dir);
+  const extracts = [];
+  for (const name of readdirSync(rawDir).sort()) {
+    if (!name.endsWith('.md')) continue;
+    const session = name.slice(0, -'.md'.length);
+    if (!SESSION_ID_PATTERN.test(session) || offRecordEverSync(session, env)) continue;
+    const file = join(rawDir, name);
+    extracts.push({
+      session,
+      ts: Math.trunc(statSync(file).mtimeMs),
+      checkout: typeof jobs[session]?.cwd === 'string' ? jobs[session].cwd : '',
+      text: readFileSync(file, 'utf8'),
+    });
+  }
+  let changed = 0;
+  db.transaction(() => {
+    for (const { session, ts, checkout, text } of extracts) {
+      // Checked again just before the write: a session switched off-record while the files were read is not stored.
+      if (offRecordEverSync(session, env)) continue;
+      if (upsertExtract(db, session, ts, checkout, text)) changed += 1;
+    }
+  })();
+  return changed;
 }
 
 // A new owner id for the lease of one process.

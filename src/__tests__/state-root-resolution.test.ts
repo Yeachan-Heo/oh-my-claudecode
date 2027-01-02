@@ -14,8 +14,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { getOmcRoot, clearWorktreeCache, validateWorkingDirectory } from '../lib/worktree-paths.js';
+import { delimiter, join, resolve } from 'node:path';
+import { getOmcRoot, getProjectIdentifier, clearWorktreeCache, validateWorkingDirectory } from '../lib/worktree-paths.js';
 import { teamIdentityCwd, teamOmcRoot, teamStateRoot } from '../team/state-paths.js';
 
 const NODE = process.execPath;
@@ -898,6 +898,94 @@ describe('team state anchored at the repository root', () => {
 });
 
 /**
+ * A linked worktree without an origin takes the identity of its primary checkout on git before 2.31, which has no
+ * --path-format=absolute. The TypeScript resolver and state-root.mjs must name the same centralized state directory.
+ */
+describe.skipIf(process.platform === 'win32')('linked worktree identity on git without --path-format', () => {
+  const STATE_ROOT_MJS = join(REPO_ROOT, 'scripts', 'lib', 'state-root.mjs');
+  const MJS_PROGRAM = `const { repositoryIdentifierOfRoot } = await import(${JSON.stringify(STATE_ROOT_MJS)});\nconsole.log(repositoryIdentifierOfRoot(process.argv[1]));`;
+  const GIT_IDENTITY_ENV = {
+    GIT_AUTHOR_NAME: 'test',
+    GIT_AUTHOR_EMAIL: 'test@test.com',
+    GIT_COMMITTER_NAME: 'test',
+    GIT_COMMITTER_EMAIL: 'test@test.com',
+  };
+  let tempDir: string;
+  let primary: string;
+  let linked: string;
+  let previousPath: string | undefined;
+  let previousStateDir: string | undefined;
+
+  beforeEach(() => {
+    previousPath = process.env.PATH;
+    previousStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-old-git-identity-')));
+    primary = join(tempDir, 'primary');
+    linked = join(tempDir, 'linked');
+    mkdirSync(primary, { recursive: true });
+    const gitEnv = { ...process.env, ...GIT_IDENTITY_ENV };
+    execFileSync('git', ['init', '-q'], { cwd: primary, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'init'], { cwd: primary, stdio: 'pipe', env: gitEnv });
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'linked-branch', linked], { cwd: primary, stdio: 'pipe', env: gitEnv });
+    // A git wrapper first on PATH: it echoes --path-format=absolute as an unknown option, as git before 2.31 does, and runs
+    // git without that flag. The real git is looked up before PATH changes.
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf-8' }).trim();
+    const binDir = join(tempDir, 'old-git-bin');
+    mkdirSync(binDir);
+    writeFileSync(
+      join(binDir, 'git'),
+      [
+        '#!/bin/sh',
+        'left=$#',
+        'while [ "$left" -gt 0 ]; do',
+        '  arg=$1',
+        '  shift',
+        '  left=$((left - 1))',
+        '  if [ "$arg" = "--path-format=absolute" ]; then',
+        '    echo "unknown option: --path-format=absolute"',
+        '  else',
+        '    set -- "$@" "$arg"',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${binDir}${delimiter}${previousPath ?? ''}`;
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    if (previousPath === undefined) delete process.env.PATH;
+    else process.env.PATH = previousPath;
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+    clearWorktreeCache();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('gives a linked worktree the identity of its primary checkout in TypeScript and in state-root.mjs', () => {
+    const expected = getProjectIdentifier(primary);
+    expect(getProjectIdentifier(linked)).toBe(expected);
+    const identityOf = (dir: string): string => execFileSync(NODE, ['--input-type=module', '-e', MJS_PROGRAM, dir], {
+      encoding: 'utf-8',
+      env: buildHookEnv(),
+      timeout: 15000,
+    }).trim();
+    expect(identityOf(linked)).toBe(expected);
+    expect(identityOf(primary)).toBe(expected);
+  });
+
+  it('names one centralized state root for the primary checkout and its linked worktree', () => {
+    const env = { ...process.env, OMC_STATE_DIR: join(tempDir, 'central') };
+    expect(getOmcRoot(linked, env)).toBe(getOmcRoot(primary, env));
+    expect(getOmcRoot(linked, env).startsWith(join(tempDir, 'central'))).toBe(true);
+  });
+});
+
+/**
  * OMC_STATE_TMP_ROOTS_SENSITIVE=1 makes subdirectories of /tmp and /private/tmp sensitive for a workspace marker
  * (isSensitiveStateLocation in src/lib/worktree-paths.ts). The hook copy state-root.mjs reads the switch, and state-root.cjs
  * delegates to it, so a hook that runs without a built dist picks the state root the CLI picks.
@@ -1011,9 +1099,12 @@ describe.skipIf(process.platform === 'win32')('workspace walk stops at $HOME', (
   const findFrom = (program: string, start: string, home: string): string => {
     process.env.HOME = home;
     process.env.USERPROFILE = home;
+    // An inherited OMC_DISABLE_MULTIREPO would turn the walk off and make these assertions test nothing.
+    const env = buildHookEnv();
+    delete env.OMC_DISABLE_MULTIREPO;
     return execFileSync(NODE, ['--input-type=module', '-e', program, start], {
       encoding: 'utf-8',
-      env: buildHookEnv(),
+      env,
       timeout: 15000,
     }).trim();
   };

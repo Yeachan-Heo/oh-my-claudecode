@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, it, expect, beforeEach, afterEach } from "vitest";
 import { execFileSync } from "child_process";
+import { createHash } from "crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { dirname, join } from "path";
@@ -35,8 +36,10 @@ const HOOK_SCRIPTS: Array<[string, string]> = [
 const TRUNCATION_NOTICE = "[truncated to preserve SessionStart context budget]";
 const SENTINEL = "END-OF-PRIORITY-CONTEXT-SENTINEL";
 const REPO_ROOT = join(__dirname, "..", "..");
-// The session id runHook gives the payload.
+// The session id runHook gives the payload by default.
 const SESSION_ID = "budget-env";
+// A later session of the same project. Its length matches SESSION_ID, so the context sizes of two starts compare directly.
+const LATER_SESSION_ID = "budget-two";
 // Bridge bundles that stand in for dist/hooks/memory-recall-bridge.cjs: the memory module fails, or does not answer in time.
 const REJECTING_BRIDGE = 'module.exports = new Proxy({ sessionStartMemory: () => Promise.reject(new Error("stub failure")) }, { get: (target, name) => (name in target ? target[name] : () => null) });\n';
 // The same bridge, but it records the call in a marker file before it never answers: the test checks that the start called it.
@@ -56,12 +59,13 @@ function runHook(
   home: string,
   extraEnv: Record<string, string>,
   source = "startup",
+  sessionId = SESSION_ID,
 ): string {
   const stdout = execFileSync(NODE, [script], {
     input: JSON.stringify({
       hook_event_name: "SessionStart",
       source,
-      session_id: "budget-env",
+      session_id: sessionId,
       cwd: project,
     }),
     encoding: "utf-8",
@@ -545,6 +549,44 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context.slice(header, context.indexOf("FRAME-RULE-MARK"))).not.toContain("[REFERENCE ONLY]");
   }, 30_000);
 
+  // The same copy with a summary path: the project memory storage and the rules finder are stubs, so the fixture formatter builds the summary.
+  function scriptWithSummary(formatter: string): string {
+    const script = scriptWithFormatter(formatter);
+    const hooks = join(dirname(dirname(script)), "dist", "hooks");
+    writeFileSync(
+      join(hooks, "project-memory", "storage.js"),
+      "export async function loadProjectMemory() { return { version: '1.0.0', userDirectives: [], customNotes: [], hotPaths: [{ path: 'src/hot.ts', accessCount: 1, lastAccessed: 0, type: 'file' }] }; }\n",
+      "utf-8",
+    );
+    mkdirSync(join(hooks, "rules-injector"), { recursive: true });
+    writeFileSync(join(hooks, "rules-injector", "finder.js"), "export function findProjectRoot(directory) { return directory; }\n", "utf-8");
+    return script;
+  }
+
+  const FRAMED_SUMMARY = `${FRAME_FIXTURE}\n\nFRAMED-SUMMARY-MARK`;
+  const SUMMARY_FORMATTER =
+    `export const PROJECT_MEMORY_FRAME = ${JSON.stringify(FRAME_FIXTURE)};\n` +
+    "export function formatContextSummary() { return 'PLAIN-SUMMARY-MARK'; }\n" +
+    `export function formatContextSummaryWithFrame() { return ${JSON.stringify(FRAMED_SUMMARY)}; }\n`;
+
+  it("shows the frame once when the rules message carries it, and the summary after it stays plain", async () => {
+    await seedDirective("FRAME-ONCE-RULE-MARK");
+    const script = scriptWithSummary(SUMMARY_FORMATTER);
+    const context = runHook(script, project, home, { OMC_MEMORY: "1", OMC_PROJECT_MEMORY_FRAME: "1", CLAUDE_PLUGIN_ROOT: "" });
+    expect(context.split(FRAME_FIXTURE)).toHaveLength(2);
+    expect(context).toContain(`[MEMORY RULES]\n\n${FRAME_FIXTURE}\n\n`);
+    expect(context).toContain("PLAIN-SUMMARY-MARK");
+    expect(context).not.toContain("FRAMED-SUMMARY-MARK");
+  }, 30_000);
+
+  it("shows the frame once in the summary when the start shows no rules", async () => {
+    const script = scriptWithSummary(SUMMARY_FORMATTER);
+    const context = runHook(script, project, home, { OMC_MEMORY: "1", OMC_PROJECT_MEMORY_FRAME: "1", CLAUDE_PLUGIN_ROOT: "" });
+    expect(context.split(FRAME_FIXTURE)).toHaveLength(2);
+    expect(context).toContain("FRAMED-SUMMARY-MARK");
+    expect(context).not.toContain("PLAIN-SUMMARY-MARK");
+  }, 30_000);
+
   it("keeps the rules outside the untrusted-data envelope", async () => {
     await seedDirective("ENVELOPE-RULE-MARK");
     writeApprovedPage("deploy.md", "Deploy", "Deploy ships on Thursday");
@@ -657,7 +699,7 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context).not.toContain("[MEMORY CONTEXT]");
   });
 
-  it("counts a page as shown only when the output carries its memory section whole", () => {
+  it("counts a page as shown only when the output carries its line", () => {
     writeApprovedPage("deploy.md", "Deploy", "Deploy ships on Thursday");
     const memoryRoot = resolvedMemoryRoot();
     // A budget that cannot hold the memory section: the section is left out, so its page is not recorded.
@@ -668,6 +710,121 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context).toContain("(wiki:deploy)");
     expect(Object.keys(readState(memoryRoot, SESSION_ID).injected)).toContain("wiki:deploy");
   });
+
+  // Eight approved pages, one line each, as the memory module gives them. Each line is about 180 characters.
+  const PAGE_LINES = Array.from({ length: 8 }, (_, index) => `- Page ${index} (wiki:page-${index}): PAGE-${index}-MARK ${"filler ".repeat(20)}`);
+
+  function pagesAnswer(lines: string[]): unknown {
+    return {
+      blocks: [{ kind: "pages", text: lines.join("\n") }],
+      shown: lines.map((_, index) => ({ id: `wiki:page-${index}`, sha256: `page-sha-${index}`, preview: `PAGE-${index}-MARK` })),
+      waitingLine: null,
+    };
+  }
+
+  function emptyAnswer(): unknown {
+    return { blocks: [], shown: [], waitingLine: null };
+  }
+
+  // The indexes of the pages whose line the context carries.
+  function visiblePages(context: string): number[] {
+    return PAGE_LINES.map((_, index) => index).filter((index) => context.includes(`(wiki:page-${index}): `));
+  }
+
+  function committedIds(marker: string): string[] {
+    return (JSON.parse(readFileSync(marker, "utf-8")) as { shown: Array<{ id: string }> }).shown.map((item) => item.id);
+  }
+
+  // A plan of this branch, written by another session, so the start offers its full form as the plan test above does.
+  function writeBranchPlan(): void {
+    const planPath = join(project, ".omc", "plans", "small-plan.md");
+    mkdirSync(dirname(planPath), { recursive: true });
+    mkdirSync(join(project, ".omc", "state"), { recursive: true });
+    writeFileSync(planPath, "# Small plan\n\n- [ ] finish the work\n\nPLAN-TAIL-MARK\n", "utf-8");
+    const branch = readFileSync(join(project, ".git", "HEAD"), "utf-8").trim().replace(/^ref: refs\/heads\//, "");
+    writeFileSync(
+      join(project, ".omc", "state", "plan-pointer.jsonl"),
+      `${JSON.stringify({ path: planPath, session_id: "another-session", branch, recorded_at: new Date().toISOString() })}\n`,
+      "utf-8",
+    );
+  }
+
+  // A PreCompact checkpoint of a session of this project, restored by a compaction start of that session.
+  function writeCheckpoint(name: string, sessionId: string): void {
+    const checkpoints = join(project, ".omc", "state", "checkpoints");
+    mkdirSync(checkpoints, { recursive: true });
+    writeFileSync(
+      join(checkpoints, `${name}.json`),
+      JSON.stringify({ session_id: sessionId, created_at: new Date().toISOString(), trigger: "auto", active_modes: {} }),
+      "utf-8",
+    );
+  }
+
+  it("keeps the pages that fit at a small budget, counts the rest, and keeps the plan", () => {
+    writeBranchPlan();
+    const env = { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT };
+    const baseContext = runHook(answeringScript(emptyAnswer(), join(base, "pages-base")), project, home, env);
+    expect(baseContext).toContain("PLAN-TAIL-MARK");
+    // About three of the eight pages fit beside the start without them.
+    const budget = baseContext.length + 4 * 180;
+    const marker = join(base, "pages-small");
+    // The small start is a later session: the first session has already been offered the plan.
+    const context = runHook(
+      answeringScript(pagesAnswer(PAGE_LINES), marker),
+      project,
+      home,
+      { ...env, OMC_SESSION_START_CONTEXT_BUDGET: String(budget) },
+      "startup",
+      LATER_SESSION_ID,
+    );
+    expect(context.length).toBeLessThanOrEqual(budget);
+    const visible = visiblePages(context);
+    expect(visible.length).toBeGreaterThan(0);
+    expect(visible.length).toBeLessThan(PAGE_LINES.length);
+    // The pages that fit are the first ones, in order.
+    expect(visible).toEqual(visible.map((_, position) => position));
+    expect(context).toContain(`${PAGE_LINES.length - visible.length} memory items omitted; use recall_search`);
+    expect(context).toContain("PLAN-TAIL-MARK");
+    // Only the pages whose line is in the output count as shown.
+    expect(committedIds(marker)).toEqual(visible.map((index) => `wiki:page-${index}`));
+  }, 30_000);
+
+  it("keeps the checkpoint restore at a small budget, and the pages that fit beside it", () => {
+    writeCheckpoint("checkpoint-base", SESSION_ID);
+    const env = { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT };
+    const baseContext = runHook(answeringScript(emptyAnswer(), join(base, "checkpoint-base")), project, home, env, "compact");
+    expect(baseContext).toContain("[PRECOMPACT CHECKPOINT RESTORED]");
+    const budget = baseContext.length + 4 * 180;
+    const marker = join(base, "checkpoint-small");
+    // The small start is a later session with its own checkpoint: the first session has already restored its checkpoint.
+    writeCheckpoint("checkpoint-small-budget", LATER_SESSION_ID);
+    const context = runHook(
+      answeringScript(pagesAnswer(PAGE_LINES), marker),
+      project,
+      home,
+      { ...env, OMC_SESSION_START_CONTEXT_BUDGET: String(budget) },
+      "compact",
+      LATER_SESSION_ID,
+    );
+    expect(context.length).toBeLessThanOrEqual(budget);
+    expect(context).toContain("[PRECOMPACT CHECKPOINT RESTORED]");
+    const visible = visiblePages(context);
+    expect(visible.length).toBeGreaterThan(0);
+    expect(visible.length).toBeLessThan(PAGE_LINES.length);
+    expect(context).toContain(`${PAGE_LINES.length - visible.length} memory items omitted; use recall_search`);
+    expect(committedIds(marker)).toEqual(visible.map((index) => `wiki:page-${index}`));
+  }, 30_000);
+
+  it("shows every approved page, with no count, at the default budget", () => {
+    const marker = join(base, "pages-large");
+    const context = runHook(answeringScript(pagesAnswer(PAGE_LINES), marker), project, home, {
+      OMC_MEMORY: "1",
+      CLAUDE_PLUGIN_ROOT: REPO_ROOT,
+    });
+    for (const line of PAGE_LINES) expect(context).toContain(line);
+    expect(context).not.toContain("memory items omitted");
+    expect(committedIds(marker)).toEqual(PAGE_LINES.map((_, index) => `wiki:page-${index}`));
+  }, 30_000);
 
   it("keeps the rules when the memory pages would push the plan out of the context", async () => {
     // The Priority Context (about 3,900 characters) and the full plan (about 1,100) fit together, and so do the rules and the project
@@ -721,6 +878,58 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     const script = scriptWithBridge(OLD_BRIDGE);
     const context = runHook(script, project, home, { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT });
     expectFallback(context);
+  }, 30_000);
+
+  // The summary of the project memory with the given notes, in a copy whose storage stub returns them. The formatter writes the text of each note,
+  // so the test sees which notes the summary shows. The bridge is the stand-in given (the memory module).
+  function scriptWithNotes(bridge: string, notes: unknown[]): string {
+    const script = scriptWithBridge(bridge);
+    const copy = dirname(dirname(script));
+    writeFileSync(join(copy, "package.json"), '{ "type": "module" }\n', "utf-8");
+    const hooks = join(copy, "dist", "hooks");
+    mkdirSync(join(hooks, "project-memory"), { recursive: true });
+    mkdirSync(join(hooks, "rules-injector"), { recursive: true });
+    const memory = { version: "1.0.0", userDirectives: [], customNotes: notes, hotPaths: [] };
+    writeFileSync(join(hooks, "project-memory", "storage.js"), `export async function loadProjectMemory() { return ${JSON.stringify(memory)}; }\n`, "utf-8");
+    writeFileSync(
+      join(hooks, "project-memory", "formatter.js"),
+      "export function formatContextSummary(memory) { return memory.customNotes.map((note) => note.content).join('\\n'); }\n",
+      "utf-8",
+    );
+    writeFileSync(join(hooks, "rules-injector", "finder.js"), "export function findProjectRoot(directory) { return directory; }\n", "utf-8");
+    return script;
+  }
+
+  // Three notes: a plain one, one moved to a wiki page with its text unchanged, and one moved whose text was edited after the move.
+  function notesWithMoved(): unknown[] {
+    const moved = "MOVED-NOTE-MARK moved text";
+    const edited = "EDITED-NOTE-MARK text";
+    return [
+      { timestamp: 1, source: "manual", category: "general", content: "PLAIN-NOTE-MARK plain text" },
+      { timestamp: 2, source: "manual", category: "general", content: moved, moved: { page: "moved.md", sha256: createHash("sha256").update(moved).digest("hex") } },
+      { timestamp: 3, source: "manual", category: "general", content: `${edited} changed`, moved: { page: "edited.md", sha256: createHash("sha256").update(edited).digest("hex") } },
+    ];
+  }
+
+  it("leaves the notes moved to a wiki page out of the summary when the memory module does not answer under OMC_MEMORY=1", () => {
+    const marker = join(base, "hanging-memory-called");
+    const script = scriptWithNotes(hangingBridge(marker), notesWithMoved());
+    const context = runHook(script, project, home, { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: "" });
+    expect(existsSync(marker)).toBe(true);
+    expect(context).toContain("PLAIN-NOTE-MARK");
+    // The text changed after the move, so the note is shown again.
+    expect(context).toContain("EDITED-NOTE-MARK");
+    expect(context).not.toContain("MOVED-NOTE-MARK");
+  }, 30_000);
+
+  it("shows the notes moved to a wiki page in the summary without the memory switch and the memory module is not called", () => {
+    const marker = join(base, "hanging-memory-called");
+    const script = scriptWithNotes(hangingBridge(marker), notesWithMoved());
+    const context = runHook(script, project, home, { CLAUDE_PLUGIN_ROOT: "" });
+    expect(existsSync(marker)).toBe(false);
+    expect(context).toContain("PLAIN-NOTE-MARK");
+    expect(context).toContain("EDITED-NOTE-MARK");
+    expect(context).toContain("MOVED-NOTE-MARK");
   }, 30_000);
 
   it("says the project rules are not shown when the memory module gives no answer outside a project", () => {

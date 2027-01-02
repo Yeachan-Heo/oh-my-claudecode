@@ -41,10 +41,13 @@ export interface RecallInput {
    * subdirectory is judged by its own project file as well as by the memory root.
    */
   cwd: string;
-  /** Project root: the directory whose .omc/ holds the wiki and the session state. */
-  root: string;
-  /** Memory utility root (resolveMemoryUtilityRoot): where the utility observations and their effects are. */
-  utilityRoot: string;
+  /**
+   * Project root: the directory whose .omc/ holds the wiki and the session state. Null for a directory in no project (the home
+   * directory under OMC_MEMORY=1): the recall then takes only the approved library entries, and its state is in global-memory/state.
+   */
+  root: string | null;
+  /** Memory utility root (resolveMemoryUtilityRoot): where the utility observations and their effects are. Null with no project. */
+  utilityRoot: string | null;
   sessionId: string;
   prompt: string;
   env?: NodeJS.ProcessEnv;
@@ -107,9 +110,9 @@ interface Reminder {
 }
 
 /** The ids that memory utility attenuated (OMC_MEMORY_UTILITY=1): left out of automatic recall, never deleted. */
-export function attenuatedIds(root: string, env: NodeJS.ProcessEnv = process.env): Set<string> {
+export function attenuatedIds(root: string | null, env: NodeJS.ProcessEnv = process.env): Set<string> {
   return new Set(
-    utilityEnabled(env) ? [...utilityEffects(root)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
+    root !== null && utilityEnabled(env) ? [...utilityEffects(root)].filter(([, effect]) => effect.attenuated).map(([id]) => id) : [],
   );
 }
 
@@ -117,8 +120,8 @@ export function attenuatedIds(root: string, env: NodeJS.ProcessEnv = process.env
  * Whether an external memory service is configured with autoRecall (OMC_MEMORY_EXTERNAL_CONFIG) and may be searched for the
  * prompt in `cwd` (see autoRecallServiceOf). Only the configuration files are read, so nothing is sent by the check.
  */
-export function externalAutoRecallOn(cwd: string, root: string, env: NodeJS.ProcessEnv = process.env): boolean {
-  return autoRecallServiceOf(cwd, root, env) !== null;
+export function externalAutoRecallOn(cwd: string, root: string | null, env: NodeJS.ProcessEnv = process.env): boolean {
+  return root !== null && autoRecallServiceOf(cwd, root, env) !== null;
 }
 
 /**
@@ -155,7 +158,7 @@ const UNAPPROVED_TEXT = 'not approved now, so its current text is not shown';
  * The public ids of the items the memory holds now, approved or not, as eligibleItemsOf lists them. Under OMC_MEMORY=1 a recorded item
  * missing from the approved items is then reported as unapproved, not as removed. Only the ids are taken from the list.
  */
-async function storedIdsOf(root: string, now: number): Promise<Set<string>> {
+async function storedIdsOf(root: string | null, now: number): Promise<Set<string>> {
   const eligible = await eligibleItemsOf(root, now);
   const ids = new Set<string>();
   const held = new Set<string>();
@@ -166,6 +169,8 @@ async function storedIdsOf(root: string, now: number): Promise<Set<string>> {
       held.add(item.approvable.entryId);
     }
   }
+  // A directory in no project has no claims, directives or notes: its stored ids are the library pages alone.
+  if (root === null) return ids;
   const named = (id: string, entryId: string): void => {
     if (held.has(entryId)) ids.add(id);
   };
@@ -253,7 +258,7 @@ function previewAround(content: string, query: string, hitOffset: number, memory
  * A wiki hit as memory-rank.ts reads it: its preview is the text the ranker sees. Its title is the masked title. A hit of the
  * global library (`global:` id) belongs to no project, as rankCandidateOf gives it.
  */
-function freeRankOf(hit: FreeHit, project: string): MemoryRankCandidate {
+function freeRankOf(hit: FreeHit, project: string | null): MemoryRankCandidate {
   return rankCandidateOf({ id: hit.id, title: hit.title, text: hit.text, sha256: sha256Of(hit.text), kind: 'wiki', created: hit.created }, project);
 }
 
@@ -264,7 +269,7 @@ function rankedBy<T extends { id: string }>(
   items: T[],
   toRank: (item: T) => MemoryRankCandidate,
   query: string,
-  project: string,
+  project: string | null,
   now: number,
   memory: boolean,
 ): Array<{ item: T; score: number }> {
@@ -399,7 +404,8 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const prompt = env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(input.prompt) : input.prompt;
   const words = userPromptWords(prompt);
   if (words === null || isNoRecallTurn(prompt, env)) return { mode, context: null };
-  const deterministic = input.deterministic === true;
+  // A directory in no project gets only its approved items and their reminders: no wiki search, judge, reranker, hint or external service.
+  const deterministic = input.deterministic === true || input.root === null;
 
   const now = input.now ?? Date.now();
   const stored = readState(input.root, input.sessionId);
@@ -443,9 +449,9 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
 
   // The local gate sends nothing beyond this machine: no judge, reranker, vectors or external service.
   // Every request below goes through the egress: under disableExternalLLM it admits only a literal loopback address.
-  const egress = memoryEgress(input.cwd, input.root);
-  const judge = deterministic || local ? null : judgeConfigFrom(env, egress);
-  const rerank = deterministic || local ? null : rerankConfigFrom(env, egress);
+  const egress = input.root === null ? null : memoryEgress(input.cwd, input.root);
+  const judge = deterministic || local || egress === null ? null : judgeConfigFrom(env, egress);
+  const rerank = deterministic || local || egress === null ? null : rerankConfigFrom(env, egress);
   const judgeOpen = judge !== null && state.judgeOffUntil <= now;
   const strong = !local && hits.some(hit => hit.score >= STRONG_HIT);
   let freeItems: MemoryItem[] = [];
@@ -454,10 +460,10 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   let pointed: FreeHit[] = [];
   // The external service is searched once per eligible prompt, and only where it injects (the on mode). It starts
   // beside the wiki step, so the judge and the search share the hook's time instead of adding to each other.
-  const externalSearch = mode === 'on' && pastOK && !local && judgeBudget(input.deadline) > 0
+  const externalSearch = mode === 'on' && pastOK && !local && input.root !== null && judgeBudget(input.deadline) > 0
     ? externalRecallText(input.cwd, input.root, query, env, mask).catch(() => null)
     : null;
-  if (pastOK && !strong && !deterministic && topic !== '') {
+  if (input.root !== null && egress !== null && pastOK && !strong && !deterministic && topic !== '') {
     // A wiki page that is already approved is injected from its approved text only, once.
     const found = (await freeHits(input.root, topic, now, secrets.literals, local, egress, memoryOn, input.signal))
       .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id))
@@ -515,7 +521,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
       verdicts,
       bytes: Buffer.byteLength(parts.join('\n\n'), 'utf8'),
     };
-    appendShadow(input.root, row);
+    if (input.root !== null) appendShadow(input.root, row);
     return { mode, context: null };
   }
 
@@ -640,7 +646,7 @@ function isPageId(id: string): boolean {
  * not marked, since no PostCompact follows it. Nothing is recorded when the secret store is unreadable, because the recall then
  * selects nothing either.
  */
-export function recordShownApproved(root: string, sessionId: string, shown: ShownPage[], afterCompact = false): void {
+export function recordShownApproved(root: string | null, sessionId: string, shown: ShownPage[], afterCompact = false): void {
   const secrets = loadSecretLiterals();
   if (secrets.notice || shown.length === 0) return;
   const pages = new Map(consentedPagesOf(root, Date.now()).pages.map(page => [page.id, page]));

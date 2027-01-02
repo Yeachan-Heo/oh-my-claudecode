@@ -599,7 +599,7 @@ For critical information, agents write `<remember>` tags in their final report. 
 
 | Tag | Notepad section |
 |-----|-----------------|
-| `<remember>` | Working Memory; removed only by `notepad_prune` (7 days by default), never automatically |
+| `<remember>` | Working Memory; entries are removed only when `notepad_prune` runs, and it removes those older than its `daysOld` argument (7 days by default) |
 | `<remember priority>` | Priority Context, loaded in every session (500 characters); a note that does not fit goes to MANUAL |
 
 A tag in a reply of the main conversation is not read and stores nothing. Use `notepad_write_priority` or `notepad_write_working` there.

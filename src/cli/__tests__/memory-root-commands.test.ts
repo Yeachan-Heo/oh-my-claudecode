@@ -125,6 +125,7 @@ describe('omc memory and recall_search under OMC_MEMORY=1', () => {
       ['history', 'deploy'],
       ['recall-log'],
       ['palace'],
+      ['consolidate'],
       ['utility'],
       ['report'],
       ['rebuild'],

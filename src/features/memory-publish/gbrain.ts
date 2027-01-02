@@ -243,6 +243,8 @@ export function runGbrainCommand(bin: string, args: string[], stdin: string, tim
       resolve(result);
     };
     timer = setTimeout(() => {
+      // The timeout is settled before the process is killed: a failed kill emits 'error' synchronously, and that must not replace this result.
+      finish({ exitCode: null, ...text(), timedOut: true });
       // A .cmd runs under cmd.exe, which does not pass the kill on. While the wrapper still runs, Node holds its process handle, so its
       // PID is still its own and the tree under it is ended with it. An exited wrapper is not killed by PID: the PID may belong to another process.
       if (process.platform === 'win32' && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
@@ -252,7 +254,6 @@ export function runGbrainCommand(bin: string, args: string[], stdin: string, tim
       child.stdout?.destroy();
       child.stderr?.destroy();
       child.kill('SIGKILL');
-      finish({ exitCode: null, ...text(), timedOut: true });
     }, timeoutMs);
     child.stdout?.on('data', (chunk: Buffer) => { stdoutBytes = keep(stdout, stdoutBytes, chunk); });
     child.stderr?.on('data', (chunk: Buffer) => { stderrBytes = keep(stderr, stderrBytes, chunk); });

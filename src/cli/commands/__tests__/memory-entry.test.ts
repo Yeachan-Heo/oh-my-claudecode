@@ -18,6 +18,7 @@ import { notReviewedItemsOf, transitionStorePath } from '../../../features/memor
 import type { CustomNote } from '../../../hooks/project-memory/types.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
+import { memoryEntryTool } from '../../../tools/memory-entry.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { type ApproveConsent, projectRootOf } from '../memory-command-output.js';
 import {
@@ -135,6 +136,11 @@ function approved(dir: string, id: string): boolean {
   return isApproved(dir, id, entryOf(dir, id).sha256);
 }
 
+/** The line a list prints for an entry: its identifier, title, day, type, approval and revision. */
+function listRow(entry: { id: string; title: string; created: string; revision: number }, approval: string, type = '-'): string {
+  return `- ${entry.id} | ${entry.title} | ${entry.created.slice(0, 10)} | ${type} | ${approval} | revision ${entry.revision}`;
+}
+
 /** Runs the memory command with these arguments and returns its exit code. */
 async function cli(args: string[]): Promise<number> {
   const program = new Command();
@@ -173,17 +179,18 @@ const outsideTerminal: ApproveConsent = {
 };
 
 describe('list and show', () => {
-  it('list prints one line per entry with its lifecycle and approval state', async () => {
+  it('list prints the active entries newest first, one line each, after a summary', async () => {
     const dir = project();
-    seed(dir);
-    createEntry(dir, { title: 'Bakery hours', body: 'Open at six.' });
+    const id = seed(dir);
+    const bakery = createEntry(dir, { title: 'Bakery hours', body: 'Open at six.' }).id;
 
     expect(await cli(['list', '--project', dir])).toBe(0);
 
-    expect(logs).toHaveLength(2);
-    expect(logs.join('\n')).toContain('Port rule');
-    expect(logs.join('\n')).toContain('Bakery hours');
-    expect(logs.every(line => line.includes('\tactive\tnot approved\t'))).toBe(true);
+    expect(logs.slice(0, 2)).toEqual(['2 active entries.', 'Types: untyped 2.']);
+    expect(logs.slice(3)).toEqual([
+      'Entries 1-2 of 2, newest first:',
+      ...[bakery, id].sort((a, b) => a.localeCompare(b)).map(entryId => listRow(entryOf(dir, entryId), 'not approved')),
+    ]);
   });
 
   it('list --json returns one object with every entry and its state', async () => {
@@ -638,6 +645,152 @@ describe('undo', () => {
   });
 });
 
+describe('list filters and pages', () => {
+  /** Four project entries, the newest last: the clock is set to a different minute for each. */
+  function seedFour(dir: string): { port: string; cache: string; retry: string; bakery: string } {
+    const port = seed(dir);
+    at(1);
+    const cache = createEntry(dir, { title: 'Cache rule', body: 'Cache for an hour.', tags: ['type:decision', 'cache'] }).id;
+    at(2);
+    const retry = createEntry(dir, { title: 'Retry rule', body: 'Retry twice.', tags: ['type:decision', 'retry'] }).id;
+    at(3);
+    const bakery = createEntry(dir, { title: 'Bakery hours', body: 'Open at six.', tags: ['cache'] }).id;
+    return { port, cache, retry, bakery };
+  }
+
+  it('filters by type, by tag, and by both, newest first, with no summary', async () => {
+    const dir = project();
+    const { cache, retry, bakery } = seedFour(dir);
+
+    expect(await cli(['list', '--project', dir, '--type', 'decision'])).toBe(0);
+    expect(logs).toEqual([
+      'Entries 1-2 of 2, newest first:',
+      listRow(entryOf(dir, retry), 'not approved', 'decision'),
+      listRow(entryOf(dir, cache), 'not approved', 'decision'),
+    ]);
+
+    clearOutput();
+    expect(await cli(['list', '--project', dir, '--tag', 'cache'])).toBe(0);
+    expect(logs).toEqual([
+      'Entries 1-2 of 2, newest first:',
+      listRow(entryOf(dir, bakery), 'not approved'),
+      listRow(entryOf(dir, cache), 'not approved', 'decision'),
+    ]);
+
+    clearOutput();
+    expect(await cli(['list', '--project', dir, '--type', 'decision', '--tag', 'cache'])).toBe(0);
+    expect(logs).toEqual(['Entries 1-1 of 1, newest first:', listRow(entryOf(dir, cache), 'not approved', 'decision')]);
+  });
+
+  it('without a filter starts with the counts of the active entries, then the page', async () => {
+    const dir = project();
+    const { port, cache, retry, bakery } = seedFour(dir);
+
+    expect(await cli(['list', '--project', dir])).toBe(0);
+
+    expect(logs.slice(0, 2)).toEqual(['4 active entries.', 'Types: decision 2, untyped 2.']);
+    expect(logs[2]).toMatch(/^Top tags: /);
+    expect(logs.slice(3)).toEqual([
+      'Entries 1-4 of 4, newest first:',
+      listRow(entryOf(dir, bakery), 'not approved'),
+      listRow(entryOf(dir, retry), 'not approved', 'decision'),
+      listRow(entryOf(dir, cache), 'not approved', 'decision'),
+      listRow(entryOf(dir, port), 'not approved'),
+    ]);
+  });
+
+  it('pages with --limit and --offset and says which entries the page holds', async () => {
+    const dir = project();
+    const { port, cache, retry, bakery } = seedFour(dir);
+
+    expect(await cli(['list', '--project', dir, '--limit', '2'])).toBe(0);
+    expect(logs.slice(3)).toEqual([
+      'Entries 1-2 of 4, newest first:',
+      listRow(entryOf(dir, bakery), 'not approved'),
+      listRow(entryOf(dir, retry), 'not approved', 'decision'),
+    ]);
+
+    clearOutput();
+    expect(await cli(['list', '--project', dir, '--limit', '2', '--offset', '2'])).toBe(0);
+    expect(logs.slice(3)).toEqual([
+      'Entries 3-4 of 4, newest first:',
+      listRow(entryOf(dir, cache), 'not approved', 'decision'),
+      listRow(entryOf(dir, port), 'not approved'),
+    ]);
+
+    clearOutput();
+    expect(await cli(['list', '--project', dir, '--offset', '10'])).toBe(0);
+    expect(logs.slice(3)).toEqual(['No entries on this page.']);
+
+    clearOutput();
+    expect(await cli(['list', '--project', dir, '--type', 'episode'])).toBe(0);
+    expect(logs).toEqual(['No entries match.']);
+  });
+
+  it('--json returns the page and the number of entries that match the filter', async () => {
+    const dir = project();
+    const { retry } = seedFour(dir);
+
+    expect(await cli(['list', '--project', dir, '--type', 'decision', '--limit', '1', '--json'])).toBe(0);
+
+    expect(lastJson()).toMatchObject({ ok: true, total: 2 });
+    expect(lastJson().entries).toEqual([expect.objectContaining({ id: retry, approved: false, lifecycle: 'active' })]);
+  });
+
+  it('refuses a limit, an offset or a type that is not valid, with exit code 2, and prints no entries', async () => {
+    const dir = project();
+    seedFour(dir);
+
+    for (const args of [['--limit', '0'], ['--limit', '101'], ['--limit', 'ten'], ['--offset=-1'], ['--type', 'Decision'], ['--type', '1st']]) {
+      clearOutput();
+      expect(await cli(['list', '--project', dir, ...args])).toBe(2);
+      expect(logs).toEqual([]);
+      expect(errors.join('\n')).toMatch(/--limit|--offset|type must/);
+    }
+  });
+
+  it('prints the same lines as memory_entry list for the same filters', async () => {
+    const dir = project();
+    seedFour(dir);
+    const cases: Array<{ args: string[]; tool: Record<string, unknown> }> = [
+      { args: [], tool: {} },
+      { args: ['--type', 'decision'], tool: { type: 'decision' } },
+      { args: ['--tag', 'cache'], tool: { tags: ['cache'] } },
+      { args: ['--type', 'decision', '--tag', 'cache'], tool: { type: 'decision', tags: ['cache'] } },
+      { args: ['--limit', '2'], tool: { limit: 2 } },
+      { args: ['--limit', '2', '--offset', '2'], tool: { limit: 2, offset: 2 } },
+      { args: ['--offset', '10'], tool: { offset: 10 } },
+      { args: ['--type', 'episode'], tool: { type: 'episode' } },
+    ];
+
+    for (const { args, tool } of cases) {
+      clearOutput();
+      expect(await cli(['list', '--project', dir, ...args])).toBe(0);
+      const response = await memoryEntryTool.handler({ action: 'list', scope: 'project', workingDirectory: dir, ...tool } as never);
+      expect(logs.join('\n'), JSON.stringify(args)).toBe(response.content[0]?.text);
+    }
+  });
+});
+
+describe('approval and undo', () => {
+  const CHANGED = 'Reservations keep port 9090.';
+
+  it('undo restores the original text, and the approval of the changed text does not come back with it', async () => {
+    const dir = project();
+    const id = seed(dir);
+    at(1);
+    expect(await cli(['edit', id, '--text', CHANGED, '--project', dir])).toBe(0);
+    expect(await cli(['approve', id, '--project', dir, '--yes'])).toBe(0);
+    expect(approved(dir, id)).toBe(true);
+
+    at(2);
+    expect(await cli(['undo', id, '--project', dir])).toBe(0);
+
+    expect(entryOf(dir, id).content).toContain(ORIGINAL);
+    expect(approved(dir, id)).toBe(false);
+  });
+});
+
 describe('global library', () => {
   /** A project entry and a library entry under one title: they share an identifier and differ in text. */
   function seedBoth(dir: string): string {
@@ -663,11 +816,13 @@ describe('global library', () => {
     const bakery = createEntry(globalWikiOf(dir), { title: 'Bakery hours', body: 'Open at six.' }).id;
 
     expect(await cli(['list', '--global', '--project', dir])).toBe(0);
-    expect(logs).toEqual([`${bakery}\tactive\tnot approved\tBakery hours`]);
+    expect(logs).toContain(listRow(libraryEntry(dir, bakery), 'not approved'));
+    expect(logs.join('\n')).not.toContain('Port rule');
 
     clearOutput();
     expect(await cli(['list', '--project', dir])).toBe(0);
-    expect(logs).toEqual([`${id}\tactive\tnot approved\tPort rule`]);
+    expect(logs).toContain(listRow(entryOf(dir, id), 'not approved'));
+    expect(logs.join('\n')).not.toContain('Bakery hours');
   });
 
   it('list --global says so for an empty library', async () => {
@@ -767,11 +922,11 @@ describe('global library', () => {
     clearOutput();
 
     expect(await cli(['list', '--global', '--project', dir])).toBe(0);
-    expect(logs).toEqual([`${id}\tactive\tapproved\tPort rule`]);
+    expect(logs).toContain(listRow(libraryEntry(dir, id), 'approved'));
 
     clearOutput();
     expect(await cli(['list', '--project', dir])).toBe(0);
-    expect(logs).toEqual([`${id}\tactive\tnot approved\tPort rule`]);
+    expect(logs).toContain(listRow(entryOf(dir, id), 'not approved'));
   });
 
   it('an edit of the library text takes its approval away, and revoke --global withdraws it', async () => {
@@ -804,6 +959,24 @@ describe('global library', () => {
 
     expect(await cli(['revoke', id, '--global', '--project', dir])).toBe(0);
     expect(libraryApproved(dir, id)).toBe(false);
+  });
+
+  it('approve --global, edit --global and undo --global: the library text is restored and its approval is not', async () => {
+    const dir = project();
+    const id = seedBoth(dir);
+    const projectSha = entryOf(dir, id).sha256;
+
+    at(1);
+    expect(await cli(['edit', id, '--global', '--text', 'Reservations keep port 7070.', '--project', dir])).toBe(0);
+    expect(await cli(['approve', id, '--global', '--project', dir, '--yes'])).toBe(0);
+    expect(libraryApproved(dir, id)).toBe(true);
+
+    at(2);
+    expect(await cli(['undo', id, '--global', '--project', dir])).toBe(0);
+
+    expect(libraryEntry(dir, id).content).toContain('9090 everywhere');
+    expect(libraryApproved(dir, id)).toBe(false);
+    expect(entryOf(dir, id).sha256).toBe(projectSha);
   });
 
   it('edit --global is refused by the off-record gate and changes nothing', async () => {

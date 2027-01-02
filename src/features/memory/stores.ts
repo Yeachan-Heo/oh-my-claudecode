@@ -10,7 +10,7 @@
  */
 
 import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { autoMemoryDir, autoMemoryProjectOf } from '../../../scripts/lib/auto-memory-store.mjs';
 import { getGlobalOmcStatePath } from '../../../scripts/lib/global-state-root.mjs';
 import { eventsDbPath } from '../../../scripts/lib/observation-store.mjs';
@@ -24,6 +24,10 @@ import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { blacklistPath, libraryBlacklistPath } from '../../lib/memory-guard/blacklist.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
 import { getOmcRoot, getProjectIdentifier } from '../../lib/worktree-paths.js';
+import { replanHintsStorePath } from '../../../scripts/lib/replan-hints.mjs';
+import { wishesPath } from '../../../scripts/lib/wishlist.mjs';
+import { replanStateAnchor } from '../replan-hints/config.js';
+import { ULTRAGOAL_DECISIONS, ULTRAGOAL_PLANS_SUBDIR, ultragoalDecisionsPath, ultragoalDir } from '../../ultragoal/artifacts.js';
 import { snapshotDir } from '../memory-bundle/backup.js';
 import { memoryOmcRootOf, projectMemoryRootOf, skillsDirOf } from '../memory-bundle/collect.js';
 import { publishQueueDir } from '../memory-publish/queue.js';
@@ -91,6 +95,13 @@ function filesIn(dir: string, test: (name: string) => boolean): string[] {
 
 const isDecisionTrail = (name: string): boolean => /^decision-trail-.+\.tsv$/.test(name);
 
+/** The decision rows of the ultragoal: the legacy file, then the file of each plan under plans/. */
+function ultragoalDecisionsOf(project: string): string[] {
+  const plans = join(ultragoalDir(project), ULTRAGOAL_PLANS_SUBDIR);
+  const planFiles = existsSync(plans) ? readdirSync(plans).sort().map((name) => join(plans, name, ULTRAGOAL_DECISIONS)) : [];
+  return [ultragoalDecisionsPath(project), ...planFiles];
+}
+
 /** The session files named `fileName` under `state`: sessions/<id>/<fileName>, for the folders that hold one. */
 function sessionFilesOf(state: string, fileName: string): string[] {
   const sessions = join(state, 'sessions');
@@ -118,7 +129,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
   },
   {
     id: 'wiki-claims',
-    role: 'Claims of the wiki: dated facts with evidence, in the claims folder of the wiki (the wiki store lists the same folder too)',
+    role: 'Claims of the wiki: dated facts with evidence, in the claims folder of the wiki (the wiki store lists the same folder too); omc memory sync shares them only with the claims consent (omc memory sync --claims on)',
     scope: 'project',
     content: true,
     locate: (project) => [join(getWikiDir(project), 'claims')],
@@ -128,8 +139,8 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: rule('valid_until and expires_at of each claim'),
     recall: { kind: 'yes', condition: 'under OMC_MEMORY=1 only the claims the approval of this computer names by sha256 (approvable.ts); without it the claims with a recall_summary' },
     purge: YES,
-    backup: no('the daily backup takes the top-level .md pages of the wiki, not the claims folder'),
-    sync: no('the sync bundle has no claim kind'),
+    backup: { kind: 'yes', condition: 'the top-level .md files of the claims folder, under OMC_MEMORY=1 (backup.ts, area wiki-claims)' },
+    sync: { kind: 'ask' },
   },
   {
     id: 'global-library',
@@ -143,7 +154,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: rule('valid_until and withdrawal, as for the wiki'),
     recall: YES,
     purge: YES,
-    backup: no('the daily backup does not read the library; it has no snapshot of its own yet'),
+    backup: { kind: 'yes', condition: 'its own snapshot in global-memory/backups/library, under OMC_MEMORY=1, written by omc memory backup run (library-backup.ts)' },
     sync: { kind: 'ask' },
   },
   {
@@ -199,6 +210,21 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     purge: no('directives are removed by id; a single note has no delete command'),
     backup: YES,
     sync: YES,
+  },
+  {
+    id: 'consolidate-runs',
+    role: 'Consolidation runs: the note ids and text hashes of each omc memory consolidate preview, one JSON file per run in state/consolidate under the folder that holds project-memory.json; no memory text',
+    scope: 'project',
+    content: false,
+    locate: (project) => [join(dirname(getMemoryPath(projectMemoryRootOf(project))), 'state', 'consolidate')],
+    writers: ['cli:omc memory consolidate'],
+    consent: rule('the user runs omc memory consolidate under OMC_MEMORY=1; a run file is written by that preview, and nothing moves until --apply'),
+    offRecord: rule(`${OFF_RECORD_WRITE}; omc memory consolidate checks it before the preview writes the run file`),
+    expiry: none('no expiry in the code: a run file stays after its apply or undo, and each preview writes a new one'),
+    recall: no('recall_search does not read the run files'),
+    purge: no('omc memory delete does not read it (purge.ts)'),
+    backup: no('the daily backup does not take it (backup.ts)'),
+    sync: no('the sync bundle does not take it'),
   },
   {
     id: 'notepad',
@@ -265,19 +291,38 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
   },
   {
     id: 'observations',
-    role: 'Observations of tool calls and their summaries (events database)',
+    role: 'Observations of tool calls (events database): the raw tool events and the observations the observer makes of them',
     scope: 'project',
     content: true,
-    locate: (project) => [eventsDbPath(getOmcRoot(project)), join(stateOf(project), 'observations')],
-    writers: ['hook:observer'],
+    // The observer writes the observations to the memory root (memoryOmcRootOf): the checkout's own .omc without OMC_MEMORY=1.
+    locate: (project) => {
+      const root = memoryOmcRootOf(project);
+      return [eventsDbPath(root), join(root, 'state', 'observations')];
+    },
+    writers: ['hook:observer', 'cli:omc memory import'],
     switch: trimmedSwitch('OMC_OBSERVATIONS'),
     consent: rule('the observations switch (OMC_OBSERVATIONS=1)'),
-    offRecord: rule('the observer checks the current off-record marker before it writes'),
-    expiry: rule('events are kept for 7 days'),
+    offRecord: rule('the observer checks the off-record state before it writes: the current marker, or under OMC_MEMORY=1 any session that was ever off-record (observer.mjs offRecordCheckOf)'),
+    expiry: rule('processed events are removed after 7 days (pruneProcessedEvents)'),
     recall: no('recall_search does not read the events database'),
     purge: no('a single observation has no delete command'),
     backup: YES,
     sync: YES,
+  },
+  {
+    id: 'events-session-summaries',
+    role: 'Session summaries in the events database: the observer batches (summaries) and one record per session (session_summaries) that names its producer, observer or extract, with the extract of the autonomous memory',
+    scope: 'project',
+    content: true,
+    locate: (project) => [eventsDbPath(memoryOmcRootOf(project))],
+    writers: ['hook:observer', 'script:auto-memory.mjs', 'cli:omc memory import'],
+    consent: rule('the observer writes only with OMC_OBSERVATIONS=1 (observer.mjs); the extract needs the autonomous memory consent, auto-memory-consent.json or OMC_AUTO_MEMORY=1 (autoMemoryEnabled), and is imported here only under OMC_MEMORY=1 (auto-memory.mjs importExtractsInto)'),
+    offRecord: rule('the observer drops the queued events of an off-record session before it writes a batch (lib/observer.mjs); the extract import and the extract model call skip a session that was ever off-record (offRecordEverSync); the export leaves such a session out (collect.ts); omc memory import writes the batches of the bundle without an off-record check (import.ts)'),
+    expiry: none('no expiry found for the summaries; pruneProcessedEvents removes processed events only'),
+    recall: { kind: 'yes', condition: 'mem-search indexes the observer batches under OMC_OBSERVATIONS=1 or OMC_MEMORY=1, and the extracts under OMC_MEMORY=1; session-history-search reads the batches and, while autonomous memory is on, the extracts, under OMC_MEMORY=1' },
+    purge: no('omc memory delete does not read the events database (purge.ts); the clear of the autonomous memory under OMC_MEMORY=1 deletes the extract records of its sessions (auto-memory.mjs clearExtractsIn, deleteSessionExtract) and keeps the observer batches'),
+    backup: { kind: 'yes', condition: 'the daily backup copies the whole events database (backup.ts, vacuumEventsInto)' },
+    sync: { kind: 'yes', condition: 'the device bundle sends the observer batches, newest first and at most the row limit, as summary elements (collect.ts, sessionSummaryRows); a session that was ever off-record leaves out before the limit (offRecordEverSync); the extracts never leave the computer' },
   },
   {
     id: 'auto-memory',
@@ -390,7 +435,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: none('no expiry'),
     recall: no('recall_search does not read skills'),
     purge: no('removed by deleting the file'),
-    backup: { kind: 'yes', condition: 'only the top-level .md files of .omc/skills (collectMemorySet); the skill folders and .agents/skills are not in it' },
+    backup: { kind: 'yes', condition: 'the top-level .md files of .omc/skills; under OMC_MEMORY=1 the skill folders of .omc/skills and .agents/skills, recursively (backup.ts, areas skills and agents-skills)' },
     sync: YES,
   },
   {
@@ -440,10 +485,10 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
   },
   {
     id: 'memory-snapshots',
-    role: 'Daily snapshots of the memory set, and copies taken before a restore',
+    role: 'Daily snapshots of the memory set, copies taken before a restore, and the snapshots of the global library (backups/library beside its folder)',
     scope: 'project',
     content: true,
-    locate: (project) => [snapshotDir(memoryOmcRootOf(project))],
+    locate: (project) => [snapshotDir(memoryOmcRootOf(project)), join(dirname(globalWikiDir()), 'backups', 'library')],
     writers: ['cli:omc memory backup run', 'cli:omc memory restore'],
     consent: none('a snapshot is taken by the user or by the daily job; no approval'),
     offRecord: none('not checked in the code'),
@@ -620,6 +665,25 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     sync: no('the sync bundle does not take it'),
   },
   {
+    id: 'global-recall-state',
+    role: 'Automatic recall state of a session in the home directory, which is in no project (a folder without git keeps a memory of its own): which entries the session already showed and the recalled ids, and the pending handles of async recall runs with their delivery claim files, kept in the state folder of the global library',
+    scope: 'computer',
+    content: true,
+    // The handles of async recall runs of a directory in no project are written under the library state folder too (recallHandlePath, null root).
+    locate: () => {
+      const state = join(dirname(globalWikiDir()), 'state');
+      return [join(state, 'memory-recall.json'), join(state, 'recall'), ...sessionFilesOf(state, 'memory-recall.json')];
+    },
+    writers: ['script:memory-recall.mjs', 'module:memory-recall/state', 'module:memory-recall/async'],
+    consent: none('a record of what was shown, not an approval'),
+    offRecord: rule('scripts/memory-recall.mjs answers nothing for an off-record session before the recall and its state writes (memory-recall.mjs:110)'),
+    expiry: none('no expiry found in the code'),
+    recall: no('recall_search does not read it'),
+    purge: YES,
+    backup: no('the daily backup does not take it'),
+    sync: no('the sync bundle does not take it'),
+  },
+  {
     id: 'memory-inbox',
     role: 'Memory inbox: what the user said that may be a memory, waiting for the owner review',
     scope: 'project',
@@ -687,7 +751,7 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     expiry: none('no expiry found in the code'),
     recall: { kind: 'yes', condition: 'only the records in .omc/sessions (session-history-search); the cached summaries in .omc/state are not searched' },
     purge: no('omc memory delete does not read the summaries (purge.ts)'),
-    backup: no('the daily backup does not take them (backup.ts)'),
+    backup: { kind: 'yes', condition: 'the .json records in .omc/sessions and the cached summaries in .omc/state, under OMC_MEMORY=1 (backup.ts, areas session-summaries and session-summary-cache)' },
     sync: no('the sync bundle does not take them'),
   },
   {
@@ -813,5 +877,51 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     purge: no('omc memory delete does not read it (purge.ts)'),
     backup: no('the daily backup does not take it (backup.ts)'),
     sync: no('the sync bundle does not take it'),
+  },
+  {
+    id: 'replan-hints',
+    role: 'Replan hints: the manual hints that omc hint add writes, and the ids of the derived hints that omc hint retire drops; the [REPLAN HINTS] block reads them at a ralplan start and at an ultragoal handoff (OMC_REPLAN_HINTS=1)',
+    scope: 'checkout',
+    content: true,
+    locate: (project) => [replanHintsStorePath(getOmcRoot(replanStateAnchor(project)))],
+    writers: ['cli:omc hint add', 'cli:omc hint edit', 'cli:omc hint retire'],
+    consent: none('omc hint add stores the hint as given; a hint is advisory and grants nothing, so no approval is asked'),
+    offRecord: none('not checked in scripts/lib/replan-hints.mjs or src/cli/hint.ts'),
+    expiry: rule('a hint stops being listed expires_after_days after its created_at (30 by default, at most 365); the row stays in the file'),
+    recall: no('recall_search does not read the hints; the block is read by the keyword-detector hook when OMC_REPLAN_HINTS=1 (scripts/keyword-detector.mjs) and by the ultragoal handoff (replanHintsBlock)'),
+    purge: no('omc memory delete does not read it (purge.ts); omc hint retire removes a manual hint from the file, and a retired derived hint keeps only its id in the retired list'),
+    backup: no('the daily backup does not take it (backup.ts)'),
+    sync: no('the sync bundle does not take it (collect.ts)'),
+  },
+  {
+    id: 'ultragoal-decisions',
+    role: 'Decision rows of an ultragoal plan: the human_reward rows that omc ultragoal reward apply appends, with the reward, the decision, the reason and the follow-up the user typed; the replan hints and omc ultragoal status read them',
+    scope: 'checkout',
+    content: true,
+    locate: (project) => ultragoalDecisionsOf(project),
+    writers: ['cli:omc ultragoal reward apply'],
+    consent: rule('omc ultragoal reward apply, in a terminal only: it exits 2 under an agent child session or when stdin is not a TTY (applyRefusal)'),
+    offRecord: none('not checked in src/features/decision-write/reward.ts'),
+    expiry: none('no expiry; rows are appended and no command removes one'),
+    recall: no('recall_search does not read the rows; omc ultragoal status prints them (readHumanRewards) and the replan hints are derived from them'),
+    purge: no('omc memory delete does not read it (purge.ts); no command removes a row'),
+    backup: no('the daily backup does not take it (backup.ts)'),
+    sync: no('the sync bundle does not take it (collect.ts)'),
+  },
+  {
+    id: 'wishes',
+    role: 'Wishes for a person: the notes that wish_capture records and omc dream submit keeps, with their evidence; a wish stays open until omc wish done or omc wish drop, or omc dream promote or reject, closes it; the session start and omc attention show the open ones (OMC_WISHLIST=1)',
+    scope: 'checkout',
+    content: true,
+    locate: (project) => [wishesPath(getOmcRoot(project))],
+    writers: ['tool:wish_capture', 'cli:omc wish done', 'cli:omc wish drop', 'cli:omc dream submit', 'cli:omc dream promote', 'cli:omc dream reject'],
+    switch: exactSwitch('OMC_WISHLIST'),
+    consent: none('a note for a person: it never blocks work, never notifies and grants no permission'),
+    offRecord: none('captureWish checks no off-record marker (scripts/lib/wishlist.mjs)'),
+    expiry: none('no expiry; a wish stays open until it is closed, and 20 may be open at a time (OPEN_WISH_LIMIT)'),
+    recall: no('recall_search does not read the wishes; the session start shows up to three open ones (wishSummary, scripts/session-start.mjs)'),
+    purge: no('omc memory delete does not read it (purge.ts); no command removes a record: a close appends a new record with its status'),
+    backup: no('the daily backup does not take it (backup.ts)'),
+    sync: no('the sync bundle does not take it (collect.ts)'),
   },
 ];

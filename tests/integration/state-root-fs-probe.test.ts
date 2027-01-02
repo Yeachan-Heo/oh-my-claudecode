@@ -368,4 +368,28 @@ describe('memory backup launch under a HOME that is a repository or a symlink', 
       expect(spawned).toHaveLength(1);
     });
   });
+
+  it('names a workspace inside a HOME repository by the workspace, not by HOME, under OMC_STATE_DIR', async () => {
+    const { startMemoryBackupInBackground } = await import('../../scripts/lib/memory-session-launch.mjs');
+    const base = mkdtempSync(join(longTmp, 'omc-state-root-home-workspace-'));
+    fixtures.push(base);
+    const home = join(base, 'home');
+    mkdirSync(home);
+    execFileSync('git', ['init', '-q', home], { stdio: 'ignore' });
+    const workspace = join(home, 'workspace');
+    mkdirSync(workspace);
+    writeFileSync(join(workspace, '.omc-workspace'), '{"id":"home-workspace"}\n');
+    const memoryOmc = join(workspace, '.omc');
+    // The workspace identifier of a marker with an id is its id and a hash of it, as workspaceIdentifier names it.
+    writeSnapshot(memoryOmc, `home-workspace-${hashOf('home-workspace')}`, '.', SNAPSHOT_TIME);
+    const env: Record<string, string> = { OMC_MEMORY_BACKUP: '1', OMC_STATE_DIR: join(base, 'state') };
+    const spawned: unknown[][] = [];
+    const spawn = (...args: unknown[]) => { spawned.push(args); return { on: () => {}, unref: () => {} }; };
+    withHomeEnv(home, env, () => {
+      expect(startMemoryBackupInBackground({ projectRoot: workspace, memoryOmc, env, now: SNAPSHOT_TIME + HOUR_MS, spawn })).toBe(false);
+      expect(spawned).toHaveLength(0);
+      expect(startMemoryBackupInBackground({ projectRoot: workspace, memoryOmc, env, now: SNAPSHOT_TIME + 25 * HOUR_MS, spawn })).toBe(true);
+      expect(spawned).toHaveLength(1);
+    });
+  });
 });

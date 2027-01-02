@@ -18,7 +18,15 @@ import { basename, join } from 'path';
 import { assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { historyEnabled, sha256Hex } from '../../hooks/wiki/history.js';
-import { checkDecidedAt, localDay, NOTE_SOURCE_PREFIX, runWikiLifecycle } from '../../hooks/wiki/lifecycle.js';
+import {
+  assertNoMovedNoteSource,
+  checkDecidedAt,
+  localDay,
+  movedNoteOf,
+  movedNoteSource,
+  NOTE_SOURCE_PREFIX,
+  runWikiLifecycle,
+} from '../../hooks/wiki/lifecycle.js';
 import {
   appendLogUnsafe,
   getWikiDir,
@@ -80,6 +88,8 @@ export interface EntryInput {
   decidedOn?: string;
   /** The note of the Claude Code memory this entry replaces; only createEntry takes it */
   replacesNote?: ReplacedNote;
+  /** The note of the project memory this entry was moved from. Left out on a replacement: the entry keeps its own. */
+  movedFromNote?: string;
 }
 
 export interface EntryRef {
@@ -122,6 +132,8 @@ export interface EntryRecord {
   sha256: string;
   /** The note of the Claude Code memory this entry replaced, when it replaced one */
   replacedNote: ReplacedNote | undefined;
+  /** The note of the project memory this entry was moved from, when it was */
+  movedFromNote: string | undefined;
   /** The text the recall hook shows for this page, when the page has one */
   recallSummary: string | undefined;
 }
@@ -140,6 +152,7 @@ export interface ReplaceOptions {
 export function createEntry(project: WikiRoot, input: EntryInput): EntryRef {
   const root = wikiRootOf(project);
   requireTitle(input.title);
+  assertNoMovedNoteSource(input.sources);
   assertNotBlacklistedInWiki(root, entryTexts(input));
   const decidedOn = decisionDay(input.decidedOn);
   return withWikiLock(root, () => {
@@ -226,6 +239,7 @@ export function replaceEntry(
       decidedAt: checkDecidedAt(input.decidedOn),
       expectedRevision: options.expectedRevision,
       expectedSha256: options.expectedSha256,
+      movedFromNote: input.movedFromNote,
       requestId: options.requestId,
       reason: REPLACE_REASON,
     });
@@ -265,6 +279,7 @@ function replaceInPlace(
       about: (input.about ?? []).filter(item => item !== ''),
       origin: input.origin ?? null,
       evidence: input.evidence ?? null,
+      movedFromNote: input.movedFromNote,
       decidedAt: checkDecidedAt(input.decidedOn),
       expectedRevision: options.expectedRevision,
       expectedSha256: options.expectedSha256,
@@ -302,8 +317,8 @@ function readUnderLock<T>(root: WikiRoot, empty: T, fn: () => T): T {
 /** The text a write puts on disk, for the memory guard. */
 function entryTexts(input: EntryInput): string[] {
   return [
-    input.title, input.body, input.evidence ?? '', ...(input.about ?? []), ...(input.tags ?? []), ...(input.aliases ?? []),
-    ...(input.sources ?? []),
+    input.title, input.body, input.evidence ?? '', input.movedFromNote ?? '', ...(input.about ?? []), ...(input.tags ?? []),
+    ...(input.aliases ?? []), ...(input.sources ?? []),
   ];
 }
 
@@ -387,7 +402,11 @@ function newPage(input: EntryInput, decidedOn: string, now: string, supersedes: 
       tags: input.tags ?? [],
       created: now,
       updated: now,
-      sources: [...(input.sources ?? []), ...(input.replacesNote ? [noteSource(input.replacesNote)] : [])],
+      sources: [
+        ...(input.sources ?? []),
+        ...(input.replacesNote ? [noteSource(input.replacesNote)] : []),
+        ...(input.movedFromNote === undefined ? [] : [movedNoteSource(input.movedFromNote)]),
+      ],
       links: [],
       category: input.category ?? 'decision',
       confidence: input.confidence ?? 'medium',
@@ -427,6 +446,7 @@ function toRecord(wikiDir: string, stored: StoredPage): EntryRecord {
     revision: fm.revision ?? 1,
     sha256: stored.sha256,
     replacedNote: replacedNoteOf(fm.sources),
+    movedFromNote: movedNoteOf(fm.sources),
     recallSummary: fm.recall_summary,
   };
 }

@@ -8,7 +8,8 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { buildAllTools, buildListToolsResponse, getEnabledTools, type ToolDef } from '../tool-registry.js';
-import { optInInstructions } from '../../tools/opt-in-tools.js';
+import { optInInstructions, type OptInEnv } from '../../tools/opt-in-tools.js';
+import { lintPromptText } from '../../lib/prompt-lint.js';
 import { TOOL_CATEGORIES } from '../../constants/index.js';
 import { OPT_IN_GROUPS } from '../../../scripts/lib/tool-groups.mjs';
 
@@ -19,6 +20,10 @@ const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 // OMC_MEETINGS for meetings, OMC_VOICE_CALL for voice). A registration gated by a new OMC_* switch adds it to this object.
 // A provider key (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools.
 const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', OMC_VOICE_CALL: '1', FAL_KEY: 'test-key' };
+
+// The server instructions with every group and the memory clauses on: the index (434 bytes), a newline and the five memory clauses (691 bytes), 1126 bytes in all.
+// Raised from the 1000 bytes of the index alone, so the memory instruction fits in one budget.
+const INSTRUCTIONS_WITH_MEMORY_BYTES = 1200;
 
 /** A registered tool of the given category: the index reads only the name and the category. */
 const tool = (name: string, category: string): ToolDef => ({ name, category }) as unknown as ToolDef;
@@ -381,13 +386,65 @@ describe('standalone server initialize reply', () => {
   }, 120_000);
 });
 
+describe('memory instruction', () => {
+  const MEMORY_ON: OptInEnv = { OMC_MEMORY: '1' };
+  // The server reads the instructions from the tools left after OMC_DISABLE_TOOLS, as standalone-server.ts does.
+  const instructionOf = (env: OptInEnv) => optInInstructions(getEnabledTools(env.OMC_DISABLE_TOOLS, buildAllTools(env)), env);
+
+  it('names every memory tool of the full server, one clause per line', () => {
+    const text = instructionOf(MEMORY_ON) ?? '';
+    expect(text.split('\n')).toHaveLength(5);
+    for (const name of ['recall_search', 'memory_save', 'notepad_write_working', 'project_memory_add_directive']) {
+      expect(text, name).toContain(name);
+    }
+    for (const result of lintPromptText(text)) expect(result.ok, result.rule).toBe(true);
+  });
+
+  it('names only the search tool when the save tools are disabled, so the program reads and does not save', () => {
+    const text = instructionOf({ OMC_MEMORY: '1', OMC_DISABLE_TOOLS: 'memory' }) ?? '';
+    expect(text.split('\n')).toHaveLength(1);
+    expect(text).toContain('recall_search');
+    for (const name of ['memory_save', 'notepad_write_working', 'project_memory_add_directive']) {
+      expect(text, name).not.toContain(name);
+    }
+  });
+
+  it('says nothing about memory when no memory tool is exposed', () => {
+    expect(instructionOf({ OMC_MEMORY: '1', OMC_DISABLE_TOOLS: 'memory,recall' })).toBeUndefined();
+  });
+
+  it('says nothing about memory when the memory switch is off, even with recall search on', () => {
+    expect(instructionOf({})).toBeUndefined();
+    const recallOnly = { OMC_MEMORY: '0', OMC_RECALL_SEARCH: '1' };
+    expect(buildAllTools(recallOnly).map((tool) => tool.name)).toContain('recall_search');
+    expect(instructionOf(recallOnly)).toBeUndefined();
+  });
+
+  it('keeps the index and the memory clauses within the raised budget with every group on', () => {
+    const text = instructionOf({ ...ALL_GATES, OMC_MEMORY: '1' }) ?? '';
+    expect(text).toContain('Opt-in tool groups on: ');
+    expect(text.split('\n')).toHaveLength(6);
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(INSTRUCTIONS_WITH_MEMORY_BYTES);
+  });
+});
+
+describe('memory instruction over both SDK paths', () => {
+  it('sends the same memory clauses on SDK 1.x and SDK 2.x, and none with the memory switch off', async () => {
+    const sdk1 = (await initializeStandaloneServer({ OMC_MEMORY: '1' })).instructions;
+    const sdk2 = (await initializeStandaloneServer({ OMC_MEMORY: '1', OMC_MCP_SDK: '2' })).instructions;
+    expect(sdk1).toContain('Save a decision, a conclusion, or something the user asks you to remember, with memory_save when it is made; do not ask first unless memory_save returns needs_choice.');
+    expect(sdk2).toBe(sdk1);
+    expect((await initializeStandaloneServer({ OMC_MCP_SDK: '2' })).instructions).toBeUndefined();
+  }, 120_000);
+});
+
 /** Sends one initialize request to the standalone server over stdio and returns the result of its reply. */
 function initializeStandaloneServer(env: Record<string, string>): Promise<{ instructions?: string }> {
   return new Promise((resolve, reject) => {
     const child: ChildProcess = spawn(
       process.execPath,
       ['--import', 'tsx', join(PROJECT_ROOT, 'src/mcp/standalone-server.ts')],
-      { cwd: PROJECT_ROOT, env: { ...process.env, OMC_DISABLE_TOOLS: '', OMC_TASK_LIST: '', OMC_ENABLE_TOOLS: '', ...env }, stdio: ['pipe', 'pipe', 'pipe'] },
+      { cwd: PROJECT_ROOT, env: { ...process.env, OMC_DISABLE_TOOLS: '', OMC_TASK_LIST: '', OMC_ENABLE_TOOLS: '', OMC_MEMORY: '', OMC_MCP_SDK: '', ...env }, stdio: ['pipe', 'pipe', 'pipe'] },
     );
     let stdout = '';
     const timer = setTimeout(() => {

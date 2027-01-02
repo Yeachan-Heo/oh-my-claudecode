@@ -3,7 +3,8 @@
  * `recall_summary`, a claim with a `recall_summary`, a project directive or a project note. Under OMC_MEMORY=1 an item is approved only
  * while the approval of this computer holds its sha256 (approvable.ts): a page of the project or of the global library by the sha256
  * of its file, a claim, a note or a directive of the project by the sha256 of the text shown.
- * Conflicted items, withdrawn or superseded pages, and anything past its valid_until or expiry, are left out. A keyword
+ * Conflicted items, withdrawn or superseded pages, and anything past its valid_until or expiry, are left out; under OMC_MEMORY=1 so is a page
+ * whose mirrored file is missing (see mirrorMissing). A keyword
  * hit on the raw wiki text is never an approval: it is a pointer, or, for a page with `recall: true`, a candidate for the
  * judge or the reranker (see recall.ts).
  *
@@ -20,16 +21,21 @@ import { createHash } from 'crypto';
 import { existsSync, readFileSync, statSync } from 'fs';
 import { join } from 'path';
 import { listLiveClaims, type Claim } from '../wiki/claims.js';
-import { getWikiDir, hasActiveLifecycle, listPages, parseFrontmatter, readAllPages, type WikiRoot } from '../wiki/storage.js';
+import {
+  getWikiDir, type GlobalWiki, hasActiveLifecycle, listPages, parseFrontmatter, projectOfWiki, readAllPages, type WikiRoot,
+} from '../wiki/storage.js';
 import { sha256Hex } from '../wiki/history.js';
-import { publicMemoryItemId } from '../wiki/memory-index.js';
+import { globalWikiDir, publicMemoryItemId } from '../wiki/memory-index.js';
 import { getMemoryPath, loadProjectMemory, readableMemoryPath } from '../project-memory/storage.js';
 import { isDirectiveActive } from '../project-memory/directive-lifecycle.js';
 import { isStopWord, type MemoryRankCandidate, type MemoryRankKind } from '../wiki/memory-rank.js';
 import type { WikiPage } from '../wiki/types.js';
-import type { CustomNote, ProjectMemory, UserDirective } from '../project-memory/types.js';
-import { ApprovalError, approvedHashesOf, type ApprovedHashes } from '../../features/memory/approvals.js';
+import { isServedByPage, type CustomNote, type ProjectMemory, type UserDirective } from '../project-memory/types.js';
+import {
+  ApprovalError, approvedHashesOf, approvedHashesUnder, GLOBAL_STORAGE_KEY, type ApprovedHashes,
+} from '../../features/memory/approvals.js';
 import { approvableOf, type Approvable } from '../../features/memory/approvable.js';
+import { mirrorOf, mirrorPresence } from '../../features/memory/source-presence.js';
 import { globalWikiOf } from '../../features/memory/global.js';
 import { ProjectRegistryError } from '../../features/memory/projects.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
@@ -65,7 +71,7 @@ export function dayOf(time: number, now: number): string {
  * The candidate as memory-rank.ts reads it. A `global:` candidate is a page of the global library and belongs to no project;
  * every other candidate belongs to the project of its root.
  */
-export function rankCandidateOf(candidate: Candidate, project: string): MemoryRankCandidate {
+export function rankCandidateOf(candidate: Candidate, project: string | null): MemoryRankCandidate {
   const isGlobal = candidate.id.startsWith('global:');
   return {
     id: candidate.id,
@@ -141,18 +147,23 @@ function stemOf(filename: string): string {
 
 const NO_APPROVALS: ApprovedHashes = { project: new Map<string, string>(), global: new Map<string, string>() };
 
-// The approvals of this computer for one call, or null when they cannot be read.
-function approvalsOrNull(root: string): ApprovedHashes | null {
+// The approvals of this computer for one call, or null when they cannot be read. A null root, a directory in no project, reads the library's alone.
+function approvalsOrNull(root: string | null): ApprovedHashes | null {
   try {
-    return approvedHashesOf(root);
+    return root === null ? libraryApprovals() : approvedHashesOf(root);
   } catch (error) {
     if (error instanceof ApprovalError || error instanceof ProjectRegistryError) return null;
     throw error;
   }
 }
 
+/** The approvals of the global library alone: a library entry belongs to no project, so no project approval is read. */
+function libraryApprovals(): ApprovedHashes {
+  return { project: new Map<string, string>(), global: approvedHashesUnder(GLOBAL_STORAGE_KEY) };
+}
+
 // The approvals of this computer for one call. Approvals that cannot be read approve nothing, so the wiki pages wait for consent.
-function approvedHashesOrNone(root: string): ApprovedHashes {
+function approvedHashesOrNone(root: string | null): ApprovedHashes {
   return approvalsOrNull(root) ?? NO_APPROVALS;
 }
 
@@ -163,7 +174,7 @@ function approvedHashesOrNone(root: string): ApprovedHashes {
  * The approvals are read once for the call. Unreadable approvals approve nothing, so every servable page waits. A global library that
  * cannot be read offers no pages; the project's pages are returned all the same.
  */
-export function consentedPagesOf(root: string, now: number): { pages: Candidate[]; waiting: number } {
+export function consentedPagesOf(root: string | null, now: number): { pages: Candidate[]; waiting: number } {
   return consentedPagesWith(root, now, approvedHashesOrNone(root));
 }
 
@@ -188,14 +199,27 @@ interface Eligible extends EligibleItem {
   readonly automatic: boolean;
 }
 
-/** The pages the recall may show, before consent: servable, with text. Both the project and the library are read, once each. */
-function eligiblePagesOf(root: string, now: number): Eligible[] {
+/**
+ * Whether the file a page mirrors is missing. Only a missing file hides a page: a file OMC cannot read, or a path it does not check, is
+ * not taken for a deleted one. A page without a mirror is not read from disk, and the check runs only under OMC_MEMORY=1.
+ */
+function mirrorMissing(page: WikiPage, dir: string | null): boolean {
+  const file = mirrorOf(page.frontmatter.sources);
+  if (file === undefined || !memorySwitch('memory')) return false;
+  return mirrorPresence(file, dir).state === 'missing';
+}
+
+/**
+ * The pages the recall may show, before consent: servable, with text, and not mirroring a missing file. Both the project and the library are
+ * read, once each. A null root (a directory in no project) reads the library alone, and has no project directory to check a mirror against.
+ */
+function eligiblePagesOf(root: string | null, now: number): Eligible[] {
   const out: Eligible[] = [];
-  const add = (files: WikiFile[], scope: 'project' | 'global', prefix: 'wiki' | 'global'): void => {
+  const add = (files: WikiFile[], scope: 'project' | 'global', prefix: 'wiki' | 'global', dir: string | null): void => {
     for (const file of files) {
       if (!servablePage(file.page, now)) continue;
       const text = approvedTextOf(file.page);
-      if (text === '') continue;
+      if (text === '' || mirrorMissing(file.page, dir)) continue;
       out.push({
         scope,
         id: `${prefix}:${stemOf(file.filename)}`,
@@ -209,9 +233,11 @@ function eligiblePagesOf(root: string, now: number): Eligible[] {
       });
     }
   };
-  add(wikiFilesOf(root), 'project', 'wiki');
+  if (root !== null) add(wikiFilesOf(root), 'project', 'wiki', root);
   try {
-    add(wikiFilesOf(globalWikiOf(root)), 'global', 'global');
+    // The library folder itself belongs to no project, so a null root reads it with project null.
+    const library: GlobalWiki = root === null ? { wikiDir: globalWikiDir(), project: null } : globalWikiOf(root);
+    add(wikiFilesOf(library), 'global', 'global', projectOfWiki(library));
   } catch {
     // The library is optional for a start and a recall: a library that cannot be listed or read adds no pages.
   }
@@ -237,7 +263,7 @@ function candidateOf(item: Eligible): Candidate {
 }
 
 // consentedPagesOf for approvals the caller has read, so a call that also reads other items reads the approvals once.
-function consentedPagesWith(root: string, now: number, approved: ApprovedHashes): { pages: Candidate[]; waiting: number } {
+function consentedPagesWith(root: string | null, now: number, approved: ApprovedHashes): { pages: Candidate[]; waiting: number } {
   const pages: Candidate[] = [];
   let waiting = 0;
   for (const item of eligiblePagesOf(root, now)) {
@@ -409,10 +435,10 @@ function disputedClaimIdsOf(live: Claim[]): Set<string> {
 
 /**
  * The claims, directives and notes of the project as they are now, before consent. A claim is left out while it has no summary, is
- * expired, or is disputed (see disputedClaimIdsOf); a directive while it is conflicted or expired; a note while it is conflicted or
- * empty. An automatic note stays in the list, marked, because it is shown without approval.
+ * expired, or is disputed (see disputedClaimIdsOf); a directive while it is conflicted or expired; a note while it is conflicted, empty,
+ * or left out because it was moved to a wiki page (isServedByPage). An automatic note stays in the list, marked, because it is shown without approval.
  */
-function eligibleRecordsOf(root: string, now: number, memory: ProjectMemory | null): Eligible[] {
+function eligibleRecordsOf(root: string, now: number, memory: ProjectMemory | null, env: NodeJS.ProcessEnv = process.env): Eligible[] {
   const out: Eligible[] = [];
   const live = listLiveClaims(root);
   const disputed = disputedClaimIdsOf(live);
@@ -447,7 +473,7 @@ function eligibleRecordsOf(root: string, now: number, memory: ProjectMemory | nu
     });
   }
   for (const { id, note, writtenAt } of identifiedNotesOf(root, memory)) {
-    if (note.conflicted || note.content.trim() === '') continue;
+    if (note.conflicted || note.content.trim() === '' || isServedByPage(root, note, env)) continue;
     out.push({
       scope: 'project',
       id,
@@ -467,9 +493,9 @@ function eligibleRecordsOf(root: string, now: number, memory: ProjectMemory | nu
  * The claims, directives and notes of the project that the approvals of this computer hold, as they are now: the eligible items of
  * eligibleRecordsOf, each when the approvals hold the sha256 of its shown text. An automatic note is shown without approval.
  */
-async function consentedItemsOf(root: string, now: number, approved: ApprovedHashes): Promise<Candidate[]> {
+async function consentedItemsOf(root: string, now: number, approved: ApprovedHashes, env: NodeJS.ProcessEnv = process.env): Promise<Candidate[]> {
   const out: Candidate[] = [];
-  for (const item of eligibleRecordsOf(root, now, await loadProjectMemory(root))) {
+  for (const item of eligibleRecordsOf(root, now, await loadProjectMemory(root), env)) {
     if (item.automatic || approvedOf(item, approved)) out.push(candidateOf(item));
   }
   return out;
@@ -480,8 +506,8 @@ async function consentedItemsOf(root: string, now: number, approved: ApprovedHas
  * the claims, directives and manual notes of the project. Automatic notes are left out, because they are shown without approval. This is
  * the list `omc memory review` asks about.
  */
-export async function eligibleItemsOf(root: string, now: number): Promise<EligibleItem[]> {
-  const records = eligibleRecordsOf(root, now, await loadProjectMemory(root));
+export async function eligibleItemsOf(root: string | null, now: number): Promise<EligibleItem[]> {
+  const records = root === null ? [] : eligibleRecordsOf(root, now, await loadProjectMemory(root));
   return [...eligiblePagesOf(root, now), ...records].filter(item => !item.automatic);
 }
 
@@ -489,10 +515,10 @@ export async function eligibleItemsOf(root: string, now: number): Promise<Eligib
  * Every approved item of the project as it is now. A missing project memory file yields no directives or notes. Under OMC_MEMORY=1
  * only approved items are returned: the wiki pages of the project or of the global library, and the claims, notes and directives of the
  * project, each when the approval of this computer holds the sha256 of its current text. A page's text is the recall summary, or the
- * start of the page text when there is none.
+ * start of the page text when there is none. A null root (a directory in no project) yields only the approved library pages.
  */
 export async function loadApprovedCandidates(
-  root: string,
+  root: string | null,
   now: number,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<Candidate[]> {
@@ -508,8 +534,10 @@ export async function loadApprovedCandidates(
   if (localApproval) {
     const approved = approvedHashesOrNone(root);
     const { pages } = consentedPagesWith(root, now, approved);
-    return [...pages, ...(await consentedItemsOf(root, now, approved))];
+    return [...pages, ...(root === null ? [] : await consentedItemsOf(root, now, approved, env))];
   }
+  // Without OMC_MEMORY=1 a directory in no project has no memory to read.
+  if (root === null) return [];
 
   for (const page of readAllPages(root)) {
     const summary = page.frontmatter.recall_summary?.trim() ?? '';
@@ -532,11 +560,27 @@ export async function loadApprovedCandidates(
 const WORD = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
 /** A word in capitals is a name (DO, NA, ES), not a word of the question. */
 const ACRONYM = /^\p{Lu}{2,}$/u;
+/** Thai, Lao, Khmer and Burmese write words without spaces: a run of them is split into words by the segmenter. */
+const UNSPACED = /[\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+const WORD_SEGMENTER = new Intl.Segmenter('und', { granularity: 'word' });
 
-/** Distinct words of at least 3 characters, lowercase, without stop words. `memory` is the memory switch (see isStopWord). */
+/** The words of a text as written, in order. A run of a script without spaces is split by the word segmenter. */
+function wordPiecesOf(text: string): string[] {
+  return (text.match(WORD) ?? []).flatMap(run => (UNSPACED.test(run)
+    ? [...WORD_SEGMENTER.segment(run)].filter(part => part.isWordLike).map(part => part.segment)
+    : [run]));
+}
+
+/**
+ * Distinct words of at least 3 characters, lowercase, without stop words. An acronym is a name, so it counts even when its lowercase
+ * form is a stop word (EST). `memory` is the memory switch (see isStopWord).
+ */
 export function wordsOf(text: string, memory: boolean = memorySwitch('memory')): Set<string> {
-  const words = text.toLowerCase().match(WORD) ?? [];
-  return new Set(words.filter(word => word.length >= 3 && !isStopWord(word, memory)));
+  const words = wordPiecesOf(text).flatMap(word => {
+    const lower = word.toLowerCase();
+    return lower.length >= 3 && (ACRONYM.test(word) || !isStopWord(lower, memory)) ? [lower] : [];
+  });
+  return new Set(words);
 }
 
 /**

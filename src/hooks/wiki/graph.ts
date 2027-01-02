@@ -12,7 +12,15 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { claimsEnabled, listClaims } from './claims.js';
 import { readEvidence } from './wiki-evidence.js';
 import { readGraphSchema } from './relations.js';
-import { ensureWikiDir, getWikiDir, isActivePage, readAllPages, resolvePageReference, resolveStoredLinks } from './storage.js';
+import {
+  ensureWikiDir,
+  getWikiDir,
+  isActivePage,
+  readAllPages,
+  resolvePageReference,
+  resolveStoredLinks,
+  type WikiRoot,
+} from './storage.js';
 import type { WikiPage } from './types.js';
 
 /** Text results other than export are cut to this many bytes. */
@@ -20,6 +28,10 @@ const MAX_RESULT_BYTES = 4096;
 const EXPORT_EXTENSION: Record<WikiGraphFormat, string> = { json: 'json', graphml: 'graphml', jsonld: 'jsonld' };
 /** Past two hops, results turn to noise. */
 const MAX_HOPS = 2;
+/** Steps a neighbours query walks from its page. */
+export const NEIGHBOR_MAX_HOPS = 3;
+/** Most relations a neighbours query returns. */
+export const NEIGHBOR_LIMIT = 50;
 
 export type WikiGraphOp = 'neighbors' | 'backlinks' | 'traverse' | 'path' | 'timeline' | 'communities' | 'export';
 export type WikiGraphFormat = 'json' | 'graphml' | 'jsonld';
@@ -63,7 +75,7 @@ interface WikiGraph {
 }
 
 /** Live relations of a wiki root: the edges a graph query sees by default. */
-export function liveRelations(root: string): GraphEdge[] {
+export function liveRelations(root: WikiRoot): GraphEdge[] {
   return buildGraph(root, readAllPages(root), false).edges;
 }
 
@@ -71,8 +83,72 @@ export function liveRelations(root: string): GraphEdge[] {
  * The live relations one step from a page, in either direction: the edges that start or end at it. Edges to a
  * missing, withdrawn or superseded page are not returned. Needs no graph switch. `id` is the page filename.
  */
-export function neighborsOf(root: string, id: string): GraphEdge[] {
+export function neighborsOf(root: WikiRoot, id: string): GraphEdge[] {
   return liveRelations(root).filter(edge => edge.from === id || edge.to === id);
+}
+
+/** A relation a neighbours query lists, with the hop it is listed at: the steps from the page to the page it was walked from. */
+export interface NeighborEdge {
+  hop: number;
+  edge: GraphEdge;
+}
+
+export interface Neighborhood {
+  edges: NeighborEdge[];
+  /** True when more relations exist than NEIGHBOR_LIMIT allows, so the list is cut */
+  limited: boolean;
+}
+
+/**
+ * The live relations within `hops` steps of a page, in either direction. A page `visible` refuses is neither listed nor
+ * walked through, so nothing beyond it is reached by way of it. The page itself is not checked. A page is walked once,
+ * so a loop ends. At most NEIGHBOR_LIMIT relations are returned, and `limited` says whether any were left out.
+ */
+export function neighborhoodOf(
+  root: WikiRoot,
+  id: string,
+  options: { hops: number; visible: (filename: string) => boolean },
+): Neighborhood {
+  if (!Number.isInteger(options.hops) || options.hops < 1 || options.hops > NEIGHBOR_MAX_HOPS) {
+    throw new Error(`hops must be 1 to ${NEIGHBOR_MAX_HOPS}`);
+  }
+  const edges = liveRelations(root);
+  const incident = new Map<string, number[]>();
+  edges.forEach((edge, index) => {
+    incident.set(edge.from, [...(incident.get(edge.from) ?? []), index]);
+    incident.set(edge.to, [...(incident.get(edge.to) ?? []), index]);
+  });
+
+  const listed = new Set<number>();
+  const reached = new Set([id]);
+  const found: NeighborEdge[] = [];
+  let frontier = [id];
+  let limited = false;
+  for (let hop = 1; hop <= options.hops && !limited; hop++) {
+    const next: string[] = [];
+    for (const node of frontier) {
+      for (const index of incident.get(node) ?? []) {
+        if (listed.has(index)) continue;
+        const edge = edges[index];
+        const other = edge.from === node ? edge.to : edge.from;
+        // The page the query starts from is always reachable back to; any other page must be visible.
+        if (other !== id && !options.visible(other)) continue;
+        if (found.length === NEIGHBOR_LIMIT) {
+          limited = true;
+          break;
+        }
+        listed.add(index);
+        found.push({ hop, edge });
+        if (!reached.has(other)) {
+          reached.add(other);
+          next.push(other);
+        }
+      }
+      if (limited) break;
+    }
+    frontier = next;
+  }
+  return { edges: found, limited };
 }
 
 /** The source of an evidence list: the first readable evidence's attribution, path or reference. */
@@ -85,7 +161,7 @@ function evidenceSource(root: string, evidenceIds: string[]): string {
 }
 
 /** Build the graph from pages: typed relations as edges, [[wikilinks]] kept apart for backlinks. */
-function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): WikiGraph {
+function buildGraph(root: WikiRoot, pages: WikiPage[], includeStale: boolean): WikiGraph {
   const byFilename = new Map(pages.map(page => [page.filename, page]));
   const edges: GraphEdge[] = [];
   const links: GraphLink[] = [];
@@ -94,7 +170,8 @@ function buildGraph(root: string, pages: WikiPage[], includeStale: boolean): Wik
     const page = byFilename.get(filename);
     return page !== undefined && isActivePage(page);
   };
-  if (claimsEnabled()) {
+  // Claims are kept in project wikis only; the library has none to add.
+  if (typeof root === 'string' && claimsEnabled()) {
     // Active relation claims are edges too; their evidence and their expires_at are checked by the claim-health lint, not here,
     // so an expired claim still gives its edge. One edge per from, to and relation: a reaffirm adds a claim with the same triple.
     const seen = new Set<string>();

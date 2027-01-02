@@ -8,7 +8,8 @@
  * An entry is either in the wiki of the project (scope project) or in the global library (scope global). A global entry of the home
  * directory, which is in no project, reads no project memory and creates no .omc folder. Before the page of
  * a purged entry is removed, its deletion marker is recorded (recordDeletion), so another device does not bring it back
- * without asking. The marker keeps a key and a digest, never the text.
+ * without asking. An entry that only its archived copy holds is marked from that copy. The marker keeps a key and a digest, never the text.
+ * The claims of the entry are marked the same way (recordClaimDeletion), with or without the claims consent: a consent given later must not bring a deleted claim back.
  *
  * Locations, relative to the .omc directory of the project (memoryStateRoot), or to the global library (globalWikiDir):
  *   wiki/<id>                       the entry (the global library has the same layout)
@@ -23,32 +24,40 @@
  *                                   that carries the entry's tag for a key of this memory, under any name. The tag comes from the id
  *                                   and the keys, so the copies are found with or without the page. A file without the tag is never
  *                                   removed
- *   state/memory-sync/conflicts/    conflict copies of the entry
+ *   state/memory-sync/conflicts/    conflict copies of the entry and of its claims
  *   state/memory-publish/queue/     queued copies of the entry body, while publishing is on (project only)
  *   state/memory-recall.json        recall state: injected previews (legacy file)
  *   state/sessions/<id>/memory-recall.json   recall state per session
+ *   global-memory/state/memory-recall.json, global-memory/state/sessions/<id>/memory-recall.json
+ *                                   recall state of the library, for a global entry
  *   state/recall/<digest>.json      pending recall handles: their items that name the entry
+ *   global-memory/state/recall/<digest>.json   pending recall handles of the library and of the home directory, for a global entry
  *   state/index/memory.db*          the search index, removed whole and built again on the next search; its lock files stay, with a build in progress
  *   global library state/index/memory.db*   the library's search index, removed whole for a global entry and built again on the next search; its lock files stay
  *   approvals (global store)        the approval of the entry: this project's, or the library's for a global entry
  *
  * A global entry is also looked for in the recall state, the conflict copies and the search index of every registered
- * project, since those hold its text as well. Links are never followed: a link on any of these paths refuses the purge, except in
- * the team folder, where it is named in skipped and the rest of the purge goes on.
+ * project, since those hold its text as well; a registered checkout that is not on disk is named in unavailable. Links are never followed:
+ * a link on any of these paths refuses the purge, except in the team folder, where it is named in skipped and the rest of the purge goes on.
  * Nothing outside the memory of the project, the global library and the registered projects is removed, except the approval
  * of the entry in the global store: this project's approval for a project entry, the library's approval for a global entry.
  * A change that fails in another registered project is named in the result and the rest of the purge goes on; a change that fails in
  * this project or in the library stops the purge and is returned as the error of the result, with the items that did not run.
+ *
+ * The rows of other stores that hold a copy are not items of a purge: removeCopyRows removes only the rows it is given, and each one
+ * only while the line or database row still holds the text the list showed.
  */
 
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats, unlinkSync } from 'fs';
 import { basename, dirname, join, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { lockPathFor } from '../../lib/file-lock.js';
+import { type FtsDatabase, openFtsDatabase } from '../../lib/fts-store.js';
 import { copyName } from '../memory-bundle/import.js';
 import { pageElement } from '../memory-bundle/collect.js';
-import { recordDeletion } from '../memory-bundle/sync.js';
-import { listClaims } from '../../hooks/wiki/claims.js';
-import { historyDirFor, removeAllHistoryUnsafe, unsafePageFilename } from '../../hooks/wiki/history.js';
+import { recordClaimDeletion, recordDeletion } from '../memory-bundle/sync.js';
+import { listClaims, readClaim } from '../../hooks/wiki/claims.js';
+import { historyDirFor, removeAllHistoryUnsafe, sha256Hex, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { RECEIPTS_DIR } from '../../hooks/wiki/lifecycle.js';
 import { globalIndexDir, globalWikiDir } from '../../hooks/wiki/memory-index.js';
 import {
@@ -56,6 +65,7 @@ import {
   isPageFilename,
   listPages,
   readPage,
+  readPageFile,
   serializePage,
   titleToSlug,
   updateIndexUnsafe,
@@ -72,6 +82,9 @@ import { readTeamKeys, teamTagIn } from './team-link.js';
 
 /** Thrown when a purge is refused: a bad id, a link on the way, or a project that cannot be placed. Nothing is removed. */
 export class PurgeError extends Error {}
+
+/** Thrown when the id differs from the entry's file name on disk only in letter case. The name on disk is in the message. */
+export class PurgeNameError extends PurgeError {}
 
 /** Where an entry is: the wiki of the project, or the global library. */
 export type PurgeScope = 'project' | 'global';
@@ -122,6 +135,11 @@ export interface PurgePlan {
   stateRoot: string | null;
   /** For a global entry: the .omc directories of the other registered projects, which may hold its text in their state */
   otherStateRoots: string[];
+  /**
+   * For a global entry: the registered checkouts that are not on disk. They are left out of the run and named in the plan; they do not
+   * count as skipped.
+   */
+  unavailable: string[];
   /** Places whose memory could not be read: the other registered projects (global entry) and the team folder (project entry) */
   skipped: PurgeSkip[];
   /** Entry id: the file name of the page */
@@ -197,11 +215,11 @@ export function planPurge(
   scope: PurgeScope = 'project',
   otherProjects = scope === 'global',
 ): PurgePlan {
-  const entry = entryIdOf(id);
+  const checked = entryIdOf(id);
   const { root, stateRoot } = placeOf(project, scope);
-  const others: { roots: string[]; skipped: PurgeSkip[] } =
-    scope === 'global' && otherProjects ? otherStateRootsOf(stateRoot) : { roots: [], skipped: [] };
-  const target: PurgeTarget = { scope, root, stateRoot, otherStateRoots: others.roots, id: entry };
+  refuseOtherCase(scope === 'global' ? globalWikiOf(root) : root, checked);
+  const others = scope === 'global' && otherProjects ? otherStateRootsOf(stateRoot) : { roots: [], unavailable: [], skipped: [] };
+  const target: PurgeTarget = { scope, root, stateRoot, otherStateRoots: others.roots, unavailable: others.unavailable, id: checked };
   const found = scan(target);
   return { ...target, skipped: [...others.skipped, ...found.skipped], items: found.items };
 }
@@ -220,17 +238,34 @@ function placeOf(project: string, scope: PurgeScope): { root: string; stateRoot:
 }
 
 /**
+ * Refuses an id that differs from the file name of the entry on disk only in letter case: the wiki and its archive are read, and the name
+ * on disk is given in the message. An id that is on disk as written, in either folder, is not refused.
+ */
+function refuseOtherCase(wiki: WikiRoot, id: string): void {
+  const wikiDir = getWikiDir(wiki);
+  const names = [wikiDir, join(wikiDir, ARCHIVE_DIR)]
+    .filter(dir => existsSync(dir))
+    .flatMap(dir => readdirSync(dir).filter(name => isPageFilename(name)));
+  if (names.includes(id)) return;
+  const onDisk = names.find(name => name.toLowerCase() === id.toLowerCase());
+  if (onDisk !== undefined) throw new PurgeNameError(`no entry ${id}: the entry is named ${onDisk} on disk, so give that name`);
+}
+
+/**
  * Runs the items of a plan, in order. Each item is checked again when it runs; an item that is already gone is skipped. An item of another
  * registered project that cannot be changed is named in `skipped` and the run goes on. An item of this project or the library that fails
  * stops the run: the result holds the error, the items already done and the items that did not run. A run that is repeated finishes the rest.
  */
 export function purgeEntry(plan: PurgePlan): PurgeResult {
   const checked: PurgePlan = { ...plan, id: entryIdOf(plan.id) };
-  if (checked.items.some(item => item.kind === 'page')) {
-    // The marker goes first: a page removed without one would come back from another device's folder without asking.
-    const live = readPage(wikiOf(checked), checked.id);
+  if (checked.items.some(item => item.kind === 'page' || item.kind === 'archive')) {
+    // The marker goes first: a page removed without one would come back from another device's folder without asking. An entry that only
+    // its archived copy holds is marked from that copy.
+    const wiki = wikiOf(checked);
+    const live = readPage(wiki, checked.id) ?? readPageFile(join(getWikiDir(wiki), ARCHIVE_DIR, checked.id), checked.id);
     if (live !== null) recordDeletion(checked.scope === 'global' ? null : checked.root, pageElement(live), checked.scope);
   }
+  recordClaimDeletions(checked);
   const done: PurgeItem[] = [];
   const skipped: PurgeSkip[] = [];
   const queue = sorted(checked.items);
@@ -244,6 +279,18 @@ export function purgeEntry(plan: PurgePlan): PurgeResult {
     }
   }
   return { done, remaining: scan(checked).items, skipped };
+}
+
+/**
+ * Marks the deletion of each claim the plan removes, before its file goes, as a page is marked. A claim whose record cannot be read is not in the
+ * bundle either, so nothing is marked for it.
+ */
+function recordClaimDeletions(plan: PurgePlan): void {
+  for (const item of plan.items) {
+    if (item.kind !== 'claim') continue;
+    const claim = readClaim(plan.root, basename(item.path, '.md'));
+    if (claim !== null) recordClaimDeletion(plan.root, claim);
+  }
 }
 
 /** The .omc folder of another registered project that holds the item, or null when this project or the library holds it. */
@@ -280,17 +327,22 @@ function foldersOf(target: PurgeTarget): string[] {
 }
 
 /**
- * The .omc folders of the other registered projects whose checkouts exist: their state may hold a global entry. A checkout whose
- * location cannot be read is named in skipped instead, so one broken project does not stop the purge of the rest.
+ * The .omc folders of the other registered projects whose checkouts exist: their state may hold a global entry. A checkout that is not
+ * on disk is named in unavailable; a checkout whose location cannot be read is named in skipped, so one broken project does not stop the
+ * purge of the rest. Projects OMC does not know are not in the registry and are not read at all.
  */
-function otherStateRootsOf(stateRoot: string | null): { roots: string[]; skipped: PurgeSkip[] } {
+function otherStateRootsOf(stateRoot: string | null): { roots: string[]; unavailable: string[]; skipped: PurgeSkip[] } {
   const own = stateRoot === null ? null : realpathOrNull(stateRoot);
   const seen = new Set<string>(own === null ? [] : [own]);
   const roots: string[] = [];
+  const unavailable: string[] = [];
   const skipped: PurgeSkip[] = [];
   for (const project of listProjects()) {
     for (const checkout of project.paths) {
-      if (!existsSync(checkout.path)) continue;
+      if (!existsSync(checkout.path)) {
+        unavailable.push(checkout.path);
+        continue;
+      }
       let other: string;
       try {
         other = memoryStateRoot(checkout.path);
@@ -304,7 +356,7 @@ function otherStateRootsOf(stateRoot: string | null): { roots: string[]; skipped
       roots.push(other);
     }
   }
-  return { roots, skipped };
+  return { roots, unavailable, skipped };
 }
 
 /** Ids of the claims of a project entry. A global entry has no claims of its own. */
@@ -331,6 +383,8 @@ function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] }
   const folders = realFoldersOf(foldersOf(target));
   const claimIds = claimIdsOf(target);
   const keys = recallKeysOf(target, claimIds);
+  // A claim is `claim:claim-<id>` in the sync keys, which name the conflict copies.
+  const conflictKeys = [conflictKeyOf(target), ...claimIds.map(claimId => `claim:claim-${claimId}`)];
   const items = entryItems(target, folders, claimIds);
   const skipped: PurgeSkip[] = [];
   if (target.scope === 'project') {
@@ -338,15 +392,18 @@ function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] }
     items.push(...teamCopies.items);
     skipped.push(...teamCopies.skipped);
   }
-  if (target.stateRoot !== null) items.push(...stateItems(target, target.stateRoot, folders, keys));
+  if (target.stateRoot !== null) items.push(...stateItems(target.stateRoot, folders, keys, conflictKeys));
   for (const stateRoot of target.otherStateRoots) {
     try {
-      items.push(...stateItems(target, stateRoot, folders, keys));
+      items.push(...stateItems(stateRoot, folders, keys, conflictKeys));
     } catch (error) {
       skipped.push({ kind: 'project', path: stateRoot, reason: errorMessage(error) });
     }
   }
-  if (target.scope === 'global') items.push(...libraryIndexItems(folders));
+  if (target.scope === 'global') {
+    items.push(...libraryIndexItems(folders));
+    items.push(...recallItems(dirname(globalWikiDir()), folders, keys));
+  }
   if (hasApproval(target)) items.push({ kind: 'approval', path: approvalStorePath() });
   return { items: sorted(items), skipped };
 }
@@ -484,32 +541,12 @@ function teamCopyItems(target: PurgeTarget): { items: PurgeItem[]; skipped: Purg
   }
 }
 
-/** The items of one .omc folder: recall state, pending recall handles, conflict copies and the search index. */
-function stateItems(target: PurgeTarget, stateRoot: string, folders: readonly string[], keys: ReadonlySet<string>): PurgeItem[] {
-  const found: PurgeItem[] = [];
-
-  const sessionsDir = join(stateRoot, 'state', 'sessions');
-  const recallFiles = [join(stateRoot, 'state', 'memory-recall.json')];
-  if (presentInside(folders, sessionsDir)) {
-    for (const name of readdirSync(sessionsDir).sort()) recallFiles.push(join(sessionsDir, name, 'memory-recall.json'));
-  }
-  for (const path of recallFiles) {
-    if (presentInside(folders, path) && scrubRecall(readFileSync(path, 'utf-8'), keys) !== null) found.push({ kind: 'recall', path });
-  }
-
-  const handlesDir = join(stateRoot, 'state', 'recall');
-  if (presentInside(folders, handlesDir)) {
-    for (const name of readdirSync(handlesDir).sort()) {
-      if (!name.endsWith('.json')) continue;
-      const path = join(handlesDir, name);
-      if (presentInside(folders, path) && scrubHandle(readFileSync(path, 'utf-8'), keys) !== null) {
-        found.push({ kind: 'recall-handle', path });
-      }
-    }
-  }
+/** The items of one .omc folder: recall state, pending recall handles, conflict copies of the given keys and the search index. */
+function stateItems(stateRoot: string, folders: readonly string[], keys: ReadonlySet<string>, conflictKeys: readonly string[]): PurgeItem[] {
+  const found: PurgeItem[] = recallItems(stateRoot, folders, keys);
 
   const conflictsDir = join(stateRoot, 'state', 'memory-sync', 'conflicts');
-  const tails = conflictTails(conflictKeyOf(target));
+  const tails = conflictKeys.flatMap(key => conflictTails(key));
   if (presentInside(folders, conflictsDir)) {
     for (const name of readdirSync(conflictsDir).sort()) {
       if (!tails.some(tail => name.endsWith(`-${tail}`))) continue;
@@ -524,6 +561,35 @@ function stateItems(target: PurgeTarget, stateRoot: string, folders: readonly st
       if (!name.startsWith('memory.db') || name.endsWith('.lock')) continue;
       const path = join(indexDir, name);
       if (presentInside(folders, path)) found.push({ kind: 'index-db', path });
+    }
+  }
+  return found;
+}
+
+/**
+ * The recall state of one folder that holds a `state` folder: the legacy file, the file of each session, and the pending handles of the
+ * async recall in state/recall. A file that names the entry or its claims is an item. The library keeps its recall state the same way,
+ * so a library entry leaves it too, and so does an entry of the home directory.
+ */
+function recallItems(root: string, folders: readonly string[], keys: ReadonlySet<string>): PurgeItem[] {
+  const found: PurgeItem[] = [];
+  const sessionsDir = join(root, 'state', 'sessions');
+  const recallFiles = [join(root, 'state', 'memory-recall.json')];
+  if (presentInside(folders, sessionsDir)) {
+    for (const name of readdirSync(sessionsDir).sort()) recallFiles.push(join(sessionsDir, name, 'memory-recall.json'));
+  }
+  for (const path of recallFiles) {
+    if (presentInside(folders, path) && scrubRecall(readFileSync(path, 'utf-8'), keys) !== null) found.push({ kind: 'recall', path });
+  }
+
+  const handlesDir = join(root, 'state', 'recall');
+  if (presentInside(folders, handlesDir)) {
+    for (const name of readdirSync(handlesDir).sort()) {
+      if (!name.endsWith('.json')) continue;
+      const path = join(handlesDir, name);
+      if (presentInside(folders, path) && scrubHandle(readFileSync(path, 'utf-8'), keys) !== null) {
+        found.push({ kind: 'recall-handle', path });
+      }
     }
   }
   return found;
@@ -593,13 +659,14 @@ function applyWikiItem(wiki: WikiRoot, id: string, item: PurgeItem): boolean {
 }
 
 /**
- * Drops the superseded_by that names the removed replacement. The page stays superseded: no decision applies to it now. The page is
- * written without a history version: the version it would keep still names the removed replacement.
+ * Drops the superseded_by that names the removed replacement. The page stays superseded: no decision applies to it now. The page keeps
+ * its updated time, since dropping a link is not a change to its text. The page is written without a history version: the version it
+ * would keep still names the removed replacement.
  */
 function dropSupersededBy(wiki: WikiRoot, id: string, path: string): boolean {
   const page = readPage(wiki, basename(path));
   if (page === null || page.frontmatter.superseded_by !== id) return false;
-  const frontmatter = { ...page.frontmatter, updated: new Date().toISOString() };
+  const frontmatter = { ...page.frontmatter };
   delete frontmatter.superseded_by;
   atomicWriteFileSync(path, serializePage({ ...page, frontmatter }));
   return true;
@@ -746,6 +813,200 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** The length of a copy key: the first characters of the hash of the row's path, place and text. */
+const COPY_KEY_LENGTH = 12;
+
+/**
+ * A row of another store that holds a copy of an entry, and that a removal can change: a line of a plain text file, or a row of an
+ * SQLite database. `text` is the text the search read: a line without its line break and without a carriage return, or the value of
+ * the column. A row whose place or text has changed since the list was shown is not removed.
+ */
+export type CopyRow =
+  | { kind: 'line'; line: number; text: string }
+  | { kind: 'row'; table: string; rowid: number; column: string; text: string };
+
+/** A row chosen from the list, with the store and the file or database it is in. */
+export interface CopyRowChoice {
+  storeId: string;
+  path: string;
+  row: CopyRow;
+}
+
+/** A chosen row that was not removed, with the reason. */
+export interface CopyRowRefusal extends CopyRowChoice {
+  reason: string;
+}
+
+export interface CopyRowRemoval {
+  /** The rows removed */
+  done: CopyRowChoice[];
+  /** The rows that were not removed, each with its reason; the rest of the rows ran */
+  refused: CopyRowRefusal[];
+}
+
+type LineChoice = CopyRowChoice & { row: Extract<CopyRow, { kind: 'line' }> };
+type DatabaseChoice = CopyRowChoice & { row: Extract<CopyRow, { kind: 'row' }> };
+
+/** The key a list shows for a row. It is made of the path, the place and the text, so a row that has changed has another key. */
+export function copyRowKey(path: string, row: CopyRow): string {
+  const place = row.kind === 'line' ? `line ${row.line}` : `row ${row.table} ${row.rowid} ${row.column}`;
+  return sha256Hex(`${path}\0${place}\0${row.text}`).slice(0, COPY_KEY_LENGTH);
+}
+
+/**
+ * Removes the chosen rows of other stores. Each row is checked again before it changes: its line or database row must still hold the
+ * text the list showed, a file with a lock beside it is not changed, a link is never followed, and a JSON file is never edited line by
+ * line. A database is in use when another connection holds its write lock, which SQLite decides; its -wal and -shm files do not count,
+ * since a connection that only reads leaves them behind. A file is written once for all its chosen lines; a database row is deleted by its
+ * rowid, all the chosen rows of a database in one transaction. A row that fails a check is refused with its reason, and the rest goes on.
+ */
+export function removeCopyRows(choices: readonly CopyRowChoice[]): CopyRowRemoval {
+  const removal: CopyRowRemoval = { done: [], refused: [] };
+  const lines = choices.filter((choice): choice is LineChoice => choice.row.kind === 'line');
+  const rows = choices.filter((choice): choice is DatabaseChoice => choice.row.kind === 'row');
+  for (const group of groupByPath(lines)) {
+    try {
+      const outcome = removeLines(group);
+      removal.done.push(...outcome.done);
+      removal.refused.push(...outcome.refused);
+    } catch (error) {
+      removal.refused.push(...group.map(choice => ({ ...choice, reason: errorMessage(error) })));
+    }
+  }
+  for (const group of groupByPath(rows)) {
+    try {
+      const outcome = removeDatabaseRows(group);
+      removal.done.push(...outcome.done);
+      removal.refused.push(...outcome.refused);
+    } catch (error) {
+      removal.refused.push(...group.map(choice => ({ ...choice, reason: errorMessage(error) })));
+    }
+  }
+  return removal;
+}
+
+function groupByPath<T extends CopyRowChoice>(choices: readonly T[]): T[][] {
+  const groups = new Map<string, T[]>();
+  for (const choice of choices) {
+    const group = groups.get(choice.path);
+    if (group === undefined) groups.set(choice.path, [choice]);
+    else group.push(choice);
+  }
+  return [...groups.values()];
+}
+
+/** Why a file must not change now: a lock beside it. Null when free. */
+function lockedReason(path: string): string | null {
+  return existsSync(lockPathFor(path)) ? 'in use: a running process holds a lock beside this file' : null;
+}
+
+/** The reason a database row is not removed when another connection holds the database's write lock. */
+const DATABASE_IN_USE = 'in use: a running process has this database open';
+
+/** How long a write lock is waited for before the database counts as in use: a writer holds it for a short time only. */
+const DATABASE_BUSY_MS = 200;
+
+/** True when SQLite refused a lock because another connection holds it. */
+function isBusyError(error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+  return code === 'SQLITE_BUSY' || /database is locked/i.test(errorMessage(error));
+}
+
+/** Throws when the path is missing or a link: such a path is not changed. */
+function checkedPlainPath(path: string): void {
+  if (!existsSync(path)) throw new PurgeError(`the file is gone: ${path}`);
+  if (lstatSync(path).isSymbolicLink()) throw new PurgeError(`refusing to follow a link: ${path}`);
+}
+
+function removeLines(choices: readonly LineChoice[]): CopyRowRemoval {
+  const [head] = choices;
+  if (head === undefined) return { done: [], refused: [] };
+  const path = head.path;
+  const done: CopyRowChoice[] = [];
+  const refused: CopyRowRefusal[] = [];
+  const refuseAll = (reason: string): CopyRowRemoval => ({ done, refused: choices.map(choice => ({ ...choice, reason })) });
+  checkedPlainPath(path);
+  const busy = lockedReason(path);
+  if (busy !== null) return refuseAll(busy);
+  if (/\.json$/i.test(path)) return refuseAll('a JSON file is not edited line by line');
+  const text = readFileSync(path, 'utf-8');
+  const lines = text.split('\n');
+  const drop = new Set<number>();
+  for (const choice of choices) {
+    const index = choice.row.line - 1;
+    const current = lines[index];
+    if (current !== undefined && current.replace(/\r$/, '') === choice.row.text) {
+      drop.add(index);
+      done.push(choice);
+    } else {
+      refused.push({ ...choice, reason: 'the line changed since the list was shown, or is gone' });
+    }
+  }
+  if (drop.size > 0) atomicWriteFileSync(path, lines.filter((_, index) => !drop.has(index)).join('\n'));
+  return { done, refused };
+}
+
+/** Opens a database to change it, or null when another connection holds its write lock. */
+function openForWrite(path: string): FtsDatabase | null {
+  try {
+    return openFtsDatabase(path);
+  } catch (error) {
+    if (isBusyError(error)) return null;
+    throw error;
+  }
+}
+
+/**
+ * Deletes the chosen rows in one write transaction. The transaction takes the write lock at its start: when another connection holds it,
+ * every chosen row is refused as in use. Closing the connection without a commit rolls back the rows, so a failed commit removes none.
+ */
+function removeDatabaseRows(choices: readonly DatabaseChoice[]): CopyRowRemoval {
+  const [head] = choices;
+  if (head === undefined) return { done: [], refused: [] };
+  const path = head.path;
+  checkedPlainPath(path);
+  const busy = lockedReason(path);
+  if (busy !== null) return { done: [], refused: choices.map(choice => ({ ...choice, reason: busy })) };
+  const inUse = (): CopyRowRemoval => ({ done: [], refused: choices.map(choice => ({ ...choice, reason: DATABASE_IN_USE })) });
+  const handle = openForWrite(path);
+  if (handle === null) return inUse();
+  try {
+    handle.db.pragma(`busy_timeout = ${DATABASE_BUSY_MS}`);
+    try {
+      handle.db.exec('BEGIN IMMEDIATE');
+    } catch (error) {
+      if (isBusyError(error)) return inUse();
+      throw error;
+    }
+    const done: CopyRowChoice[] = [];
+    const refused: CopyRowRefusal[] = [];
+    for (const choice of choices) {
+      const { table, rowid, column, text } = choice.row;
+      try {
+        const cell = handle.db
+          .prepare(`SELECT ${quoteIdent(column)} AS value FROM ${quoteIdent(table)} WHERE rowid = ?`)
+          .get(rowid) as { value: unknown } | undefined;
+        if (cell === undefined || String(cell.value) !== text) {
+          refused.push({ ...choice, reason: 'the row changed since the list was shown, or is gone' });
+          continue;
+        }
+        handle.db.prepare(`DELETE FROM ${quoteIdent(table)} WHERE rowid = ?`).run(rowid);
+        done.push(choice);
+      } catch (error) {
+        refused.push({ ...choice, reason: errorMessage(error) });
+      }
+    }
+    handle.db.exec('COMMIT');
+    return { done, refused };
+  } finally {
+    handle.close();
+  }
+}
+
+function quoteIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
 }
 
 /** True when the approval store holds an approval of the entry under this storage key. */

@@ -1,6 +1,6 @@
 /**
  * Collects the memory set of a project into bundle elements: the custom notes and user directives of the project memory, the wiki
- * pages, the project skills, the notepad, and (with the events database) the observations and summaries.
+ * pages, the wiki claims (only when asked for, see CollectOptions), the project skills, the notepad, and (with the events database) the observations and summaries.
  *
  * Text leaves the project masked: private blocks are removed and the known credential shapes are replaced. An element's id is derived
  * from its masked text, so the same element has the same id on every device and in every import.
@@ -12,6 +12,7 @@ import { noteId } from '../../hooks/project-memory/note-id.js';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
+import { type Claim, listClaims } from '../../hooks/wiki/claims.js';
 import { readHistoryRows, readSnapshotBytes } from '../../hooks/wiki/history.js';
 import { getWikiDir, type GlobalWiki, parseFrontmatter, readAllPages, serializePage } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
@@ -21,11 +22,12 @@ import { getOmcRoot, OmcPaths } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
   eventsDbPath,
-  observationRows,
+  observationRowsOnRecord,
   observationStoreUnavailableReason,
   openEvents,
-  summaryRows,
+  sessionSummaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
+import { offRecordEverSync } from '../../../scripts/lib/off-record-gate.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
@@ -60,6 +62,8 @@ export interface CollectOptions {
   unreadable?: string[];
   /** Carries the stored versions of each wiki page in its element (`meta.history`), masked with the rest. Default false. */
   includeHistory?: boolean;
+  /** Carries the wiki claims as `claim` elements. Default false: a claim leaves the project only when the sync says it may. */
+  includeClaims?: boolean;
 }
 
 /** The ISO time of a stored time (epoch milliseconds or an ISO string); the epoch when it cannot be read. */
@@ -120,6 +124,22 @@ function wikiElement(page: WikiPage, history: BundleHistoryEntry[] | undefined):
 /** A wiki page as a bundle element, without its stored versions. */
 export function pageElement(page: WikiPage): BundleElement {
   return wikiElement(page, undefined);
+}
+
+/**
+ * A wiki claim as a bundle element. Its recall summary is left out: it is an approval, and an approval stays on the device that gave it.
+ * The element id carries a prefix, so it never takes the id of a wiki page with the same name.
+ */
+function claimElement(claim: Claim): BundleElement {
+  const frontmatter = { ...claim.frontmatter };
+  delete frontmatter.recall_summary;
+  return {
+    kind: 'claim',
+    id: `claim-${claim.frontmatter.id}`,
+    updated: isoOf(claim.frontmatter.updated_at),
+    body: claim.text,
+    meta: { frontmatter },
+  };
 }
 
 /**
@@ -307,9 +327,10 @@ export function projectMemoryRootOf(projectRoot: string): string {
 }
 
 /**
- * The .omc that holds the snapshots, the import journals and the sync state of `projectRoot`. Under OMC_MEMORY=1 it is the .omc of its memory
- * location (resolveMemoryLocation), so a linked worktree keeps them in its main worktree and they outlive `git worktree remove`; otherwise
- * getOmcRoot. Throws `Memory location refused: ...` as projectMemoryRootOf does. The events database does not use it: it stays in getOmcRoot.
+ * The .omc that holds the snapshots, the import journals, the sync state and the events database of `projectRoot`. Under OMC_MEMORY=1 it is
+ * the .omc of its memory location (resolveMemoryLocation), so a linked worktree keeps them in its main worktree and they outlive
+ * `git worktree remove`; the observer writes the observations to the same database. Otherwise getOmcRoot. Throws
+ * `Memory location refused: ...` as projectMemoryRootOf does.
  */
 export function memoryOmcRootOf(projectRoot: string): string {
   if (!memorySwitch('memory', process.env)) return getOmcRoot(projectRoot);
@@ -332,14 +353,23 @@ function observationElements(omcRoot: string): BundleElement[] {
   const db = openEvents(omcRoot, { create: false });
   if (!db) throw new Error(`the observations cannot be read: ${observationStoreUnavailableReason() ?? 'unknown reason'}`);
   try {
-    const observations: BundleElement[] = observationRows(db, EVENT_ROW_LIMIT).map((row) => ({
+    // A session that was ever off-record leaves the export before the row limit, so its rows neither go out nor use the limit up.
+    const isOff = (session: string): boolean => offRecordEverSync(session);
+    const observations: BundleElement[] = observationRowsOnRecord(db, EVENT_ROW_LIMIT, isOff).map((row) => ({
       kind: 'observation' as const,
       id: `obs-${row.id}`,
       updated: isoOf(row.ts),
       body: row.narrative,
       meta: { session: row.session, ts: row.ts, type: row.type, title: row.title, files: row.files, concepts: row.concepts },
     }));
-    const summaries: BundleElement[] = summaryRows(db, EVENT_ROW_LIMIT).map((row) => ({
+    // The observer batches of the sessions on record, newest first, at most EVENT_ROW_LIMIT. Each batch keeps its element id and fields, so an
+    // older version reads it as before. The extract of a session is not a batch and never leaves the computer. The sessions are not cut
+    // short here: the limit applies to the batches.
+    const batches = sessionSummaryRows(db, { limit: Number.POSITIVE_INFINITY, isOff })
+      .flatMap((session) => session.batches.map((batch) => ({ ...batch, session: session.session })))
+      .sort((a, b) => b.ts - a.ts || b.id - a.id)
+      .slice(0, EVENT_ROW_LIMIT);
+    const summaries: BundleElement[] = batches.map((row) => ({
       kind: 'summary' as const,
       id: `sum-${row.id}`,
       updated: isoOf(row.ts),
@@ -416,9 +446,10 @@ export async function collectElements(projectRoot: string, options: CollectOptio
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),
     ...pages.map((page) => wikiElement(page, wikiDir === undefined ? undefined : historyEntriesOf(wikiDir, page.filename, skipped))),
+    ...(options.includeClaims === true ? listClaims(projectRoot).map(claimElement) : []),
     ...skillElements(projectRoot, skipped, options.unreadable),
     ...(notepad ? [notepad] : []),
-    ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
+    ...(options.events === false ? [] : observationElements(memoryOmcRootOf(projectRoot))),
   ];
   return options.masked === false ? elements : elements.map(maskElement);
 }
@@ -529,11 +560,13 @@ export async function buildMemoryBundle(options: {
   previous?: Map<string, string>;
   /** Carries the stored versions of each wiki page (see CollectOptions). Default false: the bundle has no `history` then. */
   includeHistory?: boolean;
+  /** Carries the wiki claims (see CollectOptions). Default false. */
+  includeClaims?: boolean;
 }): Promise<Map<string, string>> {
   const at = (options.now ?? new Date()).toISOString();
   const files = new Map<string, string>();
   const skipped = options.skipped ?? [];
-  const collected = await collectElements(options.projectRoot, { skipped, includeHistory: options.includeHistory });
+  const collected = await collectElements(options.projectRoot, { skipped, includeHistory: options.includeHistory, includeClaims: options.includeClaims });
   const elements = [...collected, ...carriedSkillsOf(options.projectRoot, options.previous, skipped)];
   for (const element of elements) {
     const dir = KIND_DIR[element.kind];

@@ -280,7 +280,7 @@ export const bundles: readonly BundleEntry[] = [
   {
     id: 'private-data',
     title: 'Stop private text from getting out',
-    summary: 'Keep credentials and local paths off GitHub, drop <private> text, and allow off-record sessions.',
+    summary: 'Keep credentials and local paths off GitHub, and drop <private> text.',
     group: 'safety',
     core: [],
     choices: [
@@ -297,11 +297,6 @@ export const bundles: readonly BundleEntry[] = [
           {
             feature: 'private-tags',
             without: 'Text inside <private> tags is stored like any other text.',
-          },
-          {
-            feature: 'off-record',
-            without: 'You cannot mark a session so that OMC sends nothing from it.',
-            onBecause: 'It acts only in a session you mark as off the record.',
           },
         ],
       },

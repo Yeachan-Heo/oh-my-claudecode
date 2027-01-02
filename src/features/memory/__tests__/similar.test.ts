@@ -1,4 +1,4 @@
-// Similar entries of a draft (src/features/memory/similar.ts): wiki entries and the notes of Claude Code. Every home, config
+// Similar entries of a draft (src/features/memory/similar.ts): wiki entries, the notes of Claude Code, the rules, notes and notepad of the project. Every home, config
 // and project directory is temporary. The date is fixed; no test depends on the real date or on the speed of the machine.
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,10 +6,17 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { nativeMemoryDir } from '../../../../scripts/lib/native-memory-dir.mjs';
+import { setOffRecord } from '../../../../scripts/lib/off-record-gate.mjs';
+import { getNotepadPath } from '../../../hooks/notepad/index.js';
+import { getMemoryPath } from '../../../hooks/project-memory/storage.js';
+import type { CustomNote, UserDirective } from '../../../hooks/project-memory/types.js';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
+import { type Approvable, approvableOf } from '../approvable.js';
+import { approveEntry } from '../approvals.js';
 import { createEntry, type EntryRecord, readEntry, replaceEntry } from '../entries.js';
-import { findSimilar } from '../similar.js';
+import { globalWikiOf } from '../global.js';
+import { findSimilar, type UnavailableSource } from '../similar.js';
 
 const KEYS = [
   'HOME',
@@ -21,6 +28,8 @@ const KEYS = [
   'CLAUDE_CONFIG_DIR',
   'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
   'CLAUDE_CODE_PROJECT_DIR_NAME',
+  'CLAUDE_CODE_SESSION_ID',
+  'OMC_OFF_RECORD',
 ] as const;
 const saved: Record<string, string | undefined> = {};
 const WHEN = new Date('2026-12-30T12:00:00Z');
@@ -226,6 +235,9 @@ describe('findSimilar', () => {
         revision: null,
         sha256: sha256Hex(CANCEL_BODY),
         reason: expect.any(Array),
+        origin: note,
+        change: `memory_save replaces=user_role.md expected_sha256=${sha256Hex(CANCEL_BODY)}`,
+        replaceable: true,
       },
     ]);
   });
@@ -323,5 +335,196 @@ describe('findSimilar', () => {
     createEntry(dir, { title: TIDE_TITLE, body: TIDE_BODY, decidedOn: '2026-12-01' });
 
     expect(findSimilar(dir, { title: 'Gluten-free trays baked early', content: 'Sourdough loaves rise overnight.' })).toEqual([]);
+  });
+});
+
+const DEPLOY_TEXT = 'Deploy only on Fridays';
+const RUNTIME_TEXT = 'Node 20 pinned for the build runner';
+const NOTEPAD_TEXT = [
+  '# Notepad',
+  '',
+  '## Priority Context',
+  'Cancellation fee is half the berth fee for late bookings.',
+  '',
+  '## Working Memory',
+  '',
+  '### 2027-01-14 09:00',
+  '<!-- S:session-a -->',
+  'Berth fee question still open.',
+  '',
+  '### 2027-01-14 10:00',
+  '<!-- S:session-b -->',
+  'Tide table import runs on Mondays.',
+  '',
+  '## MANUAL',
+  '',
+].join('\n');
+
+/** Writes the project memory file of a project, with the rules and notes that the memory keeps. */
+function writeProjectMemory(dir: string, memory: { userDirectives?: UserDirective[]; customNotes?: CustomNote[] }): void {
+  const file = getMemoryPath(dir);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify({ version: '1.0.0', lastScanned: WHEN.getTime(), projectRoot: dir, ...memory }));
+}
+
+function directiveOf(text: string, extra: Partial<UserDirective> = {}): UserDirective {
+  return { timestamp: WHEN.getTime(), directive: text, context: '', source: 'explicit', priority: 'normal', ...extra };
+}
+
+function noteOf(content: string, extra: Partial<CustomNote> = {}): CustomNote {
+  return { timestamp: WHEN.getTime(), source: 'manual', category: 'pattern', content, ...extra };
+}
+
+/** Gives this computer's approval to the text of a rule or a note, as the review of the memory gives it. */
+function approve(dir: string, approvable: Approvable): void {
+  approveEntry(dir, approvable.entryId, approvable.sha256);
+}
+
+describe('findSimilar over the rules, notes, notepad and off-record sessions', () => {
+  it('finds a rule only while this computer approves its text, and names the command that changes it', () => {
+    const dir = project('rule');
+    const directive = directiveOf(DEPLOY_TEXT);
+    writeProjectMemory(dir, { userDirectives: [directive] });
+    const draft = { title: DEPLOY_TEXT, content: DEPLOY_TEXT };
+
+    expect(findSimilar(dir, draft)).toEqual([]);
+
+    approve(dir, approvableOf({ kind: 'directive', directive }));
+    expect(findSimilar(dir, draft)).toEqual([
+      expect.objectContaining({
+        source: 'directive',
+        title: DEPLOY_TEXT,
+        replaceable: false,
+        change: expect.stringMatching(/^project_memory_remove_directive id=/),
+      }),
+    ]);
+  });
+
+  it('without OMC_MEMORY=1 the rules, notes and notepad of the project are not searched', () => {
+    const dir = project('switch-off');
+    const directive = directiveOf(DEPLOY_TEXT);
+    writeProjectMemory(dir, { userDirectives: [directive] });
+    approve(dir, approvableOf({ kind: 'directive', directive }));
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.OMC_MEMORY;
+
+    expect(findSimilar(dir, { title: DEPLOY_TEXT, content: DEPLOY_TEXT }, env)).toEqual([]);
+  });
+
+  it('leaves out an expired rule, even when this computer approves it', () => {
+    const dir = project('expired-rule');
+    const directive = directiveOf(DEPLOY_TEXT, { expiresAt: Date.UTC(2027, 0, 2) });
+    writeProjectMemory(dir, { userDirectives: [directive] });
+    approve(dir, approvableOf({ kind: 'directive', directive }));
+
+    expect(findSimilar(dir, { title: DEPLOY_TEXT, content: DEPLOY_TEXT })).toEqual([]);
+  });
+
+  it('leaves out a manual note that this computer does not approve, and finds an automatic note without approval', () => {
+    const dir = project('note');
+    const manual = noteOf(CANCEL_BODY);
+    const automatic = noteOf(RUNTIME_TEXT, { source: 'learned', category: 'runtime' });
+    writeProjectMemory(dir, { customNotes: [manual, automatic] });
+    const cancel = { title: CANCEL_TITLE, content: CANCEL_BODY };
+
+    expect(findSimilar(dir, cancel)).toEqual([]);
+    expect(findSimilar(dir, { title: RUNTIME_TEXT, content: RUNTIME_TEXT })).toEqual([
+      expect.objectContaining({ source: 'note', replaceable: false, change: 'project_memory_write' }),
+    ]);
+
+    approve(dir, approvableOf({ kind: 'note', note: manual }));
+    expect(findSimilar(dir, cancel)).toEqual([expect.objectContaining({ source: 'note', change: 'project_memory_write' })]);
+  });
+
+  it('finds the Priority Context and this session Working Memory entries of the notepad, and not the entries of other sessions', () => {
+    const dir = project('notepad');
+    const file = getNotepadPath(dir);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, NOTEPAD_TEXT);
+    process.env.CLAUDE_CODE_SESSION_ID = 'session-a';
+
+    const priority = findSimilar(dir, { title: CANCEL_TITLE, content: CANCEL_BODY });
+    expect(priority).toContainEqual(expect.objectContaining({ source: 'notepad', id: 'priority', change: 'notepad_write_priority' }));
+
+    const working = findSimilar(dir, { title: 'Berth fee question', content: 'Berth fee question still open.' });
+    expect(working).toContainEqual(expect.objectContaining({ source: 'notepad', id: 'working', change: 'notepad_prune' }));
+
+    expect(findSimilar(dir, { title: 'Tide table import', content: 'Tide table import runs on Mondays.' })).toEqual([]);
+  });
+
+  it('an off-record session finds nothing from any source', () => {
+    const dir = project('off-session');
+    const page = createEntry(dir, { title: CANCEL_TITLE, body: CANCEL_BODY, decidedOn: '2026-12-01' });
+    const directive = directiveOf(DEPLOY_TEXT);
+    writeProjectMemory(dir, { userDirectives: [directive], customNotes: [noteOf(TIDE_BODY)] });
+    approve(dir, approvableOf({ kind: 'directive', directive }));
+    approve(dir, approvableOf({ kind: 'note', note: noteOf(TIDE_BODY) }));
+    writeNote(join(nativeMemoryDir(dir) as string, 'user_role.md'), `---\nname: Berth fee rule\n---\n${CANCEL_BODY}\n`);
+    const file = getNotepadPath(dir);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, NOTEPAD_TEXT);
+    const cancel = { title: CANCEL_TITLE, content: CANCEL_BODY };
+    const deploy = { title: DEPLOY_TEXT, content: DEPLOY_TEXT };
+    const tide = { title: 'Tide table import', content: TIDE_BODY };
+
+    process.env.CLAUDE_CODE_SESSION_ID = 'session-a';
+    // Before the switch each draft finds its entries. The cancellation draft matches several sources and the ranker keeps three,
+    // so only that it finds some is asserted.
+    expect(findSimilar(dir, cancel).length).toBeGreaterThan(0);
+    expect(findSimilar(dir, deploy).map((entry) => entry.source)).toEqual(['directive']);
+    expect(findSimilar(dir, tide).map((entry) => entry.source)).toEqual(['note']);
+
+    process.env.CLAUDE_CODE_SESSION_ID = 'off-session';
+    setOffRecord({ sessionId: 'off-session', offRecord: true });
+    expect(findSimilar(dir, cancel)).toEqual([]);
+    expect(findSimilar(dir, deploy)).toEqual([]);
+    expect(findSimilar(dir, tide)).toEqual([]);
+  });
+
+  it('leaves out a wiki entry that names an off-record session as its source, and keeps the others', () => {
+    const dir = project('off-source');
+    const kept = createEntry(dir, { title: TIDE_TITLE, body: TIDE_BODY, decidedOn: '2026-12-01' });
+    const left = createEntry(dir, { title: CANCEL_TITLE, body: CANCEL_BODY, decidedOn: '2026-12-01', sources: ['source-off-session'] });
+    setOffRecord({ sessionId: 'source-off-session', offRecord: true });
+
+    expect(findSimilar(dir, { title: CANCEL_TITLE, content: CANCEL_BODY }).map((entry) => entry.id)).not.toContain(left.id);
+    expect(findSimilar(dir, { title: TIDE_TITLE, content: TIDE_BODY }).map((entry) => entry.id)).toContain(kept.id);
+  });
+
+  it('a project memory file that cannot be read is named, and the other sources are still searched', () => {
+    const dir = project('broken-memory');
+    const page = createEntry(dir, { title: CANCEL_TITLE, body: CANCEL_BODY, decidedOn: '2026-12-01' });
+    mkdirSync(dirname(getMemoryPath(dir)), { recursive: true });
+    writeFileSync(getMemoryPath(dir), '{not json');
+    const unavailable = new Set<UnavailableSource>();
+
+    const found = findSimilar(dir, { title: CANCEL_TITLE, content: CANCEL_BODY }, process.env, unavailable);
+
+    expect(found.map((entry) => entry.id)).toEqual([page.id]);
+    expect([...unavailable]).toEqual(['project-memory']);
+  });
+
+  it('a directory in no project finds no rule, note or notepad of any project', () => {
+    const dir = project('no-project');
+    const directive = directiveOf(DEPLOY_TEXT);
+    writeProjectMemory(dir, { userDirectives: [directive] });
+    approve(dir, approvableOf({ kind: 'directive', directive }));
+
+    expect(findSimilar(globalWikiOf(dir), { title: DEPLOY_TEXT, content: DEPLOY_TEXT })).toEqual([]);
+  });
+
+  it('every command or tool that a result names is defined in the code', () => {
+    const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
+    const definitions: Array<[string, string, string]> = [
+      ['omc memory edit', 'src/cli/commands/memory-entry.ts', "command('edit <id>')"],
+      ['memory_save', 'src/tools/memory-save.ts', "name: 'memory_save'"],
+      ['project_memory_remove_directive', 'src/tools/memory-tools.ts', "name: 'project_memory_remove_directive'"],
+      ['project_memory_write', 'src/tools/memory-tools.ts', "name: 'project_memory_write'"],
+      ['notepad_write_priority', 'src/tools/notepad-tools.ts', "name: 'notepad_write_priority'"],
+      ['notepad_prune', 'src/tools/notepad-tools.ts', "name: 'notepad_prune'"],
+    ];
+    for (const [command, file, definition] of definitions) {
+      expect(readFileSync(join(root, file), 'utf-8'), command).toContain(definition);
+    }
   });
 });

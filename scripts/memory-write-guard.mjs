@@ -137,7 +137,7 @@ export async function nativeMemoryWriteDecision(toolName, toolInput, cwd) {
   if (entries.some(entry => !usableBlacklistEntry(entry))) {
     return {
       decision: 'ask',
-      reason: `Memory guard: a blacklist entry in ${blacklistFile} is malformed (it needs kind substring or regex and a string pattern), so the write cannot be checked. Repair or remove the entry with memory_blacklist; the write needs confirmation until then.`,
+      reason: `Memory guard: a blacklist entry in ${blacklistFile} is malformed (it needs kind substring or regex and a string pattern), so the write cannot be checked. Repair the entry; the write needs confirmation until then.`,
     };
   }
 
@@ -146,13 +146,13 @@ export async function nativeMemoryWriteDecision(toolName, toolInput, cwd) {
     if (hit?.unusable) {
       return {
         decision: 'ask',
-        reason: `Memory guard: blacklist entry ${hit.entry.id} is not a valid regex, so the write cannot be checked. Repair or remove the entry with memory_blacklist; the write needs confirmation until then.`,
+        reason: `Memory guard: blacklist entry ${hit.entry.id} is not a valid regex, so the write cannot be checked. Repair the entry; the write needs confirmation until then.`,
       };
     }
     if (hit) {
       return {
         decision: 'deny',
-        reason: `BLACKLISTED:${hit.entry.id} (${hit.entry.reason || 'blacklisted text'}). Remove the text or remove the entry with memory_blacklist.`,
+        reason: `BLACKLISTED:${hit.entry.id} (${hit.entry.reason || 'blacklisted text'}). Edit the text to remove it.`,
       };
     }
   }

@@ -8,6 +8,7 @@ import { dirname } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
 import { resolveSessionStatePaths } from '../../lib/worktree-paths.js';
+import { getGlobalWikiDir } from '../../utils/paths.js';
 
 /** Items injected in the last this many turns are not injected again. */
 export const DEDUPE_TURNS = 8;
@@ -47,13 +48,17 @@ export function emptyState(): RecallState {
   return { turn: 0, injected: {}, freeInjected: {}, pointed: {}, seen: {}, seenReady: false, judgeTimeouts: 0, judgeOffUntil: 0, hintTimes: [] };
 }
 
-/** The state file of a session, resolved through the canonical session-state path helper. */
-function statePaths(root: string, sessionId: string) {
-  return resolveSessionStatePaths('memory-recall', sessionId, root, { fileName: 'memory-recall.json', omcRoot: memoryStateRoot(root) });
+/**
+ * The state file of a session, resolved through the canonical session-state path helper. A null root is a directory in no project:
+ * its state is kept in the library's own folder, global-memory/state.
+ */
+function statePaths(root: string | null, sessionId: string) {
+  const omcRoot = root === null ? dirname(getGlobalWikiDir()) : memoryStateRoot(root);
+  return resolveSessionStatePaths('memory-recall', sessionId, undefined, { fileName: 'memory-recall.json', omcRoot });
 }
 
 /** The stored state, or an empty one when the file is missing or unreadable. */
-export function readState(root: string, sessionId: string): RecallState {
+export function readState(root: string | null, sessionId: string): RecallState {
   const path = statePaths(root, sessionId).effectiveRead;
   if (!existsSync(path)) return emptyState();
   try {
@@ -64,7 +69,7 @@ export function readState(root: string, sessionId: string): RecallState {
   }
 }
 
-export function writeState(root: string, sessionId: string, state: RecallState): void {
+export function writeState(root: string | null, sessionId: string, state: RecallState): void {
   const path = statePaths(root, sessionId).effectiveWrite;
   mkdirSync(dirname(path), { recursive: true });
   atomicWriteFileSync(path, JSON.stringify(state));

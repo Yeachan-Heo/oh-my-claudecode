@@ -228,6 +228,35 @@ export function approveGlobalEntry(entryId: string, sha256: string): Approval {
   return approval;
 }
 
+/** A library entry whose approval moves to the sha256 its text has now. The approval moves only while it still holds `fromSha256`. */
+export interface GlobalApprovalMove {
+  readonly entryId: string;
+  readonly fromSha256: string;
+  readonly sha256: string;
+}
+
+/**
+ * Moves the approvals of library entries to new sha256 values in one locked write. An approval moves only while it still holds the sha256 the
+ * caller read (`fromSha256`): one revoked, or given another sha256, since then stays as it is. A refused entry writes nothing. Returns the
+ * approvals moved.
+ */
+export function moveGlobalApprovals(moves: readonly GlobalApprovalMove[]): Approval[] {
+  checkEntries(moves);
+  const latest = new Map(moves.map((move) => [move.entryId, move] as const));
+  return mutateStore((store) => {
+    const approvedAt = new Date().toISOString();
+    const moved: Approval[] = [];
+    store.approvals = store.approvals.map((approval) => {
+      const move = approval.storageKey === GLOBAL_STORAGE_KEY ? latest.get(approval.entryId) : undefined;
+      if (move === undefined || move.fromSha256 !== approval.sha256) return approval;
+      const next: Approval = { ...approval, sha256: move.sha256, approvedAt };
+      moved.push(next);
+      return next;
+    });
+    return moved;
+  });
+}
+
 /** True only when the global library has an approval for this entry and the approved sha256 equals the given one. */
 export function isGlobalApproved(entryId: string, sha256: string): boolean {
   return approvedUnder(GLOBAL_STORAGE_KEY, entryId, sha256);

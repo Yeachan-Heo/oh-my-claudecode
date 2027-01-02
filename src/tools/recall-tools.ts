@@ -9,13 +9,17 @@
  * With OMC_MEMORY_INDEX=1 the notepad, project-memory and wiki scopes are answered by the memory index, whose hits are not counted again.
  * With OMC_MEMORY=1 the wiki scope is the memory groups: this project's wiki (and the wiki of its linked worktree, labelled with its
  * branch), its notes and directives, its Claude Code notes, its team folder and the global library are ranked together by rankMemory,
- * and mergeMemoryResults orders them in windows of score, newest day first; other consented projects come last (at most two). The
+ * and mergeMemoryResults orders them in windows of score, newest day first; other consented projects come last (at most two, with the notes
+ * of the allowed Claude Code folders among them), and the notes of the home directory's folder count as the library. The
  * project's pages, notes and directives and the library's pages come from one index search. Every index search of one call takes the same
  * query vector, so the query is embedded once. A superseded or
  * withdrawn page is read only to hide its copies.
+ * Under OMC_MEMORY=1 an entry whose mirrored file is missing is left out of the memory groups, and the reply counts the entries left out and
+ * names memory_entry show for them. Each such entry's file is checked once per call, however many phrasings the call has.
  * Under OMC_MEMORY=1 a reply keeps each hit's whole text up to 16 000 bytes; a hit that is cut names `memory_entry show` with its ref when that ref opens an entry.
  * The refs of the memory groups are the kinds of entry-ref.ts, so each source has a ref of its own that memory_entry show opens.
- * The arguments about, as_of, refine and projects exist only with OMC_MEMORY=1.
+ * The arguments about, as_of, refine, projects, phrasings, type and tags exist only with OMC_MEMORY=1. Each phrasing is searched like the
+ * query, and the lists are fused by reciprocal rank fusion; the type and tag filter keeps only the hits whose store gives them tags.
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -23,12 +27,13 @@ import { basename, join } from 'node:path';
 import { z } from 'zod';
 import { readNotepad } from '../hooks/notepad/index.js';
 import { loadProjectMemory } from '../hooks/project-memory/index.js';
-import type { CustomNote, ProjectMemory, UserDirective } from '../hooks/project-memory/types.js';
+import { isServedByPage, type CustomNote, type ProjectMemory, type UserDirective } from '../hooks/project-memory/types.js';
 import { isDirectiveActive } from '../hooks/project-memory/directive-lifecycle.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { stripPrivate } from '../../scripts/lib/private-tags.mjs';
 import { branchNameOf, encodeEntryRef, isLinkedWorktree, pageFileOf, parseEntryRef } from '../features/memory/entry-ref.js';
+import { mirrorOf, mirrorPresence, type MirrorPresence } from '../features/memory/source-presence.js';
 import { isAutomaticNote } from '../hooks/memory-recall/candidates.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import { sha256Hex } from '../hooks/wiki/history.js';
@@ -42,7 +47,7 @@ import { trustedDirectory } from '../lib/trusted-directory.js';
 import { approvedHashesOf, approvedHashesUnder, GLOBAL_STORAGE_KEY } from '../features/memory/approvals.js';
 import { approvableOf } from '../features/memory/approvable.js';
 import { otherHitKey, searchConsentedProjects } from '../features/memory/project-search.js';
-import { type MemoryCandidate, type MemoryGroup, type MemoryState, mergeMemoryResults } from '../features/memory/merge-results.js';
+import { MAX_OTHER_PROJECT_RESULTS, type MemoryCandidate, type MemoryGroup, type MemoryState, mergeMemoryResults } from '../features/memory/merge-results.js';
 import { readOtherTeamEntries, type TeamEntry } from '../features/memory/team.js';
 import { TeamKeysError } from '../features/memory/team-link.js';
 import {
@@ -71,7 +76,7 @@ import {
   validateWorkingDirectoryOrLinkedWorktree,
 } from '../lib/worktree-paths.js';
 import { NO_PROJECT_REASON, type NoProject, noProjectOf } from '../lib/memory-location.js';
-import { searchSessionHistory } from '../features/session-history-search/index.js';
+import { searchSessionHistory, sessionFragmentOf } from '../features/session-history-search/index.js';
 import { maskSessionText } from './session-history-tools.js';
 import {
   closeStore,
@@ -148,11 +153,23 @@ export interface RecallHit {
   approval?: 'not-approved' | 'automatic';
   /** Under OMC_MEMORY=1 a note, directive or Claude Code note of the project memory: left out when the wiki scope answers, as it ranks them too. */
   wikiCovered?: true;
+  /** The tags of the entry, its `type:<value>` tag among them; absent when its store keeps none. Read by the type and tag filter under OMC_MEMORY=1. */
+  tags?: readonly string[];
+  /** Identity of a session fragment, the same under every phrasing (see sessionFragmentOf). Set by the session reader only, and never shown in a reply. */
+  fragment?: string;
 }
 
 export interface RankedRecallHit extends RecallHit {
   /** Share of the query words the hit contains, at least 0.5 for a keyword hit; for a store-matched hit, the store's score. */
   score: number;
+}
+
+/** The mirror checks of one recall_search call: each entry's mirrored file is checked once, and the entries left out are named. */
+interface MirrorChecks {
+  /** The state of the mirrored file of each entry checked, by ref. */
+  presence: Map<string, MirrorPresence>;
+  /** The refs of the entries left out because their mirrored file is missing. */
+  hidden: Set<string>;
 }
 
 export interface RecallContext {
@@ -175,11 +192,17 @@ export interface RecallContext {
   projects: boolean;
   /** Notices the readers add to the reply, such as a day no decision was recorded on. */
   notices: string[];
+  /** The mirror checks of the call, shared by its phrasings. */
+  mirrors: MirrorChecks;
   /** The query vector of the call: the first index search that asks for it embeds the query, and the others take the same vector. */
   queryVector?: () => Promise<Float32Array | null>;
 }
 
 export type RecallReader = (ctx: RecallContext) => Promise<RecallHit[]>;
+
+/** The memory types of an entry; each is stored as a `type:<value>` tag. */
+export const MEMORY_TYPES = ['user', 'feedback', 'project', 'reference'] as const;
+export type MemoryType = (typeof MEMORY_TYPES)[number];
 
 export interface RecallArgs {
   query: string;
@@ -194,6 +217,12 @@ export interface RecallArgs {
   refine?: string[];
   /** Under OMC_MEMORY=1: whether consented other projects are searched. Default true. */
   projects?: boolean;
+  /** Under OMC_MEMORY=1: up to four other phrasings of the query, in any language. Their hits are fused with the query's by reciprocal rank fusion. */
+  phrasings?: string[];
+  /** Under OMC_MEMORY=1: only entries of this type, the `type:<value>` tag of the entry. */
+  type?: MemoryType;
+  /** Under OMC_MEMORY=1: only entries that carry at least one of these tags, compared case-insensitively. An empty list names none. */
+  tags?: string[];
 }
 
 export interface RecallOptions {
@@ -325,6 +354,7 @@ async function memoryIndexHits(
     text: `${match.doc.title}. ${match.preview.text}`,
     storeScore: match.score,
     label: match.doc.kind === 'native' ? 'claude-notes' : undefined,
+    tags: match.doc.tags,
   }));
 }
 
@@ -383,6 +413,7 @@ async function projectMemoryReader(ctx: RecallContext): Promise<RecallHit[]> {
     countText: `${doc.title}\n${doc.content}`,
     label: 'claude-notes',
     tier,
+    tags: doc.tags,
     ...(memoryOn ? { wikiCovered: true as const } : {}),
   }));
   return [...stored, ...entries, ...notes];
@@ -395,6 +426,7 @@ function entryHitOf(item: MemoryItem, tier: number | undefined): RecallHit {
     ref: item.ref,
     text: item.text,
     tier,
+    tags: item.rank?.tags,
     wikiCovered: true,
     date: item.candidate.date === '' ? undefined : item.candidate.date,
     approval: item.automatic ? 'automatic' : item.candidate.approved === false ? 'not-approved' : undefined,
@@ -411,6 +443,8 @@ interface MemoryItem {
   /** The ref of the hit: `wiki:<slug>`, `team:<slug>` or `global:<slug>`. */
   ref: string;
   text: string;
+  /** The file the page mirrors, from its `mirror:` source; absent when it mirrors none. */
+  mirror?: string;
   /** The files, issues and components the page is about. */
   about: readonly string[];
   /** Origin weight of the page (memory-index.ts); absent for another project's result, whose search weighted it already. */
@@ -419,6 +453,8 @@ interface MemoryItem {
   automatic?: true;
   /** The score another project's search gave the result. Absent for the other items, which memory-rank.ts scores. */
   score?: number;
+  /** The tags another project's search gave the result. Absent for the other items, whose tags are on `rank`. */
+  tags?: string[];
 }
 
 const slugOf = (id: string): string => id.replace(/\.md$/, '');
@@ -427,6 +463,34 @@ const dayOf = (text: string | undefined): string => /^\d{4}-\d{2}-\d{2}/.exec(te
 /** The key that names one candidate: its group, project, file name and branch. */
 function keyOf(scope: string, project: string, id: string, branch: string | null): string {
   return [scope, project, id, branch ?? ''].join('\0');
+}
+
+/**
+ * The items among `items` whose mirrored file is missing, checked against the project directory. Each entry is checked once per call: `checks`
+ * keeps the state by ref, so another phrasing of the call reads the same answer. Only a missing file hides an entry.
+ */
+function missingMirrorsOf(items: readonly MemoryItem[], project: string, checks: MirrorChecks): Set<MemoryItem> {
+  const missing = new Set<MemoryItem>();
+  for (const item of items) {
+    if (item.mirror === undefined) continue;
+    let presence = checks.presence.get(item.ref);
+    if (presence === undefined) {
+      presence = mirrorPresence(item.mirror, project);
+      checks.presence.set(item.ref, presence);
+    }
+    if (presence.state !== 'missing') continue;
+    missing.add(item);
+    checks.hidden.add(item.ref);
+  }
+  return missing;
+}
+
+/** The notice that counts the entries left out for a missing mirrored file, and names how to open them; none when nothing was left out. */
+function hiddenNoticeOf(checks: MirrorChecks): string[] {
+  const refs = [...checks.hidden];
+  if (refs.length === 0) return [];
+  const count = refs.length === 1 ? '1 entry' : `${refs.length} entries`;
+  return [`${count} left out: the file each one mirrors is missing. memory_entry show id=<ref> gives the reason (${refs.join(', ')})`];
 }
 
 /** The state of a page. A lifecycle value this version does not know is never active, so such a page is never a result. */
@@ -461,6 +525,7 @@ function pageItem(
   const validUntil = dayOf(fm.valid_until);
   const validFrom = dayOf(fm.valid_from);
   const sha256 = existsSync(path) ? sha256Hex(readFileSync(path)) : sha256Hex(serializePage(page));
+  const mirror = mirrorOf(fm.sources);
   return {
     scope: isGlobal ? 'global' : 'project',
     candidate: {
@@ -495,6 +560,7 @@ function pageItem(
     text: text ?? `${fm.title}. ${page.content}`,
     about: fm.about ?? [],
     weight: originWeight(wikiOriginOf(fm)),
+    ...(mirror === undefined ? {} : { mirror }),
   };
 }
 
@@ -723,6 +789,8 @@ function entryItem(fields: EntryFields, project: string, consent: ApprovalCheck,
 function entryItemsOf(memory: ProjectMemory | null, project: string, consent: ApprovalCheck, asOf: string | undefined): MemoryItem[] {
   if (memory === null) return [];
   const notes = memory.customNotes.flatMap((note): MemoryItem[] => {
+    // A moved note is left out while its text is the one moved (isServedByPage), whatever state its wiki page is in; an active page finds it in the wiki scope.
+    if (isServedByPage(project, note)) return [];
     const item = noteItemOf(note, project, consent);
     if (item === null || (asOf !== undefined && item.candidate.date > asOf)) return [];
     return [item];
@@ -872,7 +940,9 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
     }
   } else {
     const past = entriesAt(project, asOf);
-    if (!past.recorded) ctx.notices.push(`as_of: no decision was recorded on or before ${asOf}`);
+    // A day whose history is folded out is not known to be empty, so the notice about the history replaces the one about no decision.
+    if (!past.recorded && past.notRetained.length === 0) ctx.notices.push(`as_of: no decision was recorded on or before ${asOf}`);
+    if (past.notRetained.length > 0) ctx.notices.push(`as_of: the history of ${asOf} is no longer kept for ${past.notRetained.length} page(s)`);
     if (past.unreadable.length > 0) ctx.notices.push(`as_of: ${past.unreadable.length} page(s) could not be read`);
     const dir = getWikiDir(project);
     const heldFilenames = new Set(past.entries.map((page) => page.filename));
@@ -938,10 +1008,12 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
   // them, and an indexed page carries its similarity. The origin weight, and the score another project's search gave, are applied here.
   const ranking = [...own, ...branchActive, ...notesActive, ...teamActive, ...globalActive];
   const hitOf = scoresOf({ text: ctx.query, project, today, ...(asOf === undefined ? {} : { asOf }), ...(meaningMin === null ? {} : { meaningMin }) }, ranking, other);
-  // The candidates the merge shows are the ones the ranking admitted, with their score. Hidden pages are passed only to hide their copies.
+  // The candidates the merge shows are the ones the ranking admitted, with their score, and not an entry whose mirrored file is missing.
+  // Hidden pages are passed only to hide their copies.
+  const missing = missingMirrorsOf(ranking.filter((item) => hitOf.has(item)), project, ctx.mirrors);
   const shownOf = (list: readonly MemoryItem[]): MemoryCandidate[] => list.flatMap((item) => {
     const hit = hitOf.get(item);
-    return hit === undefined ? [] : [{ ...item.candidate, score: hit.score, byWords: hit.byWords }];
+    return hit === undefined || missing.has(item) ? [] : [{ ...item.candidate, score: hit.score, byWords: hit.byWords }];
   });
   const hiddenOf = (list: readonly MemoryItem[]): MemoryCandidate[] => list.map((item) => item.candidate);
 
@@ -950,23 +1022,38 @@ async function memoryWikiHits(ctx: RecallContext): Promise<RecallHit[]> {
     { scope: 'project', entries: [...shownOf([...own, ...branchActive, ...notesActive]), ...hiddenOf([...hidden, ...branchHidden])] },
     { scope: 'team', entries: shownOf(teamActive) },
     { scope: 'global', entries: shownOf(globalActive) },
-    { scope: 'other-project', entries: shownOf(other) },
+    ...consentedGroupsOf(other, shownOf),
   ];
   return mergedHitsOf(items, groups);
 }
 
-/** The other consented projects' wiki results as memory items: none for a day, or for a question about one file. */
+/**
+ * The other consented projects' results as memory items: none for a day, or for a question about one file. A wiki page of another project
+ * is opened as `other:`; a note of a consented notes folder as `notes:`. The notes of the home directory's folder are scope global.
+ */
 async function otherProjectItemsOf(ctx: RecallContext, now: number, dated: boolean): Promise<MemoryItem[]> {
   if (!ctx.projects || dated || ctx.about !== undefined) return [];
   const search = await searchConsentedProjects(ctx.query, { currentDirectory: ctx.workingDirectory || ctx.root, now, mode: ctx.mode });
   if (!search.otherProjectsSearched) ctx.notices.push('other projects: not searched');
-  const other: MemoryItem[] = [];
-  for (const candidate of search.group.entries) {
+  const skipped = new Set(search.skipped.map(({ name, reason }) => `other projects: ${name} skipped, memory location refused: ${reason}`));
+  ctx.notices.push(...skipped);
+  const itemsOf = (scope: MemoryGroup['scope'], entries: readonly MemoryCandidate[]): MemoryItem[] => entries.flatMap((candidate): MemoryItem[] => {
     const hit = search.hits.get(otherHitKey(candidate.project, candidate.id));
-    if (hit === undefined) continue;
-    other.push({ scope: 'other-project', candidate, ref: encodeEntryRef({ kind: 'other', project: candidate.project, slug: slugOf(candidate.id) }), text: hit.text, about: [], score: hit.score });
-  }
-  return other;
+    if (hit === undefined) return [];
+    const ref = candidate.source === 'native'
+      ? encodeEntryRef({ kind: 'notes', folder: candidate.project, id: candidate.id })
+      : encodeEntryRef({ kind: 'other', project: candidate.project, slug: slugOf(candidate.id) });
+    return [{ scope, candidate, ref, text: hit.text, about: [], score: hit.score, tags: hit.tags }];
+  });
+  return [...itemsOf('other-project', search.group.entries), ...itemsOf('global', search.library.entries)];
+}
+
+/** The groups of the other consented projects, and of the home directory's notes, which the library places. */
+function consentedGroupsOf(items: readonly MemoryItem[], shownOf: (list: readonly MemoryItem[]) => MemoryCandidate[]): MemoryGroup[] {
+  return [
+    { scope: 'other-project', entries: shownOf(items.filter((item) => item.scope === 'other-project')) },
+    { scope: 'global', entries: shownOf(items.filter((item) => item.scope === 'global')) },
+  ];
 }
 
 /**
@@ -1000,6 +1087,7 @@ function mergedHitsOf(items: readonly MemoryItem[], groups: readonly MemoryGroup
       text: item.text,
       storeScore: result.score ?? 0,
       label: result.label,
+      tags: item.rank?.tags ?? item.tags,
       tier: result.scope === 'other-project' ? OTHER_PROJECT_TIER : undefined,
       order,
       date: result.date === '' ? undefined : result.date,
@@ -1068,7 +1156,7 @@ async function libraryWikiHits(ctx: RecallContext, noProject: NoProject): Promis
   });
   const groups: MemoryGroup[] = [
     { scope: 'global', entries: shownOf(globalActive) },
-    { scope: 'other-project', entries: shownOf(other) },
+    ...consentedGroupsOf(other, shownOf),
   ];
   return mergedHitsOf([...globalActive, ...other], groups);
 }
@@ -1087,6 +1175,7 @@ async function wikiReader(ctx: RecallContext): Promise<RecallHit[]> {
   return queryWiki(resolved.root, ctx.query, { limit: ctx.limit }).map((match) => ({
     scope: 'wiki' as const,
     ref: `wiki:${match.page.filename.replace(/\.md$/, '')}`,
+    tags: match.page.frontmatter.tags,
     text: `${match.page.frontmatter.title}. ${match.snippet}`,
     countText: `${match.page.frontmatter.title}\n${match.page.content}`,
   }));
@@ -1134,14 +1223,22 @@ async function outputsReader(ctx: RecallContext): Promise<RecallHit[]> {
 
 async function sessionsReader(ctx: RecallContext): Promise<RecallHit[]> {
   // The history skips the recall_search calls and replies (RECALL_CALL) before it counts its matches. Like session_search, it leaves
-  // out the off-record sessions and masks the text of the others before a match is taken from it.
+  // out the off-record sessions and masks the text of the others before a match is taken from it. Under OMC_MEMORY=1 it also reads the
+  // archived transcripts and the observer's summaries of the project (see searchSessionHistory).
   const report = await searchSessionHistory(
-    { query: ctx.query, limit: ctx.limit, workingDirectory: ctx.root, skipOffRecord: true, maskText: maskSessionText },
+    {
+      query: ctx.query,
+      limit: ctx.limit,
+      workingDirectory: ctx.root,
+      skipOffRecord: true,
+      maskText: maskSessionText,
+      includeArchived: memorySwitch('memory', process.env),
+    },
     (text) => RECALL_CALL.test(text),
   );
   // The history keeps only the entries that hold every query word or the phrase, so each hit has all of them.
   return report.results
-    .map((result) => ({ scope: 'sessions' as const, ref: `session:${result.sessionId}`, text: result.excerpt, storeScore: 1 }));
+    .map((result) => ({ scope: 'sessions' as const, ref: `session:${result.sessionId}`, text: result.excerpt, storeScore: 1, fragment: sessionFragmentOf(result) }));
 }
 
 const DEFAULT_READERS: Record<RecallScope, RecallReader> = {
@@ -1186,12 +1283,21 @@ function neighborLines(memoryRoot: string, hits: RankedRecallHit[]): string[] {
   return [...lines].slice(0, NEIGHBOR_MAX_LINES);
 }
 
+/** One search of the chosen scopes for one phrasing: its hits in order, without the limit, with its notices, refusals and scope errors. */
+interface PhrasingRun {
+  hits: RankedRecallHit[];
+  scopeErrors: RecallScope[];
+  refusals: Partial<Record<RecallScope, string>>;
+  notices: string[];
+  memoryRoot: string;
+}
+
 /**
- * Searches the chosen scopes in parallel and merges the answers: a keyword hit needs at least half of the query words (all of them
+ * Searches the chosen scopes in parallel for one query and merges the answers: a keyword hit needs at least half of the query words (all of them
  * with refine), project scopes come first, and a text found twice keeps its first (highest-ranked) hit.
  * Throws when the query has no words.
  */
-export async function recallSearch(args: RecallArgs, options: RecallOptions = {}): Promise<RecallResult> {
+async function searchPhrasing(args: RecallArgs, options: RecallOptions, mirrors: MirrorChecks): Promise<PhrasingRun> {
   const queryWords = wordsOf(args.query);
   if (queryWords.length === 0) throw new Error('the query has no words to match');
   const root = validateWorkingDirectory(args.workingDirectory);
@@ -1225,6 +1331,7 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
     asOf,
     projects,
     notices,
+    mirrors,
   };
   const minimum = refine === undefined ? Math.ceil(queryWords.length / 2) : queryWords.length;
 
@@ -1237,11 +1344,11 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
         if (hit.storeScore !== undefined) {
           // Under refine an output hit must hold every query word: its store score is the share of them.
           if (refine !== undefined && scope === 'outputs' && hit.storeScore < 1) return [];
-          return [{ scope, ref: hit.ref, text: hit.text, score: hit.storeScore, label: hit.label, order: hit.order ?? NO_ORDER, tier: hit.tier, date: hit.date, approval: hit.approval }];
+          return [{ scope, ref: hit.ref, text: hit.text, score: hit.storeScore, label: hit.label, order: hit.order ?? NO_ORDER, tier: hit.tier, date: hit.date, approval: hit.approval, tags: hit.tags, fragment: hit.fragment }];
         }
         const matched = countWords(hit.countText ?? hit.text, queryWords);
         return matched >= minimum
-          ? [{ scope, ref: hit.ref, text: hit.text, score: matched / queryWords.length, label: hit.label, tier: hit.tier, date: hit.date, approval: hit.approval, wikiCovered: hit.wikiCovered }]
+          ? [{ scope, ref: hit.ref, text: hit.text, score: matched / queryWords.length, label: hit.label, tier: hit.tier, date: hit.date, approval: hit.approval, wikiCovered: hit.wikiCovered, tags: hit.tags, fragment: hit.fragment }]
           : [];
       });
       return { scope, kept, failed: false };
@@ -1252,8 +1359,10 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
 
   // The notes the wiki scope answers for are shown once, by the wiki groups, so they are left out when that scope answered.
   const wikiAnswered = outcomes.some((outcome) => outcome.scope === 'wiki' && !outcome.failed);
+  const tagFilter = memoryOn ? tagFilterOf(args) : null;
   const ranked = outcomes
     .flatMap((outcome) => outcome.kept)
+    .filter((hit) => tagFilter === null || passesTagFilter(hit, tagFilter))
     .filter((hit) => !(hit.wikiCovered && wikiAnswered))
     .sort((a, b) => rankOf(a) - rankOf(b) || (a.order ?? NO_ORDER) - (b.order ?? NO_ORDER) || b.score - a.score);
   const shown = new Set(refine ?? []);
@@ -1266,17 +1375,124 @@ export async function recallSearch(args: RecallArgs, options: RecallOptions = {}
     seen.add(key);
     hits.push(hit);
   }
-  const kept = hits.slice(0, limit);
   const refusals: Partial<Record<RecallScope, string>> = {};
   for (const outcome of outcomes) {
     if (outcome.refusal !== undefined) refusals[outcome.scope] = outcome.refusal;
   }
   return {
-    hits: kept,
+    hits,
     scopeErrors: outcomes.filter((outcome) => outcome.failed).map((outcome) => outcome.scope),
     refusals,
-    neighbors: memoryOn ? neighborLines(ctx.memoryRoot, kept) : [],
     notices,
+    memoryRoot: ctx.memoryRoot,
+  };
+}
+
+/** The type and tags a hit must carry under OMC_MEMORY=1: the type tag, when a type is asked for, and at least one of the tags. Lower-cased. */
+interface TagFilter {
+  type?: string;
+  tags: string[];
+}
+
+/** The filter of a call, or null when it names no type and no tag; an empty tag list names none. */
+function tagFilterOf(args: RecallArgs): TagFilter | null {
+  const tags = (args.tags ?? []).map((tag) => tag.toLowerCase());
+  if (args.type === undefined && tags.length === 0) return null;
+  const filter: TagFilter = { tags };
+  if (args.type !== undefined) filter.type = `type:${args.type}`;
+  return filter;
+}
+
+/** Whether a hit passes the filter. A hit from a store that keeps no tags (notepad, output, session, shared memory) never does. */
+function passesTagFilter(hit: RecallHit, filter: TagFilter): boolean {
+  const own = (hit.tags ?? []).map((tag) => tag.toLowerCase());
+  if (filter.type !== undefined && !own.includes(filter.type)) return false;
+  return filter.tags.length === 0 || filter.tags.some((tag) => own.includes(tag));
+}
+
+/** The constant of reciprocal rank fusion: the hit at rank r (from 1) of a list scores 1 / (RRF_K + r) in that list. */
+const RRF_K = 60;
+
+/**
+ * The identity of a hit across phrasings: its scope and ref, and for a session fragment its fragment identity, since one session yields several
+ * fragments. The session text is not used: it is an excerpt cut around the query, so it differs between phrasings. An output yields several
+ * chunks under one sha, and its chunk text does not depend on the query, so the text tells its chunks apart.
+ */
+function fusionKeyOf(hit: RankedRecallHit): string {
+  const entry = `${hit.scope}:${hit.ref}`;
+  if (hit.fragment !== undefined) return `${entry}\0${hit.fragment}`;
+  return hit.scope === 'outputs' ? `${entry}\0${normalizedKey(hit.text)}` : entry;
+}
+
+/**
+ * Fuses the ranked lists of the phrasings by reciprocal rank fusion. An entry scores the sum over the lists that hold it, once per list at its
+ * best rank there: it is listed once however many phrasings find it, and several hits of one entry in one list add no score. Ties keep the best
+ * rank the entry holds, then the order of the lists. Its text is the text of its best-ranked hit, and a text already listed is left out.
+ */
+function fuseRanked(lists: RankedRecallHit[][]): RankedRecallHit[] {
+  const fused = new Map<string, { hit: RankedRecallHit; best: number; score: number }>();
+  for (const list of lists) {
+    const counted = new Set<string>();
+    list.forEach((hit, index) => {
+      const key = fusionKeyOf(hit);
+      if (counted.has(key)) return;
+      counted.add(key);
+      const rank = index + 1;
+      const entry = fused.get(key);
+      if (entry === undefined) {
+        fused.set(key, { hit, best: rank, score: 1 / (RRF_K + rank) });
+        return;
+      }
+      entry.score += 1 / (RRF_K + rank);
+      if (rank < entry.best) {
+        entry.best = rank;
+        entry.hit = hit;
+      }
+    });
+  }
+  const seen = new Set<string>();
+  return [...fused.values()]
+    .sort((a, b) => b.score - a.score || a.best - b.best)
+    .map((entry) => entry.hit)
+    .filter((hit) => {
+      const key = normalizedKey(hit.text);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+/** The hits with at most MAX_OTHER_PROJECT_RESULTS hits of other projects, the first of them in the order given; the other hits stay. */
+function keepOtherProjectHits(hits: RankedRecallHit[]): RankedRecallHit[] {
+  let others = 0;
+  return hits.filter((hit) => {
+    if (hit.tier !== OTHER_PROJECT_TIER) return true;
+    others += 1;
+    return others <= MAX_OTHER_PROJECT_RESULTS;
+  });
+}
+
+/**
+ * Searches for the query, and under OMC_MEMORY=1 for each other phrasing, then merges the answers. One search keeps its order; several are fused
+ * by reciprocal rank fusion. The reply keeps `limit` hits. Throws when the query or a phrasing has no words.
+ */
+export async function recallSearch(args: RecallArgs, options: RecallOptions = {}): Promise<RecallResult> {
+  const memoryOn = memorySwitch('memory', process.env);
+  // The other phrasings act only under OMC_MEMORY=1; without them the search is the query alone, as before.
+  const phrasings = memoryOn ? (args.phrasings ?? []) : [];
+  if (phrasings.some((phrasing) => wordsOf(phrasing).length === 0)) throw new Error('a phrasing has no words to match');
+  const mirrors: MirrorChecks = { presence: new Map(), hidden: new Set() };
+  const runs = await Promise.all([args.query, ...phrasings].map((query) => searchPhrasing({ ...args, query }, options, mirrors)));
+  const fused = runs.length === 1 ? runs[0].hits : fuseRanked(runs.map((run) => run.hits));
+  const kept = keepOtherProjectHits(fused).slice(0, args.limit ?? DEFAULT_LIMIT);
+  // The first search that refuses a store names the reason, as the first search of one query does.
+  const refusals = runs.reduce<Partial<Record<RecallScope, string>>>((all, run) => ({ ...run.refusals, ...all }), {});
+  return {
+    hits: kept,
+    scopeErrors: [...new Set(runs.flatMap((run) => run.scopeErrors))],
+    refusals,
+    neighbors: memoryOn ? neighborLines(runs[0].memoryRoot, kept) : [],
+    notices: [...new Set([...runs.flatMap((run) => run.notices), ...hiddenNoticeOf(mirrors)])],
   };
 }
 
@@ -1374,6 +1590,12 @@ const recallMemorySchema = {
     .describe('Refs of the hits already shown: they are left out, and every query word is required'),
   projects: z.boolean().optional()
     .describe('Also search other consented projects, at most two hits (default true)'),
+  phrasings: z.array(z.string().min(1).max(500)).max(4, 'at most 4 other phrasings: a fifth one is refused').optional()
+    .describe('Up to four other phrasings of the question, in any language; the hits of every phrasing are fused by reciprocal rank fusion, each entry once'),
+  type: z.enum(MEMORY_TYPES).optional()
+    .describe('Only entries of this type: user, feedback, project or reference'),
+  tags: z.array(z.string().min(1).max(100)).optional()
+    .describe('Only entries that carry at least one of these tags, compared case-insensitively; an empty list names none'),
 };
 
 const recallSearchBaseObject = z.object(recallSearchSchema);
@@ -1394,6 +1616,9 @@ function recallArgsOf(data: {
   as_of?: string;
   refine?: string[];
   projects?: boolean;
+  phrasings?: string[];
+  type?: MemoryType;
+  tags?: string[];
 }): RecallArgs {
   return {
     query: data.query,
@@ -1404,6 +1629,9 @@ function recallArgsOf(data: {
     asOf: data.as_of,
     refine: data.refine,
     projects: data.projects,
+    phrasings: data.phrasings,
+    type: data.type,
+    tags: data.tags,
   };
 }
 

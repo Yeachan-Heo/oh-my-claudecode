@@ -270,6 +270,15 @@ describe('memory recall delivered in the background (OMC_MEMORY_RECALL_DELIVERY=
     // The synchronous part of this prompt injects the page, and the state records it as injected in this turn.
     const sync = runHook(recallPayload(cwd, 'dedupe-1', 'jak ustaliliśmy wcześniej, kiedy robimy deploy?'), { OMC_MEMORY_RECALL: 'on' });
     expect(additionalContextOf(sync.stdout)).toContain('czwartek');
+    writePage(cwd, {
+      filename: 'kawa.md',
+      content: 'Nowa notatka o kawie.',
+      frontmatter: {
+        title: 'Kawa', tags: [], created: '2026-12-01T00:00:00.000Z', updated: '2026-12-01T00:00:00.000Z',
+        sources: [], links: [], category: 'decision', confidence: 'high', schemaVersion: 1,
+        recall: true, recall_summary: 'Kawa parzona w ekspresie',
+      },
+    });
     // A worker that settled late left a handle with that page and with a new note.
     const handle = bridge.recallHandlePath(cwd, 'dedupe-1');
     mkdirSync(dirname(handle), { recursive: true });

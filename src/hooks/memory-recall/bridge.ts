@@ -20,7 +20,7 @@ import { refreshIndex } from '../wiki/memory-index.js';
 import { memoryEgress } from '../../lib/external-policy.js';
 import { isRememberRequest, recordLibraryRequest, recordUserRequest } from '../../features/memory/confirmation.js';
 import { noProjectOf } from '../../lib/memory-location.js';
-import { composeMemoryContext, type MemoryContext } from '../memory-context/index.js';
+import { composeMemoryContext, memoryScopeOf, type MemoryContext } from '../memory-context/index.js';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 
 /** The internal budget of one prompt turn; the hook entry in hooks/hooks.json allows 8 s. */
@@ -46,18 +46,21 @@ function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
   return Promise.race([work.catch(() => fallback), limit]).finally(() => clearTimeout(timer));
 }
 
-/** The text to inject for a prompt, or null. */
+/**
+ * The text to inject for a prompt, or null. In a directory in no project (the home directory, under OMC_MEMORY=1) only the approved
+ * library entries are injected.
+ */
 export async function recallForPrompt(target: HookTarget & { prompt: string }): Promise<string | null> {
   const deadline = Date.now() + PROMPT_BUDGET_MS;
-  const root = hookMemoryRoot(target.cwd);
-  if (root === null) return null;
+  const scope = memoryScopeOf(target.cwd);
+  if (scope === null) return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROMPT_BUDGET_MS);
   try {
     const result = await within(
       runRecall({
-        root,
-        cwd: target.cwd, utilityRoot: resolveMemoryUtilityRoot(target.cwd),
+        root: scope.root,
+        cwd: target.cwd, utilityRoot: scope.root === null ? null : resolveMemoryUtilityRoot(target.cwd),
         sessionId: target.sessionId,
         prompt: target.prompt,
         deadline,
@@ -76,12 +79,12 @@ export async function recallForPrompt(target: HookTarget & { prompt: string }): 
 /** The fast answer of the prompt hook: approved items only, the same result without a worker. Null when nothing is injected. */
 export async function recallDeterministic(target: HookTarget & { prompt: string }): Promise<string | null> {
   const deadline = Date.now() + PROMPT_BUDGET_MS;
-  const root = hookMemoryRoot(target.cwd);
-  if (root === null) return null;
+  const scope = memoryScopeOf(target.cwd);
+  if (scope === null) return null;
   const result = await within(
     runRecall({
-      root,
-      cwd: target.cwd, utilityRoot: resolveMemoryUtilityRoot(target.cwd),
+      root: scope.root,
+      cwd: target.cwd, utilityRoot: scope.root === null ? null : resolveMemoryUtilityRoot(target.cwd),
       sessionId: target.sessionId,
       prompt: target.prompt,
       deterministic: true,
@@ -108,28 +111,28 @@ export function recallWorkerGuard(env: NodeJS.ProcessEnv = process.env): boolean
 
 /** Starts the worker of a prompt and returns its run id; null when the memory location is refused, so no worker starts. */
 export function recallAsyncStart(input: HookTarget & { prompt: string; workerScript: string; env: NodeJS.ProcessEnv }): string | null {
-  const root = hookMemoryRoot(input.cwd);
-  if (root === null) return null;
+  const scope = memoryScopeOf(input.cwd);
+  if (scope === null) return null;
   return startRecallWorker({
-    cwd: input.cwd, root, sessionId: input.sessionId, prompt: input.prompt,
+    cwd: input.cwd, root: scope.root, sessionId: input.sessionId, prompt: input.prompt,
     workerScript: input.workerScript, env: input.env,
   });
 }
 
 /** Waits for the worker of a prompt for waitMs; `ready` once it has settled. Delivery is recallAsyncDeliver. */
 export async function recallAsyncWait(input: HookTarget & { runId: string | null; waitMs: number }): Promise<{ ready: boolean }> {
-  const root = hookMemoryRoot(input.cwd);
-  if (root === null || input.runId === null) return { ready: false };
+  const scope = memoryScopeOf(input.cwd);
+  if (scope === null || input.runId === null) return { ready: false };
   return waitForRecallWorker({
-    root, sessionId: input.sessionId, runId: input.runId, waitMs: input.waitMs,
+    root: scope.root, sessionId: input.sessionId, runId: input.runId, waitMs: input.waitMs,
   });
 }
 
 /** Drops the worker and the items of the last prompt: for a prompt the recall does not serve. */
 export function recallAsyncCancel(target: HookTarget): void {
   try {
-    const root = hookMemoryRoot(target.cwd);
-    if (root !== null) cancelRecallWorker(root, target.sessionId);
+    const scope = memoryScopeOf(target.cwd);
+    if (scope !== null) cancelRecallWorker(scope.root, target.sessionId);
   } catch {
     // Fail-open: a handle that cannot be removed is settled or superseded by the next prompt.
   }
@@ -142,11 +145,11 @@ export async function recallAsyncRun(input: HookTarget & {
   runModel?: ModelRunner;
 }): Promise<void> {
   try {
-    const root = hookMemoryRoot(input.cwd);
-    if (root === null) return;
+    const scope = memoryScopeOf(input.cwd);
+    if (scope === null) return;
     await runRecallWorker({
       cwd: input.cwd,
-      root,
+      root: scope.root,
       sessionId: input.sessionId,
       prompt: input.prompt,
       runId: input.runId,
@@ -160,8 +163,8 @@ export async function recallAsyncRun(input: HookTarget & {
 /** The items of the session's worker that are due, unframed, delivered once. Called by the hook and at PostToolUse. */
 export function recallAsyncDeliver(target: HookTarget): string | null {
   try {
-    const root = hookMemoryRoot(target.cwd);
-    return root === null ? null : deliverRecallAnswer(root, target.sessionId);
+    const scope = memoryScopeOf(target.cwd);
+    return scope === null ? null : deliverRecallAnswer(scope.root, target.sessionId);
   } catch {
     return null;
   }
@@ -224,8 +227,8 @@ export async function sessionStartMemory(input: SessionStartMemoryInput): Promis
 export function commitSessionStartMemory(input: { cwd: string; sessionId: string; source?: string; shown: ShownPage[] }): void {
   if (!memorySwitch('memory', process.env)) return;
   try {
-    const root = hookMemoryRoot(input.cwd);
-    if (root !== null) recordShownApproved(root, input.sessionId, input.shown, input.source === 'compact');
+    const scope = memoryScopeOf(input.cwd);
+    if (scope !== null) recordShownApproved(scope.root, input.sessionId, input.shown, input.source === 'compact');
   } catch {
     // Fail-open: a store that cannot be written leaves the dedupe as it was.
   }
