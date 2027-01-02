@@ -9,6 +9,7 @@ import {
   detectCriticModeFlag,
   stripCriticModeFlag,
   createRalphLoopHook,
+  detectStalePrd,
   readRalphState,
   findPrdPath,
   formatPrd,
@@ -27,6 +28,7 @@ import {
   detectArchitectRejection,
   type VerificationState,
 } from '../hooks/ralph/verifier.js';
+import { createPrdScaffold } from '../../scripts/lib/ralph-startup.mjs';
 
 describe('Ralph PRD-Mandatory', () => {
   let testDir: string;
@@ -378,6 +380,17 @@ describe('Ralph PRD-Mandatory', () => {
         expect(createRalphLoopHook(testDir).startLoop(undefined, 'attached work')).toBe(true);
         expect(readPrd(testDir)?.branchName).toBe('feature/startup');
         expect(formatPrd(readPrd(testDir)!)).toContain('Branch: feature/startup');
+      });
+    });
+
+    describe('branch name of the scaffold written at startup', () => {
+      it('records an empty branch name that no PRD reader takes as a branch', () => {
+        createPrdScaffold(join(testDir, '.omc'), 'session-scaffold');
+
+        const prd = readPrd(testDir);
+        expect(prd?.branchName).toBe('');
+        expect(formatPrd(prd!)).not.toContain('Branch:');
+        expect(detectStalePrd(testDir)?.stalePointers ?? []).toEqual([]);
       });
     });
 

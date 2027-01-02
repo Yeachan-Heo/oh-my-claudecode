@@ -81,7 +81,8 @@ export function createPrdScaffold(directory, sessionId) {
     const now = new Date().toISOString();
     const scaffold = {
       project: 'Unknown Project',
-      branchName: 'unknown',
+      // Empty, as src/hooks/ralph/loop.ts records a detached HEAD: no reader of the PRD takes it as a branch.
+      branchName: '',
       description: 'Ralph loop initialized via Skill tool',
       created_at: now,
       userStories: [

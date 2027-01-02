@@ -879,6 +879,31 @@ describe('file-lock', () => {
       expect(existsSync(lockPath)).toBe(false);
     });
 
+    it.skipIf(process.platform === 'win32')('should rethrow EPERM when a stale FIFO at the lock path cannot be removed', () => {
+      const lockPath = join(testDir, 'fifo-eperm.lock');
+      execFileSync('mkfifo', [lockPath]);
+      const oldTime = new Date(Date.now() - 60_000);
+      utimesSync(lockPath, oldTime, oldTime);
+      const unlinkMock = fsModule.unlinkSync as unknown as ReturnType<typeof vi.fn>;
+      const actualUnlink = unlinkMock.getMockImplementation() as (...args: unknown[]) => unknown;
+      unlinkMock.mockImplementation((...args: unknown[]) => {
+        if (args[0] === lockPath) throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        return actualUnlink(...args);
+      });
+      try {
+        let thrown: unknown = null;
+        try {
+          acquireFileLockSync(lockPath, { staleLockMs: 1000 });
+        } catch (err) {
+          thrown = err;
+        }
+        expect((thrown as NodeJS.ErrnoException | null)?.code).toBe('EPERM');
+        expect(statSync(lockPath).isFIFO()).toBe(true);
+      } finally {
+        unlinkMock.mockImplementation(actualUnlink);
+      }
+    });
+
     it('should keep a stale directory at the lock path and report the lock held', () => {
       const lockPath = join(testDir, 'test.lock');
       mkdirSync(lockPath);

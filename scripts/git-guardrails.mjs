@@ -1938,7 +1938,7 @@ const PULL_VALUE_OPTIONS = new Set([
   '--strategy', '--strategy-option', '--cleanup', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--refmap', '--jobs', '--upload-pack',
   '--server-option', '--negotiation-tip',
 ]);
-const REBASE_VALUE_OPTIONS = new Set(['--onto', '--exec', '--strategy', '--strategy-option', '--empty']);
+const REBASE_VALUE_OPTIONS = new Set(['--onto', '--exec', '--strategy', '--strategy-option', '--empty', '--whitespace']);
 const AM_VALUE_OPTIONS = new Set(['--directory', '--exclude', '--include', '--whitespace', '--patch-format']);
 // The hook bypasses (git commit, merge, pull, rebase and am without their hooks, a core.hooksPath setting) are checked only when OMC_GIT_GUARDRAILS=1 is set,
 // and that is the only switch that blocks them: without it no hook label is computed, so the search for the first destructive label goes on to the later
@@ -3943,7 +3943,7 @@ const sharedGuardRequested = () => process.env.OMC_SHARED_CHECKOUT_GUARD === '1'
 // The branch names of git switch and git checkout options that take a value as the next word.
 const BRANCH_VALUE_OPTIONS = new Set(['--conflict']);
 // The options of git rebase that take a value as the next word, as the branch change of a rebase reads them (the -C of rebase is glued to its value).
-const REBASE_BRANCH_VALUE_OPTIONS = new Set(['--onto', '-s', '--strategy', '-X', '--strategy-option', '-x', '--exec', '--empty']);
+const REBASE_BRANCH_VALUE_OPTIONS = new Set(['--onto', '-s', '--strategy', '-X', '--strategy-option', '-x', '--exec', '--empty', '--whitespace']);
 const SYMBOLIC_REF_VALUE_OPTIONS = new Set(['-m']);
 // The long options of git switch and git checkout that create a branch or detach HEAD: the branch they move is not one that exists. --create=NAME is the same option.
 const CREATE_LONGS = new Set(['--create', '--force-create', '--orphan', '--detach']);
