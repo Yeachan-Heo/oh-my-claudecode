@@ -25,6 +25,7 @@ function phoneConfig(overrides: Partial<PhoneConfig> = {}): PhoneConfig {
     ownerNumber: OWNER,
     missedCallPort: 8093,
     missedCall: true,
+    callNote: false,
     publicBaseUrl: 'https://phone.example.test',
     ...overrides,
   } as PhoneConfig;

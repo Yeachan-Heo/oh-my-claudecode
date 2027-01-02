@@ -42,10 +42,11 @@ import type { SessionDriver } from './session-driver.js';
 export const RESTART_DELAY_MS = 5_000;
 export const STATUS_POLL_MS = 10_000;
 /**
- * How long the owner has to answer, counted from the moment the question is written. It is consent.py's 30 s. Reading
- * the question comes out of it, so a refusal can come sooner than 30 s after the question was read, never later.
+ * How long the owner has to answer, counted from the moment the question is written. The voice process gives the owner
+ * 30 s from the end of the question (consent.py), and that is the hard end. The question is spoken after it is written,
+ * so this wait is longer than 30 s, and the voice process's limit is the one that applies. A call that ends refuses at once.
  */
-export const PERMISSION_WAIT_MS = 30_000;
+export const PERMISSION_WAIT_MS = 120_000;
 /** How often the permission desk looks at the coordinator's requests and at the answer file. */
 export const PERMISSION_POLL_MS = 1_000;
 
