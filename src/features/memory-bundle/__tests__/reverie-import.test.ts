@@ -1288,6 +1288,55 @@ describe('omc memory import --from reverie: origin and approvals', () => {
     expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).size).toBe(0);
     expect(lifecycleOf('a1')).toBeUndefined();
   });
+
+  it('--approve gives no approval to a page whose replacement is blocked, and a repeat run changes nothing', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const replacing = snapshot([a1To('x1'), x1()], [{ from: 'a1', to: 'x1' }]);
+    await writePage(libraryRoot(), userPage(mappedName(replacing, 'x1'), 'Mine', 'My own text'));
+    const preview = await run(replacing);
+    const report = await run(replacing, { apply: true, approve: true, shown: preview.sums });
+
+    expect(actionOf(report, 'x1')).toBe('name-taken');
+    expect(report.replacements.blocked).toEqual([expect.objectContaining({ from: 'a1' })]);
+    expect(lifecycleOf('a1')).toBeUndefined();
+    expect(report.approved).toBe(0);
+    expect(report.failures).toEqual([]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).size).toBe(0);
+    await expectRepeatChangesNothing(replacing, { approve: true, shown: preview.sums });
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).size).toBe(0);
+  });
+
+  it('the sums of a page the run does not approve are marked held, and the approval covers only the others', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const replacing = snapshot([a1To('x1'), x1('Target rule text', { tags: ['hold'] }), a2()], [{ from: 'a1', to: 'x1' }]);
+    const preview = await run(replacing, { excludeTags: ['hold'] });
+    const sumOf = (id: string) => preview.sums.find((sum) => sum.filename === mappedName(replacing, id));
+
+    expect(sumOf('a1')).toEqual({ filename: mappedName(replacing, 'a1'), sha256: expect.any(String), held: true });
+    expect(sumOf('a2')).toEqual({ filename: mappedName(replacing, 'a2'), sha256: expect.any(String) });
+
+    const report = await run(replacing, { apply: true, approve: true, shown: preview.sums, excludeTags: ['hold'] });
+
+    expect(report.approved).toBe(1);
+    expect(report.failures).toEqual([]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).has(mappedName(replacing, 'a1'))).toBe(false);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(mappedName(replacing, 'a2'))).toBe(shaOfLibraryFile(mappedName(replacing, 'a2')));
+  });
+
+  it('--as-owner gives the owner origin only to a new page whose text the preview showed under its name', async () => {
+    const head = 'Alpha fact text '.repeat(4);
+    const previewed = snapshot([fact('a1', head, CREATED_A1)]);
+    const preview = await run(previewed, { asOwner: true });
+    const changed = snapshot([fact('a1', `${head}changed after the preview`, CREATED_A1)]);
+    expect(mappedName(changed, 'a1')).toBe(mappedName(previewed, 'a1'));
+
+    const report = await run(changed, { apply: true, asOwner: true, approve: true, shown: preview.sums });
+
+    expect(report.written).toBe(1);
+    expect(pageById('a1').frontmatter.origin).toBe('imported');
+    expect(report.approved).toBe(0);
+    expect(report.failures).toEqual([expect.objectContaining({ id: mappedName(changed, 'a1'), action: 'approve' })]);
+  });
 });
 
 /** The sha256 of a library file's bytes: the sum an approval holds for that file. */

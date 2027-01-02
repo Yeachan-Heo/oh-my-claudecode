@@ -21,9 +21,9 @@
  * no second page is made. The row is reported as a conflict when it changed in the reverie database since the export wrote it. A row the
  * export wrote that still holds what it wrote did not change in reverie, so its source is not compared with the page's.
  *
- * A new page takes the owner's origin with `asOwner` only when the preview listed it (`shown`), and the origin of a page is kept by every
- * later import. With `approve`, the pages written with the sums in `shown` are approved in one write of the approvals file, after the states
- * are set; nothing is approved without `approve`.
+ * A new page takes the owner's origin with `asOwner` only when the preview listed its text (`shown`), and the origin of a page is kept by
+ * every later import. With `approve`, the pages written with the sums in `shown` are approved in one write of the approvals file, after the
+ * states are set, and only those whose state is the one the database gives; nothing is approved without `approve`.
  *
  * The links of the database (memory edges and legacy fact links) are relations of their source page, with the source `reverie` and no
  * quote, since the database has none. They are written after every page of the run, and only on pages this run keeps in sync or that left the database. A
@@ -123,10 +123,12 @@ export interface ReverieImportItem {
   reason: string;
 }
 
-/** A page this run writes: its file name and the sha256 of the bytes it is written with. */
+/** A page this run writes: its file name and the sha256 of the bytes it is written with. A sum marked `held` is written but not approved. */
 export interface ReverieSum {
   filename: string;
   sha256: string;
+  /** Set when this run does not approve the page: its state is not the one the database gives, or an excluded tag leaves out its replacing entry. */
+  held?: boolean;
 }
 
 export interface ReverieReplacementReport {
@@ -160,9 +162,9 @@ export interface ReverieImportOptions {
   journalFile?: string;
   /** Give each new page the owner's origin instead of `imported`. Pages that already exist keep their origin. */
   asOwner?: boolean;
-  /** The sums the preview showed. With `asOwner`, only a new page listed here takes the owner's origin; without it, every new page does. */
+  /** The sums the preview showed. With `asOwner`, a new page takes the owner's origin only when its text has the sum listed under its name; without this list, every new page does. */
   shown?: ReverieSum[];
-  /** Approve the pages this run writes. A page is approved only when it is written with the sum listed in `shown`. */
+  /** Approve the pages this run writes. A page is approved only when it is written with the sum listed in `shown` and its state is the one the database gives. */
   approve?: boolean;
 }
 
@@ -189,7 +191,7 @@ export interface ReverieImportReport {
   held: Array<{ id: string; reason: string }>;
   /** Errors raised while writing: a page, a state or a replacement that the library refused. */
   failures: Array<{ id: string; action: string; reason: string }>;
-  /** The pages this run writes with the sha256 of each: what the preview shows for --approve. */
+  /** The pages this run writes with the sha256 of each: what the preview shows for --approve. A sum marked `held` is not approved by this run. */
   sums: ReverieSum[];
   /** Pages this run approved. */
   approved: number;
@@ -317,8 +319,8 @@ interface PlanInput {
   presence: Presence;
   /** Every replacement in the database, including those whose target the mapping leaves out. */
   supersessions: ReverieSupersession[];
-  /** Whether a new page with this file name takes the owner's origin instead of `imported`. */
-  asOwner: (filename: string) => boolean;
+  /** Whether a new page takes the owner's origin instead of `imported`, judged from the page as it would be written. */
+  asOwner: (page: WikiPage) => boolean;
   /** The export records of the database: whether each row the OMC export wrote still holds its digest. */
   exportRecords: ReadonlyMap<string, boolean>;
   /** The pages of the registered projects: the export writes rows for them too. Read only for a copy of an export. */
@@ -659,7 +661,7 @@ function planImport({
       action: 'create',
       reason: 'new entry',
       file: page.filename,
-      page: asOwner(page.filename) ? asOwnerPage(page) : page,
+      page: asOwner(page) ? asOwnerPage(page) : page,
       ...journalFor(page.filename),
     });
   });
@@ -1133,25 +1135,35 @@ function contentSha256(page: WikiPage): string {
   return sha256Of(serializePage({ filename: page.filename, frontmatter, content: page.content }));
 }
 
+/**
+ * Whether the run approves the page an item writes. Its state must be the one the database gives: kept as it is, or set by this run. In a
+ * preview (`settled` false) a state the run is to set counts as set. An excluded tag that leaves out the replacing entry holds the page.
+ */
+function approvesItem(item: PlanItem, presence: Presence, settled: boolean): boolean {
+  if (item.source.kind === 'replaced' && excludedId(presence, item.source.toId)) return false;
+  return item.step.kind === 'keep' || (!settled && item.step.kind === 'set');
+}
+
+function sumOf(filename: string, sha256: string, approved: boolean): ReverieSum {
+  return approved ? { filename, sha256 } : { filename, sha256, held: true };
+}
+
 /** The pages a plan writes, with the sha256 of the bytes each is written with: the sums the preview shows for --approve. */
-function sumsOf(plan: Plan): ReverieSum[] {
+function sumsOf(plan: Plan, presence: Presence): ReverieSum[] {
   return plan.items.flatMap((item): ReverieSum[] => {
     if (item.file === null || item.page === null) return [];
-    if (item.action === 'create') return [{ filename: item.file, sha256: contentSha256(item.page) }];
+    const approved = approvesItem(item, presence, false);
+    if (item.action === 'create') return [sumOf(item.file, contentSha256(item.page), approved)];
     if (item.action === 'update' && item.current !== null) {
-      return [{ filename: item.file, sha256: contentSha256(withStoredState(item.page, item.current)) }];
+      return [sumOf(item.file, contentSha256(withStoredState(item.page, item.current)), approved)];
     }
     return [];
   });
 }
 
-/**
- * The files whose replacing entry an excluded tag leaves out. The page is listed as held; the preview's sums still carry it, so the owner's
- * origin and the question agree with the writes, but it is not approved.
- */
-function staleFilesOf(plan: Plan, presence: Presence): Set<string> {
-  return new Set(plan.items.flatMap((item) =>
-    item.file !== null && item.source.kind === 'replaced' && excludedId(presence, item.source.toId) ? [item.file] : []));
+/** The files of the pages the run may approve, judged from the plan as it stands after the run. */
+function approvableFilesOf(plan: Plan, presence: Presence): Set<string> {
+  return new Set(plan.items.flatMap((item) => (item.file !== null && approvesItem(item, presence, true) ? [item.file] : [])));
 }
 
 /**
@@ -1385,9 +1397,11 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
   const projectPages = exportRecords.size === 0 ? [] : registeredPages();
   const journalFile = options.journalFile ?? reverieJournalFile();
   const store: JournalStore = { file: journalFile, pathKey, data: readJournal(journalFile) };
-  // The preview passes no list, so every new page takes the owner's origin in it; a write takes it only for the pages the preview showed.
-  const shownNames = options.shown === undefined ? null : new Set(options.shown.map((sum) => sum.filename));
-  const ownerOf = (filename: string): boolean => options.asOwner === true && (shownNames === null || shownNames.has(filename));
+  // The preview passes no list, so every new page takes the owner's origin in it. A write takes it only for a page whose text the preview
+  // showed under its name: a page changed after the preview keeps the imported origin.
+  const shownBy = options.shown === undefined ? null : new Map(options.shown.map((sum) => [sum.filename, sum.sha256] as const));
+  const ownerOf = (page: WikiPage): boolean => options.asOwner === true
+    && (shownBy === null || shownBy.get(page.filename) === contentSha256(asOwnerPage(page)));
   const planNow = (): Plan => {
     const states = { ...store.data.states };
     const pending = store.data.pending;
@@ -1424,7 +1438,7 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
     dropped: [],
     held: [],
     failures: [],
-    sums: sumsOf(preview),
+    sums: sumsOf(preview, presence),
     approved: 0,
     historyRequired: needsHistory(preview) || store.data.pending !== null,
     links: linkReportOf(linkPlan, syncLinks(root, linkPlan.pages, false, [])),
@@ -1443,7 +1457,7 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
       if (error !== null) failures.push({ id: pending.key.slice(0, 12), action: 'restate', reason: error });
       executed = planNow();
     }
-    report.sums = sumsOf(executed);
+    report.sums = sumsOf(executed, presence);
     const counts: WriteCounts = { written: 0, journalOnly: 0, files: [] };
     const blocked: Array<{ from: string; reason: string }> = [];
     let applied = 0;
@@ -1454,16 +1468,16 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
       const writtenLinks = planLinks(snapshot, mapping, executed.items);
       report.links = linkReportOf(writtenLinks, syncLinks(root, writtenLinks.pages, true, failures));
     } finally {
-      // Approved last, and also when the run stops: a replacement writes the back link into the replacing page, so the sum is
-      // taken after the states are set. A page whose replacing entry is left out by an excluded tag is not approved.
-      const stale = staleFilesOf(executed, presence);
+      // Approved last, and also when the run stops: a replacement writes the back link into the replacing page, so the sum is taken after
+      // the states are set. Only a page whose state the plan after the run holds as the database gives is approved.
+      final = planNow();
+      const approvable = approvableFilesOf(final, presence);
       report.approved = options.approve === true
-        ? approveWritten(root, counts.files.filter((page) => !stale.has(page.filename)), options.shown ?? [], failures)
+        ? approveWritten(root, counts.files.filter((page) => approvable.has(page.filename)), options.shown ?? [], failures)
         : 0;
     }
     report.written = counts.written;
     report.journalOnly = counts.journalOnly;
-    final = planNow();
     report.replacements = replacementReportOf(final, applied, blocked);
     try {
       const egress = memoryEgress(options.projectRoot, options.projectRoot);
