@@ -359,14 +359,19 @@ function readonlyArgv(words, table, top, braceChars) {
 // allowed: broadcast, cleanup and the leader verbs are refused. The list is the same as WORKER_TEAM_API_VERBS in src/hooks/bridge.ts and
 // templates/hooks/pre-tool-use.mjs.
 const TEAM_API_WORKER_VERBS = new Set(['claim-task', 'transition-task-status', 'mailbox-list', 'mailbox-mark-delivered', 'read-task', 'release-task-claim', 'renew-task-claim', 'send-message', 'write-task-checkpoint']);
+// The team API a read-only role may call, with or without the worker flag: the verbs that write nothing (list-tasks and read-config read the task list and
+// the team config in src/team/api-interop.ts, and the leader-only checks there run for writing operations only), and --help in place of a verb.
+const TEAM_API_READ_VERBS = new Set(['list-tasks', 'read-config', '--help']);
 // The bridge form of the same call, which OMC writes when `omc` is not on PATH (formatOmcCliInvocation, src/utils/omc-cli-rendering.ts):
 // `node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api ...`. The program word must be spelled that way in the source text (rawWords): a single-quoted
 // or unquoted spelling names a file called `$CLAUDE_PLUGIN_ROOT` in the working directory, not the plugin, and is refused. Nothing else counts as the team API.
 const TEAM_API_BRIDGE_PROGRAM_TEXT = '"$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs';
-const teamApiCommand = (segment) => {
+// The verb of an `omc team api <verb>` or bridge command, or undefined.
+const teamApiVerb = (segment) => {
   const { words, rawWords } = segment;
-  if (words.length >= 3 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api') return TEAM_API_WORKER_VERBS.has(words[3]);
-  return words.length >= 4 && words[0] === 'node' && rawWords[1] === TEAM_API_BRIDGE_PROGRAM_TEXT && words[2] === 'team' && words[3] === 'api' && TEAM_API_WORKER_VERBS.has(words[4]);
+  if (words.length >= 4 && commandPathAllowed(words[0]) && commandName(words[0]) === 'omc' && words[1] === 'team' && words[2] === 'api') return words[3];
+  if (words.length >= 5 && words[0] === 'node' && rawWords[1] === TEAM_API_BRIDGE_PROGRAM_TEXT && words[2] === 'team' && words[3] === 'api') return words[4];
+  return undefined;
 };
 
 // The protocol file of a team worker: an Edit under its own worker directory (the read profile writes its status and heartbeat there).
@@ -381,7 +386,9 @@ function readonlySegment(segment, options) {
       return refuse(`redirection ${r.operator}${r.target}`);
     }
   }
-  if (options.teamApi && teamApiCommand(segment)) return ALLOW;
+  const verb = teamApiVerb(segment);
+  if (options.teamApi && TEAM_API_WORKER_VERBS.has(verb)) return ALLOW;
+  if (TEAM_API_READ_VERBS.has(verb)) return ALLOW;
   return readonlyArgv(segment.words, READONLY_COMMANDS, true, segment.braceChars);
 }
 

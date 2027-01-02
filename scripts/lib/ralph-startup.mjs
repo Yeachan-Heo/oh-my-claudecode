@@ -10,7 +10,6 @@
 
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { basename, join, dirname } from 'path';
-import { execFileSync } from 'child_process';
 import { resolveSessionStatePathsForHook } from './state-root.mjs';
 
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
@@ -135,19 +134,6 @@ export async function initializeRalphStateForSkill(
 
     const criticMode = detectCriticModeFlag(rawPrompt);
     const cleanPrompt = stripCriticModeFlag(stripNoPrdFlag(rawPrompt));
-
-    // Get git branch name (with fallback)
-    let branchName = 'ralph/task';
-    try {
-      branchName = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-        cwd: directory,
-        encoding: 'utf-8',
-        timeout: 5000,
-        windowsHide: true,
-      }).trim();
-    } catch {
-      // Fallback outside git repos
-    }
 
     // Create PRD scaffold
     const prdCreated = createPrdScaffold(omcRoot, sessionId);

@@ -902,7 +902,10 @@ function settleFailure(
   return "next";
 }
 
-/** Settles the outcome of one send: success advances the entry, a permanent refusal drops it, a failure sets its term. */
+/**
+ * Settles the outcome of one send: success advances the entry, a permanent refusal drops the refused part and keeps the
+ * rest in order, a failure sets its term.
+ */
 async function settlePart(
   file: string,
   entry: ChatEntry,
@@ -920,10 +923,11 @@ async function settlePart(
     return advance(file, entry, entry.parts.slice(1), at);
   }
   if (part.retry === undefined) {
-    removeFile(file);
+    // The refusal says nothing about the parts after it, so they are still sent. Refused for the whole chat, each one is
+    // refused in turn: one request per part left, none repeated, and the entry ends with the last one.
     ctx.report.dropped += 1;
-    ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} refused, dropped`);
-    return "next";
+    ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} part refused, dropped`);
+    return advance(file, entry, entry.parts.slice(1), at);
   }
   return settleFailure(file, entry, part.retry, config, ctx.now(), ctx);
 }

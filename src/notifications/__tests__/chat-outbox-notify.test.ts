@@ -97,9 +97,15 @@ vi.mock("../../lib/atomic-write.js", async (importOriginal) => {
   };
 });
 
+const logged = vi.hoisted(() => ({ lines: [] as string[] }));
 vi.mock("../reply-listener.js", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, logReplyListener: () => undefined };
+  return {
+    ...actual,
+    logReplyListener: (line: string) => {
+      logged.lines.push(line);
+    },
+  };
 });
 
 const ECONNREFUSED = { error: "connect ECONNREFUSED 149.154.167.220:443" } as const;
@@ -164,6 +170,7 @@ beforeEach(() => {
   process.env.OMC_NOTIFY_VERBOSITY = "verbose";
   writeConfig();
   telegram.bodies.length = 0;
+  logged.lines.length = 0;
   telegram.answer = () => ({ status: 200, body: '{"ok":true,"result":{"message_id":77}}' });
   registry.registered.length = 0;
   spawned.calls.length = 0;
@@ -365,5 +372,56 @@ describe("notify() with the chat queue", () => {
     expect(result.results[0]).toMatchObject({ platform: "telegram", success: false, queued: true });
     expect(result.results[0].retry?.refusedKey).toBeUndefined();
     expect(willRetryByItself(result.results[0])).toBe(true);
+  });
+});
+
+describe("the chat worker when a queued part is refused for good", () => {
+  const SENT = { status: 200, body: '{"ok":true,"result":{"message_id":77}}' } as const;
+  const BAD_TEXT = { status: 400, body: '{"ok":false,"description":"Bad Request: message text is empty"}' } as const;
+
+  /** Queues one alert to the test chat, with its parts in send order. */
+  function queueParts(parts: string[]): void {
+    expect(
+      enqueueChat({
+        purpose: "alert",
+        platform: "telegram",
+        target: "chat-1",
+        event: "ask-user-question",
+        ownerSessionId: "s1",
+        sessionIds: ["s1"],
+        parts,
+      }),
+    ).toBe(true);
+  }
+
+  it("skips a part the chat refuses for this text alone and sends the parts after it, in order, once each", async () => {
+    telegram.answer = (body) => (body.includes("bad part") ? BAD_TEXT : SENT);
+    queueParts(["first part", "bad part", "third part"]);
+    const sleep = vi.fn(async () => undefined);
+
+    const report = await runChatOutbox({ sleep });
+
+    expect(telegram.bodies).toHaveLength(3);
+    expect(telegram.bodies[0]).toContain("first part");
+    expect(telegram.bodies[1]).toContain("bad part");
+    expect(telegram.bodies[2]).toContain("third part");
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 2, dropped: 1, pending: 0 });
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it("ends an entry the chat refuses as a whole: one request per part, nothing repeated, no wait, nothing left queued", async () => {
+    telegram.answer = () => REFUSED_FOR_GOOD;
+    queueParts(["one", "two", "three"]);
+    const sleep = vi.fn(async () => undefined);
+
+    const report = await runChatOutbox({ sleep });
+
+    expect(telegram.bodies).toHaveLength(3);
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 0, dropped: 3, pending: 0 });
+    expect(sleep).not.toHaveBeenCalled();
+    expect(logged.lines).toHaveLength(3);
+    for (const line of logged.lines) expect(line).toContain("part refused, dropped");
   });
 });

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, sep } from 'path';
 import { Command } from 'commander';
@@ -54,6 +54,16 @@ function capture<T>(fn: () => T): { code: T; output: string } {
   } finally {
     log.mockRestore();
     error.mockRestore();
+  }
+}
+
+function withPlatform<T>(platform: NodeJS.Platform, run: () => T): T {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true });
+  try {
+    return run();
+  } finally {
+    Object.defineProperty(process, 'platform', original);
   }
 }
 
@@ -332,6 +342,7 @@ describe('ralph verify approval code and safe command display', () => {
     expect(jsonRefused.output).not.toContain('\u202e');
     const parsed = jsonFrom(jsonRefused.output);
     expect(parsed.refusedCommands).toEqual([command.replace(/\u202e/g, '\\u202e').replace(/\u200b/g, '\\u{200b}').replace(/\x1b/g, '\\x1b').replace(/\r/g, '\\x0d').replace(/\n/g, '\\x0a')]);
+    expect(parsed.refusedCommandsRaw).toEqual([command]);
   });
 
   it('includes the approval code in JSON output for a refusal', () => {
@@ -558,6 +569,28 @@ describe('ralph verify approval code and safe command display', () => {
     }
   });
 
+  it('quotes a session directory name that is not a plain word for Windows and for POSIX shells', () => {
+    const dir = repo();
+    const session = 'poc-spaced';
+    writePrd(dir, ['echo SPACED > spaced_marker.txt']);
+    const shown = capture(() => ralphVerify({ writeBaseline: true, session }, dir));
+    const code = approvalCodeFrom(shown.output);
+    expect(capture(() => ralphVerify({ writeBaseline: true, session, approve: code }, dir)).code).toBe(0);
+
+    // The only baseline is found by its directory name, which is not a valid session id here, so the refusal prints it as --session.
+    const sessionsRoot = join(dir, '.omc', 'state', 'sessions');
+    renameSync(join(sessionsRoot, session), join(sessionsRoot, 'poc spaced'));
+    writePrd(dir, ['echo CHANGED > spaced_marker.txt']);
+
+    const onWindows = withPlatform('win32', () => capture(() => ralphVerify({}, dir)));
+    expect(onWindows.code).toBe(1);
+    expect(onWindows.output).toContain('--session "poc spaced"');
+
+    const onPosix = capture(() => ralphVerify({}, dir));
+    expect(onPosix.code).toBe(1);
+    expect(onPosix.output).toContain("--session 'poc spaced'");
+  });
+
   it('keeps AFK-pinned and loop-pinned commands running without PRD approval', () => {
     const dir = repo();
     writePrd(dir, ['echo PRD_SHOULD_NOT_RUN > prd_marker.txt']);
@@ -666,6 +699,7 @@ describe('ralph verify approval store failures', () => {
     expect(String(parsed.error)).toContain(`${approvalPathFor(dir)}: ENOTDIR)`);
     expect(parsed.approvalCode).toBe(code);
     expect(parsed.refusedCommands).toEqual([command]);
+    expect(parsed.refusedCommandsRaw).toEqual([command]);
     expect(parsed.commands).toEqual([]);
 
     rmSync(storeDir, { force: true });

@@ -454,6 +454,24 @@ describe('readonly profile: file writers, Monitor, PowerShell and the team worke
     expect(evaluateRoleBash(noPlugin, 'readonly', team).ok).toBe(true);
   });
 
+  it('lets a read-only role call the team reads list-tasks, read-config and --help, with or without the worker flag', () => {
+    const input = "--input '{\"team_name\":\"demo\"}' --json";
+    for (const command of [`omc team api list-tasks ${input}`, `omc team api read-config ${input}`, 'omc team api --help']) {
+      expect(evaluateRoleBash(command, 'readonly').ok, command).toBe(true);
+      expect(evaluateRoleBash(command, 'readonly', { teamApi: true }).ok, command).toBe(true);
+    }
+    expect(evaluateRoleBash(`omc team api list-tasks ${input}; omc team api create-task ${input}`, 'readonly').ok).toBe(false);
+  });
+
+  it('refuses a team API verb that writes for a read-only role, with or without the worker flag', () => {
+    const input = "--input '{\"team_name\":\"demo\"}' --json";
+    for (const verb of ['create-task', 'update-task', 'cleanup', 'broadcast', 'write-worker-inbox', 'append-event', 'recover-worker']) {
+      expect(evaluateRoleBash(`omc team api ${verb} ${input}`, 'readonly').ok, verb).toBe(false);
+      expect(evaluateRoleBash(`omc team api ${verb} ${input}`, 'readonly', { teamApi: true }).ok, verb).toBe(false);
+    }
+    expect(evaluateRoleBash(`node "$CLAUDE_PLUGIN_ROOT"/bridge/cli.cjs team api create-task ${input}`, 'readonly').ok).toBe(false);
+  });
+
   it('refuses Bash writes, and Monitor and PowerShell writes, with the read commands allowed', () => {
     expect(evaluateRoleToolCall('readonly', 'Bash', { command: 'rm -rf x' }).ok).toBe(false);
     expect(evaluateRoleToolCall('readonly', 'Bash', { command: 'git status && rg foo src' }).ok).toBe(true);

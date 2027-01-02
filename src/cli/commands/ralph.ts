@@ -53,6 +53,7 @@ import { MAX_VERIFY_COMMANDS, MAX_VERIFY_COMMAND_LENGTH, VERIFY_COMMAND_PATTERN 
 import { getOmcConfigDir } from '../../utils/config-dir.js';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { terminalText } from '../../lib/terminal-text.js';
+import { quoteForCmd } from '../tmux-utils.js';
 
 /** Read-only git commands ralph's stale-PRD detection and gitGrep checks need. */
 const RALPH_AFK_READONLY_GIT = ['git status', 'git log', 'git diff', 'git rev-parse', 'git show', 'git merge-base'];
@@ -391,6 +392,7 @@ Examples:
           refuseLaunch(approvalRefusal, {
             approvalCode: feedbackApprovalCode(declaredFeedback, directory),
             refusedCommands: declaredFeedback.map(commandText),
+            refusedCommandsRaw: declaredFeedback,
           });
           return;
         }
@@ -731,9 +733,13 @@ function describeFeedbackSource(source: FeedbackCommandSource | undefined): stri
   return 'ralph loop gate commands (pinned before the first worker session)';
 }
 
-/** A plain word is printed as it is: cmd.exe would pass single quotes on as part of the value. */
+/**
+ * Quotes a value for the shell that will run the printed command: quoteForCmd on Windows (cmd.exe and PowerShell), single quotes
+ * elsewhere. A plain word is printed as it is.
+ */
 function shellQuote(value: string): string {
   if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value)) return value;
+  if (process.platform === 'win32') return quoteForCmd(value);
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
@@ -1108,7 +1114,7 @@ export function ralphVerify(options: { json?: boolean; session?: string; writeBa
     const refuse = (message: string): number => {
       console.error(`omc ralph verify refused: ${message}`);
       if (options.json) {
-        console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(baseline), commands: [], refusedCommands: safeCommands, approvalCode, newFailures: [], resolvedFailures: [], unrunnableCommands: [], error: message }));
+        console.log(JSON.stringify({ sessionId: sessionId || null, baselinePresent: Boolean(baseline), commands: [], refusedCommands: safeCommands, refusedCommandsRaw: commands, approvalCode, newFailures: [], resolvedFailures: [], unrunnableCommands: [], error: message }));
       }
       return 1;
     };

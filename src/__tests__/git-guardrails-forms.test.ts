@@ -143,11 +143,33 @@ describe('git guardrails: branch changes of a checkout another session may share
     expect(changesOf(command)).toEqual(changes);
   });
 
+  // git rebase --empty takes its value (drop, keep or stop) as the next word, so that word is no operand of the rebase.
+  it.each<[string, Array<[string, string | null]>]>([
+    ['git rebase --empty drop origin/main feature', [['switch', 'feature']]],
+    ['git rebase --empty drop main', []],
+  ])('reads the operands of %s past the --empty value', (command, changes) => {
+    expect(changesOf(command)).toEqual(changes);
+  });
+
   it('names the work tree that git worktree remove names by the end of its path', () => {
     const linked = join(root, 'linked-feature');
     spawnSync('git', ['-C', repo, 'worktree', 'add', '-q', linked, 'renamed'], { stdio: 'pipe' });
     const paths = checkoutChanges('git worktree remove linked-feature', repo).map((change: { path: string }) => change.path);
     expect(paths).toEqual([realpathSync.native(linked)]);
+  });
+});
+
+describe('git guardrails: --empty before the hook-bypass flag of a rebase', () => {
+  it('blocks a rebase whose --no-verify follows the value of --empty', () => {
+    const r = runGuard('git rebase --empty drop --no-verify main');
+    expect(r.status, r.stderr).toBe(2);
+    expect(r.stderr).toContain('blocked "git rebase --no-verify"');
+  });
+
+  // git refuses --no-verify as the value of --empty ("unrecognized empty type"), so the word is no bypass flag.
+  it('does not read --no-verify as the value of --empty as a bypass flag', () => {
+    const r = runGuard('git rebase --empty --no-verify main');
+    expect(r.stderr).not.toContain('blocked "git rebase --no-verify"');
   });
 });
 

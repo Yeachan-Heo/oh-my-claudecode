@@ -346,6 +346,38 @@ describe('Ralph PRD-Mandatory', () => {
       expect(readPrd(testDir, 'session-a')?.description).not.toBe(readPrd(testDir, 'session-b')?.description);
     });
 
+    describe('branch name of the startup PRD', () => {
+      const commitEmpty = (): void => {
+        execSync('git commit --allow-empty -q -m base', {
+          cwd: testDir,
+          stdio: 'pipe',
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'Test',
+            GIT_AUTHOR_EMAIL: 'test@example.com',
+            GIT_COMMITTER_NAME: 'Test',
+            GIT_COMMITTER_EMAIL: 'test@example.com',
+          },
+        });
+      };
+
+      it('records an empty branch name on a detached HEAD, never the word HEAD', () => {
+        commitEmpty();
+        execSync('git checkout -q --detach', { cwd: testDir, stdio: 'pipe' });
+
+        expect(createRalphLoopHook(testDir).startLoop(undefined, 'detached work')).toBe(true);
+        expect(readPrd(testDir)?.branchName).toBe('');
+      });
+
+      it('records the current branch name on an attached HEAD', () => {
+        commitEmpty();
+        execSync('git checkout -q -b feature/startup', { cwd: testDir, stdio: 'pipe' });
+
+        expect(createRalphLoopHook(testDir).startLoop(undefined, 'attached work')).toBe(true);
+        expect(readPrd(testDir)?.branchName).toBe('feature/startup');
+      });
+    });
+
     it('should refuse to start when an existing prd.json is invalid', () => {
       const invalidPrdPath = join(testDir, 'prd.json');
       mkdirSync(join(testDir, '.git'), { recursive: true });
