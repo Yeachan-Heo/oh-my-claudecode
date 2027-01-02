@@ -19,6 +19,7 @@ import {
   type WorkerLaunchAttempt,
 } from '../worker-launch-ack.js';
 import {
+  checkCurrentLaunchRestartable,
   stopWorkerProvider,
   teamMutationBlocker,
   updateWorkerLaunch,
@@ -664,5 +665,43 @@ describe('updateWorkerLaunch against the host launch registry', () => {
 
     expect(await updateWorkerLaunch(TEAM, CWD, 'worker-1', { launch: { from: panel, to: NEW } })).toEqual({ ok: true });
     expect(stored.config.workers[0]!.launch_descriptor).toEqual(NEW);
+  });
+
+  it('records the launch at the leader directory when the command runs from another directory', async () => {
+    configWithWorker(OLD);
+
+    expect(await updateWorkerLaunch(TEAM, '/elsewhere/worktree', 'worker-1', { launch: { from: OLD, to: NEW } }))
+      .toEqual({ ok: true });
+    expect(vi.mocked(recordContainerLaunch).mock.calls.map(call => call[0])).toEqual([CWD, CWD]);
+  });
+
+  it('refuses a current launch the registry does not record, before any reopen, with no write', () => {
+    configWithWorker(TAMPERED);
+
+    expect(checkCurrentLaunchRestartable(TEAM, CWD, stored.config, stored.config.workers[0]!))
+      .toEqual({ ok: false, error: 'launch_descriptor_unresolvable' });
+    expect(saveTeamConfigAtRevision).not.toHaveBeenCalled();
+    expect(recordContainerLaunch).not.toHaveBeenCalled();
+  });
+
+  it('accepts a current launch the registry records', () => {
+    configWithWorker(OLD);
+
+    expect(checkCurrentLaunchRestartable(TEAM, CWD, stored.config, stored.config.workers[0]!)).toEqual({ ok: true });
+    expect(assertHostRecordedLaunch).toHaveBeenCalledWith(OLD, TEAM, 'worker-1', CWD);
+  });
+
+  it('a worker without a current launch passes the check without reading the registry', () => {
+    configWithWorker(undefined);
+
+    expect(checkCurrentLaunchRestartable(TEAM, CWD, stored.config, stored.config.workers[0]!)).toEqual({ ok: true });
+    expect(assertHostRecordedLaunch).not.toHaveBeenCalled();
+  });
+
+  it('reads the registry at the leader directory, not at the directory the check runs from', () => {
+    configWithWorker(OLD);
+
+    checkCurrentLaunchRestartable(TEAM, '/elsewhere/worktree', stored.config, stored.config.workers[0]!);
+    expect(assertHostRecordedLaunch).toHaveBeenCalledWith(OLD, TEAM, 'worker-1', CWD);
   });
 });

@@ -199,6 +199,24 @@ function sameLaunch(a: WorkerLaunchDescriptor | undefined, b: WorkerLaunchDescri
 }
 
 /**
+ * Checks, without writing, that the host registry accepts the worker's current launch: the check a restart of that launch runs.
+ * A caller that reopens a task before it restarts the worker runs this first, so a refused launch leaves the task as it was.
+ * The registry is read at the team's leader directory, the one its records are written to.
+ */
+export function checkCurrentLaunchRestartable(
+  teamName: string,
+  cwd: string,
+  config: TeamConfig,
+  worker: WorkerInfo,
+): WorkerRestartResult {
+  const descriptor = worker.launch_descriptor;
+  if (descriptor && !registryAccepts(teamName, worker.name, config.leader_cwd ?? cwd, worker.remote !== undefined, descriptor)) {
+    return { ok: false, error: 'launch_descriptor_unresolvable' };
+  }
+  return { ok: true };
+}
+
+/**
  * Writes the launch and the assigned tasks of one worker under the config revision check, retrying a stale revision.
  * The config and the registry are read under the lock in every attempt. A launch change is refused before anything is recorded
  * or written: with stale_state_revision when the config no longer holds the launch the caller read, and with
@@ -228,9 +246,8 @@ async function commitWorkerLaunch(
     const oldDescriptor = existing.launch_descriptor;
     if (change.launch) {
       if (!sameLaunch(oldDescriptor, change.launch.from)) return { ok: false, error: 'stale_state_revision' };
-      if (oldDescriptor && !registryAccepts(teamName, workerName, leaderCwd, existing.remote !== undefined, oldDescriptor)) {
-        return { ok: false, error: 'launch_descriptor_unresolvable' };
-      }
+      const restartable = checkCurrentLaunchRestartable(teamName, cwd, current.config, existing);
+      if (!restartable.ok) return restartable;
     }
     if (containerChange) {
       try {
