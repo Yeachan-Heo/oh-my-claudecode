@@ -168,8 +168,11 @@ function scanLinuxOwnerGroup(
     } else {
       for (const hook of pendingHooks) {
         if (!terminalAncestors.has(hook.pid)) members.push(hook);
-        else if (hook.startedByGit) hookOrDaemon = true;
-        else settled.add(String(hook.pid));
+        else if (hook.startedByGit) {
+          hookOrDaemon = true;
+          // Ending the owner with its Git would make this hook look like a tmux server of the owner.
+          if (hook.onlyGitAboveShowsIt) scanState.ownUnreadable = true;
+        } else settled.add(String(hook.pid));
       }
     }
   }

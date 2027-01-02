@@ -18,6 +18,8 @@ export interface OwnerGroupMember {
   hookMarker?: string;
   /** Git started this process or one of its ancestors. */
   startedByGit?: boolean;
+  /** Only a living Git process above it shows that, so the answer changes once that Git has ended. */
+  onlyGitAboveShowsIt?: boolean;
   /** Strict start identity where startTicks is not available (Darwin). */
   startIdentity?: string;
 }
@@ -347,7 +349,8 @@ function classifyHookProcess(
   if (owner === 'gone') return { status: 'exited' };
   if (owner === 'unknown') return { status: 'inconclusive' };
   // Git sets GIT_PREFIX, even if empty, for every hook; the owner does not set it for what it starts itself. A hook can have removed it.
-  const startedByGit = environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX=')) || hasMarkedGitAbove(pid, context.marker);
+  const hasPrefix = environment.value.split('\0').some((entry) => entry.startsWith('GIT_PREFIX='));
+  const startedByGit = hasPrefix || hasMarkedGitAbove(pid, context.marker);
   if (owner === 'other') {
     // A hook that changed its user can still move refs, also once its Git has ended.
     const waiting = otherUserState(pid, context.marker);
@@ -371,6 +374,7 @@ function classifyHookProcess(
     status: 'hook',
     member: {
       pid, session: current.session, startTicks: current.startTicks, hookMarker: context.marker, startedByGit,
+      onlyGitAboveShowsIt: startedByGit && !hasPrefix,
     },
   };
 }

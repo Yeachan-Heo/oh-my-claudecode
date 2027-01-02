@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { inspectServiceOwnerGroup, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
-import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxBootId, readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
 
 /** Test files run at the same time: with a shared ID, one would find and end the hooks of the other. */
@@ -171,6 +171,58 @@ while True:
       }
     }
   }, 20_000);
+
+  it('keeps the owner while only its Git shows that a process above a terminal is a hook', async () => {
+    const root = tempDir('omc-hook-above-terminal-');
+    const files = { hook: join(root, 'hook.pid'), terminal: join(root, 'terminal.pid') };
+    const script = join(root, 'hook.cjs');
+    writeFileSync(script, `
+      require('node:fs').writeFileSync(${JSON.stringify(files.hook)}, String(process.pid));
+      require('node:child_process').spawn('script', ['-qec', 'echo $$ > ${files.terminal}; exec ./gpg-agent -c "read -rt 60 <>./wait"', '/dev/null'], { stdio: 'ignore' });
+      setInterval(() => {}, 1000);
+    `);
+    // The program in the terminal is an agent, which cleanup does not wait for, so it does not show the hook either.
+    execFileSync('sh', ['-c', 'cp "$(command -v bash)" ./gpg-agent && mkfifo ./wait'], { cwd: root });
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
+    delete env.GIT_PREFIX;
+    const git = (...args: string[]) => execFileSync(
+      'git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd: root, env, stdio: 'ignore' },
+    );
+    git('init');
+    git('commit', '--allow-empty', '-m', 'base');
+    mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
+    writeFileSync(join(root, '.git', 'hooks', 'post-checkout'),
+      `#!/bin/sh\nunset GIT_PREFIX\nexec setsid '${process.execPath}' '${script}' </dev/null >/dev/null 2>&1\n`, { mode: 0o755 });
+    const child = spawn(process.execPath, ['-e', `
+      require('node:child_process').spawn('git', ['checkout', '-b', 'next'], { stdio: 'ignore' });
+      setInterval(() => {}, 1000);
+    `], { cwd: root, env, detached: true, stdio: 'ignore' });
+    const ownerPid = child.pid!;
+    pids.push(ownerPid);
+    const readPid = (file: string): number => {
+      try {
+        return Number(readFileSync(file, 'utf8').trim());
+      } catch {
+        return 0;
+      }
+    };
+    await expect.poll(() => (readPid(files.terminal) > 0 ? readLinuxProcStat(readPid(files.terminal))?.tty ?? 0 : 0), { timeout: 10_000 }).not.toBe(0);
+    await expect.poll(() => readFileSync(`/proc/${readPid(files.terminal)}/cmdline`, 'utf8').split('\0')[0]).toBe('./gpg-agent');
+    const hook = readPid(files.hook);
+    pids.push(hook, readPid(files.terminal));
+    expect(readLinuxProcStat(hook)).toMatchObject({ session: hook, tty: 0 });
+    const ticks = readLinuxProcStat(ownerPid)!.startTicks;
+    const identity = [ownerPid, `linux:${ticks}`, `linux:${readLinuxBootId()}:${ticks}`] as const;
+    const terminate = (deadlineMs: number) => terminateServiceOwnerProcessGroup(...identity, deadlineMs, [root], INSTANCE_ID);
+
+    await expect(terminate(1_000)).resolves.toBe('unknown');
+    for (const pid of [ownerPid, hook]) expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
+    expect(inspectServiceOwnerGroup(...identity, [root], INSTANCE_ID).status).not.toBe('stopped');
+
+    process.kill(hook, 'SIGKILL');
+    await expect(terminate(10_000)).resolves.toBe('terminated');
+    expect(readLinuxProcStat(ownerPid)?.state ?? 'X').toMatch(/^[ZX]$/);
+  }, 30_000);
 
   /** Starts a marked process in a session of its own, with a child. */
   async function startWithChild(program: string, root: string, env: NodeJS.ProcessEnv, childHas: 'no environment' | 'its environment', detached = false): Promise<[number, number]> {
