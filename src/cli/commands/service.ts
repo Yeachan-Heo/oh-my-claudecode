@@ -389,7 +389,8 @@ function uninstallServices(names: ServiceName[]): number {
     console.error(UNSUPPORTED);
     return 1;
   }
-  // Every task is read before one is removed, so a failed read changes nothing.
+  // Every task is read before one is removed, so a failed read changes nothing. Units are removed only after the service
+  // manager answers, so a dead manager cannot leave a running process whose unit file is already gone.
   if (platform === 'win32') {
     for (const name of names) {
       try {
@@ -398,6 +399,13 @@ function uninstallServices(names: ServiceName[]): number {
         console.error(`cannot read ${taskPath(name)}: ${(error as Error).message}. Nothing was changed.`);
         return 1;
       }
+    }
+  } else if (names.some((name) => serviceInstalled(name))) {
+    try {
+      checkServiceManager(platform);
+    } catch (error) {
+      console.error(`cannot reach the service manager: ${(error as Error).message}. Nothing was changed.`);
+      return 1;
     }
   }
   for (const name of names) {

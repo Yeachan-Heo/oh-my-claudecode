@@ -816,7 +816,7 @@ wiki_list()
 
 #### `wiki_read`
 
-Reads one wiki page by filename, with or without the `.md` extension. With `OMC_WIKI_HISTORY=1`, a superseded page says so and names its successor, and a withdrawn page gives its state without its text.
+Reads one wiki page by filename, with or without the `.md` extension. With wiki history on (`OMC_WIKI_HISTORY=1`, or `OMC_MEMORY=1` while `OMC_WIKI_HISTORY` is unset), a superseded page says so and names its successor, and a withdrawn page gives its state without its text.
 
 ```
 wiki_read(page="auth-architecture")
@@ -854,7 +854,7 @@ Without `verdicts`, returns a deterministic sample of up to 50 relations with th
 
 #### `wiki_merge`
 
-`op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and `OMC_WIKI_HISTORY=1` is set. With `OMC_WIKI_HISTORY=1` each approved pair is merged with the same merge as `wiki_lifecycle`: the first page of the pair stays and the second is archived.
+`op="propose"` lists duplicate candidates with their evidence and a confidence; it changes nothing. `op="apply"` refuses unless the pairs are listed in `approved` and wiki history is on (`OMC_WIKI_HISTORY=1`, or `OMC_MEMORY=1` while `OMC_WIKI_HISTORY` is unset). With wiki history on each approved pair is merged with the same merge as `wiki_lifecycle`: the first page of the pair stays and the second is archived.
 
 ### Memory index (`OMC_MEMORY_INDEX=1`)
 
@@ -907,7 +907,7 @@ With the switch on, `wiki_query` (with `OMC_MEMORY_INDEX=1`) multiplies each pag
 
 ### History (`OMC_WIKI_HISTORY=1`)
 
-Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without the switch, pages are written as before and no history is kept.
+Wiki history is on when the MCP server starts with `OMC_WIKI_HISTORY=1`, or with `OMC_MEMORY=1` while `OMC_WIKI_HISTORY` is unset. A write that replaces a page keeps the replaced bytes in `.omc/wiki/.history/<slug>/<revision>.md`, with a row in `index.jsonl`, and the page carries a `revision` number. At most 50 stored versions are kept per page; older ones fold into one range that reads report as `retention_window`. Without wiki history on, pages are written as before and no history is kept.
 
 With the switch on:
 

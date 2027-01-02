@@ -507,6 +507,34 @@ describe.runIf(process.platform === 'linux')('omc service uninstall', () => {
     expect(readFileSync(foreign, 'utf8')).toContain('written by hand');
     expect(calls()).toContain('systemctl --user disable --now omc-wait.service');
   });
+
+  it('removes no unit when the service manager cannot be reached, and exits 1', async () => {
+    await serviceCommand(['install', 'wait']);
+    const systemctl = join(root, 'bin', 'systemctl');
+    writeFileSync(systemctl, '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\nexit 1\n');
+    chmodSync(systemctl, 0o755);
+    rmSync(callLog, { force: true });
+
+    const code = await serviceCommand(['uninstall', 'wait']);
+
+    expect(code).toBe(1);
+    expect(existsSync(unitPath('wait'))).toBe(true);
+    expect(calls()).toEqual(['systemctl --user show-environment']);
+    expect(printed(errorSpy)).toContain('cannot reach the service manager');
+    expect(printed(errorSpy)).toContain('Nothing was changed.');
+  });
+
+  it('uninstalls a service that was never installed, without asking the service manager', async () => {
+    const systemctl = join(root, 'bin', 'systemctl');
+    writeFileSync(systemctl, '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\nexit 1\n');
+    chmodSync(systemctl, 0o755);
+
+    const code = await serviceCommand(['uninstall', 'wait']);
+
+    expect(code).toBe(0);
+    expect(printed(logSpy)).toContain('omc-wait.service is not installed');
+    expect(calls()).toEqual([]);
+  });
 });
 
 describe.runIf(process.platform === 'linux')('omc service event-watch arguments', () => {
