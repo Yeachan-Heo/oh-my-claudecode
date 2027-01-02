@@ -36,6 +36,11 @@ describe('parts of a changed line that show repeated work', () => {
     ['a call over several lines in another call', 'run(() => {\n  configure(\n    first,\n    second,\n  );\n  stop();\n});', 'configure(first, second);', true],
     ['the names in another call over several lines', 'configure(\n  first,\n  second,\n);', 'start(second, first);', false],
     ['the same option of two calls on one line', 'remove(first, { force: true });', 'move(second, { force: true, more });', false],
+    ['one option more in a call', 'const client = configure({ mode: "slow", limit: 5 });', 'const client = configure({ mode: "slow", retry: true, limit: 5 });', true],
+    ['one option more at the start of a call with another variable', 'const client = configure({ mode: "slow", limit: 5 });', 'let other = await configure({ retry: true, mode: "slow", limit: 6 });', true],
+    ['one option more behind another argument', 'configure(client, { force: true });', 'configure(client, { retry: 1, force: true });', true],
+    ['one option more in an object of a call', 'configure({ retry: { first: 1 } });', 'configure({ retry: { last: 9, first: 1 } });', true],
+    ['one option of a call with another argument', 'remove(first, { force: true });', 'remove(second, { force: true, more });', false],
     ['signs in a text', 'log("first; stop now; last");', 'stop now;', false],
     ['common statements joined', 'try { return null; } catch { return; }', 'if (!true) { return null; } else { return; }', false],
     ['eleven words in a row', `x ${words('w', 11)} y`, `${words('v', 3)} ${words('w', 11)} z`, true],
@@ -50,6 +55,7 @@ describe('parts of a changed line that show repeated work', () => {
     const start = performance.now();
     expect(shared(list, `{"more":${list}}`)).toBe(true);
     expect(shared(words('a', 150_000), words('b', 150_000))).toBe(false);
+    expect(shared('call({ a: 1, '.repeat(50_000), 'other({ a: 1, '.repeat(50_000))).toBe(false);
     expect(shared('call(\n'.repeat(50_000), 'other(\n'.repeat(50_000))).toBe(false);
     expect(shared('a = (1; '.repeat(100_000), 'b = [2; "'.repeat(100_000))).toBe(false);
     expect(performance.now() - start).toBeLessThan(10_000);

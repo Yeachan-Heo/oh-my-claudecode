@@ -22,21 +22,37 @@ const withoutFormat = (line: string): string => line.replace(/\s+/g, ' ').replac
 /** A text in quotes, or a sign that other formats can have at the edge of a line. */
 const SIGNS = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[()[\]{};,]/g;
 
-/** The entries and statements between braces inside the brackets of a line, such as the options of a call. */
-function partsInBrackets(line: string): string[] {
-  const parts: string[] = [];
-  const open: Array<{ sign: string; start: number; inBrackets: boolean }> = [];
+/** A longer text before the options of a call is not compared. */
+const CALL_LENGTH = 200;
+
+/**
+ * The entries and statements between braces inside the brackets of a line, such as the options of a call, each with the name of the call and
+ * what it has before the brace.
+ */
+function partsInBrackets(line: string): Array<{ part: string; call: string }> {
+  const parts: Array<{ part: string; call: string }> = [];
+  const open: Array<{ sign: string; start: number; inBrackets: boolean; call: string }> = [];
+  /** What the call has up to this sign, or nothing if that is no call or too long. */
+  const callAt = (index: number): string => {
+    const last = open[open.length - 1];
+    if (line[index] === '(') {
+      const name = /[\p{L}\p{N}_$.]+ ?$/u.exec(line.slice(Math.max(0, index - CALL_LENGTH), index));
+      if (name) return `${name[0]}(`;
+    }
+    if (!last?.call || last.call.length + index - last.start > CALL_LENGTH) return '';
+    return `${last.call}${line.slice(last.start, index + 1)}`;
+  };
   for (const { 0: sign, index } of line.matchAll(SIGNS)) {
     const last = open[open.length - 1];
     if (sign === '(' || sign === '[' || sign === '{') {
-      open.push({ sign, start: index + 1, inBrackets: last !== undefined && (last.inBrackets || last.sign !== '{') });
+      open.push({ sign, start: index + 1, inBrackets: last !== undefined && (last.inBrackets || last.sign !== '{'), call: callAt(index) });
       continue;
     }
     if (sign.length > 1 || !last) continue;
     if (last.sign === '{' && last.inBrackets) {
       const part = line.slice(last.start, index).trim();
       // A name alone is in unrelated work too.
-      if (/^[\p{L}\p{N}_$"'`[(]/u.test(part) && /[^\p{L}\p{N}_$\s]/u.test(part)) parts.push(part);
+      if (/^[\p{L}\p{N}_$"'`[(]/u.test(part) && /[^\p{L}\p{N}_$\s]/u.test(part)) parts.push({ part, call: last.call });
       last.start = index + 1;
     }
     if (sign === ')' || sign === ']' || sign === '}') open.pop();
@@ -88,8 +104,8 @@ const LINES_OF_A_CALL = 30;
 
 /**
  * What changed lines that follow each other show of repeated work. Equal parts of the `earlier` and the `new` work show it. One side can have
- * the options of a call on lines of their own and the other one in a single line. Such an option shows repeated work only beside a whole line,
- * because many calls have an equal one, such as `{ recursive: true }`.
+ * the options of a call on lines of their own and the other one in a single line. Such an option shows repeated work only beside a whole line
+ * or in the same call, because many calls have an equal one, such as `{ recursive: true }`.
  */
 export function* changedPartsOf(lines: string[], side: 'earlier' | 'new'): Generator<string> {
   const step = side === 'earlier' ? 4 : 1;
@@ -97,7 +113,11 @@ export function* changedPartsOf(lines: string[], side: 'earlier' | 'new'): Gener
   for (const [i, line] of lines.entries()) {
     yield* linePartsToCompare(line, step);
     if (isTellingLine(line)) yield `${side} line ${withoutFormat(line)}`;
-    for (const part of partsInBrackets(line)) if (isTellingLine(part)) yield `${side === 'earlier' ? 'new' : 'earlier'} line ${withoutFormat(part)}`;
+    for (const { part, call } of partsInBrackets(line)) {
+      if (!isTellingLine(part)) continue;
+      yield `${side === 'earlier' ? 'new' : 'earlier'} line ${withoutFormat(part)}`;
+      if (call) yield `call ${withoutFormat(call)} ${withoutFormat(part)}`;
+    }
     let left = counts[i]!;
     if (left <= 0) continue;
     for (let end = i + 1; end < lines.length && end < i + LINES_OF_A_CALL; end += 1) {

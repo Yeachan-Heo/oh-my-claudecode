@@ -50,6 +50,7 @@ describe('large work after a reset', () => {
     { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: 'The worker writes a long paragraph about the removed feature, with its modes, its limits and the way to turn it on.\n', edited: 'The worker writes a paragraph about another feature, with its own modes and the way to use it in a project.\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'export const alpha = 1;\nexport const beta = 2;\n', edited: 'export const alpha = 1; export const beta = 2; export const gamma = 3;\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'const client = configure({\n  mode: "slow",\n  limit: 5,\n});\n', edited: 'const client = configure({ mode: "slow", retry: true, limit: 5 });\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'const client = configure({ mode: "slow", limit: 5 });\n', edited: 'const client = configure({ mode: "slow", retry: true, limit: 5 });\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'new work', empty: true },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', empty: true },
   ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string; submodule?: boolean; noDiff?: boolean; short?: string; edited?: string; empty?: boolean }>;
