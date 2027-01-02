@@ -689,6 +689,8 @@ session_search(query="authentication refactor")
 
 Returns session IDs, timestamps, source paths, and matching excerpts as structured JSON, wrapped as untrusted data. Excerpts are masked for known credential shapes before they are cut; sessions switched off-record are left out, and `excludeSessionId` leaves out one session and its subagents; without it, the reply carries a `note` saying the current session was not excluded.
 
+With the default `project` (the current project), `OMC_MEMORY=1` also searches the archived transcripts of the project and its observer summaries. An extract is shown only while autonomous memory is on for the project, and its excerpt starts with `Automatically generated extract:`. An archived transcript whose session also has a live transcript is searched once, from the live file. Without `OMC_MEMORY=1` the archives and the summaries are not searched.
+
 ### Related CLI: `omc session friction report`
 
 Use `omc session friction report --since 24h` for a local-only context-bloat and operator-friction report. The report summarizes metadata from local transcript/session/replay artifacts with counts, sizes, timestamps, and signal codes, and avoids raw prompt/session content by default. Use `--json` for local dashboards or audit scripts.
@@ -2719,7 +2721,7 @@ A transcript row is indexed only when its entry's `cwd` is the project directory
 
 #### `mem_search`
 
-Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. Without `layer` only `transcript` rows are searched; `layer` set to `observation` or `summary` searches those rows instead.
+Step 1 of 3. Returns one line per row: id, time (UTC), kind and a title of up to 80 characters. By default only `transcript` rows are searched. With `OMC_MEMORY=1` the default also covers the summaries and extracts of the project. An extract's title starts with `Automatically generated extract:`, and extracts are found only while autonomous memory is on for the project (`OMC_AUTO_MEMORY=1`, or the project's consent). `layer` set to `observation` (needs `OMC_OBSERVATIONS=1`) or `summary` searches those rows instead; with `OMC_MEMORY=1`, `summary` also includes the extracts.
 
 ```
 mem_search(query="ECONNREFUSED", since="7d")

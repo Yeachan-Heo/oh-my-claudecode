@@ -1265,6 +1265,7 @@ omc session search provider-routing --project all --json
 - Supports `--limit`, `--session`, `--since`, `--context`, `--case-sensitive`, and `--json`
 - MCP/tool surface: `session_search` returns structured JSON for agents and automations
 - A hit from a stored Claude transcript also prints the command that resumes that session. A hit from the archive prints `omc session open <id>`, which unpacks it and prints the resume command.
+- Under `OMC_MEMORY=1` the command also reads the session archive, without `--include-archived`. In the default current-project scope it also reads the project's summaries and extracts; an extract is shown only while autonomous memory is on for the project. Without `OMC_MEMORY=1` the archive is read only with `--include-archived`, and the summaries and extracts are not read.
 
 ### `omc session friction report`
 
@@ -1311,6 +1312,8 @@ omc backup compare ~/omc-backup.ndjson ~/omc-restored
 The commands that read and change single entries ([`omc memory` entries](#omc-memory-entries), [`history`](#omc-memory-history), [`share`](#omc-memory-share), [`delete`](#omc-memory-delete)), the [projects](#omc-memory-projects) whose memory this computer reads, and the [similarity threshold](#omc-memory-semantic-setup) are described in their own sections below.
 
 `OMC_MEMORY=1` does not turn on memory capture, which needs `OMC_MEMORY_CAPTURE=1`. Only the value `1` of `OMC_MEMORY` turns it on. A single variable that holds a value decides its own switch and wins over `OMC_MEMORY`: `OMC_WIKI_HISTORY=0` keeps history off even with `OMC_MEMORY=1`. A blank variable counts as unset.
+
+In a linked worktree, the observation hints of the session start and of the memory bridge come from the project's shared database, not from the worktree's own `.omc`; a refused memory location gives none.
 
 With `OMC_MEMORY=1` a subagent starts with the project rules (the rules block is at most 500 characters) and, while `recall_search` is registered (`OMC_RECALL_SEARCH` is unset, empty or `1`, and `OMC_DISABLE_TOOLS` does not name `recall`), with a line that says approved decisions are not always in its task prompt and names `recall_search`. An `Agent` or `Task` call also gets up to 3 approved decisions that share a word with its prompt, in a block of at most 700 characters before its untrusted-data wrapper, added after the prompt. The decisions are not added in auto mode, nor when a guard denies the call or asks about it directly; a deferred ask of a tool or memory policy comes after them. A local team worker gets both the rules and the matching decisions in its overlay, matched against the text of all tasks of the start (at most 1200 characters together, before the wrapper); a remote worker gets neither.
 
@@ -1502,7 +1505,7 @@ With `OMC_MEMORY_GUARD=1`, a write whose text matches an entry of a blacklist is
 - The project list, `memory/blacklist.json` under the OMC state root of the repository (`.omc/memory/blacklist.json` by default). Every worktree of the repository shares it. `memory_blacklist` (add, list, remove, with no `scope` or `scope: project`; see `docs/TOOLS.md`) reads and changes this list.
 - The library list, `blacklist.json` beside the wiki of the global library: `<OMC_HOME>/global-memory/blacklist.json`, or `~/.omc/global-memory/blacklist.json` without `OMC_HOME`. Every project reads it. `memory_blacklist` with `scope: global` reads and changes it; the file can also be edited by hand. A write to the library is checked against this list and against the list of the project the write comes from.
 
-A file that is not a JSON array makes the write check fail, so the write is refused; repair or remove the file. A refusal names the entry id; a refusal from the library list also names that file and the way out. When `memory_blacklist list` does not show the id, run it with `scope: global`.
+A file that is not a JSON array makes the write check fail, so the write is refused; repair or remove the file. A refusal names the entry id; a refusal of a library write that the library list causes also names that file. A person lifts the ban by deleting the entry with that id from that file (it is a JSON array; keep it valid), or by asking the assistant to run `memory_blacklist` with `action: remove`, the `id` and `scope: global`. When `memory_blacklist list` does not show the id, run it with `scope: global`.
 
 ### `omc memory` history
 
