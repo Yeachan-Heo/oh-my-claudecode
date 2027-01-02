@@ -27,6 +27,13 @@ function reportOf(overrides: Partial<ReverieImportReport> = {}): ReverieImportRe
     sums: [],
     approved: 0,
     historyRequired: false,
+    links: {
+      source: 0,
+      linked: 0,
+      created: 0,
+      removed: 0,
+      notLinked: { missingEnd: 0, selfLink: 0, unknownKind: 0, notSynced: 0, duplicate: 0, failed: 0 },
+    },
     ...overrides,
   };
 }
@@ -128,6 +135,22 @@ describe('omc memory import --from reverie (CLI)', () => {
     expect(out).toContain('preview: create 1');
     expect(out).toContain('nothing written; add --apply to write');
     expect(importReverieDb).toHaveBeenCalledWith(expect.objectContaining({ dbPath: dbPath(), apply: false, verify: false }));
+  });
+
+  it('prints the links of the database, and each link not made with its reason, so that they add up to the source', async () => {
+    vi.mocked(importReverieDb).mockResolvedValue(reportOf({
+      applied: true,
+      links: {
+        source: 6,
+        linked: 1,
+        created: 1,
+        removed: 0,
+        notLinked: { missingEnd: 2, selfLink: 1, unknownKind: 1, notSynced: 0, duplicate: 1, failed: 0 },
+      },
+    }));
+
+    expect(await run('--from', 'reverie', '--file', dbPath(), '--global', '--apply')).toBe(0);
+    expect(lines.join('\n')).toContain('links: 6 in the database, linked 1 (created 1, removed 0), not linked 5: missing end 2, self link 1, kind not a relation 1, end not in sync 0, duplicate 1, write failed 0');
   });
 
   it('lists each dropped row, held page and failed write with its id and reason, and exits 1 for dropped rows and failures', async () => {

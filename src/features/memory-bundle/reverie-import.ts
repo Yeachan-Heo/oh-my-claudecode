@@ -26,10 +26,11 @@
  * are set; nothing is approved without `approve`.
  *
  * The links of the database (memory edges and legacy fact links) are relations of their source page, with the source `reverie` and no
- * quote, since the database has none. They are written after every page of the run, and only between pages this run keeps in sync. A
+ * quote, since the database has none. They are written after every page of the run, and only on pages this run keeps in sync or that left the database. A
  * link is kept only while the database holds it: a link that is gone is removed, and a relation with any other source is never touched.
  * A kind that is not a relation name (for example one with a space, or RELATED_TO) is not linked; it stays in `imported_from.edges` and
- * is counted in `links.notLinked.unknownKind`. Relations are library fields, so they do not change the digest of the imported text.
+ * is counted in `links.notLinked.unknownKind`. An entry that left the database loses the links of the database; its other links stay.
+ * Relations are library fields, so they do not change the digest of the imported text.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -48,7 +49,7 @@ import {
   type WikiLifecycleInput,
 } from '../../hooks/wiki/lifecycle.js';
 import { globalWikiDir, refreshGlobalIndex, refreshIndex } from '../../hooks/wiki/memory-index.js';
-import { unreadableRelationsReason } from '../../hooks/wiki/relations.js';
+import { REVERIE_SOURCE, relationNameOf, unreadableRelationsReason } from '../../hooks/wiki/relations.js';
 import {
   appendLogUnsafe,
   type GlobalWiki,
@@ -100,11 +101,6 @@ const LAYER_OF_TABLE: Record<string, string> = { facts: 'fact', episodes: 'episo
 const OWN_ID_DIGEST_CHARS = 32;
 /** Omission fields that name a whole row of a link or a mention: the row is not carried over. */
 const ROW_FIELDS: readonly string[] = ['memory_id', 'entity_id', 'src_id', 'fact_id'];
-/** The source of a relation the import writes: a link of the database, which has no quote. */
-const REVERIE_SOURCE = 'reverie';
-/** A relation name as the link rules read it: uppercase letters, digits and underscores, and not the vague RELATED_TO. */
-const RELATION_NAME = /^[A-Z][A-Z0-9_]*$/;
-const REJECTED_RELATION_NAMES = new Set(['RELATED_TO']);
 
 export type ReverieAction =
   | 'create'
@@ -1204,12 +1200,6 @@ function linkRowsOf(snapshot: ReverieSnapshot): LinkRow[] {
   ];
 }
 
-/** The relation name a kind of the database stands for, or null when the link rules do not accept it. */
-function relationNameOf(type: string): string | null {
-  const rel = type.trim().toUpperCase();
-  return RELATION_NAME.test(rel) && !REJECTED_RELATION_NAMES.has(rel) ? rel : null;
-}
-
 function relationKeyOf(rel: string, to: string): string {
   return `${rel}\n${to}`;
 }
@@ -1228,7 +1218,7 @@ interface LinkWish {
 }
 
 interface LinkPlan {
-  /** Every page this run keeps in sync, by file name. */
+  /** Every page this run keeps in sync, and every entry that left the database, by file name. */
   pages: Map<string, LinkWish>;
   /** The links that did not become a relation, by reason; `failed` is counted when they are written. */
   notLinked: Omit<ReverieLinkReport['notLinked'], 'failed'>;
@@ -1249,7 +1239,15 @@ function planLinks(snapshot: ReverieSnapshot, mapping: ReverieMapping, items: Pl
   }
   const pages = new Map<string, LinkWish>();
   for (const item of items) {
-    if (inSync(item)) pages.set(item.file, { wanted: new Map(), retained: new Set() });
+    if (inSync(item)) {
+      pages.set(item.file, { wanted: new Map(), retained: new Set() });
+      continue;
+    }
+    // An entry that left the database is withdrawn: nothing of the database is wanted on its page, so its reverie links go.
+    // Its links with another source, made in OMC, stay.
+    if (item.source.kind === 'absent' && item.file !== null && !pages.has(item.file)) {
+      pages.set(item.file, { wanted: new Map(), retained: new Set() });
+    }
   }
   const rows = linkRowsOf(snapshot);
   const notLinked = { missingEnd: 0, selfLink: 0, unknownKind: 0, notSynced: 0, duplicate: 0 };

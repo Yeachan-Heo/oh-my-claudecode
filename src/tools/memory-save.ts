@@ -46,7 +46,7 @@ import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { parseOnlyTools } from '../mcp/disable-tools.js';
 import { NO_PROJECT_REASON, type NoProject, noProjectOf } from '../lib/memory-location.js';
 import { localDay } from '../hooks/wiki/lifecycle.js';
-import { linkPage } from '../hooks/wiki/relations.js';
+import { linkPage, relationNameOf } from '../hooks/wiki/relations.js';
 import { getWikiDir, projectOfWiki, type WikiRoot } from '../hooks/wiki/storage.js';
 import { resolveWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
@@ -443,10 +443,6 @@ function savedOf(
   };
 }
 
-/** The relation name a link is made with: the rule of the link action in relations.ts, without the vague RELATED_TO. */
-const LINK_KIND = /^[A-Z][A-Z0-9_]*$/;
-const VAGUE_LINK_KIND = 'RELATED_TO';
-
 /**
  * The links a call asks for, checked before anything is judged or written: each linked id is an active entry of the store the save goes
  * to and is not the entry it replaces, the kind is a relation name, and the evidence is a quote of the text the entry is saved with.
@@ -460,8 +456,8 @@ function linkRequestOf(place: Place, args: MemorySaveArgs): LinkRequest | null {
   if (args.link_kind === undefined) {
     throw new Error('linked_ids needs link_kind: the relation name of the links, e.g. causes, supports, contradicts or depends_on');
   }
-  const kind = args.link_kind.trim().toUpperCase();
-  if (!LINK_KIND.test(kind) || kind === VAGUE_LINK_KIND) {
+  const kind = relationNameOf(args.link_kind);
+  if (kind === null) {
     throw new Error(`link_kind is not a relation name: ${args.link_kind}. Use letters, digits and underscores, e.g. causes, supports, contradicts or depends_on`);
   }
   if (args.evidence === undefined || toLf(args.evidence).trim() === '') {

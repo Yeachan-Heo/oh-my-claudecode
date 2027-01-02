@@ -32,11 +32,23 @@ export interface WikiRelationSchema {
 const RELATION_NAME = /^[A-Z][A-Z0-9_]*$/;
 const REJECTED_RELATION_NAMES = new Set(['RELATED_TO']);
 
+/**
+ * The relation name a text stands for: the text trimmed and uppercased, or null when it is not a name the link rules accept.
+ * Every relation name of the wiki goes through this check: the schema table, the explicit links and the reverie import.
+ */
+export function relationNameOf(text: string): string | null {
+  const rel = text.trim().toUpperCase();
+  return RELATION_NAME.test(rel) && !REJECTED_RELATION_NAMES.has(rel) ? rel : null;
+}
+
 /** A domain or range of a relation type that any page may take. */
 export const ANY_TAG = '*';
 
 /** Source recorded on a relation that an entry gets from the memory_entry link action. */
-const LINK_SOURCE = 'memory_entry';
+export const LINK_SOURCE = 'memory_entry';
+
+/** Source recorded on a relation the reverie import writes: a link of the database, which has no quote. */
+export const REVERIE_SOURCE = 'reverie';
 
 /** The relations of a wiki with no SCHEMA.md Relations table of its own; its tags are any, as an explicit link needs. */
 const BUILT_IN_RELATIONS: WikiRelationType[] = [
@@ -71,7 +83,8 @@ export function parseRelationSchema(text: string): WikiRelationSchema | null {
     const cells = line.split('|').slice(1, -1).map(cell => cell.trim());
     if (cells.length < 3 || cells[0] === 'Relation' || cells.every(cell => /^:?-+:?$/.test(cell))) continue;
     const [rel, from, to, notes = ''] = cells;
-    if (!RELATION_NAME.test(rel) || REJECTED_RELATION_NAMES.has(rel)) continue;
+    // The table names a relation as it is written: a lowercase name is not a relation, as before.
+    if (relationNameOf(rel) !== rel) continue;
     relations.push({ rel, from, to, notes });
   }
 
@@ -230,10 +243,8 @@ export function linkPage(root: WikiRoot, input: RelationLinkInput): { relation: 
     const target = resolvePageReference(root, input.to);
     if (target === page.filename) throw new Error('an entry cannot relate to itself');
 
-    const rel = normalizeRelationName(input.rel);
-    if (!RELATION_NAME.test(rel) || REJECTED_RELATION_NAMES.has(rel)) {
-      throw new Error(`relation name not allowed: ${rel}`);
-    }
+    const rel = relationNameOf(input.rel);
+    if (rel === null) throw new Error(`relation name not allowed: ${normalizeRelationName(input.rel)}`);
     const { accepted, rejected } = checkRelations(
       root,
       linkSchema(activeRelationSchema(root), rel),
@@ -282,10 +293,13 @@ function readRelationPage(root: WikiRoot, filename: string): WikiPage {
   return page;
 }
 
-/** Write the page with the given relations; MUST be called inside withWikiLock. */
+/**
+ * Write the page with the given relations; MUST be called inside withWikiLock. The text is the same, so `updated` stays: the reverie
+ * import reads a changed `updated` as an edit of the text by hand.
+ */
 function writeRelationsUnsafe(root: WikiRoot, page: WikiPage, relations: WikiRelation[], op: string): void {
   writePageUnsafe(root, {
     ...page,
-    frontmatter: { ...page.frontmatter, relations, updated: new Date().toISOString() },
+    frontmatter: { ...page.frontmatter, relations },
   }, { op });
 }

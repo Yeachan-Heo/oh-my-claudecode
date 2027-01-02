@@ -1368,7 +1368,7 @@ describe('links of the database', () => {
 
   it('a link the database no longer holds is removed, and a link made in OMC on another page is kept', async () => {
     await run(linked([edge('a1', 'a2', 'supports')]), { apply: true });
-    // The link is made on a2: a memory_entry link sets `updated` on its page, which the import reads as a change by hand.
+    // The link is made by hand on a2, and the link of the database on a1 is gone.
     linkPage(libraryRoot(), {
       page: pageById('a2').filename,
       rel: 'contradicts',
@@ -1383,6 +1383,62 @@ describe('links of the database', () => {
       expect.objectContaining({ rel: 'CONTRADICTS', source: 'memory_entry', evidence: 'Beta fact text' }),
     ]);
     expect(report.links).toMatchObject({ source: 0, removed: 1 });
+  });
+
+  it('a link made in OMC leaves the page imported: the next import updates its text and keeps the link', async () => {
+    await run(linked([]), { apply: true });
+    const updated = pageById('a1').frontmatter.updated;
+    linkPage(libraryRoot(), {
+      page: pageById('a1').filename,
+      rel: 'supports',
+      to: pageById('a2').filename,
+      evidence: 'Alpha fact text',
+    });
+    expect(pageById('a1').frontmatter.updated).toBe(updated);
+    expect(changedByHand(pageById('a1'))).toBe(false);
+
+    const revised: ReverieSnapshot = { ...snapshot([fact('a1', 'Alpha fact revised', CREATED_A1), a2()]), edges: [] };
+    const report = await run(revised, { apply: true, verify: true });
+
+    expect(actionOf(report, 'a1')).toBe('update');
+    expect(pageById('a1').content).toContain('Alpha fact revised');
+    expect(relationsOf('a1')).toEqual([
+      expect.objectContaining({ rel: 'SUPPORTS', source: 'memory_entry', evidence: 'Alpha fact text' }),
+    ]);
+    expect(report.verifyDiffs).toEqual([]);
+  });
+
+  it('an entry that left the database loses its links from the database, and keeps the links made in OMC', async () => {
+    await run(linked([edge('a2', 'a1', 'supports')]), { apply: true });
+    linkPage(libraryRoot(), {
+      page: pageById('a2').filename,
+      rel: 'contradicts',
+      to: pageById('a1').filename,
+      evidence: 'Beta fact text',
+    });
+    expect(relationsOf('a2')).toHaveLength(2);
+
+    const report = await run(snapshot([a1()]), { apply: true });
+
+    expect(actionOf(report, 'a2')).toBe('withdraw');
+    expect(relationsOf('a2')).toEqual([
+      expect.objectContaining({ rel: 'CONTRADICTS', source: 'memory_entry', evidence: 'Beta fact text' }),
+    ]);
+    expect(report.links).toMatchObject({ linked: 0, removed: 1 });
+  });
+
+  it('a name outside the link rules is refused when linked by hand, and the import does not link it', async () => {
+    const report = await run(linked([edge('a1', 'a2', 'RELATED_TO')]), { apply: true });
+
+    expect(report.links).toMatchObject({ linked: 0, notLinked: { unknownKind: 1 } });
+    expect(relationsOf('a1')).toEqual([]);
+    expect(() => linkPage(libraryRoot(), {
+      page: pageById('a1').filename,
+      rel: 'RELATED_TO',
+      to: pageById('a2').filename,
+      evidence: 'Alpha fact text',
+    })).toThrow('relation name not allowed: RELATED_TO');
+    expect(relationsOf('a1')).toEqual([]);
   });
 
   it('a kind that is not a relation name is not linked: it stays in imported_from.edges and is counted', async () => {

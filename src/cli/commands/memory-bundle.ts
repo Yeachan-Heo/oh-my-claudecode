@@ -448,7 +448,7 @@ function importJsonl(file: string, projectRoot: string, apply: boolean): number 
 /**
  * Prints the reverie import report. Returns 1 when an entry was refused, a row or replacement was dropped, a write failed, the index or
  * vectors could not be refreshed, or --verify found differences. Each dropped row is a difference for --verify.
- * Held pages are listed and do not change the exit code; the entries that are already in order are not listed.
+ * Held pages and links are listed or counted and do not change the exit code; the entries that are already in order are not listed.
  */
 function printReverieReport(report: ReverieImportReport, asking = false): number {
   const counts = new Map<string, number>();
@@ -464,6 +464,9 @@ function printReverieReport(report: ReverieImportReport, asking = false): number
   console.log(`${report.applied ? 'applied' : 'preview'}: ${summary}; written ${report.written}, journal only ${report.journalOnly}, left out by the mapping ${report.omitted}, dropped ${report.dropped.length}, held ${report.held.length}, failed ${report.failures.length}`);
   console.log(`replacements: ${report.replacements.applied} applied, ${report.replacements.alreadyDone} already done, ${report.replacements.ready} ready`);
   for (const blocked of report.replacements.blocked) console.log(`replacement blocked ${blocked.from}: ${blocked.reason}`);
+  const links = report.links;
+  const notLinked = Object.values(links.notLinked).reduce((sum, count) => sum + count, 0);
+  console.log(`links: ${links.source} in the database, linked ${links.linked} (created ${links.created}, removed ${links.removed}), not linked ${notLinked}: missing end ${links.notLinked.missingEnd}, self link ${links.notLinked.selfLink}, kind not a relation ${links.notLinked.unknownKind}, end not in sync ${links.notLinked.notSynced}, duplicate ${links.notLinked.duplicate}, write failed ${links.notLinked.failed}`);
   if (asking) for (const sum of report.sums) console.log(`sum ${sum.filename} ${sum.sha256}`);
   if (report.approved > 0) console.log(`approved ${report.approved} pages, as shown`);
   if (report.secretIds.length > 0) console.log(`entries with a secret (values not shown): ${report.secretIds.join(', ')}`);

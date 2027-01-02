@@ -314,6 +314,7 @@ const UNRUN: Readonly<Record<string, string>> = {
   'cli:omc memory review': 'a CLI command; not run in-process',
   'cli:omc memory changes': 'a CLI command that records the history before it lists, undoes or clears it; not run in-process',
   'cli:omc memory relocate': 'a CLI command that records the history of the memory it moves; not run in-process',
+  'cli:omc memory consolidate': 'a CLI command that writes the run file of a preview and, with --apply, the wiki pages and the marks on the notes; not run in-process',
   'hook:session-archive': 'the SessionStart hook that copies old transcripts into the archive with OMC_SESSION_ARCHIVE=1; not run here',
   'module:subagent-tracker/session-replay': 'appends the replay log of an agent run as the agents run, from the subagent tracker hook; not run here',
   'module:memory-provider/remote-ingest': 'queues a tool call envelope when a memory service is configured with OMC_MEMORY_REMOTE_URL; needs a service; not run here',

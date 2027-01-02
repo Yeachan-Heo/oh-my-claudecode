@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { nativeMemoryDir } from '../../../scripts/lib/native-memory-dir.mjs';
-import { approveEntry } from '../../features/memory/approvals.js';
+import { approveEntry, approveGlobalEntry } from '../../features/memory/approvals.js';
 import { createEntry, listEntries, readEntry, replaceEntry } from '../../features/memory/entries.js';
 import { encodeEntryRef, type EntryRef, parseEntryRef } from '../../features/memory/entry-ref.js';
 import { globalWikiOf } from '../../features/memory/global.js';
@@ -634,6 +634,13 @@ describe('memory_entry on the global library', () => {
     return join(globalWikiDir(), id);
   }
 
+  /** Approves the library entry as the user does. Call it after a link, which changes the entry text; neighbors shows only approved entries. */
+  function approveLibrary(dir: string, id: string): void {
+    const sha256 = readEntry(globalWikiOf(dir), id)?.sha256;
+    if (sha256 === undefined) throw new Error('the library entry is missing');
+    approveGlobalEntry(id, sha256);
+  }
+
   it('show with scope global reads the library text, and without it the project text', async () => {
     const { dir, id } = seedBoth('show-scopes');
 
@@ -791,13 +798,17 @@ describe('memory_entry on the global library', () => {
     const linked = await memoryEntryTool.handler({
       action: 'link', scope: 'global', id, relation: 'supports', to: other, evidence: 'Use 90 seconds everywhere.', workingDirectory: dir,
     });
+    approveLibrary(dir, id);
+    approveLibrary(dir, other);
     const around = await memoryEntryTool.handler({ action: 'neighbors', scope: 'global', id, workingDirectory: dir });
+    const aroundProject = await memoryEntryTool.handler({ action: 'neighbors', id, workingDirectory: dir });
     const unlinked = await memoryEntryTool.handler({
       action: 'unlink', scope: 'global', id, relation: 'supports', to: other, workingDirectory: dir,
     });
 
     expect(linked.isError).toBeUndefined();
     expect(textOf(around)).toBe(`hop 1: ${id} -[SUPPORTS]-> ${other} | source: memory_entry | evidence: "Use 90 seconds everywhere."`);
+    expect(textOf(aroundProject)).toBe(`No neighbors of ${id} within 1 step.`);
     expect(unlinked.isError).toBeUndefined();
     expect(textOf(unlinked)).toContain('1 relation removed');
     expect(readPage(dir, id)?.frontmatter.relations ?? []).toEqual([]);
@@ -833,6 +844,8 @@ describe('memory_entry on the global library', () => {
     const linked = await memoryEntryTool.handler({
       action: 'link', id: first, relation: 'causes', to: second, evidence: 'First library note.', workingDirectory: home,
     });
+    approveLibrary(home, first);
+    approveLibrary(home, second);
     const around = await memoryEntryTool.handler({ action: 'neighbors', id: second, workingDirectory: home });
 
     expect(linked.isError).toBeUndefined();

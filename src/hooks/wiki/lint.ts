@@ -19,7 +19,14 @@ import {
   isActivePage,
   resolveStoredLinks,
 } from './storage.js';
-import { ANY_TAG, readGraphSchema, readOntologyRelationTypes, type WikiRelationSchema } from './relations.js';
+import {
+  ANY_TAG,
+  LINK_SOURCE,
+  readGraphSchema,
+  readOntologyRelationTypes,
+  REVERIE_SOURCE,
+  type WikiRelationSchema,
+} from './relations.js';
 import { claimsEnabled } from './claims.js';
 import { detectClaimIssues } from './claim-lint.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
@@ -27,11 +34,6 @@ import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { historyEnabled } from './history.js';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
-
-// relations.ts keeps the source of an explicit link private; these are the same values. A link checks its kind as a relation name,
-// so a kind the table lacks is not an error when the link made it. The reverie import writes its links with no quote.
-const LINK_SOURCE = 'memory_entry';
-const REVERIE_SOURCE = 'reverie';
 
 /**
  * Run health checks on the wiki.
@@ -218,6 +220,7 @@ function detectGraphIssues(
   for (const page of pages) {
     for (const relation of page.frontmatter.relations ?? []) {
       const type = schema.relations.find(r => r.rel === relation.rel);
+      // A kind the table lacks is not an error when an explicit link or the reverie import made it.
       const linked = relation.source === LINK_SOURCE || relation.source === REVERIE_SOURCE;
       const target = pagesByFilename.get(relation.to);
       let problem: string | null = null;
