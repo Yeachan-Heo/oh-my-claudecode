@@ -22,7 +22,8 @@ export interface DarwinFencedHookContext {
 export type DarwinFencedHooksInspection =
   | { status: 'stopped' }
   | { status: 'alive'; members: OwnerGroupMember[] }
-  | { status: 'unknown' };
+  /** `unsettled`: processes ended during every scan, so a later one can tell. */
+  | { status: 'unknown'; unsettled?: boolean };
 
 type NativeProcessReader = Pick<NativeContainedFs, 'processStartTime' | 'processEnvironment' | 'processCwd' | 'processSession'>;
 
@@ -465,7 +466,7 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
     if (members.length > 0) return { status: 'alive', members };
     if (!exited) return { status: 'stopped' };
   }
-  return { status: 'unknown' };
+  return { status: 'unknown', unsettled: true };
 }
 
 /** As hookDescendants() on Linux: the processes that these hooks started and that still run. Throws when macOS cannot tell. */
@@ -493,7 +494,7 @@ export function darwinHookDescendants(members: readonly OwnerGroupMember[]): Own
       if (!from) continue;
       const [startIdentity, command] = [identityOf(pid), readDarwinCommand(pid)];
       if (startIdentity === null || command === null || isAgent(command)) continue;
-      const member = { pid, session: sessions.get(pid)!, startTicks: 0, hookMarker: from.hookMarker, startedByGit: from.startedByGit, startIdentity };
+      const member = { pid, session: sessions.get(pid)!, startTicks: 0, hookMarker: from.hookMarker, startedByGit: from.startedByGit, startedByHook: true, startIdentity };
       known.set(pid, member);
       found.push(member);
     }
@@ -542,13 +543,15 @@ export function killOwnerDarwinFencedHooks(members: readonly OwnerGroupMember[])
     if (started === null) continue;
     if (!validStart(started)) return 'unknown';
     if (formatDarwinStart(started) !== member.startIdentity) return 'unknown';
-    let environment: NativeProcessEnvironment;
-    try {
-      environment = native.processEnvironment(member.pid);
-    } catch {
-      return 'unknown';
+    if (!member.startedByHook) {
+      let environment: NativeProcessEnvironment;
+      try {
+        environment = native.processEnvironment(member.pid);
+      } catch {
+        return 'unknown';
+      }
+      if (!Array.isArray(environment) || !environment.includes(member.hookMarker)) return 'unknown';
     }
-    if (!Array.isArray(environment) || !environment.includes(member.hookMarker)) return 'unknown';
     try {
       process.kill(member.pid, 'SIGKILL');
       killed = true;

@@ -228,6 +228,7 @@ while True:
 
   it.each([
     ['no child', 'runs'], ['a child', 'runs'], ['a detached child', 'runs'], ['no child', 'has ended'], ['a detached child', 'has ended'],
+    ['a detached child without the marker', 'runs'],
   ] as const)('ends a hook that moves out of the team paths while its owner and Git are ended, with %s, when the hook that started it %s', async (kind, hook) => {
     const root = tempDir('omc-moving-hook-');
     const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };

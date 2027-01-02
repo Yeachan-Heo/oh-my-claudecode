@@ -265,6 +265,7 @@ function inspectDarwinOwnerGroup(groupId: number): OwnerGroupInspection {
       if (members.length > 0) return { status: 'alive', members };
       if (!exited) return { status: 'stopped' };
     }
+    return { status: 'unknown', unsettled: true };
   } catch {
     // Without the session, a hook that left the group cannot be ruled out.
   }
@@ -319,7 +320,8 @@ function inspectReusedLinuxOwner(
 function inspectDarwinHooksOnly(fencedHooks: DarwinFencedHookContext | undefined, reusedPid?: number): DetailedOwnerGroupState {
   if (!fencedHooks) return { status: 'stopped' };
   const hooks = inspectDarwinFencedHooks(fencedHooks, reusedPid, reusedPid !== undefined);
-  if (hooks.status !== 'alive') return { status: hooks.status };
+  if (hooks.status === 'unknown') return { status: 'unknown', unsettled: hooks.unsettled };
+  if (hooks.status === 'stopped') return { status: 'stopped' };
   return {
     status: 'ours-running', pids: uniquePids(hooks.members.map(member => member.pid)), leaderAlive: false, members: hooks.members,
     ...(reusedPid === undefined ? {} : { pidReused: true }),
@@ -490,7 +492,7 @@ function inspectServiceOwnerTree(
       }
     }
     const group = inspectOwnerGroup(pid);
-    if (group.status === 'unknown') return { status: 'unknown' };
+    if (group.status === 'unknown') return { status: 'unknown', unsettled: group.unsettled };
     if (group.status === 'alive') {
       const pids = uniquePids(group.members.map(member => member.pid));
       if (!strictValid) return { status: 'unknown', pids };

@@ -18,6 +18,8 @@ export interface OwnerGroupMember {
   hookMarker?: string;
   /** Git started this process or one of its ancestors. */
   startedByGit?: boolean;
+  /** A verified hook started it, or leads its session. That shows whose it is, also without the marker. */
+  startedByHook?: boolean;
   /** Only a living Git process above it shows that, so the answer changes once that Git has ended. */
   onlyGitAboveShowsIt?: boolean;
   /** Strict start identity where startTicks is not available (Darwin). */
@@ -431,7 +433,7 @@ export function hookDescendants(members: readonly OwnerGroupMember[]): OwnerGrou
       } catch (error) {
         if (procErrorRead(error).kind === 'gone') continue;
       }
-      const member = { pid, session: stat.session, startTicks: stat.startTicks, hookMarker: from.hookMarker, startedByGit: from.startedByGit };
+      const member = { pid, session: stat.session, startTicks: stat.startTicks, hookMarker: from.hookMarker, startedByGit: from.startedByGit, startedByHook: true };
       known.set(pid, member);
       found.push(member);
     }
@@ -475,7 +477,7 @@ export function endVerifiedHooks(members: readonly OwnerGroupMember[]): 'killed'
   return killOwnerFencedHooks(left.filter((member) => !inTerminal(member)));
 }
 
-/** Kill fenced hooks that left the owner's session after re-reading their identity right before the signal. */
+/** Kill fenced hooks that left the owner's session after re-reading their identity right before the signal. Without its marker, only what a verified hook started is ended. */
 export function killOwnerFencedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
   let killed = false;
   for (const member of members) {
@@ -488,13 +490,15 @@ export function killOwnerFencedHooks(members: readonly OwnerGroupMember[]): 'kil
     }
     if (!stat || stat.exiting || stat.state === 'Z' || stat.state === 'X') continue;
     if (stat.startTicks !== member.startTicks) return 'unknown';
-    let environment: string;
-    try {
-      environment = readFileSync(linuxProcPath(member.pid, 'environ'), 'utf8');
-    } catch {
-      return 'unknown';
+    if (!member.startedByHook) {
+      let environment: string;
+      try {
+        environment = readFileSync(linuxProcPath(member.pid, 'environ'), 'utf8');
+      } catch {
+        return 'unknown';
+      }
+      if (!environment.split('\0').includes(member.hookMarker)) return 'unknown';
     }
-    if (!environment.split('\0').includes(member.hookMarker)) return 'unknown';
     try {
       process.kill(member.pid, 'SIGKILL');
       killed = true;

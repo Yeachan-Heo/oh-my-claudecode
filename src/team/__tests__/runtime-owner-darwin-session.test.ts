@@ -23,6 +23,8 @@ const native = vi.hoisted(() => ({
   hiddenEnvironments: new Set<number>(),
   unreadableCwds: new Set<number>(),
   otherUsers: new Set<number>(),
+  /** So many lists have a process that ended right after it was listed, once this owner has ended. */
+  exitsAfter: { owner: 0, lists: 0 },
 }));
 vi.mock('node:child_process', async (importOriginal) => {
   const original = await importOriginal<typeof import('node:child_process')>();
@@ -31,7 +33,16 @@ vi.mock('node:child_process', async (importOriginal) => {
     // Without root, no test can start a process of another user, so the list shows another one for it.
     spawnSync: ((...args: Parameters<typeof original.spawnSync>) => {
       const result = original.spawnSync(...args);
-      if (args[0] !== 'ps' || native.otherUsers.size === 0 || !String(args[1]).includes('uid=')) return result;
+      if (args[0] !== 'ps' || !String(args[1]).includes('uid=')) return result;
+      const { owner, lists } = native.exitsAfter;
+      if (lists > 0) {
+        const rows = String(result.stdout).split('\n').map((line) => line.trim().split(/\s+/));
+        if (rows.some((fields) => Number(fields[0]) === owner && !fields.some((field) => /^Z/.test(field)))) return result;
+        native.exitsAfter.lists -= 1;
+        const own = rows.find((fields) => Number(fields[0]) === process.pid)!;
+        return { ...result, stdout: `${result.stdout}\n${['2147483646', ...own.slice(1)].join(' ')}\n` };
+      }
+      if (native.otherUsers.size === 0) return result;
       const stdout = String(result.stdout).split('\n').map((line) => {
         const fields = line.trim().split(/\s+/);
         return native.otherUsers.has(Number(fields[0])) ? [...fields.slice(0, 3), '4294967294', ...fields.slice(4)].join(' ') : line;
@@ -124,6 +135,7 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     native.hiddenEnvironments.clear();
     native.unreadableCwds.clear();
     native.otherUsers.clear();
+    native.exitsAfter = { owner: 0, lists: 0 };
     for (const pid of [owner?.pid, hookPid]) if (pid && isAlive(pid)) process.kill(pid, 'SIGKILL');
     const children = candidates.splice(0);
     for (const child of children) {
@@ -251,6 +263,7 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
 
   it.each([
     ['no child', 'runs'], ['a child', 'runs'], ['a detached child', 'runs'], ['no child', 'has ended'], ['a detached child', 'has ended'],
+    ['a detached child without the marker', 'runs'],
   ] as const)('ends a hook that moves out of the team paths while its owner and Git are ended, with %s, when the hook that started it %s', async (kind, hook) => {
     const root = tempDir('omc-darwin-moving-hook-');
     const env = markedEnv('darwin-moving-hook');
@@ -269,6 +282,17 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     } finally {
       if (childPid() > 0 && isAlive(childPid())) process.kill(childPid(), 'SIGKILL');
     }
+  }, 30_000);
+
+  it('ends an owner while other processes end during each of the first scans after it', async () => {
+    const root = tempDir('omc-darwin-busy-');
+    owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: root, env: markedEnv('darwin-busy'), detached: true, stdio: 'ignore' });
+    const pid = owner.pid!;
+    asDarwin();
+    const startedAt = strictProcessStartIdentityForPlatform(pid, 'darwin')!;
+    native.exitsAfter = { owner: pid, lists: 30 };
+    await expect(terminateServiceOwnerProcessGroup(pid, startedAt, startedAt, 15_000, [root], 'darwin-busy')).resolves.toBe('terminated');
+    expect(native.exitsAfter.lists).toBe(0);
   }, 30_000);
 
   it('does not end a hook found before if it has a terminal below it or is an agent by now', async () => {
