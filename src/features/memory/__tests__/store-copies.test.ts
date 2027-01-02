@@ -530,6 +530,42 @@ describe('copies of an entry in the other stores', () => {
     expect(leftTextIn(copy, text)).toEqual([{ place: 'table notes', text: 'ts' }]);
   });
 
+  it('names a short line that a JSON line holds after a line break escape, since the escape ends the word before it', () => {
+    const pin = 'PIN: 4711-8812';
+    const replay = writeAt(registered('agent-replay'), '{"text":"Deploy the long rule for the team branch."}\n{"text":"Remember:\\nPIN: 4711-8812"}\n');
+    const copy: StoreCopy = { storeId: 'agent-replay', path: replay, match: 'partial', rows: [] };
+
+    expect(leftTextIn(copy, { title: '', body: `Use the long rule.\n${pin}` })).toEqual([{ place: 'line 2', text: pin }]);
+  });
+
+  it('names a short line beside Japanese text without a space, since such a script needs none', () => {
+    const notes = writeAt(registered('notepad'), '必ずポートは8080を使う\n4711-8812です\n');
+    const copy: StoreCopy = { storeId: 'notepad', path: notes, match: 'partial', rows: [] };
+    const text = { title: '', body: 'Use the long rule.\nポートは8080\n4711-8812' };
+
+    expect(leftTextIn(copy, text)).toEqual([
+      { place: 'line 1', text: 'ポートは8080' },
+      { place: 'line 2', text: '4711-8812' },
+    ]);
+  });
+
+  it('finds a short word in a database table on a page past the first one of its rows', () => {
+    const path = firstPathOf(registered('observations'));
+    mkdirSync(dirname(path), { recursive: true });
+    const database = openFtsDatabase(path);
+    try {
+      database.db.exec('CREATE TABLE notes (body TEXT)');
+      const insert = database.db.prepare('INSERT INTO notes (body) VALUES (?)');
+      for (let index = 0; index < 1200; index += 1) insert.run('The tests are green.');
+      insert.run('Run ts here.');
+    } finally {
+      database.close();
+    }
+    const copy: StoreCopy = { storeId: 'observations', path, match: 'partial', rows: [] };
+
+    expect(leftTextIn(copy, { title: '', body: 'Use the long rule.\nts' })).toEqual([{ place: 'table notes', text: 'ts' }]);
+  });
+
   it('names a line of the title that a file still holds, and a title inside a longer word is not that line', () => {
     const notes = writeAt(registered('notepad'), 'Billing rules are kept.\nBilling rule\n');
     const copy: StoreCopy = { storeId: 'notepad', path: notes, match: 'partial', rows: [] };

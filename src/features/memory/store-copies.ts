@@ -61,7 +61,7 @@ const SIMILAR_SHARE = 0.5;
 const SHORT_WORD_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
 /** Splits text into words for the summary check. */
 const WORDS = new Intl.Segmenter('und', { granularity: 'word' });
-/** The rows read at a time when a database is checked for a summary or a reworded text. */
+/** The rows read at a time when a database is checked for a summary, a reworded text, or a short word. */
 const ROW_PAGE = 500;
 
 const READ_LIMIT_TEXT = sizeText(READ_LIMIT_BYTES);
@@ -297,7 +297,7 @@ export interface LeftText {
 
 /**
  * The text of the entry that a copy's place still holds, checked after the rows of the copy were removed. A line of any length counts when it has
- * a letter or a digit, so a short line that is left is named, where the rows need MIN_LINE characters; a short one counts as a whole word only. A place that cannot be checked is
+ * a letter or a digit, so a short line that is left is named, where the rows need MIN_LINE characters; a short one counts as a whole word only, or wherever it occurs when it has a script without spaces. A place that cannot be checked is
  * named with the reason, so it is never taken for gone.
  */
 export function leftTextIn(copy: StoreCopy, text: SearchedText): LeftText[] {
@@ -312,18 +312,25 @@ export function leftTextIn(copy: StoreCopy, text: SearchedText): LeftText[] {
 
 /**
  * A fragment of the entry's text in one form. A fragment shorter than MIN_LINE is held only as a whole word, so `ts` is not found in
- * `tests`: `word` is that test. A longer one is held wherever it occurs, so `word` is null.
+ * `tests`: `word` is that test. A longer one, or a short one with a script without spaces, is held wherever it occurs, so `word` is null.
  */
 interface Fragment {
   text: string;
   word: RegExp | null;
 }
 
-/** A fragment in one form. A short one gets a test that no letter or digit stands next to it. */
+/**
+ * The edges of a whole word: no letter or digit stands next to it, except one of a script without spaces, where words run together. Before the
+ * word, a JSON escape such as `\n` ends the word too, so `\nPIN` holds `PIN`.
+ */
+const WORD_EDGE_BEFORE = `(?:(?<![\\p{L}\\p{N}])|(?<=\\\\[bfnrt])|(?<=${SHORT_WORD_SCRIPT.source}))`;
+const WORD_EDGE_AFTER = `(?:(?![\\p{L}\\p{N}])|(?=${SHORT_WORD_SCRIPT.source}))`;
+
+/** A fragment in one form. A short one is held as a whole word, unless it has a script without spaces: that one is held wherever it occurs. */
 function fragmentOf(text: string, short: boolean): Fragment {
-  if (!short) return { text, word: null };
+  if (!short || SHORT_WORD_SCRIPT.test(text)) return { text, word: null };
   const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return { text, word: new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, 'u') };
+  return { text, word: new RegExp(`${WORD_EDGE_BEFORE}${escaped}${WORD_EDGE_AFTER}`, 'u') };
 }
 
 /** True when the value holds the fragment. */
@@ -381,10 +388,10 @@ function databaseTextLeft(path: string, storeId: string, fragments: readonly Fra
   }
 }
 
-/** True when a row of the table holds the fragment. A short one is checked in each cell that holds its text, as a whole word. */
+/** True when a row of the table holds the fragment. A short one is checked cell by cell, as a whole word. */
 function fragmentInTable(db: FtsDatabase['db'], table: TableInfo, fragment: Fragment): boolean {
   if (fragment.word === null) return rowHoldsAny(db, table.name, table.columns, [fragment.text]);
-  return cellsHolding(db, table, fragment.text).some(value => holdsFragment(value, fragment));
+  return cellHolds(db, table, fragment);
 }
 
 /**
@@ -769,14 +776,24 @@ function rowHoldsAny(db: FtsDatabase['db'], table: string, columns: readonly str
   return db.prepare(`SELECT 1 FROM ${quoteName(table)} WHERE ${where} LIMIT 1`).get(params) !== undefined;
 }
 
-/** The text of each cell of the table's rows that holds the text, as the database reads it. */
-function cellsHolding(db: FtsDatabase['db'], table: TableInfo, text: string): string[] {
+/**
+ * True when a cell of the table holds the fragment as a whole word. The rows that hold its text are read a page at a time, and the read
+ * stops at the first cell that holds the word.
+ */
+function cellHolds(db: FtsDatabase['db'], table: TableInfo, fragment: Fragment): boolean {
   const where = table.columns.map(column => `instr(CAST(${quoteName(column)} AS TEXT), @text) > 0`).join(' OR ');
-  const select = db.prepare(`SELECT ${table.columns.map(quoteName).join(', ')} FROM ${quoteName(table.name)} WHERE ${where}`);
-  return (select.all({ text }) as Array<Record<string, unknown>>)
-    .flatMap(row => Object.values(row))
-    .filter(value => value !== null)
-    .map(value => String(value));
+  const select = db.prepare(
+    `SELECT ${table.columns.map(quoteName).join(', ')} FROM ${quoteName(table.name)} WHERE ${where} LIMIT @limit OFFSET @offset`,
+  );
+  for (let offset = 0; ; offset += ROW_PAGE) {
+    const page = select.all({ text: fragment.text, limit: ROW_PAGE, offset }) as Array<Record<string, unknown>>;
+    for (const row of page) {
+      for (const value of Object.values(row)) {
+        if (value !== null && holdsFragment(String(value), fragment)) return true;
+      }
+    }
+    if (page.length < ROW_PAGE) return false;
+  }
 }
 
 function quoteName(name: string): string {
