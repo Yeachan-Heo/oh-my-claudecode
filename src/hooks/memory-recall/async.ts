@@ -19,6 +19,8 @@ import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epoch.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
 import { getGlobalWikiDir } from '../../utils/paths.js';
+import { readClaim } from '../wiki/claims.js';
+import { readPage } from '../wiki/storage.js';
 import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, shownTextOf, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
 import { recalledBlock, recalledItemsFit, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords } from './gate.js';
@@ -226,10 +228,23 @@ function claimDelivery(path: string, runId: string): boolean {
 }
 
 /**
+ * Whether the page or claim a delivered item names still exists. The worker settles its items before a purge may run, so an item
+ * whose page or claim was removed since must not reach the prompt. Directives and notes are not checked here.
+ */
+function stillExists(root: string | null, id: string): boolean {
+  if (id.startsWith('claim:')) return root !== null && readClaim(root, id.slice('claim:'.length)) !== null;
+  if (id.startsWith('wiki:')) return root !== null && readPage(root, `${id.slice('wiki:'.length)}.md`) !== null;
+  if (id.startsWith('global:')) {
+    return readPage({ wikiDir: getGlobalWikiDir(), project: null }, `${id.slice('global:'.length)}.md`) !== null;
+  }
+  return true;
+}
+
+/**
  * The items of the session's worker that are due now, unframed, or null. Called after the synchronous part of the prompt
- * (the hook) and at PostToolUse. An item that was injected within the dedupe window is left out. The items that remain
- * are recorded as injected here, the only moment an item of the worker counts as injected. Only the items the recalled
- * block shows are recorded; one that does not fit stays eligible for a later turn.
+ * (the hook) and at PostToolUse. An item whose page or claim no longer exists, or that was injected within the dedupe window, is
+ * left out. The items that remain are recorded as injected here, the only moment an item of the worker counts as injected. Only the
+ * items the recalled block shows are recorded; one that does not fit stays eligible for a later turn.
  */
 export function deliverRecallAnswer(root: string | null, sessionId: string): string | null {
   const path = recallHandlePath(root, sessionId);
@@ -238,7 +253,9 @@ export function deliverRecallAnswer(root: string | null, sessionId: string): str
   if (!claimDelivery(path, handle.runId)) return null;
   const state = readState(root, sessionId);
   const memoryOn = memorySwitch('memory');
-  const fresh = handle.items.filter(item => !dedupedRecently(state, item.id, memoryOn ? item.sha256 : undefined));
+  const fresh = handle.items.filter(
+    item => stillExists(root, item.id) && !dedupedRecently(state, item.id, memoryOn ? item.sha256 : undefined),
+  );
   const memoryItems = fresh.map((item): MemoryItem => ({ id: item.id, text: item.text }));
   const shown = fresh.slice(0, recalledItemsFit(memoryItems).length);
   if (shown.length === 0) return null;

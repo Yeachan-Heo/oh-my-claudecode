@@ -8,7 +8,7 @@
  * An entry is either in the wiki of the project (scope project) or in the global library (scope global). A global entry of the home
  * directory, which is in no project, reads no project memory and creates no .omc folder. Before the page of
  * a purged entry is removed, its deletion marker is recorded (recordDeletion), so another device does not bring it back
- * without asking. The marker keeps a key and a digest, never the text.
+ * without asking. An entry that only its archived copy holds is marked from that copy. The marker keeps a key and a digest, never the text.
  *
  * Locations, relative to the .omc directory of the project (memoryStateRoot), or to the global library (globalWikiDir):
  *   wiki/<id>                       the entry (the global library has the same layout)
@@ -36,8 +36,8 @@
  *   approvals (global store)        the approval of the entry: this project's, or the library's for a global entry
  *
  * A global entry is also looked for in the recall state, the conflict copies and the search index of every registered
- * project, since those hold its text as well. Links are never followed: a link on any of these paths refuses the purge, except in
- * the team folder, where it is named in skipped and the rest of the purge goes on.
+ * project, since those hold its text as well; a registered checkout that is not on disk is named in unavailable. Links are never followed:
+ * a link on any of these paths refuses the purge, except in the team folder, where it is named in skipped and the rest of the purge goes on.
  * Nothing outside the memory of the project, the global library and the registered projects is removed, except the approval
  * of the entry in the global store: this project's approval for a project entry, the library's approval for a global entry.
  * A change that fails in another registered project is named in the result and the rest of the purge goes on; a change that fails in
@@ -64,6 +64,7 @@ import {
   isPageFilename,
   listPages,
   readPage,
+  readPageFile,
   serializePage,
   titleToSlug,
   updateIndexUnsafe,
@@ -75,11 +76,14 @@ import { approvalStorePath, GLOBAL_STORAGE_KEY, revokeApproval, revokeGlobalAppr
 import { globalWikiOf } from './global.js';
 import { listProjects, projectStorageKey, resolveProject } from './projects.js';
 import { listPublishQueue, publishQueueDir, readPublishEntry } from '../memory-publish/queue.js';
-import { storedIdOf, teamCopiesOfEntry, teamSharedFolderOf } from './team.js';
+import { teamCopiesOfEntry, teamSharedFolderOf } from './team.js';
 import { readTeamKeys, teamTagIn } from './team-link.js';
 
 /** Thrown when a purge is refused: a bad id, a link on the way, or a project that cannot be placed. Nothing is removed. */
 export class PurgeError extends Error {}
+
+/** Thrown when the id differs from the entry's file name on disk only in letter case. The name on disk is in the message. */
+export class PurgeNameError extends PurgeError {}
 
 /** Where an entry is: the wiki of the project, or the global library. */
 export type PurgeScope = 'project' | 'global';
@@ -130,6 +134,11 @@ export interface PurgePlan {
   stateRoot: string | null;
   /** For a global entry: the .omc directories of the other registered projects, which may hold its text in their state */
   otherStateRoots: string[];
+  /**
+   * For a global entry: the registered checkouts that are not on disk. They are left out of the run and named in the plan; they do not
+   * count as skipped.
+   */
+  unavailable: string[];
   /** Places whose memory could not be read: the other registered projects (global entry) and the team folder (project entry) */
   skipped: PurgeSkip[];
   /** Entry id: the file name of the page */
@@ -207,11 +216,9 @@ export function planPurge(
 ): PurgePlan {
   const checked = entryIdOf(id);
   const { root, stateRoot } = placeOf(project, scope);
-  // The id as the file system names it: on a system that ignores case, another case names the same page, its copies and its approval.
-  const entry = storedIdOf(scope === 'global' ? globalWikiOf(root) : root, checked);
-  const others: { roots: string[]; skipped: PurgeSkip[] } =
-    scope === 'global' && otherProjects ? otherStateRootsOf(stateRoot) : { roots: [], skipped: [] };
-  const target: PurgeTarget = { scope, root, stateRoot, otherStateRoots: others.roots, id: entry };
+  refuseOtherCase(scope === 'global' ? globalWikiOf(root) : root, checked);
+  const others = scope === 'global' && otherProjects ? otherStateRootsOf(stateRoot) : { roots: [], unavailable: [], skipped: [] };
+  const target: PurgeTarget = { scope, root, stateRoot, otherStateRoots: others.roots, unavailable: others.unavailable, id: checked };
   const found = scan(target);
   return { ...target, skipped: [...others.skipped, ...found.skipped], items: found.items };
 }
@@ -230,15 +237,31 @@ function placeOf(project: string, scope: PurgeScope): { root: string; stateRoot:
 }
 
 /**
+ * Refuses an id that differs from the file name of the entry on disk only in letter case: the wiki and its archive are read, and the name
+ * on disk is given in the message. An id that is on disk as written, in either folder, is not refused.
+ */
+function refuseOtherCase(wiki: WikiRoot, id: string): void {
+  const wikiDir = getWikiDir(wiki);
+  const names = [wikiDir, join(wikiDir, ARCHIVE_DIR)]
+    .filter(dir => existsSync(dir))
+    .flatMap(dir => readdirSync(dir).filter(name => isPageFilename(name)));
+  if (names.includes(id)) return;
+  const onDisk = names.find(name => name.toLowerCase() === id.toLowerCase());
+  if (onDisk !== undefined) throw new PurgeNameError(`no entry ${id}: the entry is named ${onDisk} on disk, so give that name`);
+}
+
+/**
  * Runs the items of a plan, in order. Each item is checked again when it runs; an item that is already gone is skipped. An item of another
  * registered project that cannot be changed is named in `skipped` and the run goes on. An item of this project or the library that fails
  * stops the run: the result holds the error, the items already done and the items that did not run. A run that is repeated finishes the rest.
  */
 export function purgeEntry(plan: PurgePlan): PurgeResult {
   const checked: PurgePlan = { ...plan, id: entryIdOf(plan.id) };
-  if (checked.items.some(item => item.kind === 'page')) {
-    // The marker goes first: a page removed without one would come back from another device's folder without asking.
-    const live = readPage(wikiOf(checked), checked.id);
+  if (checked.items.some(item => item.kind === 'page' || item.kind === 'archive')) {
+    // The marker goes first: a page removed without one would come back from another device's folder without asking. An entry that only
+    // its archived copy holds is marked from that copy.
+    const wiki = wikiOf(checked);
+    const live = readPage(wiki, checked.id) ?? readPageFile(join(getWikiDir(wiki), ARCHIVE_DIR, checked.id), checked.id);
     if (live !== null) recordDeletion(checked.scope === 'global' ? null : checked.root, pageElement(live), checked.scope);
   }
   const done: PurgeItem[] = [];
@@ -290,17 +313,22 @@ function foldersOf(target: PurgeTarget): string[] {
 }
 
 /**
- * The .omc folders of the other registered projects whose checkouts exist: their state may hold a global entry. A checkout whose
- * location cannot be read is named in skipped instead, so one broken project does not stop the purge of the rest.
+ * The .omc folders of the other registered projects whose checkouts exist: their state may hold a global entry. A checkout that is not
+ * on disk is named in unavailable; a checkout whose location cannot be read is named in skipped, so one broken project does not stop the
+ * purge of the rest. Projects OMC does not know are not in the registry and are not read at all.
  */
-function otherStateRootsOf(stateRoot: string | null): { roots: string[]; skipped: PurgeSkip[] } {
+function otherStateRootsOf(stateRoot: string | null): { roots: string[]; unavailable: string[]; skipped: PurgeSkip[] } {
   const own = stateRoot === null ? null : realpathOrNull(stateRoot);
   const seen = new Set<string>(own === null ? [] : [own]);
   const roots: string[] = [];
+  const unavailable: string[] = [];
   const skipped: PurgeSkip[] = [];
   for (const project of listProjects()) {
     for (const checkout of project.paths) {
-      if (!existsSync(checkout.path)) continue;
+      if (!existsSync(checkout.path)) {
+        unavailable.push(checkout.path);
+        continue;
+      }
       let other: string;
       try {
         other = memoryStateRoot(checkout.path);
@@ -314,7 +342,7 @@ function otherStateRootsOf(stateRoot: string | null): { roots: string[]; skipped
       roots.push(other);
     }
   }
-  return { roots, skipped };
+  return { roots, unavailable, skipped };
 }
 
 /** Ids of the claims of a project entry. A global entry has no claims of its own. */

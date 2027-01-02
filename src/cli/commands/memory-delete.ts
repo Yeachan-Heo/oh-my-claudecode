@@ -4,7 +4,8 @@
  * found there is listed and never changed. --global deletes the entry of the global library instead
  * of the project's entry; when both have the id, the command says which one it deletes. With --global the memory of the other
  * registered projects is checked too: a project that cannot be read is listed and the command does not say the entry is gone from
- * everywhere. --also-backups also removes the text from the backup copies OMC can change; the other copies are only listed. A link
+ * everywhere. A registered checkout that is not on disk is named in the plan and left out, and so is a project OMC does not know.
+ * --also-backups also removes the text from the backup copies OMC can change; the other copies are only listed. A link
  * where a store keeps its memory is not followed: it is listed under Stores not checked, so the exit code is 1. Exit
  * codes: 0 done, 1 not confirmed, no such entry and no backup copy removed, refused, failed part way, or a place that was not checked or not changed (listed under
  * Projects not checked, Projects where the change failed, Copies without a key, Unreadable files, Stores not checked, or Copies in
@@ -25,6 +26,7 @@ import {
   type CopyRow,
   type CopyRowChoice,
   planPurge,
+  PurgeNameError,
   purgeEntry,
   removeCopyRows,
   type PurgeItem,
@@ -105,6 +107,16 @@ function whereOf(plan: PurgePlan): string {
   return plan.scope === 'global' ? 'the global library' : `project ${terminalText(plan.root)}`;
 }
 
+/** Whether the other place holds an entry of this id, for the hint. A name there that differs from the id only in letter case is not one. */
+function otherPlaceHolds(project: string, id: string, scope: PurgeScope): boolean {
+  try {
+    return planPurge(project, id, scope, false).items.some(holdsEntry);
+  } catch (error) {
+    if (error instanceof PurgeNameError) return false;
+    throw error;
+  }
+}
+
 function missingMessage(plan: PurgePlan, otherHolds: boolean): string {
   const base = `No entry ${terminalText(plan.id)} in ${whereOf(plan)}.`;
   return plan.scope === 'project' && otherHolds ? `${base} It is in the global library: use --global to delete it.` : base;
@@ -119,12 +131,24 @@ function printPlan(plan: PurgePlan, copies: CopyList, storeCopies: StoreCopyList
     console.log('Memory to delete:');
     for (const item of memory) console.log(`  ${describeItem(item)}`);
   }
+  if (memory.some(item => item.kind === 'shared')) {
+    // A team copy is matched by its tag, which any entry of the same id and key carries: its text may be another member's.
+    const inMemory = memory.some(item => item.kind === 'page' || item.kind === 'archive');
+    const source = inMemory ? 'not from the entry in memory' : 'since no entry with this id is in memory';
+    console.log(`Team copies are matched by their tag only: their text may come from another member's entry with this id and key, ${source}.`);
+  }
   const predecessors = plan.items.filter(item => item.kind === 'predecessor');
   if (predecessors.length > 0) {
     console.log('Pages superseded by this entry, left without a replacement; no decision applies to them after the delete:');
     for (const item of predecessors) console.log(`  ${terminalText(basename(item.path))}`);
   }
   printNotChecked(plan.skipped, line => console.log(line));
+  if (plan.scope === 'global') {
+    const gone = plan.unavailable.length > 0 ? plan.unavailable.map(terminalText).join(', ') : 'none';
+    console.log(
+      `With --global, left out and not cleaned: the registered checkouts not on disk (${gone}) and every project OMC does not know.`,
+    );
+  }
   if (plan.items.some(holdsEntry) && storeSearchEnabled()) console.log(STORE_SEARCH_LIMIT);
   printStoreCopies(storeCopies);
   if (copies.removable.length > 0) {
@@ -338,8 +362,9 @@ export async function memoryDeleteCommand(
   try {
     plan = planPurge(project, id, scope);
     copies = listCopies(project, id, scope);
-    // The other place is read for the hint only: the library, never the memory of the other projects.
-    otherHolds = !fromHome && planPurge(project, id, otherScope, false).items.some(holdsEntry);
+    // The other place is read for the hint only: the library, never the memory of the other projects. A name there that differs from the id
+    // only in letter case is another entry, so it is no hint.
+    otherHolds = !fromHome && otherPlaceHolds(project, id, otherScope);
   } catch (error) {
     console.error(`memory delete failed: ${errorMessage(error)}`);
     return 1;

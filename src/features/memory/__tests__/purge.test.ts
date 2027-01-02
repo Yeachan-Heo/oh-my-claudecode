@@ -26,7 +26,8 @@ import { approveEntry, approveGlobalEntry, isApproved, isGlobalApproved } from '
 import { createEntry, type EntryRecord, readEntry, replaceEntry, type ReplaceOptions } from '../entries.js';
 import { globalWikiOf } from '../global.js';
 import { registerProject } from '../projects.js';
-import { copyRowKey, type CopyRowChoice, planPurge, PurgeError, purgeEntry, removeCopyRows } from '../purge.js';
+import { copyRowKey, type CopyRowChoice, planPurge, PurgeError, PurgeNameError, purgeEntry, removeCopyRows } from '../purge.js';
+import { type DeleteConsent, memoryDeleteCommand } from '../../../cli/commands/memory-delete.js';
 import { lockPathFor } from '../../../lib/file-lock.js';
 import { openFtsDatabase } from '../../../lib/fts-store.js';
 import { TEAM_KEYS_FILE } from '../team-link.js';
@@ -51,6 +52,8 @@ vi.mock('../../../lib/atomic-write.js', async (importOriginal) => {
 
 const ALPHA = 'ALPHA-MARK';
 const BETA = 'BETA-MARK';
+
+const itWithLinks = process.platform === 'win32' ? it.skip : it;
 
 let base: string;
 let savedHome: string | undefined;
@@ -356,7 +359,7 @@ describe('purge of a memory entry', () => {
     expect(requireEntry(dir, second).title).toBe('Cache TTL v2');
   });
 
-  it('refuses a link where the entry file should be, and removes nothing', () => {
+  itWithLinks('refuses a link where the entry file should be, and removes nothing', () => {
     const dir = project('link');
     createEntry(dir, { title: 'Session cache', body: 'Session cache keeps 5 minutes.', decidedOn: '2027-01-02' });
     const outside = join(base, 'outside.md');
@@ -368,7 +371,7 @@ describe('purge of a memory entry', () => {
     expect(lstatSync(join(wikiOf(dir), 'ghost.md')).isSymbolicLink()).toBe(true);
   });
 
-  it('refuses a history folder that is reached through a link outside the memory, and removes nothing', () => {
+  itWithLinks('refuses a history folder that is reached through a link outside the memory, and removes nothing', () => {
     const dir = project('history-link');
     const created = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' });
     replaceEntry(
@@ -384,6 +387,48 @@ describe('purge of a memory entry', () => {
 
     expect(() => planPurge(dir, created.id)).toThrow(PurgeError);
     expect(existsSync(join(moved, stem(created.id), '1.md'))).toBe(true);
+  });
+
+  it('refuses an id that differs from the file name on disk only in letter case, and names the file on disk', () => {
+    const dir = project('case');
+    const id = createEntry(dir, { title: 'Port rule', body: 'Project keeps port 8080.', decidedOn: '2027-01-02' }).id;
+    const other = `${id.charAt(0).toUpperCase()}${id.slice(1)}`;
+    expect(other).not.toBe(id);
+
+    expect(() => planPurge(dir, other)).toThrow(PurgeNameError);
+    expect(() => planPurge(dir, other)).toThrow(`named ${id} on disk`);
+    expect(existsSync(join(wikiOf(dir), id))).toBe(true);
+  });
+
+  it('records the deletion marker of an entry that only its archived copy holds', () => {
+    const dir = project('archive-marker');
+    const kept = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' });
+    const merged = createEntry(dir, { title: 'Cache TTL copy', body: 'Cache TTL is 30 seconds too.', decidedOn: '2027-01-02' });
+    runWikiLifecycle(dir, { action: 'merge', page: kept.id, other: merged.id, requestId: 'req-merge-marker', reason: 'duplicate' });
+    expect(existsSync(join(wikiOf(dir), merged.id))).toBe(false);
+
+    const plan = planPurge(dir, merged.id);
+    expect(plan.items.map(item => item.kind)).toContain('archive');
+    purgeEntry(plan);
+
+    const markersFile = join(stateOf(dir), 'memory-sync', 'deleted.json');
+    const markers = JSON.parse(readFileSync(markersFile, 'utf8')) as { entries: Array<{ key: string }> };
+    expect(markers.entries.map(entry => entry.key)).toEqual([`wiki:${stem(merged.id)}`]);
+    expect(requireEntry(dir, kept.id).title).toBe('Cache TTL');
+  });
+
+  it('names a registered checkout that is not on disk as unavailable, not as skipped, and leaves the project scope alone', () => {
+    const dir = project('skip-gone');
+    const gone = project('skip-gone-checkout');
+    registerProject(gone);
+    rmSync(gone, { recursive: true, force: true });
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
+
+    const plan = planPurge(dir, libraryId, 'global');
+    expect(plan.unavailable).toEqual([gone]);
+    expect(plan.skipped).toEqual([]);
+    expect(plan.items.map(item => item.kind)).toContain('page');
+    expect(planPurge(dir, libraryId, 'project').unavailable).toEqual([]);
   });
 
   it('refuses an id that is not the file name of an entry', () => {
@@ -541,7 +586,7 @@ describe('purge of a memory entry', () => {
     expect(result.remaining).toEqual([]);
   });
 
-  it('names the team folder when a team copy is a link, and purges the rest of the entry', () => {
+  itWithLinks('names the team folder when a team copy is a link, and purges the rest of the entry', () => {
     const dir = project('team-link');
     const bakery = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
     const linked = shareEntry(dir, bakery).path;
@@ -1092,7 +1137,7 @@ describe('purge of a memory entry', () => {
     expect(filesContaining(state, ALPHA)).toEqual([]);
   });
 
-  it('refuses a link among the pending recall handles of the library, and removes nothing', () => {
+  itWithLinks('refuses a link among the pending recall handles of the library, and removes nothing', () => {
     const dir = project('library-handle-link');
     const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
     const handles = join(dirname(globalWikiDir()), 'state', 'recall');
@@ -1200,5 +1245,66 @@ describe('removing the chosen copy rows', () => {
     expect(copyRowKey('/notes.md', row)).toBe(copyRowKey('/notes.md', { ...row }));
     expect(copyRowKey('/notes.md', row)).not.toBe(copyRowKey('/notes.md', { ...row, text: `${TEXT} Edited.` }));
     expect(copyRowKey('/notes.md', row)).toMatch(/^[0-9a-f]{12}$/);
+  });
+});
+
+describe('the plan memory delete prints before it asks', () => {
+  // Without a terminal and without --yes the command prints the plan and returns 2: nothing is asked and nothing is deleted.
+  const noTerminal: DeleteConsent = {
+    interactive: false,
+    confirm: async () => {
+      throw new Error('the question must not be asked without a terminal');
+    },
+  };
+
+  async function printedPlan(id: string, options: { project: string; global?: boolean }): Promise<string> {
+    const lines: string[] = [];
+    const log = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+      lines.push(args.map(String).join(' '));
+    });
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      expect(await memoryDeleteCommand(id, options, noTerminal)).toBe(2);
+    } finally {
+      log.mockRestore();
+      error.mockRestore();
+    }
+    return lines.join('\n');
+  }
+
+  it('names the registered checkouts not on disk for --global, and the projects OMC does not know', async () => {
+    const dir = project('plan-global');
+    const gone = project('plan-global-gone');
+    registerProject(gone);
+    rmSync(gone, { recursive: true, force: true });
+    const libraryId = createEntry(globalWikiOf(dir), { title: 'Port rule', body: `Reservations keep port 9090. ${ALPHA}` }).id;
+
+    const output = await printedPlan(libraryId, { project: dir, global: true });
+
+    expect(output).toContain(`With --global, left out and not cleaned: the registered checkouts not on disk (${gone}) and every project OMC does not know.`);
+  });
+
+  it('names no left-out projects for a plan in the project scope', async () => {
+    const dir = project('plan-project');
+    const id = createEntry(dir, { title: 'Port rule', body: 'Project keeps port 8080.', decidedOn: '2027-01-02' }).id;
+
+    expect(await printedPlan(id, { project: dir })).not.toContain('left out and not cleaned');
+  });
+
+  it('says a team copy is matched by its tag, with its text from another entry when no entry of the id is in memory', async () => {
+    const dir = project('plan-team');
+    const id = createEntry(dir, { title: 'Bakery hours', body: 'Bakery opens at six.', decidedOn: '2027-01-02' }).id;
+    const copy = shareEntry(dir, id).path;
+
+    const withEntry = await printedPlan(id, { project: dir });
+    expect(withEntry).toContain(`shared: ${copy}`);
+    expect(withEntry).toContain("their text may come from another member's entry with this id and key, not from the entry in memory.");
+
+    unlinkSync(join(wikiOf(dir), id));
+    const withoutEntry = await printedPlan(id, { project: dir });
+    expect(withoutEntry).toContain(
+      "their text may come from another member's entry with this id and key, since no entry with this id is in memory.",
+    );
+    expect(existsSync(copy)).toBe(true);
   });
 });

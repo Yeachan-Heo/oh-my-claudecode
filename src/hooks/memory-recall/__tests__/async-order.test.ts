@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync } from 'fs';
 import fsp from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -453,6 +453,20 @@ describe('a prompt in the home directory, which is in no project', () => {
       const { target, runId } = await startHomePrompt(home, HOME_PROMPT);
       expect(await recallAsyncWait({ ...target, runId, waitMs: 1000 })).toEqual({ ready: true });
       expect(recallAsyncDeliver(target) ?? '').toContain(RULE);
+      expect(recallAsyncDeliver(target)).toBeNull();
+    });
+  });
+
+  it('delivers no library entry whose page was removed after the worker settled the handle', async () => {
+    await inFreshDirs(HOME_ENV, async (home) => {
+      writeLibrary(home, approvedPage(RULE, 'rule.md', 'Schedule rule'));
+      approveLibrary(home, 'rule.md');
+      const { target, runId } = await startHomePrompt(home, HOME_PROMPT);
+      expect(await recallAsyncWait({ ...target, runId, waitMs: 1000 })).toEqual({ ready: true });
+      // A purge removes the page; the handle was written before it, and it still names the page.
+      unlinkSync(path.join(globalWikiOf(home).wikiDir, 'rule.md'));
+      expect(readFileSync(recallHandlePath(null, SID), 'utf-8')).toContain(RULE);
+
       expect(recallAsyncDeliver(target)).toBeNull();
     });
   });
