@@ -225,21 +225,26 @@ describe('importGbrainPages', () => {
   });
 
   it('keeps listing past a full page that holds an incomplete row', async () => {
+    // The first page is full: 100 rows, one incomplete, 98 own exports that are never read, and a last complete row that is an ordinary page.
     const rows: Array<Record<string, unknown>> = [{ slug: 'page-000', type: 'person', title: 'Incomplete' }];
-    for (let i = 1; i < 100; i += 1) {
-      const slug = `page-${String(i).padStart(3, '0')}`;
-      rows.push({ slug, type: 'person', title: slug, updated_at_iso: at(i) });
-      pageFile(slug, `Text ${i}.`);
+    for (let i = 1; i < 99; i += 1) {
+      rows.push({ slug: `omc/export-${String(i).padStart(3, '0')}`, type: 'person', title: 'Own export', updated_at_iso: at(i) });
     }
+    rows.push({ slug: 'page-099', type: 'person', title: 'page-099', updated_at_iso: at(99) });
     writeFileSync(join(fakeDir, 'list.json'), JSON.stringify(rows));
     writeFileSync(join(fakeDir, afterName(at(99))), JSON.stringify([
       { slug: 'page-100', type: 'person', title: 'page-100', updated_at_iso: at(100) },
     ]));
+    pageFile('page-099', 'Text 99.');
     pageFile('page-100', 'Text 100.');
     const report = await importGbrainPages({ ...base(), apply: true });
-    expect(report.listed).toBe(100);
-    expect(report.wikiPagesWritten).toBe(100);
-    expect(calls().filter(line => line.includes('--updated-after'))).toHaveLength(1);
+    expect(report).toMatchObject({ listed: 100, own: 98, fresh: 2, wikiPagesWritten: 2 });
+    expect(calls()).toEqual([
+      'list --json --sort updated_asc --limit 100',
+      `list --json --sort updated_asc --limit 100 --updated-after ${at(99)} --updated-after-slug page-099`,
+      'get page-099 --json',
+      'get page-100 --json',
+    ]);
   });
 
   it('stops after five gbrain get failures in a row, and records none of them', async () => {
