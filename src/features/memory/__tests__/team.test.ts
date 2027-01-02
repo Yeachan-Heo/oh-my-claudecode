@@ -21,7 +21,7 @@ import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
 import { approveEntry, isApproved } from '../approvals.js';
 import { createEntry, type EntryRecord, type EntryRef, readEntry, replaceEntry } from '../entries.js';
-import { planPurge, purgeEntry } from '../purge.js';
+import { planPurge, PurgeNameError, purgeEntry } from '../purge.js';
 import { readOtherTeamEntries, readTeamEntries, shareEntry, teamCopiesOfEntry } from '../team.js';
 import { readTeamKeys, TEAM_KEYS_FILE, teamTagIn, teamTagOf } from '../team-link.js';
 
@@ -909,7 +909,13 @@ describe('team entries', () => {
     mkdirSync(join(dir, '.omc', 'state'), { recursive: true });
     writeFileSync(recall, JSON.stringify({ injected: { 'wiki:JWT': { turn: 2, sha256: 'a'.repeat(64), preview: BODY } } }));
 
-    const plan = planPurge(dir, 'jwt.md');
+    expect(() => planPurge(dir, 'jwt.md')).toThrow(PurgeNameError);
+    expect(() => planPurge(dir, 'jwt.md')).toThrow('named JWT.md on disk');
+    expect(existsSync(copy.path)).toBe(true);
+    expect(existsSync(join(getWikiDir(dir), 'JWT.md'))).toBe(true);
+    expect(isApproved(dir, 'JWT.md', sha256)).toBe(true);
+
+    const plan = planPurge(dir, 'JWT.md');
     expect(plan.items.map(item => item.kind)).toEqual(expect.arrayContaining(['shared', 'page', 'recall', 'approval']));
     expect(purgeEntry(plan).remaining).toEqual([]);
 
