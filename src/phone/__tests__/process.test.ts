@@ -13,6 +13,7 @@ import {
   phoneUnitPath,
   startVoice,
   stopVoice,
+  VOICE_LOG_MAX_BYTES,
   venvPythonOf,
   voiceReadyPath,
   voiceRunning,
@@ -258,6 +259,34 @@ describe('startVoice', () => {
     await startVoice({ readySettleMs: 0 });
 
     expect(readFileSync(phonePaths().bridgeLauncher, 'utf8')).toContain(join(ownDir(), 'bridge.py'));
+  });
+
+  it('moves an oversized voice.log aside at start, replacing the earlier copy, and the new log keeps mode 0600', async () => {
+    installFixture();
+    const log = join(phonePaths().runDir, 'voice.log');
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(`${log}.old`, 'an even older run\n');
+    writeFileSync(log, 'x'.repeat(VOICE_LOG_MAX_BYTES + 1));
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice({ readySettleMs: 0 });
+
+    expect(readFileSync(`${log}.old`, 'utf8')).toBe('x'.repeat(VOICE_LOG_MAX_BYTES + 1));
+    expect(statSync(log).size).toBeLessThan(VOICE_LOG_MAX_BYTES);
+    expect(statSync(log).mode & 0o777).toBe(0o600);
+  });
+
+  it('leaves a voice.log at the limit where it is', async () => {
+    installFixture();
+    const log = join(phonePaths().runDir, 'voice.log');
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(log, 'x'.repeat(VOICE_LOG_MAX_BYTES));
+    nextSpawnRuns(registeringSleeper());
+
+    await startVoice({ readySettleMs: 0 });
+
+    expect(existsSync(`${log}.old`)).toBe(false);
+    expect(statSync(log).size).toBe(VOICE_LOG_MAX_BYTES);
   });
 
   it('refuses when external models are disabled, and spawns nothing', async () => {

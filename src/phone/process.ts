@@ -6,7 +6,7 @@
  * Provider keys reach a child only through its environment, never through its arguments.
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -44,6 +44,8 @@ const READY_POLL_MS = 250;
  * process exits, so a process that registers and dies inside the window makes the start fail.
  */
 const READY_SETTLE_MS = 6_000;
+/** The voice log is kept under this size: a larger one moves aside to voice.log.old when the voice process starts. */
+export const VOICE_LOG_MAX_BYTES = 1024 * 1024;
 
 const NOT_INSTALLED = 'The phone is not installed. Run omc phone setup.';
 export const EXTERNAL_REFUSED = 'External models are disabled for OMC. The phone uses OpenAI and Fish Audio.';
@@ -234,11 +236,27 @@ function supervisorProgram(): string {
   return program;
 }
 
+/**
+ * Moves the voice log aside to voice.log.old when it is over VOICE_LOG_MAX_BYTES, so one earlier copy is kept. A missing
+ * log or a failed move leaves the log where it is; the start goes on either way.
+ */
+function rotateVoiceLog(path: string): void {
+  try {
+    if (statSync(path).size <= VOICE_LOG_MAX_BYTES) return;
+    rmSync(`${path}.old`, { force: true });
+    renameSync(path, `${path}.old`);
+  } catch {
+    // The log stays where it is and the supervisor appends to it.
+  }
+}
+
 /** Starts the supervisor as a detached process, in its own session, with its output in run/voice.log. */
 function spawnSupervisor(dir: string, program: string): ChildProcess {
   const paths = phonePaths();
   mkdirSync(paths.runDir, { recursive: true, mode: 0o700 });
-  const log = openSync(join(paths.runDir, 'voice.log'), 'a', 0o600);
+  const voiceLog = join(paths.runDir, 'voice.log');
+  rotateVoiceLog(voiceLog);
+  const log = openSync(voiceLog, 'a', 0o600);
   try {
     return spawn(process.execPath, [program, 'phone', 'supervise'], {
       cwd: dir,

@@ -119,7 +119,15 @@ class BridgeTest(unittest.TestCase):
         answer = self.pool.submit(self.session.answer, 2, "Pięć lat.")
         self.assertEqual(self.phone.read_turn(), "Pięć lat.")
         self.phone.close()
-        self.assertIn("CALL ENDED", answer.result(timeout=10))
+        ending = answer.result(timeout=10)
+        self.assertIn("CALL ENDED", ending)
+        self.assertNotIn(bridge.CALL_ENDED_UNHEARD, ending)
+
+    def test_call_nobody_answered_ends_with_the_unheard_note(self) -> None:
+        self.session.wait(0)
+        self.phone.turn("Halo?")
+        self.phone.close()
+        self.assertIn(bridge.CALL_ENDED + bridge.CALL_ENDED_UNHEARD, self.session.wait(1))
 
     def test_late_answer_is_dropped_and_the_newer_turn_comes_back(self) -> None:
         self.session.wait(0)
