@@ -12,11 +12,12 @@ import { collectMemorySet, listMemoryBackups, memoryBackupStatus, restoreMemoryB
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { getWikiDir, writePage } from '../../../hooks/wiki/storage.js';
+import { MEMORY_STORES } from '../../memory/stores.js';
 import { checkoutIdentity } from '../../../lib/memory-location.js';
 import { clearWorktreeCache, getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
 import { startMemoryBackupInBackground } from '../../../../scripts/lib/memory-session-launch.mjs';
 import { memoryOmcRoot } from '../../../../scripts/lib/memory-root.mjs';
-import { eventsDbPath, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
+import { closeEvents, eventsDbPath, insertObservation, observationRows, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
 import { sessionStartLaunchArgs } from './session-start-launch.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
@@ -404,6 +405,36 @@ describe('omc memory backup of the notepad under OMC_MEMORY=1', () => {
   });
 });
 
+/** Adds one observation to the events database of the `.omc` folder `omcRoot`. */
+function writeObservation(omcRoot: string, title: string, ts: number): void {
+  const db = openEventsFile(eventsDbPath(omcRoot));
+  if (db === null) throw new Error('the events database is unavailable');
+  try {
+    insertObservation(db, 'session-1', ts, { type: 'change', title, narrative: `${title}.`, files: '', concepts: '' });
+  } finally {
+    closeEvents(db);
+  }
+}
+
+/** The titles of the observations in an events database file, sorted. */
+function observationTitlesIn(file: string): string[] {
+  const db = openEventsFile(file, { create: false });
+  if (db === null) throw new Error('the events database is unavailable');
+  try {
+    return observationRows(db, 100).map((row) => row.title).sort();
+  } finally {
+    closeEvents(db);
+  }
+}
+
+/** The titles of the observations in the events database a snapshot holds, read from a copy written to `scratch`. */
+function snapshotObservationTitles(snapshot: string, scratch: string): string[] {
+  const events = parseBackup(readFileSync(snapshot, 'utf8')).files.find((file) => file.path === 'observations/events.db');
+  if (events === undefined) throw new Error('the snapshot holds no events database');
+  writeFileSync(scratch, events.data);
+  return observationTitlesIn(scratch);
+}
+
 /** A repository with one commit, and a linked worktree of it, both under `base`. */
 function linkedWorktreeOf(base: string): { main: string; linked: string } {
   const main = join(base, 'main');
@@ -475,7 +506,7 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
     const { main, linked } = linkedWorktreeOf(base);
     writePage(linked, wikiPage('shared.md', 'shared v1\n'));
     writeText(join(linked, '.omc', 'skills', 'linked.md'), 'linked skill\n');
-    writeText(eventsDbPath(getOmcRoot(linked)), 'linked events\n');
+    writeText(eventsDbPath(getOmcRoot(main)), 'project events\n');
     const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
 
     writePage(main, wikiPage('shared.md', 'shared v2\n'));
@@ -603,7 +634,7 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
   it('restores the events database and skills of a snapshot from a removed linked worktree with wholeSet', async () => {
     const { main, linked } = linkedWorktreeOf(base);
     writeText(join(linked, '.omc', 'skills', 'linked.md'), 'linked skill\n');
-    writeText(eventsDbPath(getOmcRoot(linked)), 'linked events\n');
+    writeText(eventsDbPath(getOmcRoot(main)), 'project events\n');
     const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
     execFileSync('git', ['-C', main, 'worktree', 'remove', '--force', linked]);
     writeText(eventsDbPath(getOmcRoot(main)), 'main events\n');
@@ -612,7 +643,62 @@ describe('omc memory backup of a linked worktree under OMC_MEMORY=1', () => {
 
     expect(result).toMatchObject({ scope: 'all', skipped: 0 });
     expect(readFileSync(join(main, '.omc', 'skills', 'linked.md'), 'utf8')).toBe('linked skill\n');
-    expect(readFileSync(eventsDbPath(getOmcRoot(main)), 'utf8')).toBe('linked events\n');
+    expect(readFileSync(eventsDbPath(getOmcRoot(main)), 'utf8')).toBe('project events\n');
+  });
+
+  it('copies the events database of the project into a snapshot taken in a linked worktree, and names it in the manifest', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writeObservation(getOmcRoot(main), 'project observation', T0);
+
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+
+    const manifest = filesOf(snap.path).find((file) => file.path === 'manifest.json');
+    expect(JSON.parse(manifest?.data.toString('utf8') ?? 'null')).toMatchObject({ events: 'memory' });
+    expect(snapshotObservationTitles(snap.path, join(base, 'snapshot-events.db'))).toEqual(['project observation']);
+    expect(existsSync(eventsDbPath(getOmcRoot(linked)))).toBe(false);
+  });
+
+  it('restores the events database of the project in a linked worktree only with wholeSet, which removes an observation added after the snapshot', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writeObservation(getOmcRoot(main), 'before snapshot', T0);
+    const snap = runMemoryBackup({ projectRoot: linked, now: new Date(T0) });
+    writeObservation(getOmcRoot(main), 'after snapshot', T0 + HOUR);
+
+    const kept = await restoreMemoryBackup({ projectRoot: linked, name: snap.name, now: new Date(T0 + 2 * HOUR) });
+    expect(kept).toMatchObject({ scope: 'shared', skipped: 1 });
+    expect(observationTitlesIn(eventsDbPath(getOmcRoot(main)))).toEqual(['after snapshot', 'before snapshot']);
+
+    const whole = await restoreMemoryBackup({ projectRoot: linked, name: snap.name, now: new Date(T0 + 3 * HOUR), wholeSet: true });
+    expect(whole).toMatchObject({ scope: 'all', skipped: 0 });
+    expect(observationTitlesIn(eventsDbPath(getOmcRoot(main)))).toEqual(['before snapshot']);
+  });
+
+  it('restores a snapshot taken in a linked worktree before the project database was shared into that worktree, never into the project database', async () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    writeObservation(getOmcRoot(main), 'project observation', T0);
+    const name = snapshotName(new Date(T0));
+    const dir = join(getOmcRoot(main), 'backups', 'memory');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, `${name}.ndjson`), encodeBackup(
+      { createdAt: new Date(T0).toISOString(), omcVersion: '0.0.0', projectId: getProjectIdentifier(main), checkout: checkoutIdentity(linked) },
+      [
+        { path: 'manifest.json', mode: 0o600, data: Buffer.from('{"areas":["observations"]}\n') },
+        { path: 'observations/events.db', mode: 0o600, data: Buffer.from('linked own events\n') },
+      ],
+    ).text);
+
+    expect(await restoreMemoryBackup({ projectRoot: linked, name, now: new Date(T0 + HOUR) })).toMatchObject({ scope: 'all', skipped: 0 });
+    expect(readFileSync(eventsDbPath(getOmcRoot(linked)), 'utf8')).toBe('linked own events\n');
+
+    expect(await restoreMemoryBackup({ projectRoot: main, name, now: new Date(T0 + 2 * HOUR), wholeSet: true })).toMatchObject({ scope: 'shared', skipped: 1 });
+    expect(observationTitlesIn(eventsDbPath(getOmcRoot(main)))).toEqual(['project observation']);
+  });
+
+  it('locates the events database of the project for the registry, where the observer writes it', () => {
+    const { main, linked } = linkedWorktreeOf(base);
+    const observations = MEMORY_STORES.find((store) => store.id === 'observations');
+
+    expect(observations?.locate(linked)).toEqual([eventsDbPath(getOmcRoot(main)), join(getOmcRoot(main), 'state', 'observations')]);
   });
 });
 

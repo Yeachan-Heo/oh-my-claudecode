@@ -283,7 +283,11 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     role: 'Observations of tool calls (events database): the raw tool events and the observations the observer makes of them',
     scope: 'project',
     content: true,
-    locate: (project) => [eventsDbPath(getOmcRoot(project)), join(stateOf(project), 'observations')],
+    // The observer writes the observations to the memory root (memoryOmcRootOf): the checkout's own .omc without OMC_MEMORY=1.
+    locate: (project) => {
+      const root = memoryOmcRootOf(project);
+      return [eventsDbPath(root), join(root, 'state', 'observations')];
+    },
     writers: ['hook:observer', 'cli:omc memory import'],
     switch: trimmedSwitch('OMC_OBSERVATIONS'),
     consent: rule('the observations switch (OMC_OBSERVATIONS=1)'),
@@ -299,13 +303,13 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     role: 'Session summaries in the events database: the observer batches (summaries) and one record per session (session_summaries) that names its producer, observer or extract, with the extract of the autonomous memory',
     scope: 'project',
     content: true,
-    locate: (project) => [eventsDbPath(getOmcRoot(project))],
+    locate: (project) => [eventsDbPath(memoryOmcRootOf(project))],
     writers: ['hook:observer', 'script:auto-memory.mjs', 'cli:omc memory import'],
     consent: rule('the observer writes only with OMC_OBSERVATIONS=1 (observer.mjs); the extract needs the autonomous memory consent, auto-memory-consent.json or OMC_AUTO_MEMORY=1 (autoMemoryEnabled), and is imported here only under OMC_MEMORY=1 (auto-memory.mjs importExtractsInto)'),
     offRecord: rule('the observer drops the queued events of an off-record session before it writes a batch (lib/observer.mjs); the extract import and the extract model call skip a session that was ever off-record (offRecordEverSync); the export leaves such a session out (collect.ts); omc memory import writes the batches of the bundle without an off-record check (import.ts)'),
     expiry: none('no expiry found for the summaries; pruneProcessedEvents removes processed events only'),
     recall: { kind: 'yes', condition: 'mem-search indexes the observer batches under OMC_OBSERVATIONS=1 or OMC_MEMORY=1, and the extracts under OMC_MEMORY=1; session-history-search reads the batches and, while autonomous memory is on, the extracts, under OMC_MEMORY=1' },
-    purge: no('omc memory delete does not read the events database (purge.ts); the clear of the autonomous memory under OMC_MEMORY=1 deletes the extract records of its sessions (auto-memory.mjs clearExtractsIn, deleteSessionSummary) and keeps the observer batches'),
+    purge: no('omc memory delete does not read the events database (purge.ts); the clear of the autonomous memory under OMC_MEMORY=1 deletes the extract records of its sessions (auto-memory.mjs clearExtractsIn, deleteSessionExtract) and keeps the observer batches'),
     backup: { kind: 'yes', condition: 'the daily backup copies the whole events database (backup.ts, vacuumEventsInto)' },
     sync: { kind: 'yes', condition: 'the device bundle sends the observer batches, newest first and at most the row limit, as summary elements (collect.ts, sessionSummaryRows); a session that was ever off-record leaves out before the limit (offRecordEverSync); the extracts never leave the computer' },
   },
