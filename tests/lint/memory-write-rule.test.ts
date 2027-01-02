@@ -26,6 +26,8 @@ const FORBIDDEN_PHRASES = [
   '(7 days)',
   '<remember priority> (permanent)',
   'auto-pruned after 7 days',
+  'Auto-pruned after 7 days',
+  'removed after 7 days',
   'belong in Claude Code auto memory',
   'a manual edit of the notepad file',
 ];
