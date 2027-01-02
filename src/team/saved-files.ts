@@ -85,17 +85,21 @@ export function partlySavedFiles(cwd: string, from: string, savedTree: string, t
     const firsts = [...Array.from(back, ([at, steps]) => [lines[at]!, steps] as const), ...gone].filter(([line]) => HAS_WORD.test(line)).map(([, { first }]) => first);
     if (firsts.length === 0 || firsts.includes(-1)) continue;
     found.set(path, {
-      first: Math.min(...firsts),
+      first: firsts.reduce((least, first) => Math.min(least, first)),
       textAt: (step) => {
         const isLate = (own: Agreeing | undefined): boolean => own !== undefined && own.last > step;
         if (!Array.from(back.values()).some(isLate) && !Array.from(gone.values()).some(isLate)) return undefined;
         const parts: string[] = [];
+        // One by one: a call cannot have as many arguments as a file can have lines.
+        const add = (more: string[]): void => { for (const line of more) parts.push(line); };
         let next = 0;
         for (const { start, count, added } of changes[step]!) {
-          parts.push(...lines.slice(next, start), ...added.filter((line) => !isLate(gone.get(line))), ...lines.slice(start, start + count).filter((_, i) => isLate(back.get(start + i))));
+          add(lines.slice(next, start));
+          add(added.filter((line) => !isLate(gone.get(line))));
+          add(lines.slice(start, start + count).filter((_, i) => isLate(back.get(start + i))));
           next = start + count;
         }
-        parts.push(...lines.slice(next));
+        add(lines.slice(next));
         return parts.map((line, i) => (i < parts.length - 1 && !line.endsWith('\n') ? `${line}\n` : line)).join('');
       },
     });
