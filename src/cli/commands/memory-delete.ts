@@ -55,6 +55,7 @@ import {
   listCopies,
   type PurgeCopiesResult,
   purgeCopies,
+  removesClaimsFromCopies,
   type SnapshotCopy,
 } from '../../features/memory/purge-copies.js';
 import { noProjectOf } from '../../lib/memory-location.js';
@@ -102,6 +103,11 @@ function describeItem(item: PurgeItem): string {
 
 function describeCopy(copy: SnapshotCopy | OutOfReachCopy): string {
   return terminalText(copy.label);
+}
+
+/** What a backup copy loses with --also-backups: the text of the entry, and its claims where the snapshots hold claims (OMC_MEMORY=1). */
+function copyLossOf(): string {
+  return removesClaimsFromCopies() ? 'the text and the claims of the entry' : 'the text';
 }
 
 /** An item that holds the entry itself. A leftover search index, approval or superseded_by mark does not, on its own. */
@@ -160,7 +166,7 @@ function printPlan(plan: PurgePlan, copies: CopyList, storeCopies: StoreCopyList
   if (copies.removable.length > 0) {
     console.log(
       alsoBackups
-        ? 'Backup copies whose text is removed:'
+        ? `Backup copies with ${copyLossOf()} removed:`
         : 'Backup copies that keep the text (add --also-backups to remove it):',
     );
     for (const copy of copies.removable) console.log(`  ${describeCopy(copy)}`);
@@ -520,10 +526,10 @@ export async function memoryDeleteCommand(
       return failed(errorMessage(error), copiesToRemove.map(describeCopy));
     }
     if (copyResult.error !== undefined || copyResult.remaining.length > 0) {
-      if (copyResult.done.length > 0) console.log(`Removed the text from ${copyResult.done.length} backup copy(ies) before the stop.`);
+      if (copyResult.done.length > 0) console.log(`Removed ${copyLossOf()} from ${copyResult.done.length} backup copy(ies) before the stop.`);
       return failed(copyResult.error ?? 'some backup copies were not changed', copyResult.remaining.map(describeCopy));
     }
-    console.log(`Removed the text from ${copyResult.done.length} backup copy(ies).`);
+    console.log(`Removed ${copyLossOf()} from ${copyResult.done.length} backup copy(ies).`);
   }
 
   if (copies.outOfReach.length > 0) {

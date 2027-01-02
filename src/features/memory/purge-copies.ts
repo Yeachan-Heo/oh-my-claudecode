@@ -1,8 +1,8 @@
 /**
  * Copies of one entry in the snapshots of the project and of the global library: what is listed, what is changed, and what is left alone.
  *
- * listCopies only reads. It lists the snapshots that hold the entry (page, stored versions, index and log lines) as removable: the snapshots
- * of the project for a project entry, the library snapshots for a global entry.
+ * listCopies only reads. It lists the snapshots that hold the entry (page, stored versions, index and log lines and, under OMC_MEMORY=1, the
+ * claims of the entry) as removable: the snapshots of the project for a project entry, the library snapshots for a global entry.
  * It lists as out of reach the places OMC does not reach (Claude Code notes, conversations, remote copies and commits), and
  * the snapshots that cannot be read: their content cannot be checked, so they may hold other data. Everything out of reach is
  * named, never read and never changed. purgeCopies changes only the removable snapshots, under the snapshot lock, each one
@@ -15,10 +15,12 @@ import { existsSync, lstatSync, readFileSync } from 'fs';
 import { basename, dirname, join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { type BackupFile, encodeBackup, type ParsedBackup, parseBackup } from '../backup/index.js';
+import { parseClaim } from '../../hooks/wiki/claims.js';
 import { HISTORY_DIR, historySlug } from '../../hooks/wiki/history.js';
 import { noProjectOf, resolveMemoryLocation } from '../../lib/memory-location.js';
 import { listSnapshotFilesIn, snapshotDir, snapshotRootOf, withSnapshotLock } from '../memory-bundle/backup.js';
 import { libraryBackupDir } from '../memory-bundle/library-backup.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { withStateFileLockAtPathSync } from '../../../scripts/lib/state-lock.mjs';
 import { entryIdOf, PurgeError, type PurgeScope, scrubLog } from './purge.js';
@@ -63,6 +65,11 @@ export interface PurgeCopiesResult {
 const WIKI_DIR = 'wiki';
 const INDEX_PAGE = `${WIKI_DIR}/index.md`;
 const LOG_PAGE = `${WIKI_DIR}/log.md`;
+
+/** A claim record in a snapshot: a file of the wiki's claims folder. */
+const CLAIM_RECORD = /^wiki\/claims\/[^/]+\.md$/;
+/** The fields that name the entry of a claim: the ones purge.ts counts a claim to its entry by. */
+const CLAIM_ENTRY_FIELDS = ['subject', 'from', 'to'] as const;
 
 const OUT_OF_REACH: readonly OutOfReachCopy[] = [
   { kind: 'claude-note', label: 'Claude Code notes: not read or changed by OMC; they may repeat the entry' },
@@ -174,15 +181,35 @@ function purgeCopy(copy: SnapshotCopy): boolean {
 }
 
 /**
- * The files of a snapshot without the copies of the entry: its page, its stored versions, and its lines in the wiki index and log.
- * Null when the snapshot holds none of them.
+ * Whether the snapshots hold the claims of an entry, and the copies of the claims are removed with its page: under OMC_MEMORY=1, where a snapshot
+ * takes the wiki claims. Without the switch the claims are left as they are, as they were before.
+ */
+export function removesClaimsFromCopies(): boolean {
+  return memorySwitch('memory', process.env);
+}
+
+/** True when a snapshot file is a claim whose record names the entry in a subject, from or to field. An unreadable record names none. */
+function claimOfEntry(file: BackupFile, id: string): boolean {
+  if (!CLAIM_RECORD.test(file.path)) return false;
+  const claim = parseClaim(file.data.toString('utf8'));
+  return claim !== null && CLAIM_ENTRY_FIELDS.some((field) => claim.frontmatter[field] === id);
+}
+
+/**
+ * The files of a snapshot without the copies of the entry: its page, its stored versions, its lines in the wiki index and log and, when
+ * removesClaimsFromCopies, its claims. Null when the snapshot holds none of them.
  */
 function withoutEntry(files: BackupFile[], id: string): BackupFile[] | null {
   const historyPrefix = `${WIKI_DIR}/${HISTORY_DIR}/${historySlug(id)}/`;
+  const claims = removesClaimsFromCopies();
   let changed = false;
   const kept: BackupFile[] = [];
   for (const file of files) {
     if (file.path === `${WIKI_DIR}/${id}` || file.path.startsWith(historyPrefix)) {
+      changed = true;
+      continue;
+    }
+    if (claims && claimOfEntry(file, id)) {
       changed = true;
       continue;
     }

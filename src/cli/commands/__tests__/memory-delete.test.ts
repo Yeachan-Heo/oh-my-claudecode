@@ -17,6 +17,7 @@ import {
   listCopies,
   type OutOfReachCopy,
   purgeCopies,
+  removesClaimsFromCopies,
   type SnapshotCopy,
 } from '../../../features/memory/purge-copies.js';
 import { registerProject } from '../../../features/memory/projects.js';
@@ -35,6 +36,7 @@ import { type DeleteConsent, memoryDeleteCommand, registerMemoryDeleteCommand } 
 vi.mock('../../../features/memory/purge-copies.js', () => ({
   listCopies: vi.fn(),
   purgeCopies: vi.fn(),
+  removesClaimsFromCopies: vi.fn(() => false),
 }));
 
 vi.mock('../../../features/memory/purge.js', async (importOriginal) => {
@@ -233,6 +235,20 @@ describe('memory delete: backup copies', () => {
     expect(purgeCopies).toHaveBeenCalledWith(expect.objectContaining({ removable: [SNAPSHOT], outOfReach: [REMOTE] }));
     expect(logged()).toContain('Removed the text from 1 backup copy(ies).');
     expect(logged()).toContain(REMOTE.label);
+  });
+
+  it('under OMC_MEMORY=1 names the claims of the entry with the text in the copies it removes', async () => {
+    const id = seed();
+    copies({ removable: [SNAPSHOT] });
+    vi.mocked(removesClaimsFromCopies).mockReturnValue(true);
+    try {
+      expect(await memoryDeleteCommand(id, { project, alsoBackups: true }, noTerminal().consent)).toBe(2);
+      expect(logged()).toContain('Backup copies with the text and the claims of the entry removed:');
+      expect(await memoryDeleteCommand(id, { project, yes: true, alsoBackups: true })).toBe(0);
+    } finally {
+      vi.mocked(removesClaimsFromCopies).mockReturnValue(false);
+    }
+    expect(logged()).toContain('Removed the text and the claims of the entry from 1 backup copy(ies).');
   });
 
   it('exits 1 and lists what is left when the copy removal fails, after the entry is gone', async () => {
