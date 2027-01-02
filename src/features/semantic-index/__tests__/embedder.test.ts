@@ -1,12 +1,16 @@
 import { createServer } from 'http';
 import type { AddressInfo } from 'net';
 import { fileURLToPath } from 'url';
+import { execFileSync } from 'child_process';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import * as esbuild from 'esbuild';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { embedTexts, EMBED_BATCH_SIZE } from '../embedder.js';
 import type { SemanticConfig } from '../config.js';
 import { hashEmbed, startFakeEmbeddingServer, type FakeEmbeddingServer } from './fake-embedding-server.js';
-import { isExternalLLMDisabled } from '../../../lib/security-config.js';
+import { clearSecurityConfigCache, isExternalLLMDisabled } from '../../../lib/security-config.js';
 
 vi.mock('../../../lib/security-config.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../lib/security-config.js')>();
@@ -287,6 +291,47 @@ describe('disableExternalLLM', () => {
 
     expect(server.requests).toHaveLength(1);
     expect(vectors).toEqual([hashEmbed('local text', DIM)]);
+  });
+});
+
+describe('disableExternalLLM read from the checkout root', () => {
+  let base = '';
+  let previousCwd = '';
+
+  beforeEach(async () => {
+    const actual = await vi.importActual<typeof import('../../../lib/security-config.js')>('../../../lib/security-config.js');
+    vi.mocked(isExternalLLMDisabled).mockImplementation(actual.isExternalLLMDisabled);
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-embed-')));
+    previousCwd = process.cwd();
+    vi.stubEnv('XDG_CONFIG_HOME', base);
+  });
+
+  afterEach(() => {
+    process.chdir(previousCwd);
+    vi.unstubAllEnvs();
+    clearSecurityConfigCache();
+    vi.mocked(isExternalLLMDisabled).mockReturnValue(false);
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('refuses a remote endpoint when the checkout root sets the switch and the process runs in a subdirectory', async () => {
+    const checkout = join(base, 'checkout');
+    const subdir = join(checkout, 'packages', 'app');
+    mkdirSync(join(checkout, '.claude'), { recursive: true });
+    mkdirSync(subdir, { recursive: true });
+    writeFileSync(join(checkout, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    execFileSync('git', ['init', '-q'], { cwd: checkout });
+    process.chdir(subdir);
+    clearSecurityConfigCache();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no network in tests'));
+    try {
+      await expect(embedTexts(config({ baseUrl: 'http://203.0.113.7:11434' }), ['private code'], FAST)).rejects.toThrow(
+        'the embedding endpoint is not a loopback address: blocked by security policy (disableExternalLLM)',
+      );
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });
 

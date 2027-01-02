@@ -19,9 +19,9 @@ function hasDisabledExternalLlm(path) {
 }
 
 /**
- * True when external LLM use is off for this environment. `cwd` is the directory the caller works in (the payload cwd of a hook),
- * or undefined. The project config is read from CLAUDE_PROJECT_DIR, `cwd` and the process working directory: either file that
- * disables external use is enough.
+ * True when external LLM use is off for this environment. `cwd` is a directory whose project config counts, or undefined: a hook
+ * passes its payload cwd, and jev/config.ts passes the git top level. The project config is read from CLAUDE_PROJECT_DIR, `cwd` and
+ * the process working directory: either file that disables external use is enough.
  */
 export function externalLlmDisabled(cwd, env = process.env) {
   if (env.OMC_SECURITY === 'strict') return true;

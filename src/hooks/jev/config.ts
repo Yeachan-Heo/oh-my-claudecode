@@ -70,7 +70,7 @@
 import { join } from 'node:path';
 
 import { NAMED_ONLY_POINTS as REGISTRY_NAMED_ONLY_POINTS, POINT_DEFAULT_EXCERPT_CHARS as REGISTRY_POINT_DEFAULT_EXCERPT_CHARS, profilePoints } from '../../../scripts/lib/jev-points.mjs';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { getGitTopLevel, getOmcRoot } from '../../lib/worktree-paths.js';
 import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { externalLlmDisabled } from '../../../scripts/lib/external-llm.mjs';
@@ -134,15 +134,23 @@ export interface JevConfig {
 }
 
 /**
- * The part of the configuration that the state of the points and of the breaker needs. It names no directory, so
- * reading it starts no process; parseJevConfig adds the log directory, which asks git for the project root.
+ * The part of the configuration that the state of the points and of the breaker needs. It starts no process: the project root
+ * comes in as `projectRoot` (parseJevConfig resolves it once). Without one, the project file of the process directory counts.
  */
 export type JevCoreConfig = Pick<
   JevConfig,
   'apiKey' | 'masterOff' | 'points' | 'allPoints' | 'activatedPoints' | 'offPoints' | 'shadowPoints' | 'activateAll' | 'profile' | 'profileKnown' | 'endpoint' | 'endpointProfile' | 'endpointProfileReason'
 >;
 
-export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfig {
+/**
+ * security.disableExternalLLM or OMC_SECURITY=strict: the project file of `projectRoot` (of the process directory without one),
+ * the user config and the environment, as externalLlmDisabled reads them.
+ */
+function externalLlmOff(projectRoot: string | undefined, env: NodeJS.ProcessEnv): boolean {
+  return isExternalLLMDisabled(projectRoot) || externalLlmDisabled(projectRoot ?? process.cwd(), env);
+}
+
+export function parseJevCore(env: NodeJS.ProcessEnv = process.env, projectRoot?: string): JevCoreConfig {
   const raw = env.OMC_JEV?.trim();
   // OMC_JEV_SESSION_STRICT=1 turns on the stricter reading (the same switch as scripts/jev-resolve.mjs jevSessionStrict): see the entries below.
   const strict = env.OMC_JEV_SESSION_STRICT?.trim() === '1';
@@ -200,7 +208,7 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
       }
     }
   }
-  const selected = jevProfileSelection(env, isExternalLLMDisabled() || externalLlmDisabled(process.cwd(), env));
+  const selected = jevProfileSelection(env, externalLlmOff(projectRoot, env));
   return {
     apiKey: selected.key || null,
     masterOff,
@@ -224,6 +232,8 @@ export function parseJevCore(env: NodeJS.ProcessEnv = process.env): JevCoreConfi
  * default; the Jev commands pass a sink that checks the notice against the API key.
  */
 export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (message: string) => void): JevConfig {
+  // The git top level of the working directory, or the directory itself outside git: the same root as `omc infer` reads.
+  const projectRoot = getGitTopLevel() ?? process.cwd();
   const pointExcerptChars: Record<string, number> = {};
   for (const [key, value] of Object.entries(env)) {
     const match = /^OMC_JEV_EXCERPT_CHARS_([A-Z0-9_]+)$/.exec(key);
@@ -231,12 +241,12 @@ export function parseJevConfig(env: NodeJS.ProcessEnv = process.env, warn?: (mes
     if (match && parsed > 0) pointExcerptChars[match[1]] = parsed;
   }
   return {
-    ...parseJevCore(env),
+    ...parseJevCore(env, projectRoot),
     timeoutMs: positiveInt(env.OMC_JEV_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, MAX_TIMER_DELAY_MS),
     maxRequests: positiveInt(env.OMC_JEV_MAX_REQUESTS, 0),
     excerptChars: positiveInt(env.OMC_JEV_EXCERPT_CHARS, DEFAULT_EXCERPT_CHARS),
     pointExcerptChars,
-    model: jevProfileSelection(env, isExternalLLMDisabled() || externalLlmDisabled(process.cwd(), env)).model,
+    model: jevProfileSelection(env, externalLlmOff(projectRoot, env)).model,
     logDir: env.OMC_JEV_LOG_DIR || join(getOmcRoot(undefined, env, warn), 'state', 'jev'),
     logMaxBytes: positiveInt(env.OMC_JEV_LOG_MAX_MB, 0, MAX_LOG_MB) * BYTES_PER_MB,
     logContext: isJevLogContextEnabled(env),
