@@ -154,13 +154,45 @@ const longLineHasCall = (code: string): boolean => CALL_IN_LONG_LINE.test(code.r
 const hasTaggedTemplate = (code: string): boolean => Array.from(code.matchAll(TAGGED))
   .some(({ index, 1: name }) => !KEYWORDS.has(name!) && code.slice(0, index).split('`').length % 2 === 1);
 
+/** What can come before the name of a template with a space between them: the start of a statement or of a value. The name can have elements and type arguments. */
+const BEFORE_SPACED_TEMPLATE = new RegExp(
+  '(^|=>|&&|\\|\\||[(!{;?:,=[])\\s*((?:(?:await|else|return|throw|typeof|void|yield)\\s+)*)(NAME(?:\\??\\.NAME|(?:\\?\\.)?\\[[^[\\]]*\\])*)(?:<[^()]*>)?\\s+$'
+    .replaceAll('NAME', '[\\p{L}_$][\\p{L}\\p{N}_$]*'), 'u',
+);
+/** As much of the text on either side of a backtick as is read here. */
+const NEAR = 200;
+
+/**
+ * Whether a line calls a function with a template after a space, such as `enableSlow `slow`;`. In a text, `Run `slow`.` looks the same, so the name must
+ * begin a statement or a value, and a plain word counts only if the template ends the statement at the end of the line or has a method called. `isValue`: the line gives
+ * the code a name, which a text does not.
+ */
+const hasSpacedTemplate = (code: string, isValue: boolean): boolean => {
+  const texts = code.replace(/\\`/g, '').split('`');
+  return texts.slice(0, -1).some((text, i) => {
+    if (i % 2 === 1 || !/\s$/.test(text)) return false;
+    // A sign that is no start stands for what comes before.
+    const found = BEFORE_SPACED_TEMPLATE.exec(text.length > NEAR ? `\0${text.slice(-NEAR)}` : i === 0 ? text : `\0${text}`);
+    if (!found) return false;
+    const [, before, words, name] = found;
+    if (KEYWORDS.has(name!)) return false;
+    const after = texts[i + 2]?.slice(0, NEAR);
+    const isCode = words !== '' || ['=>', '&&', '||', '='].includes(before!) || (isValue && i === 0 && before === '')
+      || /[\p{Ll}\p{N}]\p{Lu}|[_$.[]/u.test(name!);
+    if (after === undefined) return isCode || texts[i + 1] === '';
+    return isCode ? !/^(?:\s*[\p{L}\p{N}(]|\.(?:\s|$))/u.test(after) : /^(?:\s*[)\]}]*;[\s}]*$|\.[\p{L}_$][\p{L}\p{N}_$]*\()/u.test(after);
+  });
+};
+
 /**
  * Whether a line calls something, in whatever form: `await enableFast();`, `ready && enableFast(); // now`, or `return enableFast(` of a call
  * that goes on below. The head of a function or method names something instead.
  */
 export const hasCall = (line: string): boolean => {
-  const code = assignedIn(withoutComments(line));
+  const whole = withoutComments(line);
+  const code = assignedIn(whole);
   if (isNaming(code)) return false;
+  if (hasSpacedTemplate(code, code !== whole)) return true;
   if (code.length > LONG_LINE) return longLineHasCall(code);
   if (METHOD.test(code) && !CONTROL.test(code)) return false;
   return hasTaggedTemplate(code) || ELEMENT_CALL.test(code) || OTHER_CALL.test(code) || NEW_CALL.test(code)

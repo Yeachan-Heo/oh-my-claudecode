@@ -123,7 +123,19 @@ describe('dropped leader lines that the worker changed in several steps', () => 
     expect(await run(steps)).toBe('merged');
   });
 
-  it.each(['Use the `slow` mode.', 'the end`;'])('releases a worker that replaced a call with the text %s', async (line) => {
+  it.each([
+    'enableSlow `slow`;', 'enableSlow `slow`', 'enableSlow<Mode> `slow`;', 'modes.slow `a ${b} c`;', 'await slow `slow`;', 'const mode = slow `slow`',
+    'run(first, slow `slow`);', 'slow `slow`.start();', 'enableSlow `', 'const text = `first`; enableSlow `slow`;',
+    `enableSlow \`slow\`; // ${'long '.repeat(120)}`, `const text = "${'long '.repeat(120)}"; enableSlow \`slow\`;`,
+  ])('holds a worker that replaced a call with the tagged template %s', async (line) => {
+    const kept = text('first();', line, 'last();');
+    expect(await run({ before: plain, dropped: text('first();', 'enableFast();', 'last();'), edits: [{ 'x.ts': kept }], kept })).toBe('held');
+  });
+
+  it.each([
+    'Use the `slow` mode.', 'the end`;', 'Run `slow`.', 'Run `slow` now.', 'run `slow`', 'See the docs (see `slow`) first.', 'First `slow`, then `fast`.',
+    'Note: use `slow`', 'The option enableSlow `slow` is new.', 'Set `fast`, and `slow`; each one works.', `Use the \`slow\` mode. ${'Long text. '.repeat(60)}`,
+  ])('releases a worker that replaced a call with the text %s', async (line) => {
     const kept = text('first();', line, 'last();');
     expect(await run({ before: plain, dropped: text('first();', 'enableFast();', 'last();'), edits: [{ 'x.ts': kept }], kept })).toBe('merged');
   });
