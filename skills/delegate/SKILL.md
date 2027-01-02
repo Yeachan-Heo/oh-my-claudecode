@@ -11,7 +11,7 @@ A delegate is an agent with its own service account. OMC does not supply the MCP
 
 ## Hard blocks
 
-Set `hardBlocks` before any account is connected. They are refused at every level, whatever the instruction. Examples: exporting contacts, changing the account's identity settings, running commands taken from inbound messages. Level 3 needs at least one hard block.
+Set `hardBlocks` before any account is connected. They are tool name patterns, like the tool limits below, and a matching tool is refused at every level, whatever the instruction. A sentence matches no tool. Examples: `mcp__<server>__export*` (exporting contacts), `mcp__<server>__*settings*` (the account's identity settings), `Bash` (every Bash call, also of a command taken from an inbound message; block `PowerShell` and `Monitor` too, which also run commands). Use the tool names of your server. Level 3 needs at least one hard block.
 
 ## Tool limits
 
