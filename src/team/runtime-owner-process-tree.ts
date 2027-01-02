@@ -663,29 +663,31 @@ export async function terminateServiceOwnerProcessGroup(
       await new Promise(resolve => setTimeout(resolve, 50));
     }
   }
-  if (initial.pidReused) {
-    // A reused PID now names an unrelated process: never signal it, its group, or its session.
-    // Only marked hooks verified by a scan and re-checked below by start time may be signalled.
-  } else if (initial.leaderAlive && process.platform === 'linux') {
-    if (!processStartedAt.startsWith('linux:')) return 'identity-mismatch';
-    const terminated = await terminateOwnedProcessGroup({
-      pid, processGroupId: pid, expectedStartIdentity: processStartedAt.slice('linux:'.length),
-      deadlineAt: new Date(deadline).toISOString(), force: true,
-    });
-    if (terminated === 'identity-mismatch' || terminated === 'unknown' || terminated === 'deadline-exceeded') return terminated;
-    if (terminated === 'terminated') result = 'terminated';
-  } else {
-    // The leader is gone, a zombie, or a live Darwin session leader; the group was
-    // already proven ours by inspectServiceOwnerGroup.
-    try {
-      process.kill(-pid, 'SIGKILL');
-      result = 'terminated';
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
-    }
-  }
   const stopped: KnownHooks = new Map();
   try {
+    // A hook that sees the owner end could start a child and end itself before the next look.
+    if (!await stopHooks(ownHooks, remember, stopped)) return 'unknown';
+    if (initial.pidReused) {
+      // A reused PID now names an unrelated process: never signal it, its group, or its session.
+      // Only marked hooks verified by a scan and re-checked below by start time may be signalled.
+    } else if (initial.leaderAlive && process.platform === 'linux') {
+      if (!processStartedAt.startsWith('linux:')) return 'identity-mismatch';
+      const terminated = await terminateOwnedProcessGroup({
+        pid, processGroupId: pid, expectedStartIdentity: processStartedAt.slice('linux:'.length),
+        deadlineAt: new Date(deadline).toISOString(), force: true,
+      });
+      if (terminated === 'identity-mismatch' || terminated === 'unknown' || terminated === 'deadline-exceeded') return terminated;
+      if (terminated === 'terminated') result = 'terminated';
+    } else {
+      // The leader is gone, a zombie, or a live Darwin session leader; the group was
+      // already proven ours by inspectServiceOwnerGroup.
+      try {
+        process.kill(-pid, 'SIGKILL');
+        result = 'terminated';
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
+      }
+    }
     while (true) {
       const current = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
       if (current.status === 'unknown' && current.unsettled && Date.now() < deadline) {

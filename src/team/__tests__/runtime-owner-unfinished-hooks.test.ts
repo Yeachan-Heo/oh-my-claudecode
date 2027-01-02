@@ -85,6 +85,50 @@ describe.skipIf(process.platform !== 'linux')('the record of the hooks of an unf
     expect(isLeft).toBe(false);
   }, 20_000);
 
+  it('leaves no child that a hook starts when it sees the owner end', async () => {
+    const childFile = join(root, 'late.pid');
+    const owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: tmpdir(), detached: true, stdio: 'ignore' });
+    // With this hook gone, nothing shows whose its child is.
+    const watcher = spawn(process.execPath, ['-e', `
+      const ended = () => { try { return /^[ZX]/.test(require('node:fs').readFileSync('/proc/${owner.pid}/stat', 'utf8').split(') ')[1]); } catch { return true; } };
+      const timer = setInterval(() => {
+        if (!ended()) return;
+        clearInterval(timer);
+        const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+        require('node:fs').writeFileSync(${JSON.stringify(childFile)}, String(child.pid));
+        process.exit();
+      }, 1);
+    `], { cwd: tmpdir(), env: {}, detached: true, stdio: 'ignore' });
+    const stateOf = (pid: number): string => readLinuxProcStat(pid)?.state ?? 'X';
+    const identity = [currentProcessStartIdentity(owner.pid)!, currentStrictProcessStartIdentity(owner.pid)!] as const;
+    unfinishedHooksOf(owner.pid!, identity[0], [root], INSTANCE_ID).add([{
+      pid: watcher.pid!, session: watcher.pid!, startTicks: readLinuxProcStat(watcher.pid!)!.startTicks, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${INSTANCE_ID}`, startedByGit: true,
+    }]);
+    // Once it runs its script it has timers, and sleeps between them.
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const kill = process.kill.bind(process);
+    const spied = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      const sent = kill(pid, signal);
+      if (pid === -owner.pid! && signal === 'SIGKILL') {
+        // Time for a hook that runs to react before the next scan.
+        const until = Date.now() + 1_500;
+        while (!(existsSync(childFile) && /^[ZX]/.test(stateOf(watcher.pid!))) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      }
+      return sent;
+    });
+    let child: number | undefined;
+    try {
+      await expect(terminateServiceOwnerProcessGroup(owner.pid!, ...identity, 10_000, [root], INSTANCE_ID)).resolves.toBe('terminated');
+    } finally {
+      spied.mockRestore();
+      if (existsSync(childFile)) child = Number(readFileSync(childFile, 'utf8'));
+      const isLeft = child !== undefined && /^[^ZX]$/.test(stateOf(child));
+      for (const pid of [owner.pid!, watcher.pid!, ...(isLeft ? [child!] : [])]) if (/^[^ZX]$/.test(stateOf(pid))) kill(pid, 'SIGKILL');
+      expect(isLeft).toBe(false);
+    }
+    expect(child).toBeUndefined();
+  }, 20_000);
+
   it('lets a hook go on that it stopped and could not end', async () => {
     const kill = process.kill.bind(process);
     const signals: unknown[] = [];

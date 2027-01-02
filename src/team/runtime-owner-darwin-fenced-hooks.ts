@@ -481,23 +481,33 @@ function hasEnded(pid: number): boolean {
   return /^[ZX]/.test(listing.entries.get(pid)?.stat ?? 'X');
 }
 
+/** So many lists of processes are read while a hook ends right after each of them. */
+const HOOK_LOOKS = 5;
+
 /** As hookDescendants() on Linux: the processes that these hooks started and that still run. Throws when macOS cannot tell. */
 export function darwinHookDescendants(members: readonly OwnerGroupMember[]): OwnerGroupMember[] {
   if (members.length === 0) return [];
   const native = darwinProcessReader();
-  const listing = readDarwinProcessListing();
-  if (!native || !listing) throw new Error('The processes cannot be read');
+  if (!native) throw new Error('The processes cannot be read');
   const identityOf = (pid: number): string | null => {
     const started = native.processStartTime(pid);
     if (validStart(started)) return formatDarwinStart(started);
     if (!hasEnded(pid)) throw new Error(`The start of process ${pid} cannot be read`);
     return null;
   };
-  // A live process with the PID and another start time is not the hook, and neither are its children.
-  const known = new Map(members.filter(({ pid, startIdentity }) => {
-    const entry = listing.entries.get(pid);
-    return !entry || /^[ZX]/.test(entry.stat) || identityOf(pid) === startIdentity;
-  }).map((member) => [member.pid, member]));
+  let listing: DarwinProcessListing | null;
+  let starts: Map<number, string | null>;
+  let looks = 0;
+  do {
+    listing = readDarwinProcessListing();
+    if (!listing || looks === HOOK_LOOKS) throw new Error('The processes cannot be read');
+    looks += 1;
+    const { entries } = listing;
+    starts = new Map(members.filter(({ pid }) => entries.has(pid)).map(({ pid }) => [pid, identityOf(pid)]));
+    // One that ended since the list was read can have been the hook or another process with its PID. A new list shows which.
+  } while (Array.from(starts.values()).includes(null));
+  // A process with the PID and another start time is not the hook, also once it has ended, and neither are its children.
+  const known = new Map(members.filter(({ pid, startIdentity }) => !starts.has(pid) || starts.get(pid) === startIdentity).map((member) => [member.pid, member]));
   const sessions = new Map(Array.from(listing.entries.keys(), (pid) => [pid, native.processSession?.(pid) ?? 0]));
   const found: OwnerGroupMember[] = [];
   for (let size = -1; size !== known.size;) {

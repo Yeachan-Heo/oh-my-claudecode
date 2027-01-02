@@ -1,0 +1,89 @@
+// The macOS code that finds what a hook started, run on Linux with its `ps` and a stand-in for the native addon.
+import { execFileSync, spawn } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { darwinHookDescendants, endVerifiedDarwinHooks } from '../runtime-owner-darwin-fenced-hooks.js';
+import { readLinuxProcStat, RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from '../scale-up-descendants.js';
+
+const native = vi.hoisted(() => ({ hiddenStarts: new Map<number, number>() }));
+vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../graph/runtime/native-contained-fs.js')>(),
+  getNativeContainedFs: () => ({
+    processStartTime: (pid: number) => {
+      const hidden = native.hiddenStarts.get(pid) ?? 0;
+      if (hidden > 0) native.hiddenStarts.set(pid, hidden - 1);
+      const stat = hidden > 0 ? null : readLinuxProcStat(pid);
+      return stat && { seconds: stat.startTicks, microseconds: 0 };
+    },
+    processSession: (pid: number) => readLinuxProcStat(pid)?.session ?? null,
+    processEnvironment: () => [],
+    processCwd: () => '/',
+  }),
+}));
+
+describe.skipIf(process.platform !== 'linux')('what a hook of a macOS owner started, once a process with its PID has ended', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  let pids: number[] = [];
+  let leader = 0;
+  let child = 0;
+  const childrenOf = (pid: number): number[] => execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).split('\n')
+    .map((row) => row.trim().split(/\s+/).map(Number)).filter(([, ppid]) => ppid === pid).map(([found]) => found!);
+
+  beforeEach(async () => {
+    // The parent of the session leader never reads its exit, so it stays a zombie.
+    const script = "require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }); setInterval(() => {}, 1000);";
+    const parent = spawn('sh', ['-c', 'setsid "$0" -e "$1" & exec sleep 60', process.execPath, script], { cwd: tmpdir(), env: { PATH: process.env.PATH }, stdio: 'ignore' });
+    pids.push(parent.pid!);
+    await expect.poll(() => childrenOf(parent.pid!).filter((pid) => readLinuxProcStat(pid)?.session === pid), { timeout: 10_000 }).toHaveLength(1);
+    leader = childrenOf(parent.pid!)[0]!;
+    pids.push(leader);
+    await expect.poll(() => childrenOf(leader), { timeout: 10_000 }).toHaveLength(1);
+    child = childrenOf(leader)[0]!;
+    pids.push(child);
+    process.kill(leader, 'SIGKILL');
+    await expect.poll(() => readLinuxProcStat(leader)?.state).toBe('Z');
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+  }, 30_000);
+
+  afterEach(() => {
+    Object.defineProperty(process, 'platform', platform);
+    native.hiddenStarts.clear();
+    for (const pid of pids) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // It has ended.
+      }
+    }
+    pids = [];
+  });
+
+  /** The hook with the start time of the process, or with one that is so many ticks earlier. */
+  const withStart = (earlier = 0) => ({
+    pid: leader, session: leader, startTicks: 0, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=descendants`, startedByGit: true,
+    startIdentity: `darwin:${readLinuxProcStat(leader)!.startTicks - earlier}:0`,
+  });
+
+  it('finds the child of the hook and ends it', () => {
+    const found = darwinHookDescendants([withStart()]);
+    expect(found.map(({ pid }) => pid)).toEqual([child]);
+    expect(endVerifiedDarwinHooks(found)).toBe('killed');
+  });
+
+  it('leaves the child of another process that got the PID', () => {
+    expect(darwinHookDescendants([withStart(1)])).toEqual([]);
+  });
+
+  it('looks again when the start time is gone right after the list was read', () => {
+    native.hiddenStarts.set(leader, 1);
+    expect(darwinHookDescendants([withStart(1)])).toEqual([]);
+    native.hiddenStarts.set(leader, 1);
+    expect(darwinHookDescendants([withStart()]).map(({ pid }) => pid)).toEqual([child]);
+  });
+
+  it('cannot tell while the start time stays hidden', () => {
+    native.hiddenStarts.set(leader, 1_000);
+    expect(() => darwinHookDescendants([withStart()])).toThrow('The processes cannot be read');
+  });
+});
