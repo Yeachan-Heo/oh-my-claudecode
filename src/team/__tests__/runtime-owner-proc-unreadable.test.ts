@@ -1,10 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const fault = vi.hoisted(() => ({
   path: '', code: 'EACCES', procStatPath: '', procStatContent: '', procEntries: null as string[] | null,
-  extraPath: '', extraCode: '', extraContent: '', exitsPerScan: 0, hiddenPid: 0,
+  extraPath: '', extraCode: '', extraContent: '', exitsPerScan: 0, hiddenPid: 0, failingLists: 0,
 }));
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -14,6 +16,10 @@ vi.mock('node:fs', async (importOriginal) => {
   return {
     ...actual,
     readdirSync: ((...args: Parameters<typeof realReaddirSync>) => {
+      if (fault.failingLists > 0 && String(args[0]) === '/proc') {
+        fault.failingLists -= 1;
+        throw Object.assign(new Error('EIO: simulated /proc list failure'), { code: 'EIO' });
+      }
       if (fault.procEntries && String(args[0]) === '/proc') {
         // One stale list; the next read is the real one.
         const stale = fault.procEntries;
@@ -48,8 +54,9 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 
 import { inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
-import { readLinuxProcStat } from '../scale-up-descendants.js';
+import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { startOwnerWithMovingHook } from './helpers/moving-hook.js';
 
 const startedPids: number[] = [];
 
@@ -64,6 +71,7 @@ afterEach(() => {
   fault.extraContent = '';
   fault.exitsPerScan = 0;
   fault.hiddenPid = 0;
+  fault.failingLists = 0;
   for (const pid of startedPids.splice(0)) {
     try {
       process.kill(pid, 'SIGKILL');
@@ -304,4 +312,39 @@ describe('service owner group inspection tolerates unreadable /proc entries', ()
     },
     20_000,
   );
+});
+
+describe.runIf(process.platform === 'linux')('an owner with a hook while the list of processes cannot be read', () => {
+  it.each([
+    ['ends the hook too when the list can be read again', 1, 'terminated', []],
+    ['ends nothing while the list stays unreadable', Infinity, 'unknown', ['owner', 'hook']],
+  ])('%s', async (_name, failures, result, left) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-proc-list-')));
+    const outside = realpathSync(mkdtempSync(join(tmpdir(), 'omc-proc-list-outside-')));
+    try {
+      const instance = 'proc-list-instance';
+      const { owner, helperPid } = startOwnerWithMovingHook(root, outside, { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: instance });
+      startedPids.push(owner.pid!);
+      await waitFor(() => helperPid() > 0);
+      const hook = helperPid();
+      startedPids.push(hook);
+      const startedAt = currentProcessStartIdentity(owner.pid!)!;
+      const strict = currentStrictProcessStartIdentity(owner.pid!)!;
+      fault.failingLists = failures;
+      await expect(terminateServiceOwnerProcessGroup(owner.pid!, startedAt, strict, failures === 1 ? 10_000 : 500, [root], instance)).resolves.toBe(result);
+      fault.failingLists = 0;
+      const isRunning = (pid: number): boolean => /^[^ZX]$/.test(readLinuxProcStat(pid)?.state ?? 'X');
+      expect([['owner', owner.pid!] as const, ['hook', hook] as const].filter(([, pid]) => isRunning(pid)).map(([name]) => name)).toEqual(left);
+    } finally {
+      for (const pid of startedPids) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // It has ended.
+        }
+      }
+      rmSync(root, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

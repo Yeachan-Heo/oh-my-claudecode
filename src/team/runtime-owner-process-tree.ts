@@ -224,7 +224,8 @@ function inspectLinuxFencedHooksOnly(
 function resolveOwnerHooks(ownerPid: number, fencedHooks: FencedOwnerHookContext): OwnerGroupMember[] | 'unresolved' {
   const scanState = { ownUnreadable: false };
   const found = scanLinuxOwnerGroup(ownerPid, new Set(), scanState, fencedHooks);
-  if (scanState.ownUnreadable) return 'unresolved';
+  // Without a list of processes, nobody knows whether there is such a hook.
+  if (scanState.ownUnreadable || found?.status === 'unknown') return 'unresolved';
   return found?.status === 'alive' ? found.members : [];
 }
 
@@ -385,6 +386,10 @@ function inspectServiceOwnerTree(
       const bootId = readLinuxBootId();
       if (strictMatch && bootId && strictMatch[1] !== bootId) return { status: 'stopped' };
       return inspectReusedLinuxOwner(pid, linuxFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId));
+    }
+    if (process.platform === 'darwin') {
+      const hooks = inspectDarwinHooksOnly(darwinFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId), pid);
+      return isValidStrictProcessStartIdentity(serviceOwnerStartedAt) || hooks.status !== 'ours-running' ? hooks : { status: 'unknown', pids: hooks.pids };
     }
     return { status: 'stopped' };
   }

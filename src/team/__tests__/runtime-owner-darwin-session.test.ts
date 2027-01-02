@@ -635,6 +635,8 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     await new Promise((resolve) => setTimeout(resolve, 200));
     const other = await spawnNodeCandidate(root, markedEnv(instanceId));
     expect(inspectServiceOwnerGroup(other.pid!, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'stopped' });
+    // With the PID of the owner in this process, the other one is a hook that still runs.
+    expect(inspectServiceOwnerGroup(process.pid, startedAt, startedAt, [root], instanceId)).toEqual({ status: 'ours-running', pids: [other.pid], leaderAlive: false });
     const hook = await spawnNodeCandidate(root, markedEnv(instanceId));
     expect(inspectServiceOwnerGroup(other.pid!, startedAt, startedAt, [root], instanceId)).toEqual({
       status: 'ours-running', pids: [hook.pid], leaderAlive: false,
