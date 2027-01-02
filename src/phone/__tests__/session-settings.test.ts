@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { classifyIrreversible, runPhoneGate } from '../../../scripts/phone-gate.mjs';
 import { writeSettings } from '../../../scripts/lib/bg-session.mjs';
+import { livekitDir } from '../livekit.js';
 import { phoneSessionKey } from '../permissions.js';
 import { phonePaths } from '../paths.js';
 import { SECRET_NAMES } from '../secrets.js';
@@ -66,6 +67,9 @@ const access: BridgeAccess = {
 
 const bash = (command: string) => ({ toolName: 'Bash', toolInput: { command } });
 
+// The reads the session is refused: the secrets file, and the own LiveKit key pair in the LiveKit folder.
+const deniedReads = (secretsFile: string) => [`Read(/${secretsFile})`, `Read(/${resolve(livekitDir(), 'keys.json')})`];
+
 // The phone key file (session-key) lives in the state folder: every test gets its own, never the user's.
 const ENV_KEYS = ['OMC_HOME', 'HOME', 'USERPROFILE'] as const;
 const saved: Record<string, string | undefined> = {};
@@ -102,7 +106,7 @@ describe('session settings of a phone call', () => {
     });
     expect(settings.permissions).toEqual({
       allow: access.allow,
-      deny: [`Read(/${phonePaths().secretsFile})`],
+      deny: deniedReads(phonePaths().secretsFile),
       additionalDirectories: ['/work/projects/app'],
       denyInsteadOfPrompting: true,
     });
@@ -147,7 +151,7 @@ describe('session settings of a phone call', () => {
     const settings = buildSessionSettings(ctx, access);
     const { secretsFile } = phonePaths();
     expect(settings.extraEnv.OMC_PHONE_SECRETS_FILE).toBe(secretsFile);
-    expect(settings.permissions.deny).toEqual([`Read(/${secretsFile})`]);
+    expect(settings.permissions.deny).toEqual(deniedReads(secretsFile));
   });
 
   it('names the secrets file by its absolute path, so the deny rule and the gate match it even with a relative state folder', () => {
@@ -158,7 +162,7 @@ describe('session settings of a phone call', () => {
       expect(isAbsolute(secretsFile)).toBe(true);
       const settings = buildSessionSettings(ctx, access);
       expect(settings.extraEnv.OMC_PHONE_SECRETS_FILE).toBe(secretsFile);
-      expect(settings.permissions.deny).toEqual([`Read(/${secretsFile})`]);
+      expect(settings.permissions.deny).toEqual(deniedReads(secretsFile));
     } finally {
       if (saved === undefined) delete process.env.OMC_HOME;
       else process.env.OMC_HOME = saved;
@@ -167,7 +171,7 @@ describe('session settings of a phone call', () => {
 
   it('refuses the tools the access names in deny, ahead of the secrets file', () => {
     const settings = buildSessionSettings(ctx, { ...access, deny: ['Edit', 'Write', 'NotebookEdit'] });
-    expect(settings.permissions.deny).toEqual(['Edit', 'Write', 'NotebookEdit', `Read(/${phonePaths().secretsFile})`]);
+    expect(settings.permissions.deny).toEqual(['Edit', 'Write', 'NotebookEdit', ...deniedReads(phonePaths().secretsFile)]);
     expect(settings.permissions.allow).toEqual(access.allow);
   });
 
@@ -175,7 +179,7 @@ describe('session settings of a phone call', () => {
     const trialCtx: DriverContext = { ...ctx, sessionName: 'omc-phone-try', purpose: 'try' };
     const settings = buildSessionSettings(trialCtx, tryAccess(trialCtx));
     expect(TRY_REFUSED_TOOLS).toEqual(['Edit', 'Write', 'NotebookEdit']);
-    expect(settings.permissions.deny).toEqual([...TRY_REFUSED_TOOLS, `Read(/${phonePaths().secretsFile})`]);
+    expect(settings.permissions.deny).toEqual([...TRY_REFUSED_TOOLS, ...deniedReads(phonePaths().secretsFile)]);
   });
 
   it('starts the irreversible hook in its only mode', () => {

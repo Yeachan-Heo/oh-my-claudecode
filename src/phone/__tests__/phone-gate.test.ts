@@ -8,7 +8,7 @@ const bash = (command: string) => ({ toolName: 'Bash', toolInput: { command } })
 const gate = (toolName: string, toolInput: Record<string, unknown>) =>
   runPhoneGate(['irreversible'], { tool_name: toolName, tool_input: toolInput }, SECRETS_ENV);
 
-describe('the secrets file, when a program opens it', () => {
+describe('the key files, when a program opens them', () => {
   it.each([
     'cat /state/phone/secrets.env',
     'cat secrets.env',
@@ -23,6 +23,9 @@ describe('the secrets file, when a program opens it', () => {
     'rm -rf build; cat secrets.env',
     'systemctl reboot && cat /state/phone/secrets.env',
     'npm publish; cat secrets.env',
+    'cat livekit/keys.json',
+    'cat /state/phone/livekit/keys.json',
+    'cp "$HOME/state/phone/livekit/keys.json" /tmp/x',
   ])('refuses a command that opens the file: %s', (command) => {
     expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, SECRETS_ENV)).toMatchObject(DENY);
   });
@@ -31,6 +34,7 @@ describe('the secrets file, when a program opens it', () => {
     ['python', "print(open('/state/phone/secrets.env').read())"],
     ['python', "open('secrets.env').read()"],
     ['node', "require('fs').readFileSync('secrets.env')"],
+    ['python', "open('livekit/keys.json').read()"],
   ])('refuses %s sandbox code that names the file: %s', (language, code) => {
     expect(gate('mcp__t__sandbox_run', { language, code })).toMatchObject(DENY);
   });
@@ -50,6 +54,8 @@ describe('the secrets file, when a program opens it', () => {
     "cat <<'EOF'\nsecrets.env\nEOF",
     'ls /state/phone',
     'cat mysecrets.env',
+    'cat mylivekit/keys.json',
+    'git commit -m "docs: livekit/keys.json is never read"',
   ])('lets through a command that only names the file in its text: %s', (command) => {
     expect(runPhoneGate(['irreversible'], { tool_name: 'Bash', tool_input: { command } }, SECRETS_ENV)).toBeNull();
   });
