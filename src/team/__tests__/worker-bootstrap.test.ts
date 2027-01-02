@@ -17,7 +17,7 @@ import {
 } from '../worker-bootstrap.js';
 
 /** The UTF-8 prefix of every PowerShell team API command (see formatOmcTeamApiCommand). */
-const POWERSHELL_PREFIX = '$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); ';
+const POWERSHELL_PREFIX = '[Console]::InputEncoding=$OutputEncoding=[System.Text.UTF8Encoding]::new($false); ';
 
 /** The bodies of the fenced bash blocks of a text, each one as a worker copies it. */
 function bashBlocks(text: string): string[] {
@@ -45,11 +45,8 @@ describe('worker-bootstrap', () => {
 
   beforeEach(() => {
     setPlatform('linux');
-    if (originalPluginRoot === undefined) {
-      delete process.env.CLAUDE_PLUGIN_ROOT;
-    } else {
-      process.env.CLAUDE_PLUGIN_ROOT = originalPluginRoot;
-    }
+    // The plugin root changes the PowerShell form, so each test starts without it and sets it where it needs it.
+    delete process.env.CLAUDE_PLUGIN_ROOT;
     if (originalPath === undefined) {
       delete process.env.PATH;
     } else {
@@ -573,6 +570,29 @@ describe('worker-bootstrap', () => {
       const claude = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'claude' });
       expect(claude).toContain("<<'OMC_TEXT'");
       expect(claude).toContain(SENTENCE);
+    });
+
+    it('tells a Windows worker whose agent is not Claude how to write apostrophes and the JSON in PowerShell', () => {
+      setPlatform('win32');
+      const codex = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
+      expect(codex).toContain('double each apostrophe of free text inside the single quotes');
+      expect(codex).toContain('omc reads the JSON from standard input through --input -');
+      expect(codex).toContain('do not put double quotes around an argument of omc');
+      expect(codex).not.toContain(SENTENCE);
+
+      setPlatform('linux');
+      const bash = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
+      expect(bash).not.toContain('double each apostrophe of free text');
+      expect(bash).toContain(SENTENCE);
+    });
+
+    it('names the plugin bridge with $env:CLAUDE_PLUGIN_ROOT in the PowerShell command when omc is not on PATH', () => {
+      setPlatform('win32');
+      process.env.CLAUDE_PLUGIN_ROOT = '/plugin-root';
+      process.env.PATH = '';
+      const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
+      expect(protocol).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"report","body":"<message>"}' | node "$env:CLAUDE_PLUGIN_ROOT/bridge/cli.cjs" team api send-message --input - --json`);
+      expect(protocol).not.toContain('| omc team api');
     });
 
     it('writes every team API command of the overlay of a Windows worker whose agent is not Claude in the PowerShell form', () => {
