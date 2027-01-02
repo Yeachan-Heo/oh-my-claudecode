@@ -24,7 +24,8 @@ import { nativeMemoryDir } from '../../scripts/lib/native-memory-dir.mjs';
 import { OUTPUT_INDEX_NAME } from '../../scripts/lib/tool-output-compress.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
-import { encodeProjectPath, searchSessionHistory } from '../features/session-history-search/index.js';
+import { indexMemSources, openMemStore, searchMem } from '../features/mem-search/index.js';
+import { AUTO_EXTRACT_LABEL, encodeProjectPath, searchSessionHistory } from '../features/session-history-search/index.js';
 import { archiveTranscripts, listTranscripts } from '../features/session-archive/store.js';
 import { sha256Hex } from '../hooks/wiki/history.js';
 import { getWikiDir, readPageFile, serializePage } from '../hooks/wiki/storage.js';
@@ -68,6 +69,7 @@ type Reply = { content: Array<{ type: 'text'; text: string }>; isError?: boolean
 const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
 const replyText = (reply: Reply) => reply.content.map((part) => part.text).join('\n');
 const recall = () => import('../tools/recall-tools.js');
+const uniqueSorted = (values: string[]): string[] => [...new Set(values)].sort();
 
 let tempRoot = '';
 let root = '';
@@ -334,13 +336,62 @@ describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', ()
   }
 
   /** Stores the observer summary of a session in the events database of the project, as the observer does. */
-  function saveSummary(sessionId: string, notes: string): void {
+  function saveSummary(sessionId: string, notes: string, checkout: string = root): void {
     const db = openEvents(getOmcRoot(root), { create: true });
     try {
-      insertSummary(db!, sessionId, Date.parse('2026-12-10T11:00:00.000Z'), { investigated: '', learned: '', completed: '', notes }, root);
+      insertSummary(db!, sessionId, Date.parse('2026-12-10T11:00:00.000Z'), { investigated: '', learned: '', completed: '', notes }, checkout);
     } finally {
       closeEvents(db);
     }
+  }
+
+  /** Stores the extract of a session in the events database of the project, as the autonomous memory does. */
+  function saveExtract(sessionId: string, text: string): void {
+    const db = openEvents(getOmcRoot(root), { create: true });
+    try {
+      upsertExtract(db!, sessionId, Date.parse('2026-12-10T11:00:00.000Z'), root, text);
+    } finally {
+      closeEvents(db);
+    }
+  }
+
+  /**
+   * The sessions of one query through the three entries: recall_search, session_search (searchSessionHistory) and mem_search (searchMem).
+   * Each list is sorted and holds every session once.
+   */
+  async function sessionsOfEntries(): Promise<{ recall: string[]; history: string[]; mem: string[] }> {
+    const { recallSearch } = await recall();
+    const recalled = await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root });
+    const history = await searchSessionHistory({ query: QUERY, workingDirectory: root, skipOffRecord: true });
+    const store = openMemStore(root);
+    if (!store) throw new Error('the mem index is unavailable');
+    try {
+      indexMemSources(store, root);
+      const mem = searchMem(store, root, { query: QUERY, limit: 20 });
+      return {
+        recall: uniqueSorted(recalled.hits.map((hit) => hit.ref.replace(/^session:/, ''))),
+        history: uniqueSorted(history.results.map((hit) => hit.sessionId)),
+        mem: uniqueSorted(mem.flatMap((hit) => (hit.session === null ? [] : [hit.session]))),
+      };
+    } finally {
+      closeStore(store);
+    }
+  }
+
+  /**
+   * The sessions of one query: an archived transcript, a transcript that is still on disk, a summary whose transcript is gone, and a
+   * summary of a session that was written in another folder.
+   */
+  function writeFixtureSessions(): void {
+    const archived = writeSessionFile('session-arch', 'The blue green deploy went out on Monday.');
+    const old = new Date(Date.now() - 25 * DAY_MS);
+    utimesSync(archived, old, old);
+    archiveTranscripts(listTranscripts(), { move: true });
+    writeSessionFile('session-live', 'We picked the blue green deploy for the API.');
+    const gone = writeSessionFile('session-gone', 'Unrelated talk about lunch.');
+    saveSummary('session-gone', 'We picked the blue green deploy for the API too.');
+    rmSync(gone);
+    saveSummary('session-elsewhere', 'The blue green deploy ran in another folder.', join(tempRoot, 'elsewhere'));
   }
 
   it('reads the summary of a session, and the session history with it, only under OMC_MEMORY=1', async () => {
@@ -404,6 +455,67 @@ describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', ()
     expect(result.hits.map((hit) => hit.ref)).toEqual(['session:session-arch']);
     const history = await searchSessionHistory({ query: QUERY, workingDirectory: root, skipOffRecord: true, includeArchived: true });
     expect(history.results.map((hit) => hit.sessionId)).toEqual(['session-arch']);
+  });
+
+  it('finds the same sessions through recall_search, session_search and mem_search under OMC_MEMORY=1', async () => {
+    writeFixtureSessions();
+    process.env.OMC_MEMORY = '1';
+
+    const found = await sessionsOfEntries();
+    expect(found.recall).toEqual(['session-arch', 'session-gone', 'session-live']);
+    expect(found.history).toEqual(found.recall);
+    expect(found.mem).toEqual(found.recall);
+  });
+
+  it('finds only the transcript still on disk without OMC_MEMORY=1, in every entry', async () => {
+    writeFixtureSessions();
+
+    const found = await sessionsOfEntries();
+    expect(found.recall).toEqual(['session-live']);
+    expect(found.history).toEqual(['session-live']);
+    expect(found.mem).toEqual(['session-live']);
+  });
+
+  it('drops a summary and a transcript from every entry once their session is switched off-record', async () => {
+    writeFixtureSessions();
+    const jevDir = join(tempRoot, 'jev');
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = jevDir;
+    expect((await sessionsOfEntries()).recall).toEqual(['session-arch', 'session-gone', 'session-live']);
+
+    for (const sessionId of ['session-gone', 'session-live']) {
+      expect(setOffRecord({ sessionId, offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jevDir })).toBe(true);
+    }
+    const found = await sessionsOfEntries();
+    expect(found.recall).toEqual(['session-arch']);
+    expect(found.history).toEqual(['session-arch']);
+    expect(found.mem).toEqual(['session-arch']);
+  });
+
+  it('finds an extract in every entry only while the autonomous memory is on, labelled as generated automatically', async () => {
+    writeSessionFile('session-ext', 'Unrelated talk about lunch.');
+    saveExtract('session-ext', 'We picked the blue green deploy for the API.');
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_AUTO_MEMORY = '0';
+    const { recallSearch } = await recall();
+    expect((await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root })).hits).toEqual([]);
+    expect((await sessionsOfEntries()).history).toEqual([]);
+
+    process.env.OMC_AUTO_MEMORY = '1';
+    const result = await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root });
+    expect(result.hits.map((hit) => hit.ref)).toEqual(['session:session-ext']);
+    expect(result.hits[0].text).toContain(`${AUTO_EXTRACT_LABEL} `);
+    expect(result.hits[0].text).toContain('blue green deploy for the API');
+    expect(await sessionsOfEntries()).toEqual({ recall: ['session-ext'], history: ['session-ext'], mem: ['session-ext'] });
+  });
+
+  it('shows a summary with no checkout when the events database is the project\'s own', async () => {
+    writeSessionFile('session-own', 'Unrelated talk about lunch.');
+    saveSummary('session-own', 'We picked the blue green deploy for the API.', '');
+    process.env.OMC_MEMORY = '1';
+
+    expect(await sessionsOfEntries()).toEqual({ recall: ['session-own'], history: ['session-own'], mem: ['session-own'] });
   });
 });
 

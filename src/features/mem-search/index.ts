@@ -7,13 +7,14 @@
  * working directory (`cwd`) lies inside the project's roots are indexed. With OMC_PRIVATE_TAGS=1 the private blocks of a row
  * are removed, and secrets are masked, before a row is stored. A session that was ever switched off-record (offRecordEverSync, the
  * rule session_search follows) is left out: its rows are not indexed, a pass that finds it removes the rows it indexed earlier,
- * and the readers skip its rows.
+ * and the readers skip its rows. Under OMC_MEMORY=1 the archived transcripts are indexed too, and the summaries and extracts (kind
+ * `extract`) belong to the project by the checkout of their session record, so they need no transcript.
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, realpathSync, rmSync, statSync, type Stats } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { existsSync, readFileSync, rmSync, statSync, type Stats } from 'node:fs';
+import { basename, isAbsolute, join, resolve } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import {
   getMeta,
   getRow,
@@ -27,6 +28,7 @@ import {
   type Row,
 } from '../../../scripts/lib/fts-store.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { autoMemoryEnabled } from '../../../scripts/lib/auto-memory-store.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import {
@@ -35,17 +37,21 @@ import {
   observationRows,
   observationsOn,
   openEventsFile,
-  summaryRows,
+  sessionSummaryRows,
   type EventsDb,
 } from '../../../scripts/lib/observation-store.mjs';
-import { getOmcRoot, getWorktreeRoot, OmcPaths, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
+import { getOmcRoot, getWorktreeRoot, resolveToWorktreeRoot } from '../../lib/worktree-paths.js';
 import { sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import {
+  AUTO_EXTRACT_LABEL,
+  buildArchiveTargets,
   buildCurrentProjectTargets,
   currentProjectRootsOf,
+  eventsDbShared,
   extractTranscriptTexts,
   isWithinProject,
   offRecordChecker,
+  projectSummaryRowsOf,
 } from '../session-history-search/index.js';
 
 /** A row as it is read from its source. `pos` orders the rows of one reference (a transcript line, or a database row id). */
@@ -84,8 +90,8 @@ const STATE_PREFIX = 'transcript-state:v5:';
 const TITLE_CHARS = 80;
 const SEARCH_CANDIDATES = 50;
 const TRANSCRIPT_TARGETS = new Set(['project-transcript', 'legacy-transcript']);
-const EVENT_KINDS = new Set(['observation', 'summary']);
-// The most observation rows and the most summary rows that one index pass reads from the events database.
+const EVENT_KINDS = new Set(['observation', 'summary', 'extract']);
+// The most observation rows, and the most sessions of summaries, that one index pass reads from the events database.
 const OBSERVATION_LIMIT = 100000;
 
 /**
@@ -95,18 +101,6 @@ const OBSERVATION_LIMIT = 100000;
 export function memProjectRoot(directory: string): string {
   const resolved = resolve(directory);
   return getWorktreeRoot(resolved) === null ? resolved : resolveToWorktreeRoot(resolved);
-}
-
-/**
- * A state root with its real parent folder resolved, so a home folder reached through a symlink equals the root that git reports.
- * The root itself may not exist yet, so only its parent is resolved; a missing parent is compared as written.
- */
-function realRoot(path: string): string {
-  try {
-    return join(realpathSync(dirname(path)), basename(path));
-  } catch {
-    return path;
-  }
 }
 
 /** The row kind of a project: `transcript-` and 12 hex digits of the hash of its root. */
@@ -130,7 +124,9 @@ function indexedText(text: string): string {
 function readTranscript(target: SessionTarget, roots: string[]): MemRow[] {
   const fallback = Math.floor(statSync(target.filePath).mtimeMs);
   const rows: MemRow[] = [];
-  readFileSync(target.filePath, 'utf-8').split('\n').forEach((raw, index) => {
+  // An archived transcript is gzip-compressed.
+  const content = target.filePath.endsWith('.gz') ? gunzipSync(readFileSync(target.filePath)).toString('utf-8') : readFileSync(target.filePath, 'utf-8');
+  content.split('\n').forEach((raw, index) => {
     if (!raw.trim()) return;
     let parsed: unknown;
     try {
@@ -266,33 +262,55 @@ const observationMemRows = (db: EventsDb): MemRow[] => observationRows(db, OBSER
   session: row.session,
 }));
 
-const summaryMemRows = (db: EventsDb): MemRow[] => summaryRows(db, OBSERVATION_LIMIT).map((row) => ({
+// The observer batches of every session, as rows of the `summary` kind.
+const summaryMemRows = (db: EventsDb): MemRow[] => sessionSummaryRows(db, { limit: OBSERVATION_LIMIT }).flatMap((record) => record.batches.map((row) => ({
   pos: row.id,
   text: indexedText(`investigated: ${row.investigated}\nlearned: ${row.learned}\ncompleted: ${row.completed}\nnotes: ${row.notes}`),
   created: row.ts,
-  session: row.session,
-}));
+  session: record.session,
+})));
+
+// The extract of every session that has one, as rows of the `extract` kind. The label comes first, so the row says it was generated automatically.
+const extractMemRows = (db: EventsDb): MemRow[] => sessionSummaryRows(db, { limit: OBSERVATION_LIMIT })
+  .filter((record) => record.extract !== '')
+  .map((record) => ({
+    pos: record.id,
+    text: indexedText(`${AUTO_EXTRACT_LABEL}\n${record.extract}`),
+    created: record.ts,
+    session: record.session,
+  }));
 
 /**
- * Indexes the transcripts of a project, its observations (OMC_OBSERVATIONS=1) and its summaries (OMC_OBSERVATIONS=1 or OMC_MEMORY=1). A file whose size and
- * modification time (and those of its -wal file) did not change since the last pass is skipped; any other file has its rows
- * replaced, so rows that no longer belong to the project are removed. Returns the number of rows that were added or changed
- * (0 when the index is off).
+ * Indexes the transcripts of a project, its observations (OMC_OBSERVATIONS=1) and its summaries (OMC_OBSERVATIONS=1 or OMC_MEMORY=1). Under
+ * OMC_MEMORY=1 the archived transcripts of the project are indexed too (a session with a live transcript is read from that one), and its
+ * extracts. A file whose size and modification time (and those of its -wal file) did not change since the last pass is skipped; any other
+ * file has its rows replaced, so rows that no longer belong to the project are removed. Returns the number of rows that were added or
+ * changed (0 when the index is off).
  */
 export function indexMemSources(store: FtsStore | null, projectRoot: string): number {
   if (!store) return 0;
   const kind = kindOf(projectRoot);
   const roots = currentProjectRootsOf(projectRoot, projectRoot);
+  const memoryOn = memorySwitch('memory', process.env);
   let added = 0;
-  for (const target of buildCurrentProjectTargets(projectRoot)) {
+  const live = buildCurrentProjectTargets(projectRoot);
+  for (const target of live) {
     if (!TRANSCRIPT_TARGETS.has(target.sourceType)) continue;
     added += indexReference(store, kind, target.filePath, () => readTranscript(target, roots));
   }
+  if (memoryOn) {
+    const liveIds = new Set(live.map((target) => basename(target.filePath).replace(/\.jsonl$/, '')));
+    for (const target of buildArchiveTargets(roots)) {
+      if (liveIds.has(basename(target.filePath).replace(/\.jsonl\.gz$/, ''))) continue;
+      added += indexReference(store, kind, target.filePath, () => readTranscript(target, roots));
+    }
+  }
   // Summaries are indexed under OMC_MEMORY=1 as well, as recall_search reads them then; observations need OMC_OBSERVATIONS=1.
-  const events = observationsOn(process.env) || memorySwitch('memory', process.env) ? eventsDbPath(getOmcRoot(projectRoot)) : null;
+  const events = observationsOn(process.env) || memoryOn ? eventsDbPath(getOmcRoot(projectRoot)) : null;
   if (events !== null && existsSync(events)) {
     if (observationsOn(process.env)) added += indexReference(store, 'observation', events, () => readEvents(events, observationMemRows));
     added += indexReference(store, 'summary', events, () => readEvents(events, summaryMemRows));
+    if (memoryOn) added += indexReference(store, 'extract', events, () => readEvents(events, extractMemRows));
   }
   return added;
 }
@@ -308,7 +326,10 @@ function entryOf(row: Row): MemEntry {
 
 export interface MemSearchOptions {
   query: string;
-  /** `observation` or `summary`; default the project's transcripts. */
+  /**
+   * `observation` or `summary` (the summaries and the extracts). Default: the project's transcripts, and under OMC_MEMORY=1 those with
+   * its summaries and extracts.
+   */
   kind?: 'observation' | 'summary';
   /** Keep rows created at or after this time, in milliseconds. */
   since?: number;
@@ -326,9 +347,10 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
   const limit = options.limit ?? 10;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw new TypeError('limit must be 1..20');
   if (!store) return [];
+  const kinds = kindsOf(projectRoot, options.kind);
   const hits = search(store, options.query, {
     limit: SEARCH_CANDIDATES,
-    kind: options.kind ?? kindOf(projectRoot),
+    kind: kinds.length === 1 ? kinds[0] : null,
     since: options.since ?? null,
     perSource: true,
   });
@@ -339,11 +361,22 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
     if (hit.key === null || seen.has(hit.key)) continue;
     seen.add(hit.key);
     const row = getRow(store, hit.key);
-    if (!row || !ownRow(row)) continue;
+    if (!row || !kinds.includes(row.kind) || !ownRow(row)) continue;
     out.push({ id: row.key, kind: row.kind, created: row.created, session: row.session, title: titleOf(row.text) });
     if (out.length === limit) break;
   }
   return out;
+}
+
+/**
+ * The row kinds a search reads. Without OMC_MEMORY=1: the transcripts of the project, or the layer asked for. With it: the layer asked for, or
+ * by default the transcripts with the summaries and the extracts, so mem_search finds the sessions that session_search finds.
+ */
+function kindsOf(projectRoot: string, layer: MemSearchOptions['kind']): string[] {
+  if (layer === 'observation') return ['observation'];
+  if (!memorySwitch('memory', process.env)) return [layer === 'summary' ? 'summary' : kindOf(projectRoot)];
+  if (layer === 'summary') return ['summary', 'extract'];
+  return [kindOf(projectRoot), 'summary', 'extract'];
 }
 
 /**
@@ -357,15 +390,26 @@ export function searchMem(store: FtsStore | null, projectRoot: string, options: 
 function projectRowFilter(store: FtsStore, projectRoot: string): (row: Row) => boolean {
   const kind = kindOf(projectRoot);
   const leftOut = offRecordChecker();
+  const memoryOn = memorySwitch('memory', process.env);
   let shared: boolean | undefined;
+  let scoped: Set<string> | undefined;
+  let extractsOn: boolean | undefined;
   return (row) => {
     if (leftOut(row.session)) return false;
     if (row.kind === kind) return true;
     if (!EVENT_KINDS.has(row.kind)) return false;
-    if (shared === undefined) {
-      const custom = process.env.OMC_STATE_DIR;
-      shared = realRoot(getOmcRoot(projectRoot)) === realRoot(custom ? join(custom, 'non-git') : join(resolve(homedir()), OmcPaths.ROOT));
+    if (row.kind === 'extract' && !memoryOn) return false;
+    if (memoryOn && row.kind !== 'observation') {
+      // Under OMC_MEMORY=1 a summary or an extract belongs to the project by the checkout of its session record (projectSummaryRowsOf),
+      // so it needs no transcript; an extract also needs the autonomous memory to be on for the project.
+      if (extractsOn === undefined && row.kind === 'extract') extractsOn = autoMemoryEnabled(process.env, projectRoot);
+      if (row.kind === 'extract' && !extractsOn) return false;
+      if (scoped === undefined) {
+        scoped = new Set(projectSummaryRowsOf(projectRoot, currentProjectRootsOf(projectRoot, projectRoot), leftOut).rows.map((record) => record.session));
+      }
+      return row.session !== null && scoped.has(row.session);
     }
+    if (shared === undefined) shared = eventsDbShared(projectRoot);
     return !shared || (row.session !== null && hasSource(store, { session: row.session, kind }));
   };
 }

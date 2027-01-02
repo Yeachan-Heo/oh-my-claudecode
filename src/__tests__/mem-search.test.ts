@@ -12,7 +12,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { closeStore, openStore, search, upsert } from '../../scripts/lib/fts-store.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
-import { closeEvents, insertSummary, openEvents } from '../../scripts/lib/observation-store.mjs';
+import { closeEvents, insertSummary, openEvents, upsertExtract } from '../../scripts/lib/observation-store.mjs';
 import {
   getMem,
   indexMemSources,
@@ -20,6 +20,7 @@ import {
   searchMem,
   timelineMem,
 } from '../features/mem-search/index.js';
+import { AUTO_EXTRACT_LABEL } from '../features/session-history-search/index.js';
 import { createMemTools } from '../tools/mem-tools.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
@@ -389,6 +390,68 @@ describe('mem-search: summaries under OMC_MEMORY=1', () => {
       expect(getMem(store, projectRoot, hit.id)).toBeNull();
     });
     expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' })).toEqual([]);
+    closeStore(store);
+  });
+
+  it('finds the summary of a session whose transcript is gone, by default under OMC_MEMORY=1', () => {
+    rmSync(join(transcriptDir, 'a-session.jsonl'));
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD' }).map((hit) => hit.session)).toEqual(['sess-a']);
+    });
+    closeStore(store);
+  });
+
+  it('leaves out a summary of a session written in another folder, and one with no checkout in a shared database', () => {
+    const db = openEvents(getOmcRoot(projectRoot), { create: true });
+    try {
+      insertSummary(db!, 'sess-other', Date.parse('2026-12-04T09:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMMARYWORD in another folder',
+      }, join(tempRoot, 'elsewhere'));
+      insertSummary(db!, 'sess-nock', Date.parse('2026-12-04T09:30:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMMARYWORD without a checkout',
+      });
+    } finally {
+      closeEvents(db);
+    }
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' }).map((hit) => hit.session)).toEqual(['sess-a']);
+    });
+    closeStore(store);
+  });
+
+  it('finds an extract only while the autonomous memory is on, labelled as generated automatically', () => {
+    const db = openEvents(getOmcRoot(projectRoot), { create: true });
+    try {
+      upsertExtract(db!, 'sess-ext', Date.parse('2026-12-04T10:00:00.000Z'), projectRoot, 'SUMMARYWORD extract of the session');
+    } finally {
+      closeEvents(db);
+    }
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const savedAuto = process.env.OMC_AUTO_MEMORY;
+      try {
+        process.env.OMC_AUTO_MEMORY = '0';
+        expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' }).map((hit) => hit.session)).toEqual(['sess-a']);
+        process.env.OMC_AUTO_MEMORY = '1';
+        const hits = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary', limit: 20 });
+        expect(hits.map((hit) => hit.session).sort()).toEqual(['sess-a', 'sess-ext']);
+        expect(hits.find((hit) => hit.session === 'sess-ext')?.title.startsWith(AUTO_EXTRACT_LABEL)).toBe(true);
+      } finally {
+        if (savedAuto === undefined) delete process.env.OMC_AUTO_MEMORY;
+        else process.env.OMC_AUTO_MEMORY = savedAuto;
+      }
+    });
     closeStore(store);
   });
 });
