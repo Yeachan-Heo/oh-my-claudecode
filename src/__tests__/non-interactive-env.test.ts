@@ -1,8 +1,8 @@
 // Tests of the OMC_GIT_NO_PROMPTS defaults in scripts/lib/non-interactive-env.mjs: with the flag set to exactly '1', git and ssh do not
 // open a password window or wait for a passphrase. Without the flag the file gets the same lines as before.
 // The probe reads a git config file given by GIT_CONFIG_GLOBAL, so the host git configuration does not change the result.
-import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -15,7 +15,7 @@ afterAll(() => {
 });
 
 function tempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), `omc-no-prompts-${prefix}-`));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), `omc-no-prompts-${prefix}-`)));
   created.push(dir);
   return dir;
 }
@@ -36,6 +36,15 @@ function hookEnv(config: string, extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessE
     OMC_GIT_NO_PROMPTS: '1',
     ...extra,
   };
+}
+
+// A repository whose local configuration holds one setting. The defaults are read for this directory when it is given as cwd.
+function repoWithSetting(prefix: string, key: string, value: string): string {
+  const repo = join(tempDir(prefix), 'repo');
+  const env = hookEnv(gitConfig(''));
+  execFileSync('git', ['init', '-q', repo], { env });
+  execFileSync('git', ['config', key, value], { cwd: repo, env });
+  return repo;
 }
 
 const EMPTY_CONFIG = '';
@@ -74,6 +83,12 @@ describe('noPromptDefaults', () => {
     expect(pairs.map(([name]) => name)).toEqual(['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE']);
   });
 
+  it('reads core.askPass of the repository at cwd', () => {
+    const repo = repoWithSetting('askpass-repo', 'core.askPass', '/usr/bin/my-askpass');
+    const pairs = noPromptDefaults(hookEnv(gitConfig(EMPTY_CONFIG)), repo);
+    expect(pairs.map(([name]) => name)).toEqual(['GIT_TERMINAL_PROMPT', 'GCM_INTERACTIVE', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE']);
+  });
+
   it('leaves out GCM_INTERACTIVE when the user sets it', () => {
     const pairs = noPromptDefaults(hookEnv(gitConfig(EMPTY_CONFIG), { GCM_INTERACTIVE: 'auto' }));
     expect(pairs.map(([name]) => name)).not.toContain('GCM_INTERACTIVE');
@@ -109,6 +124,15 @@ describe('ensureNonInteractiveEnv with OMC_GIT_NO_PROMPTS', () => {
     expect(text).not.toContain('GIT_ASKPASS');
     expect(text).not.toContain('SSH_ASKPASS');
     expect(text).not.toContain('SSH_ASKPASS_REQUIRE');
+  });
+
+  it('writes no GIT_EDITOR line when core.editor of the repository at cwd is set', () => {
+    const repo = repoWithSetting('editor-repo', 'core.editor', 'vim');
+    const file = join(tempDir('editor'), 'claude-env');
+    ensureNonInteractiveEnv(file, hookEnv(gitConfig(EMPTY_CONFIG)), repo);
+    const text = readFileSync(file, 'utf8');
+    expect(text).not.toContain('export GIT_EDITOR=');
+    expect(text).toContain('export GIT_SEQUENCE_EDITOR=false');
   });
 
   it('writes no GCM_INTERACTIVE line when the user sets GCM_INTERACTIVE=auto', () => {

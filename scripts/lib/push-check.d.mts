@@ -1,7 +1,8 @@
 export type PushStatus = 'ok' | 'failed' | 'timeout' | 'skipped';
 
 // gh also has 'missing': the program did not start, so it is neither logged in nor logged out.
-export type GhStatus = PushStatus | 'missing';
+// 'unresolved': an ssh alias of the remote could not be read, so gh was not asked.
+export type GhStatus = PushStatus | 'missing' | 'unresolved';
 
 export type PushFailureReason = 'host-key' | 'ssh-key' | 'auth' | 'permission' | 'network' | 'other';
 

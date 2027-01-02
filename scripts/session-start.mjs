@@ -2978,7 +2978,7 @@ async function main() {
   // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
   const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
   try {
-    ensureNonInteractiveEnv(process.env.CLAUDE_ENV_FILE);
+    ensureNonInteractiveEnv(process.env.CLAUDE_ENV_FILE, process.env, process.env.CLAUDE_PROJECT_DIR || undefined);
     // Opt-in SSH agent link (OMC_SSH_AGENT_LINK=1): the session gets a stable SSH_AUTH_SOCK path. Without the variable the module is not loaded.
     if (process.env.OMC_SSH_AGENT_LINK === '1') {
       try {
