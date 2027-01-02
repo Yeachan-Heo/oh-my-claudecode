@@ -288,6 +288,14 @@ describe('Windows owner tree classification and recovery', () => {
     ['goes on with an unreadable process with a team path whose parent is older than the owner',
       ['2147483641|1|500|500|explorer.exe|', '2147483640|2147483641|||code.exe|code C:\\team-repo'], null],
     ['goes on with an unreadable orphan without a team path', ['2147483640|2147483641|||sh.exe|sh -c hook'], null],
+    ['waits for a process with a team path below an orphan without one',
+      ['2147483642|2147483643|3000|3000|node.exe|node helper.js', '2147483641|2147483642|3500|3500|cmd.exe|cmd', '2147483640|2147483641|4000|4000|git.exe|git -C C:\\team-repo update-ref'], [2_147_483_640]],
+    ['waits for it also while the start time of that orphan cannot be read',
+      ['2147483642|2147483643|||node.exe|node helper.js', '2147483640|2147483642|4000|4000|git.exe|git -C C:\\team-repo update-ref'], [2_147_483_640]],
+    ['goes on with a process with a team path below an orphan older than the owner',
+      ['2147483642|2147483643|500|500|explorer.exe|', '2147483641|2147483642|3000|3000|cmd.exe|cmd', '2147483640|2147483641|4000|4000|git.exe|git -C C:\\team-repo status'], null],
+    ['goes on with one below the orphaned terminal that runs the shutdown',
+      ['2147483645|2147483643|3000|3000|code.exe|code', shutdownBelow(2_147_483_645), '2147483640|2147483645|3500|3500|node.exe|node tsserver.js C:\\team-repo'], null],
   ] as Array<[string, string[], number[] | null]>)('after the Windows owner has ended, %s', (_name, rows, pids) => {
     const original = Object.getOwnPropertyDescriptor(process, 'platform');
     const restorePowerShell = installFakeWindowsPowerShell(['1|0|1|1|System|', ...rows].join('\n') + '\n');

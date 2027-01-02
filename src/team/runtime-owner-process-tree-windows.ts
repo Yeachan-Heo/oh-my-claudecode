@@ -223,8 +223,8 @@ export function windowsOwnerStartTicks(
  *
  * A hook grandchild can outlive its direct parent, breaking the parent chain.
  * Once the owner is dead, we also inspect the same table for processes started
- * at or after the owner whose parent is missing or was replaced by a newer
- * process, and that can be tied to this team by a command line naming the
+ * at or after the owner whose parent, or one above it that is not older than
+ * the owner, is missing or was replaced by a newer process, and that can be tied to this team by a command line naming the
  * repository or a worktree. Those processes make the tree unknown and are
  * named in the refusal, but are never terminated on that evidence alone. One
  * without a readable start time counts too, unless its parent is older than the
@@ -334,20 +334,30 @@ export function readWindowsOwnerTree(
     }
   }
   const orphanPids = new Set<number>();
+  /** Whether a process, or one above it since the owner started, has lost its parent. The ancestors of the shutdown and a process with the PID of the owner explain what is below them. */
+  const isBelowOrphan = (candidate: number): boolean => {
+    const passed = new Set<number>();
+    for (let at = candidate; !passed.has(at);) {
+      passed.add(at);
+      const entry = table.get(at)!;
+      if (entry.startTicks === null) {
+        // Only a parent older than the owner is surely its real one: a PID is given out again after its process has ended.
+        const parentTicks = table.get(entry.ppid)?.startTicks;
+        return entry.ppid > 1 && !(parentTicks && BigInt(parentTicks) < rootTicks);
+      }
+      if (BigInt(entry.startTicks) < rootTicks) return false;
+      // A process that got the owner's PID does not explain an orphan: a surviving hook can have started it later.
+      if (windowsParentLinkIsBroken(table, { pid: at, ppid: entry.ppid, startTicks: entry.startTicks })) return true;
+      if (entry.ppid <= 1 || entry.ppid === pid || selfAndAncestors.has(entry.ppid)) return false;
+      at = entry.ppid;
+    }
+    return false;
+  };
   if (!rootAlive && teamPaths.length > 0) {
     for (const [candidatePid, entry] of table) {
       if (candidatePid <= 1 || candidatePid === pid || seen.has(candidatePid)
         || selfAndAncestors.has(candidatePid)) continue;
-      if (entry.startTicks === null) {
-        // Only a parent older than the owner is surely its real one: a PID is given out again after its process has ended.
-        const parentTicks = table.get(entry.ppid)?.startTicks;
-        if (entry.ppid <= 1 || (parentTicks && BigInt(parentTicks) < rootTicks)) continue;
-      } else {
-        // A process that got the owner's PID does not explain an orphan: a surviving hook can have started it later.
-        if (BigInt(entry.startTicks) < rootTicks) continue;
-        if (!windowsParentLinkIsBroken(table, { pid: candidatePid, ppid: entry.ppid, startTicks: entry.startTicks })) continue;
-      }
-      if (!windowsCommandLineNamesTeam(entry.commandLine, teamPaths)) continue;
+      if (!windowsCommandLineNamesTeam(entry.commandLine, teamPaths) || !isBelowOrphan(candidatePid)) continue;
       orphanPids.add(candidatePid);
     }
   }
