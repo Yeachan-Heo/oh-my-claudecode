@@ -385,6 +385,17 @@ describe('Factcheck Guard review findings', () => {
     expect(cutProjectDirs('ls "/repo/.omc/w/a b"', ['/repo/.omc/w'])).toBe(`ls "${sep}/a b"`);
   });
 
+  it('a space after a backslash or after a closing quote does not end the path, so a path that leaves the project is not cut', () => {
+    expect(cutProjectDirs('cat /repo/.omc/w/a\\ b/../../w2', ['/repo/.omc/w'])).toBe('cat /repo/.omc/w/a\\ b/../../w2');
+    expect(cutProjectDirs('cat "/repo/.omc/w/a b"/../../w2', ['/repo/.omc/w'])).toBe('cat "/repo/.omc/w/a b"/../../w2');
+    expect(cutProjectDirs('ls /repo/.omc/w/a\\ b', ['/repo/.omc/w'])).toBe(`ls ${sep}/a\\ b`);
+  });
+
+  it('an unclosed quote runs the word to the end of the command, so a path that leaves the project is not cut', () => {
+    expect(cutProjectDirs('rm "/repo/.omc/w/a b/../../w2', ['/repo/.omc/w'])).toBe('rm "/repo/.omc/w/a b/../../w2');
+    expect(cutProjectDirs('ls "/repo/.omc/w/a b', ['/repo/.omc/w'])).toBe(`ls "${sep}/a b`);
+  });
+
   it('a // project root matches the same path spelled with single slashes', () => {
     expect(cutProjectDirs('ls /fileserver/share/app/build', ['//fileserver/share/app'])).toBe(`ls ${sep}/build`);
   });
