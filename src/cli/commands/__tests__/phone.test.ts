@@ -16,6 +16,7 @@ import { callsConfigPath } from '../../../voice/calls/config.js';
 import { placeCall, type CallResult } from '../../../phone/call.js';
 import { readPhoneConfig, writePhoneConfig } from '../../../phone/config.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
+import { incomingCallDeps } from '../../../phone/incoming-call.js';
 import { installLivekit, livekitStatus, removeLivekit, startLivekit, stopLivekit } from '../../../phone/livekit.js';
 import { missedCallDeps } from '../../../phone/missed-call.js';
 import { phonePaths } from '../../../phone/paths.js';
@@ -64,6 +65,10 @@ vi.mock('../../../phone/missed-call.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../phone/missed-call.js')>()),
   missedCallDeps: vi.fn(),
 }));
+vi.mock('../../../phone/incoming-call.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../phone/incoming-call.js')>()),
+  incomingCallDeps: vi.fn(),
+}));
 vi.mock('../../../phone/livekit.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../phone/livekit.js')>()),
   installLivekit: vi.fn(),
@@ -106,6 +111,11 @@ const SESSION_ID = 'session-test-0001';
 const PROMPT_TEXT = 'Check the open tasks, please.';
 const PUBLIC_URL = 'https://phone.test.invalid/omc';
 const NUMBER_SID = `PN${'b'.repeat(32)}`;
+const TRUNK_SID = `TK${'c'.repeat(32)}`;
+const OLD_TRUNK = `TK${'d'.repeat(32)}`;
+/** The LiveKit Cloud address of the incoming calls, and the SIP address the Twilio trunk is routed to. */
+const CLOUD_URL = 'wss://phone-test.livekit.cloud';
+const SIP_URL = 'sip:phone-test.sip.livekit.cloud;transport=tcp';
 const OLD_VOICE_URL = 'https://old.test.invalid/voice';
 const FIREWALL_TEXT = '  ufw allow from 203.0.113.10 to any port 5060 proto tcp';
 const LIVEKIT_OFF = { installed: false, running: { livekit: false, sip: false, redis: false }, sip5060: 'unknown' as const, warnings: [] };
@@ -249,6 +259,7 @@ beforeEach(() => {
   vi.mocked(sendPrompt).mockReturnValue({ key: SESSION_ID, after_seq: 7, id: null, forked: false });
   vi.mocked(waitTurn).mockResolvedValue({ completed: true, turn_id: 8, last_assistant_message: 'Done.' });
   vi.mocked(missedCallDeps).mockReset();
+  vi.mocked(incomingCallDeps).mockReset();
 });
 
 afterEach(() => {
@@ -291,6 +302,7 @@ describe('omc phone: command surface', () => {
       'prompt',
       'try',
       'missed-call',
+      'incoming-call',
       'livekit',
       'call-note',
       'service',
@@ -760,6 +772,24 @@ function fakeMissedDeps() {
   };
 }
 
+/** The Twilio calls and the LiveKit step of the incoming calls, as fakes. */
+function fakeIncomingDeps() {
+  return {
+    twilio: {
+      number: vi.fn(async () => ({ sid: NUMBER_SID, trunkSid: '', appManaged: false })),
+      trunk: vi.fn(async () => TRUNK_SID),
+      attach: vi.fn(async () => undefined),
+      detach: vi.fn(async () => undefined),
+      route: vi.fn(async () => undefined),
+      unroute: vi.fn(async () => undefined),
+    },
+    livekit: {
+      ensure: vi.fn(async () => undefined),
+      remove: vi.fn(async () => undefined),
+    },
+  };
+}
+
 /** The turn records of calls/turns.jsonl, one JSON object per line. */
 function writeTurns(records: object[]): void {
   mkdirSync(dirname(phonePaths().turnsFile), { recursive: true, mode: 0o700 });
@@ -771,6 +801,7 @@ describe('omc phone: the new commands need the switch', () => {
     ['try', () => ['try']],
     ['prompt', () => ['prompt', '--session', SESSION_ID, '--body-file', writePrompt()]],
     ['missed-call on', () => ['missed-call', 'on', PUBLIC_URL]],
+    ['incoming-call on', () => ['incoming-call', 'on']],
     ['livekit install', () => ['livekit', 'install']],
     ['livekit start', () => ['livekit', 'start']],
     ['call-note on', () => ['call-note', 'on']],
@@ -785,6 +816,7 @@ describe('omc phone: the new commands need the switch', () => {
     expect(registerSession).not.toHaveBeenCalled();
     expect(sendPrompt).not.toHaveBeenCalled();
     expect(missedCallDeps).not.toHaveBeenCalled();
+    expect(incomingCallDeps).not.toHaveBeenCalled();
     expect(installLivekit).not.toHaveBeenCalled();
     expect(startLivekit).not.toHaveBeenCalled();
     expect(existsSync(callsConfigPath())).toBe(false);
@@ -959,6 +991,144 @@ describe('omc phone missed-call', () => {
     const text = allText();
     expect(text).not.toContain('twilio-test-token-0001');
     expect(text).not.toContain(OWNER);
+  });
+});
+
+describe('omc phone incoming-call', () => {
+  let deps: ReturnType<typeof fakeIncomingDeps>;
+
+  beforeEach(() => {
+    installPhone();
+    installVenv(versionDir());
+    writePhoneConfig({ model: 'claude-p', livekitUrl: CLOUD_URL });
+    deps = fakeIncomingDeps();
+    vi.mocked(incomingCallDeps).mockReturnValue(deps);
+    vi.mocked(voiceRunning).mockReturnValue(true);
+  });
+
+  it('turns the incoming calls on: the LiveKit rule is made, the number is routed and moved, and the voice process restarts', async () => {
+    expect(await runPhone('incoming-call', 'on')).toBe(0);
+    expect(deps.livekit.ensure).toHaveBeenCalledWith(OWNER, STRANGER);
+    expect(deps.twilio.route).toHaveBeenCalledWith(TRUNK_SID, SIP_URL);
+    expect(deps.twilio.attach).toHaveBeenCalledWith(TRUNK_SID, NUMBER_SID);
+    expect(readPhoneConfig().incomingCall).toBe(true);
+    expect(JSON.parse(readFileSync(phonePaths().runtimeFile, 'utf8'))).toMatchObject({ incomingCall: true });
+    expect(stopVoice).toHaveBeenCalledTimes(1);
+    expect(startVoice).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(stopVoice).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(startVoice).mock.invocationCallOrder[0]);
+  });
+
+  it('turns them off: the LiveKit rule goes, the number gets its saved trunk back, and the voice process restarts', async () => {
+    writePhoneConfig({ incomingCall: true });
+    mkdirSync(phonePaths().runDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(phonePaths().runDir, 'incoming-call-number.json'), JSON.stringify({ sid: NUMBER_SID, trunkSid: OLD_TRUNK }));
+    deps.twilio.number.mockResolvedValueOnce({ sid: NUMBER_SID, trunkSid: TRUNK_SID, appManaged: false });
+
+    expect(await runPhone('incoming-call', 'off')).toBe(0);
+    expect(deps.livekit.remove).toHaveBeenCalledTimes(1);
+    expect(deps.twilio.unroute).toHaveBeenCalledWith(TRUNK_SID, SIP_URL);
+    expect(deps.twilio.detach).toHaveBeenCalledWith(TRUNK_SID, NUMBER_SID);
+    expect(deps.twilio.attach).toHaveBeenCalledWith(OLD_TRUNK, NUMBER_SID);
+    expect(readPhoneConfig().incomingCall).toBe(false);
+    expect(JSON.parse(readFileSync(phonePaths().runtimeFile, 'utf8'))).toMatchObject({ incomingCall: false });
+    expect(stopVoice).toHaveBeenCalledTimes(1);
+    expect(startVoice).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes the setting and starts nothing when the voice process does not run', async () => {
+    vi.mocked(voiceRunning).mockReturnValue(false);
+    expect(await runPhone('incoming-call', 'on')).toBe(0);
+    expect(stopVoice).not.toHaveBeenCalled();
+    expect(startVoice).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(phonePaths().runtimeFile, 'utf8'))).toMatchObject({ incomingCall: true });
+    expect(logs.join('\n')).toContain('omc phone start');
+  });
+
+  it('refuses the on while the missed call is on, with exit 3, and changes nothing', async () => {
+    writePhoneConfig({ missedCall: true });
+    expect(await runPhone('incoming-call', 'on')).toBe(3);
+    expect(errors.join('\n')).toContain('The missed call is on');
+    expect(deps.twilio.number).not.toHaveBeenCalled();
+    expect(deps.livekit.ensure).not.toHaveBeenCalled();
+    expect(readPhoneConfig().incomingCall).toBe(false);
+    expect(stopVoice).not.toHaveBeenCalled();
+  });
+
+  it('refuses the on with the agent model, with exit 3, and names the direct model', async () => {
+    writePhoneConfig({ model: 'agent' });
+    expect(await runPhone('incoming-call', 'on')).toBe(3);
+    expect(errors.join('\n')).toContain('Choose a direct model first.');
+    expect(deps.twilio.number).not.toHaveBeenCalled();
+    expect(stopVoice).not.toHaveBeenCalled();
+  });
+
+  it('refuses while a call is in progress, before any change, and does not restart the voice process', async () => {
+    vi.mocked(callActive).mockReturnValue(true);
+    expect(await runPhone('incoming-call', 'on')).toBe(3);
+    expect(errors.join('\n')).toContain('A call is in progress.');
+    expect(incomingCallDeps).not.toHaveBeenCalled();
+    expect(readPhoneConfig().incomingCall).toBe(false);
+    expect(stopVoice).not.toHaveBeenCalled();
+    expect(startVoice).not.toHaveBeenCalled();
+  });
+
+  it('refuses with exit 3 when Twilio does not find the number, and keeps the voice process', async () => {
+    deps.twilio.number.mockRejectedValueOnce(new Error('the number is not in this Twilio account'));
+    expect(await runPhone('incoming-call', 'on')).toBe(3);
+    expect(errors.join('\n')).toContain('The Twilio number could not be read');
+    expect(deps.livekit.ensure).not.toHaveBeenCalled();
+    expect(stopVoice).not.toHaveBeenCalled();
+  });
+
+  it('asks for the Twilio Auth Token, and refuses the on with exit 3 when none is given', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    expect(await runPhone('incoming-call', 'on')).toBe(3);
+    expect(io.asked).toEqual(['Twilio Auth Token']);
+    expect(errors.join('\n')).toContain('OMC_TWILIO_AUTH_TOKEN');
+    expect(incomingCallDeps).not.toHaveBeenCalled();
+  });
+
+  it('names a restart that failed, with exit 1, and keeps the setting', async () => {
+    vi.mocked(startVoice).mockRejectedValueOnce(new Error('The voice process did not register with LiveKit; its log is x.'));
+    expect(await runPhone('incoming-call', 'on')).toBe(1);
+    expect(errors.join('\n')).toContain('The voice process did not restart');
+    expect(errors.join('\n')).toContain('omc phone start');
+    expect(readPhoneConfig().incomingCall).toBe(true);
+  });
+
+  it('off without the Twilio Auth Token exits 1 and changes nothing', async () => {
+    writePhoneConfig({ incomingCall: true });
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    expect(await runPhone('incoming-call', 'off')).toBe(1);
+    expect(deps.livekit.remove).not.toHaveBeenCalled();
+    expect(readPhoneConfig().incomingCall).toBe(true);
+  });
+
+  it('off works without the switch while the voice process is stopped, and starts nothing', async () => {
+    writePhoneConfig({ incomingCall: true });
+    delete process.env.OMC_PHONE;
+    vi.mocked(voiceRunning).mockReturnValue(false);
+    expect(await runPhone('incoming-call', 'off')).toBe(0);
+    expect(readPhoneConfig().incomingCall).toBe(false);
+    expect(startVoice).not.toHaveBeenCalled();
+  });
+
+  it('off refuses without the switch while the voice process runs, and changes nothing', async () => {
+    writePhoneConfig({ incomingCall: true });
+    delete process.env.OMC_PHONE;
+    expect(await runPhone('incoming-call', 'off')).toBe(3);
+    expect(errors.join('\n')).toContain('OMC_PHONE=1');
+    expect(incomingCallDeps).not.toHaveBeenCalled();
+    expect(readPhoneConfig().incomingCall).toBe(true);
+    expect(stopVoice).not.toHaveBeenCalled();
+  });
+
+  it('shows the incoming calls next to the missed call in status', async () => {
+    writePhoneConfig({ incomingCall: true });
+    expect(await runPhone('status')).toBe(0);
+    expect(logs).toContain('Missed call: off');
+    expect(logs).toContain('Incoming calls: on');
+    expect(allText()).not.toContain(OWNER);
   });
 });
 

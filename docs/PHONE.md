@@ -114,6 +114,23 @@ environment when it is set there, else from `secrets.env`, else it asks for it h
 from the environment and keeps a key already in `secrets.env`. Only the voice process of `claude-api` gets the key; the session
 never does. The package `livekit-plugins-anthropic` is one of the pinned packages that setup installs.
 
+## Silence guard
+
+With a direct model (`phone.model` other than `agent`), the voice process has a guard against the agent's own silence. It works
+in outgoing and in incoming calls.
+
+- **When it acts:** after the owner's words, when the agent stays silent for 6 seconds. The count starts when the owner's turn
+  is added and when the agent starts to think, and stops when the agent starts to speak. If the owner is still speaking when
+  the count ends, the count starts again.
+- **What it says:** one short sentence of apology in the language of the call, then the answer to the owner's last question.
+  The log gets a warning with the 6 seconds and no words of the call.
+- **Consent:** while a consent question is open, the guard stays silent. The owner answers that question first (see
+  [Consent by voice](#consent-by-voice)).
+- **Not the voicemail check:** an outgoing call ends when the owner says nothing for 45 seconds after the greeting. That
+  check is separate and applies to every model.
+- **Agent model:** the guard is not installed. The session waits as described in
+  [What the session may do](#what-the-session-may-do-and-what-it-refuses).
+
 ## Your first call
 
 1. Run `omc phone status`. It should show `Voice process: running` and a session state of `waiting`.
@@ -124,7 +141,7 @@ never does. The package `livekit-plugins-anthropic` is one of the pinned package
 Make the first call a short test: hang up once the greeting has played, so you know the phone works before a longer call.
 
 A call starts when you run `omc phone call`, or when you ask the session for a call (see "What the session may do"
-below). Every call goes to your own number, set at setup. The phone does not take calls that come in.
+below). Every call goes to your own number, set at setup. The phone does not take calls that come in, unless the incoming calls are on (see [Incoming calls](#incoming-calls)).
 
 `omc phone call` only requests the call: it returns once the voice agent has joined the call room, before your phone rings.
 If the phone does not ring, or nobody answers, read `run/voice.log` in the phone folder. It holds the refusal of the phone
@@ -192,7 +209,7 @@ Other refusals exit with code 1 and print the reason:
 | Code | Meaning |
 |---|---|
 | 0 | Done. For `omc phone prompt`, every state of the reply exits 0; the state is in its JSON line. |
-| 3 | Refused. The reason and the next step are printed. For `call` and `start` the session cannot answer. For `try`, `prompt`, `missed-call on`, `livekit install`, `livekit start` and `call-note on`, any refusal, including the switch being off. |
+| 3 | Refused. The reason and the next step are printed. For `call` and `start` the session cannot answer. For `try`, `prompt`, `missed-call on`, `incoming-call on`, `livekit install`, `livekit start` and `call-note on`, any refusal, including the switch being off. For `incoming-call off`, a refusal when a call is in progress or when the voice process runs without the switch. |
 | 1 | Any other refusal or failure. For `setup`, `start`, `call`, `supervise` and `service install`, this includes the switch being off. |
 
 ## Commands
@@ -207,13 +224,15 @@ work without it, so a phone that is switched off can still be stopped, inspected
 | `omc phone setup` | Installs the phone and asks for the settings. | yes |
 | `omc phone start` | Starts the voice process, waits up to 30 seconds until it is registered with LiveKit, and checks the session. | yes |
 | `omc phone stop` | Stops the voice process. A call in progress ends first. | no |
-| `omc phone status` | Shows the switch, the installation, the voice process, the call, the session, the missed call, the call notes and LiveKit. Shows no numbers and no keys. | no |
+| `omc phone status` | Shows the switch, the installation, the voice process, the call, the session, the missed call, the incoming calls, the call notes and LiveKit. Shows no numbers and no keys. | no |
 | `omc phone status --latency` | Also shows the silence before the answers, from the saved turns. | no |
 | `omc phone call` | Calls your own number. An agent runs it only when you asked for a call in this conversation. | yes |
 | `omc phone prompt` | Sends one prompt to a session and prints its answer as one JSON line. See [Prompts to a session](#prompts-to-a-session). | yes |
 | `omc phone try [--questions FILE]` | Runs a trial call that dials no number. See [Trial call](#trial-call). | yes |
 | `omc phone missed-call on <address>` | Answers a call from your own number with a busy signal, then calls you back. See [Missed call](#missed-call). | yes |
 | `omc phone missed-call off` | Gives the Twilio number its saved settings back and stops the receiver. | no |
+| `omc phone incoming-call on` | Lets a call from your own number reach a direct model. See [Incoming calls](#incoming-calls). | yes |
+| `omc phone incoming-call off` | Removes the LiveKit rule of the incoming calls and gives the Twilio number its saved trunk back. | no, unless the voice process runs |
 | `omc phone livekit install` | Writes the files of your own LiveKit and prints the firewall rules for Twilio. Starts nothing. See [Your own LiveKit](#your-own-livekit). | yes |
 | `omc phone livekit start` | Starts your own LiveKit. | yes |
 | `omc phone livekit stop` | Stops your own LiveKit. Its files stay. | no |
@@ -223,7 +242,7 @@ work without it, so a phone that is switched off can still be stopped, inspected
 | `omc phone service install` | On Linux, writes the systemd user unit of the phone and starts it, so the voice process runs without `omc phone start`. See [Running as a service](#running-as-a-service). | yes |
 | `omc phone service uninstall` | Stops the service and removes its unit. A call in progress ends first. | no |
 | `omc phone service status` | Shows whether the service runs, whether it starts at login, and whether its program still exists. | no |
-| `omc phone remove` | Stops and removes the service, when omc wrote its unit. Ends the call and the session, turns the missed call off, deletes the trunks, removes your own LiveKit and deletes the files. | no |
+| `omc phone remove` | Stops and removes the service, when omc wrote its unit. Ends the call and the session, turns the missed call off, deletes the trunks, removes your own LiveKit and deletes the files. It does not turn the incoming calls off: run `omc phone incoming-call off` first. | no |
 
 ## Trial call
 
@@ -260,7 +279,40 @@ seconds later the phone calls you back. Any other caller, and a hidden number, g
 - **Undo:** `omc phone missed-call off`. The number gets the voice settings it had before, and the receiver stops. The copy of
   those settings is in `run/`. If there is no copy, the number is not changed, and the command says so. `omc phone remove` does the same when the missed call is on.
 - **Status:** `omc phone status` shows `Missed call` and `Missed-call receiver`.
+- **With incoming calls:** the two cannot be on together. `missed-call on` is refused while the incoming calls are on, and
+  `incoming-call on` is refused while the missed call is on.
 - **Log:** the receiver logs the reason of a refusal only. Your number is written as `[owner number]`.
+
+## Incoming calls
+
+`omc phone incoming-call on` lets a call from your own number to your Twilio number reach a direct model, which answers you.
+Any other caller gets no model: the call ends.
+
+- **Default:** off. The setting is `incomingCall` in the `phone` object of `calls.json`.
+- **Who can call:** only your own number (`phone.ownerNumber`). The LiveKit inbound trunk takes calls from that number only, and
+  only from Twilio's signalling addresses. The voice process also checks the caller's number before a model starts. A caller
+  that has not joined after 15 seconds ends the call.
+- **Model:** a direct model answers (`phone.model` other than `agent`). The `agent` model takes no incoming call: the command
+  refuses it, and the voice process refuses the call too. Choose a direct model first (see [Models](#models)).
+- **Needs:** `OMC_PHONE=1`, a set up phone (account, number, your own number and the Twilio trunk `omc-phone` from setup), a LiveKit
+  Cloud address, `https://<project>.livekit.cloud`, the Twilio Auth Token (`OMC_TWILIO_AUTH_TOKEN` in the environment, else in
+  `secrets.env`, else typed hidden when asked; OMC does not store it), a number that no Twilio application answers, and the
+  missed call off. An address that is not LiveKit Cloud's is refused, so your own LiveKit (see [Your own LiveKit](#your-own-livekit)) cannot take incoming calls. A refusal changes nothing.
+- **Sends:** to the Twilio REST API: it reads your number, adds the origination address of your LiveKit Cloud project to the
+  trunk `omc-phone`, and moves your number onto that trunk. The number's previous trunk is saved in `run/incoming-call-number.json`.
+  To LiveKit Cloud: it creates an inbound SIP trunk and a dispatch rule, both named `omc-phone-incoming`, which start the phone
+  agent for each call.
+- **Cost:** Twilio bills the incoming call to your number as it bills any call to that number. That price is not in the Costs
+  table, and OMC does not compute it. The speech and room services in the Costs table bill the call too.
+- **Restart:** `on` and `off` restart the voice process when it runs, so that it reads the setting. A call in progress refuses the
+  change before anything changes (exit 3); run it after the call ends. When the restart fails, the command exits 1 and names the
+  next step: `omc phone stop`, then `omc phone start`.
+- **Undo:** `omc phone incoming-call off`. It removes the LiveKit rule, removes the origination address from the trunk, and puts
+  the number back on the trunk it had, or on none. It runs without `OMC_PHONE=1` only while the voice process is stopped.
+- **Status:** `omc phone status` shows `Incoming calls: on` or `off`.
+- **Remove:** `omc phone remove` does not turn the incoming calls off. It does not delete the LiveKit trunk and rule
+  `omc-phone-incoming`, and it does not move the number off the trunk `omc-phone` before it deletes that trunk. Run
+  `omc phone incoming-call off` before `omc phone remove`.
 
 ## Your own LiveKit
 
@@ -454,6 +506,8 @@ When its trunks cannot be removed, remove asks `Delete the phone files anyway? (
 console, and the outbound trunk `omc-phone-twilio` in LiveKit), then exits with code 1; any other answer keeps the settings. The same question comes when the phone's
 Python environment is missing and the install never finished. The settings are kept when the Twilio Auth Token is empty,
 and after any other failure of a step.
+
+Remove does not turn the incoming calls off: run `omc phone incoming-call off` before it (see [Incoming calls](#incoming-calls)).
 
 Remove does not close your Twilio or LiveKit accounts, does not release your phone number, and does not delete the
 voice you chose at Fish Audio. It changes no other number of your Twilio account: only the number of the missed call, and the trunks named `omc-phone`, are touched.

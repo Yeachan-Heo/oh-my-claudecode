@@ -3,10 +3,11 @@
  * one; the trial runs on the claude driver with the trial's access, unless the caller gives its own trial driver.
  *
  * Commands that start, change or call something need OMC_PHONE=1 and refuse without it, before anything is read or
- * changed: setup, start, call, supervise and service install exit 1; try, prompt, missed-call on, livekit install and start, and call-note
- * on exit 3. stop, status, remove, missed-call off, livekit stop and remove, and call-note off work without the switch,
- * so a phone that is switched off can still be stopped, inspected, undone and removed. service uninstall and service status
- * work without the switch too.
+ * changed: setup, start, call, supervise and service install exit 1; try, prompt, missed-call on, incoming-call on, livekit
+ * install and start, and call-note on exit 3. stop, status, remove, missed-call off, livekit stop and remove, and call-note off
+ * work without the switch, so a phone that is switched off can still be stopped, inspected, undone and removed. incoming-call
+ * off works without the switch only while the voice process is stopped: its restart starts a process. service uninstall and
+ * service status work without the switch too.
  * Exit codes: 0 done; 3 refused, with the reason and the next step printed; 1 any other failure.
  */
 import { existsSync, readFileSync } from 'node:fs';
@@ -17,6 +18,7 @@ import { placeCall, SESSION_WAITS, type CallSource } from '../../phone/call.js';
 import { phoneEnabled, readPhoneConfig, writePhoneConfig } from '../../phone/config.js';
 import { writeCallNote } from '../../phone/call-note.js';
 import { createClaudeDriver } from '../../phone/drivers/claude.js';
+import { disableIncomingCall, enableIncomingCall, incomingCallDeps } from '../../phone/incoming-call.js';
 import { livekitStatus, installLivekit, removeLivekit, startLivekit, stopLivekit } from '../../phone/livekit.js';
 import {
   detachedReceiver,
@@ -172,6 +174,22 @@ export function phoneCommand(options: PhoneCommandOptions): Command {
     .description('Turn off: the number gets its saved voice settings back, and the receiver stops')
     .action(async () => {
       process.exitCode = await attempt(() => missedCallOff(io));
+    });
+
+  const incoming = cmd
+    .command('incoming-call')
+    .description('Incoming calls: a call from the owner number reaches a direct model. Off by default');
+  incoming
+    .command('on')
+    .description('Turn on: the Twilio number routes its calls to the phone; needs LiveKit Cloud and a direct model, and no missed call')
+    .action(async () => {
+      process.exitCode = await switched(() => incomingCallOn(io), EXIT_REFUSED);
+    });
+  incoming
+    .command('off')
+    .description('Turn off: the LiveKit rule goes and the number gets its saved trunk back')
+    .action(async () => {
+      process.exitCode = await attempt(() => incomingCallOff(io));
     });
 
   const livekit = cmd.command('livekit').description('Your own LiveKit: its server, SIP service and Redis, in Docker on this computer');
@@ -444,6 +462,99 @@ async function missedCallOff(io: SetupIo): Promise<number> {
   return EXIT_DONE;
 }
 
+async function incomingCallOn(io: SetupIo): Promise<number> {
+  const dir = installedDirOrNull();
+  if (dir === null) {
+    console.error(NOT_INSTALLED);
+    return EXIT_REFUSED;
+  }
+  const refusal = voiceChangeRefusal();
+  if (refusal !== null) {
+    console.error(refusal);
+    return EXIT_REFUSED;
+  }
+  const token = await twilioTokenOrAsk(io);
+  if (token === '') {
+    console.error(TOKEN_NEEDED);
+    return EXIT_REFUSED;
+  }
+  const deps = incomingCallDeps(readPhoneConfig().accountId, token, venvPythonOf(dir), dir);
+  const outcome = await enableIncomingCall(deps);
+  if (!outcome.ok) {
+    console.error(outcome.hint);
+    return EXIT_REFUSED;
+  }
+  return applyIncomingCall('The incoming calls are on. A call from the owner number reaches the direct model.');
+}
+
+async function incomingCallOff(io: SetupIo): Promise<number> {
+  const dir = installedDirOrNull();
+  if (dir === null) {
+    console.error(NOT_INSTALLED);
+    return EXIT_REFUSED;
+  }
+  const refusal = voiceChangeRefusal();
+  if (refusal !== null) {
+    console.error(refusal);
+    return EXIT_REFUSED;
+  }
+  const token = await twilioTokenOrAsk(io);
+  if (token === '') {
+    console.error(TOKEN_NEEDED);
+    return EXIT_OTHER;
+  }
+  const deps = incomingCallDeps(readPhoneConfig().accountId, token, venvPythonOf(dir), dir);
+  const outcome = await disableIncomingCall(deps);
+  if (!outcome.ok) {
+    console.error(outcome.hint);
+    return EXIT_REFUSED;
+  }
+  return applyIncomingCall('The incoming calls are off.');
+}
+
+/**
+ * A change the voice process reads at start restarts it. A call in progress is never cut, so the change is refused before
+ * anything changes. A restart starts a process, so a voice process that runs needs the switch for it.
+ */
+function voiceChangeRefusal(): string | null {
+  if (callActive()) return 'A call is in progress. Run omc phone incoming-call after it ends.';
+  if (voiceRunning() && !phoneEnabled()) {
+    return 'The voice process runs, and restarting it needs OMC_PHONE=1. Set OMC_PHONE=1, or run omc phone stop first.';
+  }
+  return null;
+}
+
+/**
+ * Writes the settings the voice process reads at start, then restarts it when it runs: stop, then start, as setup restarts it
+ * on a new version. Without a voice process, the next start reads the settings.
+ */
+async function applyIncomingCall(done: string): Promise<number> {
+  writeRuntimeFile(readPhoneConfig());
+  if (!voiceRunning()) {
+    console.log(`${done} The voice process reads it when omc phone start runs it.`);
+    return EXIT_DONE;
+  }
+  try {
+    await stopVoice();
+    await startVoice();
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'unknown error';
+    console.error(`${done} The voice process did not restart: ${reason} Run omc phone stop, then omc phone start.`);
+    return EXIT_OTHER;
+  }
+  console.log(`${done} The voice process was restarted to read it.`);
+  return EXIT_DONE;
+}
+
+/** Whether the incoming calls are on in calls.json. A settings error reads as unknown. */
+function incomingCallState(): string {
+  try {
+    return readPhoneConfig().incomingCall ? 'on' : 'off';
+  } catch {
+    return 'unknown';
+  }
+}
+
 async function livekitInstall(): Promise<number> {
   const result = await installLivekit();
   if (!result.ok) {
@@ -544,6 +655,7 @@ async function statusCommand(driver: SessionDriver, io: SetupIo, latency: boolea
   console.log(`Call: ${callActive() ? 'in progress' : 'none'}`);
   console.log(`Session: ${await sessionState(driver)}`);
   for (const line of missedCallLines()) console.log(line);
+  console.log(`Incoming calls: ${incomingCallState()}`);
   console.log(`Call notes: ${callNotesState()}`);
   for (const line of await livekitLines()) console.log(line);
   if (!latency) return EXIT_DONE;
