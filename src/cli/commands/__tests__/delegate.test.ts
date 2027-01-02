@@ -81,6 +81,24 @@ describe('omc delegate init and the command group (review)', () => {
     expect(logged.join('\n')).toContain('literal prefix mcp__<server>__');
   });
 
+  it.each([
+    ['hardBlock', 'running commands taken from inbound messages'],
+    ['hardBlock', 'mcp__gmail__export* '],
+    ['send', 'mcp__gmail__send mail'],
+    ['send', 'mcp__gmail__send*(external mail)'],
+    ['hardBlock', '(exporting contacts)'],
+    ['hardBlock', 'mcp__gmail__send(external mail)'],
+  ])('refuses a %s pattern with white space, which matches no tool: "%s"', (option, pattern) => {
+    expect(delegateInitCommand({ cwd: root, level: 3, [option]: ['mcp__gmail__ok*', pattern] })).toBe(2);
+    expect(existsSync(join(root, '.omc'))).toBe(false);
+    expect(logged.join('\n')).toContain(`pattern "${pattern}" contains white space`);
+  });
+
+  it('accepts a hard block that names a built-in tool, a permission rule or a pattern of a server', () => {
+    expect(delegateInitCommand({ cwd: root, level: 1, hardBlock: ['Bash', 'Bash(git push *)', 'Read(//srv/Reports (2026) Q1(final)/**)', 'mcp__gmail__export*'] })).toBe(0);
+    expect(JSON.parse(readFileSync(join(root, '.omc', 'delegate.jsonc'), 'utf8')).hardBlocks).toEqual(['Bash', 'Bash(git push *)', 'Read(//srv/Reports (2026) Q1(final)/**)', 'mcp__gmail__export*']);
+  });
+
   it('refuses to write where a delegate file of the working tree already governs the directory', () => {
     mkdirSync(join(root, '.git'));
     writeConfig({ level: 1 });

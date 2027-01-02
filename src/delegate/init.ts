@@ -40,6 +40,14 @@ export function initDelegateFile(options: DelegateInitOptions): DelegateInitResu
   };
   const parsed = parseDelegateConfig(JSON.stringify(document));
   if (parsed.config === null) throw new Error(parsed.findings.join('; '));
+  // A tool name has no white space, so such a pattern would be written and never match. Only a hard block that is
+  // a permission rule of a built-in tool, as `Bash(git push *)`, may hold some in its parentheses: the rule goes to `permissions.deny`.
+  const rule = /^[A-Z][A-Za-z]*\(.*\)$/;
+  const names = [...Object.values(document.tools).flat(), ...document.hardBlocks.filter((pattern) => !rule.test(pattern))];
+  const blank = names.find((pattern) => /\s/.test(pattern));
+  if (blank !== undefined) {
+    throw new Error(`pattern "${blank}" contains white space and matches no tool: give a tool name pattern such as mcp__<server>__export* or Bash`);
+  }
   for (const [klass, patterns] of Object.entries(document.tools)) {
     const unanchored = patterns.find((pattern) => !MCP_PREFIX.test(pattern));
     if (unanchored !== undefined) {
