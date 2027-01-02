@@ -383,15 +383,14 @@ class Commands:
             if outcome is None:
                 continue
             self._write_hang_up(folder, status, outcome)
-            if outcome[0] in _WAITING_STATES and self._waited_too_long(meta):
-                self._procs.pop(folder.name, None)
-                shutil.rmtree(folder, ignore_errors=True)
-                continue
             sentence = self._sentence(outcome[0], name, outcome[1])
             if _read_said(folder) == sentence:
-                # Said before, but its folder was not removed then: only the removal is left.
+                # Said before: a final outcome's folder is removed now, a waiting one's only once it is a week old.
                 if outcome[0] not in _WAITING_STATES:
                     self.told(folder.name, sentence)
+                elif self._waited_too_long(meta):
+                    self._procs.pop(folder.name, None)
+                    shutil.rmtree(folder, ignore_errors=True)
                 continue
             pairs.append((folder.name, sentence))
         return pairs

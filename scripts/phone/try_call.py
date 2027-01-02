@@ -213,8 +213,14 @@ def summary_of(answered: Sequence[float], unanswered: int) -> dict[str, Any]:
 class _TrialCommands:
     """The commands of a trial: each command is refused at once, so nothing reaches an OMC session."""
 
+    def speech(self, text: str) -> str:
+        return text
+
     def request(self, address: str, name: str, text: str, refusal: str | None) -> Start:
         return Start(False, TRIAL_COMMAND_REFUSAL)
+
+    def current(self, folder: str, sentence: str) -> bool:
+        return False
 
     def decided(self, decision: Decision) -> Decided:
         return Decided(None, False)

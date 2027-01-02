@@ -427,6 +427,19 @@ class CommandsTest(unittest.TestCase):
                 self.assertEqual(self.spoken(), [])
                 self.assertEqual(self.folders(), [])
 
+    def test_waiting_command_never_said_is_said_once_a_week_after_it_was_sent(self):
+        for state in ("blokada", "bez_wyniku"):
+            with self.subTest(state=state):
+                self.clock.now = SPOKEN
+                self.ask(f"Polecenie {state}.")
+                self.answer("tak")
+                self.sender_writes(state)
+                self.clock.now += commands.RESULT_WAIT_S
+                self.assertEqual(len(self.spoken()), 1)
+                self.assertEqual(len(self.folders()), 1)
+                self.assertEqual(self.spoken(), [])
+                self.assertEqual(self.folders(), [])
+
     def test_after_restart_a_dead_sender_with_pid_is_lost(self):
         self.ask()
         self.answer("tak")

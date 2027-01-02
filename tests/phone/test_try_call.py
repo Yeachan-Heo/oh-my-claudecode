@@ -30,7 +30,8 @@ except ImportError as exc:
 import agent  # noqa: E402
 import config  # noqa: E402
 import lang  # noqa: E402
-from fakes import FakeAgentSession, make_config  # noqa: E402
+from consent import Consent  # noqa: E402
+from fakes import FakeAgentSession, FakeState, make_config, make_context  # noqa: E402
 from try_call import Caller, Heard, Step  # noqa: E402
 
 LOUD = array.array("h", [1000]).tobytes()
@@ -386,6 +387,21 @@ class TrialDirectModelTest(unittest.IsolatedAsyncioTestCase):
         refused = direct.commands.request("omc-sesja", "projekt", "usun plik", refusal=None)
         self.assertEqual((refused.asked, refused.text), (False, try_call.TRIAL_COMMAND_REFUSAL))
         self.assertEqual(direct.commands.collect(), [])
+
+
+class TrialCommandsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_prepare_command_in_a_trial_is_refused_and_sends_nothing(self) -> None:
+        pack = lang.load("pl-PL")
+        direct = agent._Direct(
+            state=FakeState(), consent=Consent("pl-PL"), commands=try_call._TrialCommands()
+        )
+        assistant = agent.Assistant(make_context(), pack, direct)
+        session = FakeAgentSession()
+        with mock.patch.object(agent.send, "check", return_value=None):
+            result = await assistant.prepare_command(SimpleNamespace(session=session), "praca", "Poluzuj.")
+
+        self.assertEqual(result, try_call.TRIAL_COMMAND_REFUSAL)
+        self.assertEqual(session.said, [])
 
 
 class _FakeTTS:
