@@ -91,6 +91,10 @@ describe('dropped leader lines that the worker changed in several steps', () => 
       before: list('  "safe",'), dropped: list('  "safe",', '  "fast",'), kept: list('  "safe",', '  other.mode(1),'),
       edits: [{ 'x.ts': list('  "safe",', '  slowMode(),') }, { 'x.ts': list('  "safe",', '  other.mode(1),') }],
     }],
+    ['replaced a call with a declaration and another call in one line', {
+      before: plain, dropped: text('first();', 'enableFast();', 'last();'), kept: text('first();', 'function noop() {} enableSlow();', 'last();'),
+      edits: [{ 'x.ts': text('first();', 'function noop() {} enableSlow();', 'last();') }],
+    }],
     ['replaced a call with a tagged template', {
       before: plain, dropped: text('first();', 'enableFast();', 'last();'), kept: text('first();', 'enableSlow`slow`;', 'last();'),
       edits: [{ 'x.ts': text('first();', 'enableSlow`slow`;', 'last();') }],

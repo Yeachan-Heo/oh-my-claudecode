@@ -37,6 +37,7 @@ describe('a long line', () => {
     ['one word', 'a'], ['words', 'word '], ['encoded data', 'aGVsbG8+/'], ['spaces', ' '], ['commas', 'a,'], ['brackets', '['], ['words and brackets', 'a['],
     ['angle brackets', 'a<'], ['round brackets', '('], ['words and round brackets', 'a ('], ['backticks', 'a`'], ['quotes', '"\\'], ['slashes', '=/['],
     ['comment signs', '/*'], ['questions', 'a?'], ['names with dots', 'a.'], ['equal signs', 'a='], ['numbers', '1'],
+    ['declarations', 'function a(){}'], ['declarations of values', 'const a=function(){};'], ['methods', 'a(){}'], ['open bodies', 'function a(){'],
   ];
 
   it.each(shapes)('is read fast: %s', (_name, part) => {
