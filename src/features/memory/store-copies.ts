@@ -137,6 +137,7 @@ const READ_STORES: ReadonlySet<string> = new Set([
   'decision-trail',
   'shared-memory',
   'observations',
+  'events-session-summaries',
   'auto-memory',
   'media-memory',
   'mem-index',
@@ -160,6 +161,18 @@ const READ_STORES: ReadonlySet<string> = new Set([
   'ralph-progress',
   'memory-palace',
 ]);
+
+/** The events database holds the session summaries in these tables. Only events-session-summaries searches them, so a copy in them is named once. */
+const SUMMARY_TABLES: ReadonlySet<string> = new Set(['summaries', 'session_summaries']);
+
+/**
+ * Whether a store searches a table of a database. observations and events-session-summaries share the events database and split its
+ * tables between them; every other store searches all the tables of its databases.
+ */
+function searchesTable(storeId: string, table: string): boolean {
+  if (storeId !== 'observations' && storeId !== 'events-session-summaries') return true;
+  return SUMMARY_TABLES.has(table) === (storeId === 'events-session-summaries');
+}
 
 interface Needle {
   text: string;
@@ -360,7 +373,7 @@ function searchStore(
       }
       budget -= size;
     }
-    const outcome = scanFile(path, size, pattern);
+    const outcome = scanFile(path, size, pattern, store.id);
     if ('reason' in outcome) {
       result.unchecked.push({ storeId: store.id, path, reason: outcome.reason });
     } else if (outcome.match !== null) {
@@ -423,8 +436,8 @@ function limitReached(storeId: string, path: string, unchecked: UncheckedPlace[]
   }
 }
 
-function scanFile(path: string, size: number, pattern: Pattern): Outcome {
-  if (DATABASE_FILE.test(path)) return scanDatabase(path, pattern);
+function scanFile(path: string, size: number, pattern: Pattern, storeId: string): Outcome {
+  if (DATABASE_FILE.test(path)) return scanDatabase(path, pattern, storeId);
   if (size > READ_LIMIT_BYTES) return { reason: `larger than the read limit of ${READ_LIMIT_TEXT}: not read` };
   let text: Buffer;
   try {
@@ -459,7 +472,7 @@ function lineRows(lines: readonly string[], holds: (line: string) => boolean): C
   return rows;
 }
 
-function scanDatabase(path: string, pattern: Pattern): Outcome {
+function scanDatabase(path: string, pattern: Pattern, storeId: string): Outcome {
   let database: FtsDatabase;
   try {
     database = openFtsDatabaseReadOnly(path);
@@ -467,7 +480,7 @@ function scanDatabase(path: string, pattern: Pattern): Outcome {
     return { reason: `database cannot be opened: ${errorMessage(error)}` };
   }
   try {
-    const tables = tablesOf(database.db);
+    const tables = tablesOf(database.db).filter(table => searchesTable(storeId, table.name));
     const match = matchInDatabase(database.db, tables, pattern);
     return { match, rows: match === null ? [] : rowsInDatabase(database.db, tables, pattern, match) };
   } catch (error) {

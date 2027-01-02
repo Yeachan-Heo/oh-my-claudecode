@@ -11,6 +11,7 @@
     "claude-notes",
     "consolidate-runs",
     "decision-trail",
+    "events-session-summaries",
     "global-library",
     "global-library-index",
     "global-recall-state",

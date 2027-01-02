@@ -76,8 +76,13 @@ function seedStore(store: MemoryStore, text: string): void {
   if (DATABASE_FILE.test(path)) {
     const database = openFtsDatabase(path);
     try {
-      database.db.exec('CREATE TABLE IF NOT EXISTS notes (body TEXT)');
-      database.db.prepare('INSERT INTO notes (body) VALUES (?)').run(text);
+      if (store.id === 'events-session-summaries') {
+        database.db.exec('CREATE TABLE IF NOT EXISTS summaries (investigated TEXT)');
+        database.db.prepare('INSERT INTO summaries (investigated) VALUES (?)').run(text);
+      } else {
+        database.db.exec('CREATE TABLE IF NOT EXISTS notes (body TEXT)');
+        database.db.prepare('INSERT INTO notes (body) VALUES (?)').run(text);
+      }
     } finally {
       database.close();
     }
@@ -436,6 +441,32 @@ describe('copies of an entry in the other stores', () => {
     seedStore(registered('observations'), summary);
     expect(copiesIn('observations', body)).toEqual([
       expect.objectContaining({ match: 'similar', rows: [{ kind: 'row', table: 'notes', rowid: 1, column: 'body', text: summary }] }),
+    ]);
+  });
+
+  it('finds the text of a summary row and of an extract in the events database once each, under events-session-summaries', () => {
+    const summary = 'Investigated the port table of the events database and its summary rows.';
+    const extract = 'The extract keeps the reservation of port 9090 for the build team.';
+    const database = firstPathOf(registered('events-session-summaries'));
+    mkdirSync(dirname(database), { recursive: true });
+    const events = openFtsDatabase(database);
+    try {
+      events.db.exec('CREATE TABLE summaries (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, ts INTEGER NOT NULL, investigated TEXT NOT NULL, learned TEXT NOT NULL, completed TEXT NOT NULL, notes TEXT NOT NULL)');
+      events.db.exec("CREATE TABLE session_summaries (id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL UNIQUE, producer TEXT NOT NULL, checkout TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL, extract TEXT NOT NULL DEFAULT '', deleted_at INTEGER)");
+      events.db.prepare("INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES ('sess-1', 1000, ?, '', '', '')").run(summary);
+      events.db.prepare("INSERT INTO session_summaries (session, producer, ts, extract) VALUES ('sess-2', 'extract', 2000, ?)").run(extract);
+    } finally {
+      events.close();
+    }
+
+    const summaryCopies = findTextCopies(project, { title: '', body: summary }).copies;
+    expect(summaryCopies).toEqual([
+      expect.objectContaining({ storeId: 'events-session-summaries', path: database, match: 'exact', rows: [{ kind: 'row', table: 'summaries', rowid: 1, column: 'investigated', text: summary }] }),
+    ]);
+
+    const extractCopies = findTextCopies(project, { title: '', body: extract }).copies;
+    expect(extractCopies).toEqual([
+      expect.objectContaining({ storeId: 'events-session-summaries', path: database, match: 'exact', rows: [{ kind: 'row', table: 'session_summaries', rowid: 1, column: 'extract', text: extract }] }),
     ]);
   });
 });
