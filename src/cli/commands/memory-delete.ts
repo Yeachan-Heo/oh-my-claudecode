@@ -28,6 +28,7 @@ import {
   purgeCopies,
   type SnapshotCopy,
 } from '../../features/memory/purge-copies.js';
+import { noProjectOf } from '../../lib/memory-location.js';
 import { terminalText } from '../../lib/terminal-text.js';
 
 export interface MemoryDeleteOptions {
@@ -195,6 +196,8 @@ export async function memoryDeleteCommand(
   const alsoBackups = options.alsoBackups === true;
   const scope: PurgeScope = options.global === true ? 'global' : 'project';
   const otherScope: PurgeScope = scope === 'global' ? 'project' : 'global';
+  // The home directory is in no project: a library entry of it has no project memory to read for the hint.
+  const fromHome = scope === 'global' && noProjectOf(project)?.kind === 'home';
   let plan: PurgePlan;
   let copies: CopyList;
   let otherHolds: boolean;
@@ -202,7 +205,7 @@ export async function memoryDeleteCommand(
     plan = planPurge(project, id, scope);
     copies = listCopies(project, id, scope);
     // The other place is read for the hint only: the library, never the memory of the other projects.
-    otherHolds = planPurge(project, id, otherScope, false).items.some(holdsEntry);
+    otherHolds = !fromHome && planPurge(project, id, otherScope, false).items.some(holdsEntry);
   } catch (error) {
     console.error(`memory delete failed: ${errorMessage(error)}`);
     return 1;

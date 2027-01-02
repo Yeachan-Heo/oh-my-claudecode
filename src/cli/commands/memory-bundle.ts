@@ -47,6 +47,7 @@ import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { GBRAIN_IMPORT_DEFAULT_LIMIT, importGbrainPages } from '../../features/memory-bundle/gbrain-import.js';
 import { normalizeGbrainBin, normalizeGbrainPrefix } from '../../features/memory-publish/gbrain.js';
 import { importReverieDb, type ReverieImportReport } from '../../features/memory-bundle/reverie-import.js';
+import { createInterface } from 'node:readline/promises';
 
 const LOCK_TIMEOUT_MS = 5_000;
 
@@ -303,6 +304,12 @@ export interface MemoryImportFromOptions {
   verify?: boolean;
   /** reverie: entries with this tag are left out; repeatable. */
   excludeTag?: string[];
+  /** reverie: the new pages get the owner's origin. Asks one question first; needs --apply. */
+  asOwner?: boolean;
+  /** reverie: approves the pages this run writes, as the preview shows them. Asks one question first; needs --apply. */
+  approve?: boolean;
+  /** reverie: answers the questions of --as-owner and --approve. Without it the terminal is asked. */
+  confirm?: (question: string) => Promise<boolean>;
   /** gbrain: pages taken in this run (default 50). */
   limit?: number;
   /** gbrain: only pages of this type. */
@@ -392,7 +399,7 @@ function importJsonl(file: string, projectRoot: string, apply: boolean): number 
  * vectors could not be refreshed, or --verify found differences. Each dropped row is a difference for --verify.
  * Held pages are listed and do not change the exit code; the entries that are already in order are not listed.
  */
-function printReverieReport(report: ReverieImportReport): number {
+function printReverieReport(report: ReverieImportReport, asking = false): number {
   const counts = new Map<string, number>();
   // Held entries are counted and listed only from report.held.
   for (const item of report.items) if (item.action !== 'held') counts.set(item.action, (counts.get(item.action) ?? 0) + 1);
@@ -406,10 +413,12 @@ function printReverieReport(report: ReverieImportReport): number {
   console.log(`${report.applied ? 'applied' : 'preview'}: ${summary}; written ${report.written}, journal only ${report.journalOnly}, left out by the mapping ${report.omitted}, dropped ${report.dropped.length}, held ${report.held.length}, failed ${report.failures.length}`);
   console.log(`replacements: ${report.replacements.applied} applied, ${report.replacements.alreadyDone} already done, ${report.replacements.ready} ready`);
   for (const blocked of report.replacements.blocked) console.log(`replacement blocked ${blocked.from}: ${blocked.reason}`);
+  if (asking) for (const sum of report.sums) console.log(`sum ${sum.filename} ${sum.sha256}`);
+  if (report.approved > 0) console.log(`approved ${report.approved} pages, as shown`);
   if (report.secretIds.length > 0) console.log(`entries with a secret (values not shown): ${report.secretIds.join(', ')}`);
   for (const warning of report.warnings) console.error(`warning: ${warning}`);
   if (report.historyRequired && !report.applied) console.log('--apply needs OMC_WIKI_HISTORY=1 for this import: updates, restores, replacements and withdrawals are written only with it');
-  if (!report.applied) console.log('nothing written; add --apply to write');
+  if (!report.applied && !asking) console.log('nothing written; add --apply to write');
   if (report.indexError !== null) console.error(`index and vectors were not refreshed: ${report.indexError}; the import is kept`);
   let failed = report.indexError !== null || report.dropped.length > 0 || report.failures.length > 0
     || report.items.some((item) => item.action === 'refused');
@@ -420,6 +429,47 @@ function printReverieReport(report: ReverieImportReport): number {
     if (differences > 0) failed = true;
   }
   return failed ? 1 : 0;
+}
+
+/** Asks a yes-or-no question on the terminal. Without a terminal nothing can be confirmed: it throws before anything is written. */
+async function askTerminal(question: string): Promise<boolean> {
+  if (process.stdin.isTTY !== true) throw new Error('--as-owner and --approve ask a question first: run them in a terminal');
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    return /^y(es)?$/i.test((await rl.question(question)).trim());
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * `--as-owner` and `--approve` with `--apply`. The preview runs first, with the same origin, and prints the sums the write would use. Each
+ * flag then asks one question, and a refused question writes nothing. The write gives the owner's origin only to the new pages the preview
+ * listed, and approves only the pages whose text is the sum the preview showed.
+ */
+async function reverieWithConsent(projectRoot: string, dbPath: string, options: MemoryImportFromOptions): Promise<number> {
+  const ask = options.confirm ?? askTerminal;
+  const common = { projectRoot, dbPath, excludeTags: options.excludeTag, env: options.env, asOwner: options.asOwner === true };
+  const preview = await importReverieDb({ ...common, apply: false, verify: false });
+  const creates = preview.items.filter((item) => item.action === 'create').length;
+  printReverieReport(preview, true);
+  if (options.asOwner === true && creates > 0
+    && !(await ask(`Give the ${creates} new pages the origin owner instead of imported? [y/N] `))) {
+    console.log('not applied: nothing written');
+    return 1;
+  }
+  if (options.approve === true && preview.sums.length > 0
+    && !(await ask(`Approve the ${preview.sums.length} pages shown above as they are shown; a page listed as held is not approved? [y/N] `))) {
+    console.log('not applied: nothing written');
+    return 1;
+  }
+  return printReverieReport(await importReverieDb({
+    ...common,
+    apply: true,
+    verify: options.verify === true,
+    approve: options.approve === true,
+    shown: preview.sums,
+  }));
 }
 
 function parseSectionList(value: string | undefined): number[] | undefined {
@@ -439,6 +489,8 @@ function importFlagProblem(target: string | undefined, file: string | undefined,
       ...(options.global === true ? ['--global'] : []),
       ...(options.verify === true ? ['--verify'] : []),
       ...(options.excludeTag !== undefined && options.excludeTag.length > 0 ? ['--exclude-tag'] : []),
+      ...(options.asOwner === true ? ['--as-owner'] : []),
+      ...(options.approve === true ? ['--approve'] : []),
     ];
     return given.length === 0 ? null : `${given.join(', ')} ${given.length === 1 ? 'works' : 'work'} only with --from reverie`;
   }
@@ -578,6 +630,10 @@ export async function memoryImportFromCommand(from: string, options: MemoryImpor
       if (options.file === undefined) throw new Error('give the reverie database to read with --file <db>');
       if (options.global !== true) throw new Error('a reverie import writes to the global library: add --global');
       if (options.apply === true && options.dryRun === true) throw new Error('--apply and --dry-run cannot be given together');
+      if ((options.asOwner === true || options.approve === true) && options.apply !== true) {
+        throw new Error('--as-owner and --approve write only with --apply');
+      }
+      if (options.asOwner === true || options.approve === true) return await reverieWithConsent(projectRoot, options.file, options);
       return printReverieReport(await importReverieDb({
         projectRoot,
         dbPath: options.file,
@@ -829,6 +885,8 @@ export function registerMemoryBundleCommands(memoryCmd: Command): void {
     .option('--global', 'reverie: import into the global library (required)')
     .option('--verify', 'reverie: compare the library with the database after the run; reports what still differs')
     .option('--exclude-tag <tag>', 'reverie: leave out the entries with this tag; repeat for more', (value: string, previous: string[]) => [...previous, value], [] as string[])
+    .option('--as-owner', 'reverie: give the new pages the owner origin instead of imported; asks first (with --apply)')
+    .option('--approve', 'reverie: approve the pages this run writes, as the preview shows them; asks first (with --apply)')
     .option('--limit <n>', 'gbrain: pages taken in this run (default 50)')
     .option('--type <type>', 'gbrain: only pages of this type')
     .option('--slug-prefix <prefix>', 'gbrain: only pages whose slug starts with this')

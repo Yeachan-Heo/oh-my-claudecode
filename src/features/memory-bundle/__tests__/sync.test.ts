@@ -659,7 +659,7 @@ describe('omc memory sync', () => {
 
   it('pulls a skill again after its write failed: the device keeps its version, and the next pull writes the new one', async () => {
     const a = tempDir('omc-sync-retry-a-');
-    const b = tempDir('omc-sync-retry-b-');
+    const b = realpathSync.native(tempDir('omc-sync-retry-b-'));
     setDeviceId(a, 'a-device');
     setDeviceId(b, 'b-device');
     const source = join(a, '.omc', 'skills', 'deploy', 'SKILL.md');
@@ -691,7 +691,7 @@ describe('omc memory sync', () => {
 
   it('takes the incoming skill on the next pull when the first write of it failed over a local skill that was never synced', async () => {
     const a = tempDir('omc-sync-retry-new-a-');
-    const b = tempDir('omc-sync-retry-new-b-');
+    const b = realpathSync.native(tempDir('omc-sync-retry-new-b-'));
     setDeviceId(a, 'a-device');
     setDeviceId(b, 'b-device');
     const source = join(a, '.omc', 'skills', 'deploy', 'SKILL.md');

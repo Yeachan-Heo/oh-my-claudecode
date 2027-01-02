@@ -38,14 +38,24 @@ import { listEntries } from '../../features/memory/entries.js';
 import { readModelThreshold } from '../../features/memory/calibration-store.js';
 import { readNativeMemoryEntries } from '../../features/memory/native-source.js';
 import { historyEnabled } from './history.js';
-import { type MemoryRankCandidate, type MemoryRankKind, type MemoryRankReason, rankMemory } from './memory-rank.js';
+import {
+  type MemoryRankCandidate,
+  type MemoryRankKind,
+  type MemoryRankReason,
+  rankMemory,
+  searchedTagsOf,
+} from './memory-rank.js';
 import { insertTrigrams, searchTrigrams, type TrigramDoc } from './memory-trigram.js';
 import { getWikiDir, isActivePage, isPageFilename, parseFrontmatter, readAllPages } from './storage.js';
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import type { WikiOrigin, WikiPage } from './types.js';
 
-/** Bump when the table layout, the search tokens or a stored value changes; a stored index with another version is rebuilt. */
+/**
+ * Bump when the table layout, the search tokens or a stored value changes; a stored index with another version is rebuilt.
+ * Changing which tag words are searched does not bump it: an index that still holds the words of type tags finds no hit by them,
+ * because memory-rank.ts drops those tags from the words of an entry.
+ */
 export const MEMORY_INDEX_SCHEMA_VERSION = 12;
 
 /**
@@ -791,7 +801,7 @@ export function cosine(a: ArrayLike<number>, b: ArrayLike<number>): number {
 
 /** The text a document is embedded from; built from a stored row too, so a fill needs no source file. */
 function embeddingText(doc: { title: string; aliases: string[]; tags: string[]; content: string }): string {
-  return [doc.title, doc.aliases.join(' '), doc.tags.join(' '), doc.content].join('\n');
+  return [doc.title, doc.aliases.join(' '), searchedTagsOf(doc.tags).join(' '), doc.content].join('\n');
 }
 
 const SCHEMA_STATEMENTS = [
@@ -936,7 +946,7 @@ function insertDocs(db: FtsDatabase['db'], docs: MemoryDoc[]): void {
       insertFts.run(
         ftsTextOf(doc.title),
         ftsTextOf(doc.aliases.join(' ')),
-        ftsTextOf(doc.tags.join(' ')),
+        ftsTextOf(searchedTagsOf(doc.tags).join(' ')),
         ftsTextOf(doc.content),
         doc.key,
       );
@@ -1818,7 +1828,7 @@ function rankCandidateOf(doc: MemoryDoc, project: string, meaning: number | unde
 
 /** The text the trigram table holds for a document: its fields, one per line. */
 function trigramDocOf(doc: MemoryDoc): TrigramDoc {
-  return { key: doc.key, text: [doc.title, doc.aliases.join(' '), doc.tags.join(' '), doc.content].join('\n') };
+  return { key: doc.key, text: [doc.title, doc.aliases.join(' '), searchedTagsOf(doc.tags).join(' '), doc.content].join('\n') };
 }
 
 /**

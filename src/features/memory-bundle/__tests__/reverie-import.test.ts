@@ -19,6 +19,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, join, relative, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -27,6 +28,7 @@ import { getWikiDir, listPages, readAllPages, writePage, writePageUnsafe } from 
 import { RECEIPTS_DIR, readReceipt, runWikiLifecycle, type WikiLifecycleInput } from '../../../hooks/wiki/lifecycle.js';
 import { globalIndexPath, searchGlobalLibrary } from '../../../hooks/wiki/memory-index.js';
 import { WIKI_SCHEMA_VERSION, type WikiPage } from '../../../hooks/wiki/types.js';
+import { approvedHashesUnder, GLOBAL_STORAGE_KEY } from '../../memory/approvals.js';
 import { globalWikiOf } from '../../memory/global.js';
 import {
   type ReverieEntity,
@@ -976,6 +978,7 @@ describe('omc memory import --from reverie', () => {
     expect(lifecycleOf('a1')).toBe('superseded');
     expect(supersededByOf('a1')).toBe(pageById('x1').filename);
     expect(held.dropped).toEqual([]);
+    expect(held.held).toEqual(expect.arrayContaining([{ id: 'a1', reason: expect.stringContaining('excluded by tag') }]));
     await expectRepeatChangesNothing(tagged, { excludeTags: ['hold'] });
 
     const untagged = await run(replacing, { apply: true, verify: true });
@@ -984,6 +987,52 @@ describe('omc memory import --from reverie', () => {
     expect(supersededByOf('a1')).toBe(pageById('x1').filename);
     expect(untagged.dropped).toEqual([]);
     expect(untagged.verifyDiffs).toEqual([]);
+  });
+
+  it('an excluded entry with a mention, a link and a replacement is not dropped, and --verify finds no difference', async () => {
+    const source: ReverieSnapshot = {
+      ...snapshot([fact('a1', 'Alpha fact text', CREATED_A1, { supersededBy: 'a2', tags: ['hold'] }), a2()], [{ from: 'a1', to: 'a2' }]),
+      entities: [{ id: 'e1', name: 'Gamma entity', entityType: 'project', createdAt: '2026-02-06T00:00:00.000Z' }],
+      mentions: [{ memoryId: 'a1', entityId: 'e1', role: null }],
+      edges: [{ srcId: 'a1', dstId: 'a2', edgeType: 'related', weight: null, createdAt: CREATED_A1 }],
+      legacyLinks: [{ factId: 'a1', episodeId: 'ep1', linkType: 'evidence' }],
+    };
+
+    const report = await run(source, { apply: true, verify: true, excludeTags: ['hold'] });
+
+    expect(report.dropped).toEqual([]);
+    expect(report.failures).toEqual([]);
+    expect(report.verifyDiffs).toEqual([]);
+    expect(readAllPages(libraryRoot()).map((page) => page.frontmatter.imported_from?.id).sort()).toEqual(['a2', 'e1']);
+    await expectRepeatChangesNothing(source, { excludeTags: ['hold'] });
+  });
+
+  it('a mention of a row that is not in the database is still dropped beside an excluded entry with a mention', async () => {
+    const source: ReverieSnapshot = {
+      ...snapshot([fact('a1', 'Alpha fact text', CREATED_A1, { tags: ['hold'] }), a2()]),
+      entities: [{ id: 'e1', name: 'Gamma entity', entityType: 'project', createdAt: '2026-02-06T00:00:00.000Z' }],
+      mentions: [
+        { memoryId: 'a1', entityId: 'e1', role: null },
+        { memoryId: 'ghost', entityId: 'e1', role: null },
+      ],
+    };
+
+    const report = await run(source, { apply: true, verify: true, excludeTags: ['hold'] });
+
+    expect(report.dropped).toEqual([expect.objectContaining({ table: 'entity_mentions', id: 'ghost' })]);
+    expect(report.verifyDiffs).toEqual([]);
+  });
+
+  it('a fact replaced by an excluded fact is listed as held, is not dropped, and is not marked as replaced', async () => {
+    const replacing = snapshot([a1To('x1'), x1('Target rule text', { tags: ['hold'] })], [{ from: 'a1', to: 'x1' }]);
+
+    const report = await run(replacing, { apply: true, verify: true, excludeTags: ['hold'] });
+
+    expect(report.held).toEqual([{ id: 'a1', reason: expect.stringContaining('excluded by tag') }]);
+    expect(report.dropped).toEqual([]);
+    expect(report.verifyDiffs).toEqual([]);
+    expect(supersededByOf('a1')).toBeUndefined();
+    await expectRepeatChangesNothing(replacing, { excludeTags: ['hold'] });
   });
 
   it('a replacement loop is left out, both pages stay active, and the loop is listed as dropped', async () => {
@@ -1088,3 +1137,159 @@ describe('omc memory import --from reverie', () => {
     await expectRepeatChangesNothing(replacing);
   });
 });
+
+describe('omc memory import --from reverie: origin and approvals', () => {
+  it('--as-owner gives a new page the owner origin, and approves nothing', async () => {
+    const report = await run(snapshot([a1()]), { apply: true, asOwner: true });
+
+    expect(report.written).toBe(1);
+    expect(pageById('a1').frontmatter.origin).toBe('owner');
+    expect(report.approved).toBe(0);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).size).toBe(0);
+  });
+
+  it('without --as-owner a new page keeps the imported origin', async () => {
+    await run(snapshot([a1()]), { apply: true });
+
+    expect(pageById('a1').frontmatter.origin).toBe('imported');
+  });
+
+  it('an update keeps the owner origin that a later import does not change', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    await run(snapshot([a1()]), { apply: true, asOwner: true });
+    const report = await run(snapshot([fact('a1', 'Alpha fact text, revised', CREATED_A1)]), { apply: true });
+
+    expect(report.written).toBe(1);
+    expect(report.items.map((item) => item.action)).toEqual(['update']);
+    expect(pageById('a1').content).toContain('revised');
+    expect(pageById('a1').frontmatter.origin).toBe('owner');
+  });
+
+  it('--approve approves each page the preview showed, with the sum it showed', async () => {
+    const preview = await run(snapshot([a1(), a2()]));
+    const report = await run(snapshot([a1(), a2()]), { apply: true, approve: true, shown: preview.sums });
+
+    expect(preview.sums).toHaveLength(2);
+    expect(report.approved).toBe(2);
+    expect(report.failures).toEqual([]);
+    const approved = approvedHashesUnder(GLOBAL_STORAGE_KEY);
+    for (const sum of preview.sums) expect(approved.get(sum.filename)).toBe(sum.sha256);
+  });
+
+  it('a page changed after the preview gets no approval and is listed as a failure', async () => {
+    const preview = await run(snapshot([a1()]));
+    const changed = snapshot([fact('a1', 'Alpha changed after the preview', CREATED_A1)]);
+    const report = await run(changed, { apply: true, approve: true, shown: preview.sums });
+
+    expect(report.written).toBe(1);
+    expect(report.approved).toBe(0);
+    expect(report.failures).toEqual([expect.objectContaining({ action: 'approve' })]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).size).toBe(0);
+  });
+
+  it('a refused new replaced fact is reported once, and its replacement is blocked by that refusal', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    process.env.OMC_MEMORY_GUARD = '1';
+    addBlacklistEntry(libraryRoot(), { pattern: 'forbidden library phrase', kind: 'substring', reason: 'test' });
+    const source = snapshot(
+      [fact('a1', 'Text with a Forbidden Library Phrase inside', CREATED_A1, { supersededBy: 'x1' }), x1()],
+      [{ from: 'a1', to: 'x1' }],
+    );
+    const report = await run(source, { apply: true });
+
+    expect(report.failures).toEqual([expect.objectContaining({ id: 'a1', action: 'create' })]);
+    expect(report.replacements.blocked).toEqual([expect.objectContaining({ from: 'a1' })]);
+  });
+
+  it('--approve holds the sum of the file as written, and the revision the history adds does not block it', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const preview = await run(snapshot([a1()]));
+    const report = await run(snapshot([a1()]), { apply: true, approve: true, shown: preview.sums });
+    const page = pageById('a1');
+    const fileSha = createHash('sha256').update(readFileSync(join(getWikiDir(libraryRoot()), page.filename))).digest('hex');
+
+    expect(report.approved).toBe(1);
+    expect(report.failures).toEqual([]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(page.filename)).toBe(fileSha);
+  });
+
+  it('--approve holds for a page that a replacement links back to, and for the page it replaces', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const source = snapshot([a1To('x1'), x1()], [{ from: 'a1', to: 'x1' }]);
+    const preview = await run(source);
+    const report = await run(source, { apply: true, approve: true, shown: preview.sums });
+
+    expect(supersedesOf('x1')).toEqual([pageById('a1').filename]);
+    expect(report.approved).toBe(2);
+    expect(report.failures).toEqual([]);
+    const approved = approvedHashesUnder(GLOBAL_STORAGE_KEY);
+    for (const id of ['a1', 'x1']) {
+      const { filename } = pageById(id);
+      expect(approved.get(filename)).toBe(shaOfLibraryFile(filename));
+    }
+  });
+
+  it('--as-owner with --approve gives the new page the owner origin and approves it', async () => {
+    const preview = await run(snapshot([a1()]), { asOwner: true });
+    const report = await run(snapshot([a1()]), { apply: true, asOwner: true, approve: true, shown: preview.sums });
+    const { filename } = pageById('a1');
+
+    expect(pageById('a1').frontmatter.origin).toBe('owner');
+    expect(report.approved).toBe(1);
+    expect(report.failures).toEqual([]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(filename)).toBe(shaOfLibraryFile(filename));
+  });
+
+  it('--as-owner gives the owner origin only to the new pages the preview showed, when the library changed after it', async () => {
+    const preview = await run(snapshot([a1()]), { asOwner: true });
+    const report = await run(snapshot([a1(), a2()]), { apply: true, asOwner: true, approve: true, shown: preview.sums });
+
+    expect(pageById('a1').frontmatter.origin).toBe('owner');
+    expect(pageById('a2').frontmatter.origin).toBe('imported');
+    expect(report.approved).toBe(1);
+    expect(report.failures).toEqual([expect.objectContaining({ id: mappedName(snapshot([a2()]), 'a2'), action: 'approve' })]);
+  });
+
+  it('pages written before a run stops between batches are approved too, and the next run approves the rest', async () => {
+    const source = snapshot([a1(), a2()]);
+    const preview = await run(source);
+    await expect(run(source, {
+      apply: true,
+      approve: true,
+      shown: preview.sums,
+      batchItems: 1,
+      afterBatch: (batch) => {
+        if (batch === 1) throw new Error('interrupted');
+      },
+    })).rejects.toThrow('interrupted');
+    const [first] = listPages(libraryRoot());
+    expect(listPages(libraryRoot())).toHaveLength(1);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).get(first)).toBe(shaOfLibraryFile(first));
+
+    const again = await run(source);
+    const resumed = await run(source, { apply: true, approve: true, shown: again.sums });
+
+    expect(resumed.written).toBe(1);
+    expect(resumed.approved).toBe(1);
+    expect(resumed.failures).toEqual([]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).size).toBe(2);
+  });
+
+  it('--approve gives no approval to a page whose replacing entry an excluded tag leaves out', async () => {
+    process.env.OMC_WIKI_HISTORY = '1';
+    const replacing = snapshot([a1To('x1'), x1('Target rule text', { tags: ['hold'] })], [{ from: 'a1', to: 'x1' }]);
+    const preview = await run(replacing, { excludeTags: ['hold'] });
+    const report = await run(replacing, { apply: true, approve: true, shown: preview.sums, excludeTags: ['hold'] });
+
+    expect(report.held).toEqual([{ id: 'a1', reason: expect.stringContaining('excluded by tag') }]);
+    expect(report.approved).toBe(0);
+    expect(report.failures).toEqual([]);
+    expect(approvedHashesUnder(GLOBAL_STORAGE_KEY).size).toBe(0);
+    expect(lifecycleOf('a1')).toBeUndefined();
+  });
+});
+
+/** The sha256 of a library file's bytes: the sum an approval holds for that file. */
+function shaOfLibraryFile(filename: string): string {
+  return createHash('sha256').update(readFileSync(join(getWikiDir(libraryRoot()), filename))).digest('hex');
+}

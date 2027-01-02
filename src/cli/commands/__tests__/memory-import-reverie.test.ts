@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { Command } from 'commander';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { importReverieDb, type ReverieImportReport } from '../../../features/memory-bundle/reverie-import.js';
-import { registerMemoryBundleCommands } from '../memory-bundle.js';
+import { memoryImportFromCommand, registerMemoryBundleCommands } from '../memory-bundle.js';
 
 // The reverie module is replaced: these tests cover the command's flags, its output and its exit codes only.
 vi.mock('../../../features/memory-bundle/reverie-import.js', () => ({ importReverieDb: vi.fn() }));
@@ -24,6 +24,8 @@ function reportOf(overrides: Partial<ReverieImportReport> = {}): ReverieImportRe
     dropped: [],
     held: [],
     failures: [],
+    sums: [],
+    approved: 0,
     historyRequired: false,
     ...overrides,
   };
@@ -239,6 +241,62 @@ describe('omc memory import --from reverie (CLI)', () => {
 
     expect(await run('--from', 'reverie', '--file', dbPath(), '--global', '--apply')).toBe(1);
     expect(lines.join('\n')).toContain('memory import failed: withdrawals, restores, replacements and updates need OMC_WIKI_HISTORY=1; nothing was written');
+  });
+
+  it('refuses --as-owner and --approve without --apply before reading the database, and writes nothing', async () => {
+    for (const flag of ['--as-owner', '--approve']) {
+      lines = [];
+      expect(await run('--from', 'reverie', '--file', dbPath(), '--global', flag)).toBe(1);
+      expect(lines.join('\n')).toContain('--as-owner and --approve write only with --apply');
+    }
+    expect(importReverieDb).not.toHaveBeenCalled();
+  });
+
+  it('a no answer to --approve writes nothing and exits 1', async () => {
+    const sums = [{ filename: 'f1.md', sha256: 'a'.repeat(64) }];
+    vi.mocked(importReverieDb).mockResolvedValueOnce(reportOf({ items: [{ id: 'f1', action: 'create', reason: 'new entry' }], sums }));
+    const confirm = vi.fn(async () => false);
+
+    expect(await memoryImportFromCommand('reverie', { project: root, file: dbPath(), global: true, apply: true, approve: true, confirm })).toBe(1);
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(importReverieDb).toHaveBeenCalledTimes(1);
+    expect(importReverieDb).toHaveBeenCalledWith(expect.objectContaining({ apply: false }));
+    expect(lines.join('\n')).toContain('not applied: nothing written');
+  });
+
+  it('a no answer to --as-owner writes nothing and exits 1', async () => {
+    vi.mocked(importReverieDb).mockResolvedValueOnce(reportOf({ items: [{ id: 'f1', action: 'create', reason: 'new entry' }], sums: [{ filename: 'f1.md', sha256: 'a'.repeat(64) }] }));
+    const confirm = vi.fn(async () => false);
+
+    expect(await memoryImportFromCommand('reverie', { project: root, file: dbPath(), global: true, apply: true, asOwner: true, confirm })).toBe(1);
+    expect(importReverieDb).toHaveBeenCalledTimes(1);
+    expect(importReverieDb).toHaveBeenCalledWith(expect.objectContaining({ apply: false }));
+  });
+
+  it('a yes answer to --as-owner and --approve writes with the owner origin and the sums the preview showed', async () => {
+    const sums = [{ filename: 'f1.md', sha256: 'b'.repeat(64) }];
+    vi.mocked(importReverieDb)
+      .mockResolvedValueOnce(reportOf({ items: [{ id: 'f1', action: 'create', reason: 'new entry' }], sums }))
+      .mockResolvedValueOnce(reportOf({ applied: true, written: 1, approved: 1 }));
+    const confirm = vi.fn(async () => true);
+
+    expect(await memoryImportFromCommand('reverie', { project: root, file: dbPath(), global: true, apply: true, asOwner: true, approve: true, confirm })).toBe(0);
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(importReverieDb).toHaveBeenNthCalledWith(1, expect.objectContaining({ apply: false, asOwner: true }));
+    expect(importReverieDb).toHaveBeenLastCalledWith(expect.objectContaining({ apply: true, asOwner: true, approve: true, shown: sums }));
+    expect(lines.join('\n')).toContain('approved 1 pages, as shown');
+  });
+
+  it('--as-owner asks nothing when the preview lists no new page, and the write gets the sums the preview showed', async () => {
+    const sums = [{ filename: 'f1.md', sha256: 'c'.repeat(64) }];
+    vi.mocked(importReverieDb)
+      .mockResolvedValueOnce(reportOf({ items: [{ id: 'f1', action: 'update', reason: 'the source changed since the import' }], sums }))
+      .mockResolvedValueOnce(reportOf({ applied: true, written: 1 }));
+    const confirm = vi.fn(async () => false);
+
+    expect(await memoryImportFromCommand('reverie', { project: root, file: dbPath(), global: true, apply: true, asOwner: true, confirm })).toBe(0);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(importReverieDb).toHaveBeenLastCalledWith(expect.objectContaining({ apply: true, asOwner: true, shown: sums }));
   });
 
   it('refuses --apply together with --dry-run before reading the database', async () => {

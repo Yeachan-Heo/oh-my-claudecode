@@ -13,12 +13,13 @@
  * project's pages, notes and directives and the library's pages come from one index search. Every index search of one call takes the same
  * query vector, so the query is embedded once. A superseded or
  * withdrawn page is read only to hide its copies.
+ * Under OMC_MEMORY=1 a reply keeps each hit's whole text up to 16 000 bytes; a hit that is cut names `memory_entry show` with its ref when that ref opens an entry.
+ * The refs of the memory groups are the kinds of entry-ref.ts, so each source has a ref of its own that memory_entry show opens.
  * The arguments about, as_of, refine and projects exist only with OMC_MEMORY=1.
  */
 
-import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, join, resolve } from 'node:path';
+import { basename, join } from 'node:path';
 import { z } from 'zod';
 import { readNotepad } from '../hooks/notepad/index.js';
 import { loadProjectMemory } from '../hooks/project-memory/index.js';
@@ -26,6 +27,8 @@ import type { CustomNote, ProjectMemory, UserDirective } from '../hooks/project-
 import { isDirectiveActive } from '../hooks/project-memory/directive-lifecycle.js';
 import { resolveProjectMemoryRoot } from '../hooks/project-memory/root.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
+import { stripPrivate } from '../../scripts/lib/private-tags.mjs';
+import { branchNameOf, encodeEntryRef, isLinkedWorktree, pageFileOf, parseEntryRef } from '../features/memory/entry-ref.js';
 import { isAutomaticNote } from '../hooks/memory-recall/candidates.js';
 import { queryWiki } from '../hooks/wiki/query.js';
 import { sha256Hex } from '../hooks/wiki/history.js';
@@ -92,6 +95,8 @@ const STORE_FETCH_FACTOR = 4;
 const STORE_FETCH_MAX = 40;
 /** The longest reply, in bytes. */
 const REPLY_MAX_BYTES = 3000;
+/** The longest reply under OMC_MEMORY=1, in bytes: each hit keeps its whole text while the reply fits. */
+const MEMORY_REPLY_MAX_BYTES = 16000;
 /** The longest block of neighbour lines, in bytes, and how many edges it may name. Neighbours never take a hit's place. */
 const NEIGHBOR_MAX_BYTES = 600;
 const NEIGHBOR_MAX_LINES = 5;
@@ -120,8 +125,6 @@ const PROJECT_MEMORY_METADATA = new Set(['version', 'lastScanned', 'projectRoot'
 const RECALL_CALL = /^(?:\S*__)?recall_search[: ]/;
 const EPOCH_DAY = '1970-01-01';
 const NO_ORDER = Number.MAX_SAFE_INTEGER;
-/** The longest a git call may run, in milliseconds. */
-const GIT_TIMEOUT_MS = 5000;
 
 export interface RecallHit {
   scope: RecallScope;
@@ -325,11 +328,15 @@ async function memoryIndexHits(
 }
 
 async function notepadReader(ctx: RecallContext): Promise<RecallHit[]> {
-  if (memoryIndexEnabled()) {
+  // The index cuts a window out of the text, which can lose an opening private tag, so under OMC_PRIVATE_TAGS=1
+  // the whole text is stripped here instead.
+  const hidePrivate = memorySwitch('memory', process.env) && process.env.OMC_PRIVATE_TAGS === '1';
+  if (!hidePrivate && memoryIndexEnabled()) {
     const hits = await memoryIndexHits(ctx, ['notepad'], 'notepad', ctx.memoryRoot);
     if (hits) return hits;
   }
-  const lines = (readNotepad(ctx.memoryRoot) ?? '').split('\n').map((line) => line.trim());
+  const content = readNotepad(ctx.memoryRoot) ?? '';
+  const lines = (hidePrivate ? stripPrivate(content) : content).split('\n').map((line) => line.trim());
   return lines
     .map((text, index) => ({ scope: 'notepad' as const, ref: `notepad:line ${index + 1}`, text }))
     .filter((hit) => hit.text !== '' && !hit.text.startsWith('#'));
@@ -370,7 +377,7 @@ async function projectMemoryReader(ctx: RecallContext): Promise<RecallHit[]> {
     : [];
   const notes = nativeMemoryDocs(ctx.memoryRoot).map((doc) => ({
     scope: 'project-memory' as const,
-    ref: doc.id,
+    ref: memoryOn ? encodeEntryRef({ kind: 'claude-note', id: doc.id }) : doc.id,
     text: `${doc.title}. ${doc.content}`,
     countText: `${doc.title}\n${doc.content}`,
     label: 'claude-notes',
@@ -481,7 +488,9 @@ function pageItem(
       ...(validUntil === '' ? {} : { validUntil }),
       ...(where.meaning === undefined ? {} : { meaning: where.meaning }),
     },
-    ref: `${isGlobal ? 'global' : 'wiki'}:${slugOf(page.filename)}`,
+    ref: encodeEntryRef(where.branch !== null
+      ? { kind: 'branch', branch: where.branch, slug: slugOf(page.filename) }
+      : { kind: isGlobal ? 'library' : 'project', slug: slugOf(page.filename) }),
     text: text ?? `${fm.title}. ${page.content}`,
     about: fm.about ?? [],
     weight: originWeight(wikiOriginOf(fm)),
@@ -518,7 +527,7 @@ function teamItem(entry: TeamEntry, project: string, state: MemoryState, dated: 
       created: EPOCH_DAY,
       ...(dated && day !== '' ? { validFrom: day } : {}),
     },
-    ref: `team:${slugOf(entry.id)}`,
+    ref: encodeEntryRef({ kind: 'team', slug: slugOf(entry.id) }),
     text: `${entry.title}. ${entry.content}`,
     about: entry.about,
     weight: originWeight('stated'),
@@ -594,7 +603,7 @@ function noteItem(doc: MemoryDoc, project: string): MemoryItem {
       body: doc.content,
       created: day,
     },
-    ref: doc.id,
+    ref: encodeEntryRef({ kind: 'claude-note', id: doc.id }),
     text: `${doc.title}. ${doc.content}`,
     about: [],
     weight: originWeight(doc.origin),
@@ -698,7 +707,7 @@ function entryItem(fields: EntryFields, project: string, consent: ApprovalCheck,
       ...(fields.validUntil === undefined ? {} : { validUntil: fields.validUntil }),
       ...(meaning === undefined ? {} : { meaning }),
     },
-    ref: `${fields.kind}:${fields.id}`,
+    ref: encodeEntryRef({ kind: fields.kind, id: fields.id }),
     text: fields.text,
     about: [],
     weight: originWeight(fields.inferred ? 'inferred' : 'stated'),
@@ -801,40 +810,7 @@ function indexedItemOf(
     dated: false,
     consent: global ? approvals.global : approvals.project,
     meaning: match.meaning,
-  }, `${page.frontmatter.title}. ${match.preview.text}`);
-}
-
-/** The name of the branch a linked worktree checks out; its folder name when HEAD is detached. */
-function branchNameOf(root: string): string {
-  try {
-    const name = execFileSync('git', ['-C', root, 'symbolic-ref', '--short', '-q', 'HEAD'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: GIT_TIMEOUT_MS,
-    }).trim();
-    return name === '' ? basename(root) : name;
-  } catch {
-    // A detached HEAD has no branch name, so the folder of the checkout names it.
-    return basename(root);
-  }
-}
-
-/** Whether a checkout is a linked worktree: its git directory is not the common one of its repository. A repository of its own is not. */
-function isLinkedWorktree(root: string): boolean {
-  try {
-    // Without --path-format, which git before 2.31 does not know. Git prints each path relative to `root` or absolute, so both are resolved against it.
-    const [gitDir = '', commonDir = ''] = execFileSync('git', ['rev-parse', '--git-dir', '--git-common-dir'], {
-      cwd: root,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-      timeout: GIT_TIMEOUT_MS,
-    }).trim().split(/\r?\n/);
-    return gitDir !== '' && commonDir !== '' && !sameCanonicalPath(resolve(root, gitDir), resolve(root, commonDir));
-  } catch {
-    return false;
-  }
+  });
 }
 
 /**
@@ -987,7 +963,7 @@ async function otherProjectItemsOf(ctx: RecallContext, now: number, dated: boole
   for (const candidate of search.group.entries) {
     const hit = search.hits.get(otherHitKey(candidate.project, candidate.id));
     if (hit === undefined) continue;
-    other.push({ scope: 'other-project', candidate, ref: `wiki:${slugOf(candidate.id)}`, text: hit.text, about: [], score: hit.score });
+    other.push({ scope: 'other-project', candidate, ref: encodeEntryRef({ kind: 'other', project: candidate.project, slug: slugOf(candidate.id) }), text: hit.text, about: [], score: hit.score });
   }
   return other;
 }
@@ -1202,8 +1178,9 @@ function rankOf(hit: RankedRecallHit): number {
 function neighborLines(memoryRoot: string, hits: RankedRecallHit[]): string[] {
   const lines = new Set<string>();
   for (const hit of hits) {
-    if (hit.scope !== 'wiki' || hit.label !== 'project' || !hit.ref.startsWith('wiki:')) continue;
-    for (const edge of neighborsOf(memoryRoot, `${hit.ref.slice('wiki:'.length)}.md`)) lines.add(edgeLine(edge));
+    const ref = hit.scope === 'wiki' && hit.label === 'project' ? parseEntryRef(hit.ref) : null;
+    if (ref?.kind !== 'project') continue;
+    for (const edge of neighborsOf(memoryRoot, pageFileOf(ref.slug))) lines.add(edgeLine(edge));
   }
   return [...lines].slice(0, NEIGHBOR_MAX_LINES);
 }
@@ -1315,6 +1292,7 @@ export function formatRecall(query: string, result: RecallResult): string {
   }
   const lead = `recall_search: ${result.hits.length} hit(s) for "${query}"`;
   const neighbors = capBytes(result.neighbors.map((line) => `neighbor: ${line}`).join('\n'), NEIGHBOR_MAX_BYTES);
+  if (memorySwitch('memory', process.env)) return formatWholeHits(lead, notices, neighbors, result.hits);
   const reserved = bytes(lead) + (notices ? bytes(notices) + 1 : 0) + (neighbors ? bytes(neighbors) + 1 : 0);
   const share = Math.floor((REPLY_MAX_BYTES - reserved) / result.hits.length);
   const blocks = result.hits.map((hit, index) => {
@@ -1325,6 +1303,46 @@ export function formatRecall(query: string, result: RecallResult): string {
     return `${head}\n${capBytes(hit.text, Math.max(0, share - bytes(head) - 1))}`;
   });
   return capBytes([lead, notices, ...blocks, neighbors].filter(Boolean).join('\n'), REPLY_MAX_BYTES);
+}
+
+/**
+ * The reply under OMC_MEMORY=1: each hit keeps its whole text while the reply fits MEMORY_REPLY_MAX_BYTES. The room left is shared out
+ * shortest hit first, so a short hit keeps its text and the room it does not use goes to the longer hits, wherever they stand in the reply.
+ * A hit that does not fit is cut at a whole character and names how to open the whole text. With OMC_PRIVATE_TAGS=1 the private blocks are
+ * left out, as memory_entry show leaves them out.
+ */
+function formatWholeHits(lead: string, notices: string, neighbors: string, hits: RankedRecallHit[]): string {
+  const fixed = [lead, notices, neighbors].filter(Boolean);
+  // A line break separates each part from the next.
+  let remaining = MEMORY_REPLY_MAX_BYTES - fixed.reduce((sum, part) => sum + bytes(part), 0) - (fixed.length + hits.length - 1);
+  const entries = hits.map((hit, index) => {
+    const label = hit.label === undefined ? '' : ` label=${hit.label}`;
+    const approval = hit.approval === undefined ? '' : ` ${hit.approval}`;
+    const day = hit.date === undefined ? '' : ` date=${hit.date}`;
+    const head = `[${index + 1}] scope=${hit.scope} ref=${hit.ref}${label}${approval}${day} score=${hit.score.toFixed(2)}`;
+    const text = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(hit.text) : hit.text;
+    return { index, head, text, ref: hit.ref, size: bytes(`${head}\n${text}`) };
+  });
+  const blocks = new Array<string>(entries.length);
+  // Shortest first, so the room a short hit does not use reaches the longer hits wherever they stand.
+  [...entries].sort((a, b) => a.size - b.size).forEach((entry, done) => {
+    const share = Math.max(0, Math.floor(remaining / (entries.length - done)));
+    const block = entry.size <= share ? `${entry.head}\n${entry.text}` : cutBlock(entry.head, entry.text, entry.ref, share);
+    blocks[entry.index] = block;
+    remaining -= bytes(block);
+  });
+  return capBytes([lead, notices, ...blocks, neighbors].filter(Boolean).join('\n'), MEMORY_REPLY_MAX_BYTES);
+}
+
+/**
+ * A hit cut to `room` bytes: its head, as much of its text as fits at a whole character, then the notice that names how to open it when
+ * its ref opens an entry.
+ */
+function cutBlock(head: string, text: string, ref: string, room: number): string {
+  // memory_entry show opens only the refs of entry-ref.ts; a notepad, output, session or project-memory fact hit has none.
+  const notice = parseEntryRef(ref) === null ? '[truncated]' : `[truncated; full text: memory_entry show id=${ref}]`;
+  const textRoom = room - bytes(head) - bytes(notice) - 2;
+  return textRoom > 0 ? `${head}\n${capBytes(text, textRoom)}\n${notice}` : `${head}\n${notice}`;
 }
 
 /** The tool's reply for already-validated arguments: a hit list, or an error reply when the query has no words. */
@@ -1351,7 +1369,7 @@ const recallMemorySchema = {
     .describe('Wiki pages about this exact file, issue number or component; other stores are left out'),
   as_of: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional()
     .describe('Answer for this day, YYYY-MM-DD: the decisions that held on it, not the newer ones'),
-  refine: z.array(z.string().min(1).max(200)).max(50).optional()
+  refine: z.array(z.string().min(1).max(1000)).max(50).optional()
     .describe('Refs of the hits already shown: they are left out, and every query word is required'),
   projects: z.boolean().optional()
     .describe('Also search other consented projects, at most two hits (default true)'),

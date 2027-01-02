@@ -15,6 +15,7 @@ import { join, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLock } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { commandInvocation, findWindowsCommand } from '../../../scripts/lib/windows-shim.mjs';
 import { type BundleElement, CONCEPT_DIRS, elementsOf, readBundleDir, versionOf, writeBundleDir } from './bundle.js';
 import { memoryOmcRootOf } from './collect.js';
 import { checkoutFoldersOf, deviceIdOf, GLOBAL_FOLDER, syncMemory } from './sync.js';
@@ -215,11 +216,22 @@ export function githubRepoOf(address: string): { owner: string; repo: string } |
 
 /** Whether a GitHub repository is private, checked with `gh api` on every run. Anything but a clear answer is unknown. */
 function githubVisibilityOf(owner: string, repo: string): 'private' | 'public' | 'unknown' {
-  const run = spawnSync('gh', ['api', `repos/${owner}/${repo}`, '--jq', '.private'], {
+  const args = ['api', `repos/${owner}/${repo}`, '--jq', '.private'];
+  // On Windows gh is found on PATH with its extension, and a gh.cmd shim starts as windows-shim.mjs says: spawn starts neither by name.
+  let start: { file: string; args: string[]; windowsVerbatimArguments: boolean };
+  try {
+    start = process.platform === 'win32'
+      ? commandInvocation(findWindowsCommand('gh') ?? 'gh', args)
+      : { file: 'gh', args, windowsVerbatimArguments: false };
+  } catch {
+    return 'unknown';
+  }
+  const run = spawnSync(start.file, start.args, {
     encoding: 'utf8',
     env: { ...process.env, GH_PROMPT_DISABLED: '1' },
     timeout: GH_TIMEOUT_MS,
     windowsHide: true,
+    windowsVerbatimArguments: start.windowsVerbatimArguments,
   });
   if (run.error || run.status !== 0) return 'unknown';
   const answer = (run.stdout ?? '').trim();

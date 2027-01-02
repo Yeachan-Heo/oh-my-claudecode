@@ -12,9 +12,10 @@
  */
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
+import { commandInvocation, findWindowsCommand } from './lib/windows-shim.mjs';
 
 hardenWindowsExeSearch();
 
@@ -57,11 +58,32 @@ async function probeNotion(env, fetchImpl, report) {
   }
 }
 
+// The program and arguments the worker starts gbrain with (gbrain.ts launchOf): on Windows a bare name is looked up on PATH only.
+function gbrainLaunchOf(bin, args) {
+  if (process.platform !== 'win32') return { file: bin, args, windowsVerbatimArguments: false };
+  if (/[\\/]/.test(bin)) {
+    // Only an absolute path is started, as the worker accepts it: a relative one would read a file of the working directory.
+    if (!isAbsolute(bin)) throw new Error(`${bin} is not an absolute path`);
+    return commandInvocation(bin, args);
+  }
+  const file = findWindowsCommand(bin.replace(/\.(?:com|exe|bat|cmd)$/i, ''));
+  if (file === null) throw Object.assign(new Error(`${bin} is not on PATH`), { code: 'ENOENT' });
+  return commandInvocation(file, args);
+}
+
 function probeGbrain(env, report) {
   if (!isOn(env.OMC_MEMORY_PUBLISH_GBRAIN)) return Promise.resolve(report('gbrain', true, 'switched off'));
   const bin = env.OMC_GBRAIN_BIN ?? 'gbrain';
   return new Promise(resolvePromise => {
-    execFile(bin, ['list', '--json', '--limit', '1'], { timeout: 30_000, windowsHide: true }, (error, stdout) => {
+    let start;
+    try {
+      start = gbrainLaunchOf(bin, ['list', '--json', '--limit', '1']);
+    } catch (error) {
+      report('gbrain', false, `${bin} list failed: ${error.code ?? error.message}`);
+      resolvePromise();
+      return;
+    }
+    execFile(start.file, start.args, { timeout: 30_000, windowsHide: true, windowsVerbatimArguments: start.windowsVerbatimArguments }, (error, stdout) => {
       if (error) {
         report('gbrain', false, `${bin} list failed: ${error.code ?? error.message}`);
       } else {

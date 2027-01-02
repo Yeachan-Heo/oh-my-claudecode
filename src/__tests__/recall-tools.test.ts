@@ -949,7 +949,7 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
     approveEntry(root, ref.id, saved.sha256);
 
     const approved = await search('approved port');
-    const approvedHit = approved.hits.find((hit) => hit.ref === `wiki:${ref.id.replace(/\.md$/, '')}`);
+    const approvedHit = approved.hits.find((hit) => hit.ref === `project:${ref.id.replace(/\.md$/, '')}`);
     expect(approvedHit).toBeDefined();
     expect(approvedHit?.approval).toBeUndefined();
   });
@@ -1362,7 +1362,7 @@ describe('recall_search: memory groups under OMC_MEMORY=1', () => {
 
     const result = await search(QUERY_PORT);
 
-    expect(result.hits.map((hit) => hit.ref)).toContain(`wiki:${a.id.replace(/\.md$/, '')}`);
+    expect(result.hits.map((hit) => hit.ref)).toContain(`project:${a.id.replace(/\.md$/, '')}`);
     expect(result.neighbors.some((line) => line.includes(a.id) && line.includes(b.id))).toBe(true);
     const { formatRecall } = await recall();
     expect(formatRecall(QUERY_PORT, result)).toContain('neighbor: ');
@@ -1715,6 +1715,140 @@ describe('recall_search: a directory in no project under OMC_MEMORY=1', () => {
     expect(texts).toContain('port 7070');
     expect(result.notices.filter((notice) => notice.startsWith('project memory not searched'))).toEqual([]);
     expect(readdirSync(real)).toEqual(before);
+  });
+});
+
+describe('recall_search: whole entries and refs under OMC_MEMORY=1', () => {
+  const QUERY_PORT = 'reservations port';
+  let savedOmcHome: string | undefined;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+    process.env.OMC_MEMORY = '1';
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+  });
+
+  /** A wiki hit of the reply, with the ref the reply shows it by. */
+  const hit = (ref: string, text: string) => ({ scope: 'wiki' as const, ref, text, score: 1, label: 'project' });
+  const noResults = { scopeErrors: [], refusals: {}, neighbors: [], notices: [] };
+
+  it('keeps the whole text of eight entries of 1000 characters, and each ref is the one the hit carries', async () => {
+    const { formatRecall } = await recall();
+    const hits = Array.from({ length: 8 }, (_, i) => hit(`project:entry-${i}`, `${i} ${'a'.repeat(998)}`));
+
+    const text = formatRecall(QUERY_PORT, { ...noResults, hits });
+
+    for (const entry of hits) {
+      expect(text).toContain(`ref=${entry.ref} label=project score=1.00`);
+      expect(text).toContain(entry.text);
+    }
+    expect(text).not.toContain('truncated');
+    expect(bytes(text)).toBeLessThanOrEqual(16000);
+  });
+
+  it('cuts a longer entry at a whole character, names how to open it, and keeps a short entry whole', async () => {
+    const { formatRecall } = await recall();
+    const long = hit('project:long', '😀'.repeat(20_000));
+    const short = hit('project:short', 'short text that is kept whole');
+
+    const text = formatRecall(QUERY_PORT, { ...noResults, hits: [long, short] });
+
+    expect(bytes(text)).toBeLessThanOrEqual(16000);
+    expect(text).toContain(short.text);
+    expect(text).toContain('[truncated; full text: memory_entry show id=project:long]');
+    expect(text).not.toMatch(/\p{Surrogate}|\uFFFD/u);
+  });
+
+  it('ends a cut shared-memory or notepad hit with [truncated] alone, and a cut wiki page with the way to open it', async () => {
+    const { formatRecall } = await recall();
+    const shared = { scope: 'shared-memory' as const, ref: 'shared-memory:team/plan', text: `team plan ${'s'.repeat(40_000)}`, score: 1 };
+    const notepad = { scope: 'notepad' as const, ref: 'notepad:line 3', text: `notepad line ${'n'.repeat(40_000)}`, score: 1 };
+
+    for (const entry of [shared, notepad]) {
+      const text = formatRecall(QUERY_PORT, { ...noResults, hits: [entry] });
+
+      expect(bytes(text)).toBeLessThanOrEqual(16000);
+      expect(text).toContain(`ref=${entry.ref} score=1.00`);
+      expect(text).toMatch(/\n\[truncated\]$/);
+      expect(text).not.toContain('memory_entry');
+    }
+
+    const wiki = formatRecall(QUERY_PORT, { ...noResults, hits: [hit('project:long', 'w'.repeat(40_000))] });
+    expect(wiki).toContain('[truncated; full text: memory_entry show id=project:long]');
+  });
+
+  it('keeps the whole text of a 10 000-byte hit and of a 100-byte hit after it, when the reply has room for both', async () => {
+    const { formatRecall } = await recall();
+    const long = hit('project:long', 'l'.repeat(10_000));
+    const short = hit('project:short', 's'.repeat(100));
+
+    const text = formatRecall(QUERY_PORT, { ...noResults, hits: [long, short] });
+
+    expect(bytes(text)).toBeLessThanOrEqual(16000);
+    expect(text).toContain(long.text);
+    expect(text).toContain(short.text);
+    expect(text).not.toContain('truncated');
+  });
+
+  it('leaves a private block out of a notepad hit that the memory index cut, with OMC_PRIVATE_TAGS=1', async () => {
+    process.env.OMC_MEMORY_INDEX = '1';
+    // The opening tag lies further before the query words than the index window reaches back, so the window holds the secret but not the tag.
+    const filler = 'lorem ipsum dolor sit amet '.repeat(25);
+    addWorkingMemoryEntry(root, `<private>${filler}vault-token-7 deploy blue green</private>`);
+    const handler = await recallHandler();
+    const replyOf = async () => replyText(await handler({ query: QUERY, scopes: ['notepad'], workingDirectory: root }) as Reply);
+
+    expect(await replyOf()).toContain('vault-token-7');
+
+    process.env.OMC_PRIVATE_TAGS = '1';
+    try {
+      expect(await replyOf()).not.toContain('vault-token-7');
+    } finally {
+      delete process.env.OMC_PRIVATE_TAGS;
+    }
+  });
+
+  it('leaves the private blocks out of the reply only with OMC_PRIVATE_TAGS=1', async () => {
+    const { formatRecall } = await recall();
+    const secret = hit('project:vault', 'Use the gate. <private>vault-token</private>');
+    expect(formatRecall(QUERY_PORT, { ...noResults, hits: [secret] })).toContain('vault-token');
+
+    process.env.OMC_PRIVATE_TAGS = '1';
+    try {
+      const text = formatRecall(QUERY_PORT, { ...noResults, hits: [secret] });
+      expect(text).not.toContain('vault-token');
+      expect(text).toContain('Use the gate.');
+    } finally {
+      delete process.env.OMC_PRIVATE_TAGS;
+    }
+  });
+
+  it('keeps the 3 000-byte reply without OMC_MEMORY=1, and names no memory_entry', async () => {
+    delete process.env.OMC_MEMORY;
+    const { formatRecall } = await recall();
+
+    const text = formatRecall(QUERY_PORT, { ...noResults, hits: [hit('wiki:long', 'x'.repeat(5000))] });
+
+    expect(bytes(text)).toBeLessThanOrEqual(REPLY_MAX_BYTES);
+    expect(text).not.toContain('memory_entry');
+  });
+
+  it('gives a project page and a library page with the same title different refs', async () => {
+    const own = createEntry(root, { title: 'Reservations port', body: 'Reservations keep port 8080.', decidedOn: '2026-11-10' });
+    const library = createEntry(globalWikiOf(root), { title: 'Reservations port', body: 'Reservations use port 7070 everywhere.', decidedOn: '2026-11-10' });
+    const { recallSearch } = await recall();
+
+    const result = await recallSearch({ query: QUERY_PORT, scopes: ['wiki'], workingDirectory: root });
+
+    expect(result.hits.map((item) => item.ref).sort()).toEqual([
+      `library:${library.id.replace(/\.md$/, '')}`,
+      `project:${own.id.replace(/\.md$/, '')}`,
+    ].sort());
   });
 });
 

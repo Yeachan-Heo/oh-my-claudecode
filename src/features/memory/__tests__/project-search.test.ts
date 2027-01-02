@@ -430,6 +430,24 @@ describe('searching consented projects', () => {
   );
 
   it(
+    'gives the whole text of an indexed page of another project, not the index preview',
+    async () => {
+      const current = await project('current', 'Current rollout', 'Rollout of the current project.');
+      const tail = 'Final step: flush the cache.';
+      const alpha = await project('alpha', 'Alpha rollout', `Alpha rollout steps. ${'Filler sentence. '.repeat(60)}${tail}`);
+      grantProjectConsent(alpha);
+      const alphaId = resolveProject(alpha)?.id ?? '';
+
+      const search = await searchConsentedProjects('alpha rollout', { currentDirectory: current });
+
+      const [entry] = search.group.entries;
+      expect(entry).toBeDefined();
+      expect(search.hits.get(otherHitKey(alphaId, entry.id))?.text).toContain(tail);
+    },
+    SLOW,
+  );
+
+  it(
     'keeps only the pages that hold every query word in mode all',
     async () => {
       const current = await project('current', 'Current rollout', 'Rollout of the current project.');

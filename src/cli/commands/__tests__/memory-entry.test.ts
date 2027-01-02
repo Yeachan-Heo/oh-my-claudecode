@@ -836,6 +836,48 @@ describe('global library', () => {
   });
 });
 
+describe('library entries from the home directory', () => {
+  it('show, edit, approve, revoke and undo --global work from the home directory, and create no .omc there', async () => {
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+    const id = createEntry(globalWikiOf(home), { title: 'Port rule', body: 'Home keeps port 7070.' }).id;
+
+    at(1);
+    expect(await cli(['show', id, '--global', '--project', home, '--json'])).toBe(0);
+    expect(lastJson()).toMatchObject({ ok: true, id, approved: false });
+
+    clearOutput();
+    expect(await cli(['edit', id, '--global', '--text', 'Home keeps port 7171.', '--project', home])).toBe(0);
+    expect(readEntry(globalWikiOf(home), id)?.content).toContain('7171');
+
+    clearOutput();
+    expect(await cli(['approve', id, '--global', '--project', home, '--yes'])).toBe(0);
+    expect(isGlobalApproved(id, readEntry(globalWikiOf(home), id)?.sha256 ?? '')).toBe(true);
+
+    clearOutput();
+    expect(await cli(['revoke', id, '--global', '--project', home])).toBe(0);
+    expect(isGlobalApproved(id, readEntry(globalWikiOf(home), id)?.sha256 ?? '')).toBe(false);
+
+    clearOutput();
+    expect(await cli(['undo', id, '--global', '--project', home])).toBe(0);
+    expect(readEntry(globalWikiOf(home), id)?.content).toContain('7070');
+
+    expect(errors).toEqual([]);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('project commands still refuse the home directory, and create no .omc there', async () => {
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+
+    expect(await cli(['list', '--project', home])).toBe(1);
+
+    expect(logs).toEqual([]);
+    expect(errors).not.toEqual([]);
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+});
+
 describe('identifiers of every kind', () => {
   const NOTE: CustomNote = { timestamp: Date.UTC(2027, 0, 15, 12, 0), source: 'manual', category: 'inbox', content: 'Use pnpm here.' };
   const LEARNED: CustomNote = { timestamp: Date.UTC(2027, 0, 15, 12, 1), source: 'learned', category: 'runtime', content: 'Node 22 is used.' };

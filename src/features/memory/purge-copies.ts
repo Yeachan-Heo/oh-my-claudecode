@@ -15,7 +15,7 @@ import { basename } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { type BackupFile, encodeBackup, type ParsedBackup, parseBackup } from '../backup/index.js';
 import { HISTORY_DIR, historySlug } from '../../hooks/wiki/history.js';
-import { resolveMemoryLocation } from '../../lib/memory-location.js';
+import { noProjectOf, resolveMemoryLocation } from '../../lib/memory-location.js';
 import { listSnapshotFiles, snapshotDir, snapshotRootOf, withSnapshotLock } from '../memory-bundle/backup.js';
 import { entryIdOf, PurgeError, type PurgeScope, scrubLog } from './purge.js';
 
@@ -74,11 +74,11 @@ const OUT_OF_REACH: readonly OutOfReachCopy[] = [
  */
 export function listCopies(project: string, id: string, scope: PurgeScope = 'project'): CopyList {
   const entry = entryIdOf(id);
+  // The home directory is in no project and would be refused below; a library entry there still has no snapshot to read.
+  if (scope === 'global' && noProjectOf(project)?.kind === 'home') return libraryCopies();
   const location = resolveMemoryLocation(project, process.env);
   if (!location.ok) throw new PurgeError(location.reason);
-  if (scope === 'global') {
-    return { removable: [], outOfReach: OUT_OF_REACH.filter((copy) => copy.kind !== 'commit').map((copy) => ({ ...copy })) };
-  }
+  if (scope === 'global') return libraryCopies();
   const omcRoot = snapshotRootOf(location.projectRoot);
   const dir = snapshotDir(omcRoot);
   const removable: SnapshotCopy[] = [];
@@ -113,6 +113,11 @@ export function purgeCopies(list: CopyList): PurgeCopiesResult {
     }
   }
   return { done, remaining: [] };
+}
+
+/** The copies of a library entry: none can be removed, and the places outside OMC that may hold it are listed. */
+function libraryCopies(): CopyList {
+  return { removable: [], outOfReach: OUT_OF_REACH.filter((copy) => copy.kind !== 'commit').map((copy) => ({ ...copy })) };
 }
 
 function refuseLink(path: string): void {

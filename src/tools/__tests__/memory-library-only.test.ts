@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, parse } from 'path';
+import { userRequestStorePath } from '../../features/memory/confirmation.js';
 import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
 import { getWikiDir, type WikiRoot } from '../../hooks/wiki/storage.js';
+import { recordRememberRequest } from '../../hooks/memory-recall/bridge.js';
 import { addBlacklistEntry } from '../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache, getProjectOmcDir } from '../../lib/worktree-paths.js';
 import { memoryEntryTool } from '../memory-entry.js';
@@ -47,6 +49,7 @@ type ToolArgs = Parameters<typeof memorySaveTool.handler>[0];
 interface SaveBody {
   status: 'saved' | 'needs_choice' | 'stale_preview';
   id?: string;
+  approved?: boolean;
   place?: string;
   scope?: 'global';
   reason?: string;
@@ -318,6 +321,172 @@ describe('memory_save outside a project', () => {
     expect(libraryEntries()).toEqual([outcome.body?.id]);
     expectNoProjectMemoryIn(home);
     expectNoProjectMemoryIn(second);
+  });
+});
+
+describe('remember request outside a project', () => {
+  const remember = (cwd: string, sessionId: string, prompt: string): void => recordRememberRequest({ cwd, sessionId, prompt });
+
+  it('from the home directory a remember request approves the next library save of its session, once', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-home';
+    remember(home, 'sess-home', 'Remember this');
+
+    const first = await call(home, { title: 'Deploy window', content: 'Fridays are closed for deploys', decided_at: '2027-01-15' });
+    const second = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(first.body).toMatchObject({ status: 'saved', approved: true, scope: 'global' });
+    expect(second.body).toMatchObject({ status: 'saved', approved: false, scope: 'global' });
+    expectNoProjectMemoryIn(home);
+  });
+
+  it('a library save of a session with no remember request waits for approval', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-plain';
+
+    const outcome = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: false, scope: 'global' });
+  });
+
+  it('a remember request of another session does not approve the library save', async () => {
+    remember(home, 'sess-other', 'Remember this');
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-this';
+
+    const outcome = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: false });
+  });
+
+  it('a project remember request does not approve a library save at home, and still approves the project library save', async () => {
+    const project = join(base, 'project');
+    mkdirSync(project);
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    remember(project, 'sess-project', 'Remember this');
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-project';
+
+    const atHome = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+    expect(atHome.body).toMatchObject({ status: 'saved', approved: false });
+
+    process.chdir(project);
+    const inProject = await call(project, { title: 'Deploy', content: 'Ship on Tuesdays', decided_at: '2027-01-15', scope: 'global' });
+    expect(inProject.body).toMatchObject({ status: 'saved', approved: true, scope: 'global' });
+  });
+
+  it('a home remember request does not approve a library save from a project, and still approves the one at home', async () => {
+    const project = join(base, 'project');
+    mkdirSync(project);
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    remember(home, 'sess-home-cross', 'Remember this');
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-home-cross';
+
+    process.chdir(project);
+    const inProject = await call(project, { title: 'Deploy', content: 'Ship on Tuesdays', decided_at: '2027-01-15', scope: 'global' });
+    expect(inProject.body).toMatchObject({ status: 'saved', approved: false, scope: 'global' });
+
+    process.chdir(home);
+    const atHome = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+    expect(atHome.body).toMatchObject({ status: 'saved', approved: true, scope: 'global' });
+  });
+
+  it('a library mark expires after thirty minutes and does not approve the save', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-late';
+    remember(home, 'sess-late', 'Remember this');
+    vi.setSystemTime(new Date(2027, 0, 15, 12, 30));
+
+    const outcome = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: false });
+  });
+
+  it('a prompt that is not a remember request ends the library mark of its session', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-ended';
+    remember(home, 'sess-ended', 'Remember this');
+    remember(home, 'sess-ended', 'deploy tylko w czwartek');
+
+    const outcome = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: false });
+  });
+
+  it('the off-record refusal stops the save and keeps the mark for the next save of the session', async () => {
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-off';
+    remember(home, 'sess-off', 'Remember this');
+    doubles.refusal = 'Memory write refused: this session is off-record.';
+
+    const refused = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+    expect(refused.isError).toBe(true);
+    expect(libraryEntries()).toEqual([]);
+
+    doubles.refusal = null;
+    const saved = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+    expect(saved.body).toMatchObject({ status: 'saved', approved: true });
+  });
+
+  it('a folder outside git takes the library mark, and its own memory gets none', async () => {
+    const folder = join(home, 'notes');
+    mkdirSync(folder);
+    process.chdir(folder);
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-folder';
+    remember(folder, 'sess-folder', 'Remember this');
+
+    const outcome = await call(folder, { title: 'Printer setup', content: 'The printer is on the second floor', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: true, scope: 'global' });
+    expect(libraryEntries()).toEqual([outcome.body?.id]);
+    expectNoProjectMemoryIn(folder);
+  });
+
+  it('from a folder outside git one remember request approves one save, and a second save with scope project waits', async () => {
+    const folder = join(home, 'notes');
+    mkdirSync(folder);
+    process.chdir(folder);
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-once';
+    remember(folder, 'sess-once', 'Remember this');
+
+    const first = await call(folder, { title: 'Printer setup', content: 'The printer is on the second floor', decided_at: '2027-01-15' });
+    const second = await call(folder, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15', scope: 'project' });
+
+    expect(first.body).toMatchObject({ status: 'saved', approved: true, scope: 'global' });
+    expect(second.body).toMatchObject({ status: 'saved', approved: false });
+  });
+
+  it('from a folder outside git one remember request approves one save when the folder memory is saved first', async () => {
+    const folder = join(home, 'notes');
+    mkdirSync(folder);
+    process.chdir(folder);
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-once-reverse';
+    remember(folder, 'sess-once-reverse', 'Remember this');
+
+    const first = await call(folder, { title: 'Printer setup', content: 'The printer is on the second floor', decided_at: '2027-01-15', scope: 'project' });
+    const second = await call(folder, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(first.body).toMatchObject({ status: 'saved', approved: true });
+    expect(second.body).toMatchObject({ status: 'saved', approved: false, scope: 'global' });
+  });
+
+  it('a prompt sent from a project ends the library mark of its session', async () => {
+    const project = join(base, 'project');
+    mkdirSync(project);
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-leak';
+    remember(home, 'sess-leak', 'Remember this');
+    remember(project, 'sess-leak', 'deploy tylko w czwartek');
+
+    const outcome = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: false });
+  });
+
+  it('a repository that git cannot read makes no library mark', async () => {
+    const broken = join(base, 'broken');
+    mkdirSync(broken);
+    writeFileSync(join(broken, '.git'), `gitdir: ${join(base, 'missing-git-dir')}\n`);
+    remember(broken, 'sess-broken', 'Remember this');
+    expect(existsSync(userRequestStorePath())).toBe(false);
+
+    process.env.CLAUDE_CODE_SESSION_ID = 'sess-broken';
+    const outcome = await call(home, { title: 'Invoices', content: 'Net 14', decided_at: '2027-01-15' });
+
+    expect(outcome.body).toMatchObject({ status: 'saved', approved: false });
   });
 });
 

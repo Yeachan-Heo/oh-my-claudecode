@@ -180,8 +180,6 @@ function candidateOf(project: ProjectEntry, match: MemoryWikiMatch, approved: Re
   const { page, sha256 } = version;
   const day = DAY.exec(page.frontmatter.valid_from ?? page.frontmatter.created);
   if (day === null) return null;
-  // The preview is cut from the indexed text, so it is shown only while the file still holds that text.
-  const body = sha256 === match.doc.sha256 ? match.preview.text : page.content;
   return {
     candidate: {
       id: file,
@@ -195,7 +193,7 @@ function candidateOf(project: ProjectEntry, match: MemoryWikiMatch, approved: Re
       sha256,
       approved: approved.get(file) === sha256,
     },
-    hit: { text: `${page.frontmatter.title}. ${body}`, score: match.score },
+    hit: { text: `${page.frontmatter.title}. ${page.content}`, score: match.score },
   };
 }
 

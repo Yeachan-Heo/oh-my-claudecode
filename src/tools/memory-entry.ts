@@ -11,15 +11,26 @@
  * from the project entries, even under the same file name. A directory in no project (the home directory, a filesystem root, or a
  * folder outside git) addresses the library by default, and scope project is refused in the home directory and a filesystem root.
  * link and unlink refuse the global library and a directory in no project: relations live in one project wiki.
+ *
+ * show also opens a ref that recall_search prints (features/memory/entry-ref.ts): a page of this project, a linked worktree, the library,
+ * the team folder, another consented project, or a note or directive of the project memory. A ref names its source, so it needs no scope.
+ * With OMC_PRIVATE_TAGS=1 the private blocks are left out of the text show returns.
  */
 
 import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
+import { stripPrivate } from '../../scripts/lib/private-tags.mjs';
 import { listEntries, readEntry } from '../features/memory/entries.js';
+import { consentedCheckoutOf, linkedWorktreeWikiOf, pageFileOf, parseEntryRef } from '../features/memory/entry-ref.js';
 import { globalWikiOf } from '../features/memory/global.js';
+import { readTeamEntries } from '../features/memory/team.js';
 import { memoryWriteRefusal } from '../features/memory/write-gate.js';
+import { directiveId } from '../hooks/project-memory/directive-lifecycle.js';
+import { noteId } from '../hooks/project-memory/note-id.js';
+import { loadProjectMemory } from '../hooks/project-memory/index.js';
 import { historyEnabled, unsafePageFilename } from '../hooks/wiki/history.js';
+import { nativeMemoryDocs } from '../hooks/wiki/memory-index.js';
 import { runWikiLifecycle, type WikiLifecycleEffect } from '../hooks/wiki/lifecycle.js';
 import { formatPageHistory, listPageVersions } from '../hooks/wiki/past-time.js';
 import { linkPage, unlinkPage } from '../hooks/wiki/relations.js';
@@ -38,7 +49,7 @@ const NO_PROJECT_RELATIONS_REFUSAL = 'link and unlink do not work on the global 
 const memoryEntrySchema = {
   action: z.enum(['show', 'list', 'history', 'edit', 'withdraw', 'undo', 'link', 'unlink']).describe('Operation to run'),
   scope: z.enum(['project', 'global']).optional().describe('project (default): the entries of this project; global: the global library that every project reads'),
-  id: z.string().max(200).optional().describe('Entry id: its file name as list shows it (e.g., "cache-ttl.md"). show, history, edit, withdraw, link, unlink'),
+  id: z.string().max(1000).optional().describe('Entry id: its file name as list shows it (e.g., "cache-ttl.md"). show also takes a ref from recall_search (e.g., "project:cache-ttl"). show, history, edit, withdraw, link, unlink'),
   content: z.string().max(50_000).optional().describe('edit: the new text of the entry; its title and id stay'),
   expected_revision: z.number().int().min(1).optional().describe('edit, withdraw: revision the entry must have now, as show reports it'),
   target: z.string().max(128).optional().describe('undo: request_id of the operation to revert, as history shows it'),
@@ -113,7 +124,55 @@ function show(wiki: WikiRoot, id: string): ToolResult {
   if (entry.validFrom !== undefined) lines.push(`valid from: ${entry.validFrom}`);
   if (entry.validUntil !== undefined) lines.push(`valid until: ${entry.validUntil}`);
   if (entry.supersededBy !== undefined) lines.push(`replaced by: ${entry.supersededBy}`);
-  return result(`${lines.join('\n')}\n\n${entry.content.trim()}`);
+  return result(`${lines.join('\n')}\n\n${shownText(entry.content.trim())}`);
+}
+
+/** The text as show returns it: its private blocks left out when OMC_PRIVATE_TAGS=1, as the learner and the recall leave them out. */
+function shownText(text: string): string {
+  return process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(text) : text;
+}
+
+/** The entry a ref from recall_search names: its source is read from the ref's kind, so the scope is not read. */
+async function showRef(text: string, project: string): Promise<ToolResult> {
+  const ref = parseEntryRef(text);
+  if (ref === null) return failure(`Not a memory ref: ${text}. Use a ref that recall_search prints, or a file name from list.`);
+  switch (ref.kind) {
+    case 'project':
+      return show(entryRoot(project), pageFileOf(ref.slug));
+    case 'library':
+      return show(wikiOf(project, 'global'), pageFileOf(ref.slug));
+    case 'branch': {
+      const wiki = linkedWorktreeWikiOf(entryRoot(project), ref.branch);
+      return wiki === null ? failure(`Entry not found: ${text}`) : show(wiki, pageFileOf(ref.slug));
+    }
+    case 'other': {
+      // Consent is read now, not when the ref was printed: a project whose consent was withdrawn is not opened.
+      const checkout = consentedCheckoutOf(ref.project);
+      if (checkout === null) return failure(`Entry not found: ${text}. Its project is not consented on this computer.`);
+      // Another project serves only its active pages, as the search does.
+      const file = pageFileOf(ref.slug);
+      return readEntry(checkout, file)?.lifecycle === 'active' ? show(checkout, file) : failure(`Entry not found: ${text}`);
+    }
+    case 'team': {
+      const entry = readTeamEntries(entryRoot(project)).find((item) => item.id.replace(/\.md$/, '') === ref.slug);
+      if (entry === undefined) return failure(`Entry not found: ${text}`);
+      return result(`title: ${entry.title}\nid: ${entry.id}\n\n${shownText(entry.content.trim())}`);
+    }
+    case 'note':
+    case 'directive': {
+      const memory = await loadProjectMemory(entryRoot(project));
+      const body = ref.kind === 'note'
+        ? memory?.customNotes.find((note) => noteId(note) === ref.id)?.content
+        : memory?.userDirectives.find((directive) => directiveId(directive) === ref.id)?.directive;
+      if (body === undefined) return failure(`Entry not found: ${text}`);
+      return result(`${ref.kind}: ${ref.id}\n\n${shownText(body.trim())}`);
+    }
+    case 'claude-note': {
+      const doc = nativeMemoryDocs(entryRoot(project)).find((item) => item.id === ref.id);
+      if (doc === undefined) return failure(`Entry not found: ${text}`);
+      return result(`${doc.title}\n\n${shownText(doc.content.trim())}`);
+    }
+  }
 }
 
 function list(wiki: WikiRoot): ToolResult {
@@ -136,15 +195,17 @@ function writtenRevision(effects: WikiLifecycleEffect[]): number {
   return written.revisionAfter;
 }
 
-function run(args: MemoryEntryArgs): ToolResult {
+async function run(args: MemoryEntryArgs): Promise<ToolResult> {
   if (WRITE_ACTIONS.has(args.action)) {
     const refusal = memoryWriteRefusal();
     if (refusal !== null) return failure(refusal);
   }
   const project = args.workingDirectory ?? process.cwd();
   switch (args.action) {
-    case 'show':
-      return show(wikiOf(project, args.scope), need(args.action, args.id, 'id'));
+    case 'show': {
+      const id = need(args.action, args.id, 'id');
+      return id.includes(':') ? showRef(id, project) : show(wikiOf(project, args.scope), id);
+    }
     case 'list':
       return list(wikiOf(project, args.scope));
     case 'history':
@@ -215,7 +276,7 @@ export const memoryEntryTool: ToolDefinition<typeof memoryEntrySchema> = {
   schema: memoryEntrySchema,
   handler: async (args: MemoryEntryArgs): Promise<ToolResult> => {
     try {
-      return run(args);
+      return await run(args);
     } catch (error) {
       return failure(`Error in memory_entry: ${error instanceof Error ? error.message : String(error)}`);
     }

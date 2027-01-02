@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import fsp from 'fs/promises';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
@@ -17,8 +17,9 @@ import { NOT_REVIEWED_LABEL, notReviewedItemsOf, transitionStorePath } from '../
 import { setTunerMode } from '../../../features/tuner/state.js';
 import { recordFeedback } from '../../memory-utility/record.js';
 import { getMemoryPath, saveProjectMemory } from '../../project-memory/storage.js';
+import { sha256Hex } from '../../wiki/history.js';
 import { globalWikiDir } from '../../wiki/memory-index.js';
-import { withWikiLock, writeEnvironmentUnsafe, writePage } from '../../wiki/storage.js';
+import { getWikiDir, withWikiLock, writeEnvironmentUnsafe, writePage } from '../../wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../wiki/types.js';
 import { commitSessionStartMemory, sessionStartMemory } from '../../memory-recall/bridge.js';
 import { loadApprovedCandidates, sha256Of } from '../../memory-recall/candidates.js';
@@ -154,6 +155,14 @@ function approve(filename: string): void {
   const entry = readEntry(root, filename);
   if (entry === null) throw new Error(`no entry ${filename}`);
   approveEntry(root, filename, entry.sha256);
+}
+
+/**
+ * Approves the environment page by the sha256 of its file, the digest a page approval holds. readEntry does not list the reserved
+ * environment file, so approve cannot find it.
+ */
+function approveEnvironment(): void {
+  approveEntry(root, 'environment.md', sha256Hex(readFileSync(path.join(getWikiDir(root), 'environment.md'))));
 }
 
 /** Writes the environment page the way the wiki writes it: its writer takes no lock of its own, so the caller holds the wiki lock. */
@@ -443,7 +452,7 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
 
   it('leaves out the environment page, even when it is approved', async () => {
     writeEnvironment(pageOf('environment.md', 'Project Environment', 'Node 22 on Linux.', { category: 'environment', recall_summary: 'Node 22 on Linux.' }));
-    approve('environment.md');
+    approveEnvironment();
     const start = await startOf();
     expect(textOf(start)).not.toContain('Node 22 on Linux.');
     expect(start.shown).toEqual([]);
@@ -452,7 +461,7 @@ describe('composeMemoryContext at the start, with OMC_MEMORY=1', () => {
   it('does not count the environment page as waiting, whether or not it is approved', async () => {
     writeEnvironment(pageOf('environment.md', 'Project Environment', 'Node 22 on Linux.', { category: 'environment', recall_summary: 'Node 22 on Linux.' }));
     expect((await startOf()).waiting).toBe(0);
-    approve('environment.md');
+    approveEnvironment();
     expect((await startOf()).waiting).toBe(0);
   });
 

@@ -900,9 +900,10 @@ describe('approved items under OMC_MEMORY=1', () => {
     expect((await ask(SCHEDULE_PROMPT)).context).toContain(SUMMARY);
 
     await writeSchedule(CHANGED);
-    // The same session: the item it injected before is reported as no longer in memory, and the new text is not shown.
+    // The same session: the item it injected before is reported as updated and not approved now, not as removed, and the new text is not shown.
     const changed = await ask(SCHEDULE_PROMPT);
-    expect(changed.context).toContain('- wiki:deploy');
+    expect(changed.context).toContain('- Updated: wiki:deploy');
+    expect(changed.context ?? '').not.toContain('No longer in memory');
     expect(changed.context ?? '').not.toContain('Friday');
     const fresh = await ask(SCHEDULE_PROMPT, `${SESSION}-fresh`);
     expect(fresh.context ?? '').not.toContain('Friday');
@@ -2013,29 +2014,30 @@ describe('local gate (OMC_MEMORY=1)', () => {
     });
 
     it('keeps the automatic label in the preview and the change reminder, and the sum of the text', async () => {
-      const learnedAt = NOTE_AT + 20;
-      const learned = { timestamp: learnedAt, source: 'learned' as const, category: 'runtime', content: 'Deploy runtime pinned to Node 20' };
-      await saveProjectMemory(root, projectMemory({ customNotes: [learned] }));
-      const first = await contextOf('Kiedy robimy deploy?');
-      expect(first).toContain(`- note:${learnedAt}: automatic: Deploy runtime pinned to Node 20`);
-      expect(readState(root, SESSION).injected[`note:${learnedAt}`]).toMatchObject({
-        sha256: sha256Of(learned.content),
-        preview: `automatic: ${learned.content}`,
-      });
-
+      // The switch decides where the project memory and the session state are read and written, so the whole test runs with it on:
+      // every write and the read that follows it go to the same place.
       const savedMemory = process.env.OMC_MEMORY;
       process.env.OMC_MEMORY = '1';
       try {
+        const learnedAt = NOTE_AT + 20;
+        const learned = { timestamp: learnedAt, source: 'learned' as const, category: 'runtime', content: 'Deploy runtime pinned to Node 20' };
+        await saveProjectMemory(root, projectMemory({ customNotes: [learned] }));
+        const first = await contextOf('Kiedy robimy deploy?');
+        expect(first).toContain(`- note:${learnedAt}: automatic: Deploy runtime pinned to Node 20`);
+        expect(readState(root, SESSION).injected[`note:${learnedAt}`]).toMatchObject({
+          sha256: sha256Of(learned.content),
+          preview: `automatic: ${learned.content}`,
+        });
         expect(await preCompactText(root, SESSION)).toContain(`- note:${learnedAt}: automatic: Deploy runtime pinned to Node 20`);
+
+        await saveProjectMemory(root, projectMemory({ customNotes: [{ ...learned, content: 'Deploy runtime pinned to Node 22' }] }));
+        const second = await contextOf('Kiedy robimy deploy?');
+        expect(second).toContain('Recalled as: automatic: Deploy runtime pinned to Node 20');
+        expect(second).toContain('Now: automatic: Deploy runtime pinned to Node 22');
       } finally {
         if (savedMemory === undefined) delete process.env.OMC_MEMORY;
         else process.env.OMC_MEMORY = savedMemory;
       }
-
-      await saveProjectMemory(root, projectMemory({ customNotes: [{ ...learned, content: 'Deploy runtime pinned to Node 22' }] }));
-      const second = await contextOf('Kiedy robimy deploy?');
-      expect(second).toContain('Recalled as: automatic: Deploy runtime pinned to Node 20');
-      expect(second).toContain('Now: automatic: Deploy runtime pinned to Node 22');
     });
   });
 

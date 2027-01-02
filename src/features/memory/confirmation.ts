@@ -1,21 +1,23 @@
 /**
- * Remember-request signs: a one-time mark that the user asked to remember something in a session of a project. The prompt
- * decides whether the mark is made or ended, and its text is never stored. A mark holds the project storage key, the session identifier
+ * Remember-request signs: a one-time mark that the user asked to remember something in a session. The prompt
+ * decides whether the mark is made or ended, and its text is never stored. A mark is keyed by the storage key of a project, or by
+ * GLOBAL_STORAGE_KEY for the library of a directory in no project, and holds the session identifier
  * and the time it was made. Clones with one identifier have different storage keys, so a mark never crosses between them. The
  * next save in the same session consumes it, and it expires after SIGN_LIFETIME_MS. Without a session there is no mark, so the
  * save waits for an explicit approval. The file is in the global OMC state, is written under a file lock and atomically with
  * mode 0600, and is never overwritten when it cannot be read.
  */
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
+import { GLOBAL_STORAGE_KEY } from './approvals.js';
 import { projectStorageKey, registerProject, resolveProject } from './projects.js';
 
 interface UserRequest {
-  /** Storage key of the project, see projectStorageKey. */
+  /** Storage key of the project, see projectStorageKey, or GLOBAL_STORAGE_KEY for the library. */
   storageKey: string;
   sessionId: string;
   /** ISO time the mark was made. */
@@ -96,7 +98,7 @@ function reportsFault(tail: string): boolean {
   return !CONTENT_INTRODUCER.test(tail) && FAULT.test(tail);
 }
 
-function isRememberRequest(prompt: string): boolean {
+export function isRememberRequest(prompt: string): boolean {
   const firstLine = (prompt.split(/\r?\n/, 1)[0] ?? '').normalize('NFC').replace(ARABIC_MARKS, '').trim();
   if (MARKER_LINE.test(firstLine)) return true;
   const start = REMEMBER_START.exec(firstLine);
@@ -169,7 +171,25 @@ export function recordUserRequest(root: string, sessionId: string | undefined, p
     endMark(root, sessionId);
     return false;
   }
-  const storageKey = projectStorageKey(registerProject(root));
+  return recordUnder(projectStorageKey(registerProject(root)), sessionId);
+}
+
+/**
+ * Makes the library mark of a directory in no project (the home directory, a filesystem root or a folder outside git) when the prompt
+ * asks to remember. Its key is GLOBAL_STORAGE_KEY, so only a save to the library consumes it. A prompt that is not such a request ends
+ * the library mark of its session and returns false. Returns false, and writes nothing, when there is no valid session.
+ */
+export function recordLibraryRequest(sessionId: string | undefined, prompt: string): boolean {
+  if (sessionId === undefined || !SESSION_ID_PATTERN.test(sessionId)) return false;
+  if (!isRememberRequest(prompt)) {
+    endUnder(GLOBAL_STORAGE_KEY, sessionId);
+    return false;
+  }
+  return recordUnder(GLOBAL_STORAGE_KEY, sessionId);
+}
+
+// Makes the mark under the storage key and session, replacing an earlier mark of the same key and session.
+function recordUnder(storageKey: string, sessionId: string): boolean {
   return mutateStore((store) => {
     const now = Date.now();
     dropMark(store, storageKey, sessionId, now);
@@ -178,12 +198,17 @@ export function recordUserRequest(root: string, sessionId: string | undefined, p
   });
 }
 
+// Ends the mark under the storage key and session. Without a store there is no mark, so none is written.
+function endUnder(storageKey: string, sessionId: string): void {
+  if (!existsSync(userRequestStorePath())) return;
+  mutateStore((store) => dropMark(store, storageKey, sessionId, Date.now()));
+}
+
 // Ends the mark of the project of the directory and session. An unregistered project has no mark, so the store is not written.
 function endMark(root: string, sessionId: string): void {
   const project = resolveProject(root);
   if (project === null) return;
-  const storageKey = projectStorageKey(project);
-  mutateStore((store) => dropMark(store, storageKey, sessionId, Date.now()));
+  endUnder(projectStorageKey(project), sessionId);
 }
 
 /**
@@ -194,7 +219,20 @@ export function consumeUserRequest(root: string, sessionId: string | undefined):
   if (sessionId === undefined || !SESSION_ID_PATTERN.test(sessionId)) return false;
   const project = resolveProject(root);
   if (project === null) return false;
-  const storageKey = projectStorageKey(project);
+  return consumeUnder(projectStorageKey(project), sessionId);
+}
+
+/**
+ * Consumes the library mark of the session, the one recordLibraryRequest made. Returns true at most once per mark, and only while the
+ * mark has not expired. Returns false without a valid session.
+ */
+export function consumeLibraryRequest(sessionId: string | undefined): boolean {
+  if (sessionId === undefined || !SESSION_ID_PATTERN.test(sessionId)) return false;
+  return consumeUnder(GLOBAL_STORAGE_KEY, sessionId);
+}
+
+// Consumes the mark under the storage key and session. Expired marks are removed.
+function consumeUnder(storageKey: string, sessionId: string): boolean {
   return mutateStore((store) => {
     const now = Date.now();
     const found = store.requests.find((request) => request.storageKey === storageKey && request.sessionId === sessionId);

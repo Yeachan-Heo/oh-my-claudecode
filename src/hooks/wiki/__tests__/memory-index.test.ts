@@ -1049,6 +1049,27 @@ describe('memory index: about, validity days, the previous schema and read-only 
     }
   });
 
+  it('keeps a version 12 index that holds the words of type tags, and finds no page by such a word', async () => {
+    writePage(root, pageOf('release-plan.md', 'Release plan', 'Gradual rollout through the regional gateway.', { tags: ['type:project'] }));
+    expect((await searchMemoryWiki(root, 'rollout', { limit: 5 }))?.matches).toHaveLength(1);
+    const previous = new Database(memoryIndexPath(root));
+    previous.exec("UPDATE memory_fts SET tags = 'type project'");
+    previous.close();
+
+    expect((await searchMemoryWiki(root, 'project', { limit: 5 }))?.matches).toEqual([]);
+    expect((await searchMemoryWiki(root, 'rollout', { limit: 5 }))?.matches.map(match => match.doc.title)).toEqual(['Release plan']);
+
+    // The version 12 index is read as it is, not rebuilt: it still holds the words of the type tag.
+    const kept = new Database(memoryIndexPath(root), { readonly: true });
+    try {
+      expect(kept.pragma('user_version', { simple: true })).toBe(12);
+      const tags = (kept.prepare('SELECT tags FROM memory_fts').all() as Array<{ tags: string }>).map(row => row.tags);
+      expect(tags).toEqual(['type project']);
+    } finally {
+      kept.close();
+    }
+  });
+
   it('readOnly reads an index in WAL mode and leaves its bytes as they are', async () => {
     writePage(root, cache());
     expect((await searchMemoryWiki(root, 'seconds', { limit: 5 }))?.matches).toHaveLength(1);
@@ -1150,6 +1171,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
   let attempts: number;
   let longestInput: number;
   let refusedRequests: number;
+  let sentTexts: string[];
   let wideVectors: boolean;
   const saved: Record<string, string | undefined> = {};
   /** A text containing this marker is refused with HTTP 400, as an endpoint does for an input it cannot take. */
@@ -1172,6 +1194,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
     attempts = 0;
     longestInput = 0;
     refusedRequests = 0;
+    sentTexts = [];
     wideVectors = false;
     failing = false;
     server = createServer((req, res) => {
@@ -1186,6 +1209,7 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
         }
         requests++;
         const { input } = JSON.parse(body) as { input: string[] };
+        sentTexts.push(...input);
         if (input.some(text => text.includes(REFUSED_TEXT))) {
           refusedRequests++;
           res.writeHead(400, { 'content-type': 'application/json' });
@@ -1459,6 +1483,19 @@ describe('memory index: vectors behind OMC_EMBED_URL', () => {
 
     expect(longestInput).toBeGreaterThan(0);
     expect(longestInput).toBeLessThanOrEqual(6000);
+  });
+
+  it('sends no page text to the endpoint when only the type tag of the page changes', async () => {
+    const body = 'Gradual rollout through the regional gateway.';
+    writePage(root, pageOf('release-plan.md', 'Release plan', body, { tags: ['type:project'] }));
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+    expect(sentTexts.some(text => text.includes('Release plan'))).toBe(true);
+    const sentBefore = sentTexts.length;
+
+    writePage(root, pageOf('release-plan.md', 'Release plan', body, { tags: ['type:reference'] }));
+    await wikiQueryIndexTool.handler({ query: 'rollout', workingDirectory: root });
+
+    expect(sentTexts.slice(sentBefore).some(text => text.includes('Release plan'))).toBe(false);
   });
 
   it('reports a query whose vector the endpoint failed to compute', async () => {
@@ -2048,6 +2085,16 @@ describe('memory index: search tokens, tag case, project memory entries and fall
 
     expect(titles((await byTag(['auth'])).content[0].text)).toEqual(['Login']);
     expect(titles((await byTag(['ärger'])).content[0].text)).toEqual(['Stadt']);
+  });
+
+  it('does not find a page by the word of its type tag, and the type filter still finds it', async () => {
+    await wikiAddIndexTool.handler({ title: 'Login', content: 'Session handling.', tags: ['type:project'], workingDirectory: root });
+    await wikiAddIndexTool.handler({ title: 'Stadt', content: 'Session in der Stadt.', tags: ['type:reference'], workingDirectory: root });
+    const byType = (tags: string[]) => wikiQueryIndexTool.handler({ query: 'session', tags, workingDirectory: root });
+
+    expect(titles((await search('project')).content[0].text)).toEqual([]);
+    expect(titles((await search('reference')).content[0].text)).toEqual([]);
+    expect(titles((await byType(['type:project'])).content[0].text)).toEqual(['Login']);
   });
 
   it('skips a project memory note without text and fills a missing timestamp, so the index still builds', async () => {

@@ -16,7 +16,12 @@
  * `accessed_at` of every imported entry; and, for every entry, the state the import last set. A row that is still in the database, but was
  * excluded by a tag, skipped by the reader or left out by the mapping, keeps its page and its journal entry (held). Pages are written in
  * batches under the wiki lock with the wiki write functions; states are set one at a time through runWikiLifecycle.
+ *
+ * A new page takes the owner's origin with `asOwner` only when the preview listed it (`shown`), and the origin of a page is kept by every
+ * later import. With `approve`, the pages written with the sums in `shown` are approved in one write of the approvals file, after the states
+ * are set; nothing is approved without `approve`.
  */
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
@@ -48,6 +53,7 @@ import {
   writePageUnsafe,
 } from '../../hooks/wiki/storage.js';
 import type { WikiImportedFrom, WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
+import { approveGlobalEntries, type EntryApproval } from '../memory/approvals.js';
 import { globalWikiOf } from '../memory/global.js';
 import { memoryWriteRefusal } from '../memory/write-gate.js';
 import { maskValue } from './collect.js';
@@ -69,6 +75,9 @@ const LIBRARY_FIELDS = [
 const WITHDRAW_REASON = 'no longer in the reverie database';
 const SUPERSEDE_REASON = 'replaced in the reverie database';
 const RESTORE_REASON = 'the entry is in the reverie database again';
+const REPLACED_BY_EXCLUDED_REASON = 'its replacing fact is excluded by tag; this entry keeps the state it has';
+/** The presence reason of a row that an excluded tag leaves out. */
+const EXCLUDED_BY_TAG = 'excluded by tag';
 const BLACKLIST_REFUSAL = 'refused: the memory guard blacklist matches the text';
 const HISTORY_REASON = 'withdrawals, restores, replacements and updates need OMC_WIKI_HISTORY=1; nothing was written';
 const EMBED_WARNING = 'the index build sends page text to the embedding service at OMC_EMBED_URL, including the entries with a secret';
@@ -96,6 +105,12 @@ export interface ReverieImportItem {
   id: string;
   action: ReverieAction;
   reason: string;
+}
+
+/** A page this run writes: its file name and the sha256 of the bytes it is written with. */
+export interface ReverieSum {
+  filename: string;
+  sha256: string;
 }
 
 export interface ReverieReplacementReport {
@@ -127,6 +142,12 @@ export interface ReverieImportOptions {
   afterBatch?: (batch: number) => void;
   /** The journal file; defaults to global-memory/state/memory-import/reverie.json beside the global library. */
   journalFile?: string;
+  /** Give each new page the owner's origin instead of `imported`. Pages that already exist keep their origin. */
+  asOwner?: boolean;
+  /** The sums the preview showed. With `asOwner`, only a new page listed here takes the owner's origin; without it, every new page does. */
+  shown?: ReverieSum[];
+  /** Approve the pages this run writes. A page is approved only when it is written with the sum listed in `shown`. */
+  approve?: boolean;
 }
 
 export interface ReverieImportReport {
@@ -148,12 +169,30 @@ export interface ReverieImportReport {
   verifyDiffs: string[] | null;
   /** Whole source rows and replacements that were not carried over. The caller counts them as differences. */
   dropped: Array<{ table: string; id: string | null; reason: string }>;
-  /** Pages left unchanged because their row is excluded by a tag, or cannot be read. */
+  /** Pages left unchanged because their row is excluded by a tag or cannot be read, and replacements whose replacing fact is excluded. */
   held: Array<{ id: string; reason: string }>;
   /** Errors raised while writing: a page, a state or a replacement that the library refused. */
   failures: Array<{ id: string; action: string; reason: string }>;
+  /** The pages this run writes with the sha256 of each: what the preview shows for --approve. */
+  sums: ReverieSum[];
+  /** Pages this run approved. */
+  approved: number;
   /** True when this run updates a page or sets a state, or finishes an interrupted state change: each needs OMC_WIKI_HISTORY=1. */
   historyRequired: boolean;
+}
+
+/** A page this run wrote: its content sum as the preview shows it, and the digest of its imported text, which tells a change made since. */
+interface WrittenPage {
+  filename: string;
+  sha256: string;
+  digest: string;
+}
+
+/** What a batch of writes did: the counts for the report, and each page written. */
+interface WriteCounts {
+  written: number;
+  journalOnly: number;
+  files: WrittenPage[];
 }
 
 /** The state change the import has started and not yet seen finished. It is kept in the journal until it is complete. */
@@ -234,6 +273,8 @@ interface PlanInput {
   presence: Presence;
   /** Every replacement in the database, including those whose target the mapping leaves out. */
   supersessions: ReverieSupersession[];
+  /** Whether a new page with this file name takes the owner's origin instead of `imported`. */
+  asOwner: (filename: string) => boolean;
 }
 
 function errorMessage(error: unknown): string {
@@ -266,6 +307,8 @@ function identityOf(page: WikiPage): string | null {
 function ownDigest(page: WikiPage): string {
   const frontmatter: WikiPageFrontmatter = { ...page.frontmatter };
   for (const field of LIBRARY_FIELDS) delete frontmatter[field];
+  // The origin is the one the import wrote. `--as-owner` and a later import change it, and that is not an edit of the text.
+  if (frontmatter.origin !== undefined) frontmatter.origin = 'imported';
   if (frontmatter.imported_from !== undefined) {
     const imported: WikiImportedFrom = { ...frontmatter.imported_from };
     delete imported.page_digest;
@@ -279,11 +322,15 @@ function changedByHand(page: WikiPage): boolean {
   return digest === undefined || digest !== ownDigest(page);
 }
 
-/** The mapped page with the library's own fields of the stored page, so an update does not undo a replacement or a withdrawal. */
+/**
+ * The mapped page with the library's own fields of the stored page, so an update does not undo a replacement or a withdrawal. The origin
+ * is the stored one: an update does not restore `imported` over the owner's origin.
+ */
 function withStoredState(page: WikiPage, stored: WikiPage): WikiPage {
   const fm = stored.frontmatter;
   const frontmatter: WikiPageFrontmatter = {
     ...page.frontmatter,
+    origin: fm.origin ?? page.frontmatter.origin,
     lifecycle: fm.lifecycle,
     lifecycle_at: fm.lifecycle_at,
     lifecycle_reason: fm.lifecycle_reason,
@@ -395,8 +442,13 @@ function stateRowOf(item: PlanItem): { action: ReverieAction; reason: string } |
   }
 }
 
+/** The page with the owner's origin: what `--as-owner` writes for a new page. */
+function asOwnerPage(page: WikiPage): WikiPage {
+  return { ...page, frontmatter: { ...page.frontmatter, origin: 'owner' } };
+}
+
 /** Plans the writes, states and replacements without touching the files. */
-function planImport({ mapping, library, names, entries, states, removals, presence, supersessions }: PlanInput): Plan {
+function planImport({ mapping, library, names, entries, states, removals, presence, supersessions, asOwner }: PlanInput): Plan {
   const pages = new Map<string, WikiPage>(library.map((page) => [page.filename, page]));
   const find = (filename: string): WikiPage | null => pages.get(filename) ?? null;
   const stored = new Map<string, WikiPage[]>();
@@ -479,7 +531,14 @@ function planImport({ mapping, library, names, entries, states, removals, presen
       items.push({ ...draft, action: 'name-taken', reason: 'the name is held by a page that is not imported from this entry; not written' });
       return;
     }
-    items.push({ ...draft, action: 'create', reason: 'new entry', file: page.filename, page, ...journalFor(page.filename) });
+    items.push({
+      ...draft,
+      action: 'create',
+      reason: 'new entry',
+      file: page.filename,
+      page: asOwner(page.filename) ? asOwnerPage(page) : page,
+      ...journalFor(page.filename),
+    });
   });
 
   if (removals) {
@@ -559,10 +618,10 @@ function presenceOf(source: ReverieSnapshot, excludeTags: string[]): Presence {
   const presence: Presence = { rows: new Map(), tables: new Map() };
   const tagged = (tags: string[]): boolean => tags.some((tag) => excludeTags.includes(tag));
   for (const fact of source.facts) {
-    presence.rows.set(rowKey('fact', fact.id), tagged(fact.tags) ? 'excluded by tag' : 'not imported this run');
+    presence.rows.set(rowKey('fact', fact.id), tagged(fact.tags) ? EXCLUDED_BY_TAG : 'not imported this run');
   }
   for (const episode of source.episodes) {
-    presence.rows.set(rowKey('episode', episode.id), tagged(episode.tags) ? 'excluded by tag' : 'not imported this run');
+    presence.rows.set(rowKey('episode', episode.id), tagged(episode.tags) ? EXCLUDED_BY_TAG : 'not imported this run');
   }
   for (const entity of source.entities) presence.rows.set(rowKey('entity', entity.id), 'not imported this run');
   for (const skip of source.skipped) {
@@ -581,15 +640,43 @@ function settledOf(plan: Plan): Set<string> {
 
 /**
  * The rows and replacements the import does not carry over: whole rows the mapping left out, unreadable rows and replaced facts. A
- * replacement the library already holds is not dropped.
+ * replacement the library already holds is not dropped. An omission caused by an entry that an excluded tag leaves out (the row itself, a
+ * mention or link of it, or a replacement that names it) is counted with the excluded entries, not dropped.
  */
-function droppedOf(mapping: ReverieMapping, settled: ReadonlySet<string>): Array<{ table: string; id: string | null; reason: string }> {
+function droppedOf(
+  mapping: ReverieMapping,
+  settled: ReadonlySet<string>,
+  presence: Presence,
+  supersessions: ReverieSupersession[],
+): Array<{ table: string; id: string | null; reason: string }> {
   return mapping.omitted
     .filter((item) => {
-      if (item.field === 'superseded_by') return item.id === null || !settled.has(item.id);
-      return item.field === null || ROW_FIELDS.includes(item.field);
+      if (item.field === 'superseded_by') {
+        if (item.id === null) return true;
+        if (settled.has(item.id)) return false;
+        const namedExcluded = supersessions.some((link) => link.from === item.id && excludedId(presence, link.to));
+        return !excludedId(presence, item.id) && !namedExcluded;
+      }
+      if (item.field === null) return true;
+      // An entity is never left out by a tag, so only a fact or an episode row can be excluded.
+      return ROW_FIELDS.includes(item.field) && (item.field === 'entity_id' || !excludedId(presence, item.id));
     })
     .map((item) => ({ table: item.table, id: item.id, reason: item.reason }));
+}
+
+/** True when the fact or the episode with this reverie id is left out by an excluded tag. */
+function excludedId(presence: Presence, id: string | null): boolean {
+  if (id === null) return false;
+  return presence.rows.get(rowKey('fact', id)) === EXCLUDED_BY_TAG || presence.rows.get(rowKey('episode', id)) === EXCLUDED_BY_TAG;
+}
+
+/** The held lines of an item: its own held state, or a replacement whose replacing fact is left out by an excluded tag. */
+function heldOf(item: PlanItem, presence: Presence): Array<{ id: string; reason: string }> {
+  if (item.source.kind === 'held') return [{ id: item.id, reason: item.source.reason }];
+  if (item.source.kind === 'replaced' && excludedId(presence, item.source.toId)) {
+    return [{ id: item.id, reason: REPLACED_BY_EXCLUDED_REASON }];
+  }
+  return [];
 }
 
 /** The snapshot the mapping reads: private blocks removed from the text when OMC_PRIVATE_TAGS=1, and the entries with an excluded tag left out. */
@@ -674,7 +761,7 @@ function writeBatch(
   root: GlobalWiki,
   batch: PlanItem[],
   store: JournalStore,
-  report: { written: number; journalOnly: number },
+  report: WriteCounts,
   failures: Array<{ id: string; action: string; reason: string }>,
   last: boolean,
 ): void {
@@ -703,6 +790,7 @@ function writeBatch(
         continue;
       }
       written.push(page.filename);
+      report.files.push({ filename: page.filename, sha256: contentSha256(page), digest: ownDigest(page) });
       report.written += 1;
     } else if (item.action === 'unchanged') {
       report.journalOnly += 1;
@@ -730,7 +818,7 @@ function writePages(
   root: GlobalWiki,
   plan: Plan,
   store: JournalStore,
-  report: { written: number; journalOnly: number },
+  report: WriteCounts,
   batchItems: number,
   afterBatch: ((batch: number) => void) | undefined,
   failures: Array<{ id: string; action: string; reason: string }>,
@@ -839,6 +927,11 @@ function applyStates(
       item.stateError = item.reason;
       continue;
     }
+    // A refused create has no page to set a state on. Its refusal is reported by the write; a replacement it was to make is blocked by it.
+    if (item.action === 'refused' && item.current === null) {
+      if (item.source.kind === 'replaced') blocked.push({ from: item.id, reason: item.reason });
+      continue;
+    }
     const action = item.source.kind === 'active' ? 'restore' : item.source.kind === 'replaced' ? 'supersede' : 'withdraw';
     try {
       setState(root, store, item);
@@ -895,6 +988,72 @@ function verifyDiffs(plan: Plan, pending: Pending | null): string[] {
   return diffs;
 }
 
+function sha256Of(data: string | Buffer): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+/**
+ * The sha256 of a page as the preview shows it: its text without the revision number that the history adds when the page is written, so a
+ * preview and a history-enabled write agree on the text.
+ */
+function contentSha256(page: WikiPage): string {
+  const frontmatter: WikiPageFrontmatter = { ...page.frontmatter };
+  delete frontmatter.revision;
+  return sha256Of(serializePage({ filename: page.filename, frontmatter, content: page.content }));
+}
+
+/** The pages a plan writes, with the sha256 of the bytes each is written with: the sums the preview shows for --approve. */
+function sumsOf(plan: Plan): ReverieSum[] {
+  return plan.items.flatMap((item): ReverieSum[] => {
+    if (item.file === null || item.page === null) return [];
+    if (item.action === 'create') return [{ filename: item.file, sha256: contentSha256(item.page) }];
+    if (item.action === 'update' && item.current !== null) {
+      return [{ filename: item.file, sha256: contentSha256(withStoredState(item.page, item.current)) }];
+    }
+    return [];
+  });
+}
+
+/**
+ * The files whose replacing entry an excluded tag leaves out. The page is listed as held; the preview's sums still carry it, so the owner's
+ * origin and the question agree with the writes, but it is not approved.
+ */
+function staleFilesOf(plan: Plan, presence: Presence): Set<string> {
+  return new Set(plan.items.flatMap((item) =>
+    item.file !== null && item.source.kind === 'replaced' && excludedId(presence, item.source.toId) ? [item.file] : []));
+}
+
+/**
+ * Approves the pages this run wrote whose text is the sum the preview showed, in one write of the approvals file. The sum approved is the
+ * sha256 of the file as it stands now. A page that differs is not approved and is listed as a failure. Returns how many pages were approved.
+ */
+function approveWritten(
+  root: GlobalWiki,
+  written: WrittenPage[],
+  shown: ReverieSum[],
+  failures: Array<{ id: string; action: string; reason: string }>,
+): number {
+  const shownBy = new Map(shown.map((sum) => [sum.filename, sum.sha256] as const));
+  const approvals: EntryApproval[] = [];
+  for (const page of written) {
+    const fresh = readPage(root, page.filename);
+    // A state set after the write changes only the library's own fields, so the imported text must still be the one written.
+    if (shownBy.get(page.filename) === page.sha256 && fresh !== null && ownDigest(fresh) === page.digest) {
+      approvals.push({ entryId: page.filename, sha256: sha256Of(readFileSync(join(getWikiDir(root), page.filename))) });
+    } else {
+      failures.push({ id: page.filename, action: 'approve', reason: 'the page differs from the one the preview showed; not approved' });
+    }
+  }
+  if (approvals.length === 0) return 0;
+  try {
+    approveGlobalEntries(approvals);
+  } catch (error) {
+    failures.push({ id: '-', action: 'approve', reason: errorMessage(error) });
+    return 0;
+  }
+  return approvals.length;
+}
+
 /**
  * Imports the reverie database into the global library. Nothing is written unless `apply` is set. Throws when the database cannot be read,
  * when the journal cannot be read, or when the run is refused (off-record, or a write that needs OMC_WIKI_HISTORY=1 without it).
@@ -910,11 +1069,22 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
   const presence = presenceOf(source, excludeTags);
   const journalFile = options.journalFile ?? reverieJournalFile();
   const store: JournalStore = { file: journalFile, pathKey, data: readJournal(journalFile) };
+  // The preview passes no list, so every new page takes the owner's origin in it; a write takes it only for the pages the preview showed.
+  const shownNames = options.shown === undefined ? null : new Set(options.shown.map((sum) => sum.filename));
+  const ownerOf = (filename: string): boolean => options.asOwner === true && (shownNames === null || shownNames.has(filename));
   const planNow = (): Plan => {
     const states = { ...store.data.states };
     const pending = store.data.pending;
     if (pending !== null && pendingLanded(root, pending)) states[pending.key] = pending.request.state;
-    return planFrom(root, { mapping, entries: entriesOf(store), states, removals, presence, supersessions: source.supersessions });
+    return planFrom(root, {
+      mapping,
+      entries: entriesOf(store),
+      states,
+      removals,
+      presence,
+      supersessions: source.supersessions,
+      asOwner: ownerOf,
+    });
   };
 
   const preview = planNow();
@@ -935,6 +1105,8 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
     dropped: [],
     held: [],
     failures: [],
+    sums: sumsOf(preview),
+    approved: 0,
     historyRequired: needsHistory(preview) || store.data.pending !== null,
   };
 
@@ -951,10 +1123,21 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
       if (error !== null) failures.push({ id: pending.key.slice(0, 12), action: 'restate', reason: error });
       executed = planNow();
     }
-    const counts = { written: 0, journalOnly: 0 };
-    writePages(root, executed, store, counts, options.batchItems ?? REVERIE_IMPORT_BATCH_ITEMS, options.afterBatch, failures);
+    report.sums = sumsOf(executed);
+    const counts: WriteCounts = { written: 0, journalOnly: 0, files: [] };
     const blocked: Array<{ from: string; reason: string }> = [];
-    const applied = applyStates(root, executed, store, blocked, failures);
+    let applied = 0;
+    try {
+      writePages(root, executed, store, counts, options.batchItems ?? REVERIE_IMPORT_BATCH_ITEMS, options.afterBatch, failures);
+      applied = applyStates(root, executed, store, blocked, failures);
+    } finally {
+      // Approved last, and also when the run stops: a replacement writes the back link into the replacing page, so the sum is
+      // taken after the states are set. A page whose replacing entry is left out by an excluded tag is not approved.
+      const stale = staleFilesOf(executed, presence);
+      report.approved = options.approve === true
+        ? approveWritten(root, counts.files.filter((page) => !stale.has(page.filename)), options.shown ?? [], failures)
+        : 0;
+    }
     report.written = counts.written;
     report.journalOnly = counts.journalOnly;
     final = planNow();
@@ -969,8 +1152,8 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
   }
 
   report.items = executed.items.flatMap(rowsOf);
-  report.held = executed.items.flatMap((item) => (item.source.kind === 'held' ? [{ id: item.id, reason: item.source.reason }] : []));
-  report.dropped = droppedOf(mapping, settledOf(final));
+  report.held = executed.items.flatMap((item) => heldOf(item, presence));
+  report.dropped = droppedOf(mapping, settledOf(final), presence, source.supersessions);
   if (options.verify) report.verifyDiffs = verifyDiffs(final, store.data.pending);
   return report;
 }

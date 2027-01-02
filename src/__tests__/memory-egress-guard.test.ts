@@ -202,6 +202,11 @@ const ALLOWED: readonly Allowed[] = [
     reason: 'Starts the gbrain command for a publish entry; put() asks egress.disabled() first and holds the entry, so no command starts under the switch.',
   },
   {
+    path: 'src/features/memory/entry-ref.ts',
+    kind: 'child_process',
+    reason: 'Local git only: symbolic-ref, rev-parse and worktree list, to name and find a linked worktree; no memory text is passed to it.',
+  },
+  {
     path: 'src/features/memory/projects.ts',
     kind: 'child_process',
     reason: 'Local git rev-parse to locate the project root; no memory text.',
@@ -220,11 +225,6 @@ const ALLOWED: readonly Allowed[] = [
     path: 'src/lib/memory-guard/blacklist.ts',
     kind: 'child_process',
     reason: 'Local git rev-parse for the common directory; no memory text.',
-  },
-  {
-    path: 'src/tools/recall-tools.ts',
-    kind: 'child_process',
-    reason: 'Local git symbolic-ref for the branch of a linked worktree, and rev-parse for its git and common directories; no memory text.',
   },
 ];
 

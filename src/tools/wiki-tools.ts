@@ -41,6 +41,7 @@ import {
   type WikiLifecycleInput,
 } from '../hooks/wiki/lifecycle.js';
 import { historyEnabled, unsafePageFilename } from '../hooks/wiki/history.js';
+import { memoryItemIdOf } from '../hooks/memory-utility/record.js';
 import {
   formatPageHistory,
   isTimeText,
@@ -893,7 +894,7 @@ export const wikiReadTool: ToolDefinition<{
 const wikiReadIndexSchema = {
   page: z.string().optional().describe('Page filename or slug (e.g., "auth-architecture" or "auth-architecture.md")'),
   id: z.string().max(200).optional().describe(
-    'Id from wiki_query (its **Id:** line): wiki:<slug> or global:<slug>. Or note:<timestamp>, directive:<timestamp> or notepad:main, as omc memory search lists them.',
+    'Id from wiki_query (its **Id:** line): wiki:<slug> or global:<slug>. Or note:<timestamp>, directive:<timestamp> or notepad:main, as omc memory search lists them. Or a ref that recall_search prints: project:<slug> (same as wiki:<slug>) or library:<slug> (same as global:<slug>).',
   ),
   workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
 };
@@ -904,7 +905,7 @@ const wikiReadIndexSchema = {
  */
 export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
   ...wikiReadTool,
-  description: 'Read a wiki page by filename or slug, or any memory item by id (wiki:<slug>, global:<slug>, note:<timestamp>, directive:<timestamp>, notepad:main).',
+  description: 'Read a wiki page by filename or slug, or any memory item by id (wiki:<slug> or project:<slug>, global:<slug> or library:<slug>, note:<timestamp>, directive:<timestamp>, notepad:main).',
   schema: wikiReadIndexSchema,
   handler: async (args: { page?: string; id?: string; workingDirectory?: string } & WikiTimeArgs) => {
     if (args.id === undefined) {
@@ -916,8 +917,9 @@ export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
       }
       return wikiReadTool.handler({ ...args, page: args.page });
     }
-    if (args.id.startsWith('wiki:')) {
-      return wikiReadTool.handler({ ...args, page: args.id.slice('wiki:'.length) });
+    const id = memoryItemIdOf(args.id);
+    if (id.startsWith('wiki:')) {
+      return wikiReadTool.handler({ ...args, page: id.slice('wiki:'.length) });
     }
     if (hasTimeArgs(args)) {
       return {
@@ -939,7 +941,7 @@ export const wikiReadIndexTool: ToolDefinition<typeof wikiReadIndexSchema> = {
           isError: true,
         };
       }
-      const doc = await findMemoryDoc(resolved.root, args.id);
+      const doc = await findMemoryDoc(resolved.root, id);
       if (!doc) {
         return {
           content: [{ type: 'text' as const, text: `Memory item not found: ${args.id}` }],

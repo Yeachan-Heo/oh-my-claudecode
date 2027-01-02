@@ -5,7 +5,8 @@
  * when it runs, and returns what is still left. A run that stops half way leaves a state that planPurge reads again: every
  * item is found from the entry id and the files themselves, so the next run finishes the purge.
  *
- * An entry is either in the wiki of the project (scope project) or in the global library (scope global). Before the page of
+ * An entry is either in the wiki of the project (scope project) or in the global library (scope global). A global entry of the home
+ * directory, which is in no project, reads no project memory and creates no .omc folder. Before the page of
  * a purged entry is removed, its deletion marker is recorded (recordDeletion), so another device does not bring it back
  * without asking. The marker keeps a key and a digest, never the text.
  *
@@ -60,7 +61,7 @@ import {
   withWikiLock,
   type WikiRoot,
 } from '../../hooks/wiki/storage.js';
-import { memoryStateRoot, resolveMemoryLocation } from '../../lib/memory-location.js';
+import { memoryStateRoot, noProjectOf, resolveMemoryLocation } from '../../lib/memory-location.js';
 import { approvalStorePath, GLOBAL_STORAGE_KEY, revokeApproval, revokeGlobalApproval } from './approvals.js';
 import { globalWikiOf } from './global.js';
 import { listProjects, projectStorageKey, resolveProject } from './projects.js';
@@ -110,8 +111,8 @@ export interface PurgePlan {
   scope: PurgeScope;
   /** Project root: where the project wiki, its claims, its team copy and its publish queue live */
   root: string;
-  /** The .omc directory that holds the memory of the project */
-  stateRoot: string;
+  /** The .omc directory that holds the memory of the project; null for a global entry of the home directory, which has no project */
+  stateRoot: string | null;
   /** For a global entry: the .omc directories of the other registered projects, which may hold its text in their state */
   otherStateRoots: string[];
   /** Places whose memory could not be read: the other registered projects (global entry) and the team folder (project entry) */
@@ -189,15 +190,25 @@ export function planPurge(
   otherProjects = scope === 'global',
 ): PurgePlan {
   const entry = entryIdOf(id);
-  const location = resolveMemoryLocation(project, process.env);
-  if (!location.ok) throw new PurgeError(location.reason);
-  const root = location.projectRoot;
-  const stateRoot = memoryStateRoot(root);
+  const { root, stateRoot } = placeOf(project, scope);
   const others: { roots: string[]; skipped: PurgeSkip[] } =
     scope === 'global' && otherProjects ? otherStateRootsOf(stateRoot) : { roots: [], skipped: [] };
   const target: PurgeTarget = { scope, root, stateRoot, otherStateRoots: others.roots, id: entry };
   const found = scan(target);
   return { ...target, skipped: [...others.skipped, ...found.skipped], items: found.items };
+}
+
+/**
+ * Where the purge runs: the project of the directory, and its .omc folder. A global entry of the home directory (a directory in no project)
+ * has no project memory, so only the library and the other registered projects are read and no .omc folder is looked at. Any other
+ * directory must be a project, as it must for the other commands.
+ */
+function placeOf(project: string, scope: PurgeScope): { root: string; stateRoot: string | null } {
+  const home = scope === 'global' ? noProjectOf(project) : null;
+  if (home !== null && home.kind === 'home') return { root: home.dir, stateRoot: null };
+  const location = resolveMemoryLocation(project, process.env);
+  if (!location.ok) throw new PurgeError(location.reason);
+  return { root: location.projectRoot, stateRoot: memoryStateRoot(location.projectRoot) };
 }
 
 /**
@@ -209,7 +220,7 @@ export function purgeEntry(plan: PurgePlan): PurgeResult {
   if (checked.items.some(item => item.kind === 'page')) {
     // The marker goes first: a page removed without one would come back from another device's folder without asking.
     const live = readPage(wikiOf(checked), checked.id);
-    if (live !== null) recordDeletion(checked.root, pageElement(live), checked.scope);
+    if (live !== null) recordDeletion(checked.scope === 'global' ? null : checked.root, pageElement(live), checked.scope);
   }
   const done: PurgeItem[] = [];
   const skipped: PurgeSkip[] = [];
@@ -254,15 +265,16 @@ function wikiOf(target: PurgeTarget): WikiRoot {
 
 /** The folders the memory of an entry lies in. An item outside all of them is refused. */
 function foldersOf(target: PurgeTarget): string[] {
-  return [target.stateRoot, ...target.otherStateRoots, join(target.root, OMC_DIR), dirname(globalWikiDir())];
+  const own = target.stateRoot === null ? [] : [target.stateRoot, join(target.root, OMC_DIR)];
+  return [...own, ...target.otherStateRoots, dirname(globalWikiDir())];
 }
 
 /**
  * The .omc folders of the other registered projects whose checkouts exist: their state may hold a global entry. A checkout whose
  * location cannot be read is named in skipped instead, so one broken project does not stop the purge of the rest.
  */
-function otherStateRootsOf(stateRoot: string): { roots: string[]; skipped: PurgeSkip[] } {
-  const own = realpathOrNull(stateRoot);
+function otherStateRootsOf(stateRoot: string | null): { roots: string[]; skipped: PurgeSkip[] } {
+  const own = stateRoot === null ? null : realpathOrNull(stateRoot);
   const seen = new Set<string>(own === null ? [] : [own]);
   const roots: string[] = [];
   const skipped: PurgeSkip[] = [];
@@ -316,7 +328,7 @@ function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] }
     items.push(...teamCopies.items);
     skipped.push(...teamCopies.skipped);
   }
-  items.push(...stateItems(target, target.stateRoot, folders, keys));
+  if (target.stateRoot !== null) items.push(...stateItems(target, target.stateRoot, folders, keys));
   for (const stateRoot of target.otherStateRoots) {
     try {
       items.push(...stateItems(target, stateRoot, folders, keys));

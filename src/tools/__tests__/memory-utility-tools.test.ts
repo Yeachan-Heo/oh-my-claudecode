@@ -6,8 +6,9 @@ import { join } from 'path';
 import { buildAllTools } from '../../mcp/tool-registry.js';
 import { clearWorktreeCache } from '../../lib/worktree-paths.js';
 import { readObservations } from '../../lib/memory-utility/observations.js';
+import { encodeEntryRef } from '../../features/memory/entry-ref.js';
 import { memoryFeedbackTool } from '../memory-utility-tools.js';
-import { wikiAddTool } from '../wiki-tools.js';
+import { wikiAddTool, wikiReadIndexTool } from '../wiki-tools.js';
 import { resolveMemoryUtilityRoot } from '../../hooks/project-memory/root.js';
 import { saveProjectMemory } from '../../hooks/project-memory/storage.js';
 import { recallForPrompt } from '../../hooks/memory-recall/bridge.js';
@@ -136,6 +137,30 @@ describe('memory_feedback', () => {
 
     expect(result.isError).toBeUndefined();
     expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
+  });
+
+  it.each([
+    ['the ref recall_search prints for the page', encodeEntryRef({ kind: 'project', slug: 'deploy' })],
+    ['the wiki id of the page', 'wiki:deploy'],
+  ])('counts %s as the same item, and a helpful verdict raises its rank factor', async (_label, id) => {
+    await addDeployPage();
+    expect(utilityEffects(resolveMemoryUtilityRoot(root)).get('wiki:deploy')).toBeUndefined();
+
+    const result = await memoryFeedbackTool.handler({ id, verdict: 'helpful', workingDirectory: root });
+
+    expect(result.isError).toBeUndefined();
+    expect(readObservations(root).map(row => row.memory_ids)).toEqual([['wiki:deploy']]);
+    expect(utilityEffects(resolveMemoryUtilityRoot(root)).get('wiki:deploy')?.factor).toBeGreaterThan(1);
+  });
+
+  it('reads the page that a recall_search ref names, as its wiki id does', async () => {
+    await addDeployPage();
+    const result = await wikiReadIndexTool.handler({
+      id: encodeEntryRef({ kind: 'project', slug: 'deploy' }), workingDirectory: root,
+    });
+
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]?.text).toContain('Deploy notes.');
   });
 
   describe('recall from a subdirectory of the repository', () => {

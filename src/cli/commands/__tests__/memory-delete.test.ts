@@ -356,6 +356,31 @@ describe('memory delete: partial failure', () => {
   });
 });
 
+describe('memory delete: library entry in the home directory', () => {
+  it('deletes a library entry of the home directory with --global, and creates no .omc there', async () => {
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+    const id = createEntry(globalWikiOf(home), { title: 'Home rule', body: 'Home keeps the shared rule.' }).id;
+
+    expect(await memoryDeleteCommand(id, { project: home, yes: true, global: true })).toBe(0);
+
+    expect(readEntry(globalWikiOf(home), id)).toBeNull();
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+
+  it('refuses a project entry in the home directory, exits 1, and deletes nothing', async () => {
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+    const id = createEntry(globalWikiOf(home), { title: 'Home rule', body: 'Home keeps the shared rule.' }).id;
+
+    expect(await memoryDeleteCommand(id, { project: home, yes: true })).toBe(1);
+
+    expect(errored()).toContain('memory delete failed');
+    expect(readEntry(globalWikiOf(home), id)).not.toBeNull();
+    expect(existsSync(join(home, '.omc'))).toBe(false);
+  });
+});
+
 describe('memory delete: other cases', () => {
   it('refuses an id that is not an entry, exits 1 and removes nothing', async () => {
     const id = seed();

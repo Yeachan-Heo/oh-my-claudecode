@@ -45,6 +45,16 @@ const NOTE_HALF_LIFE_DAYS = 90;
 
 const DAY_MS = 86_400_000;
 
+/** A `type:<value>` tag names the subtype of an entry. It filters the search; its words are not words of the entry. */
+const TYPE_TAG = /^type:/i;
+
+/**
+ * The tags whose words count for a search: every tag but the `type:` ones. The index and the ranking both read words through it.
+ */
+export function searchedTagsOf(tags: readonly string[]): string[] {
+  return tags.filter(tag => !TYPE_TAG.test(tag));
+}
+
 /** A CJK ideograph, kana or Hangul syllable. Same ranges as memory-index.ts. */
 const CJK_CHAR = /[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]/u;
 /** A CJK run, or a run of letters, marks and digits with no CJK character. Same pattern as memory-index.ts. */
@@ -233,7 +243,7 @@ function holdsWord(text: string, word: string): boolean {
 function heldCharsOf(candidate: MemoryRankCandidate, words: readonly string[]): Set<string> {
   const chars = new Set<string>();
   if (words.length === 0) return chars;
-  const texts = [candidate.title, ...candidate.aliases, ...candidate.tags, candidate.body];
+  const texts = [candidate.title, ...candidate.aliases, ...searchedTagsOf(candidate.tags), candidate.body];
   for (const word of words) {
     if (texts.some(text => holdsWord(text, word))) for (const char of word) chars.add(char);
   }
@@ -412,7 +422,7 @@ function fieldsOf(
   const fields: Field[] = [
     headFieldOf(TITLE_WEIGHT, [candidate.title], query),
     headFieldOf(ALIAS_WEIGHT, candidate.aliases, query),
-    headFieldOf(TAG_WEIGHT, candidate.tags, query),
+    headFieldOf(TAG_WEIGHT, searchedTagsOf(candidate.tags), query),
     { weight: BODY_WEIGHT, words: new Set(body), headWords: NO_HEAD_WORDS },
   ];
   const grams = new Set<string>();

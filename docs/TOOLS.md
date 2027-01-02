@@ -1030,7 +1030,7 @@ One query over the context stores. Registered only when `OMC_RECALL_SEARCH=1` is
 
 #### `recall_search`
 
-Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes. Takes:
+Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes (16 000 under `OMC_MEMORY=1`, see below). Takes:
 
 - `query`: the words to find. A keyword hit needs at least half of them.
 - `scopes`: the stores to search; default all six.
@@ -1053,6 +1053,8 @@ Each hit starts with a line such as `[1] scope=wiki ref=wiki:cache-ttl label=pro
 - `project:<id>`: a page of another project that gave consent.
 
 Hits are ordered by scope rank: notepad 0, shared memory and outputs 10, session history 20, and an output below half of the query words 30. Under `OMC_MEMORY=1` a memory hit and a Claude Code note have a tier instead, which is compared first: this project's wiki and its branch wiki 0, Claude Code notes and project memory 1, team 2, global library 3, other projects 4. Within a tier the order is the merged list, then the score. Other projects are searched only when they gave consent (`omc memory projects allow`); at most two of their hits are shown. Without consent the reply says only that other projects were not searched.
+
+Under `OMC_MEMORY=1` a reply is at most 16 000 bytes, and each hit keeps its whole text while the reply fits. A hit that does not fit is cut at a whole character. A hit of a wiki page, team entry, note or directive then ends with `[truncated; full text: memory_entry show id=<ref>]`; any other hit ends with `[truncated]`. The `ref` of a memory hit is the ref that `memory_entry show` opens (see the `memory_entry` section). With `OMC_PRIVATE_TAGS=1` the private blocks are left out of the hit texts.
 
 ```
 recall_search(query="blue green deploy")
@@ -2777,7 +2779,7 @@ memory_save(title="Commit messages", content="...", scope="global")
 
 Shows and changes one wiki entry. `action` is one of:
 
-- `show`: the title, `id`, state (`active`, `superseded` or `withdrawn`), `revision`, the `valid from` and `valid until` days when set, the entry that replaced it, then the text.
+- `show`: the title, `id`, state (`active`, `superseded` or `withdrawn`), `revision`, the `valid from` and `valid until` days when set, the entry that replaced it, then the text. `id` may also be a ref that `recall_search` prints in its `ref=` field: `project:<slug>` (a page of this project), `branch:<branch>:<slug>` (a page of the linked worktree that checks out `<branch>`; a name that more than one linked worktree answers to opens nothing), `library:<slug>` (the global library), `team:<slug>` (the team folder), `other:<project>:<slug>` (an active page of another project, while its consent stays on), `note:<id>` and `directive:<id>` (a note or directive of the project memory), and `claude-note:<id>` (a note of the Claude Code memory). A ref names its source, so `scope` is not read. An `id` with a `:` is read as a ref and refused with `Not a memory ref` when the ref grammar does not accept it. With `OMC_PRIVATE_TAGS=1` the private blocks are left out of the text `show` returns.
 - `list`: the project's entries with their `id`, title, state and revision.
 - `history`: the stored versions, newest first.
 - `edit`: writes a new version of the same entry with `content` and `reason`. The title and `id` stay. `expected_revision` must match the current revision; otherwise nothing is written and the call is refused.
@@ -2790,7 +2792,7 @@ Shows and changes one wiki entry. `action` is one of:
 
 Other arguments:
 
-- `id`: the entry's file name, as `list` shows it (for example `cache-ttl.md`). Needed by `show`, `history`, `edit`, `withdraw`, `link` and `unlink`.
+- `id`: the entry's file name, as `list` shows it (for example `cache-ttl.md`), or for `show` a ref from `recall_search`. Needed by `show`, `history`, `edit`, `withdraw`, `link` and `unlink`.
 - `scope`: `project` (the default, this project's entries) or `global` (the global library that every project reads, the one `memory_save` with `scope: "global"` writes to). `link` and `unlink` refuse `global`: relations live in one project wiki.
 
 There is no action that deletes an entry for good. `edit`, `withdraw`, `undo`, `link` and `unlink` are refused in an off-record session, as `memory_save` is; `show`, `list` and `history` still work.

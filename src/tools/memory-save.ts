@@ -24,7 +24,7 @@ import { z } from 'zod';
 import { MEMORY_WRITE_RULE } from '../../scripts/lib/memory-write-rule.mjs';
 import { nativeMemoryDir } from '../../scripts/lib/native-memory-dir.mjs';
 import { approveEntry, approveGlobalEntry, isApproved, isGlobalApproved } from '../features/memory/approvals.js';
-import { consumeUserRequest } from '../features/memory/confirmation.js';
+import { consumeLibraryRequest, consumeUserRequest } from '../features/memory/confirmation.js';
 import { globalWikiOf } from '../features/memory/global.js';
 import {
   createEntry,
@@ -244,8 +244,13 @@ function approveWritten(place: Place, id: string, draft: Draft): ApprovalOutcome
     if (isApprovedIn(place, id, entry.sha256)) return { approved: true };
     const sha256 = approvableSha256(place, id, draft);
     if (sha256 === null) return { approved: false };
-    // A directory in no project has no remember request of its own: its library save waits for approval.
-    if (place.project === null || !consumeUserRequest(place.project, process.env.CLAUDE_CODE_SESSION_ID)) return { approved: false };
+    // A directory in no project is approved by its library mark, also when the save goes to the folder's own memory (scope project
+    // there). A project is approved by its own mark. The two marks never approve each other.
+    const sessionId = process.env.CLAUDE_CODE_SESSION_ID;
+    const marked = place.project === null || noProjectOf(place.project) !== null
+      ? consumeLibraryRequest(sessionId)
+      : consumeUserRequest(place.project, sessionId);
+    if (!marked) return { approved: false };
     // The page is read again after the request is found: a change made in between is not approved.
     if (approvableSha256(place, id, draft) !== sha256) return { approved: false };
     if (typeof place.target === 'string') approveEntry(place.target, id, sha256);

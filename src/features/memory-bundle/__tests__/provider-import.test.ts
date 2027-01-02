@@ -23,6 +23,9 @@ async function startFake(handler: (req: IncomingMessage, res: ServerResponse, bo
     req.on('data', (chunk: string) => { body += chunk; });
     req.on('end', () => {
       requests.push({ method: req.method ?? '', url: req.url ?? '', body, authorization: req.headers.authorization ?? '' });
+      // Every answer closes its connection. Between two runs of one test the import writes many pages, and the server would drop an idle
+      // keep-alive socket in that time; a later request must not be sent on such a socket.
+      res.setHeader('connection', 'close');
       handler(req, res, body);
     });
   });

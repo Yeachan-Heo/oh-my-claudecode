@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync,
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApprovalError,
   approvalStorePath,
@@ -26,6 +26,19 @@ import { approvableOf, isApprovableEntryId } from '../approvable.js';
 import { grantProjectConsent, listProjects, registerProject, resolveProject } from '../projects.js';
 import type { Claim } from '../../../hooks/wiki/claims.js';
 import type { UserDirective } from '../../../hooks/project-memory/types.js';
+
+// Counts the writes of the approvals file, which all go through atomicWriteJsonSync; the writes themselves are unchanged.
+const writes = vi.hoisted(() => ({ json: 0 }));
+vi.mock('../../../lib/atomic-write.js', async (original) => {
+  const actual = await original<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteJsonSync: ((...args: Parameters<typeof actual.atomicWriteJsonSync>) => {
+      writes.json += 1;
+      return actual.atomicWriteJsonSync(...args);
+    }) as typeof actual.atomicWriteJsonSync,
+  };
+});
 
 const APPROVALS_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'approvals.ts')).href;
 // One process: approve the entry named in ENTRY_ID for the directory named in PROJECT_DIR. Several run at once to test no approval is lost.
@@ -525,5 +538,19 @@ describe('global library approvals', () => {
     expect(() => approveGlobalEntry('deploy.md', HASH_A)).toThrow(ApprovalError);
     expect(() => revokeGlobalApproval('deploy.md')).toThrow(ApprovalError);
     expect(readFileSync(path, 'utf8')).toBe(damaged);
+  });
+
+  it('stores 1000 library approvals in one write of the store', () => {
+    const entries = Array.from({ length: 1000 }, (_, index) => ({
+      entryId: `page-${index}.md`,
+      sha256: index.toString(16).padStart(64, '0'),
+    }));
+    writes.json = 0;
+
+    expect(approveGlobalEntries(entries)).toHaveLength(1000);
+    expect(writes.json).toBe(1);
+    expect(isGlobalApproved('page-0.md', entries[0].sha256)).toBe(true);
+    expect(isGlobalApproved('page-999.md', entries[999].sha256)).toBe(true);
+    expect(isGlobalApproved('page-999.md', HASH_A)).toBe(false);
   });
 });

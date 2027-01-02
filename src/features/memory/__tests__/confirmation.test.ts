@@ -19,7 +19,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { consumeUserRequest, recordUserRequest, UserRequestError, userRequestStorePath } from '../confirmation.js';
+import {
+  consumeLibraryRequest,
+  consumeUserRequest,
+  recordLibraryRequest,
+  recordUserRequest,
+  UserRequestError,
+  userRequestStorePath,
+} from '../confirmation.js';
 import { registerProject } from '../projects.js';
 
 const CONFIRMATION_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'confirmation.ts')).href;
@@ -492,4 +499,102 @@ describe('remember-request marks', () => {
 
     for (const session of sessions) expect(consumeUserRequest(dir, session)).toBe(true);
   }, SLOW);
+});
+
+describe('library marks of a directory in no project', () => {
+  it('makes a library mark for a remember request, consumes it once, and stores no prompt text', () => {
+    expect(recordLibraryRequest('sess-1', 'omc: remember\nsecret decision text')).toBe(true);
+    expect(readFileSync(userRequestStorePath(), 'utf8')).not.toContain('secret decision text');
+
+    expect(consumeLibraryRequest('sess-1')).toBe(true);
+    expect(consumeLibraryRequest('sess-1')).toBe(false);
+  });
+
+  it('a library mark is not seen by another session', () => {
+    expect(recordLibraryRequest('sess-1', MARK)).toBe(true);
+
+    expect(consumeLibraryRequest('sess-2')).toBe(false);
+    expect(consumeLibraryRequest('sess-1')).toBe(true);
+  });
+
+  it('a library mark is not seen by a project in the same session', () => {
+    const dir = plainDir('alpha');
+    registerProject(dir);
+    expect(recordLibraryRequest('sess-1', MARK)).toBe(true);
+
+    expect(consumeUserRequest(dir, 'sess-1')).toBe(false);
+    expect(consumeLibraryRequest('sess-1')).toBe(true);
+  });
+
+  it('a project mark is not seen by the library in the same session', () => {
+    const dir = plainDir('alpha');
+    expect(recordUserRequest(dir, 'sess-1', MARK)).toBe(true);
+
+    expect(consumeLibraryRequest('sess-1')).toBe(false);
+    expect(consumeUserRequest(dir, 'sess-1')).toBe(true);
+  });
+
+  it('a second library mark in the same session replaces the first', () => {
+    expect(recordLibraryRequest('sess-1', MARK)).toBe(true);
+    expect(recordLibraryRequest('sess-1', MARK)).toBe(true);
+
+    expect(consumeLibraryRequest('sess-1')).toBe(true);
+    expect(consumeLibraryRequest('sess-1')).toBe(false);
+  });
+
+  it('a prompt that is not a request ends the library mark of its session only', () => {
+    expect(recordLibraryRequest('sess-1', MARK)).toBe(true);
+    expect(recordLibraryRequest('sess-2', MARK)).toBe(true);
+
+    expect(recordLibraryRequest('sess-1', 'deploy tylko w czwartek')).toBe(false);
+
+    expect(consumeLibraryRequest('sess-1')).toBe(false);
+    expect(consumeLibraryRequest('sess-2')).toBe(true);
+  });
+
+  it('a prompt that is not a request writes no store when there is no library mark', () => {
+    expect(recordLibraryRequest('sess-1', 'deploy tylko w czwartek')).toBe(false);
+    expect(existsSync(userRequestStorePath())).toBe(false);
+  });
+
+  it('makes no library mark and writes no store without a valid session identifier', () => {
+    expect(recordLibraryRequest(undefined, MARK)).toBe(false);
+    expect(recordLibraryRequest('', MARK)).toBe(false);
+    expect(recordLibraryRequest('../escape', MARK)).toBe(false);
+    expect(consumeLibraryRequest(undefined)).toBe(false);
+    expect(existsSync(userRequestStorePath())).toBe(false);
+  });
+
+  it('a library mark is still valid twenty-nine minutes after it was made', () => {
+    const start = Date.parse('2026-12-31T10:00:00Z');
+    const now = vi.spyOn(Date, 'now');
+
+    now.mockReturnValue(start);
+    expect(recordLibraryRequest('sess-1', MARK)).toBe(true);
+
+    now.mockReturnValue(start + THIRTY_MINUTES_MS - 60_000);
+    expect(consumeLibraryRequest('sess-1')).toBe(true);
+  });
+
+  it('a library mark expires after thirty minutes and is not consumed', () => {
+    const start = Date.parse('2026-12-31T10:00:00Z');
+    const now = vi.spyOn(Date, 'now');
+
+    now.mockReturnValue(start);
+    expect(recordLibraryRequest('sess-1', MARK)).toBe(true);
+
+    now.mockReturnValue(start + THIRTY_MINUTES_MS);
+    expect(consumeLibraryRequest('sess-1')).toBe(false);
+  });
+
+  it('a damaged store grants no library mark and is not overwritten', () => {
+    const path = userRequestStorePath();
+    mkdirSync(dirname(path), { recursive: true });
+    const damaged = '{"schemaVersion":1,"requests":[{"storageKey":';
+    writeFileSync(path, damaged);
+
+    expect(() => consumeLibraryRequest('sess-1')).toThrow(UserRequestError);
+    expect(() => recordLibraryRequest('sess-1', MARK)).toThrow(UserRequestError);
+    expect(readFileSync(path, 'utf8')).toBe(damaged);
+  });
 });

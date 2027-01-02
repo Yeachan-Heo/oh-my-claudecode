@@ -23,7 +23,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { HistoryRow } from '../../hooks/wiki/history.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 
@@ -255,23 +255,40 @@ function managedFiles(dir: string): string[] {
 
 /**
  * Writes the bundle into `dir`. A file whose content is unchanged (apart from its generated time) is not touched. Managed files
- * that are no longer in the bundle are removed.
+ * that are no longer in the bundle are removed. On a case-insensitive file system an entry that differs from a file of the bundle only
+ * in letter case is the same file: it is removed before the bundle's file is written, so the file keeps the bundle's name.
  */
 export function writeBundleDir(dir: string, files: Map<string, string>): { written: number; unchanged: number } {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, STAGING_MARKER), '');
   let written = 0;
   let unchanged = 0;
+  const folders = new Map<string, Set<string>>();
   for (const [path, text] of files) {
     const target = join(dir, ...path.split('/'));
+    const folder = dirname(target);
+    mkdirSync(folder, { recursive: true });
+    const name = basename(target);
+    const entries = folders.get(folder) ?? new Set(readdirSync(folder));
+    folders.set(folder, entries);
+    const prefix = path.slice(0, path.length - name.length);
+    // Only a file system that reads `name` as an entry spelled otherwise has one file under both names.
+    if (!entries.has(name) && existsSync(target)) {
+      for (const entry of entries) {
+        if (entry.toLowerCase() === name.toLowerCase() && !files.has(prefix + entry)) {
+          unlinkSync(join(folder, entry));
+          entries.delete(entry);
+        }
+      }
+    }
     // A file that cannot be read is replaced, as a file that differs is.
-    const current = existsSync(target) ? readTextOrNull(target) : null;
+    const current = entries.has(name) ? readTextOrNull(target) : null;
     if (current !== null && withoutGenerated(current) === withoutGenerated(text)) {
       unchanged++;
       continue;
     }
-    mkdirSync(dirname(target), { recursive: true });
     atomicWriteFileSync(target, text);
+    entries.add(name);
     written++;
   }
   for (const path of managedFiles(dir)) {
