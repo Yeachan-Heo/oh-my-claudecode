@@ -955,7 +955,7 @@ describe('callDriverContext', () => {
 
     expect(env).not.toHaveProperty('OMC_TWILIO_AUTH_TOKEN');
     expect(env).not.toHaveProperty(INCOMING_PIN_NAME);
-    expect(env.PATH).toBe(process.env.PATH);
+    expect(env.HOME).toBe(process.env.HOME);
     expect(process.env.OMC_TWILIO_AUTH_TOKEN).toBe('twilio-test-token-0001');
     expect(process.env[INCOMING_PIN_NAME]).toBe('482917');
   });
@@ -1156,6 +1156,26 @@ describe.runIf(process.platform === 'linux')('voice leftovers of a dead supervis
     await clearVoiceLeftovers();
 
     expect(existsSync(join(inbox, 'incoming-call'))).toBe(false);
+  });
+
+  it('clears the incoming-call claim a dead process left', async () => {
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'incoming-claim'), String(await deadPid()));
+
+    await clearVoiceLeftovers();
+
+    expect(existsSync(join(inbox, 'incoming-claim'))).toBe(false);
+  });
+
+  it('keeps the incoming-call claim of a live process', async () => {
+    const inbox = phonePaths().bridgeDir;
+    mkdirSync(inbox, { recursive: true, mode: 0o700 });
+    writeFileSync(join(inbox, 'incoming-claim'), String(process.pid));
+
+    await clearVoiceLeftovers();
+
+    expect(readFileSync(join(inbox, 'incoming-claim'), 'utf8')).toBe(String(process.pid));
   });
 
   it('refuses a unit that runs another CLI, and spawns nothing', async () => {

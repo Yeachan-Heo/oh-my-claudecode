@@ -644,6 +644,35 @@ describe('omc phone remove with the LiveKit address of the runtime file', () => 
     expect(io.removals[0]?.LIVEKIT_API_KEY).toBe('own-api-key-test-0001');
     expect(io.removals[0]?.LIVEKIT_API_SECRET).toBe('own-api-secret-test-0001');
   });
+
+  it('takes the address of the runtime file over the one in calls.json, and the keys of that address', async () => {
+    await installedPhone({ trunk: true });
+    writePhoneConfig({ livekitUrl: LIVEKIT_URL });
+    writeRuntimeFile({ ...readPhoneConfig(), livekitUrl: 'ws://127.0.0.1:7880' });
+    writeSecrets({ LIVEKIT_API_KEY: 'cloud-api-key-test-0001', LIVEKIT_API_SECRET: 'cloud-api-secret-test-0001' });
+    ownLivekitInstalled();
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(io.removals).toHaveLength(1);
+    expect(io.removals[0]?.LIVEKIT_API_KEY).toBe('own-api-key-test-0001');
+    expect(io.removals[0]?.LIVEKIT_API_SECRET).toBe('own-api-secret-test-0001');
+  });
+});
+
+describe('omc phone remove with the incoming-call PIN state', () => {
+  it('deletes incoming-pin.json, which sits beside runtime.json, with the phone folder', async () => {
+    await installedPhone({ trunk: true });
+    const pinState = join(dirname(phonePaths().runtimeFile), 'incoming-pin.json');
+    writeFileSync(pinState, JSON.stringify({ failed: 3, lockedUntil: 1 }));
+
+    const { code } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(existsSync(pinState)).toBe(false);
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
 });
 
 describe('omc phone remove when the voice process does not stop', () => {

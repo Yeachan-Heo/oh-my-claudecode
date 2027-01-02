@@ -260,7 +260,8 @@ async function undoEnable(
     return refuse(
       'livekit',
       `The incoming calls were not turned on (${problem}), and the LiveKit rule was not removed (${reasonOf(error)}). ` +
-        'Twilio was not changed. An entry named omc-phone-incoming may remain in the LiveKit project: remove it there by hand.',
+        'Twilio was not changed. An entry named omc-phone-incoming may remain in the LiveKit project: run omc phone incoming-call off ' +
+          'to remove it, once LiveKit answers.',
     );
   }
   try {
@@ -449,9 +450,24 @@ const REMOVE_SCRIPT = [
   '    sys.exit(1)',
 ].join('\n');
 
+/** The LiveKit address the runtime file names, or undefined when the file is missing, unreadable or names none. */
+function runtimeLivekitUrl(): string | undefined {
+  const file = phonePaths().runtimeFile;
+  if (!existsSync(file)) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'));
+    const value = isRecord(parsed) ? textOf(parsed.livekitUrl) : '';
+    return value === '' ? undefined : value;
+  } catch {
+    return undefined;
+  }
+}
+
 function livekitRule(python: string, dir: string): IncomingLiveKit {
-  // The Twilio token and the PIN stay out: the LiveKit step reads neither. The keys are those of the configured address.
-  const secrets = keysForLivekit(readPhoneConfig().livekitUrl, { ...readSecrets() });
+  // The Twilio token and the PIN stay out: the LiveKit step reads neither. The Python step connects to the address of runtime.json,
+  // so the keys are chosen for that address. calls.json is the fallback when the runtime file names none.
+  const livekitUrl = runtimeLivekitUrl() ?? readPhoneConfig().livekitUrl;
+  const secrets = keysForLivekit(livekitUrl, { ...readSecrets() });
   delete secrets.OMC_TWILIO_AUTH_TOKEN;
   delete secrets[INCOMING_PIN_NAME];
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, OMC_PHONE_RUNTIME: phonePaths().runtimeFile, ...secrets };

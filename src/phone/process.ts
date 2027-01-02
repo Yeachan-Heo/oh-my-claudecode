@@ -480,19 +480,23 @@ async function installOwnVersion(run: RunCommand): Promise<string> {
 
 /**
  * Files a call leaves in the bridge inbox: bridge.py writes them, the session driver writes `incoming`, and the voice agent
- * writes `incoming-call` for a call it takes from the owner's number.
+ * writes `incoming-call` for a call it takes from the owner's number. `incoming-claim` holds the pid of the process that
+ * took the incoming call.
  */
-const CALL_FILES = /^(call|incoming-call|blocked|agent-waiting|incoming|later-.+|part-.+|answer-.+)$/;
+const CALL_FILES = /^(call|incoming-call|incoming-claim|blocked|agent-waiting|incoming|later-.+|part-.+|answer-.+)$/;
+const INCOMING_CLAIM = 'incoming-claim';
 const TURN_FILE = /^turn-\d+$/;
 
 /**
  * Clears the bridge inbox after a call that ended. The call's own files are removed; turn files are emptied, not
- * removed, because bridge.py counts the next turn from the highest turn number it finds.
+ * removed, because bridge.py counts the next turn from the highest turn number it finds. A claim whose pid is still
+ * running is kept, so a second incoming call cannot start while the first one runs.
  */
 function clearBridgeInbox(dir: string): void {
   if (!existsSync(dir)) return;
   for (const name of readdirSync(dir)) {
     const path = join(dir, name);
+    if (name === INCOMING_CLAIM && callPidAlive(path)) continue;
     if (CALL_FILES.test(name)) rmSync(path, { force: true });
     else if (TURN_FILE.test(name)) atomicWriteFileSync(path, '');
   }

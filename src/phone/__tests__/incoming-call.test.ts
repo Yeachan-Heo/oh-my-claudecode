@@ -17,6 +17,7 @@ import {
 } from '../incoming-call.js';
 import { livekitDir } from '../livekit.js';
 import { phonePaths } from '../paths.js';
+import { writeRuntimeFile } from '../python-env.js';
 import { writeSecrets } from '../secrets.js';
 
 // Made-up numbers, ids and tokens only.
@@ -363,7 +364,10 @@ describe('enableIncomingCall', () => {
 
     expect(result).toMatchObject({ ok: false, reason: 'livekit' });
     expect(result.ok).toBe(false);
-    if (!result.ok) expect(result.hint).toContain('omc-phone-incoming');
+    if (!result.ok) {
+      expect(result.hint).toContain('omc-phone-incoming');
+      expect(result.hint).toContain('omc phone incoming-call off');
+    }
     expect(world.log).toEqual(['number', 'trunk', 'ensure', 'remove']);
     expect(world.onTrunk).toBe(OLD_TRUNK);
     expect(() => readFileSync(copyFile(), 'utf8')).toThrow();
@@ -805,6 +809,20 @@ describe('incomingCallDeps LiveKit step', () => {
 
   it.skipIf(process.platform === 'win32')('gives LiveKit Cloud the Cloud pair', async () => {
     writeSecrets({ LIVEKIT_API_KEY: 'CloudKey0001', LIVEKIT_API_SECRET: 'CloudSecret0001' });
+    const { python, pair } = pairRecorder();
+
+    await incomingCallDeps(ACCOUNT, TOKEN, python, root).livekit.ensure(OWNER, FROM);
+
+    expect(pair()).toBe('CloudKey0001 CloudSecret0001\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('takes the pair for the address of runtime.json, not the one of calls.json', async () => {
+    // calls.json names the own server, runtime.json names LiveKit Cloud: the Python step connects to Cloud, so Cloud's pair goes.
+    writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), JSON.stringify({ apiKey: 'own-api-key-0001', apiSecret: 'own-api-secret-0001' }), { mode: 0o600 });
+    writeSecrets({ LIVEKIT_API_KEY: 'CloudKey0001', LIVEKIT_API_SECRET: 'CloudSecret0001' });
+    writeRuntimeFile({ ...readPhoneConfig(), livekitUrl: LIVEKIT });
     const { python, pair } = pairRecorder();
 
     await incomingCallDeps(ACCOUNT, TOKEN, python, root).livekit.ensure(OWNER, FROM);
