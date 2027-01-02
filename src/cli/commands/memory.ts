@@ -24,6 +24,7 @@ import { writeLintReport } from '../../hooks/wiki/lint-report.js';
 import { formatPageHistory, isTimeText, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import {
   collectMemoryDocs,
+  countVectorTexts,
   globalIndexPath,
   globalWikiDir,
   IndexBusyError,
@@ -36,6 +37,7 @@ import {
   openGlobalIndex,
   openMemoryIndex,
   searchMemoryWiki,
+  type MemoryDoc,
   type MemoryKind,
   type MemoryVectorState,
 } from '../../hooks/wiki/memory-index.js';
@@ -45,8 +47,23 @@ import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { globalWikiOf } from '../../features/memory/global.js';
-import { memoryStatus, type MemoryStatus, type MemoryStoreState, type StoreContent } from '../../features/memory/status.js';
+import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
+import {
+  memoryStatus,
+  type MemoryIndexFile,
+  type MemoryStatus,
+  type MemoryStoreState,
+  type StoreContent,
+} from '../../features/memory/status.js';
 import type { Rule } from '../../features/memory/stores.js';
+import {
+  applyConsolidation,
+  previewConsolidation,
+  takeConsolidationSnapshot,
+  undoConsolidation,
+  type ConsolidateOutcome,
+} from '../../features/memory/consolidate.js';
+import type { Command } from 'commander';
 import { stripAnsi } from '../../utils/string-width.js';
 
 /** Longest title or file name printed on one line. */
@@ -145,6 +162,12 @@ function storeStateText(state: MemoryStoreState): string {
   return contentText(state);
 }
 
+/** A derived index file as `omc memory status` prints it: absent, or present with its size. */
+function indexFileText(file: MemoryIndexFile): string {
+  if (!file.present) return 'absent';
+  return file.bytes === null ? 'present, size unknown' : `present, ${file.bytes} bytes`;
+}
+
 /** A store's consent rule, or none with its reason, as `omc memory status` prints it. */
 function consentText(consent: Rule): string {
   return 'rule' in consent ? consent.rule : `none (${consent.none})`;
@@ -181,6 +204,7 @@ function memoryStatusLines(status: MemoryStatus): string[] {
   // The library is listed apart from the project; it is counted under OMC_MEMORY=1 only, and unknown when it cannot be read.
   if (status.switches.some(sw => sw.name === 'memory' && sw.value === true)) {
     lines.push(`  global library pages: ${counts.globalWikiPages ?? 'unknown'}`);
+    lines.push(`  global library index: ${terminalText(status.libraryIndex.path)} (${indexFileText(status.libraryIndex)})`);
     if (counts.waitingForConsentGlobal === null) {
       lines.push('  global library waiting for consent: unknown');
     } else {
@@ -270,14 +294,52 @@ async function buildNamedIndex(
   return true;
 }
 
-/** `omc memory index [--force]`: build or refresh the index, print the counts. With --force the library index is rebuilt too, when it exists. */
+/**
+ * `omc memory index --dry-run`: the documents each index would hold, read from the sources, and the texts a build would send to the vector
+ * endpoint (see countVectorTexts). Nothing is written and no embedding request is sent.
+ */
+async function memoryIndexDryRun(root: string, force: boolean, logger: LoggerLike): Promise<number> {
+  let documents: MemoryDoc[];
+  try {
+    documents = await collectMemoryDocs(root);
+  } catch (error) {
+    logger.error(`memory index failed while listing its documents: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  logger.log('dry run: nothing is written and no embedding request is sent');
+  const project = documents.filter(doc => doc.scope === 'project').length;
+  logger.log(`memory index: ${project} documents at ${memoryIndexPath(root)}`);
+  const refreshLibrary = (force || memorySwitch('memory', process.env)) && existsSync(globalWikiDir());
+  if (refreshLibrary) {
+    const library = documents.filter(doc => doc.scope === 'global').length;
+    logger.log(`library index: ${library} documents at ${globalIndexPath()}`);
+  } else {
+    logger.log('library index: left alone');
+  }
+  let texts: number;
+  try {
+    texts = await countVectorTexts(root, { force, library: refreshLibrary, egress: memoryEgress(process.cwd(), root) });
+  } catch (error) {
+    logger.error(`memory index failed while counting the texts for vectors: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  logger.log(`texts to send to the vector endpoint: ${texts}`);
+  return 0;
+}
+
+/**
+ * `omc memory index [--force] [--dry-run]`: build or refresh the project index and the library index, and print the counts. The library is
+ * refreshed under OMC_MEMORY=1 and with --force; without either it is left alone. With --force both indexes are rebuilt from nothing.
+ * With --dry-run nothing is built, written or sent (see memoryIndexDryRun).
+ */
 export async function memoryIndexCommand(
   root: string,
-  options: { force?: boolean },
+  options: { force?: boolean; dryRun?: boolean },
   logger: LoggerLike = console,
 ): Promise<number> {
-  const egress = memoryEgress(process.cwd(), root);
   const force = options.force === true;
+  if (options.dryRun === true) return memoryIndexDryRun(root, force, logger);
+  const egress = memoryEgress(process.cwd(), root);
   const project = await buildNamedIndex(
     'memory index',
     '',
@@ -285,7 +347,8 @@ export async function memoryIndexCommand(
     () => openMemoryIndex(root, { force, egress }),
     logger,
   );
-  const library = !force || !existsSync(globalWikiDir()) || await buildNamedIndex(
+  const refreshLibrary = (force || memorySwitch('memory', process.env)) && existsSync(globalWikiDir());
+  const library = !refreshLibrary || await buildNamedIndex(
     'library index',
     'library index: ',
     globalIndexPath(),
@@ -295,11 +358,14 @@ export async function memoryIndexCommand(
   return project && library ? 0 : 1;
 }
 
-/** `omc memory reset`: delete the index file and its temporary copies. The wiki pages and the notes stay. */
+/**
+ * `omc memory reset`: delete the project index file and its temporary copies. The global library, its index, the wiki pages and
+ * the notes stay.
+ */
 export async function memoryResetCommand(root: string, logger: LoggerLike = console): Promise<number> {
   const dbPath = memoryIndexPath(root);
   removeIndexFiles(root);
-  logger.log(`removed ${dbPath}`);
+  logger.log(`removed the project index ${dbPath}. Only the project index is reset: the global library, its index and the wiki pages stay.`);
   return 0;
 }
 
@@ -467,6 +533,11 @@ export async function memoryReportCommand(root: string, logger: LoggerLike = con
     logger.error('omc memory report needs OMC_WIKI_CLAIMS=1');
     return 1;
   }
+  const refusal = memoryWriteRefusal();
+  if (refusal !== null) {
+    logger.error(refusal);
+    return 1;
+  }
   logger.log(writeLintReport(root, lintWiki(root)));
   return 0;
 }
@@ -486,4 +557,101 @@ export async function memoryDiagnoseCommand(root: string, logger: LoggerLike = c
   logger.log(`wiki directory: ${getWikiDir(root)}`);
   logger.log(`documents: ${(await collectMemoryDocs(root)).length}`);
   return probe.ok ? 0 : 1;
+}
+
+export interface MemoryConsolidateOptions {
+  /** Run id of a previewed run to write */
+  apply?: string;
+  /** Run id of a run to revert */
+  undo?: string;
+  project?: string;
+}
+
+/** One line per note of an applied run: what happened to it, and why it did not move. */
+function consolidateLine(outcome: ConsolidateOutcome): string {
+  switch (outcome.kind) {
+    case 'moved':
+      return `moved ${outcome.noteId} to ${terminalText(outcome.page)}${outcome.approved ? ', approval kept' : ', waits for approval'}`;
+    case 'already':
+      return `already moved ${outcome.noteId}`;
+    case 'changed':
+      return `changed ${outcome.noteId}: the note changed after the preview, so it was not moved`;
+    case 'conflict':
+      return `conflict ${outcome.noteId}: ${terminalText(outcome.reason)}`;
+  }
+}
+
+/**
+ * `omc memory consolidate`: without a run it previews the manual project notes and stores the preview as a run. `--apply <run>`
+ * writes their wiki pages, checks them and marks the notes; `--undo <run>` unmarks the notes and withdraws the pages, and names each note
+ * it keeps with the reason. Needs OMC_MEMORY=1.
+ */
+export async function memoryConsolidateCommand(options: MemoryConsolidateOptions, logger: LoggerLike = console): Promise<number> {
+  if (!memorySwitch('memory', process.env)) {
+    logger.error('omc memory consolidate needs OMC_MEMORY=1');
+    return 1;
+  }
+  if (!historyEnabled()) {
+    logger.error('omc memory consolidate needs the wiki history: unset OMC_WIKI_HISTORY or set it to 1');
+    return 1;
+  }
+  if (options.apply !== undefined && options.undo !== undefined) {
+    logger.error('omc memory consolidate: give --apply or --undo, not both');
+    return 1;
+  }
+  const refusal = memoryWriteRefusal();
+  if (refusal !== null) {
+    logger.error(refusal);
+    return 1;
+  }
+  const session = resolveSessionMemoryRoot(options.project ?? process.cwd());
+  if (!session.ok) {
+    logger.error(`Memory location refused: ${session.reason}`);
+    return 1;
+  }
+  const root = session.root;
+  try {
+    if (options.apply !== undefined) {
+      const report = await applyConsolidation(root, options.apply);
+      for (const outcome of report.outcomes) logger.log(consolidateLine(outcome));
+      const count = (kind: ConsolidateOutcome['kind']): number => report.outcomes.filter(outcome => outcome.kind === kind).length;
+      logger.log(`moved ${count('moved')}, already ${count('already')}, changed ${count('changed')}, conflict ${count('conflict')}`);
+      return 0;
+    }
+    if (options.undo !== undefined) {
+      const report = await undoConsolidation(root, options.undo);
+      logger.log(`unmarked ${report.unmarked} notes; withdrew ${report.withdrawn.length} pages: ${report.withdrawn.map(terminalText).join(', ') || 'none'}`);
+      for (const item of report.kept) logger.log(`kept ${item.noteId}: ${terminalText(item.reason)}`);
+      return 0;
+    }
+    const candidates = await previewConsolidation(root);
+    if (candidates.length === 0) {
+      logger.log('No manual project notes to move.');
+      return 0;
+    }
+    const runId = await takeConsolidationSnapshot(root, candidates);
+    for (const candidate of candidates) {
+      logger.log(`${candidate.noteId}  ${candidate.approved ? 'approved' : 'not approved'}  ${terminalText(candidate.title)}`);
+    }
+    logger.log(`Run ${runId}: ${candidates.length} notes would move to wiki pages. Write them with: omc memory consolidate --apply ${runId}`);
+    logger.log('A page whose note is not approved waits for approval; nothing is approved by the move.');
+    return 0;
+  } catch (error) {
+    logger.error(error instanceof Error ? error.message : String(error));
+    return 1;
+  }
+}
+
+/** Registers `omc memory consolidate` with --apply, --undo and --project. */
+export function registerMemoryConsolidateCommand(memoryCmd: Command): void {
+  memoryCmd
+    .command('consolidate')
+    .description('Move manual project notes into wiki pages: preview, then --apply <run> or --undo <run>')
+    .option('--apply <run>', 'Write, check and mark the notes of a previewed run')
+    .option('--undo <run>', 'Unmark the notes of a run and withdraw its pages')
+    .option('--project <dir>', 'Project directory; the current directory by default')
+    .action(async (options: MemoryConsolidateOptions) => {
+      const exitCode = await memoryConsolidateCommand(options);
+      if (exitCode !== 0) process.exit(exitCode);
+    });
 }

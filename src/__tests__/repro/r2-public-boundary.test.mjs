@@ -5,9 +5,9 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { publicBoundaryDenial } from '../../../scripts/lib/public-boundary.mjs';
+import { publicBoundaryDenial, publicBoundarySnapshotPath } from '../../../scripts/lib/public-boundary.mjs';
 
 // An invented token in the shape of a GitHub token; the public rules match it.
 const TOKEN = 'ghp_testtokenbezsensu0123456';
@@ -102,6 +102,90 @@ describe('a body file that the same command overwrites', () => {
     writeFileSync(join(repo, 'body.md'), 'czysta tresc\n');
     const command = `cat > body.md <<'EOF'\nzgloszenie ${TOKEN}\nEOF\ngh pr create --title x --body-file body.md`;
     expect(denial('Bash', command)).not.toBeNull();
+  });
+});
+
+describe.skipIf(process.platform === 'win32')('a linked worktree on git without --path-format', () => {
+  // The git wrapper below is a POSIX shell script, which Windows cannot run as git.
+  const SESSION = 'sess-1';
+  let primary;
+  let linked;
+  let plain;
+
+  beforeAll(() => {
+    primary = join(base, 'old-git-primary');
+    linked = join(base, 'old-git-linked');
+    plain = join(base, 'old-git-plain');
+    mkdirSync(join(primary, 'sub'), { recursive: true });
+    mkdirSync(plain);
+    gitIn(primary, ['init', '-q']);
+    writeFileSync(join(primary, 'sub', 'notas.txt'), 'plain text\n');
+    gitIn(primary, ['add', 'sub/notas.txt']);
+    gitIn(primary, ['commit', '-q', '-m', 'init']);
+    gitIn(primary, ['worktree', 'add', '-q', '-b', 'linked-branch', linked]);
+
+    // Stands in for git before 2.31: it prints the unknown option, then runs git without that flag. Other calls reach the real git.
+    const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const binDir = join(base, 'old-git-bin');
+    mkdirSync(binDir);
+    writeFileSync(
+      join(binDir, 'git'),
+      [
+        '#!/bin/sh',
+        'left=$#',
+        'while [ "$left" -gt 0 ]; do',
+        '  arg=$1',
+        '  shift',
+        '  left=$((left - 1))',
+        '  if [ "$arg" = "--path-format=absolute" ]; then',
+        '    echo "unknown option: --path-format=absolute"',
+        '  else',
+        '    set -- "$@" "$arg"',
+        '  fi',
+        'done',
+        `exec "${realGit}" "$@"`,
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+  });
+
+  async function withGitWithoutPathFormat(run) {
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${join(base, 'old-git-bin')}${delimiter}${previousPath ?? ''}`;
+    try {
+      return await run();
+    } finally {
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    }
+  }
+
+  it('names the snapshot of a linked worktree by its primary checkout on current git', async () => {
+    const expected = await publicBoundarySnapshotPath(primary, SESSION);
+    expect(expected).not.toBeNull();
+    expect(await publicBoundarySnapshotPath(linked, SESSION)).toBe(expected);
+  });
+
+  it('names the snapshot of a linked worktree by its primary checkout when git lacks --path-format', async () => {
+    const expected = await publicBoundarySnapshotPath(primary, SESSION);
+    await withGitWithoutPathFormat(async () => {
+      expect(await publicBoundarySnapshotPath(linked, SESSION)).toBe(expected);
+    });
+  });
+
+  it('names the snapshot of a subdirectory of a linked worktree by its primary checkout when git lacks --path-format', async () => {
+    const expected = await publicBoundarySnapshotPath(primary, SESSION);
+    await withGitWithoutPathFormat(async () => {
+      expect(await publicBoundarySnapshotPath(join(linked, 'sub'), SESSION)).toBe(expected);
+    });
+  });
+
+  it('keeps the directory itself as the checkout outside git when git lacks --path-format', async () => {
+    const expected = await publicBoundarySnapshotPath(plain, SESSION);
+    await withGitWithoutPathFormat(async () => {
+      expect(await publicBoundarySnapshotPath(plain, SESSION)).toBe(expected);
+    });
   });
 });
 

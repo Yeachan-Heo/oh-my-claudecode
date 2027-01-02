@@ -530,13 +530,17 @@ describe('memory_blacklist', () => {
       expect((await listOf()).content[0].text).toContain(projectId);
     });
 
-    it('names the library list file and the way out when the library list refuses a library write', async () => {
+    it('names the library list file when the library list refuses a library write', async () => {
       const added = await addTo('global', 'library-only phrase');
       const id = idOf(added.content[0].text);
 
-      expect(() => createEntry(globalWikiOf(root), { title: 'Notes', body: 'The library-only phrase holds.' })).toThrow(
-        `BLACKLISTED:${id} in ${join(omcHome, 'global-memory', 'blacklist.json')}. Remove the entry with memory_blacklist (remove, scope: global).`,
-      );
+      let message = '';
+      try {
+        createEntry(globalWikiOf(root), { title: 'Notes', body: 'The library-only phrase holds.' });
+      } catch (error) {
+        message = (error as Error).message;
+      }
+      expect(message).toBe(`BLACKLISTED:${id} in ${join(omcHome, 'global-memory', 'blacklist.json')}`);
     });
 
     it('sweeps the matching library pages with scope global and keeps the project pages', async () => {

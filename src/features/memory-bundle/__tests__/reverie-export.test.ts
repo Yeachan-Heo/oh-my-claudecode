@@ -1055,6 +1055,29 @@ describe('reverie export', () => {
     expect(readReverieDb(out).episodes.find((row) => row.id === 'e1')?.outcome).toBe('<private>haslo</private>');
   });
 
+  it('hashes the episode row as it holds the text after a change of one of its parts', async () => {
+    const dir = scratchDir();
+    const original = join(dir, 'reverie.db');
+    const out = join(dir, 'copy.db');
+    createOriginal(original);
+    withOriginal(
+      original,
+      `INSERT INTO episodes (id, situation, action, outcome, preemptive, content_hash, created_at, tags)
+       VALUES ('e1', 'Situation text', 'Action text', 'Outcome text', NULL, 'hash-e1', '${A1_SQL}', '[]');`,
+    );
+    await importOnce(original);
+    editPage(pageOf('e1'), '## Situation\n\nSituation text\n\n## Action\n\nAction changed in OMC\n\n## Outcome\n\nOutcome text');
+
+    const report = exportOnce(original, out);
+    const row = readReverieDb(out).episodes.find((episode) => episode.id === 'e1');
+
+    expect(report).toMatchObject({ updated: 1, skipped: [] });
+    expect(row?.action).toBe('Action changed in OMC');
+    expect(row?.contentHash).toBe(
+      createHash('sha256').update(JSON.stringify([row?.situation, row?.action, row?.outcome, row?.preemptive])).digest('hex'),
+    );
+  });
+
   it('writes an imported page again when the user restores it after the copy withdrew its row', async () => {
     const dir = scratchDir();
     const original = join(dir, 'reverie.db');
@@ -1075,6 +1098,7 @@ describe('reverie export', () => {
     const report = exportOnce(original, second);
 
     expect(report).toMatchObject({ created: 1, skipped: [expect.stringContaining(`${a2.filename}: the row is written again`)] });
+    expect(report.skipped[0]).toContain('any private block the import removed');
     expect(readReverieDb(second).facts.find((row) => row.id === 'a2')?.content).toBe('Beta fact text');
   });
 

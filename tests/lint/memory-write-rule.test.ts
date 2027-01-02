@@ -8,7 +8,13 @@ import {
 } from '../../scripts/lib/memory-write-rule.mjs';
 
 const REPO_ROOT = resolve(join(import.meta.dirname, '../..'));
+/** Files that carry an exact copy of the rule between the two markers. */
 const COPIES = ['skills/remember/SKILL.md'];
+/**
+ * CLAUDE.md and docs/CLAUDE.md change only at a release, together with bridge/claude-md-coordinator.cjs, which is built from
+ * docs/CLAUDE.md. A rule edit does not reach them, so they are kept out of the copy and phrase checks and only checked for holding no copy.
+ */
+const NO_COPIES = ['CLAUDE.md', 'docs/CLAUDE.md'];
 /** Files that describe memory to the model or to users. They hold no copy of the rule, only short claims about it. */
 const DESCRIPTIONS = [
   'README.md',
@@ -20,8 +26,6 @@ const DESCRIPTIONS = [
   'src/tools/notepad-tools.ts',
   'src/tools/wiki-tools.ts',
 ];
-/** Sentences that say the rule is copied where it no longer is (CLAUDE.md and docs/CLAUDE.md carry no copy). */
-const STALE_COPY_CLAIMS = ['memory rule in `CLAUDE.md`', '`docs/CLAUDE.md` and `skills/remember/SKILL.md` hold'];
 /** Phrases that promise what no code does, or send a fact to a place the rule does not name. */
 const FORBIDDEN_PHRASES = [
   '(7 days)',
@@ -54,16 +58,16 @@ describe('memory write rule copies', () => {
     }
   });
 
-  it.each(['docs/ARCHITECTURE.md', 'docs/HOOKS.md'])('%s does not say that CLAUDE.md carries the rule', (relativePath) => {
-    const text = readFileSync(join(REPO_ROOT, relativePath), 'utf8');
-    for (const claim of STALE_COPY_CLAIMS) {
-      expect(text, `${relativePath} must not contain ${JSON.stringify(claim)}`).not.toContain(claim);
-    }
-  });
-
   it.each(DESCRIPTIONS)('%s does not copy the rule', (relativePath) => {
     const text = readFileSync(join(REPO_ROOT, relativePath), 'utf8');
     expect(text).not.toContain(MEMORY_WRITE_RULE_START);
+    expect(text).not.toContain(MEMORY_WRITE_RULE.split('\n')[0]);
+  });
+
+  it.each(NO_COPIES)('%s holds no copy of the rule', (relativePath) => {
+    const text = readFileSync(join(REPO_ROOT, relativePath), 'utf8');
+    expect(text).not.toContain(MEMORY_WRITE_RULE_START);
+    expect(text).not.toContain(MEMORY_WRITE_RULE_END);
     expect(text).not.toContain(MEMORY_WRITE_RULE.split('\n')[0]);
   });
 

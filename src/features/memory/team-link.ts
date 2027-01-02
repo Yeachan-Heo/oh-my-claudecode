@@ -12,6 +12,7 @@ import { createHmac, randomBytes } from 'crypto';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { terminalText } from '../../lib/terminal-text.js';
 import { getWikiDir, withWikiLock } from '../../hooks/wiki/storage.js';
 
 export const TEAM_KEYS_FILE = '.team-keys.json';
@@ -28,12 +29,13 @@ function isTeamKey(value: unknown): value is string {
   return typeof value === 'string' && KEY_PATTERN.test(value);
 }
 
-function keysPathOf(root: string): string {
+/** The key file of this memory: the file that the readers and addTeamKeys use. */
+export function keysPathOf(root: string): string {
   return join(getWikiDir(root), TEAM_KEYS_FILE);
 }
 
 function unreadable(path: string): TeamKeysError {
-  return new TeamKeysError(`team keys cannot be read: ${path}`);
+  return new TeamKeysError(`team keys cannot be read: ${terminalText(path)}`);
 }
 
 function writeTeamKeys(root: string, keys: readonly string[]): void {
@@ -45,7 +47,13 @@ function writeTeamKeys(root: string, keys: readonly string[]): void {
  * TeamKeysError when the file cannot be read, is not { keys: string[] }, or holds a value that is not a 64-character lowercase hex key.
  */
 export function readTeamKeys(root: string): string[] {
-  const path = keysPathOf(root);
+  return readTeamKeysFile(keysPathOf(root));
+}
+
+/**
+ * The keys in the key file at `path`, read as readTeamKeys reads them. Used for the key file of another folder, which is only read.
+ */
+export function readTeamKeysFile(path: string): string[] {
   let text: string;
   try {
     text = readFileSync(path, 'utf-8');

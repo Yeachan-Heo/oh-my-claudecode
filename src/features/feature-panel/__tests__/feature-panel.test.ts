@@ -842,8 +842,10 @@ describe('memory texts for another app and for recall', () => {
     expect(memoryGuide.features['memory-project']?.example).not.toContain('OMC_MEMORY=1');
   });
 
-  it('says that notes and rules are compared only when OMC_MEMORY=1 is not set', () => {
-    expect(memoryGuide.features['memory-recall']?.does).toContain('without OMC_MEMORY=1');
+  it('says that with OMC_MEMORY=1 the matches are approved wiki pages, claims and notes', () => {
+    expect(memoryGuide.features['memory-recall']?.does).toContain(
+      'With OMC_MEMORY=1 the matches are approved wiki pages, claims and notes.',
+    );
   });
 
   it('shows a memory switch that is explicitly 0 as off, even with OMC_MEMORY=1', () => {

@@ -18,6 +18,9 @@ import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epoch.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
+import { getGlobalWikiDir } from '../../utils/paths.js';
+import { readClaim } from '../wiki/claims.js';
+import { readPage } from '../wiki/storage.js';
 import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, shownTextOf, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
 import { recalledBlock, recalledItemsFit, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords } from './gate.js';
@@ -78,10 +81,14 @@ export function recallWaitMs(env: NodeJS.ProcessEnv = process.env): number {
   return Math.min(value, MAX_WAIT_MS);
 }
 
-/** The handle file of a session: <state>/state/recall/<session>.json. The name is hashed, so any session id is safe. */
-export function recallHandlePath(root: string, sessionId: string): string {
+/**
+ * The handle file of a session: <state>/state/recall/<session>.json. The name is hashed, so any session id is safe. A null root, a
+ * directory in no project, keeps it in the library's own state, global-memory/state.
+ */
+export function recallHandlePath(root: string | null, sessionId: string): string {
   const digest = createHash('sha256').update(sessionId).digest('hex').slice(0, 16);
-  return join(memoryStateRoot(root), 'state', 'recall', `${digest}.json`);
+  const stateRoot = root === null ? dirname(getGlobalWikiDir()) : memoryStateRoot(root);
+  return join(stateRoot, 'state', 'recall', `${digest}.json`);
 }
 
 // The claim file of one run: created once, by the process that delivers the run's items.
@@ -139,7 +146,7 @@ function stopWorker(handle: RecallHandle | null): void {
  */
 export function startRecallWorker(input: {
   cwd: string;
-  root: string;
+  root: string | null;
   sessionId: string;
   prompt: string;
   workerScript: string;
@@ -154,7 +161,7 @@ export function startRecallWorker(input: {
   const child = spawn(process.execPath, [input.workerScript], {
     detached: true,
     stdio: ['pipe', 'ignore', 'ignore'],
-    cwd: input.root,
+    cwd: input.root ?? input.cwd,
     env: { ...input.env, OMC_RECALL_WORKER: '1' },
   });
   child.on('error', () => {
@@ -180,7 +187,7 @@ export function startRecallWorker(input: {
  * Ends the session's recall without a new prompt worker: the worker of the last prompt is stopped and its items are
  * dropped. Used for a prompt that the recall does not serve, so that an earlier answer is not delivered in its turn.
  */
-export function cancelRecallWorker(root: string, sessionId: string): void {
+export function cancelRecallWorker(root: string | null, sessionId: string): void {
   const path = recallHandlePath(root, sessionId);
   const previous = readHandle(path);
   stopWorker(previous);
@@ -193,7 +200,7 @@ export function cancelRecallWorker(root: string, sessionId: string): void {
  * ready when the time is up or another prompt has taken the handle. Waiting marks nothing: delivery does that.
  */
 export async function waitForRecallWorker(input: {
-  root: string;
+  root: string | null;
   sessionId: string;
   runId: string;
   waitMs: number;
@@ -221,19 +228,34 @@ function claimDelivery(path: string, runId: string): boolean {
 }
 
 /**
- * The items of the session's worker that are due now, unframed, or null. Called after the synchronous part of the prompt
- * (the hook) and at PostToolUse. An item that was injected within the dedupe window is left out. The items that remain
- * are recorded as injected here, the only moment an item of the worker counts as injected. Only the items the recalled
- * block shows are recorded; one that does not fit stays eligible for a later turn.
+ * Whether the page or claim a delivered item names still exists. The worker settles its items before a purge may run, so an item
+ * whose page or claim was removed since must not reach the prompt. Directives and notes are not checked here.
  */
-export function deliverRecallAnswer(root: string, sessionId: string): string | null {
+function stillExists(root: string | null, id: string): boolean {
+  if (id.startsWith('claim:')) return root !== null && readClaim(root, id.slice('claim:'.length)) !== null;
+  if (id.startsWith('wiki:')) return root !== null && readPage(root, `${id.slice('wiki:'.length)}.md`) !== null;
+  if (id.startsWith('global:')) {
+    return readPage({ wikiDir: getGlobalWikiDir(), project: null }, `${id.slice('global:'.length)}.md`) !== null;
+  }
+  return true;
+}
+
+/**
+ * The items of the session's worker that are due now, unframed, or null. Called after the synchronous part of the prompt
+ * (the hook) and at PostToolUse. An item whose page or claim no longer exists, or that was injected within the dedupe window, is
+ * left out. The items that remain are recorded as injected here, the only moment an item of the worker counts as injected. Only the
+ * items the recalled block shows are recorded; one that does not fit stays eligible for a later turn.
+ */
+export function deliverRecallAnswer(root: string | null, sessionId: string): string | null {
   const path = recallHandlePath(root, sessionId);
   const handle = readHandle(path);
   if (!handle || handle.settledAt === null || handle.items.length === 0) return null;
   if (!claimDelivery(path, handle.runId)) return null;
   const state = readState(root, sessionId);
   const memoryOn = memorySwitch('memory');
-  const fresh = handle.items.filter(item => !dedupedRecently(state, item.id, memoryOn ? item.sha256 : undefined));
+  const fresh = handle.items.filter(
+    item => stillExists(root, item.id) && !dedupedRecently(state, item.id, memoryOn ? item.sha256 : undefined),
+  );
   const memoryItems = fresh.map((item): MemoryItem => ({ id: item.id, text: item.text }));
   const shown = fresh.slice(0, recalledItemsFit(memoryItems).length);
   if (shown.length === 0) return null;
@@ -260,7 +282,7 @@ function scoredCandidates(pool: Candidate[], query: string): Candidate[] {
  * settled here are never more than those, and the worker cannot add entries beyond MAX_ITEMS to a prompt. No question
  * check, no model and no network.
  */
-function localChoice(pool: Candidate[], prompt: string, state: RecallState, root: string, now: number): Candidate[] {
+function localChoice(pool: Candidate[], prompt: string, state: RecallState, root: string | null, now: number): Candidate[] {
   const memoryOn = memorySwitch('memory');
   const text = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
   const words = userPromptWords(text);
@@ -286,7 +308,7 @@ function localChoice(pool: Candidate[], prompt: string, state: RecallState, root
  */
 export async function runRecallWorker(input: {
   cwd: string;
-  root: string;
+  root: string | null;
   sessionId: string;
   prompt: string;
   runId: string;
@@ -305,7 +327,8 @@ export async function runRecallWorker(input: {
   const served = secrets.notice === '' && (gate === 'local' || gate === 'always' || isPastQuestion(input.prompt));
   if (served) {
     const state = readState(input.root, input.sessionId);
-    const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.cwd));
+    // A directory in no project has no memory utility: nothing is attenuated there, as in the synchronous recall.
+    const attenuated = attenuatedIds(input.root === null ? null : resolveMemoryUtilityRoot(input.cwd));
     // Masked before the selector and before the handle, as runRecall masks the candidates it injects. sha256 stays the candidate's.
     const pool = (await loadApprovedCandidates(input.root, now))
       .map(candidate => ({
@@ -321,7 +344,8 @@ export async function runRecallWorker(input: {
       const query = sanitizeQuery(input.prompt);
       const memoryOn = memorySwitch('memory');
       const fresh = pool.filter(candidate => !dedupedRecently(state, candidate.id, memoryOn ? candidate.sha256 : undefined));
-      if (selectorModel()) {
+      // A directory in no project has no selector model: its entries are scored by shared words, as the synchronous recall scores them.
+      if (input.root !== null && selectorModel()) {
         const selection = input.runModel
           ? await selectWithModel(query, fresh, input.runModel)
           : { ok: false as const, reason: 'no-answer' as const };

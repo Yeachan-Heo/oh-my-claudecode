@@ -3,10 +3,11 @@ import { execFileSync } from 'child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join, parse } from 'path';
+import { approveGlobalEntry } from '../../features/memory/approvals.js';
 import { userRequestStorePath } from '../../features/memory/confirmation.js';
 import { createEntry, listEntries, readEntry } from '../../features/memory/entries.js';
 import { globalWikiOf } from '../../features/memory/global.js';
-import { getWikiDir, type WikiRoot } from '../../hooks/wiki/storage.js';
+import { getWikiDir, readPage, type WikiRoot } from '../../hooks/wiki/storage.js';
 import { recordRememberRequest } from '../../hooks/memory-recall/bridge.js';
 import { addBlacklistEntry } from '../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache, getProjectOmcDir } from '../../lib/worktree-paths.js';
@@ -130,6 +131,13 @@ async function call(workingDirectory: string, args: Omit<ToolArgs, 'workingDirec
 
 function libraryEntries(): string[] {
   return listEntries(globalWikiOf(home)).map(entry => entry.id).sort();
+}
+
+/** Approves the library entry as the user does: neighbors shows only approved entries. Call it after the entry is linked. */
+function approveLibrary(id: string): void {
+  const sha256 = readEntry(globalWikiOf(home), id)?.sha256;
+  if (sha256 === undefined) throw new Error(`no library entry ${id}`);
+  approveGlobalEntry(id, sha256);
 }
 
 /** Nothing of the home directory is written: no .omc, and the library is the only place. */
@@ -529,23 +537,28 @@ describe('memory_entry outside a project', () => {
     expectNoProjectMemoryIn(home);
   });
 
-  it('from the home directory scope project is refused with the reason and a link is refused', async () => {
+  it('from the home directory scope project is refused with the reason, and a link between library entries works', async () => {
     const entry = createEntry(globalWikiOf(home), entryInput);
+    const other = createEntry(globalWikiOf(home), { title: 'Deploy freeze', body: 'Freeze on Fridays.', decidedOn: '2027-01-15' });
 
     const projectShown = await memoryEntryTool.handler({ action: 'show', id: entry.id, scope: 'project', workingDirectory: home });
     const linked = await memoryEntryTool.handler({
       action: 'link',
       id: entry.id,
       relation: 'causes',
-      to: 'Other',
+      to: other.id,
       evidence: 'Fridays are closed',
       workingDirectory: home,
     });
+    approveLibrary(entry.id);
+    approveLibrary(other.id);
+    const around = await memoryEntryTool.handler({ action: 'neighbors', id: other.id, workingDirectory: home });
 
     expect(projectShown.isError).toBe(true);
     expect(projectShown.content[0]?.text).toContain('scope project needs a project');
-    expect(linked.isError).toBe(true);
-    expect(linked.content[0]?.text).toContain('do not work on the global library');
+    expect(linked.isError).toBeUndefined();
+    expect(linked.content[0]?.text).toBe(`Linked ${entry.id} -[CAUSES]-> ${other.id}.`);
+    expect(around.content[0]?.text).toContain(`hop 1: ${entry.id} -[CAUSES]-> ${other.id}`);
     expect(readEntry(globalWikiOf(home), entry.id)?.content).toContain('Fridays are closed');
     expectNoProjectMemoryIn(home);
   });
@@ -566,26 +579,79 @@ describe('memory_entry outside a project', () => {
     expect(existsSync(getProjectOmcDir(root))).toBe(false);
   });
 
-  it('from a folder outside git the default reads the library, and a link is refused with the reason', async () => {
+  it('from a folder outside git the default reads the library, and a link between library entries works', async () => {
     const folder = join(home, 'notes');
     mkdirSync(folder);
     process.chdir(folder);
     const entry = createEntry(globalWikiOf(home), entryInput);
+    const other = createEntry(globalWikiOf(home), { title: 'Deploy freeze', body: 'Freeze on Fridays.', decidedOn: '2027-01-15' });
 
     const listed = await memoryEntryTool.handler({ action: 'list', workingDirectory: folder });
     const linked = await memoryEntryTool.handler({
       action: 'link',
       id: entry.id,
       relation: 'causes',
-      to: 'Other',
+      to: other.id,
       evidence: 'Fridays are closed',
       workingDirectory: folder,
     });
 
     expect(listed.content[0]?.text).toContain(entry.id);
-    expect(linked.isError).toBe(true);
-    expect(linked.content[0]?.text).toContain('do not work on the global library');
+    expect(linked.isError).toBeUndefined();
+    expect(linked.content[0]?.text).toBe(`Linked ${entry.id} -[CAUSES]-> ${other.id}.`);
     expect(existsSync(getProjectOmcDir(folder))).toBe(false);
+  });
+
+  it('in an off-record session neighbors of a library entry works, and a link is refused', async () => {
+    const OFF_RECORD_REFUSAL = 'Memory writes are off. Turn them on with omc memory on, then start a new session.';
+    const first = createEntry(globalWikiOf(home), entryInput);
+    const second = createEntry(globalWikiOf(home), { title: 'Deploy freeze', body: 'Freeze on Fridays.', decidedOn: '2027-01-15' });
+    const third = createEntry(globalWikiOf(home), { title: 'Deploy rollback', body: 'Roll back by hand.', decidedOn: '2027-01-15' });
+    const linked = await memoryEntryTool.handler({
+      action: 'link', id: first.id, relation: 'causes', to: second.id, evidence: 'Fridays are closed', workingDirectory: home,
+    });
+    expect(linked.isError).toBeUndefined();
+    approveLibrary(first.id);
+    approveLibrary(second.id);
+    const before = readPage(globalWikiOf(home), first.id);
+
+    doubles.refusal = OFF_RECORD_REFUSAL;
+    const around = await memoryEntryTool.handler({ action: 'neighbors', id: second.id, workingDirectory: home });
+    const refused = await memoryEntryTool.handler({
+      action: 'link', id: first.id, relation: 'causes', to: third.id, evidence: 'Fridays are closed', workingDirectory: home,
+    });
+
+    expect(around.isError).toBeUndefined();
+    expect(around.content[0]?.text).toContain(`hop 1: ${first.id} -[CAUSES]-> ${second.id}`);
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0]?.text).toBe(OFF_RECORD_REFUSAL);
+    expect(readPage(globalWikiOf(home), first.id)).toEqual(before);
+  });
+});
+
+describe('memory_entry inside a project', () => {
+  it('a relation between a project entry and a library entry is refused in either direction, and nothing changes', async () => {
+    const project = join(base, 'project');
+    mkdirSync(project);
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    const projectEntry = createEntry(project, { title: 'Project deploy', body: 'Ship on Tuesdays.', decidedOn: '2027-01-15' }).id;
+    const libraryEntry = createEntry(globalWikiOf(project), { title: 'Library deploy', body: 'Fridays are closed.', decidedOn: '2027-01-15' }).id;
+    const projectBefore = readPage(project, projectEntry);
+    const libraryBefore = readPage(globalWikiOf(project), libraryEntry);
+
+    const fromProject = await memoryEntryTool.handler({
+      action: 'link', id: projectEntry, relation: 'causes', to: libraryEntry, evidence: 'Ship on Tuesdays.', workingDirectory: project,
+    });
+    const fromLibrary = await memoryEntryTool.handler({
+      action: 'link', scope: 'global', id: libraryEntry, relation: 'causes', to: projectEntry, evidence: 'Fridays are closed.', workingDirectory: project,
+    });
+
+    for (const result of [fromProject, fromLibrary]) {
+      expect(result.isError).toBe(true);
+      expect(result.content[0]?.text).toBe('A relation between a project entry and a global library entry is refused. Nothing changed.');
+    }
+    expect(readPage(project, projectEntry)).toEqual(projectBefore);
+    expect(readPage(globalWikiOf(project), libraryEntry)).toEqual(libraryBefore);
   });
 });
 

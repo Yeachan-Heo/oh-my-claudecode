@@ -180,7 +180,7 @@ export function assertNotBlacklisted(root: string, texts: string[]): void {
   refuseMatching({ entries: readBlacklist(root) }, texts);
 }
 
-/** The entries of one list that a write is checked against. The library's own list names its file in a refusal, so its entry can be removed with memory_blacklist (scope global). */
+/** The entries of one list that a write is checked against. The library's own list names its file in a refusal. */
 interface CheckedList {
   entries: BlacklistEntry[];
   file?: string;
@@ -191,11 +191,6 @@ function listNoteOf(list: CheckedList): string {
   return list.file === undefined ? '' : ` in ${list.file}`;
 }
 
-/** The way out of a refusal that names the library's list: memory_blacklist removes the entry from that list. Nothing for a project's list. */
-function exitOf(list: CheckedList): string {
-  return list.file === undefined ? '' : '. Remove the entry with memory_blacklist (remove, scope: global).';
-}
-
 /** Throws `BLACKLISTED:<id>` when any of the texts matches one of the entries. */
 function refuseMatching(list: CheckedList, texts: string[]): void {
   for (const entry of list.entries) {
@@ -203,9 +198,9 @@ function refuseMatching(list: CheckedList, texts: string[]): void {
     try {
       matched = texts.some(text => blacklistMatches(entry, text));
     } catch (error) {
-      throw new Error(`blacklist entry ${entry.id}${listNoteOf(list)} cannot be checked: ${(error as Error).message}; repair or remove it${exitOf(list)}`);
+      throw new Error(`blacklist entry ${entry.id}${listNoteOf(list)} cannot be checked: ${(error as Error).message}; repair it`);
     }
-    if (matched) throw new Error(`BLACKLISTED:${entry.id}${listNoteOf(list)}${exitOf(list)}`);
+    if (matched) throw new Error(`BLACKLISTED:${entry.id}${listNoteOf(list)}`);
   }
 }
 
@@ -299,14 +294,14 @@ export function assertNoBlacklistedField(target: BlacklistTarget, value: unknown
         try {
           matched = blacklistMatches(entry, text);
         } catch (error) {
-          throw new Error(`blacklist entry ${entry.id}${listNoteOf(list)} cannot be checked: ${(error as Error).message}; repair or remove it${exitOf(list)}`);
+          throw new Error(`blacklist entry ${entry.id}${listNoteOf(list)} cannot be checked: ${(error as Error).message}; repair it`);
         }
         if (matched) {
           const kind = isKey ? 'key name' : 'field';
           if (list.file === undefined) {
-            throw new Error(`BLACKLISTED:${entry.id} in project memory ${kind} ${path}. Edit the memory to remove that text, or remove the entry with memory_blacklist (remove). A note or directive can also be deleted with memory_blacklist (add, sweep: true).`);
+            throw new Error(`BLACKLISTED:${entry.id} in project memory ${kind} ${path}. Edit the memory to remove that text. A note or directive can also be deleted with memory_blacklist (add, sweep: true).`);
           }
-          throw new Error(`BLACKLISTED:${entry.id} in ${list.file} ${kind} ${path}. Edit the text to remove it, or remove the entry with memory_blacklist (remove, scope: global).`);
+          throw new Error(`BLACKLISTED:${entry.id} in ${list.file} ${kind} ${path}. Edit the text to remove it.`);
         }
       }
     }

@@ -1,8 +1,8 @@
 /**
  * Import of a memory bundle into a project. The bundle is linted first and a critical issue refuses it. Each element is written
- * through the existing paths (project memory, wiki pages, skill and notepad files, the events database) only when the live element
+ * through the existing paths (project memory, wiki pages, wiki claim records, skill and notepad files, the events database) only when the live element
  * differs from the bundle once both are masked the same way. A live element that holds a secret or a private block, and that the bundle
- * changes, is kept as it is: the bundle's version goes to the sync conflicts folder and the import warns with the element's name. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
+ * changes, is kept as it is: the bundle's version goes to the sync conflicts folder and the import warns with the element's name. A claim that is newer here than in the bundle is kept the same way. A claim this device deleted is not imported unless acceptReturned is given: the deletion markers are read whenever the bundle carries claims, with or without the claims consent. `--prune` removes what an earlier import of the same bundle created and the bundle no longer has; an element changed
  * locally since that import is spared. An element that cannot be read is spared too, with a warning. Under OMC_MEMORY=1 a skill is per checkout:
  * its journal entry names the checkout that wrote it, and a prune removes only the skills its own checkout's imports created.
  */
@@ -12,6 +12,8 @@ import { dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
 import { SCHEMA_VERSION } from '../../hooks/project-memory/constants.js';
+import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
+import { MEMORY_STORES } from '../memory/stores.js';
 import { getMemoryPath, loadProjectMemory, saveProjectMemory, withProjectMemoryLock } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, ProjectMemory, UserDirective } from '../../hooks/project-memory/types.js';
 import { STATE_KEYS } from '../../hooks/wiki/lifecycle.js';
@@ -27,11 +29,11 @@ import {
   withWikiLock,
   writePageUnsafe,
 } from '../../hooks/wiki/storage.js';
+import { CLAIM_ID_PATTERN, type Claim, type ClaimFrontmatter, parseClaim, readClaim, serializeClaim, writeClaimUnsafe } from '../../hooks/wiki/claims.js';
 import { type HistoryRow, historyDirFor, readHistoryRows, revisionAfterRows, sha256Hex, unsafePageFilename } from '../../hooks/wiki/history.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { type BlacklistTarget, assertNoBlacklistedField, assertNotBlacklistedInWiki } from '../../lib/memory-guard/blacklist.js';
 import { checkoutIdentity } from '../../lib/memory-location.js';
-import { getOmcRoot } from '../../lib/worktree-paths.js';
 import {
   closeEvents,
   insertObservation,
@@ -39,6 +41,7 @@ import {
   observationRows,
   observationStoreUnavailableReason,
   openEvents,
+  sessionSummaryAccess,
   summaryRows,
 } from '../../../scripts/lib/observation-store.mjs';
 import {
@@ -75,6 +78,13 @@ export interface ImportOptions {
   files: Map<string, string>;
   dryRun?: boolean;
   prune?: boolean;
+  /** Keys of deleted entries that the caller takes back (the sync's acceptReturned): their deletion markers do not hold them out of this import. */
+  restoredKeys?: readonly string[];
+  /**
+   * Takes the claims this device deleted, instead of leaving them out. The deletion markers are then not read. They stay in their file: a marker
+   * holds nothing while the claim is here, and the next purge writes it again.
+   */
+  acceptReturned?: boolean;
 }
 
 export interface ImportReport {
@@ -124,6 +134,7 @@ function assertBundleNotBlacklisted(target: BlacklistTarget, elements: BundleEle
   for (const element of elements) {
     if (element.kind === 'note') assertNoBlacklistedField(target, { category: element.meta.category, content: element.body });
     else if (element.kind === 'directive') assertNoBlacklistedField(target, { ...element.meta, directive: element.body });
+    else if (element.kind === 'claim') assertNoBlacklistedField(target, { ...(element.meta.frontmatter as object), content: element.body });
     else if (element.kind === 'wiki') {
       assertNoBlacklistedField(target, { ...(element.meta.frontmatter as object), content: element.body });
       for (const entry of historyOf(element) ?? []) {
@@ -272,6 +283,118 @@ export function syncKeyOf(element: Pick<BundleElement, 'kind' | 'id' | 'meta'>):
   return element.kind === 'skill' ? `skill:${String(element.meta.location)}` : `${element.kind}:${element.id}`;
 }
 
+/**
+ * What this device shares beyond the project elements. Both are off until the user turns them on for the project, and the choice is kept there.
+ * Each consent covers sending and taking: a device without it neither sends nor imports that part.
+ */
+export interface SyncConsent {
+  /** The stored versions of the wiki pages (the `history` of each page), as the bundle carries them. */
+  history: boolean;
+  /** The wiki claims, sent and taken as `claim` elements. An update of OMC never starts sending them: this consent must be given. */
+  claims: boolean;
+  /** The global library, sent and taken as the `global/` folder of a device folder. */
+  global: boolean;
+}
+
+/** The kind of a memory entry that a deletion marker names: a page of the project wiki, or of the global library. */
+export type SyncScope = 'project' | 'global';
+
+/** The folder of the sync state of a project: its consents, deletion markers, base and conflict copies. */
+export function syncDirOf(projectRoot: string): string {
+  return join(memoryOmcRootOf(projectRoot), 'state', 'memory-sync');
+}
+
+export function consentFile(projectRoot: string): string {
+  return join(syncDirOf(projectRoot), 'consent.json');
+}
+
+/** The version base of the sync, in `base.json`: what each device folder held at its last pull from it. */
+export function baseFile(projectRoot: string): string {
+  return join(syncDirOf(projectRoot), 'base.json');
+}
+
+const NO_CONSENT: SyncConsent = { history: false, claims: false, global: false };
+
+/** The consents the user gave for this project. A missing file keeps none; an unreadable one keeps none as well. */
+export function consentOf(projectRoot: string): SyncConsent {
+  const file = consentFile(projectRoot);
+  if (!existsSync(file)) return { ...NO_CONSENT };
+  try {
+    const stored = JSON.parse(readFileSync(file, 'utf8')) as Partial<SyncConsent>;
+    return { history: stored.history === true, claims: stored.claims === true, global: stored.global === true };
+  } catch {
+    return { ...NO_CONSENT };
+  }
+}
+
+/**
+ * Whether the wiki claims travel for this project: the register lists them in its sync scope (an answer other than `no`), and the user gave the
+ * claims consent. Sending and taking both need it, so a device without the consent neither sends nor imports a claim.
+ */
+export function claimsSharedWith(consent: SyncConsent): boolean {
+  const store = MEMORY_STORES.find((candidate) => candidate.id === 'wiki-claims');
+  return store !== undefined && store.sync.kind !== 'no' && consent.claims;
+}
+
+/**
+ * The file of the deletion markers of a scope: a project's markers stay in its memory folder, the global library's beside the library, so every
+ * project of this device reads the same global markers.
+ */
+export function markersFileOf(projectRoot: string | null, scope: SyncScope): string {
+  if (scope === 'global') return join(dirname(globalWikiDir()), 'deleted.json');
+  if (projectRoot === null) throw new Error('a project entry needs its project root');
+  return join(syncDirOf(projectRoot), 'deleted.json');
+}
+
+/**
+ * The deletion markers of one file: the sync key of each deleted page and the digest of its masked version. No text, and no other field: the
+ * file stays on this device. Unreadable markers throw, so a sync never imports an entry it cannot tell apart from a deleted one.
+ */
+export function readMarkers(file: string): Map<string, string> {
+  const markers = new Map<string, string>();
+  if (!existsSync(file)) return markers;
+  const stored = JSON.parse(readFileSync(file, 'utf8')) as { entries?: Array<{ key?: unknown; version?: unknown }> };
+  for (const entry of stored.entries ?? []) {
+    if (typeof entry.key === 'string' && typeof entry.version === 'string') markers.set(entry.key, entry.version);
+  }
+  return markers;
+}
+
+/**
+ * The version of an element as the sync compares it: its digest without `meta.history`. The history has its own consent, so a change of history
+ * alone is not a change of the page. An element without history has the digest versionOf gives.
+ */
+export function shareVersionOf(element: Pick<BundleElement, 'body' | 'meta'>): string {
+  if (element.meta.history === undefined) return versionOf(element);
+  const meta = { ...element.meta };
+  delete meta.history;
+  return versionOf({ body: element.body, meta });
+}
+
+/**
+ * The version a deletion marker keeps and a pull compares: the share version without the recall approval, which belongs to each device. A page
+ * that comes back with the same text and another approval is still the deleted page. A claim's marker holds its text alone: a claim that comes back
+ * withdrawn, superseded or corrected with the same text is still the deleted claim.
+ */
+export function markedVersionOf(element: Pick<BundleElement, 'kind' | 'body' | 'meta'>): string {
+  if (element.kind === 'claim') return versionOf({ body: element.body, meta: {} });
+  const frontmatter = element.meta.frontmatter as WikiPageFrontmatter | undefined;
+  if (frontmatter === undefined) return shareVersionOf(element);
+  const kept: WikiPageFrontmatter = { ...frontmatter };
+  delete kept.recall;
+  delete kept.recall_summary;
+  return shareVersionOf({ body: element.body, meta: { ...element.meta, frontmatter: kept } });
+}
+
+/**
+ * True when a deletion marker holds the deleted version of the element, as a pull compares it (see planConflicts in sync.ts). A marker written before
+ * markedVersionOf kept the approval in its version, so a page is matched with the share version as well. A claim is matched by its text alone.
+ */
+export function isMarkedDeleted(marked: string | undefined, element: Pick<BundleElement, 'kind' | 'body' | 'meta'>): boolean {
+  if (marked === undefined) return false;
+  return marked === markedVersionOf(element) || (element.kind !== 'claim' && marked === shareVersionOf(element));
+}
+
 const UNREADABLE_MEMORY = 'the project memory file cannot be read; the notes and directives of the bundle were not imported';
 
 function journalPath(omcRoot: string): string {
@@ -313,11 +436,18 @@ export function emptyProjectMemory(projectRoot: string): ProjectMemory {
 /** Whether masking the whole value changes it: a text, or a text in one of its fields, holds a secret or a private block. */
 const holdsPrivate = (value: unknown): boolean => canonicalJson(maskValue(value)) !== canonicalJson(value);
 
-/** A live element that the bundle changes and that holds a secret or a private block: it stays as it is, and the warning names it. */
+/**
+ * A live element that the bundle changes and that the import keeps as it is: the warning names it with the reason, and the bundle's version goes to
+ * the conflicts folder.
+ */
 interface KeptLocal {
   key: string;
   label: string;
+  reason: string;
 }
+
+const PRIVATE_KEPT = 'it holds a secret or a private block that the bundle changes';
+const NEWER_KEPT = "the local claim is newer than the bundle's (a higher revision or a later update)";
 
 /** The part of a conflict copy name that comes from a device, a side or an element: safe for a file name. */
 function safeName(text: string): string {
@@ -372,7 +502,7 @@ function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[], k
           outcome.set(key, 'unchanged');
         } else if (holdsPrivate(live)) {
           outcome.set(key, 'unchanged');
-          kept.push({ key, label: `note ${element.id}` });
+          kept.push({ key, label: `note ${element.id}`, reason: PRIVATE_KEPT });
         } else {
           memory.customNotes[index] = entry;
           outcome.set(key, 'updated');
@@ -397,7 +527,7 @@ function applyMemoryElements(memory: ProjectMemory, elements: BundleElement[], k
           outcome.set(key, 'unchanged');
         } else if (holdsPrivate(live)) {
           outcome.set(key, 'unchanged');
-          kept.push({ key, label: `directive ${element.id}` });
+          kept.push({ key, label: `directive ${element.id}`, reason: PRIVATE_KEPT });
         } else {
           memory.userDirectives[index] = directive;
           outcome.set(key, 'updated');
@@ -493,7 +623,7 @@ function importWikiElements(
     }
     if (holdsPrivate(live.content) || holdsPrivate(live.frontmatter)) {
       outcome.set(key, 'unchanged');
-      kept.push({ key, label: `wiki page ${filename}` });
+      kept.push({ key, label: `wiki page ${filename}`, reason: PRIVATE_KEPT });
       continue;
     }
     outcome.set(key, 'updated');
@@ -510,6 +640,103 @@ function importWikiElements(
       for (const { filename, entries } of histories) restoreHistoryUnsafe(projectRoot, filename, entries);
       for (const page of toWrite) writePageUnsafe(projectRoot, page);
       if (toWrite.length > 0) updateIndexUnsafe(projectRoot);
+    });
+  }
+  return outcome;
+}
+
+/** A claim element as the record it stands for. */
+function claimOf(element: BundleElement): Claim {
+  return { frontmatter: element.meta.frontmatter as ClaimFrontmatter, text: element.body };
+}
+
+/**
+ * The recall summary of a claim is an approval: a claim from a bundle takes none, and keeps the one it has here (a new claim has none).
+ */
+function withLocalClaimRecall(frontmatter: ClaimFrontmatter, live: ClaimFrontmatter | null): ClaimFrontmatter {
+  const next: ClaimFrontmatter = { ...frontmatter };
+  delete next.recall_summary;
+  if (live?.recall_summary !== undefined) next.recall_summary = live.recall_summary;
+  return next;
+}
+
+/**
+ * Throws unless a claim element holds a record the import can write and read back with the id it names. Checked before the first write.
+ */
+function checkClaim(element: BundleElement): void {
+  const id = (element.meta.frontmatter as Partial<ClaimFrontmatter> | undefined)?.id;
+  if (typeof id !== 'string' || !CLAIM_ID_PATTERN.test(id)) throw new Error(`claim ${element.id} has no valid id`);
+  if (parseClaim(serializeClaim(claimOf(element)))?.frontmatter.id !== id) throw new Error(`claim ${id} does not parse as a claim record`);
+}
+
+/** True when a local claim is newer than the bundle's: a higher revision, or a later update time. Such a claim is not replaced by an older one. */
+function isNewerClaim(live: ClaimFrontmatter, incoming: ClaimFrontmatter): boolean {
+  return live.revision > incoming.revision || Date.parse(live.updated_at) > Date.parse(incoming.updated_at);
+}
+
+/** True when this device deleted the element and the marker holds its version, as a pull compares it (see isMarkedDeleted). */
+function deletedHere(markers: ReadonlyMap<string, string>, element: BundleElement): boolean {
+  return isMarkedDeleted(markers.get(syncKeyOf(element)), element);
+}
+
+/**
+ * The claim records of the bundle: written when the live record differs once masked, or is missing. A record that exists but cannot be read is not replaced.
+ * A live record that holds a secret or a private block the bundle changes is kept whole. A claim that one of the deletion markers in `markers` names is
+ * not imported. A live record newer than the bundle's is kept as it is, with the bundle's version as a conflict copy. Written under the wiki lock, as the
+ * pages are.
+ */
+function importClaimElements(
+  projectRoot: string,
+  elements: BundleElement[],
+  dryRun: boolean,
+  kept: KeptLocal[],
+  warnings: string[],
+  markers: ReadonlyMap<string, string>,
+): Map<string, Outcome> {
+  const outcome = new Map<string, Outcome>();
+  const toWrite: Claim[] = [];
+  for (const element of elements) {
+    const key = keyOf(element);
+    const incoming = claimOf(element);
+    const id = incoming.frontmatter.id;
+    const live = readClaim(projectRoot, id);
+    if (live === null && existsSync(join(getWikiDir(projectRoot), 'claims', `${id}.md`))) {
+      warnings.push(`claim ${id} was not imported: it cannot be read or its record is not valid`);
+      continue;
+    }
+    if (live === null && deletedHere(markers, element)) {
+      warnings.push(`claim ${id} was not imported: this device deleted it; run the same command with --accept-returned to take it`);
+      continue;
+    }
+    if (live === null) {
+      outcome.set(key, 'created');
+      toWrite.push({ text: incoming.text, frontmatter: withLocalClaimRecall(incoming.frontmatter, null) });
+      continue;
+    }
+    // Compared masked, as the bundle carries it.
+    const masked = maskValue(live.frontmatter) as ClaimFrontmatter;
+    const sameText = maskBundleText(live.text) === incoming.text;
+    const sameFrontmatter = canonicalJson(masked) === canonicalJson(withLocalClaimRecall(incoming.frontmatter, masked));
+    if (sameText && sameFrontmatter) {
+      outcome.set(key, 'unchanged');
+      continue;
+    }
+    if (holdsPrivate(live.text) || holdsPrivate(live.frontmatter)) {
+      outcome.set(key, 'unchanged');
+      kept.push({ key, label: `claim ${id}`, reason: PRIVATE_KEPT });
+      continue;
+    }
+    if (isNewerClaim(live.frontmatter, incoming.frontmatter)) {
+      outcome.set(key, 'unchanged');
+      kept.push({ key, label: `claim ${id}`, reason: NEWER_KEPT });
+      continue;
+    }
+    outcome.set(key, 'updated');
+    toWrite.push({ text: incoming.text, frontmatter: withLocalClaimRecall(incoming.frontmatter, live.frontmatter) });
+  }
+  if (!dryRun && toWrite.length > 0) {
+    withWikiLock(projectRoot, () => {
+      for (const claim of toWrite) writeClaimUnsafe(projectRoot, claim);
     });
   }
   return outcome;
@@ -548,7 +775,7 @@ function importFileElements(
     }
     if (live !== null && holdsPrivate(live)) {
       outcome.set(key, 'unchanged');
-      kept.push({ key, label });
+      kept.push({ key, label, reason: PRIVATE_KEPT });
       continue;
     }
     if (!dryRun) {
@@ -572,8 +799,9 @@ function importFileElements(
 }
 
 /**
- * The observations and summaries: a row is added unless the store already has one with the same fields. Without an observation store
- * they are skipped with a warning; a dry run with no events database yet plans them into an empty store.
+ * The observations and summaries: a row is added unless the store already has one with the same fields. A summary counts only when the store
+ * wrote it: a session that was deleted or belongs to another producer refuses it, and the warning counts and names those sessions. Without an
+ * observation store they are skipped with a warning; a dry run with no events database yet plans them into an empty store.
  */
 function importEventElements(omcRoot: string, elements: BundleElement[], dryRun: boolean, warnings: string[]): Map<string, Outcome> {
   const outcome = new Map<string, Outcome>();
@@ -595,8 +823,11 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
       ...observationRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('observation', [row.session, row.ts, row.type, row.title, row.narrative])),
       ...summaryRows(db, EVENT_ROW_LIMIT).map((row) => rowKey('summary', [row.session, row.ts, row.investigated, row.learned, row.completed, row.notes])),
     ]);
+    // The sessions of the summaries the store refused. They are counted and named in one warning; they are not written and not counted.
+    const refused: string[] = [];
     for (const element of elements) {
       const meta = element.meta;
+      const session = String(meta.session);
       const fields = element.kind === 'observation'
         ? [meta.session, meta.ts, meta.type, meta.title, element.body]
         : [meta.session, meta.ts, meta.investigated, meta.learned, meta.completed, meta.notes];
@@ -604,25 +835,37 @@ function importEventElements(omcRoot: string, elements: BundleElement[], dryRun:
         outcome.set(keyOf(element), 'unchanged');
         continue;
       }
-      outcome.set(keyOf(element), 'created');
-      if (dryRun) continue;
       if (element.kind === 'observation') {
-        insertObservation(db, String(meta.session), Number(meta.ts), {
-          type: String(meta.type ?? ''),
-          title: String(meta.title ?? ''),
-          narrative: element.body,
-          files: String(meta.files ?? ''),
-          concepts: String(meta.concepts ?? ''),
-        });
+        if (!dryRun) {
+          insertObservation(db, session, Number(meta.ts), {
+            type: String(meta.type ?? ''),
+            title: String(meta.title ?? ''),
+            narrative: element.body,
+            files: String(meta.files ?? ''),
+            concepts: String(meta.concepts ?? ''),
+          });
+        }
       } else {
-        insertSummary(db, String(meta.session), Number(meta.ts), {
-          investigated: String(meta.investigated ?? ''),
-          learned: String(meta.learned ?? ''),
-          completed: String(meta.completed ?? ''),
-          notes: String(meta.notes ?? ''),
-        });
+        // A dry run asks the question the write asks: whether the session takes an observer summary.
+        const written = dryRun
+          ? sessionSummaryAccess(db, session, 'observer').allowed
+          : insertSummary(db, session, Number(meta.ts), {
+            investigated: String(meta.investigated ?? ''),
+            learned: String(meta.learned ?? ''),
+            completed: String(meta.completed ?? ''),
+            notes: String(meta.notes ?? ''),
+          }) !== null;
+        if (!written) {
+          refused.push(session);
+          continue;
+        }
       }
+      outcome.set(keyOf(element), 'created');
       live.add(rowKey(element.kind, fields));
+    }
+    if (refused.length > 0) {
+      const sessions = [...new Set(refused)].join(', ');
+      warnings.push(`${refused.length} summaries were not imported: their session was deleted or belongs to another producer (${sessions})`);
     }
   } finally {
     closeEvents(db);
@@ -761,6 +1004,7 @@ export function unreadableReason(files: Map<string, string>): string | undefined
     const elements = elementsOf(files);
     for (const element of elements) if (element.kind === 'skill') skillSegmentsOf(element.meta.location);
     for (const element of elements) if (element.kind === 'wiki') historyOfPage(element);
+    for (const element of elements) if (element.kind === 'claim') checkClaim(element);
     const unframed = elements.find((element) => element.kind === 'wiki' && !element.meta.frontmatter);
     return unframed ? `wiki page ${unframed.id} has no frontmatter` : undefined;
   } catch (error) {
@@ -797,8 +1041,7 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
 
   const root = rootIndexData(files);
   const bundleId = typeof root?.bundle_id === 'string' ? root.bundle_id : '';
-  // The events database stays in the state root, where its writers keep it. The journal and the conflict copies are in the memory's .omc.
-  const stateRoot = getOmcRoot(projectRoot);
+  // The journal, the conflict copies and the events database are in the memory's .omc, where the observer writes the observations.
   const memoryOmc = memoryOmcRootOf(projectRoot);
   const warnings: string[] = [];
   const failed: BundleElement[] = [];
@@ -820,6 +1063,18 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   } catch (error) {
     return { ...empty, code: 2, refused: (error as Error).message };
   }
+  // The deletion markers are read before anything is written, and only for a bundle that carries claims: an unreadable file refuses such a bundle,
+  // and never one without claims.
+  const claims = byKind(['claim']);
+  let claimMarkers = new Map<string, string>();
+  if (claims.length > 0 && options.acceptReturned !== true) {
+    try {
+      claimMarkers = readMarkers(markersFileOf(projectRoot, 'project'));
+    } catch (error) {
+      return { ...empty, code: 2, refused: `deletion markers cannot be read: ${(error as Error).message}` };
+    }
+    for (const key of options.restoredKeys ?? []) claimMarkers.delete(key);
+  }
 
   const outcome = new Map<string, Outcome>();
   const kept: KeptLocal[] = [];
@@ -829,10 +1084,11 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
   if (memory.warning !== undefined) warnings.push(memory.warning);
   for (const [key, value] of memory.outcome) outcome.set(key, value);
   for (const [key, value] of importWikiElements(projectRoot, byKind(['wiki']), dryRun, kept, warnings)) outcome.set(key, value);
+  for (const [key, value] of importClaimElements(projectRoot, claims, dryRun, kept, warnings, claimMarkers)) outcome.set(key, value);
   for (const [key, value] of importFileElements(projectRoot, byKind(['skill', 'notepad']), dryRun, kept, warnings, failed)) outcome.set(key, value);
-  for (const [key, value] of importEventElements(stateRoot, byKind(['observation', 'summary']), dryRun, warnings)) outcome.set(key, value);
+  for (const [key, value] of importEventElements(memoryOmc, byKind(['observation', 'summary']), dryRun, warnings)) outcome.set(key, value);
   // A kept element is not replaced. Its bundle version goes to the conflicts folder, as the sync keeps it, and the warning names it.
-  for (const { label } of kept) warnings.push(`${label} was not replaced: it holds a secret or a private block that the bundle changes; the bundle's version is in state/memory-sync/conflicts/`);
+  for (const { label, reason } of kept) warnings.push(`${label} was not replaced: ${reason}; the bundle's version is in state/memory-sync/conflicts/`);
   if (!dryRun && kept.length > 0) {
     const texts = conceptTextsOf(files);
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');

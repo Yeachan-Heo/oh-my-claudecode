@@ -4,10 +4,13 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseBackup } from '../../backup/index.js';
 import { runMemoryBackup, snapshotName } from '../../memory-bundle/backup.js';
+import { libraryBackupDir, restoreLibraryBackup, runLibraryBackup } from '../../memory-bundle/library-backup.js';
+import { HISTORY_DIR } from '../../../hooks/wiki/history.js';
+import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
 import { writePage } from '../../../hooks/wiki/storage.js';
 import { clearWorktreeCache, getOmcRoot } from '../../../lib/worktree-paths.js';
 import { PurgeError } from '../purge.js';
@@ -217,5 +220,68 @@ describe('omc memory copies of one entry', () => {
     expect(textsOf(snapshotPath(newer.name))).not.toContain('ALPHA-BODY');
     expect(readFileSync(outside, 'utf8')).toBe('OUTSIDE\n');
     expect(readdirSync(snapshotDir()).filter((name) => !name.endsWith('.ndjson'))).toEqual([]);
+  });
+});
+
+describe('omc memory copies of a global library entry', () => {
+  let base: string;
+  let project: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-purge-library-copies-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    vi.stubEnv('OMC_HOME', join(base, 'omc-home'));
+    clearWorktreeCache();
+    project = realpathSync.native(mkdtempSync(join(base, 'project-')));
+    execFileSync('git', ['init', '-q', project], { stdio: 'ignore' });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  /** A file of the global library's wiki folder. */
+  function writeLibraryFile(relative: string, text: string): void {
+    mkdirSync(dirname(join(globalWikiDir(), relative)), { recursive: true });
+    writeFileSync(join(globalWikiDir(), relative), text);
+  }
+
+  const libraryPath = (name: string) => join(libraryBackupDir(), `${name}.ndjson`);
+  const libraryTextOf = (path: string) => parseBackup(readFileSync(path, 'utf8')).files.map((file) => file.data.toString('utf8')).join('\n');
+
+  it('lists the library snapshots that hold the entry as removable, and removes its text and history from them', () => {
+    writeLibraryFile('alpha.md', 'ALPHA-LIBRARY\n');
+    writeLibraryFile(join(HISTORY_DIR, 'alpha', 'v1.md'), 'ALPHA-HISTORY\n');
+    writeLibraryFile('beta.md', 'BETA-LIBRARY\n');
+    const snapshot = runLibraryBackup({ now: at(0) });
+
+    const list = listCopies(project, 'alpha.md', 'global');
+    expect(list.removable).toEqual([expect.objectContaining({ path: libraryPath(snapshot.name), id: 'alpha.md' })]);
+
+    expect(purgeCopies(list)).toEqual({ done: list.removable, remaining: [] });
+    const paths = parseBackup(readFileSync(libraryPath(snapshot.name), 'utf8')).files.map((file) => file.path);
+    expect(paths).not.toContain('wiki/alpha.md');
+    expect(paths.filter((path) => path.startsWith(`wiki/${HISTORY_DIR}/alpha/`))).toEqual([]);
+    expect(paths).toContain('wiki/beta.md');
+    expect(libraryTextOf(libraryPath(snapshot.name))).not.toContain('ALPHA-LIBRARY');
+    expect(libraryTextOf(libraryPath(snapshot.name))).toContain('BETA-LIBRARY');
+  });
+
+  it('does not bring the entry back when a library snapshot that held it is restored after the purge', () => {
+    writeLibraryFile('alpha.md', 'ALPHA-LIBRARY\n');
+    writeLibraryFile('beta.md', 'BETA-LIBRARY\n');
+    const snapshot = runLibraryBackup({ now: at(0) });
+    unlinkSync(join(globalWikiDir(), 'alpha.md'));
+    purgeCopies(listCopies(project, 'alpha.md', 'global'));
+
+    restoreLibraryBackup({ name: snapshot.name, now: at(1) });
+
+    expect(existsSync(join(globalWikiDir(), 'alpha.md'))).toBe(false);
+    expect(readFileSync(join(globalWikiDir(), 'beta.md'), 'utf8')).toBe('BETA-LIBRARY\n');
   });
 });

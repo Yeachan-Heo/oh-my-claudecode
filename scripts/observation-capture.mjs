@@ -11,6 +11,7 @@ import { readStdin } from './lib/stdin.mjs';
 import { captureObservation } from './lib/observation-capture.mjs';
 import { observationsOn } from './lib/observation-store.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
+import { observationQueueRoot } from './lib/memory-root.mjs';
 import { loadRecallBridge } from './lib/recall-bridge.mjs';
 
 async function main() {
@@ -29,7 +30,9 @@ async function main() {
     const payload = JSON.parse(await readStdin());
     const directory = typeof payload?.cwd === 'string' && payload.cwd !== '' ? payload.cwd : process.cwd();
     if (observationsOn(process.env)) {
-      await captureObservation(payload, { env: process.env, directory, omcRoot: await resolveOmcStateRoot(directory) });
+      // A refused memory location (null) stores nothing.
+      const queueRoot = await observationQueueRoot(directory, await resolveOmcStateRoot(directory), process.env);
+      if (queueRoot !== null) await captureObservation(payload, { env: process.env, directory, omcRoot: queueRoot });
     }
     if (remoteOn) {
       const bridge = loadRecallBridge();

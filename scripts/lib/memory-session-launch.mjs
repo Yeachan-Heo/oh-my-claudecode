@@ -60,14 +60,16 @@ function headerOf(path) {
  * The project directory of `directory`, as projectRootOf in features/memory-bundle/backup.ts resolves it. The CLI picks its memory location by the
  * worktree root (the outermost superproject of a submodule), also under OMC_STATE_DIR, and uses the directory itself when that root is refused;
  * otherwise the project is the git top level under OMC_STATE_DIR and the worktree root without it. Under OMC_MEMORY=1 a worktree root that is the
- * home directory or a filesystem root is refused. Synchronous, so the session start needs no built module.
+ * home directory or a filesystem root is refused. A home directory or a filesystem root is never a project, so the project picked above is
+ * checked for that too, with or without OMC_MEMORY and OMC_STATE_DIR. Synchronous, so the session start needs no built module.
  */
 function projectDirOf(directory, env) {
   const top = gitTopOf(directory);
   if (top === null) return directory;
   const worktree = stateTopOf(top);
   if (memorySwitch('memory', env) && isHomeOrFilesystemRoot(worktree)) return directory;
-  return env.OMC_STATE_DIR ? top : worktree;
+  const project = env.OMC_STATE_DIR ? top : worktree;
+  return isHomeOrFilesystemRoot(project) ? directory : project;
 }
 
 /**

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { sha256Of } from '../../../hooks/memory-recall/candidates.js';
 import { inboxPathOf } from '../../../hooks/memory-capture/inbox.js';
 import { saveProjectMemory } from '../../../hooks/project-memory/storage.js';
-import { refreshIndex, memoryIndexPath } from '../../../hooks/wiki/memory-index.js';
+import { globalIndexPath, refreshIndex, memoryIndexPath } from '../../../hooks/wiki/memory-index.js';
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 import { writePage, type WikiRoot } from '../../../hooks/wiki/storage.js';
 import { memoryEgress } from '../../../lib/external-policy.js';
@@ -227,6 +227,20 @@ describe('memoryStatus', () => {
     expect(status.indexPresent).toBe(false);
     expect(gap?.effect).toContain('omc memory index');
     expect(existsSync(memoryIndexPath(root))).toBe(false);
+  });
+
+  it('gives the path and the size of the library index, and reports it absent while its file does not exist', async () => {
+    libraryPage('shared.md', true, SUMMARY);
+
+    expect((await memoryStatus(root, FULL_ENV)).libraryIndex).toEqual({ path: globalIndexPath(), present: false, bytes: null });
+    expect(existsSync(globalIndexPath())).toBe(false);
+
+    const content = 'library index bytes';
+    mkdirSync(dirname(globalIndexPath()), { recursive: true });
+    writeFileSync(globalIndexPath(), content);
+
+    expect((await memoryStatus(root, FULL_ENV)).libraryIndex)
+      .toEqual({ path: globalIndexPath(), present: true, bytes: Buffer.byteLength(content) });
   });
 
   it('with the memory switch off, reports only that switch', async () => {

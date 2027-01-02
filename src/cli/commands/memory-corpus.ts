@@ -35,7 +35,8 @@ interface CorpusCommandOptions {
   project?: string;
 }
 
-// The two roots of a corpus action: `eventsRoot` holds events.db (the state root of the worktree), `omcRoot` holds the corpora.
+// The two roots of a corpus action: `eventsRoot` holds events.db, `omcRoot` holds the corpora. Both are the .omc the observer writes the
+// events to: the memory location under OMC_MEMORY=1, the state root otherwise.
 interface CorpusRoots {
   eventsRoot: string;
   omcRoot: string;
@@ -58,8 +59,8 @@ function filtersOf(options: FilterOptions): CorpusFilters {
 }
 
 // Runs one corpus action. Prints the error and sets the exit code instead of throwing. Under OMC_MEMORY=1 a directory whose memory
-// location is refused gets no corpus, as the memory tools refuse it. The corpora live in that memory location (so a linked worktree
-// shares them with its repository); the events stay in the state root of the worktree.
+// location is refused gets no corpus and no events, as the memory tools refuse it. The memory location is the project's own, so a linked
+// worktree reads the events and keeps the corpora in its repository's .omc.
 async function run(options: CorpusCommandOptions, action: (roots: CorpusRoots) => Promise<void> | void): Promise<void> {
   if (!observationsOn(process.env)) {
     console.error('observation corpora are off: set OMC_OBSERVATIONS=1');
@@ -80,9 +81,8 @@ async function run(options: CorpusCommandOptions, action: (roots: CorpusRoots) =
     return;
   }
   try {
-    const eventsRoot = getOmcRoot(resolveToWorktreeRoot(directory));
-    const omcRoot = memorySwitch('memory', process.env) ? memoryOmcRootOf(directory) : eventsRoot;
-    await action({ eventsRoot, omcRoot });
+    const root = memorySwitch('memory', process.env) ? memoryOmcRootOf(directory) : getOmcRoot(resolveToWorktreeRoot(directory));
+    await action({ eventsRoot: root, omcRoot: root });
   } catch (error) {
     console.error((error as Error).message);
     process.exitCode = 1;

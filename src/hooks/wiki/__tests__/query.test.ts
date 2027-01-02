@@ -173,6 +173,22 @@ describe('Wiki Query', () => {
     expect(results[0].score).toBeGreaterThan(0);
   });
 
+  it('matches a query term against the searched tags, not against a type tag', () => {
+    writePage(tempDir, makePage('typed.md', {
+      title: 'Typed Page',
+      tags: ['type:feedback', 'review'],
+      content: '\n# Typed\n\nNo query terms in content.\n',
+    }));
+    writePage(tempDir, makePage('tagged.md', {
+      title: 'Tagged Page',
+      tags: ['feedback'],
+      content: '\n# Tagged\n\nNo query terms in content.\n',
+    }));
+
+    const results = queryWiki(tempDir, 'feedback');
+    expect(results.map(r => r.page.filename)).toEqual(['tagged.md']);
+  });
+
   it('returns no matches for an empty query text', () => {
     writePage(tempDir, makePage('plain.md', {
       title: 'Plain Page',

@@ -17,7 +17,7 @@ import {
   type RecallMode,
 } from '../../../scripts/lib/memory-switch.cjs';
 import { eligibleItemsOf, wikiFilesOf, type WikiFile } from '../../hooks/memory-recall/candidates.js';
-import { globalWikiDir, memoryIndexPath } from '../../hooks/wiki/memory-index.js';
+import { globalIndexPath, globalWikiDir, memoryIndexPath } from '../../hooks/wiki/memory-index.js';
 import { getWikiDir, listPages } from '../../hooks/wiki/storage.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -55,6 +55,13 @@ export interface MemoryPlaces {
   readonly globalWiki: string;
   /** The shared ~/.omc, which is reported and never read as project memory; null when there is none. */
   readonly sharedLegacy: string | null;
+}
+
+/** A derived index file: its path, whether it exists, and its size in bytes when it exists and can be measured. */
+export interface MemoryIndexFile {
+  readonly path: string;
+  readonly present: boolean;
+  readonly bytes: number | null;
 }
 
 export interface MemoryCounts {
@@ -100,6 +107,8 @@ export interface MemoryStatus {
   readonly switches: readonly MemorySwitchStatus[];
   readonly places: MemoryPlaces;
   readonly indexPresent: boolean;
+  /** The index of the global library, which `omc memory index` refreshes with the project index. */
+  readonly libraryIndex: MemoryIndexFile;
   readonly counts: MemoryCounts;
   readonly stores: readonly MemoryStoreStatus[];
   readonly gaps: readonly MemoryGap[];
@@ -111,6 +120,16 @@ function errorText(error: unknown): string {
 
 function isBlank(value: string | undefined): boolean {
   return value === undefined || value.trim() === '';
+}
+
+/** The index file at `path`: whether it exists and how big it is. It only reads the file's size. */
+function indexFileAt(path: string): MemoryIndexFile {
+  if (!existsSync(path)) return { path, present: false, bytes: null };
+  try {
+    return { path, present: true, bytes: statSync(path).size };
+  } catch {
+    return { path, present: true, bytes: null };
+  }
 }
 
 /**
@@ -396,6 +415,7 @@ export async function memoryStatus(root: string, env: NodeJS.ProcessEnv = proces
       sharedLegacy: location.ok ? location.sharedLegacy : null,
     },
     indexPresent,
+    libraryIndex: indexFileAt(globalIndexPath()),
     counts: {
       wikiPages: wikiDir === null ? null : listPages(root).length,
       projects: projects === null ? null : projects.length,

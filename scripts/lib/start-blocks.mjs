@@ -31,13 +31,12 @@ export function fitStartBlocks(messages, blocks, budget) {
   return delivered;
 }
 
-// Runs commit() for each block whose delivered text is in the final context. The first line of the text must appear in the
-// context, so a block cut by the budget after delivery does not count as delivered.
+// Runs commit() for each block whose delivered text is in the final context. The whole text must appear in the context, so a block
+// cut after its first line does not count as delivered.
 export function commitDeliveredStartBlocks(blocks, delivered, additionalContext) {
   for (const block of blocks) {
     const text = delivered.find((candidate) => candidate === block.full || candidate === block.short);
     if (text === undefined) continue;
-    const headline = text.split('\n', 1)[0];
-    if (additionalContext.includes(headline)) block.commit(text);
+    if (additionalContext.includes(text)) block.commit(text);
   }
 }

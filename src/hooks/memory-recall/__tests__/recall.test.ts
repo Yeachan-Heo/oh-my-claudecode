@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import fsp from 'fs/promises';
-import { existsSync, realpathSync } from 'fs';
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import os from 'os';
 import path from 'path';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
@@ -26,6 +26,8 @@ import { loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, topicQ
 import { rankMemory } from '../../wiki/memory-rank.js';
 import { approvalStorePath, approveEntry, approveGlobalEntry } from '../../../features/memory/approvals.js';
 import { approvableOf, type Approvable } from '../../../features/memory/approvable.js';
+import { mirrorPresence, mirrorSource } from '../../../features/memory/source-presence.js';
+import { composeMemoryContext, taskDecisionsText } from '../../memory-context/index.js';
 import type { UserDirective } from '../../project-memory/types.js';
 import { readEntry } from '../../../features/memory/entries.js';
 import { globalWikiOf } from '../../../features/memory/global.js';
@@ -38,6 +40,12 @@ import { utilityEffects } from '../../../lib/memory-utility/projection.js';
 
 // Counts the consent reads of a call: each resolution of the project and each read of the approvals. The real functions run.
 const consentReads = vi.hoisted(() => ({ project: 0, approvals: 0 }));
+
+// The mirrored files are checked for real; a test counts the checks to see how often a call reads a mirror.
+vi.mock('../../../features/memory/source-presence.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../features/memory/source-presence.js')>();
+  return { ...actual, mirrorPresence: vi.fn(actual.mirrorPresence) };
+});
 
 vi.mock('../../../features/memory/projects.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../features/memory/projects.js')>();
@@ -1003,6 +1011,189 @@ describe('approved items under OMC_MEMORY=1', () => {
 
     approveGlobalEntry('rule.md', digest);
     expect((await ask(SCHEDULE_PROMPT, `${SESSION}-library`)).context).toContain('Ship on Thursday everywhere.');
+  });
+});
+
+describe('a page whose mirrored file is missing under OMC_MEMORY=1', () => {
+  const SUMMARY = 'Refunds go to the card within 30 days.';
+  const TASK = 'Which refunds go to the card within 30 days?';
+  // The ranker does not count an item created after the query day, so these pages are dated well before any test run.
+  const OLD = '2000-01-01T00:00:00.000Z';
+  let savedMemory: string | undefined;
+
+  beforeEach(() => {
+    savedMemory = process.env.OMC_MEMORY;
+    process.env.OMC_MEMORY = '1';
+    // A session start needs a project: the memory location of a directory is read from its git repository.
+    execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+    vi.mocked(mirrorPresence).mockClear();
+  });
+
+  afterEach(() => {
+    if (savedMemory === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = savedMemory;
+  });
+
+  /** Writes the file an entry mirrors, then an approved page with that mirror, as memory_save does. Returns the file. */
+  function mirroredPage(name: string): string {
+    const file = path.join(root, 'docs', `${name}.md`);
+    mkdirSync(path.join(root, 'docs'), { recursive: true });
+    writeFileSync(file, 'Refunds go to the card.');
+    writePage(root, wikiPage(`${name}.md`, 'Refund rule', 'Refund notes in full.', {
+      recall: true, recall_summary: SUMMARY, created: OLD, sources: [mirrorSource(file, root)],
+    }));
+    approveAsSaved(`${name}.md`);
+    return file;
+  }
+
+  it('leaves the page out of the prompt recall while its file is missing, and offers it again when the file is back', async () => {
+    const file = mirroredPage('rule');
+    rmSync(file);
+    expect((await loadApprovedCandidates(root, Date.now())).map(candidate => candidate.text)).not.toContain(SUMMARY);
+
+    writeFileSync(file, 'Refunds go to the card.');
+    expect((await loadApprovedCandidates(root, Date.now())).map(candidate => candidate.text)).toContain(SUMMARY);
+  });
+
+  it('leaves the page out of the session start while its file is missing, and shows it when the file is back', async () => {
+    const file = mirroredPage('rule');
+    rmSync(file);
+    const missing = await composeMemoryContext({ cwd: root, sessionId: SESSION });
+    expect(missing.blocks.map(block => block.text).join('\n')).not.toContain(SUMMARY);
+
+    writeFileSync(file, 'Refunds go to the card.');
+    const back = await composeMemoryContext({ cwd: root, sessionId: SESSION });
+    expect(back.blocks.map(block => block.text).join('\n')).toContain(SUMMARY);
+  });
+
+  it('leaves the page out of the decisions of a subagent task while its file is missing, and shows it when the file is back', async () => {
+    const file = mirroredPage('rule');
+    rmSync(file);
+    expect(await taskDecisionsText({ cwd: root, task: TASK }) ?? '').not.toContain(SUMMARY);
+
+    writeFileSync(file, 'Refunds go to the card.');
+    expect(await taskDecisionsText({ cwd: root, task: TASK }) ?? '').toContain(SUMMARY);
+  });
+
+  it('checks the mirrored file of a page once on a session start', async () => {
+    mirroredPage('rule');
+    vi.mocked(mirrorPresence).mockClear();
+    await composeMemoryContext({ cwd: root, sessionId: SESSION });
+    expect(vi.mocked(mirrorPresence)).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads no file for a page that mirrors none, on the prompt recall or on a session start', async () => {
+    writePage(root, wikiPage('plain.md', 'Refund plain', 'Refund notes in full.', { recall: true, recall_summary: SUMMARY, created: OLD }));
+    approveAsSaved('plain.md');
+    vi.mocked(mirrorPresence).mockClear();
+    expect((await loadApprovedCandidates(root, Date.now())).map(candidate => candidate.text)).toContain(SUMMARY);
+    await composeMemoryContext({ cwd: root, sessionId: SESSION });
+    expect(vi.mocked(mirrorPresence)).not.toHaveBeenCalled();
+  });
+});
+
+describe('prompt hook in a directory in no project', () => {
+  const RULE_PROMPT = 'What is the deploy schedule on Thursday?';
+  const APPROVED = 'Ship on Thursday everywhere.';
+  const DRAFT = 'Ship on Thursday from a draft.';
+  const SCHEDULE_SUMMARY = 'Deploy schedule: ship on Thursday after 14:00';
+  // The ranker does not count an item created after the query day, so these pages are dated well before any test run.
+  const OLD = '2000-01-01T00:00:00.000Z';
+  let savedEnv: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    savedEnv = { OMC_MEMORY: process.env.OMC_MEMORY, OMC_MEMORY_RECALL: process.env.OMC_MEMORY_RECALL };
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_MEMORY_RECALL = 'on';
+  });
+
+  afterEach(() => {
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  /** Writes a page of the library, which belongs to no project. */
+  function writeLibrary(filename: string, title: string, content: string): void {
+    writePage(globalWikiOf(root), wikiPage(filename, title, content, { created: OLD }));
+  }
+
+  /** The sha256 of a library page as the approvals hold it. */
+  function libraryDigest(filename: string): string {
+    const digest = readEntry(globalWikiOf(root), filename)?.sha256;
+    if (digest === undefined) throw new Error(`no library entry ${filename}`);
+    return digest;
+  }
+
+  /** The hook's answer for a prompt typed in the home directory. */
+  function homePrompt(sessionId: string, prompt = RULE_PROMPT): Promise<string | null> {
+    return recallForPrompt({ cwd: home, sessionId, prompt });
+  }
+
+  it('injects an approved library entry for a prompt in the home directory, and not an unapproved one', async () => {
+    writeLibrary('rule.md', 'Schedule rule', APPROVED);
+    writeLibrary('draft.md', 'Schedule draft', DRAFT);
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    const text = await homePrompt(SESSION);
+    expect(text).toContain(APPROVED);
+    expect(text ?? '').not.toContain('from a draft');
+    expect(text ?? '').not.toContain('Schedule draft');
+  });
+
+  it('does not inject a library entry that only a project approved, until this computer approves it for the library', async () => {
+    writeLibrary('rule.md', 'Schedule rule', APPROVED);
+    approveEntry(root, 'rule.md', libraryDigest('rule.md'));
+    expect(await homePrompt(`${SESSION}-project`)).toBeNull();
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    expect(await homePrompt(`${SESSION}-library`)).toContain(APPROVED);
+  });
+
+  it('keeps the recall state of a home prompt in global-memory/state, apart from the project state', async () => {
+    writeLibrary('rule.md', 'Schedule rule', APPROVED);
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    await homePrompt(SESSION);
+    expect(existsSync(path.join(path.dirname(globalWikiDir()), 'state', 'sessions', SESSION, 'memory-recall.json'))).toBe(true);
+    expect(readState(null, SESSION).injected).toHaveProperty('global:rule');
+    expect(readState(root, SESSION).injected).toEqual({});
+  });
+
+  it('injects an approved library entry once within the dedupe window of the session', async () => {
+    writeLibrary('rule.md', 'Schedule rule', APPROVED);
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    expect(await homePrompt(SESSION)).toContain(APPROVED);
+    expect(await homePrompt(SESSION) ?? '').not.toContain(APPROVED);
+  });
+
+  it('reports a library entry removed after it was injected, on the next prompt, and then no more', async () => {
+    writeLibrary('rule.md', 'Schedule rule', APPROVED);
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    expect(await homePrompt(SESSION)).toContain(APPROVED);
+    deletePage(globalWikiOf(root), 'rule.md');
+    const reminded = await homePrompt(SESSION) ?? '';
+    expect(reminded).toContain('No longer in memory');
+    expect(reminded).toContain('global:rule');
+    expect(await homePrompt(SESSION) ?? '').not.toContain('No longer in memory');
+  });
+
+  it('gives a home prompt with the no-recall line nothing, though the library entry is approved', async () => {
+    writeLibrary('rule.md', 'Schedule rule', APPROVED);
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    expect(await homePrompt(`${SESSION}-plain`)).toContain(APPROVED);
+    expect(await homePrompt(`${SESSION}-off-record`, `omc: no-recall\n${RULE_PROMPT}`)).toBeNull();
+  });
+
+  it('keeps a project prompt as it was, and writes no library state for it', async () => {
+    writePage(root, wikiPage('deploy.md', 'Deploy schedule', 'Schedule notes in full.', {
+      recall: true,
+      recall_summary: SCHEDULE_SUMMARY,
+      created: OLD,
+    }));
+    await refreshIndex(root);
+    approveAsSaved('deploy.md');
+    const text = await recallForPrompt({ cwd: root, sessionId: SESSION, prompt: RULE_PROMPT });
+    expect(text).toContain(SCHEDULE_SUMMARY);
+    expect(existsSync(path.join(path.dirname(globalWikiDir()), 'state', 'sessions', SESSION))).toBe(false);
   });
 });
 
@@ -2619,6 +2810,8 @@ describe('background answer records only what the block shows', () => {
       startedAt: '2026-12-31T00:00:00.000Z', settledAt: '2026-12-31T00:00:01.000Z', items,
     };
     await fsp.mkdir(path.dirname(recallHandlePath(root, SESSION)), { recursive: true });
+    // Delivery leaves out an item whose page is gone, so each item of the handle has its page on disk.
+    for (const name of ['first', 'second', 'third']) writePage(root, wikiPage(`${name}.md`, name, long));
     await fsp.writeFile(recallHandlePath(root, SESSION), JSON.stringify(handle));
     const block = deliverRecallAnswer(root, SESSION);
     expect(block).toContain('wiki:first');
@@ -2630,6 +2823,7 @@ describe('background answer records only what the block shows', () => {
     const savedMemory = process.env.OMC_MEMORY;
     process.env.OMC_MEMORY = '1';
     try {
+      writePage(root, deployPage());
       const RECORDED = 'Deploy notes in full.';
       const CHANGED = 'Deploy notes, revised.';
       // The worker settles the current text of the item; the state holds the text shown earlier.
@@ -2653,6 +2847,35 @@ describe('background answer records only what the block shows', () => {
       if (savedMemory === undefined) delete process.env.OMC_MEMORY;
       else process.env.OMC_MEMORY = savedMemory;
     }
+  });
+
+  it('delivers a claim of the handle only while its claim file exists', async () => {
+    const claimsDir = path.join(getWikiDir(root), 'claims');
+    await fsp.mkdir(claimsDir, { recursive: true });
+    const KEPT = '66666666-6666-4666-8666-666666666666';
+    const REMOVED = '77777777-7777-4777-8777-777777777777';
+    const kept: Claim = {
+      frontmatter: {
+        format: 1, id: KEPT, revision: 1, lifecycle: 'active', subject: 'deploy.md', claim_kind: 'fact',
+        assertion_origin: 'source', evidence: ['e1'], recorded_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-01T00:00:00.000Z',
+      },
+      text: 'Deploy is on Thursday.',
+    };
+    await fsp.writeFile(path.join(claimsDir, `${KEPT}.md`), serializeClaim(kept));
+    const handle: RecallHandle = {
+      runId: 'run-claim', pid: null, procStart: null,
+      startedAt: '2026-12-31T00:00:00.000Z', settledAt: '2026-12-31T00:00:01.000Z',
+      items: [
+        { id: `claim:${KEPT}`, sha256: 'x', preview: kept.text, text: kept.text },
+        { id: `claim:${REMOVED}`, sha256: 'y', preview: 'Deploy is on Friday.', text: 'Deploy is on Friday.' },
+      ],
+    };
+    await fsp.mkdir(path.dirname(recallHandlePath(root, SESSION)), { recursive: true });
+    await fsp.writeFile(recallHandlePath(root, SESSION), JSON.stringify(handle));
+    const block = deliverRecallAnswer(root, SESSION);
+    expect(block).toContain(`claim:${KEPT}`);
+    expect(block).not.toContain(`claim:${REMOVED}`);
+    expect(Object.keys(readState(root, SESSION).injected)).toEqual([`claim:${KEPT}`]);
   });
 });
 
@@ -2765,6 +2988,27 @@ describe('the topic of a prompt', () => {
     expect(topicQueryOf('What did we use last time?')).toBe('What did we use last time?');
     expect(topicQueryOf('jak ustalilismy wczesniej, kiedy robimy deploy?')).toBe('deploy');
     expect(topicQueryOf(PAST_PROMPT.normalize('NFD'))).toBe('deploy');
+  });
+
+  it('drops the short stop words is, in, on, to, of, a, an, be, me and my with the memory switch only', () => {
+    expect(topicQueryOf('Is the booking on the list for me?', true)).toBe('booking list');
+    expect(topicQueryOf('Is the booking on the list for me?', false)).toBe('Is booking on list me');
+    expect(topicQueryOf('What is in it?', true)).toBe('What is in it?');
+  });
+
+  it('counts an acronym in capitals as a word of the text, even when its lowercase form is a stop word', () => {
+    expect(wordsOf('EST offset', false)).toEqual(new Set(['est', 'offset']));
+    expect(wordsOf('EST offset', true)).toEqual(new Set(['est', 'offset']));
+    expect(wordsOf('Est offset', false)).toEqual(new Set(['offset']));
+  });
+
+  it('splits a run of Thai words with no spaces, so that a shared word is found', () => {
+    const candidate: Candidate = {
+      id: 'wiki:port', title: '', text: 'ท่าเรืออยู่ที่กดัญสก์', sha256: 'x', kind: 'wiki', created: '2026-12-01',
+    };
+    const question = wordsOf('ท่าเรือเปิดกี่โมง', false);
+    expect(question).toContain('ท่าเรือ');
+    expect(overlapScore(question, candidate, false)).toBeGreaterThan(0);
   });
 
   it.each([

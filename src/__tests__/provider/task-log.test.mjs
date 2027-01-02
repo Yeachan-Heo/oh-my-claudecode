@@ -1463,12 +1463,26 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     assert.ok(!w.warnings.includes('success_without_changes'), 'worker work is not downgraded');
   });
 
-  it('(43) workspace-marker walk stops at HOME so a stray home marker does not change centralized identity', () => {
+  // Runs fn as if process.platform were platform; the real value comes back afterwards.
+  const withPlatform = (platform, fn) => {
+    const real = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { ...real, value: platform });
+    try { return fn(); } finally { Object.defineProperty(process, 'platform', real); }
+  };
+
+  // A workspace marker in the home directory does not change the centralized identity of a repo below it: the walk stops at
+  // the home the environment names (HOME, or USERPROFILE on win32). homeVars gets the home, another directory and a link to
+  // the home, and returns the home variables of the run; win32 runs it with process.platform set to win32.
+  const homeMarkerCase = (homeVars, { win32 = false } = {}) => {
     const f = fixture();
     const { taskRow } = logModule();
-    const home = join(f.dir, 'home');
+    mkdirSync(join(f.dir, 'home', 'repo'), { recursive: true });
+    const home = realpathSync.native(join(f.dir, 'home'));
     const repo = join(home, 'repo');
-    mkdirSync(repo, { recursive: true });
+    const other = join(f.dir, 'other-home');
+    const link = join(f.dir, 'home-link');
+    mkdirSync(other, { recursive: true });
+    symlinkSync(home, link, 'dir');
     writeFileSync(join(home, '.omc-workspace'), JSON.stringify({ id: 'home-workspace' }) + '\n');
     const git = (...args) => spawnSync('git', ['-C', repo, '-c', 'user.name=a', '-c', 'user.email=a@b', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' });
     assert.equal(spawnSync('git', ['init', '-q', repo], { encoding: 'utf8' }).status, 0, 'git init');
@@ -1492,11 +1506,40 @@ describe.skipIf(process.platform === 'win32')('provider task journal', () => {
     const metaDir = join(central, projectId, 'state', 'team', z.team);
     mkdirSync(metaDir, { recursive: true });
     writeFileSync(join(metaDir, 'worktrees.json'), JSON.stringify([{ workerName: 'executor', baseCommit: baseSha }]));
-    const w = taskRow(z.id, { env: { ...f.env, OMC_STATE_DIR: central, HOME: home } });
+    const run = () => taskRow(z.id, { env: { ...f.env, OMC_STATE_DIR: central, ...homeVars({ home, other, link }) } });
+    const w = win32 ? withPlatform('win32', run) : run();
     assert.equal(w.branch, branch, 'branch');
     assert.equal(w.base_sha, baseSha.slice(0, 12), 'home marker is ignored, repo identity metadata is used');
     assert.equal(w.files_changed, 1, 'change count');
     assert.ok(!w.warnings.includes('success_without_changes'), 'worker work is not downgraded');
+  };
+
+  it('(43) workspace-marker walk stops at HOME so a stray home marker does not change centralized identity', () => {
+    homeMarkerCase(({ home }) => ({ HOME: home, USERPROFILE: home }));
+  });
+
+  it('(43a) HOME given as a link to the home: the walk still stops at the home marker', () => {
+    homeMarkerCase(({ home, link }) => ({ HOME: link, USERPROFILE: home }));
+  });
+
+  it('(43b) win32: the walk stops at USERPROFILE, so a stray marker there is ignored even when HOME is elsewhere', () => {
+    homeMarkerCase(({ home, other }) => ({ HOME: other, USERPROFILE: home }), { win32: true });
+  });
+
+  it('(43c) win32: USERPROFILE given as a link to the home is compared by real path', () => {
+    homeMarkerCase(({ link, other }) => ({ HOME: other, USERPROFILE: link }), { win32: true });
+  });
+
+  it('(43d) win32: the transcript is read from USERPROFILE, not HOME', () => {
+    const f = fixture();
+    const { taskRow } = logModule();
+    const z = buildTask(f, { turns: 2 });
+    const home = realpathSync.native(join(f.dir, 'home'));
+    const elsewhere = join(f.dir, 'elsewhere');
+    mkdirSync(elsewhere, { recursive: true });
+    const env = { ...f.env, HOME: realpathSync.native(elsewhere), USERPROFILE: home };
+    const w = withPlatform('win32', () => taskRow(z.id, { env, git: false }));
+    assert.equal(w.turns, 2, 'turns from the transcript under USERPROFILE');
   });
 
   it('(44) empty-history first-parent HEAD probe failure falls back to the worktree baseCommit', () => {

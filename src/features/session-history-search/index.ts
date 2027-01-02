@@ -9,6 +9,7 @@ import {
   OmcPaths,
   WORKSPACE_MARKER,
   findWorkspaceRoot,
+  getOmcRoot,
   getProjectIdentifier,
   probeGitTopLevel,
   resolveToWorktreeRoot,
@@ -16,12 +17,16 @@ import {
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
 import { trustedDirectory } from '../../lib/trusted-directory.js';
+import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { isProjectStateRoot, isUnsharedStateDirectory, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { archiveRoot } from '../session-archive/store.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import { offRecordEverSync } from '../../../scripts/lib/off-record-gate.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { autoMemoryEnabled } from '../../../scripts/lib/auto-memory-store.mjs';
+import { closeEvents, eventsDbPath, openEventsFile, sessionSummaryRows, type SessionSummaryRow } from '../../../scripts/lib/observation-store.mjs';
 import type {
   SessionHistoryMatch,
   SessionHistorySearchOptions,
@@ -354,7 +359,7 @@ function listArchiveProjects(root: string): string[] {
 
 // Archived transcripts (`<archive>/<project>/<id>.jsonl.gz`) and the subagent transcripts under them (`<archive>/<project>/<id>/subagents/`).
 // Without `projectRoots`, every archived project is included.
-function buildArchiveTargets(projectRoots?: string[]): SessionTarget[] {
+export function buildArchiveTargets(projectRoots?: string[]): SessionTarget[] {
   const root = archiveRoot();
   const projects = projectRoots
     ? projectRoots.map((projectRoot) => encodeProjectPath(projectRoot))
@@ -539,6 +544,15 @@ function belongsToSession(filePath: string, sessionId: string): boolean {
   return filePath.split(/[\\/]/).some((part) => part === sessionId || part === `${sessionId}.jsonl`);
 }
 
+/**
+ * The identity of the fragment a match is: its session, its source file (an observer summary has a source of its own for each batch and each
+ * extract), its line, its time and its kind of entry. It does not depend on the query, so one entry that several phrasings find keeps it,
+ * while two fragments of one session differ by their source, line or time.
+ */
+export function sessionFragmentOf(match: SessionHistoryMatch): string {
+  return JSON.stringify([match.sessionId, match.sourcePath, match.line, match.timestamp ?? '', match.entryType ?? '']);
+}
+
 function createExcerpt(text: string, matchIndex: number, contextChars: number): string {
   const compacted = compactWhitespace(text);
   if (compacted.length <= contextChars * 2) {
@@ -631,6 +645,79 @@ export function offRecordChecker(): (sessionId: string | null) => boolean {
     }
     return left;
   };
+}
+
+const SUMMARY_LIMIT = 1000;
+
+/** The label of an extract of the autonomous memory: the model wrote it from a session, so it is shown as generated automatically. */
+export const AUTO_EXTRACT_LABEL = 'Automatically generated extract:';
+
+/**
+ * A state root with its real parent folder resolved, so a home folder reached through a symlink equals the root that git reports.
+ * The root itself may not exist yet, so only its parent is resolved; a missing parent is compared as written.
+ */
+function realRoot(path: string): string {
+  try {
+    return join(realpathSync(dirname(path)), basename(path));
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * The .omc whose events database holds the observer's events of a project: the memory location under OMC_MEMORY=1, where the observer
+ * and the hooks write them, and the OMC state root otherwise. Null when the memory location is refused: no events are read then.
+ */
+export function eventsOmcRootOf(projectRoot: string): string | null {
+  if (!memorySwitch('memory', process.env)) return getOmcRoot(projectRoot);
+  const location = resolveMemoryLocation(projectRoot, process.env);
+  return location.ok ? location.omcRoot : null;
+}
+
+/**
+ * Whether the events database under `eventsRoot` is shared with other folders: outside git and outside a workspace every such folder uses
+ * `$OMC_STATE_DIR/non-git` or `~/.omc`. A session record with no checkout belongs to the project only when the database is not shared.
+ */
+export function eventsDbShared(eventsRoot: string): boolean {
+  const custom = process.env.OMC_STATE_DIR;
+  return realRoot(eventsRoot) === realRoot(custom ? join(custom, 'non-git') : join(resolve(homedir()), OmcPaths.ROOT));
+}
+
+/** One text of a session record that a search reads: an observer batch, or the extract of the session. */
+interface SummaryPiece {
+  sourcePath: string;
+  ts: number;
+  text: string;
+  label: string;
+}
+
+/**
+ * The session records of the project's events database in scope, newest first, and the file they come from. The database is the one of
+ * eventsOmcRootOf, so under OMC_MEMORY=1 it is the memory location; a refused location reads nothing. A record is in scope when its
+ * checkout lies in `projectRoots`; a record with no checkout is in scope only when the database is not shared (eventsDbShared). The
+ * sessions that `isOff` names and the records out of scope are left out before `SUMMARY_LIMIT`, which counts the kept records only.
+ * Transcripts play no part: a summary stays in scope when its transcript is gone.
+ */
+export function projectSummaryRowsOf(
+  projectRoot: string,
+  projectRoots: string[],
+  isOff: (session: string) => boolean,
+): { file: string; rows: SessionSummaryRow[] } {
+  const eventsRoot = eventsOmcRootOf(projectRoot);
+  if (eventsRoot === null) return { file: '', rows: [] };
+  const file = eventsDbPath(eventsRoot);
+  if (!existsSync(file)) return { file, rows: [] };
+  const db = openEventsFile(file, { create: false });
+  if (!db) return { file, rows: [] };
+  try {
+    const owned = !eventsDbShared(eventsRoot);
+    const rows = sessionSummaryRows(db, { limit: Infinity, isOff })
+      .filter((record) => (record.checkout === '' ? owned : isWithinProject(record.checkout, projectRoots)))
+      .slice(0, SUMMARY_LIMIT);
+    return { file, rows };
+  } finally {
+    closeEvents(db);
+  }
 }
 
 function createMatchRetainer(limit: number): MatchRetainer {
@@ -837,8 +924,10 @@ export async function searchSessionHistory(
 
   const transcriptProjectRoots = currentProjectRoots.filter((root) => isWithinProject(root, [currentProjectRoot]));
 
-  // Archives lie outside the workspace boundary, so workspace-only search never includes them.
-  const archiveTargets = rawOptions.includeArchived && !workspace
+  // Archives lie outside the workspace boundary, so workspace-only search never includes them. Under OMC_MEMORY=1 they are read unless the
+  // caller says otherwise, so session_search, recall_search and mem_search find the same sessions.
+  const includeArchived = rawOptions.includeArchived ?? memorySwitch('memory', process.env);
+  const archiveTargets = includeArchived && !workspace
     ? buildArchiveTargets(scopeMode === 'current' ? transcriptProjectRoots : undefined)
     : [];
   const liveTargets = workspace
@@ -880,6 +969,43 @@ export async function searchSessionHistory(
     } catch (error) {
       // A damaged archive is skipped; a live transcript that fails still fails the search.
       if (target.sourceType !== 'session-archive') throw error;
+    }
+  }
+
+  // Under OMC_MEMORY=1 the observer's summaries and the extracts of the project are matches too, also when their transcript is gone: a
+  // record belongs to the project by its checkout (projectSummaryRowsOf). Same query, same off-record rule, same limit. An extract is
+  // shown only while the autonomous memory is on for the project, and its excerpt carries the label that it was generated automatically.
+  if (scopeMode === 'current' && memorySwitch('memory', process.env)) {
+    const { file, rows } = projectSummaryRowsOf(currentProjectRoot, currentProjectRoots, offRecordChecker());
+    const extractsOn = autoMemoryEnabled(process.env, currentProjectRoot);
+    for (const record of rows) {
+      if (rawOptions.sessionId && record.session !== rawOptions.sessionId) continue;
+      if (rawOptions.allowedSessionIds && !rawOptions.allowedSessionIds.has(record.session)) continue;
+      if (rawOptions.excludeSessionId && record.session === rawOptions.excludeSessionId) continue;
+      const pieces: SummaryPiece[] = record.batches.map((batch) => ({
+        sourcePath: `${file}#summary:${batch.id}`,
+        ts: batch.ts,
+        text: [batch.investigated, batch.learned, batch.completed, batch.notes].filter(Boolean).join('\n'),
+        label: '',
+      }));
+      if (extractsOn && record.extract !== '') {
+        pieces.push({ sourcePath: `${file}#extract:${record.id}`, ts: record.ts, text: record.extract, label: AUTO_EXTRACT_LABEL });
+      }
+      for (const piece of pieces) {
+        if (sinceEpoch && piece.ts < sinceEpoch) continue;
+        const match = maskedMatch(piece.text, query, caseSensitive, rawOptions.maskText);
+        if (!match) continue;
+        if (rejectText?.(compactWhitespace(match.text))) continue;
+        const excerpt = createExcerpt(match.text, match.index, contextChars);
+        matchRetainer.add({
+          sessionId: record.session,
+          timestamp: new Date(piece.ts).toISOString(),
+          sourcePath: piece.sourcePath,
+          sourceType: 'omc-session-summary',
+          line: 1,
+          excerpt: piece.label ? `${piece.label} ${excerpt}` : excerpt,
+        });
+      }
     }
   }
 

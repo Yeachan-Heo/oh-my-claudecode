@@ -53,6 +53,8 @@ const WRITES: Array<[string, Record<string, unknown>]> = [
   ['wiki_claim', { action: 'withdraw', id: 'claim:1' }],
   ['wiki_evidence', { action: 'attach', kind: 'url', ref: 'https://example.com/deploy' }],
   ['wiki_evidence', { action: 'reconcile', dryRun: false }],
+  ['wiki_evidence', { id: 'evidence:1' }],
+  ['wiki_evidence', { action: 'purge', id: 'evidence:1' }],
   ['wiki_graph', { op: 'export' }],
   ['wiki_merge', { op: 'apply', approved: [{ a: 'deploy.md', b: 'release.md' }] }],
   ['wiki_relation_audit', { verdicts: [{ id: 'rel:1', correct: true }] }],
@@ -66,7 +68,7 @@ const WRITES: Array<[string, Record<string, unknown>]> = [
 ];
 
 // Memory calls that only read, including the previews of memory_save and the read actions of the tools that also write.
-// A tool that also writes reads only with one of its read actions: a missing or unknown action is a write, as in WRITES.
+// memory_entry, memory_conflicts, memory_blacklist, wiki_claim and wiki_evidence read only with one of their read actions: a missing or unknown action is a write, as in WRITES.
 const READS: Array<[string, Record<string, unknown>]> = [
   ['memory_save', { title: 'Deploy', content: 'Blue green deploys', preview: true }],
   ['memory_entry', { action: 'show', id: 'wiki:deploy' }],

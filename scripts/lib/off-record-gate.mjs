@@ -1,6 +1,6 @@
 /**
  * Off-record sessions: a session the user switched with the prompt `omc: off-record` sends nothing out
- * (notifications, Jev requests). `omc: on-record` switches it back. `omc: no-recall` and
+ * (notifications, Jev requests, and the audio of media files sent to a remote OMC_VOICE_STT_URL). `omc: on-record` switches it back. `omc: no-recall` and
  * `omc: help` are read by parseRecordSwitch; the hooks act on them only with the switch on.
  *
  * The switch is OMC_OFF_RECORD=1, or OMC_MEMORY=1 when OMC_OFF_RECORD is unset (scripts/lib/memory-switch.cjs), default off:

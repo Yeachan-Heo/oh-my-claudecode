@@ -10,9 +10,10 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import os from 'os';
 import path from 'path';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
-import { approvalStorePath, approveEntry } from '../../../features/memory/approvals.js';
+import { approvalStorePath, approveEntry, approveGlobalEntry } from '../../../features/memory/approvals.js';
 import { approvableOf } from '../../../features/memory/approvable.js';
 import { readEntry } from '../../../features/memory/entries.js';
+import { globalWikiOf } from '../../../features/memory/global.js';
 import { NOT_REVIEWED_LABEL, notReviewedItemsOf, transitionStorePath } from '../../../features/memory/transition.js';
 import { setTunerMode } from '../../../features/tuner/state.js';
 import { recordFeedback } from '../../memory-utility/record.js';
@@ -176,6 +177,18 @@ function approve(filename: string): void {
  */
 function approveEnvironment(): void {
   approveEntry(root, 'environment.md', sha256Hex(readFileSync(path.join(getWikiDir(root), 'environment.md'))));
+}
+
+/** Writes a page of the library, which belongs to no project. */
+function writeLibrary(filename: string, title: string, summary: string): void {
+  writePage(globalWikiOf(home), pageOf(filename, title, summary, { recall: true, recall_summary: summary }));
+}
+
+/** The sha256 of a library page as the approvals hold it. */
+function libraryDigest(filename: string): string {
+  const entry = readEntry(globalWikiOf(home), filename);
+  if (entry === null) throw new Error(`no library entry ${filename}`);
+  return entry.sha256;
 }
 
 /** Writes the environment page the way the wiki writes it: its writer takes no lock of its own, so the caller holds the wiki lock. */
@@ -971,6 +984,57 @@ describe('composeMemoryContext at the start, without OMC_MEMORY=1', () => {
   });
 });
 
+describe('composeMemoryContext in a directory in no project, the home directory', () => {
+  beforeEach(() => setMemory(true));
+
+  /** A session start in the home directory. */
+  function homeStart(sessionId = SESSION): Promise<MemoryContext> {
+    return composeMemoryContext({ cwd: home, sessionId });
+  }
+
+  it('shows an approved library entry with its id, and leaves out one that is not approved', async () => {
+    writeLibrary('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.');
+    writeLibrary('draft.md', 'Schedule draft', 'Ship on Thursday from a draft.');
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    const start = await homeStart();
+    expect(blockOf(start, 'pages')).toContain('(global:rule): Ship on Thursday everywhere.');
+    expect(textOf(start)).not.toContain('from a draft');
+    expect(textOf(start)).not.toContain('global:draft');
+    expect(start.shown.map(page => page.id)).toEqual(['global:rule']);
+  });
+
+  it('leaves out a library entry that only a project approved, until this computer approves it for the library', async () => {
+    writeLibrary('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.');
+    approveEntry(root, 'rule.md', libraryDigest('rule.md'));
+    expect(textOf(await homeStart(`${SESSION}-project`))).not.toContain('Ship on Thursday everywhere.');
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    expect(textOf(await homeStart(`${SESSION}-library`))).toContain('Ship on Thursday everywhere.');
+  });
+
+  it('shows no page of a project, even one the project approved', async () => {
+    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall: true, recall_summary: 'Deploy only on Thursday' }));
+    approve('deploy.md');
+    const start = await homeStart();
+    expect(textOf(start)).not.toContain('wiki:deploy');
+    expect(textOf(start)).not.toContain('Deploy only on Thursday');
+  });
+
+  it('counts no waiting library entry and shows no working notes', async () => {
+    writeLibrary('draft.md', 'Schedule draft', 'Ship on Thursday from a draft.');
+    const start = await homeStart();
+    expect(start.waiting).toBe(0);
+    expect(start.waitingLine).toBeNull();
+    expect(start.working).toBeNull();
+  });
+
+  it('gives no blocks without OMC_MEMORY=1, though the library entry is approved', async () => {
+    writeLibrary('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.');
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    setMemory(false);
+    expect(await homeStart()).toEqual({ blocks: [], shown: [], waiting: 0, waitingLine: null, working: null });
+  });
+});
+
 describe('Working Memory entries after a compaction', () => {
   const entry = (timestamp: string, content: string) => ({ timestamp, content });
   const TIME = '2027-01-01 10:00';
@@ -1255,5 +1319,51 @@ describe('the memory of a task start: a subagent or a worker', () => {
     expect(generateWorkerOverlay(params)).not.toContain('## Memory');
     setMemory(false);
     expect(await workerMemoryText(params)).toBeNull();
+  });
+});
+
+describe('the memory of a task start in the home directory', () => {
+  beforeEach(() => setMemory(true));
+
+  it('gives a subagent the approved library entry that shares words with its task, and no unapproved one', async () => {
+    writeLibrary('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.');
+    writeLibrary('draft.md', 'Schedule draft', 'Ship on Thursday from a draft.');
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    const context = await composeTaskMemoryContext({ cwd: home, task: 'Ship the build on Thursday' });
+    expect(context.blocks).toEqual([{ kind: 'pages', text: '- Schedule rule (global:rule): Ship on Thursday everywhere.' }]);
+  });
+
+  it('gives a worker the approved library entry in its memory text, under the decisions label', async () => {
+    writeLibrary('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.');
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    expect(await taskMemoryText({ cwd: home, task: 'Ship the build on Thursday' })).toBe(
+      '[MEMORY DECISIONS]\n- Schedule rule (global:rule): Ship on Thursday everywhere.',
+    );
+  });
+
+  it('gives the home directory no project rule and no project decision', async () => {
+    await saveProjectMemory(root, projectMemory({
+      userDirectives: [{ id: 'd1', timestamp: 1, directive: 'Use tabs', source: 'explicit', priority: 'high' }],
+    }));
+    writePage(root, pageOf('deploy.md', 'Deploy', 'Deploy notes in full.', { recall_summary: 'Deploy only on Thursday' }));
+    approve('deploy.md');
+    expect(await subagentRulesText({ cwd: home })).toBeNull();
+    expect(await taskDecisionsText({ cwd: home, task: 'deploy on Thursday' })).toBeNull();
+  });
+
+  it('gives a folder in no project the approved library entry, and nothing without OMC_MEMORY=1', async () => {
+    writeLibrary('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.');
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    const folder = path.join(home, 'loose-folder');
+    mkdirSync(folder, { recursive: true });
+    expect(await taskMemoryText({ cwd: folder, task: 'Ship the build on Thursday' })).toBe(
+      '[MEMORY DECISIONS]\n- Schedule rule (global:rule): Ship on Thursday everywhere.',
+    );
+    expect((await composeTaskMemoryContext({ cwd: folder, task: 'Ship the build on Thursday' })).blocks).toEqual([
+      { kind: 'pages', text: '- Schedule rule (global:rule): Ship on Thursday everywhere.' },
+    ]);
+    setMemory(false);
+    expect(await taskMemoryText({ cwd: home, task: 'Ship the build on Thursday' })).toBeNull();
+    expect(await taskMemoryText({ cwd: folder, task: 'Ship the build on Thursday' })).toBeNull();
   });
 });

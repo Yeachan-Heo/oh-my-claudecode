@@ -69,12 +69,16 @@ export function memoryShareCommand(name: string, options: MemoryShareOptions): E
   try {
     const project = resolve(options.project ?? process.cwd());
     const ref = shareEntry(project, entryIdOf(name));
+    // The copy lives in the shared folder of the project the entry belongs to: the main worktree when the command ran in a linked
+    // worktree. git add must run there, because it refuses paths outside its own worktree.
+    const repo = dirname(dirname(dirname(ref.path)));
     // A block an older version wrote does not take the shared folder; completing it lets git take the file.
     completeOmcGitExclude(dirname(dirname(ref.path)));
     const ignoredBy = ignoringRuleOf(ref.path);
     const path = terminalText(ref.path);
-    const addPaths = [ref.path, ...ref.updated.map(copy => copy.path)];
-    const add = `git -C "${terminalText(project)}" add ${addPaths.map(item => `"${terminalText(item)}"`).join(' ')}`;
+    // A withdrawn entry whose active copy is marked has that copy both as its own and as an updated one: name it once.
+    const addPaths = [...new Set([ref.path, ...ref.updated.map(copy => copy.path)])];
+    const add = `git -C "${terminalText(repo)}" add ${addPaths.map(item => `"${terminalText(item)}"`).join(' ')}`;
     const removed = ref.removed.map(copy => copy.path);
     const updated = ref.updated.map(copy => copy.path);
     const data = ignoredBy === null

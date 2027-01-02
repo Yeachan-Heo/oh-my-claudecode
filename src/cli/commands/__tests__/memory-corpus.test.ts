@@ -141,8 +141,8 @@ describe('omc memory corpus (command)', () => {
   });
 });
 
-// Under OMC_MEMORY=1 the events of a linked worktree stay in the worktree, while its corpora go to the memory of the repository.
-// They must stay visible from the main worktree and survive the removal of the linked worktree.
+// Under OMC_MEMORY=1 a linked worktree reads the events and keeps the corpora in the memory of its repository, where the observer writes
+// the events. They must stay visible from the main worktree and survive the removal of the linked worktree.
 describe('omc memory corpus in a linked worktree (OMC_MEMORY=1)', () => {
   let base: string;
   let repo: string;
@@ -163,7 +163,7 @@ describe('omc memory corpus in a linked worktree (OMC_MEMORY=1)', () => {
     vi.stubEnv('OMC_OBSERVATIONS', '1');
     vi.stubEnv('OMC_MEMORY', '1');
     vi.stubEnv('OMC_STATE_DIR', '');
-    const db = openEvents(getOmcRoot(worktree))!;
+    const db = openEvents(getOmcRoot(repo))!;
     try {
       insertObservation(db, 's1', Date.UTC(2026, 11, 21, 9), { type: 'decision', title: 'auth jwt', narrative: 'n', files: 'src/auth.ts', concepts: 'auth' });
       insertObservation(db, 's1', Date.UTC(2026, 11, 22, 10), { type: 'bugfix', title: 'cache crash', narrative: 'n', files: 'src/cache.ts', concepts: 'cache' });
@@ -189,7 +189,7 @@ describe('omc memory corpus in a linked worktree (OMC_MEMORY=1)', () => {
     vi.stubEnv('OMC_CLAUDE_CHILD_BIN', bin);
   }
 
-  it('builds the events of the worktree into the memory of the repository, which the main worktree lists and keeps after removal', async () => {
+  it('builds the events of the repository memory into its corpora, which the main worktree lists and keeps after removal', async () => {
     expect(getOmcRoot(worktree)).not.toBe(join(repo, '.omc'));
     await omc('build', '--name', 'auth', '--project', worktree);
 
@@ -211,5 +211,30 @@ describe('omc memory corpus in a linked worktree (OMC_MEMORY=1)', () => {
     expect(log).toHaveBeenCalledWith('answer after removal');
     expect(errorLog).not.toHaveBeenCalled();
     expect(process.exitCode).toBeUndefined();
+  });
+
+  it('does not read the events the worktree keeps in its own .omc', async () => {
+    const own = openEvents(getOmcRoot(worktree))!;
+    try {
+      insertObservation(own, 's2', Date.UTC(2026, 11, 24, 0), { type: 'decision', title: 'stale worktree row', narrative: 'n', files: 'src/x.ts', concepts: 'x' });
+    } finally {
+      closeEvents(own);
+    }
+
+    await omc('build', '--name', 'auth', '--project', worktree);
+
+    expect(log).toHaveBeenCalledWith('corpus auth: 3 observations');
+  });
+
+  it('builds nothing from a directory whose memory location is refused', async () => {
+    vi.stubEnv('HOME', repo);
+    vi.stubEnv('USERPROFILE', repo);
+
+    await omc('build', '--name', 'auth', '--project', repo);
+
+    expect(errorLog).toHaveBeenCalledWith(expect.stringContaining('Memory location refused'));
+    expect(log).not.toHaveBeenCalled();
+    expect(existsSync(join(repo, '.omc', 'corpora'))).toBe(false);
+    expect(process.exitCode).toBe(1);
   });
 });

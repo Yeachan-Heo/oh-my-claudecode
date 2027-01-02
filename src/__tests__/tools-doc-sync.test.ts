@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import { DISABLE_TOOLS_GROUP_MAP } from '../mcp/disable-tools.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { SWITCH_VARIABLES } from '../../scripts/lib/memory-switch.cjs';
+import { REQUEST_ID_PATTERN } from '../hooks/wiki/lifecycle.js';
 
 const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '../..');
 const doc = readFileSync(join(PROJECT_ROOT, 'docs/TOOLS.md'), 'utf-8');
@@ -22,6 +23,7 @@ const SAVED_OUTPUT_INDEX = process.env.OMC_OUTPUT_INDEX;
 const SAVED_SEMANTIC = process.env.OMC_SEMANTIC_INDEX;
 const SAVED_WISHLIST = process.env.OMC_WISHLIST;
 const SAVED_MEMORY = process.env.OMC_MEMORY;
+const SAVED_WIKI_HISTORY = process.env.OMC_WIKI_HISTORY;
 
 // OMC_MEETINGS=1 is the switch of the meetings group: documented tools are the registered ones with it on.
 async function loadRegistry(taskList: string | undefined, enableTools?: string, wikiGraph?: string, meetings: string | null = '1', wishlist?: string, outputIndex?: string, memory?: string) {
@@ -60,8 +62,19 @@ afterEach(() => {
   else process.env.OMC_WISHLIST = SAVED_WISHLIST;
   if (SAVED_MEMORY === undefined) delete process.env.OMC_MEMORY;
   else process.env.OMC_MEMORY = SAVED_MEMORY;
+  if (SAVED_WIKI_HISTORY === undefined) delete process.env.OMC_WIKI_HISTORY;
+  else process.env.OMC_WIKI_HISTORY = SAVED_WIKI_HISTORY;
   vi.resetModules();
 });
+
+/** A section of TOOLS.md: its heading, then the text up to the next heading of the same or a higher level. */
+function sectionOf(heading: string): string {
+  const start = doc.indexOf(heading);
+  expect(start, heading).toBeGreaterThan(-1);
+  const level = heading.match(/^#+/)?.[0].length ?? 1;
+  const next = doc.slice(start + heading.length).search(new RegExp(`\\n#{1,${level}} `));
+  return next === -1 ? doc.slice(start) : doc.slice(start, start + heading.length + next);
+}
 
 describe('docs/TOOLS.md', () => {
   it('has a tool heading for every registered tool and no other, with OMC_TASK_LIST=1, OMC_OUTPUT_INDEX=1, OMC_RECALL_SEARCH=1, OMC_SEMANTIC_INDEX=1, OMC_WISHLIST=1, OMC_MEMORY=1, every opt-in group and graph mode enabled', async () => {
@@ -130,6 +143,57 @@ describe('docs/TOOLS.md', () => {
     const offNames = off.allTools.map((t) => t.name);
     expect(offNames).not.toContain('memory_save');
     expect(offNames).not.toContain('memory_entry');
+  });
+
+  it('registers wiki_history and wiki_lifecycle with OMC_WIKI_HISTORY=1, or with OMC_MEMORY=1 when OMC_WIKI_HISTORY is unset, as TOOLS.md says', async () => {
+    const rule = 'Registered with `OMC_WIKI_HISTORY=1`, or with `OMC_MEMORY=1` when `OMC_WIKI_HISTORY` is not set.';
+    expect(sectionOf('#### `wiki_history`')).toContain(rule);
+    expect(sectionOf('#### `wiki_lifecycle`')).toContain(rule);
+    expect(sectionOf('## Wiki')).toContain('`OMC_MEMORY=1`');
+    expect(sectionOf('## Memory Save and Entry')).toContain('`OMC_MEMORY=1`');
+
+    const cases: Array<[string | undefined, string | undefined, boolean]> = [
+      ['1', undefined, true],
+      [undefined, '1', true],
+      ['0', '1', false],
+      [undefined, undefined, false],
+    ];
+    for (const [history, memory, registered] of cases) {
+      if (history === undefined) delete process.env.OMC_WIKI_HISTORY;
+      else process.env.OMC_WIKI_HISTORY = history;
+      const names = (await loadRegistry(undefined, undefined, undefined, null, undefined, undefined, memory)).allTools.map((t) => t.name);
+      for (const name of ['wiki_history', 'wiki_lifecycle']) {
+        expect(names.includes(name), `${name} with OMC_WIKI_HISTORY=${history} and OMC_MEMORY=${memory}`).toBe(registered);
+      }
+    }
+  });
+
+  it('states the requestId form, the title rule and the workingDirectory argument of wiki_lifecycle, and the requestId form of the claims', async () => {
+    const section = sectionOf('#### `wiki_lifecycle`');
+    expect(section).toContain('`requestId` (unique per request: 1 to 128 letters, digits, dots, dashes or underscores)');
+    expect(section).toContain('another request under that `requestId` is refused');
+    expect(section).toContain('the `title` must give another file name than the page it replaces');
+    expect(section).toContain('`workingDirectory` (optional');
+    expect(sectionOf('### Claims (`OMC_WIKI_CLAIMS=1`)')).toContain('(1 to 128 letters, digits, dots, dashes or underscores)');
+
+    process.env.OMC_WIKI_HISTORY = '1';
+    const registry = await loadRegistry(undefined, undefined, undefined, null);
+    const lifecycle = registry.allTools.find((t) => t.name === 'wiki_lifecycle');
+    expect(lifecycle).toBeDefined();
+    for (const key of Object.keys(lifecycle?.schema ?? {})) {
+      expect(section, key).toContain(`\`${key}\``);
+    }
+
+    expect(REQUEST_ID_PATTERN.test('Run.1-a_B')).toBe(true);
+    expect(REQUEST_ID_PATTERN.test('a'.repeat(128))).toBe(true);
+    expect(REQUEST_ID_PATTERN.test('a'.repeat(129))).toBe(false);
+    expect(REQUEST_ID_PATTERN.test('a b')).toBe(false);
+  });
+
+  it('quotes the paths of the ssh argument list in the memory section, as a Windows start needs', () => {
+    expect(sectionOf('## Memory Save and Entry')).toContain(
+      "\"cd '<project path on the host>' && env OMC_ONLY_TOOLS=memory node '<omc path on the host>/dist/mcp/standalone-server.js'\"",
+    );
   });
 
   it('lists every memory switch variable in the memory switches table', () => {

@@ -21,9 +21,9 @@ export const guide: GuideFile = {
       youNeed: 'OMC installed as a Claude Code plugin. The skill scan also needs curl and the omc command.',
     },
     'private-data': {
-      does: 'Private text is less likely to leave your computer by accident. OMC checks what Claude sends to GitHub, leaves text between <private> tags out of its own notes, and sends nothing from a session that you mark as off the record.',
+      does: 'Private text is less likely to leave your computer by accident. OMC checks what Claude sends to GitHub and leaves text between <private> tags out of its own notes. Masking of keys in files and command output is an extra part that starts off.',
       when: 'You work with customer data or internal notes, and Claude also writes issues and pull requests for you.',
-      after: 'Harmless text can be refused on its way to GitHub, for example a line with /tmp/x.log. The <private> tags and the off-record mark do nothing until you use them. Claude still reads everything you give it, and data sent by curl or another program is not stopped.',
+      after: 'Harmless text can be refused on its way to GitHub, for example a line with /tmp/x.log. The <private> tags do nothing until you use them. The off-record mark is in the Project memory set, not in this one. Claude still reads everything you give it, and data sent by curl or another program is not stopped.',
       youNeed: 'OMC installed as a Claude Code plugin.',
     },
     'secret-store': {
@@ -181,7 +181,7 @@ export const guide: GuideFile = {
       example: 'You write: the invoice is ready <private>for Acme</private>. OMC keeps only: the invoice is ready.',
       after: 'Claude still reads the text, and Claude Code keeps it in its own record of the chat. Notes saved on request, for example with remember, keep it too. If the closing tag is missing, OMC drops everything after the opening one.',
       with: [
-        { feature: 'off-record', why: 'Stops what OMC sends from a whole session, not only a marked part.' },
+        { feature: 'off-record', why: 'Stops OMC sending from a whole session, not only a marked part. In the Project memory set.' },
       ],
     },
     'off-record': {

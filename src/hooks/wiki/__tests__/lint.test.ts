@@ -8,6 +8,7 @@ import fsp from 'fs/promises';
 import path from 'path';
 import os from 'os';
 import { lintWiki } from '../lint.js';
+import { ANY_TAG } from '../relations.js';
 import { deletePage, ensureWikiDir, getWikiDir, titleToSlug, writePage } from '../storage.js';
 import { ingestKnowledge } from '../ingest.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
@@ -351,8 +352,8 @@ describe('Wiki Lint', () => {
         '',
         '| Relation | From (tag) | To (tag) | Notes |',
         '|---|---|---|---|',
-        '| MENTIONS | * | * | any page |',
-        '| LINKS_TO | person | * | any target |',
+        `| MENTIONS | ${ANY_TAG} | ${ANY_TAG} | any page |`,
+        `| LINKS_TO | person | ${ANY_TAG} | any target |`,
         '| CONTRIBUTED_TO | person | service | |',
         '',
       ].join('\n'));

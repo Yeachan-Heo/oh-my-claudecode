@@ -5,12 +5,13 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { URL, fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, describe, expect, it } from 'vitest';
 import { condense } from '../../scripts/auto-memory.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
+import { closeEvents, deleteSessionSummary, insertSummary, openEvents, sessionSummaryAccess, sessionSummaryRows, summaryRows } from '../../scripts/lib/observation-store.mjs';
 
 const PIPELINE = fileURLToPath(new URL('../../scripts/auto-memory.mjs', import.meta.url));
 
@@ -1140,6 +1141,255 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     const phases = calls(box).map((call) => call.phase);
     expect(phases.filter((phase) => phase === 'extract')).toHaveLength(1);
     expect(phases.filter((phase) => phase === 'summary')).toHaveLength(1);
+  }, 120000);
+});
+
+describe('auto memory pipeline: one record per session, off-record, clear and the events database', () => {
+  const MEMORY = { OMC_MEMORY: '1' };
+  const OFF = { OMC_MEMORY: '' };
+  // The store of a folder that is no repository under OMC_MEMORY=1: <folder>/.omc/auto-memory/<name>-<sha256(realpath) first 16 hex characters>.
+  const storeAt = (box) => {
+    const hash = createHash('sha256').update(realpathSync(box.project)).digest('hex').slice(0, 16);
+    return join(box.project, '.omc', 'auto-memory', `${basename(box.project)}-${hash}`);
+  };
+  const logDirOf = (box) => join(box.root, 'jev');
+  // The marker a switch to off-record writes for a session (see off-record-gate.mjs).
+  const markOffRecord = (box, sid) => {
+    mkdirSync(join(logDirOf(box), 'off-record'), { recursive: true });
+    writeFileSync(join(logDirOf(box), 'off-record', sid), '');
+  };
+  // An observer batch in the events database of the memory location, written as the observer writes it.
+  const seedObserver = (box, sid, text) => {
+    const db = openEvents(join(box.project, '.omc'));
+    try {
+      expect(insertSummary(db, sid, Date.now() - HOUR, { investigated: text, learned: '', completed: '', notes: '' }, box.project)).not.toBeNull();
+    } finally {
+      closeEvents(db);
+    }
+  };
+  const extractCalls = (box) => calls(box).filter((call) => call.phase === 'extract');
+  const summaryCalls = (box) => calls(box).filter((call) => call.phase === 'summary');
+
+  it('an observer session is not sent to the model, and its batches go into the summary instead', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'observed', { idleMs: 20 * HOUR, firstUser: 'OBSERVED-TRANSCRIPT' });
+    writeSession(box, box.project, 'plain', { idleMs: 21 * HOUR, firstUser: 'PLAIN-TRANSCRIPT' });
+    seedObserver(box, 'observed', 'OBSERVER-BATCH-TEXT');
+    const result = rebuild(box, box.project, [], MEMORY);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toMatchObject({ extracted: 1, skipped: 1 });
+    expect(extractCalls(box)).toHaveLength(1);
+    expect(extractCalls(box)[0].prompt).toContain('PLAIN-TRANSCRIPT');
+    expect(extractCalls(box)[0].prompt).not.toContain('OBSERVED-TRANSCRIPT');
+    expect(summaryCalls(box)).toHaveLength(1);
+    expect(summaryCalls(box)[0].prompt).toContain('OBSERVER-BATCH-TEXT');
+    expect(existsSync(join(storeAt(box), 'raw', 'observed.md'))).toBe(false);
+    expect(readFileSync(join(storeAt(box), 'MEMORY.md'), 'utf8')).toContain('- observed: OBSERVER-BATCH-TEXT');
+    const db = openEvents(join(box.project, '.omc'), { create: false });
+    try {
+      expect(sessionSummaryAccess(db, 'observed', 'extract')).toMatchObject({ allowed: false, owner: 'observer' });
+    } finally {
+      closeEvents(db);
+    }
+  }, 120000);
+
+  it('an observer session older than 30 days stays in the summary, from its batches, when the next extract is summarized', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'observed', { idleMs: 20 * HOUR, firstUser: 'OBSERVED-TRANSCRIPT' });
+    writeSession(box, box.project, 'plain', { idleMs: 21 * HOUR, firstUser: 'PLAIN-TRANSCRIPT' });
+    seedObserver(box, 'observed', 'OBSERVER-LONG-LIVED');
+    expect(rebuild(box, box.project, [], MEMORY).status).toBe(0);
+    expect(summaryCalls(box).at(-1).prompt).toContain('OBSERVER-LONG-LIVED');
+    // The transcript is 40 days old now: out of the window, while the observer still owns the session.
+    const old = new Date(Date.now() - 40 * 24 * HOUR);
+    utimesSync(join(transcriptDir(box, box.project), 'observed.jsonl'), old, old);
+    writeSession(box, box.project, 'next', { idleMs: 13 * HOUR, firstUser: 'NEXT-TRANSCRIPT' });
+    const summariesBefore = summaryCalls(box).length;
+    const result = rebuild(box, box.project, [], MEMORY);
+    expect(result.status, result.stderr).toBe(0);
+    expect(extractCalls(box).some((call) => call.prompt.includes('NEXT-TRANSCRIPT'))).toBe(true);
+    expect(summaryCalls(box)).toHaveLength(summariesBefore + 1);
+    expect(summaryCalls(box).at(-1).prompt).toContain('OBSERVER-LONG-LIVED');
+    expect(readFileSync(join(storeAt(box), 'MEMORY.md'), 'utf8')).toContain('- observed: OBSERVER-LONG-LIVED');
+  }, 120000);
+
+  it('a session switched off-record while its model call runs is not written, and no summary is built from it', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'switching', { idleMs: 20 * HOUR });
+    const result = rebuild(box, box.project, [], { ...MEMORY, OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: logDirOf(box), FAKE_SWITCH_SID: 'switching' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(extractCalls(box)).toHaveLength(1);
+    expect(existsSync(join(storeAt(box), 'raw', 'switching.md'))).toBe(false);
+    expect(summaryCalls(box)).toHaveLength(0);
+    expect(existsSync(join(storeAt(box), 'memory_summary.md'))).toBe(false);
+  }, 120000);
+
+  it('a session switched off-record after the summary was written is cut out at the next rebuild, without a new extract', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'first', { idleMs: 19 * HOUR });
+    writeSession(box, box.project, 'second', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], OFF).status).toBe(0);
+    const store = storeOf(box, box.project);
+    expect(readFileSync(join(store, 'MEMORY.md'), 'utf8')).toContain('- second:');
+    markOffRecord(box, 'second');
+    const again = rebuild(box, box.project, [], { ...OFF, OMC_JEV_LOG_DIR: logDirOf(box) });
+    expect(again.status, again.stderr).toBe(0);
+    const index = readFileSync(join(store, 'MEMORY.md'), 'utf8');
+    expect(index).toContain('- first:');
+    expect(index).not.toContain('second');
+    expect(readFileSync(join(store, 'memory_summary.md'), 'utf8')).toContain('Summary line.');
+    expect(extractCalls(box)).toHaveLength(2);
+    expect(summaryCalls(box)).toHaveLength(2);
+  }, 120000);
+
+  it('when the last extract goes off-record, the summary and its index go too, without the memory switch', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'only', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], OFF).status).toBe(0);
+    const store = storeOf(box, box.project);
+    expect(existsSync(join(store, 'MEMORY.md'))).toBe(true);
+    markOffRecord(box, 'only');
+    expect(rebuild(box, box.project, [], { ...OFF, OMC_JEV_LOG_DIR: logDirOf(box) }).status).toBe(0);
+    expect(existsSync(join(store, 'memory_summary.md'))).toBe(false);
+    expect(existsSync(join(store, 'MEMORY.md'))).toBe(false);
+    expect(summaryCalls(box)).toHaveLength(1);
+  }, 120000);
+
+  it('a deleted session that was the only input leaves neither the summary nor its index behind', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'observed', { idleMs: 20 * HOUR, firstUser: 'OBSERVED-TRANSCRIPT' });
+    seedObserver(box, 'observed', 'OBSERVER-DELETED-TEXT');
+    expect(rebuild(box, box.project, [], MEMORY).status).toBe(0);
+    expect(readFileSync(join(storeAt(box), 'MEMORY.md'), 'utf8')).toContain('- observed: OBSERVER-DELETED-TEXT');
+    const db = openEvents(join(box.project, '.omc'));
+    try {
+      deleteSessionSummary(db, 'observed');
+    } finally {
+      closeEvents(db);
+    }
+    const summariesBefore = summaryCalls(box).length;
+    const result = rebuild(box, box.project, [], MEMORY);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toMatchObject({ extracted: 0, skipped: 0 });
+    expect(summaryCalls(box)).toHaveLength(summariesBefore);
+    expect(existsSync(join(storeAt(box), 'memory_summary.md'))).toBe(false);
+    expect(existsSync(join(storeAt(box), 'MEMORY.md'))).toBe(false);
+  }, 120000);
+
+  it('clear under the memory switch removes the extracts of the project from the events database and keeps the observer batches', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'extracted', { idleMs: 20 * HOUR });
+    writeSession(box, box.project, 'observed', { idleMs: 21 * HOUR });
+    seedObserver(box, 'observed', 'OBSERVER-KEPT');
+    expect(rebuild(box, box.project, [], MEMORY).status).toBe(0);
+    expect(existsSync(join(storeAt(box), 'raw', 'extracted.md'))).toBe(true);
+    const cleared = run(box, ['clear', '--project', box.project], MEMORY);
+    expect(cleared.status, cleared.stderr).toBe(0);
+    expect(cleared.stdout).toContain('stay');
+    expect(existsSync(storeAt(box))).toBe(false);
+    const db = openEvents(join(box.project, '.omc'), { create: false });
+    try {
+      expect(sessionSummaryAccess(db, 'extracted', 'extract').deleted).toBe(true);
+      expect(summaryRows(db).map((row) => row.session)).toEqual(['observed']);
+      const observed = sessionSummaryRows(db).find((row) => row.session === 'observed');
+      expect(observed.batches.map((batch) => batch.investigated)).toEqual(['OBSERVER-KEPT']);
+    } finally {
+      closeEvents(db);
+    }
+  }, 120000);
+
+  it('clear deletes only the extract of a session, keeps its observer batches, and refuses a later import of that extract', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'both', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], MEMORY).status).toBe(0);
+    const omcRoot = join(box.project, '.omc');
+    // The writers never give a batch to a session the extract producer owns, so the batch is written to the table directly.
+    const seeded = openEvents(omcRoot, { create: false });
+    try {
+      expect(sessionSummaryAccess(seeded, 'both', 'extract')).toMatchObject({ owner: 'extract' });
+      seeded.prepare('INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES (?, ?, ?, ?, ?, ?)')
+        .run('both', Date.now() - HOUR, 'BATCH-KEPT', '', '', '');
+    } finally {
+      closeEvents(seeded);
+    }
+    const cleared = run(box, ['clear', '--project', box.project], MEMORY);
+    expect(cleared.status, cleared.stderr).toBe(0);
+    const db = openEvents(omcRoot, { create: false });
+    try {
+      expect(sessionSummaryAccess(db, 'both', 'extract')).toMatchObject({ owner: 'extract', deleted: true });
+      expect(db.prepare('SELECT extract FROM session_summaries WHERE session = ?').get('both').extract).toBe('');
+      expect(summaryRows(db).map((row) => row.investigated)).toEqual(['BATCH-KEPT']);
+    } finally {
+      closeEvents(db);
+    }
+    // The raw file of the deleted extract is found again: the import refuses it, and the record stays without an extract.
+    const store = storeAt(box);
+    mkdirSync(join(store, 'raw'), { recursive: true });
+    writeFileSync(join(store, 'raw', 'both.md'), 'RESTORED-EXTRACT\n');
+    const extractCallsBefore = extractCalls(box).length;
+    const again = rebuild(box, box.project, [], MEMORY);
+    expect(again.status, again.stderr).toBe(0);
+    expect(JSON.parse(again.stdout.trim()).imported).toBe(0);
+    expect(extractCalls(box)).toHaveLength(extractCallsBefore);
+    const after = openEvents(omcRoot, { create: false });
+    try {
+      expect(after.prepare('SELECT extract FROM session_summaries WHERE session = ?').get('both').extract).toBe('');
+      expect(sessionSummaryAccess(after, 'both', 'extract').deleted).toBe(true);
+      expect(summaryRows(after).map((row) => row.investigated)).toEqual(['BATCH-KEPT']);
+    } finally {
+      closeEvents(after);
+    }
+  }, 120000);
+
+  it('a query of the events database that fails before a model call: no model call, the report names the error', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    // The file still opens, but the session records lose a column that the reads of the queue need, so the first read fails.
+    const db = openEvents(join(box.project, '.omc'));
+    try {
+      db.exec('ALTER TABLE session_summaries DROP COLUMN deleted_at');
+    } finally {
+      closeEvents(db);
+    }
+    const broken = rebuild(box, box.project, [], MEMORY);
+    expect(broken.status, broken.stderr).toBe(0);
+    const report = JSON.parse(broken.stdout.trim());
+    expect(report).toMatchObject({ unavailable: true, extracted: 0 });
+    expect(report.importError).toEqual(expect.any(String));
+    expect(calls(box)).toHaveLength(0);
+  }, 120000);
+
+  it('a database that cannot be opened: no model call, the report names the error, and the next run imports once the database works', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    const file = join(box.project, '.omc', 'state', 'observations', 'events.db');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'not a database');
+    const broken = rebuild(box, box.project, [], MEMORY);
+    expect(broken.status, broken.stderr).toBe(0);
+    const brokenReport = JSON.parse(broken.stdout.trim());
+    expect(brokenReport).toMatchObject({ unavailable: true });
+    expect(brokenReport.importError).toEqual(expect.any(String));
+    expect(calls(box)).toHaveLength(0);
+    rmSync(file, { force: true });
+    const fixed = rebuild(box, box.project, [], MEMORY);
+    expect(fixed.status, fixed.stderr).toBe(0);
+    const fixedReport = JSON.parse(fixed.stdout.trim());
+    expect(fixedReport.importError).toBeUndefined();
+    expect(fixedReport.imported).toBe(1);
+    expect(extractCalls(box)).toHaveLength(1);
+  }, 120000);
+
+  it('view shows no summary that names a session switched off-record, before any rebuild runs again', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'only', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], OFF).status).toBe(0);
+    expect(run(box, ['view', '--project', box.project], OFF).stdout).toContain('Summary line.');
+    markOffRecord(box, 'only');
+    const viewed = run(box, ['view', '--project', box.project], { ...OFF, OMC_JEV_LOG_DIR: logDirOf(box) });
+    expect(viewed.status, viewed.stderr).toBe(0);
+    expect(viewed.stdout).not.toContain('Summary line.');
+    expect(viewed.stdout).toContain('no autonomous memory summary');
   }, 120000);
 });
 

@@ -185,7 +185,7 @@ export interface NoProject {
 
 export const NO_PROJECT_REASON: Record<NoProject['kind'], string> = {
   home: 'the directory is the home directory or a filesystem root, which is in no project',
-  folder: 'the directory is outside git and has no workspace, so it is in no project',
+  folder: 'the directory is outside git and has no workspace, so the entry goes to the library; its own memory is searched, and scope project saves there',
 };
 
 /**

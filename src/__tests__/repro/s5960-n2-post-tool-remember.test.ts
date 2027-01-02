@@ -270,9 +270,13 @@ describe('remember tags from agent results in the standalone template hook', () 
     templateHook = join(templateRoot, 'hooks', 'post-tool-use.mjs');
   });
 
-  function runTemplateAfterAgent(repo: string, toolResponse: unknown) {
+  function runTemplateAfterAgent(
+    repo: string,
+    toolResponse: unknown,
+    { sessionId = SESSION, env = {} }: { sessionId?: string; env?: Record<string, string> } = {},
+  ) {
     const payload = JSON.stringify({
-      session_id: SESSION,
+      session_id: sessionId,
       cwd: repo,
       tool_name: 'Agent',
       tool_input: { subagent_type: 'executor', prompt: 'repro' },
@@ -280,7 +284,7 @@ describe('remember tags from agent results in the standalone template hook', () 
     });
     return spawnSync(process.execPath, [templateHook], {
       input: payload,
-      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home },
+      env: { PATH: process.env.PATH ?? '', HOME: home, USERPROFILE: home, ...env },
       encoding: 'utf8',
       stdio: 'pipe',
       timeout: 60_000,
@@ -308,6 +312,17 @@ describe('remember tags from agent results in the standalone template hook', () 
     const notepad = notepadOf(dir);
     expect(notepad, 'the agent text must be stored').toContain(AGENT_NOTE);
     expect(notepad, 'the prompt of the result must not be stored').not.toContain(PROMPT_NOTE);
+  }, 60_000);
+
+  it('an off-record session saves no tag through the template hook; a session on the record does', () => {
+    const dir = freshRepo('template-off-record');
+    const env = { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: join(root, 'template-off-record-jev') };
+    expect(setOffRecord({ sessionId: OFF_SESSION, offRecord: true }, env)).toBe(true);
+    const response = { prompt: 'repro', content: [{ type: 'text', text: `done\n<remember>${AGENT_NOTE}</remember>` }] };
+    runTemplateAfterAgent(dir, response, { sessionId: OFF_SESSION, env });
+    expect(notepadOf(dir), 'an off-record session must save no tag').not.toContain(AGENT_NOTE);
+    runTemplateAfterAgent(dir, response, { env });
+    expect(notepadOf(dir), 'a session on the record must save the tag').toContain(AGENT_NOTE);
   }, 60_000);
 
   it('a multi-line note from the content text keeps its line ends and quotes', () => {

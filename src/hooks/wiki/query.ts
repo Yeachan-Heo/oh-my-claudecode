@@ -18,6 +18,7 @@ import {
   isActivePage,
 } from './storage.js';
 import { pagesAt } from './past-time.js';
+import { searchedTagsOf } from './memory-rank.js';
 import { memoryWriteRefusal } from '../../features/memory/write-gate.js';
 
 /**
@@ -109,9 +110,10 @@ export function queryWiki(
       score += tagOverlap.length * 3;
     }
 
-    // Also match query terms against page tags
+    // Also match query terms against page tags; a type tag (type:<value>) is a subtype, not a word of the page
+    const searchedTags = searchedTagsOf(page.frontmatter.tags);
     for (const term of queryTerms) {
-      if (page.frontmatter.tags.some(t => t.toLowerCase().includes(term))) {
+      if (searchedTags.some(t => t.toLowerCase().includes(term))) {
         score += 2;
       }
     }

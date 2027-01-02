@@ -1,6 +1,6 @@
 /**
- * Memory snapshots: the memory set of a project (project memory, notepad, wiki pages, project skills and the events database) written
- * as a backup archive (features/backup) under `<memory .omc>/backups/memory/` (memoryOmcRootOf). Snapshots are kept per count, listed with their
+ * Memory snapshots: the memory set of a project, as the registry of stores (features/memory/stores.ts) takes it, written as a backup archive
+ * (features/backup) under `<memory .omc>/backups/memory/` (memoryOmcRootOf). Each snapshot names its areas in a manifest. Snapshots are kept per count, listed with their
  * verification, restored with a pre-restore snapshot first, and their age decides when a session start takes a new one.
  * Every entry point takes a directory inside the project and works on the root of its working tree. A snapshot records the checkout it was
  * taken in by identity (checkoutIdentity), never by path, so a moved or cloned project keeps its checkout.
@@ -8,9 +8,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
-import { type AtomicBatchWrite, atomicWriteBatchSync, atomicWriteFileSync } from '../../lib/atomic-write.js';
-import { type BackupFile, encodeBackup, parseBackup } from '../backup/index.js';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { atomicWriteFileSync } from '../../lib/atomic-write.js';
+import { type BackupFile, encodeBackup, isSafeArchivePath, parseBackup } from '../backup/index.js';
 import { assertNoBlacklistedField, assertNotBlacklisted } from '../../lib/memory-guard/blacklist.js';
 import { memoryGuardEnabled } from '../../lib/memory-guard/config.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
@@ -25,15 +25,13 @@ import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { eventsDbPath, vacuumEventsInto } from '../../../scripts/lib/observation-store.mjs';
 // @ts-expect-error Hook runtime source is intentionally JavaScript-only.
 import { withStateFileLockAtPathSync } from '../../../scripts/lib/state-lock.mjs';
+import { MEMORY_STORES } from '../memory/stores.js';
 import { memoryOmcRootOf, projectMemoryRootOf, skillsDirOf } from './collect.js';
 
 const DEFAULT_RETAIN = 7;
 const DEFAULT_INTERVAL_HOURS = 24;
 const HOUR_MS = 3_600_000;
 const SNAPSHOT_NAME = /^(pre-restore-)?(\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z)$/;
-/** A restore batch takes files up to this many bytes in total; a larger file is written on its own. */
-const CHUNK_BYTES = 512 * 1024;
-const CHUNK_WRITES = 60;
 const EVENTS_DB = 'observations/events.db';
 const EVENTS_DB_WAL = `${EVENTS_DB}-wal`;
 const RAW_COPY_ATTEMPTS = 5;
@@ -101,7 +99,11 @@ export interface SnapshotFile {
 
 /** The snapshots of a project, newest first. */
 export function listSnapshotFiles(omcRoot: string): SnapshotFile[] {
-  const dir = snapshotDir(omcRoot);
+  return listSnapshotFilesIn(snapshotDir(omcRoot));
+}
+
+/** The snapshots in a snapshot folder, newest first. */
+export function listSnapshotFilesIn(dir: string): SnapshotFile[] {
   if (!existsSync(dir)) return [];
   const found: SnapshotFile[] = [];
   for (const file of readdirSync(dir)) {
@@ -308,26 +310,49 @@ function checkedProjectRootOf(directory: string): string {
 }
 
 /**
- * The files of the memory set as they are now, by their archive path. Reads the events database through VACUUM INTO. A refused memory
- * location throws with its reason before anything is read.
+ * The files of the memory set as they are now, by their archive path, led by the manifest. The areas the registry of stores takes are in it.
+ * Reads the events database through VACUUM INTO. A refused memory location throws with its reason before anything is read.
  */
 export function collectMemorySet(directory: string): BackupFile[] {
   const projectRoot = projectRootOf(directory);
-  const omcRoot = getOmcRoot(projectRoot);
-  const files: BackupFile[] = [];
-  const add = (path: string, file: string) => {
-    if (!existsSync(file)) return;
-    files.push({ path, mode: statSync(file).mode & 0o777, data: readFileSync(file) });
-  };
-  add('project-memory.json', getMemoryPath(projectMemoryRootOf(projectRoot)));
-  add('notepad.md', getNotepadPath(projectRoot));
-  for (const name of markdownNames(getWikiDir(projectRoot))) add(`wiki/${name}`, join(getWikiDir(projectRoot), name));
-  for (const name of historyNames(getWikiDir(projectRoot))) add(`wiki/${name}`, join(getWikiDir(projectRoot), name));
-  for (const name of markdownNames(skillsDirOf(projectRoot))) add(`skills/${name}`, join(skillsDirOf(projectRoot), name));
+  return memorySetOf(projectRoot, memoryOmcRootOf(projectRoot), new Set<string>());
+}
 
-  const db = eventsDbPath(omcRoot);
-  if (existsSync(db)) files.push(...eventsDbFiles(db));
+/**
+ * The memory set of a project with its events database taken from `eventsRoot`: the memory root for a snapshot, and the root a restore writes to for
+ * its pre-restore snapshot, so that snapshot holds every database the restore replaces. The manifest names the events database as the project's only
+ * when it is taken from the memory root under OMC_MEMORY=1; a restore reads that name back (eventsOfProjectOf). `kept` names areas a restore replaces,
+ * which its pre-restore snapshot takes even where the registry leaves them out without the switch. Without the switch an area may be taken flat or left
+ * out (Area.withoutSwitch); a flat area is named in the manifest's `flat`.
+ */
+function memorySetOf(projectRoot: string, eventsRoot: string, kept: ReadonlySet<string>): BackupFile[] {
+  const stateRoot = getOmcRoot(projectRoot);
+  const switchOn = memorySwitch('memory', process.env);
+  // Without the switch an area is taken as the backup took it before the switch (Area.withoutSwitch), unless a restore replaces it (`kept`).
+  const areas = areasOf().filter((area) => kept.has(area.id) || (isBackedUp(area.store) && (switchOn || area.withoutSwitch !== 'skip')));
+  const flat = new Set(areas.filter((area) => !switchOn && !kept.has(area.id) && area.withoutSwitch === 'flat').map((area) => area.id));
+  const manifest: { areas: string[]; flat?: string[]; events?: string } = { areas: areas.map((area) => area.id) };
+  if (flat.size > 0) manifest.flat = [...flat];
+  if (switchOn && eventsRoot === memoryOmcRootOf(projectRoot)) manifest.events = EVENTS_IN_MEMORY;
+  const files: BackupFile[] = [{ path: MANIFEST, mode: 0o600, data: Buffer.from(`${JSON.stringify(manifest)}\n`) }];
+  for (const area of areas) files.push(...filesOfArea(area, projectRoot, stateRoot, eventsRoot, flat.has(area.id)));
   return files;
+}
+
+/** The shape of the files an area takes: its own, or with `flat` only the top-level markdown files, as a folder was taken before the switch. */
+function shapeOf(area: Area, flat: boolean): Pick<Area, 'recursive' | 'accepts'> {
+  return flat ? { recursive: false, accepts: MARKDOWN } : area;
+}
+
+function filesOfArea(area: Area, projectRoot: string, stateRoot: string, eventsRoot: string, flat: boolean): BackupFile[] {
+  const location = area.location(projectRoot, stateRoot, eventsRoot);
+  if (area.single !== true) {
+    const shape = shapeOf(area, flat);
+    return folderFiles(location, area.archive, shape.recursive, shape.accepts);
+  }
+  if (!existsSync(location)) return [];
+  if (area.database === true) return eventsDbFiles(location);
+  return [{ path: area.archive, mode: statSync(location).mode & 0o777, data: readFileSync(location) }];
 }
 
 /**
@@ -375,24 +400,127 @@ function rawEventsDbFiles(db: string): BackupFile[] {
   throw new Error(`the events database ${db} kept changing while it was copied; no snapshot was taken`);
 }
 
-function markdownNames(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir).filter((name) => name.endsWith('.md') && statSync(join(dir, name)).isFile()).sort();
+/** The archive path of the manifest: the areas a snapshot holds, as `{ "areas": [...] }`. A snapshot without it is a legacy one (see Area.legacy). */
+const MANIFEST = 'manifest.json';
+/** The id of the area that holds the events database (observations). */
+const EVENTS_AREA_ID = 'observations';
+/** The manifest's `events` value when the events database is the project's, kept at the memory root (see restoreMemoryBackup). */
+const EVENTS_IN_MEMORY = 'memory';
+
+export const MARKDOWN = (relative: string): boolean => /^[^/]+\.md$/.test(relative);
+export const ALL = (): boolean => true;
+const NONE = (): boolean => false;
+const JSON_FILE = (relative: string): boolean => /^[^/]+\.json$/.test(relative);
+/** A cached session summary in .omc/state; the HUD's spawn stamp (session-summary-spawn-<id>.json) is not one. */
+const SESSION_SUMMARY = (relative: string): boolean => /^session-summary-(?!spawn-).+\.json$/.test(relative);
+
+/**
+ * The files under a folder that pass the test, by their path relative to it, sorted. Subfolders are read only when `recursive`. A link is never
+ * followed, neither a file nor a folder, so a link inside the folder cannot bring a file from outside it into a snapshot.
+ */
+export function listFiles(folder: string, recursive: boolean, accepts: (relative: string) => boolean): string[] {
+  if (!existsSync(folder)) return [];
+  const found: string[] = [];
+  const walk = (dir: string, prefix: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const file = join(dir, name);
+      const relative = prefix === '' ? name : `${prefix}/${name}`;
+      const stat = lstatSync(file);
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) {
+        if (recursive) walk(file, relative);
+      } else if (stat.isFile() && accepts(relative)) {
+        found.push(relative);
+      }
+    }
+  };
+  walk(folder, '');
+  return found;
 }
 
-/** The history files of the wiki pages, as wiki-relative paths `.history/<slug>/<file>`. A link is not followed. */
-function historyNames(wikiDir: string): string[] {
-  const root = join(wikiDir, HISTORY_DIR);
-  if (!existsSync(root)) return [];
-  const names: string[] = [];
-  for (const slug of readdirSync(root).sort()) {
-    const dir = join(root, slug);
-    if (!lstatSync(dir).isDirectory()) continue;
-    for (const name of readdirSync(dir).sort()) {
-      if (lstatSync(join(dir, name)).isFile()) names.push(`${HISTORY_DIR}/${slug}/${name}`);
-    }
+/** The files of a folder that pass the test, as archive files: each path is `archive` followed by the path relative to the folder. */
+export function folderFiles(folder: string, archive: string, recursive: boolean, accepts: (relative: string) => boolean): BackupFile[] {
+  return listFiles(folder, recursive, accepts).map((relative) => {
+    const file = join(folder, relative);
+    return { path: `${archive}${relative}`, mode: statSync(file).mode & 0o777, data: readFileSync(file) };
+  });
+}
+
+function isLink(path: string): boolean {
+  try {
+    return lstatSync(path).isSymbolicLink();
+  } catch {
+    return false;
   }
-  return names;
+}
+
+/**
+ * Refuses a restore target that lies under a link inside its folder: writing it would reach outside the folder. The folder itself is not checked.
+ */
+export function assertNoLinkOnPath(folder: string, target: string): void {
+  const inside = relative(folder, target);
+  if (inside === '' || isAbsolute(inside) || inside.split(sep)[0] === '..') throw new Error(`${target} is outside ${folder}`);
+  let current = folder;
+  for (const part of inside.split(sep)) {
+    current = join(current, part);
+    if (isLink(current)) throw new Error(`refusing to restore ${target}: ${current} is a link`);
+  }
+}
+
+/**
+ * The stores a snapshot takes only under OMC_MEMORY=1. Without the switch they are left out, as they were before. A snapshot that already holds one
+ * restores it without the switch: the restore places every area of the registry (areasOf), so it does not ask for the switch.
+ */
+const SWITCHED_STORES: ReadonlySet<string> = new Set(['wiki-claims', 'session-summaries', 'global-library']);
+
+/**
+ * Whether the registry of memory stores (features/memory/stores.ts) answers `yes` for the backup of the store, and the store is taken in this run
+ * (SWITCHED_STORES). The global library answers through this too, so `backup run` writes no library snapshot without the switch.
+ */
+export function isBackedUp(store: string): boolean {
+  if (SWITCHED_STORES.has(store) && !memorySwitch('memory', process.env)) return false;
+  return MEMORY_STORES.some((entry) => entry.id === store && entry.backup.kind === 'yes');
+}
+
+/**
+ * A part of the memory set: a folder whose files are listed (`accepts`, and `recursive` for subfolders), or a single file at `location`.
+ * `store` names its registry entry; the area is in a snapshot only while the registry answers `yes` for that store. `legacy` says what a snapshot
+ * without a manifest (written before the areas existed) holds of it: `always`; `present`, only when the snapshot holds a file of the area; or `none`.
+ * `withoutSwitch` says how a snapshot taken without OMC_MEMORY=1 holds the area: `flat` (its top-level markdown files only, as the backup took a
+ * skill folder before the switch) or `skip` (not at all). A manifest names the areas it holds flat in `flat`; a legacy snapshot holds its areas as a
+ * snapshot without the switch does, so the skill folders it never held are left as they are. `own` is the restore gate: `observations` (the events database), `events` (the checkout's session summaries) or `skills`, see restoreMemoryBackup.
+ */
+interface Area {
+  id: string;
+  store: string;
+  /** The archive path of a single file, or the prefix of the archive paths of a folder's files. */
+  archive: string;
+  /** The folder of the area, or for a single-file area the file itself. `eventsRoot` is the root of the events database (see restoreMemoryBackup). */
+  location: (projectRoot: string, stateRoot: string, eventsRoot: string) => string;
+  single?: boolean;
+  /** The events database, which a snapshot keeps with its write-ahead log (eventsDbFiles). */
+  database?: boolean;
+  accepts: (relative: string) => boolean;
+  recursive: boolean;
+  legacy: 'always' | 'present' | 'none';
+  withoutSwitch?: 'flat' | 'skip';
+  own?: 'events' | 'observations' | 'skills';
+}
+
+/** The parts of the memory set, in the order a snapshot lists them. */
+function areasOf(): Area[] {
+  return [
+    { id: 'wiki-pages', store: 'wiki', archive: 'wiki/', location: (root) => getWikiDir(root), accepts: MARKDOWN, recursive: false, legacy: 'always' },
+    { id: 'wiki-history', store: 'wiki', archive: `wiki/${HISTORY_DIR}/`, location: (root) => join(getWikiDir(root), HISTORY_DIR), accepts: ALL, recursive: true, legacy: 'present' },
+    { id: 'wiki-claims', store: 'wiki-claims', archive: 'wiki/claims/', location: (root) => join(getWikiDir(root), 'claims'), accepts: MARKDOWN, recursive: false, legacy: 'none' },
+    { id: 'project-memory', store: 'project-memory', archive: 'project-memory.json', single: true, location: (root) => getMemoryPath(projectMemoryRootOf(root)), accepts: NONE, recursive: false, legacy: 'always' },
+    { id: 'notepad', store: 'notepad', archive: 'notepad.md', single: true, location: (root) => getNotepadPath(root), accepts: NONE, recursive: false, legacy: 'always' },
+    { id: EVENTS_AREA_ID, store: 'observations', archive: EVENTS_DB, single: true, database: true, location: (_root, _state, events) => eventsDbPath(events), accepts: NONE, recursive: false, legacy: 'always', own: 'observations' },
+    { id: 'skills', store: 'skills', archive: 'skills/', location: (root) => skillsDirOf(root), accepts: ALL, recursive: true, legacy: 'always', withoutSwitch: 'flat', own: 'skills' },
+    { id: 'agents-skills', store: 'skills', archive: 'agents-skills/', location: (root) => join(root, '.agents', 'skills'), accepts: ALL, recursive: true, legacy: 'none', withoutSwitch: 'skip', own: 'skills' },
+    { id: 'session-summaries', store: 'session-summaries', archive: 'sessions/', location: (_root, state) => join(state, 'sessions'), accepts: JSON_FILE, recursive: false, legacy: 'none', own: 'events' },
+    { id: 'session-summary-cache', store: 'session-summaries', archive: 'state/', location: (_root, state) => join(state, 'state'), accepts: SESSION_SUMMARY, recursive: false, legacy: 'none', own: 'events' },
+  ];
 }
 
 /**
@@ -464,7 +592,7 @@ export function withSnapshotLock<T>(omcRoot: string, fn: () => T): T {
   return lock.value as T;
 }
 
-function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: NodeJS.ProcessEnv, now: Date, checkout: string): RunBackupResult {
+function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: NodeJS.ProcessEnv, now: Date, checkout: string, eventsRoot: string, kept: ReadonlySet<string>): RunBackupResult {
   const { retain } = memoryBackupSettings(env);
   const omcRoot = memoryOmcRootOf(projectRoot);
   const dir = snapshotDir(omcRoot);
@@ -472,7 +600,7 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
   const name = `${options.prefix ?? ''}${snapshotName(now)}`;
   const path = join(dir, `${name}.ndjson`);
   if (existsSync(path)) throw new Error(`snapshot ${name} already exists`);
-  const files = collectMemorySet(projectRoot);
+  const files = memorySetOf(projectRoot, eventsRoot, kept);
   const projectId = getProjectIdentifier(projectRoot, env);
   const digest = digestOf(projectRoot);
   const encoded = encodeBackup({
@@ -492,11 +620,20 @@ function writeSnapshot(projectRoot: string, options: RunBackupOptions, env: Node
 
 /** Writes a snapshot of the memory set and applies the retention. The snapshot name is the time, so it must be new. */
 export function runMemoryBackup(options: RunBackupOptions): RunBackupResult {
+  return takeSnapshot(options);
+}
+
+/**
+ * Writes a snapshot with its events database taken from `eventsRoot`, or from the memory root when none is given. A restore passes the root it writes
+ * to, so its pre-restore snapshot holds the database the restore replaces.
+ */
+function takeSnapshot(options: RunBackupOptions, eventsRoot?: string, kept: ReadonlySet<string> = new Set<string>()): RunBackupResult {
   const projectRoot = checkedProjectRootOf(options.projectRoot);
   const env = options.env ?? process.env;
   // Checked before the lock, so a refused checkout writes nothing, not even the lock file.
   const checkout = checkoutOrRefuse(projectRoot, env);
-  return withSnapshotLock(memoryOmcRootOf(projectRoot), () => writeSnapshot(projectRoot, options, env, options.now ?? new Date(), checkout));
+  const memoryRoot = memoryOmcRootOf(projectRoot);
+  return withSnapshotLock(memoryRoot, () => writeSnapshot(projectRoot, options, env, options.now ?? new Date(), checkout, eventsRoot ?? memoryRoot, kept));
 }
 
 /**
@@ -512,7 +649,7 @@ export function runMemoryBackupIfDue(options: RunBackupOptions): RunBackupResult
   return withSnapshotLock(omcRoot, () => {
     const newest = newestRegularOf(omcRoot, getProjectIdentifier(projectRoot, env), checkout, legacyCheckoutOf(checkout, env), digestOf(projectRoot));
     if (newest && now.getTime() - newest.time < memoryBackupSettings(env).intervalHours * HOUR_MS) return null;
-    return writeSnapshot(projectRoot, options, env, now, checkout);
+    return writeSnapshot(projectRoot, options, env, now, checkout, omcRoot, new Set<string>());
   });
 }
 
@@ -527,7 +664,7 @@ export interface SnapshotStatus {
 }
 
 /** Why a snapshot fails its verification, or null when it passes. */
-function snapshotFault(snapshot: SnapshotFile): string | null {
+export function snapshotFault(snapshot: SnapshotFile): string | null {
   try {
     parseBackup(readFileSync(snapshot.path, 'utf8'));
     return null;
@@ -586,62 +723,70 @@ export function memoryBackupStatus(directory: string, env: NodeJS.ProcessEnv = p
   };
 }
 
-/** Where an archive path lands in the project, or null for a path outside the memory set. */
-function targetOf(projectRoot: string, stateRoot: string, path: string): string | null {
-  if (path === 'project-memory.json') return getMemoryPath(projectMemoryRootOf(projectRoot));
-  if (path === 'notepad.md') return getNotepadPath(projectRoot);
-  if (path === EVENTS_DB) return eventsDbPath(stateRoot);
-  if (path === EVENTS_DB_WAL) return `${eventsDbPath(stateRoot)}-wal`;
-  const wiki = /^wiki\/([^/]+\.md)$/.exec(path);
-  if (wiki) return join(getWikiDir(projectRoot), wiki[1]);
-  const history = /^wiki\/\.history\/([^/]+)\/([^/]+)$/.exec(path);
-  if (history && ![history[1], history[2]].some((part) => part === '.' || part === '..')) return join(getWikiDir(projectRoot), HISTORY_DIR, history[1], history[2]);
-  const skill = /^skills\/([^/]+\.md)$/.exec(path);
-  if (skill) return join(skillsDirOf(projectRoot), skill[1]);
+/** A file of a snapshot: the area it belongs to and the path it restores to. */
+interface Place {
+  area: Area;
+  target: string;
+}
+
+/** Where an archive path lands in the project and which area it belongs to, or null for a path outside the memory set. */
+function placeOf(projectRoot: string, stateRoot: string, eventsRoot: string, path: string): Place | null {
+  const areas = areasOf();
+  if (path === EVENTS_DB_WAL) return { area: areas.find((area) => area.id === EVENTS_AREA_ID) as Area, target: `${eventsDbPath(eventsRoot)}-wal` };
+  for (const area of areas) {
+    const location = area.location(projectRoot, stateRoot, eventsRoot);
+    if (area.single === true) {
+      if (path === area.archive) return { area, target: location };
+      continue;
+    }
+    if (!path.startsWith(area.archive)) continue;
+    const relative = path.slice(area.archive.length);
+    if (!isSafeArchivePath(relative) || (!area.recursive && relative.includes('/')) || !area.accepts(relative)) continue;
+    return { area, target: join(location, relative) };
+  }
   return null;
 }
 
-/** The events database files of a snapshot: the database and its write-ahead log. */
-function isEventsPath(path: string): boolean {
-  return path === EVENTS_DB || path === EVENTS_DB_WAL;
+/** A snapshot's manifest: the areas it names, and `events` when the events database it holds is the project's (EVENTS_IN_MEMORY). */
+interface Manifest {
+  areas: Set<string>;
+  /** The areas the snapshot holds as top-level files only (Area.withoutSwitch `flat`). */
+  flat: Set<string>;
+  events: string | undefined;
 }
 
-/** A skill file of a snapshot. */
-function isSkillPath(path: string): boolean {
-  return /^skills\/[^/]+\.md$/.test(path);
+/** The manifest of a snapshot, or null for a legacy snapshot that has none. */
+function manifestOf(files: BackupFile[]): Manifest | null {
+  const file = files.find((entry) => entry.path === MANIFEST);
+  if (file === undefined) return null;
+  const value: unknown = JSON.parse(file.data.toString('utf8'));
+  const areas = value !== null && typeof value === 'object' ? (value as { areas?: unknown }).areas : undefined;
+  const flat = value !== null && typeof value === 'object' ? (value as { flat?: unknown }).flat ?? [] : [];
+  const events = value !== null && typeof value === 'object' ? (value as { events?: unknown }).events : undefined;
+  if (!Array.isArray(areas) || !areas.every((area): area is string => typeof area === 'string')) throw new Error('the manifest of the snapshot is unreadable');
+  if (!Array.isArray(flat) || !flat.every((area): area is string => typeof area === 'string')) throw new Error('the manifest of the snapshot is unreadable');
+  if (events !== undefined && events !== EVENTS_IN_MEMORY) throw new Error('the manifest of the snapshot is unreadable');
+  return { areas: new Set(areas as string[]), flat: new Set(flat as string[]), events: events as string | undefined };
 }
 
 /**
- * The files of the memory set on disk now, as restore targets. The shared memory (project memory, notepad, wiki pages) is always listed; the wiki
- * history only when `own.history` says the snapshot holds it, and the events database and the skills only when `own` says the restore brings
- * them back, so the others are left as they are.
+ * Whether the events database of a snapshot is the project's, at the memory root. The manifest says so with `events`. A snapshot without the name (taken
+ * before it, or with no manifest) holds the main worktree's database, which is the project's, or the database of its own checkout.
  */
-function currentTargets(projectRoot: string, stateRoot: string, own: { events: boolean; skills: boolean; history: boolean }): string[] {
-  const wikiDir = getWikiDir(projectRoot);
-  const wiki = markdownNames(wikiDir).map((name) => join(wikiDir, name));
-  const history = own.history ? historyNames(wikiDir).map((name) => join(wikiDir, name)) : [];
-  const shared = [getMemoryPath(projectMemoryRootOf(projectRoot)), getNotepadPath(projectRoot), ...wiki, ...history];
-  const events = own.events ? [eventsDbPath(stateRoot)] : [];
-  const skills = own.skills ? markdownNames(skillsDirOf(projectRoot)).map((name) => join(skillsDirOf(projectRoot), name)) : [];
-  return [...shared, ...events, ...skills].filter((file) => existsSync(file));
+function eventsOfProjectOf(manifest: Manifest | null, checkout: string): boolean {
+  if (manifest !== null && manifest.events !== undefined) return true;
+  return checkout === '.';
 }
 
-function batches(writes: AtomicBatchWrite[]): AtomicBatchWrite[][] {
-  const out: AtomicBatchWrite[][] = [];
-  let current: AtomicBatchWrite[] = [];
-  let bytes = 0;
-  for (const write of writes) {
-    const size = Buffer.byteLength(write.content);
-    if (current.length > 0 && (current.length >= CHUNK_WRITES || bytes + size > CHUNK_BYTES)) {
-      out.push(current);
-      current = [];
-      bytes = 0;
-    }
-    current.push(write);
-    bytes += size;
-  }
-  if (current.length > 0) out.push(current);
-  return out;
+/**
+ * The files an area holds on disk now, as restore targets. An area the snapshot holds flat lists its top-level markdown files only, so the skill
+ * folders it never held are left as they are.
+ */
+function filesOnDisk(area: Area, projectRoot: string, stateRoot: string, eventsRoot: string, flat: boolean): string[] {
+  const location = area.location(projectRoot, stateRoot, eventsRoot);
+  if (area.single === true) return existsSync(location) ? [location] : [];
+  const shape = shapeOf(area, flat);
+  return listFiles(location, shape.recursive, shape.accepts).map((relative) => join(location, relative));
 }
 
 export interface RestoreResult {
@@ -649,13 +794,14 @@ export interface RestoreResult {
   removed: number;
   preRestore: string;
   /**
-   * `all` restores the whole memory set. `shared` means some files of the snapshot were not restored: its events database and skills belong
-   * to another checkout, so only the shared memory (project memory, notepad, wiki pages) was restored and this checkout's files were left as
+   * `all` restores the whole memory set. `shared` means some files of the snapshot were not restored: its events database and skills stay with another checkout, or with the project (the events database under OMC_MEMORY=1), so only the shared memory (project memory, notepad, wiki pages) was restored and this checkout's files were left as
    * they are. `wholeSet` restores them too.
    */
   scope: 'all' | 'shared';
   /** Snapshot files not restored, as `scope` says. */
   skipped: number;
+  /** Of `skipped`, the files of the project's events database (and its log) left as they are, which its worktrees share (OMC_MEMORY=1). */
+  projectEventsSkipped: number;
 }
 
 /**
@@ -677,7 +823,7 @@ export async function restoreMemoryBackup(options: {
   const checkout = checkoutOrRefuse(projectRoot, options.env ?? process.env);
   const memoryRoot = projectMemoryRootOf(projectRoot);
   const memoryFile = getMemoryPath(memoryRoot);
-  // The snapshots are read from the memory's .omc; the events database is restored into the state root, where its writers keep it.
+  // The snapshots are read from the memory's .omc; the events database goes back to the root it belongs to (eventsRoot, below).
   const memoryOmc = memoryOmcRootOf(projectRoot);
   const stateRoot = getOmcRoot(projectRoot);
   const match = SNAPSHOT_NAME.exec(options.name);
@@ -690,26 +836,49 @@ export async function restoreMemoryBackup(options: {
     throw new Error(`snapshot ${options.name} was taken in project ${parsed.header.projectId}, this project is ${here}; restore it with --other-project to take it over`);
   }
 
+  const env = options.env ?? process.env;
+  // A snapshot with a manifest holds the areas it names. One without it is a legacy snapshot, which holds the areas `legacy` says (see Area).
+  const manifest = manifestOf(parsed.files);
+  const files = parsed.files.filter((file) => file.path !== MANIFEST);
+  const snapshotCheckout = parsed.header.checkout ?? legacyCheckoutOf(checkout, env);
+  // Under OMC_MEMORY=1 the events database of the project is the one at the memory root, which every checkout writes. A snapshot that holds it goes back
+  // there; any other snapshot's database goes back to the state root of this checkout, as it did before.
+  const switchOn = memorySwitch('memory', env);
+  const projectEvents = switchOn && eventsOfProjectOf(manifest, snapshotCheckout);
+  const eventsRoot = projectEvents ? memoryOmc : stateRoot;
+  const places = new Map<string, Place>();
+  for (const file of files) {
+    const place = placeOf(projectRoot, stateRoot, eventsRoot, file.path);
+    if (place === null) throw new Error(`the snapshot holds a path outside the memory set: ${file.path}`);
+    places.set(file.path, place);
+  }
+  // The skills belong to the checkout, so they come back only from the same checkout. The session summaries belong to the checkout too, except under
+  // OMC_STATE_DIR, where every checkout of the project keeps one database (the project check above has passed). The shared memory always comes back.
+  // A snapshot without a checkout field belongs to the main worktree under OMC_MEMORY=1 and to this checkout without the switch.
+  const sameCheckout = snapshotCheckout === checkout;
+  const checkoutEvents = options.wholeSet === true || Boolean(env.OMC_STATE_DIR) || sameCheckout;
+  // The project's events database is restored only in the main worktree, which keeps it, from its own snapshot; elsewhere it takes wholeSet or
+  // OMC_STATE_DIR, since a restore in a linked worktree would roll back the observations of the whole project. A checkout's own events database (a
+  // snapshot that names none, taken in a linked worktree) goes back to that checkout only.
+  const observations = !switchOn ? checkoutEvents
+    : projectEvents ? options.wholeSet === true || Boolean(env.OMC_STATE_DIR) || (sameCheckout && eventsRoot === stateRoot)
+    : sameCheckout;
+  const gate = { skills: options.wholeSet === true || sameCheckout, events: checkoutEvents, observations };
+  const gateOpen = (area: Area): boolean => (area.own === undefined ? true : gate[area.own]);
+  const restorable = files.filter((file) => gateOpen((places.get(file.path) as Place).area));
   const targets = new Map<string, string>();
-  for (const file of parsed.files) {
-    const target = targetOf(projectRoot, stateRoot, file.path);
-    if (target === null) throw new Error(`the snapshot holds a path outside the memory set: ${file.path}`);
+  for (const file of restorable) {
+    const { area, target } = places.get(file.path) as Place;
+    if (area.single !== true) assertNoLinkOnPath(area.location(projectRoot, stateRoot, eventsRoot), target);
     targets.set(file.path, target);
   }
-  // The skills belong to the checkout, so they come back only from the same checkout. The events database belongs to the checkout too, except
-  // under OMC_STATE_DIR, where every checkout of the project keeps one database (the project check above has passed). The shared memory always
-  // comes back. A snapshot without a checkout field belongs to the main worktree under OMC_MEMORY=1 and to this checkout without the switch.
-  const env = options.env ?? process.env;
-  const sameCheckout = (parsed.header.checkout ?? legacyCheckoutOf(checkout, env)) === checkout;
-  const restoreSkills = options.wholeSet === true || sameCheckout;
-  const restoreEvents = options.wholeSet === true || Boolean(env.OMC_STATE_DIR) || sameCheckout;
-  // A snapshot taken before the wiki history was kept has no history files: restoring it leaves the history on disk as it is.
-  const restoreHistory = parsed.files.some((file) => file.path.startsWith(`wiki/${HISTORY_DIR}/`));
-  const restorable = parsed.files.filter((file) => {
-    if (isEventsPath(file.path)) return restoreEvents;
-    if (isSkillPath(file.path)) return restoreSkills;
-    return true;
-  });
+  const inSnapshot = (area: Area): boolean => {
+    if (manifest !== null) return manifest.areas.has(area.id);
+    if (area.legacy === 'present') return files.some((file) => file.path.startsWith(area.archive));
+    return area.legacy === 'always';
+  };
+  // A legacy snapshot holds its areas as a snapshot without the switch does (withoutSwitch).
+  const flatOf = (area: Area): boolean => (manifest === null ? area.withoutSwitch === 'flat' : manifest.flat.has(area.id));
 
   // Checked before the pre-restore snapshot, which is itself a write: one blacklisted text refuses the whole restore.
   // log.md and index.md repeat page titles and a sweep does not clean them, so they are not checked: a snapshot taken after a sweep would
@@ -730,17 +899,23 @@ export async function restoreMemoryBackup(options: {
   }
 
   return withProjectMemoryLock(memoryRoot, async () => {
-    const preRestore = runMemoryBackup({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' });
+    // Taken from the root this restore writes the events database to, so the pre-restore snapshot holds the database the restore replaces. The areas the
+    // restore replaces are held too, also those the registry leaves out of a snapshot taken without OMC_MEMORY=1. A flat area is not held that way:
+    // without the switch the pre-restore takes it flat as well, so it does not take the skill folders the restore leaves alone.
+    const replaced = new Set(areasOf().filter((area) => inSnapshot(area) && gateOpen(area) && !flatOf(area)).map((area) => area.id));
+    const preRestore = takeSnapshot({ projectRoot, env: options.env, now: options.now, prefix: 'pre-restore-' }, eventsRoot, replaced);
     const keep = new Set(restorable.map((file) => targets.get(file.path) as string));
     let removed = 0;
-    for (const current of currentTargets(projectRoot, stateRoot, { events: restoreEvents, skills: restoreSkills, history: restoreHistory })) {
-      if (keep.has(current)) continue;
-      unlinkSync(current);
-      for (const sidecar of ['-wal', '-shm']) rmSync(`${current}${sidecar}`, { force: true });
-      removed++;
+    for (const area of areasOf()) {
+      if (!inSnapshot(area) || !gateOpen(area)) continue;
+      for (const current of filesOnDisk(area, projectRoot, stateRoot, eventsRoot, flatOf(area))) {
+        if (keep.has(current)) continue;
+        unlinkSync(current);
+        for (const sidecar of ['-wal', '-shm']) rmSync(`${current}${sidecar}`, { force: true });
+        removed++;
+      }
     }
 
-    const writes: AtomicBatchWrite[] = [];
     // The database goes before its log: restoring it removes the log of the database it replaces.
     const ordered = [...restorable].sort((a, b) => Number(a.path === EVENTS_DB_WAL) - Number(b.path === EVENTS_DB_WAL));
     for (const file of ordered) {
@@ -753,15 +928,12 @@ export async function restoreMemoryBackup(options: {
         renameSync(staging, target);
         continue;
       }
-      if (file.data.length > CHUNK_BYTES) {
-        atomicWriteFileSync(target, file.data);
-        chmodSync(target, file.mode);
-        continue;
-      }
-      writes.push({ path: target, content: file.data.toString('utf8'), mode: file.mode });
+      // The bytes are written as they are: a text decode would change a binary file.
+      atomicWriteFileSync(target, file.data);
+      chmodSync(target, file.mode);
     }
-    for (const chunk of batches(writes)) atomicWriteBatchSync(chunk);
-    const skipped = parsed.files.length - restorable.length;
-    return { restored: restorable.length, removed, preRestore: preRestore.name, scope: skipped > 0 ? 'shared' : 'all', skipped };
+    const skipped = files.length - restorable.length;
+    const projectEventsSkipped = projectEvents && !observations ? files.filter((file) => (places.get(file.path) as Place).area.id === EVENTS_AREA_ID).length : 0;
+    return { restored: restorable.length, removed, preRestore: preRestore.name, scope: skipped > 0 ? 'shared' : 'all', skipped, projectEventsSkipped };
   });
 }

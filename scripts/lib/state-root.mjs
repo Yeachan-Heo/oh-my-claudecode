@@ -88,9 +88,21 @@ function gitEnv() { return { ...process.env, LC_ALL: 'C' }; }
 // The primary root of the repository `root` belongs to, as getProjectIdentifier picks it: the parent of a common .git directory
 // (a linked worktree's primary checkout), else `root` itself (a submodule's git directory, a bare repository).
 function primaryGitRoot(root) {
-  const commonDir = gitOutputOf(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'])?.trim();
+  const commonDir = gitCommonDirOf(root);
   if (commonDir && basename(commonDir) === '.git' && !commonDir.includes(`${sep}.git${sep}modules`)) return dirname(commonDir);
   return root;
+}
+
+// The git common directory of a checkout as an absolute path, or null when git cannot say. The first call asks for
+// --path-format=absolute. Git before 2.31 does not know that flag: it echoes it and prints the path relative to the checkout.
+// A reply that echoes the flag or has more than one line, and a failed call, are asked again without the flag and resolved
+// against the checkout (as gitCommonDirOf in src/lib/worktree-paths.ts does). `timeoutMs` is the limit of each git call: 5000 ms by default.
+export function gitCommonDirOf(checkout, timeoutMs = 5000) {
+  const absolute = gitOutputOf(checkout, ['rev-parse', '--path-format=absolute', '--git-common-dir'], timeoutMs)?.trim();
+  if (absolute && !absolute.includes('--path-format') && !absolute.includes('\n')) return absolute;
+  const plain = gitOutputOf(checkout, ['rev-parse', '--git-common-dir'], timeoutMs)?.trim();
+  if (!plain || plain.includes('\n')) return null;
+  return resolve(checkout, plain);
 }
 
 /**
@@ -143,13 +155,8 @@ function probeGitRoot(directory) {
 
 // The project identifier of a repository outside a workspace: what `getProjectIdentifier` gives with OMC_DISABLE_MULTIREPO=1, the id under
 // which the decision trail writer and the verification ledger keep the project's own state. Mirrors the non-workspace branch of
-// src/lib/worktree-paths.ts (hash of the origin URL, or of the primary root; the name of the primary root).
-export function repositoryIdentifierOf(directory) {
-  return repositoryIdentifierOfRoot(gitTopOf(directory) ?? resolve(directory));
-}
-
-// The identifier of a git root as getProjectIdentifier gives it: the name of the primary root, and the hash of the origin URL or,
-// without one, of the primary root. `root` is the git top level the state paths are built from (getGitTopLevel), as the caller gives it.
+// src/lib/worktree-paths.ts: the name of the primary root, and the hash of the origin URL or, without one, of the primary root.
+// `root` is the git top level the state paths are built from (getGitTopLevel), as the caller gives it; outside git, the directory itself.
 export function repositoryIdentifierOfRoot(root) {
   const primaryRoot = primaryGitRoot(root);
   const origin = gitOutputOf(root, ['remote', 'get-url', 'origin'])?.trim();
@@ -382,10 +389,10 @@ function sameRealDirectory(left, right) {
   return fold(left) === fold(right);
 }
 
-// The output of a git call run in `cwd` (5000 ms, as the probes of src/lib/memory-location.ts), or null when git fails.
-function gitOutputOf(cwd, args) {
+// The output of a git call run in `cwd` (5000 ms by default, as the probes of src/lib/memory-location.ts), or null when git fails.
+function gitOutputOf(cwd, args, timeoutMs = 5000) {
   try {
-    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: 5000, env: gitEnv() });
+    return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true, timeout: timeoutMs, env: gitEnv() });
   } catch {
     return null;
   }

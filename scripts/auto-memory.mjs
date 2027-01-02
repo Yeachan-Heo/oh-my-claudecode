@@ -43,6 +43,7 @@ import {
   cutAtLine,
   setConsent,
   markStartedToday,
+  importExtracts,
   newLeaseOwner,
   readJobs,
   readSummary,
@@ -51,9 +52,10 @@ import {
   renewLease,
   startedToday,
   storeLocationOf,
+  summaryNamesOffRecord,
   writeJobs,
 } from './lib/auto-memory-store.mjs';
-import { OBSERVER_LINE } from './lib/observation-store.mjs';
+import { closeEvents, deleteSessionExtract, openEvents, OBSERVER_LINE, sessionSummaryAccess, sessionSummaryRows } from './lib/observation-store.mjs';
 import { explicitMode, languageLine, resolveMode } from './lib/memory-modes.mjs';
 
 hardenWindowsExeSearch();
@@ -327,7 +329,7 @@ function idleSessions(sources, now, excludeSession, env) {
   return [...sessions.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
-// The file names of the extracts of the store, newest first. The summary reads the newest of them that its sessions permit (summarizedNamesOf).
+// The file names of the extracts of the store, newest first. The summary reads the newest of them that its sessions permit (summaryInputsOf).
 function newestExtractNamesOf(dir) {
   const rawDir = join(dir, 'raw');
   if (!existsSync(rawDir)) return [];
@@ -351,13 +353,15 @@ function cwdOfEntry(sources, kept, located) {
 // else its working directory alone. Empty when that is unknown.
 const dirsOfEntry = (job, cwd) => (Array.isArray(job?.cwds) ? job.cwds : cwd === null ? [] : [cwd]);
 
-// Writes the registry record of a session. The working directories the entry kept (cwd and cwds) are carried over, so a record that replaces it
-// (a failed attempt, a skip) does not drop them: the summary still judges every directory the session ran in (see dirsOfEntry).
+// Writes the registry record of a session. The working directories the entry kept (cwd, cwds and dirsAt) and its owner are carried over, so a record
+// that replaces it (a failed attempt, a skip) does not drop them: the summary still judges every directory the session ran in (see dirsOfEntry).
 function setJob(jobs, sid, record) {
   const kept = jobs[sid];
   jobs[sid] = {
     ...(typeof kept?.cwd === 'string' ? { cwd: kept.cwd } : {}),
     ...(Array.isArray(kept?.cwds) ? { cwds: kept.cwds } : {}),
+    ...(typeof kept?.dirsAt === 'number' ? { dirsAt: kept.dirsAt } : {}),
+    ...(kept?.owner === 'observer' ? { owner: 'observer' } : {}),
     ...record,
   };
 }
@@ -365,11 +369,13 @@ function setJob(jobs, sid, record) {
 // The sessions that may be read and summarized, by session id, with their working directory: the sessions of the idle window, and the newest
 // extracts of the store (newest first) until MAX_SUMMARY_EXTRACTS of them are permitted. A session whose directories do not all pass `permits`
 // is left out. The registry is read once.
-function permittedCwdsOf(dir, sources, sessions, permits) {
+function permittedCwdsOf(dir, sources, sessions, permits, env) {
   const inWindow = new Map(sessions.map((session) => [session.sid, session]));
   const jobs = readJobs(dir);
   const permitted = new Map();
   const consider = (sid) => {
+    // A session that was ever off-record is neither summarized nor its extract read, whatever its directory (see off-record-gate.mjs).
+    if (offRecordEverSync(sid, env)) return false;
     const cwd = cwdOfEntry(sources, jobs[sid]?.cwd, inWindow.get(sid) ?? transcriptOf(sources, sid));
     if (!permits(dirsOfEntry(jobs[sid], cwd))) return false;
     permitted.set(sid, cwd);
@@ -402,9 +408,123 @@ const permitsOf = (exposed, env, checkouts) => (dirs) => !exposed || (dirs.lengt
 // The directories a session ran in, from its window entry and from every record of its transcripts (a `cd` during the session, a subagent).
 const dirsOfSession = (session, entries) => [...new Set([session.cwd, ...entries.map((entry) => entry.cwd)].filter((cwd) => typeof cwd === 'string'))];
 
-// The file names of the extracts the summary reads: the newest ones (newestExtractNamesOf) whose session is permitted (see runRebuild), by name.
-function summarizedNamesOf(dir, permitted) {
-  return newestExtractNamesOf(dir).filter((name) => permitted.has(name.slice(0, -'.md'.length))).slice(0, MAX_SUMMARY_EXTRACTS).sort((a, b) => a.localeCompare(b));
+// The text of one observer batch for the summary: its four fields, the empty ones left out, masked as the rest of a prompt is.
+const batchText = (batch) => mask([batch.investigated, batch.learned, batch.completed, batch.notes].filter((part) => typeof part === 'string' && part.trim()).join('\n'));
+
+// The inputs of the summary: the permitted extracts of the store (the newest MAX_SUMMARY_EXTRACTS of them, see permittedCwdsOf) and, under OMC_MEMORY=1
+// (`db`), the observer's batches of the permitted sessions, so a session the observer owns is summarized from its batches. A session with an extract
+// and batches gives one input with both texts. Newest first, at most MAX_SUMMARY_EXTRACTS, then sorted by name for the prompt. `ts` is the time of the
+// newest part. Throws when the database cannot be read: the caller keeps the report.
+function summaryInputsOf(dir, permitted, db, env) {
+  const inputs = new Map();
+  const add = (name, text, ts) => {
+    const input = inputs.get(name) ?? { name, texts: [], ts: 0 };
+    input.texts.push(text);
+    input.ts = Math.max(input.ts, ts);
+    inputs.set(name, input);
+  };
+  const files = newestExtractNamesOf(dir).filter((name) => permitted.has(name.slice(0, -'.md'.length))).slice(0, MAX_SUMMARY_EXTRACTS);
+  for (const file of files) {
+    const path = join(dir, 'raw', file);
+    add(file.slice(0, -'.md'.length), readFileSync(path, 'utf8'), statSync(path).mtimeMs);
+  }
+  if (db !== null && permitted.size > 0) {
+    for (const row of sessionSummaryRows(db, { sessions: [...permitted.keys()], isOff: (sid) => offRecordEverSync(sid, env) })) {
+      for (const batch of row.batches) {
+        const text = batchText(batch);
+        if (text) add(row.session, text, batch.ts);
+      }
+    }
+  }
+  return [...inputs.values()]
+    .sort((a, b) => b.ts - a.ts)
+    .slice(0, MAX_SUMMARY_EXTRACTS)
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map(({ name, texts, ts }) => ({ name, text: texts.join('\n\n'), ts }));
+}
+
+// The observer's sessions are summarized from their batches and never sent to the model (see rebuildStore), so the summary gate judges them here,
+// before the queue and the summary inputs are read: a session joins `permitted` when its directories pass `permits`. The candidates are the window
+// sessions the observer owns and the sessions the registry names as its own (`owner`), newest transcript first; at most MAX_SUMMARY_EXTRACTS pass.
+// The transcript of a candidate is read for its directories, subagents included, whenever it changed since they were last read (`dirsAt`), with or
+// without the remote address (`exposed`): a directory the session moved into is then known to a later run, even after the transcript is gone. A
+// transcript over the size limit or unreadable is not judged, so its session stays out, and its `dirsAt` is dropped so the next run reads it again.
+// A transcript that is gone is judged by the directories the registry kept, and under the remote address only once they were read (`dirsAt`).
+// A session that is deleted or off-record leaves `permitted`. Returns the number of window sessions marked skipped for the first time.
+async function gateObserverSessions({ db, dir, sources, found, permitted, permits, exposed, env, now }) {
+  const jobs = readJobs(dir);
+  const inWindow = new Map(found.map((session) => [session.sid, session]));
+  const owned = (sid) => {
+    const access = sessionSummaryAccess(db, sid, 'extract');
+    return access.owner === 'observer' && !access.deleted;
+  };
+  const flagged = (sid) => jobs[sid]?.owner === 'observer';
+  const timeOf = (sid) => inWindow.get(sid)?.mtimeMs ?? jobs[sid]?.mtimeMs ?? 0;
+  const candidates = [...new Set([...inWindow.keys(), ...Object.keys(jobs)])]
+    .filter((sid) => flagged(sid) || (inWindow.has(sid) && owned(sid)))
+    .sort((a, b) => timeOf(b) - timeOf(a));
+  let observed = 0;
+  let marked = 0;
+  let written = false;
+  for (const sid of candidates) {
+    if (observed === MAX_SUMMARY_EXTRACTS || !owned(sid) || offRecordEverSync(sid, env)) {
+      permitted.delete(sid);
+      continue;
+    }
+    const job = jobs[sid];
+    const located = inWindow.get(sid) ?? transcriptOf(sources, sid);
+    const cwd = cwdOfEntry(sources, job?.cwd, located);
+    let dirs = dirsOfEntry(job, cwd);
+    let read = false;
+    let failed = false;
+    if (located && job?.dirsAt !== located.mtimeMs) {
+      const entries = await observerEntriesOf(sid, located);
+      if (entries === null) {
+        dirs = [];
+        failed = true;
+      } else {
+        read = true;
+        dirs = [...new Set([...dirs, ...dirsOfSession({ cwd }, entries)])];
+      }
+    } else if (exposed && !located && job?.dirsAt === undefined) {
+      // Gone and never read: its directories are not known, so it stays out under the remote address.
+      dirs = [];
+    }
+    if (read || failed || !flagged(sid)) {
+      // Counted at the first mark for this transcript time: rebuildStore does not see the session again at that time.
+      if (inWindow.has(sid) && job?.mtimeMs !== located.mtimeMs) marked += 1;
+      setJob(jobs, sid, {
+        mtimeMs: located?.mtimeMs ?? job.mtimeMs,
+        state: 'skipped',
+        at: now,
+        owner: 'observer',
+        ...(typeof cwd === 'string' ? { cwd } : {}),
+        ...(read ? { dirsAt: located.mtimeMs } : {}),
+        ...(read && dirs.length > 1 ? { cwds: dirs } : {}),
+      });
+      // The record of a transcript that could not be read no longer claims that it was read, so the next run reads it again.
+      if (failed) delete jobs[sid].dirsAt;
+      written = true;
+    }
+    if (permits(dirs)) {
+      permitted.set(sid, cwd);
+      observed += 1;
+    } else {
+      permitted.delete(sid);
+    }
+  }
+  if (written) writeJobs(dir, jobs);
+  return marked;
+}
+
+// The entries of an observer's session with its subagents, for the directories it ran in; null when the transcript is over the size limit or cannot be read.
+async function observerEntriesOf(sid, located) {
+  try {
+    if (statSync(located.file).size > MAX_TRANSCRIPT_BYTES) return null;
+    return await sessionEntries({ sid, file: located.file, dir: located.dir });
+  } catch {
+    return null;
+  }
 }
 
 // True when the memory of this run can leave the machine: the pool of the endpoint backend (the primary and its fallbacks, see endpointPoolOf)
@@ -501,24 +621,28 @@ export function skillDraft({ name, body }) {
 // Phase 2: one call over the newest extracts of the permitted sessions (see runRebuild); the others are not sent. Writes the summary (cut to
 // SUMMARY_CHARS at a line boundary), the index MEMORY.md and the skill drafts into skills/ of the store. Drafts are never written into the
 // project: they stay inert until promoted.
-async function summarize(env, dir, report, holdFile, mode, egress, permitted) {
-  const rawDir = join(dir, 'raw');
-  const extracts = summarizedNamesOf(dir, permitted).map((name) => ({ name: name.slice(0, -'.md'.length), text: readFileSync(join(rawDir, name), 'utf8') }));
-  if (extracts.length === 0) return;
+async function summarize(env, dir, report, holdFile, mode, egress, inputs) {
+  if (inputs.length === 0) return;
   let answer;
   try {
-    answer = await ask(env, phaseRole(SUMMARY_ROLE, mode), summaryPrompt(extracts), holdFile, egress);
+    answer = await ask(env, phaseRole(SUMMARY_ROLE, mode), summaryPrompt(inputs), holdFile, egress);
   } catch {
     report.summaryFailed = true; // the summary is tried again by the next rebuild while it is missing or older than an extract
     return;
   }
   report.costUsd += answer.costUsd;
   const { summary, skills } = parseSummaryAnswer(answer.text);
-  // The index lists the extracts the summary reads, so it is written only with a summary: without one it keeps the old list, and summaryIsStale
+  // A session switched off-record while the model answered is not written, skill drafts included: the files go, and the next rebuild writes
+  // them again without it.
+  if (inputs.some((input) => offRecordEverSync(input.name, env))) {
+    removeSummaryFiles(dir);
+    return;
+  }
+  // The index lists the inputs the summary reads, so it is written only with a summary: without one it keeps the old list, and summaryIsStale
   // asks for the summary again at the next rebuild.
   if (summary) {
     atomicWriteFileSync(join(dir, 'memory_summary.md'), `${cutAtLine(mask(mode ? `Mode: ${mode.id}\n${summary}` : summary))}\n`);
-    const index = extracts.map((extract) => `- ${extract.name}: ${mask(firstLine(extract.text)).slice(0, 120)}`).join('\n');
+    const index = inputs.map((input) => `- ${input.name}: ${mask(firstLine(input.text)).slice(0, 120)}`).join('\n');
     atomicWriteFileSync(join(dir, 'MEMORY.md'), `${index}\n`);
   }
   if (skills.length > 0) mkdirSync(join(dir, 'skills'), { recursive: true });
@@ -600,12 +724,13 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass, mod
   return null;
 }
 
-// Writes the extract of every answered session of the batch and marks it done. Returns the number written.
-function recordAnswers(batch, answers, { dir, jobs, now, report }) {
+// Writes the extract of every answered session of the batch and marks it done. A session switched off-record while its call ran is not written:
+// its answer is dropped, and it is not marked done. Returns the number written.
+function recordAnswers(batch, answers, { dir, jobs, now, report, env }) {
   let written = 0;
   for (const { session, dirs } of batch) {
     const answer = answers.get(session.sid);
-    if (answer?.text) {
+    if (answer?.text && !offRecordEverSync(session.sid, env)) {
       mkdirSync(join(dir, 'raw'), { recursive: true });
       atomicWriteFileSync(join(dir, 'raw', `${session.sid}.md`), `${mask(answer.text)}\n`);
       report.extracted += 1;
@@ -640,7 +765,7 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
   const exposed = exposedOf(env, memoryEgressOf(project, root, { env }));
   const checkouts = new Map();
   const permits = permitsOf(exposed, env, checkouts);
-  const permitted = permittedCwdsOf(dir, sources, found, permits);
+  const permitted = permittedCwdsOf(dir, sources, found, permits, env);
   const sessions = found.filter((session) => permitted.has(session.sid));
   const known = [...new Set([...permitted.values()].filter((cwd) => cwd !== null))];
   // The git top level and the anchor of a kept directory are read where the switch is read for them (exposed) or where the memory switch
@@ -655,16 +780,58 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
   // The store, the day mark and the lease belong to one location.
   const owner = newLeaseOwner();
   if (!acquireLease(dir, owner, now)) return { status: 'busy' };
+  let db = null;
   try {
+    // Under OMC_MEMORY=1 the events database of the memory location is opened before any model call: the observer's records are checked before a
+    // session is sent, and the extracts are imported after the calls. A database that cannot be opened ends the run here, with no model call, and
+    // the report says why; the next run tries again.
+    if (memorySwitch('memory', env)) {
+      try {
+        db = openEvents(omcRoot);
+      } catch (error) {
+        return { ...emptyReport(), unavailable: true, importError: error.message };
+      }
+    }
+    // A summary that names a session which is off-record now holds that session's text: the files go before anything else, also on a day that has
+    // run already, so the session start does not read them.
+    dropSummaryOfOffRecord(dir, env);
     // The day is checked under the lease: session starts that come at once find the lease taken or the day already marked, so one run.
     if (daily) {
       if (startedToday(dir, now)) return { status: 'today' };
       markStartedToday(dir, now);
     }
     const mode = explicitMode(await resolveMode({ cwd: project, env }));
-    return await rebuildStore({ dir, sessions, env, now, limit, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, egress, permitted, permits });
+    // The observer's sessions are judged by the summary gate before the queue and the summary inputs are read (see gateObserverSessions).
+    let gated = 0;
+    if (db !== null) {
+      try {
+        gated = await gateObserverSessions({ db, dir, sources, found, permitted, permits, exposed, env, now });
+      } catch (error) {
+        // A database that cannot be read ends the run before any model call, as rebuildStore does.
+        return { ...emptyReport(), unavailable: true, importError: error.message };
+      }
+    }
+    const report = await rebuildStore({ dir, db, sessions, env, now, limit, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, egress, permitted, permits });
+    // The sessions the gate marked skipped are counted here, as rebuildStore does not see them again at their transcript time.
+    report.skipped += gated;
+    // Under OMC_MEMORY=1 the extracts also go into the events database of the memory location; the raw files stay where they are.
+    if (memorySwitch('memory', env)) importExtractsInto(db, dir, env, report);
+    return report;
   } finally {
+    closeEvents(db);
     releaseLease(dir, owner);
+  }
+}
+
+// The extracts of the store imported into the events database. A failure is reported, not thrown: the raw files stay, and the next run imports
+// them again. Without a database (no engine) nothing is imported.
+function importExtractsInto(db, dir, env, report) {
+  report.imported = 0;
+  if (db === null) return;
+  try {
+    report.imported = importExtracts(db, dir, env);
+  } catch (error) {
+    report.importError = error.message;
   }
 }
 
@@ -680,7 +847,7 @@ const attemptsOf = (jobs, session) => (jobs[session.sid]?.mtimeMs === session.mt
 // when phase 1 wrote an extract, or when the summary is missing or older than the newest extract (a failed summary call is then
 // retried by the next rebuild). A failed claude call, or an endpoint failure that no session of the pass got past, ends the pass.
 // `permitted` maps the sessions that may be read and summarized to their working directory (null when unknown, see runRebuild).
-async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, mode, egress, permitted, permits }) {
+async function rebuildStore({ dir, db, sessions, env, now, limit, owner, holdFile, mode, egress, permitted, permits }) {
   const jobs = readJobs(dir);
   // An entry written before the working directory was kept gets the one its transcript gives now, while the transcript is there (permittedCwdsOf).
   let backfilled = false;
@@ -693,11 +860,27 @@ async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, m
   }
   if (backfilled) writeJobs(dir, jobs);
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
-  const report = { status: 'ok', extracted: 0, failed: 0, pending: 0, skipped: 0, summary: false, summaryFailed: false, skills: 0, costUsd: 0, unavailable: false };
+  const report = emptyReport();
   const queue = [];
   for (const session of sessions) {
     if (report.extracted + report.failed + queue.length >= quota) break;
     if (isDone(jobs[session.sid], session)) continue;
+    // A session the observer owns, or one deleted, is not sent to the model: its summary is the observer's batches (see summaryInputsOf).
+    let access = null;
+    try {
+      access = db === null ? null : sessionSummaryAccess(db, session.sid, 'extract');
+    } catch (error) {
+      // A database that cannot be read ends the run before any model call, as a database that cannot be opened does: the report names the error.
+      report.unavailable = true;
+      report.importError = error.message;
+      return report;
+    }
+    if (access !== null && !access.allowed) {
+      setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'skipped', at: now });
+      writeJobs(dir, jobs);
+      report.skipped += 1;
+      continue;
+    }
     if (statSync(session.file).size > MAX_TRANSCRIPT_BYTES) {
       setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'skipped', at: now });
       writeJobs(dir, jobs);
@@ -750,7 +933,7 @@ async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, m
     } catch (error) {
       failure = error;
     }
-    recordAnswers(batch, answers, { dir, jobs, now, report });
+    recordAnswers(batch, answers, { dir, jobs, now, report, env });
     // A session switched off-record during this pass was not asked alone: it is neither charged nor recorded.
     const rest = batch.filter(({ session }) => !answers.get(session.sid)?.text && !offRecordEverSync(session.sid, env));
     // The claude call itself failed (see claudeCall in lib/background-model.mjs); an empty answer is not a failed call.
@@ -818,25 +1001,57 @@ async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, m
     }
     writeJobs(dir, jobs);
   }
-  if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir, permitted))) {
+  // The inputs are read after this run wrote its extracts, so the new ones are in. A database error here keeps the report: the summary and its files
+  // stay as they are, and the error is reported.
+  let inputs;
+  try {
+    inputs = summaryInputsOf(dir, permitted, db, env);
+    if (inputs.length === 0 && db !== null) dropSummaryOfDeleted(dir, db);
+  } catch (error) {
+    report.unavailable = true;
+    report.importError = error.message;
+    return report;
+  }
+  // No input left (no extract permitted, no observer batch): the summary and its index stay, as the last summary of the store, unless they name a session
+  // that is deleted (dropSummaryOfDeleted). A session that turned off-record is taken out by dropSummaryOfOffRecord, and `clear` removes the whole store.
+  if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir, inputs))) {
     if (!renewLease(dir, owner)) return report;
-    await summarize(env, dir, report, holdFile, mode, egress, permitted);
+    await summarize(env, dir, report, holdFile, mode, egress, inputs);
   }
   return report;
 }
 
-// True when the summary may read extracts and is missing, older than the newest of them, or its index (MEMORY.md) lists other extracts than the
-// ones it reads now: a session that left the permitted set (see runRebuild) is then cut out by the next rebuild, without a new extract.
-function summaryIsStale(dir, permitted) {
-  const names = summarizedNamesOf(dir, permitted);
-  if (names.length === 0) return false;
+// The report of a run before any model call: nothing extracted, nothing skipped, no failure.
+const emptyReport = () => ({ status: 'ok', extracted: 0, failed: 0, pending: 0, skipped: 0, summary: false, summaryFailed: false, skills: 0, costUsd: 0, unavailable: false });
+
+// True when the summary may be written and is missing, older than the newest of its inputs, or its index (MEMORY.md) lists other sessions than the
+// inputs now name: a session that left the inputs (see summaryInputsOf) is then cut out by the next rebuild, without a new extract.
+function summaryIsStale(dir, inputs) {
+  if (inputs.length === 0) return false;
   const summary = join(dir, 'memory_summary.md');
   if (!existsSync(summary)) return true;
-  const newest = Math.max(...names.map((name) => statSync(join(dir, 'raw', name)).mtimeMs));
+  const newest = Math.max(...inputs.map((input) => input.ts));
   if (statSync(summary).mtimeMs < newest) return true;
   const listed = indexedSidsOf(dir);
-  const reads = names.map((name) => name.slice(0, -'.md'.length));
-  return listed === null || listed.size !== reads.length || reads.some((sid) => !listed.has(sid));
+  return listed === null || listed.size !== inputs.length || inputs.some((input) => !listed.has(input.name));
+}
+
+// Removes the summary and its index. The session start reads the summary, so these go when nothing is left to summarize or when they hold the text
+// of a session that is off-record now. The next rebuild writes them again from the sessions on record.
+function removeSummaryFiles(dir) {
+  rmSync(join(dir, 'memory_summary.md'), { force: true });
+  rmSync(join(dir, 'MEMORY.md'), { force: true });
+}
+
+// A summary that names a session which is off-record now holds that session's text: both files go (see runRebuild).
+function dropSummaryOfOffRecord(dir, env) {
+  if (summaryNamesOffRecord(dir, env)) removeSummaryFiles(dir);
+}
+
+// The same for a session that is deleted in the events database: with no input left nothing rewrites the summary (see rebuildStore), so both files go.
+function dropSummaryOfDeleted(dir, db) {
+  const listed = indexedSidsOf(dir);
+  if (listed !== null && [...listed].some((sid) => sessionSummaryAccess(db, sid, 'extract').deleted)) removeSummaryFiles(dir);
 }
 
 // The session ids the index lists, one per `- <id>: ` line (see summarize). Null when there is no index.
@@ -867,13 +1082,45 @@ async function view(project) {
   return 0;
 }
 
-// Deletes the store of this project only: a git repository's store, or the store of one directory without git.
+// Deletes the store of this project only: a git repository's store, or the store of one directory without git. Under OMC_MEMORY=1 the extracts of
+// the project's sessions leave the events database first, and the observer's summaries stay there. A database error keeps the store.
 async function clear(project) {
   const location = await storeLocationOf(project, process.env);
   if (location === null) return refused();
+  const underSwitch = memorySwitch('memory', process.env);
+  if (underSwitch) {
+    try {
+      clearExtractsIn(location.omcRoot, location.dir);
+    } catch (error) {
+      process.stderr.write(`autonomous memory not cleared: ${error.message}\n`);
+      return 1;
+    }
+  }
   rmSync(location.dir, { recursive: true, force: true });
-  process.stdout.write('autonomous memory of this project cleared\n' + earlierStoreLine(location));
+  const kept = underSwitch ? '; the observer summaries of its sessions stay in the events database' : '';
+  process.stdout.write(`autonomous memory of this project cleared${kept}\n` + earlierStoreLine(location));
   return 0;
+}
+
+// The sessions the store holds: the ones with an extract file and the ones in its registry.
+function storedSessionsOf(dir) {
+  const sessions = new Set(Object.keys(readJobs(dir)));
+  for (const name of newestExtractNamesOf(dir)) sessions.add(name.slice(0, -'.md'.length));
+  return [...sessions].filter((sid) => SESSION_ID_PATTERN.test(sid));
+}
+
+// Deletes the extracts of the store's sessions from the events database. Only a session whose extract its extract producer owns is deleted
+// (see deleteSessionExtract): a session the observer owns keeps its record and its batches, and it has no extract to delete.
+function clearExtractsIn(omcRoot, dir) {
+  const db = openEvents(omcRoot, { create: false });
+  if (db === null) return;
+  try {
+    for (const session of storedSessionsOf(dir)) {
+      if (sessionSummaryAccess(db, session, 'extract').owner === 'extract') deleteSessionExtract(db, session);
+    }
+  } finally {
+    closeEvents(db);
+  }
 }
 
 // The sessions of the phase 1 window that have no extract yet, one id per line, with the same gate as the next rebuild (see runRebuild). Read only.
@@ -888,7 +1135,7 @@ async function gaps(project, excludeSession) {
   const exposed = exposedOf(env, memoryEgressOf(project, root, { env }));
   const checkouts = new Map();
   const permits = permitsOf(exposed, env, checkouts);
-  const permitted = permittedCwdsOf(dir, sources, found, permits);
+  const permitted = permittedCwdsOf(dir, sources, found, permits, env);
   for (const session of found) {
     if (!permitted.has(session.sid)) continue;
     if (existsSync(join(dir, 'raw', `${session.sid}.md`))) continue;

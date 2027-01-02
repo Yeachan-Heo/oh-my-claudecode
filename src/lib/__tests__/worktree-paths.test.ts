@@ -416,6 +416,16 @@ describe('worktree-paths', () => {
       expect(canonicalTestPath(validateWorkingDirectoryOrLinkedWorktree(primaryDir))).toBe(canonicalTestPath(primaryDir));
     });
 
+    it('gives a linked worktree without origin the identity of the primary checkout when git lacks --path-format', () => {
+      useGitWithoutPathFormat();
+      expect(getProjectIdentifier(linkedDir)).toBe(getProjectIdentifier(primaryDir));
+    });
+
+    it('gives a subdirectory of the primary checkout the identity of the primary checkout when git lacks --path-format', () => {
+      useGitWithoutPathFormat();
+      expect(getProjectIdentifier(join(primaryDir, 'sub'))).toBe(getProjectIdentifier(primaryDir));
+    });
+
     it('resolves a subdirectory of the repository to the repository root without --path-format', () => {
       useGitWithoutPathFormat();
       expect(canonicalTestPath(validateWorkingDirectoryOrLinkedWorktree(join(primaryDir, 'sub')))).toBe(

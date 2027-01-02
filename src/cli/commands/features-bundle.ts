@@ -5,6 +5,7 @@
  */
 
 import { Command } from 'commander';
+import { retiredBundleProblem } from '../../features/feature-panel/bundle-plan-planning.js';
 import { bundleView } from '../../features/feature-panel/bundle-plan-state.js';
 import {
   planBundle,
@@ -97,7 +98,7 @@ function featureOf(model: PanelModel, id: string): FeatureView {
 }
 
 function unknownBundle(id: string): string {
-  return `unknown bundle: ${id}; list them with: omc features bundle list`;
+  return retiredBundleProblem(id) ?? `unknown bundle: ${id}; list them with: omc features bundle list`;
 }
 
 /** The catalog. `await import` keeps the bundle data out of every other command. */
