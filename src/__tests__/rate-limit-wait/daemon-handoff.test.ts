@@ -13,6 +13,7 @@ import { tmpdir } from 'os';
 import { EventEmitter } from 'events';
 import { pathToFileURL } from 'url';
 import type { BlockedPane, DaemonConfig, DaemonState } from '../../features/rate-limit-wait/types.js';
+import { getGlobalOmcStatePath } from '../../utils/paths.js';
 
 const { mockSpawn, mockCheckRateLimitStatus } = vi.hoisted(() => ({
   mockSpawn: vi.fn(),
@@ -320,4 +321,121 @@ describe('daemon handoff to newer installed code', () => {
     expect(readJson(stateFile).version).toBe(running);
     expect(mockSpawn).not.toHaveBeenCalled();
   }, TEST_MS);
+
+  it('keeps the panels the successor saved while this process waited: a resumed pane stays resumed, a new one stays blocked', async () => {
+    announceNewer();
+    const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    const successor = fakeSuccessor(5555);
+    mockSpawn.mockReturnValue(successor);
+
+    void daemon.pollLoop(config, true);
+    await vi.waitFor(() => expect(readJson(stateFile).pid).toBe(5555), { timeout: WAIT_MS });
+
+    // The successor resumed %7 and found %8 blocked while this process waited.
+    const saved = daemon.readDaemonState(config)!;
+    saved.resumedPaneIds = ['%7'];
+    saved.blockedPanes.push({ ...saved.blockedPanes[0]!, id: '%8' });
+    writeFileSync(stateFile, JSON.stringify(saved));
+
+    successor.emit('exit', 1, null);
+    await vi.waitFor(() => expect(readFileSync(logFile, 'utf-8')).toContain(
+      `OMC ${NEW_VERSION} did not start; staying on ${running}`,
+    ), { timeout: WAIT_MS });
+
+    const after = daemon.readDaemonState(config);
+    expect(after?.resumedPaneIds).toEqual(['%7']);
+    expect(after?.blockedPanes.map((pane) => pane.id)).toEqual(['%7', '%8']);
+    expect(exit).not.toHaveBeenCalled();
+  }, TEST_MS);
+
+  it('has a restart notice that is due from the stored time and the clock it is given', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const now = Date.parse('2027-01-03T12:00:00Z');
+    expect(daemon.restartNoticeDue(undefined, now)).toBe(true);
+    expect(daemon.restartNoticeDue(new Date(now - DAY_MS + 1).toISOString(), now)).toBe(false);
+    expect(daemon.restartNoticeDue(new Date(now - DAY_MS).toISOString(), now)).toBe(true);
+    expect(daemon.restartNoticeDue(new Date(now + 60_000).toISOString(), now)).toBe(true);
+    expect(daemon.restartNoticeDue('not a time', now)).toBe(true);
+  });
+
+  it('writes the restart notice for newer installed code in the foreground and records when', async () => {
+    announceNewer();
+    void daemon.pollLoop(config);
+    await vi.waitFor(() => expect(readJson(stateFile).lastPollAt).not.toBeNull(), { timeout: WAIT_MS });
+
+    expect(readFileSync(logFile, 'utf-8')).toContain(`OMC ${NEW_VERSION} is installed. Restart this process to use it.`);
+    expect(Date.parse(readJson(stateFile).restartNoticeAt as string)).toBeLessThanOrEqual(Date.now());
+  }, TEST_MS);
+
+  it('does not repeat the restart notice within 24 hours of the last one', async () => {
+    announceNewer();
+    const lastNotice = new Date(Date.now() - 23 * 60 * 60 * 1000).toISOString();
+    writeFileSync(stateFile, JSON.stringify({ ...readJson(stateFile), restartNoticeAt: lastNotice }));
+
+    void daemon.pollLoop(config);
+    await vi.waitFor(() => expect(readJson(stateFile).lastPollAt).not.toBeNull(), { timeout: WAIT_MS });
+
+    expect(readFileSync(logFile, 'utf-8')).not.toContain('is installed. Restart this process');
+    expect(readJson(stateFile).restartNoticeAt).toBe(lastNotice);
+  }, TEST_MS);
+
+  it('writes the restart notice again once 24 hours have passed since the last one', async () => {
+    announceNewer();
+    const lastNotice = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+    writeFileSync(stateFile, JSON.stringify({ ...readJson(stateFile), restartNoticeAt: lastNotice }));
+
+    void daemon.pollLoop(config);
+    await vi.waitFor(() => expect(readJson(stateFile).lastPollAt).not.toBeNull(), { timeout: WAIT_MS });
+
+    expect(readFileSync(logFile, 'utf-8')).toContain(`OMC ${NEW_VERSION} is installed. Restart this process to use it.`);
+    expect(readJson(stateFile).restartNoticeAt).not.toBe(lastNotice);
+  }, TEST_MS);
+
+  describe('omc wait status Version line', () => {
+    async function statusOutput(): Promise<string> {
+      const { waitStatusCommand } = await import('../../cli/commands/wait.js');
+      const lines: string[] = [];
+      vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => {
+        lines.push(args.map(String).join(' '));
+      });
+      await waitStatusCommand({});
+      return lines.join('\n');
+    }
+
+    // The status reads the default daemon files under OMC_HOME, not the config the tests above pass in.
+    function runningDefaultDaemon(extra: Partial<DaemonState> = {}): void {
+      mkdirSync(getGlobalOmcStatePath(), { recursive: true });
+      writeFileSync(getGlobalOmcStatePath('rate-limit-daemon.pid'), String(process.pid));
+      const state: DaemonState = {
+        isRunning: true,
+        pid: process.pid,
+        startedAt: new Date('2027-01-02T08:00:00Z'),
+        lastPollAt: null,
+        rateLimitStatus: null,
+        blockedPanes: [],
+        resumedPaneIds: [],
+        totalResumeAttempts: 0,
+        successfulResumes: 0,
+        errorCount: 0,
+        ...extra,
+      };
+      writeFileSync(getGlobalOmcStatePath('rate-limit-daemon.json'), JSON.stringify(state));
+    }
+
+    it('prints the version the running daemon records while OMC_DAEMON_HANDOFF=1', async () => {
+      runningDefaultDaemon({ version: NEW_VERSION });
+      expect(await statusOutput()).toContain(`Version: ${NEW_VERSION}`);
+    });
+
+    it('says a daemon with no recorded version predates version tracking', async () => {
+      runningDefaultDaemon();
+      expect(await statusOutput()).toContain('Version: from before version tracking');
+    });
+
+    it('prints no Version line while OMC_DAEMON_HANDOFF is off', async () => {
+      delete process.env.OMC_DAEMON_HANDOFF;
+      runningDefaultDaemon({ version: NEW_VERSION });
+      expect(await statusOutput()).not.toContain('Version:');
+    });
+  });
 });

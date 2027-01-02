@@ -199,6 +199,17 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     expect(readFileSync(inboxPath(), 'utf-8')).toBe('# Later assignment');
   });
 
+  it('carries a legacy audit without a rebase notice through the first rewrite, then retires it', async () => {
+    await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
+    await appendToInbox(teamName, workerName, auditNotice, cwd);
+
+    await composeInitialInbox(teamName, workerName, '# Recovery assignment', cwd);
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe(`# Recovery assignment\n\n---\n${auditNotice}\n\n${CARRIED_AUDIT_MARK}`);
+
+    await teamWriteWorkerInbox(teamName, workerName, '# Later assignment', cwd);
+    expect(readFileSync(inboxPath(), 'utf-8')).toBe('# Later assignment');
+  });
+
   it('keeps legacy unmarked rebase notices while the worker worktree is still mid-rebase', async () => {
     createWorkerWorktree(true);
     await composeInitialInbox(teamName, workerName, '# Initial assignment', cwd);
@@ -251,6 +262,11 @@ describe('worker inbox preserves merge-orchestrator notices across overwrites', 
     const gitDir = createWorkerWorktree(false);
     fsHooks.failStatUnder = join(gitDir, blocked);
     expect(await keptByEveryWriter()).toEqual([true, true, true]);
+  });
+
+  it('does not keep a legacy rebase notice for a worktree directory that no longer exists', async () => {
+    writeTeamFile(TeamPaths.config(teamName), [{ name: workerName, worktree_path: elsewhere() }]);
+    expect(await keptByEveryWriter()).toEqual([false, false, false]);
   });
 
   it('keeps a legacy rebase notice when the Git directory is gone', async () => {

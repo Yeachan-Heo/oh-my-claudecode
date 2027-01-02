@@ -406,11 +406,18 @@ function readRootAgentsBackup(
 }
 
 /**
- * The root AGENTS.md a worker reads: the worker overlay block first, then the repository's own AGENTS.md. Without an
- * original (missing or blank), the overlay alone.
+ * A complete worker block that an earlier install left in the repository's AGENTS.md. A start marker without an end marker
+ * before the next start marker is not matched, so the text after it is never cut.
+ */
+const WORKER_BLOCK = /<!-- OMC:TEAM:WORKER:START -->(?:(?!<!-- OMC:TEAM:WORKER:START -->)[\s\S])*?<!-- OMC:TEAM:WORKER:END -->\r?\n?/g;
+
+/**
+ * The root AGENTS.md a worker reads: the worker overlay block first, then the repository's own AGENTS.md without any worker
+ * block, so a reinstall never holds two. Without an original (missing or blank), the overlay alone.
  */
 export function composeRootAgents(overlay: string, original: string | undefined): string {
-  if (original === undefined || original.trim() === '') return overlay;
+  const rules = original?.replace(WORKER_BLOCK, '');
+  if (rules === undefined || rules.trim() === '') return overlay;
   return [
     '<!-- OMC:TEAM:WORKER:START -->',
     overlay.trimEnd(),
@@ -420,8 +427,18 @@ export function composeRootAgents(overlay: string, original: string | undefined)
     'Do not edit or commit AGENTS.md in this copy; report a needed change to the leader.',
     '<!-- OMC:TEAM:WORKER:END -->',
     '',
-    original,
+    rules,
   ].join('\n');
+}
+
+/** Whether a path stays inside its base once any link in it is followed. */
+function resolvesInside(path: string, base: string): boolean {
+  try {
+    validateResolvedPath(path, base);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -445,19 +462,24 @@ export function installWorktreeRootAgents(
   const omcRoot = teamOmcRoot(repoRoot);
   validateResolvedPath(worktreePath, omcRoot);
   const agentsPath = join(worktreePath, 'AGENTS.md');
-  validateResolvedPath(agentsPath, worktreePath);
   const backupPath = getRootAgentsBackupPath(repoRoot, teamName, workerName);
   validateResolvedPath(backupPath, omcRoot);
   ensureDirWithMode(getWorkerStateDir(repoRoot, teamName, workerName));
 
   const previous = readRootAgentsBackup(repoRoot, teamName, workerName);
+  // A link is judged by its own target before validateResolvedPath and any read, which both follow it. A link moved off the
+  // target saved at install is a change, even when the new target is missing; without a backup, a link must stay in the worktree.
   const linkTarget = lstatSync(agentsPath, { throwIfNoEntry: false })?.isSymbolicLink()
     ? readlinkSync(agentsPath)
     : undefined;
+  if (linkTarget !== undefined && (previous ? linkTarget !== previous.originalLink : !resolvesInside(agentsPath, worktreePath))) {
+    const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
+    (error as Error & { code?: string }).code = 'agents_dirty';
+    throw error;
+  }
+  validateResolvedPath(agentsPath, worktreePath);
   const currentContent = existsSync(agentsPath) ? readFileSync(agentsPath, 'utf-8') : undefined;
-  // A link moved off its original target is a change, even when the new target is missing.
-  const relinked = linkTarget !== undefined && linkTarget !== previous?.originalLink;
-  if (previous && (relinked || (currentContent !== undefined && currentContent !== previous.installedContent))) {
+  if (previous && currentContent !== undefined && currentContent !== previous.installedContent) {
     const error = new Error(`agents_dirty: preserving modified worktree root AGENTS.md at ${agentsPath}`);
     (error as Error & { code?: string }).code = 'agents_dirty';
     throw error;

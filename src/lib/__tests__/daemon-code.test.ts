@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { runningDaemon, startBackground } from '../../features/event-watch/daemon.js';
+import { getProcessStartIdentitySync } from '../../platform/process-utils.js';
 import { startPrWatchDaemon, stopPrWatchDaemon } from '../../features/pr-watch/daemon.js';
 import { getPackageDir } from '../../utils/package-dir.js';
 
@@ -550,6 +551,8 @@ describe('watchSuccessor', () => {
 });
 
 describe('unversionedDaemons', () => {
+  const ownIdentity = getProcessStartIdentitySync(process.pid);
+
   it('names each live daemon whose record has no version field', () => {
     writeFile(stateFile('rate-limit-daemon.json'), JSON.stringify({ pid: process.pid, isRunning: true }));
     writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid }));
@@ -603,6 +606,23 @@ describe('unversionedDaemons', () => {
       if (real !== undefined) Object.defineProperty(process, 'platform', real);
     }
   });
+  it.skipIf(ownIdentity === null)('leaves out an omc wait record whose PID file names another start identity, because the PID was reused', () => {
+    writeFile(stateFile('rate-limit-daemon.json'), JSON.stringify({ pid: process.pid, isRunning: true }));
+    writeFile(stateFile('rate-limit-daemon.pid'), `${process.pid}\nstart-identity-of-another-process`);
+    expect(mod.unversionedDaemons()).toEqual([]);
+  });
+
+  it.skipIf(ownIdentity === null)('names an omc wait record whose PID file names the start identity of the live process', () => {
+    writeFile(stateFile('rate-limit-daemon.json'), JSON.stringify({ pid: process.pid, isRunning: true }));
+    writeFile(stateFile('rate-limit-daemon.pid'), `${process.pid}\n${ownIdentity}`);
+    expect(mod.unversionedDaemons()).toEqual([RATE_LIMIT]);
+  });
+
+  it.skipIf(ownIdentity === null)('leaves out an event-watch record whose start identity belongs to another process', () => {
+    writeFile(stateFile('event-watch', 'daemon.json'), JSON.stringify({ pid: process.pid, processStartIdentity: 'start-identity-of-another-process' }));
+    expect(mod.unversionedDaemons()).toEqual([]);
+  });
+
   it('leaves out a recorded process that is no longer alive', () => {
     writeFile(stateFile('rate-limit-daemon.json'), JSON.stringify({ pid: 2_000_000_000 }));
     expect(mod.unversionedDaemons()).toEqual([]);

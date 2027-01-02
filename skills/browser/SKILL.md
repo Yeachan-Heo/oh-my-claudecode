@@ -33,7 +33,7 @@ A profile without `driver` is `native`, except when it sets `allowedOrigins` (no
 
 ## Firefox
 
-Declare `{"browser": "firefox"}` for a profile. All sessions of a Firefox profile share one Firefox and its logins. Ending a session closes only the tabs of that session. Do not log out of a site unless the task asks for it: it logs out every session. With `driver: "playwright"` Firefox is Playwright's own build, installed with `npx @playwright/mcp@0.0.88 install-browser firefox`: a Firefox you installed yourself does not work. Details: [reference.md](reference.md).
+Declare `{"browser": "firefox"}` for a profile. It accepts only `dialogPolicy` `must_respond`, since the dialog guard needs a DevTools endpoint and Firefox has none. All sessions of a Firefox profile share one Firefox and its logins. Ending a session closes only the tabs of that session. Do not log out of a site unless the task asks for it: it logs out every session. With `driver: "playwright"` Firefox is Playwright's own build, installed with `npx @playwright/mcp@0.0.88 install-browser firefox`: a Firefox you installed yourself does not work. Details: [reference.md](reference.md).
 
 ## Your own Chrome
 

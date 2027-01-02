@@ -13,7 +13,7 @@
  * with code 0; with the switch off nothing is written.
  */
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -558,5 +558,122 @@ describe('default state directory', () => {
     });
     expect(result.status).toBe(0);
     expect(result.stdout).toBe(join(home, '.omc', 'state', 'jev'));
+  });
+});
+
+describe('team worker provider-failure message to the leader', () => {
+  const TEAM = 'team-alpha';
+  const WORKER = 'worker-1';
+  const ATTEMPT = 'attempt-7f3';
+  const ELEVEN_MINUTES_MS = 11 * 60 * 1000;
+
+  /**
+   * A leader project (a git repository, so its team state is <project>/.omc), an empty home directory, and the team with its
+   * config, mailbox, worker directory and the given task records. The config lets send-message write the leader's mailbox.
+   */
+  const workerFixture = (name, { tasks = [] } = {}) => {
+    const dir = laneOf(name);
+    const project = realpathSync.native(join(dir, 'project'));
+    const home = join(dir, 'home');
+    mkdirSync(project, { recursive: true });
+    mkdirSync(home, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: project, stdio: 'ignore' });
+    const root = join(project, '.omc', 'state', 'team', TEAM);
+    mkdirSync(join(root, 'mailbox'), { recursive: true });
+    mkdirSync(join(root, 'workers', WORKER), { recursive: true });
+    writeFileSync(join(root, 'config.json'), JSON.stringify({
+      instance_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      name: TEAM,
+      task: 'test',
+      agent_type: 'executor',
+      worker_count: 1,
+      max_workers: 20,
+      tmux_session: 'team-alpha-session',
+      workers: [{ name: WORKER, index: 1, role: 'executor', assigned_tasks: [] }],
+      created_at: '2026-01-01T00:00:00.000Z',
+      next_task_id: 1,
+    }));
+    tasks.forEach((task, index) => {
+      mkdirSync(join(root, 'tasks'), { recursive: true });
+      writeFileSync(join(root, 'tasks', `task-${index + 1}.json`), JSON.stringify(task));
+    });
+    return { project, home, root };
+  };
+
+  const workerEnv = ({ project, home, root }) => ({
+    PATH: process.env.PATH ?? '',
+    HOME: home,
+    USERPROFILE: home,
+    OMC_TEAM_WORKER_REPORTS: '1',
+    OMC_TEAM_WORKER: `${TEAM}/${WORKER}`,
+    OMC_TEAM_STATE_ROOT: root,
+    OMC_TEAM_LEADER_CWD: project,
+    OMC_WORKER_LAUNCH_ATTEMPT_ID: ATTEMPT,
+  });
+
+  const runWorker = (fixture) => spawnSync(process.execPath, [HOOK], {
+    cwd: fixture.project,
+    env: workerEnv(fixture),
+    input: JSON.stringify({
+      session_id: 's-team-worker',
+      transcript_path: '/never/opened/transcript.jsonl',
+      cwd: fixture.project,
+      hook_event_name: 'StopFailure',
+      error: 'rate_limit',
+      error_details: 'secret-text',
+      last_assistant_message: 'secret-reply',
+    }),
+    encoding: 'utf8',
+    timeout: 30_000,
+  });
+
+  const leaderMessages = ({ root }) => {
+    const path = join(root, 'mailbox', 'leader-fixed.json');
+    return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')).messages : [];
+  };
+
+  const noticeFileOf = ({ root }) => join(root, 'workers', WORKER, 'provider-notice.json');
+
+  it('sends the leader a message again within ten minutes after a failed send', () => {
+    const fixture = workerFixture('resend-after-failed-send');
+    const configPath = join(fixture.root, 'config.json');
+    const config = readFileSync(configPath, 'utf8');
+    rmSync(configPath);
+    expect(runWorker(fixture).status).toBe(0);
+    expect(leaderMessages(fixture)).toHaveLength(0);
+    writeFileSync(configPath, config);
+    expect(runWorker(fixture).status).toBe(0);
+    expect(leaderMessages(fixture)).toHaveLength(1);
+  });
+
+  it('does not send the leader a message again within ten minutes after a sent message', () => {
+    const fixture = workerFixture('no-resend-after-sent');
+    expect(runWorker(fixture).status).toBe(0);
+    expect(leaderMessages(fixture)).toHaveLength(1);
+    expect(runWorker(fixture).status).toBe(0);
+    expect(leaderMessages(fixture)).toHaveLength(1);
+  });
+
+  it('sends again once ten minutes have passed since the last sent message', () => {
+    const fixture = workerFixture('resend-after-window');
+    expect(runWorker(fixture).status).toBe(0);
+    const notice = JSON.parse(readFileSync(noticeFileOf(fixture), 'utf8'));
+    writeFileSync(noticeFileOf(fixture), JSON.stringify({
+      ...notice,
+      notified_at: new Date(Date.now() - ELEVEN_MINUTES_MS).toISOString(),
+    }));
+    expect(runWorker(fixture).status).toBe(0);
+    expect(leaderMessages(fixture)).toHaveLength(2);
+  });
+
+  it.each([
+    ['a worker without tasks', [], ''],
+    ['a worker whose only task is completed', [{ id: '1', owner: WORKER, status: 'completed', result: 'done', completed_at: '2026-01-01T00:00:00.000Z' }], ''],
+    ['a worker with an open task', [{ id: '1', owner: WORKER, status: 'in_progress' }], ' Its open tasks are not finished.'],
+  ])('the notice for %s ends with the open-tasks sentence only when a task is open', (_label, tasks, suffix) => {
+    const fixture = workerFixture(`notice-${tasks.length}-${suffix.length}`, { tasks });
+    expect(runWorker(fixture).status).toBe(0);
+    const [message] = leaderMessages(fixture);
+    expect(message.body).toBe(`Worker ${WORKER} stopped on a provider error: rate_limit.${suffix}`);
   });
 });

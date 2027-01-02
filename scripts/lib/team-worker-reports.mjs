@@ -33,7 +33,12 @@ import { atomicWriteFileSync } from './atomic-write.mjs';
 import { renderTeamApiText } from './team-api-text-command.mjs';
 
 export const PROVIDER_FAILURE_FILE = 'provider-failure.json';
-/** A repeat of the same error and launch attempt within this window sends no second message. */
+/** The last leader message sent for a provider error: its error, launch attempt and time. Only the window reads it. */
+const PROVIDER_NOTICE_FILE = 'provider-notice.json';
+/**
+ * A repeat of the same error and launch attempt within this window after the last leader message that was sent sends no second
+ * message. A failed send does not start the window.
+ */
 export const NOTIFY_WINDOW_MS = 10 * 60 * 1000;
 
 const STOP_REPORT_FILE = 'stop-report.json';
@@ -78,18 +83,15 @@ export function teamWorkerContext(env = process.env) {
   return { team, worker, root, workerDir };
 }
 
-/** True when the file holds the same error and launch attempt, written less than NOTIFY_WINDOW_MS ago. */
-function repeatsRecentError(path, error, attempt) {
-  try {
-    const previous = JSON.parse(readFileSync(path, 'utf8'));
-    const age = Date.now() - Date.parse(previous.at);
-    return previous.error === error
-      && previous.launch_attempt_id === attempt
-      && age >= 0
-      && age < NOTIFY_WINDOW_MS;
-  } catch {
-    return false;
-  }
+/** True when the record holds the same error and launch attempt. */
+function sameFailure(record, error, attempt) {
+  return record?.error === error && record?.launch_attempt_id === attempt;
+}
+
+/** True when the record's last sent leader message is for the same failure and less than NOTIFY_WINDOW_MS old. */
+function notifiedRecently(record, error, attempt) {
+  const age = Date.now() - Date.parse(record?.notified_at);
+  return sameFailure(record, error, attempt) && age >= 0 && age < NOTIFY_WINDOW_MS;
 }
 
 /**
@@ -100,8 +102,9 @@ function repeatsRecentError(path, error, attempt) {
  *
  * Returns null when nothing was recorded (no worker context, or the write
  * failed). Otherwise returns { team, worker, error, notify }: `notify` is false
- * when the previous file holds the same error and launch attempt and is
- * younger than NOTIFY_WINDOW_MS, so the leader is messaged once, not per stop.
+ * when the provider-notice.json (written by markProviderFailureNotified after
+ * a sent message) holds the same error and launch attempt and is younger than
+ * NOTIFY_WINDOW_MS, so the leader is messaged once, not per stop.
  */
 export function recordProviderFailure(data, errorClass, env = process.env) {
   const ctx = teamWorkerContext(env);
@@ -109,7 +112,7 @@ export function recordProviderFailure(data, errorClass, env = process.env) {
   const error = data && typeof data.error === 'string' && ERROR_CODE.test(data.error) ? data.error : 'unknown';
   const attempt = attemptIdOf(env);
   const path = join(ctx.workerDir, PROVIDER_FAILURE_FILE);
-  const notify = !repeatsRecentError(path, error, attempt);
+  const notify = !notifiedRecently(readJson(join(ctx.workerDir, PROVIDER_NOTICE_FILE)), error, attempt);
   try {
     atomicWriteFileSync(path, JSON.stringify({
       schema_version: 1,
@@ -124,15 +127,43 @@ export function recordProviderFailure(data, errorClass, env = process.env) {
   return { team: ctx.team, worker: ctx.worker, error, notify };
 }
 
-/** Remove the worker's provider-failure file: the worker's turn ended normally. Writes nothing. */
-export function clearProviderFailure(env = process.env) {
+/**
+ * Record that the leader message for `error` (the code from recordProviderFailure) was sent: the window of that error starts now.
+ * Best effort: a notice that cannot be written lets the next failure message the leader again.
+ */
+export function markProviderFailureNotified(error, env = process.env) {
   const ctx = teamWorkerContext(env);
   if (!ctx) return;
   try {
-    rmSync(join(ctx.workerDir, PROVIDER_FAILURE_FILE), { force: true });
+    atomicWriteFileSync(join(ctx.workerDir, PROVIDER_NOTICE_FILE), JSON.stringify({
+      error,
+      launch_attempt_id: attemptIdOf(env),
+      notified_at: new Date().toISOString(),
+    }));
   } catch {
-    // best effort: a file that cannot be removed is reported again on the next failure
+    // best effort: see above
   }
+}
+
+/** Remove the worker's provider-failure file and its notice: the worker's turn ended normally. Writes nothing else. */
+export function clearProviderFailure(env = process.env) {
+  const ctx = teamWorkerContext(env);
+  if (!ctx) return;
+  for (const name of [PROVIDER_FAILURE_FILE, PROVIDER_NOTICE_FILE]) {
+    try {
+      rmSync(join(ctx.workerDir, name), { force: true });
+    } catch {
+      // best effort: a file that cannot be removed is reported again on the next failure
+    }
+  }
+}
+
+/** True when one of this worker's tasks is neither completed nor failed: only then does its leader notice say the open tasks are not finished. */
+export function workerHasOpenTasks(env = process.env) {
+  const ctx = teamWorkerContext(env);
+  if (!ctx) return false;
+  return readTasks(ctx.root).some((task) => task.owner === ctx.worker
+    && typeof task.status === 'string' && task.status !== '' && task.status !== 'completed' && task.status !== 'failed');
 }
 
 /** The parsed JSON of a file, or null when it is missing, unreadable or not JSON. */
