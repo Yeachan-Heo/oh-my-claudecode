@@ -5,6 +5,7 @@ Run from the repository root: python3 -m unittest discover tests/phone
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -363,17 +364,36 @@ class IncomingClaimTest(unittest.TestCase):
         self.assertEqual(self._names(), ["call", bridge.INCOMING_CLAIM])
 
     def test_the_owner_removes_its_own_claim_and_mark(self) -> None:
-        self.assertTrue(bridge.claim_incoming())
+        token = bridge.claim_incoming()
+        assert token is not None
         bridge.mark_incoming_call()
         bridge.unmark_incoming_call()
-        bridge.release_incoming_claim()
+        bridge.release_incoming_claim(token)
         self.assertEqual(self._names(), [])
+
+    def test_a_claim_is_given_back_once_and_only_by_the_call_that_took_it(self) -> None:
+        first = bridge.claim_incoming()
+        assert first is not None
+        bridge.release_incoming_claim(first)
+        second = bridge.claim_incoming()
+        assert second is not None
+        # The first call's second release finds a claim of another call: that claim stays.
+        bridge.release_incoming_claim(first)
+        self.assertEqual((self.directory / bridge.INCOMING_CLAIM).read_text(encoding="utf-8"), str(os.getpid()))
+        bridge.release_incoming_claim(second)
+        self.assertEqual(self._names(), [])
+
+    def test_a_claim_is_taken_on_a_file_system_without_hard_links(self) -> None:
+        with mock.patch("os.link", side_effect=OSError(errno.EPERM, "no hard links")):
+            token = bridge.claim_incoming()
+        self.assertIsNotNone(token)
+        self.assertEqual((self.directory / bridge.INCOMING_CLAIM).read_text(encoding="utf-8"), str(os.getpid()))
 
     def test_a_claim_and_a_mark_of_another_process_stay(self) -> None:
         other = str(self._other_process())
         (self.directory / bridge.INCOMING_CLAIM).write_text(other, encoding="utf-8")
         (self.directory / bridge.INCOMING_CALL).write_text(other, encoding="utf-8")
-        bridge.release_incoming_claim()
+        bridge.release_incoming_claim("token-of-another-call")
         bridge.unmark_incoming_call()
         self.assertEqual((self.directory / bridge.INCOMING_CLAIM).read_text(encoding="utf-8"), other)
         self.assertEqual((self.directory / bridge.INCOMING_CALL).read_text(encoding="utf-8"), other)

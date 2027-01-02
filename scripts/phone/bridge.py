@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import secrets
 import sys
 import threading
 import time
@@ -66,8 +67,12 @@ PERMISSION_QUESTION = "permission-question"
 PERMISSION_ANSWER = "permission-answer"
 # A call from the owner's number that has its PIN right, while it runs (written by the voice process, see mark_incoming_call).
 INCOMING_CALL = "incoming-call"
-# The claim of an incoming call from its answer until it ends: a second incoming call is refused while it is held.
+# The claim of a call with a direct model, from its answer (or its dialing) until it ends: another call is refused
+# while it is held. The file holds the pid of the process that took it, and nothing else: src/phone/process.ts reads it
+# whole.
 INCOMING_CLAIM = "incoming-claim"
+# The tokens of the claims this process took and has not given back: only the call that took a claim gives it back.
+_claims: set[str] = set()
 
 # Files a call leaves behind; they are removed when a call starts and when it ends.
 _REMOVED_AT_CLEAN = ("later-", "blocked", "agent-waiting", "permission-")
@@ -175,6 +180,17 @@ def _claim_taken(path: Path) -> bool:
     return pid is not None and _pid_alive(pid)
 
 
+def _create_exclusive(path: Path, text: str) -> bool:
+    """Creates a file with `text`, only when no file is there. False when one is."""
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    return True
+
+
 def _take_stale_claim(path: Path) -> bool:
     """Removes a claim whose process is gone. True when the claim is gone.
 
@@ -188,40 +204,31 @@ def _take_stale_claim(path: Path) -> bool:
     except OSError:
         return False
     if _claim_taken(parked):
-        try:
-            os.link(parked, path)
-        except FileExistsError:
-            pass
+        # Put back, unless another claim has taken the place meanwhile.
+        _create_exclusive(path, parked.read_text(encoding="utf-8"))
         parked.unlink(missing_ok=True)
         return False
     parked.unlink(missing_ok=True)
     return True
 
 
-def claim_incoming() -> bool:
-    """Takes the claim of an incoming call for this process. False, and nothing written, while a call runs: an incoming
-    one or an outgoing one.
+def claim_incoming() -> str | None:
+    """Takes the claim of a call with a direct model for this process. Returns the token that gives it back. None, and
+    nothing written, while a call runs (a model `agent` call has a `call` file) or another live claim exists.
 
-    The claim is a hard link to a file that already holds the pid, so it appears whole or not at all.
-    The link fails while another live claim exists.
+    The claim file is created exclusively and holds the pid of this process.
     """
     if _call_active() or _claim_taken(_dir() / INCOMING_CLAIM):
-        return False
-    directory = _ensure_dir()
-    working_name = f".{INCOMING_CLAIM}-{os.getpid()}"
-    _write(working_name, str(os.getpid()))
-    working = directory / working_name
-    try:
-        for _ in range(2):  # the second try follows the removal of a stale claim
-            try:
-                os.link(working, directory / INCOMING_CLAIM)
-                return True
-            except FileExistsError:
-                if _claim_taken(directory / INCOMING_CLAIM) or not _take_stale_claim(directory / INCOMING_CLAIM):
-                    return False
-        return False
-    finally:
-        working.unlink(missing_ok=True)
+        return None
+    path = _ensure_dir() / INCOMING_CLAIM
+    for _ in range(2):  # the second try follows the removal of a stale claim
+        if _create_exclusive(path, str(os.getpid())):
+            token = secrets.token_hex(8)
+            _claims.add(token)
+            return token
+        if _claim_taken(path) or not _take_stale_claim(path):
+            return None
+    return None
 
 
 def _remove_if_ours(path: Path) -> None:
@@ -230,8 +237,12 @@ def _remove_if_ours(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
-def release_incoming_claim() -> None:
-    """Gives the claim of an incoming call back, only when this process holds it."""
+def release_incoming_claim(token: str) -> None:
+    """Gives back the claim that `token` names. Only the call that took it gives it back, once: a token that is not held
+    here, or one given back already, changes nothing."""
+    if token not in _claims:
+        return
+    _claims.discard(token)
     _remove_if_ours(_dir() / INCOMING_CLAIM)
 
 

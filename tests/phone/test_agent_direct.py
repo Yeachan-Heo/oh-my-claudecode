@@ -561,6 +561,65 @@ class OutgoingDirectTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
         self.session.generate_reply.assert_called_once()
 
+    async def asyncTearDown(self) -> None:
+        """The background tasks of a call end before the environment they write to is removed."""
+        tasks = list(agent._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _other_process(self) -> int:
+        """The pid of a live process that is not this one: the claim of another call."""
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+        def stop() -> None:
+            child.kill()
+            child.wait()
+
+        self.addCleanup(stop)
+        return child.pid
+
+    async def _until_gone(self, path: Path) -> None:
+        for _ in range(500):
+            if not path.exists():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("the claim was not given back")
+
+    async def test_a_direct_call_holds_the_claim_until_the_session_closes(self):
+        claim = Path(self.tmp.name) / bridge.INCOMING_CLAIM
+        await agent._outgoing(make_context({"call": True}), make_config(model="direct"))
+        self.assertEqual(claim.read_text(encoding="utf-8"), str(os.getpid()))
+        self.session.emit("close")
+        await self._until_gone(claim)
+
+    async def test_a_direct_call_dials_when_another_call_holds_the_claim(self):
+        claim = Path(self.tmp.name) / bridge.INCOMING_CLAIM
+        other = self._other_process()
+        claim.write_text(str(other), encoding="utf-8")
+        ctx = make_context({"call": True})
+        await agent._outgoing(ctx, make_config(model="direct"))
+        ctx.api.sip.create_sip_participant.assert_awaited_once()
+        self.assertEqual(self.session.said, [lang.load("pl-PL").text("greeting")])
+        self.state.start.assert_awaited_once()
+        self.session.emit("close")
+        await asyncio.sleep(0.05)
+        self.assertEqual(claim.read_text(encoding="utf-8"), str(other))
+
+    async def test_a_failed_dial_gives_the_claim_back(self):
+        claim = Path(self.tmp.name) / bridge.INCOMING_CLAIM
+        held_while_dialing = []
+
+        async def dial(ctx, cfg):
+            held_while_dialing.append(claim.exists())
+            raise RuntimeError("no answer")
+
+        with mock.patch.object(agent, "_dial", new=dial):
+            await agent._outgoing(make_context({"call": True}), make_config(model="direct"))
+        self.assertEqual(held_while_dialing, [True])
+        self.assertFalse(claim.exists())
+        self.state.stop.assert_awaited_once()
+
 
 class _Reply:
     """The model's reply in flight: it ends when the test ends it, or when it is cut off."""
@@ -928,9 +987,13 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
             answered = asyncio.create_task(agent._entry(owner))
             await self._type(owner, f"{PIN}#")
             await asyncio.wait_for(answered, 5)
+            owner.api.room.delete_room.assert_not_awaited()
+            # The owner's call ends first: with it his claim goes, and the stranger is refused by the number.
+            self.session.emit("close")
+            await self._until(lambda: not self.claim.exists())
             await agent._entry(stranger)
         self.assertEqual(self.session.said, [PACK.text("pin_ask"), PACK.text("greeting_incoming")])
-        owner.api.room.delete_room.assert_not_awaited()
+        stranger.wait_for_participant.assert_awaited_once()
         stranger.api.room.delete_room.assert_awaited_once()
         self.state.start.assert_awaited_once()
 
@@ -1009,6 +1072,48 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
         refused.wait_for_participant.assert_not_awaited()
         refused.api.room.delete_room.assert_awaited_once()
         self.assertEqual(self.session.said, [])
+        self.assertFalse(self.claim.exists())
+
+    async def test_each_call_that_reaches_the_pin_adds_one_to_the_count(self):
+        await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        self.assertEqual(agent._read_pin_state(), (1, 0.0))
+        await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        self.assertEqual(agent._read_pin_state(), (2, 0.0))
+
+    async def test_a_call_cancelled_after_two_wrong_tries_is_counted(self):
+        ctx = self._caller(OWNER)
+        answered = asyncio.create_task(agent._answer_incoming(ctx, self.cfg, self.direct))
+        await self._type(ctx, "999999#" * 2)
+        await self._until(lambda: self.session.said.count(PACK.text("pin_ask")) == 3)
+        answered.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await answered
+        self.assertEqual(agent._read_pin_state(), (1, 0.0))
+        self.assertFalse(self.claim.exists())
+
+    async def test_a_say_that_raises_still_counts_the_call(self):
+        ctx = self._caller(OWNER)
+        said = self.session.say.side_effect
+
+        def say(text, **kwargs):
+            if text == PACK.text("pin_wrong"):
+                raise RuntimeError("session closed")
+            return said(text, **kwargs)
+
+        self.session.say.side_effect = say
+        await self._answer(ctx, "999999#")
+        self.assertEqual(agent._read_pin_state(), (1, 0.0))
+        self.assertFalse(self.claim.exists())
+        self.state.stop.assert_awaited_once()
+        ctx.api.room.delete_room.assert_awaited_once()
+
+    async def test_a_caller_who_hangs_up_ends_the_pin_wait_at_once(self):
+        ctx = self._caller(OWNER)
+        answered = asyncio.create_task(agent._answer_incoming(ctx, self.cfg, self.direct))
+        await self._until(lambda: PACK.text("pin_ask") in self.session.said)
+        self.session.emit("close")
+        await asyncio.wait_for(answered, 5)
+        self.assertEqual(self.session.said, [PACK.text("pin_ask")])
         self.assertFalse(self.claim.exists())
 
     async def test_three_calls_without_the_right_pin_lock_the_incoming_calls_for_fifteen_minutes(self):
