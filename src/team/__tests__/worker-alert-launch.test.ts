@@ -109,7 +109,7 @@ async function startLaunch(providerEnv: Record<string, string>, binary = process
     runtimeCliPath: '/runtime-cli.cjs',
   });
   const report = join(reportDir, 'provider.json');
-  const providerScript = `require('node:fs').writeFileSync(${JSON.stringify(report)},JSON.stringify({alert:process.env.OMC_WORKER_ALERT_ENV??null,argv:process.argv}));setTimeout(()=>process.exit(0),200)`;
+  const providerScript = `require('node:fs').writeFileSync(${JSON.stringify(report)},JSON.stringify({alert:process.env.OMC_WORKER_ALERT_ENV??null,argv:process.argv}));setTimeout(()=>process.exit(0),2_000)`;
   const spec = buildWorkerLaunchBootstrapSpec(launchAttempt, [binary, '-e', providerScript], fixture, {
     releaseAfterSpawn: true,
     providerEnv,

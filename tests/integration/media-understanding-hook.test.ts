@@ -414,6 +414,19 @@ describe('media understanding hook: video speech', () => {
     expect(result.elapsed).toBeLessThan(10_000);
   });
 
+  it('says that the deadline stopped the speech when the time limit ends just before it', () => {
+    fakeFfmpeg(WITH_AUDIO, `exec ${SLEEP} 10`);
+    const early = join(paths.dir, 'early-timers.mjs');
+    writeFileSync(early, 'const set = globalThis.setTimeout;\n' +
+      'globalThis.setTimeout = (run, ms, ...args) => set(run, ms > 500 ? ms - 20 : ms, ...args);\n');
+    const result = runHook(`mira ${paths.video}`, {
+      OMC_MEDIA_VIDEO_SPEECH: '1', OMC_MEDIA_DEADLINE_MS: '2000', NODE_OPTIONS: `--import=${pathToFileURL(early).href}`,
+    });
+    const context = contextOf(result.stdout);
+    expect(context).toContain('contact sheet (16 frames, 4x4)');
+    expect(context).toContain('deadline reached');
+  });
+
   it('keeps the contact sheet when the speech fails, with the failure in one line', () => {
     // No recognizer is on the PATH and no remote one is set.
     fakeFfmpeg(WITH_AUDIO);
