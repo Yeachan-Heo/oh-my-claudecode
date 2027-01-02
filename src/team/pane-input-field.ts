@@ -1,4 +1,4 @@
-import { detectPaneTrustPromptKind } from './pane-readiness.js';
+import { detectPaneTrustPromptKind, focusedChoiceAt } from './pane-readiness.js';
 
 /** What the agent's input field holds, read from `capture-pane -e -p` of the visible screen. */
 export type PaneInputField =
@@ -215,8 +215,9 @@ function locateCodexField(rows: Cell[][], claudeBottom: number | undefined): Loc
   if (detectPaneTrustPromptKind(lines.join('\n'), 'codex') !== null) return 'unknown';
   if (prompt < 0) return undefined;
   // A non-trust selection menu, such as the update picker, also marks its
-  // focused choice with ›; its dialog footer confirms it is not a draft.
-  if (CODEX_FOCUSED_CHOICE.test(lines[prompt])
+  // focused choice with ›; its dialog footer confirms it is not a draft. A
+  // numbered draft with a footer-shaped row is text unless the choice has its options.
+  if (CODEX_FOCUSED_CHOICE.test(lines[prompt]) && focusedChoiceAt(lines, prompt)
     && lines.slice(prompt + 1).some(line => CODEX_SELECTION_FOOTER.test(line))) return 'unknown';
   const boundary = codexContentEnd(lines, prompt);
   if (boundary === 'unknown') return 'unknown';

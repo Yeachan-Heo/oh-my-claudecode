@@ -996,6 +996,25 @@ export async function startMergeOrchestrator(
     persistState();
   }
 
+  /**
+   * Records the dropped leader commits that the worker branch carries, so the record outlives the worker reflog.
+   * It only records: the worker's state is decided by the caller. A failed write is owed to the next check.
+   */
+  function recordCarriedDroppedCommits(entry: WorkerEntry, tips: WorkerTips): void {
+    const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
+    const carriedDropped = carriedDroppedLeaderCommits(entry.workerBranch, tips)
+      .filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
+    if (carriedDropped.length === 0) return;
+    try {
+      pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
+      for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
+      pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
+      carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
+    } catch {
+      entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
+    }
+  }
+
   async function applyWithdrawnStatus(
     entry: WorkerEntry,
     status: 'integrated' | 'inherited' | 'withdrawn' | 'eligible' | 'unknown',
@@ -1033,6 +1052,8 @@ export async function startMergeOrchestrator(
           if (changed) persistState();
         }
         await reportUnknownBase(entry, tips);
+        // Unknown leaves the worker unheld, but its carried dropped commits are still evidence; record them now.
+        recordCarriedDroppedCommits(entry, tips);
       }
       persistState();
       return;
@@ -1054,19 +1075,7 @@ export async function startMergeOrchestrator(
         await logEvent({ type: 'worker_withdrawn', worker: entry.workerName, reason: 'held_ref_write_failed' });
       }
     }
-    const hadCommits = carriedByBranch.get(entry.workerBranch) ?? new Set<string>();
-    const carriedDropped = carriedDroppedLeaderCommits(entry.workerBranch, tips)
-      .filter((sha) => !recordedDroppedCommits.has(sha) || !hadCommits.has(sha));
-    if (carriedDropped.length > 0) {
-      try {
-        pinDroppedLeaderCommits(config.repoRoot, config.teamName, carriedDropped);
-        for (const sha of carriedDropped) recordedDroppedCommits.add(sha);
-        pinCarriedCommits(config.repoRoot, config.teamName, entry.workerBranch, carriedDropped);
-        carriedByBranch.set(entry.workerBranch, new Set([...hadCommits, ...carriedDropped]));
-      } catch {
-        entry.noticeOwed = true; // the next poll records the evidence, although nothing moved
-      }
-    }
+    recordCarriedDroppedCommits(entry, tips);
     if (entry.withdrawnReported) return;
     const hold = entry.withdrawnBy;
     const told = await tellLeader(entry, formatWorkerWithdrawnMessage({

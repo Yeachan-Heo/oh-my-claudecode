@@ -718,6 +718,8 @@ interface CliOutput {
   taskResults: TaskResult[];
   duration: number;
   workerCount: number;
+  /** Set only for a terminal phase that preserves team state; the same text is written to stderr. */
+  notice?: string;
 }
 
 export type TerminalPhaseResult = 'complete' | 'failed' | 'cancelled';
@@ -779,10 +781,11 @@ export function buildTerminalCliResult(
   instanceId: string,
 ): TerminalCliResult {
   const status = phase === 'complete' ? 'completed' : 'failed';
+  const notice = `[runtime-cli] phase=${phase} reached terminal state; preserving team state for inspection. Run "omc team shutdown ${teamName}" when explicit cleanup is desired.\n`;
   return {
-    output: buildCliOutput(stateRoot, teamName, status, workerCount, startTimeMs, instanceId),
+    output: { ...buildCliOutput(stateRoot, teamName, status, workerCount, startTimeMs, instanceId), notice },
     exitCode: status === 'completed' ? 0 : 1,
-    notice: `[runtime-cli] phase=${phase} reached terminal state; preserving team state for inspection. Run "omc team shutdown ${teamName}" when explicit cleanup is desired.\n`,
+    notice,
   };
 }
 

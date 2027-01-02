@@ -758,11 +758,13 @@ function claudeTrustQuestionWithoutPrompt(lines: readonly string[], promptLine: 
  * providerRunningInPane). The screen refuses only what the reply would answer: a trust prompt, a startup status
  * line, or a choice dialog. A choice dialog has its focused option on the last prompt or right below it, or "Esc to
  * cancel" below the last prompt. An ask-user-question dialog is accepted only when the reply answers it.
+ * `typedText` is the reply the caller is about to type; its echo on the input line is input, not a dialog.
  */
 export function paneAcceptsReply(
   captured: string,
   askUserQuestion: boolean,
   provider?: CliAgentType,
+  typedText?: string,
 ): boolean {
   const signals = observeWith(captured, patternsFor(provider).trustKinds, patternsFor(provider));
   if (signals.trust || signals.startupStatus) return false;
@@ -771,7 +773,7 @@ export function paneAcceptsReply(
   const lines = paneLines(captured);
   if (claudeTrustQuestionWithoutPrompt(lines, patternsFor(provider).idlePromptLine)) return false;
   if (askUserQuestion && askUserQuestionDialogIsOpen(lines)) return true;
-  return !choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine);
+  return !choiceDialogIsOpen(lines, patternsFor(provider).idlePromptLine, typedText);
 }
 
 /**
@@ -845,7 +847,7 @@ function busyTimerAt(lines: readonly string[], index: number): boolean {
 
 // A focused numbered line is a choice only with its options: another numbered line below it, or the option above it
 // when the focus is on the last one. A lone "❯ 1. Fix the build" is text in the input field, not an open question.
-function focusedChoiceAt(lines: readonly string[], index: number): boolean {
+export function focusedChoiceAt(lines: readonly string[], index: number): boolean {
   if (!FOCUSED_CHOICE_LINE.test(lines[index]!)) return false;
   return (
     NUMBERED_CHOICE_LINE.test(lines[index - 1] ?? '') ||

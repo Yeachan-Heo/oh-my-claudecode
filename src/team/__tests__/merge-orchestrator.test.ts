@@ -1987,6 +1987,70 @@ describe('leader reflog ancestry batching', () => {
 // Worker reflog read
 // ---------------------------------------------------------------------------
 
+describe('carried dropped commits while the worker state is unknown', () => {
+  it('records the dropped commit the worker carries without holding the worker', async () => {
+    const repoRoot = makeRepoRoot();
+    try {
+      const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
+      defaultHappyPath(repoRoot, cfg.leaderBranch);
+
+      // The leader dropped this commit, and the worker carries its edited change under its own commit id.
+      const droppedSha = 'd'.repeat(40);
+      const parentSha = 'c'.repeat(40);
+      const workerSha = '4'.repeat(40);
+      const branchName = `omc-team/${cfg.teamName}/${sanitizeName('alice')}`;
+      undoneChange.droppedCommit = droppedSha;
+      try {
+        // The worker does not descend from the leader base, so no base is known and its state stays unknown.
+        mocks.handlers.unshift({
+          match: (args) => args[0] === 'merge-base' && args[1] === '--is-ancestor' && args[3] === leaderHeadSha && args[4] === workerSha,
+          handler: () => ({ throwStatus: 1 }),
+        });
+        on(
+          (args) => args[0] === 'rev-parse' && args[1] === `refs/heads/${branchName}`,
+          () => `${workerSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'reflog' && args[1] === 'show',
+          () => `${droppedSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'rev-parse' && args[1] === '--verify' && args[3] === `${droppedSha}^`,
+          () => `${parentSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'cat-file' && args[1] === '--batch-check',
+          (_args, _cwd, options) => (options?.input ?? '').split('\n').filter(Boolean).map((sha) => `${sha} commit 123`).join('\n'),
+        );
+        on(
+          (args) => args[0] === 'rev-list' && args[1] === '--no-walk',
+          () => `${droppedSha}\n`,
+        );
+        on(
+          (args) => args[0] === 'log' && args.includes('-g'),
+          () => `${droppedSha}\n`,
+        );
+
+        const handle = await startMergeOrchestrator(cfg);
+        await handle.registerWorker('alice', leaderHeadSha);
+
+        // The dropped commit is recorded under the worker branch, so the record stays when the worker reflog expires.
+        const carriedPins = mocks.calls.filter((call) => call.args[0] === 'update-ref'
+          && String(call.options?.input).includes(`carried/${branchName}/${droppedSha}`));
+        expect(carriedPins.length).toBeGreaterThan(0);
+        // Unknown is not withdrawn: no held ref is written for the worker.
+        expect(mocks.calls.some((call) => call.args[0] === 'update-ref' && call.args.some((arg) => arg.includes('/held/')))).toBe(false);
+
+        await handle.drainAndStop();
+      } finally {
+        undoneChange.droppedCommit = undefined;
+      }
+    } finally {
+      rmSync(repoRoot, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('worker reflog read', () => {
   it('reads a worker reflog longer than the default 1 MiB output buffer', async () => {
     const repoRoot = makeRepoRoot();

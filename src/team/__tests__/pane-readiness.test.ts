@@ -211,6 +211,32 @@ describe('the input field holding text that mentions a choice', () => {
   });
 });
 
+describe('paneAcceptsReply with the reply on the input line', () => {
+  const REPLY = 'Please press the key: Esc to cancel';
+
+  it.each([
+    ['Claude', 'claude', '❯ Please press the key:\n  Esc to cancel\n'],
+    ['Codex', 'codex', '› Please press the key:\n  Esc to cancel\n'],
+  ] as const)('accepts a %s reply whose wrapped echo starts a row with the footer words', (_label, provider, screen) => {
+    expect(paneAcceptsReply(screen, false, provider)).toBe(false);
+    expect(paneAcceptsReply(screen, false, provider, REPLY)).toBe(true);
+  });
+
+  it('refuses a reply that does not hold the footer row below the echo', () => {
+    expect(paneAcceptsReply('❯ Please press the key:\n  Esc to cancel\n', false, 'claude', 'Please press the key.')).toBe(false);
+  });
+
+  it('refuses a Claude choice dialog with its footer below the reply', () => {
+    const dialog = 'Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel\n';
+    expect(paneAcceptsReply(dialog, false, 'claude', REPLY)).toBe(false);
+  });
+
+  it('refuses a Codex selection window for a typed reply', () => {
+    expect(paneAcceptsReply('Update available\n› 1. Update now\n  2. Skip\nPress enter to continue\n', false, 'codex', REPLY)).toBe(false);
+    expect(paneAcceptsReply('Update available\n› 1. Update now\n  2. Skip\n  Esc to cancel\n', false, 'codex', REPLY)).toBe(false);
+  });
+});
+
 describe('the Cursor input field', () => {
   it('reads an empty arrow prompt as ready and idle only with the Cursor patterns', () => {
     expect(paneLooksReady('→ ', 'cursor')).toBe(true);

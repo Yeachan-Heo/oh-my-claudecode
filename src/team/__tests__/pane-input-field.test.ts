@@ -117,6 +117,21 @@ describe('readPaneInputField', () => {
     expect(inputFieldHolds(field, '2. Skip')).toBe(false);
   });
 
+  it('reads a numbered Codex draft with an Esc to cancel continuation row as text', () => {
+    expect(readPaneInputField('› 1. Fix the build\n  Esc to cancel'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: '1. Fix the build\n  Esc to cancel', styled: false });
+  });
+
+  it('keeps a Codex selection with its options and an Esc to cancel footer as unknown', () => {
+    const field = readPaneInputField('Update available\n› 1. Update now\n  2. Skip\n  Esc to cancel');
+    expect(field).toEqual({ kind: 'unknown' });
+    expect(inputFieldHolds(field, '1. Update now')).toBe(false);
+  });
+
+  it('keeps a numbered Codex draft with two options and an Esc to cancel row as unknown', () => {
+    expect(readPaneInputField('› 1. Fix the build\n  2. Run the tests\n  Esc to cancel')).toEqual({ kind: 'unknown' });
+  });
+
   it('keeps blank lines inside a Codex draft and does not match only the first line', () => {
     const field = readPaneInputField('› first\n  \n  second');
     expect(field).toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n\n  second', styled: false });

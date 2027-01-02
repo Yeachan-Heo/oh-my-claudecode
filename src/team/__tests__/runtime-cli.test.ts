@@ -456,6 +456,39 @@ describe('runtime-cli terminal preservation helper', () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+  it('writes the shutdown hint into the terminal result artifact', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-terminal-hint-'));
+    const jobsDir = mkdtempSync(join(tmpdir(), 'runtime-cli-terminal-hint-jobs-'));
+    try {
+      const teamName = 'runtime-cli-hint';
+      const stateRoot = join(cwd, '.omc', 'state', 'team', teamName);
+      mkdirSync(join(stateRoot, 'tasks'), { recursive: true });
+
+      const result = buildTerminalCliResult(stateRoot, teamName, 'complete', 1, Date.now() - 1_000, INSTANCE_ID);
+      await writeResultArtifact(result.output, '2026-03-02T12:00:00.000Z', 'job-hint', jobsDir);
+
+      const payload = JSON.parse(readFileSync(join(jobsDir, 'job-hint-result.json'), 'utf-8')) as { notice?: string };
+      expect(payload.notice).toBe(result.notice);
+      expect(payload.notice).toContain(`omc team shutdown ${teamName}`);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(jobsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves the notice key out of a snapshot that is not a terminal phase', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-snapshot-no-hint-'));
+    try {
+      const teamName = 'runtime-cli-no-hint';
+      const stateRoot = join(cwd, '.omc', 'state', 'team', teamName);
+      mkdirSync(join(stateRoot, 'tasks'), { recursive: true });
+
+      const output = buildCliOutput(stateRoot, teamName, 'completed', 1, Date.now() - 1_000, INSTANCE_ID);
+      expect(output).not.toHaveProperty('notice');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('runtime-cli terse-final output fallback', () => {
