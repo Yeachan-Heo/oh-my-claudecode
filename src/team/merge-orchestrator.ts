@@ -1572,13 +1572,15 @@ export async function startMergeOrchestrator(
   }
 
   /**
-   * Whether a leader commit is the merge that published this worker's own branch: its second parent was that branch's tip.
+   * Whether a leader commit is the merge that published this worker's own branch: its second parent was that branch's tip, and it
+   * brought the leader nothing else. Someone who merges by hand can add a change of the leader to the merge commit.
    * What a worker may publish again after such a merge was undone is decided by the withdrawal records, not by the dropped merge.
    */
   function publishedWorker(workerBranch: string, sha: string): boolean {
-    const [, second, ...more] = gitOutput(config.repoRoot, 'rev-parse', `${sha}^@`).split('\n').filter(Boolean);
-    if (!second || more.length > 0) return false;
-    return gitOutput(config.repoRoot, 'log', '-g', '--format=%H', `refs/heads/${workerBranch}`, '--').split('\n').includes(second);
+    const [first, second, ...more] = gitOutput(config.repoRoot, 'rev-parse', `${sha}^@`).split('\n').filter(Boolean);
+    if (!first || !second || more.length > 0) return false;
+    return gitOutput(config.repoRoot, 'log', '-g', '--format=%H', `refs/heads/${workerBranch}`, '--').split('\n').includes(second)
+      && remerge(config.repoRoot, second, sha, first) === 'same';
   }
 
   /**

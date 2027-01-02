@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { commit, config, dropAfterMerge, fixture, git, leaderFiles, mergeLeader, poll, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
+import { commit, config, dropAfterMerge, fixture, git, leaderFiles, mergeLeader, poll, restoredText, start, useDroppedCommitFixture } from './helpers/dropped-commit-fixture.js';
 import { orchestratorEventLogPath, readEventLog } from './helpers/git-fixture.js';
 
 describe('dropped leader commits that a worker still has', () => {
@@ -523,5 +523,38 @@ describe('dropped leader commits that a worker still has', () => {
     expect(leaderFiles()).toContain('leader-own.txt');
     expect(git(config.repoRoot, 'show', `${config.leaderBranch}:x.ts`)).toBe(body('--------', 'middle').trim());
     expect((await handle.drainAndStop()).unmerged).toEqual([]);
+  });
+
+  it.each([
+    ['adds a file', 'leader-only.txt', 'leader only work\n', false],
+    ['edits a file of the leader', 'shared.ts', restoredText('const edited = true;'), false],
+    ['adds nothing', undefined, '', true],
+  ])('when the leader drops its own merge of a worker that %s, and restores the worker commit, merges the squashed worker only without that', async (_name, path, content, expected) => {
+    const worker = fixture.workers[0]!;
+    const cwd = worker.worktreePath;
+    commit(config.repoRoot, 'shared.ts', restoredText());
+    git(cwd, 'reset', '--hard', config.leaderBranch);
+    const base = fixture.getBranchSha(config.leaderBranch);
+    const handle = await start(base);
+    const own = commit(cwd, 'worker.txt', 'worker work\n');
+    git(config.repoRoot, 'merge', '--no-ff', '--no-commit', own);
+    if (path) {
+      writeFileSync(join(config.repoRoot, path), content);
+      git(config.repoRoot, 'add', '--', path);
+    }
+    git(config.repoRoot, 'commit', '-m', 'Merge the worker by hand');
+    git(cwd, 'merge', '--ff-only', config.leaderBranch);
+    writeFileSync(join(cwd, 'newer.txt'), 'newer work\n');
+    git(cwd, 'add', '--', 'newer.txt');
+    git(cwd, 'reset', '--soft', base);
+    git(cwd, 'commit', '-m', 'Squash all work');
+    git(config.repoRoot, 'reset', '--hard', base);
+    git(config.repoRoot, 'cherry-pick', own);
+    await poll(handle);
+
+    expect(leaderFiles()).not.toContain('leader-only.txt');
+    expect(git(config.repoRoot, 'show', `${config.leaderBranch}:shared.ts`)).toBe(restoredText().trim());
+    expect(leaderFiles().includes('newer.txt')).toBe(expected);
+    expect((await handle.drainAndStop()).unmerged).toHaveLength(expected ? 0 : 1);
   });
 });
