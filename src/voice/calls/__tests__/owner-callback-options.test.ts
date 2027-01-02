@@ -68,7 +68,7 @@ describe('owner callback options', () => {
   }
 
   /** The owner calls with this CallSid. Every call gets the busy reject; returns its body. */
-  function ring(callback: OwnerCallback, callSid: string): string {
+  function ring(callback: OwnerCallback, callSid: string): string | undefined {
     return callback.answer({ From: OWNER, To: TWILIO, CallSid: callSid }).body;
   }
 

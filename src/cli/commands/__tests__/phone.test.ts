@@ -705,7 +705,7 @@ describe('omc phone remove', () => {
     io = new FakeIo([], () => ok(''));
     expect(await run('remove')).toBe(0);
     expect(io.commands.some((command) => command.args[1]?.includes('twilio_trunk.remove'))).toBe(true);
-    expect(allText()).toContain('the trunks and the files are deleted');
+    expect(allText()).toContain('the trunks are deleted, and the files are deleted');
     expect(existsSync(phonePaths().root)).toBe(false);
   });
 

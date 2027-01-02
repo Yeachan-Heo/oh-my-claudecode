@@ -173,8 +173,10 @@ export async function removePhone({
   if (incomingOn) removed.push('the incoming calls are off');
   if (trunks) removed.push('the trunks are deleted');
   if (ownLivekit) removed.push('your own LiveKit is removed');
+  // The files close the list, which reads "a, b, and c". The first item is always present.
   removed.push('the files are deleted');
-  io.print(`The phone is removed: ${removed.join(', ')}.`);
+  const last = removed.pop();
+  io.print(`The phone is removed: ${removed.join(', ')}, and ${last}.`);
   return 0;
 }
 
