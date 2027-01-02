@@ -480,6 +480,7 @@
     { "name": "runs", "class": "not-memory", "reason": "folder of run records: research runs, session-end jobs and the runs ledger, no memory text" },
     { "name": "sandboxes", "class": "not-memory", "reason": "folder of the local sandbox worktrees: code checkouts, no memory text" },
     { "name": "savings.jsonl", "class": "not-memory", "reason": "log of the savings of the output compression, no memory text" },
+    { "name": "scale-up-services.json", "class": "not-memory", "reason": "receipt of the team services after a scale-up: instance, operation and owner ids, no memory text" },
     { "name": "scheduled-wakeup-state.json", "class": "not-memory", "reason": "state of the scheduled wakeup of a session, no memory text" },
     { "name": "secret.json", "class": "not-memory", "reason": "bearer secret of the relay connector, kept in a 0600 file; not a memory store" },
     { "name": "semantic-index", "class": "not-memory", "reason": "SQLite index of the code chunks and their vectors, built from code files, no memory text" },
