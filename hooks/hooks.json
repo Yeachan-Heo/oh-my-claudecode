@@ -233,7 +233,7 @@
     ],
     "PermissionDenied": [
       {
-        "matcher": "Bash|Monitor",
+        "matcher": "Bash|Monitor|PowerShell|Agent|Task",
         "hooks": [
           {
             "type": "command",
@@ -241,7 +241,8 @@
             "timeout": 5,
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/scripts/run.cjs",
-              "${CLAUDE_PLUGIN_ROOT}/scripts/check-queue-release.mjs"
+              "${CLAUDE_PLUGIN_ROOT}/scripts/check-queue-release.mjs",
+              "PermissionDenied"
             ]
           }
         ]
