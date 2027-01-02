@@ -3,7 +3,8 @@
  * consulted, so the same snapshot gives the same result, whatever the order of its rows.
  *
  * Every source field ends up on a page, in the local import journal, or in `omitted` with the reason it was left out. A page keeps
- * its source in `imported_from`. The journal keeps the values that stay local: the key, the source digest, the page name,
+ * its source in `imported_from`. A body that ends with `(plik: <absolute path>)` also keeps that file as a `mirror:` source, as
+ * memory_save does. The journal keeps the values that stay local: the key, the source digest, the page name,
  * `accessed_at`. Names, dates and tags follow src/hooks/wiki: titleToSlug names the page, and
  * serializePage writes it.
  */
@@ -15,6 +16,7 @@ import {
   type WikiPage,
   type WikiPageFrontmatter,
 } from '../../hooks/wiki/types.js';
+import { MIRROR_SOURCE_PREFIX } from '../memory/source-presence.js';
 import { normalizedDigest } from './imported.js';
 import {
   type ReverieEntity,
@@ -45,6 +47,10 @@ const MISSING_TARGET_REASON = 'replacement target is missing from the database';
 const FACT_NOT_IMPORTED_REASON = 'the replaced fact has no imported page';
 const SAME_NAME_REASON = 'another entity with this name is already in about; one name is kept';
 const NOT_FINITE_REASON = 'the source number is infinite; JSON cannot hold it, so it is left out';
+/** The text that ends a body when the body mirrors a file: `(plik: <path>)`. */
+const MIRROR_MARK = '(plik: ';
+/** A path that starts at a root: a slash, a Windows drive (`C:\` or `C:/`) or a share (`\\`). */
+const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 
 export type ReverieConfidence = 'high' | 'medium' | 'low';
 
@@ -313,6 +319,35 @@ function entityDraft(entity: ReverieEntity, omitted: ReverieOmission[]): Draft |
   };
 }
 
+/**
+ * True when every parenthesis of the path closes one it opened before it, so the bracket that ends the text closes the marker.
+ * A marker in the middle of a sentence is then not read as a mirror: its path would end early and leave a `)` open.
+ */
+function balancedParentheses(text: string): boolean {
+  let depth = 0;
+  for (const char of text) {
+    if (char === '(') depth += 1;
+    if (char === ')') depth -= 1;
+    if (depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+/**
+ * The file a body mirrors: the absolute path of a `(plik: <path>)` that ends the text, after a space or at the start. A marker in
+ * the middle of the text, or one with a relative or padded path, is plain text. The body is not changed.
+ */
+function mirrorPathOf(body: string): string | null {
+  const text = body.trimEnd();
+  if (!text.endsWith(')')) return null;
+  const start = text.lastIndexOf(MIRROR_MARK);
+  if (start === -1 || (start > 0 && !/\s/.test(text.charAt(start - 1)))) return null;
+  const path = text.slice(start + MIRROR_MARK.length, -1);
+  const mirrors =
+    ABSOLUTE_PATH.test(path) && path === path.trim() && !/\p{Cc}/u.test(path) && balancedParentheses(path);
+  return mirrors ? path : null;
+}
+
 function keyDigest(draft: Draft): string {
   return draft.key.slice(0, KEY_DIGEST_CHARS);
 }
@@ -359,6 +394,7 @@ function missingReason(index: Index, id: string): string {
 
 /** The page for one draft: its frontmatter, its `imported_from` and the digest of the page as written. */
 function buildPage(draft: Draft, sourceDigest: string): WikiPage {
+  const mirror = mirrorPathOf(draft.body);
   const importedFrom: WikiImportedFrom = {
     system: REVERIE_SYSTEM,
     id: draft.id,
@@ -379,7 +415,7 @@ function buildPage(draft: Draft, sourceDigest: string): WikiPage {
     tags: draft.tags,
     created: draft.created,
     updated: draft.created,
-    sources: [],
+    sources: mirror === null ? [] : [`${MIRROR_SOURCE_PREFIX}${mirror}`],
     links: [],
     category: PAGE_CATEGORY,
     confidence: confidenceLevel(draft.confidence),
@@ -474,7 +510,8 @@ export function mapReverieSnapshot(snapshot: ReverieSnapshot): ReverieMapping {
       omit('entity_mentions', mention.entityId, 'entity_id', missingReason(entityIndex, mention.entityId));
     }
     if (memory === undefined || entity === undefined) continue;
-    const label = flat(entity.name);
+    // An entity with no name is named by the tail of its id, as its page is titled, so the mention still names it.
+    const label = flat(entity.name) || idTail(entity.id);
     if (label !== '') {
       const nameKey = `${memory.id}\n${label}`;
       const holder = namedBy.get(nameKey);

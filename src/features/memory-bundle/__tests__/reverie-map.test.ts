@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { serializePage, titleToSlug } from '../../../hooks/wiki/storage.js';
 import type { WikiPage } from '../../../hooks/wiki/types.js';
+import { normalizedDigest } from '../imported.js';
 import {
   type ReverieEntity,
   type ReverieEpisode,
@@ -570,6 +571,136 @@ describe('mapReverieSnapshot', () => {
       expect(page.frontmatter.imported_from?.confidence).toBe(raw ?? undefined);
     });
   }
+
+  it.each([
+    ['with a path with spaces', 'Refunds go to the card (plik: /home/ana/my notes/refund spec.md)', '/home/ana/my notes/refund spec.md'],
+    ['with a Windows drive path', 'Refunds go to the card (plik: C:\\Users\\Ana\\Docs (old)\\refund spec.md)', 'C:\\Users\\Ana\\Docs (old)\\refund spec.md'],
+    ['with a Windows path with slashes', 'Refunds go to the card (plik: D:/Docs/refund.md)', 'D:/Docs/refund.md'],
+    ['with a share path', 'Refunds go to the card (plik: \\\\server\\share\\refund.md)', '\\\\server\\share\\refund.md'],
+  ])('keeps the file named at the end of the text as a mirror source, %s, and the text as written', (_label, content, path) => {
+    const mapping = mapReverieSnapshot({ ...emptySnapshot(), facts: [fact({ id: 'f-mirr0001', content })] });
+
+    const page = pageOf(mapping, 'f-mirr0001');
+    expect(page.frontmatter.sources).toEqual([`mirror:${path}`]);
+    expect(page.content).toBe(content);
+  });
+
+  it.each([
+    ['in the middle of a sentence', 'Refunds (plik: /home/ana/refund.md) go to the card.'],
+    ['followed by another parenthesis at the end', 'Refunds (plik: /home/ana/refund.md) go to the card (see notes)'],
+    ['with a relative path', 'Refunds go to the card (plik: notes/refund.md)'],
+    ['glued to the word before it', 'Refunds go to the card(plik: /home/ana/refund.md)'],
+    ['with a padded path', 'Refunds go to the card (plik: /home/ana/refund.md )'],
+    ['with a parenthesis that never closes', 'Refunds go to the card (plik: /home/ana/refund (old.md)'],
+  ])('keeps a file mentioned %s as plain text, with no mirror source', (_label, content) => {
+    const mapping = mapReverieSnapshot({ ...emptySnapshot(), facts: [fact({ id: 'f-mirr0001', content })] });
+
+    const page = pageOf(mapping, 'f-mirr0001');
+    expect(page.frontmatter.sources).toEqual([]);
+    expect(page.content).toBe(content);
+  });
+
+  it('keeps the page digest of a mirror page so a second import finds it unchanged', () => {
+    const snapshot: ReverieSnapshot = {
+      ...emptySnapshot(),
+      facts: [fact({ id: 'f-mirr0001', content: 'Refunds go to the card (plik: /home/ana/my notes/refund spec.md)' })],
+    };
+
+    const first = mapReverieSnapshot(snapshot);
+    const again = mapReverieSnapshot(snapshot);
+
+    expect(again.pages).toEqual(first.pages);
+    expect(again.journal).toEqual(first.journal);
+    const page = pageOf(first, 'f-mirr0001');
+    const stored = page.frontmatter.imported_from;
+    if (stored === undefined) throw new Error('no imported_from');
+    // The stored digest is the digest of the page without it, which is how a later import reads the page back.
+    const { page_digest: digest, ...importedFrom } = stored;
+    const readBack: WikiPage = { ...page, frontmatter: { ...page.frontmatter, imported_from: importedFrom } };
+    expect(normalizedDigest(serializePage(readBack))).toBe(digest);
+  });
+
+  it('names a mention of an entity with no name by the tail of its id, as its page is titled', () => {
+    const mapping = mapReverieSnapshot({
+      ...emptySnapshot(),
+      facts: [fact({ id: 'f-aaaa0001', content: 'Alpha note' })],
+      entities: [entity({ id: 'n-0badbeef', name: '  ' })],
+      mentions: [{ memoryId: 'f-aaaa0001', entityId: 'n-0badbeef', role: null }],
+    });
+
+    expect(pageOf(mapping, 'f-aaaa0001').frontmatter.about).toEqual(['0badbeef']);
+    expect(pageOf(mapping, 'n-0badbeef').frontmatter.title).toBe('0badbeef');
+  });
+
+  it('keeps a link of a kind outside the link rules in imported_from.edges and in the links to map', () => {
+    const mapping = mapReverieSnapshot({
+      ...emptySnapshot(),
+      facts: [fact({ id: 'f-aaaa0001', content: 'Alpha note' }), fact({ id: 'f-bbbb0002', content: 'Beta note' })],
+      edges: [
+        { srcId: 'f-aaaa0001', dstId: 'f-bbbb0002', edgeType: 'RELATED_TO', weight: null, createdAt: null },
+        { srcId: 'f-aaaa0001', dstId: 'f-bbbb0002', edgeType: 'is part of', weight: null, createdAt: null },
+      ],
+    });
+
+    const alpha = pageOf(mapping, 'f-aaaa0001');
+    const beta = pageOf(mapping, 'f-bbbb0002');
+    expect(alpha.frontmatter.imported_from?.edges).toHaveLength(2);
+    expect(alpha.frontmatter.imported_from?.edges).toEqual(
+      expect.arrayContaining([
+        { to: 'f-bbbb0002', type: 'RELATED_TO' },
+        { to: 'f-bbbb0002', type: 'is part of' },
+      ]),
+    );
+    expect(mapping.links).toHaveLength(2);
+    expect(mapping.links).toEqual(
+      expect.arrayContaining([
+        { from: alpha.filename, to: beta.filename, type: 'RELATED_TO' },
+        { from: alpha.filename, to: beta.filename, type: 'is part of' },
+      ]),
+    );
+    expect(mapping.omitted.some((item) => item.table === 'memory_edges')).toBe(false);
+  });
+
+  it('keeps a link from an entry to an entity in imported_from.edges, its name in about and its link to the entity page', () => {
+    const mapping = mapReverieSnapshot({
+      ...emptySnapshot(),
+      facts: [fact({ id: 'f-aaaa0001', content: 'Alpha note' })],
+      entities: [entity({ id: 'n-0badbeef', name: 'Redis' })],
+      mentions: [{ memoryId: 'f-aaaa0001', entityId: 'n-0badbeef', role: null }],
+      edges: [{ srcId: 'f-aaaa0001', dstId: 'n-0badbeef', edgeType: 'uses', weight: null, createdAt: null }],
+    });
+
+    const alpha = pageOf(mapping, 'f-aaaa0001');
+    expect(alpha.frontmatter.about).toEqual(['Redis']);
+    expect(alpha.frontmatter.imported_from?.edges).toEqual([{ to: 'n-0badbeef', type: 'uses' }]);
+    expect(mapping.links).toEqual([{ from: alpha.filename, to: pageOf(mapping, 'n-0badbeef').filename, type: 'uses' }]);
+  });
+
+  it('keeps a fact-episode link in imported_from.edges and its link to the episode page', () => {
+    const mapping = mapReverieSnapshot({
+      ...emptySnapshot(),
+      facts: [fact({ id: 'f-aaaa0001', content: 'Alpha note' })],
+      episodes: [episode({ id: 'e-eeee0005', situation: 'Deploy broke' })],
+      legacyLinks: [{ factId: 'f-aaaa0001', episodeId: 'e-eeee0005', linkType: 'evidence' }],
+    });
+
+    const alpha = pageOf(mapping, 'f-aaaa0001');
+    expect(alpha.frontmatter.imported_from?.edges).toEqual([{ to: 'e-eeee0005', type: 'evidence' }]);
+    expect(mapping.links).toEqual([{ from: alpha.filename, to: pageOf(mapping, 'e-eeee0005').filename, type: 'evidence' }]);
+  });
+
+  it('keeps an edge whose other end has no page in imported_from.edges, with no link', () => {
+    const mapping = mapReverieSnapshot({
+      ...emptySnapshot(),
+      facts: [fact({ id: 'f-aaaa0001', content: 'Alpha note' })],
+      edges: [{ srcId: 'f-aaaa0001', dstId: 'f-gone0002', edgeType: 'RELATED_TO', weight: 0.4, createdAt: null }],
+    });
+
+    expect(pageOf(mapping, 'f-aaaa0001').frontmatter.imported_from?.edges).toEqual([
+      { to: 'f-gone0002', type: 'RELATED_TO', weight: 0.4 },
+    ]);
+    expect(mapping.links).toEqual([]);
+  });
 
   it('changes the source digest with a link and not with an access time', () => {
     const base = fact({ id: 'f-aaaa0001', content: 'Alpha note', accessedAt: '2027-01-01T09:00:00.000Z' });
