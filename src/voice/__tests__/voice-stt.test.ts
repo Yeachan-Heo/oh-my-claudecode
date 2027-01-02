@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { createServer, type Server } from "http";
@@ -530,6 +531,17 @@ describe("speech recognition with disableExternalLLM", () => {
     mkdirSync(join(dir, "other"));
     await expect(transcribe(audio, { env, projectDirs: [join(dir, "other")] })).resolves.toEqual({ text: "remote text" });
     await expect(transcribe(audio, { env })).rejects.toThrow(REFUSED);
+  });
+
+  it.skipIf(process.platform === "win32")("does not wait on a config file that is a named pipe", () => {
+    mkdirSync(join(dir, "sub", ".claude"), { recursive: true });
+    execFileSync("mkfifo", [join(dir, "sub", ".claude", "omc.jsonc")]);
+    mkdirSync(join(dir, ".claude"));
+    writeFileSync(join(dir, ".claude", "omc.jsonc"), '{ "security": { "disableExternalLLM": true } }');
+    const reader = new URL("../../../scripts/lib/external-llm.mjs", import.meta.url).href;
+    const script = `import { externalLlmDisabledIn } from ${JSON.stringify(reader)}; console.log(externalLlmDisabledIn(process.argv.slice(1)))`;
+    const args = ["--input-type=module", "-e", script, join(dir, "sub"), dir];
+    expect(execFileSync(process.execPath, args, { encoding: "utf8", timeout: 10_000 }).trim()).toBe("true");
   });
 
   it("goes on to a local recognizer in the queue", async () => {
