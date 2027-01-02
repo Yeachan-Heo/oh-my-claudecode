@@ -41,7 +41,7 @@ import {
 import { writeRuntimeFile } from '../../phone/python-env.js';
 import { removePhone } from '../../phone/remove.js';
 import { PROMPT_DEFAULT_WAIT_MS, promptSession } from '../../phone/sessions.js';
-import { readSecrets } from '../../phone/secrets.js';
+import { secretForRun } from '../../phone/secrets.js';
 import { disablePhoneService, enablePhoneService, phoneServiceStatus } from '../../phone/service.js';
 import { runSetup, terminalSetupIo, type SetupIo } from '../../phone/setup.js';
 import type { Readiness, SessionDriver } from '../../phone/session-driver.js';
@@ -411,11 +411,7 @@ async function promptCommand(flags: PromptFlags): Promise<number> {
  * for this run only and is never printed or stored. An empty answer gives an empty string.
  */
 async function twilioTokenOrAsk(io: SetupIo): Promise<string> {
-  const fromEnvironment = process.env.OMC_TWILIO_AUTH_TOKEN?.trim();
-  if (fromEnvironment) return fromEnvironment;
-  const stored: string | undefined = readSecrets().OMC_TWILIO_AUTH_TOKEN;
-  if (stored?.trim()) return stored.trim();
-  return (await io.ask('Twilio Auth Token', { secret: true })).trim();
+  return (await secretForRun(io, 'OMC_TWILIO_AUTH_TOKEN', 'OMC_TWILIO_AUTH_TOKEN', 'Twilio Auth Token')).value;
 }
 
 async function missedCallOn(address: string, io: SetupIo): Promise<number> {

@@ -34,7 +34,7 @@ import {
   writeRuntimeFile,
   type RunCommand,
 } from './python-env.js';
-import { readSecrets, writeSecrets } from './secrets.js';
+import { readSecrets, secretForRun, writeSecrets } from './secrets.js';
 import type { DriverContext, SessionDriver } from './session-driver.js';
 
 /** The least Claude Code version that starts background sessions the phone can use. */
@@ -316,9 +316,11 @@ async function collect(io: SetupIo): Promise<Answers> {
   };
 
   const accountId = current.accountId || (await askUntil(io, 'Twilio Account SID (starts with AC)', (value) => (SID.test(value) ? null : 'The Account SID starts with AC and has 32 hex digits.')));
-  // A token already in secrets.env is used and not asked again; setup writes it back unchanged.
+  // A token from the environment or secrets.env is not asked again; setup writes the stored token back unchanged.
   const storedToken = stored[TWILIO_TOKEN] || undefined;
-  const token = fromEnv(TWILIO_TOKEN) ?? storedToken ?? (await io.ask('Twilio Auth Token', { secret: true })).trim();
+  const tokenSecret = await secretForRun(io, TWILIO_TOKEN, TWILIO_TOKEN, 'Twilio Auth Token');
+  if (tokenSecret.source === 'environment') fromEnvironment.push(TWILIO_TOKEN);
+  const token = tokenSecret.value;
   if (token === '') refuse('The Twilio Auth Token is needed.');
   const account = (await twilioGet(io, accountId, token, '.json')) as { type?: unknown };
 
@@ -327,15 +329,15 @@ async function collect(io: SetupIo): Promise<Answers> {
   const livekitUrl = livekitUrlFromEnv ?? (current.livekitUrl || (await askUntil(io, 'LiveKit server address (wss://...)', websocketProblem)));
 
   const secrets: Record<string, string> = {
-    LIVEKIT_API_KEY: await secretValue(io, stored, fromEnvironment, 'LIVEKIT_API_KEY', 'LiveKit API key', 'LIVEKIT_API_KEY'),
-    LIVEKIT_API_SECRET: await secretValue(io, stored, fromEnvironment, 'LIVEKIT_API_SECRET', 'LiveKit API secret', 'LIVEKIT_API_SECRET'),
-    OPENAI_API_KEY: await secretValue(io, stored, fromEnvironment, 'OPENAI_API_KEY', 'OpenAI API key', 'OPENAI_API_KEY'),
-    FISH_API_KEY: await secretValue(io, stored, fromEnvironment, 'FISH_API_KEY', 'Fish Audio API key', 'OMC_FISH_API_KEY'),
+    LIVEKIT_API_KEY: await secretValue(io, fromEnvironment, 'LIVEKIT_API_KEY', 'LiveKit API key', 'LIVEKIT_API_KEY'),
+    LIVEKIT_API_SECRET: await secretValue(io, fromEnvironment, 'LIVEKIT_API_SECRET', 'LiveKit API secret', 'LIVEKIT_API_SECRET'),
+    OPENAI_API_KEY: await secretValue(io, fromEnvironment, 'OPENAI_API_KEY', 'OpenAI API key', 'OPENAI_API_KEY'),
+    FISH_API_KEY: await secretValue(io, fromEnvironment, 'FISH_API_KEY', 'Fish Audio API key', 'OMC_FISH_API_KEY'),
     [SIP_PASSWORD]: stored[SIP_PASSWORD] || newSipPassword(),
   };
   // Only the claude-api model asks for the Anthropic key. Another model keeps a key already stored and takes none from the environment.
   if (current.model === 'claude-api') {
-    secrets.ANTHROPIC_API_KEY = await secretValue(io, stored, fromEnvironment, 'ANTHROPIC_API_KEY', 'Anthropic API key', 'ANTHROPIC_API_KEY');
+    secrets.ANTHROPIC_API_KEY = await secretValue(io, fromEnvironment, 'ANTHROPIC_API_KEY', 'Anthropic API key', 'ANTHROPIC_API_KEY');
   } else if (stored.ANTHROPIC_API_KEY) {
     secrets.ANTHROPIC_API_KEY = stored.ANTHROPIC_API_KEY;
   }
@@ -370,24 +372,21 @@ async function collect(io: SetupIo): Promise<Answers> {
   };
 }
 
-/** A key from the environment when it is set there, else the stored one, else typed in hidden. */
+/**
+ * A key for this run: from the environment, else secrets.env, else typed in hidden. An empty answer is a refusal. A key
+ * taken from the environment is named in fromEnvironment, for the summary.
+ */
 async function secretValue(
   io: SetupIo,
-  stored: Record<string, string>,
   fromEnvironment: string[],
   name: string,
   label: string,
   envName: string,
 ): Promise<string> {
-  const value = process.env[envName]?.trim();
-  if (value) {
-    fromEnvironment.push(envName);
-    return value;
-  }
-  if (stored[name]) return stored[name];
-  const typed = (await io.ask(label, { secret: true })).trim();
-  if (typed === '') refuse(`${label} is needed.`);
-  return typed;
+  const secret = await secretForRun(io, name, envName, label);
+  if (secret.source === 'environment') fromEnvironment.push(envName);
+  if (secret.value === '') refuse(`${label} is needed.`);
+  return secret.value;
 }
 
 /**

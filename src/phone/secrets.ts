@@ -49,6 +49,32 @@ export function readSecrets(): Record<string, string> {
   return values;
 }
 
+/** Where a secret of this run came from. */
+export type SecretSource = 'environment' | 'file' | 'asked';
+
+/** Asks a question whose answer is hidden. SetupIo.ask fits it. */
+export interface SecretAsker {
+  ask(question: string, options: { secret: true }): Promise<string>;
+}
+
+/**
+ * A secret for this run: the environment variable envName when it is set there, else the key `name` in secrets.env, else
+ * the answer to a hidden question with the text `label`. The value is trimmed and may be empty; the caller decides whether
+ * an empty value is a refusal. A value asked for is not stored.
+ */
+export async function secretForRun(
+  asker: SecretAsker,
+  name: string,
+  envName: string,
+  label: string,
+): Promise<{ value: string; source: SecretSource }> {
+  const fromEnvironment = process.env[envName]?.trim();
+  if (fromEnvironment) return { value: fromEnvironment, source: 'environment' };
+  const stored: string | undefined = readSecrets()[name];
+  if (stored?.trim()) return { value: stored.trim(), source: 'file' };
+  return { value: (await asker.ask(label, { secret: true })).trim(), source: 'asked' };
+}
+
 /**
  * Replaces the content of secrets.env with the keys given: the file ends up holding exactly these keys. Callers that
  * change one key read the file first and pass the whole set. The write is atomic and the file is mode 0600.

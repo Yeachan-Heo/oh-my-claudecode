@@ -27,7 +27,7 @@ import {
   venvPythonOf,
   voiceVersionDir,
 } from './process.js';
-import { readSecrets } from './secrets.js';
+import { readSecrets, secretForRun } from './secrets.js';
 import type { SessionDriver } from './session-driver.js';
 import { disablePhoneService } from './service.js';
 import { deleteTrunks, TRUNKS_BY_HAND, type SetupIo } from './setup.js';
@@ -175,11 +175,7 @@ function tokenOnce(io: SetupIo): () => Promise<string> {
 }
 
 async function tokenFromEnvironmentOrAsk(io: SetupIo): Promise<string> {
-  const fromEnvironment = process.env.OMC_TWILIO_AUTH_TOKEN?.trim();
-  if (fromEnvironment) return fromEnvironment;
-  const stored: string | undefined = readSecrets().OMC_TWILIO_AUTH_TOKEN;
-  if (stored?.trim()) return stored.trim();
-  return (await io.ask('Twilio Auth Token', { secret: true })).trim();
+  return (await secretForRun(io, 'OMC_TWILIO_AUTH_TOKEN', 'OMC_TWILIO_AUTH_TOKEN', 'Twilio Auth Token')).value;
 }
 
 /**

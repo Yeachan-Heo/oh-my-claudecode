@@ -6,7 +6,7 @@ import type { PhoneConfig } from '../config.js';
 import { phonePaths } from '../paths.js';
 import { type CommandResult, type RunCommand } from '../python-env.js';
 import { voiceEnvironment } from '../process.js';
-import { readSecrets, writeSecrets } from '../secrets.js';
+import { readSecrets, secretForRun, writeSecrets } from '../secrets.js';
 import { runSetup, type SetupIo } from '../setup.js';
 import type { SessionDriver } from '../session-driver.js';
 
@@ -177,7 +177,7 @@ describe('the Twilio auth token in omc phone setup', () => {
 });
 
 describe('the Twilio auth token in the voice process environment', () => {
-  const config = { livekitUrl: 'wss://lk.example.test' } as PhoneConfig;
+  const config = { livekitUrl: 'wss://lk.example.test', callNote: false } as PhoneConfig;
 
   it('is not passed to the voice process, whether the keys or the parent environment carry it', () => {
     const env = voiceEnvironment(
@@ -200,5 +200,52 @@ describe('the Twilio auth token in the voice process environment', () => {
     expect(env.LIVEKIT_API_SECRET).toBe(LIVEKIT_SECRET);
     expect(JSON.stringify(env)).not.toContain(STORED_TOKEN);
     expect(JSON.stringify(env)).not.toContain(ENV_TOKEN);
+  });
+});
+
+describe('the Twilio auth token of a run', () => {
+  const TYPED_TOKEN = 'twilio-typed-token-0001';
+
+  /** An asker that gives the answer and records each question with its options. */
+  function asker(answer: string) {
+    const calls: Array<[string, { secret: true }]> = [];
+    return {
+      calls,
+      ask: async (question: string, options: { secret: true }): Promise<string> => {
+        calls.push([question, options]);
+        return answer;
+      },
+    };
+  }
+
+  const run = (ask: ReturnType<typeof asker>) =>
+    secretForRun(ask, 'OMC_TWILIO_AUTH_TOKEN', 'OMC_TWILIO_AUTH_TOKEN', 'Twilio Auth Token');
+
+  it('the environment token comes first, and neither secrets.env nor the question is used', async () => {
+    writeSecrets({ OMC_TWILIO_AUTH_TOKEN: STORED_TOKEN });
+    const ask = asker(TYPED_TOKEN);
+    expect(await run(ask)).toEqual({ value: ENV_TOKEN, source: 'environment' });
+    expect(ask.calls).toEqual([]);
+  });
+
+  it('a token only in secrets.env is used, and no question is asked', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    writeSecrets({ OMC_TWILIO_AUTH_TOKEN: STORED_TOKEN });
+    const ask = asker(TYPED_TOKEN);
+    expect(await run(ask)).toEqual({ value: STORED_TOKEN, source: 'file' });
+    expect(ask.calls).toEqual([]);
+  });
+
+  it('asks hidden when neither the environment nor secrets.env has the token, trims the answer, and stores nothing', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    const ask = asker(`  ${TYPED_TOKEN}  `);
+    expect(await run(ask)).toEqual({ value: TYPED_TOKEN, source: 'asked' });
+    expect(ask.calls).toEqual([['Twilio Auth Token', { secret: true }]]);
+    expect(readSecrets()).not.toHaveProperty('OMC_TWILIO_AUTH_TOKEN');
+  });
+
+  it('an empty answer gives an empty value, for the caller to refuse', async () => {
+    delete process.env.OMC_TWILIO_AUTH_TOKEN;
+    expect(await run(asker('   '))).toEqual({ value: '', source: 'asked' });
   });
 });
