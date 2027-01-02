@@ -6,9 +6,10 @@ import { tmpdir } from 'os';
 import { execFileSync } from 'child_process';
 import { absPath, TeamPaths } from '../../../team/state-paths.js';
 import { isFormerLeaderSession, leaderMovedMessage, takeoverTeam, type TakeoverTeamResult } from '../../../team/team-takeover.js';
-import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
+import { teamCommand, parseTeamArgs, buildTeamLaunchTasks, resolveAvailableTeamName, resolveTeamFanoutLimit, resolveTeamShutdownTimeoutMs, splitTaskString, assertTeamSpawnAllowed } from '../team.js';
 import { executeTeamApiOperation } from '../../../team/api-interop.js';
 import { retryTeamTask } from '../../../team/task-retry.js';
+import { shutdownTeamV2 } from '../../../team/runtime-v2.js';
 import { teamCommandErrorText } from '../../../team/team-command-errors.js';
 import { readLocalTeams, type LocalTeam } from '../../../team/local-teams.js';
 import { runTeamStartPreflight } from '../../../team/start-preflight.js';
@@ -21,7 +22,7 @@ const autoMergeMocks = vi.hoisted(() => ({
   handOffAutoMergeService: vi.fn(),
 }));
 
-// Only the three runtime calls the start path makes are replaced; the rest of the module stays real.
+// Only the three runtime calls the start path makes and the shutdown call are replaced; the rest of the module stays real.
 vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../team/runtime-v2.js')>();
   return {
@@ -29,6 +30,7 @@ vi.mock('../../../team/runtime-v2.js', async (importOriginal) => {
     startTeamV2: autoMergeMocks.startTeamV2,
     monitorTeamV2: autoMergeMocks.monitorTeamV2,
     handOffAutoMergeService: autoMergeMocks.handOffAutoMergeService,
+    shutdownTeamV2: vi.fn(),
   };
 });
 
@@ -1635,6 +1637,110 @@ describe('omc team retry', () => {
     await teamCommand(['api', 'retry-task', '--help']);
     expect(logs[0]).toContain('Usage: omc team api retry-task');
     expect(logs[0]).toContain('override_reason');
+  });
+});
+
+describe('resolveTeamShutdownTimeoutMs', () => {
+  it('takes the flag over the config value, and the config value when there is no flag', () => {
+    expect(resolveTeamShutdownTimeoutMs('7000', 5000)).toStrictEqual({ timeoutMs: 7000 });
+    expect(resolveTeamShutdownTimeoutMs(undefined, 5000)).toStrictEqual({ timeoutMs: 5000 });
+  });
+
+  it('takes 30000 when neither the flag nor the key is set', () => {
+    expect(resolveTeamShutdownTimeoutMs(undefined, undefined)).toStrictEqual({ timeoutMs: 30_000 });
+  });
+
+  it.each([0, 600_001, 2.5, '5000', null])('keeps 30000 and warns for the invalid config value %j', (value) => {
+    const resolved = resolveTeamShutdownTimeoutMs(undefined, value);
+    expect(resolved.timeoutMs).toBe(30_000);
+    expect(resolved.warning).toContain('team.ops.shutdownTimeoutMs: invalid value');
+  });
+
+  it.each(['0', '600001', 'soon', '-5'])('keeps 30000 and warns for the invalid flag %j', (value) => {
+    const resolved = resolveTeamShutdownTimeoutMs(value, 5000);
+    expect(resolved.timeoutMs).toBe(30_000);
+    expect(resolved.warning).toContain('--timeout-ms: invalid value');
+  });
+});
+
+describe('omc team shutdown graceful wait', () => {
+  const SHUTDOWN_TEAM = 'shutdown-team';
+  const INSTANCE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  let cwd: string;
+  let xdg: string;
+  let errorSpy: MockInstance<typeof console.error>;
+
+  /** Writes the user config that loadConfig reads from XDG_CONFIG_HOME. */
+  async function writeUserConfig(config: Record<string, unknown>): Promise<void> {
+    await mkdir(join(xdg, 'claude-omc'), { recursive: true });
+    await writeFile(join(xdg, 'claude-omc', 'config.jsonc'), JSON.stringify(config));
+  }
+
+  /** Runs `omc team shutdown` with the given arguments after the team name, and returns the wait it passed to the shutdown. */
+  async function shutdownTimeoutOf(args: string[]): Promise<number | undefined> {
+    vi.mocked(readTeamConfig).mockResolvedValueOnce({ name: SHUTDOWN_TEAM, instance_id: INSTANCE_ID, workers: [] } as never);
+    vi.mocked(shutdownTeamV2).mockResolvedValueOnce({ outcome: 'cleaned' } as never);
+    await teamCommand(['shutdown', ...args]);
+    expect(shutdownTeamV2).toHaveBeenCalledTimes(1);
+    return vi.mocked(shutdownTeamV2).mock.calls[0][2]?.timeoutMs;
+  }
+
+  beforeEach(async () => {
+    cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-shutdown-cwd-')));
+    xdg = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-shutdown-xdg-')));
+    vi.stubEnv('XDG_CONFIG_HOME', xdg);
+    vi.stubEnv('OMC_STATE_DIR', realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-team-shutdown-state-'))));
+    vi.spyOn(process, 'cwd').mockReturnValue(cwd);
+    errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.mocked(shutdownTeamV2).mockClear();
+  });
+
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
+    await rm(cwd, { recursive: true, force: true });
+    await rm(xdg, { recursive: true, force: true });
+    process.exitCode = 0;
+  });
+
+  it('waits for team.ops.shutdownTimeoutMs when no flag is given', async () => {
+    await writeUserConfig({ team: { ops: { shutdownTimeoutMs: 5000 } } });
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM])).toBe(5000);
+    expect(errorSpy).not.toHaveBeenCalledWith(expect.stringContaining('shutdownTimeoutMs'));
+  });
+
+  it('lets --timeout-ms win over the config file, before or after the team name', async () => {
+    await writeUserConfig({ team: { ops: { shutdownTimeoutMs: 5000 } } });
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM, '--timeout-ms', '7000'])).toBe(7000);
+    expect(await shutdownTimeoutOf(['--timeout-ms', '7000', SHUTDOWN_TEAM])).toBe(7000);
+  });
+
+  it('keeps 30000 when neither the flag nor the key is set', async () => {
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM])).toBe(30_000);
+  });
+
+  it.each([0, 600_001, 2.5, '5000', null])('keeps 30000 and warns for the invalid config value %j', async (value) => {
+    await writeUserConfig({ team: { ops: { shutdownTimeoutMs: value } } });
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM])).toBe(30_000);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('team.ops.shutdownTimeoutMs: invalid value'));
+  });
+
+  it('keeps 30000 and warns for an invalid flag, even when the config value is valid', async () => {
+    await writeUserConfig({ team: { ops: { shutdownTimeoutMs: 5000 } } });
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM, '--timeout-ms', 'soon'])).toBe(30_000);
+    expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('--timeout-ms: invalid value "soon"'));
+  });
+
+  it('waits for no time with --force, and refuses --timeout-ms with it before any shutdown', async () => {
+    await writeUserConfig({ team: { ops: { shutdownTimeoutMs: 5000 } } });
+    expect(await shutdownTimeoutOf([SHUTDOWN_TEAM, '--force'])).toBe(0);
+
+    vi.mocked(shutdownTeamV2).mockClear();
+    await expect(teamCommand(['shutdown', SHUTDOWN_TEAM, '--force', '--timeout-ms', '7000'])).rejects.toThrow(
+      '--timeout-ms cannot be combined with --force',
+    );
+    expect(shutdownTeamV2).not.toHaveBeenCalled();
   });
 });
 

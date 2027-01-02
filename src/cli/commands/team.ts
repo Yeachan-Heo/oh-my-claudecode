@@ -4,7 +4,7 @@
  * Full team lifecycle for `omc team`:
  *   omc team [N:agent-type] "task"          Start team (spawns tmux worker panes)
  *   omc team status <team-name>             Monitor team status
- *   omc team shutdown <team-name> [--force] Shutdown team
+ *   omc team shutdown <team-name> [--force] [--timeout-ms <ms>] Shutdown team
  *   omc team release <team-name> <worker> [--force] Release one worker
  *   omc team api <operation> --input '...'  Worker CLI API
  */
@@ -66,6 +66,8 @@ const TEAM_START_VALUE_FLAGS = new Set(['--task', '--repos']);
 const CLOSED_LIST_LIMIT = 10;
 const MIN_WORKER_COUNT = 1;
 const MAX_WORKER_COUNT = 20;
+const SHUTDOWN_TIMEOUT_MS_DEFAULT = 30_000;
+const SHUTDOWN_TIMEOUT_MS_MAX = 600_000;
 const DEFAULT_TEAM_CLI_AGENT_TYPE: CliAgentType = 'claude';
 
 const PROVIDER_ERROR_HINTS: Record<string, string> = {
@@ -93,7 +95,7 @@ Usage: omc team [N:agent-type[:role]] [--new-window] [--auto-merge] [--no-decomp
        omc team sleep <team-name> [--json]
        omc team wake <team-name> [--wait <seconds>] [--report] [--json]
        omc team takeover <team-name> [--confirm <id>] [--json]
-       omc team shutdown <team-name> [--force]
+       omc team shutdown <team-name> [--force] [--timeout-ms <ms>]
        omc team release <team-name> <worker> [--force]
        omc team retry <team-name> <task-id> [--worker <name>] [--model <id>] [--effort <level>] [--override "<reason>"]
        omc team list|ls [--all] [--json]
@@ -168,6 +170,7 @@ Runtime safety:
   OMC_RUNTIME_V2=0|false|no|off is rejected before any native effects.
   This command reports only the tmux runtime-v2 outcome. An implicit team
   finishing does not make it succeed, and it does not finish an implicit team.
+  --timeout-ms <ms>  The wait for worker acks before shutdown: an integer from 1 to 600000. Default 30000 or team.ops.shutdownTimeoutMs.
   --force skips the task-status gate, the graceful waits, and the ownership checks of a worker with no recorded pane or with a pane whose ownership cannot be confirmed; the other cleanup verification still applies. After a successful shutdown the team's state is removed, tasks and messages included, unless the result is preserved.
   A starting worker that an interrupted scale-up left with no recorded pane keeps the team state even with --force, since its pane may
   still be alive; the shutdown error names the manual steps.
@@ -534,6 +537,34 @@ export function resolveTeamWorkerLimit(maxAgents: unknown): { limit: number; war
   return {
     limit: MAX_WORKER_COUNT,
     warning: `[OMC] team.ops.maxAgents: invalid value ${JSON.stringify(maxAgents)}; expected an integer from ${MIN_WORKER_COUNT} to ${MAX_WORKER_COUNT}. Using ${MAX_WORKER_COUNT}.`,
+  };
+}
+
+/**
+ * The graceful wait of `omc team shutdown` in milliseconds. `--timeout-ms` wins over `team.ops.shutdownTimeoutMs`; with neither,
+ * or with a value that is not an integer from 1 to SHUTDOWN_TIMEOUT_MS_MAX, the wait is SHUTDOWN_TIMEOUT_MS_DEFAULT. A bad value
+ * returns a warning for stderr and never blocks a shutdown.
+ */
+export function resolveTeamShutdownTimeoutMs(
+  timeoutMsFlag: string | undefined,
+  shutdownTimeoutMs: unknown,
+): { timeoutMs: number; warning?: string } {
+  const value = timeoutMsFlag === undefined
+    ? shutdownTimeoutMs
+    : /^\d+$/.test(timeoutMsFlag) ? Number(timeoutMsFlag) : timeoutMsFlag;
+  if (value === undefined) return { timeoutMs: SHUTDOWN_TIMEOUT_MS_DEFAULT };
+  if (
+    typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= SHUTDOWN_TIMEOUT_MS_MAX
+  ) {
+    return { timeoutMs: value };
+  }
+  const source = timeoutMsFlag === undefined ? 'team.ops.shutdownTimeoutMs' : '--timeout-ms';
+  return {
+    timeoutMs: SHUTDOWN_TIMEOUT_MS_DEFAULT,
+    warning: `[OMC] ${source}: invalid value ${JSON.stringify(value)}; expected an integer from 1 to ${SHUTDOWN_TIMEOUT_MS_MAX}. Using ${SHUTDOWN_TIMEOUT_MS_DEFAULT}.`,
   };
 }
 
@@ -2378,7 +2409,7 @@ function unrecordedStartingPaneAdvice(config: TeamConfig, cwd: string, teamName:
   return `\n${steps.join(' ')}`;
 }
 
-async function handleTeamShutdown(teamName: string, cwd: string, force: boolean): Promise<void> {
+async function handleTeamShutdown(teamName: string, cwd: string, force: boolean, timeoutMsFlag: string | undefined): Promise<void> {
   const { readTeamConfig } = await import('../../team/monitor.js');
   const { shutdownTeamV2, cleanupStaleReservations } = await import('../../team/runtime-v2.js');
   
@@ -2408,10 +2439,16 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     return;
   }
   
+  let timeoutMs = 0;
+  if (!force) {
+    const resolved = resolveTeamShutdownTimeoutMs(timeoutMsFlag, loadConfig().team?.ops?.shutdownTimeoutMs);
+    if (resolved.warning) console.error(resolved.warning);
+    timeoutMs = resolved.timeoutMs;
+  }
   const shutdown = await shutdownTeamV2(teamName, cwd, {
     instanceId,
     force,
-    timeoutMs: force ? 0 : 30_000,
+    timeoutMs,
     closedBy: 'command',
   });
   if (shutdown.outcome !== 'cleaned') {
@@ -2422,6 +2459,24 @@ async function handleTeamShutdown(teamName: string, cwd: string, force: boolean)
     throw new Error(`Team shutdown ${shutdown.outcome}: ${detail}${advice}`);
   }
   console.log(`Team shutdown complete: ${teamName}`);
+}
+
+const TEAM_SHUTDOWN_USAGE = 'Usage: omc team shutdown <team-name> [--force] [--timeout-ms <ms>]';
+
+/** Reads `omc team shutdown` arguments; args[0] is the subcommand. Flags other than --timeout-ms are ignored, as before. */
+function parseTeamShutdownArgs(args: string[]): { typed: string | undefined; force: boolean; timeoutMsFlag: string | undefined } {
+  let typed: string | undefined;
+  let timeoutMsFlag: string | undefined;
+  for (let index = 1; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--timeout-ms') {
+      timeoutMsFlag = args[++index];
+      if (timeoutMsFlag === undefined || timeoutMsFlag.startsWith('--')) throw new Error(TEAM_SHUTDOWN_USAGE);
+    } else if (typed === undefined && !arg.startsWith('--')) {
+      typed = arg;
+    }
+  }
+  return { typed, force: args.includes('--force'), timeoutMsFlag };
 }
 
 const TEAM_RETRY_USAGE = 'Usage: omc team retry <team-name> <task-id> [--worker <name>] [--model <id>] [--effort <level>] [--override "<reason>"]';
@@ -3003,7 +3058,7 @@ async function handleTeamHooks(args: string[]): Promise<void> {
  *   omc team status <team-name>             -> Monitor
  *   omc team read <team-name> <worker>      -> What a worker did, from its conversation
  *   omc team wait <team-name> [options]     -> Block until the team needs attention
- *   omc team shutdown <team-name> [--force] -> Shutdown
+ *   omc team shutdown <team-name> [--force] [--timeout-ms <ms>] -> Shutdown
  *   omc team release <team-name> <worker> [--force] -> Release one worker
  *   omc team retry <team-name> <task-id> [...] -> Run a failed task again
  *   omc team api <operation> [--input] ...  -> Worker CLI API
@@ -3140,18 +3195,19 @@ export async function teamCommand(args: string[]): Promise<void> {
     return;
   }
 
-  // omc team shutdown <team-name> [--force]
+  // omc team shutdown <team-name> [--force] [--timeout-ms <ms>]
   if (subcommand === 'shutdown') {
-    const nameOrFlag = args.filter(a => !a.startsWith('--'));
-    const typed = nameOrFlag[1]; // skip 'shutdown' itself
-    if (!typed) throw new Error('Usage: omc team shutdown <team-name> [--force]');
+    const { typed, force, timeoutMsFlag } = parseTeamShutdownArgs(args);
+    if (!typed) throw new Error(TEAM_SHUTDOWN_USAGE);
+    if (force && timeoutMsFlag !== undefined) {
+      throw new Error('--timeout-ms cannot be combined with --force: --force skips the graceful wait.');
+    }
     const name = teamNameOf(typed);
-    const force = args.includes('--force');
     if (refuseForceOnCutName('shutdown', typed, name, force)) return;
     warnIfStoredAs(typed, name);
     try {
       if (await refuseFormerLeader(name, cwd, false)) return;
-      await handleTeamShutdown(name, cwd, force);
+      await handleTeamShutdown(name, cwd, force, timeoutMsFlag);
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;

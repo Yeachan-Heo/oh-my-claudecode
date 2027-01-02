@@ -15,6 +15,7 @@ import { runDaemonForeground } from "../../features/rate-limit-wait/daemon.js";
 import { runForeground } from "../../features/event-watch/daemon.js";
 import { eventWatchDaemonFile } from "../../features/event-watch/paths.js";
 import type { WatchOptions } from "../../features/event-watch/loop.js";
+import * as platform from "../../platform/index.js";
 import { getProcessStartIdentitySync } from "../../platform/index.js";
 import {
   claimForegroundListener,
@@ -126,8 +127,31 @@ describe("claimForegroundListener", () => {
     });
     expect(state.generation).toEqual(expect.any(String));
     expect(state.generation).not.toBe(OLD_GENERATION);
-    expect(readJson(PID_FILE)).toEqual({ pid: process.pid, generation: state.generation });
+    expect(readJson(PID_FILE)).toMatchObject({ pid: process.pid, generation: state.generation });
     expect(existsSync(START_LOCK)).toBe(false);
+  });
+
+  it("records this process's start identity in the PID record and the state when it takes over", () => {
+    writeStoppedState();
+    const spy = vi.spyOn(platform, "getProcessStartIdentitySync").mockReturnValue("own-start");
+
+    expect(claimForegroundListener()).toBeNull();
+
+    expect(spy).toHaveBeenCalledWith(process.pid);
+    const generation = readJson(STATE_FILE).generation;
+    expect(readJson(PID_FILE)).toEqual({ pid: process.pid, generation, processStartIdentity: "own-start" });
+    expect(readJson(STATE_FILE)).toMatchObject({ processStartIdentity: "own-start" });
+  });
+
+  it("writes no start identity when the system does not provide one", () => {
+    writeStoppedState();
+    vi.spyOn(platform, "getProcessStartIdentitySync").mockReturnValue(null);
+
+    expect(claimForegroundListener()).toBeNull();
+
+    const generation = readJson(STATE_FILE).generation;
+    expect(readJson(PID_FILE)).toEqual({ pid: process.pid, generation });
+    expect(readJson(STATE_FILE)).not.toHaveProperty("processStartIdentity");
   });
 
   it("is refused while a listener runs, and changes nothing", () => {

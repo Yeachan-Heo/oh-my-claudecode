@@ -552,6 +552,7 @@ export interface TeamOpsConfig {
   maxAgents?: number;
   defaultAgentType?: TeamRoleProvider;
   monitorIntervalMs?: number;
+  /** Graceful wait of `omc team shutdown` in milliseconds: an integer from 1 to 600000. Any other value keeps 30000 and warns. `--timeout-ms` overrides it. */
   shutdownTimeoutMs?: number;
   costMode?: TeamCostMode;
   /** Opt-in native team worker worktrees. Disabled unless explicitly set. */

@@ -5831,8 +5831,9 @@ export function claimForegroundListener(): string | null {
     if (isDaemonRunning() && !recordedListenerReused()) return "Reply listener daemon is already running";
     const state = resumeDaemonState(readDaemonState());
     state.generation = randomUUID();
-    state.processStartIdentity = undefined;
-    writePidFile({ pid: process.pid, generation: state.generation });
+    const processStartIdentity = getProcessStartIdentitySync(process.pid) ?? undefined;
+    state.processStartIdentity = processStartIdentity;
+    writePidFile({ pid: process.pid, generation: state.generation, processStartIdentity });
     writeDaemonState(state);
     return null;
   } finally {
