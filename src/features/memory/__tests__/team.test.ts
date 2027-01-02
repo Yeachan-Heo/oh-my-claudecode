@@ -517,7 +517,7 @@ describe('team entries', () => {
     // The lower-case name reaches the same file only where the file system ignores case; elsewhere it names no entry.
     const ignoresCase = existsSync(join(getWikiDir(dir), 'jwt.md'));
     if (ignoresCase) expect(shareEntry(dir, 'jwt.md').id).toBe(first.id);
-    else expect(() => shareEntry(dir, 'jwt.md')).toThrow('no entry named jwt.md');
+    else expect(() => shareEntry(dir, 'jwt.md')).toThrow('the entry is named JWT.md on disk');
   });
 
   it('refuses to replace a file under the copy name that has no tag of this entry, and leaves it unchanged', () => {

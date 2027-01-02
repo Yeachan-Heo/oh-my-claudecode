@@ -23,7 +23,7 @@ import {
   timelineMem,
 } from '../features/mem-search/index.js';
 import { archiveTranscripts, listTranscripts } from '../features/session-archive/store.js';
-import { AUTO_EXTRACT_LABEL, eventsDbShared } from '../features/session-history-search/index.js';
+import { AUTO_EXTRACT_LABEL, eventsDbShared, eventsOmcRootOf } from '../features/session-history-search/index.js';
 import { createMemTools } from '../tools/mem-tools.js';
 import { resolveMemoryLocation } from '../lib/memory-location.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
@@ -373,6 +373,13 @@ function memoryEventsRootOf(dir: string): string {
   return location.omcRoot;
 }
 
+/** The events database an observation row of `dir` is indexed under: the reference the index checks a row against. */
+function eventsRefOf(dir: string): string {
+  const events = eventsOmcRootOf(dir);
+  if (events === null) throw new Error('the memory location of the directory is refused');
+  return eventsDbPath(events);
+}
+
 /** Runs `fn` with OMC_MEMORY set to `value`, or unset when `value` is undefined, then restores it. */
 function withMemorySwitch(value: string | undefined, fn: () => void): void {
   const saved = process.env.OMC_MEMORY;
@@ -700,7 +707,7 @@ describe('mem-search: off-record sessions', () => {
     // without the off-record filter.
     withOffRecordSwitch(jevDir, () => {
       indexMemSources(store, projectRoot);
-      upsert(store, 'observation', 'obs-ref', [
+      upsert(store, 'observation', eventsRefOf(projectRoot), [
         { key: 'obsoff00001', pos: 1, text: 'OBSOFF observed in the off-record session', created: Date.now(), session: 'sess-off' },
       ]);
       expect(getMem(store, projectRoot, 'obsoff00001')).not.toBeNull();
@@ -831,7 +838,7 @@ describe('mem tools through the server bound to a directory', () => {
       })]);
       const store = openMemStore(plain)!;
       indexMemSources(store, plain);
-      upsert(store, 'observation', 'obs-ref', [
+      upsert(store, 'observation', eventsRefOf(plain), [
         { key: 'obsown00001', pos: 1, text: 'OBSWORD of the own session', created: Date.now(), session: 'sess-own' },
         { key: 'obsforeign1', pos: 1, text: 'OBSWORD of a foreign session', created: Date.now(), session: 'sess-foreign' },
       ]);
@@ -856,7 +863,7 @@ describe('mem tools through the server bound to a directory', () => {
       })]);
       const store = openMemStore(real)!;
       indexMemSources(store, real);
-      upsert(store, 'observation', 'obs-ref', [
+      upsert(store, 'observation', eventsRefOf(real), [
         { key: 'obsforeign2', pos: 1, text: 'OBSWORD of a foreign session', created: Date.now(), session: 'sess-foreign' },
       ]);
       expect(getMem(store, real, 'obsforeign2')).toBeNull();

@@ -1601,7 +1601,7 @@ describe('memory_save links', () => {
     });
 
     expect(outcome.isError).toBe(false);
-    expect(lintWiki(project).filter(issue => issue.type === 'relation-invalid')).toEqual([]);
+    expect(lintWiki(project).issues.filter(issue => issue.type === 'relation-invalid')).toEqual([]);
   });
 
   it('a link the Relations table refuses refuses the call before the entry is written, and writes nothing', async () => {
@@ -1692,7 +1692,7 @@ describe('memory_save links', () => {
 
     const outcome = await call({
       title: 'Billing',
-      content: 'Invoices are sent monthly.',
+      content: 'Invoices are sent monthly, by post.',
       replaces: billing,
       expected_revision: 1,
       linked_ids: [retry],

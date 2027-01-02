@@ -22,6 +22,9 @@ vi.mock('@modelcontextprotocol/sdk/server/index.js', () => ({
     setRequestHandler() {
       return undefined;
     }
+    setNotificationHandler() {
+      return undefined;
+    }
     connect() {
       return Promise.resolve();
     }

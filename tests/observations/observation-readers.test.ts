@@ -208,6 +208,14 @@ describe('observation readers on a linked worktree', () => {
       session_id: 'pre-tool-session',
     });
 
+    beforeEach(() => {
+      // A full Read of a file of 8 KB or more, below the read budget, gets the timeline as context (HOOKS.md, read gate).
+      writeFileSync(worktreeFile, 'export const a = 1;\n'.repeat(500));
+      // The observations are newer than the file, so the timeline is not left out as out of date.
+      const past = new Date(Date.now() - 2 * MINUTE);
+      utimesSync(worktreeFile, past, past);
+    });
+
     it('adds the timeline of the memory location under OMC_MEMORY=1, with the mem id', () => {
       storeObservations(memoryRoot, [{ session: 'session a', ts: Date.now() - MINUTE, title: 'noted in the project store', files: worktreeFile }]);
 
