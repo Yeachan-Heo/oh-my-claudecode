@@ -70,15 +70,20 @@ function git(cwd: string, args: string[]): string {
   }).trim();
 }
 
+/** git's own error text: its stderr when it wrote any, otherwise the error message. */
+function gitErrorText(err: unknown): string {
+  const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
+  if (stderr) return stderr;
+  return err instanceof Error ? err.message : String(err);
+}
+
 /** Runs git and returns null on success, or git's error text on failure. */
 function tryGit(cwd: string, args: string[]): string | null {
   try {
     git(cwd, args);
     return null;
   } catch (err) {
-    const stderr = String((err as { stderr?: unknown }).stderr ?? '').trim();
-    if (stderr) return stderr;
-    return err instanceof Error ? err.message : String(err);
+    return gitErrorText(err);
   }
 }
 
@@ -256,12 +261,18 @@ function rollbackCopy(claim: Claim, leftovers: string[]): void {
 
 /** Removes a path this call created: its worktree if git registered it, then the folder. Returns true if it stays. */
 function removeOwnPath(copy: WorkspaceCopy, leftovers: string[]): boolean {
-  if (isRegisteredWorktree(copy.repoRoot, copy.path)) {
-    tryGit(copy.repoRoot, ['worktree', 'remove', '--force', '--', copy.path]);
+  try {
     if (isRegisteredWorktree(copy.repoRoot, copy.path)) {
-      leftovers.push(copy.path);
-      return true;
+      tryGit(copy.repoRoot, ['worktree', 'remove', '--force', '--', copy.path]);
+      if (isRegisteredWorktree(copy.repoRoot, copy.path)) {
+        leftovers.push(copy.path);
+        return true;
+      }
     }
+  } catch {
+    // git cannot list the worktrees, so the registration is unknown: keep the path rather than delete a registered worktree.
+    leftovers.push(copy.path);
+    return true;
   }
   try {
     rmSync(copy.path, { recursive: true, force: true });
@@ -284,13 +295,16 @@ function removeFolder(folder: string, leftovers: string[]): void {
   }
 }
 
-/** Reports whether git still lists `path` as a worktree of `repoRoot`. Unknown when git fails, so it answers yes. */
+/**
+ * Reports whether git still lists `path` as a worktree of `repoRoot`. Throws when git cannot list the worktrees,
+ * with git's error text, so no caller treats an unknown registration as a known one.
+ */
 function isRegisteredWorktree(repoRoot: string, path: string): boolean {
   let listing: string;
   try {
     listing = git(repoRoot, ['worktree', 'list', '--porcelain']);
-  } catch {
-    return true;
+  } catch (err) {
+    throw fail('workspace_worktree_list_failed', `${repoRoot}: ${gitErrorText(err)}`);
   }
   return listing
     .split('\n')
