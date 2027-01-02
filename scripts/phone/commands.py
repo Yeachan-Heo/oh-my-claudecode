@@ -11,8 +11,8 @@ name, digest of session and text, time of sending), status.json (state, the send
 for a question still open its owner: the pid of the call's process and the start of that process), prompt.txt,
 result.json (written by the session) and said.txt (the sentence last said). A finished command leaves one
 small file, sent-<digest>.json, with the time it was sent: that is the shortcut for the duplicate window.
-The only things kept in memory are the one open question, the processes of the senders this process started and
-the refused commands of this call, which the next question removes.
+The only things kept in memory are the one open question and the processes of the senders this process started; a refusal stays a folder until its
+sentence is told or the next question removes it.
 
 The rules are in code: one command waits for consent at a time; a question open in another call belongs to
 that call and is not ended while that call's process lives; the same command to the same session is not sent
@@ -43,6 +43,7 @@ from consent import Consent, ConsentBusy, Decision
 DUPLICATE_WINDOW_S = 600.0
 COMMAND_MAX = 400  # a longer command is refused, never cut: the owner must hear all of it before consent
 RESULT_MAX = 300
+RESULT_WAIT_S = 7 * 24 * 3600.0  # a result not written within a week will not come: its folder goes then
 POLL_EVERY_S = 1.0  # the caller of collect() looks at the outcomes this often
 PS_TIMEOUT_S = 2.0
 _STATE_KEYS = {
@@ -73,7 +74,7 @@ _REFUSAL_KEYS = {
     "check_failed": "send_refused_check_failed",
     "spoken_changed": "send_refused_spoken",
 }
-_WAITING_STATES = ("blokada", "bez_wyniku", "utracono")  # a result may still come, so the folder stays
+_WAITING_STATES = ("blokada", "bez_wyniku", "utracono")  # a result may still come: the folder stays for RESULT_WAIT_S
 _SENT_PREFIX = "sent-"
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
@@ -272,7 +273,6 @@ class Commands:
         self._clock = clock
         self._open: _Open | None = None
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
-        self._refused: list[str] = []  # folders of the refusals of this call, removed by the next question
 
     def request(self, address: str, name: str, text: str, refusal: str | None) -> Start:
         """Checks a command and asks for consent. `refusal` is the code of the check that refuses the session, or None.
@@ -290,9 +290,10 @@ class Commands:
             return Start(False, self._lang.text(_REFUSAL_KEYS.get(refusal, "send_refused_check_failed"), name=name))
         if self._open is not None:
             return Start(False, self._lang.text("send_consent_busy", name=self._open.name))
-        # The body is the command as the owner hears it in the question: the two never differ.
+        # The body is the command as the owner said it; the question reads it as speech (see speech()).
         command = _spoken_text(text)
         digest = _digest(address, command)
+        spoken = _spoken_text(self.speech(text))
         if self._sent_recently(digest):
             return Start(False, self._lang.text("send_duplicate", name=name))
         folder_name = f"command-{uuid.uuid4().hex}"
@@ -305,16 +306,14 @@ class Commands:
         send.write_private(folder / send.STATUS_FILE, json.dumps({"state": "czeka", "owner": _owner()}))
         try:
             question = self._consent.ask(
-                folder_name, "message", self._lang.text("command_description", name=name, text=command)
+                folder_name, "message", self._lang.text("command_description", name=name, text=spoken)
             )
         except ConsentBusy:
             shutil.rmtree(folder, ignore_errors=True)
             return Start(False, self._lang.text("send_consent_busy", name=name))
         self._open = _Open(folder_name, name)
-        # The owner has moved on to this question: the refusals of this call are not said after a yes to it.
-        for refused in self._refused:
-            shutil.rmtree(self._root / refused, ignore_errors=True)
-        self._refused.clear()
+        # The owner has moved on to this question: no refusal on disk is said after a yes to it.
+        self._drop_refusals()
         return Start(True, question)
 
     def decided(self, decision: Decision) -> Decided:
@@ -333,7 +332,6 @@ class Commands:
                 outcome = {"state": "rozlaczono"}
             else:
                 outcome = {"state": "odmowa", "reason": decision.reason}
-                self._refused.append(opened.folder)
             send.write_private(folder / send.STATUS_FILE, json.dumps(outcome))
             return Decided(None, False)
         meta = _read_json(folder / send.META_FILE) or {}
@@ -346,6 +344,26 @@ class Commands:
             shutil.rmtree(folder, ignore_errors=True)
             return Decided(self._lang.text("send_not_sent", name=opened.name), False)
         return Decided(self._lang.text("send_started", name=opened.name), True)
+
+    def speech(self, text: str) -> str:
+        """The command as the question reads it aloud: each underscore is read as the pack's word for it and each grave
+        accent is left out. Nothing else changes, so no word is lost."""
+        if "_" in text:
+            word = self._lang.text("underscore")
+            text = text.replace("_", f" {word} ")
+        return text.replace("`", "")
+
+    def current(self, folder: str, sentence: str) -> bool:
+        """Whether the folder still holds this sentence as its outcome. A folder removed or changed since collect() is
+        not said."""
+        path = self._root / folder
+        meta = _read_json(path / send.META_FILE)
+        status = _read_json(path / send.STATUS_FILE)
+        name = meta.get("name") if meta else None
+        if status is None or not isinstance(name, str):
+            return False
+        outcome = self._outcome(path, status)
+        return outcome is not None and self._sentence(outcome[0], name, outcome[1]) == sentence
 
     def collect(self) -> list[tuple[str, str]]:
         """Sentences for outcomes not said yet, as (command folder, sentence) pairs. Call told() after each one."""
@@ -363,6 +381,10 @@ class Commands:
             outcome = self._outcome(folder, status)
             if outcome is None:
                 continue
+            if outcome[0] in _WAITING_STATES and self._waited_too_long(meta):
+                self._procs.pop(folder.name, None)
+                shutil.rmtree(folder, ignore_errors=True)
+                continue
             sentence = self._sentence(outcome[0], name, outcome[1])
             if _read_said(folder) == sentence:
                 # Said before, but its folder was not removed then: only the removal is left.
@@ -376,7 +398,8 @@ class Commands:
         """Records that the sentence was said, so the next collect() does not repeat it.
 
         A final outcome then goes with its folder: only a shortcut for the duplicate window stays. A command whose
-        session was blocked, gave no result or lost the command keeps its folder, because its result can still come.
+        session was blocked, gave no result or lost the command keeps its folder for RESULT_WAIT_S, because its result
+        can still come.
         The folder also stays when its outcome changed while the sentence was spoken, and a folder that is already gone
         is left alone.
         """
@@ -397,6 +420,17 @@ class Commands:
             self._remember(digest, float(meta["sent_at"]))
         self._procs.pop(folder, None)
         shutil.rmtree(path, ignore_errors=True)
+
+    def _drop_refusals(self) -> None:
+        """Removes the folders of refused commands, from this call or an earlier one."""
+        for path in self._root.iterdir():
+            if path.is_dir() and (_read_json(path / send.STATUS_FILE) or {}).get("state") == "odmowa":
+                shutil.rmtree(path, ignore_errors=True)
+
+    def _waited_too_long(self, meta: dict) -> bool:
+        """Whether a command sent RESULT_WAIT_S or more ago is still waiting for a result that will not come."""
+        sent_at = meta.get("sent_at")
+        return _is_number(sent_at) and self._clock() - float(sent_at) >= RESULT_WAIT_S
 
     def _outcome(self, folder: Path, status: dict) -> tuple[str, str | None] | None:
         """The state of one command as (state, detail), or None while the sender still runs or another call is asking.

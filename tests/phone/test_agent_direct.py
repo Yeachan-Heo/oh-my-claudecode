@@ -107,6 +107,14 @@ class DirectCase(unittest.IsolatedAsyncioTestCase):
             self.direct.commands.told(folder, sentence)
         return [sentence for _, sentence in pairs]
 
+    async def _until(self, condition) -> None:
+        """Waits for an event the test checks: the condition becomes true, not after a fixed time."""
+        for _ in range(500):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("the condition was not reached")
+
     def _question_spoken_for(self, name: str = "praca", text: str = "Poluzuj rozmowę.") -> None:
         """A command whose question has been read: the consent window is open from now on."""
         start = self.direct.commands.request("t1", name, text, refusal=None)
@@ -316,6 +324,8 @@ class PrepareCommandTest(DirectCase):
             "Napisz **wynik** testów.",
             "Uruchom ~~stare~~ testy.",
             "Zobacz [dokument](https://example.com/a).",
+            "Zrób commit z dopiskiem [skip ci].",
+            "Powiedz to szeptem: <whisper>x</whisper>.",
         ):
             with self.subTest(text=text):
                 result = await self._assistant().prepare_command(self._run(), "praca", text)
@@ -323,6 +333,19 @@ class PrepareCommandTest(DirectCase):
                 self.assertEqual(self.session.said, [])
                 self.assertFalse(self.direct.consent.pending())
                 self.assertEqual(self._folders(), [])
+
+    async def test_underscores_are_asked_as_words_and_the_session_gets_the_command_as_said(self):
+        text = "Popraw `src/__tests__/foo` i zmień __init__.py."
+        with self.assertRaises(StopResponse):
+            await self._assistant().prepare_command(self._run(), "praca", text)
+        question = self.session.said[0]
+        self.assertIn(self.direct.commands.speech(text), question)
+        self.assertIn(PACK.text("underscore"), question)
+        self.assertNotIn("_", question)
+        self.assertNotIn("`", question)
+        (folder,) = self._folders()
+        body = (self.root / folder / send.BODY_FILE).read_text(encoding="utf-8")
+        self.assertEqual(body, text)
 
     async def test_owner_speaking_during_the_sender_check_is_waited_out(self):
         def check(address: str) -> None:
@@ -332,7 +355,7 @@ class PrepareCommandTest(DirectCase):
         assistant = self._assistant()
         with mock.patch.object(agent, "SILENCE_STEP_S", 0.01):
             task = asyncio.create_task(assistant.prepare_command(self._run(), "praca", "Poluzuj."))
-            await asyncio.sleep(0.05)
+            await self._until(lambda: self.send_check.called and self.session.user_state == "speaking")
             self.assertEqual(self.session.said, [])
             self.session.user_state = "listening"
             with self.assertRaises(StopResponse):
@@ -419,6 +442,29 @@ class OutcomeLoopTest(DirectCase):
             self.direct.commands.collect(),
             [(self._folders()[0], PACK.text("send_result", name="praca", result="Zrobione."))],
         )
+
+    async def test_a_refusal_is_not_said_once_a_new_command_has_replaced_it(self):
+        # The model is still thinking, so the refusal waits for quiet. Then a new command is asked and said yes to,
+        # and only then is the phone quiet: the refusal is no longer due and is not said.
+        self.session.agent_state = "thinking"
+        self._question_spoken_for()
+        await self._owner(self._assistant(), "nie", started=1001.0)
+        ready, closed = asyncio.Event(), asyncio.Event()
+        ready.set()
+        with mock.patch.object(self.direct.commands, "collect", wraps=self.direct.commands.collect) as collect:
+            task = await self._loop(ready, closed)
+            await self._until(lambda: collect.call_count >= 1)
+            assistant = self._assistant()
+            with self.assertRaises(StopResponse):
+                await assistant.prepare_command(self._run(), "praca", "Poluzuj.")
+            with self.assertRaises(StopResponse):
+                await self._owner(assistant, "tak", started=1001.0)
+            self.session.agent_state = "listening"
+            await self._until(lambda: collect.call_count >= 2)
+            closed.set()
+            await asyncio.wait_for(task, 1)
+        self.assertNotIn(PACK.text("send_refused"), self.session.said)
+        self.assertEqual(len(self._folders()), 1)
 
     async def test_question_unanswered_in_time_is_refused(self):
         self._question_spoken_for()
@@ -1099,13 +1145,6 @@ class PermissionTest(DirectCase):
         """What the supervisor does after it has read the answer: both files go."""
         for name in (bridge.PERMISSION_QUESTION, bridge.PERMISSION_ANSWER):
             (Path(self.tmp.name) / name).unlink(missing_ok=True)
-
-    async def _until(self, condition) -> None:
-        for _ in range(500):
-            if condition():
-                return
-            await asyncio.sleep(0.01)
-        self.fail("the condition was not reached")
 
     def _loop(self, direct: agent._Direct | None) -> asyncio.Task:
         return asyncio.create_task(agent._permission_loop(self.session, self.closed, self.direct.consent, direct))

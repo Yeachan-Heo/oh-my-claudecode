@@ -219,12 +219,32 @@ class CommandsTest(unittest.TestCase):
         self.assertIn(NAME, start.text)
         self.assertIn(TEXT, start.text)
 
-    def test_question_and_body_hold_the_same_text(self):
+    def test_body_keeps_the_command_as_said_and_the_question_reads_it(self):
         start = self.ask("Poluzuj rozmowę")
         (folder,) = self.folders()
         body = (Path(self.root) / "commands" / folder / send.BODY_FILE).read_text(encoding="utf-8")
         self.assertEqual(body, "Poluzuj rozmowę.")
-        self.assertIn(self.texts.text("command_description", name=NAME, text=body), start.text)
+        self.assertIn(self.texts.text("command_description", name=NAME, text="Poluzuj rozmowę."), start.text)
+
+    def test_underscores_are_read_as_words_and_the_session_gets_the_command_as_said(self):
+        text = "Popraw `src/__tests__/foo` i zmień __init__.py."
+        start = self.ask(text)
+        self.assertTrue(start.asked)
+        spoken = self.commands.speech(text)
+        self.assertIn(spoken, start.text)
+        self.assertNotIn("_", spoken)
+        self.assertNotIn("`", spoken)
+        (folder,) = self.folders()
+        body = (Path(self.root) / "commands" / folder / send.BODY_FILE).read_text(encoding="utf-8")
+        self.assertEqual(body, text)
+
+    def test_speech_differs_from_the_command_only_in_underscores_and_grave_accents(self):
+        word = self.texts.text("underscore")
+        text = "Popraw `src/__tests__/foo` i zmień __init__.py."
+        spoken = self.commands.speech(text)
+        without_words = spoken.replace(word, "").replace(" ", "")
+        self.assertEqual(without_words, text.replace("`", "").replace("_", "").replace(" ", ""))
+        self.assertEqual(self.commands.speech("Poluzuj rozmowę."), "Poluzuj rozmowę.")
 
     def test_command_of_the_limit_is_asked_whole_in_both_packs(self):
         words = {
@@ -371,7 +391,16 @@ class CommandsTest(unittest.TestCase):
         self.commands.told("command-gone", self.texts.text("send_lost", name=NAME))
         self.assertEqual(self.folders(), [])
 
-    def test_a_new_question_drops_the_refused_commands_of_this_call(self):
+    def test_refusal_left_by_an_earlier_call_is_dropped_by_the_next_question(self):
+        self.ask()
+        self.answer("nie")
+        restarted = self.fresh()
+        self.assertTrue(restarted.request(SESSION, NAME, "Inne polecenie.", None).asked)
+        self.consent.question_spoken()
+        self.assertEqual(self.status_of()["state"], "czeka")
+        self.assertEqual(self.spoken(restarted), [])
+
+    def test_a_new_question_drops_the_refused_commands(self):
         self.ask()
         self.answer("nie")
         (refused,) = self.folders()
@@ -381,6 +410,21 @@ class CommandsTest(unittest.TestCase):
         self.answer("tak")
         self.write_result("Gotowe.")
         self.assertEqual(self.spoken(), [self.texts.text("send_result", name=NAME, result="Gotowe.")])
+
+    def test_waiting_command_is_dropped_a_week_after_it_was_sent(self):
+        for state in ("blokada", "bez_wyniku"):
+            with self.subTest(state=state):
+                self.clock.now = SPOKEN
+                self.ask(f"Polecenie {state}.")
+                self.answer("tak")
+                self.sender_writes(state)
+                self.assertEqual(len(self.spoken()), 1)
+                self.clock.now += commands.RESULT_WAIT_S - 1
+                self.assertEqual(self.spoken(), [])
+                self.assertEqual(len(self.folders()), 1)
+                self.clock.now += 1
+                self.assertEqual(self.spoken(), [])
+                self.assertEqual(self.folders(), [])
 
     def test_after_restart_a_dead_sender_with_pid_is_lost(self):
         self.ask()

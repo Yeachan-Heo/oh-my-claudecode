@@ -14,6 +14,7 @@ Values here are the agent mode's; settings come from config, sentences and phras
 from __future__ import annotations
 
 import asyncio
+import functools
 import hmac
 import json
 import logging
@@ -250,6 +251,10 @@ async def _read_aloud(text: str) -> str:
 def _same_words(spoken: str, text: str) -> bool:
     """Whether two texts are the same apart from white space."""
     return "".join(spoken.split()) == "".join(text.split())
+
+
+# Brackets and tags are read by the TTS as directions, not as words: a command holding one is refused.
+_SPEECH_MARKUP = re.compile(r"\[[^\]]*\]|</?[A-Za-z][^>]*>")
 
 
 async def _wait_until_owner_done(ctx: RunContext) -> None:
@@ -511,14 +516,18 @@ async def _say_result(
     text: str,
     stop_words: tuple[str, ...],
     blocked: Callable[[], bool] | None = None,
-) -> None:
+    current: Callable[[], bool] | None = None,
+) -> bool:
     """Says a text when nobody speaks. A word of the owner interrupts it: the text then waits for quiet and is
     repeated, RESULT_TRIES times in all. A stop word after an interruption ends the repeats.
 
-    Returns only after the whole text. Every other exit raises RuntimeError.
+    `current` is asked before each try, once the phone is quiet: when it says the text is no longer due, nothing is
+    said and False is returned. Returns True after the whole text. Every other exit raises RuntimeError.
     """
     for _ in range(RESULT_TRIES):
         await _wait_for_quiet(session, closed, blocked)
+        if current is not None and not current():
+            return False
         before = len(_owner_words(session))
         handle = session.say(text, allow_interruptions=True)
         played = asyncio.ensure_future(handle.wait_for_playout())
@@ -532,7 +541,7 @@ async def _say_result(
             raise RuntimeError("session closed while the text was playing")
         played.result()
         if _spoken_whole(handle):
-            return
+            return True
         if not handle.interrupted:
             raise RuntimeError("text was not spoken whole")
         await _wait_for_quiet(session, closed, blocked)
@@ -633,10 +642,15 @@ def _started_speaking_at(message: object) -> float:
 
 
 async def _say_outcomes(session: AgentSession, closed: asyncio.Event, direct: _Direct, pack: lang.Language) -> None:
-    """Says the outcomes not said yet, in order. Each one is marked as said only after it was spoken."""
+    """Says the outcomes not said yet, in order. Each one is marked as said only after it was spoken; one that is no
+    longer due when its turn comes (its folder was removed or changed) is not said."""
     for folder, sentence in direct.commands.collect():
-        await _say_result(session, closed, sentence, pack.stop_words, blocked=direct.consent.pending)
-        direct.commands.told(folder, sentence)
+        still_due = functools.partial(direct.commands.current, folder, sentence)
+        said = await _say_result(
+            session, closed, sentence, pack.stop_words, blocked=direct.consent.pending, current=still_due
+        )
+        if said:
+            direct.commands.told(folder, sentence)
 
 
 async def _commands_loop(
@@ -875,7 +889,9 @@ class Assistant(Agent):
         if refusal is None:
             refusal = await asyncio.to_thread(send.check, address)
             await _wait_until_owner_done(ctx)
-        if refusal is None and not _same_words(await _read_aloud(text), text):
+        # The question reads the command as speech: an underscore is read as a word, a grave accent is left out.
+        spoken = direct.commands.speech(text)
+        if refusal is None and (_SPEECH_MARKUP.search(spoken) or not _same_words(await _read_aloud(spoken), spoken)):
             # The TTS would read other words than the owner consents to: nothing is asked, and the model is told why.
             refusal = "spoken_changed"
         try:
