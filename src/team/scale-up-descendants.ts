@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
+import { isAgent } from './git-agents.js';
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
 
 /** PF_EXITING in the flags of /proc/<pid>/stat: the kernel sets it before it drops the environment, and the state follows later. */
@@ -242,6 +243,8 @@ export function pathIsWithinRoot(candidate: string, root: string): boolean {
  * starts such a session and works in one of `processRoots` or a team worktree is unknown while it started after
  * the operation; unrelated processes and older ones stay ruled out so cleanup still finishes.
  *
+ * An agent that Git or a hook started, such as a credential cache, serves other repositories too and is not waited for.
+ *
  * A process can fork a child after the PID list is read and exit before it is inspected, so the child is in
  * no list. A scan that meets such an exit is repeated. A repeat skips the processes that an earlier scan ruled
  * out: it then takes so little time that a busy machine, where some process always exits, still gets an answer.
@@ -292,6 +295,15 @@ export function linuxAncestors(pid: number): number[] | undefined {
     if (stat.ppid <= 1 || ancestors.includes(stat.ppid)) return ancestors;
     ancestors.push(stat.ppid);
     at = stat.ppid;
+  }
+}
+
+/** Whether the process is a known agent. One that cannot be read is not. */
+function isAgentProcess(pid: number): boolean {
+  try {
+    return isAgent(readFileSync(linuxProcPath(pid, 'cmdline'), 'utf8').split('\0'));
+  } catch {
+    return false;
   }
 }
 
@@ -501,10 +513,13 @@ function scanScaleUpDescendants(
     }
     unrelated.add(pid);
   }
-  if (alive.length > 0) return { status: 'alive', pids: uniquePids(alive) };
-  if (unknown.length > 0) {
-    for (const [pid, reason] of pendingUnknown) unknown.push({ pid, reason });
-    return { status: 'unknown', pids: uniquePids(unknown.map(({ pid }) => pid)), reason: unknown[0]!.reason };
+  const working = alive.filter((pid) => !isAgentProcess(pid));
+  if (working.length > 0) return { status: 'alive', pids: uniquePids(working) };
+  for (const pid of Array.from(pendingUnknown.keys())) if (isAgentProcess(pid)) pendingUnknown.delete(pid);
+  const unclear = unknown.filter(({ pid }) => !isAgentProcess(pid));
+  if (unclear.length > 0) {
+    for (const [pid, reason] of pendingUnknown) unclear.push({ pid, reason });
+    return { status: 'unknown', pids: uniquePids(unclear.map(({ pid }) => pid)), reason: unclear[0]!.reason };
   }
   if (pendingUnknown.size > 0) return null;
   return exited ? null : { status: 'stopped' };

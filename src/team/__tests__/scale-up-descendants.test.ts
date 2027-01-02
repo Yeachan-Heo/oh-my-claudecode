@@ -337,6 +337,61 @@ describe('scale-up descendant inspection', () => {
     },
   );
 
+  it.skipIf(process.platform !== 'linux').each([
+    ['does not wait for a marked %s', 'git-credential-cache--daemon', 'marked'],
+    ['does not wait for a marked %s', '/usr/bin/gpg-agent', 'marked'],
+    ['does not wait for a marked %s', 'ssh: /tmp/a b/socket [mux]', 'marked'],
+    ['does not wait for an unmarked %s in the group of the operation', 'ssh-agent', 'group'],
+    ['does not wait for an unmarked %s in a directory of the operation', 'watchman', 'root'],
+    ['does not wait for a %s with an environment that cannot be read', 'gpg-agent', 'hidden'],
+    ['waits for a marked %s', 'git-credential-helper', 'marked'],
+  ] as const)('%s: %s (%s)', async (name, program, how) => {
+    const marker = `scale-up-agent-${process.pid}`;
+    const root = mkdtempSync(join(tmpdir(), 'omc-agent-'));
+    try {
+      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        argv0: program, cwd: root, detached: true, stdio: 'ignore',
+        env: { ...process.env, ...(how === 'marked' ? { [SCALE_UP_DESCENDANT_ENV_KEY]: marker } : {}) },
+      });
+      children.push(child);
+      await vi.waitFor(() => expect(readFileSync(`/proc/${child.pid}/cmdline`, 'utf8').split('\0')[0]).toBe(program), { timeout: 5_000 });
+      if (how === 'hidden') fault.environPid = child.pid!;
+      const groups = how === 'group' ? [child.pid!] : [];
+      const roots = how === 'root' ? [root] : [];
+      // Processes of other programs can come and go during a scan.
+      await vi.waitFor(() => {
+        expect(inspectScaleUpDescendants(marker, testStartIdentity(), undefined, 'scale_up', groups, roots))
+          .toEqual(name.startsWith('waits') ? { status: 'alive', pids: [child.pid] } : { status: 'stopped' });
+      }, { timeout: 10_000 });
+      expect(child.exitCode).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform !== 'linux')('releases the fence of an ended scale-up while only the credential cache of Git is left', async () => {
+    const marker = `scale-up-cache-${process.pid}`;
+    const dir = mkdtempSync(join(tmpdir(), 'omc-cache-'));
+    try {
+      const pid = spawnChild(marker, ['git', 'credential-cache--daemon', join(dir, 'socket')]);
+      await vi.waitFor(() => expect(statSync(join(dir, 'socket')).isSocket()).toBe(true), { timeout: 5_000 });
+      const now = new Date().toISOString();
+      const fence = {
+        operation_id: 'cache', phase: 'effects', pid: 2_147_483_647, process_started_at: 'linux:999999999999',
+        first_process_started_at: testStartIdentity(), descendant_marker: marker, workers: [], state_revision: 3,
+        created_at: now, updated_at: now,
+      };
+      await vi.waitFor(() => {
+        expect(decideDeadOwnerActiveFences(
+          { active_scale_down: fence as never }, { epoch: 1, nonce: 'owner', pid: 2_147_483_647, process_started_at: 'linux:1' },
+        ).block.active_scale_down).toBeFalsy();
+      }, { timeout: 10_000 });
+      expect(readLinuxProcStat(pid)?.exiting).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.skipIf(process.platform !== 'linux')(
     'reports a live descendant although an earlier process cannot be read',
     async () => {

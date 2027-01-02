@@ -6,7 +6,8 @@ import { basename } from 'node:path';
 import { getNativeContainedFs, type NativeContainedFs, type NativeProcessEnvironment } from '../graph/runtime/native-contained-fs.js';
 import { normalizeProcessRoots, pathIsWithinRoot, RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from './scale-up-descendants.js';
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
-import { GIT_HOOK_NAMES, isAgent, isGit, type OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
+import { isAgent } from './git-agents.js';
+import { GIT_HOOK_NAMES, isGit, type OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
 
 /** Passes after the first are short. A member would have to exit behind each of them to stay unseen. */
 const OWNER_DARWIN_SCAN_PASSES = 25;
