@@ -154,7 +154,7 @@ export interface RecallHit {
   /** Under OMC_MEMORY=1 a note, directive or Claude Code note of the project memory: left out when the wiki scope answers, as it ranks them too. */
   wikiCovered?: true;
   /** The tags of the entry, its `type:<value>` tag among them; absent when its store keeps none. Read by the type and tag filter under OMC_MEMORY=1. */
-  tags?: string[];
+  tags?: readonly string[];
   /** Identity of a session fragment, the same under every phrasing (see sessionFragmentOf). Set by the session reader only, and never shown in a reply. */
   fragment?: string;
 }
