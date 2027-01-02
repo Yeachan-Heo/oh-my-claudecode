@@ -107,8 +107,11 @@ const isNaming = (line: string): boolean => (
 const QUOTED = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/u.source;
 /** What is between the brackets of a condition, with up to two more levels of brackets. */
 const CONDITION = ['', '', ''].reduce((inner) => `(?:[^()"'\`]|${QUOTED}${inner && `|\\(${inner}\\)`})*`, '');
-/** Where a value can begin, and so a regular expression: also after a word such as `else`, or after the condition of an `if`. */
-const VALUE_START = `(?:^|[(=,:!&|?{};[]|=>|\\b(?:await|case|delete|do|else|return|throw|typeof|void|yield)|\\b(?:if|for|while|with)\\s*\\(${CONDITION}\\))\\s*`;
+/**
+ * Where a value can begin, and so a regular expression: also after an operator, a word such as `else`, or the condition of an `if`. What follows `++` is a
+ * division. A sign that also ends a comment or a tag, or begins a path, counts only with spaces around it.
+ */
+const VALUE_START = `(?:^|[(=,:!&|?{};[%^]|(?<!\\+)\\+|(?<!-)-|(?:^|[\\s(=])(?:[*<>~]+|\\/)\\s|=>|\\b(?:await|case|default|delete|do|else|extends|in|instanceof|new|of|return|throw|typeof|void|yield)|\\b(?:if|for|while|with)\\s*\\(${CONDITION}\\))\\s*`;
 /** A text in quotes, or a regular expression. */
 const TEXT = new RegExp(`${QUOTED}|(?<=${VALUE_START})\\/(?![*/])(?:[^/\\\\[]|\\\\.|\\[(?:[^\\]\\\\]|\\\\.)*\\])+\\/`, 'u');
 /** A closed block comment, which code can follow, or a comment up to the end of the line. The `//` of a URL is not one. */
