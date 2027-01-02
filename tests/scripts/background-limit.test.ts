@@ -5,6 +5,7 @@
  *  - PostToolUse (post-tool-verifier.mjs) records the running task the host's response names, drops the reservation otherwise, and ends the
  *    record of a task that TaskStop names or a TaskOutput reports finished;
  *  - PostToolUseFailure (post-tool-use-failure.mjs) drops the reservation of a failed call;
+ *  - PermissionDenied (check-queue-release.mjs) drops the reservation of a denied background call;
  *  - SubagentStop (subagent-tracker.mjs stop) drops the record of its own agent and settles the list the host sends;
  *  - Stop (persistent-mode.mjs) settles the running records against the host's task list.
  */
@@ -168,6 +169,22 @@ function writeProjectConfig(json: string): void {
 
 /** A TaskStop of a background task: the call names the task by its id. */
 const taskStop = (toolUseId: string, taskId: string, env: Record<string, string> = {}) => post(toolUseId, 'TaskStop', { task_id: taskId }, 'Stopped', env);
+
+/**
+ * A PermissionDenied of a Bash call the host refused, run on check-queue-release.mjs itself: its runner starts the script only while a
+ * check-queue tool ticket exists, so this test does not go through the runner. Returns the exit status.
+ */
+const denied = (toolUseId: string, toolInput: Record<string, unknown>, env: Record<string, string> = {}): number | null => spawnSync(
+  process.execPath,
+  [join(REPO, 'scripts', 'check-queue-release.mjs')],
+  {
+    cwd: REPO,
+    encoding: 'utf8' as const,
+    input: JSON.stringify({ cwd: ws, session_id: SID, hook_event_name: 'PermissionDenied', tool_name: 'Bash', tool_input: toolInput, tool_use_id: toolUseId, reason: 'denied' }),
+    env: { PATH: process.env.PATH ?? '', HOME: dir, OMC_JEV_LOG_DIR: dir, OMC_JEV_QUIET: '1', ...env },
+    timeout: CHILD_TIMEOUT_MS,
+  },
+).status;
 
 describe('background limit without the key', () => {
   it('writes no state file and denies nothing across the five hooks', () => {
@@ -417,6 +434,29 @@ describe('N2: the refusal tells the truth about the slots', () => {
     expect(denialReason(refused)).toContain('TaskStop');
     expect(denialReason(refused)).toContain('foreground');
     expect(denialReason(refused)).not.toContain('Wait for a running task');
+  });
+});
+
+describe('a denied background call gives its slot back', () => {
+  it('the refusal frees the reservation, and the next background call passes', () => {
+    const env = LIMIT(1);
+    expect(isDenied(pre('tu-d1', 'Bash', bashInput('echo d1'), env))).toBe(false);
+    expect(isDenied(pre('tu-d2', 'Bash', bashInput('echo d2'), env))).toBe(true);
+
+    expect(denied('tu-d1', bashInput('echo d1'), env)).toBe(0);
+    expect(entries()).toEqual([]);
+    expect(isDenied(pre('tu-d3', 'Bash', bashInput('echo d3'), env))).toBe(false);
+  });
+
+  it('a denied call that holds no reservation changes no record', () => {
+    const env = LIMIT(1);
+    pre('tu-k1', 'Bash', bashInput('echo k1'), env);
+    post('tu-k1', 'Bash', bashInput('echo k1'), launchText('bg-k1'), env);
+    const before = entries();
+    expect(before).toEqual([expect.objectContaining({ id: 'bg-k1' })]);
+
+    expect(denied('tu-fg', { command: 'echo fg' }, env)).toBe(0);
+    expect(entries()).toEqual(before);
   });
 });
 

@@ -2039,7 +2039,7 @@ recoverCmd
 
 recoverCmd
   .command('dismiss [sessionIds...]')
-  .description('Drop sessions from list and auto until their record changes (resume <session-id> still works)')
+  .description('Drop sessions from list and auto until their record changes (resume <session-id> still works); dismissing a team leader dismisses its team')
   .option('--all', 'Dismiss every interrupted session')
   .action(async (sessionIds: string[] = [], options: { all?: boolean }) => {
     if (sessionIds.length === 0 && !options.all) {
