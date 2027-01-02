@@ -138,10 +138,16 @@ const SPACED_CALL = new RegExp(
     .replaceAll('END', '(?:\\?\\.|!)?(?:<(?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*>)?\\s+').replaceAll('NAME', '[\\p{L}_$][\\p{L}\\p{N}_$]*'), 'gu',
 );
 
-/** A name right before a bracket, or with a space between them where the brackets are empty or a word such as `await` comes first. */
-const CALL_IN_LONG_LINE = /[\p{L}\p{N}_$\])>.!]\(|[\])]\s\(|[\p{L}\p{N}_$]\s\(\)|\b(?:await|new|return|throw|void|yield)\s[\p{L}\p{N}_$.?]+\s\(/u;
-/** The same as hasCall() for a long line. Each part of it is only read once. */
-const longLineHasCall = (code: string): boolean => CALL_IN_LONG_LINE.test(code)
+/**
+ * A name right before a bracket, or with a space between them where the brackets are empty or a word such as `await` comes first, or a constructor
+ * without brackets. For a line with single spaces.
+ */
+const CALL_IN_LONG_LINE = /[\p{L}\p{N}_$\])>.!]\(|[\])]\s\(|[\p{L}\p{N}_$]\s\(\)|\b(?:await|new|return|throw|void|yield)\s[\p{L}\p{N}_$.?]+\s\(|(?:^|[(=,:!&|?{};[>]|\b(?:await|return|throw|yield))\s?\bnew\s[\p{L}\p{N}_$.]+\s?(?:[;,)\]}]|$)/u;
+/** The code at the beginning of a line, without its comments. */
+const codeOf = (line: string): string => withoutComments(line.slice(0, LONG_LINE));
+/** The same as hasCall() for a long line. Each part of it is only read once, except its beginning and what follows its last comment, which are short. */
+const longLineHasCall = (code: string): boolean => CALL_IN_LONG_LINE.test(code.replace(/\s+/g, ' '))
+  || hasCall(codeOf(code)) || (code.includes('*/') && hasCall(codeOf(code.slice(code.lastIndexOf('*/') + 2).trim())))
   || code.split('`').slice(0, -1).some((text, i) => i % 2 === 0 && /[\p{L}\p{N}_$\]]/u.test(text.slice(-1)));
 
 /** Whether a line calls a function with a template. Behind an odd number of backticks, the next one ends a text, such as in a Markdown line. */
@@ -164,7 +170,7 @@ export const hasCall = (line: string): boolean => {
 
 /** Whether two adjacent lines call together, as `enableSlow` and `();` of a call split over two lines. */
 const callsAcrossLines = (line: string, next: string | undefined): boolean => (
-  next !== undefined && !hasCall(line) && !hasCall(next) && hasCall(`${line}\n${next}`)
+  next !== undefined && !hasCall(line) && !hasCall(next) && hasCall(`${codeOf(line)}\n${codeOf(next)}`)
 );
 
 /** Whether a line has a name, also one of a single letter, or calls something. Signs, numbers and keywords alone are in many places by chance. */

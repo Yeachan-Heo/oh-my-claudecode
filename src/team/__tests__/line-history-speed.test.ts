@@ -59,7 +59,7 @@ describe('a long line', () => {
   }, 120_000);
 
   it.each([
-    ['await enableSlow(', true], ['await enableSlow (', true], ['html`', true], ['handlers["slow"](', true], ['handlers["slow"] (', true], ['"no call"', false],
+    ['await enableSlow(', true], ['await enableSlow (', true], ['html`', true], ['handlers["slow"](', true], ['handlers["slow"] (', true], ['x = new Slow;', true], ['await  enableSlow   (1', true], ['a new mode', false], ['"no call"', false],
   ])('still shows whether it calls something: %s', (start, expected) => {
     expect(hasCall(`${start}${'"data", '.repeat(1_000)}`)).toBe(expected);
   });
