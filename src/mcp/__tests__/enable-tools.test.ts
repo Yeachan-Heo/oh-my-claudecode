@@ -21,7 +21,7 @@ const ALL_GROUPS = OPT_IN_GROUPS.join(',');
 // A provider key (FAL_KEY) and a fal model per kind in the config file (written in beforeAll) register the media tools.
 const ALL_GATES = { OMC_ENABLE_TOOLS: ALL_GROUPS, OMC_ACP: '1', OMC_MEETINGS: '1', OMC_VOICE_CALL: '1', FAL_KEY: 'test-key' };
 
-// The server instructions with every group and the memory clauses on: the index (434 bytes) and the six memory clauses (716 bytes).
+// The server instructions with every group and the memory clauses on: the index (434 bytes), a newline and the five memory clauses (677 bytes), 1112 bytes in all.
 // Raised from the 1000 bytes of the index alone, so the memory instruction fits in one budget.
 const INSTRUCTIONS_WITH_MEMORY_BYTES = 1200;
 
@@ -393,7 +393,7 @@ describe('memory instruction', () => {
 
   it('names every memory tool of the full server, one clause per line', () => {
     const text = instructionOf(MEMORY_ON) ?? '';
-    expect(text.split('\n')).toHaveLength(6);
+    expect(text.split('\n')).toHaveLength(5);
     for (const name of ['recall_search', 'memory_save', 'notepad_write_working', 'project_memory_add_directive']) {
       expect(text, name).toContain(name);
     }
@@ -423,7 +423,7 @@ describe('memory instruction', () => {
   it('keeps the index and the memory clauses within the raised budget with every group on', () => {
     const text = instructionOf({ ...ALL_GATES, OMC_MEMORY: '1' }) ?? '';
     expect(text).toContain('Opt-in tool groups on: ');
-    expect(text.split('\n')).toHaveLength(7);
+    expect(text.split('\n')).toHaveLength(6);
     expect(Buffer.byteLength(text)).toBeLessThanOrEqual(INSTRUCTIONS_WITH_MEMORY_BYTES);
   });
 });
@@ -432,7 +432,7 @@ describe('memory instruction over both SDK paths', () => {
   it('sends the same memory clauses on SDK 1.x and SDK 2.x, and none with the memory switch off', async () => {
     const sdk1 = (await initializeStandaloneServer({ OMC_MEMORY: '1' })).instructions;
     const sdk2 = (await initializeStandaloneServer({ OMC_MEMORY: '1', OMC_MCP_SDK: '2' })).instructions;
-    expect(sdk1).toContain('Save with memory_save only when the user asks you to remember something.');
+    expect(sdk1).toContain('Save a decision, or something the user asks you to remember, with memory_save when it is made; do not ask first unless memory_save returns needs_choice.');
     expect(sdk2).toBe(sdk1);
     expect((await initializeStandaloneServer({ OMC_MCP_SDK: '2' })).instructions).toBeUndefined();
   }, 120_000);
