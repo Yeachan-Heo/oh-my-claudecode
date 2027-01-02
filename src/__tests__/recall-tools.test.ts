@@ -18,11 +18,13 @@ import { saveProjectMemory } from '../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../hooks/project-memory/types.js';
 import { add, closeStore, openStore } from '../../scripts/lib/fts-store.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
+import { closeEvents, insertSummary, openEvents, upsertExtract } from '../../scripts/lib/observation-store.mjs';
 import { nativeMemoryDir } from '../../scripts/lib/native-memory-dir.mjs';
 import { OUTPUT_INDEX_NAME } from '../../scripts/lib/tool-output-compress.mjs';
 import { resolveOmcStateRoot } from '../../scripts/lib/state-root.mjs';
 import { writeEntry } from '../lib/shared-memory.js';
-import { encodeProjectPath } from '../features/session-history-search/index.js';
+import { encodeProjectPath, searchSessionHistory } from '../features/session-history-search/index.js';
+import { archiveTranscripts, listTranscripts } from '../features/session-archive/store.js';
 import { sha256Hex } from '../hooks/wiki/history.js';
 import { getWikiDir, readPageFile, serializePage } from '../hooks/wiki/storage.js';
 import type { WikiLifecycle } from '../hooks/wiki/types.js';
@@ -56,7 +58,7 @@ vi.mock('../features/memory/source-presence.js', async (importOriginal) => {
 });
 
 const REPLY_MAX_BYTES = 3000;
-const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'CLAUDE_CONFIG_DIR'] as const;
+const SWITCHES = ['OMC_RECALL_SEARCH', 'OMC_DISABLE_TOOLS', 'OMC_MEMORY', 'OMC_MEMORY_INDEX', 'OMC_TEST_SQLITE_NO_FTS5', 'OMC_OFF_RECORD', 'OMC_JEV_LOG_DIR', 'OMC_AUTO_MEMORY', 'CLAUDE_CONFIG_DIR'] as const;
 const FAKE_TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789';
 const ON = { OMC_RECALL_SEARCH: '1' };
 const QUERY = 'blue green deploy';
@@ -300,6 +302,107 @@ describe('recall_search: session history', () => {
 
     expect(text).toContain('scope=sessions ');
     expect(text).not.toContain(FAKE_TOKEN);
+  });
+});
+
+describe('recall_search: summaries and archived sessions under OMC_MEMORY=1', () => {
+  const DAY_MS = 86_400_000;
+  let savedOmcHome: string | undefined;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+  });
+
+  /** Writes a transcript of the project and returns its file. */
+  function writeSessionFile(sessionId: string, text: string): string {
+    const file = join(claudeDir, 'projects', encodeProjectPath(root), `${sessionId}.jsonl`);
+    writeTranscript(file, [{
+      sessionId,
+      cwd: root,
+      type: 'assistant',
+      timestamp: '2026-12-10T10:00:00.000Z',
+      message: { role: 'assistant', content: [{ type: 'text', text }] },
+    }]);
+    return file;
+  }
+
+  /** Stores the observer summary of a session in the events database of the project, as the observer does. */
+  function saveSummary(sessionId: string, notes: string): void {
+    const db = openEvents(getOmcRoot(root), { create: true });
+    try {
+      insertSummary(db!, sessionId, Date.parse('2026-12-10T11:00:00.000Z'), { investigated: '', learned: '', completed: '', notes }, root);
+    } finally {
+      closeEvents(db);
+    }
+  }
+
+  it('reads the summary of a session, and the session history with it, only under OMC_MEMORY=1', async () => {
+    writeSessionFile('session-sum', 'Unrelated talk about lunch.');
+    saveSummary('session-sum', 'We picked the blue green deploy for the API.');
+    const { recallSearch } = await recall();
+
+    expect((await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root })).hits).toEqual([]);
+
+    process.env.OMC_MEMORY = '1';
+    const result = await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root });
+    expect(result.hits.map((hit) => hit.ref)).toEqual(['session:session-sum']);
+    expect(result.hits[0].text).toContain('blue green deploy for the API');
+
+    const history = await searchSessionHistory({ query: QUERY, workingDirectory: root, skipOffRecord: true });
+    expect(history.results.map((hit) => hit.sessionId)).toEqual(['session-sum']);
+  });
+
+  it('leaves out a summary and a transcript once their session is switched off-record', async () => {
+    const jevDir = join(tempRoot, 'jev');
+    process.env.OMC_MEMORY = '1';
+    process.env.OMC_OFF_RECORD = '1';
+    process.env.OMC_JEV_LOG_DIR = jevDir;
+    writeSessionFile('session-off', 'The blue green deploy budget is secret.');
+    saveSummary('session-off', 'The blue green deploy budget is secret too.');
+    const { recallSearch } = await recall();
+    expect((await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root })).hits.length).toBeGreaterThan(0);
+
+    expect(setOffRecord({ sessionId: 'session-off', offRecord: true }, { OMC_OFF_RECORD: '1', OMC_JEV_LOG_DIR: jevDir })).toBe(true);
+    expect((await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root })).hits).toEqual([]);
+    expect((await searchSessionHistory({ query: QUERY, workingDirectory: root, skipOffRecord: true })).totalMatches).toBe(0);
+  });
+
+  it('does not show an extract of the autonomous memory without OMC_AUTO_MEMORY=1', async () => {
+    writeSessionFile('session-ext', 'Unrelated talk about lunch.');
+    const db = openEvents(getOmcRoot(root), { create: true });
+    try {
+      upsertExtract(db!, 'session-ext', Date.parse('2026-12-10T11:00:00.000Z'), root, 'We picked the blue green deploy for the API.');
+    } finally {
+      closeEvents(db);
+    }
+    process.env.OMC_MEMORY = '1';
+    const { recallSearch } = await recall();
+
+    expect((await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root })).hits).toEqual([]);
+    expect((await searchSessionHistory({ query: QUERY, workingDirectory: root, skipOffRecord: true })).totalMatches).toBe(0);
+  });
+
+  it('reads an archived transcript only under OMC_MEMORY=1, as session_search does with includeArchived', async () => {
+    const file = writeSessionFile('session-arch', 'We picked the blue green deploy for the API.');
+    const old = new Date(Date.now() - 25 * DAY_MS);
+    utimesSync(file, old, old);
+    archiveTranscripts(listTranscripts(), { move: true });
+    expect(existsSync(file)).toBe(false);
+    const { recallSearch } = await recall();
+
+    expect((await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root })).hits).toEqual([]);
+
+    process.env.OMC_MEMORY = '1';
+    const result = await recallSearch({ query: QUERY, scopes: ['sessions'], workingDirectory: root });
+    expect(result.hits.map((hit) => hit.ref)).toEqual(['session:session-arch']);
+    const history = await searchSessionHistory({ query: QUERY, workingDirectory: root, skipOffRecord: true, includeArchived: true });
+    expect(history.results.map((hit) => hit.sessionId)).toEqual(['session-arch']);
   });
 });
 

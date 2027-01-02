@@ -1219,9 +1219,17 @@ async function outputsReader(ctx: RecallContext): Promise<RecallHit[]> {
 
 async function sessionsReader(ctx: RecallContext): Promise<RecallHit[]> {
   // The history skips the recall_search calls and replies (RECALL_CALL) before it counts its matches. Like session_search, it leaves
-  // out the off-record sessions and masks the text of the others before a match is taken from it.
+  // out the off-record sessions and masks the text of the others before a match is taken from it. Under OMC_MEMORY=1 it also reads the
+  // archived transcripts and the observer's summaries of the project (see searchSessionHistory).
   const report = await searchSessionHistory(
-    { query: ctx.query, limit: ctx.limit, workingDirectory: ctx.root, skipOffRecord: true, maskText: maskSessionText },
+    {
+      query: ctx.query,
+      limit: ctx.limit,
+      workingDirectory: ctx.root,
+      skipOffRecord: true,
+      maskText: maskSessionText,
+      includeArchived: memorySwitch('memory', process.env),
+    },
     (text) => RECALL_CALL.test(text),
   );
   // The history keeps only the entries that hold every query word or the phrase, so each hit has all of them.

@@ -9,6 +9,7 @@ import {
   OmcPaths,
   WORKSPACE_MARKER,
   findWorkspaceRoot,
+  getOmcRoot,
   getProjectIdentifier,
   probeGitTopLevel,
   resolveToWorktreeRoot,
@@ -22,6 +23,8 @@ import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { archiveRoot } from '../session-archive/store.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
 import { offRecordEverSync } from '../../../scripts/lib/off-record-gate.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { closeEvents, eventsDbPath, openEventsFile, summaryRows, type SummaryRow } from '../../../scripts/lib/observation-store.mjs';
 import type {
   SessionHistoryMatch,
   SessionHistorySearchOptions,
@@ -633,6 +636,31 @@ export function offRecordChecker(): (sessionId: string | null) => boolean {
   };
 }
 
+const SUMMARY_LIMIT = 1000;
+
+/** The session id of a transcript, live or archived: its file name without the extension. */
+function sessionIdOfFile(filePath: string): string {
+  return basename(filePath).replace(/\.jsonl(\.gz)?$/, '');
+}
+
+/**
+ * The observer summaries of the project's events database, newest first, and the file they come from. Only a summary whose session
+ * is in `sessionIds` is kept: the transcripts this search reads name the sessions of the project, and a database that other folders
+ * share gives a folder no summary it has no transcript for. The extracts of the autonomous memory are not read here (summaryRows
+ * leaves them out).
+ */
+function summaryRowsOf(projectRoot: string, sessionIds: ReadonlySet<string>): { file: string; rows: SummaryRow[] } {
+  const file = eventsDbPath(getOmcRoot(projectRoot));
+  if (!existsSync(file)) return { file, rows: [] };
+  const db = openEventsFile(file, { create: false });
+  if (!db) return { file, rows: [] };
+  try {
+    return { file, rows: summaryRows(db, SUMMARY_LIMIT).filter((row) => sessionIds.has(row.session)) };
+  } finally {
+    closeEvents(db);
+  }
+}
+
 function createMatchRetainer(limit: number): MatchRetainer {
   const maxMatches = Number.isNaN(limit) ? 0 : Math.max(0, Math.trunc(limit));
   const heap: RankedMatch[] = [];
@@ -880,6 +908,34 @@ export async function searchSessionHistory(
     } catch (error) {
       // A damaged archive is skipped; a live transcript that fails still fails the search.
       if (target.sourceType !== 'session-archive') throw error;
+    }
+  }
+
+  // Under OMC_MEMORY=1 the observer's summaries of the sessions read above are matches too: same query, same off-record rule, same limit.
+  if (scopeMode === 'current' && memorySwitch('memory', process.env)) {
+    const { file, rows } = summaryRowsOf(currentProjectRoot, new Set(targets.map((target) => sessionIdOfFile(target.filePath))));
+    for (const row of rows) {
+      if (rawOptions.sessionId && row.session !== rawOptions.sessionId) continue;
+      if (rawOptions.allowedSessionIds && !rawOptions.allowedSessionIds.has(row.session)) continue;
+      if (rawOptions.excludeSessionId && row.session === rawOptions.excludeSessionId) continue;
+      if (leftOut?.(row.session)) continue;
+      if (sinceEpoch && row.ts < sinceEpoch) continue;
+      const match = maskedMatch(
+        [row.investigated, row.learned, row.completed, row.notes].filter(Boolean).join('\n'),
+        query,
+        caseSensitive,
+        rawOptions.maskText,
+      );
+      if (!match) continue;
+      if (rejectText?.(compactWhitespace(match.text))) continue;
+      matchRetainer.add({
+        sessionId: row.session,
+        timestamp: new Date(row.ts).toISOString(),
+        sourcePath: `${file}#summary:${row.id}`,
+        sourceType: 'omc-session-summary',
+        line: 1,
+        excerpt: createExcerpt(match.text, match.index, contextChars),
+      });
     }
   }
 

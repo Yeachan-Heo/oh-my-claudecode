@@ -12,6 +12,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { closeStore, openStore, search, upsert } from '../../scripts/lib/fts-store.mjs';
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
+import { closeEvents, insertSummary, openEvents } from '../../scripts/lib/observation-store.mjs';
 import {
   getMem,
   indexMemSources,
@@ -334,6 +335,63 @@ function withOffRecordSwitch(logDir: string, fn: () => void): void {
     }
   }
 }
+
+/** Runs `fn` with OMC_MEMORY set to `value`, or unset when `value` is undefined, then restores it. */
+function withMemorySwitch(value: string | undefined, fn: () => void): void {
+  const saved = process.env.OMC_MEMORY;
+  if (value === undefined) delete process.env.OMC_MEMORY;
+  else process.env.OMC_MEMORY = value;
+  try {
+    fn();
+  } finally {
+    if (saved === undefined) delete process.env.OMC_MEMORY;
+    else process.env.OMC_MEMORY = saved;
+  }
+}
+
+describe('mem-search: summaries under OMC_MEMORY=1', () => {
+  beforeEach(() => {
+    const db = openEvents(getOmcRoot(projectRoot), { create: true });
+    try {
+      insertSummary(db!, 'sess-a', Date.parse('2026-12-04T08:00:00.000Z'), {
+        investigated: '',
+        learned: '',
+        completed: '',
+        notes: 'SUMMARYWORD: the pool was resized',
+      }, projectRoot);
+    } finally {
+      closeEvents(db);
+    }
+  });
+
+  it('indexes the summary of a project session only under OMC_MEMORY=1', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch(undefined, () => indexMemSources(store, projectRoot));
+    expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' })).toEqual([]);
+
+    withMemorySwitch('1', () => indexMemSources(store, projectRoot));
+    const [hit] = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' });
+    expect(hit?.kind).toBe('summary');
+    expect(getMem(store, projectRoot, hit.id)?.text).toContain('the pool was resized');
+    closeStore(store);
+  });
+
+  it('drops the summary of a session switched off-record after it was indexed', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => indexMemSources(store, projectRoot));
+    const [hit] = searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' });
+    expect(hit).toBeDefined();
+
+    const jevDir = mkdtempSync(join(realpathSync.native(tmpdir()), 'omc-mem-jev-'));
+    createdDirs.push(jevDir);
+    withOffRecordSwitch(jevDir, () => {
+      expect(setOffRecord({ sessionId: 'sess-a', offRecord: true })).toBe(true);
+      expect(getMem(store, projectRoot, hit.id)).toBeNull();
+    });
+    expect(searchMem(store, projectRoot, { query: 'SUMMARYWORD', kind: 'summary' })).toEqual([]);
+    closeStore(store);
+  });
+});
 
 describe('mem-search: off-record sessions', () => {
   let jevDir: string;

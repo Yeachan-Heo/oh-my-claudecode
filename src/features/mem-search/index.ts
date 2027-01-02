@@ -1,6 +1,6 @@
 /**
  * The mem index behind the mem tools: the prior transcripts of one project, indexed into the `mem-v2` FTS store, and, with
- * OMC_OBSERVATIONS=1, the observations and summaries of the project's events database. A row is read back by a 10-character id: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. The kind names the project
+ * OMC_OBSERVATIONS=1 the observations of the project's events database, and its summaries with OMC_OBSERVATIONS=1 or OMC_MEMORY=1. A row is read back by a 10-character id: the first 10 hex digits of the SHA-1 of `<kind>:<reference>:<position>`. The kind names the project
  * (a hash of its root), so projects that share one index file never see each other's rows: the id, the state key and every
  * read carry it. Observation and summary rows have the kinds `observation` and `summary`: they come from the events database
  * under the project's OMC state root, and the ids the session start index shows name them. Only transcript rows whose
@@ -27,6 +27,7 @@ import {
   type Row,
 } from '../../../scripts/lib/fts-store.mjs';
 import { maskSecrets } from '../../../scripts/lib/jev-mask.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import {
   closeEvents,
@@ -273,7 +274,7 @@ const summaryMemRows = (db: EventsDb): MemRow[] => summaryRows(db, OBSERVATION_L
 }));
 
 /**
- * Indexes the transcripts of a project and, with OMC_OBSERVATIONS=1, its observations and summaries. A file whose size and
+ * Indexes the transcripts of a project, its observations (OMC_OBSERVATIONS=1) and its summaries (OMC_OBSERVATIONS=1 or OMC_MEMORY=1). A file whose size and
  * modification time (and those of its -wal file) did not change since the last pass is skipped; any other file has its rows
  * replaced, so rows that no longer belong to the project are removed. Returns the number of rows that were added or changed
  * (0 when the index is off).
@@ -287,9 +288,10 @@ export function indexMemSources(store: FtsStore | null, projectRoot: string): nu
     if (!TRANSCRIPT_TARGETS.has(target.sourceType)) continue;
     added += indexReference(store, kind, target.filePath, () => readTranscript(target, roots));
   }
-  const events = observationsOn(process.env) ? eventsDbPath(getOmcRoot(projectRoot)) : null;
+  // Summaries are indexed under OMC_MEMORY=1 as well, as recall_search reads them then; observations need OMC_OBSERVATIONS=1.
+  const events = observationsOn(process.env) || memorySwitch('memory', process.env) ? eventsDbPath(getOmcRoot(projectRoot)) : null;
   if (events !== null && existsSync(events)) {
-    added += indexReference(store, 'observation', events, () => readEvents(events, observationMemRows));
+    if (observationsOn(process.env)) added += indexReference(store, 'observation', events, () => readEvents(events, observationMemRows));
     added += indexReference(store, 'summary', events, () => readEvents(events, summaryMemRows));
   }
   return added;
