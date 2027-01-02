@@ -357,6 +357,7 @@ async function serviceInstallCommand(): Promise<number> {
   const installed = await enablePhoneService();
   console.log(installed.changed ? `Installed ${installed.unit}.` : `Installed ${installed.unit} (unchanged).`);
   if (installed.restarting) console.log('The service restarts now; a call in progress ends first.');
+  if (installed.warning !== null) console.error(`Warning: ${installed.warning}`);
   if (!installed.startsAtBoot) {
     console.log(`It starts at login. To start it at boot, run: loginctl enable-linger ${userInfo().username}`);
   }

@@ -1489,6 +1489,25 @@ describe('omc phone service', () => {
     expect(logs.join('\n')).not.toContain('enable-linger');
   });
 
+  it('install prints the warning when incoming calls are on and secrets.env has no PIN, and still exits 0', async () => {
+    installPhone();
+    writePhoneConfig({ incomingCall: true });
+
+    expect(await run('service', 'install')).toBe(0);
+
+    expect(errors.join('\n')).toContain('Warning: The phone service reads OMC_PHONE_INCOMING_PIN only from secrets.env of the phone');
+  });
+
+  it('install prints no warning when incoming calls are on and secrets.env holds a valid PIN', async () => {
+    installPhone();
+    writePhoneConfig({ incomingCall: true });
+    writeSecrets({ ...readSecrets(), OMC_PHONE_INCOMING_PIN: '482917' });
+
+    expect(await run('service', 'install')).toBe(0);
+
+    expect(errors.join('\n')).not.toContain('Warning:');
+  });
+
   it('install refuses while omc phone start runs a voice process, and writes nothing', async () => {
     installPhone();
     vi.mocked(voiceRunning).mockReturnValue(true);

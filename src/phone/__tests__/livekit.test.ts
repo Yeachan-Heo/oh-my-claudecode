@@ -421,6 +421,17 @@ describe('start, stop and remove', () => {
     expect(existsSync(join(livekitDir(), 'redis.conf'))).toBe(true);
   });
 
+  it('removes the containers of a folder that has compose.yaml but not every file of an install', async () => {
+    const { io, fake } = fakeIo();
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'compose.yaml'), 'services: {}\n');
+
+    expect(await removeLivekit(io)).toEqual({ ok: true });
+    const down = fake.calls.find((call) => call.args.includes('down'));
+    expect(down?.args).toEqual(expect.arrayContaining(['--volumes']));
+    expect(existsSync(livekitDir())).toBe(false);
+  });
+
   it('names the container that is not running after the start', async () => {
     const { io, fake } = fakeIo();
     await installLivekit(io);
@@ -430,6 +441,18 @@ describe('start, stop and remove', () => {
     const result = await startLivekit(io);
 
     expect(result).toEqual({ ok: false, message: expect.stringMatching(/omc-phone-sip not running/) });
+  });
+
+  it('reports a failed stop with an unreadable keys file in place, without its content', async () => {
+    const { io, fake } = fakeIo();
+    await installLivekit(io);
+    writeFileSync(join(livekitDir(), 'keys.json'), '{"apiKey": "own-api-key-0001" "apiSecret": "own-api-secret-0001"}');
+    fake.answer = (command, args) => (args.includes('stop') ? { code: 1, stderr: 'daemon gone' } : {});
+
+    const result = await stopLivekit(io);
+
+    expect(result).toEqual({ ok: false, message: expect.stringContaining('daemon gone') });
+    expect(JSON.stringify(result)).not.toContain('own-api-key-0001');
   });
 
   it('refuses to stop when nothing is installed, and runs no stop', async () => {
@@ -467,6 +490,22 @@ describe('own keys and the Cloud keys', () => {
     expect(ownLivekitKeys()).toEqual({ apiKey: expect.any(String), apiSecret: expect.any(String) });
   });
 
+  it('names no content of a keys file that is not JSON', () => {
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), '{"apiKey": "own-api-key-0001" "apiSecret": "own-api-secret-0001"}');
+
+    let message = '';
+    try {
+      ownLivekitKeys();
+    } catch (error) {
+      message = error instanceof Error ? error.message : '';
+    }
+
+    expect(message).toContain('The own LiveKit keys file is not valid JSON');
+    expect(message).not.toContain('own-api-key-0001');
+    expect(message).not.toContain('own-api-secret-0001');
+  });
+
   it('hands the own pair only to a loopback address', async () => {
     const { io } = fakeIo();
     await installLivekit(io);
@@ -494,10 +533,11 @@ describe('keysForLivekit', () => {
     expect(JSON.stringify(keys)).not.toContain('CloudKey0001');
   });
 
-  it('gives the own server no LiveKit key before the install', () => {
-    const keys = keysForLivekit('ws://localhost:7880', { LIVEKIT_API_KEY: 'CloudKey0001', LIVEKIT_API_SECRET: 'CloudSecret0001', OPENAI_API_KEY: 'sk-test-0001' });
+  it('gives a loopback address the secrets.env pair before the install', () => {
+    const keys = { LIVEKIT_API_KEY: 'CloudKey0001', LIVEKIT_API_SECRET: 'CloudSecret0001', OPENAI_API_KEY: 'sk-test-0001' };
 
-    expect(keys).toEqual({ OPENAI_API_KEY: 'sk-test-0001' });
+    expect(keysForLivekit('ws://localhost:7880', keys)).toEqual(keys);
+    expect(isOwnLivekitUrl('ws://localhost:7880')).toBe(false);
   });
 
   it('gives a LiveKit Cloud address the keys unchanged', async () => {

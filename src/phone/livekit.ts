@@ -108,21 +108,35 @@ export interface OwnLivekitKeys {
   apiSecret: string;
 }
 
+/** Said instead of a keys file's content when the file is not JSON: the parser's own message can quote the file. */
+const OWN_KEYS_UNREADABLE =
+  'The own LiveKit keys file is not valid JSON. Run omc phone livekit remove, then omc phone livekit install, then omc phone setup again.';
+
 export function ownLivekitKeys(): OwnLivekitKeys | undefined {
   const file = join(livekitDir(), OWN_KEYS_FILE);
   if (!existsSync(file)) return undefined;
-  const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<OwnLivekitKeys> | null;
+  let parsed: Partial<OwnLivekitKeys> | null;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<OwnLivekitKeys> | null;
+  } catch {
+    throw new Error(OWN_KEYS_UNREADABLE);
+  }
   if (parsed === null || typeof parsed.apiKey !== 'string' || typeof parsed.apiSecret !== 'string') return undefined;
   return { apiKey: parsed.apiKey, apiSecret: parsed.apiSecret };
 }
 
-/** Whether a LiveKit address is the own server on this computer. */
-export function isOwnLivekitUrl(livekitUrl: string): boolean {
+/** Whether a LiveKit address points at this computer. */
+export function isLoopbackLivekitUrl(livekitUrl: string): boolean {
   try {
     return LOOPBACK_HOSTS.has(new URL(livekitUrl).hostname);
   } catch {
     return false;
   }
+}
+
+/** Whether a LiveKit address is the own server on this computer: a loopback address once the LiveKit folder exists. Before the install it is an ordinary address. */
+export function isOwnLivekitUrl(livekitUrl: string): boolean {
+  return isLoopbackLivekitUrl(livekitUrl) && existsSync(livekitDir());
 }
 
 /** The own key pair for this LiveKit address, when the address is the own server on this computer. Any other address gets none. */
@@ -132,7 +146,8 @@ export function ownLivekitKeysFor(livekitUrl: string): OwnLivekitKeys | undefine
 
 /**
  * The keys for a LiveKit address. The own server gets its own key pair from keys.json and never the LiveKit Cloud pair in
- * secrets.env; without that file it gets no LiveKit key. Any other address gets the keys unchanged.
+ * secrets.env; without that file it gets no LiveKit key. Any other address, and a loopback address before the own server is
+ * installed, gets the keys unchanged.
  */
 export function keysForLivekit(livekitUrl: string, keys: Record<string, string>): Record<string, string> {
   if (!isOwnLivekitUrl(livekitUrl)) return keys;
@@ -265,7 +280,8 @@ export async function stopLivekit(io: LivekitIo = defaultLivekitIo()): Promise<L
 export async function removeLivekit(io: LivekitIo = defaultLivekitIo()): Promise<LivekitResult> {
   const dir = livekitDir();
   if (!existsSync(dir)) return { ok: true };
-  if (installed()) {
+  // compose.yaml is the file the containers run from: when it is there, its containers come down before the files go.
+  if (existsSync(join(dir, COMPOSE_FILE))) {
     const down = await compose(io, ['down', '--volumes', '--remove-orphans']);
     if (down.code !== 0) return { ok: false, message: failure('LiveKit containers were not removed', down, secretValuesOnDisk()) };
   }
@@ -351,7 +367,13 @@ function installed(): boolean {
 /** The keys of the last install, for redacting output. Empty when nothing is installed. */
 function secretValuesOnDisk(): string[] {
   const stored = readSecrets();
-  const own = ownLivekitKeys();
+  // An unreadable keys file gives no value to redact; ownLivekitKeys would throw its message here.
+  let own: OwnLivekitKeys | undefined;
+  try {
+    own = ownLivekitKeys();
+  } catch {
+    own = undefined;
+  }
   const redis = storedRedisPassword(join(livekitDir(), REDIS_CONFIG));
   return [stored.LIVEKIT_API_KEY, stored.LIVEKIT_API_SECRET, own?.apiKey, own?.apiSecret, redis].filter((value): value is string =>
     Boolean(value),

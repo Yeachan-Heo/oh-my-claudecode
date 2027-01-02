@@ -453,6 +453,20 @@ describe('phone setup', () => {
     expect(runtime.storeText).toBe(false);
   });
 
+  it('keeps the incoming PIN of secrets.env on a second setup, and gives it to no Python step', async () => {
+    trust();
+    expect(await runSetup(new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS)), fakeDriver())).toBe(0);
+    writeSecrets({ ...readSecrets(), OMC_PHONE_INCOMING_PIN: '908172' });
+    const second = new FakeIo([]);
+
+    expect(await runSetup(second, fakeDriver())).toBe(0);
+
+    expect(readSecrets().OMC_PHONE_INCOMING_PIN).toBe('908172');
+    expect(second.trunkEnvs).toHaveLength(1);
+    expect(second.trunkEnvs[0]).not.toHaveProperty('OMC_PHONE_INCOMING_PIN');
+    expect(JSON.stringify(second.trunkEnvs)).not.toContain('908172');
+  });
+
   it('writes the trunk id, the runtime file without keys, and a launcher that starts bridge.py of this version', async () => {
     trust();
     const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
@@ -623,16 +637,71 @@ describe('phone setup', () => {
     expect(readSecrets()).toMatchObject({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
   });
 
-  it('refuses an own server that is not installed, before any question about LiveKit keys', async () => {
+  it('asks for the LiveKit pair of an own server that is not installed, and gives the trunk that pair', async () => {
+    delete process.env.LIVEKIT_API_KEY;
+    delete process.env.LIVEKIT_API_SECRET;
     process.env.LIVEKIT_URL = 'ws://127.0.0.1:7880';
+    trust();
+    const io = new FakeIo(answersWithWorkDir([ACCOUNT_SID, 'lk-typed-key-0001', 'lk-typed-secret-0001', OWNER, 'pl-PL', 'voice-test-0001', 'WORK_DIR', 'yes']));
+
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+
+    expect(io.asked).toContain('LiveKit API key');
+    expect(io.trunkEnvs[0]).toMatchObject({ LIVEKIT_API_KEY: 'lk-typed-key-0001', LIVEKIT_API_SECRET: 'lk-typed-secret-0001' });
+    expect(readSecrets()).toMatchObject({ LIVEKIT_API_KEY: 'lk-typed-key-0001', LIVEKIT_API_SECRET: 'lk-typed-secret-0001' });
+    expect(existsSync(livekitDir())).toBe(false);
+  });
+
+  it('asks for the Cloud pair after an installed own server when secrets.env has none', async () => {
+    delete process.env.LIVEKIT_API_KEY;
+    delete process.env.LIVEKIT_API_SECRET;
+    process.env.LIVEKIT_URL = 'wss://project.livekit.cloud';
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), JSON.stringify({ apiKey: 'own-api-key-0001', apiSecret: 'own-api-secret-0001' }), { mode: 0o600 });
+    writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    trust();
+    const io = new FakeIo(answersWithWorkDir([ACCOUNT_SID, 'lk-cloud-key-0001', 'lk-cloud-secret-0001', OWNER, 'pl-PL', 'voice-test-0001', 'WORK_DIR', 'yes']));
+
+    expect(await runSetup(io, fakeDriver())).toBe(0);
+    expect(io.asked).toContain('LiveKit API key');
+    expect(io.trunkEnvs[0]).toMatchObject({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
+    expect(JSON.stringify(io.trunkEnvs)).not.toContain('own-api-key-0001');
+  });
+
+  it('takes the stored Cloud pair when the address moves from an installed own server back to Cloud', async () => {
+    delete process.env.LIVEKIT_API_KEY;
+    delete process.env.LIVEKIT_API_SECRET;
+    process.env.LIVEKIT_URL = 'wss://project.livekit.cloud';
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), JSON.stringify({ apiKey: 'own-api-key-0001', apiSecret: 'own-api-secret-0001' }), { mode: 0o600 });
+    writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    writeSecrets({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
     trust();
     const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS));
 
-    expect(await runSetup(io, fakeDriver())).toBe(1);
-
-    expect(io.printed.join('\n')).toContain('omc phone livekit install');
+    expect(await runSetup(io, fakeDriver())).toBe(0);
     expect(io.asked).not.toContain('LiveKit API key');
-    expect(phoneHasNothingWritten()).toBe(true);
+    expect(io.trunkEnvs[0]).toMatchObject({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
+    expect(JSON.stringify(io.trunkEnvs)).not.toContain('own-api-key-0001');
+  });
+
+  it('removes the own LiveKit pair from the error of a failed trunk step', async () => {
+    process.env.LIVEKIT_URL = 'ws://127.0.0.1:7880';
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), JSON.stringify({ apiKey: 'own-api-key-0001', apiSecret: 'own-api-secret-0001' }), { mode: 0o600 });
+    writeSecrets({ LIVEKIT_API_KEY: 'lk-cloud-key-0001', LIVEKIT_API_SECRET: 'lk-cloud-secret-0001' });
+    trust();
+    const io = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS), { trunkCode: 1, trunkStderr: 'LiveKit refused own-api-secret-0001' });
+
+    expect(await runSetup(io, fakeDriver())).toBe(1);
+    expect(io.printed.join('\n')).toContain('[redacted]');
+    expect(io.printed.join('\n')).not.toContain('own-api-secret-0001');
+  });
+
+  it('reads a LiveKit Cloud SIP address with a region label', () => {
+    writePhoneConfig({ livekitSipUri: 'VJNXECM0TJK.eu.sip.livekit.cloud' });
+
+    expect(readPhoneConfig().livekitSipUri).toBe('sip:vjnxecm0tjk.eu.sip.livekit.cloud');
   });
 
   it('a first install refused by Twilio removes the trunks it made, and says so', async () => {

@@ -312,8 +312,8 @@ function websocketUrlOf(source: Source): string | undefined {
   return value;
 }
 
-/** The SIP host of a LiveKit Cloud project, as its project settings show it: <id>.sip.livekit.cloud, with or without sip:. */
-const LIVEKIT_SIP_HOST = /^(?:sip:)?([a-z0-9-]+\.sip\.livekit\.cloud)$/;
+/** The SIP host of a LiveKit Cloud project, as its project settings show it: <id>.sip.livekit.cloud or <id>.<region>.sip.livekit.cloud, with or without sip:. */
+const LIVEKIT_SIP_HOST = /^(?:sip:)?([a-z0-9-]+(?:\.[a-z0-9-]+)?\.sip\.livekit\.cloud)$/;
 
 /** The SIP address of the LiveKit Cloud project, stored with its sip: prefix. */
 function livekitSipUriOf(source: Source): string | undefined {
