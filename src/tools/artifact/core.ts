@@ -153,14 +153,76 @@ const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 /** Names of files that hold secrets by convention. They are refused wherever they sit in the folder. */
 const SECRET_NAME = /^(\.env.*|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/i;
 
+/** The escapes that a JSON string or source code puts into a key, as the characters they stand for. */
+const KEY_ESCAPES = new Map([['r', '\n'], ['n', '\n'], ['t', ' '], ['u000a', '\n'], ['u000d', '\n'], ['u002b', '+'], ['u002f', '/']]);
+
+const KEY_BEGIN = /-{4,5} ?BEGIN [A-Z0-9 -]{0,60}PRIVATE KEY(?: BLOCK)? ?-{4,5}/g;
+/** What source code puts between the lines of a key. */
+const KEY_JOINT = /[\s"'`,+]*/y;
+/** A header line of a key, such as `Comment: ...`. */
+const KEY_HEADER = /[A-Za-z][A-Za-z0-9-]*:(?:(?!-{4,5} ?BEGIN )[^\r\n])*[\r\n]/y;
+/**
+ * The data of a key. Up to an END line it may be cut in any way; 24 capitals, digits or signs tell it
+ * from a sentence. Without an END line it is 40 base64 characters on lines of any width, or two runs of 16. A page that only names the BEGIN line has other text there.
+ */
+const KEY_DATA = new RegExp(
+  [
+    '(?=(?:[^-A-Z0-9+/]*[A-Z0-9+/]){24})[A-Za-z0-9+/=\\s"\'`,]{64,}-{4,5} ?END ',
+    '(?:[A-Za-z0-9+/](?:[ \\t"\'`]*[\\r\\n][\\s"\'`,]*)?){40}',
+    '[A-Za-z0-9+/]{16,}[\\s"\'`,][\\s"\'`,+]*[A-Za-z0-9+/]{16}',
+  ].join('|'),
+  'y',
+);
+
+/** Whether the text has a private key block (PEM, PGP or SSH2) with its data. Each part is read once, so a hostile text cannot make this slow. */
+function hasKeyBlock(text: string): boolean {
+  const endOf = (part: RegExp, at: number): number => {
+    part.lastIndex = at;
+    return part.test(text) ? part.lastIndex : -1;
+  };
+  for (const begin of text.matchAll(KEY_BEGIN)) {
+    let at = endOf(KEY_JOINT, begin.index + begin[0].length);
+    for (let next = endOf(KEY_HEADER, at); next !== -1; next = endOf(KEY_HEADER, at)) at = endOf(KEY_JOINT, next);
+    if (endOf(KEY_DATA, at) !== -1) return true;
+  }
+  return false;
+}
+
+/** The text with one level of escapes undone. A backslash at the end of a line joins it to the next one. */
+function undoEscapes(text: string): string {
+  return text.replace(/\\(u00(?:0[ad]|2[bf])|\r?\n|[^\r\n])/gi, (_, code: string) => (/^[\r\n]/.test(code) ? '' : (KEY_ESCAPES.get(code.toLowerCase()) ?? code)));
+}
+
+/** How much text after a BEGIN line is read: headers and the first lines of the data. */
+const KEY_WINDOW = 16 * 1024;
+
+/**
+ * The text around each BEGIN line is read as it is, and with one to three levels of escapes undone: a source map holds source code
+ * in a JSON string. Only parts of the text are copied, so a large file does not need much memory.
+ */
+function holdsPrivateKey(text: string): boolean {
+  for (let at = text.indexOf('PRIVATE KEY'); at !== -1; at = text.indexOf('PRIVATE KEY', at + KEY_WINDOW)) {
+    let plain = text.slice(Math.max(0, at - 100), at + 2 * KEY_WINDOW);
+    for (let level = 0; level <= 3; level++) {
+      if (level > 0) plain = undoEscapes(plain);
+      // A key that is commented out, or on the deleted lines of a diff, is still a key.
+      const lines = plain.replace(/^[ \t]*(?:#+|\/\/|\*|>|;+|--(?!-)|-(?=[A-Za-z0-9+/]|$))[ \t]*/gm, '');
+      // An array of lines has no line breaks: there, the next string is the next line.
+      if (hasKeyBlock(lines) || hasKeyBlock(lines.replace(/["'`][ \t]*,\s*["'`]/g, '\n'))) return true;
+    }
+  }
+  return false;
+}
+
 /** Folders of version history, tool state and keys. They are refused wherever they sit in the folder. */
 const REFUSED_FOLDER = new Set(['.git', '.omc', '.ssh']);
 
-/** Refuses a text file in which the key-shape redaction would change anything. The message never shows the token. */
+/** Refuses a text file with a private key block, or in which the key-shape redaction would change anything. The message never shows the secret. */
 function refuseCredentialText(path: string, bytes: Buffer): void {
   if (bytes.includes(0)) return; // binary
   const text = bytes.toString('utf8');
   if (!Buffer.from(text, 'utf8').equals(bytes)) return; // not UTF-8 text
+  if (holdsPrivateKey(text)) throw new Error(`${path} contains a private key; remove it before publishing.`);
   if (redactTokens(text, { keyShapes: true }) !== text) {
     throw new Error(`${path} contains a token that looks like a credential; remove it before publishing.`);
   }
@@ -168,7 +230,7 @@ function refuseCredentialText(path: string, bytes: Buffer): void {
 
 /**
  * Every file under `root`, sorted by path, read into memory. Refuses symbolic links, secret-named files, files over
- * 25 MiB, folders over 100 MiB, and text that holds a credential-shaped token. Nothing is sent before this returns.
+ * 25 MiB, folders over 100 MiB, and text that holds a private key or a credential-shaped token. Nothing is sent before this returns.
  */
 export function collectArtifactFiles(root: string): ArtifactFile[] {
   const files: ArtifactFile[] = [];

@@ -209,6 +209,78 @@ describe('artifact_publish refusals before any request', () => {
 });
 
 describe('collectArtifactFiles refuses secret names and folders in any letter case', () => {
+  // The markers are put together here, so that no secret scanner reads this file as a key.
+  const pem = (type: string, body: string) => `-----BEGIN ${type}-----\n${body}\n-----END ${type}-----\n`;
+  const KEY_BODY = 'FakeKeyData0'.repeat(5);
+  const WRAPPED_BODY = 'FakeKeyData0\n'.repeat(5).trim();
+
+  it.each(['PRIVATE KEY', 'RSA PRIVATE KEY', 'EC PRIVATE KEY', 'OPENSSH PRIVATE KEY', 'ENCRYPTED PRIVATE KEY', 'PGP PRIVATE KEY BLOCK'])(
+    'refuses a file with a block of the type %s, whatever its name, without echoing it',
+    (type) => {
+      for (const text of [pem(type, KEY_BODY), pem(type, WRAPPED_BODY), JSON.stringify({ key: pem(type, WRAPPED_BODY) }), pem(type, `Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n${KEY_BODY}`)]) {
+        writeFiles(join(root, 'site'), { 'server.txt': text });
+        let message = '';
+        try {
+          collectArtifactFiles(join(root, 'site'));
+        } catch (error) {
+          message = (error as Error).message;
+        }
+        expect(message).toBe('server.txt contains a private key; remove it before publishing.');
+      }
+    },
+  );
+
+  it.each([
+    ['an SSH2 block', `---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nComment: "fake"\n${KEY_BODY}\n---- END SSH2 ENCRYPTED PRIVATE KEY ----\n`],
+    ['lines that end in a space', pem('PRIVATE KEY', WRAPPED_BODY.replaceAll('\n', ' \n'))],
+    ['escaped slashes in a JSON string', JSON.stringify({ data: pem('PRIVATE KEY', 'Fake/Key/'.repeat(8)) }).replaceAll('/', '\\/')],
+    ['many header lines', pem('PGP PRIVATE KEY BLOCK', `${'Comment: fake\n'.repeat(400)}\n${KEY_BODY}`)],
+    ['a plus sign escaped in a JSON string', JSON.stringify({ data: pem('PRIVATE KEY', 'Fake+Key+'.repeat(8)) }).replaceAll('+', '\\u002B')],
+    ['string literals joined with + on one line', pem('PRIVATE KEY', `${KEY_BODY}${KEY_BODY}`).trim().split('\n').map((line) => `"${line}\\n"`).join(' + ')],
+    ['short string literals joined with + on one line', pem('PRIVATE KEY', 'FakeKeyData01234\n'.repeat(4).trim()).trim().split('\n').map((line) => `"${line}\\n"`).join(' + ')],
+    ['string literals with header lines, joined with +', pem('RSA PRIVATE KEY', `Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n${KEY_BODY}`).trim().split('\n').map((line) => `"${line}\\n"`).join(' + ')],
+    ['an array of lines with header lines', JSON.stringify(pem('RSA PRIVATE KEY', `Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n${KEY_BODY}`).split('\n'))],
+    ['an indented array of lines with header lines', JSON.stringify(pem('RSA PRIVATE KEY', `Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n${KEY_BODY}`).split('\n'), null, 2)],
+    ['a header with quotes and a comma', pem('PGP PRIVATE KEY BLOCK', `Comment: "Alice", "Bob <bob@example.org>"\n\n${KEY_BODY}`)],
+    ['the deleted lines of a diff', pem('PRIVATE KEY', 'FakeKeyData01234'.repeat(4)).trim().replace(/^/gm, '-')],
+    ['the deleted lines of a diff, with header lines', pem('RSA PRIVATE KEY', `Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00\n\n${KEY_BODY}`).trim().replace(/^/gm, '-')],
+    ['source code in a source map', JSON.stringify({ sourcesContent: [pem('PRIVATE KEY', KEY_BODY).trim().split('\n').map((line) => `"${line}\\n"`).join(' +\n')] })],
+    ['line breaks escaped as Unicode in a JSON string', JSON.stringify({ data: pem('PRIVATE KEY', WRAPPED_BODY) }).replaceAll('\\n', '\\u000a')],
+    ['short groups with spaces between them', pem('PRIVATE KEY', 'FakeKey0 '.repeat(8).trim())],
+    ['very short string literals joined with + on one line', pem('PRIVATE KEY', WRAPPED_BODY).trim().split('\n').map((line) => `"${line}\\n"`).join(' + ')],
+    ['a header with hyphens', pem('PGP PRIVATE KEY BLOCK', `Comment: ----- Example -----\n\n${KEY_BODY}`)],
+    ['a header on two lines', `---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nComment: "first \\\nsecond"\n${KEY_BODY}\n---- END SSH2 ENCRYPTED PRIVATE KEY ----\n`],
+    ['a string literal with line continuations', `"${pem('PRIVATE KEY', WRAPPED_BODY).trim().split('\n').join('\\n\\\n')}"`],
+    ['a header with a backslash', pem('PGP PRIVATE KEY BLOCK', `Comment: C:\\new\\archive\n\n${KEY_BODY}`)],
+    ['a header with a backslash, in a JSON string', JSON.stringify({ data: pem('PGP PRIVATE KEY BLOCK', `Comment: C:\\new\\archive\n\n${KEY_BODY}`) })],
+    ['short groups with few changes of case', pem('PRIVATE KEY', 'ABCDabcd 0123efgh '.repeat(4).trim())],
+    ['lines that are commented out in SQL', pem('PRIVATE KEY', WRAPPED_BODY).trim().replace(/^/gm, '-- ')],
+    ['a key after many BEGIN lines without data', `${pem('PRIVATE KEY', '').split('\n')[0]} is the first line.\n`.repeat(3000) + pem('PRIVATE KEY', WRAPPED_BODY)],
+    ['lines that are commented out', pem('PRIVATE KEY', WRAPPED_BODY).trim().replace(/^/gm, '  # ')],
+    ['lines without the END line', pem('PRIVATE KEY', WRAPPED_BODY).split('-----END')[0]],
+    ['two groups without the END line', pem('PRIVATE KEY', 'FakeKeyData01234 FakeKeyData01234').split('-----END')[0]],
+    ['groups with spaces between them', pem('PRIVATE KEY', 'FakeKeyData01234 '.repeat(4).trim())],
+    ['string literals joined with + on several lines', pem('PRIVATE KEY', WRAPPED_BODY).trim().split('\n').map((line) => `'${line}\\n'`).join(' +\n  ')],
+  ])('refuses a private key written as %s', (_form, text) => {
+    writeFiles(join(root, 'site'), { 'server.txt': text });
+    expect(() => collectArtifactFiles(join(root, 'site'))).toThrow('server.txt contains a private key');
+  });
+
+  it('publishes a certificate, a public key and a page that only names the key header', () => {
+    const [BEGIN, END] = ['BEGIN', 'END'].map((word) => `-----${word} ${'PRIVATE'} KEY-----`);
+    writeFiles(join(root, 'site'), {
+      'cert.txt': pem('CERTIFICATE', KEY_BODY),
+      'help.html': `<p>The file starts with ${BEGIN} and ends with ${END}.</p>\n${pem('PUBLIC KEY', KEY_BODY)}`,
+      'start.html': `<p>A private key starts with ${BEGIN}, a public key does not:</p>\n<img src="${'0123456789abcdef'.repeat(3)}.png">\n${pem('PUBLIC KEY', KEY_BODY)}`,
+      'sentence.txt': `${BEGIN} stands on the first line of the file and the last line of the file is always ${END}`,
+      'short.txt': pem('PRIVATE KEY', 'FakeKeyData01234 FakeKeyData').split('-----END')[0],
+      'sentence2.txt': `${BEGIN} on the first line followed by the Base64 encoded PKCS8 DER data for an RSA or ECDSA key and then ${END}`,
+      'headers.txt': `${BEGIN}${'\\u000aA: b'.repeat(5000)}`,
+      'public.txt': pem('PUBLIC KEY', KEY_BODY),
+    });
+    expect(collectArtifactFiles(join(root, 'site')).map((file) => file.path)).toEqual(['cert.txt', 'headers.txt', 'help.html', 'public.txt', 'sentence.txt', 'sentence2.txt', 'short.txt', 'start.html']);
+  });
+
   it.each(['index.html', 'design-tokens.json', 'environment.js'])('publishes the ordinary file %s', (name) => {
     writeFiles(join(root, 'site'), { [name]: 'ok' });
     expect(collectArtifactFiles(join(root, 'site')).map((file) => file.path)).toEqual([name]);
