@@ -30,6 +30,14 @@ describe('advisor input: the name rules of a write', () => {
     expect(writeRefusal('.Git/config', '.Git/config')).toMatch(/component/);
   });
 
+  it.each(['.env', '.env.local', 'certs/key.pem', 'id_rsa', 'id_rsa.bak'])('refuses the key file %s as shared input', (path) => {
+    expect(verifyPath(path, '/repo', { realpathFn: (p) => p }).refusal).toMatch(/key file/);
+  });
+
+  it.each(['credentials.json', 'server.key', '.npmrc', 'id_rsa_test.ts', 'src/environment.ts'])('accepts %s as shared input', (path) => {
+    expect(verifyPath(path, '/repo', { realpathFn: (p) => p })).toEqual({ real: join('/repo', path) });
+  });
+
   it.each(['GIT~1/hooks/pre-commit', 'CLAUDE~1/settings.json', '.env::$DATA', 'certs/key.pem::$DATA', '.git::$INDEX_ALLOCATION'])(
     'refuses %s: a short 8.3 name or an alternate data stream of a protected file on Windows',
     (path) => {

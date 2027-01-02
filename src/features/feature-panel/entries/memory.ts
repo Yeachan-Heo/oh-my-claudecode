@@ -348,7 +348,7 @@ const memory: GroupFile = {
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'With OMC_VOICE_STT_URL set and no command, audio goes to that URL.',
+          text: 'With OMC_VOICE_STT_URL set and no command, audio goes to that URL, unless disableExternalLLM is set and the URL is remote.',
         },
       ],
       surface: 'both',

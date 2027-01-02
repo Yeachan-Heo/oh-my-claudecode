@@ -1,6 +1,7 @@
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { removeTree } from '../../../__tests__/helpers/remove-tree.js';
 import { encodeProjectPath } from '../../../utils/encode-project-path.js';
 
 // A fake `claude`: it records its arguments and prompt, then answers with FAKE_ANSWER_FILE, or fails with a provider limit
@@ -83,7 +84,7 @@ export function sandbox(): Sandbox & { restore: () => void } {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
-      rmSync(root, { recursive: true, force: true });
+      removeTree(root);
     },
   };
   return box;

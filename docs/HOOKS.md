@@ -195,7 +195,7 @@ Rules of the hook:
 - A team worker session (`OMC_TEAM_WORKER`) captures nothing.
 - Pasted content (`<pasted_content ...>`) and the input and output of `!` shell commands are not your words. Your text beside a pasted block still counts.
 - A message sent while a tool turn runs is not captured. Its row shape in the transcript is not verified in this repository.
-- `accept` exits 1 and keeps the candidate when nothing was written: project memory already holds 20 manual notes (`--as note`; learned notes are dropped first, manual ones never), the directive list is full (20 directives), or the write failed. With `OMC_MEMORY_GUARD=1` the write guard judges an accepted write.
+- `accept` exits 1 and keeps the candidate when nothing was written: project memory already holds 20 manual notes (`--as note`; learned notes are dropped first, manual ones never), the list already has 20 active directives of high priority and the text is not one of them, or the write failed. When a list of 20 active directives has some of normal priority, `accept --as directive` with a text that is not in the list removes the oldest of those and does not say so. With `OMC_MEMORY_GUARD=1` the write guard judges an accepted write.
 
 Optional, all off by default:
 

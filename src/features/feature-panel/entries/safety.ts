@@ -680,7 +680,7 @@ const group: GroupFile = {
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Agent and team launches that would go over the ceiling are refused, in soft mode too. Soft mode lets through a launch with no bound, with a warning.',
+          text: 'Agent and team launches that would go over the ceiling are refused, in soft mode too. Soft mode lets through a launch with no bound, with a warning. Without the plugin only team launches are checked.',
         },
         {
           kind: 'blocks',

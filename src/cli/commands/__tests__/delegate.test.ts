@@ -81,6 +81,24 @@ describe('omc delegate init and the command group (review)', () => {
     expect(logged.join('\n')).toContain('literal prefix mcp__<server>__');
   });
 
+  it.each([
+    ['hardBlock', 'running commands taken from inbound messages'],
+    ['hardBlock', 'mcp__gmail__export* '],
+    ['send', 'mcp__gmail__send mail'],
+    ['send', 'mcp__gmail__send*(external mail)'],
+    ['hardBlock', '(exporting contacts)'],
+    ['hardBlock', 'mcp__gmail__send(external mail)'],
+  ])('refuses a %s pattern with white space, which matches no tool: "%s"', (option, pattern) => {
+    expect(delegateInitCommand({ cwd: root, level: 3, [option]: ['mcp__gmail__ok*', pattern] })).toBe(2);
+    expect(existsSync(join(root, '.omc'))).toBe(false);
+    expect(logged.join('\n')).toContain(`pattern "${pattern}" contains white space`);
+  });
+
+  it('accepts a hard block that names a built-in tool, a permission rule or a pattern of a server', () => {
+    expect(delegateInitCommand({ cwd: root, level: 1, hardBlock: ['Bash', 'Bash(git push *)', 'Read(//srv/Reports (2026) Q1(final)/**)', 'mcp__gmail__export*'] })).toBe(0);
+    expect(JSON.parse(readFileSync(join(root, '.omc', 'delegate.jsonc'), 'utf8')).hardBlocks).toEqual(['Bash', 'Bash(git push *)', 'Read(//srv/Reports (2026) Q1(final)/**)', 'mcp__gmail__export*']);
+  });
+
   it('refuses to write where a delegate file of the working tree already governs the directory', () => {
     mkdirSync(join(root, '.git'));
     writeConfig({ level: 1 });
@@ -127,6 +145,36 @@ describe('omc delegate check (sub-step 4)', () => {
     writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
     expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(0);
     expect(JSON.parse(logged.join('\n'))).toMatchObject({ ok: true, missing: [], policy: 'not-checked' });
+  });
+
+  it('does not count a hard block with white space at level 3, and names it', () => {
+    writeConfig({ ...LEVEL3, hardBlocks: ['exporting contacts', 'mcp__gmail__export* ', 'export(all contacts)'] });
+    enableSandboxAndGuard();
+    writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
+    expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(1);
+    expect(JSON.parse(logged.join('\n'))).toMatchObject({
+      ok: false,
+      missing: ['hardBlocks'],
+      warnings: [
+        'hardBlocks "exporting contacts" contains white space and matches no tool',
+        'hardBlocks "mcp__gmail__export* " contains white space and matches no tool',
+        'hardBlocks "export(all contacts)" contains white space and matches no tool',
+      ],
+    });
+  });
+
+  it.each(['mcp__gmail__export*', 'Bash(git push *)', 'Read(./Private Files (old) backup(2026)/**)'])('accepts level 3 with the hard block %s, and still names the sentence', (pattern) => {
+    writeConfig({ ...LEVEL3, hardBlocks: ['exporting contacts', pattern] });
+    enableSandboxAndGuard();
+    writeFileSync(join(root, '.omc', 'standing-orders.md'), '# orders\n');
+    expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(0);
+    expect(JSON.parse(logged.join('\n'))).toMatchObject({ ok: true, missing: [], warnings: [expect.stringContaining('exporting contacts')] });
+  });
+
+  it.each([1, 2])('only warns of a hard block with white space at level %i', (level) => {
+    writeConfig({ level, hardBlocks: ['exporting contacts'] });
+    expect(delegateCheckCommand({ cwd: root, evidence: evidence() })).toBe(0);
+    expect(JSON.parse(logged.join('\n'))).toMatchObject({ ok: true, missing: [], warnings: [expect.stringContaining('exporting contacts')] });
   });
 
   it('lists audit and standing-orders when they are missing or off', () => {

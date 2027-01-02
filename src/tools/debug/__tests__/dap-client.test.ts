@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import type { ChildProcess } from 'child_process';
 import { EventEmitter } from 'events';
-import type { Socket } from 'net';
+import type { NetConnectOpts, Socket } from 'net';
 import { tmpdir } from 'os';
 import { basename, join } from 'path';
 import { PassThrough } from 'stream';
@@ -19,6 +19,26 @@ import {
   type DapSpawnSpec,
 } from '../dap-client.js';
 import { FAKE_ADAPTER } from './fake-dap-adapter.js';
+
+// Set only for the one test that refuses every TCP connection; all other connects reach the real net module.
+const netMock = vi.hoisted(() => ({ refuseConnections: false }));
+
+vi.mock('net', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('net')>();
+  return {
+    ...actual,
+    connect: (options: NetConnectOpts) => {
+      if (!netMock.refuseConnections) return actual.connect(options);
+      // The refusal arrives on the socket after the caller has attached its error listener, as a real one does.
+      const socket = new EventEmitter() as EventEmitter & { destroy: () => void };
+      socket.destroy = () => {};
+      setImmediate(() =>
+        socket.emit('error', Object.assign(new Error('connect ECONNREFUSED 127.0.0.1'), { code: 'ECONNREFUSED' })),
+      );
+      return socket as unknown as Socket;
+    },
+  };
+});
 
 // Small adapters written for one test each. They speak raw bytes, so the framing can be split where a test needs it.
 const EXIT_AFTER_REQUEST = String.raw`
@@ -743,11 +763,17 @@ describe('DAP client over tcp', () => {
     'kills an adapter that never accepts a connection and waits for it to exit',
     async () => {
       const pidFile = join(work, 'never.pid');
-      await expect(
-        spawnDapClient(
-          spec('never', [fakePath, '--port', PORT_PLACEHOLDER, '--never-listen', '--ignore-sigterm', '--pid-file', pidFile], 'tcp'),
-        ),
-      ).rejects.toThrow('did not accept a connection');
+      // Every connect is refused, so the result does not depend on which loopback ports this machine has free.
+      netMock.refuseConnections = true;
+      try {
+        await expect(
+          spawnDapClient(
+            spec('never', [fakePath, '--port', PORT_PLACEHOLDER, '--never-listen', '--ignore-sigterm', '--pid-file', pidFile], 'tcp'),
+          ),
+        ).rejects.toThrow('did not accept a connection');
+      } finally {
+        netMock.refuseConnections = false;
+      }
 
       expect(isRunning(adapterPid(pidFile))).toBe(false);
     },

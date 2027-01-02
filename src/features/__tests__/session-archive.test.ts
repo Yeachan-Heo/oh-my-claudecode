@@ -460,6 +460,23 @@ describe('omc session search with a live and an archived copy', () => {
 });
 
 describe('omc session prune', () => {
+  it('ends each line of the plan with the project of the archive', () => {
+    writeTranscript(SESSION, 25);
+    projectDir = join(claudeDir, 'projects', '-tmp-other');
+    writeTranscript(OTHER, 25);
+    expect(sessionArchiveCommand([], { olderThan: '23d' }, logger())).toBe(0);
+
+    for (const [options, verb] of [[{ dryRun: true }, 'Would delete'], [{ yes: true }, 'Deleting']] as const) {
+      const out = logger();
+      expect(sessionPruneCommand({ keepDays: 0, maxEntries: 0, ...options }, out)).toBe(0);
+      const lines = out.log.mock.calls.map((call) => String(call[0]));
+      expect(lines).toHaveLength(2);
+      expect(lines.find((line) => line.startsWith(`${verb} ${SESSION} (archived `))).toMatch(/ bytes\) {2}project -tmp-p$/);
+      expect(lines.find((line) => line.startsWith(`${verb} ${OTHER} (archived `))).toMatch(/ bytes\) {2}project -tmp-other$/);
+    }
+    expect(listArchives()).toHaveLength(0);
+  });
+
   it('plans deletions by archivedAt and deletes only with --yes', () => {
     writeTranscript(SESSION, 25);
     writeTranscript(OTHER, 25);

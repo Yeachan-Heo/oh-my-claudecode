@@ -28,6 +28,7 @@ const { basename, join, posix: posixPath, relative, win32: win32Path } = nodePat
 const { guardConfig } = require('../provider-bash-guard.cjs');
 const { pathWithin } = require('./pathform.cjs');
 const { ADVISOR_STATUSES } = require('./vocab.cjs');
+const { SHARED_INPUT } = require('./secret-file-name.cjs');
 
 // Optional control token (the token parameter of buildInput): appended to the input as the line `INPUT TOKEN: <token>`
 // (before the hard cap, so it survives tail trimming) and counted in the SHA-256 hash and in meta.token; the advisor
@@ -61,7 +62,6 @@ const realpathFor = (platform) => (platform === 'win32' && typeof realpathSync.n
 // keys (*.pem), OpenSSH keys (id_rsa and id_rsa.name), also without case. This widens the refusal of the advisor input on
 // Linux too (a `Root.PEM` or a `.Claude` directory is refused there as well).
 const FORBIDDEN_COMPONENTS = new Set(['.git', '.claude', '.omc']);
-const KEY_NAME_PATTERN = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
 // Windows drops trailing dots and spaces from a name (`.git.` and `.env ` are `.git` and `.env`), so they are dropped
 // before the comparison; the 8.3 short names (GIT~1) are expanded by the native realpath of win32, not here.
 const trimTrailing = (name) => name.replace(/[. ]+$/, '');
@@ -82,7 +82,7 @@ const foldName = (name, platform = process.platform) => {
 // The refusal of a path relative to the worktree (slash-separated) by its components and file name; null when allowed.
 function locationRefusal(rel, platform = process.platform) {
   if (rel.split('/').some((x) => FORBIDDEN_COMPONENTS.has(foldName(x, platform)))) return COMPONENT_REFUSAL;
-  if (KEY_NAME_PATTERN.test(foldName(basename(rel), platform))) return KEY_REFUSAL;
+  if (SHARED_INPUT.test(foldName(basename(rel), platform))) return KEY_REFUSAL;
   return null;
 }
 // The separators of the platform become `/`, so the rules above read one form.
@@ -829,4 +829,4 @@ function compareDiffHash({ base, diffBase = 'HEAD', startHash, startHead = null,
   return false;
 }
 
-module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, verifyTarget, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, maskSecrets, maskFileSecrets, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns, FORBIDDEN_COMPONENTS, KEY_NAME_PATTERN };
+module.exports = { enabled, caps, parseFields, trimMaterial, verifyPath, verifyTarget, writeRefusal, embedFile, embedDiffFile, parseDiff, shownFromPrompt, buildInput, secretsInText, redactPatterns, maskSecrets, maskFileSecrets, collectTaskDiff, compareDiffHash, TEMPLATE, FIELD_NAMES, credentialPatterns, FORBIDDEN_COMPONENTS };

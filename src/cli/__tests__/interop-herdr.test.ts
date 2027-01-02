@@ -6,6 +6,9 @@
  * the tmux fallback path is exercised as a regression guard.
  */
 
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 
 const herdrMocks = vi.hoisted(() => ({
@@ -67,6 +70,7 @@ vi.mock("../tmux-utils.js", async (importOriginal) => {
 });
 
 import { execFileSync } from "child_process";
+import { clearSecurityConfigCache } from "../../lib/security-config.js";
 import { launchInteropSession } from "../interop.js";
 import { isTmuxAvailable, tmuxExec } from "../tmux-utils.js";
 
@@ -85,6 +89,8 @@ describe("interop herdr arm", () => {
     delete process.env.HERDR_PANE_ID;
     delete process.env.OMC_TEAM_MULTIPLEXER;
     delete process.env.TMUX;
+    delete process.env.OMC_SECURITY;
+    clearSecurityConfigCache();
     vi.clearAllMocks();
     // clearAllMocks keeps implementations; re-pin the codex probe and the
     // tmux gate so a previous test's overrides cannot leak.
@@ -100,6 +106,7 @@ describe("interop herdr arm", () => {
 
   afterEach(() => {
     process.env = originalEnv;
+    clearSecurityConfigCache();
     exitSpy.mockRestore();
     vi.restoreAllMocks();
   });
@@ -162,6 +169,47 @@ describe("interop herdr arm", () => {
 
     await expect(launchInteropSession("/tmp")).rejects.toThrow("process.exit");
     expect(printedCalls(errorSpy)).toContain("Error creating Codex tab");
+  });
+
+  describe("with disableExternalLLM", () => {
+    function expectRefusedBeforeStart(): void {
+      expect(exitSpy).toHaveBeenCalledWith(1);
+      expect(printedCalls(errorSpy)).toContain(
+        'External LLM provider "codex" is blocked by security policy (disableExternalLLM)',
+      );
+      expect(execFileSync).not.toHaveBeenCalled();
+      expect(interopStateMocks.initInteropSession).not.toHaveBeenCalled();
+      expect(herdrMocks.herdrCreateWorkerTab).not.toHaveBeenCalled();
+      expect(tmuxExec).not.toHaveBeenCalled();
+    }
+
+    it.each([
+      ["a Herdr pane", { HERDR_PANE_ID: "w9:p3" }],
+      ["tmux", { TMUX: "/tmp/tmux-1000/default,1234,0" }],
+    ])("refuses in %s before anything starts", async (_name, env) => {
+      Object.assign(process.env, env, { OMC_SECURITY: "strict" });
+      vi.mocked(isTmuxAvailable).mockReturnValue(true);
+
+      await expect(launchInteropSession("/tmp")).rejects.toThrow("process.exit");
+      expectRefusedBeforeStart();
+    });
+
+    it("reads the project file of the directory it starts in", async () => {
+      const project = mkdtempSync(join(tmpdir(), "omc-interop-"));
+      try {
+        mkdirSync(join(project, ".claude"));
+        writeFileSync(
+          join(project, ".claude", "omc.jsonc"),
+          '{ "security": { "disableExternalLLM": true } }',
+        );
+        process.env.HERDR_PANE_ID = "w9:p3";
+
+        await expect(launchInteropSession(project)).rejects.toThrow("process.exit");
+        expectRefusedBeforeStart();
+      } finally {
+        rmSync(project, { recursive: true, force: true });
+      }
+    });
   });
 
   it("keeps the tmux split flow when no herdr context exists", async () => {

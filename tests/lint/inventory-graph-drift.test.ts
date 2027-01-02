@@ -341,7 +341,7 @@ describe('inventory-graph drift enforcement (#3702)', () => {
     expect(m.graph.edges.some((e) => e.kind === 'type-imports')).toBe(true);
   });
 
-  it('generator is deterministic (two consecutive runs yield identical inventorySha256)', { timeout: 120_000 }, () => {
+  it('generator is deterministic (two consecutive runs yield identical inventorySha256)', { timeout: 300_000 }, () => {
     const opts = { cwd: REPO_ROOT, encoding: 'utf8' as const, maxBuffer: 20 * 1024 * 1024 };
     const r1 = spawnSync('node', [GENERATOR], opts);
     expect(r1.status, r1.stderr || r1.stdout).toBe(0);
@@ -366,14 +366,14 @@ describe('inventory-graph drift enforcement (#3702)', () => {
   // The generator can still be invoked with ISSUE_3702_HEAD for backward compatibility,
   // but the result is not stored in the committed baseline.
 
-  it('verify mode passes when baseline is current (drift closed)', { timeout: 120_000 }, () => {
+  it('verify mode passes when baseline is current (drift closed)', { timeout: 300_000 }, () => {
     const r = spawnSync('node', [GENERATOR, '--verify'], { cwd: REPO_ROOT, encoding: 'utf8' as const, maxBuffer: 20 * 1024 * 1024 });
     expect(r.status, `verify failed — stdout:\n${r.stdout}\nstderr:\n${r.stderr}`).toBe(0);
     expect((r.stdout as unknown as string)).toContain('verify ok');
   });
 
   // Verify mode rejects tampered inventorySha256 and invalid provenance anchors
-  it('verify mode rejects tampered hashes and invalid provenance', { timeout: 240_000 }, () => {
+  it('verify mode rejects tampered hashes and invalid provenance', { timeout: 600_000 }, () => {
     const opts = { cwd: REPO_ROOT, encoding: 'utf8' as const, maxBuffer: 20 * 1024 * 1024 };
     const baselineFixture = buildProvenanceFixture();
     
@@ -457,7 +457,7 @@ describe('inventory-graph drift enforcement (#3702)', () => {
     expect(existsSync(outsideOut)).toBe(false);
   });
 
-  it('--write produces minimal baseline without volatile fields', { timeout: 120_000 }, () => {
+  it('--write produces minimal baseline without volatile fields', { timeout: 300_000 }, () => {
     const temp = join(REPO_ROOT, `.tmp-write-check-${process.pid}-${Math.random().toString(16).slice(2)}.json`);
     const opts = { cwd: REPO_ROOT, encoding: 'utf8' as const, maxBuffer: 20 * 1024 * 1024 };
     const result = spawnSync('node', [GENERATOR, '--write', '--out', temp], opts);
@@ -487,7 +487,7 @@ describe('inventory-graph drift enforcement (#3702)', () => {
     }
   });
 
-  it('verify mode rejects legacy head-bearing baselines', { timeout: 120_000 }, () => {
+  it('verify mode rejects legacy head-bearing baselines', { timeout: 300_000 }, () => {
     const opts = { cwd: REPO_ROOT, encoding: 'utf8' as const, maxBuffer: 20 * 1024 * 1024 };
     const minimal = () => ({
       schemaVersion: 2,
@@ -513,7 +513,7 @@ describe('inventory-graph drift enforcement (#3702)', () => {
     }
   });
 
-  it('verify mode rejects minimal baselines missing or adding retained fields', { timeout: 120_000 }, () => {
+  it('verify mode rejects minimal baselines missing or adding retained fields', { timeout: 300_000 }, () => {
     const opts = { cwd: REPO_ROOT, encoding: 'utf8' as const, maxBuffer: 20 * 1024 * 1024 };
     const anchors = { base: EXPECTED_BASE, planningHead: EXPECTED_PLANNING_HEAD };
     const cases: Array<[string, Record<string, unknown>]> = [

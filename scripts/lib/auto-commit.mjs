@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdtempSync, readlinkSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
+import secretFileName from '../provider/lib/secret-file-name.cjs';
 import { hardenWindowsExeSearch } from './windows-search.mjs';
 
 hardenWindowsExeSearch();
@@ -21,7 +22,7 @@ export const RESTORE_TIMEOUT_MS = 2_000;
 const OMC_STATE_EXCLUDE = ':(exclude,glob)**/.omc/**';
 const MID_OPERATION = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'];
 // Files HEAD does not know that look like credentials are never committed by the turn; they stay dirty for the user.
-const CREDENTIAL_NAME = /^(\.env(\..*)?|\.envrc|id_(rsa|dsa|ecdsa|ed25519)(\..*)?|.*\.(pem|key|p12|pfx))$/i;
+const CREDENTIAL_NAME = secretFileName.AUTO_COMMIT;
 const SUBJECT_CHARS = 60;
 export const SAVE_SUBJECT = 'chore(omc): save uncommitted changes';
 

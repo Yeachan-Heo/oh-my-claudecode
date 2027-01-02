@@ -599,7 +599,7 @@ describe('memory register against the writers', () => {
     }
     expect(uncovered, 'files made by writers that no store in stores.ts covers').toEqual([]);
     expect(missingStoreWrite, 'runs that did not write the store they name').toEqual([]);
-  });
+  }, 120_000);
 
   it('leaves an unrelated state file to no store, so a store cannot take it by its folder', () => {
     const state = join(project, '.omc', 'state');

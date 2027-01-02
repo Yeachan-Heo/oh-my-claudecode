@@ -66,15 +66,22 @@ const running = { exitCode: null, signalCode: null } as unknown as ChildProcess;
 
 describe('DAP connection to its own port', () => {
   it('does not take a socket connected to its own port as the adapter', async () => {
-    const self = connectingSocket({ local: 45457, remote: 45457 });
-    const adapter = connectingSocket({ local: 50001, remote: 45457 });
-    const sockets = [self, adapter];
-    const open = vi.fn(() => sockets.shift() as unknown as Socket);
+    // A socket starts connecting as soon as it is made, so each one is made inside open(), when connectWithRetry asks.
+    const ports = [
+      { local: 45457, remote: 45457 },
+      { local: 50001, remote: 45457 },
+    ];
+    const made: FakeSocket[] = [];
+    const open = vi.fn(() => {
+      const socket = connectingSocket(ports[made.length]);
+      made.push(socket);
+      return socket as unknown as Socket;
+    });
 
     const socket = await connectWithRetry(open, running, 'self', 5_000);
 
-    expect(socket).toBe(adapter);
-    expect(self.destroy).toHaveBeenCalled();
+    expect(socket).toBe(made[1]);
+    expect(made[0].destroy).toHaveBeenCalled();
     expect(open).toHaveBeenCalledTimes(2);
   });
 

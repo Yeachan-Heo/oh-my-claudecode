@@ -6,7 +6,7 @@
 | 2 | allowed | asks on every call (native ask rule, also under bypassPermissions) | denied | refused | Send on behalf, one approval per message |
 | 3 | allowed | allowed without a question | denied | refused | Scheduled work under standing orders |
 
-Level 3 requires all of: at least one hard block, `audit: true`, `.omc/standing-orders.md`, the sandbox enabled, `OMC_DELEGATE=1`, and no sandbox finding in `.omc/policy.jsonc`. `omc delegate check` reports which of these are missing.
+Level 3 requires all of: at least one hard block that is not a sentence (one with white space matches no tool, unless it is a permission rule such as `Bash(git push *)`; check warns of it at every level), `audit: true`, `.omc/standing-orders.md`, the sandbox enabled, `OMC_DELEGATE=1`, and no sandbox finding in `.omc/policy.jsonc`. `omc delegate check` reports which of these are missing.
 
 ## Scopes per level
 

@@ -151,7 +151,7 @@ const MAX_FILE_BYTES = 25 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 
 /** Names of files that hold secrets by convention. They are refused wherever they sit in the folder. */
-const SECRET_NAME = /^(\.env(\..+)?|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/i;
+const SECRET_NAME = /^(\.env.*|\.npmrc|id_(rsa|ed25519|ecdsa).*|.*\.pem)$/i;
 
 /** Folders of version history, tool state and keys. They are refused wherever they sit in the folder. */
 const REFUSED_FOLDER = new Set(['.git', '.omc', '.ssh']);
@@ -186,7 +186,7 @@ export function collectArtifactFiles(root: string): ArtifactFile[] {
       }
       if (!entry.isFile()) throw new Error(`${path} is not a regular file.`);
       if (SECRET_NAME.test(entry.name)) {
-        throw new Error(`${path} looks like a secret file (.env, .npmrc, *.pem or an SSH key) and is not published.`);
+        throw new Error(`${path} looks like a secret file (.env*, .npmrc, *.pem or an SSH key) and is not published.`);
       }
       const size = lstatSync(full).size;
       if (size > MAX_FILE_BYTES) throw new Error(`${path} is ${size} bytes; the limit is 25 MiB per file.`);

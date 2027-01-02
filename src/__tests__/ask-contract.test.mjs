@@ -36,6 +36,7 @@ describe('AskUserQuestion contract (OMC_ASK_CONTRACT)', () => {
   let pluginRoot;
   let notifiedLog;
   let previousCwd;
+  let allowed;
 
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), 'ask-contract-'));
@@ -48,12 +49,16 @@ describe('AskUserQuestion contract (OMC_ASK_CONTRACT)', () => {
       `import { appendFileSync } from 'node:fs';\n` +
         `export async function notify(type, payload) { appendFileSync(${JSON.stringify(notifiedLog)}, type + '\\n'); }\n`,
     );
+    allowed = false;
     previousCwd = process.cwd();
     process.chdir(dir);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     process.chdir(previousCwd);
+    // An allowed question starts a detached notify child that writes its log after the hook has exited. The retries of rmSync do not
+    // list a directory again, so a log that appears during the cleanup would fail it with ENOTEMPTY.
+    if (allowed) await expect.poll(() => existsSync(notifiedLog), { timeout: 10_000, interval: 25 }).toBe(true);
     rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
   });
 
@@ -97,6 +102,7 @@ describe('AskUserQuestion contract (OMC_ASK_CONTRACT)', () => {
     });
     let json = null;
     try { json = JSON.parse(result.stdout); } catch { /* not JSON */ }
+    if (json?.hookSpecificOutput?.permissionDecision !== 'deny') allowed = true;
     return {
       decision: json?.hookSpecificOutput?.permissionDecision,
       reason: String(json?.hookSpecificOutput?.permissionDecisionReason ?? ''),
@@ -234,7 +240,7 @@ describe('AskUserQuestion contract (OMC_ASK_CONTRACT)', () => {
 
   it('notifies the user about an allowed question', async () => {
     expect(askHook(VALID).decision).not.toBe('deny');
-    // The detached notify child writes the log after the hook has exited: wait for it, the cleanup runs after this.
+    // The detached notify child writes the log after the hook has exited.
     await expect.poll(() => existsSync(notifiedLog), { timeout: 10_000, interval: 25 }).toBe(true);
   });
 
