@@ -256,7 +256,7 @@ export const hasCall = (line: string): boolean => {
 };
 
 /** Whether two adjacent lines call together, as `enableSlow` and `();` of a call split over two lines. */
-const callsAcrossLines = (line: string, next: string | undefined): boolean => (
+export const callsAcrossLines = (line: string, next: string | undefined): boolean => (
   next !== undefined && !hasCall(line) && !hasCall(next) && hasCall(`${codeOf(line)}\n${codeOf(next)}`)
 );
 
