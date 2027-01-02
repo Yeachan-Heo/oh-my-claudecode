@@ -495,7 +495,9 @@ export function formatFreshnessNote(status: ViewStatus, fetchedAt: number, now: 
   if (status === 'miss') return 'Fetched live';
   if (status === 'disabled') return 'Cache disabled; fetched live';
   const ageSec = Math.max(0, Math.round((now - fetchedAt) / 1000));
-  const human = ageSec < 60 ? `${ageSec}s ago` : ageSec < 3600 ? `${Math.round(ageSec / 60)}m ago` : `${Math.round(ageSec / 3600)}h ago`;
+  // Pick the unit from the rounded value: 59.5 minutes reads "1h ago", not "60m ago".
+  const minutes = Math.round(ageSec / 60);
+  const human = ageSec < 60 ? `${ageSec}s ago` : minutes < 60 ? `${minutes}m ago` : `${Math.round(ageSec / 3600)}h ago`;
   if (status === 'stale') return `Cached: ${human} (refreshing in background)`;
   return `Cached: ${human}`;
 }
