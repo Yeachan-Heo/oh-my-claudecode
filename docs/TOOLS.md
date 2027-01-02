@@ -2324,7 +2324,7 @@ A verdict can also end refused or dropped. Each kind is kept in `workers/<worker
 
 A refusal or a drop shows in these places:
 
-- `remote.log`: `<path> was not stored: <reason>` for a refusal, and `<path> was dropped: the host drained without sending its bytes` for a held verdict that a drained run left without its bytes. A drop from a host error is not logged here.
+- `remote.log`: `<path> was not stored: <reason>` for a refusal, `<path> was not removed: <reason>` when the leader refuses a `gone` line from the host, such as `workers/<worker>/provider-failure.json` after the host has removed it, and `<path> was dropped: the host drained without sending its bytes` for a held verdict that a drained run left without its bytes. A drop from a host error is not logged here.
 - `remote-link.json`: `last_error` shows the reason while it stands, and the verdict is in `rejected_verdicts` or `dropped_verdicts`. After a reconnect, `last_error` no longer shows a dropped reason, so `dropped_verdicts` is the lasting record of a host refusal.
 - The panel, once when its sync ends normally: `[omc] the verdict of <worker> was not stored: <reason>`.
 - `omc team shutdown`, on stderr: `[team/runtime-v2] The verdict of <worker> was not stored: <reason>`, once for each reason, for a worker that has run.

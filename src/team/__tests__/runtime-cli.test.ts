@@ -2234,6 +2234,18 @@ describe('recovery owner exit cleanup', () => {
     })).resolves.toBe(false);
     expect(stderr).toHaveBeenCalledWith(expect.stringContaining('merge quiesce failed: merge lock lost'));
   });
+  it('lets a 10 s commit wait of the fallback poller end inside the default cleanup bound', async () => {
+    const quiesce = vi.fn(async (_timeoutMs: number) => true);
+    // The fallback poller's stop() waits up to 10 s for the commits still running, and that wait starts inside the cleanup.
+    const settled = settleRecoveryOwnerBeforeExit('exit-team', undefined, {
+      stopCadence: () => new Promise<void>((resolve) => { setTimeout(resolve, 10_000); }),
+      quiesce,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(settled).resolves.toBe(true);
+    expect(stderr).not.toHaveBeenCalled();
+  });
+
   it('uses the commit cadence stop and the merge quiesce by default, and reports a settled exit', async () => {
     const calls: string[] = [];
     vi.resetModules();
