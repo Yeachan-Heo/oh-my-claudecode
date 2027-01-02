@@ -55,7 +55,7 @@ import {
   summaryNamesOffRecord,
   writeJobs,
 } from './lib/auto-memory-store.mjs';
-import { closeEvents, deleteSessionSummary, openEvents, OBSERVER_LINE, sessionSummaryAccess, sessionSummaryRows } from './lib/observation-store.mjs';
+import { closeEvents, deleteSessionExtract, openEvents, OBSERVER_LINE, sessionSummaryAccess, sessionSummaryRows } from './lib/observation-store.mjs';
 import { explicitMode, languageLine, resolveMode } from './lib/memory-modes.mjs';
 
 hardenWindowsExeSearch();
@@ -768,7 +768,16 @@ async function rebuildStore({ dir, db, sessions, env, now, limit, owner, holdFil
     if (report.extracted + report.failed + queue.length >= quota) break;
     if (isDone(jobs[session.sid], session)) continue;
     // A session the observer owns, or one deleted, is not sent to the model: its summary is the observer's batches (see summaryInputsOf).
-    if (db !== null && !sessionSummaryAccess(db, session.sid, 'extract').allowed) {
+    let access = null;
+    try {
+      access = db === null ? null : sessionSummaryAccess(db, session.sid, 'extract');
+    } catch (error) {
+      // A database that cannot be read ends the run before any model call, as a database that cannot be opened does: the report names the error.
+      report.unavailable = true;
+      report.importError = error.message;
+      return report;
+    }
+    if (access !== null && !access.allowed) {
       setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'skipped', at: now });
       writeJobs(dir, jobs);
       report.skipped += 1;
@@ -900,6 +909,7 @@ async function rebuildStore({ dir, db, sessions, env, now, limit, owner, holdFil
   try {
     inputs = summaryInputsOf(dir, permitted, db, env);
   } catch (error) {
+    report.unavailable = true;
     report.importError = error.message;
     return report;
   }
@@ -995,13 +1005,13 @@ function storedSessionsOf(dir) {
 }
 
 // Deletes the extracts of the store's sessions from the events database. Only a session whose extract its extract producer owns is deleted
-// (see deleteSessionSummary): a session the observer owns keeps its batches, and it has no extract to delete.
+// (see deleteSessionExtract): a session the observer owns keeps its record and its batches, and it has no extract to delete.
 function clearExtractsIn(omcRoot, dir) {
   const db = openEvents(omcRoot, { create: false });
   if (db === null) return;
   try {
     for (const session of storedSessionsOf(dir)) {
-      if (sessionSummaryAccess(db, session, 'extract').owner === 'extract') deleteSessionSummary(db, session);
+      if (sessionSummaryAccess(db, session, 'extract').owner === 'extract') deleteSessionExtract(db, session);
     }
   } finally {
     closeEvents(db);

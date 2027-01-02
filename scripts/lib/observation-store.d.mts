@@ -127,6 +127,12 @@ export function sessionSummaryAccess(db: EventsDb, session: string, producer: Su
  */
 export function deleteSessionSummary(db: EventsDb, session: string, ts?: number): void;
 
+/**
+ * Deletes the extract of a session and marks it deleted at `ts`, on the same rules as deleteSessionSummary. The observer batches of the session
+ * stay in `summaries`. The raw file of the session belongs to the caller.
+ */
+export function deleteSessionExtract(db: EventsDb, session: string, ts?: number): void;
+
 /** Cleans text before it is stored: private blocks are removed, then credentials are masked. */
 export function sanitizeText(text: unknown): string;
 

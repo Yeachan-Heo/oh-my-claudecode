@@ -532,9 +532,22 @@ export function sessionSummaryRows(db, { limit = 1000, sessions = null, isOff = 
 export function deleteSessionSummary(db, session, ts = Date.now()) {
   db.transaction(() => {
     db.prepare('DELETE FROM summaries WHERE session = ?').run(session);
-    db.prepare(
-      `INSERT INTO session_summaries (session, producer, checkout, ts, extract, deleted_at) VALUES (?, 'observer', '', ?, '', ?)
-       ON CONFLICT (session) DO UPDATE SET extract = '', deleted_at = COALESCE(session_summaries.deleted_at, excluded.deleted_at)`,
-    ).run(session, ts, ts);
+    markSessionDeleted(db, session, ts);
   }).immediate();
+}
+
+/**
+ * Deletes the extract of one session and marks the session deleted at `ts`, on the same rules as deleteSessionSummary. The observer batches of the
+ * session stay in `summaries`. The raw file of the session belongs to the caller.
+ */
+export function deleteSessionExtract(db, session, ts = Date.now()) {
+  markSessionDeleted(db, session, ts);
+}
+
+// Clears the extract of a session record and marks it deleted at `ts`; a session with no record gets one, owned by the observer.
+function markSessionDeleted(db, session, ts) {
+  db.prepare(
+    `INSERT INTO session_summaries (session, producer, checkout, ts, extract, deleted_at) VALUES (?, 'observer', '', ?, '', ?)
+     ON CONFLICT (session) DO UPDATE SET extract = '', deleted_at = COALESCE(session_summaries.deleted_at, excluded.deleted_at)`,
+  ).run(session, ts, ts);
 }

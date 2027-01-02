@@ -1257,6 +1257,67 @@ describe('auto memory pipeline: one record per session, off-record, clear and th
     }
   }, 120000);
 
+  it('clear deletes only the extract of a session, keeps its observer batches, and refuses a later import of that extract', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'both', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], MEMORY).status).toBe(0);
+    const omcRoot = join(box.project, '.omc');
+    // The writers never give a batch to a session the extract producer owns, so the batch is written to the table directly.
+    const seeded = openEvents(omcRoot, { create: false });
+    try {
+      expect(sessionSummaryAccess(seeded, 'both', 'extract')).toMatchObject({ owner: 'extract' });
+      seeded.prepare('INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES (?, ?, ?, ?, ?, ?)')
+        .run('both', Date.now() - HOUR, 'BATCH-KEPT', '', '', '');
+    } finally {
+      closeEvents(seeded);
+    }
+    const cleared = run(box, ['clear', '--project', box.project], MEMORY);
+    expect(cleared.status, cleared.stderr).toBe(0);
+    const db = openEvents(omcRoot, { create: false });
+    try {
+      expect(sessionSummaryAccess(db, 'both', 'extract')).toMatchObject({ owner: 'extract', deleted: true });
+      expect(db.prepare('SELECT extract FROM session_summaries WHERE session = ?').get('both').extract).toBe('');
+      expect(summaryRows(db).map((row) => row.investigated)).toEqual(['BATCH-KEPT']);
+    } finally {
+      closeEvents(db);
+    }
+    // The raw file of the deleted extract is found again: the import refuses it, and the record stays without an extract.
+    const store = storeAt(box);
+    mkdirSync(join(store, 'raw'), { recursive: true });
+    writeFileSync(join(store, 'raw', 'both.md'), 'RESTORED-EXTRACT\n');
+    const extractCallsBefore = extractCalls(box).length;
+    const again = rebuild(box, box.project, [], MEMORY);
+    expect(again.status, again.stderr).toBe(0);
+    expect(JSON.parse(again.stdout.trim()).imported).toBe(0);
+    expect(extractCalls(box)).toHaveLength(extractCallsBefore);
+    const after = openEvents(omcRoot, { create: false });
+    try {
+      expect(after.prepare('SELECT extract FROM session_summaries WHERE session = ?').get('both').extract).toBe('');
+      expect(sessionSummaryAccess(after, 'both', 'extract').deleted).toBe(true);
+      expect(summaryRows(after).map((row) => row.investigated)).toEqual(['BATCH-KEPT']);
+    } finally {
+      closeEvents(after);
+    }
+  }, 120000);
+
+  it('a query of the events database that fails before a model call: no model call, the report names the error', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
+    // The file still opens, but the session records lose a column that the reads of the queue need, so the first read fails.
+    const db = openEvents(join(box.project, '.omc'));
+    try {
+      db.exec('ALTER TABLE session_summaries DROP COLUMN deleted_at');
+    } finally {
+      closeEvents(db);
+    }
+    const broken = rebuild(box, box.project, [], MEMORY);
+    expect(broken.status, broken.stderr).toBe(0);
+    const report = JSON.parse(broken.stdout.trim());
+    expect(report).toMatchObject({ unavailable: true, extracted: 0 });
+    expect(report.importError).toEqual(expect.any(String));
+    expect(calls(box)).toHaveLength(0);
+  }, 120000);
+
   it('a database that cannot be opened: no model call, the report names the error, and the next run imports once the database works', () => {
     const box = sandbox();
     writeSession(box, box.project, 'old', { idleMs: 20 * HOUR });
