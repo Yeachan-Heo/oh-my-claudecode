@@ -117,7 +117,7 @@ const TEXT_OR_COMMENT = new RegExp(`(${TEXT.source})|${COMMENT.source}`, 'gu');
 /** The patterns here can try every part of a line against the rest of it. Data and minified code have lines of any length, so a longer one than this is only read once. */
 const LONG_LINE = 500;
 /** A line without its comments. The signs of a comment can also be in a text, such as `"https://example.com"`. A long line keeps them. */
-const withoutComments = (line: string): string => line.length > LONG_LINE ? line : line.replace(TEXT_OR_COMMENT, (_all, text?: string) => text ?? '');
+export const withoutComments = (line: string): string => line.length > LONG_LINE ? line : line.replace(TEXT_OR_COMMENT, (_all, text?: string) => text ?? '');
 /** The head of a method, such as `stop(code) {`, also with its body. */
 const METHOD = /^(?:\p{L}+\s+)*[\p{L}_$#][\p{L}\p{N}_$]*\s*\([^()]*\)[^()=|&?]*\{/u;
 /** The head of a control-flow statement, such as `if (ready) {`, which has the shape of a method but is not a declaration. */
