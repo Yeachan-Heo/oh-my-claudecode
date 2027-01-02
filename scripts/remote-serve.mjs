@@ -568,9 +568,15 @@ async function attachWorker(workerId) {
     return;
   }
   child = spawn('tmux', ['-L', 'omc-remote', 'attach-session', '-d', '-t', `=${workerId}`], { stdio: 'inherit', windowsHide: true });
-  child.on('error', (error) => fail('attach_failed', error.message));
+  // A terminal that cannot be attached ends with an error, and its exit code says so; an exit after that error keeps the code.
+  let attachFailed = false;
+  child.on('error', (error) => {
+    attachFailed = true;
+    process.exitCode = 1;
+    fail('attach_failed', error.message);
+  });
   child.on('exit', (code) => {
-    process.exitCode = code ?? 1;
+    if (!attachFailed) process.exitCode = code ?? 1;
   });
 }
 

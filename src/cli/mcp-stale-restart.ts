@@ -712,10 +712,15 @@ async function removeOwnExit(plan: Plan): Promise<void> {
   if (inputFieldIsExactly(await readField(plan.socket, plan.pane), EXIT_TEXT)) await removeExitText(plan);
 }
 
+/** The part of a reason that says the prompt may still hold `/exit`. */
+function exitKeptNote(plan: Plan): string {
+  return `; the prompt of pane ${plan.pane} may still hold ${EXIT_TEXT}: delete it before typing`;
+}
+
 /** A note for a reason when the prompt may still hold `/exit`; empty when the prompt is empty. */
 async function exitLeftNote(plan: Plan): Promise<string> {
   const field = await readField(plan.socket, plan.pane);
-  return field.kind === 'empty' ? '' : `; the prompt of pane ${plan.pane} may still hold ${EXIT_TEXT}: delete it before typing`;
+  return field.kind === 'empty' ? '' : exitKeptNote(plan);
 }
 
 /**
@@ -806,7 +811,8 @@ async function leaveRunning(candidate: RestartCandidate, plan: Plan, previous: s
     const reason = 'background work is running; restart cancelled, session left as it is';
     return resultOf(candidate, pane, 'skipped', restored ? reason : `${reason}; remain-on-exit stays on, remove it with: ${unsetCommand(plan)}`);
   }
-  return resultOf(candidate, pane, 'left', afterExit(`an exit dialog is open in pane ${pane}`, plan, 'running'));
+  const exitKept = inputFieldIsExactly(field, EXIT_TEXT) ? exitKeptNote(plan) : '';
+  return resultOf(candidate, pane, 'left', afterExit(`an exit dialog is open in pane ${pane}${exitKept}`, plan, 'running'));
 }
 
 /** Whether a shell of the route holds the terminal's foreground: Claude has ended and that shell is back at its prompt. */

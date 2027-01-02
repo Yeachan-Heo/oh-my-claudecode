@@ -1662,6 +1662,7 @@ describe('quiesce', () => {
 
   it('releases the harness merge attributes it holds when it quiesces', async () => {
     const repoRoot = makeRepoRoot();
+    let handle: Awaited<ReturnType<typeof startMergeOrchestrator>> | undefined;
     try {
       const cfg = { ...defaultConfig(repoRoot), pollIntervalMs: 10000 };
       defaultHappyPath(repoRoot, cfg.leaderBranch);
@@ -1684,7 +1685,7 @@ describe('quiesce', () => {
           return '';
         },
       );
-      const handle = await startMergeOrchestrator(cfg);
+      handle = await startMergeOrchestrator(cfg);
       mocks.calls.length = 0;
 
       expect(await quiesceMergeOrchestrators(5000)).toBe(true);
@@ -1692,8 +1693,8 @@ describe('quiesce', () => {
       expect(mocks.calls.some((call) =>
         call.args[0] === 'config' && call.args[1] === '--local' && call.args[2] === '--unset' && call.args[3] === 'merge.ours.driver',
       )).toBe(true);
-      await handle.drainAndStop();
     } finally {
+      await handle?.drainAndStop();
       rmSync(repoRoot, { recursive: true, force: true });
     }
   });

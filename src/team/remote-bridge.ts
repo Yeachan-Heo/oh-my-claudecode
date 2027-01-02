@@ -1105,9 +1105,9 @@ class RemoteBridge {
     this.answerFile(path, rejected);
   }
 
-  /** Answers a host file: a refusal is logged once, and the answer goes back with the version the file had, when the host sent one. */
+  /** Answers a host file: a refusal is logged once, and the answer goes back with the version the file had, when the host sent one. A gone has no version. */
   private answerFile(path: string, rejected: string | undefined, sha256?: string): void {
-    if (rejected !== undefined) this.log(`${path} was not stored: ${rejected}`);
+    if (rejected !== undefined) this.log(`${path} was not ${sha256 === undefined ? 'removed' : 'stored'}: ${rejected}`);
     this.write({ event: 'stored', path, ...(sha256 === undefined ? {} : { sha256 }), ...(rejected === undefined ? {} : { rejected }) });
     if (rejected === undefined) this.progress();
   }

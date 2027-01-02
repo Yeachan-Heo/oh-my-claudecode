@@ -1570,8 +1570,12 @@ export async function runAcpWorkerFromEnvironment(argv: readonly string[] = proc
   });
 }
 
-/** A yielding recovery owner gives its exit cleanup this long in total, then exits anyway. */
-const RECOVERY_OWNER_EXIT_CLEANUP_TIMEOUT_MS = 10_000;
+/**
+ * A yielding recovery owner gives its exit cleanup this long in total, then exits anyway. It must outlast the fallback poller's
+ * wait for running commits (STOP_COMMIT_WAIT_MS, 10 s, in worker-commit-cadence.ts), which starts inside the cleanup, after this
+ * bound has started; an equal bound would always end first and cut that wait short.
+ */
+const RECOVERY_OWNER_EXIT_CLEANUP_TIMEOUT_MS = 15_000;
 
 export interface RecoveryOwnerExitCleanup {
   stopCadence: (teamName: string) => Promise<void>;

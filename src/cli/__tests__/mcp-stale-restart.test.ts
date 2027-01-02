@@ -12,6 +12,7 @@ import {
   type RestartResult,
   type RestartTiming,
 } from '../mcp-stale-restart.js';
+import { parseDarwinProcessEnvironment } from '../mcp-restart-launcher.js';
 import { withPaneInputLock } from '../../team/pane-input-lock.js';
 import { teamOmcRoot } from '../../team/state-paths.js';
 import { encodeProjectPath } from '../../utils/encode-project-path.js';
@@ -44,8 +45,8 @@ const REAL_TMUX = process.platform !== 'win32' && tmuxRuns();
 // written to `env.json` at start. FAKE_BACKGROUND leaves background work running on /exit; FAKE_IGNORE_EXIT ignores /exit;
 // FAKE_EXIT_DELAY_MS ends after a delay and holds its input until then; FAKE_APPEND_ON_EXIT adds text after /exit; FAKE_FAIL_RESUME exits at once on --resume;
 // FAKE_VANISH_ROW makes the row of a resumed process disappear on its first read. FAKE_SWALLOW_ENTER ignores Enter; FAKE_DIALOG
-// opens a dialog with text in its field on /exit, and background work stays running. Every start, exit and uncaught error is
-// appended to stand-in.log in the state folder.
+// opens a dialog with text in its field on /exit, and background work stays running. FAKE_STUCK_EXIT keeps /exit in the field
+// with background work running, and ignores Backspace. Every start, exit and uncaught error is appended to stand-in.log in the state folder.
 const FAKE_CLAUDE = `#!/usr/bin/env node
 'use strict';
 const fs = require('node:fs');
@@ -137,6 +138,11 @@ function submit() {
     buffer = 'dialog text';
     return;
   }
+  if (process.env.FAKE_STUCK_EXIT) {
+    background = true;
+    buffer = line;
+    return;
+  }
   if (process.env.FAKE_BACKGROUND) {
     background = true;
     return;
@@ -155,8 +161,9 @@ process.stdin.on('data', (chunk) => {
   for (const ch of chunk.toString('utf8')) {
     if (ch === '\\r' || ch === '\\n') {
       if (!process.env.FAKE_SWALLOW_ENTER) submit();
-    } else if (ch === '\\x7f' || ch === '\\b') buffer = buffer.slice(0, -1);
-    else if (ch !== '\\x1b') buffer += ch;
+    } else if (ch === '\\x7f' || ch === '\\b') {
+      if (!process.env.FAKE_STUCK_EXIT) buffer = buffer.slice(0, -1);
+    } else if (ch !== '\\x1b') buffer += ch;
   }
   if (process.env.FAKE_APPEND_ON_EXIT && buffer === '/exit') buffer += ' x';
   schedule();
@@ -518,6 +525,15 @@ describe('environmentMismatchOf', () => {
     expect(environmentMismatchOf(sessionWith({ CLAUDE_TEST_LATE: 'value' }), start)).toBe(
       'the session has a variable that its start did not record',
     );
+  });
+
+  it('refuses a value with = after a space, which the parser reads as a variable the start did not record', () => {
+    const command = `/opt/claude/bin/claude --resume ${SESSION}`;
+    const parsed = parseDarwinProcessEnvironment(`${command}\n`, `${command} HOME=${homeDir} PATH=/usr/bin TMUX_PANE=%1 LESS=-R abc==x\n`, '%1');
+    if (!parsed.ok) throw new Error(parsed.reason);
+
+    expect(parsed.env.abc).toBe('=x');
+    expect(environmentMismatchOf(parsed, start)).toBe('the session has a variable that its start did not record');
   });
 
   it('refuses a name the launcher does not carry over, when the start did not record it', () => {
@@ -1344,6 +1360,19 @@ exec '${realTmux}' "$@"
     expect(keysTyped()).toBe('/exit');
     expect(results[0].reason).toContain('may still hold /exit');
     expect(tmux(['display-message', '-p', '-t', pane, '#{pane_in_mode}'])).toBe('1');
+    expect(processAlive(pid)).toBe(true);
+    expect(launcherLeftovers()).toEqual([]);
+  }, 60_000);
+
+  it('names the /exit that stays in the prompt when background work keeps the session running', async () => {
+    startPane(`claude --session-id ${SESSION} --model opus`, { FAKE_STUCK_EXIT: '1' });
+    const pid = await claudeReady(SESSION, pane);
+
+    const results = await restart([candidateFor(pid)], { timing: QUICK });
+
+    expect(results[0]).toMatchObject({ outcome: 'left' });
+    expect(results[0].reason).toContain('may still hold /exit');
+    expect(capture()).toContain('/exit');
     expect(processAlive(pid)).toBe(true);
     expect(launcherLeftovers()).toEqual([]);
   }, 60_000);

@@ -230,9 +230,15 @@ function manualClock(): {
   return { clock, fire, active, cancelled };
 }
 
+/**
+ * The limit of `until`. It is below the test timeout of vitest.config.ts (30 s), so a wait that never ends is reported by `until` and not by
+ * the timeout of the test.
+ */
+const UNTIL_MS = 25_000;
+
 /** Waits until `ready` holds. The fake host runs as a real process, so the wait polls with a real pause under a generous limit. */
 async function until(ready: () => boolean): Promise<void> {
-  const deadline = Date.now() + 30_000;
+  const deadline = Date.now() + UNTIL_MS;
   while (!ready()) {
     if (Date.now() > deadline) throw new Error('the bridge did not reach the expected state');
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -2941,6 +2947,25 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     controller.abort();
     await expect(run).rejects.toMatchObject({ code: 'aborted' });
   });
+
+  it('names a gone line from the host that the leader refuses as not removed, not as not stored', async () => {
+    const file = `workers/${WORKER}/files/in/a.txt`;
+    const controller = stopSignal();
+    connections({ lines: [state({ run: 1, alive: true, drained: false }), { event: 'gone', path: file }] });
+    const { clock } = manualClock();
+
+    const run = syncRemoteWorker(writeSpec(), { cwd: base, clock, signal: controller.signal });
+    await until(() => remoteLog().includes('was not removed'));
+    expect(remoteLog()).toContain(`${file} was not removed: the host may not remove this path`);
+    expect(remoteLog()).not.toContain('was not stored');
+
+    controller.abort();
+    await expect(run).rejects.toMatchObject({ code: 'aborted' });
+  });
+
+  it('gives up on a wait that never ends before the test times out', async () => {
+    await expect(until(() => false)).rejects.toThrow('the bridge did not reach the expected state');
+  }, 30_000);
 
   it('keeps the record of a sync that the progress watchdog ended, when its drained run completes afterwards', async () => {
     const { second } = setupRepo();
