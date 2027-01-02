@@ -1,9 +1,9 @@
 // The record of the hooks that an unfinished shutdown knew, which the next shutdown reads in another process.
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { inspectServiceOwnerGroup, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
 import { unfinishedHooksOf } from '../runtime-owner-unfinished-hooks.js';
@@ -21,7 +21,17 @@ describe.skipIf(process.platform !== 'linux')('the record of the hooks of an unf
   beforeEach(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), 'omc-unfinished-hooks-')));
     // No scan knows it: it has no marker and works outside the team.
-    hook = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: tmpdir(), env: {}, detached: true, stdio: 'ignore' });
+    // It starts a child in a session of its own once a file asks for one.
+    hook = spawn(process.execPath, ['-e', `
+      const fs = require('node:fs');
+      const timer = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(join(root, 'start'))})) return;
+        clearInterval(timer);
+        const child = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+        fs.writeFileSync(${JSON.stringify(join(root, 'child.pid'))}, String(child.pid));
+        setInterval(() => {}, 1000);
+      }, 1);
+    `], { cwd: tmpdir(), env: {}, detached: true, stdio: 'ignore' });
     unfinishedHooksOf(DEAD_OWNER_PID, currentProcessStartIdentity()!, [root], INSTANCE_ID).add([{
       pid: hook.pid!, session: hook.pid!, startTicks: readLinuxProcStat(hook.pid!)!.startTicks, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${INSTANCE_ID}`, startedByGit: true,
     }]);
@@ -50,6 +60,47 @@ describe.skipIf(process.platform !== 'linux')('the record of the hooks of an unf
     expect(isRunning()).toBe(false);
     expect(readdirSync(folder())).toEqual([]);
     expect(inspect()).toBe('stopped');
+  }, 20_000);
+
+  it('leaves no child that the hook starts right before it is ended', async () => {
+    const childFile = join(root, 'child.pid');
+    const kill = process.kill.bind(process);
+    const spied = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === hook.pid && signal === 'SIGKILL') {
+        writeFileSync(join(root, 'start'), '');
+        const until = Date.now() + 1_500;
+        while (!existsSync(childFile) && Date.now() < until) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+      }
+      return kill(pid, signal);
+    });
+    try {
+      await expect(terminate()).resolves.toBe('terminated');
+    } finally {
+      spied.mockRestore();
+    }
+    expect(isRunning()).toBe(false);
+    const child = existsSync(childFile) ? Number(readFileSync(childFile, 'utf8')) : undefined;
+    const isLeft = child !== undefined && /^[^ZX]$/.test(readLinuxProcStat(child)?.state ?? 'X');
+    if (isLeft) process.kill(child!, 'SIGKILL');
+    expect(isLeft).toBe(false);
+  }, 20_000);
+
+  it('lets a hook go on that it stopped and could not end', async () => {
+    const kill = process.kill.bind(process);
+    const signals: unknown[] = [];
+    const spied = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === hook.pid) signals.push(signal);
+      if (signal === 'SIGKILL') throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+      return kill(pid, signal);
+    });
+    try {
+      await expect(terminate()).resolves.toBe('unknown');
+    } finally {
+      spied.mockRestore();
+    }
+    expect(signals).toEqual(['SIGSTOP', 'SIGKILL', 'SIGCONT']);
+    await expect.poll(() => readLinuxProcStat(hook.pid!)?.state).toMatch(/^[RSD]$/);
+    expect(inspect()).toBe('ours-running');
   }, 20_000);
 
   it('says nothing after a reboot, when its start ticks can be those of another process', async () => {

@@ -1,0 +1,53 @@
+// Stops hooks before a shutdown ends them. A hook could start a child between the last look at it and its end, and with the hook gone nothing
+// would show whose that child is. A stopped one starts nothing, so a look at it then finds all of its children.
+import { darwinHookDescendants, killOwnerDarwinFencedHooks, readDarwinProcessListing, runningDarwinHooks } from './runtime-owner-darwin-fenced-hooks.js';
+import { hookDescendants, killOwnerFencedHooks, runningHooks, type OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
+import { readLinuxProcStat } from './scale-up-descendants.js';
+
+/** A process that waits for a device stops only later. It is ended without that then. */
+const STOP_WAIT_MS = 1_000;
+
+const signalHook = (hook: OwnerGroupMember, signal: 'SIGSTOP' | 'SIGCONT'): ReturnType<typeof killOwnerFencedHooks> => (
+  process.platform === 'darwin' ? killOwnerDarwinFencedHooks([hook], signal) : killOwnerFencedHooks([hook], signal)
+);
+
+/** Whether none of these runs: each one is stopped or has ended. */
+function haveStopped(hooks: readonly OwnerGroupMember[]): boolean {
+  if (process.platform === 'darwin') {
+    const entries = readDarwinProcessListing()?.entries;
+    return entries !== undefined && hooks.every(({ pid }) => /^[TZX]/.test(entries.get(pid)?.stat ?? 'X'));
+  }
+  return hooks.every(({ pid }) => /^[TtZX]$/.test(readLinuxProcStat(pid)?.state ?? 'X'));
+}
+
+/**
+ * Stops the hooks among `known` that a shutdown may end, and the children they turn out to have, which `remember` adds to `known`. The ones
+ * that were stopped are added to `stopped`, also if this fails. False when a hook cannot be judged or stopped, or a child cannot be recorded.
+ */
+export async function stopHooks(
+  known: ReadonlyMap<number, OwnerGroupMember>, remember: (members: readonly OwnerGroupMember[]) => boolean, stopped: Map<number, OwnerGroupMember>,
+): Promise<boolean> {
+  try {
+    for (;;) {
+      const hooks = Array.from(known.values());
+      const running = process.platform === 'darwin' ? runningDarwinHooks(hooks) : runningHooks(hooks);
+      if (running === 'unknown') return false;
+      const fresh = running.toEnd.filter(({ pid }) => !stopped.has(pid));
+      if (fresh.length === 0) return true;
+      for (const hook of fresh) {
+        if (signalHook(hook, 'SIGSTOP') === 'unknown') return false;
+        stopped.set(hook.pid, hook);
+      }
+      const until = Date.now() + STOP_WAIT_MS;
+      while (!haveStopped(fresh) && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 2));
+      if (!remember(process.platform === 'darwin' ? darwinHookDescendants(hooks) : hookDescendants(hooks))) return false;
+    }
+  } catch {
+    return false;
+  }
+}
+
+/** Lets the hooks go on that a shutdown stopped and then did not end. */
+export function resumeHooks(stopped: ReadonlyMap<number, OwnerGroupMember>): void {
+  for (const hook of stopped.values()) signalHook(hook, 'SIGCONT');
+}

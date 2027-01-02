@@ -74,7 +74,7 @@ function startedBeforeOwner(started: ProcessStart, context: DarwinFencedHookCont
     || (started.seconds === context.ownerStartSeconds && started.microseconds < context.ownerStartMicroseconds);
 }
 
-function readDarwinProcessListing(): DarwinProcessListing | null {
+export function readDarwinProcessListing(): DarwinProcessListing | null {
   const listing = spawnSync('ps', ['-ax', '-o', 'pid=,ppid=,pgid=,uid=,tty=,stat='], {
     encoding: 'utf8', stdio: 'pipe', timeout: 2_000, windowsHide: true,
   });
@@ -548,8 +548,10 @@ export function endVerifiedDarwinHooks(members: readonly OwnerGroupMember[]): 'k
   return running === 'unknown' || running.held.length > 0 ? 'unknown' : killOwnerDarwinFencedHooks(running.toEnd);
 }
 
-/** Kill fenced hooks that left the owner's session after re-reading their start time right before the signal. A scan has verified them: one can clear its marker after that. */
-export function killOwnerDarwinFencedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
+/** Kill, stop or resume fenced hooks that left the owner's session after re-reading their start time right before the signal. A scan has verified them: one can clear its marker after that. */
+export function killOwnerDarwinFencedHooks(
+  members: readonly OwnerGroupMember[], signal: 'SIGKILL' | 'SIGSTOP' | 'SIGCONT' = 'SIGKILL',
+): 'killed' | 'none' | 'unknown' {
   const native = darwinProcessReader();
   if (!native) return 'unknown';
   let killed = false;
@@ -566,7 +568,7 @@ export function killOwnerDarwinFencedHooks(members: readonly OwnerGroupMember[])
     if (!validStart(started)) return 'unknown';
     if (formatDarwinStart(started) !== member.startIdentity) return 'unknown';
     try {
-      process.kill(member.pid, 'SIGKILL');
+      process.kill(member.pid, signal);
       killed = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';

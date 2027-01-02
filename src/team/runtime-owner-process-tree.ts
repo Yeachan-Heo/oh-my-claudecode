@@ -35,6 +35,7 @@ import {
   windowsOwnerStartTicks,
   windowsOwnerTreeTerminationScript,
 } from './runtime-owner-process-tree-windows.js';
+import { resumeHooks, stopHooks } from './runtime-owner-stop-hooks.js';
 import { type KnownHooks, unfinishedHooksOf } from './runtime-owner-unfinished-hooks.js';
 
 export { ownerTeamTreePaths, windowsOwnerTreeTerminationScript };
@@ -708,55 +709,62 @@ export async function terminateServiceOwnerProcessGroup(
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
     }
   }
-  while (true) {
-    const current = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
-    if (current.status === 'unknown' && current.unsettled && Date.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-      continue;
-    }
-    if (current.status === 'unknown') return 'unknown';
-    try {
-      const hooks = Array.from(ownHooks.values());
-      if (!remember(process.platform === 'darwin' ? darwinHookDescendants(hooks) : hookDescendants(hooks))) return 'unknown';
-    } catch {
-      return 'unknown';
-    }
-    if (current.status === 'stopped') {
-      const left = Array.from(ownHooks.values());
-      const hooks = process.platform === 'darwin' ? endVerifiedDarwinHooks(left) : endVerifiedHooks(left);
-      if (hooks === 'none') {
-        try {
-          record.clear();
-        } catch {
-          // Its hooks have ended, so what is left of the record blocks nothing.
-        }
-        return result;
+  const stopped: KnownHooks = new Map();
+  try {
+    while (true) {
+      const current = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
+      if (current.status === 'unknown' && current.unsettled && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 50));
+        continue;
       }
-      if (hooks === 'unknown') return 'unknown';
-      result = 'terminated';
-    } else if (!remember(current.members)) return 'unknown';
-    if (Date.now() >= deadline) return 'deadline-exceeded';
-    if (current.status === 'stopped') {
-      // The next pass checks that they have ended.
-    } else if (process.platform === 'linux') {
-      const sessionPids = current.members.filter(member => member.hookMarker === undefined).map(member => member.pid);
-      const hookMembers = current.members.filter(member => member.hookMarker !== undefined);
-      if (!current.pidReused && killOwnerSessionMembers(pid, sessionPids)) result = 'terminated';
-      const hooks = killOwnerFencedHooks(hookMembers);
-      if (hooks === 'unknown') return 'unknown';
-      if (hooks === 'killed') result = 'terminated';
-    } else {
-      if (!current.leaderAlive) {
+      if (current.status === 'unknown') return 'unknown';
+      try {
+        const hooks = Array.from(ownHooks.values());
+        if (!remember(process.platform === 'darwin' ? darwinHookDescendants(hooks) : hookDescendants(hooks))) return 'unknown';
+      } catch {
+        return 'unknown';
+      }
+      if (current.status !== 'stopped' && !remember(current.members)) return 'unknown';
+      if (!await stopHooks(ownHooks, remember, stopped)) return 'unknown';
+      if (current.status === 'stopped') {
+        const left = Array.from(ownHooks.values());
+        const hooks = process.platform === 'darwin' ? endVerifiedDarwinHooks(left) : endVerifiedHooks(left);
+        if (hooks === 'none') {
+          try {
+            record.clear();
+          } catch {
+            // Its hooks have ended, so what is left of the record blocks nothing.
+          }
+          return result;
+        }
+        if (hooks === 'unknown') return 'unknown';
+        result = 'terminated';
+      }
+      if (Date.now() >= deadline) return 'deadline-exceeded';
+      if (current.status === 'stopped') {
+        // The next pass checks that they have ended.
+      } else if (process.platform === 'linux') {
         const sessionPids = current.members.filter(member => member.hookMarker === undefined).map(member => member.pid);
-        if (killOwnerSessionMembers(pid, sessionPids)) result = 'terminated';
-        if (process.platform === 'darwin') {
-          const hooks = killOwnerDarwinFencedHooks(current.members.filter(member => member.hookMarker !== undefined));
-          if (hooks === 'unknown') return 'unknown';
-          if (hooks === 'killed') result = 'terminated';
+        const hookMembers = current.members.filter(member => member.hookMarker !== undefined);
+        if (!current.pidReused && killOwnerSessionMembers(pid, sessionPids)) result = 'terminated';
+        const hooks = killOwnerFencedHooks(hookMembers);
+        if (hooks === 'unknown') return 'unknown';
+        if (hooks === 'killed') result = 'terminated';
+      } else {
+        if (!current.leaderAlive) {
+          const sessionPids = current.members.filter(member => member.hookMarker === undefined).map(member => member.pid);
+          if (killOwnerSessionMembers(pid, sessionPids)) result = 'terminated';
+          if (process.platform === 'darwin') {
+            const hooks = killOwnerDarwinFencedHooks(current.members.filter(member => member.hookMarker !== undefined));
+            if (hooks === 'unknown') return 'unknown';
+            if (hooks === 'killed') result = 'terminated';
+          }
         }
       }
+      await new Promise(resolve => setTimeout(resolve, 50));
     }
-    await new Promise(resolve => setTimeout(resolve, 50));
+  } finally {
+    resumeHooks(stopped);
   }
 }
 

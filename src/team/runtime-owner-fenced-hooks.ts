@@ -483,8 +483,10 @@ export function endVerifiedHooks(members: readonly OwnerGroupMember[]): 'killed'
   return running === 'unknown' || running.held.length > 0 ? 'unknown' : killOwnerFencedHooks(running.toEnd);
 }
 
-/** Kill fenced hooks that left the owner's session after re-reading their start time right before the signal. A scan has verified them: one can clear its marker after that. */
-export function killOwnerFencedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
+/** Kill, stop or resume fenced hooks that left the owner's session after re-reading their start time right before the signal. A scan has verified them: one can clear its marker after that. */
+export function killOwnerFencedHooks(
+  members: readonly OwnerGroupMember[], signal: 'SIGKILL' | 'SIGSTOP' | 'SIGCONT' = 'SIGKILL',
+): 'killed' | 'none' | 'unknown' {
   let killed = false;
   for (const member of members) {
     if (member.pid <= 1 || member.pid === process.pid || member.hookMarker === undefined) continue;
@@ -497,7 +499,7 @@ export function killOwnerFencedHooks(members: readonly OwnerGroupMember[]): 'kil
     if (!stat || stat.exiting || stat.state === 'Z' || stat.state === 'X') continue;
     if (stat.startTicks !== member.startTicks) return 'unknown';
     try {
-      process.kill(member.pid, 'SIGKILL');
+      process.kill(member.pid, signal);
       killed = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return 'unknown';
