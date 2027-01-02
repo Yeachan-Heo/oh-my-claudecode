@@ -86,6 +86,9 @@ PIN_PATTERN = re.compile(r"[0-9]{6,12}")
 PIN_ATTEMPTS = 3  # tries at the PIN in one incoming call
 PIN_TIME_S = 30.0  # the whole PIN entry, all tries together
 PIN_END_KEY = "#"  # the caller ends each try with this key
+PIN_CALLS_LIMIT = 3  # incoming calls in a row that end without the right PIN; the next ones are refused for PIN_LOCK_S
+PIN_LOCK_S = 15 * 60
+PIN_STATE_FILE = "incoming-pin.json"  # the count and the lock, beside runtime.json: a restart keeps them
 ATTR_PHONE = "sip.phoneNumber"  # LiveKit attribute of a SIP participant: the caller's number
 SILENCE_AFTER_GREETING_S = 45  # no word of the owner after the greeting: voicemail
 # A result or a sentence outside a turn waits for this much quiet, checking every SILENCE_STEP_S.
@@ -978,6 +981,67 @@ def _same_pin(entered: str, pin: str) -> bool:
     return hmac.compare_digest(entered.encode("utf-8"), pin.encode("utf-8"))
 
 
+def _pin_state_path() -> Path:
+    """The file of the count and the lock. It holds numbers only: never a digit the caller typed."""
+    return Path(os.environ[config.RUNTIME_ENV]).parent / PIN_STATE_FILE
+
+
+def _pin_now() -> float:
+    """The clock of the PIN lock, in epoch seconds. Tests replace it."""
+    return time.time()
+
+
+def _read_pin_state() -> tuple[int, float]:
+    """Calls in a row without the right PIN, and when the lock runs out (0 when there is none).
+
+    A missing or unreadable file counts as no failure.
+    """
+    try:
+        data = json.loads(_pin_state_path().read_text(encoding="utf-8"))
+        failed, until = data["failed"], data["lockedUntil"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0, 0.0
+    if not isinstance(failed, int) or isinstance(failed, bool):
+        return 0, 0.0
+    if not isinstance(until, (int, float)) or isinstance(until, bool):
+        return 0, 0.0
+    return failed, float(until)
+
+
+def _write_pin_state(failed: int, locked_until: float) -> None:
+    """Writes the state in one step, readable by its owner only."""
+    path = _pin_state_path()
+    working = path.with_name(f"{path.name}.tmp")
+    descriptor = os.open(working, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump({"failed": failed, "lockedUntil": locked_until}, handle)
+    os.replace(working, path)
+
+
+def _pin_locked() -> bool:
+    """The incoming calls are refused until the lock runs out: no PIN is asked meanwhile."""
+    return _read_pin_state()[1] > _pin_now()
+
+
+def _record_wrong_pin_call() -> None:
+    """A call that ended without the right PIN. PIN_CALLS_LIMIT of them in a row lock the incoming calls
+    for PIN_LOCK_S."""
+    failed, until = _read_pin_state()
+    now = _pin_now()
+    if until <= now:
+        failed = 0  # the lock has run out: the count starts again
+    failed += 1
+    if failed >= PIN_CALLS_LIMIT:
+        _write_pin_state(0, now + PIN_LOCK_S)
+    else:
+        _write_pin_state(failed, 0.0)
+
+
+def _clear_pin_state() -> None:
+    """The right PIN clears the count and any lock."""
+    _pin_state_path().unlink(missing_ok=True)
+
+
 async def _pin_attempts(session: AgentSession, digits: asyncio.Queue[str], pin: str, pack: lang.Language) -> bool:
     """Up to PIN_ATTEMPTS tries. A try is the digits typed before PIN_END_KEY; the prompt is said before each try."""
     for attempt in range(PIN_ATTEMPTS):
@@ -1015,23 +1079,46 @@ async def _enter_pin(
         ctx.room.off("sip_dtmf_received", on_dtmf)
 
 
-async def _keep_incoming_mark(closed: asyncio.Event) -> None:
-    """Keeps the mark of an incoming call while the call runs. The mark goes when the call ends, also when this task is
-    cancelled."""
+async def _hold_incoming(closed: asyncio.Event) -> None:
+    """Holds the claim and the mark of an incoming call while the call runs. Both go when the call ends, also when this
+    task is cancelled. Each goes only while this process holds it."""
     try:
         await closed.wait()
     finally:
         bridge.unmark_incoming_call()
+        bridge.release_incoming_claim()
 
 
 async def _answer_incoming(ctx: agents.JobContext, cfg: config.PhoneConfig, direct: _Direct) -> None:
     """A call from the owner's number reaches the direct model once the caller has typed the PIN. Any other caller
-    gets no model: only the room goes. Without a PIN no incoming call is answered."""
+    gets no model: only the room goes. Without a PIN no incoming call is answered.
+
+    A call while another call runs, or while the PIN is locked, is refused before any PIN is asked.
+    """
     pin = _incoming_pin()
     if pin is None:
         logger.warning("incoming call refused: %s is not a PIN of 6 to 12 digits", INCOMING_PIN_ENV)
         await _delete_room(ctx)
         return
+    if not bridge.claim_incoming():
+        logger.warning("incoming call refused: another call is in progress")
+        await _delete_room(ctx)
+        return
+    running = False
+    try:
+        if _pin_locked():
+            logger.warning("incoming call refused: too many calls without the right PIN")
+            await _delete_room(ctx)
+            return
+        running = await _answer_claimed(ctx, cfg, direct, pin)
+    finally:
+        if not running:
+            bridge.release_incoming_claim()
+
+
+async def _answer_claimed(ctx: agents.JobContext, cfg: config.PhoneConfig, direct: _Direct, pin: str) -> bool:
+    """Answers an incoming call that holds the claim. True once the call runs: then _hold_incoming gives the claim
+    and the mark back when the call ends. Every other exit returns False."""
     pack = lang.load(cfg.language)
     closed = asyncio.Event()
     session: AgentSession | None = None
@@ -1043,25 +1130,28 @@ async def _answer_incoming(ctx: agents.JobContext, cfg: config.PhoneConfig, dire
     except TimeoutError:
         logger.warning("no SIP caller joined in %d s", INCOMING_WAIT_S)
         await _delete_room(ctx)
-        return
+        return False
     if not phone_numbers.is_owner((caller.attributes or {}).get(ATTR_PHONE), cfg.owner_number):
         # Nothing of the number goes to the log, and no model starts.
         logger.warning("incoming call refused: the caller is not the owner")
         await _delete_room(ctx)
-        return
+        return False
     try:
         # Audio stays off until the PIN is right: nothing the caller says reaches transcription or the model.
         session, assistant = _open_session(ctx, cfg, pack, closed, direct, direct.consent)
         await session.start(room=ctx.room, agent=assistant, record=False)
         session.input.set_audio_enabled(False)
         if not await _enter_pin(ctx, caller, session, pin, pack):
+            _record_wrong_pin_call()
             logger.warning("incoming call refused: no correct PIN")
             await session.say(pack.text("pin_refused"), allow_interruptions=False).wait_for_playout()
             await _hang_up(ctx, session)
-            return
-        # The right PIN marks the call for the session's side until the call ends; the mark goes with a failure too.
+            return False
+        _clear_pin_state()
+        # The right PIN marks the call for the session's side until the call ends. The mark and the claim go with the
+        # call, and also with a failure after this point.
         bridge.mark_incoming_call()
-        _spawn(_keep_incoming_mark(closed))
+        _spawn(_hold_incoming(closed))
         # The state starts and the model warms up only after the PIN, and the limit counts from the greeting.
         await direct.state.start()
         models.warm_up(session.llm, instruction=assistant.instructions, tools=assistant.tools)
@@ -1069,11 +1159,14 @@ async def _answer_incoming(ctx: agents.JobContext, cfg: config.PhoneConfig, dire
         session.input.set_audio_enabled(True)
         await session.say(pack.text("greeting_incoming"), allow_interruptions=False).wait_for_playout()
         _start_call_tasks(session, closed, pack, direct.consent, direct, assistant)
+        return True
     except Exception as exc:
         logger.error("incoming call failed: %s", type(exc).__name__)
         bridge.unmark_incoming_call()
+        bridge.release_incoming_claim()
         await _hang_up(ctx, session)
         await direct.state.stop()
+        return False
 
 
 async def _dial(ctx: agents.JobContext, cfg: config.PhoneConfig) -> None:

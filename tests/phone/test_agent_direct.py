@@ -9,6 +9,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -667,6 +668,13 @@ class LlmNodeTest(DirectCase):
         self.assertEqual(chunks, [text])
 
 
+def _gone_pid() -> int:
+    """The pid of a process that has ended: the claim or the mark of a call that is gone."""
+    process = subprocess.Popen([sys.executable, "-c", "pass"])
+    process.wait()
+    return process.pid
+
+
 class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
     """A call to the phone from outside: a direct model with incomingCall on answers the owner's number only."""
 
@@ -698,6 +706,30 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
         pin_env.start()
         self.addCleanup(pin_env.stop)
         self.mark = Path(self.tmp.name) / bridge.INCOMING_CALL
+        self.claim = Path(self.tmp.name) / bridge.INCOMING_CLAIM
+        # The PIN lock runs on this clock: the tests move it with self.pin_now.
+        self.pin_now = 1000.0
+        pin_clock = mock.patch.object(agent, "_pin_now", side_effect=lambda: self.pin_now)
+        pin_clock.start()
+        self.addCleanup(pin_clock.stop)
+
+    async def asyncTearDown(self) -> None:
+        """The background tasks of a call end before the environment they write to is removed."""
+        tasks = list(agent._tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _other_process(self) -> int:
+        """The pid of a live process that is not this one: the claim or the mark of another call."""
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+        def stop() -> None:
+            child.kill()
+            child.wait()
+
+        self.addCleanup(stop)
+        return child.pid
 
     def _caller(self, number: str | None):
         """A call whose SIP caller joins with this number. None: the caller shows no number."""
@@ -875,6 +907,97 @@ class IncomingDirectTest(unittest.IsolatedAsyncioTestCase):
                 ctx.wait_for_participant.assert_not_awaited()
                 ctx.api.room.delete_room.assert_awaited_once()
         self.state.start.assert_not_awaited()
+
+
+    async def test_a_second_call_while_one_runs_is_refused_before_the_pin_is_asked(self):
+        first = self._caller(OWNER)
+        answered = asyncio.create_task(agent._answer_incoming(first, self.cfg, self.direct))
+        await self._until(lambda: first.room.on.called)
+        said = list(self.session.said)
+        second = self._caller(OWNER)
+        with mock.patch.object(agent, "_session", side_effect=AssertionError("model started")):
+            await agent._answer_incoming(second, self.cfg, self.direct)
+        second.wait_for_participant.assert_not_awaited()
+        second.api.room.delete_room.assert_awaited_once()
+        self.assertEqual(self.session.said, said)
+        self.assertTrue(self.claim.exists())
+        await self._type(first, f"{PIN}#")
+        await asyncio.wait_for(answered, 5)
+        self.assertEqual(self.session.said, [PACK.text("pin_ask"), PACK.text("greeting_incoming")])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), str(os.getpid()))
+        first.api.room.delete_room.assert_not_awaited()
+
+    async def test_a_refused_second_call_leaves_the_claim_and_the_mark_of_the_first(self):
+        other = self._other_process()
+        self.claim.write_text(str(other), encoding="utf-8")
+        self.mark.write_text(str(other), encoding="utf-8")
+        ctx = self._caller(OWNER)
+        with mock.patch.object(agent, "_session", side_effect=AssertionError("model started")):
+            await agent._answer_incoming(ctx, self.cfg, self.direct)
+        ctx.wait_for_participant.assert_not_awaited()
+        ctx.api.room.delete_room.assert_awaited_once()
+        self.assertEqual(self.claim.read_text(encoding="utf-8"), str(other))
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), str(other))
+        self.assertEqual(list(Path(self.tmp.name).glob(f".{bridge.INCOMING_CLAIM}-*")), [])
+        self.assertFalse((Path(self.tmp.name) / agent.PIN_STATE_FILE).exists())
+
+    async def test_a_claim_of_a_process_that_is_gone_does_not_block_the_owner(self):
+        self.claim.write_text(str(_gone_pid()), encoding="utf-8")
+        ctx = self._caller(OWNER)
+        await self._answer(ctx, f"{PIN}#")
+        self.assertEqual(self.session.said, [PACK.text("pin_ask"), PACK.text("greeting_incoming")])
+        self.assertEqual(self.mark.read_text(encoding="utf-8"), str(os.getpid()))
+        self.session.emit("close")
+        await self._until(lambda: not self.mark.exists())
+        self.assertFalse(self.claim.exists())
+
+    async def test_the_claim_goes_back_when_a_call_is_refused_for_its_pin(self):
+        await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        self.assertFalse(self.claim.exists())
+        self.assertFalse(self.mark.exists())
+
+    async def _refused_without_a_pin_prompt(self) -> None:
+        refused = self._caller(OWNER)
+        with mock.patch.object(agent, "_session", side_effect=AssertionError("model started")):
+            await agent._answer_incoming(refused, self.cfg, self.direct)
+        refused.wait_for_participant.assert_not_awaited()
+        refused.api.room.delete_room.assert_awaited_once()
+        self.assertEqual(self.session.said, [])
+        self.assertFalse(self.claim.exists())
+
+    async def test_three_calls_without_the_right_pin_lock_the_incoming_calls_for_fifteen_minutes(self):
+        for _ in range(agent.PIN_CALLS_LIMIT):
+            await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        self.session.said.clear()
+        await self._refused_without_a_pin_prompt()
+        self.pin_now += agent.PIN_LOCK_S - 1
+        await self._refused_without_a_pin_prompt()
+        self.pin_now += 1
+        await self._answer(self._caller(OWNER), f"{PIN}#")
+        self.assertEqual(self.session.said, [PACK.text("pin_ask"), PACK.text("greeting_incoming")])
+
+    async def test_a_right_pin_clears_the_count_and_a_new_count_starts_from_zero(self):
+        await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        await self._answer(self._caller(OWNER), f"{PIN}#")
+        self.session.emit("close")
+        await self._until(lambda: not self.claim.exists())
+        self.assertFalse(agent._pin_locked())
+        await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        self.assertFalse(agent._pin_locked())
+        await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        self.assertTrue(agent._pin_locked())
+
+    async def test_the_count_is_kept_in_a_file_that_holds_no_digit_the_caller_typed(self):
+        for _ in range(agent.PIN_CALLS_LIMIT):
+            await self._answer(self._caller(OWNER), "999999#" * agent.PIN_ATTEMPTS)
+        text = (Path(self.tmp.name) / agent.PIN_STATE_FILE).read_text(encoding="utf-8")
+        self.assertEqual(sorted(json.loads(text)), ["failed", "lockedUntil"])
+        self.assertNotIn(PIN, text)
+        self.assertNotIn("999999", text)
+        # A new process reads the same file: the lock is kept without any state in memory.
+        self.assertTrue(agent._pin_locked())
 
 
 class PinTest(unittest.TestCase):

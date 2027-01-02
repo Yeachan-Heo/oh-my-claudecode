@@ -66,6 +66,8 @@ PERMISSION_QUESTION = "permission-question"
 PERMISSION_ANSWER = "permission-answer"
 # A call from the owner's number that has its PIN right, while it runs (written by the voice process, see mark_incoming_call).
 INCOMING_CALL = "incoming-call"
+# The claim of an incoming call from its answer until it ends: a second incoming call is refused while it is held.
+INCOMING_CLAIM = "incoming-claim"
 
 # Files a call leaves behind; they are removed when a call starts and when it ends.
 _REMOVED_AT_CLEAN = ("later-", "blocked", "agent-waiting", "permission-")
@@ -122,13 +124,115 @@ def _clean(before: int) -> None:
             path.unlink(missing_ok=True)
 
 
-def _call_active() -> bool:
-    """The call's voice process is alive. Signal 0 only checks that the process exists."""
+def _pid_in(path: Path) -> int | None:
+    """The pid a bridge file holds; None when the file is missing or holds no number."""
     try:
-        os.kill(int((_dir() / "call").read_text(encoding="utf-8")), 0)
+        return int(path.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    """The process exists. Not os.kill(pid, 0) on Windows: there it ends the process."""
+    if sys.platform == "win32":
+        return _windows_pid_alive(pid)
+    try:
+        os.kill(pid, 0)
+    except OSError:
         return False
     return True
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    """Asks the process handle whether the process still runs."""
+    import ctypes
+    from ctypes import wintypes
+
+    still_active = 259
+    process_query_limited_information = 0x1000
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.OpenProcess(process_query_limited_information, False, pid)
+    if not handle:
+        return False
+    try:
+        code = wintypes.DWORD()
+        return bool(kernel32.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == still_active
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _call_active() -> bool:
+    """The call's voice process is alive. A missing or unreadable `call` file is no call."""
+    pid = _pid_in(_dir() / "call")
+    return pid is not None and _pid_alive(pid)
+
+
+def _claim_taken(path: Path) -> bool:
+    """A claim file names a process that is still alive."""
+    pid = _pid_in(path)
+    return pid is not None and _pid_alive(pid)
+
+
+def _take_stale_claim(path: Path) -> bool:
+    """Removes a claim whose process is gone. True when the claim is gone.
+
+    The claim is moved aside first, so a live claim that another call takes meanwhile is put back, never removed.
+    """
+    parked = path.with_name(f"{path.name}-{os.getpid()}-{time.time_ns()}")
+    try:
+        os.rename(path, parked)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if _claim_taken(parked):
+        try:
+            os.link(parked, path)
+        except FileExistsError:
+            pass
+        parked.unlink(missing_ok=True)
+        return False
+    parked.unlink(missing_ok=True)
+    return True
+
+
+def claim_incoming() -> bool:
+    """Takes the claim of an incoming call for this process. False, and nothing written, while a call runs: an incoming
+    one or an outgoing one.
+
+    The claim is a hard link to a file that already holds the pid, so it appears whole or not at all.
+    The link fails while another live claim exists.
+    """
+    if _call_active() or _claim_taken(_dir() / INCOMING_CLAIM):
+        return False
+    directory = _ensure_dir()
+    working_name = f".{INCOMING_CLAIM}-{os.getpid()}"
+    _write(working_name, str(os.getpid()))
+    working = directory / working_name
+    try:
+        for _ in range(2):  # the second try follows the removal of a stale claim
+            try:
+                os.link(working, directory / INCOMING_CLAIM)
+                return True
+            except FileExistsError:
+                if _claim_taken(directory / INCOMING_CLAIM) or not _take_stale_claim(directory / INCOMING_CLAIM):
+                    return False
+        return False
+    finally:
+        working.unlink(missing_ok=True)
+
+
+def _remove_if_ours(path: Path) -> None:
+    """Removes a file this process wrote. A file that names another pid stays, and a missing file is no error."""
+    if _pid_in(path) == os.getpid():
+        path.unlink(missing_ok=True)
+
+
+def release_incoming_claim() -> None:
+    """Gives the claim of an incoming call back, only when this process holds it."""
+    _remove_if_ours(_dir() / INCOMING_CLAIM)
 
 
 def mark_incoming_call() -> None:
@@ -137,8 +241,9 @@ def mark_incoming_call() -> None:
 
 
 def unmark_incoming_call() -> None:
-    """Removes the mark of an incoming call. A mark that is already gone is not an error."""
-    (_dir() / INCOMING_CALL).unlink(missing_ok=True)
+    """Removes the mark of an incoming call, only when this process wrote it: another call's mark stays.
+    A missing mark is no error."""
+    _remove_if_ours(_dir() / INCOMING_CALL)
 
 
 def _session_working(first: int) -> bool:

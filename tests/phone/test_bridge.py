@@ -301,5 +301,83 @@ class BridgeStateTest(unittest.TestCase):
             self.assertEqual(bridge._language().code, "en")
 
 
+class IncomingClaimTest(unittest.TestCase):
+    """The claim of an incoming call: one at a time, refused while a call runs, taken over from a process that is gone.
+    Only the owner of a claim or a mark removes it."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        patch = mock.patch.dict(os.environ, {bridge.BRIDGE_DIR_ENV: str(self.directory)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _other_process(self) -> int:
+        """The pid of a live process that is not this one."""
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+        def stop() -> None:
+            child.kill()
+            child.wait()
+
+        self.addCleanup(stop)
+        return child.pid
+
+    def _gone_pid(self) -> int:
+        """The pid of a process that has ended."""
+        process = subprocess.Popen([sys.executable, "-c", "pass"])
+        process.wait()
+        return process.pid
+
+    def _names(self) -> list[str]:
+        return sorted(path.name for path in self.directory.iterdir())
+
+    def test_a_second_claim_is_refused_and_writes_nothing(self) -> None:
+        self.assertTrue(bridge.claim_incoming())
+        before = self._names()
+        self.assertFalse(bridge.claim_incoming())
+        self.assertEqual(self._names(), before)
+        claim = self.directory / bridge.INCOMING_CLAIM
+        self.assertEqual(claim.read_text(encoding="utf-8"), str(os.getpid()))
+
+    def test_a_claim_of_a_live_process_refuses_and_is_not_touched(self) -> None:
+        other = self._other_process()
+        claim = self.directory / bridge.INCOMING_CLAIM
+        claim.write_text(str(other), encoding="utf-8")
+        self.assertFalse(bridge.claim_incoming())
+        self.assertEqual(claim.read_text(encoding="utf-8"), str(other))
+        self.assertEqual(self._names(), [bridge.INCOMING_CLAIM])
+
+    def test_an_outgoing_call_in_progress_refuses_the_claim(self) -> None:
+        (self.directory / "call").write_text(str(self._other_process()), encoding="utf-8")
+        self.assertFalse(bridge.claim_incoming())
+        self.assertFalse((self.directory / bridge.INCOMING_CLAIM).exists())
+
+    def test_a_call_or_claim_of_a_process_that_is_gone_does_not_block(self) -> None:
+        gone = str(self._gone_pid())
+        (self.directory / "call").write_text(gone, encoding="utf-8")
+        (self.directory / bridge.INCOMING_CLAIM).write_text(gone, encoding="utf-8")
+        self.assertTrue(bridge.claim_incoming())
+        self.assertEqual((self.directory / bridge.INCOMING_CLAIM).read_text(encoding="utf-8"), str(os.getpid()))
+        self.assertEqual(self._names(), ["call", bridge.INCOMING_CLAIM])
+
+    def test_the_owner_removes_its_own_claim_and_mark(self) -> None:
+        self.assertTrue(bridge.claim_incoming())
+        bridge.mark_incoming_call()
+        bridge.unmark_incoming_call()
+        bridge.release_incoming_claim()
+        self.assertEqual(self._names(), [])
+
+    def test_a_claim_and_a_mark_of_another_process_stay(self) -> None:
+        other = str(self._other_process())
+        (self.directory / bridge.INCOMING_CLAIM).write_text(other, encoding="utf-8")
+        (self.directory / bridge.INCOMING_CALL).write_text(other, encoding="utf-8")
+        bridge.release_incoming_claim()
+        bridge.unmark_incoming_call()
+        self.assertEqual((self.directory / bridge.INCOMING_CLAIM).read_text(encoding="utf-8"), other)
+        self.assertEqual((self.directory / bridge.INCOMING_CALL).read_text(encoding="utf-8"), other)
+
+
 if __name__ == "__main__":
     unittest.main()
