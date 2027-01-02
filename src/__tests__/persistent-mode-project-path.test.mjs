@@ -1,4 +1,3 @@
-/* global process */
 // The project of a state is the worktree root it was written in (scripts/persistent-mode.mjs): a Stop run from a subdirectory of the
 // project continues its loop, and a loop of another worktree of the same repository does not. The hook-integrity guard of
 // scripts/pre-tool-enforcer.mjs refuses a Bash command that removes the baseline or its whole .omc directory, and allows a command that

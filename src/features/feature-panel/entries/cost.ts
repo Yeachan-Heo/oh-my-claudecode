@@ -424,7 +424,7 @@ const file: GroupFile = {
       id: 'panel-quota-wait',
       group: 'cost',
       title: 'Wait for quota in team workers',
-      summary: 'Type continue to stopped workers once quota resets. Set OMC_PANEL_QUOTA_* in the shell that starts omc wait.',
+      summary: 'Type continue to stopped workers when quota resets. Set OMC_PANEL_QUOTA_WAIT in shell that starts omc wait.',
       switch: { kind: 'env', env: 'OMC_PANEL_QUOTA_WAIT', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [

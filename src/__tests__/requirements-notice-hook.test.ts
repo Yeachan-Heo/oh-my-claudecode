@@ -81,8 +81,9 @@ function runHook(script: string, project: Project, input: Record<string, unknown
     timeout: 55000,
   });
   expect(result.status, `exit status of ${script}: ${result.stderr}`).toBe(0);
-  const line = result.stdout.trim().split('\n').pop() ?? '';
-  return JSON.parse(line) as HookOutput;
+  // The hook prints its JSON last: one line for the keyword detector, indented lines for the post-tool verifier (pretty-printed by design).
+  const text = result.stdout.trim();
+  return JSON.parse(text.slice(text.lastIndexOf('\n{') + 1)) as HookOutput;
 }
 
 function keywordPrompt(project: Project, text: string, sessionId = 'sess-a', env: Record<string, string> = {}): HookOutput {

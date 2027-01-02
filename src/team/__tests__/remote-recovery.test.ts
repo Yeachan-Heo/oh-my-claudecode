@@ -764,6 +764,8 @@ function putOldGitOnPath(): () => void {
 describe.skipIf(process.platform === 'win32')('remote worker recovery on git older than 2.31', () => {
   it('refuses a PR-flow worker before any pane is split, and closes the recovery record with the reason', async () => {
     await setUpRemoteTeam();
+    // The host answers before the refusal, as for every remote recovery: a live agent is reattached, so no drain runs first.
+    hostState({ alive: true, drained: false, run: 2, head: HEAD, launch_attempt_id: 'attempt-live' });
     patchConfig({ pr_flow_base_branch: 'main' });
     const restore = putOldGitOnPath();
     try {

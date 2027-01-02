@@ -726,6 +726,7 @@
     { "file": "src/hooks/session-end/cleanup-manifest.ts", "expression": "`${sessionId}.json`", "class": "not-memory", "reason": "session-end job of one session" },
     { "file": "src/hooks/session-end/guardrails.ts", "expression": "`chain-${intentId}.stopped.json`", "class": "not-memory", "reason": "stop marker of one chain intent, read by the guardrails" },
     { "file": "src/hooks/session-end/spawn-next.ts", "expression": "`${chain.sessionId}-${directive.stage}.json`", "class": "not-memory", "reason": "handoff context of one chain stage, in the handoffs folder" },
+    { "file": "src/hooks/session-end/spawn-next.ts", "expression": "`chain-${sessionId}.json`", "class": "not-memory", "reason": "ledger of one chain session, read to tell whether a stop marker halts it, in the factory folder" },
     { "file": "src/hooks/session-end/team-leader-transition.ts", "expression": "`${hostPid}.json`", "class": "not-memory", "reason": "team leader transition marker of one host process" },
     { "file": "src/hooks/subagent-tracker/report-source.ts", "expression": "`${agentId}.json`", "class": "not-memory", "reason": "final report an agent handed back, read by the SubagentStop gate" },
     { "file": "src/hooks/wiki/claims.ts", "expression": "`${id}.md`", "class": "store", "store": "wiki-claims" },
