@@ -16,6 +16,9 @@ import {
   workerCommandShell,
 } from '../worker-bootstrap.js';
 
+/** The UTF-8 prefix of every PowerShell team API command (see formatOmcTeamApiCommand). */
+const POWERSHELL_PREFIX = '$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); ';
+
 /** The bodies of the fenced bash blocks of a text, each one as a worker copies it. */
 function bashBlocks(text: string): string[] {
   return [...text.matchAll(/```bash\n([\s\S]*?)\n```/g)].map(match => match[1]!);
@@ -560,12 +563,12 @@ describe('worker-bootstrap', () => {
       const codex = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
       expect(codex).not.toContain("<<'OMC_TEXT'");
       expect(codex).not.toContain(SENTENCE);
-      expect(codex).toContain(`'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"report","body":"<message>"}' | omc team api send-message --input - --json`);
+      expect(codex).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"report","body":"<message>"}' | omc team api send-message --input - --json`);
       const recovery = renderRecoveryContinuationInstruction({ teamName: 'test-team', workerName: 'worker-1',
         taskId: '1', taskVersion: 7, claimToken: 'claim-token', sequence: 4, resumePayload: {}, agentType: 'codex' });
       expect(recovery).not.toContain("<<'OMC_TEXT'");
-      expect(recovery).toContain(`'{"team_name":"test-team","task_id":"1","worker":"worker-1","claim_token":"claim-token","task_version":7,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}' | omc team api write-task-checkpoint --input - --json`);
-      expect(recovery).toContain(`'{"team_name":"test-team","task_id":"1","claim_token":"claim-token","worker":"worker-1"}' | omc team api renew-task-claim --input - --json`);
+      expect(recovery).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","task_id":"1","worker":"worker-1","claim_token":"claim-token","task_version":7,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}' | omc team api write-task-checkpoint --input - --json`);
+      expect(recovery).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","task_id":"1","claim_token":"claim-token","worker":"worker-1"}' | omc team api renew-task-claim --input - --json`);
 
       const claude = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'claude' });
       expect(claude).toContain("<<'OMC_TEXT'");
@@ -575,12 +578,12 @@ describe('worker-bootstrap', () => {
     it('writes every team API command of the overlay of a Windows worker whose agent is not Claude in the PowerShell form', () => {
       setPlatform('win32');
       const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'codex', prFlowBaseBranch: 'main' });
-      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>","worker":"worker-1"}' | omc team api claim-task --input - --json`);
-      expect(overlay).toContain(`'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"ack","body":"ACK: worker-1 initialized"}' | omc team api send-message --input - --json`);
-      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>"}' | omc team api read-task --input - --json`);
-      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>","claim_token":"<claim_token>","worker":"worker-1"}' | omc team api release-task-claim --input - --json`);
-      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>","claim_token":"<claim_token>","worker":"worker-1"}' | omc team api renew-task-claim --input - --json`);
-      expect(overlay).toContain(`'{"team_name":"test-team","task_id":"<id>","worker":"worker-1","claim_token":"<claim_token>","task_version":<current_task_version>,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}' | omc team api write-task-checkpoint --input - --json`);
+      expect(overlay).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","task_id":"<id>","worker":"worker-1"}' | omc team api claim-task --input - --json`);
+      expect(overlay).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"ack","body":"ACK: worker-1 initialized"}' | omc team api send-message --input - --json`);
+      expect(overlay).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","task_id":"<id>"}' | omc team api read-task --input - --json`);
+      expect(overlay).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","task_id":"<id>","claim_token":"<claim_token>","worker":"worker-1"}' | omc team api release-task-claim --input - --json`);
+      expect(overlay).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","task_id":"<id>","claim_token":"<claim_token>","worker":"worker-1"}' | omc team api renew-task-claim --input - --json`);
+      expect(overlay).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","task_id":"<id>","worker":"worker-1","claim_token":"<claim_token>","task_version":<current_task_version>,"sequence":<next_sequence>,"resume_payload":<safe_boundary_json>}' | omc team api write-task-checkpoint --input - --json`);
       expect(overlay).toContain('"result":"Summary: <what changed>\\nVerification: <tests/checks run>');
       expect(overlay).toContain('\\nPR: <url>"}\' | omc team api transition-task-status --input - --json');
       expect(overlay).not.toMatch(/--input ["']\{/);
@@ -705,7 +708,7 @@ describe('worker-bootstrap', () => {
         setPlatform('win32');
         const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'codex' });
         expect(protocol).not.toContain("<<'OMC_TEXT'");
-        expect(protocol).toContain(`'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"question","body":"<question>"}' | omc team api send-message --input - --json`);
+        expect(protocol).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","from_worker":"worker-1","to_worker":"leader-fixed","kind":"question","body":"<question>"}' | omc team api send-message --input - --json`);
       });
 
       it('names the mailbox in the poll of a prompt-mode worker, with delivered messages left out', () => {
@@ -718,9 +721,9 @@ describe('worker-bootstrap', () => {
         setPlatform('win32');
         const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
         const [poll] = bashBlocks(protocol).filter(block => block.includes('include_delivered'));
-        expect(poll).toBe(`'{"team_name":"test-team","worker":"worker-1","include_delivered":false}' | omc team api mailbox-list --input - --json`);
-        expect(protocol).toContain(`'{"team_name":"test-team","worker":"worker-1"}' | omc team api mailbox-list --input - --json`);
-        expect(protocol).toContain(`'{"team_name":"test-team","worker":"worker-1","message_id":"<id>"}' | omc team api mailbox-mark-delivered --input - --json`);
+        expect(poll).toBe(`${POWERSHELL_PREFIX}'{"team_name":"test-team","worker":"worker-1","include_delivered":false}' | omc team api mailbox-list --input - --json`);
+        expect(protocol).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","worker":"worker-1"}' | omc team api mailbox-list --input - --json`);
+        expect(protocol).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","worker":"worker-1","message_id":"<id>"}' | omc team api mailbox-mark-delivered --input - --json`);
         expect(protocol).not.toContain("--input '{");
         expect(protocol).not.toContain('--input "{');
       });
@@ -739,7 +742,7 @@ describe('worker-bootstrap', () => {
       it('gives a Windows prompt-mode worker the PowerShell failure with the question as its error', () => {
         setPlatform('win32');
         const protocol = renderWorkerMessageProtocol({ teamName: 'test-team', workerName: 'worker-1', agentType: 'gemini' });
-        expect(protocol).toContain(`'{"team_name":"test-team","task_id":"<id>","from":"in_progress","to":"failed","claim_token":"<claim_token>","error":"<question>"}' | omc team api transition-task-status --input - --json`);
+        expect(protocol).toContain(`${POWERSHELL_PREFIX}'{"team_name":"test-team","task_id":"<id>","from":"in_progress","to":"failed","claim_token":"<claim_token>","error":"<question>"}' | omc team api transition-task-status --input - --json`);
       });
 
       it('never tells a claude worker to fail its task', () => {

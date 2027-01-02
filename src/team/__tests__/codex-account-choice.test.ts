@@ -255,7 +255,7 @@ describe('probeCodexSignIn', () => {
     process.once('SIGINT', cleanup);
     try {
       const answer = probeCodexSignIn(CODEX_BIN, a);
-      process.emit('SIGINT');
+      process.emit('SIGINT', 'SIGINT');
 
       expect(cleanup).toHaveBeenCalledTimes(1);
       expect(kill).not.toHaveBeenCalled();
@@ -278,7 +278,7 @@ describe('probeCodexSignIn', () => {
     try {
       const answer = await onWindows(() => {
         const pending = probeCodexSignIn(CODEX_BIN, a);
-        process.emit('SIGHUP');
+        process.emit('SIGHUP', 'SIGHUP');
         return pending;
       });
 
@@ -476,7 +476,7 @@ describe('nextFreeAccount', () => {
     try {
       const search = nextFreeAccount(options());
       // The probe of the first candidate, codex-2, has registered its interrupt listener, since nextFreeAccount starts it synchronously.
-      process.emit('SIGINT');
+      process.emit('SIGINT', 'SIGINT');
 
       await expect(search).resolves.toEqual({ none: true, skipped: [] });
       expect(spawnCalls()).toHaveLength(1);

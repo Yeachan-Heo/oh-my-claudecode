@@ -81,9 +81,15 @@ function quoteShellLiteral(text: string, shell: OmcCommandShell): string {
 }
 
 /**
+ * Puts the encoding of the pipe into omc in UTF-8 before the JSON, so text outside ASCII reaches omc unchanged under
+ * Windows PowerShell 5.1. The dollar sign is literal: the text is only concatenated, never used as a replacement pattern.
+ */
+const POWERSHELL_UTF8_PREFIX = '$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); ';
+
+/**
  * The `omc team api <operation>` command that takes `input` as its JSON object, written for `shell`. bash passes
  * the JSON as an argument. PowerShell pipes it into `--input -`, because Windows PowerShell 5.1 drops the double
- * quotes inside an argument of a native command.
+ * quotes inside an argument of a native command; the pipe is preceded by POWERSHELL_UTF8_PREFIX.
  */
 export function formatOmcTeamApiCommand(
   operation: string,
@@ -92,6 +98,6 @@ export function formatOmcTeamApiCommand(
 ): string {
   const json = quoteShellLiteral(JSON.stringify(input), shell);
   return shell === 'powershell'
-    ? `${json} | ${OMC_CLI_BINARY} team api ${operation} --input - --json`
+    ? `${POWERSHELL_UTF8_PREFIX}${json} | ${OMC_CLI_BINARY} team api ${operation} --input - --json`
     : `${OMC_CLI_BINARY} team api ${operation} --input ${json} --json`;
 }

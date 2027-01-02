@@ -114,7 +114,7 @@ describe('teamCommand release', () => {
   });
 
   it.each([
-    ['win32', 'codex', `'{"team_name":"demo","from_worker":"leader-fixed","to_worker":"worker-1","body":"Claim task 3 and do it."}' | omc team api send-message --input - --json`],
+    ['win32', 'codex', `\$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"demo","from_worker":"leader-fixed","to_worker":"worker-1","body":"Claim task 3 and do it."}' | omc team api send-message --input - --json`],
     ['win32', 'claude', `omc team api send-message --input '{"team_name":"demo","from_worker":"leader-fixed","to_worker":"worker-1","body":"Claim task 3 and do it."}' --json`],
     ['linux', 'codex', `omc team api send-message --input '{"team_name":"demo","from_worker":"leader-fixed","to_worker":"worker-1","body":"Claim task 3 and do it."}' --json`],
   ])('gives the send command in the shell of the live worker on %s for a %s worker', async (platform, agentType, command) => {

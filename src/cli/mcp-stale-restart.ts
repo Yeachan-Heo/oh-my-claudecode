@@ -141,6 +141,7 @@ const NO_TRANSCRIPT = 'the conversation has no message yet';
 const START_UNRECORDED = 'its start record has no config directory or variable names, so its environment cannot be checked';
 const ACCOUNT_CHANGED = 'the config directory of the session differs from the one at its start';
 const VARIABLE_ADDED = 'the session has a variable that its start did not record';
+const SUBPROCESS_ENV_SCRUBBED = 'the session scrubs the environment of its hooks, so its start record cannot be checked against its variables';
 const NOT_SHELL_ABOVE = 'a script or a program that is not a shell runs above claude in its pane, so claude may not be its last command';
 const SHELL_KIND_UNKNOWN = 'the kind of a shell above claude is not known';
 /** Pane ids as tmux prints them, and the words a restart types into a shell: only these reach the pane without quoting. */
@@ -589,19 +590,29 @@ function isDirectory(path: string): boolean {
 }
 
 /**
+ * Whether Claude Code does not pass this variable to the hooks of a session, so the start record cannot hold it. The variable
+ * still reaches the new session.
+ */
+function notPassedToHooks(name: string): boolean {
+  return name.startsWith('OTEL_') || name === 'CLAUDE_CODE_OAUTH_TOKEN';
+}
+
+/**
  * Compares the environment of a session, read by `ps` on macOS, with the config directory and the variable names its start
  * recorded. Returns the reason they differ, or null when they do not. The reason names no variable, since a name can be part of
- * a secret. The names the shell sets or removes itself are not compared.
+ * a secret. The names the shell sets or removes itself, and those Claude Code does not pass to hooks, are not compared.
+ * A session with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 has its own reason, since its hooks see a scrubbed environment.
  */
 export function environmentMismatchOf(
   session: { env: Record<string, string>; omitted: string[] },
   start: Pick<RestartCandidate, 'configDir' | 'envNames'>,
 ): string | null {
+  if (session.env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB === '1') return SUBPROCESS_ENV_SCRUBBED;
   if (start.configDir === null || start.envNames === null) return START_UNRECORDED;
   if (accountDirOf(session.env) !== directoryOf(start.configDir)) return ACCOUNT_CHANGED;
   const recorded = new Set(start.envNames);
   for (const name of [...Object.keys(session.env), ...session.omitted]) {
-    if (!recorded.has(name) && !SHELL_SET_NAMES.has(name)) return VARIABLE_ADDED;
+    if (!recorded.has(name) && !SHELL_SET_NAMES.has(name) && !notPassedToHooks(name)) return VARIABLE_ADDED;
   }
   return null;
 }

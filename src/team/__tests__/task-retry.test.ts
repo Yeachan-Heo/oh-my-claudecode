@@ -720,12 +720,12 @@ describe('retryTeamTask', () => {
       expect(onPlatform('win32', () => teamCommandErrorText('worker_busy', { team: TEAM, worker: WORKER, task: '5' }))).toBe(
         `${WORKER} is working on task 5. Wait for it or pass --worker <name>. If ${WORKER} is stopped, run in bash: `
           + `omc team api recover-worker --input '{"team_name":"${TEAM}","worker":"${WORKER}"}' --json; `
-          + `in PowerShell: '{"team_name":"${TEAM}","worker":"${WORKER}"}' | omc team api recover-worker --input - --json`,
+          + `in PowerShell: \$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"${TEAM}","worker":"${WORKER}"}' | omc team api recover-worker --input - --json`,
       );
       expect(onPlatform('win32', () => teamCommandErrorText('worker_stopped_with_task', { team: TEAM, worker: WORKER, task: '5', code: 'spawn_failed' }))).toBe(
         `${WORKER} is stopped and still owns task 5, but it did not start again: spawn_failed. Run in bash: `
           + `omc team api recover-worker --input '{"team_name":"${TEAM}","worker":"${WORKER}"}' --json; `
-          + `in PowerShell: '{"team_name":"${TEAM}","worker":"${WORKER}"}' | omc team api recover-worker --input - --json`,
+          + `in PowerShell: \$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"${TEAM}","worker":"${WORKER}"}' | omc team api recover-worker --input - --json`,
       );
     });
 
@@ -738,7 +738,7 @@ describe('retryTeamTask', () => {
       expect(onPlatform('win32', () => teamCommandErrorText('worker_busy', { team: TEAM, worker, task: '5' }))).toBe(
         `${worker} is working on task 5. Wait for it or pass --worker <name>. If ${worker} is stopped, run in bash: `
           + `omc team api recover-worker --input '{"team_name":"${TEAM}","worker":"O'\\''Brien"}' --json; `
-          + `in PowerShell: '{"team_name":"${TEAM}","worker":"O''Brien"}' | omc team api recover-worker --input - --json`,
+          + `in PowerShell: \$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"${TEAM}","worker":"O''Brien"}' | omc team api recover-worker --input - --json`,
       );
     });
   });

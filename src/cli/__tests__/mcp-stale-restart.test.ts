@@ -225,7 +225,7 @@ function tmux(args: string[], env: NodeJS.ProcessEnv = testEnv()): string {
 function startPane(command: string, extra: Record<string, string> = {}): void {
   const env = testEnv(extra);
   // tmux adds these to the environment of the pane's process.
-  paneNames = [...Object.keys(env), 'TERM', 'TMUX', 'TMUX_PANE'];
+  paneNames = [...Object.keys(env), 'TERM', 'TMUX', 'TMUX_PANE', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION', 'COLORTERM'];
   pane = tmux(['-f', '/dev/null', 'new-session', '-d', '-s', 'work', '-c', cwd, '-P', '-F', '#{pane_id}', command], env);
 }
 
@@ -547,6 +547,34 @@ describe('environmentMismatchOf', () => {
     const env = { _: '/usr/bin/claude', PWD: homeDir, OLDPWD: '/tmp', SHLVL: '2' };
 
     expect(environmentMismatchOf(sessionWith(env, ['PPID', 'BASHOPTS']), start)).toBeNull();
+  });
+
+  it('does not compare the OpenTelemetry variables or the OAuth token, which Claude Code does not pass to hooks', () => {
+    const env = { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318', CLAUDE_CODE_OAUTH_TOKEN: 'oauth-fixture' };
+
+    expect(environmentMismatchOf(sessionWith(env), start)).toBeNull();
+  });
+
+  it('still refuses another variable next to them, as a name that only starts like OTEL_ is not one', () => {
+    const env = { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318', OTELX_VALUE: 'x' };
+
+    expect(environmentMismatchOf(sessionWith(env), start)).toBe('the session has a variable that its start did not record');
+  });
+
+  it('gives a session with CLAUDE_CODE_SUBPROCESS_ENV_SCRUB=1 its own reason, and names no variable', () => {
+    const reason = environmentMismatchOf(sessionWith({ CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '1', StrictHostKeyChecking: 'no' }), start);
+
+    expect(reason).toBe(
+      'the session scrubs the environment of its hooks, so its start record cannot be checked against its variables',
+    );
+    expect(reason).not.toContain('StrictHostKeyChecking');
+    expect(reason).not.toContain('CLAUDE_CODE_SUBPROCESS_ENV_SCRUB');
+  });
+
+  it('reads the scrub switch only when it is 1', () => {
+    expect(environmentMismatchOf(sessionWith({ CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: '0' }), start)).toBe(
+      'the session has a variable that its start did not record',
+    );
   });
 });
 

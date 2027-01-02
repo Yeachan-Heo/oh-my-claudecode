@@ -161,9 +161,9 @@ describe('PR flow: task lifecycle commands by worker shell', () => {
     setPlatform('win32');
     const text = instruction('codex');
     expect(text).not.toContain("<<'OMC_TEXT'");
-    expect(text).toContain(`'{"team_name":"pr-team","task_id":"1","worker":"worker-1"}' | omc team api claim-task --input - --json`);
-    expect(text).toContain(`'{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"completed","claim_token":"<claim_token>","result":"Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session"}' | omc team api transition-task-status --input - --json`);
-    expect(text).toContain(`'{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"failed","claim_token":"<claim_token>","error":"<why it failed, what you tried>"}' | omc team api transition-task-status --input - --json`);
+    expect(text).toContain(`\$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"pr-team","task_id":"1","worker":"worker-1"}' | omc team api claim-task --input - --json`);
+    expect(text).toContain(`\$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"completed","claim_token":"<claim_token>","result":"Summary: <what changed>\\nVerification: <tests/checks run>\\nSubagent skip reason: worker protocol forbids nested subagents; completed focused probe in-session"}' | omc team api transition-task-status --input - --json`);
+    expect(text).toContain(`\$OutputEncoding=[Console]::InputEncoding=[System.Text.UTF8Encoding]::new($false); '{"team_name":"pr-team","task_id":"1","from":"in_progress","to":"failed","claim_token":"<claim_token>","error":"<why it failed, what you tried>"}' | omc team api transition-task-status --input - --json`);
   });
 
   it('keeps the bash claim, completion and failure commands for a Claude worker on Windows', () => {
