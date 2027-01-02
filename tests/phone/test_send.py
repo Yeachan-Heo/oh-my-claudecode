@@ -263,7 +263,7 @@ def _ts_number(source: str, name: str) -> int:
 def _ts_prompt_options(source: str) -> set[str]:
     start = source.index(".command('prompt')")
     end = source.index(".command('try')", start)
-    return set(re.findall(r"\.option\('(--[a-z-]+)[ ']", source[start:end]))
+    return set(re.findall(r"\.option\(\s*'(--[a-z-]+)[ ']", source[start:end]))
 
 
 def _ts_prompt_states(source: str) -> set[str]:

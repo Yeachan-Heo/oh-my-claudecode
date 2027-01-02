@@ -32,7 +32,7 @@ const MAX_PAGES = 100;
 const HINT_ALREADY_ON = 'The incoming calls are already on. Turn them off first.';
 const HINT_MISSED_CALL = 'The missed call is on, and it cannot be on with the incoming calls. Turn it off first.';
 const HINT_AGENT_MODEL = 'The agent model takes no incoming call. Choose a direct model first.';
-const HINT_NOT_SET = 'The incoming calls need the Twilio account, the number and the owner number. Run omc phone setup first.';
+export const HINT_NOT_SET = 'The incoming calls need the Twilio account, the number and the owner number. Run omc phone setup first.';
 const HINT_LIVEKIT_ADDRESS = 'The incoming calls need a LiveKit Cloud address, https://<project>.livekit.cloud.';
 const HINT_LIVEKIT_SIP =
   'The incoming calls need the SIP address of your LiveKit Cloud project. Copy the SIP URI from the Project settings page ' +
@@ -276,10 +276,13 @@ async function undoEnable(
   return refuse(reason, `The incoming calls were not turned on (${problem}). The steps already done were undone.`);
 }
 
-/** Turns the incoming calls off: the LiveKit rule goes first, then the number gets its copy back. Runs on a rerun too. */
+/**
+ * Turns the incoming calls off: the LiveKit rule goes first, then the number gets its copy back. Runs on a rerun too. The account
+ * comes with deps, so calls.json may name none here: remove takes it from the runtime file.
+ */
 export async function disableIncomingCall(deps: IncomingCallDeps): Promise<IncomingCallOutcome> {
   const before = readPhoneConfig();
-  if (before.accountId === '' || before.from === '' || before.ownerNumber === '') return refuse('not_set', HINT_NOT_SET);
+  if (before.from === '' || before.ownerNumber === '') return refuse('not_set', HINT_NOT_SET);
 
   // Read before anything changes: a copy that cannot be read refuses the run with nothing changed.
   let copy: NumberCopy | null;

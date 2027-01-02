@@ -20,7 +20,7 @@ import { placeCall, SESSION_WAITS, type CallSource } from '../../phone/call.js';
 import { phoneEnabled, readPhoneConfig, writePhoneConfig } from '../../phone/config.js';
 import { writeCallNote } from '../../phone/call-note.js';
 import { createClaudeDriver } from '../../phone/drivers/claude.js';
-import { disableIncomingCall, enableIncomingCall, incomingCallDeps } from '../../phone/incoming-call.js';
+import { disableIncomingCall, enableIncomingCall, HINT_NOT_SET, incomingCallDeps } from '../../phone/incoming-call.js';
 import { livekitStatus, installLivekit, removeLivekit, startLivekit, stopLivekit } from '../../phone/livekit.js';
 import {
   detachedReceiver,
@@ -559,7 +559,12 @@ async function incomingCallOff(io: SetupIo): Promise<number> {
     console.error(TOKEN_NEEDED);
     return EXIT_OTHER;
   }
-  const deps = incomingCallDeps(readPhoneConfig().accountId, token, venvPythonOf(dir), dir);
+  const accountId = readPhoneConfig().accountId;
+  if (accountId === '') {
+    console.error(HINT_NOT_SET);
+    return EXIT_REFUSED;
+  }
+  const deps = incomingCallDeps(accountId, token, venvPythonOf(dir), dir);
   const outcome = await disableIncomingCall(deps);
   if (!outcome.ok) {
     console.error(outcome.hint);

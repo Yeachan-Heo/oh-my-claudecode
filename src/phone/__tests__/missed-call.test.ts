@@ -39,7 +39,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 // Made-up numbers and tokens only.
 const ACCOUNT = 'AC00000000000000000000000000000001';
 const TOKEN = 'token-test-0000000000000001';
-const SID = 'PN00000000000000000000000000000001';
+const SID = 'PN-missed-number-test-1';
 const FROM = '+48500100300';
 const OWNER = '+48500100200';
 const OTHER = '+48600100400';
@@ -251,7 +251,7 @@ describe('enabling the missed call', () => {
 
   it('refuses a number on a SIP trunk before anything starts or changes', async () => {
     const log: string[] = [];
-    const { deps, start, update } = fakes(log, { trunkSid: 'TK00000000000000000000000000000001' });
+    const { deps, start, update } = fakes(log, { trunkSid: 'TK-missed-trunk-test-1' });
 
     expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'trunk' });
     expect(log).toEqual(['find']);
@@ -266,14 +266,14 @@ describe('enabling the missed call', () => {
       new Response(
         JSON.stringify({
           incoming_phone_numbers: [
-            { sid: SID, voice_url: OLD_URL, voice_method: 'GET', trunk_sid: 'TK00000000000000000000000000000001', voice_application_sid: '' },
+            { sid: SID, voice_url: OLD_URL, voice_method: 'GET', trunk_sid: 'TK-missed-trunk-test-1', voice_application_sid: '' },
           ],
         }),
         { status: 200, headers: { 'content-type': 'application/json' } },
       )) as typeof fetch;
 
     expect(await twilioNumbers(ACCOUNT, TOKEN, fetchFn).find(FROM)).toMatchObject({
-      trunkSid: 'TK00000000000000000000000000000001',
+      trunkSid: 'TK-missed-trunk-test-1',
       appManaged: false,
     });
   });

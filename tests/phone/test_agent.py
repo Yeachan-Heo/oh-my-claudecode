@@ -247,7 +247,7 @@ class StartCheckTest(unittest.TestCase):
 
     def test_model_outside_the_list_stops_the_start(self):
         with self.assertRaises(SystemExit):
-            agent._check_start(make_config(model="openai"))
+            agent._check_start(make_config(model="gemini"))
 
     def test_valid_config_passes_the_start_check(self):
         agent._check_start(make_config())
