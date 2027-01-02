@@ -8,7 +8,8 @@
  * are removed, and secrets are masked, before a row is stored. A session that was ever switched off-record (offRecordEverSync, the
  * rule session_search follows) is left out: its rows are not indexed, a pass that finds it removes the rows it indexed earlier,
  * and the readers skip its rows. Under OMC_MEMORY=1 the archived transcripts are indexed too, and the summaries and extracts (kind
- * `extract`) belong to the project by the checkout of their session record, so they need no transcript.
+ * `extract`) belong to the project by the checkout of their session record, so they need no transcript. Under OMC_MEMORY=1 a
+ * transcript row is read back only while its file exists, and an archive copy is left out while a live transcript of its session exists.
  */
 
 import { createHash } from 'node:crypto';
@@ -93,6 +94,7 @@ const TRANSCRIPT_TARGETS = new Set(['project-transcript', 'legacy-transcript']);
 const EVENT_KINDS = new Set(['observation', 'summary', 'extract']);
 // The most observation rows, and the most sessions of summaries, that one index pass reads from the events database.
 const OBSERVATION_LIMIT = 100000;
+const ARCHIVE_SUFFIX = '.jsonl.gz';
 
 /**
  * The project root a mem tool works on: the git root of a directory it is bound to, or the directory itself when it lies
@@ -299,9 +301,9 @@ export function indexMemSources(store: FtsStore | null, projectRoot: string): nu
     added += indexReference(store, kind, target.filePath, () => readTranscript(target, roots));
   }
   if (memoryOn) {
-    const liveIds = new Set(live.map((target) => basename(target.filePath).replace(/\.jsonl$/, '')));
+    const liveIds = liveTranscriptIds(live);
     for (const target of buildArchiveTargets(roots)) {
-      if (liveIds.has(basename(target.filePath).replace(/\.jsonl\.gz$/, ''))) continue;
+      if (liveIds.has(basename(target.filePath, ARCHIVE_SUFFIX))) continue;
       added += indexReference(store, kind, target.filePath, () => readTranscript(target, roots));
     }
   }
@@ -379,8 +381,32 @@ function kindsOf(projectRoot: string, layer: MemSearchOptions['kind']): string[]
   return [kindOf(projectRoot), 'summary', 'extract'];
 }
 
+/** The session ids of the live transcripts among some targets: an archive copy of one of them is the same session. */
+function liveTranscriptIds(targets: SessionTarget[]): Set<string> {
+  return new Set(targets.filter((target) => TRANSCRIPT_TARGETS.has(target.sourceType)).map((target) => basename(target.filePath, '.jsonl')));
+}
+
+/**
+ * Whether the file of a transcript row is gone. Only a missing file counts: another error (say, a folder that cannot be read) may
+ * pass, so the row stays. `known` keeps the answer for each file of one filter.
+ */
+function transcriptGone(ref: string, known: Map<string, boolean>): boolean {
+  const cached = known.get(ref);
+  if (cached !== undefined) return cached;
+  let gone = false;
+  try {
+    statSync(ref);
+  } catch (error) {
+    gone = (error as { code?: unknown }).code === 'ENOENT';
+  }
+  known.set(ref, gone);
+  return gone;
+}
+
 /**
  * The one decision on whether an indexed row belongs to the project. A transcript row does when it carries the project's kind.
+ * Under OMC_MEMORY=1 it also needs its file: a deleted transcript's row is left out before a result limit is applied, and an archive
+ * copy is left out while a live transcript of its session exists, so a moved or restored transcript is found once.
  * A row of a session that was ever switched off-record never does: session_search leaves that session out too.
  * In the project's own OMC state directory every observation and summary row does, also one that `omc memory import` brought
  * from another machine. Outside git and outside a workspace there is no own directory: every such folder shares the events
@@ -394,9 +420,17 @@ function projectRowFilter(store: FtsStore, projectRoot: string): (row: Row) => b
   let shared: boolean | undefined;
   let scoped: Set<string> | undefined;
   let extractsOn: boolean | undefined;
+  let liveIds: Set<string> | undefined;
+  const gone = new Map<string, boolean>();
   return (row) => {
     if (leftOut(row.session)) return false;
-    if (row.kind === kind) return true;
+    if (row.kind === kind) {
+      if (!memoryOn) return true;
+      if (transcriptGone(row.ref, gone)) return false;
+      if (!row.ref.endsWith(ARCHIVE_SUFFIX)) return true;
+      if (liveIds === undefined) liveIds = liveTranscriptIds(buildCurrentProjectTargets(projectRoot));
+      return !liveIds.has(basename(row.ref, ARCHIVE_SUFFIX));
+    }
     if (!EVENT_KINDS.has(row.kind)) return false;
     if (row.kind === 'extract' && !memoryOn) return false;
     if (memoryOn && row.kind !== 'observation') {

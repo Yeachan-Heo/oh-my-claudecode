@@ -1,13 +1,14 @@
 /**
  * The memory index (src/features/mem-search): the transcripts of a project are indexed incrementally into the `mem-v2` FTS
  * store, searched by a short row id, walked in time order and read in full. Only rows whose cwd lies inside the project are
- * indexed, and a project never reads the rows of another one. Secrets are masked before they are stored. The tool tests call
+ * indexed, and a project never reads the rows of another one. Under OMC_MEMORY=1 a deleted transcript drops out of the reads, and a
+ * transcript moved to the archive is found once. Secrets are masked before they are stored. The tool tests call
  * the mem handlers of an in-process server bound to a directory, the way a session gets them.
  */
 
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { closeStore, openStore, search, upsert } from '../../scripts/lib/fts-store.mjs';
@@ -20,6 +21,7 @@ import {
   searchMem,
   timelineMem,
 } from '../features/mem-search/index.js';
+import { archiveTranscripts, listTranscripts } from '../features/session-archive/store.js';
 import { AUTO_EXTRACT_LABEL } from '../features/session-history-search/index.js';
 import { createMemTools } from '../tools/mem-tools.js';
 import { getOmcRoot, resolveToWorktreeRoot } from '../lib/worktree-paths.js';
@@ -453,6 +455,112 @@ describe('mem-search: summaries under OMC_MEMORY=1', () => {
       }
     });
     closeStore(store);
+  });
+});
+
+describe('mem-search: transcripts deleted or moved to the archive', () => {
+  let savedOmcHome: string | undefined;
+
+  beforeEach(() => {
+    savedOmcHome = process.env.OMC_HOME;
+    process.env.OMC_HOME = join(tempRoot, 'omc-home');
+  });
+
+  afterEach(() => {
+    if (savedOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = savedOmcHome;
+  });
+
+  it('drops the rows of a deleted transcript from the results and the reads under OMC_MEMORY=1', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const [hit] = searchMem(store, projectRoot, { query: 'ECONNREFUSED' });
+      expect(hit.session).toBe('sess-a');
+      rmSync(join(transcriptDir, 'a-session.jsonl'));
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toEqual([]);
+      expect(getMem(store, projectRoot, hit.id)).toBeNull();
+      expect(timelineMem(store, projectRoot, hit.id, { before: 1, after: 1 })).toBeNull();
+    });
+    closeStore(store);
+  });
+
+  it('keeps the row of a deleted transcript as before without OMC_MEMORY=1', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch(undefined, () => {
+      indexMemSources(store, projectRoot);
+      rmSync(join(transcriptDir, 'a-session.jsonl'));
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+    });
+    closeStore(store);
+  });
+
+  it('keeps the row of a transcript whose file fails for another reason than a missing file', () => {
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      // A file where the project folder belongs: the path of each row then fails with ENOTDIR, not ENOENT.
+      rmSync(transcriptDir, { recursive: true, force: true });
+      writeFileSync(transcriptDir, 'not a folder');
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+    });
+    closeStore(store);
+  });
+
+  it('skips the rows of a deleted transcript before the result limit is applied', () => {
+    // The deleted rows hold the word more often, so they rank first.
+    writeFileSync(join(transcriptDir, 'gone-session.jsonl'), [
+      line('sess-g', '2026-12-09T08:00:00.000Z', 'user', 'LIMITWORD LIMITWORD LIMITWORD in the deleted transcript'),
+      line('sess-g', '2026-12-09T08:00:01.000Z', 'user', 'LIMITWORD LIMITWORD LIMITWORD again in the deleted transcript'),
+    ].join('\n') + '\n');
+    writeFileSync(join(transcriptDir, 'live-session.jsonl'), line('sess-l', '2026-12-09T09:00:00.000Z', 'user', 'LIMITWORD once in the live transcript') + '\n');
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      rmSync(join(transcriptDir, 'gone-session.jsonl'));
+      expect(searchMem(store, projectRoot, { query: 'LIMITWORD', limit: 1 }).map((hit) => hit.session)).toEqual(['sess-l']);
+    });
+    closeStore(store);
+  });
+
+  it('keeps a transcript moved to the archive once, as its archive copy', () => {
+    const file = join(transcriptDir, 'a-session.jsonl');
+    const original = readFileSync(file);
+    const store = openMemStore(projectRoot)!;
+    withMemorySwitch('1', () => {
+      indexMemSources(store, projectRoot);
+      const old = new Date(Date.now() - 24 * 60 * 60_000);
+      utimesSync(file, old, old);
+      archiveTranscripts(listTranscripts().filter((transcript) => transcript.sessionId === 'a-session'), { move: true });
+      expect(existsSync(file)).toBe(false);
+
+      indexMemSources(store, projectRoot);
+      const hits = searchMem(store, projectRoot, { query: 'ECONNREFUSED' });
+      expect(hits.map((hit) => hit.session)).toEqual(['sess-a']);
+      expect(getMem(store, projectRoot, hits[0].id)?.text).toContain('ECONNREFUSED');
+
+      // The live file is back: its archive copy is left out while the live transcript of its session exists.
+      writeFileSync(file, original);
+      indexMemSources(store, projectRoot);
+      expect(searchMem(store, projectRoot, { query: 'ECONNREFUSED' })).toHaveLength(1);
+    });
+    closeStore(store);
+  });
+
+  it('does not list a deleted transcript in mem_search under OMC_MEMORY=1', async () => {
+    const tools = memTools(projectRoot);
+    const saved = process.env.OMC_MEMORY;
+    process.env.OMC_MEMORY = '1';
+    try {
+      expect((await tools.mem_search.handler({ query: 'ECONNREFUSED' }, {})).content[0].text).toContain('ECONNREFUSED');
+      rmSync(join(transcriptDir, 'a-session.jsonl'));
+      expect((await tools.mem_search.handler({ query: 'ECONNREFUSED' }, {})).content[0].text).toContain('no rows match');
+    } finally {
+      if (saved === undefined) delete process.env.OMC_MEMORY;
+      else process.env.OMC_MEMORY = saved;
+    }
   });
 });
 
