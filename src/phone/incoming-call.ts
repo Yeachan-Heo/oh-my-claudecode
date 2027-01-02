@@ -366,7 +366,7 @@ export function incomingTwilio(accountSid: string, authToken: string, fetchFn: t
       if (following === '') {
         next = undefined;
       } else {
-        const parsed = new URL(following, next);
+        const parsed: URL = new URL(following, next);
         if (parsed.protocol !== 'https:' || parsed.host !== host) throw new Error('Twilio returned a page address outside Twilio');
         next = parsed.href;
       }
