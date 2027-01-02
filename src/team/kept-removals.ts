@@ -66,3 +66,24 @@ export function keepsRemovalOf(repoRoot: string, commit: string, tip: string, ba
   });
   return keepsFile || keepsLink;
 }
+
+/**
+ * Whether `tip` still has a file-mode change of this commit on a file whose other versions have the mode before it.
+ * `tip` is the one of carryingTipAt(), so a worker that changed the mode back and set it again in a commit of its own is not held for it.
+ */
+export function keepsModeChangeOf(repoRoot: string, commit: string, tip: string, bases: string[], leaderSha: string): boolean {
+  const changes = Array.from(changedPaths(repoRoot, `${commit}^`, commit))
+    .filter(([, { from, to }]) => from.mode !== to.mode && from.mode.startsWith('100') && to.mode.startsWith('100'));
+  if (changes.length === 0 || bases.length === 0) return false;
+  const states = statesOf(repoRoot, tip);
+  let renames: Map<string, Set<string>> | undefined;
+  return changes.some(([path, { from, to }]) => {
+    const others = [leaderSha, ...bases].map((sha) => entryAt(repoRoot, sha, path));
+    if (others.some((entry) => entry?.mode !== from.mode)) return false;
+    const names = [path, ...((renames ??= renamesSince(repoRoot, `${commit}^`, tip)).get(path) ?? [])];
+    return states.every((state) => {
+      const entry = names.map((name) => entryAt(repoRoot, state, name)).find((found) => found?.mode.startsWith('100'));
+      return entry?.mode === to.mode;
+    });
+  });
+}

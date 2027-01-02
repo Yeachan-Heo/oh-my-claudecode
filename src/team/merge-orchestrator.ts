@@ -82,7 +82,7 @@ import {
   pauseHookViaSentinel,
   resumeHookViaSentinel,
 } from './worker-commit-cadence.js';
-import { keepsRemovalOf } from './kept-removals.js';
+import { keepsModeChangeOf, keepsRemovalOf } from './kept-removals.js';
 import {
   carryingTipAt, loadCarriedCommits, loadCarryingTip, loadDroppedLeaderCommits, loadHeldWorkers, loadMergedTips, loadWithdrawnCommits, mergedTipRef, pinCarriedCommits,
   pinCarryingTip, pinDroppedLeaderCommits, pinHeldWorker, pinMergedTip, pinPendingMergedTip, pinWithdrawnCommits, unpinCarriedCommits, unpinHeldWorker,
@@ -1361,7 +1361,7 @@ export async function startMergeOrchestrator(
     if (saved === undefined || !isAncestor(sha, saved) || isAncestor(sha, workerSha)) return false;
     const tip = carryingTipAt(config.repoRoot, saved, workerSha);
     return keepsOpaqueFileOf(config.repoRoot, sha, leaderSha, tip) || keepsRemovalOf(config.repoRoot, sha, tip, bases, leaderSha)
-      || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
+      || keepsModeChangeOf(config.repoRoot, sha, tip, bases, leaderSha) || keepsEditedLinesOf(config.repoRoot, sha, tip, bases, leaderSha, workerSha);
   }
 
   /**
