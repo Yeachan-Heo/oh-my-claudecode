@@ -1,8 +1,8 @@
 // Stops hooks before a shutdown ends them. A hook could start a child between the last look at it and its end, and with the hook gone nothing
 // would show whose that child is. A stopped one starts nothing, so a look at it then finds all of its children.
-import { darwinHookDescendants, killOwnerDarwinFencedHooks, readDarwinProcessListing, runningDarwinHooks } from './runtime-owner-darwin-fenced-hooks.js';
+import { darwinHookDescendants, darwinStartOf, killOwnerDarwinFencedHooks, readDarwinProcessListing, runningDarwinHooks } from './runtime-owner-darwin-fenced-hooks.js';
 import { hookDescendants, killOwnerFencedHooks, runningHooks, type OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
-import { readLinuxProcStat } from './scale-up-descendants.js';
+import { readLinuxProcStat, RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from './scale-up-descendants.js';
 
 /** A process that waits for a device stops only later. It is ended without that then. */
 const STOP_WAIT_MS = 1_000;
@@ -10,6 +10,21 @@ const STOP_WAIT_MS = 1_000;
 const signalHook = (hook: OwnerGroupMember, signal: 'SIGSTOP' | 'SIGCONT'): ReturnType<typeof killOwnerFencedHooks> => (
   process.platform === 'darwin' ? killOwnerDarwinFencedHooks([hook], signal) : killOwnerFencedHooks([hook], signal)
 );
+
+/**
+ * The ones among these processes that can outlive the signal to the owner's group: the hooks that left the session, and those that only left
+ * the group. The latter need no marker, as the session shows whose they are. Throws when the start of one cannot be read.
+ */
+export function hooksOutsideGroup(members: readonly OwnerGroupMember[], instanceId: string | undefined): OwnerGroupMember[] {
+  return members.flatMap((member) => {
+    if (member.hookMarker !== undefined) return [member];
+    if (!member.leftGroup) return [];
+    const hook = { pid: member.pid, session: member.session, startTicks: member.startTicks, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${instanceId ?? ''}`, startedByGit: false };
+    if (process.platform !== 'darwin') return [hook];
+    const startIdentity = darwinStartOf(member.pid);
+    return startIdentity === null ? [] : [{ ...hook, startIdentity }];
+  });
+}
 
 /** Whether none of these runs: each one is stopped or has ended. */
 function haveStopped(hooks: readonly OwnerGroupMember[]): boolean {

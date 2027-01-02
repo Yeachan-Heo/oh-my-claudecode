@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { darwinHookDescendants, endVerifiedDarwinHooks } from '../runtime-owner-darwin-fenced-hooks.js';
+import { terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
 import { readLinuxProcStat, RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from '../scale-up-descendants.js';
+import { endOwnerOfGroupLeaver } from './helpers/group-leaver.js';
+
+/** As macOS gives the start of a process, made of the ticks of Linux. */
+function startOf(ticks: number): { seconds: number; microseconds: number } {
+  return { seconds: 1_700_000_000 + Math.floor(ticks / 1000), microseconds: (ticks % 1000) * 1000 + 1 };
+}
+const identityOf = (ticks: number): string => `darwin:${startOf(ticks).seconds}:${startOf(ticks).microseconds}`;
 
 const native = vi.hoisted(() => ({ hiddenStarts: new Map<number, number>() }));
 vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => ({
@@ -14,7 +22,7 @@ vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => 
       const hidden = native.hiddenStarts.get(pid) ?? 0;
       if (hidden > 0) native.hiddenStarts.set(pid, hidden - 1);
       const stat = hidden > 0 ? null : readLinuxProcStat(pid);
-      return stat && { seconds: stat.startTicks, microseconds: 0 };
+      return stat && startOf(stat.startTicks);
     },
     processSession: (pid: number) => readLinuxProcStat(pid)?.session ?? null,
     processEnvironment: () => [],
@@ -62,7 +70,7 @@ describe.skipIf(process.platform !== 'linux')('what a hook of a macOS owner star
   /** The hook with the start time of the process, or with one that is so many ticks earlier. */
   const withStart = (earlier = 0) => ({
     pid: leader, session: leader, startTicks: 0, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=descendants`, startedByGit: true,
-    startIdentity: `darwin:${readLinuxProcStat(leader)!.startTicks - earlier}:0`,
+    startIdentity: identityOf(readLinuxProcStat(leader)!.startTicks - earlier),
   });
 
   it('finds the child of the hook and ends it', () => {
@@ -86,4 +94,17 @@ describe.skipIf(process.platform !== 'linux')('what a hook of a macOS owner star
     native.hiddenStarts.set(leader, 1_000);
     expect(() => darwinHookDescendants([withStart()])).toThrow('The processes cannot be read');
   });
+});
+
+describe.skipIf(process.platform !== 'linux')('a macOS owner whose hook only left its group', () => {
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  afterEach(() => Object.defineProperty(process, 'platform', platform));
+
+  it('leaves no child that the hook starts when it sees the owner end', async () => {
+    await expect(endOwnerOfGroupLeaver((owner) => {
+      const identity = identityOf(readLinuxProcStat(owner)!.startTicks);
+      Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+      return terminateServiceOwnerProcessGroup(owner, identity, identity, 10_000).finally(() => Object.defineProperty(process, 'platform', platform));
+    })).resolves.toEqual({ status: 'terminated', isLeft: false });
+  }, 20_000);
 });

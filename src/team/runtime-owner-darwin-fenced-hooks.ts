@@ -481,6 +481,16 @@ function hasEnded(pid: number): boolean {
   return /^[ZX]/.test(listing.entries.get(pid)?.stat ?? 'X');
 }
 
+/** The start of a process, null once it has ended. Throws when macOS cannot tell. */
+export function darwinStartOf(pid: number): string | null {
+  const native = darwinProcessReader();
+  if (!native) throw new Error('The processes cannot be read');
+  const started = native.processStartTime(pid);
+  if (validStart(started)) return formatDarwinStart(started);
+  if (!hasEnded(pid)) throw new Error(`The start of process ${pid} cannot be read`);
+  return null;
+}
+
 /** So many lists of processes are read while a hook ends right after each of them. */
 const HOOK_LOOKS = 5;
 
@@ -489,12 +499,7 @@ export function darwinHookDescendants(members: readonly OwnerGroupMember[]): Own
   if (members.length === 0) return [];
   const native = darwinProcessReader();
   if (!native) throw new Error('The processes cannot be read');
-  const identityOf = (pid: number): string | null => {
-    const started = native.processStartTime(pid);
-    if (validStart(started)) return formatDarwinStart(started);
-    if (!hasEnded(pid)) throw new Error(`The start of process ${pid} cannot be read`);
-    return null;
-  };
+  const identityOf = darwinStartOf;
   let listing: DarwinProcessListing | null;
   let starts: Map<number, string | null>;
   let looks = 0;

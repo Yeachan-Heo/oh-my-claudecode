@@ -16,6 +16,8 @@ export interface OwnerGroupMember {
   startTicks: number;
   /** Present on a Git hook that left the owner's session; holds the environment marker it was fenced by. */
   hookMarker?: string;
+  /** It is still in the owner's session, where the signal to the owner's group does not reach it. */
+  leftGroup?: boolean;
   /** Git started this process or one of its ancestors. */
   startedByGit?: boolean;
   /** Only a living Git process above it shows that, so the answer changes once that Git has ended. */

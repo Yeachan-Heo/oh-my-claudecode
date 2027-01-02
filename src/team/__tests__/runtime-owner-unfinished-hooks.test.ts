@@ -10,6 +10,7 @@ import { unfinishedHooksOf } from '../runtime-owner-unfinished-hooks.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY, readLinuxProcStat } from '../scale-up-descendants.js';
 import { canonicalTeamStatePath, TeamPaths } from '../state-paths.js';
 import { currentProcessStartIdentity, currentStrictProcessStartIdentity } from '../team-owner-epoch.js';
+import { endOwnerOfGroupLeaver } from './helpers/group-leaver.js';
 
 const INSTANCE_ID = 'unfinished-hooks-instance';
 const DEAD_OWNER_PID = 2_147_483_647;
@@ -127,6 +128,12 @@ describe.skipIf(process.platform !== 'linux')('the record of the hooks of an unf
       expect(isLeft).toBe(false);
     }
     expect(child).toBeUndefined();
+  }, 20_000);
+
+  it.each([[[] as string[], undefined], [['root'], INSTANCE_ID]])('leaves no child of a hook that only left the group of the owner, with team paths %j', async (paths, instance) => {
+    await expect(endOwnerOfGroupLeaver((owner) => terminateServiceOwnerProcessGroup(
+      owner, currentProcessStartIdentity(owner)!, currentStrictProcessStartIdentity(owner)!, 10_000, paths.map(() => root), instance,
+    ))).resolves.toEqual({ status: 'terminated', isLeft: false });
   }, 20_000);
 
   it('lets a hook go on that it stopped and could not end', async () => {

@@ -35,7 +35,7 @@ import {
   windowsOwnerStartTicks,
   windowsOwnerTreeTerminationScript,
 } from './runtime-owner-process-tree-windows.js';
-import { resumeHooks, stopHooks } from './runtime-owner-stop-hooks.js';
+import { hooksOutsideGroup, resumeHooks, stopHooks } from './runtime-owner-stop-hooks.js';
 import { type KnownHooks, unfinishedHooksOf, unfinishedProcessesOf } from './runtime-owner-unfinished-hooks.js';
 
 export { ownerTeamTreePaths, windowsOwnerTreeTerminationScript };
@@ -142,7 +142,7 @@ function scanLinuxOwnerGroup(
     const inGroup = groupId !== null && stat?.pgid === groupId;
     const inSession = groupId !== null && stat?.session === groupId;
     if (stat && (inGroup || inSession) && stat.state !== 'Z' && stat.state !== 'X') {
-      members.push({ pid, session: stat.session, startTicks: stat.startTicks });
+      members.push({ pid, session: stat.session, startTicks: stat.startTicks, ...(inGroup ? {} : { leftGroup: true }) });
       continue;
     }
     // An unreaped zombie keeps the group or session visible even after all work has stopped.
@@ -262,7 +262,7 @@ function inspectDarwinOwnerGroup(groupId: number): OwnerGroupInspection {
         if (!state || !Number.isInteger(pid) || pid <= 0 || pid === listing.pid || settled.has(pid)) continue;
         if (state.startsWith('Z') || state.startsWith('X')) continue;
         const session = Number(pgidField) === groupId ? groupId : darwinSession(pid);
-        if (session === groupId) members.push({ pid, session, startTicks: 0 });
+        if (session === groupId) members.push({ pid, session, startTicks: 0, ...(Number(pgidField) === groupId ? {} : { leftGroup: true }) });
         // It can have left a child in the session that the listing does not have.
         else if (session === null) exited = true;
         else settled.add(pid);
@@ -637,9 +637,9 @@ export async function terminateServiceOwnerProcessGroup(
   let result: ServiceOwnerGroupTermination = 'already-dead';
   /** Before anything is ended: with its Git gone, a hook that moves is known only from the record. */
   const remember = (members: readonly OwnerGroupMember[]): boolean => {
-    const hooks = members.filter(member => member.hookMarker !== undefined);
-    for (const member of hooks) ownHooks.set(member.pid, member);
     try {
+      const hooks = hooksOutsideGroup(members, instanceId);
+      for (const member of hooks) ownHooks.set(member.pid, member);
       if (hooks.length > 0) record.add(hooks);
       return true;
     } catch {
@@ -655,8 +655,11 @@ export async function terminateServiceOwnerProcessGroup(
       ? darwinFencedHookContextFor(processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId) : undefined;
     for (;;) {
       const found = linuxHooks ? resolveOwnerHooks(pid, linuxHooks) : darwinHooks ? resolveDarwinOwnerHooks(pid, darwinHooks) : [];
-      if (found !== 'unresolved') {
-        if (!remember(found)) return 'unknown';
+      // A scan for hooks on Linux has the session too. The members of a living owner are not known without one.
+      const group = linuxHooks ? undefined : inspectOwnerGroup(pid);
+      if (group?.status === 'unknown' && !group.unsettled) return 'unknown';
+      if (found !== 'unresolved' && group?.status !== 'unknown') {
+        if (!remember(found) || !remember(group?.status === 'alive' ? group.members : [])) return 'unknown';
         break;
       }
       if (Date.now() >= deadline) return 'unknown';
