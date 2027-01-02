@@ -469,6 +469,18 @@ export function inspectDarwinFencedHooks(context: DarwinFencedHookContext, exclu
   return { status: 'unknown', unsettled: true };
 }
 
+/** Whether a process that macOS gave no data for has ended. It also gives none when a read fails. Throws when the list cannot be read. */
+function hasEnded(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ESRCH') return true;
+  }
+  const listing = readDarwinProcessListing();
+  if (!listing) throw new Error('The processes cannot be read');
+  return /^[ZX]/.test(listing.entries.get(pid)?.stat ?? 'X');
+}
+
 /** As hookDescendants() on Linux: the processes that these hooks started and that still run. Throws when macOS cannot tell. */
 export function darwinHookDescendants(members: readonly OwnerGroupMember[]): OwnerGroupMember[] {
   if (members.length === 0) return [];
@@ -477,7 +489,9 @@ export function darwinHookDescendants(members: readonly OwnerGroupMember[]): Own
   if (!native || !listing) throw new Error('The processes cannot be read');
   const identityOf = (pid: number): string | null => {
     const started = native.processStartTime(pid);
-    return validStart(started) ? formatDarwinStart(started) : null;
+    if (validStart(started)) return formatDarwinStart(started);
+    if (!hasEnded(pid)) throw new Error(`The start of process ${pid} cannot be read`);
+    return null;
   };
   // A live process with the PID and another start time is not the hook, and neither are its children.
   const known = new Map(members.filter(({ pid, startIdentity }) => {
@@ -493,6 +507,7 @@ export function darwinHookDescendants(members: readonly OwnerGroupMember[]): Own
       const from = known.get(ppid) ?? known.get(sessions.get(pid)!);
       if (!from) continue;
       const [startIdentity, command] = [identityOf(pid), readDarwinCommand(pid)];
+      if (command === null && !hasEnded(pid)) throw new Error(`The command of process ${pid} cannot be read`);
       if (startIdentity === null || command === null || isAgent(command)) continue;
       const member = { pid, session: sessions.get(pid)!, startTicks: 0, hookMarker: from.hookMarker, startedByGit: from.startedByGit, startIdentity };
       known.set(pid, member);
@@ -509,9 +524,11 @@ export function runningDarwinHooks(members: readonly OwnerGroupMember[]): Runnin
   try {
     const left = members.filter(({ pid, startIdentity }) => {
       const started = native.processStartTime(pid);
-      if (started === null || (validStart(started) && formatDarwinStart(started) !== startIdentity)) return false;
-      const command = readDarwinCommand(pid);
-      return command !== null && !isAgent(command);
+      if (validStart(started) && formatDarwinStart(started) !== startIdentity) return false;
+      const command = started === null ? null : readDarwinCommand(pid);
+      if (command !== null) return !isAgent(command);
+      if (!hasEnded(pid)) throw new Error(`Process ${pid} cannot be read`);
+      return false;
     });
     if (left.length === 0) return { toEnd: [], held: [] };
     const listing = readDarwinProcessListing();
@@ -542,10 +559,10 @@ export function killOwnerDarwinFencedHooks(members: readonly OwnerGroupMember[])
     let started: ProcessStart | null;
     try {
       started = native.processStartTime(member.pid);
+      if (started === null && hasEnded(member.pid)) continue;
     } catch {
       return 'unknown';
     }
-    if (started === null) continue;
     if (!validStart(started)) return 'unknown';
     if (formatDarwinStart(started) !== member.startIdentity) return 'unknown';
     try {

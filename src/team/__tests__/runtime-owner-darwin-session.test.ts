@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import {
   inspectServiceOwnerGroup, isServiceOwnerGroupConfirmedStopped, terminateServiceOwnerProcessGroup,
 } from '../runtime-owner-process-tree.js';
-import { endVerifiedDarwinHooks } from '../runtime-owner-darwin-fenced-hooks.js';
+import { darwinHookDescendants, endVerifiedDarwinHooks, runningDarwinHooks } from '../runtime-owner-darwin-fenced-hooks.js';
 import { RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from '../scale-up-descendants.js';
 import { strictProcessStartIdentityForPlatform } from '../team-owner-epoch.js';
 import { hasChildren, startOwnerWithMovingHook } from './helpers/moving-hook.js';
@@ -22,6 +22,8 @@ const native = vi.hoisted(() => ({
   hasCwd: true,
   hiddenEnvironments: new Set<number>(),
   unreadableCwds: new Set<number>(),
+  unreadableStarts: new Set<number>(),
+  unreadableCommands: new Set<number>(),
   otherUsers: new Set<number>(),
   /** So many lists have a process that ended right after it was listed, once this owner has ended. */
   exitsAfter: { owner: 0, lists: 0 },
@@ -33,6 +35,7 @@ vi.mock('node:child_process', async (importOriginal) => {
     // Without root, no test can start a process of another user, so the list shows another one for it.
     spawnSync: ((...args: Parameters<typeof original.spawnSync>) => {
       const result = original.spawnSync(...args);
+      if (args[0] === 'ps' && native.unreadableCommands.has(Number(args[1]?.[2]))) return { ...result, status: 1, stdout: '' };
       if (args[0] !== 'ps' || !String(args[1]).includes('uid=')) return result;
       const { owner, lists } = native.exitsAfter;
       if (lists > 0) {
@@ -74,7 +77,7 @@ vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => 
     }
   };
   const startTime = (pid: number) => (
-    native.isMac ? realAddon().processStartTime(pid) : linuxStartTime(pid)
+    native.unreadableStarts.has(pid) ? null : native.isMac ? realAddon().processStartTime(pid) : linuxStartTime(pid)
   );
   const environment = (pid: number) => {
     // macOS hides the environment of a system binary only with System Integrity Protection, which the Macs in CI do not have.
@@ -134,6 +137,8 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     native.hasCwd = true;
     native.hiddenEnvironments.clear();
     native.unreadableCwds.clear();
+    native.unreadableStarts.clear();
+    native.unreadableCommands.clear();
     native.otherUsers.clear();
     native.exitsAfter = { owner: 0, lists: 0 };
     for (const pid of [owner?.pid, hookPid]) if (pid && isAlive(pid)) process.kill(pid, 'SIGKILL');
@@ -292,6 +297,24 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     const member = { pid: hook.pid!, session: hook.pid!, startTicks: 0, startIdentity, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=darwin-cleared`, startedByGit: true };
     expect(endVerifiedDarwinHooks([member])).toBe('killed');
     await vi.waitFor(() => expect(isAlive(hook.pid!)).toBe(false), { timeout: 5_000 });
+  });
+
+  it.each(['unreadableStarts', 'unreadableCommands'] as const)('does not take a hook found before for ended while macOS cannot read it: %s', async (unreadable) => {
+    const hook = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: tempDir('omc-darwin-unread-'), env: {}, detached: true, stdio: 'ignore' });
+    candidates.push(hook);
+    asDarwin();
+    const pid = hook.pid!;
+    const member = { pid, session: pid, startTicks: 0, startIdentity: strictProcessStartIdentityForPlatform(pid, 'darwin')!, hookMarker: 'marker', startedByGit: true };
+    native[unreadable].add(pid);
+    expect(runningDarwinHooks([member])).toBe('unknown');
+    expect(endVerifiedDarwinHooks([member])).toBe('unknown');
+    if (unreadable === 'unreadableStarts') expect(() => darwinHookDescendants([member])).toThrow();
+    native[unreadable].clear();
+    expect(runningDarwinHooks([member])).toEqual({ toEnd: [member], held: [] });
+    native[unreadable].add(pid);
+    hook.kill('SIGKILL');
+    await once(hook, 'exit');
+    expect(runningDarwinHooks([member])).toEqual({ toEnd: [], held: [] });
   });
 
   it('knows a hook of a failed shutdown in the next one, also after it left the team paths', async () => {
