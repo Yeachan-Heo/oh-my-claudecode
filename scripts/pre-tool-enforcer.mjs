@@ -1159,7 +1159,7 @@ const ownAgentDefinitionMemo = new Map();
 function agentDeclaringFile(agentsDir, name, walk) {
   let real;
   try {
-    real = realpathSync(agentsDir);
+    real = realpathSync.native(agentsDir);
   } catch {
     return null;
   }
@@ -1183,7 +1183,7 @@ function searchAgentsDir(agentsDir, real, name, walk) {
       if (walk.entriesLeft < 0) return null;
       const path = join(agentsDir, entry.name);
       if (isDirectoryEntry(path, entry)) {
-        const target = enterableDirectory(path, entry, walk);
+        const target = enterableDirectory(path, walk);
         const found = target === null ? null : searchAgentsDir(path, target, name, walk);
         if (found !== null) return found;
       } else if (entry.name.endsWith('.md')) {
@@ -1234,17 +1234,18 @@ function frontmatterDeclares(path, name) {
   return frontmatter !== null && frontmatterNameOf(frontmatter) === name;
 }
 
-// The real path of a directory entry the search enters, or null when it is not entered. A plain directory is always entered. A link or
-// junction is not when its real path is the filesystem root, the home directory or a directory above either (isBroadDirectory), or an
-// ancestor of the agents directory searched (walk.top): searching from there reads the whole tree.
-function enterableDirectory(path, entry, walk) {
+// The real path of a directory entry the search enters, or null when it is not entered. The entry is refused when its real path is the
+// filesystem root, the home directory or a directory above either (isBroadDirectory), or an ancestor of the agents directory searched
+// (walk.top): searching from there reads the whole tree. The check does not depend on the Dirent type, which can report a Windows
+// junction as a directory; a plain subdirectory of the agents directory can never be one of these paths, so it is still entered.
+function enterableDirectory(path, walk) {
   let target;
   try {
-    target = realpathSync(path);
+    target = realpathSync.native(path);
   } catch {
     return null;
   }
-  if (!entry.isDirectory() && (isBroadDirectory(target, walk.home) || isPathInDirectory(walk.top, target))) return null;
+  if (isBroadDirectory(target, walk.home) || isPathInDirectory(walk.top, target)) return null;
   return target;
 }
 
@@ -1253,7 +1254,7 @@ function realHomeDirectory() {
   const home = homedir();
   if (!home) return null;
   try {
-    return realpathSync(home);
+    return realpathSync.native(home);
   } catch {
     return resolve(home);
   }
