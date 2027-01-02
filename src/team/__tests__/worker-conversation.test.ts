@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
+import { execFileSync, spawnSync } from 'child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
+import { recordWorkerConversation } from '../../../scripts/lib/worker-conversation.mjs';
+import { withLaunchMarker } from '../api-interop.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import type { WorkerInfo } from '../types.js';
 import {
@@ -144,6 +148,77 @@ describe('worker conversation', () => {
     });
   });
 
+  describe('withLaunchMarker', () => {
+    it('marks a Codex worker whose recorded conversation is of another provider', () => {
+      // HOOK_RECORD is a Claude conversation of the current launch attempt: it does not stand for the Codex conversation.
+      expect(withLaunchMarker('go', workerInfo(), HOOK_RECORD)).toBe(`go ${MARKER}`);
+    });
+
+    it('leaves the trigger as it is for a Codex conversation of the current launch attempt', () => {
+      expect(withLaunchMarker('go', workerInfo(), { ...HOOK_RECORD, provider: 'codex', source: 'rollout', host_pid: null })).toBe('go');
+    });
+  });
+
+  describe('recordWorkerConversation', () => {
+    const RECORD_WORKER = 'worker-1';
+    let stateRoot: string;
+    let recordFileMjs: string;
+
+    beforeEach(() => {
+      stateRoot = join(root, 'team-state');
+      mkdirSync(join(stateRoot, 'workers', RECORD_WORKER), { recursive: true });
+      recordFileMjs = join(stateRoot, 'workers', RECORD_WORKER, 'provider-session.json');
+    });
+
+    function hookEnv(): NodeJS.ProcessEnv {
+      return { OMC_TEAM_WORKER: `${TEAM}/${RECORD_WORKER}`, OMC_TEAM_STATE_ROOT: stateRoot, OMC_WORKER_LAUNCH_ATTEMPT_ID: ATTEMPT };
+    }
+
+    /** A SessionStart of `sessionId` run by `hostPid`, with the SessionStart `source`. */
+    function start(sessionId: string, hostPid: number, source: string): boolean {
+      return recordWorkerConversation({
+        data: { session_id: sessionId, transcript_path: null, cwd, source },
+        env: hookEnv(),
+        hostPid,
+        now: Date.parse(STARTED_AT),
+      });
+    }
+
+    function recordedSession(): unknown {
+      return (JSON.parse(readFileSync(recordFileMjs, 'utf8')) as { session_id: unknown }).session_id;
+    }
+
+    it('replaces the worker session with the session of a /clear run by another host of the same launch', () => {
+      expect(start('s-1', 100, 'startup')).toBe(true);
+      expect(start('s-2', 200, 'clear')).toBe(true);
+      expect(recordedSession()).toBe('s-2');
+    });
+
+    it('keeps the worker session against a start by another host of the same launch that is not a /clear', () => {
+      expect(start('s-1', 100, 'startup')).toBe(true);
+      expect(start('s-2', 200, 'startup')).toBe(false);
+      expect(start('s-3', 200, 'resume')).toBe(false);
+      expect(recordedSession()).toBe('s-1');
+    });
+
+    it.skipIf(process.platform === 'win32')('does not read a record that is a named pipe, and replaces it', () => {
+      execFileSync('mkfifo', [recordFileMjs]);
+      // A read of the pipe would wait for a writer that never comes: the check runs in a child process with a timeout, so that
+      // such a read fails the test instead of hanging it.
+      const moduleUrl = new URL('../../../scripts/lib/worker-conversation.mjs', import.meta.url).href;
+      const script = [
+        `import { recordWorkerConversation } from ${JSON.stringify(moduleUrl)};`,
+        `const written = recordWorkerConversation({ data: { session_id: 's-2', transcript_path: null, cwd: ${JSON.stringify(cwd)}, source: 'startup' }, env: ${JSON.stringify(hookEnv())}, hostPid: 200 });`,
+        'process.stdout.write(String(written));',
+      ].join('\n');
+      const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10_000 });
+      expect(child.error).toBeUndefined();
+      expect(child.stdout).toBe('true');
+      expect(lstatSync(recordFileMjs).isFile()).toBe(true);
+      expect(recordedSession()).toBe('s-2');
+    });
+  });
+
   describe('codexHomeOfWorker', () => {
     it('is unknown when the worker has neither a launch env nor an account home', () => {
       expect(codexHomeOfWorker(workerInfo({ launch_env: undefined }))).toBeNull();
@@ -224,6 +299,31 @@ describe('worker conversation', () => {
       // Same size and modification time, now holding the marker: the earlier read of this rollout is kept.
       rollout(codexHome, 'steady', { message: MARKER, mtime });
       expect(await findCodexWorkerConversation(query(false))).toBeNull();
+    });
+
+    /** A Codex rollout of the cwd holding `records` after its session record, as the provider writes them. */
+    function rolloutOf(name: string, records: unknown[]): void {
+      const dir = join(codexHome, 'sessions', '2026', '12', '31');
+      mkdirSync(dir, { recursive: true });
+      const meta = { type: 'session_meta', payload: { id: `codex-${name}`, cwd, timestamp: new Date().toISOString() } };
+      const lines = [meta, ...records].map((record) => JSON.stringify(record));
+      writeFileSync(join(dir, `rollout-2026-12-31T04-00-00-${name}.jsonl`), `${lines.join('\n')}\n`);
+    }
+
+    it('does not find the launch marker quoted in an agent message or a tool output', async () => {
+      rolloutOf('quoted', [
+        { type: 'event_msg', payload: { type: 'user_message', message: 'hello' } },
+        { type: 'event_msg', payload: { type: 'agent_message', message: `saw ${MARKER}` } },
+        { type: 'response_item', payload: { type: 'function_call_output', output: `grep: ${MARKER}` } },
+      ]);
+      expect(await findCodexWorkerConversation(query(false))).toBeNull();
+    });
+
+    it('finds the launch marker in a user message written as a response item', async () => {
+      rolloutOf('response', [
+        { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: `${MARKER} go` }] } },
+      ]);
+      expect((await findCodexWorkerConversation(query(false)))?.sessionId).toBe('codex-response');
     });
   });
 
@@ -463,6 +563,25 @@ describe('worker conversation', () => {
       rollout(defaultCodexHome(), 'b', { cwd: worktree });
       const worker = workerInfo({ working_dir: worktree, worktree_path: worktree });
       expect(await resolveWorkerConversation(config, worker, cwd)).toBeNull();
+    });
+
+    it('takes the one new rollout of a worktree that its worker reaches through a link to the directory', async () => {
+      startWorker();
+      const worktree = join(root, 'worktree-3');
+      mkdirSync(worktree);
+      const link = join(root, 'worktree-link');
+      symlinkSync(worktree, link, 'dir');
+      rollout(defaultCodexHome(), 'linked', { cwd: worktree });
+      const worker = workerInfo({ working_dir: worktree, worktree_path: link });
+      expect((await resolveWorkerConversation(config, worker, cwd))?.session_id).toBe('codex-linked');
+    });
+
+    it('compares a worktree that no longer exists as text, and takes its one new rollout', async () => {
+      startWorker();
+      const gone = join(root, 'worktree-gone');
+      rollout(defaultCodexHome(), 'gone', { cwd: gone });
+      const worker = workerInfo({ working_dir: gone, worktree_path: gone });
+      expect((await resolveWorkerConversation(config, worker, cwd))?.session_id).toBe('codex-gone');
     });
   });
 });

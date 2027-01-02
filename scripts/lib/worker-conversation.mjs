@@ -5,9 +5,10 @@
  * and the hook goes on.
  */
 
-import { readFileSync, statSync } from 'fs';
+import { statSync } from 'fs';
 import { isAbsolute, join } from 'path';
 import { atomicWriteFileSync } from './atomic-write.mjs';
+import { readRegularFile } from './regular-file.mjs';
 
 const PROVIDER_SESSION_FILE = 'provider-session.json';
 const SCHEMA_VERSION = 1;
@@ -38,11 +39,11 @@ function isDirectory(path) {
 }
 
 // The record of the same launch written by another host (a `claude -p` the worker runs under its own session) stays: the worker's
-// own session is the one to reopen. Any other existing record, or none, is replaced.
+// own session is the one to reopen. Any other existing record, or none, is replaced. A record that is not a regular file is not read.
 function holdsOtherHostOfSameLaunch(path, launchAttemptId, hostPid) {
   let existing;
   try {
-    existing = JSON.parse(readFileSync(path, 'utf8'));
+    existing = JSON.parse(readRegularFile(path));
   } catch {
     return false;
   }
@@ -67,7 +68,9 @@ export function recordWorkerConversation({ data, env = process.env, hostPid, now
     const path = join(workerDir, PROVIDER_SESSION_FILE);
     const launchAttemptId = nonEmptyString(env.OMC_WORKER_LAUNCH_ATTEMPT_ID);
     const pid = Number.isSafeInteger(hostPid) && hostPid > 0 ? hostPid : null;
-    if (holdsOtherHostOfSameLaunch(path, launchAttemptId, pid)) return false;
+    // A /clear starts a new session of the same launch, possibly on a new host, and replaces the record. Any other start by another
+    // host of this launch keeps it: a `claude -p` the worker runs is such a start.
+    if (data.source !== 'clear' && holdsOtherHostOfSameLaunch(path, launchAttemptId, pid)) return false;
 
     const record = {
       schema_version: SCHEMA_VERSION,
