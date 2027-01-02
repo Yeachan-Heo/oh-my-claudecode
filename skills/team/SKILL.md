@@ -551,6 +551,13 @@ uncaptured Team roots and handoffs are preserved.
 
 Worktree-backed workers are described in `docs/TEAM-WORKTREE-MODE.md`.
 
+### Running omc check
+
+`omc check` writes its pass records and logs under the global OMC state root and runs the project's builds and tests, which can write ignored files into the tree it judges. Only a worker that may write files runs it, and only in its own worktree, because it judges the tree it starts in. When `OMC_RALPH_VERIFY_REUSE=1`, the worker prompt gives each role one line:
+
+- Reviewer: "Do not run `omc check`: a reviewer writes no files, and the check runs builds and tests that write files into the tree under review."
+- Read-only role: "Do not run `omc check`: a read-only role may not write files, and the check runs builds and tests that write files in the tree."
+
 ## Gotchas
 
 The known pitfalls of the team runtime are in `reference.md`, section `Gotchas`.

@@ -787,16 +787,36 @@ describe('worker-bootstrap', () => {
       expect(overlay).not.toContain(sentence);
     });
 
-    it('leaves the sentence out of a trusted reviewer even when OMC_RALPH_VERIFY_REUSE is 1', () => {
+    it.each([
+      ['cursor reviewer', 'cursor', true, false],
+      ['codex reviewer', 'codex', true, false],
+      ['read-only role', 'claude', false, true],
+    ] as const)('tells a %s not to run omc check, and gives it no worker sentence, when OMC_RALPH_VERIFY_REUSE is 1', (_label, agentType, reviewerRole, readOnlyRole) => {
       process.env.OMC_RALPH_VERIFY_REUSE = '1';
-      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor', reviewerRole: true });
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType, reviewerRole, readOnlyRole });
+      const check = formatOmcCliInvocation('check');
       expect(overlay).not.toContain(sentence);
+      expect(overlay).not.toContain(`${sentence} \`${check}\``);
+      const line = reviewerRole
+        ? `Do not run \`${check}\`: a reviewer writes no files`
+        : `Do not run \`${check}\`: a read-only role may not write files`;
+      expect(overlay).toContain(line);
     });
 
-    it('leaves the sentence out of a read-role worker, whose read guard refuses omc check, even when OMC_RALPH_VERIFY_REUSE is 1', () => {
-      process.env.OMC_RALPH_VERIFY_REUSE = '1';
-      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude', readOnlyRole: true });
-      expect(overlay).not.toContain(sentence);
+    it.each([
+      ['reviewer', { reviewerRole: true }],
+      ['read-only role', { readOnlyRole: true }],
+    ] as const)('leaves out the omc check line for a %s when OMC_RALPH_VERIFY_REUSE is unset or 0', (_label, role) => {
+      for (const value of [undefined, '0']) {
+        if (value === undefined) {
+          delete process.env.OMC_RALPH_VERIFY_REUSE;
+        } else {
+          process.env.OMC_RALPH_VERIFY_REUSE = value;
+        }
+        const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude', ...role });
+        expect(overlay).not.toContain(sentence);
+        expect(overlay).not.toContain(`Do not run \`${formatOmcCliInvocation('check')}\``);
+      }
     });
   });
 
