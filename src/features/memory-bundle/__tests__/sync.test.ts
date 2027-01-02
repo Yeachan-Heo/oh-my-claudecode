@@ -18,10 +18,11 @@ import type { WikiImportedFrom } from '../../../hooks/wiki/types.js';
 import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
 import { globalWikiOf } from '../../memory/global.js';
 import { readBundleDir, refreshBundleIndex, rootIndexData, versionOf, writeBundleDir } from '../bundle.js';
-import { collectElements, maskElement, memoryOmcRootOf, pageElement } from '../collect.js';
-import { importMemoryBundle } from '../import.js';
+import { buildMemoryBundle, collectElements, maskElement, memoryOmcRootOf, pageElement } from '../collect.js';
+import { copyName, importMemoryBundle } from '../import.js';
 import { consentOf, deviceIdOf, recordDeletion, setConsent, syncMemory } from '../sync.js';
 import { MEMORY_STORES } from '../../memory/stores.js';
+import { planPurge, purgeEntry } from '../../memory/purge.js';
 import { shareEntry, teamCopiesOfEntry } from '../../memory/team.js';
 import { readTeamKeys, TEAM_KEYS_FILE, teamTagOf } from '../../memory/team-link.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
@@ -1524,5 +1525,109 @@ describe('omc memory sync of wiki claims', () => {
 
   it('has the register list the wiki claims as a store that needs the consent', () => {
     expect(MEMORY_STORES.find((store) => store.id === 'wiki-claims')?.sync.kind).toBe('ask');
+  });
+});
+
+describe('omc memory purge of a wiki claim, with the sync (OMC_MEMORY=1)', () => {
+  const CLAIM_TEXT = 'The build uses pnpm';
+  let base: string;
+  let shared: string;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-sync-purge-claim-')));
+    shared = join(base, 'shared');
+    mkdirSync(shared);
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+    vi.stubEnv('OMC_HOME', join(base, 'omc'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  function claimOf(id: string, text: string, extra: Partial<Claim['frontmatter']> = {}): Claim {
+    return {
+      text,
+      frontmatter: {
+        format: 1, id, revision: 1, lifecycle: 'active', subject: 'topic.md', claim_kind: 'fact', assertion_origin: 'source',
+        evidence: ['ev-1'], recorded_at: '2026-12-01T10:00:00.000Z', updated_at: '2026-12-01T10:00:00.000Z', ...extra,
+      },
+    };
+  }
+
+  function writeClaim(project: string, claim: Claim): void {
+    withWikiLock(project, () => writeClaimUnsafe(project, claim));
+  }
+
+  /** The folder that a device pushed to the shared folder. */
+  function folderOfDevice(project: string): string {
+    return join(shared, deviceIdOf(project).id);
+  }
+
+  /** The deletion markers of a project's sync state. */
+  function markersOf(project: string): string {
+    return join(memoryOmcRootOf(project), 'state', 'memory-sync', 'deleted.json');
+  }
+
+  /** The conflict copies of a project's sync state. */
+  function conflictsOf(project: string): string {
+    return join(memoryOmcRootOf(project), 'state', 'memory-sync', 'conflicts');
+  }
+
+  it('does not bring back a claim purged here, from a device folder that still holds it, nor by a direct import', async () => {
+    const a = realpathSync.native(tempDir('omc-sync-purge-claim-a-'));
+    const b = realpathSync.native(tempDir('omc-sync-purge-claim-b-'));
+    writeClaim(a, claimOf('c1', CLAIM_TEXT));
+    setConsent(a, { claims: true });
+    setConsent(b, { claims: true });
+    expect(await memorySyncCommand({ project: a, dir: shared, push: true })).toBe(0);
+    expect(await memorySyncCommand({ project: b, dir: shared, pull: true })).toBe(0);
+    expect(readClaim(b, 'c1')).not.toBeNull();
+
+    mkdirSync(conflictsOf(b), { recursive: true });
+    writeFileSync(join(conflictsOf(b), copyName('2026-12-03T10-00-00-000Z', 'laptop', 'incoming', 'claim:claim-c1')), `${CLAIM_TEXT} conflict copy\n`);
+
+    const plan = planPurge(b, 'topic.md');
+    expect(plan.items.map((item) => item.kind)).toEqual(expect.arrayContaining(['claim', 'conflict']));
+    purgeEntry(plan);
+    expect(readClaim(b, 'c1')).toBeNull();
+    expect(readdirSync(conflictsOf(b))).toEqual([]);
+    const markers = readFileSync(markersOf(b), 'utf8');
+    expect(markers).toContain('"key": "claim:claim-c1"');
+    expect(markers).not.toContain(CLAIM_TEXT);
+
+    // The folder of A still holds the claim: the pull holds it out and reports it.
+    const report = await syncMemory({ projectRoot: b, dir: shared, pull: true, push: false });
+    expect(report.returned).toEqual([{ device: deviceIdOf(a).id, key: 'claim:claim-c1' }]);
+    expect(readClaim(b, 'c1')).toBeNull();
+
+    // A direct import of the same folder does not bring it back either.
+    const imported = await importMemoryBundle({ projectRoot: b, files: readBundleDir(folderOfDevice(a)) });
+    expect(readClaim(b, 'c1')).toBeNull();
+    expect(imported.warnings).toContain('claim c1 was not imported: this device deleted it');
+  });
+
+  it('does not replace a claim withdrawn here with an older bundle, and keeps the bundle version as a conflict copy', async () => {
+    const a = realpathSync.native(tempDir('omc-sync-older-claim-a-'));
+    const b = realpathSync.native(tempDir('omc-sync-older-claim-b-'));
+    writeClaim(a, claimOf('c1', CLAIM_TEXT));
+    setConsent(a, { claims: true });
+    setConsent(b, { claims: true });
+    const older = await buildMemoryBundle({ projectRoot: a, bundleId: 'device-a', includeClaims: true });
+
+    writeClaim(b, claimOf('c1', CLAIM_TEXT, { revision: 2, lifecycle: 'withdrawn', updated_at: '2026-12-02T10:00:00.000Z' }));
+    const report = await importMemoryBundle({ projectRoot: b, files: older });
+
+    expect(readClaim(b, 'c1')).toMatchObject({ frontmatter: { lifecycle: 'withdrawn', revision: 2 } });
+    expect(report.warnings.some((warning) => warning.startsWith('claim c1 was not replaced'))).toBe(true);
+    const copies = readdirSync(conflictsOf(b));
+    expect(copies).toHaveLength(1);
+    expect(readFileSync(join(conflictsOf(b), copies[0]), 'utf8')).toContain(CLAIM_TEXT);
   });
 });

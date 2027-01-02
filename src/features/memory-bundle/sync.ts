@@ -16,8 +16,8 @@
  * Three things are shared only with a consent the user gave for this project (see SyncConsent): the version history of the wiki pages, the wiki claims, and
  * the global library, which travels in a `global/` folder of the device folder. Without a consent neither leaves this device, and a folder's history, claims or
  * global library is not imported. The claims also need the register (src/features/memory/stores.ts) to list them in its sync scope.
- * Deletions are not propagated. A page deleted here (see recordDeletion) is not imported again from another device's folder: that entry is reported as returned and
- * waits for the user to accept it (acceptReturned). Deletion markers keep a key and a digest, never text, and stay on this device: a project's in its
+ * Deletions are not propagated. A page or claim deleted here (see recordDeletion and recordClaimDeletion) is not imported again from another device's folder:
+ * that entry is reported as returned and waits for the user to accept it (acceptReturned). Deletion markers keep a key and a digest, never text, and stay on this device: a project's in its
  * memory folder, a global entry's beside the global library, so every project of this device checks them.
  * A damaged bundle (a critical lint issue or an unreadable one) is rejected; a skill whose location goes
  * through a symbolic link is skipped with a warning and its text goes once to the conflicts; the other devices still import.
@@ -35,11 +35,10 @@ import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { machineIdReading } from '../../utils/cache-occupancy.js';
 import { globalWikiOf } from '../memory/global.js';
-import { MEMORY_STORES } from '../memory/stores.js';
 import { addTeamKeys, readTeamKeys, TeamKeysError, teamKeysIn } from '../memory/team-link.js';
-import { globalWikiDir } from '../../hooks/wiki/memory-index.js';
 import { type GlobalWiki, pageFileExists, readAllPages, readPage, updateIndexUnsafe, withWikiLock, writePageUnsafe } from '../../hooks/wiki/storage.js';
 import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
+import type { Claim } from '../../hooks/wiki/claims.js';
 import {
   type BundleElement,
   elementsOf,
@@ -59,13 +58,34 @@ import {
   buildMemoryBundle,
   collectElements,
   hasSkillLink,
+  isoOf,
   maskElement,
   memoryOmcRootOf,
   pageElement,
   skillPathOf,
 } from './collect.js';
-import { blacklistRefusalOf, copyName, importMemoryBundle, MAIN_CHECKOUT, skillCheckoutOf, syncKeyOf, unreadableReason } from './import.js';
+import {
+  blacklistRefusalOf,
+  claimsSharedWith,
+  consentFile,
+  consentOf,
+  copyName,
+  importMemoryBundle,
+  MAIN_CHECKOUT,
+  markedVersionOf,
+  markersFileOf,
+  readMarkers,
+  type SyncConsent,
+  type SyncScope,
+  shareVersionOf,
+  skillCheckoutOf,
+  syncDirOf,
+  syncKeyOf,
+  unreadableReason,
+} from './import.js';
 import { lintBundle } from './lint.js';
+
+export { consentOf, type SyncConsent, type SyncScope };
 
 export interface SyncOptions {
   projectRoot: string;
@@ -99,22 +119,6 @@ export interface DeviceIdentity {
   /** Set when a device id was recorded on another host and a new one is made. */
   warning?: string;
 }
-
-/**
- * What this device shares beyond the project elements. Both are off until the user turns them on for the project, and the choice is kept there.
- * Each consent covers sending and taking: a device without it neither sends nor imports that part.
- */
-export interface SyncConsent {
-  /** The stored versions of the wiki pages (the `history` of each page), as the bundle carries them. */
-  history: boolean;
-  /** The wiki claims, sent and taken as `claim` elements. An update of OMC never starts sending them: this consent must be given. */
-  claims: boolean;
-  /** The global library, sent and taken as the `global/` folder of a device folder. */
-  global: boolean;
-}
-
-/** The kind of a memory entry that a deletion marker names: a page of the project wiki, or of the global library. */
-export type SyncScope = 'project' | 'global';
 
 /** The key prefix of the global library in the sync state and in the deletion markers, so a page of each library has its own key. */
 const GLOBAL_PREFIX = 'global:';
@@ -220,40 +224,8 @@ const CLAIM_KINDS: ReadonlySet<string> = new Set(['claim']);
  */
 const NOT_FROM_CHECKOUT_FOLDER = new Set(['note', 'directive', 'wiki', 'claim', 'notepad', 'observation', 'summary']);
 
-function syncDirOf(projectRoot: string): string {
-  return join(memoryOmcRootOf(projectRoot), 'state', 'memory-sync');
-}
-
 function baseFile(projectRoot: string): string {
   return join(syncDirOf(projectRoot), 'base.json');
-}
-
-function consentFile(projectRoot: string): string {
-  return join(syncDirOf(projectRoot), 'consent.json');
-}
-
-/**
- * The file of the deletion markers of a scope: a project's markers stay in its memory folder, the global library's beside the library, so every
- * project of this device reads the same global markers.
- */
-function markersFileOf(projectRoot: string | null, scope: SyncScope): string {
-  if (scope === 'global') return join(dirname(globalWikiDir()), 'deleted.json');
-  if (projectRoot === null) throw new Error('a project entry needs its project root');
-  return join(syncDirOf(projectRoot), 'deleted.json');
-}
-
-const NO_CONSENT: SyncConsent = { history: false, claims: false, global: false };
-
-/** The consents the user gave for this project. A missing file keeps none; an unreadable one keeps none as well. */
-export function consentOf(projectRoot: string): SyncConsent {
-  const file = consentFile(projectRoot);
-  if (!existsSync(file)) return { ...NO_CONSENT };
-  try {
-    const stored = JSON.parse(readFileSync(file, 'utf8')) as Partial<SyncConsent>;
-    return { history: stored.history === true, claims: stored.claims === true, global: stored.global === true };
-  } catch {
-    return { ...NO_CONSENT };
-  }
 }
 
 /** Keeps the given consents for the project, and leaves the others as they are. Returns the consents now kept. */
@@ -264,32 +236,9 @@ export function setConsent(projectRoot: string, change: Partial<SyncConsent>): S
   return next;
 }
 
-/**
- * Whether the wiki claims travel for this project: the register lists them in its sync scope (an answer other than `no`), and the user gave the
- * claims consent. Sending and taking both need it, so a device without the consent neither sends nor imports a claim.
- */
-function claimsSharedWith(consent: SyncConsent): boolean {
-  const store = MEMORY_STORES.find((candidate) => candidate.id === 'wiki-claims');
-  return store !== undefined && store.sync.kind !== 'no' && consent.claims;
-}
-
 /** The sync key of an element as a deletion marker and the sync state name it: the project key, or the global one with its prefix. */
 function keyOfScope(element: BundleElement, scope: SyncScope): string {
   return `${scope === 'global' ? GLOBAL_PREFIX : ''}${syncKeyOf(element)}`;
-}
-
-/**
- * The deletion markers of one file: the sync key of each deleted page and the digest of its masked version. No text, and no other field: the
- * file stays on this device. Unreadable markers throw, so a sync never imports an entry it cannot tell apart from a deleted one.
- */
-function readMarkers(file: string): Map<string, string> {
-  const markers = new Map<string, string>();
-  if (!existsSync(file)) return markers;
-  const stored = JSON.parse(readFileSync(file, 'utf8')) as { entries?: Array<{ key?: unknown; version?: unknown }> };
-  for (const entry of stored.entries ?? []) {
-    if (typeof entry.key === 'string' && typeof entry.version === 'string') markers.set(entry.key, entry.version);
-  }
-  return markers;
 }
 
 /** The lock of a markers file: 5s to wait for another change, as the wiki lock has. */
@@ -332,27 +281,18 @@ export function recordDeletion(projectRoot: string | null, page: BundleElement, 
 }
 
 /**
- * The version of an element as the sync compares it: its digest without `meta.history`. The history has its own consent, so a change of history
- * alone is not a change of the page. An element without history has the digest versionOf gives.
+ * Records that a wiki claim was deleted on this device, as recordDeletion does for a page. The element is the one the bundle carries for the claim:
+ * the id has the `claim-` prefix and the recall summary is left out, as claimElement in collect.ts gives it, so a folder that still holds the claim
+ * is held. Call it before the claim's file is removed.
  */
-function shareVersionOf(element: Pick<BundleElement, 'body' | 'meta'>): string {
-  if (element.meta.history === undefined) return versionOf(element);
-  const meta = { ...element.meta };
-  delete meta.history;
-  return versionOf({ body: element.body, meta });
-}
-
-/**
- * The version a deletion marker keeps and a pull compares: the share version without the recall approval, which belongs to each device. A page
- * that comes back with the same text and another approval is still the deleted page.
- */
-function markedVersionOf(element: Pick<BundleElement, 'body' | 'meta'>): string {
-  const frontmatter = element.meta.frontmatter as WikiPageFrontmatter | undefined;
-  if (frontmatter === undefined) return shareVersionOf(element);
-  const kept: WikiPageFrontmatter = { ...frontmatter };
-  delete kept.recall;
-  delete kept.recall_summary;
-  return shareVersionOf({ body: element.body, meta: { ...element.meta, frontmatter: kept } });
+export function recordClaimDeletion(projectRoot: string, claim: Claim): void {
+  const frontmatter = { ...claim.frontmatter };
+  delete frontmatter.recall_summary;
+  recordDeletion(
+    projectRoot,
+    { kind: 'claim', id: `claim-${claim.frontmatter.id}`, updated: isoOf(claim.frontmatter.updated_at), body: claim.text, meta: { frontmatter } },
+    'project',
+  );
 }
 
 /**
@@ -705,7 +645,7 @@ export async function syncMemory(options: SyncOptions): Promise<SyncReport> {
           mkdirSync(conflictDir, { recursive: true });
           for (const copy of plan.copies) atomicWriteFileSync(join(conflictDir, copy.name), copy.text);
         }
-        const result = await importMemoryBundle({ projectRoot: options.projectRoot, files: kept });
+        const result = await importMemoryBundle({ projectRoot: options.projectRoot, files: kept, restoredKeys: plan.restored });
         if (result.refused !== undefined) {
           report.rejected.push({ device: entry, reason: result.refused });
           continue;

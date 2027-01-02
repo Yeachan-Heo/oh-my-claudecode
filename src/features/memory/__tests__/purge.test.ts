@@ -16,6 +16,7 @@ import {
 import { tmpdir } from 'os';
 import { basename, dirname, join, resolve, sep } from 'path';
 import { copyName } from '../../memory-bundle/import.js';
+import { setConsent } from '../../memory-bundle/sync.js';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { runWikiLifecycle } from '../../../hooks/wiki/lifecycle.js';
 import { globalWikiDir } from '../../../hooks/wiki/memory-index.js';
@@ -971,6 +972,35 @@ describe('purge of a memory entry', () => {
     expect(markers).toContain(`"key": "wiki:${stem(id)}"`);
     expect(markers).toMatch(/"version": "[0-9a-f]{64}"/);
     expect(markers).not.toContain(BETA);
+  });
+
+  it('with the claims consent records a deletion marker for a claim of the entry, with no text, and removes its conflict copies', () => {
+    const dir = project('claim-marker');
+    const id = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' }).id;
+    writeClaim(dir, claimOf('cache-a', id, `Cache TTL is 30 seconds. ${BETA}`));
+    setConsent(dir, { claims: true });
+    const conflict = join(stateOf(dir), 'memory-sync', 'conflicts', copyName('2027-01-03T10-00-00-000Z', 'laptop', 'incoming', 'claim:claim-cache-a'));
+    writeText(conflict, `${BETA} conflict copy\n`);
+
+    purgeEntry(planPurge(dir, id));
+
+    const markers = readFileSync(join(stateOf(dir), 'memory-sync', 'deleted.json'), 'utf8');
+    expect(markers).toContain('"key": "claim:claim-cache-a"');
+    expect(markers).not.toContain(BETA);
+    expect(existsSync(conflict)).toBe(false);
+  });
+
+  it('without the claims consent a purge records no marker for a claim of the entry', () => {
+    const dir = project('claim-no-consent');
+    const id = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' }).id;
+    writeClaim(dir, claimOf('cache-a', id, 'Cache TTL is 30 seconds.'));
+
+    purgeEntry(planPurge(dir, id));
+
+    expect(existsSync(join(wikiOf(dir), 'claims', 'claim-cache-a.md'))).toBe(false);
+    const markers = readFileSync(join(stateOf(dir), 'memory-sync', 'deleted.json'), 'utf8');
+    expect(markers).toContain(`"key": "wiki:${stem(id)}"`);
+    expect(markers).not.toContain('claim:claim-cache-a');
   });
 
   it('leaves no file of the memory or the OMC home with the text of the removed entry', () => {

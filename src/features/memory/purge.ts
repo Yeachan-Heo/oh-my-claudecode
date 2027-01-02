@@ -9,6 +9,8 @@
  * directory, which is in no project, reads no project memory and creates no .omc folder. Before the page of
  * a purged entry is removed, its deletion marker is recorded (recordDeletion), so another device does not bring it back
  * without asking. An entry that only its archived copy holds is marked from that copy. The marker keeps a key and a digest, never the text.
+ * The claims of the entry are marked the same way (recordClaimDeletion) when the claims are shared here (claimsSharedHere): under the memory switch
+ * with the claims consent. Without both, a purge changes nothing about claims beyond their files and receipts.
  *
  * Locations, relative to the .omc directory of the project (memoryStateRoot), or to the global library (globalWikiDir):
  *   wiki/<id>                       the entry (the global library has the same layout)
@@ -23,7 +25,7 @@
  *                                   that carries the entry's tag for a key of this memory, under any name. The tag comes from the id
  *                                   and the keys, so the copies are found with or without the page. A file without the tag is never
  *                                   removed
- *   state/memory-sync/conflicts/    conflict copies of the entry
+ *   state/memory-sync/conflicts/    conflict copies of the entry, and of its claims when the claims are shared here
  *   state/memory-publish/queue/     queued copies of the entry body, while publishing is on (project only)
  *   state/memory-recall.json        recall state: injected previews (legacy file)
  *   state/sessions/<id>/memory-recall.json   recall state per session
@@ -51,11 +53,11 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type St
 import { basename, dirname, join, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { lockPathFor } from '../../lib/file-lock.js';
-import { openFtsDatabase } from '../../lib/fts-store.js';
-import { copyName } from '../memory-bundle/import.js';
+import { type FtsDatabase, openFtsDatabase } from '../../lib/fts-store.js';
+import { claimsSharedHere, copyName } from '../memory-bundle/import.js';
 import { pageElement } from '../memory-bundle/collect.js';
-import { recordDeletion } from '../memory-bundle/sync.js';
-import { listClaims } from '../../hooks/wiki/claims.js';
+import { recordClaimDeletion, recordDeletion } from '../memory-bundle/sync.js';
+import { listClaims, readClaim } from '../../hooks/wiki/claims.js';
 import { historyDirFor, removeAllHistoryUnsafe, sha256Hex, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { RECEIPTS_DIR } from '../../hooks/wiki/lifecycle.js';
 import { globalIndexDir, globalWikiDir } from '../../hooks/wiki/memory-index.js';
@@ -264,6 +266,7 @@ export function purgeEntry(plan: PurgePlan): PurgeResult {
     const live = readPage(wiki, checked.id) ?? readPageFile(join(getWikiDir(wiki), ARCHIVE_DIR, checked.id), checked.id);
     if (live !== null) recordDeletion(checked.scope === 'global' ? null : checked.root, pageElement(live), checked.scope);
   }
+  if (checked.scope === 'project' && claimsSharedHere(checked.root)) recordClaimDeletions(checked);
   const done: PurgeItem[] = [];
   const skipped: PurgeSkip[] = [];
   const queue = sorted(checked.items);
@@ -277,6 +280,18 @@ export function purgeEntry(plan: PurgePlan): PurgeResult {
     }
   }
   return { done, remaining: scan(checked).items, skipped };
+}
+
+/**
+ * Marks the deletion of each claim the plan removes, before its file goes, as a page is marked. A claim whose record cannot be read is not in the
+ * bundle either, so nothing is marked for it.
+ */
+function recordClaimDeletions(plan: PurgePlan): void {
+  for (const item of plan.items) {
+    if (item.kind !== 'claim') continue;
+    const claim = readClaim(plan.root, basename(item.path, '.md'));
+    if (claim !== null) recordClaimDeletion(plan.root, claim);
+  }
 }
 
 /** The .omc folder of another registered project that holds the item, or null when this project or the library holds it. */
@@ -369,6 +384,7 @@ function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] }
   const folders = realFoldersOf(foldersOf(target));
   const claimIds = claimIdsOf(target);
   const keys = recallKeysOf(target, claimIds);
+  const conflictKeys = [conflictKeyOf(target), ...claimConflictKeysOf(target, claimIds)];
   const items = entryItems(target, folders, claimIds);
   const skipped: PurgeSkip[] = [];
   if (target.scope === 'project') {
@@ -376,10 +392,10 @@ function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] }
     items.push(...teamCopies.items);
     skipped.push(...teamCopies.skipped);
   }
-  if (target.stateRoot !== null) items.push(...stateItems(target, target.stateRoot, folders, keys));
+  if (target.stateRoot !== null) items.push(...stateItems(target.stateRoot, folders, keys, conflictKeys));
   for (const stateRoot of target.otherStateRoots) {
     try {
-      items.push(...stateItems(target, stateRoot, folders, keys));
+      items.push(...stateItems(stateRoot, folders, keys, conflictKeys));
     } catch (error) {
       skipped.push({ kind: 'project', path: stateRoot, reason: errorMessage(error) });
     }
@@ -525,12 +541,17 @@ function teamCopyItems(target: PurgeTarget): { items: PurgeItem[]; skipped: Purg
   }
 }
 
-/** The items of one .omc folder: recall state, pending recall handles, conflict copies and the search index. */
-function stateItems(target: PurgeTarget, stateRoot: string, folders: readonly string[], keys: ReadonlySet<string>): PurgeItem[] {
+/** The sync keys of the conflict copies of the claims: a claim is `claim:claim-<id>`. Only when the claims are shared here (claimsSharedHere). */
+function claimConflictKeysOf(target: PurgeTarget, claimIds: readonly string[]): string[] {
+  return target.scope === 'project' && claimsSharedHere(target.root) ? claimIds.map(claimId => `claim:claim-${claimId}`) : [];
+}
+
+/** The items of one .omc folder: recall state, pending recall handles, conflict copies of the given keys and the search index. */
+function stateItems(stateRoot: string, folders: readonly string[], keys: ReadonlySet<string>, conflictKeys: readonly string[]): PurgeItem[] {
   const found: PurgeItem[] = recallItems(stateRoot, folders, keys);
 
   const conflictsDir = join(stateRoot, 'state', 'memory-sync', 'conflicts');
-  const tails = conflictTails(conflictKeyOf(target));
+  const tails = conflictKeys.flatMap(key => conflictTails(key));
   if (presentInside(folders, conflictsDir)) {
     for (const name of readdirSync(conflictsDir).sort()) {
       if (!tails.some(tail => name.endsWith(`-${tail}`))) continue;
@@ -841,9 +862,10 @@ export function copyRowKey(path: string, row: CopyRow): string {
 
 /**
  * Removes the chosen rows of other stores. Each row is checked again before it changes: its line or database row must still hold the
- * text the list showed, and the file must not be in use by a running process, a link is never followed, and a JSON file is never edited
- * line by line. A file is written once for all its chosen lines; a database row is deleted by its rowid. A row that fails a check is
- * refused with its reason, and the rest goes on.
+ * text the list showed, a file with a lock beside it is not changed, a link is never followed, and a JSON file is never edited line by
+ * line. A database is in use when another connection holds its write lock, which SQLite decides; its -wal and -shm files do not count,
+ * since a connection that only reads leaves them behind. A file is written once for all its chosen lines; a database row is deleted by its
+ * rowid, all the chosen rows of a database in one transaction. A row that fails a check is refused with its reason, and the rest goes on.
  */
 export function removeCopyRows(choices: readonly CopyRowChoice[]): CopyRowRemoval {
   const removal: CopyRowRemoval = { done: [], refused: [] };
@@ -880,11 +902,21 @@ function groupByPath<T extends CopyRowChoice>(choices: readonly T[]): T[][] {
   return [...groups.values()];
 }
 
-/** Why a file must not change now: a lock beside it, or for a database the -wal or -shm file an open connection keeps. Null when free. */
-function inUseReason(path: string, database: boolean): string | null {
-  if (existsSync(lockPathFor(path))) return 'in use: a running process holds a lock beside this file';
-  if (database && (existsSync(`${path}-wal`) || existsSync(`${path}-shm`))) return 'in use: a running process has this database open';
-  return null;
+/** Why a file must not change now: a lock beside it. Null when free. */
+function lockedReason(path: string): string | null {
+  return existsSync(lockPathFor(path)) ? 'in use: a running process holds a lock beside this file' : null;
+}
+
+/** The reason a database row is not removed when another connection holds the database's write lock. */
+const DATABASE_IN_USE = 'in use: a running process has this database open';
+
+/** How long a write lock is waited for before the database counts as in use: a writer holds it for a short time only. */
+const DATABASE_BUSY_MS = 200;
+
+/** True when SQLite refused a lock because another connection holds it. */
+function isBusyError(error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
+  return code === 'SQLITE_BUSY' || /database is locked/i.test(errorMessage(error));
 }
 
 /** Throws when the path is missing or a link: such a path is not changed. */
@@ -901,7 +933,7 @@ function removeLines(choices: readonly LineChoice[]): CopyRowRemoval {
   const refused: CopyRowRefusal[] = [];
   const refuseAll = (reason: string): CopyRowRemoval => ({ done, refused: choices.map(choice => ({ ...choice, reason })) });
   checkedPlainPath(path);
-  const busy = inUseReason(path, false);
+  const busy = lockedReason(path);
   if (busy !== null) return refuseAll(busy);
   if (/\.json$/i.test(path)) return refuseAll('a JSON file is not edited line by line');
   const text = readFileSync(path, 'utf-8');
@@ -921,17 +953,40 @@ function removeLines(choices: readonly LineChoice[]): CopyRowRemoval {
   return { done, refused };
 }
 
+/** Opens a database to change it, or null when another connection holds its write lock. */
+function openForWrite(path: string): FtsDatabase | null {
+  try {
+    return openFtsDatabase(path);
+  } catch (error) {
+    if (isBusyError(error)) return null;
+    throw error;
+  }
+}
+
+/**
+ * Deletes the chosen rows in one write transaction. The transaction takes the write lock at its start: when another connection holds it,
+ * every chosen row is refused as in use. Closing the connection without a commit rolls back the rows, so a failed commit removes none.
+ */
 function removeDatabaseRows(choices: readonly DatabaseChoice[]): CopyRowRemoval {
   const [head] = choices;
   if (head === undefined) return { done: [], refused: [] };
   const path = head.path;
   checkedPlainPath(path);
-  const busy = inUseReason(path, true);
+  const busy = lockedReason(path);
   if (busy !== null) return { done: [], refused: choices.map(choice => ({ ...choice, reason: busy })) };
-  const done: CopyRowChoice[] = [];
-  const refused: CopyRowRefusal[] = [];
-  const handle = openFtsDatabase(path);
+  const inUse = (): CopyRowRemoval => ({ done: [], refused: choices.map(choice => ({ ...choice, reason: DATABASE_IN_USE })) });
+  const handle = openForWrite(path);
+  if (handle === null) return inUse();
   try {
+    handle.db.pragma(`busy_timeout = ${DATABASE_BUSY_MS}`);
+    try {
+      handle.db.exec('BEGIN IMMEDIATE');
+    } catch (error) {
+      if (isBusyError(error)) return inUse();
+      throw error;
+    }
+    const done: CopyRowChoice[] = [];
+    const refused: CopyRowRefusal[] = [];
     for (const choice of choices) {
       const { table, rowid, column, text } = choice.row;
       try {
@@ -948,10 +1003,11 @@ function removeDatabaseRows(choices: readonly DatabaseChoice[]): CopyRowRemoval 
         refused.push({ ...choice, reason: errorMessage(error) });
       }
     }
+    handle.db.exec('COMMIT');
+    return { done, refused };
   } finally {
     handle.close();
   }
-  return { done, refused };
 }
 
 function quoteIdent(name: string): string {
