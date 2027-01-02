@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import unittest
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ OWNER = "+48500100200"
 STRANGER = "+48600300400"
 FOREIGN_NUMBER = "+48700500600"
 CONFIG = SimpleNamespace(livekit_url="wss://livekit.test.example", livekit_api_key="test-key", livekit_api_secret="test-secret")
+TS_LIVEKIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src", "phone", "livekit.ts")
 
 
 def record(**fields) -> SimpleNamespace:
@@ -57,6 +59,7 @@ class FakeLiveKit:
             sip_trunk_id=self._new_id("TK"),
             name=trunk.name,
             numbers=list(trunk.numbers),
+            allowed_addresses=list(trunk.allowed_addresses),
             allowed_numbers=list(trunk.allowed_numbers),
         )
         self.trunks.append(created)
@@ -140,7 +143,9 @@ class IncomingRuleTest(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(patch.stop)
 
     def add_foreign_trunk(self, name: str, numbers: list[str]) -> SimpleNamespace:
-        trunk = record(sip_trunk_id=f"FOREIGN-{name}", name=name, numbers=numbers, allowed_numbers=[])
+        trunk = record(
+            sip_trunk_id=f"FOREIGN-{name}", name=name, numbers=numbers, allowed_addresses=[], allowed_numbers=[]
+        )
         self.livekit.trunks.append(trunk)
         return trunk
 
@@ -166,6 +171,7 @@ class IncomingRuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(trunk.numbers), set(variants(STRANGER)))
         self.assertEqual(set(trunk.allowed_numbers), set(variants(OWNER)))
         self.assertFalse(set(trunk.allowed_numbers) & set(variants(FOREIGN_NUMBER)))
+        self.assertEqual(list(trunk.allowed_addresses), incoming_rule.TWILIO_SIP_ADDRESSES)
 
         self.assertEqual(len(self.livekit.rules), 1)
         rule = self.livekit.rules[0]
@@ -182,6 +188,22 @@ class IncomingRuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([t.sip_trunk_id for t in self.livekit.trunks], [second])
         self.assertEqual(len(self.livekit.rules), 1)
         self.assertEqual(self.livekit.rules[0].trunk_ids, [second])
+
+    async def test_an_existing_trunk_without_addresses_gets_them_when_enabled_again(self) -> None:
+        self.livekit.trunks.append(
+            record(
+                sip_trunk_id="TK-OLD",
+                name=incoming_rule.NAME,
+                numbers=list(variants(STRANGER)),
+                allowed_addresses=[],
+                allowed_numbers=list(variants(OWNER)),
+            )
+        )
+
+        trunk_id = await incoming_rule.ensure(CONFIG, OWNER, STRANGER)
+
+        self.assertEqual([t.sip_trunk_id for t in self.livekit.trunks], [trunk_id])
+        self.assertEqual(list(self.livekit.trunks[0].allowed_addresses), incoming_rule.TWILIO_SIP_ADDRESSES)
 
     async def test_a_run_stopped_before_the_rule_is_finished_by_the_next_run(self) -> None:
         self.livekit.fail_on = "create_sip_dispatch_rule"
@@ -207,6 +229,7 @@ class IncomingRuleTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(foreign, self.livekit.trunks)
         self.assertIn(foreign_rule, self.livekit.rules)
         self.assertEqual(foreign.numbers, [FOREIGN_NUMBER])
+        self.assertEqual(foreign.allowed_addresses, [])
 
     async def test_another_trunk_with_the_number_is_refused_and_nothing_changes(self) -> None:
         self.add_foreign_trunk("other-trunk", [STRANGER])
@@ -248,6 +271,14 @@ class IncomingRuleTest(unittest.IsolatedAsyncioTestCase):
         await incoming_rule.remove(CONFIG)
 
         self.assertEqual(self.livekit.mutations, [])
+
+    def test_the_addresses_match_the_list_in_livekit_ts(self) -> None:
+        with open(TS_LIVEKIT, encoding="utf-8") as f:
+            source = f.read()
+        block = re.search(r"TWILIO_SIP_ADDRESSES = \[(.*?)\] as const", source, re.DOTALL)
+
+        self.assertIsNotNone(block)
+        self.assertEqual(re.findall(r"'([^']+)'", block.group(1)), incoming_rule.TWILIO_SIP_ADDRESSES)
 
     async def test_a_livekit_error_names_only_its_type(self) -> None:
         self.livekit.fail_on = "list_sip_inbound_trunk"

@@ -4,7 +4,8 @@ phone agent for each call.
 ensure(config, owner, number) creates both. It first deletes the rule and the trunk named NAME, and only those, so a run
 that stopped in between is finished by running it again. remove(config) deletes the rule, then the trunk, and nothing else.
 An inbound trunk of another name that already holds the number, or a dispatch rule without a trunk (it takes every call),
-is refused and left as it is. The trunk takes calls from the owner's numbers only.
+is refused and left as it is. The trunk takes calls from the owner's numbers only, and only from the Twilio signalling
+addresses.
 
 The Twilio side, the number and its trunk, is in src/phone/incoming-call.ts.
 """
@@ -20,6 +21,19 @@ if TYPE_CHECKING:
     from config import PhoneConfig
 
 NAME = "omc-phone-incoming"  # the inbound trunk and the dispatch rule the phone names; no other LiveKit entry is changed
+
+# Twilio SIP signalling addresses, the same list as TWILIO_SIP_ADDRESSES in src/phone/livekit.ts. This installed copy cannot
+# read that file, so tests/phone/test_incoming_rule.py checks that both lists are equal.
+TWILIO_SIP_ADDRESSES = [
+    "54.172.60.0/30",
+    "54.244.51.0/30",
+    "54.171.127.192/30",
+    "35.156.191.128/30",
+    "54.65.63.192/30",
+    "54.169.127.128/30",
+    "54.252.254.64/30",
+    "177.71.206.192/30",
+]
 
 
 class IncomingRuleError(Exception):
@@ -94,7 +108,12 @@ async def ensure(config: PhoneConfig, owner: str, number: str) -> str:
             await _delete_own(api, lk, trunks, rules)
             trunk = await lk.sip.create_sip_inbound_trunk(
                 api.CreateSIPInboundTrunkRequest(
-                    trunk=sip.SIPInboundTrunkInfo(name=NAME, numbers=numbers, allowed_numbers=allowed),
+                    trunk=sip.SIPInboundTrunkInfo(
+                        name=NAME,
+                        numbers=numbers,
+                        allowed_addresses=list(TWILIO_SIP_ADDRESSES),
+                        allowed_numbers=allowed,
+                    ),
                 )
             )
             await lk.sip.create_sip_dispatch_rule(
