@@ -18,7 +18,7 @@ import { readPhoneConfig, writePhoneConfig } from '../../../phone/config.js';
 import { isExternalLLMDisabled } from '../../../lib/security-config.js';
 import { getRuntimePackageVersion } from '../../../lib/version.js';
 import { incomingCallDeps } from '../../../phone/incoming-call.js';
-import { installLivekit, livekitStatus, removeLivekit, startLivekit, stopLivekit } from '../../../phone/livekit.js';
+import { installLivekit, livekitDir, livekitStatus, removeLivekit, startLivekit, stopLivekit } from '../../../phone/livekit.js';
 import { missedCallDeps } from '../../../phone/missed-call.js';
 import { phonePaths } from '../../../phone/paths.js';
 import { callActive, phoneUnitPath, startVoice, stopVoice, venvPythonOf, voiceRunning, voiceVersionDir } from '../../../phone/process.js';
@@ -1117,6 +1117,53 @@ describe('omc phone incoming-call', () => {
     expect(stopVoice).toHaveBeenCalledTimes(1);
     expect(startVoice).toHaveBeenCalledTimes(1);
     expect(vi.mocked(stopVoice).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(startVoice).mock.invocationCallOrder[0]);
+  });
+
+  /** Runs the real LiveKit step of `on` with the fake Twilio calls. Its venv Python records the LiveKit pair and runtime.json it gets. */
+  async function recordLivekitStep(): Promise<{ pair: () => string; runtime: () => unknown }> {
+    const actual = await vi.importActual<typeof import('../../../phone/incoming-call.js')>('../../../phone/incoming-call.js');
+    vi.mocked(incomingCallDeps).mockImplementation((accountSid, token, python, dir) => ({
+      ...deps,
+      livekit: actual.incomingCallDeps(accountSid, token, python, dir).livekit,
+    }));
+    const pairFile = join(root, 'livekit-pair.txt');
+    const runtimeCopy = join(root, 'livekit-runtime.json');
+    writeFileSync(
+      venvPythonOf(versionDir()),
+      `#!/bin/sh\nprintf '%s %s\\n' "$LIVEKIT_API_KEY" "$LIVEKIT_API_SECRET" > '${pairFile}'\ncp "$OMC_PHONE_RUNTIME" '${runtimeCopy}'\n`,
+      { mode: 0o700 },
+    );
+    return {
+      pair: () => readFileSync(pairFile, 'utf8'),
+      runtime: () => JSON.parse(readFileSync(runtimeCopy, 'utf8')) as unknown,
+    };
+  }
+
+  it.skipIf(process.platform === 'win32')('gives the LiveKit step the address of calls.json when runtime.json names another one', async () => {
+    // runtime.json names the own server, whose pair is in keys.json; calls.json names LiveKit Cloud, whose pair is in secrets.env.
+    writePhoneConfig({ livekitUrl: 'ws://127.0.0.1:7880' });
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), JSON.stringify({ apiKey: 'own-api-key-0001', apiSecret: 'own-api-secret-0001' }), { mode: 0o600 });
+    writeRuntimeFile(readPhoneConfig());
+    writePhoneConfig({ livekitUrl: CLOUD_URL });
+    const step = await recordLivekitStep();
+
+    expect(await runPhone('incoming-call', 'on')).toBe(0);
+    expect(step.runtime()).toMatchObject({ livekitUrl: CLOUD_URL });
+    expect(step.pair()).toBe('lk-test-key-0001 lk-test-secret-0001\n');
+  });
+
+  it.skipIf(process.platform === 'win32')('leaves runtime.json to setup when the phone has no trunk yet', async () => {
+    writePhoneConfig({ trunkId: undefined, livekitUrl: 'ws://127.0.0.1:7880' });
+    mkdirSync(livekitDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(join(livekitDir(), 'keys.json'), JSON.stringify({ apiKey: 'own-api-key-0001', apiSecret: 'own-api-secret-0001' }), { mode: 0o600 });
+    writeRuntimeFile(readPhoneConfig());
+    writePhoneConfig({ livekitUrl: CLOUD_URL });
+    const step = await recordLivekitStep();
+
+    expect(await runPhone('incoming-call', 'on')).toBe(0);
+    expect(step.runtime()).toMatchObject({ livekitUrl: 'ws://127.0.0.1:7880' });
+    expect(step.pair()).toBe('own-api-key-0001 own-api-secret-0001\n');
   });
 
   it('turns them off: the LiveKit rule goes, the number gets its saved trunk back, and the voice process restarts', async () => {
