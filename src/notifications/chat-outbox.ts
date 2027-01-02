@@ -757,9 +757,9 @@ async function loadLog(): Promise<Log> {
 interface PartResult {
   success: boolean;
   messageIds: string[];
-  /** Set on a failure that may be repeated. Absent: the chat refused the message for good. */
+  /** Set on a failure that may be repeated, and on a part refusal that leaves parts after it unsent (their `unsent`). */
   retry?: RetryHint;
-  /** With a refusal for good: whether it covers this part only or the whole chat. Absent: the part only. */
+  /** Set on a refusal for good: whether it covers this part only or the whole chat. A part refusal may come with `retry`. */
   refusal?: RefusalScope;
   /** The text of the last message the part sent, when the platform reports it (see NotificationResult.lastText). */
   lastText?: string;
@@ -940,8 +940,9 @@ function settleFailure(
 }
 
 /**
- * Settles the outcome of one send: success advances the entry, a refusal for good drops the refused part and keeps the
- * rest in order, or drops the whole entry when the chat refused it as a whole, and a failure sets its term.
+ * Settles the outcome of one send: success advances the entry, a refusal for good drops the refused part and keeps the parts
+ * after it in order (a series that stopped at the refused part leaves them as `retry.unsent`), or drops the whole entry when
+ * the chat refused it as a whole, and a failure that may be repeated sets its term.
  */
 async function settlePart(
   file: string,
@@ -959,17 +960,20 @@ async function settlePart(
     if (retries > 0) ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} sent after ${retries} retries`);
     return advance(file, entry, entry.parts.slice(1), at);
   }
-  if (part.retry === undefined) {
+  // Refused for the whole chat: the parts left would be refused too, so the entry ends here, with one log line.
+  if (part.refusal === "chat") {
     ctx.report.dropped += 1;
-    // Refused for the whole chat: the parts left would be refused too, so the entry ends here, with one log line.
-    if (part.refusal === "chat") {
-      removeFile(file);
-      ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} chat refused, entry dropped`);
-      return "next";
-    }
-    // Refused for this part only: the parts after it are still sent.
+    removeFile(file);
+    ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} chat refused, entry dropped`);
+    return "next";
+  }
+  // Refused for this part only, with or without `retry`: the part is dropped, and the parts after it, the ones a series left
+  // unsent first, are sent on. A failure with neither hint is dropped the same way.
+  if (part.retry === undefined || part.refusal === "part") {
+    ctx.report.dropped += 1;
+    const unsent = part.retry === undefined ? [] : (partsToRepeat(part.retry) ?? []);
     ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} part refused, dropped`);
-    return advance(file, entry, entry.parts.slice(1), at);
+    return advance(file, entry, [...unsent, ...entry.parts.slice(1)], at);
   }
   return settleFailure(file, entry, part.retry, config, ctx.now(), ctx);
 }

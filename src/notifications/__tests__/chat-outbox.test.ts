@@ -369,6 +369,26 @@ describe("chat outbox worker", () => {
     expect(report).toMatchObject({ dropped: 0, pending: 1 });
   });
 
+  it("splits a queued alert again on send, drops only the refused piece, and sends the pieces after it", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    const [first, second, third] = [1, 2, 3].map((n) => `part ${n} ${"x ".repeat(950)}`);
+    queue("chan-1", [[first, second, third].join("\n")]);
+    respond = (_call, n) => (n === 2 ? status(400, '{"code":50035,"message":"Invalid Form Body"}') : ok());
+
+    const report = await run();
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0].body).toContain("part 1");
+    expect(calls[1].body).toContain("part 2");
+    expect(calls[2].body).toContain("part 3");
+    expect(calls.slice(1).some((call) => call.body.includes("part 1"))).toBe(false);
+    expect(sleeps).toEqual([]);
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 1, dropped: 1, pending: 0 });
+    expect(logs.lines).toContain("chat outbox: discord-bot alert part refused, dropped");
+  });
+
   it("drops the reply part with an unknown outcome and keeps the parts after it", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
     queueReply("chan-1", ["part A", "part B", "part C"]);
