@@ -2052,7 +2052,7 @@ recoverCmd
 
 recoverCmd
   .command('auto')
-  .description('Resume every session and team a boot change interrupted (needs OMC_RECOVER=1)')
+  .description('Resume the sessions and teams a boot change interrupted; asleep teams, teams too old, and sessions too old or stopped before the restart are skipped (needs OMC_RECOVER=1)')
   .action(async () => {
     process.exitCode = await recoverAutoCommand({});
   });
