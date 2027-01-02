@@ -328,8 +328,12 @@ function isActive(target: WikiRoot, found: Found[], id: string): boolean {
   return found.some(f => sameStore(f.root, target) && f.entry.id === id) || readEntry(target, id)?.lifecycle === 'active';
 }
 
-/** The store of the place other than the target that holds the named entry as active, or null: a replacement there is not taken. */
+/**
+ * The store of the place other than the target that holds the named entry as active, or null: a replacement there is not taken. A target
+ * that holds the id has its own entry under it, active or not, so a library entry of the same id is another entry and is not named.
+ */
 function otherLibraryOf(place: Place, found: Found[], id: string): WikiRoot | null {
+  if (readEntry(place.target, id) !== null) return null;
   const similar = found.find(f => !sameStore(f.root, place.target) && f.entry.id === id);
   if (similar !== undefined) return similar.root;
   return place.stores.find(root => !sameStore(root, place.target) && readEntry(root, id)?.lifecycle === 'active') ?? null;

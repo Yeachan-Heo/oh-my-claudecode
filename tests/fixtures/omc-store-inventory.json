@@ -718,6 +718,7 @@
     { "file": "src/features/effect-journal/journal.ts", "expression": "`${effectKeyHash(key)}.json`", "class": "not-memory", "reason": "record of one effect key in the effect journal" },
     { "file": "src/features/memory-bundle/backup.ts", "expression": "`${options.name}.ndjson`", "class": "store", "store": "memory-snapshots" },
     { "file": "src/features/memory-bundle/import.ts", "expression": "`${entry.id}.md`", "class": "store", "store": "wiki" },
+    { "file": "src/features/memory-bundle/import.ts", "expression": "`${id}.md`", "class": "store", "store": "wiki-claims" },
     { "file": "src/features/pr-fleet/index.ts", "expression": "`${digest}.lock`", "class": "not-memory", "reason": "lock that serializes the GitHub effects of one pull request" },
     { "file": "src/features/rate-limit-wait/daemon.ts", "expression": "`.daemon-config-${configId}.json`", "class": "not-memory", "reason": "temporary config of the rate-limit daemon, written beside its state" },
     { "file": "src/features/review-rounds/state.ts", "expression": "`pr-${pr}.json`", "class": "not-memory", "reason": "review round state of one pull request" },

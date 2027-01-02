@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { NO_PROJECT_REASON } from '../../lib/memory-location.js';
 import { memorySaveTool } from '../../tools/memory-save.js';
 import { trustedDirectory } from '../../lib/trusted-directory.js';
 import { writeOrigin } from '../../lib/write-origin.js';
@@ -211,7 +212,7 @@ describe('the memory group runs each call in its own directory', () => {
     });
 
     expect(preview.isError).not.toBe(true);
-    expect(textOf(preview)).toContain('in no project');
+    expect(textOf(preview)).toContain(NO_PROJECT_REASON.folder);
   });
 
   it('answers a call in the home directory with the library and the reason, and does not refuse it', async () => {

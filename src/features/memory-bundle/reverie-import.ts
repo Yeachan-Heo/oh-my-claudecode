@@ -1572,6 +1572,7 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
     const blocked: Array<{ from: string; reason: string }> = [];
     let applied = 0;
     let completed = false;
+    let settleFailure: { error: unknown } | null = null;
     try {
       // Inside the try: a rethrown interrupted change still gives the approvals of the run to the bytes it leaves.
       const pending = store.data.pending;
@@ -1601,9 +1602,11 @@ export async function importReverieDb(options: ReverieImportOptions): Promise<Re
         const toApprove = counts.files.filter((page) => approvable.has(page.filename) && !kept.has(page.filename));
         report.approved += options.approve === true ? approveWritten(root, toApprove, options.shown ?? [], failures) : 0;
       } catch (error) {
-        if (completed) throw error;
+        if (completed) settleFailure = { error };
       }
     }
+    // Raised after the finally block, and only when the run completed: the error that stops a run is never hidden by this one.
+    if (settleFailure !== null) throw settleFailure.error;
     report.written = counts.written;
     report.journalOnly = counts.journalOnly;
     report.replacements = replacementReportOf(final, applied, blocked);
