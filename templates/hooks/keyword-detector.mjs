@@ -1505,7 +1505,7 @@ function hasActionableKeyword(text, pattern) {
 
 function hasExplicitWorkflowInvocationContext(text, position, keywordLength, keywordText) {
   const prefix = text.slice(0, position);
-  if (/^\s*(?:[$/!]\s*|force:\s*|oh-my-(?:claudecode|codex):\s*)$/i.test(prefix)) {
+  if (/^\s*(?:[$/!]\s*|force:\s*|\/?oh-my-(?:claudecode|codex):\s*)$/i.test(prefix)) {
     return true;
   }
 

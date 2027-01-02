@@ -314,7 +314,7 @@ export function loadEnvConfig(): Partial<PluginConfig> {
     };
   }
 
-  // Feature flags from environment
+  // Feature flags from environment. Only the exact string "true" turns parallelExecution on; retired-keys.ts names every other set value.
   if (process.env.OMC_PARALLEL_EXECUTION !== undefined) {
     config.features = {
       ...config.features,

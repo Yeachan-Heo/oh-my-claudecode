@@ -13,9 +13,9 @@
 import * as fs from 'fs';
 import { join } from 'path';
 import { decideNextStage, gradeGate, normalizeRouteTable, type ChainOutcome, type GateFacts, type GateName, type RouteTable } from './routing.js';
-import { acquireChainSlot, readChainStopMarker, releaseChainSlot, INTENT_ID_PATTERN } from './guardrails.js';
+import { acquireChainSlot, releaseChainSlot, INTENT_ID_PATTERN } from './guardrails.js';
 import { verifyCheckEvidence } from './check-evidence.js';
-import { validateChainFields, LABEL_PATTERN, type SpawnNextChain, type SpawnNextTracker } from './spawn-next.js';
+import { validateChainFields, LABEL_PATTERN, stopMarkerHaltingLedger, type SpawnNextChain, type SpawnNextTracker } from './spawn-next.js';
 import { getOmcRoot, validateSessionId } from '../../lib/worktree-paths.js';
 
 export interface ChainLedger {
@@ -120,20 +120,6 @@ function writeHaltMarker(directory: string, intentId: string, reason: string): v
   }
 }
 
-/**
- * A stop marker halts every ledger that existed when it was written: a session
- * resumed after the halt, or a sibling link of the same intent, must not start
- * the next link. A ledger written after the marker is a new run and is not
- * stopped by it. Ledgers are created once and never rewritten, so mtime is the
- * creation time.
- */
-function ledgerPredatesStop(directory: string, sessionId: string, stoppedAt: string): boolean {
-  const stoppedMs = Date.parse(stoppedAt);
-  // A stop time that cannot be parsed cannot prove the ledger is newer, so the chain stays stopped.
-  if (!Number.isFinite(stoppedMs)) return true;
-  return fs.statSync(join(factoryStateDir(directory), `chain-${sessionId}.json`)).mtimeMs <= stoppedMs;
-}
-
 const DEFAULT_GATE_FACTS: GateFacts = {
   irreversibleOrExternal: false,
   precedentSetting: false,
@@ -163,8 +149,8 @@ export function planChainEnqueue(directory: string, sessionId: string, reason: s
       record('invalid-ledger', { error: `invalid intentId: ${intentId}` });
       return null;
     }
-    const stop = readChainStopMarker(intentId, factoryStateDir(directory));
-    if (stop && ledgerPredatesStop(directory, sessionId, stop.stoppedAt)) {
+    const stop = stopMarkerHaltingLedger(factoryStateDir(directory), intentId, sessionId);
+    if (stop) {
       record('chain-halted', { haltReason: stop.reason, haltedAt: stop.stoppedAt });
       return null;
     }

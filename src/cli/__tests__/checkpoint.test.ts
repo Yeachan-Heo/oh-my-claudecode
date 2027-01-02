@@ -179,6 +179,31 @@ describe('omc checkpoint rollback', () => {
     expect(process.exitCode).toBeFalsy();
   });
 
+  it('advises git add only for a file left out for its size, and names a credential-looking file apart from it', async () => {
+    const dir = makeRepo();
+    writeFileSync(join(dir, 'big.bin'), '0123456789');
+    recordWorkPoint(dir, 'work s/a in r: before Bash', { maxFileBytes: 4 });
+    git(dir, ['add', 'big.bin']);
+    writeFileSync(join(dir, 'credentials.json'), '{"token":"placeholder"}\n');
+    commitAll(dir, 'add files');
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await runCheckpoint(dir, ['rollback', listCheckpoints(dir)[0].id, '--force']);
+
+    const lines = output(log).split('\n');
+    // The paths listed under the git add advice: the indented lines right after its header.
+    const header = lines.findIndex((line) => line.includes('git add'));
+    expect(header).toBeGreaterThanOrEqual(0);
+    const underAdvice: string[] = [];
+    for (let i = header + 1; i < lines.length && lines[i].startsWith('  '); i++) underAdvice.push(lines[i].trim());
+    expect(underAdvice).toEqual(['big.bin']);
+    expect(lines).toContain('  credentials.json');
+    expect(lines.filter((line) => line.includes('git add'))).toHaveLength(1);
+    expect(existsSync(join(dir, 'big.bin'))).toBe(true);
+    expect(existsSync(join(dir, 'credentials.json'))).toBe(true);
+    expect(process.exitCode).toBeFalsy();
+  });
+
   it('restores only the given --path and leaves the other files as they are', async () => {
     const dir = makeRepo();
     await runCheckpoint(dir, ['create', '--label', 'v1']);

@@ -1030,7 +1030,7 @@ When a session ID is present, state is stored in session scope under `.omc/state
 
 `ultragoal-state.json` is the session-scoped Stop/PreToolUse guard for `$ultragoal` runs. The durable plan and audit trail remain `.omc/ultragoal/goals.json` and `.omc/ultragoal/ledger.jsonl`; the state file only records the active runtime guard.
 
-The keyword detector starts a run when the prompt starts with `/ultragoal`, `$ultragoal`, `!ultragoal` or `force: ultragoal`, or when `use`, `run`, `start`, `enable`, `activate`, `invoke`, `trigger` or `launch` comes up to 28 characters before `ultragoal`. The namespaced `/oh-my-claudecode:ultragoal` does not start a run by this path.
+The keyword detector starts a run when the prompt starts with `/ultragoal`, `$ultragoal`, `!ultragoal` or `force: ultragoal`, or when `use`, `run`, `start`, `enable`, `activate`, `invoke`, `trigger` or `launch` comes up to 28 characters before `ultragoal`. The namespaced `/oh-my-claudecode:ultragoal` starts a run the same way as `/ultragoal`.
 
 - **Location**: `.omc/state/sessions/{sessionId}/ultragoal-state.json` when a Claude session id is available; legacy fallback is `.omc/state/ultragoal-state.json`.
 - **Active fields**: `active: true`, `session_id`, `project_path`, `started_at`, `last_checked_at`, `current_phase`, optional `claude_goal_objective`, `reinforcement_count`, `awaiting_confirmation`, and `awaiting_confirmation_set_at`.

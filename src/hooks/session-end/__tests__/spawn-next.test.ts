@@ -176,6 +176,46 @@ describe('executeSpawnNext', () => {
     }
   });
 
+  it('a stop marker written after the link was queued halts it before the next session starts', () => {
+    const { spawnFn, calls } = spawnRecording();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-next-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: directory, stdio: 'ignore' });
+      const factoryDir = path.join(directory, '.omc', 'state', 'factory');
+      fs.mkdirSync(factoryDir, { recursive: true });
+      const ledger = path.join(factoryDir, `chain-${chain.sessionId}.json`);
+      fs.writeFileSync(ledger, '{}', 'utf8');
+      const queuedAt = new Date(Date.now() - 60_000);
+      fs.utimesSync(ledger, queuedAt, queuedAt);
+      fs.writeFileSync(path.join(factoryDir, 'chain-intent-a.stopped.json'), JSON.stringify({ intentId: 'intent-a', reason: 'human-gate:intent-accept', stoppedAt: new Date().toISOString() }), 'utf8');
+
+      expect(() => executeSpawnNext({ ...chain, intentId: 'intent-a' }, directory, spawnFn)).not.toThrow();
+      expect(calls).toEqual([]);
+      expect(fs.existsSync(path.join(directory, '.omc', 'handoffs'))).toBe(false);
+      const decisions = fs.readFileSync(path.join(factoryDir, 'chain-decisions.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>);
+      expect(decisions.at(-1)).toMatchObject({ decision: 'chain-halted', intentId: 'intent-a', haltReason: 'human-gate:intent-accept', sessionId: chain.sessionId });
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('a new run queued after the stop marker still starts its next session', () => {
+    const { spawnFn, calls } = spawnRecording();
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-next-'));
+    try {
+      execFileSync('git', ['init', '--quiet'], { cwd: directory, stdio: 'ignore' });
+      const factoryDir = path.join(directory, '.omc', 'state', 'factory');
+      fs.mkdirSync(factoryDir, { recursive: true });
+      fs.writeFileSync(path.join(factoryDir, `chain-${chain.sessionId}.json`), '{}', 'utf8');
+      fs.writeFileSync(path.join(factoryDir, 'chain-intent-a.stopped.json'), JSON.stringify({ intentId: 'intent-a', reason: 'human-gate:intent-accept', stoppedAt: new Date(Date.now() - 60_000).toISOString() }), 'utf8');
+
+      executeSpawnNext({ ...chain, intentId: 'intent-a' }, directory, spawnFn);
+      expect(calls.some(([command]) => command === 'claude')).toBe(true);
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
   it('writes the handoff file, the next-link ledger, and spawns the next session plus tracker writebacks', () => {
     const { spawnFn, calls, ctxs } = spawnRecording();
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'spawn-next-'));

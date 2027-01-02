@@ -783,16 +783,19 @@ describe('atomicWriteJson', () => {
         const lockedDeadline = Date.now() + 5_000;
         while (!existsSync(lockedPath) && Date.now() < lockedDeadline) Atomics.wait(waitCell, 0, 0, 2);
         expect(existsSync(lockedPath)).toBe(true);
+        // The callback holds the lock for 250 ms, so the release has 50 ms of the 300 ms operation deadline left.
+        Atomics.wait(waitCell, 0, 0, 250);
         return 'written';
       }, false, 1, 1000, 1000, 300);
       const elapsedMs = Date.now() - startedAt;
 
       // The holder keeps its transaction until after the release, so only the shared deadline ends the release wait:
-      // a release that waited out its own 1000 ms busy timeout would exceed the bound below.
+      // a release that waited out its own 1000 ms busy timeout, or a full 300 ms budget after the 250 ms callback,
+      // would exceed the bound below.
       expect(result).toEqual({ acquired: false, value: undefined, callbackRan: true });
       expect(getStateFileLockFailureKind()).toBe('contention');
       expect(existsSync(lockPath)).toBe(true);
-      expect(elapsedMs).toBeLessThan(600);
+      expect(elapsedMs).toBeLessThan(500);
     } finally {
       // Written on every path, including a failed check, so the holder always ends and releases the database.
       writeFileSync(stopPath, 'stop');
