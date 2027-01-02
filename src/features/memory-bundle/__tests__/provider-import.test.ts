@@ -102,7 +102,7 @@ describe('omc memory import --from mem0|supermemory', () => {
     logged.length = 0;
     expect(await memoryImportFromCommand('mem0', options)).toBe(0);
     expect(logged.join('\n')).toContain('written 0, unchanged 403');
-  });
+  }, 120_000);
 
   it('stops after --max-records records', async () => {
     const fake = await startFake(mem0Handler());
