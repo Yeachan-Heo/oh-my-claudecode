@@ -21,5 +21,8 @@ export function memoryOmcRoot(directory: string): Promise<string | null>;
 /** The .omc directory that holds the observation queue of a directory (observationQueueRoot in memory-root.mjs), or null when the memory location is refused. */
 export function observationQueueRoot(directory: string, omcRoot: string, env?: NodeJS.ProcessEnv): Promise<string | null>;
 
+/** The .omc directory that holds the memory the observations of a directory are stored in under OMC_MEMORY=1 (observationMemoryRoot in memory-root.mjs), or null when that location is refused. */
+export function observationMemoryRoot(directory: string, env?: NodeJS.ProcessEnv): Promise<string | null>;
+
 /** The egress object of a memory call made from `cwd` for the memory root `root`. */
 export function memoryEgressOf(cwd: string, root: string, options?: MemoryEgressOptions): MemoryEgress;

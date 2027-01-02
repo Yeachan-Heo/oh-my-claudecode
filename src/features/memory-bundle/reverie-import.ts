@@ -33,8 +33,9 @@
  * is counted in `links.notLinked.unknownKind`. An entry that left the database loses the links of the database; its other links stay.
  * Relations are library fields, so they do not change the digest of the imported text. A page approved before the run keeps its approval
  * when the run changes its states or links and nothing else: the approval names the bytes, so it is given to the bytes the run leaves.
- * That needs the page to be active, its imported text to be the one it had, and the approval to still name the bytes it had before the run,
- * so an approval revoked during the run does not come back. A page changed by hand is not linked, and gets no approval from a link.
+ * That needs the imported text to be the one it had, and the approval to still name the bytes it had before the run, checked under the lock
+ * of the approvals file, so an approval revoked during the run does not come back. A superseded page keeps its approval the same way.
+ * A page changed by hand is not linked, and gets no approval from a link.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -69,7 +70,14 @@ import {
   writePageUnsafe,
 } from '../../hooks/wiki/storage.js';
 import type { WikiImportedFrom, WikiPage, WikiPageFrontmatter, WikiRelation } from '../../hooks/wiki/types.js';
-import { approveGlobalEntries, approvedHashesUnder, type EntryApproval, GLOBAL_STORAGE_KEY } from '../memory/approvals.js';
+import {
+  approveGlobalEntries,
+  approvedHashesUnder,
+  type EntryApproval,
+  type GlobalApprovalMove,
+  GLOBAL_STORAGE_KEY,
+  moveGlobalApprovals,
+} from '../memory/approvals.js';
 import { globalWikiOf } from '../memory/global.js';
 import { listProjects } from '../memory/projects.js';
 import { memoryWriteRefusal } from '../memory/write-gate.js';
@@ -199,7 +207,7 @@ export interface ReverieImportReport {
   sums: ReverieSum[];
   /** Pages this run approved with --approve: the pages written with the sums in `shown`. */
   approved: number;
-  /** Approvals of active pages given to the bytes this run left: the run changed their states or links, not their imported text. */
+  /** Approvals given to the bytes this run left for pages whose states or links it changed, not their imported text. */
   approvalsKept: number;
   /** True when this run updates a page or sets a state, or finishes an interrupted state change: each of those needs OMC_WIKI_HISTORY=1. */
   historyRequired: boolean;
@@ -1236,32 +1244,29 @@ function approvedBeforeOf(root: GlobalWiki, plan: Plan): ApprovedBefore[] {
 }
 
 /**
- * Gives each page approved before the run the approval of the bytes it has now, when the run changed only its states or links. The page must
- * still be active, its imported text must be the one it had, and its approval must still name the bytes it had before the run: an approval
- * revoked during the run does not come back. Returns how many approvals were given to new bytes. A refused write is listed as a failure.
+ * Gives each page approved before the run the approval of the bytes it has now, when the run changed only its states or links. The imported
+ * text must be the one it had. The move names the sha256 the approval had before the run, and the approvals file checks it under its lock: an
+ * approval revoked during the run does not come back. Returns how many approvals were given to new bytes. A refused write is listed as a failure.
  */
 function keepApprovals(
   root: GlobalWiki,
   before: ApprovedBefore[],
   failures: Array<{ id: string; action: string; reason: string }>,
 ): number {
-  const approved = approvedHashesUnder(GLOBAL_STORAGE_KEY);
-  const moved: EntryApproval[] = [];
+  const moves: GlobalApprovalMove[] = [];
   for (const page of before) {
-    if (approved.get(page.filename) !== page.sha256) continue;
     const fresh = readPage(root, page.filename);
-    if (fresh === null || !isActivePage(fresh) || ownDigest(fresh) !== page.digest) continue;
+    if (fresh === null || ownDigest(fresh) !== page.digest) continue;
     const sha256 = fileSha256(root, page.filename);
-    if (sha256 !== null && sha256 !== page.sha256) moved.push({ entryId: page.filename, sha256 });
+    if (sha256 !== null && sha256 !== page.sha256) moves.push({ entryId: page.filename, fromSha256: page.sha256, sha256 });
   }
-  if (moved.length === 0) return 0;
+  if (moves.length === 0) return 0;
   try {
-    approveGlobalEntries(moved);
+    return moveGlobalApprovals(moves).length;
   } catch (error) {
     failures.push({ id: '-', action: 'approve', reason: errorMessage(error) });
     return 0;
   }
-  return moved.length;
 }
 
 /** One link of the database as the rows give it: the two ids and the kind the database gives it. */
