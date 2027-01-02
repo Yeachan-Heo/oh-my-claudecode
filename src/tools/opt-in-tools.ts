@@ -7,6 +7,7 @@ import type { ToolDef } from '../mcp/tool-registry.js';
 import { tagCategory } from '../mcp/disable-tools.js';
 import { TOOL_CATEGORIES } from '../constants/index.js';
 import { OPT_IN_GROUPS, isToolGroupEnabled } from '../../scripts/lib/tool-groups.mjs';
+import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { ocPathTool } from './oc-path-tools.js';
 import { ipLookupTool } from './geoip-tools.js';
 import { projectMemoryRemoveDirectiveTool } from './memory-tools.js';
@@ -279,16 +280,64 @@ function compressGroupTools(env: NodeJS.ProcessEnv): ToolDef[] {
   ] as unknown as ToolDef[];
 }
 
+/** One sentence of the memory instruction. It is sent only when every tool it names is in the exposed list. */
+interface MemoryClause {
+  readonly tools: readonly string[];
+  readonly text: string;
+}
+
+// The memory write rule, shortened to the tools an MCP server can expose. A clause that names a tool is left out when the tool is not exposed.
+const MEMORY_CLAUSES: readonly MemoryClause[] = [
+  {
+    tools: ['recall_search'],
+    text: 'Before a task that depends on earlier decisions, notes or preferences of the user, search them with recall_search.',
+  },
+  {
+    tools: ['memory_save'],
+    text: 'Save with memory_save only when the user asks you to remember something. A preference of the user, or a fact about a machine or a tool, is saved with scope "global".',
+  },
+  {
+    tools: ['memory_save'],
+    text: 'At the end of a task, propose saving its important findings with memory_save, and save them only when the user agrees.',
+  },
+  {
+    tools: ['memory_save'],
+    text: 'When memory_save reports approved: false, tell the user how to approve the entry. Never copy one fact to a second place, and never edit files under .omc by hand.',
+  },
+  {
+    tools: ['notepad_write_working', 'memory_save'],
+    text: 'The state of the current work goes to notepad_write_working, not to memory_save.',
+  },
+  {
+    tools: ['project_memory_add_directive'],
+    text: 'A rule with an expiry or a priority goes to project_memory_add_directive.',
+  },
+];
+
 /**
- * Server instructions for the opt-in groups: one index line that names each group with a registered tool, in
- * OPT_IN_GROUPS order. `tools` is the list the server exposes (after OMC_DISABLE_TOOLS): every registration gate has
- * already decided what is in it, so a group is listed only when the list holds one of its tools. undefined when no
- * group is listed, so the default server sends no instructions.
+ * The memory clauses that apply. Empty unless the memory switch (OMC_MEMORY=1) is on, so without it the server says nothing
+ * about memory, and with it a clause appears only when the tools it names are in `tools`.
  */
-export function optInInstructions(tools: ToolDef[]): string | undefined {
+function memoryInstructionLines(tools: ToolDef[], env: OptInEnv): string[] {
+  if (memorySwitch('memory', env) !== true) return [];
+  const names = new Set(tools.map((tool) => tool.name));
+  return MEMORY_CLAUSES.filter((clause) => clause.tools.every((name) => names.has(name))).map((clause) => clause.text);
+}
+
+/**
+ * Server instructions: one index line that names each opt-in group with a registered tool, in OPT_IN_GROUPS order, then
+ * the memory clauses that apply (see memoryInstructionLines). `tools` is the list the server exposes (after OMC_DISABLE_TOOLS):
+ * every registration gate has already decided what is in it, so a group is listed only when the list holds one of its tools.
+ * undefined when neither part applies, so the default server sends no instructions.
+ */
+export function optInInstructions(tools: ToolDef[], env: OptInEnv = process.env): string | undefined {
   if (!Array.isArray(tools)) {
     throw new TypeError(`optInInstructions(tools) takes the exposed tool list (ToolDef[]), got ${typeof tools}`);
   }
   const groups = OPT_IN_GROUPS.filter((group) => tools.some((tool) => tool.category === group));
-  return groups.length > 0 ? `Opt-in tool groups on: ${groups.join(', ')}` : undefined;
+  const lines = [
+    ...(groups.length > 0 ? [`Opt-in tool groups on: ${groups.join(', ')}`] : []),
+    ...memoryInstructionLines(tools, env),
+  ];
+  return lines.length > 0 ? lines.join('\n') : undefined;
 }
