@@ -266,7 +266,7 @@ describe('panel entries: WhatsApp Cloud variables, internal reasons and effect t
   it('describes the autopilot skip options as skipped and named in the report', () => {
     for (const name of ['omc-jsonc:autopilot.skipQa', 'omc-jsonc:autopilot.skipValidation']) {
       expect(REGISTRY.settings.find((setting) => setting.name === name), name).toMatchObject({
-        summary: expect.stringContaining('and says so in its report'),
+        summary: expect.stringContaining('and to say so in its report'),
       });
     }
   });

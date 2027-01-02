@@ -360,7 +360,7 @@ function requirementFindings(input: PreflightInput, host: PreflightHost): Prefli
     return [{
       level: 'warning',
       code: 'project_config_unreadable',
-      message: `${requirements.path} is not a valid JSON object, so its requires list was not checked.`,
+      message: `${requirements.path} is not a valid JSON object.`,
       fix: 'Correct the file.',
     }];
   }

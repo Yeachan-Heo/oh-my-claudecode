@@ -180,7 +180,7 @@ describe('ralph from-map --launch: the feedback commands reach the launched run'
       process.exitCode = undefined;
       await runFromMapLaunch(['--json']);
       expect(process.exitCode).toBe(1);
-      expect(stdout()).toMatchObject({ outcomes: [], approvalCode: code, refusedCommands: ['node --version'] });
+      expect(stdout()).toMatchObject({ outcomes: [], approvalCode: code, refusedCommands: ['node --version'], refusedCommandsRaw: ['node --version'] });
       expect(String(stdout().note)).toContain(`--approve ${code}`);
       expect(error.mock.calls.join('\n')).toContain('node --version');
       expect(mapMock.executePlanActions).not.toHaveBeenCalled();

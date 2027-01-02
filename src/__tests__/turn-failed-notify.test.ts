@@ -30,6 +30,8 @@ const SENT_KEY = `${SESSION}:rate_limit`;
 const LIMIT_TEXT = "You've hit your session limit · resets 3:45pm";
 const SENTENCE = 'Turn stopped: session limit reached, resets 3:45pm.';
 const MINUTE = 60_000;
+const TURN_FAILED_CONFIG = { notifications: { enabled: true, events: { 'turn-failed': { enabled: true } } } };
+const SESSION_ONLY_CONFIG = { notifications: { enabled: true, events: { 'session-stop': { enabled: true } } } };
 
 let tmp = '';
 let pluginRoot = '';
@@ -177,6 +179,29 @@ describe('turn-failed precheck in run.cjs', () => {
 
   it('exits with a malformed OMC_WORKER_ALERT_ENV and no chat switch', () => {
     expect(runner.turnFailedPreCheck(target, { OMC_WORKER_ALERT_ENV: '{not json', CLAUDE_CONFIG_DIR: claudeDir })).toBe(0);
+  });
+
+  it('expands a leading ~ in CLAUDE_CONFIG_DIR to the home directory', () => {
+    const home = join(tmp, 'home');
+    writeConfig(SESSION_ONLY_CONFIG);
+    writeFileSync(join(home, '.omc-config.json'), JSON.stringify(TURN_FAILED_CONFIG));
+    expect(runner.turnFailedPreCheck(target, { OMC_TELEGRAM: '1', CLAUDE_CONFIG_DIR: '~', HOME: home, USERPROFILE: home })).toBeNull();
+  });
+
+  it('expands ~/ in CLAUDE_CONFIG_DIR under the home directory', () => {
+    const home = join(tmp, 'home');
+    mkdirSync(join(home, 'home-cfg'), { recursive: true });
+    writeConfig(SESSION_ONLY_CONFIG);
+    writeFileSync(join(home, 'home-cfg', '.omc-config.json'), JSON.stringify(TURN_FAILED_CONFIG));
+    expect(runner.turnFailedPreCheck(target, { OMC_TELEGRAM: '1', CLAUDE_CONFIG_DIR: '~/home-cfg', HOME: home, USERPROFILE: home })).toBeNull();
+  });
+
+  it('expands ~/ in OMC_CLAUDE_CONFIG_DIR when CLAUDE_CONFIG_DIR is unset', () => {
+    const home = join(tmp, 'home');
+    mkdirSync(join(home, 'home-cfg'), { recursive: true });
+    writeConfig(SESSION_ONLY_CONFIG);
+    writeFileSync(join(home, 'home-cfg', '.omc-config.json'), JSON.stringify(TURN_FAILED_CONFIG));
+    expect(runner.turnFailedPreCheck(target, { OMC_TELEGRAM: '1', OMC_CLAUDE_CONFIG_DIR: '~/home-cfg', HOME: home, USERPROFILE: home })).toBeNull();
   });
 
   it('lists the five built-in switches and the switch of every built-in adapter, once each', () => {

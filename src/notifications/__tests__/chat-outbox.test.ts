@@ -4,6 +4,7 @@
  * so a wait of seconds takes no real time.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -368,6 +369,26 @@ describe("chat outbox worker", () => {
     expect(report).toMatchObject({ dropped: 0, pending: 1 });
   });
 
+  it("splits a queued alert again on send, drops only the refused piece, and sends the pieces after it", async () => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    const [first, second, third] = [1, 2, 3].map((n) => `part ${n} ${"x ".repeat(950)}`);
+    queue("chan-1", [[first, second, third].join("\n")]);
+    respond = (_call, n) => (n === 2 ? status(400, '{"code":50035,"message":"Invalid Form Body"}') : ok());
+
+    const report = await run();
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0].body).toContain("part 1");
+    expect(calls[1].body).toContain("part 2");
+    expect(calls[2].body).toContain("part 3");
+    expect(calls.slice(1).some((call) => call.body.includes("part 1"))).toBe(false);
+    expect(sleeps).toEqual([]);
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 1, dropped: 1, pending: 0 });
+    expect(logs.lines).toContain("chat outbox: discord-bot alert part refused, dropped");
+  });
+
   it("drops the reply part with an unknown outcome and keeps the parts after it", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
     queueReply("chan-1", ["part A", "part B", "part C"]);
@@ -378,6 +399,80 @@ describe("chat outbox worker", () => {
     expect(calls.filter((call) => call.body.includes("part B"))).toHaveLength(1);
     expect(queueFiles().map((name) => readEntry(chatDir, name).parts)).toEqual([["part C"]]);
     expect(report).toMatchObject({ sent: 1, dropped: 1 });
+  });
+
+  it("ends a reply after one request when the chat refuses it as a whole", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queueReply("chan-1", ["part A", "part B"]);
+    respond = () => status(403);
+
+    const report = await run({ once: true });
+
+    expect(calls).toHaveLength(1);
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 0, dropped: 1, pending: 0 });
+  });
+
+  it("keeps a reply refused with a 401 in the queue until a new key is set", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-old") });
+    queueReply("chan-1", ["part A", "part B"]);
+    respond = () => status(401);
+
+    const first = await run({ once: true });
+    expect(calls).toHaveLength(1);
+    expect(queueFiles().map((name) => readEntry(chatDir, name).parts)).toEqual([["part A", "part B"]]);
+    expect(first).toMatchObject({ sent: 0, dropped: 0, pending: 1 });
+
+    await run({ once: true });
+    expect(calls).toHaveLength(1);
+
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-new") });
+    respond = () => ok();
+    const second = await run({ once: true });
+    expect(calls).toHaveLength(3);
+    expect(calls[1].auth).toBe("Bot tok-new");
+    expect(calls[1].body).toContain("part A");
+    expect(calls[2].body).toContain("part B");
+    expect(queueFiles()).toEqual([]);
+    expect(second).toMatchObject({ sent: 2, dropped: 0, pending: 0 });
+  });
+
+  it("keeps a reply refused with a 429 in the queue, due after its retry_after", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queueReply("chan-1", ["part A", "part B"]);
+    respond = () => status(429, JSON.stringify({ retry_after: 40 }));
+
+    const first = await run({ once: true });
+    expect(calls).toHaveLength(1);
+    const [entry] = queueFiles().map((name) => readEntry(chatDir, name));
+    expect(entry.parts).toEqual(["part A", "part B"]);
+    expect(entry.attempts).toBe(1);
+    expect(entry.dueAt).toBe(iso(clock + 40_000));
+    expect(first).toMatchObject({ sent: 0, dropped: 0, pending: 1 });
+
+    clock += 40_000;
+    respond = () => ok();
+    const later = await run({ once: true });
+    expect(calls).toHaveLength(3);
+    expect(calls[1].body).toContain("part A");
+    expect(calls[2].body).toContain("part B");
+    expect(queueFiles()).toEqual([]);
+    expect(later).toMatchObject({ sent: 2, dropped: 0, pending: 0 });
+  });
+
+  it("drops a reply part the chat refuses with a 400, and sends the parts after it", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queueReply("chan-1", ["part A", "part B", "part C"]);
+    respond = (call) => (call.body.includes("part B") ? status(400, '{"message":"Invalid Form Body"}') : ok());
+
+    const report = await run({ once: true });
+
+    expect(calls).toHaveLength(3);
+    expect(calls.filter((call) => call.body.includes("part B"))).toHaveLength(1);
+    expect(calls[2].body).toContain("part C");
+    expect(logs.lines).toContain("chat outbox: discord-bot reply part refused, dropped");
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 2, dropped: 1, pending: 0 });
   });
 
   it("holds a whole chat for the retry_after of a 429, so the second alert waits too", async () => {
@@ -738,17 +833,51 @@ describe("chat outbox entry files", () => {
     expect(logs.lines).toContain("chat outbox: discord-bot target skipped for this run, ENOSPC");
   });
 
-  it("stops the run when chat/expired is a plain file, without looping, and keeps the entry", async () => {
+  it("skips the target when its expired copy is a directory, without looping, and keeps the entry", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
     writeEntry({ id: "old-reply", queuedAt: iso(clock - DAY_MS - HOUR_MS), dueAt: iso(clock - DAY_MS - HOUR_MS) });
-    writeFileSync(join(chatDir, "expired"), "not a directory");
+    mkdirSync(join(chatDir, "expired", "old-reply.json"), { recursive: true });
 
-    await expect(run()).rejects.toThrow();
+    const report = await run();
 
     expect(calls).toHaveLength(0);
     expect(sleeps).toEqual([]);
     expect(queueFiles()).toEqual(["old-reply.json"]);
     expect(lockFiles()).toEqual([]);
+    expect(report.dropped).toBe(0);
+    expect(logs.lines.some((line) => line.startsWith("chat outbox: discord-bot target skipped for this run, "))).toBe(true);
+  });
+
+  it("removes the leftovers of a dead process, and keeps a fresh temp file and the lock of a live process", async () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    mkdirSync(join(chatDir, "expired"), { recursive: true });
+    const uuid = "1b4e28ba-2fa1-4d3e-9c7a-5f0e8d6c4b21";
+    const old = new Date(clock - 10 * 60_000);
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid ?? 0;
+    const files = {
+      oldTemp: join(chatDir, `.old-reply.json.tmp.${uuid}`),
+      oldRollback: join(chatDir, `old-reply.json.rollback.${uuid}`),
+      oldExpiredTemp: join(chatDir, "expired", `.old-reply.json.tmp.${uuid}`),
+      freshTemp: join(chatDir, `.fresh.json.tmp.${uuid}`),
+      deadLock: join(chatDir, "dead.json.lock"),
+      liveLock: join(chatDir, "live.json.lock"),
+    };
+    writeFileSync(files.oldTemp, "{}");
+    writeFileSync(files.oldRollback, "{}");
+    writeFileSync(files.oldExpiredTemp, "{}");
+    writeFileSync(files.freshTemp, "{}");
+    writeFileSync(files.deadLock, JSON.stringify({ pid: dead, timestamp: old.getTime() }));
+    writeFileSync(files.liveLock, JSON.stringify({ pid: process.pid, timestamp: old.getTime() }));
+    for (const name of ["oldTemp", "oldRollback", "oldExpiredTemp", "deadLock", "liveLock"] as const) utimesSync(files[name], old, old);
+
+    await run({ once: true });
+
+    expect(existsSync(files.oldTemp)).toBe(false);
+    expect(existsSync(files.oldRollback)).toBe(false);
+    expect(existsSync(files.oldExpiredTemp)).toBe(false);
+    expect(existsSync(files.deadLock)).toBe(false);
+    expect(existsSync(files.freshTemp)).toBe(true);
+    expect(existsSync(files.liveLock)).toBe(true);
   });
 });
 
@@ -799,6 +928,17 @@ describe("chat outbox switch and queue files", () => {
     expect(chatQueueStatus().queued).toBe(1);
     expect(calls).toHaveLength(0);
   });
+
+  it("leaves an entry whose lock is held past the wait, and removes the other entries of the session", () => {
+    writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });
+    queue("chan-1", ["held"]);
+    queue("chan-1", ["free"]);
+    const held = queueFiles().find((name) => readEntry(chatDir, name).parts[0] === "held") ?? "";
+    writeFileSync(`${join(chatDir, held)}.lock`, JSON.stringify({ pid: process.pid, timestamp: Date.now() }));
+
+    expect(dropQueuedChats("s1")).toBe(1);
+    expect(queueFiles()).toEqual([held]);
+  }, 10_000);
 
   it("moves unreadable JSON to corrupt/", async () => {
     writeConfig({ "discord-bot": discordBot("chan-1", "tok-1") });

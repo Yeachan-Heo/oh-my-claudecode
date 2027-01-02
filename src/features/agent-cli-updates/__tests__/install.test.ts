@@ -124,6 +124,7 @@ beforeEach(() => {
     CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
     OMC_SECURITY: process.env.OMC_SECURITY,
     PNPM_HOME: process.env.PNPM_HOME,
+    VOLTA_HOME: process.env.VOLTA_HOME,
   };
   process.env.HOME = tmp;
   process.env.USERPROFILE = tmp;
@@ -131,6 +132,7 @@ beforeEach(() => {
   process.env.CLAUDE_CONFIG_DIR = join(tmp, 'claude');
   delete process.env.OMC_SECURITY;
   delete process.env.PNPM_HOME;
+  delete process.env.VOLTA_HOME;
   clearSecurityConfigCache();
   versions = {};
 });
@@ -170,6 +172,7 @@ describe('updatePlan', () => {
     ['Volta', '/home/u/.volta/bin/codex', VOLTA_SHIM],
     ['a pnpm global script', '/home/u/.local/share/pnpm/codex', '/home/u/.local/share/pnpm/codex'],
     ['a pnpm global script on macOS', '/Users/u/Library/pnpm/codex', '/Users/u/Library/pnpm/codex'],
+    ['an asdf install', '/home/u/.asdf/installs/codex/0.177.0/bin/codex', '/home/u/.asdf/installs/codex/0.177.0/bin/codex'],
   ])('gives no command for %s', (_name, binaryPath, realPath) => {
     expect(updatePlan('codex', binaryPath, realPath, '0.177.0', NPM_ROOT)).toBeUndefined();
   });
@@ -178,6 +181,11 @@ describe('updatePlan', () => {
     process.env.PNPM_HOME = join(tmp, 'pnpm-home');
     mkdirSync(join(tmp, 'pnpm-home', 'global'), { recursive: true });
     expect(updatePlan('codex', join(tmp, 'pnpm-home', 'codex'), join(tmp, 'pnpm-home', 'codex'), '0.177.0')).toBeUndefined();
+  });
+
+  it('gives no command for a program under VOLTA_HOME, whatever its file is called', () => {
+    process.env.VOLTA_HOME = join(tmp, 'volta');
+    expect(updatePlan('codex', join(tmp, 'volta', 'bin', 'codex.exe'), join(tmp, 'volta', 'bin', 'codex.exe'), '0.177.0')).toBeUndefined();
   });
 
   it('does not take a program in a PNPM_HOME shared with other programs for a pnpm one', () => {
@@ -309,6 +317,20 @@ describe('updateAgents', () => {
     expect(readAgentCliUpdateState().tried).toEqual({ codex: '0.180.0' });
   });
 
+  it('says the update ran when the new version cannot be read, without calling the old one current and without marking it tried', async () => {
+    seed({ codex: { installed: '0.177.0', latest: '0.180.0' } });
+    const { deps, runs } = makeDeps(() => {
+      delete versions.codex;
+      return OK;
+    });
+    expect(await updateAgents({}, deps)).toEqual({
+      lines: [`codex: updated with "${CODEX_COMMAND}", but its new version could not be read`],
+      failed: false,
+    });
+    expect(runs).toEqual([['npm', 'install', '-g', '@openai/codex@latest']]);
+    expect(readAgentCliUpdateState().tried).toEqual({});
+  });
+
   it('reports a failed command with its exit code and the last five stderr lines', async () => {
     seed({ codex: { installed: '0.177.0', latest: '0.180.0' } });
     const stderr = ['e1', 'e2', 'e3', 'e4', 'e5', 'e6', 'e7'].join('\n');
@@ -361,6 +383,18 @@ describe('updateAgents', () => {
     const { deps, runs } = makeDeps(undefined, { realpath: () => realPath, npmGlobalRoot: () => undefined });
     expect(await updateAgents({}, deps)).toEqual({ lines: ['codex: installed by another tool; update it there'], failed: false });
     expect(runs).toEqual([]);
+  });
+
+  it('on Windows gives the other-tool line for a program that mise, Volta or pnpm installed', async () => {
+    seed({ codex: { installed: '0.177.0', latest: '0.180.0' } });
+    process.env.VOLTA_HOME = join(tmp, 'volta');
+    process.env.PNPM_HOME = join(tmp, 'pnpm');
+    mkdirSync(join(tmp, 'pnpm', 'global'), { recursive: true });
+    for (const path of [join(tmp, 'mise', 'shims', 'codex.exe'), join(tmp, 'volta', 'bin', 'codex.exe'), join(tmp, 'pnpm', 'codex.cmd')]) {
+      const { deps, runs } = makeDeps(undefined, { platform: 'win32', probe: () => ({ found: true, path, version: 'codex 0.177.0' }) });
+      expect(await updateAgents({}, deps)).toEqual({ lines: ['codex: installed by another tool; update it there'], failed: false });
+      expect(runs).toEqual([]);
+    }
   });
 
   it('on Windows prints the npm command when npm installed the program beside its shim', async () => {

@@ -233,6 +233,9 @@ export function reconcileWithPane(
     const { reason: _reason, ...working } = record;
     return { ...working, state: 'working' };
   }
+  // A choice dialog the screen no longer shows, with no final entry from the provider: the screen decides again.
+  // A screen that cannot be read shows no dialog either, so the record is not kept on it.
+  if (record.state === 'waiting' && record.reason === 'choice_dialog' && !pane.choiceOpen) return null;
   // A working record the hook never closed: the idle screen decides.
   if (record.state === 'working' && pane.idle && nowMs - Date.parse(record.updated_at) > PROVIDER_STATE_STALE_MS) {
     return null;

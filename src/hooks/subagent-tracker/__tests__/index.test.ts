@@ -896,6 +896,58 @@ describe("subagent-tracker", () => {
       expect(state.total_completed).toBe(1);
     });
 
+    it("does not count a stop again for an agent already reaped as stale", () => {
+      const sid = "session-late-stop-after-reap";
+      processSubagentStart({
+        session_id: sid,
+        transcript_path: join(testDir, "transcript.jsonl"),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStart" as const,
+        agent_id: "agent-late",
+        agent_type: "oh-my-claudecode:executor",
+        prompt: "do slow work",
+      });
+      flushPendingWrites();
+      const started = readTrackingState(testDir, sid);
+      started.agents.find((a) => a.agent_id === "agent-late")!.started_at = new Date(
+        Date.now() - 31 * 60 * 1000,
+      ).toISOString();
+      // Write the cut-back start straight to disk: a pending write would be merged with the newer disk entry and keep its started_at.
+      writeFileSync(getStateFilePath(testDir, sid), JSON.stringify(started));
+
+      // An unmatched stop reaps agent-late: it has been running for more than 30 minutes.
+      processSubagentStop({
+        session_id: sid,
+        transcript_path: join(testDir, "transcript.jsonl"),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStop" as const,
+        agent_id: "native-fork-agent-id",
+        output: "fork done",
+      });
+      flushPendingWrites();
+      const reaped = readTrackingState(testDir, sid);
+      expect(reaped.agents.find((a) => a.agent_id === "agent-late")?.status).toBe("failed");
+      const counted = { completed: reaped.total_completed, failed: reaped.total_failed };
+
+      // The late stop of the reaped agent keeps its status and leaves the counters as they were.
+      processSubagentStop({
+        session_id: sid,
+        transcript_path: join(testDir, "transcript.jsonl"),
+        cwd: testDir,
+        permission_mode: "default",
+        hook_event_name: "SubagentStop" as const,
+        agent_id: "agent-late",
+        agent_type: "oh-my-claudecode:executor",
+        output: "late done",
+      });
+      flushPendingWrites();
+      const finished = readTrackingState(testDir, sid);
+      expect(finished.agents.find((a) => a.agent_id === "agent-late")?.status).toBe("failed");
+      expect({ completed: finished.total_completed, failed: finished.total_failed }).toEqual(counted);
+    });
+
     it("leaves running agents alone and records the unmatched fork stop with its agent_type", () => {
       for (const [id, type] of [
         ["exec-1", "oh-my-claudecode:executor"],

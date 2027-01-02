@@ -1563,7 +1563,13 @@ describe('recovery pane rollback evidence', () => {
 
   // A split pane an earlier attempt of this recovery recorded, and a decision record that cannot be read. The recovery must
   // end before it splits again; the recorded pane is the only thing it may touch.
-  async function seedUnreadableDecisionWithEarlierSplit(teamName: string, requestId: string, recoveryId: string): Promise<() => Promise<unknown>> {
+  // `corrupt` writes a decision record that is not JSON. `system-error` makes the decision path a directory, so reading it fails with EISDIR.
+  async function seedUnreadableDecisionWithEarlierSplit(
+    teamName: string,
+    requestId: string,
+    recoveryId: string,
+    decision: 'corrupt' | 'system-error' = 'corrupt',
+  ): Promise<() => Promise<unknown>> {
     await seedLayoutCleanupFailure(teamName);
     reserveRecoveryRequest(cwd, requestId, { operation: 'recover-worker',
       workspaceHash: createHash('sha256').update(cwd).digest('hex'), teamName, workerName: 'worker-1', instanceId: TEAM_INSTANCE_ID }, recoveryId);
@@ -1571,7 +1577,8 @@ describe('recovery pane rollback evidence', () => {
     await recordRecoveryPaneSplit({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID }, recoveryId, 'earlier-attempt', '%2');
     const decisionPath = absPath(cwd, TeamPaths.recoveryConversation(teamName, recoveryId));
     mkdirSync(join(decisionPath, '..'), { recursive: true });
-    writeFileSync(decisionPath, 'not json');
+    if (decision === 'corrupt') writeFileSync(decisionPath, 'not json');
+    else mkdirSync(decisionPath);
     return () => executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID, resumeConversation: true });
   }
 
@@ -1600,6 +1607,23 @@ describe('recovery pane rollback evidence', () => {
     const execute = await seedUnreadableDecisionWithEarlierSplit(teamName, requestId, recoveryId);
     // %2 stays alive: the kill fails and the pane is not proven dead.
     await expect(execute()).resolves.toMatchObject({ outcome: 'failed', error: 'worker_cleanup_incomplete', recoveryId });
+    expect(paneMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
+    expect(paneSplitRecords(teamName, recoveryId)).toEqual(['earlier-attempt.json']);
+  });
+
+  it('retries, and stops no pane, when the decision record fails with a system error rather than holding corrupt content', async () => {
+    cwd = realpathSync.native(createTempDir(join(tmpdir(), 'recovery-decision-system-error-')));
+    const teamName = 'decision-system-error-team';
+    const requestId = 'decision-system-error-request';
+    const recoveryId = 'decision-system-error-recovery';
+    const execute = await seedUnreadableDecisionWithEarlierSplit(teamName, requestId, recoveryId, 'system-error');
+    const restoreKill = killPanesCleanly();
+    try {
+      await expect(execute()).resolves.toMatchObject({ outcome: 'failed', error: 'worker_cleanup_incomplete', recoveryId });
+    } finally {
+      restoreKill();
+    }
+    expect(paneMocks.killOwnedWorkerPane).not.toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
     expect(paneMocks.splitTeamWorkerPaneWithEvidence).not.toHaveBeenCalled();
     expect(paneSplitRecords(teamName, recoveryId)).toEqual(['earlier-attempt.json']);
   });
@@ -2116,6 +2140,48 @@ describe('recovery of a parked worker', () => {
     expect(JSON.parse(readFileSync(configPath, 'utf8')).active_recovery).toMatchObject({ recovery_id: recoveryId, worker_name: 'worker-1' });
   });
 
+  it('writes the conversation decision of a recovery whose parked record names no conversation', async () => {
+    cwd = realpathSync.native(createTempDir(join(tmpdir(), 'recovery-parked-no-conversation-')));
+    const teamName = 'parked-no-conversation-team';
+    const requestId = 'parked-no-conversation-request';
+    const recoveryId = 'parked-no-conversation-recovery';
+    const configPath = absPath(cwd, TeamPaths.config(teamName));
+    const now = new Date().toISOString();
+    await reservePersistedTeamInstance(teamName, cwd);
+    writeFixtureConfig(teamName, configPath, { ...launchMetadata, parked: parkedRecord('%5') }, {
+      active_recovery: {
+        request_id: requestId,
+        recovery_id: recoveryId,
+        worker_name: 'worker-1',
+        owner_epoch: 1,
+        owner_nonce: 'no-conversation-owner',
+        phase: 'reserved',
+        state_revision: 1,
+        created_at: now,
+        updated_at: now,
+        original_pane_id: '%1',
+      },
+    });
+    await activatePersistedTeamInstance(teamName, cwd);
+    const priorAttempt = await runExitedPriorLaunch(teamName, '%5', 'claude');
+    attachLaunchAttempt(configPath, priorAttempt.attempt_id);
+    await retireCurrentWorkerLaunch(priorAttempt);
+    reserveRecoveryRequest(cwd, requestId, {
+      operation: 'recover-worker',
+      workspaceHash: createHash('sha256').update(cwd).digest('hex'),
+      teamName,
+      workerName: 'worker-1',
+      instanceId: TEAM_INSTANCE_ID,
+    }, recoveryId);
+    paneMocks.setPaneLiveness('%5', 'dead');
+    paneMocks.setPaneLiveness('%2', 'alive');
+    // The parked record has no conversation, so the decision is written fresh, as for a worker that never had one.
+    await expect(executeRecoverDeadWorkerV2Owner({ teamName, cwd, workerName: 'worker-1', requestId, instanceId: TEAM_INSTANCE_ID, resumeConversation: true }))
+      .resolves.toMatchObject({ outcome: 'failed', error: 'spawn_failed', recoveryId });
+    const decision = JSON.parse(readFileSync(absPath(cwd, TeamPaths.recoveryConversation(teamName, recoveryId)), 'utf8'));
+    expect(decision).toMatchObject({ recovery_id: recoveryId, conversation: 'fresh' });
+  });
+
   it('answers team_mutation_busy while the team is stopping and touches no pane', async () => {
     const { configPath, recoveryId, result } = await recoverWhileSleeping('stopping', 'stopping');
     // Before the sleep check existed, the recovery reached liveness and stopped there with worker_liveness_unknown.
@@ -2272,6 +2338,12 @@ describe('recovery onto a Codex folder trust dialog', () => {
       recoveryId,
     });
     expect(paneMocks.spawnOwnedWorkerInPane).toHaveBeenCalledTimes(1);
+    // The replacement pane that showed the dialog is closed, and the task stays with its owner.
+    expect(paneMocks.killOwnedWorkerPane).toHaveBeenCalledWith(expect.objectContaining({ paneId: '%2' }));
+    expect(JSON.parse(readFileSync(absPath(cwd, TeamPaths.taskFile(teamName, '1')), 'utf8'))).toMatchObject({
+      owner: 'worker-1',
+      status: 'pending',
+    });
     expect(JSON.parse(readFileSync(configPath, 'utf8')).active_recovery).toBeUndefined();
   });
 });

@@ -116,6 +116,23 @@ function armActionsBeforeRun(directory: string, sessionId: string): void {
   });
 }
 
+/** The worker exit records of a directory; empty until a worker writes one. */
+function workerExitRecords(directory: string): string {
+  const file = join(sessionEndJobsDirectory(directory), 'worker-exits.jsonl');
+  return existsSync(file) ? readFileSync(file, 'utf8') : '';
+}
+
+/** Runs `run` as on a platform with no kernel boot id (macOS, Windows), where the boot identity of a job is null. */
+async function onPlatformWithoutBootId(run: () => Promise<void>): Promise<void> {
+  const original = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', { configurable: true, value: 'darwin' });
+  try {
+    await run();
+  } finally {
+    if (original) Object.defineProperty(process, 'platform', original);
+  }
+}
+
 afterEach(() => {
   vi.clearAllMocks();
   releaseFaults.remaining = 0;
@@ -1277,6 +1294,47 @@ describe('SessionEnd durable worker', () => {
     expect(readFileSync(join(sessionEndJobsDirectory(directory), 'worker-exits.jsonl'), 'utf8')).toContain('"outcome":"team-cleanup-skipped"');
   });
 
+  it('a team cleanup of a job recorded with no boot id is judged by the boot time: a job of an earlier boot is kept and recorded as skipped', async () => {
+    vi.stubEnv('OMC_KEEP_TEAMS_AFTER_RESTART', '1');
+    vi.stubEnv('OMC_SESSION_END_TEST_BOOT_ID', '');
+    const directory = project();
+    const sessionId = 'team-skipped-without-boot-id';
+    expect(prepareCoreManifest(directory, sessionId, { initialTeamNames: ['old-team'] })).not.toBeNull();
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    // The job was written by a boot that began long before this one; the kernel gave no boot id then or now.
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.boot = { id: null, time: 1, sessionStartedAt: null };
+    })).not.toBeNull();
+    armActionsBeforeRun(directory, sessionId);
+
+    await onPlatformWithoutBootId(() => processSessionEndWorker({ directory, sessionId }));
+
+    expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
+    expect(workerExitRecords(directory)).toContain('"outcome":"team-cleanup-skipped"');
+  });
+
+  it('a job of a session resumed after a restart leaves its team alone and records no skip', async () => {
+    vi.stubEnv('OMC_KEEP_TEAMS_AFTER_RESTART', '1');
+    vi.stubEnv('OMC_SESSION_END_TEST_BOOT_ID', 'boot-now');
+    const directory = project();
+    const sessionId = 'team-resumed-after-restart';
+    const first = prepareCoreManifest(directory, sessionId, { initialTeamNames: ['old-team'] })!;
+    expect(sealCoreManifest(directory, sessionId)).not.toBeNull();
+    expect(sealWikiManifest(directory, sessionId)).not.toBeNull();
+    expect(mutateSessionEndJob(directory, sessionId, readSessionEndJob(directory, sessionId)!.revision, (job) => {
+      job.boot = { id: 'boot-before', time: 1, sessionStartedAt: null };
+    })).not.toBeNull();
+    // The session starts again after the job was created, and its worker runs without a new end.
+    markSessionStarted(directory, sessionId, new Date(Date.parse(first.createdAt) + 1_000).toISOString());
+    armActionsBeforeRun(directory, sessionId);
+
+    await processSessionEndWorker({ directory, sessionId });
+
+    expect(actions.cleanupSessionOwnedTeams).not.toHaveBeenCalled();
+    expect(workerExitRecords(directory)).not.toContain('team-cleanup-skipped');
+  });
+
   describe('runner supersession', () => {
     it('a runner stops once a later end refreshes its claim, and keeps running while its claim holds', () => {
       const directory = project();
@@ -1394,6 +1452,24 @@ describe('SessionEnd durable worker', () => {
       const env = workerEnvironment();
 
       expect(env.UNRELATED_VAR).toBeUndefined();
+    });
+
+    it('hands the team-cleanup switches from the worker to the team-cleanup runner and to no other action', () => {
+      project();
+      const saved = process.env;
+      process.env = { ...saved, OMC_KEEP_TEAMS_AFTER_RESTART: '1', OMC_RECOVER: '1', OMC_TEAM_KILL_PANE_TREE: '1' };
+      try {
+        const worker = workerEnvironment();
+        expect(worker).toMatchObject({ OMC_KEEP_TEAMS_AFTER_RESTART: '1', OMC_RECOVER: '1', OMC_TEAM_KILL_PANE_TREE: '1' });
+        // The action runner reads its environment from the worker's process.env, so the team cleanup runs from the worker's environment.
+        process.env = worker;
+        expect(runnerEnvironment({ actionName: 'team-cleanup', action: { payload: {} } } as unknown as Parameters<typeof runnerEnvironment>[0]))
+          .toMatchObject({ OMC_KEEP_TEAMS_AFTER_RESTART: '1', OMC_RECOVER: '1', OMC_TEAM_KILL_PANE_TREE: '1' });
+        expect(runnerEnvironment({ actionName: 'python-cleanup', action: { payload: {} } } as unknown as Parameters<typeof runnerEnvironment>[0]))
+          .not.toHaveProperty('OMC_KEEP_TEAMS_AFTER_RESTART');
+      } finally {
+        process.env = saved;
+      }
     });
 
     it('passes OMC_ATTENTION to the detached worker, which runs the foreground cleanup', () => {

@@ -137,6 +137,7 @@ function probeGitRoot(directory) {
   // consumer (guardrails, watchdog, session restore) at ~/.omc.
   const fsRoot = findGitRootFs(directory);
   if (!fsRoot) return null;
+  // 2000 ms on purpose, unlike the memory probes' 5000 ms: the inline state root is resolved in hooks with a 5 s budget (budget-gate.mjs).
   const { top, absent } = gitTopLevelBySpawn(directory, 2000);
   return { root: top || fsRoot, gitAbsent: absent };
 }

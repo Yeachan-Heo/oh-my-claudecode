@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { TeamSnapshotV2 } from '../runtime-v2.js';
-import type { ProviderStateRecord } from '../provider-state.js';
+import { reconcileWithPane, type ProviderStateRecord } from '../provider-state.js';
 import type { TeamTask } from '../types.js';
 import {
   deriveWorkerAttention,
@@ -13,6 +13,7 @@ import {
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
 
 const NOW = Date.parse('2026-12-30T21:00:00.000Z');
+const MINUTE_MS = 60_000;
 const minutesAgo = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
 
 function worker(overrides: Partial<SnapshotWorker> & Pick<SnapshotWorker, 'name'>): SnapshotWorker {
@@ -64,7 +65,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'the worker process has exited',
         since: minutesAgo(5),
         task_ids: ['1'],
-        key: 'dead:worker-1:1',
+        key: 'dead:worker-1::1',
       },
     ]);
   });
@@ -81,7 +82,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'needs API decision',
         since: minutesAgo(10),
         task_ids: ['2'],
-        key: 'blocked:worker-2:needs API decision',
+        key: `blocked:worker-2:needs API decision:${minutesAgo(10)}`,
       },
     ]);
   });
@@ -98,7 +99,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'the worker reported failed without a reason',
         since: null,
         task_ids: ['2'],
-        key: 'blocked:worker-2:the worker reported failed without a reason',
+        key: 'blocked:worker-2:the worker reported failed without a reason:',
       },
     ]);
   });
@@ -339,7 +340,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'the worker process has exited',
         since: minutesAgo(5),
         task_ids: ['11'],
-        key: 'dead:worker-10:11',
+        key: 'dead:worker-10::11',
       },
     ]);
   });
@@ -462,7 +463,7 @@ describe('deriveWorkerAttention', () => {
         reason: 'the worker reported blocked without a reason',
         since: null,
         task_ids: ['2'],
-        key: 'blocked:worker-2:the worker reported blocked without a reason',
+        key: 'blocked:worker-2:the worker reported blocked without a reason:',
       },
     ]);
     expect(entries.map((entry) => formatWorkerAttention(entry, NOW))).toEqual([
@@ -770,6 +771,22 @@ describe('deriveWorkerAttention: provider state', () => {
     expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
   });
 
+  it('provider_error row: a failed turn on a busy pane is not reported, because the worker works again', () => {
+    const failed = providerState({ state: 'failed', reason: 'usage_limit_exceeded', updated_at: minutesAgo(4) });
+    const working = snapshotOf(
+      [worker({ name: 'worker-2', paneState: 'busy', assignedTasks: ['2'], providerState: failed })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(working, { now: NOW })).toEqual([]);
+
+    // Positive control: the same failed turn on an idle pane is still a provider error.
+    const idle = snapshotOf(
+      [worker({ name: 'worker-2', paneState: 'idle', assignedTasks: ['2'], providerState: failed })],
+      [task('2', 'in_progress', { owner: 'worker-2' })],
+    );
+    expect(deriveWorkerAttention(idle, { now: NOW }).map((entry) => entry.kind)).toEqual(['provider_error']);
+  });
+
   it('one entry when the recorded provider error and a failed state both exist: the recorded error wins', () => {
     const snapshot = snapshotOf(
       [
@@ -874,6 +891,22 @@ describe('deriveWorkerAttention: provider state', () => {
       [],
     );
     expect(deriveWorkerAttention(snapshot, { now: NOW }).map((entry) => entry.kind)).toEqual(['waiting']);
+  });
+
+  it('waiting row: a choice dialog the screen no longer shows gives no entry, even without a final entry', () => {
+    const record = providerState({ state: 'waiting', reason: 'choice_dialog', turn_id: 'turn-9', updated_at: minutesAgo(600) });
+    const closed = reconcileWithPane(record, { busy: false, idle: true, choiceOpen: false }, NOW);
+    const snapshot = snapshotOf([worker({ name: 'worker-1', providerState: closed ?? undefined })], []);
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
+
+  it('waiting row: a choice dialog still on screen keeps its entry however old its record is', () => {
+    const record = providerState({ state: 'waiting', reason: 'choice_dialog', turn_id: 'turn-9', updated_at: minutesAgo(600) });
+    const open = reconcileWithPane(record, { busy: false, idle: true, choiceOpen: true }, NOW);
+    const snapshot = snapshotOf([worker({ name: 'worker-1', providerState: open ?? undefined })], []);
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([
+      expect.objectContaining({ kind: 'waiting', key: 'waiting:worker-1:turn-9' }),
+    ]);
   });
 
   it('waiting row: a waiting record older than 30 minutes no longer hides the worker other attention', () => {
@@ -1095,6 +1128,92 @@ describe('deriveWorkerAttention: remote link', () => {
       },
     ]);
   });
+
+  // Fails on the previous code: a stall reason that is an array reached the reason, and formatWorkerAttention threw on it.
+  it('a stall reason that is not text gives the fixed reason text, and the line still formats', () => {
+    const snapshot = snapshotOf(
+      [
+        worker({
+          name: 'worker-11',
+          stallReason: ['no_work_start_evidence'] as unknown as SnapshotWorker['stallReason'],
+          unchangedSince: minutesAgo(10),
+          status: { state: 'working', updated_at: minutesAgo(12) },
+          assignedTasks: ['12'],
+        }),
+      ],
+      [task('12', 'pending', { owner: 'worker-11' })],
+    );
+    const entries = deriveWorkerAttention(snapshot, { now: NOW, stallGraceMs: 0 });
+    expect(entries).toEqual([
+      {
+        worker: 'worker-11',
+        kind: 'not_reporting',
+        reason: 'the worker stopped reporting without a reason',
+        since: minutesAgo(12),
+        task_ids: ['12'],
+        key: 'not_reporting:worker-11:unknown',
+      },
+    ]);
+    expect(formatWorkerAttention(entries[0], NOW)).toBe(
+      `attention worker=worker-11 kind=not_reporting tasks=1 since=${minutesAgo(12)} for=12m reason="the worker stopped reporting without a reason"`,
+    );
+  });
+
+  // Fails on the previous code: the dead and blocked keys named no launch and no report, so a new launch had the same key.
+  it('a new launch of a worker with the same tasks gets new dead and blocked keys', () => {
+    const deadKeys = (attempt: string): string[] =>
+      deriveWorkerAttention(
+        snapshotOf(
+          [
+            worker({
+              name: 'worker-1',
+              liveness: 'dead',
+              providerLiveness: 'dead',
+              assignedTasks: ['1'],
+              status: { state: 'working', updated_at: minutesAgo(20), launch_attempt_id: attempt },
+            }),
+          ],
+          [task('1', 'in_progress', { owner: 'worker-1' })],
+        ),
+        { now: NOW },
+      ).map((entry) => entry.key);
+    expect(deadKeys('attempt-1')).toEqual(['dead:worker-1:attempt-1:1']);
+    expect(deadKeys('attempt-2')).toEqual(['dead:worker-1:attempt-2:1']);
+
+    const blockedKeys = (updatedAt: string): string[] =>
+      deriveWorkerAttention(
+        snapshotOf(
+          [worker({ name: 'worker-2', status: { state: 'blocked', reason: 'needs API decision', updated_at: updatedAt }, assignedTasks: ['2'] })],
+          [task('2', 'blocked', { owner: 'worker-2' })],
+        ),
+        { now: NOW },
+      ).map((entry) => entry.key);
+    expect(blockedKeys(minutesAgo(20))).toEqual([`blocked:worker-2:needs API decision:${minutesAgo(20)}`]);
+    expect(blockedKeys(minutesAgo(5))).not.toEqual(blockedKeys(minutesAgo(20)));
+  });
+
+  // Fails on the previous code: the kind did not exist, so a worker whose screen stayed unreadable never ended a wait.
+  it('an unreadable screen gives unreadable_screen once the wait has seen it unreadable for the silence threshold', () => {
+    const snapshot = snapshotOf(
+      [worker({ name: 'worker-7', paneState: undefined, assignedTasks: ['8'] })],
+      [task('8', 'in_progress', { owner: 'worker-7' })],
+    );
+    const unreadableFor = (minutes: number) => new Map([['worker-7', NOW - minutes * MINUTE_MS]]);
+
+    expect(deriveWorkerAttention(snapshot, { now: NOW, unreadableSince: unreadableFor(29) })).toEqual([]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW, unreadableSince: unreadableFor(30) })).toEqual([
+      {
+        worker: 'worker-7',
+        kind: 'unreadable_screen',
+        reason: 'the screen has not been readable for 30m',
+        since: minutesAgo(30),
+        task_ids: ['8'],
+        key: 'unreadable_screen:worker-7',
+      },
+    ]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW, silenceMs: 0, unreadableSince: unreadableFor(60) })).toEqual([]);
+    expect(deriveWorkerAttention(snapshot, { now: NOW })).toEqual([]);
+  });
 });
 
 describe('isWorkerDead', () => {
@@ -1236,6 +1355,14 @@ describe('formatWorkerAttention', () => {
     expect(line).toBe('attention worker=w kind=blocked tasks=0 since=unknown reason="before after"');
     expect(line).not.toContain('hidden title');
     expect(line).not.toMatch(/[\u0000-\u001f\u007f-\u009f]/);
+  });
+
+  it.each([
+    ['a number', 123],
+    ['null', null],
+  ])('names a reason that is %s as unknown instead of throwing', (_label, reason) => {
+    const entry = { worker: 'w', kind: 'blocked', reason, since: null, task_ids: [], key: 'k' } as unknown as WorkerAttention;
+    expect(formatWorkerAttention(entry, NOW)).toBe('attention worker=w kind=blocked tasks=0 since=unknown reason="unknown"');
   });
 
   it('keeps the text after an unterminated U+009D opener visible', () => {

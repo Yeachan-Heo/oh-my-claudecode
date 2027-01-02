@@ -43,6 +43,7 @@ const DECIMAL_SECONDS = /^\d+(\.\d+)?$/;
 const SLACK_NO = new Set(["ratelimited", "service_unavailable"]);
 const SLACK_REFUSED = new Set(["invalid_auth", "token_revoked", "account_inactive"]);
 const SLACK_UNKNOWN = new Set(["internal_error", "fatal_error", "request_timeout"]);
+const SLACK_CHAT_REFUSED = new Set(["channel_not_found", "not_in_channel", "is_archived"]);
 const NETWORK_NO = new Set([
   "ENOTFOUND",
   "EAI_AGAIN",
@@ -61,6 +62,23 @@ export function httpRetry(status: number, info: { retryAfter?: string | null; bo
   if (status === 429 || status === 503) return hint("no", afterMs);
   if (status === 408 || (status >= 500 && status <= 599)) return hint("unknown", afterMs);
   return undefined;
+}
+
+/**
+ * What a refusal for good covers: the part it came with, or the whole chat, so every later part is refused too. A refusal
+ * whose scope cannot be told from its code is "part". A part refusal of a split message may come with the retry hint of the
+ * parts after it.
+ */
+export type RefusalScope = "part" | "chat";
+
+/** Scope of a refusal by HTTP status: 403 and 404 mean the bot is out of the chat or the chat is gone. Other statuses refuse the part only. */
+export function httpRefusalScope(status: number): RefusalScope {
+  return status === 403 || status === 404 ? "chat" : "part";
+}
+
+/** Scope of a refusal by Slack `error` code: a channel the bot cannot post to refuses the whole chat. Other codes refuse the part only. */
+export function slackRefusalScope(code: string | undefined): RefusalScope {
+  return code !== undefined && SLACK_CHAT_REFUSED.has(code) ? "chat" : "part";
 }
 
 /** Hint for a Slack `error` code. Codes outside the table return `undefined`. */

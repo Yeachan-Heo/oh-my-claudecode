@@ -31,6 +31,7 @@ import { normalizeTeamGovernance } from './governance.js';
 import { isValidPersistedMaxWorkers, migrateTeamConfigRevision, readRevisionedTeamConfig, saveTeamConfigAtRevision } from './monitor.js';
 import { atomicWriteJson } from './fs-utils.js';
 import { withProcessIdentityFileLock } from './process-identity-lock.js';
+import { logSwallowedError } from '../lib/swallowed-error.js';
 import { loadCurrentWorkerLaunchAttempt } from './worker-launch-ack.js';
 import { mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
 import type { CliAgentType } from './model-contract.js';
@@ -1142,6 +1143,22 @@ export async function teamReopenFailedTask(
   });
 }
 
+/** Lock attempts the question lease makes while another writer holds the task lock. */
+const QUESTION_LEASE_LOCK_ATTEMPTS = 5;
+
+/**
+ * Takes the task claim lock for a question lease. A busy lock is retried a few times with a short pause;
+ * when it is still busy after the last attempt the result is not ok.
+ */
+async function withQuestionLeaseLock<T>(teamName: string, taskId: string, cwd: string, fn: () => Promise<T>) {
+  let result = await withTaskClaimLock(teamName, taskId, cwd, fn);
+  for (let attempt = 1; !result.ok && attempt < QUESTION_LEASE_LOCK_ATTEMPTS; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50 * attempt));
+    result = await withTaskClaimLock(teamName, taskId, cwd, fn);
+  }
+  return result;
+}
+
 function claimExtensionDeps(teamName: string, cwd: string) {
   return {
     teamName,
@@ -1173,13 +1190,16 @@ export async function teamRenewTaskClaim(
 /**
  * Gives every task the worker holds in progress the question lease, so a claim
  * survives the wait for the leader's answer. A refused extension (dead lease,
- * recovery, lost ownership) leaves that task as it is and does not throw.
+ * recovery, lost ownership, busy lock) leaves that task as it is, is logged with
+ * the task id and the refusal code, and does not throw.
  */
 export async function teamExtendClaimForQuestion(teamName: string, workerName: string, cwd: string): Promise<void> {
   const tasks = await teamListTasks(teamName, cwd);
+  const deps = { ...claimExtensionDeps(teamName, cwd), withTaskClaimLock: withQuestionLeaseLock };
   for (const task of tasks) {
     if (task.status !== 'in_progress' || task.owner !== workerName) continue;
-    await extendClaimForQuestionImpl(task.id, workerName, claimExtensionDeps(teamName, cwd));
+    const result = await extendClaimForQuestionImpl(task.id, workerName, deps);
+    if (!result.ok) logSwallowedError(`team.team-ops extendClaimForQuestion task ${task.id} refused`, result.error);
   }
 }
 

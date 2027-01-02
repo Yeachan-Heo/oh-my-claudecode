@@ -1025,12 +1025,15 @@ describe('monitorTeamV2 pane-based stall inference', () => {
       expect(snapshot?.nonReportingWorkers).toEqual([]);
     });
 
-    it('flags an idle record whose pane shows neither a prompt nor work', async () => {
+    it('flags an idle record whose pane shows neither a prompt nor work, and names the screen unknown rather than idle at prompt', async () => {
       const snapshot = await monitorCodexWorker('omc-runtime-v2-provider-idle-quiet-', 'loose output\n', {
         state: providerRecord('idle'),
       });
 
       expect(snapshot?.nonReportingWorkers).toEqual(['worker-1']);
+      expect(snapshot?.recommendations).toContain(
+        'Investigate worker-1: assigned work but no work-start evidence; pane is screen unknown',
+      );
     });
 
     it('reports a failed turn with its reason and does not flag the silent worker', async () => {

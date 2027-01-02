@@ -20,6 +20,7 @@ import {
   DEFAULT_SILENCE_MS,
   STALL_GRACE_MS,
   deriveWorkerAttention,
+  isScreenUnreadable,
   isWorkerDead,
   silenceStartMs,
   workableTaskIds,
@@ -38,7 +39,10 @@ import type { TeamConfig, TeamSleepState } from './types.js';
 
 /** Pause between monitor rounds while nothing needs attention. */
 export const TEAM_WAIT_POLL_MS = 5_000;
-/** A reported condition stays quiet for this long before it may end a wait again. */
+/**
+ * A reported condition stays quiet for this long before it may end a wait again. A provider error is the exception: its key names
+ * its own record, so the reported record never ends a wait again and only a new record does.
+ */
 export const TEAM_WAIT_REMIND_MS = 2 * 60 * 60_000;
 /** A recovery record younger than this hides the dead entry of the worker it replaces. */
 export const RECOVERY_QUIET_MS = 5 * 60_000;
@@ -52,7 +56,13 @@ const QUESTION_TEXT_MAX_CHARS = 500;
  * Attention kinds that a worker with an open question does not end the wait with: it waits for the leader's answer.
  * Their keys are not reported either, so the blockage alarms at once after the answer.
  */
-const SILENCED_WHILE_ASKING: ReadonlySet<WorkerAttentionKind> = new Set(['blocked', 'waiting', 'not_reporting', 'silent']);
+const SILENCED_WHILE_ASKING: ReadonlySet<WorkerAttentionKind> = new Set([
+  'blocked',
+  'waiting',
+  'not_reporting',
+  'silent',
+  'unreadable_screen',
+]);
 
 /** Reasons that end a wait, in the order they are checked. */
 export const TEAM_WAIT_REASONS = [
@@ -71,6 +81,7 @@ export const TEAM_WAIT_REASONS = [
   'worker_remote_work_held',
   'worker_not_reporting',
   'worker_silent',
+  'worker_unreadable_screen',
   'team_idle',
   'timeout',
 ] as const;
@@ -94,6 +105,7 @@ const ATTENTION_REASON: Partial<Record<WorkerAttentionKind, TeamWaitReason>> = {
   remote_work_held: 'worker_remote_work_held',
   not_reporting: 'worker_not_reporting',
   silent: 'worker_silent',
+  unreadable_screen: 'worker_unreadable_screen',
 };
 
 /** Attention reasons in table order; the first new one ends the wait. */
@@ -107,6 +119,7 @@ const ATTENTION_REASON_ORDER: readonly TeamWaitReason[] = [
   'worker_remote_work_held',
   'worker_not_reporting',
   'worker_silent',
+  'worker_unreadable_screen',
 ];
 
 type SnapshotWorker = TeamSnapshotV2['workers'][number];
@@ -366,8 +379,11 @@ function isFreeWorker(
 ): boolean {
   if (isWorkerDead(worker)) return true;
   if (asking) return false;
-  // A provider error stops the worker, and a waiting one needs an answer: its idle pane does not mean it is free.
-  if (attention?.kind === 'provider_error' || attention?.kind === 'waiting') return false;
+  // A provider error stops the worker: its idle pane does not mean it is free.
+  if (attention?.kind === 'provider_error') return false;
+  // A waiting worker with an open task waits for the answer; one with no open task holds nothing but its question.
+  const waitingWithoutTask = attention?.kind === 'waiting' && attention.task_ids.length === 0;
+  if (attention?.kind === 'waiting' && !waitingWithoutTask) return false;
   // A worker whose remote link is down still works on its host: neither its pane nor its silence frees it.
   if (worker.remoteLink?.state === 'reconnecting') return false;
   // Held work that can start waits for a fix in the leader: the worker is not free, and recovering it would refuse its verdict.
@@ -380,9 +396,11 @@ function isFreeWorker(
   ) {
     return false;
   }
+  if (waitingWithoutTask) return true;
   if (
     attention &&
     attention.kind !== 'silent' &&
+    attention.kind !== 'unreadable_screen' &&
     attention.kind !== 'remote_disconnected' &&
     worker.paneState !== 'busy'
   ) {
@@ -472,6 +490,7 @@ function reasonStep(reason: TeamWaitReason, team: string, blockedIds: string[], 
       return `The leader's worker branch does not take the worker's commits. Do what the worker's reason in this result says, then run ${waitAgain()}.`;
     case 'worker_not_reporting':
     case 'worker_silent':
+    case 'worker_unreadable_screen':
       return `Look at the worker pane before you act; nothing was stopped. Then run ${waitAgain()}.`;
     case 'team_idle':
       return 'Open tasks remain but no worker is on them. Assign, unblock or recover them before you wait again.';
@@ -561,6 +580,8 @@ export async function waitForTeam(
 
   let failures = 0;
   let lastError = '';
+  // When each worker's screen was first seen unreadable in this wait; a readable screen starts over.
+  const unreadableSince = new Map<string, number>();
   // Keys and dead keys of the previous successful round; null or empty after a failed round.
   let previousKeys: Set<string> | null = null;
   let previousDeadKeys = new Set<string>();
@@ -608,6 +629,12 @@ export async function waitForTeam(
         await release();
         return failure('monitor_failed', lastError);
       }
+      // The timeout ends the wait even while the state cannot be read: no round is left to check it in.
+      const failedAt = now();
+      if (options.timeoutMs !== undefined && failedAt - startedAt >= options.timeoutMs) {
+        await release();
+        return done('timeout', failedAt, null, [], []);
+      }
       await sleep(TEAM_WAIT_POLL_MS);
       continue;
     }
@@ -637,10 +664,16 @@ export async function waitForTeam(
 
     const recovering = recoveringWorker(cfg, at);
     const sleeping = sleepInProgress(cfg);
-    const attention = deriveWorkerAttention(snap, { now: at, silenceMs: options.silenceMs }).filter(
+    for (const worker of snap.workers) {
+      if (!isScreenUnreadable(worker)) unreadableSince.delete(worker.name);
+      else if (!unreadableSince.has(worker.name)) unreadableSince.set(worker.name, at);
+    }
+    const attention = deriveWorkerAttention(snap, { now: at, silenceMs: options.silenceMs, unreadableSince }).filter(
       (entry) => !(entry.kind === 'dead' && (entry.worker === recovering || sleeping)),
     );
     const attentionByWorker = new Map(attention.map((entry) => [entry.worker, entry] as const));
+    // A provider error's key names its record: once reported, the same key is never new again.
+    const errorKeys = new Set(attention.filter((entry) => entry.kind === 'provider_error').map((entry) => entry.key));
     const deadKeys = new Set(attention.filter((entry) => entry.kind === 'dead').map((entry) => entry.key));
     // A dead entry counts only when the same key was also seen in the previous successful round.
     const visible = attention.filter((entry) => entry.kind !== 'dead' || previousDeadKeys.has(entry.key));
@@ -690,7 +723,8 @@ export async function waitForTeam(
     previousKeys = currentKeys;
     const isNew = (key: string): boolean => {
       const last = Date.parse(reported[key] ?? '');
-      return !Number.isFinite(last) || at - last >= TEAM_WAIT_REMIND_MS;
+      if (!Number.isFinite(last)) return true;
+      return !errorKeys.has(key) && at - last >= TEAM_WAIT_REMIND_MS;
     };
 
     const finish = async (reason: TeamWaitReason, ...extraKeys: string[]): Promise<TeamWaitResult> => {

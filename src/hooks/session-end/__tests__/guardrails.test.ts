@@ -149,6 +149,18 @@ describe('acquireChainSlot — daily N=10 cap', () => {
     expect(existsSync(join(dir, 'chain-intent-h.stopped.json'))).toBe(false);
   });
 
+  it('a stop marker does not block a new launch of the intent', () => {
+    const root = tempStateRoot();
+    writeFileSync(
+      join(root, 'chain-intent-k.stopped.json'),
+      JSON.stringify({ intentId: 'intent-k', reason: 'human-gate:intent-accept', stoppedAt: new Date().toISOString() }),
+    );
+    // The enqueuer decides per ledger whether a halt applies; a new launch takes the slot.
+    const result = acquireChainSlot('intent-k', root);
+    expect(result.allowed).toBe(true);
+    if (result.allowed) releaseChainSlot(result);
+  });
+
   it('a daily-cap rejection releases the serial lock', () => {
     const root = tempStateRoot();
     for (let i = 0; i < DAILY_CHAIN_LIMIT; i++) {

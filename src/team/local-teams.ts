@@ -4,7 +4,7 @@
  * write never stops a team start or a team shutdown; callers log and continue.
  */
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'fs';
-import { join, resolve } from 'path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { safeRealpath } from '../lib/safe-realpath.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { atomicWriteJson } from './fs-utils.js';
@@ -48,6 +48,7 @@ interface IndexedRecord {
 }
 
 const STATE_DIR_DIFFERS = 'team state is not readable from here (OMC_STATE_DIR differs)';
+const STATE_IDENTITY_CHANGED = 'team state is kept under another project identity (the project folder moved or its identity changed)';
 const STATE_DAMAGED = 'the team state is damaged';
 
 function registryDir(): string {
@@ -88,11 +89,36 @@ function readRecords(): IndexedRecord[] {
   return records;
 }
 
-/** Writes the index record. Records whose team state no longer exists are removed first. */
+function isInside(parent: string, child: string): boolean {
+  const rel = relative(resolve(parent), resolve(child));
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/**
+ * A record is stale only when its team folder is gone while the folder that holds it still exists.
+ * A team kept in its project is held by the project folder; a team kept under OMC_STATE_DIR is held
+ * by its state/team folder. A relative state root is read against the process folder, so it says
+ * nothing about the team and the record stays. An unmounted disk takes the holder with it, so it stays too.
+ */
+function isStaleRecord(record: LocalTeamRecord): boolean {
+  const stateRoot = record.team_state_root;
+  if (!isAbsolute(stateRoot) || existsSync(stateRoot)) return false;
+  const holder = isInside(record.cwd, stateRoot) ? record.cwd : dirname(stateRoot);
+  return existsSync(holder);
+}
+
+/** The reason a record's team state is not where this computer computes it. */
+function mismatchReason(record: LocalTeamRecord): string {
+  const customDir = process.env.OMC_STATE_DIR;
+  const expectedBase = customDir ? resolve(customDir) : resolve(record.cwd);
+  return isInside(expectedBase, record.team_state_root) ? STATE_IDENTITY_CHANGED : STATE_DIR_DIFFERS;
+}
+
+/** Writes the index record. Stale records (see isStaleRecord) are removed first. */
 export function registerLocalTeam(record: LocalTeamRecord): void {
   const path = registryPath(record.instance_id);
   for (const entry of readRecords()) {
-    if (!existsSync(entry.record.team_state_root)) rmSync(entry.path, { force: true });
+    if (isStaleRecord(entry.record)) rmSync(entry.path, { force: true });
   }
   atomicWriteJson(path, record);
 }
@@ -139,7 +165,7 @@ export async function readLocalTeams(options: { cwd?: string } = {}): Promise<Lo
     const { team_name: teamName, cwd, team_state_root: stateRoot } = record;
     if (!existsSync(stateRoot)) continue;
     if (safeRealpath(teamStateRoot(cwd, teamName)) !== safeRealpath(stateRoot)) {
-      addUnreadable({ team_name: teamName, cwd, reason: STATE_DIR_DIFFERS });
+      addUnreadable({ team_name: teamName, cwd, reason: mismatchReason(record) });
       continue;
     }
     let config: TeamConfig | null;

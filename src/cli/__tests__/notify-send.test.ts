@@ -8,6 +8,8 @@ const telegram = vi.hoisted(() => ({
   responseBody: JSON.stringify({ ok: true, result: { message_id: 7 } }),
   /** When set, the request fails with this network error instead of an answer. */
   error: undefined as string | undefined,
+  /** When set, a request whose body carries this text is refused with HTTP 400, as Telegram refuses one part of a message. */
+  refusedText: undefined as string | undefined,
 }));
 
 // The handoff gate asks the screen lock of the machine the tests run on. This stands in for that probe; each test sets the state.
@@ -40,11 +42,15 @@ vi.mock("https", async () => {
           setImmediate(() => req.emit("error", new Error(message)));
           return;
         }
+        const refused = telegram.refusedText !== undefined && record.body.includes(telegram.refusedText);
+        const body = refused
+          ? JSON.stringify({ ok: false, description: "Bad Request: message is too long" })
+          : telegram.responseBody;
         setImmediate(() => {
           const res = new EventEmitter() as import("events").EventEmitter & Record<string, unknown>;
-          res.statusCode = telegram.status;
+          res.statusCode = refused ? 400 : telegram.status;
           callback(res);
-          res.emit("data", Buffer.from(telegram.responseBody));
+          res.emit("data", Buffer.from(body));
           res.emit("end");
         });
       };
@@ -130,6 +136,7 @@ const ENV_KEYS = [
   "OMC_NTFY_HANDOFF_IDLE_SECONDS",
   "OMC_NTFY_HANDOFF_PRESENCE_CMD",
   "OMC_NOTIFY_OUTBOX",
+  "OMC_CHANNEL_MEDIA",
   "OMC_WEBHOOK",
   "OMC_HOME",
 ] as const;
@@ -145,10 +152,12 @@ beforeEach(() => {
   delete process.env.CLAUDE_CODE_SESSION_ID;
   delete process.env.OMC_NOTIFY_SEND_FILE_IN_PROJECT;
   delete process.env.OMC_NOTIFY_OUTBOX;
+  delete process.env.OMC_CHANNEL_MEDIA;
   telegram.requests.length = 0;
   telegram.status = 200;
   telegram.responseBody = JSON.stringify({ ok: true, result: { message_id: 7 } });
   telegram.error = undefined;
+  telegram.refusedText = undefined;
   spawned.calls.length = 0;
 });
 
@@ -511,6 +520,29 @@ describe("runNotifySend", () => {
     expect(outcome.code).toBe(1);
     const parsed = JSON.parse(outcome.stdout[0]) as { results: Array<Record<string, unknown>> };
     expect(parsed.results).toEqual([expect.objectContaining({ platform: "telegram", success: false, queued: true })]);
+  });
+
+  it("fails a Telegram message whose part the chat refused: exit 1, the drop named, and the parts after it queued", async () => {
+    process.env.OMC_NOTIFY_OUTBOX = "1";
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    isolatedOutbox();
+    // Three lines of about 3000 characters: Telegram takes 4096 per message, so the text goes out as three messages.
+    const [first, second, third] = [1, 2, 3].map((n) => `part ${n} ${"x ".repeat(1500)}`);
+    telegram.refusedText = "part 2 ";
+
+    const outcome = await runNotifySend({ to: "telegram", message: [first, second, third].join("\n") }, deps());
+
+    expect(outcome.code).toBe(1);
+    expect(outcome.stdout).toEqual([]);
+    expect(outcome.stderr).toHaveLength(1);
+    expect(outcome.stderr[0]).toMatch(/^telegram: HTTP 400.*; the refused part is dropped, the rest of the message goes out from the chat queue$/);
+    expect(telegram.requests).toHaveLength(2);
+    expect(sentText(1)).toContain("part 2");
+    expect(queueFiles()).toHaveLength(1);
+    const queued = JSON.parse(readFileSync(join(outboxRoot(), "chat", queueFiles()[0]), "utf8")) as { parts: string[] };
+    expect(queued.parts).toHaveLength(1);
+    expect(queued.parts[0]).toContain("part 3");
+    expect(spawned.calls).toEqual([true]);
   });
 
   it("fails a webhook send the outbox took: exit 1, the reason named, and the message goes out at the next notification or with relay flush", async () => {

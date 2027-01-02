@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { constants as osConstants, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { getOmcRoot } from '../../../lib/worktree-paths.js';
 import { absoluteDirRule, parseMaxUsd, runBoardDispatcher, type BoardRunOptions } from '../dispatcher.js';
 import { openBoard, type Board } from '../store.js';
@@ -530,6 +530,16 @@ setInterval(() => {}, 1000);
 
   it('a process the session leaves in its group is ended when the session exits', async () => {
     const pidFile = join(dir, 'leftover.pid');
+    let leftoverPid = 0;
+    // afterEach removes dir, and it runs before onTestFinished, so the pid is read from pidFile while the run settles.
+    onTestFinished(() => {
+      if (leftoverPid <= 0) return;
+      try {
+        process.kill(leftoverPid, 'SIGKILL');
+      } catch {
+        // The process has already ended.
+      }
+    });
     writeFakeClaude(String.raw`
 require('node:child_process').spawn('sh', ['-c', 'echo $$ > leftover.pid; exec sleep 30'], { stdio: 'ignore' }).unref();
 const pidWritten = setInterval(() => {
@@ -537,20 +547,12 @@ const pidWritten = setInterval(() => {
 }, 10);
 `);
     await openBoard(dir).addTask({ subject: 'leaves a process', description: '' });
-    try {
-      expect(await runWith()).toBe(0);
-      const pid = Number(readFileSync(pidFile, 'utf8'));
-      await waitUntil(() => !processAlive(pid));
-    } finally {
-      if (existsSync(pidFile)) {
-        try {
-          const pid = Number(readFileSync(pidFile, 'utf8'));
-          if (pid > 0) process.kill(pid, 'SIGKILL');
-        } catch {
-          // The process has already ended.
-        }
-      }
-    }
+    const code = await runWith().finally(() => {
+      if (existsSync(pidFile)) leftoverPid = Number(readFileSync(pidFile, 'utf8'));
+    });
+    expect(code).toBe(0);
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await waitUntil(() => !processAlive(pid));
   }, 60_000);
 
   it('a lost lease spends the whole budget before the run reports what is left', async () => {

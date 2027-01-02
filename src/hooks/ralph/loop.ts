@@ -264,12 +264,14 @@ export function createRalphLoopHook(directory: string): RalphLoopHook {
 
     let branchName = "ralph/task";
     try {
-      branchName = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
+      const head = execFileSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], {
         cwd: directory,
         encoding: "utf-8",
         timeout: 5000,
         windowsHide: true,
       }).trim();
+      // A detached HEAD has no branch name; the PRD records none, as stale-prd.ts reads it.
+      branchName = head === "HEAD" ? "" : head;
     } catch {
       // Fallback outside git repos.
     }

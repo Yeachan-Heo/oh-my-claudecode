@@ -106,6 +106,14 @@ describe('refFromPrompt', () => {
     ['compare #12 and #13', null],
     ['color #112233', null],
     ['step #3', null],
+    ['kolor #333', null],
+    ['zmień kolor na #333', null],
+    ['color: #333', null],
+    ['ustaw #333 jako kolor', null],
+    ['see index.#333', null],
+    ['zrób #333', { number: 333, repo: null, intent: 'work' }],
+    ['co ustaliliśmy w #333?', { number: 333, repo: null, intent: 'mention' }],
+    ['fix the colour picker #12', { number: 12, repo: null, intent: 'work' }],
   ])('reads %j', (text, expected) => {
     expect(refFromPrompt(text)).toEqual(expected);
   });
@@ -141,14 +149,36 @@ describe('repoName', () => {
     expect(repoName(dir)).toBe('shop');
   });
 
-  it('is the lower-case directory name when there is no origin', () => {
+  it('is the full project path when there is no origin', () => {
     const dir = join(home, 'Plain-Dir');
     mkdirSync(dir);
-    expect(repoName(dir)).toBe('plain-dir');
+    expect(repoName(dir)).toBe(dir);
+  });
+
+  it('tells two directories of one name apart when neither has an origin', () => {
+    const one = join(home, 'one', 'shop');
+    const two = join(home, 'two', 'shop');
+    mkdirSync(one, { recursive: true });
+    mkdirSync(two, { recursive: true });
+    expect(repoName(one)).not.toBe(repoName(two));
   });
 });
 
 describe('claimConflicts', () => {
+  it('warns only within one project when two directories of one name have no origin', () => {
+    const one = join(home, 'one', 'shop');
+    const two = join(home, 'two', 'shop');
+    mkdirSync(one, { recursive: true });
+    mkdirSync(two, { recursive: true });
+    const ref = { number: 123, repo: null, intent: 'work' as const, source: 'prompt' as const };
+    const alpha = recordWorkRef({ sessionId: 'alpha', cwd: one, pid: livePid(), ref });
+    const beta = recordWorkRef({ sessionId: 'beta', cwd: two, pid: livePid(), ref });
+    const gamma = recordWorkRef({ sessionId: 'gamma', cwd: one, pid: livePid(), ref });
+    expect(alpha).not.toBeNull();
+    expect(claimConflicts({ sessionId: 'beta', refs: [beta as StoredWorkRef] })).toEqual([]);
+    expect(claimConflicts({ sessionId: 'gamma', refs: [gamma as StoredWorkRef] }).map((conflict) => conflict.sessionId)).toEqual(['alpha']);
+  });
+
   it('warns a second live session that works on the same number', () => {
     recordRef('alpha', livePid(), 123, 'work');
     const stored = recordRef('beta', livePid(), 123, 'work');

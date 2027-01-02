@@ -1182,23 +1182,26 @@ export function processSubagentStop(
 
       if (agentIndex !== -1) {
         const agent = state.agents[agentIndex];
-        agent.status = succeeded ? "completed" : "failed";
-        agent.completed_at = nowIso;
+        // An agent already closed (reaped as stale, or stopped before) keeps its first outcome and is counted once only.
+        if (agent.status === "running") {
+          agent.status = succeeded ? "completed" : "failed";
+          agent.completed_at = nowIso;
 
-        // Calculate duration
-        const startTime = new Date(agent.started_at).getTime();
-        agent.duration_ms = new Date(nowIso).getTime() - startTime;
+          // Calculate duration
+          const startTime = new Date(agent.started_at).getTime();
+          agent.duration_ms = new Date(nowIso).getTime() - startTime;
 
-        // Store output summary (truncated)
-        if (input.output) {
-          agent.output_summary = input.output.substring(0, 500);
-        }
+          // Store output summary (truncated)
+          if (input.output) {
+            agent.output_summary = input.output.substring(0, 500);
+          }
 
-        // Update counters
-        if (succeeded) {
-          state.total_completed++;
-        } else {
-          state.total_failed++;
+          // Update counters
+          if (succeeded) {
+            state.total_completed++;
+          } else {
+            state.total_failed++;
+          }
         }
       } else if (input.agent_id) {
         // No exact match (e.g. a native fork or a lost SubagentStart). Reap any

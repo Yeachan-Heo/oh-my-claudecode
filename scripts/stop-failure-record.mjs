@@ -56,8 +56,10 @@ The only data source is stdin; the directories the hook writes to are its own
  * Team worker (OMC_TEAM_WORKER set and OMC_TEAM_WORKER_REPORTS exactly 1): the
  * worker's provider-failure.json (scripts/lib/team-worker-reports.mjs) gets the
  * error code and class, never error_details or the response text. A first
- * report, or one after NOTIFY_WINDOW_MS, also sends the leader a message through
- * the team API (dist/team/api-interop.js). This runs before the OMC_JEV_STOP_FAILURE
+ * report, or one after NOTIFY_WINDOW_MS counted from the last message the leader
+ * received, also sends the leader a message through the team API
+ * (dist/team/api-interop.js); the notice says the open tasks are not finished only
+ * when the worker has one. This runs before the OMC_JEV_STOP_FAILURE
  * check and is independent of it.
  *
  * The state directory (the one of errors.jsonl) is created with mode 0700 and
@@ -88,7 +90,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { withStateFileLockAtPathSync } from './lib/atomic-write.mjs';
 import { readStdin } from './lib/stdin.mjs';
-import { providerErrorNoticeStart, recordProviderFailure } from './lib/team-worker-reports.mjs';
+import { markProviderFailureNotified, providerErrorNoticeStart, recordProviderFailure, workerHasOpenTasks } from './lib/team-worker-reports.mjs';
 import { resolveOmcStateRoot, resolveSessionStatePathsForHook } from './lib/state-root.mjs';
 
 /** Error codes per class: transient, configuration, task-content. Anything else is unknown. */
@@ -282,19 +284,22 @@ export function appendErrorsJsonl(dir, record, threshold) {
 /**
  * Team worker report: write the provider-failure file, then (on a first report or one after the window) message the leader.
  * The message goes through the team API, the same path as the worker's other messages. The file is written first, so the
- * leader sees the stop even when the import fails (no dist/) or the message cannot be sent. Fail-open: nothing escapes.
+ * leader sees the stop even when the import fails (no dist/) or the message cannot be sent. The window starts only when the
+ * API reports the message as sent, so a failed send is repeated on the next failure. Fail-open: nothing escapes.
  */
 async function reportWorkerProviderFailure(data, env, cwd) {
   try {
     const report = recordProviderFailure(data, classifyError(data.error), env);
     if (!report || !report.notify) return;
     const { executeTeamApiOperation } = await import('../dist/team/api-interop.js');
-    await executeTeamApiOperation('send-message', {
+    const openTasks = workerHasOpenTasks(env) ? ' Its open tasks are not finished.' : '';
+    const envelope = await executeTeamApiOperation('send-message', {
       team_name: report.team,
       from_worker: report.worker,
       to_worker: 'leader-fixed',
-      body: `${providerErrorNoticeStart(report.worker)}${report.error}. Its open tasks are not finished.`,
+      body: `${providerErrorNoticeStart(report.worker)}${report.error}.${openTasks}`,
     }, env.OMC_TEAM_LEADER_CWD || data.cwd || cwd);
+    if (envelope?.ok === true) markProviderFailureNotified(report.error, env);
   } catch {
     // fail-open: the team report never changes the hook's exit code or output
   }

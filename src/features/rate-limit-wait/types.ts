@@ -92,6 +92,8 @@ export interface DaemonState {
   pid: number | null;
   /** omc version the daemon runs; recorded only while OMC_DAEMON_HANDOFF=1 */
   version?: string;
+  /** When the restart notice (a newer OMC is installed) was last written to the log; a new one waits 24 hours. */
+  restartNoticeAt?: string;
   /** When daemon started */
   startedAt: Date | null;
   /** Last poll timestamp */

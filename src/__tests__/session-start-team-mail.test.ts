@@ -65,6 +65,10 @@ function report(messageId: string, createdAt: string): Record<string, unknown> {
   return { message_id: messageId, from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'report', body: 'Finished the task.', created_at: createdAt };
 }
 
+function question(messageId: string, createdAt: string): Record<string, unknown> {
+  return { message_id: messageId, from_worker: 'worker-1', to_worker: 'leader-fixed', kind: 'question', body: 'Which branch?', created_at: createdAt };
+}
+
 function ack(messageId: string, createdAt: string): Record<string, unknown> {
   return { message_id: messageId, from_worker: 'worker-1', to_worker: 'leader-fixed', body: 'ACK: received.', created_at: createdAt };
 }
@@ -306,6 +310,41 @@ describe.each(['script', 'template'] as const)('%s team mail at session start', 
     expect(context).not.toContain('[TEAM MAIL]');
   });
 
+  it('asks for no mark command when the only item is an open question, and names it for a report', () => {
+    writeTeam(project, {
+      name: 'questions-only',
+      leaderSession: SESSION,
+      messages: [question('q-1', ago(HOUR))],
+    });
+    const questions = runHook(hook, project, hookEnv(), 'startup');
+    expect(questions).toContain('questions-only (1 open question, oldest 1h)');
+    expect(questions).not.toContain('mark each report you have handled');
+    expect(questions).not.toContain('mailbox-mark-delivered');
+
+    writeTeam(project, {
+      name: 'reports-only',
+      leaderSession: SESSION,
+      messages: [report('r-1', ago(HOUR))],
+    });
+    const reports = runHook(hook, project, hookEnv(), 'startup');
+    expect(reports).toContain('mark each report you have handled');
+    expect(reports).toContain('mailbox-mark-delivered');
+  });
+
+  it('shows team mail in a directory outside git and outside a workspace', () => {
+    const outside = join(root, 'outside');
+    mkdirSync(outside, { recursive: true });
+    // The state root of a directory outside git is the home directory's .omc, which the test sets to root.
+    writeTeam(root, {
+      name: 'outside-team',
+      leaderSession: OTHER_SESSION,
+      messages: [report('r-1', ago(HOUR))],
+    });
+
+    const context = runHook(hook, outside, hookEnv(), 'startup');
+    expect(context).toContain('outside-team (1 unread report, oldest 1h, led by another session)');
+  });
+
   /** The hook environment. The template finds the leader reader through the plugin root; the script uses its own build. */
   function observedEnv(): NodeJS.ProcessEnv {
     return hookEnv(kind === 'template' ? { CLAUDE_PLUGIN_ROOT: REPO } : {});
@@ -513,6 +552,21 @@ describe('team mail leader reading at session start', () => {
     });
 
     expect(startBlock(1)?.full).toContain('budget-spent (1 unread report, oldest 1h, led by another session)');
+  });
+
+  it('reads a dead leader with the production observation budget, without passing one', () => {
+    writeTeam(project, {
+      name: 'production-budget',
+      leaderSession: OTHER_SESSION,
+      leaderProcess: endedLeader(),
+      messages: [report('r-1', ago(5 * MINUTE))],
+    });
+
+    // No observeBudgetMs: the default is the platform's production budget (300 ms, 3000 ms on Windows).
+    const block = teamMailStartBlock({ omcRoot: join(project, '.omc'), sessionId: SESSION, env: {}, leaderModule: LEADER_MODULE }) as StartBlock | null;
+    expect(block?.full).toContain(
+      'production-budget (1 unread report, oldest 5m, its leader session is gone; to lead it here: omc team takeover production-budget)',
+    );
   });
 
   it('shows at once a team of another session whose leader is an earlier session of this Claude, with the takeover command', () => {

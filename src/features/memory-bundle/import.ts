@@ -883,6 +883,12 @@ export async function importMemoryBundle(options: ImportOptions): Promise<Import
     const version = after.get(id);
     // A key with no version after the write (shared by two elements, or gone) is not journaled: the journal claims only files it can tell apart.
     if (!adopt || typeof version !== 'string') continue;
+    // A wiki page is journaled only when the text on disk is the text this import wrote: a change made between the write and this read-back is
+    // not the import's element, and a prune must not remove it. Both sides are compared with CRLF read as LF, as the wiki reads a page.
+    if (element.kind === 'wiki') {
+      const onDisk = readPage(projectRoot, `${element.id}.md`)?.content;
+      if (onDisk?.replace(/\r\n/g, '\n') !== element.body.replace(/\r\n/g, '\n')) continue;
+    }
     // A skill is journaled only when the file on disk is the bundle's element: the same text and the same location. A key can name another file
     // (an own `a--b-2.md` holds the id of a bundle's `a--b.md`), and a journaled entry for that file would make a prune remove it.
     if (element.kind === 'skill' && version !== versionOf(element)) continue;

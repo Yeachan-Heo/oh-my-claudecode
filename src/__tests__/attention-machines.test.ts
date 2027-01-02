@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { attentionCommand } from '../cli/commands/attention.js';
 import { collectMachines, renderMachinesText } from '../features/attention/machines.js';
 import type { Overview, OverviewRow } from '../features/attention/overview.js';
+import { loadSshHosts } from '../lib/ssh-hosts.js';
 
 const NOW = '2026-12-18T10:00:00.000Z';
 const KEYS = ['PATH', 'HOME', 'USERPROFILE', 'OMC_HOME', 'FIXTURE_DIR'] as const;
@@ -126,7 +127,7 @@ describe.skipIf(process.platform === 'win32')('collectMachines', () => {
   it('lists this computer first, then the named hosts; a host that refuses the connection is no contact', async () => {
     registry(['a', 'b']);
     serve('a', answer(overview([row()])));
-    const machines = await collectMachines(['a', 'b'], overview());
+    const machines = await collectMachines(['a', 'b'], overview(), loadSshHosts());
     expect(machines).toHaveLength(3);
     expect(machines[0]).toMatchObject({ machine: hostname(), status: 'ok' });
     expect(machines[1]).toMatchObject({ machine: 'a', status: 'ok' });
@@ -138,14 +139,25 @@ describe.skipIf(process.platform === 'win32')('collectMachines', () => {
   it('takes every registry host when names is null', async () => {
     registry(['a', 'b']);
     serve('a', answer(overview()));
-    const machines = await collectMachines(null, overview());
+    const machines = await collectMachines(null, overview(), loadSshHosts());
     expect(machines.map((machine) => machine.machine)).toEqual([hostname(), 'a', 'b']);
+  });
+
+  it('uses the registry it is given, without reading the registry file again', async () => {
+    registry(['a']);
+    const hosts = loadSshHosts();
+    registry([]);
+    serve('a', answer(overview([row()])));
+    const machines = await collectMachines(['a'], overview(), hosts);
+    expect(machines[1]).toMatchObject({ machine: 'a', status: 'ok' });
+    const everyHost = await collectMachines(null, overview(), hosts);
+    expect(everyHost.map((machine) => machine.machine)).toEqual([hostname(), 'a']);
   });
 
   it('marks two hanging hosts as timeout within the limit, and says so in the text', async () => {
     registry(['h1', 'h2']);
     const started = Date.now();
-    const machines = await collectMachines(['h1', 'h2'], overview(), { timeoutMs: 500 });
+    const machines = await collectMachines(['h1', 'h2'], overview(), loadSshHosts(), { timeoutMs: 500 });
     expect(Date.now() - started).toBeLessThan(3000);
     expect(machines.slice(1).map((machine) => machine.status)).toEqual(['timeout', 'timeout']);
     expect(renderMachinesText(machines)).toContain('no answer: h1 (nothing in 0.5 s;');
@@ -155,14 +167,14 @@ describe.skipIf(process.platform === 'win32')('collectMachines', () => {
   it('names the grant command for a host whose grant does not allow the overview', async () => {
     registry(['d']);
     serve('d', events([{ event: 'error', code: 'op_not_allowed', message: 'the grant does not allow overview' }]));
-    const machines = await collectMachines(['d'], overview());
+    const machines = await collectMachines(['d'], overview(), loadSshHosts());
     expect(machines[1].status).toBe('not_allowed');
     expect(renderMachinesText(machines)).toContain('omc remote allow');
   });
 
   it('marks a login shell that answers no event as not a runner', async () => {
     registry(['e']);
-    const machines = await collectMachines(['e'], overview());
+    const machines = await collectMachines(['e'], overview(), loadSshHosts());
     expect(machines[1].status).toBe('not_a_runner');
     expect(renderMachinesText(machines)).toContain('not shown: e (does not run the OMC remote runner)');
   });
@@ -170,7 +182,7 @@ describe.skipIf(process.platform === 'win32')('collectMachines', () => {
   it('prints an escape character of a session name as text, never raw', async () => {
     registry(['a']);
     serve('a', answer(overview([row({ name: 'build\u001b[2J' })])));
-    const machines = await collectMachines(['a'], overview());
+    const machines = await collectMachines(['a'], overview(), loadSshHosts());
     const text = renderMachinesText(machines);
     expect(text).not.toContain('\u001b');
     expect(text).toContain('build\\x1b[2J');
@@ -179,7 +191,7 @@ describe.skipIf(process.platform === 'win32')('collectMachines', () => {
   it('keeps a host with a 600-character waiting_on as ok, and cuts the text to 500 characters', async () => {
     registry(['a']);
     serve('a', answer(overview([row({ waiting_on: 'w'.repeat(600) })])));
-    const machines = await collectMachines(['a'], overview());
+    const machines = await collectMachines(['a'], overview(), loadSshHosts());
     expect(machines[1].status).toBe('ok');
     const waiting = machines[1].overview?.rows[0].waiting_on ?? '';
     expect(waiting.length).toBeLessThanOrEqual(500);
@@ -188,7 +200,7 @@ describe.skipIf(process.platform === 'win32')('collectMachines', () => {
 
   it('says how to add a computer when the registry is empty', async () => {
     registry([]);
-    const machines = await collectMachines(null, overview());
+    const machines = await collectMachines(null, overview(), loadSshHosts());
     expect(machines).toHaveLength(1);
     expect(renderMachinesText(machines)).toContain('omc ssh add <name> <host>');
   });
@@ -201,7 +213,7 @@ describe.skipIf(process.platform === 'win32')('collectMachines', () => {
       'big',
       events(Array.from({ length: 80 }, (_, index) => ({ event: 'overview', part: index, parts: 80, text: part }))),
     );
-    const machines = await collectMachines(['big'], overview());
+    const machines = await collectMachines(['big'], overview(), loadSshHosts());
     expect(machines[1]).toMatchObject({ status: 'failed', overview: null });
     expect(machines[1].detail).toContain('larger than 4 MiB');
   });
@@ -209,13 +221,13 @@ describe.skipIf(process.platform === 'win32')('collectMachines', () => {
   it('fails a host whose overview does not have the overview shape', async () => {
     registry(['g']);
     serve('g', events([{ event: 'overview', part: 0, parts: 1, text: '{"schema_version":2}' }, { event: 'settled' }]));
-    const machines = await collectMachines(['g'], overview());
+    const machines = await collectMachines(['g'], overview(), loadSshHosts());
     expect(machines[1]).toMatchObject({ status: 'failed', detail: 'the answer has an unexpected shape' });
   });
 
   it('lists a name that is not in the registry as failed', async () => {
     registry(['a']);
-    const machines = await collectMachines(['nowhere'], overview());
+    const machines = await collectMachines(['nowhere'], overview(), loadSshHosts());
     expect(machines[1]).toMatchObject({ machine: 'nowhere', status: 'failed', overview: null });
   });
 });

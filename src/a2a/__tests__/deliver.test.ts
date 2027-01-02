@@ -428,9 +428,11 @@ describe('deliverOnce: login and transport errors', () => {
     const fake = await startFake();
     fake.refuseStatus = 401;
     const url = `${fake.baseUrl}/rpc`;
-    // The first run of the command gives the token; the renewal run fails.
+    // The first run of the command gives the token; the renewal run fails. The command runs Node, which exists on every
+    // platform, because a POSIX shell is not available on Windows.
     const flag = join(root, 'renewed');
-    const token = `!if [ -e "${flag}" ]; then exit 1; fi; : > "${flag}"; echo tok`;
+    const script = "const fs = require('fs'); if (fs.existsSync(process.argv[1])) process.exit(1); fs.writeFileSync(process.argv[1], ''); process.stdout.write('tok');";
+    const token = `!"${process.execPath}" -e "${script}" "${flag}"`;
     const entry = agent(url, { auth: { type: 'http', scheme: 'Bearer', token } });
     expect(await deliver(entry, 'hello', 'k1')).toEqual({ status: 'login_error' });
     expect(readEffectRecord(stateDir, scopeOf(entry, url), 'k1')?.state).toBe('rejected');

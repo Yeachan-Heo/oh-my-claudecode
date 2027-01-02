@@ -11,7 +11,7 @@ export const guide: GuideFile = {
     'autopilot-runs': {
       does: 'Autopilot turns your idea into working code by itself, and here you decide how. Run settings limit repeated tests and reviews, skip steps or make autopilot wait for your yes. A named workflow is a saved order of stages that you start by its name.',
       when: 'Autopilot has been testing and fixing for an hour, and you want a limit or a moment to step in.',
-      after: 'The panel can switch a pause after the description, a pause after the plan, and skipping the tests or the final review. Limits and workflows you write in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc. Claude can miss most run settings; OMC enforces only maxIterations. Named workflows ignore pauses and skips.',
+      after: 'The panel can switch pauses after the description or plan, and skipping tests or the final review. Limits and workflows you write in .claude/omc.jsonc or ~/.config/claude-omc/config.jsonc. OMC enforces only maxIterations; Claude can miss the rest. Named workflows ignore skips and pauses, and report the pauses at start.',
       youNeed: 'Nothing else for the run settings. Named workflows need Linux with the flock program.',
     },
     'scheduled-watch': {

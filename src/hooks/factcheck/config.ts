@@ -114,12 +114,13 @@ function deepMergeGuards(
 /**
  * Load guards config from the OMC config system.
  *
- * Reads the `guards` key from the merged OMC config, deep-merges over
- * defaults, and expands ${HOME}/${WORKSPACE}/${CLAUDE_CONFIG_DIR} tokens.
+ * Reads the `guards` key from the merged OMC config of the workspace (its `.claude/omc.jsonc` over the user config),
+ * deep-merges over defaults, and expands ${HOME}/${WORKSPACE}/${CLAUDE_CONFIG_DIR} tokens. Without a workspace the
+ * process working directory is used.
  */
 export function loadGuardsConfig(workspace?: string): GuardsConfig {
   try {
-    const fullConfig = loadConfig() as Record<string, unknown>;
+    const fullConfig = loadConfig(workspace) as Record<string, unknown>;
     const guardsRaw = (fullConfig.guards ?? {}) as Partial<GuardsConfig>;
     const merged = deepMergeGuards(DEFAULT_GUARDS_CONFIG, guardsRaw);
     return expandTokensDeep(merged, workspace);

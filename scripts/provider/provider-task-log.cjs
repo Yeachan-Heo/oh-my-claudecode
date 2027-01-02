@@ -232,6 +232,8 @@ const ancestry = (ancestor, descendant, cwd, env, opts) => {
   return r.code === 0 ? true : (r.code === 1 ? false : null);
 };
 const isAncestor = (ancestor, descendant, cwd, env, opts) => ancestry(ancestor, descendant, cwd, env, opts) === true;
+// The home directory as os.homedir() gives it in src/lib/worktree-paths.ts: USERPROFILE on Windows (Git Bash sets HOME to a POSIX path there).
+const homeOf = (env) => (process.platform === 'win32' ? env.USERPROFILE || homedir() : env.HOME || homedir());
 // Mirrors findWorkspaceRoot of src/lib/worktree-paths.ts: $HOME is tested before the marker, by real path (on Windows without case or slash kind).
 const realDirectory = (path) => { try { return realpathSync.native(resolve(path)); } catch { return resolve(path); } };
 const sameRealDirectory = (left, right) => {
@@ -243,7 +245,7 @@ const findWorkspaceRoot = (startDir, env) => {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
   let current;
   try { current = resolve(startDir); } catch { return null; }
-  const home = realDirectory(env.HOME || homedir());
+  const home = realDirectory(homeOf(env));
   let cursor = current;
   while (true) {
     if (sameRealDirectory(realDirectory(cursor), home)) break;
@@ -291,12 +293,16 @@ const projectIdentifier = (root, workspaceRoot, env, opts) => {
   let remoteUrl = '';
   const remote = git(['remote', 'get-url', 'origin'], root, env, opts);
   if (remote.code === 0) remoteUrl = remote.out;
+  // Without --path-format (git before 2.31 lacks it) the common dir is resolved against root; the physical path with forward slashes is
+  // what git's absolute form printed, and the identifier hashes it.
   let primaryRoot = root;
-  const common = git(['rev-parse', '--path-format=absolute', '--git-common-dir'], root, env, opts);
+  const common = git(['rev-parse', '--git-common-dir'], root, env, opts);
+  let commonDir = null;
   if (common.code === 0 && common.out) {
-    const commonDir = common.out;
-    const normalized = commonDir.replace(/\\/g, '/');
-    const isSubmodule = normalized.includes('/.git/modules/');
+    try { commonDir = realpathSync(resolve(root, common.out)).replace(/\\/g, '/'); } catch { commonDir = null; }
+  }
+  if (commonDir) {
+    const isSubmodule = commonDir.includes('/.git/modules/');
     if (basename(commonDir) === '.git' && !isSubmodule) {
       const resolved = dirname(commonDir);
       if (resolved && resolved !== root) primaryRoot = resolved;
@@ -334,7 +340,7 @@ const isSensitiveStateLocation = (dir, env) => {
     candidate = resolve(dir);
     try { candidate = realpathSync(candidate); } catch { /* lexical */ }
   } catch { return true; }
-  const home = (() => { try { const p = resolve(env.HOME || homedir()); try { return realpathSync(p); } catch { return p; } } catch { return null; } })();
+  const home = (() => { try { const p = resolve(homeOf(env)); try { return realpathSync(p); } catch { return p; } } catch { return null; } })();
   let cursor = candidate;
   for (;;) {
     const name = basename(cursor);
@@ -386,7 +392,7 @@ const omcRootFor = (cwd, env, opts) => {
   const anchor = outer || root;
   const top = git(['rev-parse', '--show-toplevel'], anchor, env, opts);
   if (top.code !== 0 || !top.out) {
-    const home = resolve(env.HOME || homedir());
+    const home = resolve(homeOf(env));
     try { return join(realpathSync(home), '.omc'); } catch { return join(home, '.omc'); }
   }
   return join(anchor, '.omc');

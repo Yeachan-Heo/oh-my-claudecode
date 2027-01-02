@@ -2,7 +2,7 @@
  * Claude Code Configuration Directory Resolution
  *
  * Resolves the active Claude Code configuration directory, honouring
- * CLAUDE_CONFIG_DIR (absolute path, or ~-prefixed) with fallback to
+ * CLAUDE_CONFIG_DIR (absolute, ~-prefixed, or relative to the working directory) with fallback to
  * ~/.claude.  Trailing separators are stripped; filesystem roots are
  * preserved.
  *
@@ -36,7 +36,7 @@ export function getDefaultClaudeConfigDir(): string {
 /**
  * Resolve the Claude Code configuration directory.
  *
- * Honours CLAUDE_CONFIG_DIR (absolute path, or ~-prefixed), then
+ * Honours CLAUDE_CONFIG_DIR (absolute, ~-prefixed, or relative to the working directory), then
  * OMC_CLAUDE_CONFIG_DIR (set by the provider worker wrapper for a child whose
  * environment was scrubbed of CLAUDE_CONFIG_DIR), with fallback to ~/.claude.
  * The shell helpers (scripts/lib/config-dir.sh, skills/omc-doctor/config-dir.sh) take the same fallback.

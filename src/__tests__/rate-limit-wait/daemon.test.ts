@@ -88,6 +88,41 @@ describe('daemon', () => {
       expect(state!.startedAt).toBeInstanceOf(Date);
     });
 
+    it('restores a monthly reset time as a Date while the monthly limit is exhausted', () => {
+      const monthlyReset = new Date('2027-02-01T00:00:00.000Z');
+      const testState: DaemonState = {
+        isRunning: true,
+        pid: 1234,
+        startedAt: new Date('2027-01-02T00:00:00Z'),
+        lastPollAt: null,
+        rateLimitStatus: {
+          fiveHourLimited: false,
+          weeklyLimited: false,
+          monthlyLimited: true,
+          isLimited: true,
+          fiveHourResetsAt: null,
+          weeklyResetsAt: null,
+          monthlyResetsAt: monthlyReset,
+          nextResetAt: monthlyReset,
+          timeUntilResetMs: 3600000,
+          monthlyPercent: 100,
+          lastCheckedAt: new Date('2027-01-02T00:01:00Z'),
+        },
+        blockedPanes: [],
+        resumedPaneIds: [],
+        totalResumeAttempts: 0,
+        successfulResumes: 0,
+        errorCount: 0,
+      };
+      writeFileSync(testConfig.stateFilePath!, JSON.stringify(testState));
+
+      const state = readDaemonState(testConfig);
+
+      expect(state!.rateLimitStatus!.monthlyLimited).toBe(true);
+      expect(state!.rateLimitStatus!.monthlyResetsAt).toBeInstanceOf(Date);
+      expect(state!.rateLimitStatus!.monthlyResetsAt!.getTime()).toBe(monthlyReset.getTime());
+    });
+
     it('should handle invalid JSON gracefully', () => {
       writeFileSync(testConfig.stateFilePath!, 'invalid json{');
 

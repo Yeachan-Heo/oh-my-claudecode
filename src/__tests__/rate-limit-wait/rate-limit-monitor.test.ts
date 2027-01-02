@@ -120,6 +120,50 @@ describe('rate-limit-monitor', () => {
       expect(result!.nextResetAt).toEqual(weeklyReset); // Both windows must reset
     });
 
+    it('should reset at the monthly reset when only the monthly limit is exhausted', async () => {
+      const monthlyReset = new Date('2027-02-01T00:00:00.000Z');
+      vi.mocked(getUsage).mockResolvedValue({
+        rateLimits: {
+          fiveHourPercent: 10,
+          weeklyPercent: 10,
+          monthlyPercent: 100,
+          fiveHourResetsAt: new Date('2027-01-02T20:00:00.000Z'),
+          weeklyResetsAt: new Date('2027-01-08T00:00:00.000Z'),
+          monthlyResetsAt: monthlyReset,
+        },
+      });
+
+      const result = await checkRateLimitStatus();
+
+      expect(result).not.toBeNull();
+      expect(result!.fiveHourLimited).toBe(false);
+      expect(result!.weeklyLimited).toBe(false);
+      expect(result!.monthlyLimited).toBe(true);
+      expect(result!.isLimited).toBe(true);
+      expect(result!.nextResetAt).toEqual(monthlyReset);
+    });
+
+    it('should return the latest reset across the weekly and monthly limits when both are exhausted', async () => {
+      const weeklyReset = new Date('2027-01-08T00:00:00.000Z');
+      const monthlyReset = new Date('2027-02-01T00:00:00.000Z');
+      vi.mocked(getUsage).mockResolvedValue({
+        rateLimits: {
+          fiveHourPercent: 10,
+          weeklyPercent: 100,
+          monthlyPercent: 100,
+          fiveHourResetsAt: new Date('2027-01-02T20:00:00.000Z'),
+          weeklyResetsAt: weeklyReset,
+          monthlyResetsAt: monthlyReset,
+        },
+      });
+
+      const result = await checkRateLimitStatus();
+
+      expect(result!.weeklyLimited).toBe(true);
+      expect(result!.monthlyLimited).toBe(true);
+      expect(result!.nextResetAt).toEqual(monthlyReset); // The monthly window resets last
+    });
+
     it('should return no reset time when an exhausted limit has no known reset', async () => {
       const fiveHourReset = new Date(Date.now() + 3600000); // 1 hour
       vi.mocked(getUsage).mockResolvedValue({

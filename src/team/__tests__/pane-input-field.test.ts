@@ -86,6 +86,27 @@ describe('readPaneInputField', () => {
       .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
   });
 
+  it('reads a Codex draft above a non-GPT footer that has a status segment before the directory', () => {
+    expect(readPaneInputField('› first\n  second\n\n  sonnet high · 80% left · ~/proj'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: 'first\n  second', styled: false });
+  });
+
+  it('reads the recorded Codex draft with its footer model swapped for a non-GPT one', () => {
+    // The recorded frame is reused; only the model name in its footer row changes.
+    const recorded = frame('codex', '0.167.0', 'prompt-typed-unsubmitted.txt');
+    const model = 'GPT-6-Astra medium';
+    expect(recorded).toContain(model);
+    const plain = recorded.replace(model, 'sonnet high');
+    expect(inputFieldIsExactly(readPaneInputField(plain), 'Reply with exactly the word OK and nothing else.')).toBe(true);
+    const status = recorded.replace(model, 'sonnet high · 80% left');
+    expect(inputFieldIsExactly(readPaneInputField(status), 'Reply with exactly the word OK and nothing else.')).toBe(true);
+  });
+
+  it('does not take a two-word conversation row with a directory for a footer', () => {
+    // `Run tests · ~/work` has the shape of a footer row, but `tests` is not a Codex effort level.
+    expect(readPaneInputField('› look here\n\n  Run tests · ~/work')).toEqual({ kind: 'unknown' });
+  });
+
   it('reports Codex chooser screens as unknown instead of reading the selected row as text', () => {
     const frames: string[][] = [
       ['codex', '0.167.0', 'trust.txt'],
@@ -115,6 +136,21 @@ describe('readPaneInputField', () => {
     const field = readPaneInputField('Update available\n› 1. Update now\n  2. Skip\nPress enter to continue');
     expect(field).toEqual({ kind: 'unknown' });
     expect(inputFieldHolds(field, '2. Skip')).toBe(false);
+  });
+
+  it('reads a numbered Codex draft with an Esc to cancel continuation row as text', () => {
+    expect(readPaneInputField('› 1. Fix the build\n  Esc to cancel'))
+      .toEqual({ kind: 'text', agent: 'codex', shell: false, text: '1. Fix the build\n  Esc to cancel', styled: false });
+  });
+
+  it('keeps a Codex selection with its options and an Esc to cancel footer as unknown', () => {
+    const field = readPaneInputField('Update available\n› 1. Update now\n  2. Skip\n  Esc to cancel');
+    expect(field).toEqual({ kind: 'unknown' });
+    expect(inputFieldHolds(field, '1. Update now')).toBe(false);
+  });
+
+  it('keeps a numbered Codex draft with two options and an Esc to cancel row as unknown', () => {
+    expect(readPaneInputField('› 1. Fix the build\n  2. Run the tests\n  Esc to cancel')).toEqual({ kind: 'unknown' });
   });
 
   it('keeps blank lines inside a Codex draft and does not match only the first line', () => {

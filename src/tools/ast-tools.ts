@@ -175,6 +175,9 @@ const MAX_SHOWN_CHANGES = 50;
 /** Most skipped files that ast_grep_replace names in its output; the rest are counted by reason. */
 const MAX_SHOWN_SKIPPED = 20;
 
+/** Files that ast_grep_search and ast_grep_replace read between two yields to the event loop, so the MCP server answers other requests during a long run. */
+const FILES_PER_YIELD = 20;
+
 export interface AstToolRunOptions {
   /** Wall-clock budget in milliseconds; defaults to AST_GREP_TIME_BUDGET_MS. */
   timeBudgetMs?: number;
@@ -771,6 +774,11 @@ Note: Patterns must be valid AST nodes for the language.`,
           break;
         }
         searchedFiles += 1;
+        if (searchedFiles % FILES_PER_YIELD === 0) {
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+        }
 
         let content: string;
         let root: import("@ast-grep/napi").SgNode;
@@ -958,6 +966,11 @@ IMPORTANT: dryRun=true (default) only previews changes. Set dryRun=false to appl
           break;
         }
         searchedFiles += 1;
+        if (searchedFiles % FILES_PER_YIELD === 0) {
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+        }
         try {
           // Read through a descriptor: the identity and mtime taken here are what the
           // write checks the file against.

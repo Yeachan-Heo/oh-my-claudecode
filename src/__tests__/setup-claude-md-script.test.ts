@@ -977,6 +977,49 @@ Use the real docs file.
       .toBe(readFileSync(join(fixture.pluginRoot, 'skills', 'wiki', 'SKILL.md'), 'utf-8'));
   });
 
+  // A plugin-disabled global run over a wiki skill that an earlier OMC install left behind. The marker is written with CRLF
+  // line endings, as a Windows checkout writes it; the digests must still be read from it.
+  function runDisabledPluginWikiRerun(installedSkill: string, digestedSkill: string) {
+    const fixture = createPluginFixture(`<!-- OMC:START -->\n<!-- OMC:VERSION:9.9.9 -->\n\n# Canonical CLAUDE\nUse the real docs file.\n<!-- OMC:END -->\n`);
+    const configDir = join(fixture.homeRoot, '.claude');
+    const skillDir = join(configDir, 'skills', 'wiki');
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(join(configDir, 'settings.json'), JSON.stringify({
+      enabledPlugins: { 'oh-my-claudecode@omc': false },
+    }));
+    writeFileSync(join(skillDir, 'SKILL.md'), installedSkill);
+    writeFileSync(join(skillDir, '.omc-managed'), `omc-managed\r\n${createHash('sha256').update(digestedSkill).digest('hex')}  SKILL.md\r\n`);
+
+    const result = spawnSync('bash', [fixture.scriptPath, 'global'], {
+      cwd: fixture.projectRoot,
+      env: { ...process.env, HOME: fixture.homeRoot, CLAUDE_CONFIG_DIR: configDir },
+      encoding: 'utf-8',
+    });
+    return {
+      result,
+      output: `${result.stdout}\n${result.stderr}`,
+      skill: readFileSync(join(skillDir, 'SKILL.md'), 'utf-8'),
+      bundled: readFileSync(join(fixture.pluginRoot, 'skills', 'wiki', 'SKILL.md'), 'utf-8'),
+    };
+  }
+
+  it('updates an unedited OMC wiki skill whose CRLF marker records its digest', () => {
+    const previous = '# Previous OMC wiki skill\n';
+    const { result, output, skill, bundled } = runDisabledPluginWikiRerun(previous, previous);
+
+    expect(result.status).toBe(0);
+    expect(output).not.toContain('has user edits');
+    expect(skill).toBe(bundled);
+  });
+
+  it('keeps an edited wiki skill whose CRLF marker records a different digest', () => {
+    const { result, output, skill } = runDisabledPluginWikiRerun('# Edited wiki skill\n', '# Previous OMC wiki skill\n');
+
+    expect(result.status).toBe(0);
+    expect(output).toContain('has user edits');
+    expect(skill).toBe('# Edited wiki skill\n');
+  });
+
   it('does not warn for third-party-only settings hooks', () => {
     const fixture = createPluginFixture(`<!-- OMC:START -->
 <!-- OMC:VERSION:9.9.9 -->

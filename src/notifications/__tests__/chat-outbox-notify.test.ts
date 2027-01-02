@@ -1,7 +1,7 @@
 /**
  * The chat queue on the notification path (src/notifications/index.ts). With OMC_NOTIFY_OUTBOX=1 a failed chat send is
  * queued for a later try, and a session-end message goes to the queue at once. Without the switch nothing changes.
- * Telegram is answered by a fake https module, the chat worker's clock and sleep are injected, and the session registry
+ * Telegram is answered by a fake https module, Discord and Slack by a fake fetch, the chat worker's clock and sleep are injected, and the session registry
  * and the worker spawn are recorded instead of run.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,9 +9,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { enqueueChat, runChatOutbox, type ChatEntry } from "../chat-outbox.js";
+import { sendDiscordBot, sendSlackBot, sendTelegram } from "../dispatcher.js";
 import { notify, willRetryByItself } from "../index.js";
 import { outboxRoot } from "../outbox.js";
-import type { DispatchResult } from "../types.js";
+import type { DispatchResult, NotificationResult } from "../types.js";
 
 // Telegram: each request body is recorded, and the answer comes from the test.
 const telegram = vi.hoisted(() => ({
@@ -97,9 +98,15 @@ vi.mock("../../lib/atomic-write.js", async (importOriginal) => {
   };
 });
 
+const logged = vi.hoisted(() => ({ lines: [] as string[] }));
 vi.mock("../reply-listener.js", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, logReplyListener: () => undefined };
+  return {
+    ...actual,
+    logReplyListener: (line: string) => {
+      logged.lines.push(line);
+    },
+  };
 });
 
 const ECONNREFUSED = { error: "connect ECONNREFUSED 149.154.167.220:443" } as const;
@@ -164,6 +171,7 @@ beforeEach(() => {
   process.env.OMC_NOTIFY_VERBOSITY = "verbose";
   writeConfig();
   telegram.bodies.length = 0;
+  logged.lines.length = 0;
   telegram.answer = () => ({ status: 200, body: '{"ok":true,"result":{"message_id":77}}' });
   registry.registered.length = 0;
   spawned.calls.length = 0;
@@ -365,5 +373,182 @@ describe("notify() with the chat queue", () => {
     expect(result.results[0]).toMatchObject({ platform: "telegram", success: false, queued: true });
     expect(result.results[0].retry?.refusedKey).toBeUndefined();
     expect(willRetryByItself(result.results[0])).toBe(true);
+  });
+});
+
+type Platform = "telegram" | "discord-bot" | "slack-bot";
+type Answer = { status: number; body: string };
+
+const PLATFORMS: Platform[] = ["telegram", "discord-bot", "slack-bot"];
+const TARGET: Record<Platform, string> = { telegram: "chat-1", "discord-bot": "chan-d", "slack-bot": "chan-s" };
+// The target a queued chat carries, as chatTarget gives it: "<bot id>:<chat id>" for Telegram, the channel id for the others.
+const QUEUE_TARGET: Record<Platform, string> = { ...TARGET, telegram: `123456:${TARGET.telegram}` };
+// Text length of one part, so that a message of three lines splits in three under each platform's limit.
+const PART_SIZE: Record<Platform, number> = { telegram: 3000, "discord-bot": 1500, "slack-bot": 5000 };
+const SENT: Record<Platform, Answer> = {
+  telegram: { status: 200, body: '{"ok":true,"result":{"message_id":77}}' },
+  "discord-bot": { status: 200, body: '{"id":"77"}' },
+  "slack-bot": { status: 200, body: '{"ok":true,"ts":"77.0"}' },
+};
+// A part refused for this text alone, and a refusal of the whole chat, as each platform answers them.
+const REFUSED: Record<Platform, Record<"part" | "chat", Answer>> = {
+  telegram: {
+    part: { status: 400, body: '{"ok":false,"description":"Bad Request: message is too long"}' },
+    chat: { status: 403, body: '{"ok":false,"description":"Forbidden: bot was blocked by the user"}' },
+  },
+  "discord-bot": {
+    part: { status: 400, body: '{"code":50035,"message":"Invalid Form Body"}' },
+    chat: { status: 403, body: '{"code":50001,"message":"Missing Access"}' },
+  },
+  "slack-bot": {
+    part: { status: 200, body: '{"ok":false,"error":"msg_too_long"}' },
+    chat: { status: 200, body: '{"ok":false,"error":"channel_not_found"}' },
+  },
+};
+
+// Discord and Slack answer through fetch: the fake records each request body and answers with `chatApi.answer`.
+const chatApi = { bodies: [] as string[], answer: (_body: string): Answer => ({ status: 200, body: "{}" }) };
+
+/** Replaces fetch for the test: every request body is recorded, and the answer comes from `chatApi.answer`. */
+function stubChatApi(): void {
+  chatApi.bodies.length = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = String(init?.body ?? "");
+      chatApi.bodies.push(body);
+      const answer = chatApi.answer(body);
+      return new Response(answer.body, { status: answer.status, headers: { "content-type": "application/json" } });
+    }),
+  );
+}
+
+/** Every platform answers the same way: a request whose text holds the marker is refused with the scope, the others are sent. */
+function refuseMarked(platform: Platform, marker: string, scope: "part" | "chat"): void {
+  const answer = (body: string): Answer => (body.includes(marker) ? REFUSED[platform][scope] : SENT[platform]);
+  telegram.answer = (body) => answer(body);
+  chatApi.answer = answer;
+}
+
+/** The request bodies the platform received, in order. */
+function requestsOf(platform: Platform): string[] {
+  return platform === "telegram" ? telegram.bodies : chatApi.bodies;
+}
+
+/** Queues one alert to the chat of the platform, with its parts in send order. */
+function queueParts(platform: Platform, parts: string[]): void {
+  expect(
+    enqueueChat({
+      purpose: "alert",
+      platform,
+      target: QUEUE_TARGET[platform],
+      event: "ask-user-question",
+      ownerSessionId: "s1",
+      sessionIds: ["s1"],
+      parts,
+    }),
+  ).toBe(true);
+}
+
+/** Writes the notifications config with the given platform blocks. */
+function writeNotifications(blocks: Record<string, unknown>): void {
+  writeFileSync(join(home, "claude", ".omc-config.json"), JSON.stringify({ notifications: { enabled: true, ...blocks } }));
+}
+
+/** Sends one split message through the platform's own sender, with the channel split on (OMC_CHANNEL_MEDIA=1). */
+function sendSplit(platform: Platform, message: string): Promise<NotificationResult> {
+  const payload = { event: "ask-user-question", message, sessionId: "s1", tmuxPaneId: "%7" } as never;
+  if (platform === "telegram") {
+    return sendTelegram({ enabled: true, botToken: "123456:TESTTOKEN", chatId: TARGET.telegram } as never, payload);
+  }
+  if (platform === "discord-bot") {
+    return sendDiscordBot({ enabled: true, botToken: "discord-token", channelId: TARGET["discord-bot"] } as never, payload);
+  }
+  return sendSlackBot({ enabled: true, botToken: "xoxb-test", channelId: TARGET["slack-bot"] } as never, payload);
+}
+
+/** Three parts, one per line, each of the platform's part size. */
+const splitMessage = (platform: Platform): string => ["a", "b", "c"].map((c) => c.repeat(PART_SIZE[platform])).join("\n");
+
+describe("a split message with a part the chat refuses", () => {
+  beforeEach(() => {
+    process.env.OMC_CHANNEL_MEDIA = "1";
+    stubChatApi();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each(PLATFORMS)("%s: stops at a refused part, and returns only the parts after it as unsent", async (platform) => {
+    refuseMarked(platform, "bbb", "part");
+
+    const result = await sendSplit(platform, splitMessage(platform));
+
+    const bodies = requestsOf(platform);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[0]).toContain("aaa");
+    expect(bodies[1]).toContain("bbb");
+    expect(result.success).toBe(false);
+    expect(result.retry).toEqual({ delivered: "no", unsent: [expect.stringContaining("ccc")] });
+    expect(result.messageIds).toHaveLength(1);
+  });
+
+  it.each(PLATFORMS)("%s: ends the series at its first request when the chat refuses the whole chat", async (platform) => {
+    refuseMarked(platform, "aaa", "chat");
+
+    const result = await sendSplit(platform, splitMessage(platform));
+
+    expect(requestsOf(platform)).toHaveLength(1);
+    expect(result.success).toBe(false);
+    expect(result.retry).toBeUndefined();
+    expect(result.messageIds).toEqual([]);
+  });
+});
+
+describe("the chat worker, per platform, when a queued part is refused", () => {
+  beforeEach(() => {
+    writeNotifications({
+      telegram: { enabled: true, botToken: "123456:TESTTOKEN", chatId: TARGET.telegram },
+      "discord-bot": { enabled: true, botToken: "discord-token", channelId: TARGET["discord-bot"] },
+      "slack-bot": { enabled: true, botToken: "xoxb-test", channelId: TARGET["slack-bot"] },
+    });
+    stubChatApi();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each(PLATFORMS)("%s: skips a part refused for this text alone and sends the parts after it, in order, once each", async (platform) => {
+    refuseMarked(platform, "bad part", "part");
+    queueParts(platform, ["first part", "bad part", "third part"]);
+    const sleep = vi.fn(async () => undefined);
+
+    const report = await runChatOutbox({ sleep });
+
+    const bodies = requestsOf(platform);
+    expect(bodies).toHaveLength(3);
+    expect(bodies[0]).toContain("first part");
+    expect(bodies[1]).toContain("bad part");
+    expect(bodies[2]).toContain("third part");
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 2, dropped: 1, pending: 0 });
+    expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it.each(PLATFORMS)("%s: ends an entry the chat refuses as a whole at its first request, with one log line", async (platform) => {
+    refuseMarked(platform, "chat part", "chat");
+    queueParts(platform, ["chat part", "second part", "third part"]);
+    const sleep = vi.fn(async () => undefined);
+
+    const report = await runChatOutbox({ sleep });
+
+    expect(requestsOf(platform)).toHaveLength(1);
+    expect(queueFiles()).toEqual([]);
+    expect(report).toMatchObject({ sent: 0, dropped: 1, pending: 0 });
+    expect(sleep).not.toHaveBeenCalled();
+    expect(logged.lines).toHaveLength(1);
+    expect(logged.lines[0]).toContain("chat refused, entry dropped");
   });
 });

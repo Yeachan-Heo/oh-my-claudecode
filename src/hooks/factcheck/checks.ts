@@ -322,11 +322,31 @@ function substitutionCommand(head: string): string | null {
 }
 
 /**
- * The word the shell reads after a path: the closer of a substitution (`)` or a backtick) continues the path, a separator or
- * redirection ends it, and quotes and backslashes are removed.
+ * The word the shell reads after a path: the closer of a substitution (`)` or a backtick) continues the path as a separator. Quotes
+ * are read to their closing quote (none: the word runs to the end), a backslash takes the next character as it is, and an unquoted
+ * separator, whitespace or redirection ends the word. `open` is the quote the path already opened with, or ''.
  */
-function shellWordTail(after: string): string {
-  return /^[^\s;&|<>(]*/.exec(after.replace(/[)`]/g, '/').replace(/['"\\]/g, ''))?.[0] ?? '';
+function shellWordTail(after: string, open: string): string {
+  const text = after.replace(/[)`]/g, '/');
+  let word = '';
+  let quote = open;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (quote !== '') {
+      if (ch === quote) quote = '';
+      else if (quote === '"' && ch === '\\' && /["\\$`]/.test(text.charAt(i + 1))) word += text.charAt(++i);
+      else word += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '\\') {
+      word += text.charAt(++i);
+    } else if (/[\s;&|<>(]/.test(ch)) {
+      break;
+    } else {
+      word += ch;
+    }
+  }
+  return word;
 }
 
 /**
@@ -335,9 +355,10 @@ function shellWordTail(after: string): string {
  * of the directory, so `//server/share/...` is cut as `/server/share/...`. The filesystem root is never cut. A word whose path leaves
  * the project once its `..` segments are resolved is not cut, so `<project>/../x` keeps the .omc/ that the project sits in, while
  * `<project>/src/../x` is cut as a path of the project. The tail is read both as a path word and as the shell reads it, so
- * `<project>/src/../..;true` or `(<project>/src/../..)` is not cut either. A quoted word's tail runs to its closing quote, so a space
- * inside the quotes does not end the path. A project dir inside a `$(` or backtick substitution is cut only when that substitution
- * runs `ls` or `echo`: `$(dirname <project>)` yields another directory, so it is not cut.
+ * `<project>/src/../..;true` or `(<project>/src/../..)` is not cut either. A space inside quotes or after a backslash does not end
+ * the word, so `"<project>/a b"/../..` and `<project>/a\ b/../..` are judged by the path they name. A project dir inside a `$(` or
+ * backtick substitution is cut only when that substitution runs `ls` or `echo`: `$(dirname <project>)` yields another directory,
+ * so it is not cut.
  */
 export function cutProjectDirs(text: string, projectDirs: string[]): string {
   let out = text;
@@ -348,12 +369,10 @@ export function cutProjectDirs(text: string, projectDirs: string[]): string {
     out = out.replace(word, (match: string, before: string, offset: number, whole: string) => {
       const after = whole.slice(offset + match.length);
       const tail = /^[^\s'"]*/.exec(after)?.[0] ?? '';
-      // A quoted word keeps its spaces, so its tail runs to the closing quote (none: no quoted tail).
-      const close = before === '"' || before === "'" ? after.indexOf(before) : -1;
-      const quotedTail = close >= 0 ? after.slice(0, close) : '';
       const command = substitutionCommand(whole.slice(0, offset + before.length));
       const opaque = command !== null && !SUBSTITUTION_KEEPS_DIR.has(command);
-      return opaque || leavesProject(dir, tail) || leavesProject(dir, shellWordTail(after)) || leavesProject(dir, quotedTail)
+      const quote = before === '"' || before === "'" ? before : '';
+      return opaque || leavesProject(dir, tail) || leavesProject(dir, shellWordTail(after, quote))
         ? match
         : `${before}${sep}`;
     });

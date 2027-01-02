@@ -201,21 +201,28 @@ function windowsUpdateCommand(agent: BuiltinAgentType, installed: string, binary
   return ownUpdate(agent, installed)?.join(' ');
 }
 
+function isUnder(path: string, dir: string): boolean {
+  return path.startsWith(`${normalize(dir).replace(/\/+$/, '')}/`);
+}
+
 /**
- * True when mise, Volta or pnpm installed the program: its file is their shim or their script, so no update command fits.
- * PNPM_HOME counts only when pnpm has a global store there (`global/`): a directory shared with other programs is not pnpm's.
+ * True when mise, Volta, asdf or pnpm installed the program: its file is their shim or their script, so no update command fits.
+ * VOLTA_HOME and PNPM_HOME count only for a program under them; PNPM_HOME also needs a pnpm global store there (`global/`),
+ * since a directory shared with other programs is not pnpm's.
  */
 function managedByOtherTool(binaryPath: string, realPath: string): boolean {
   const name = normalize(realPath).split('/').pop();
   if (name === 'mise' || name === 'volta-shim') return true;
   const path = normalize(binaryPath);
+  const voltaHome = process.env.VOLTA_HOME;
+  if (voltaHome && isUnder(path, voltaHome)) return true;
   const pnpmHome = process.env.PNPM_HOME;
-  if (pnpmHome && path.startsWith(`${normalize(pnpmHome).replace(/\/+$/, '')}/`) && existsSync(join(pnpmHome, 'global'))) return true;
-  return path.includes('/shims/') || path.includes('/.volta/') || path.includes('/pnpm/');
+  if (pnpmHome && isUnder(path, pnpmHome) && existsSync(join(pnpmHome, 'global'))) return true;
+  return path.includes('/shims/') || path.includes('/.volta/') || path.includes('/.asdf/') || path.includes('/pnpm/');
 }
 
 /**
- * The command that updates the agent, as an argv, or undefined when another tool installed it (Volta, mise, pnpm, bun) or
+ * The command that updates the agent, as an argv, or undefined when another tool installed it (Volta, mise, asdf, pnpm, bun) or
  * no command is known.
  */
 export function updatePlan(agent: BuiltinAgentType, binaryPath: string, realPath: string, installed: string, npmRoot?: string): string[] | undefined {
@@ -336,7 +343,8 @@ export async function updateAgents(options: AgentCliUpdateOptions = {}, deps: Ag
       // Already at the newest version since the state was written: nothing to install.
       if (compareVersions(before, latest) >= 0) continue;
       if (deps.platform === 'win32') {
-        const pasteCommand = windowsUpdateCommand(agent, before, probed.path);
+        const otherTool = probed.path !== undefined && managedByOtherTool(probed.path, deps.realpath(probed.path));
+        const pasteCommand = otherTool ? undefined : windowsUpdateCommand(agent, before, probed.path);
         lines.push(pasteCommand === undefined
           ? `${agent}: installed by another tool; update it there`
           : `${agent}: run this to update: ${pasteCommand}`);
@@ -370,11 +378,16 @@ export async function updateAgents(options: AgentCliUpdateOptions = {}, deps: Ag
       }
       const after = deps.probe(agent);
       const afterVersion = after.found ? installedVersion(agent, after) : undefined;
-      if (afterVersion !== undefined) versions[agent] = { installed: afterVersion, latest };
-      if (afterVersion !== undefined && compareVersions(afterVersion, latest) >= 0) {
+      if (afterVersion === undefined) {
+        // The command exited 0 but the new version is unknown: the old version is not shown, and nothing is recorded as tried.
+        lines.push(`${agent}: updated with "${command}", but its new version could not be read`);
+        continue;
+      }
+      versions[agent] = { installed: afterVersion, latest };
+      if (compareVersions(afterVersion, latest) >= 0) {
         lines.push(`${agent}: updated ${before} -> ${afterVersion}`);
       } else {
-        lines.push(`${agent}: still ${afterVersion ?? before} after "${command}"; this installer may not have ${latest} yet`);
+        lines.push(`${agent}: still ${afterVersion} after "${command}"; this installer may not have ${latest} yet`);
         tried[agent] = latest;
       }
     }

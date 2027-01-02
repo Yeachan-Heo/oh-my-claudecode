@@ -8,6 +8,7 @@
 //    agent with its agentId, a background Bash command with its task id), or drops the reservation when the call ran in the foreground.
 //    A response without an id records nothing: the call passes uncounted.
 //  - PostToolUseFailure (post-tool-use-failure.mjs) drops the reservation of a failed call.
+//  - PermissionDenied (check-queue-release.mjs, run with the PermissionDenied argument) drops the reservation of a refused call, as a failed call does.
 // The ends: SubagentStop drops the record of its own agent_id. Stop (and SubagentStop, when it carries background_tasks) keeps a running
 // record only while the host lists its id as running; a record the host confirms is marked confirmed and then has no time limit. TaskStop, and
 // a TaskOutput that reports the task finished, drop its record by id (releaseTaskRecord). A record the host never confirms expires after

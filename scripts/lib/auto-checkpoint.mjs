@@ -49,6 +49,9 @@ const OMC_MCP_PREFIXES = [TOOLPRUNE_MCP_PREFIX, 'mcp__t__'];
 const SESSION_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const PROMPT_CHARS = 80;
 const SNAPSHOT_TIMEOUT_MS = 8000;
+// The filter search is a config read with its own limit, shorter than the call's. A slow search is a timeout, as a slow snapshot is, and it
+// does not use up the time the snapshot needs.
+const FILTER_SEARCH_TIMEOUT_MS = 2000;
 const SNAPSHOT_TIMED_OUT = /timed out|time limit reached/;
 export const AUTO_CHECKPOINT_TIMEOUT_NOTICE = `OMC auto checkpoint skipped: the snapshot of this turn took longer than ${SNAPSHOT_TIMEOUT_MS / 1000} s, so this turn has no checkpoint and undo cannot restore its files from one.`;
 // A timed-out snapshot starts the indexing in the background, so that a later turn can have a point. The first notice says so when it did.
@@ -62,6 +65,10 @@ const WORK_POINT_PAUSE_MS = 5 * 60 * 1000;
 export const WORK_POINT_FAILED_NOTICE = `OMC could not save your uncommitted work before this program ran, and does not try again for ${WORK_POINT_PAUSE_MS / 60_000} minutes. Work a program destroys until then cannot be restored from a checkpoint. Reason:`;
 // A failed snapshot with little time left in its call: no pause is set, so the next call tries again.
 export const WORK_POINT_FAILED_BRIEF_NOTICE = 'OMC could not save your uncommitted work before this program ran. Work a program destroys in that case cannot be restored from a checkpoint. Reason:';
+// A call whose time limit ran out before a directory was tried names that directory: the call takes no point there.
+function skippedForTimeNotice(directory) {
+  return `OMC skipped the checkpoint of ${directory}: the time limit of this call ran out before that directory was tried.`;
+}
 // Parallel PreToolUse hooks of one session wait for each other for at most LOCK_WAIT_MS (the hook timeout is 60 s).
 // A lock older than LOCK_STALE_MS was left by a killed process.
 const LOCK_WAIT_MS = 20_000;
@@ -251,10 +258,15 @@ export async function onPreTool({ sessionId, toolName, agentId, command, input, 
     const deadline = Date.now() + timeoutMs;
     const notices = [];
     for (const [index, directory] of targets.entries()) {
-      if (index > 0 && deadline - Date.now() <= 0) break;
+      if (index > 0 && deadline - Date.now() <= 0) {
+        notices.push(skippedForTimeNotice(directory));
+        continue;
+      }
       const notice = await turnPointIn(directory, { sessionId, agent, path, state, checkpoint, deadline, startWarmup });
       if (notice !== undefined && !notices.includes(notice)) notices.push(notice);
     }
+    // The notice is marked as said only now that the result carries it.
+    if (notices.includes(AUTO_CHECKPOINT_FILTER_NOTICE)) markFilterNoticeIn(path, state);
     return notices.length > 0 ? notices.join('\n') : undefined;
   });
 }
@@ -278,11 +290,9 @@ async function turnPointIn(directory, { sessionId, agent, path, state, checkpoin
   try {
     // A clean or process filter runs inside the snapshot (git add), before the user approves anything: no automatic point while one
     // is configured, and the user hears about it once per session.
-    if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
-      if (state.filterNotified === true) return undefined;
-      state.filterNotified = true;
-      writeState(path, state);
-      return AUTO_CHECKPOINT_FILTER_NOTICE;
+    if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: filterSearchTimeout(deadline) }).length > 0) {
+      // onPreTool marks the notice as shown once its result carries it, so a hook cut short before that shows it again.
+      return state.filterNotified === true ? undefined : AUTO_CHECKPOINT_FILTER_NOTICE;
     }
     checkpoint.recordTurnPoint(directory, sessionId, state.turn, label, { shadowFallback: true, timeoutMs: deadline - Date.now() });
     if (warmupOn()) {
@@ -437,7 +447,7 @@ async function workPointIn(directory, { sessionId, tool, agentId, states, path, 
   if (state.pausedUntil > Date.now()) return undefined;
   const maxFileBytes = preserveMaxBytesFromEnv(process.env.OMC_PRESERVE_MAX_BYTES);
   try {
-    if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: deadline - Date.now() }).length > 0) {
+    if (checkpoint.snapshotFilters(directory, { shadowFallback: true, timeoutMs: filterSearchTimeout(deadline) }).length > 0) {
       return { repository, filter: true };
     }
     // The label names the tool and not its command: a command can hold a secret, and `git push --mirror` sends the labels out.
@@ -464,18 +474,36 @@ async function workPointIn(directory, { sessionId, tool, agentId, states, path, 
   }
 }
 
+/** The time limit of one filter search: its own, and never more than the call has left. */
+function filterSearchTimeout(deadline) {
+  return Math.min(FILTER_SEARCH_TIMEOUT_MS, deadline - Date.now());
+}
+
 /**
- * The filter notice comes once per session. onPreTool keeps its flag in the session state too, so a write and a program call share it.
- * Returns whether this call takes the notice.
+ * Marks the session's filter notice as said, in a state the caller holds under the session lock. A state that cannot be written leaves the
+ * notice unmarked, so the session says it again: the notice of this result is returned either way.
  */
-async function takeFilterNotice(stateDir, sessionId) {
-  const path = statePath(stateDir, sessionId);
-  return withStateLock(path, () => {
-    const state = readState(path) ?? {};
-    if (state.filterNotified === true) return false;
+function markFilterNoticeIn(path, state) {
+  try {
     writeState(path, { ...state, filterNotified: true });
-    return true;
-  });
+  } catch {
+    // Fail-open: the result still carries the notice.
+  }
+}
+
+/** Whether the session has not had its filter notice yet. onPreTool keeps the same flag, so a write and a program call share it. */
+function filterNoticeDue(stateDir, sessionId) {
+  return readState(statePath(stateDir, sessionId))?.filterNotified !== true;
+}
+
+/** Marks the session's filter notice as said, under the session lock, once the result of saveWork carries it. */
+async function markFilterNoticeShown(stateDir, sessionId) {
+  const path = statePath(stateDir, sessionId);
+  try {
+    await withStateLock(path, () => markFilterNoticeIn(path, readState(path) ?? {}));
+  } catch {
+    // Fail-open: the result still carries the notice, and the session says it again.
+  }
 }
 
 /**
@@ -509,7 +537,10 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
       const left = deadline - Date.now();
       // The first directory may have taken the whole time limit. Then the second gets no attempt. A failure of the second with little time
       // left sets no pause and gets the short notice.
-      if (index > 0 && left <= 0) break;
+      if (index > 0 && left <= 0) {
+        results.push({ repository: directory, notice: skippedForTimeNotice(directory) });
+        continue;
+      }
       const mayPause = index === 0 || left > timeoutMs / 2;
       // Every directory gets its point, and each failure is reported.
       const result = await workPointIn(directory, { sessionId, tool, agentId, states, path, checkpoint, deadline, mayPause, startWarmup });
@@ -517,10 +548,12 @@ export async function saveWork({ sessionId, toolName, agentId, command, input, c
     }
     const notices = [];
     for (const result of results) {
-      // A filtered directory gives the session's notice unless the session has had it: the flag is taken once, the rest see it taken.
-      const notice = result.filter ? ((await takeFilterNotice(stateDir, sessionId)) ? AUTO_CHECKPOINT_FILTER_NOTICE : undefined) : result.notice;
+      // A filtered directory gives the session's notice unless the session has had it; several filtered directories give it once.
+      const notice = result.filter ? (filterNoticeDue(stateDir, sessionId) ? AUTO_CHECKPOINT_FILTER_NOTICE : undefined) : result.notice;
       if (notice !== undefined && !notices.includes(notice)) notices.push(notice);
     }
+    // The notice is marked as said only now that the result carries it.
+    if (notices.includes(AUTO_CHECKPOINT_FILTER_NOTICE)) await markFilterNoticeShown(stateDir, sessionId);
     return notices.length > 0 ? notices.join('\n') : undefined;
   });
 }

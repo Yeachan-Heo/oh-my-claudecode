@@ -612,6 +612,10 @@ export interface TeamScaleDownAttempt {
   created_at: string;
   updated_at: string;
   failure_reason?: string;
+  /** Set on the attempt of a release. Only a release finishes a failed release. */
+  release?: true;
+  /** The tasks an interrupted release already returned to the queue; its resumption reports them and never returns them again. */
+  returned_task_ids?: string[];
 }
 
 export interface TeamShutdownAttempt {

@@ -277,7 +277,7 @@ async function postToolUse(data) {
 
 // The test step on Stop: one run of autoCheck.test for each repository with a code edit since its last run, in its working tree. A
 // failure blocks the Stop with the last 60 lines of output, up to maxFixRounds times in a row; a passing run clears the count. When
-// every test of the Stop passed, the pass counts for the discipline gate (lib/discipline.mjs).
+// every test of the Stop passed and no failure of an earlier Stop is still open, the pass counts for the discipline gate (lib/discipline.mjs).
 // The repositories share one time budget, in the order of their edits. A test starts with the time left. A test that lost its time to
 // the tests before it stays pending for the next Stop, once. A test cut by its own limit, or cut a second time, has an unknown result.
 async function stop(data) {
@@ -377,7 +377,10 @@ async function stop(data) {
     emit({ decision: 'block', reason: headedOutput(header, lastLines(run.output, TEST_OUTPUT_LINES), TEST_REASON_BYTES) });
     return;
   }
-  if (passes > 0 && !unresolved) await countDisciplinePass(cwd, data.session_id || data.sessionId || '');
+  // A failure of an earlier Stop that no later pass has cleared keeps this Stop's pass from counting, so the state is read again here.
+  const settled = readState(statePath);
+  const openFailure = Object.values(settled.testFailures).some((rounds) => rounds > 0);
+  if (passes > 0 && !unresolved && !openFailure) await countDisciplinePass(cwd, data.session_id || data.sessionId || '');
   if (notes.length > 0) emit({ continue: true, systemMessage: notes.join('\n') });
   else emitContinue();
 }

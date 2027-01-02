@@ -375,7 +375,7 @@ install_reference_skill() {
   if [ -e "$SKILL_TARGET_PATH" ] && [ -e "$marker_path" ] && ! cmp -s "$source" "$SKILL_TARGET_PATH"; then
     target_sha256=$(sed "s/$(printf '\r')\$//" < "$SKILL_TARGET_PATH" | $digest_cmd | cut -d' ' -f1)
     source_sha256=$(sed "s/$(printf '\r')\$//" < "$source" | $digest_cmd | cut -d' ' -f1)
-    recorded_sha256=$(sed -n 's/^\([0-9a-f]*\)  SKILL\.md$/\1/p' "$marker_path" || true)
+    recorded_sha256=$(sed "s/$(printf '\r')\$//" < "$marker_path" | sed -n 's/^\([0-9a-f]*\)  SKILL\.md$/\1/p' || true)
     if [ "$target_sha256" != "$source_sha256" ] && [ "$target_sha256" != "$recorded_sha256" ]; then
       echo "Warning: $SKILL_TARGET_PATH has user edits, so it was kept and the bundled wiki skill was not installed over it. Remove or rename it to enable OMC's version."
       return 0

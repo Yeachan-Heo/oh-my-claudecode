@@ -10,6 +10,7 @@ import {
   confirmMessages,
   hasRuleFor,
   peekMessages,
+  removeRuleMessages,
   sessionListening,
 } from '../inbox.js';
 import { addRule, disableRule, enableRule, type NewRule } from '../rules.js';
@@ -125,6 +126,26 @@ describe('inbox of event-rule messages', () => {
     const ids = peekMessages(SESSION, dir).map((stored) => stored.id);
     expect(ids).toHaveLength(80);
     expect(new Set(ids).size).toBe(80);
+  });
+});
+
+describe('removing the messages of a rule', () => {
+  it('removes the messages of that rule from every session inbox and keeps the others in order', () => {
+    addMessage(SESSION, message('1'), dir);
+    addMessage(SESSION, { id: '2', rule: 'other-rule', prompt: 'Other.', event: 'PR #2 merged' }, dir);
+    addMessage(SESSION, message('3'), dir);
+    addMessage('sess-2', message('4'), dir);
+    addMessage('sess-2', { id: '5', rule: 'other-rule', prompt: 'Other.', event: 'PR #5 merged' }, dir);
+
+    removeRuleMessages('ship-notes', dir);
+
+    expect(peekMessages(SESSION, dir).map((stored) => stored.id)).toEqual(['2']);
+    expect(peekMessages('sess-2', dir).map((stored) => stored.id)).toEqual(['5']);
+  });
+
+  it('does nothing when no session has an inbox yet', () => {
+    expect(() => removeRuleMessages('ship-notes', dir)).not.toThrow();
+    expect(peekMessages(SESSION, dir)).toEqual([]);
   });
 });
 

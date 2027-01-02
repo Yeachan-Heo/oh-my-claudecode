@@ -72,8 +72,17 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
     return child.pid as number;
   }
 
-  /** A stand-in for a shared process: it answers the bridge handshake for `name` and the status query, as the real one does. */
-  async function startFakeShared(name: string, pid: number): Promise<{ socketPath: string; pidPath: string }> {
+  /**
+   * A stand-in for a shared process: it answers the bridge handshake for `name` and the status query, as the real one does.
+   * `onProbe` runs before each handshake is answered, so a test can change a file while unshare is between its checks.
+   * `statusName` is the name the status reports; without it the process is an older one that reports no name.
+   */
+  async function startFakeShared(
+    name: string,
+    pid: number,
+    onProbe?: () => void,
+    statusName?: string,
+  ): Promise<{ socketPath: string; pidPath: string }> {
     mkdirSync(sharedDir(), { recursive: true, mode: 0o700 });
     const socketPath = join(sharedDir(), `${SHARED_SOCKET}.sock`);
     const server = net.createServer((socket) => {
@@ -84,8 +93,9 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
         const newline = buffer.indexOf('\n');
         if (newline === -1) return;
         const request = JSON.parse(buffer.slice(0, newline)) as { op?: string; server?: string };
+        if (request.op !== 'status') onProbe?.();
         const reply = request.op === 'status'
-          ? { ok: true, pid, sessions: 0, oldest_call_at: null }
+          ? { ok: true, pid, sessions: 0, oldest_call_at: null, ...(statusName === undefined ? {} : { name: statusName }) }
           : { ok: request.server === name };
         socket.end(`${JSON.stringify(reply)}\n`);
       });
@@ -322,6 +332,19 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
     expect((readJson(sharedPath()).servers as Record<string, Record<string, unknown>>).linear).toBeDefined();
   });
 
+  it('unshare keeps a Claude entry changed while it runs, and reports it', async () => {
+    writeJson(claudePath(), { mcpServers: { linear: LINEAR } });
+    expect(await share('linear')).toBe(0);
+    const edited = { command: 'edited-by-user', args: ['serve'] };
+    await startFakeShared('linear', sleeper(), () => writeJson(claudePath(), { mcpServers: { linear: edited } }));
+
+    expect(await runMcpUnshare('linear')).toBe(1);
+
+    expect(errors.join('\n')).toContain('The entry was changed outside omc; it was left as it is.');
+    expect(claudeServers().linear).toEqual(edited);
+    expect((readJson(sharedPath()).servers as Record<string, Record<string, unknown>>).linear).toBeDefined();
+  });
+
   it('share reads shared-mcp.json again after the question, so a server shared meanwhile stays shared', async () => {
     writeJson(claudePath(), { mcpServers: { linear: LINEAR, github: { command: 'npx', args: ['-y', 'github-mcp'], timeout: 30 } } });
     const confirm = async (): Promise<boolean> => {
@@ -382,6 +405,44 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
 
     const rows = JSON.parse(logs.join('\n')) as Array<Record<string, unknown>>;
     expect(rows).toEqual([expect.objectContaining({ name: 'linear', state: 'running', pid, sessions: 0, oldest_call_at: null })]);
+  });
+
+  it('shared takes the name from the status when no configured name answers the socket', async () => {
+    const pid = sleeper();
+    const fake = await startFakeShared('linear', pid, undefined, 'linear');
+    writeFileSync(fake.pidPath, JSON.stringify({ pid, protocol: MCP_SHARED_PROTOCOL_VERSION, socketPath: fake.socketPath }));
+
+    expect(await runMcpSharedList({ json: true })).toBe(0);
+
+    const rows = JSON.parse(logs.join('\n')) as Array<Record<string, unknown>>;
+    expect(rows).toEqual([expect.objectContaining({ name: 'linear', state: 'running', pid })]);
+    expect(rows[0].log).toEqual(expect.stringContaining('linear.log'));
+  });
+
+  it('shared drops a status name that is not a valid name, and prints no control character', async () => {
+    const pid = sleeper();
+    const fake = await startFakeShared('linear', pid, undefined, 'li\u001b[31mnk');
+    writeFileSync(fake.pidPath, JSON.stringify({ pid, protocol: MCP_SHARED_PROTOCOL_VERSION, socketPath: fake.socketPath }));
+
+    expect(await runMcpSharedList({ json: true })).toBe(0);
+    const rows = JSON.parse(logs.join('\n')) as Array<Record<string, unknown>>;
+    expect(rows).toEqual([expect.objectContaining({ name: null, state: 'running', pid, log: null })]);
+
+    logs.length = 0;
+    expect(await runMcpSharedList({})).toBe(0);
+    expect(logs.join('\n')).toContain('-  running');
+    expect(logs.join('\n')).not.toContain('\u001b');
+  });
+
+  it('shared lists an older process that reports no name, with no name and no log path', async () => {
+    const pid = sleeper();
+    const fake = await startFakeShared('linear', pid);
+    writeFileSync(fake.pidPath, JSON.stringify({ pid, protocol: MCP_SHARED_PROTOCOL_VERSION, socketPath: fake.socketPath }));
+
+    expect(await runMcpSharedList({ json: true })).toBe(0);
+
+    const rows = JSON.parse(logs.join('\n')) as Array<Record<string, unknown>>;
+    expect(rows).toEqual([expect.objectContaining({ name: null, state: 'running', pid, sessions: 0, log: null })]);
   });
 
   it('shared restart refuses a name that is not shared', async () => {

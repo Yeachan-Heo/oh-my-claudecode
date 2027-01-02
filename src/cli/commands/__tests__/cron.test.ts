@@ -758,7 +758,7 @@ describe('cron wake flags on the command line', () => {
     .filter((row) => row.event === 'finished').map((row) => row.status);
 
   /** A wake job with --allow-silence: its script prints `body`, its prompt is a .md file next to it. */
-  function registerWakeJob(name: string, body: string, maxTotalUsd = 1): void {
+  function registerWakeJob(name: string, body: string, maxTotalUsd = 1): string {
     writeScript(`.omc/cron-scripts/${name}.sh`, body);
     writeScript(`.omc/cron-scripts/${name}.md`, 'Summarise the output for the owner.\n');
     const env = { runner: fakeHost('').runner, platform: 'linux' as const, execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' };
@@ -775,6 +775,7 @@ describe('cron wake flags on the command line', () => {
       allowSilence: true,
     }, env);
     expect(result.exitCode).toBe(0);
+    return result.message;
   }
 
   beforeEach(() => {
@@ -800,6 +801,21 @@ describe('cron wake flags on the command line', () => {
 
     expect(code).toBe(0);
     expect(cron.listCronJobs(cwd)[0].wake).toEqual(expect.objectContaining({ model: 'haiku', quiet: true, maxUsd: 0.5, maxTotalUsd: 1 }));
+  });
+
+  it('a job added again under the same name starts its total budget again, and the add says so', async () => {
+    registerWakeJob('again', "printf 'disk\\n'\n", 1);
+    setReply({ is_error: false, result: 'hello', total_cost_usd: 0.9 });
+    expect(await runCli(['run', 'again', '--cwd', cwd])).toBe(0);
+    expect(modelCalls()).toBe(1);
+
+    const env = { runner: fakeHost('').runner, platform: 'linux' as const, execPath: '/usr/bin/node', cliPath: '/opt/omc/bin/omc.js' };
+    expect(cron.removeCronJob({ cwd, name: 'again' }, env).exitCode).toBe(0);
+    const message = registerWakeJob('again', "printf 'disk\\n'\n", 1);
+    expect(message).toContain('--max-total-usd counts from this registration');
+
+    expect(await runCli(['run', 'again', '--cwd', cwd])).toBe(0);
+    expect(modelCalls()).toBe(2);
   });
 
   it('a truncated script output is sent to the model without the quiet instruction, and a quiet answer is still sent', async () => {
@@ -864,5 +880,35 @@ describe('cron wake flags on the command line', () => {
     expect(modelCalls()).toBe(0);
     expect(sentMessages()).toHaveLength(0);
     expect(finishedStatuses('ledger')).toEqual(['failed']);
+  });
+
+  it('a call that never started books cost 0 in the ledger, and sends the start failure as an alert', async () => {
+    registerWakeJob('missing', "printf 'disk\\n'\n");
+    // The run starts the claude path stored by add. Once that file is gone, and OMC_PROVIDER_CLAUDE_BIN names a path that does not exist, the start fails.
+    rmSync(join(fakeDir, 'claude'));
+    process.env.OMC_PROVIDER_CLAUDE_BIN = join(fakeDir, 'no-such-claude');
+
+    await runCli(['run', 'missing', '--cwd', cwd]);
+
+    expect(modelCalls()).toBe(0);
+    expect(sentMessages()).toHaveLength(1);
+    expect(sentMessages()[0]).toContain('cannot start claude');
+    const rows = readFileSync(join(cwd, '.omc', 'cron', 'missing.runs.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { event: string; total_cost_usd?: number });
+    expect(rows.find((row) => row.event === 'done')?.total_cost_usd).toBe(0);
+  });
+
+  it('a call that started and reported no cost keeps its cost unknown: the ledger row has none, and the budget counts maxUsd', async () => {
+    registerWakeJob('no-cost', "printf 'disk\\n'\n", 1);
+    setReply({ is_error: false, result: 'hello' });
+
+    await runCli(['run', 'no-cost', '--cwd', cwd]);
+    expect(modelCalls()).toBe(1);
+    const rows = readFileSync(join(cwd, '.omc', 'cron', 'no-cost.runs.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as { event: string });
+    expect(rows.find((row) => row.event === 'done')).not.toHaveProperty('total_cost_usd');
+
+    // 0.6 is counted for the call with no cost: 0.6 + 0.6 is over the total of 1, so the second run calls no model.
+    await runCli(['run', 'no-cost', '--cwd', cwd]);
+    expect(modelCalls()).toBe(1);
+    expect(sentMessages()[1]).toContain('budget of $1 would be exceeded');
   });
 });

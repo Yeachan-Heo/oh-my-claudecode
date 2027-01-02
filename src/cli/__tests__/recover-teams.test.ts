@@ -2,11 +2,14 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFile
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { recoverAutoCommand, recoverListCommand } from '../commands/recover.js';
+import { recoverAutoCommand, recoverDismissCommand, recoverListCommand } from '../commands/recover.js';
+import { teamCommand } from '../commands/team.js';
+import { absPath, TeamPaths } from '../../team/state-paths.js';
 import { bootTimeNow, hostnameNow, machineIdNow } from '../../../scripts/lib/session-recover.mjs';
 import { hostBootNow } from '../../team/host-boot.js';
 import { parkTeamAfterRestart } from '../../team/team-relocate.js';
-import { beginWakeReport, failWakeReport, type WakeTeamResult, wakeTeam } from '../../team/team-wake.js';
+import { currentProcessStartIdentity } from '../../team/team-owner-epoch.js';
+import { beginWakeReport, failWakeReport, type WakeTeamResult, wakeReportPath, wakeTeam } from '../../team/team-wake.js';
 import type { ProcessLookup } from '../../features/session-recovery/scan.js';
 
 vi.mock('../../team/team-wake.js', async (importOriginal) => ({
@@ -119,6 +122,9 @@ const SAVED_ENV = {
   OMC_FAKE_SOCKET: process.env.OMC_FAKE_SOCKET,
   OMC_FAKE_SOCKET_GONE: process.env.OMC_FAKE_SOCKET_GONE,
   TMUX_TMPDIR: process.env.TMUX_TMPDIR,
+  CLAUDE_CODE_SESSION_ID: process.env.CLAUDE_CODE_SESSION_ID,
+  RECOVER_TEST_HELPER_VAR: process.env.RECOVER_TEST_HELPER_VAR,
+  RECOVER_TEST_PROCESS_VAR: process.env.RECOVER_TEST_PROCESS_VAR,
 };
 
 /** Points PATH at the fake tmux and claude, with the pane showing `screen` until a key press shows `after`. */
@@ -142,6 +148,8 @@ afterEach(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // A session that runs these tests is not a team's leader unless a test says so.
+  delete process.env.CLAUDE_CODE_SESSION_ID;
   vi.mocked(beginWakeReport).mockResolvedValue(undefined);
   vi.mocked(wakeTeam).mockResolvedValue({ code: 0, reason: null, message: 'Team "api": 3 of 3 workers are back.', report: { schema_version: 1 } } as unknown as WakeTeamResult);
   vi.mocked(parkTeamAfterRestart).mockResolvedValue({ ok: true } as never);
@@ -656,6 +664,77 @@ describe('omc recover auto: interrupted teams', () => {
     expect(newSessions(f)).toHaveLength(1);
     expect(lines).toContain(`team ${changed}: changed since the scan; not resumed`);
   });
+
+  it('refuses a team whose leader is another Claude session, and starts nothing, not even the leader as a session', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    runningSession(f, LEADER);
+    team(f, 'api', LEADER);
+    useFake(f, READY);
+    process.env.CLAUDE_CODE_SESSION_ID = WEB_LEADER;
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(2);
+    expect(lines).toContain('team api: this Claude session is not its leader; run omc recover auto from a plain terminal. Nothing resumed.');
+    expect(newSessions(f)).toHaveLength(0);
+    expect(beginWakeReport).not.toHaveBeenCalled();
+    expect(wakeTeam).not.toHaveBeenCalled();
+  });
+
+  it('resumes the leader when the Claude session that runs auto is the leader itself', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    runningSession(f, LEADER);
+    team(f, 'api', LEADER);
+    useFake(f, READY);
+    process.env.CLAUDE_CODE_SESSION_ID = LEADER;
+
+    const { code } = await runAuto(f);
+
+    expect(code).toBe(0);
+    expect(newSessions(f)).toHaveLength(1);
+    expect(wakeTeam).toHaveBeenCalledTimes(1);
+  });
+
+  it('brings a team back on a fresh heartbeat of a helper, though its files and its leader turn are older than the day limit', async () => {
+    const f = fixture();
+    leader(f, LEADER, { turnEnded: BOOT - 2 * DAY });
+    team(f, 'api', LEADER, {}, BOOT - 2 * DAY);
+    const heartbeat = join(f.omcRoot, 'state', 'team', 'api', 'workers', 'worker-1', 'heartbeat.json');
+    mkdirSync(dirname(heartbeat), { recursive: true });
+    writeFileSync(heartbeat, JSON.stringify({ ts: NOW }));
+    utimesSync(heartbeat, BOOT - 60, BOOT - 60);
+    useFake(f, READY);
+
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(0);
+    expect(lines).not.toContain('team api: too old; not resumed');
+    expect(newSessions(f)).toHaveLength(1);
+    expect(wakeTeam).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives the resumed leader the launch variables of the first Claude helper, but not a variable this process already sets', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    team(f, 'api', LEADER, {
+      workers: [
+        { ...helper('worker-1'), launch_env: { RECOVER_TEST_HELPER_VAR: 'from-first-helper', RECOVER_TEST_PROCESS_VAR: 'from-first-helper' } },
+        { ...helper('worker-2'), launch_env: { RECOVER_TEST_HELPER_VAR: 'from-second-helper' } },
+        helper('worker-3'),
+      ],
+    });
+    useFake(f, READY);
+    process.env.RECOVER_TEST_PROCESS_VAR = 'set-in-process';
+
+    await runAuto(f);
+
+    const command = (newSessions(f)[0] ?? []).join(' ');
+    expect(command).toContain('RECOVER_TEST_HELPER_VAR=from-first-helper');
+    expect(command).not.toContain('from-second-helper');
+    expect(command).not.toContain('RECOVER_TEST_PROCESS_VAR=from-first-helper');
+  });
 });
 
 describe('omc recover list: interrupted teams', () => {
@@ -684,5 +763,92 @@ describe('omc recover list: interrupted teams', () => {
     const listedSessions = JSON.parse(sessions[0] ?? '[]') as Array<{ sessionId: string }>;
     expect(listedSessions.map((session) => session.sessionId)).not.toContain(LEADER);
     expect(JSON.parse(teams[0] ?? '[]')).toEqual([expect.objectContaining({ name: 'api', workers: 3, tooOld: false })]);
+  });
+});
+
+describe('omc recover dismiss: interrupted teams', () => {
+  it('dismisses the leader of an interrupted team: auto does not resume the team, list leaves it out, and its files stay', async () => {
+    const f = fixture();
+    leader(f, LEADER);
+    team(f, 'api', LEADER);
+    const settings = { globalRoot: f.globalRoot, bootTime: BOOT, processInfo: GONE };
+    const dismissed: string[] = [];
+
+    expect(await recoverDismissCommand([LEADER], settings, (line) => dismissed.push(line))).toBe(0);
+    expect(dismissed).toEqual([`${LEADER}: dismissed`]);
+    expect(existsSync(join(f.omcRoot, 'state', 'team', 'api', 'config.json'))).toBe(true);
+
+    const listed: string[] = [];
+    expect(await recoverListCommand({ ...settings, teams: true }, (line) => listed.push(line))).toBe(0);
+    expect(listed).toEqual(['no interrupted sessions']);
+
+    useFake(f, READY);
+    const { code, lines } = await runAuto(f);
+
+    expect(code).toBe(2);
+    expect(lines).toContain(`${LEADER}: dismissed or failed earlier; not resumed`);
+    expect(newSessions(f)).toHaveLength(0);
+    expect(beginWakeReport).not.toHaveBeenCalled();
+    expect(wakeTeam).not.toHaveBeenCalled();
+  });
+});
+
+describe('omc team wake --report while a wake runs', () => {
+  it('does not take the report of an earlier wake as the one a live wake writes', async () => {
+    const f = fixture();
+    // A config the team reader accepts in full: the helper fixture of the other tests is not one of those.
+    const configFile = absPath(f.project, TeamPaths.config('api'));
+    mkdirSync(dirname(configFile), { recursive: true });
+    writeFileSync(configFile, JSON.stringify({
+      name: 'api',
+      instance_id: '44444444-4444-4444-8444-444444444444',
+      lifecycle_state: 'active',
+      task: 'wake test',
+      agent_type: 'claude',
+      worker_launch_mode: 'interactive',
+      worker_count: 1,
+      max_workers: 20,
+      workers: [helper('worker-1')],
+      created_at: NOW,
+      tmux_session: 'api:0',
+      leader_session_id: LEADER,
+      next_task_id: 1,
+      leader_pane_id: null,
+      hud_pane_id: null,
+      resize_hook_name: null,
+      resize_hook_target: null,
+      state_revision: 1,
+      sleep: { phase: 'waking', reason: 'restart', owner: { pid: process.pid, process_started_at: currentProcessStartIdentity() }, requested_at: NOW, updated_at: NOW },
+    }));
+    const earlier = new Date(Date.now() - 60_000).toISOString();
+    const path = wakeReportPath(f.project, 'api');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({
+      schema_version: 1,
+      team: 'api',
+      reason: 'restart',
+      started_at: new Date(Date.now() - 120_000).toISOString(),
+      finished_at: earlier,
+      error: null,
+      leader: 'ready',
+      attach: null,
+      owner: { pid: 999_999, process_started_at: 'linux:1' },
+      workers: [],
+    }));
+    const logs: string[] = [];
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(f.project);
+    const log = vi.spyOn(console, 'log').mockImplementation((...args: unknown[]) => { logs.push(args.map(String).join(' ')); });
+    const previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      await teamCommand(['wake', 'api', '--report', '--wait', '1']);
+
+      expect(logs.at(-1)).toBe('Still waking. Run: omc team wake api --report --wait 100');
+      expect(process.exitCode).toBe(4);
+    } finally {
+      cwd.mockRestore();
+      log.mockRestore();
+      process.exitCode = previousExitCode;
+    }
   });
 });

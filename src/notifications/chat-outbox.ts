@@ -41,7 +41,7 @@ import {
 } from "./dispatcher.js";
 import { addAlertMessages, isAlertOpen, noteSettled, type OpenMessage } from "./open-alerts.js";
 import { registerMessage } from "./session-registry.js";
-import { partsToRepeat, SendNetworkError, type RetryHint } from "./send-failure.js";
+import { partsToRepeat, SendNetworkError, type RefusalScope, type RetryHint } from "./send-failure.js";
 import { replyMappingOf, type ReplyMapping } from "./reply-mapping.js";
 import type {
   DiscordBotNotificationConfig,
@@ -360,6 +360,30 @@ function sweepExpired(at: number): void {
   }
 }
 
+/** The names of the temp file and the rollback link that an atomic write leaves behind when its process dies. */
+const LEFTOVER_NAME = /\.(tmp|rollback)\.[0-9a-f-]{36}$/;
+
+/**
+ * Removes temp files and rollback links older than LOCK_STALE_MS, and the locks whose owner is dead, that a dead process left in
+ * a queue folder. A lock is taken with the owner rule of acquireFileLockSync: a lock held by a live owner is not taken.
+ */
+function sweepLeftovers(dir: string, at: number): void {
+  if (!existsSync(dir)) return;
+  for (const name of readdirSync(dir)) {
+    const file = join(dir, name);
+    try {
+      if (LEFTOVER_NAME.test(name)) {
+        if (Math.max(0, at - statSync(file).mtimeMs) > LOCK_STALE_MS) unlinkSync(file);
+      } else if (name.endsWith(".lock")) {
+        const handle = acquireFileLockSync(file, { timeoutMs: 0, staleLockMs: LOCK_STALE_MS });
+        if (handle !== null) releaseFileLockSync(handle);
+      }
+    } catch {
+      // Gone already, or held by a live owner.
+    }
+  }
+}
+
 /** Milliseconds for a new entry: strictly later than the previous entry this process queued. */
 function nextQueuedMs(clock: () => number): number {
   const ms = Math.max(clock(), lastQueuedMs + 1);
@@ -489,7 +513,11 @@ export function dropQueuedChats(sessionId: string): number {
     const read = readEntryFile(file);
     if (read.kind !== "entry" || read.entry.ownerSessionId !== sessionId) continue;
     if (read.entry.event !== "ask-user-question" && read.entry.event !== "session-idle") continue;
-    if (withFileLockSync(lockPathFor(file), () => removeFile(file), { timeoutMs: ENTRY_LOCK_WAIT_MS })) removed += 1;
+    try {
+      if (withFileLockSync(lockPathFor(file), () => removeFile(file), { timeoutMs: ENTRY_LOCK_WAIT_MS })) removed += 1;
+    } catch {
+      // Locked past the wait: this entry stays, and the other entries are still removed.
+    }
   }
   return removed;
 }
@@ -729,8 +757,10 @@ async function loadLog(): Promise<Log> {
 interface PartResult {
   success: boolean;
   messageIds: string[];
-  /** Set on a failure that may be repeated. Absent: the chat refused the message for good. */
+  /** Set on a failure that may be repeated, and on a part refusal that leaves parts after it unsent (their `unsent`). */
   retry?: RetryHint;
+  /** Set on a refusal for good: whether it covers this part only or the whole chat. A part refusal may come with `retry`. */
+  refusal?: RefusalScope;
   /** The text of the last message the part sent, when the platform reports it (see NotificationResult.lastText). */
   lastText?: string;
 }
@@ -742,7 +772,13 @@ function retryOf(error: unknown): RetryHint | undefined {
 }
 
 function partOf(result: NotificationResult): PartResult {
-  return { success: result.success, messageIds: replyMessageIds(result), retry: result.retry, lastText: result.lastText };
+  return {
+    success: result.success,
+    messageIds: replyMessageIds(result),
+    retry: result.retry,
+    refusal: result.refusal,
+    lastText: result.lastText,
+  };
 }
 
 function localClock(time: string): string {
@@ -797,7 +833,10 @@ async function sendPart(entry: ChatEntry, config: ChatPlatformConfig, at: number
     const messageId = await destination.sendText(entry.parts[0] ?? "", false);
     return { success: true, messageIds: [messageId] };
   } catch (error) {
-    return { success: false, messageIds: [], retry: retryOf(error) };
+    const retry = retryOf(error);
+    // A refusal for good comes only without a retry hint: with one, the failure may be repeated and is settled as such.
+    const refusal = retry === undefined && error instanceof ChannelApiError ? error.refusal : undefined;
+    return { success: false, messageIds: [], retry, refusal };
   }
 }
 
@@ -902,7 +941,11 @@ function settleFailure(
   return "next";
 }
 
-/** Settles the outcome of one send: success advances the entry, a permanent refusal drops it, a failure sets its term. */
+/**
+ * Settles the outcome of one send: success advances the entry, a refusal for good drops the refused part and keeps the parts
+ * after it in order (a series that stopped at the refused part leaves them as `retry.unsent`), or drops the whole entry when
+ * the chat refused it as a whole, and a failure that may be repeated sets its term.
+ */
 async function settlePart(
   file: string,
   entry: ChatEntry,
@@ -919,11 +962,20 @@ async function settlePart(
     if (retries > 0) ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} sent after ${retries} retries`);
     return advance(file, entry, entry.parts.slice(1), at);
   }
-  if (part.retry === undefined) {
-    removeFile(file);
+  // Refused for the whole chat: the parts left would be refused too, so the entry ends here, with one log line.
+  if (part.refusal === "chat") {
     ctx.report.dropped += 1;
-    ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} refused, dropped`);
+    removeFile(file);
+    ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} chat refused, entry dropped`);
     return "next";
+  }
+  // Refused for this part only, with or without `retry`: the part is dropped, and the parts after it, the ones a series left
+  // unsent first, are sent on. A failure with neither hint is dropped the same way.
+  if (part.retry === undefined || part.refusal === "part") {
+    ctx.report.dropped += 1;
+    const unsent = part.retry === undefined ? [] : (partsToRepeat(part.retry) ?? []);
+    ctx.log(`chat outbox: ${entry.platform} ${entry.purpose} part refused, dropped`);
+    return advance(file, entry, [...unsent, ...entry.parts.slice(1)], at);
   }
   return settleFailure(file, entry, part.retry, config, ctx.now(), ctx);
 }
@@ -1069,6 +1121,8 @@ function reasonOf(error: unknown): string {
 async function runPass(held: Map<string, HeldGroup>, ctx: Context): Promise<PassResult> {
   const at = ctx.now();
   sweepExpired(at);
+  sweepLeftovers(chatDir(), at);
+  sweepLeftovers(join(chatDir(), EXPIRED_DIR), at);
   const groups = new Map<string, Stored[]>();
   for (const stored of readQueue()) {
     const key = groupKey(stored.entry.platform, stored.entry.target);

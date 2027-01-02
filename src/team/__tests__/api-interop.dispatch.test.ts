@@ -889,6 +889,44 @@ describe('team api dispatch-aware messaging', () => {
       expect(helper.data).not.toHaveProperty('next');
     });
 
+    async function seedInProgressTask(leasedUntil: Date): Promise<void> {
+      await writeFile(teamStatePath(cwd, teamName, 'tasks', 'task-1.json'), JSON.stringify({
+        id: '1',
+        subject: 'Long task',
+        description: 'waits for the leader',
+        status: 'in_progress',
+        owner: 'worker-1',
+        claim: { owner: 'worker-1', token: 'token-1', leased_until: leasedUntil.toISOString() },
+        created_at: '2026-03-06T00:00:00.000Z',
+        version: 1,
+      }, null, 2));
+    }
+
+    async function leasedUntilOf(): Promise<number> {
+      const task = JSON.parse(await readFile(teamStatePath(cwd, teamName, 'tasks', 'task-1.json'), 'utf8')) as {
+        claim: { leased_until: string };
+      };
+      return Date.parse(task.claim.leased_until);
+    }
+
+    it('gives the worker claim the question lease of 24 hours when it sends a question', async () => {
+      const before = Date.now();
+      await seedInProgressTask(new Date(before + 15 * 60 * 1000));
+
+      await sendQuestion('Which branch?');
+
+      expect(await leasedUntilOf()).toBeGreaterThanOrEqual(before + 24 * 60 * 60 * 1000);
+    });
+
+    it('leaves the claim deadline unchanged when the worker sends a report', async () => {
+      const leasedUntil = new Date(Date.now() + 15 * 60 * 1000);
+      await seedInProgressTask(leasedUntil);
+
+      await sendReport('Tests pass');
+
+      expect(await leasedUntilOf()).toBe(leasedUntil.getTime());
+    });
+
     it('leaves the question open when the leader answers another helper', async () => {
       await addSecondWorker();
       const question = await sendQuestion('Which branch?');

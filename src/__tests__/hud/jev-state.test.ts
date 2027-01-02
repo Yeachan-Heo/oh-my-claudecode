@@ -173,6 +173,16 @@ describe('readJevStateForHud', () => {
     expect(parseJevCore(env).apiKey).toBe(KEY);
     expect(readJevStateForHud(env, NOW)).not.toBeNull();
   });
+
+  it('takes the external LLM ban from the project root the HUD passes, so a ban there turns the remote judgment off', () => {
+    const root = join(dir, 'checkout');
+    mkdirSync(join(root, '.claude'), { recursive: true });
+    writeFileSync(join(root, '.claude', 'omc.jsonc'), '{"security":{"disableExternalLLM":true}}');
+    // The user config directory is empty and the process directory holds no ban, so only the root file can turn the judgment off.
+    const env = envFor({ TYPESAFE_API_KEY: KEY, OMC_JEV: 'content-rule-judge:active', OMC_JEV_ENDPOINT: ENDPOINT, XDG_CONFIG_HOME: join(dir, 'xdg') });
+    expect(readJevStateForHud(env, NOW)).not.toBeNull();
+    expect(readJevStateForHud(env, NOW, undefined, root)).toBeNull();
+  });
 });
 
 describe('shared Jev state', () => {

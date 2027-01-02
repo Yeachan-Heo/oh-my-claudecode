@@ -15,9 +15,10 @@ const DEFAULTS = [
   ['GIT_SEQUENCE_EDITOR', 'false'],
 ];
 
-// True when git finds the named setting in its configuration, read with the same environment the hook would hand to git.
-function gitConfigSet(name, env) {
-  const probe = spawnSync('git', ['config', '--get', name], { env, encoding: 'utf8', timeout: 5_000 });
+// True when git finds the named setting in the configuration of the repository at `cwd`, read with the environment the hook would hand to git.
+// Without `cwd` git reads the configuration of the process directory.
+function gitConfigSet(name, env, cwd) {
+  const probe = spawnSync('git', ['config', '--get', name], { cwd, env, encoding: 'utf8', timeout: 5_000 });
   return probe.status === 0 && probe.stdout.trim() !== '';
 }
 
@@ -35,11 +36,11 @@ export const NO_PROMPT_PAIRS = Object.freeze([
 // has is left out, even with an empty value. GIT_ASKPASS is left out when the user sets SSH_ASKPASS or core.askPass: git reads GIT_ASKPASS
 // first, so an empty value would switch off the program the user chose. SSH_ASKPASS_REQUIRE=force makes ssh use SSH_ASKPASS and not /dev/tty
 // (OpenSSH readpass.c); an empty SSH_ASKPASS makes it fail at once instead of waiting for a person.
-export function noPromptDefaults(env) {
+export function noPromptDefaults(env, cwd) {
   if (env.OMC_GIT_NO_PROMPTS !== '1') return [];
   return NO_PROMPT_PAIRS.filter(([name]) => {
     if (env[name] !== undefined) return false;
-    if (name === 'GIT_ASKPASS') return env.SSH_ASKPASS === undefined && !gitConfigSet('core.askPass', env);
+    if (name === 'GIT_ASKPASS') return env.SSH_ASKPASS === undefined && !gitConfigSet('core.askPass', env, cwd);
     if (name === 'SSH_ASKPASS_REQUIRE') return env.SSH_ASKPASS === undefined;
     return true;
   });
@@ -48,7 +49,8 @@ export function noPromptDefaults(env) {
 // Appends `export NAME=value` for each default the process does not have. Lines already in the file are not written again,
 // so a resumed session that reuses the file does not grow it. Advisory: a write error never stops session start.
 // An empty value is written as ''. GIT_TERMINAL_PROMPT is in both DEFAULTS and noPromptDefaults: the Map keeps one line for it.
-export function ensureNonInteractiveEnv(envFile, env = process.env) {
+// `cwd` is the project whose git configuration decides the editor and askpass defaults; without it the process directory is read.
+export function ensureNonInteractiveEnv(envFile, env = process.env, cwd) {
   if (!envFile) return;
   try {
     const current = existsSync(envFile) ? readFileSync(envFile, 'utf8') : '';
@@ -56,8 +58,8 @@ export function ensureNonInteractiveEnv(envFile, env = process.env) {
     const pairs = [
       ...DEFAULTS
         .filter(([name]) => env[name] === undefined)
-        .filter(([name]) => name !== 'GIT_EDITOR' || !gitConfigSet('core.editor', env)),
-      ...noPromptDefaults(env),
+        .filter(([name]) => name !== 'GIT_EDITOR' || !gitConfigSet('core.editor', env, cwd)),
+      ...noPromptDefaults(env, cwd),
     ];
     const lines = [...new Map(pairs).entries()]
       .map(([name, value]) => `export ${name}=${value === '' ? "''" : value}`)

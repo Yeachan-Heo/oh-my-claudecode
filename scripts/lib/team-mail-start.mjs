@@ -178,10 +178,9 @@ function fullText(shown, prefix, now) {
   const reads = [];
   const marks = [];
   for (const item of head) {
-    if (item.reports + item.questions > 0) {
-      reads.push(mailboxListCommand(prefix, item.team));
-      marks.push(clearCommand(prefix, item.team, '<message_id>'));
-    }
+    if (item.reports + item.questions > 0) reads.push(mailboxListCommand(prefix, item.team));
+    // A question is closed by its answer, so only a report takes the mark.
+    if (item.reports > 0) marks.push(clearCommand(prefix, item.team, '<message_id>'));
     if (item.results > 0) reads.push(tasksCommand(prefix, item.team));
   }
   const sentences = [`[TEAM MAIL] Team work is waiting in this project: ${teamsText}.`];

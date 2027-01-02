@@ -21,7 +21,7 @@ import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { memoryOmcRoot, memoryProjectRootOf } from './lib/memory-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { keepOmcOutOfGitOnCreate } from './lib/omc-git-exclude.mjs';
-import { commitDeliveredStartBlocks, fitStartBlocks } from './lib/start-blocks.mjs';
+import { commitDeliveredStartBlocks, fitStartBlocks as fitStartBlocksIntoBudget } from './lib/start-blocks.mjs';
 import { teamMailStartBlock } from './lib/team-mail-start.mjs';
 // onboarding: checklist for the first startup (opt-in OMC_ONBOARDING=1)
 import { loadOnboardingBlock } from './lib/onboarding.mjs';
@@ -1494,7 +1494,7 @@ function selectSessionStartSections(messages, isStable = null) {
     if (used + separator + message.length > budget) {
       const remainingBudget = budget - used - separator;
       if (indivisibleMessages.has(message)) {
-        // An indivisible message (an untrusted-data envelope or the memory pages) is never cut: a cut envelope loses its closing
+        // An indivisible message (an untrusted-data envelope, the memory pages or a fitted start block) is never cut: a cut envelope loses its closing
         // marker and a cut page shows a fragment. It is left out whole. The omission notice takes its place once, when it fits and is counted in the budget; the
         // loop goes on, so the lower-priority sections that still fit are kept.
         const notice = sessionStartOmissionNotice(budget);
@@ -2600,6 +2600,13 @@ async function mediaStartBlock(stateRoot) {
 let envelopeText = null;
 // Messages that are left out whole when they do not fit the aggregate budget (see buildSessionStartAdditionalContext).
 const indivisibleMessages = new Set();
+// A start block fitted into the context is kept whole or left out whole, never cut: the selection treats its text as indivisible. A block left
+// out at this start is not committed, so the next start offers it again.
+function fitStartBlocks(messages, blocks, budget) {
+  const delivered = fitStartBlocksIntoBudget(messages, blocks, budget);
+  for (const text of delivered) indivisibleMessages.add(text);
+  return delivered;
+}
 // Workspace advisories absorbed from the standalone SessionStart hooks, in message order: the wiki index and the project memory
 // summary, then the run advisories and the change window line. The project memory rescan saves what the wiki index and the summary read, so both run after
 // it. The rescan is a child step with its own budget; the save is atomic (atomicWriteJson), so when the rescan is skipped or cut
@@ -2971,7 +2978,7 @@ async function main() {
   // The runner kills the hook at its inner budget (SESSION_START_INNER_MS), not at the hooks.json limit, so the deadline follows it.
   const sessionStartDeadline = Date.now() + Math.max(0, SESSION_START_INNER_MS - performance.now());
   try {
-    ensureNonInteractiveEnv(process.env.CLAUDE_ENV_FILE);
+    ensureNonInteractiveEnv(process.env.CLAUDE_ENV_FILE, process.env, process.env.CLAUDE_PROJECT_DIR || undefined);
     // Opt-in SSH agent link (OMC_SSH_AGENT_LINK=1): the session gets a stable SSH_AUTH_SOCK path. Without the variable the module is not loaded.
     if (process.env.OMC_SSH_AGENT_LINK === '1') {
       try {

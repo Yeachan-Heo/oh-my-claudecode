@@ -321,10 +321,12 @@ describe('Factcheck Guard review findings', () => {
     const claims = baseClaims();
     claims.commands_executed = [`x=$(ls ${worktree})`];
 
-    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(0);
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree)).map(m => m.detail)).toEqual([]);
 
     claims.commands_executed = [`x=$(rm -rf ${worktree}/.omc/state)`];
-    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree))).toHaveLength(1);
+    expect(mutatingCommandFailures(runChecks(claims, 'quick', defaultPolicy(), worktree)).map(m => m.detail)).toEqual([
+      `Forbidden mutating command: x=$(rm -rf ${worktree}/.omc/state)`,
+    ]);
   });
 
   it('project under .omc/: a command that climbs out of the project with .. still names its .omc/ and is FAIL', () => {
@@ -381,6 +383,17 @@ describe('Factcheck Guard review findings', () => {
     const out = 'rm -rf "/repo/.omc/w/a b/../../w2"';
     expect(cutProjectDirs(out, ['/repo/.omc/w'])).toBe(out);
     expect(cutProjectDirs('ls "/repo/.omc/w/a b"', ['/repo/.omc/w'])).toBe(`ls "${sep}/a b"`);
+  });
+
+  it('a space after a backslash or after a closing quote does not end the path, so a path that leaves the project is not cut', () => {
+    expect(cutProjectDirs('cat /repo/.omc/w/a\\ b/../../w2', ['/repo/.omc/w'])).toBe('cat /repo/.omc/w/a\\ b/../../w2');
+    expect(cutProjectDirs('cat "/repo/.omc/w/a b"/../../w2', ['/repo/.omc/w'])).toBe('cat "/repo/.omc/w/a b"/../../w2');
+    expect(cutProjectDirs('ls /repo/.omc/w/a\\ b', ['/repo/.omc/w'])).toBe(`ls ${sep}/a\\ b`);
+  });
+
+  it('an unclosed quote runs the word to the end of the command, so a path that leaves the project is not cut', () => {
+    expect(cutProjectDirs('rm "/repo/.omc/w/a b/../../w2', ['/repo/.omc/w'])).toBe('rm "/repo/.omc/w/a b/../../w2');
+    expect(cutProjectDirs('ls "/repo/.omc/w/a b', ['/repo/.omc/w'])).toBe(`ls "${sep}/a b`);
   });
 
   it('a // project root matches the same path spelled with single slashes', () => {

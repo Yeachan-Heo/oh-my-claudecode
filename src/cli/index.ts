@@ -1157,7 +1157,7 @@ Examples:
     console.log(chalk.blue('\nEnabled Features:'));
     const features = session.config.features;
     if (features) {
-      console.log(`  Parallel Execution:      ${features.parallelExecution ? chalk.green('enabled') : chalk.gray('disabled')} (informational only)`);
+      console.log(`  Parallel Execution:      ${features.parallelExecution ? chalk.green('enabled') : chalk.gray('disabled')} (retired: changes no agent)`);
       console.log(`  LSP Tools:               ${features.lspTools ? chalk.green('enabled') : chalk.gray('disabled')}`);
       console.log(`  AST Tools:               ${features.astTools ? chalk.green('enabled') : chalk.gray('disabled')}`);
       console.log(`  Continuation Enforcement:${features.continuationEnforcement ? chalk.green('enabled') : chalk.gray('disabled')}`);
@@ -1217,7 +1217,7 @@ program
   .option('-q, --quiet', 'Suppress output except for errors')
   .option('--standalone', 'Force npm update even in plugin context')
   .option('--clean', 'Purge old plugin cache versions immediately (bypass 24h grace period)')
-  .option('--agents', 'Update the agent CLIs that omc team has used and that are not running')
+  .option('--agents', 'Update the agent CLIs that omc team has used and that are not running (with none used yet, every installed agent with a release source)')
   .addOption(new Option('--background', 'Silent update run by the SessionStart hook; prints nothing').hideHelp())
   .addHelpText('after', `
 Examples:
@@ -2039,7 +2039,7 @@ recoverCmd
 
 recoverCmd
   .command('dismiss [sessionIds...]')
-  .description('Drop sessions from list and auto until their record changes (resume <session-id> still works)')
+  .description('Drop sessions from list and auto until their record changes (resume <session-id> still works); dismissing a team leader dismisses its team')
   .option('--all', 'Dismiss every interrupted session')
   .action(async (sessionIds: string[] = [], options: { all?: boolean }) => {
     if (sessionIds.length === 0 && !options.all) {
@@ -2052,7 +2052,7 @@ recoverCmd
 
 recoverCmd
   .command('auto')
-  .description('Resume every session and team a boot change interrupted (needs OMC_RECOVER=1)')
+  .description('Resume the sessions and teams a boot change interrupted; asleep teams, teams too old, and sessions too old or stopped before the restart are skipped (needs OMC_RECOVER=1)')
   .action(async () => {
     process.exitCode = await recoverAutoCommand({});
   });

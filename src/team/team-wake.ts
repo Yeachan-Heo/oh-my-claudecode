@@ -166,6 +166,12 @@ function refused(refusal: Refusal): WakeTeamResult {
   return { code: 2, reason: refusal.reason, message: refusal.message, report: null };
 }
 
+/** Whether this process runs in a Claude session other than the team's leader. Such a session may not wake the team. */
+export function isForeignLeaderSession(config: TeamConfig): boolean {
+  const callerSession = process.env.CLAUDE_CODE_SESSION_ID?.trim();
+  return !!callerSession && callerSession !== config.leader_session_id;
+}
+
 /** Whether the owner of the runtime that holds the recovery of this team is known to be gone. */
 function ownerDead(config: TeamConfig): boolean {
   return config.runtime_owner_epoch !== undefined && isProcessIdentityDead(config.runtime_owner_epoch);
@@ -242,6 +248,8 @@ function isSecondAttemptDue(result: RecoverDeadWorkerV2Result, config: TeamConfi
     && result.error === 'worker_startup_not_ready'
     && result.conversation === 'resumed'
     && !(result.message ?? '').startsWith('worker_startup_not_ready:provider_exited:')
+    // The provider's folder trust is per folder, so a fresh start stops on the same trust dialog as the resumed one.
+    && !(result.message ?? '').startsWith('worker_startup_not_ready:codex_workspace_untrusted')
     && config.active_recovery === undefined;
 }
 
@@ -559,8 +567,7 @@ export async function wakeTeam(teamName: string, cwd: string, options: WakeTeamO
       return refused({ reason: 'team_instance_authority_missing', message: `Team "${teamName}" has no instance id, so it cannot be woken.` });
     }
 
-    const callerSession = process.env.CLAUDE_CODE_SESSION_ID?.trim();
-    if (callerSession && callerSession !== config.leader_session_id) {
+    if (isForeignLeaderSession(config)) {
       return refused({ reason: 'not_leader', message: `Run omc team takeover ${teamName} first.` });
     }
 

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
@@ -88,7 +88,7 @@ let home = '';
 const tempDirs: string[] = [];
 
 function tempDir(prefix: string): string {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   tempDirs.push(dir);
   return dir;
 }
@@ -138,7 +138,7 @@ function indexFile(instanceId: string): string {
 }
 
 beforeEach(async () => {
-  home = await mkdtemp(join(tmpdir(), 'local-teams-home-'));
+  home = realpathSync.native(await mkdtemp(join(tmpdir(), 'local-teams-home-')));
   vi.stubEnv('HOME', home);
   vi.stubEnv('USERPROFILE', home);
   vi.stubEnv('OMC_HOME', home);
@@ -185,6 +185,105 @@ describe('local team index', () => {
 
     expect(existsSync(indexFile(INSTANCE_A))).toBe(false);
     expect(existsSync(indexFile(INSTANCE_B))).toBe(true);
+  });
+
+  it('removes the record of a team removed from a centralized store that is still mounted', async () => {
+    const store = tempDir('local-teams-store-');
+    const project = tempDir('local-teams-store-project-');
+    vi.stubEnv('OMC_STATE_DIR', store);
+    writeTeam(project, 'removed', INSTANCE_A);
+    register(project, 'removed', INSTANCE_A);
+    rmSync(teamStateRoot(project, 'removed'), { recursive: true, force: true });
+    writeTeam(project, 'fresh', INSTANCE_B);
+
+    register(project, 'fresh', INSTANCE_B);
+
+    expect(existsSync(indexFile(INSTANCE_A))).toBe(false);
+    expect(existsSync(indexFile(INSTANCE_B))).toBe(true);
+  });
+
+  it('keeps the record of a team whose centralized store is unmounted', async () => {
+    const store = tempDir('local-teams-unmounted-');
+    const project = tempDir('local-teams-unmounted-project-');
+    vi.stubEnv('OMC_STATE_DIR', store);
+    writeTeam(project, 'unplugged', INSTANCE_A);
+    register(project, 'unplugged', INSTANCE_A);
+    // An unmounted disk leaves its mount point empty: the team store is gone, the folder above it is not.
+    rmSync(store, { recursive: true, force: true });
+    mkdirSync(store);
+    const other = tempDir('local-teams-unmounted-other-');
+
+    register(other, 'fresh', INSTANCE_B);
+
+    expect(existsSync(indexFile(INSTANCE_A))).toBe(true);
+    expect(JSON.parse(readFileSync(indexFile(INSTANCE_A), 'utf-8'))).toMatchObject({ team_name: 'unplugged' });
+  });
+
+  it('keeps the record of a team whose project folder is unmounted', async () => {
+    const project = tempDir('local-teams-unplugged-project-');
+    writeTeam(project, 'unplugged', INSTANCE_A);
+    register(project, 'unplugged', INSTANCE_A);
+    rmSync(project, { recursive: true, force: true });
+    const other = tempDir('local-teams-unplugged-other-');
+    writeTeam(other, 'fresh', INSTANCE_B);
+
+    register(other, 'fresh', INSTANCE_B);
+
+    expect(existsSync(indexFile(INSTANCE_A))).toBe(true);
+  });
+
+  it('keeps the record of a team whose state root is relative, as under a relative OMC_STATE_DIR', async () => {
+    // A relative root is read against the process folder, so its existence here says nothing about the team.
+    const other = tempDir('local-teams-relative-');
+    writeAt(indexFile(INSTANCE_A), JSON.stringify({
+      schema_version: 1,
+      instance_id: INSTANCE_A,
+      team_name: 'relative',
+      cwd: other,
+      team_state_root: 'local-teams-relative-state/state/team/relative',
+      created_at: new Date().toISOString(),
+    }));
+
+    register(other, 'fresh', INSTANCE_B);
+
+    expect(existsSync(indexFile(INSTANCE_A))).toBe(true);
+  });
+
+  it('keeps the record and the listing of a live team when another team is registered', async () => {
+    const live = tempDir('local-teams-live-');
+    const other = tempDir('local-teams-other-');
+    writeTeam(live, 'live', INSTANCE_A);
+    register(live, 'live', INSTANCE_A);
+    writeTeam(other, 'other', INSTANCE_B);
+
+    register(other, 'other', INSTANCE_B);
+
+    expect(existsSync(indexFile(INSTANCE_A))).toBe(true);
+    expect((await listLocalTeams()).map((team) => team.team_name).sort()).toEqual(['live', 'other']);
+  });
+
+  it('names a changed project identity, not OMC_STATE_DIR, when OMC_STATE_DIR is unchanged', async () => {
+    const store = tempDir('local-teams-identity-');
+    const project = tempDir('local-teams-identity-project-');
+    vi.stubEnv('OMC_STATE_DIR', store);
+    // The record points at a state root under the same store that this project does not compute.
+    const recorded = join(store, 'recorded-elsewhere', 'state', 'team', 'renamed');
+    mkdirSync(recorded, { recursive: true });
+    writeAt(indexFile(INSTANCE_A), JSON.stringify({
+      schema_version: 1,
+      instance_id: INSTANCE_A,
+      team_name: 'renamed',
+      cwd: project,
+      team_state_root: recorded,
+      created_at: new Date().toISOString(),
+    }));
+
+    const result = await readLocalTeams();
+
+    expect(result.teams).toEqual([]);
+    expect(result.unreadable).toHaveLength(1);
+    expect(result.unreadable[0].reason).toContain('project identity');
+    expect(result.unreadable[0].reason).not.toContain('OMC_STATE_DIR');
   });
 
   it('reports a damaged team state and still lists the readable team', async () => {
@@ -380,5 +479,33 @@ describe('team start with the index location blocked', () => {
 
     await expect(readTeamConfig('index-blocked', cwd)).resolves.toMatchObject({ name: 'index-blocked' });
     expect(written.some((text) => text.includes('[team/runtime-v2] local team index not written:'))).toBe(true);
+  });
+
+  it('registers the team in the index when the start succeeds', async () => {
+    const { startTeamV2 } = await import('../runtime-v2.js');
+    const written: string[] = [];
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      written.push(String(chunk));
+      return true;
+    });
+
+    try {
+      await startTeamV2({
+        teamName: 'indexed',
+        workerCount: 1,
+        agentTypes: ['claude'],
+        tasks: [{ subject: 'Task', description: 'Do it' }],
+        cwd,
+        pluginConfig: {},
+      });
+    } finally {
+      spy.mockRestore();
+    }
+
+    const indexDir = join(home, 'state', 'teams');
+    const files = readdirSync(indexDir);
+    expect(files).toHaveLength(1);
+    expect(JSON.parse(readFileSync(join(indexDir, files[0]), 'utf-8'))).toMatchObject({ team_name: 'indexed' });
+    expect(written.some((text) => text.includes('local team index not written'))).toBe(false);
   });
 });

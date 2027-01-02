@@ -529,6 +529,8 @@ export function claudeTranscriptPath(cwd: string, sessionId: string): string | n
  * record has its rollout found and recorded. Without a readable transcript the worker's panel is read. A cursor that does
  * not decode throws `Invalid cursor`. With no conversation and no panel to read, a worker that is not parked throws
  * `The panel of <worker> cannot be read and no conversation is recorded.`
+ * A conversation of an earlier launch is never read. `conversationOf` reports that case as `earlier`; the panel is read
+ * instead, and when no conversation of the current launch is found, the note names the earlier launch.
  */
 export async function readWorkerEntries(options: {
   config: TeamConfig;

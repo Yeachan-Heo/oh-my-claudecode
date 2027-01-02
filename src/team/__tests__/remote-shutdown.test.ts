@@ -16,6 +16,7 @@ import { writeRemoteLink } from '../remote-link.js';
 import { remoteWorkerId, type RemoteLaunchSpec } from '../remote-protocol.js';
 import { transfer, type TransferReply } from '../remote-transfer.js';
 import { shutdownTeamV2 } from '../runtime-v2.js';
+import { currentProcessStartIdentity } from '../team-owner-epoch.js';
 import { disposeTeamInstanceUnderLock, reserveTeamInstance } from '../team-instance.js';
 import { absPath, canonicalTeamStatePath, canonicalTeamStateRoot, TeamPaths, teamStateRoot, teamWorkspaceHash } from '../state-paths.js';
 import type { TeamInstanceBinding, TeamInstanceCleanupResult, WorkerInfo } from '../types.js';
@@ -207,7 +208,7 @@ function writeTeamConfig(worker: WorkerInfo): string {
     workers: [worker],
     created_at: new Date().toISOString(),
     tmux_session: `${TEAM}:0`,
-    tmux_server_identity: { socket_path: join(cwd, 'tmux.sock'), server_pid: 1, process_started_at: 'linux:1' },
+    tmux_server_identity: { socket_path: join(cwd, 'tmux.sock'), server_pid: 1, process_started_at: currentProcessStartIdentity() },
     leader_pane_id: null,
     hud_pane_id: null,
     resize_hook_name: null,
@@ -217,7 +218,7 @@ function writeTeamConfig(worker: WorkerInfo): string {
   return root;
 }
 
-async function shutdown(options: { force?: boolean; closedBy?: 'leader-session-ended' } = {}) {
+async function shutdown(options: { force?: boolean; closedBy?: 'leader-session-ended' | 'runtime-exit' } = {}) {
   return shutdownTeamV2(TEAM, cwd, { timeoutMs: 0, ...options });
 }
 
@@ -279,6 +280,17 @@ describe('shutdownTeamV2 with a remote worker', () => {
     hostAnswers.reachable = false;
 
     const result = await shutdown({ force: true, closedBy: 'leader-session-ended' });
+
+    expect(result).toMatchObject({ outcome: 'failed', reason: 'worker_remote_cleanup_failed' });
+    expect(existsSync(root)).toBe(true);
+    expect(vi.mocked(disposeTeamInstanceUnderLock)).not.toHaveBeenCalled();
+  });
+
+  it('keeps the team state under force when the runtime exits and the host does not answer', async () => {
+    const root = writeTeamConfig(stoppedRemoteWorker(join(cwd, 'wt'), `omc-team/${TEAM}/${WORKER}`));
+    hostAnswers.reachable = false;
+
+    const result = await shutdown({ force: true, closedBy: 'runtime-exit' });
 
     expect(result).toMatchObject({ outcome: 'failed', reason: 'worker_remote_cleanup_failed' });
     expect(existsSync(root)).toBe(true);

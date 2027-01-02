@@ -34,8 +34,11 @@ const ENV_KEYS = [
   'OMC_EVENT_WATCH',
   'OMC_TELEGRAM',
   'OMC_PANEL_QUOTA_WAIT',
+  'HTTPS_PROXY',
   'FAKE_LOG',
   'FAKE_LINGER',
+  'FAKE_LOADED',
+  'FAKE_BOOTOUT',
   'OMC_TEAM_PREFLIGHT',
   'OMC_AGENT_CLI_UPDATE_CHECK',
 ] as const;
@@ -143,6 +146,16 @@ describe.runIf(process.platform === 'linux')('omc service install recover', () =
     expect(JSON.parse(readFileSync(join(configDir, 'settings.json'), 'utf8')).env.OMC_RECOVER).toBe('1');
     expect(existsSync(unitPath('recover'))).toBe(true);
     expect(readFileSync(unitPath('recover'), 'utf8')).not.toContain('OMC_RECOVER');
+  });
+
+  it('writes the shell proxy into the unit when settings.json sets another, since recover takes no proxy from settings.json', async () => {
+    writeSettings({ OMC_RECOVER: '1', HTTPS_PROXY: 'http://settings:3128' });
+    process.env.HTTPS_PROXY = 'http://shell:3128';
+
+    const code = await serviceCommand(['install', 'recover']);
+
+    expect(code).toBe(0);
+    expect(readFileSync(unitPath('recover'), 'utf8')).toContain('Environment="HTTPS_PROXY=http://shell:3128"');
   });
 
   it('writes no unit and exits 2 when the settings write is refused', async () => {
@@ -254,6 +267,90 @@ describe.runIf(process.platform === 'linux')('omc service unit file mode', () =>
 
     expect(code).toBe(0);
     expect(statSync(unitPath('wait')).mode & 0o777).toBe(0o600);
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service plist file mode', () => {
+  // The launchd path is taken by presenting Linux as darwin; launchctl is a stand-in on PATH, as systemctl is for the unit.
+  let platform: PropertyDescriptor | undefined;
+
+  function plistPath(name: string): string {
+    return join(home, 'Library', 'LaunchAgents', `com.oh-my-claudecode.${name}.plist`);
+  }
+
+  beforeEach(() => {
+    platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    fakeProgram('launchctl');
+  });
+
+  afterEach(() => {
+    if (platform) Object.defineProperty(process, 'platform', platform);
+  });
+
+  it('writes the plist as 0600 even when an earlier install left it 0644', async () => {
+    expect(await serviceCommand(['install', 'wait'])).toBe(0);
+    chmodSync(plistPath('wait'), 0o644);
+
+    const code = await serviceCommand(['install', 'wait']);
+
+    expect(code).toBe(0);
+    expect(statSync(plistPath('wait')).mode & 0o777).toBe(0o600);
+  });
+});
+
+describe.runIf(process.platform === 'linux')('omc service uninstall on launchd', () => {
+  // The launchd path is taken by presenting Linux as darwin. launchctl answers `print` of a label from FAKE_LOADED, and fails
+  // `bootout` with status 113 when FAKE_BOOTOUT is fail.
+  let platform: PropertyDescriptor | undefined;
+
+  function plistPath(name: string): string {
+    return join(home, 'Library', 'LaunchAgents', `com.oh-my-claudecode.${name}.plist`);
+  }
+
+  beforeEach(async () => {
+    platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    const launchctl = join(root, 'bin', 'launchctl');
+    writeFileSync(
+      launchctl,
+      [
+        '#!/bin/sh',
+        'echo "launchctl $*" >> "$FAKE_LOG"',
+        'case "$1" in',
+        '  bootout) if [ "$FAKE_BOOTOUT" = fail ]; then echo "Boot-out failed: 113" >&2; exit 113; fi; exit 0 ;;',
+        '  print) case "$2" in *com.oh-my-claudecode.*) [ "$FAKE_LOADED" = yes ] && exit 0; exit 113 ;; esac; exit 0 ;;',
+        'esac',
+        'exit 0',
+      ].join('\n') + '\n',
+    );
+    chmodSync(launchctl, 0o755);
+    expect(await serviceCommand(['install', 'wait'])).toBe(0);
+  });
+
+  afterEach(() => {
+    if (platform) Object.defineProperty(process, 'platform', platform);
+  });
+
+  it('removes the plist when launchd does not have the service loaded, and exits 0', async () => {
+    process.env.FAKE_BOOTOUT = 'fail';
+
+    const code = await serviceCommand(['uninstall', 'wait']);
+
+    expect(code).toBe(0);
+    expect(existsSync(plistPath('wait'))).toBe(false);
+  });
+
+  it('keeps the plist, names the reason and exits 1 when launchd has the service loaded and will not stop it', async () => {
+    process.env.FAKE_BOOTOUT = 'fail';
+    process.env.FAKE_LOADED = 'yes';
+
+    const code = await serviceCommand(['uninstall', 'wait']);
+
+    expect(code).toBe(1);
+    expect(existsSync(plistPath('wait'))).toBe(true);
+    expect(printed(errorSpy)).toContain('cannot stop com.oh-my-claudecode.wait');
+    expect(printed(errorSpy)).toContain('Boot-out failed: 113');
   });
 });
 
@@ -473,6 +570,34 @@ describe.runIf(process.platform === 'linux')('omc service start with the unit en
     expect(started.status).toBe(0);
     expect(readFileSync(seen, 'utf8')).toBe('0');
   });
+
+  it('gives recover the TMUX_TMPDIR that settings.json sets, which install keeps out of the unit', async () => {
+    writeSettings({ OMC_RECOVER: '1', TMUX_TMPDIR: '/srv/tmux' });
+    const pluginDir = join(configDir, 'plugins', 'cache', 'omc', 'oh-my-claudecode', '9.0.0');
+    mkdirSync(join(pluginDir, 'bridge'), { recursive: true });
+    writeFileSync(join(pluginDir, 'package.json'), '{"name":"oh-my-claudecode","version":"9.0.0"}\n');
+    const seen = join(root, 'recover-tmux.txt');
+    writeFileSync(
+      join(pluginDir, 'bridge', 'cli.cjs'),
+      `require('node:fs').writeFileSync(${JSON.stringify(seen)}, process.env.TMUX_TMPDIR ?? 'unset');\n`,
+    );
+
+    expect(await serviceCommand(['install', 'recover'])).toBe(0);
+    const unit = readFileSync(unitPath('recover'), 'utf8');
+    expect(unit).not.toContain('TMUX_TMPDIR');
+
+    // Install recorded the npm package it ran from; this test runs the plugin cache copy instead.
+    rmSync(join(home, '.omc', 'services', 'recover.install.json'), { force: true });
+    const unitEnv = Object.fromEntries([...unit.matchAll(/^Environment="([^=]+)=(.*)"$/gm)].map((match) => [match[1], match[2]]));
+    const started = spawnSync(process.execPath, [join(home, '.omc', 'services', 'launch.mjs'), 'recover'], {
+      env: { ...unitEnv, HOME: home },
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+
+    expect(started.status).toBe(0);
+    expect(readFileSync(seen, 'utf8')).toBe('/srv/tmux');
+  });
 });
 
 describe.runIf(process.platform === 'linux')('omc service Linger', () => {
@@ -506,6 +631,51 @@ describe.runIf(process.platform === 'linux')('omc service uninstall', () => {
     expect(existsSync(unitPath('wait'))).toBe(false);
     expect(readFileSync(foreign, 'utf8')).toContain('written by hand');
     expect(calls()).toContain('systemctl --user disable --now omc-wait.service');
+  });
+
+  it('removes no unit when the service manager cannot be reached, and exits 1', async () => {
+    await serviceCommand(['install', 'wait']);
+    const systemctl = join(root, 'bin', 'systemctl');
+    writeFileSync(systemctl, '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\nexit 1\n');
+    chmodSync(systemctl, 0o755);
+    rmSync(callLog, { force: true });
+
+    const code = await serviceCommand(['uninstall', 'wait']);
+
+    expect(code).toBe(1);
+    expect(existsSync(unitPath('wait'))).toBe(true);
+    expect(calls()).toEqual(['systemctl --user show-environment']);
+    expect(printed(errorSpy)).toContain('cannot reach the service manager');
+    expect(printed(errorSpy)).toContain('Nothing was changed.');
+  });
+
+  it('keeps the unit file, names the reason and exits 1 when the service manager refuses to stop the service', async () => {
+    await serviceCommand(['install', 'wait']);
+    const systemctl = join(root, 'bin', 'systemctl');
+    writeFileSync(
+      systemctl,
+      '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\nif [ "$2" = disable ]; then echo "Failed to disable unit: Access denied" >&2; exit 1; fi\nexit 0\n',
+    );
+    chmodSync(systemctl, 0o755);
+
+    const code = await serviceCommand(['uninstall', 'wait']);
+
+    expect(code).toBe(1);
+    expect(existsSync(unitPath('wait'))).toBe(true);
+    expect(printed(errorSpy)).toContain('cannot stop omc-wait.service');
+    expect(printed(errorSpy)).toContain('Access denied');
+  });
+
+  it('uninstalls a service that was never installed, without asking the service manager', async () => {
+    const systemctl = join(root, 'bin', 'systemctl');
+    writeFileSync(systemctl, '#!/bin/sh\necho "systemctl $*" >> "$FAKE_LOG"\nexit 1\n');
+    chmodSync(systemctl, 0o755);
+
+    const code = await serviceCommand(['uninstall', 'wait']);
+
+    expect(code).toBe(0);
+    expect(printed(logSpy)).toContain('omc-wait.service is not installed');
+    expect(calls()).toEqual([]);
   });
 });
 

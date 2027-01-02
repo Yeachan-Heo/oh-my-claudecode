@@ -73,11 +73,12 @@ export function pushCheckWarnings(result) {
   if (result.gh === 'failed') lines.push(ghFailedText(result.host));
   else if (result.gh === 'missing') lines.push('Push check: gh could not be started, so a pull request cannot be opened. Install the GitHub CLI (gh) and check that it runs.');
   else if (result.gh === 'timeout') lines.push('Push check: no answer from gh in time, so pull request access is unknown.');
+  else if (result.gh === 'unresolved') lines.push('Push check: the SSH alias of the remote could not be resolved, so gh was not checked and pull request access is unknown.');
   return lines;
 }
 
-// Checks one push within timeoutMs for all calls together. Returns { push, gh, reason, remote, host }: push is ok, failed, timeout or skipped, and gh is also missing when gh did not start;
-// reason names why the push failed and is null otherwise; remote is the remote's name (BRANCH_REMOTE_NAME for an address in a branch setting), null when the check is skipped; host is the GitHub host gh was asked about, null when gh was not asked.
+// Checks one push within timeoutMs for all calls together. Returns { push, gh, reason, remote, host }: push is ok, failed, timeout or skipped; gh is the same plus missing when gh did not start,
+// and unresolved when an ssh alias of the remote could not be read, so gh was not asked. reason names why the push failed and is null otherwise; remote is the remote's name (BRANCH_REMOTE_NAME for an address in a branch setting), null when the check is skipped; host is the GitHub host gh was asked about, null when gh was not asked.
 // Skipped: no repository, no commit, or no remote. A GitHub account token is fetched first, then the push and gh run in parallel.
 export async function checkPush({ cwd, pr, env, timeoutMs }) {
   const deadline = Date.now() + timeoutMs;
@@ -106,7 +107,7 @@ export async function checkPush({ cwd, pr, env, timeoutMs }) {
 
   const account = await accountSpawnEnv(cwd, env, Math.max(0, deadline - Date.now()));
   // The push and gh never wait for a person, whatever OMC_GIT_NO_PROMPTS says: they get the defaults of OMC_GIT_NO_PROMPTS=1.
-  const gitEnv = { ...env, ...Object.fromEntries(noPromptDefaults({ ...env, OMC_GIT_NO_PROMPTS: '1' })), ...account, LC_ALL: 'C' };
+  const gitEnv = { ...env, ...Object.fromEntries(noPromptDefaults({ ...env, OMC_GIT_NO_PROMPTS: '1' }, cwd)), ...account, LC_ALL: 'C' };
   // A user's own ssh command stays as it is; otherwise ssh never waits for a passphrase or a host key answer.
   if (env.GIT_SSH_COMMAND === undefined && env.GIT_SSH === undefined && !values.has('core.sshcommand')) {
     gitEnv.GIT_SSH_COMMAND = DEFAULT_SSH_COMMAND;
@@ -114,7 +115,7 @@ export async function checkPush({ cwd, pr, env, timeoutMs }) {
 
   const [push, gh] = await Promise.all([
     runWithin('git', ['push', '--dry-run', '--no-verify', '--no-recurse-submodules', chosen.target, PUSH_REF], { cwd, env: gitEnv, deadline }),
-    ghHost === null ? null : ghStatus(ghHost, { cwd, env: gitEnv, deadline }),
+    ghHost === null ? null : ghHost === undefined ? 'unresolved' : ghStatus(ghHost, { cwd, env: gitEnv, deadline }),
   ]);
 
   const status = push.timedOut ? 'timeout' : push.code === 0 ? 'ok' : 'failed';
@@ -123,7 +124,7 @@ export async function checkPush({ cwd, pr, env, timeoutMs }) {
     gh: gh ?? 'skipped',
     reason: status === 'failed' ? failureReason(`${push.stderr}\n${push.stdout}`) : null,
     remote: chosen.name,
-    host: ghHost,
+    host: ghHost ?? null,
   };
 }
 
@@ -207,8 +208,9 @@ function isGithubHost(host) {
   return host === 'github.com' || host.endsWith('.ghe.com');
 }
 
-// The GitHub host a remote address reaches, or null. An ssh alias (git@github-work:owner/repo) is resolved with `ssh -G`, which reads the
-// ssh config and does not connect. When ssh gives no answer in time, the alias is taken as it is.
+// The GitHub host a remote address reaches: null when it is not a GitHub one, undefined when an ssh alias (git@github-work:owner/repo)
+// could not be resolved. The alias is resolved with `ssh -G`, which reads the ssh config and does not connect; when ssh gives no answer
+// in time, the host is unknown, so gh is not checked and the result says so.
 async function githubHostOf(url, options) {
   const host = remoteHost(url);
   if (host === null) return null;
@@ -216,7 +218,8 @@ async function githubHostOf(url, options) {
   if (!/^https?:\/\//i.test(url) && SSH_ALIAS.test(host)) {
     const result = await runWithin('ssh', ['-G', host], options);
     const match = result.code === 0 ? /^hostname (\S+)\s*$/m.exec(result.stdout) : null;
-    if (match !== null) target = match[1].toLowerCase();
+    if (match === null) return undefined;
+    target = match[1].toLowerCase();
   }
   return isGithubHost(target) ? target : null;
 }

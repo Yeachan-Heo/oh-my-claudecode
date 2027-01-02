@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { clearProviderFailure, recordProviderFailure, teamWorkerContext } from '../../scripts/lib/team-worker-reports.mjs';
+import { clearProviderFailure, markProviderFailureNotified, recordProviderFailure, teamWorkerContext } from '../../scripts/lib/team-worker-reports.mjs';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const HOOK = join(REPO_ROOT, 'scripts', 'stop-failure-record.mjs');
@@ -49,6 +49,13 @@ function teamFixture(name, { worker = true } = {}) {
 const workerDirOf = (root) => join(root, 'workers', WORKER);
 const failureFileOf = (root) => join(workerDirOf(root), 'provider-failure.json');
 const readFailure = (root) => JSON.parse(readFileSync(failureFileOf(root), 'utf8'));
+const noticeFileOf = (root) => join(workerDirOf(root), 'provider-notice.json');
+
+// Dates the window's notice back, as if the last leader message had been sent that long ago.
+function ageNotice(root, ms) {
+  const notice = JSON.parse(readFileSync(noticeFileOf(root), 'utf8'));
+  writeFileSync(noticeFileOf(root), JSON.stringify({ ...notice, notified_at: new Date(Date.now() - ms).toISOString() }));
+}
 
 // The environment of a worker process: the given variables only (undefined values are dropped), plus PATH. HOME and USERPROFILE
 // are the leader's cwd: outside git the team state root is <home>/.omc (getOmcRoot), so the leader's API reads the fixture's
@@ -172,8 +179,7 @@ describe('stop-failure-record.mjs as a team worker hook', () => {
     const { cwd, root } = teamFixture('mail-window');
     const env = workerEnv(root, cwd);
     expect(runHook(env).status).toBe(0);
-    const stale = { ...readFailure(root), at: new Date(Date.now() - ELEVEN_MINUTES_MS).toISOString() };
-    writeFileSync(failureFileOf(root), JSON.stringify(stale));
+    ageNotice(root, ELEVEN_MINUTES_MS);
     expect(runHook(env).status).toBe(0);
     expect(leaderMailbox(root).messages).toHaveLength(2);
   });
@@ -210,11 +216,14 @@ describe('scripts/lib/team-worker-reports.mjs', () => {
     const env = workerEnv(root, cwd);
     expect(recordProviderFailure({ error: 'rate_limit' }, 'transient', env))
       .toEqual({ team: TEAM, worker: WORKER, error: 'rate_limit', notify: true });
+    markProviderFailureNotified('rate_limit', env);
     expect(recordProviderFailure({ error: 'rate_limit' }, 'transient', env)).toMatchObject({ notify: false });
     expect(recordProviderFailure({ error: 'rate_limit' }, 'transient', workerEnv(root, cwd, { OMC_WORKER_LAUNCH_ATTEMPT_ID: 'attempt-2' })))
       .toMatchObject({ notify: true });
     expect(recordProviderFailure({ error: 'overloaded' }, 'transient', env)).toMatchObject({ notify: true });
-    writeFileSync(failureFileOf(root), JSON.stringify({ ...readFailure(root), at: new Date(Date.now() - ELEVEN_MINUTES_MS).toISOString() }));
+    markProviderFailureNotified('overloaded', env);
+    expect(recordProviderFailure({ error: 'overloaded' }, 'transient', env)).toMatchObject({ notify: false });
+    ageNotice(root, ELEVEN_MINUTES_MS);
     expect(recordProviderFailure({ error: 'overloaded' }, 'transient', env)).toMatchObject({ notify: true });
   });
 

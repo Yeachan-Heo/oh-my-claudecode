@@ -296,26 +296,26 @@ function withProjectProblemNote(layers: Layers, resolved: Resolved): Resolved {
  * The variable of the env names of a need that only settings.json or a project file meets, and that omc does not load. The session
  * sees it; a plain shell does not, so the omc commands do not either.
  */
-function unloadedAmong(names: readonly string[], ctx: Ctx): string | undefined {
+function unloadedAmong(names: readonly string[], ctx: Ctx): string[] {
   const met = names.flatMap((name) => {
     const found = ctx.layers.lookup(name);
     if (found === undefined || typeof found.value !== 'string' || found.value === '') return [];
     return [{ name, source: found.source, value: found.value }];
   });
   // A shell value reaches the omc commands too, so the need is met for them.
-  if (met.some(({ source }) => source === 'shell')) return undefined;
-  return met.find(({ name, value }) => !loadedBySettings(ctx.deps.registry, name, value))?.name;
+  if (met.some(({ source }) => source === 'shell')) return [];
+  return met.filter(({ name, value }) => !loadedBySettings(ctx.deps.registry, name, value)).map(({ name }) => name);
 }
 
 /**
- * The variable that a need of a `both` feature leaves unmet for the omc commands. An env need names it. An `any` names it too, when
+ * The variables that a need of a `both` feature leaves unmet for the omc commands. An env need names them. An `any` names them too, when
  * no alternative holds otherwise: no config key of it holds. An `any` with an alternative that is neither an env nor a config need
  * names none, because that alternative cannot be read here.
  */
-function unloadedInNeed(need: Need, ctx: Ctx): string | undefined {
+function unloadedInNeed(need: Need, ctx: Ctx): string[] {
   if (need.kind === 'env') return unloadedAmong(need.anyOf, ctx);
-  if (need.kind !== 'any') return undefined;
-  if (need.of.some((member) => member.kind !== 'env' && member.kind !== 'config')) return undefined;
+  if (need.kind !== 'any') return [];
+  if (need.of.some((member) => member.kind !== 'env' && member.kind !== 'config')) return [];
   const configs: NeedContext = {
     envValue: () => undefined,
     processEnv: ctx.deps.env,
@@ -324,27 +324,23 @@ function unloadedInNeed(need: Need, ctx: Ctx): string | undefined {
     config: ctx.config,
   };
   const configHolds = need.of.some((member) => member.kind === 'config' && missingNeeds([member], configs).length === 0);
-  if (configHolds) return undefined;
+  if (configHolds) return [];
   return unloadedAmong(need.of.flatMap((member) => (member.kind === 'env' ? member.anyOf : [])), ctx);
 }
 
-/** The variable of a need of a `both` feature that only settings.json or a project file meets, see `unloadedInNeed`. */
-function unloadedNameOf(feature: FeatureEntry, ctx: Ctx): string | undefined {
-  if (feature.surface !== 'both') return undefined;
-  for (const need of feature.needs) {
-    const name = unloadedInNeed(need, ctx);
-    if (name !== undefined) return name;
-  }
-  return undefined;
+/** The variables of every need of a `both` feature that only settings.json or a project file meets, each named once, see `unloadedInNeed`. */
+function unloadedNamesOf(feature: FeatureEntry, ctx: Ctx): string[] {
+  if (feature.surface !== 'both') return [];
+  return [...new Set(feature.needs.flatMap((need) => unloadedInNeed(need, ctx)))];
 }
 
-/** Adds the note of `unloadedNameOf` to the switch of a `both` feature. */
+/** Adds the note of `unloadedNamesOf` to the switch of a `both` feature. */
 function withUnloadedNote(feature: FeatureEntry, ctx: Ctx, resolved: Resolved): Resolved {
   // A switch with a value the registry does not know keeps its own diagnosis: the doctor names that value, not the plain shell.
   if (resolved.state === 'custom') return resolved;
-  const name = unloadedNameOf(feature, ctx);
-  if (name === undefined) return resolved;
-  const note = `Commands in a plain shell do not see ${name}; set it in the shell too.`;
+  const names = unloadedNamesOf(feature, ctx);
+  if (names.length === 0) return resolved;
+  const note = `Commands in a plain shell do not see ${names.join(' and ')}; set ${names.length === 1 ? 'it' : 'them'} in the shell too.`;
   return { ...resolved, note: resolved.note === undefined ? note : `${resolved.note} ${note}` };
 }
 
@@ -1265,10 +1261,14 @@ function commandFor(registry: Registry, variable: string, item?: string): string
   return owner === undefined ? undefined : `omc features disable ${owner.id}`;
 }
 
-/** A keeper from a layer. The command is added only when the layer is settings.json, the one the panel writes. */
-function keeperOf(registry: Registry, name: string, source: Source, variable: string, item?: string): Keeper {
-  const command = source === 'settings' ? commandFor(registry, variable, item) : undefined;
-  return command === undefined ? { name, source } : { name, source, command };
+/**
+ * A keeper from a layer. A project file is named in the keeper, so that two project files that hold the value show as two rows. The command
+ * is added only when the layer is settings.json, the one the panel writes.
+ */
+function keeperOf(registry: Registry, name: string, layer: Lookup, variable: string, item?: string): Keeper {
+  const named = layer.source === 'project' ? `${name} (${layer.file ?? '.claude/settings.json'})` : name;
+  const command = layer.source === 'settings' ? commandFor(registry, variable, item) : undefined;
+  return command === undefined ? { name: named, source: layer.source } : { name: named, source: layer.source, command };
 }
 
 /**
@@ -1285,7 +1285,7 @@ function envKeepers(registry: Registry, variable: string, onOff: OnOff, wanted: 
     if (layerState !== state) return [];
     // A known value is named, so the user sees which one holds the state; a value the registry does not know is not printed.
     const shown = layerState === 'custom' ? variable : `${variable}=${String(layer.value)}`;
-    return [keeperOf(registry, shown, layer.source, variable)];
+    return [keeperOf(registry, shown, layer, variable)];
   });
 }
 
@@ -1302,14 +1302,14 @@ function listKeepers(registry: Registry, sw: ListSwitch, wanted: 'on' | 'off', l
     for (const layer of keeps ? layers.all(sw.env) : []) {
       if (listedIn(sw.env, sw.item, layer.value) !== listed) continue;
       const name = listed ? `${sw.item} in ${sw.env}` : `${sw.env} without ${sw.item}`;
-      keepers.push(keeperOf(registry, name, layer.source, sw.env, listed ? sw.item : undefined));
+      keepers.push(keeperOf(registry, name, layer, sw.env, listed ? sw.item : undefined));
     }
   }
   // The disabled list wins over the enabled one: each layer that lists the item in OMC_DISABLE_TOOLS keeps it off.
   if (wanted === 'on' && sw.env === 'OMC_ENABLE_TOOLS') {
     for (const layer of layers.all('OMC_DISABLE_TOOLS')) {
       if (!listedIn('OMC_DISABLE_TOOLS', sw.item, layer.value)) continue;
-      keepers.push(keeperOf(registry, `${sw.item} in OMC_DISABLE_TOOLS`, layer.source, 'OMC_DISABLE_TOOLS'));
+      keepers.push(keeperOf(registry, `${sw.item} in OMC_DISABLE_TOOLS`, layer, 'OMC_DISABLE_TOOLS'));
     }
   }
   return keepers;
@@ -1343,18 +1343,21 @@ function secondKeepers(registry: Registry, reader: AlsoOnReader, own: string | u
     if (found === undefined || typeof found.value !== 'string') continue;
     const list = isListVariable(registry, variable);
     // Only a list is split into items; any other value is read whole, as the code reads it.
-    const items = list ? listItemsOf(variable, found.value) : [found.value];
-    for (const item of items) {
-      const alone = read({
-        env: {},
-        lookup: (name) => (name === variable ? { value: item, source: found.source } : undefined),
-        cwd: ctx.deps.cwd,
-        home: ctx.deps.home,
-      });
-      if (alone?.on !== true) continue;
-      keepers.push(
-        keeperOf(registry, list ? `${item} in ${variable}` : `${variable}=${item}`, found.source, variable, list ? item : undefined),
-      );
+    const effective = list ? listItemsOf(variable, found.value) : [found.value];
+    // Every layer that holds an effective item counts, as in listKeepers and envKeepers. A layer whose item is overridden keeps nothing.
+    for (const layer of ctx.layers.all(variable)) {
+      if (typeof layer.value !== 'string') continue;
+      for (const item of list ? listItemsOf(variable, layer.value) : [layer.value]) {
+        if (!effective.includes(item)) continue;
+        const alone = read({
+          env: {},
+          lookup: (name) => (name === variable ? { value: item, source: layer.source } : undefined),
+          cwd: ctx.deps.cwd,
+          home: ctx.deps.home,
+        });
+        if (alone?.on !== true) continue;
+        keepers.push(keeperOf(registry, list ? `${item} in ${variable}` : `${variable}=${item}`, layer, variable, list ? item : undefined));
+      }
     }
   }
   return keepers;
@@ -1373,7 +1376,7 @@ export function keepersOf(deps: PanelDeps, target: Change['target'], wanted: 'on
   const own = ownKeepers(deps.registry, subject.sw, wanted, ctx.layers, alreadyOn);
   const second = wanted === 'off' && isAlsoOnReader(subject.reader) ? secondKeepers(deps.registry, subject.reader, ownVariable, ctx) : [];
   const keepers = [...own, ...second];
-  // Two files of one layer (settings.local.json and settings.json of the project) can hold the same value: one row per name and source.
+  // A value that two sources give under one name is one row; a project file is named in its row, so two project files are two rows.
   return keepers.filter(
     (keeper, index) => keepers.findIndex((other) => other.name === keeper.name && other.source === keeper.source) === index,
   );

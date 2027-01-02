@@ -175,7 +175,8 @@ export function guardTeamPhase(
   const from = currentPhaseOf(current);
   const to = targetPhaseOf(patch);
 
-  // A new run must not inherit the fix-loop attempts of the previous one; its own max_fix_loops is accepted as written.
+  // A new run over an inactive or terminal state must not inherit the fix-loop attempts of the previous one; its own max_fix_loops is accepted as written.
+  // An active, non-terminal state gives no proof of a new run, so its counter is kept.
   if (to === 'team-plan' && (current.active === false || (from !== undefined && TERMINAL_PHASES.has(from)))) {
     return { action: 'write', patch: { ...patch, fix_loop_count: 0 } };
   }

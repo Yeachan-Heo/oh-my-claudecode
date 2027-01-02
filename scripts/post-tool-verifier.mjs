@@ -18,7 +18,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { choiceOf, scoreOf } from './lib/jev-answers.mjs';
 import { encodeProjectPath } from './lib/encode-project-path.mjs';
 import { downscaledCopyPath, downscaledSourceStateName, imageMaxPx, isDownscaleSource, takeDownscaledSource } from './lib/png-resize.mjs';
-import { findWorkspaceRoot, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
+import { anchoredOmcRootSync, resolveOmcStateRoot, resolveSessionStatePathsForHook, resolveTddRulesRoot } from './lib/state-root.mjs';
 import { getGlobalOmcStatePath } from './lib/global-state-root.mjs';
 import { isTddWriteCall, isTestCommand, readTddRules, recordTddBackgroundTest, recordTddFields, tddBackgroundOutputPathOfLaunch, tddBackgroundTaskIdOfLaunch, tddFieldsOfBackgroundRead, tddFieldsOfBash, tddFieldsOfBashWrite, tddFieldsOfTaskOutput, tddFieldsOfWrite, tddStateOn, tddTaskOutputFailed, tddTaskOutputStatus, tddTaskOutputTaskId, tddTaskOutputTerminal, tddTestNotRun, TDD_STATE_FILE, TDD_STATE_NAME } from './lib/tdd-guard.mjs';
 import { readStdin } from './lib/stdin.mjs';
@@ -31,6 +31,7 @@ import { pruningExcerpt } from './lib/jev-private-paths.mjs';
 import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 import { clearFailureSeriesOnSuccess } from './lib/jev-failure-series.mjs';
 import { matchesOmcCliSubcommand } from './lib/omc-cli-match.mjs';
+import { isEditFileTool } from './lib/edit-file-targets.mjs';
 import { initializeRalphStateForSkill } from './lib/ralph-startup.mjs';
 import { JEV_POINTS } from './lib/jev-points.mjs';
 import { loadContextText } from './lib/context-text-loader.mjs';
@@ -150,49 +151,16 @@ function getQuietLevel() {
 /**
  * Resolve the .omc root directory for a given starting directory.
  *
- * Resolution order (mirrors src/lib/worktree-paths.ts getOmcRoot):
- *   1) OMC_STATE_DIR env — log a warning and fall through (full project-id
- *      derivation lives in the TS layer; .mjs scripts use resolveOmcStateRoot
- *      for the async TS-backed path when they need OMC_STATE_DIR honoring).
- *   2) Walk up from startDir looking for a .omc-workspace marker file.
- *      The first directory containing that file is the workspace anchor.
- *   3) git rev-parse --show-toplevel from startDir.
- *   4) Fallback to startDir itself.
+ * The anchored root of the workspace or git project (anchoredOmcRootSync, the synchronous resolver of the
+ * state root: OMC_STATE_DIR, the workspace marker that stops at $HOME, and the superproject of a submodule),
+ * else <dir>/.omc outside both.
  *
  * @param {string} startDir - Directory to resolve from (usually cwd from hook payload)
  * @returns {string} Absolute path to the .omc root directory
  */
 function resolveOmcRoot(startDir) {
   const dir = startDir || process.cwd();
-
-  // 1) OMC_STATE_DIR: full project-id derivation is TS-only; warn and fall through.
-  if (process.env.OMC_STATE_DIR) {
-    process.stderr.write(
-      '[omc] OMC_STATE_DIR is set; resolveOmcRoot() falling through to workspace-marker ' +
-      'resolution. Use resolveOmcStateRoot() for full OMC_STATE_DIR support.\n'
-    );
-  }
-
-  // 2) The .omc-workspace marker, found by the shared walk that stops at $HOME before it tests a marker
-  const workspaceRoot = findWorkspaceRoot(dir);
-  if (workspaceRoot) return join(workspaceRoot, '.omc');
-
-  // 3) git rev-parse --show-toplevel
-  try {
-    const top = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: dir,
-      encoding: 'utf-8',
-      stdio: ['pipe', 'pipe', 'pipe'],
-      timeout: BOUNDED_GIT_TIMEOUT_MS,
-      windowsHide: true,
-    }).trim();
-    if (top) return join(top, '.omc');
-  } catch {
-    // not in a git repo — fall through
-  }
-
-  // 4) Fallback to startDir
-  return join(dir, '.omc');
+  return anchoredOmcRootSync(dir) ?? join(dir, '.omc');
 }
 
 function clampPercent(percent, fallback) {
@@ -2185,8 +2153,9 @@ async function main() {
     const rawResponse = data.tool_response || data.toolOutput || '';
     const structuredWriteSuccess =
       (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteSuccess(rawResponse, toolName);
+    // edit_file, with or without its MCP server prefix, reports a refused edit with the same isError envelope as Write and Edit.
     const structuredWriteFailure =
-      (toolName === 'Write' || toolName === 'Edit') && hasStructuredWriteFailure(rawResponse);
+      (toolName === 'Write' || toolName === 'Edit' || isEditFileTool(toolName)) && hasStructuredWriteFailure(rawResponse);
     // The stored secrets (secret-mask.mjs) are masked before anything is cut from the output: a cut can split a value, and a split value
     // is no longer a literal. The analysis and the messages read only this masked text.
     const rawOutput = typeof rawResponse === 'string' ? rawResponse : JSON.stringify(rawResponse);

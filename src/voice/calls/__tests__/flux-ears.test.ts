@@ -25,6 +25,8 @@ interface Side {
   binary: Buffer[];
   texts: string[];
   closed: boolean;
+  /** The remote address and port of the socket, as the local server saw them. */
+  endpoint: string;
 }
 
 /** Splits `text` into words spread evenly over [start, end). */
@@ -87,19 +89,24 @@ let flux: Side;
 let nova: Side;
 /** How the local server treats the Nova-3 upgrade: accepts it, refuses it, or holds it until the test releases it. */
 let novaMode: 'accept' | 'refuse' | 'hold';
-let held: { socket: Duplex; release: () => void } | undefined;
+let held: { socket: Duplex; endpoint: string; release: () => void } | undefined;
 let words: FakeWords;
 let opened: Ears[];
 /** Every TCP socket the local server accepted in the current test, so afterEach can end the ones a test left open. */
 let sockets: Set<Socket>;
 
 function newSide(): Side {
-  return { path: '', auth: '', binary: [], texts: [], closed: false };
+  return { path: '', auth: '', binary: [], texts: [], closed: false, endpoint: '' };
+}
+
+function endpointOf(request: IncomingMessage): string {
+  return `${request.socket.remoteAddress}:${request.socket.remotePort}`;
 }
 
 function attach(side: Side, request: IncomingMessage, socket: Duplex, head: Buffer): void {
   side.path = request.url ?? '';
   side.auth = String(request.headers.authorization);
+  side.endpoint = endpointOf(request);
   const conn = acceptWebSocket(request, socket, head);
   if (conn === undefined) return;
   side.conn = conn;
@@ -263,7 +270,7 @@ describe('fluxEars', () => {
         return;
       }
       if (novaMode === 'hold') {
-        held = { socket, release: () => attach(nova, request, socket, head) };
+        held = { socket, endpoint: endpointOf(request), release: () => attach(nova, request, socket, head) };
         return;
       }
       attach(nova, request, socket, head);
@@ -274,6 +281,16 @@ describe('fluxEars', () => {
   afterEach(async () => {
     vi.restoreAllMocks();
     for (const ears of opened) ears.close();
+    // Most tests leave their ears open, so the close gets a moment to reach the server before open sockets are checked.
+    await settle();
+    // Sockets still open when the test ends are logged with their addresses before they are destroyed below.
+    for (const [name, side] of [['Flux', flux], ['Nova-3', nova]] as const) {
+      if (side.conn?.isOpen) console.warn(`${name} socket still open at ${side.endpoint} (${side.path})`);
+    }
+    // A held socket that was never released is open too. After a release, nova owns the same socket, so it is not logged twice.
+    if (held && !held.socket.destroyed && nova.endpoint !== held.endpoint) {
+      console.warn(`held Nova-3 socket still open at ${held.endpoint}`);
+    }
     flux.conn?.close();
     nova.conn?.close();
     held?.socket.destroy();

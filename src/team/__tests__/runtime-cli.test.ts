@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
-import { existsSync, mkdtempSync as rawMkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync, mkdirSync } from 'fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync as rawMkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync, mkdirSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { createHash } from 'node:crypto';
@@ -21,12 +22,17 @@ import {
   runPersistentRecoveryOwnerLoop,
   finalizeRuntimeShutdown,
   createRuntimeStartupShutdownBarrier,
+  createWorkerAttentionReporter,
+  sentinelGateTarget,
+  shutdownNotCleanedError,
+  leaderGuidanceFor,
   runWorkerLaunchFromEnvironment,
   selectRuntimeCliMode,
 } from '../runtime-cli.js';
 import { aliasActiveRecoveryRequest, canonicalRecoveryPayloadHash, readRecoveryOutcome, reserveRecoveryRequest, writeRecoveryFinal } from '../recovery-request-store.js';
 import { absPath, TeamPaths } from '../state-paths.js';
 import { reserveTeamInstance } from '../team-instance.js';
+import type { WorkerAttention } from '../worker-attention.js';
 
 let fixtureRoot: string | undefined;
 let previousHome: string | undefined;
@@ -184,6 +190,84 @@ describe('runtime-cli v2 shutdown publication', () => {
     }
   });
 
+  it('names the workers and the reason when a runtime-exit shutdown is preserved', () => {
+    expect(shutdownNotCleanedError({ outcome: 'preserved', reason: 'worker_panes_alive', workers: ['worker-1', 'worker-3'] }).message)
+      .toBe('team_shutdown_preserved:worker_panes_alive:workers=worker-1,worker-3');
+  });
+
+  it('names the reason and the detail when a runtime-exit shutdown fails', () => {
+    expect(shutdownNotCleanedError({ outcome: 'failed', reason: 'worker_remote_cleanup_failed', detail: 'worker-2: ssh closed' }).message)
+      .toBe('team_shutdown_failed:worker_remote_cleanup_failed:worker-2: ssh closed');
+  });
+
+  it('names this team in the wait command of the leader guidance', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-leader-guidance-'));
+    try {
+      const snapshot = {
+        tasks: { pending: 0, blocked: 0, in_progress: 2, completed: 0, failed: 0, items: [] },
+        workers: [{ name: 'worker-1', alive: true, stoppedOnPurpose: false, providerLiveness: 'alive', status: { state: 'working' } }],
+        nonReportingWorkers: [],
+      } as unknown as Parameters<typeof leaderGuidanceFor>[2];
+
+      const guidance = await leaderGuidanceFor('demo-team', cwd, snapshot, 3);
+
+      expect(guidance.nextAction).toBe('wait-for-team');
+      expect(guidance.message).toContain('team wait demo-team');
+      expect(guidance.message).not.toContain('<team-name>');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+});
+describe('runtime-cli worker attention reporting', () => {
+  const attention = (worker: string, key: string): WorkerAttention => ({
+    worker,
+    kind: 'silent',
+    reason: 'no report',
+    since: null,
+    task_ids: [],
+    key,
+  });
+
+  it('writes an attention line once per key, again after a key changes, and again after it leaves and returns', () => {
+    const lines: string[] = [];
+    const report = createWorkerAttentionReporter(line => { lines.push(line); });
+    const first = [attention('worker-1', 'silent:worker-1')];
+
+    report(first);
+    report(first);
+    expect(lines).toHaveLength(1);
+
+    report([attention('worker-1', 'silent:worker-1:changed')]);
+    expect(lines).toHaveLength(2);
+
+    report([attention('worker-1', 'silent:worker-1:changed')]);
+    expect(lines).toHaveLength(2);
+
+    report([]);
+    report(first);
+    expect(lines).toHaveLength(3);
+    expect(lines[2]).toContain('worker=worker-1');
+  });
+});
+describe('runtime-cli sentinel gate target', () => {
+  it('reads and names the sentinel log of the git project root from a subdirectory', () => {
+    const root = realpathSync.native(rawMkdtempSync(join(tmpdir(), 'runtime-cli-sentinel-target-')));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root, stdio: 'ignore' });
+      writeFileSync(join(root, 'sentinel_stop.jsonl'), '');
+      const sub = join(root, 'src', 'deep');
+      mkdirSync(sub, { recursive: true });
+
+      expect(sentinelGateTarget(sub)).toEqual({
+        workspace: root,
+        logPath: join(root, 'sentinel_stop.jsonl'),
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 describe('runtime-cli worker launch bootstrap', () => {
   it('rejects malformed launch JSON without echoing its secret payload', async () => {
@@ -412,6 +496,39 @@ describe('runtime-cli terminal preservation helper', () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+  it('writes the shutdown hint into the terminal result artifact', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-terminal-hint-'));
+    const jobsDir = mkdtempSync(join(tmpdir(), 'runtime-cli-terminal-hint-jobs-'));
+    try {
+      const teamName = 'runtime-cli-hint';
+      const stateRoot = join(cwd, '.omc', 'state', 'team', teamName);
+      mkdirSync(join(stateRoot, 'tasks'), { recursive: true });
+
+      const result = buildTerminalCliResult(stateRoot, teamName, 'complete', 1, Date.now() - 1_000, INSTANCE_ID);
+      await writeResultArtifact(result.output, '2026-03-02T12:00:00.000Z', 'job-hint', jobsDir);
+
+      const payload = JSON.parse(readFileSync(join(jobsDir, 'job-hint-result.json'), 'utf-8')) as { notice?: string };
+      expect(payload.notice).toBe(result.notice);
+      expect(payload.notice).toContain(`omc team shutdown ${teamName}`);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(jobsDir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves the notice key out of a snapshot that is not a terminal phase', () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-snapshot-no-hint-'));
+    try {
+      const teamName = 'runtime-cli-no-hint';
+      const stateRoot = join(cwd, '.omc', 'state', 'team', teamName);
+      mkdirSync(join(stateRoot, 'tasks'), { recursive: true });
+
+      const output = buildCliOutput(stateRoot, teamName, 'completed', 1, Date.now() - 1_000, INSTANCE_ID);
+      expect(output).not.toHaveProperty('notice');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('runtime-cli terse-final output fallback', () => {
@@ -582,6 +699,75 @@ describe('runtime-cli recovery pane refresh', () => {
       expect(runtime.workerPaneIds).toEqual(['%startup', '%replacement']);
       expect(classifyAllDeadRecoveryEvidence(refresh!, [{ liveness: 'alive' }] as never, true)).not.toBe('all_dead');
       expect(classifyAllDeadRecoveryEvidence(refresh!, [{ liveness: 'unknown' }] as never, true)).not.toBe('all_dead');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a team with one worker stopped on purpose from reading as unknown when the others are dead', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-stopped-worker-refresh-'));
+    try {
+      const teamName = 'stopped-worker-team';
+      await reserveTeamInstance({ teamName, cwd, instanceId: INSTANCE_ID });
+      const configPath = absPath(cwd, TeamPaths.config(teamName));
+      mkdirSync(join(configPath, '..'), { recursive: true });
+      writeFileSync(configPath, JSON.stringify({
+        name: teamName,
+        instance_id: INSTANCE_ID,
+        worker_count: 2,
+        workers: [
+          { name: 'worker-1', index: 1, parked: { pane_id: '%parked', reason: 'sleep', interrupted: false, parked_at: new Date().toISOString(), conversation: null } },
+          { name: 'worker-2', index: 2, pane_id: '%worker-2', launch_attempt_id: 'attempt-worker-2' },
+        ],
+        agent_type: 'claude',
+        created_at: new Date().toISOString(),
+        tmux_session: `${teamName}:0`,
+        state_revision: 2,
+      }));
+      const runtime = { workerPaneIds: [] as string[] };
+
+      const refresh = await refreshRuntimeWorkerPaneIds(runtime, teamName, cwd, INSTANCE_ID);
+
+      expect(refresh).toEqual({ authoritativePaneIds: ['%worker-2'], allWorkerPaneIdsKnown: true });
+      expect(runtime.workerPaneIds).toEqual(['%worker-2']);
+      expect(classifyAllDeadRecoveryEvidence(refresh!, [
+        { liveness: 'unknown', providerLiveness: 'unknown', stoppedOnPurpose: true },
+        { liveness: 'dead', providerLiveness: 'dead' },
+      ] as never, true)).toBe('all_dead');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('clears a team whose workers are all stopped on purpose, with no worker pane in the config', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-cli-all-stopped-refresh-'));
+    try {
+      const teamName = 'all-stopped-team';
+      await reserveTeamInstance({ teamName, cwd, instanceId: INSTANCE_ID });
+      const configPath = absPath(cwd, TeamPaths.config(teamName));
+      mkdirSync(join(configPath, '..'), { recursive: true });
+      writeFileSync(configPath, JSON.stringify({
+        name: teamName,
+        instance_id: INSTANCE_ID,
+        worker_count: 2,
+        workers: [
+          { name: 'worker-1', index: 1, parked: { pane_id: '%parked-1', reason: 'sleep', interrupted: false, parked_at: new Date().toISOString(), conversation: null } },
+          { name: 'worker-2', index: 2, parked: { pane_id: '%parked-2', reason: 'sleep', interrupted: false, parked_at: new Date().toISOString(), conversation: null } },
+        ],
+        agent_type: 'claude',
+        created_at: new Date().toISOString(),
+        tmux_session: `${teamName}:0`,
+        state_revision: 2,
+      }));
+      const runtime = { workerPaneIds: [] as string[] };
+
+      const refresh = await refreshRuntimeWorkerPaneIds(runtime, teamName, cwd, INSTANCE_ID);
+
+      expect(refresh).toEqual({ authoritativePaneIds: [], allWorkerPaneIdsKnown: true });
+      expect(classifyAllDeadRecoveryEvidence(refresh!, [
+        { liveness: 'unknown', providerLiveness: 'unknown', stoppedOnPurpose: true },
+        { liveness: 'unknown', providerLiveness: 'unknown', stoppedOnPurpose: true },
+      ] as never, true)).toBe('clear');
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
@@ -1017,7 +1203,8 @@ describe('runtime-cli recovery intent cleanup', () => {
   });
 
   it('does not let workers stopped on purpose vote in all-dead evidence', () => {
-    const refresh = { authoritativePaneIds: ['%worker-1', '%worker-2'], allWorkerPaneIdsKnown: true };
+    // The stopped worker has no pane, so only the voting worker's pane is evidence.
+    const refresh = { authoritativePaneIds: ['%worker-2'], allWorkerPaneIdsKnown: true };
     expect(classifyAllDeadRecoveryEvidence(refresh, [
       { liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true },
       { liveness: 'dead', providerLiveness: 'dead', stoppedOnPurpose: true },

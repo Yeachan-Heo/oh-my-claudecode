@@ -8,7 +8,7 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -171,6 +171,28 @@ describe('jevSelectionMayAsk and jevProfileSelection with the external LLM switc
 
 describe('jev-resolve.mjs as a real child process', () => {
   const request = { point: 'model-routing', state: { prompt: 'hi' }, questions: QUESTIONS };
+
+  it('sends nothing from a subdirectory of a checkout whose root project file sets disableExternalLLM', () => {
+    const checkout = join(realpathSync.native(tmp), 'checkout-root-switch');
+    mkdirSync(join(checkout, '.git'), { recursive: true });
+    mkdirSync(join(checkout, '.claude'), { recursive: true });
+    writeFileSync(join(checkout, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const subdirectory = join(checkout, 'packages', 'api');
+    mkdirSync(subdirectory, { recursive: true });
+    const { result, fetched } = runResolver(request, JEV_ON, { cwd: realpathSync.native(subdirectory) });
+    expect(fetched).toEqual([]);
+    expect(result.mode).toBe('off');
+  });
+
+  it('sends from a subdirectory of a checkout without the switch, as before', () => {
+    const checkout = join(realpathSync.native(tmp), 'checkout-no-switch');
+    mkdirSync(join(checkout, '.git'), { recursive: true });
+    const subdirectory = join(checkout, 'packages', 'api');
+    mkdirSync(subdirectory, { recursive: true });
+    const { result, fetched } = runResolver(request, JEV_ON, { cwd: realpathSync.native(subdirectory) });
+    expect(fetched).toEqual([DEFAULT_ENDPOINT]);
+    expect(result.mode).not.toBe('off');
+  });
 
   it('sends nothing to the default address with the switch on', () => {
     const { result, fetched } = runResolver(request, { ...JEV_ON, ...SWITCH });

@@ -85,11 +85,14 @@ With the settings present, the rules are:
 Reply listening is off by default. It is enabled by `OMC_REPLY_ENABLED=true` or `notifications.reply.enabled: true`.
 `OMC_REPLY_ENABLED=false` overrides the file.
 
+A session start starts the listener of an adapter only when a `notifications` block in `.omc-config.json`, if present, has `enabled: true` (with `enabled: false` there, `OMC_REPLY_ENABLED=true` starts no listener), and tmux is installed or Herdr is in use (without either, a session start does not start the listener). A reply is injected only into a session that runs in tmux or Herdr. A sender must also pass [Who can answer](#who-can-answer). The relay has its own conditions, see [Relay](#relay).
+
 - A message that replies to a notification OMC sent is matched by its message id to the session that sent that
   notification.
 - Other messages reach a session only through a chat route. Routes need `OMC_REPLY_ROUTES=1` and are configured in
   `notifications.reply.routes`. A route names the platform and chat it covers, the senders in its `allowFrom` (required),
-  and a target: a `session` or a `pane`.
+  and a target: a `session` or a `pane`. A message outside every route, and not a reply to a notification, is not injected. It gets no
+  reply, except that the group persona answers it on a platform adapter that can send to a chat (not Telegram, Discord or Slack) when `OMC_CHANNEL_GROUP_PERSONA=1`. Its files are the exception (`OMC_CHANNEL_MEDIA=1`): when the bot is addressed, the sender gets the refusal `File not taken: reply to a message from OMC, or set up a chat route.` once. The bot is addressed on Telegram in the private chat with the configured chat id, or by a message that names it or replies to it; on Discord, by a message that names it or replies to it; on Slack, in a direct message or by a message that names it. Apart from the Telegram private chat, only an authorized sender gets the refusal. Other adapters send no refusal.
 - Activation of a route is `mention` by default: only messages that mention the bot, or reply to its message, are
   injected. `always` injects every message. The first id in `allowFrom` changes the mode with `/activation mention` or
   `/activation always` until the daemon restarts.
@@ -136,6 +139,8 @@ Example for ntfy, in `.omc-config.json` in the Claude config directory. Start wi
   not told yet.
 
 ## Adapters
+
+Listening for each adapter below needs the conditions in [Replies](#replies).
 
 ### ntfy
 
@@ -433,7 +438,7 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
    omc relay connector serve --config ~/relay-connector.json --enroll-token-env RELAY_ENROLL_TOKEN
    ```
 
-   It listens on `127.0.0.1:25295`. To change that, add `--host` and `--port`. Its secret is the file `connector-secret.json` in its state directory: `~/.local/state/omc/relay-connector/` on Linux (under `$XDG_STATE_HOME` when that is set), `~/.omc/state/relay-connector/` on macOS and Windows, or `$OMC_HOME/state/relay-connector/` when `OMC_HOME` is set. The connector refuses to start without a stored secret unless the variable from step 3 is set.
+   It listens on `127.0.0.1:25295`. To change that, add `--host` and `--port`. For an `http://[::1]` address (step 6), add `--host ::1`. Its secret is the file `connector-secret.json` in its state directory: `~/.local/state/omc/relay-connector/` on Linux (under `$XDG_STATE_HOME` when that is set), `~/.omc/state/relay-connector/` on macOS and Windows, or `$OMC_HOME/state/relay-connector/` when `OMC_HOME` is set. The connector refuses to start without a stored secret unless the variable from step 3 is set.
 
 ### Agent machine
 
@@ -488,7 +493,7 @@ Steps 1 to 4 run on the machine that holds the platform tokens (the connector). 
 
    Hooks that send notifications print nothing when a send fails, so use this command to find the cause. `omc relay status` shows only the queue counts and does not check the connector.
 
-10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; the rules are in [Outbox](#outbox). A send with a missing `url` or without enrollment is not queued.
+10. Check the queue: `omc relay status` prints the counts (queued, corrupt, expired). Nothing is queued unless `OMC_NOTIFY_OUTBOX=1` is set; the rules are in [Outbox](#outbox). A send with a missing `url` or without enrollment is not queued. An HTTP 400 answer (the connector refused the send) is not queued either, and sending it again gets the same answer.
 
 ### Limits
 
@@ -575,7 +580,7 @@ Without `OMC_NOTIFY_OUTBOX=1` nothing is recorded and no note is added: the ques
 
 ## Other adapters
 
-Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives. The listener runs only with `OMC_REPLY_ENABLED=true` (or `notifications.reply.enabled: true`), and a reply is injected only into a session that runs in tmux or Herdr. A `notifications` block in `.omc-config.json`, when present, must also have `enabled: true` for listening: with `enabled: false` there, `OMC_REPLY_ENABLED=true` starts no listener.
+Each of these is off unless its switch is `1`. Settings are read from the environment. Each section names the variables, what they do, and where the adapter sends and receives. Listening needs the conditions in [Replies](#replies).
 
 ### Nextcloud Talk
 
@@ -604,7 +609,7 @@ Switch: `OMC_TEAMS=1`.
 
 - Login: `OMC_TEAMS_APP_ID`, `OMC_TEAMS_APP_PASSWORD` and `OMC_TEAMS_TENANT_ID`. The adapter requests a Bot Framework token from `login.microsoftonline.com` for the tenant (client credentials, scope `https://api.botframework.com/.default`).
 - Sending needs those three and `OMC_TEAMS_HOME_CHANNEL` (a conversation id). The text is posted as an activity to the conversation's service URL. The service URL comes from a stored conversation reference, which exists only after a message from that conversation has reached the listener; until then a send fails with "a message from the conversation is needed first". An approval request is sent as an Adaptive Card.
-- Listening needs the three login variables. Bot Framework posts activities to `/api/messages` on `OMC_TEAMS_HOST`:`OMC_TEAMS_PORT` (default 127.0.0.1:8650). An activity is accepted only with a token for `OMC_TEAMS_APP_ID` whose service URL claim matches the activity. `GET /health` answers `ok`.
+- Listening needs the three login variables and the conditions in [Replies](#replies). Bot Framework posts activities to `/api/messages` on `OMC_TEAMS_HOST`:`OMC_TEAMS_PORT` (default 127.0.0.1:8650). An activity is accepted only with a token for `OMC_TEAMS_APP_ID` whose service URL claim matches the activity. `GET /health` answers `ok`.
 - `OMC_TEAMS_REQUIRE_MENTION` (default 1; `0` or `false` turns it off): in a group a message counts only when it mentions the bot.
 - Pairing: the code for an unknown sender goes to `OMC_TEAMS_HOME_CHANNEL`, not to the sender; without that variable no code is sent. The code can reach that conversation only after a message from it has passed the sender gate, from an allowed sender or not, because the listener stores the conversation's reference then. In a group chat or channel the message must mention the bot unless `OMC_TEAMS_REQUIRE_MENTION` is off; a message without a mention never reaches the gate. Until the reference exists the send fails and the log says so, and the sender's next message can start pairing again.
 
@@ -637,9 +642,9 @@ Switch: `OMC_QQBOT=1`.
 
 Switch: `OMC_NOSTR=1`.
 
-- `OMC_NOSTR_PRIVATE_KEY`: the bot's 32-byte secret key in hex. It signs events and decrypts messages. Needed to send and to listen.
+- `OMC_NOSTR_PRIVATE_KEY`: the bot's 32-byte secret key as 64 hex characters (an `nsec` value is not accepted). It signs events and decrypts messages. Needed to send and to listen.
 - `OMC_NOSTR_RELAYS`: comma-separated `ws://` or `wss://` URLs. Needed to send and to listen.
-- `OMC_NOSTR_HOME_CHANNEL`: the recipient's x-only public key in hex. Needed to send.
+- `OMC_NOSTR_HOME_CHANNEL`: the recipient's x-only public key as 64 hex characters (an `npub` value is not accepted). Needed to send.
 - Sending publishes an encrypted direct message (NIP-04, kind 4) to every relay. The send succeeds when one relay answers OK.
 - Listening subscribes to kind-4 events tagged with the bot's public key on each relay. An event is handled only when its id and signature check out, its sender key is allowed, and it decrypts.
 
@@ -722,6 +727,7 @@ Behaviour:
   Later starts log in from that file without a scan. Sending is refused until the file exists.
 - Inbound: text messages from user and group threads go to the listener. Messages sent by the account itself and
   non-text content are dropped.
+- Listening needs the conditions in [Replies](#replies).
 - Outbound: text to `OMC_ZALO_PERSONAL_HOME_CHANNEL`, in the thread type set by `OMC_ZALO_PERSONAL_HOME_TYPE`.
 
 Who can answer:

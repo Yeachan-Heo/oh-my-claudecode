@@ -28,6 +28,10 @@ interface FakePane {
   styled: boolean;
   literals: string[];
   enters: number;
+  /** Lines above the field. A text that Enter sent moves there, as the agent shows it. */
+  history: string[];
+  /** False: Enter clears the field and the sent text leaves no line, so the pane shows no sign that it was sent. */
+  showsSentText: boolean;
 }
 
 const tmuxFake = vi.hoisted(() => ({ pane: undefined as FakePane | undefined }));
@@ -63,7 +67,7 @@ const redriveIdentity: TmuxServerIdentity = {
 function fakeScreen(): string {
   const pane = tmuxFake.pane;
   if (!pane) return '';
-  return [RULE, `❯ ${pane.styled ? '\x1b[0m' : ''}${pane.text}`, RULE, ''].join('\n');
+  return [...pane.history, RULE, `❯ ${pane.styled ? '\x1b[0m' : ''}${pane.text}`, RULE, ''].join('\n');
 }
 
 function shellWords(command: string): string[] {
@@ -82,6 +86,7 @@ function pressEnter(): void {
   const pane = tmuxFake.pane;
   if (!pane) return;
   pane.enters += 1;
+  if (pane.showsSentText && pane.text !== '') pane.history.push(pane.text);
   pane.text = '';
 }
 
@@ -144,10 +149,6 @@ function teamStatePath(cwd: string, ...segments: string[]): string {
   return join(getOmcRoot(cwd), 'state', 'team', teamName, ...segments);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function requestInput(toWorker: string, messageId: string, paneId: string, lastReason: string): TeamDispatchRequestInput {
   return {
     kind: 'mailbox',
@@ -163,6 +164,7 @@ describe('mailbox redrive', () => {
   let cwd: string;
   let base: number;
   let previousHome: string | undefined;
+  let previousOmcHome: string | undefined;
   let previousUserProfile: string | undefined;
   let previousMailRetry: string | undefined;
   let previousLeaderDraftGuard: string | undefined;
@@ -211,11 +213,13 @@ describe('mailbox redrive', () => {
     base = Date.now();
     cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-mailbox-redrive-')));
     previousHome = process.env.HOME;
+    previousOmcHome = process.env.OMC_HOME;
     previousUserProfile = process.env.USERPROFILE;
     previousMailRetry = process.env.OMC_TEAM_MAIL_RETRY;
     previousLeaderDraftGuard = process.env.OMC_TEAM_LEADER_DRAFT_GUARD;
     process.env.HOME = cwd;
     process.env.USERPROFILE = cwd;
+    process.env.OMC_HOME = join(cwd, 'omc-home');
     process.env.OMC_TEAM_MAIL_RETRY = '1';
     delete process.env.OMC_TEAM_LEADER_DRAFT_GUARD;
 
@@ -230,6 +234,8 @@ describe('mailbox redrive', () => {
     tmuxFake.pane = undefined;
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
+    if (previousOmcHome === undefined) delete process.env.OMC_HOME;
+    else process.env.OMC_HOME = previousOmcHome;
     if (previousUserProfile === undefined) delete process.env.USERPROFILE;
     else process.env.USERPROFILE = previousUserProfile;
     if (previousMailRetry === undefined) delete process.env.OMC_TEAM_MAIL_RETRY;
@@ -368,12 +374,13 @@ describe('mailbox redrive', () => {
   });
 
   it('makes one attempt for the oldest of three pending requests and none for the rest after a success', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(base);
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-1', '%1', 'trust_prompt_pending'), cwd);
-    await sleep(5);
+    vi.setSystemTime(base + 5);
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-2', '%1', 'trust_prompt_pending'), cwd);
-    await sleep(5);
+    vi.setSystemTime(base + 10);
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-3', '%1', 'trust_prompt_pending'), cwd);
-    await sleep(5);
     const oldest = (await listDispatchRequests(teamName, cwd, { kind: 'mailbox', to_worker: 'worker-1' }))
       .find((request) => request.message_id === 'msg-1');
     mailboxMocks.attempt.mockImplementationOnce(async (params: { teamName: string; requestId: string; cwd: string }) => {
@@ -428,8 +435,10 @@ describe('mailbox redrive', () => {
 
   it('attempts the worker before the leader', async () => {
     await writeTeamConfig([{ name: 'worker-1', pane_id: '%1' }], LEADER_PANE);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(base);
     await enqueueDispatchRequest(teamName, requestInput('leader-fixed', 'msg-leader', LEADER_PANE, 'leader_draft_pending'), cwd);
-    await sleep(5);
+    vi.setSystemTime(base + 5);
     await enqueueDispatchRequest(teamName, requestInput('worker-1', 'msg-worker', '%1', 'trust_prompt_pending'), cwd);
     mailboxMocks.attempt.mockResolvedValueOnce(failedOutcome);
 
@@ -471,7 +480,7 @@ describe('mailbox redrive', () => {
 
   it.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')('holds a leader message while its draft stays in the field, then types it once the draft is gone', async () => {
     await writeTeamConfig([{ name: 'worker-1', pane_id: '%1' }], LEADER_PANE);
-    const pane: FakePane = { text: 'my draft', styled: true, literals: [], enters: 0 };
+    const pane: FakePane = { text: 'my draft', styled: true, literals: [], enters: 0, history: [], showsSentText: true };
     tmuxFake.pane = pane;
     const deps = redriveDependencies();
 
@@ -489,6 +498,23 @@ describe('mailbox redrive', () => {
     const result = await redriveMailboxNotifications(teamName, cwd, { now: () => Date.now() + 35_000 });
 
     expect(result).toEqual({ attempted: 1, notified: 1 });
+    expect(pane.literals).toEqual(['[OMC_TMUX_INJECT] trigger-msg-leader']);
+    expect(pane.enters).toBe(1);
+  });
+
+  it.skipIf(process.platform !== 'darwin' && process.platform !== 'linux')('reports a leader text that leaves the field with no sign of Enter as unconfirmed, and does not type it again', async () => {
+    await writeTeamConfig([{ name: 'worker-1', pane_id: '%1' }], LEADER_PANE);
+    const pane: FakePane = { text: '', styled: true, literals: [], enters: 0, history: [], showsSentText: false };
+    tmuxFake.pane = pane;
+
+    const effect = await invokeDirectMailboxEffect(leaderTarget(), 'trigger-msg-leader', redriveDependencies(), { mode: 'type_and_submit', retry: true });
+
+    expect(effect).toEqual({
+      kind: 'attempted_unconfirmed',
+      transport: 'tmux_send_keys',
+      reason: 'notification_delivery_uncertain',
+      cause: 'vanished',
+    });
     expect(pane.literals).toEqual(['[OMC_TMUX_INJECT] trigger-msg-leader']);
     expect(pane.enters).toBe(1);
   });

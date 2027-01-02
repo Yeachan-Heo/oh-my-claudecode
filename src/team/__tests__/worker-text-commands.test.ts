@@ -63,7 +63,7 @@ function bashBlockWith(text: string, anchor: string): string {
 }
 
 /** The Stop text of a worker whose claimed task still runs: its stop report, with the finish command among its options. */
-function stopReport(): string {
+function stopReport(env: NodeJS.ProcessEnv = {}): string {
   const root = mkdtempSync(join(dir, 'team-'));
   mkdirSync(join(root, 'workers', WORKER), { recursive: true });
   mkdirSync(join(root, 'tasks'));
@@ -79,6 +79,7 @@ function stopReport(): string {
     OMC_TEAM_WORKER_REPORTS: '1',
     OMC_TEAM_WORKER: `${TEAM}/${WORKER}`,
     OMC_TEAM_STATE_ROOT: root,
+    ...env,
   });
   if (text === null) throw new Error('the Stop was released, so no stop report was written');
   return text;
@@ -167,4 +168,16 @@ describe.skipIf(process.platform === 'win32')('worker text commands run in bash'
       expect(existsSync(join(dir, 'pwned'))).toBe(false);
     });
   }
+
+  it('names the plugin bridge in every command of a stop report when omc is not on PATH', () => {
+    const noOmc = join(dir, 'no-omc');
+    mkdirSync(noOmc, { recursive: true });
+    const text = stopReport({ CLAUDE_PLUGIN_ROOT: '/plugin-root', PATH: noOmc });
+    const blocks = [...text.matchAll(/```bash\n([\s\S]*?)\n```/g)].map(match => match[1]!);
+
+    expect(blocks.length).toBeGreaterThan(0);
+    for (const block of blocks) {
+      expect(block.split('\n')[0]).toMatch(/^node "\$CLAUDE_PLUGIN_ROOT"\/bridge\/cli\.cjs team api /);
+    }
+  });
 });

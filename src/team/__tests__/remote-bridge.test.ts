@@ -3180,6 +3180,81 @@ describe.skipIf(SKIP_ON_WINDOWS)('syncRemoteWorker', () => {
     expect(record).not.toHaveProperty('dropped_verdicts');
   });
 
+  it('records the reason of a held verdict that the drained run drops as the last error and as a dropped verdict', async () => {
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const reason = `${verdictPath} was dropped: the host drained without sending its bytes`;
+    writeLink({ held_verdicts: [{ path: verdictPath, sha256: 'a'.repeat(64), head: 'b'.repeat(40) }] });
+    hostLines([state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } })]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({
+      last_error: reason,
+      dropped_verdicts: [{ path: verdictPath, sha256: 'a'.repeat(64), reason }],
+    });
+  });
+
+  it('answers the same bytes that the drained run dropped with the same refusal, not with a judgment against the new head', async () => {
+    const { second } = setupRepo();
+    vi.mocked(fetchRemoteBranch).mockResolvedValue({ fetched_head: second });
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    const reason = `${verdictPath} was dropped: the host drained without sending its bytes`;
+    writeLink({ dropped_verdicts: [{ path: verdictPath, sha256: sha256Of(verdict), reason }] });
+    hostLines([
+      state({ run: 1, alive: true, drained: false, head: second }),
+      ...fileLines(verdictPath, verdict),
+      state({ run: 1, alive: false, drained: true, head: second, exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(storedLines(verdictPath)).toEqual([expect.objectContaining({ sha256: sha256Of(verdict), rejected: reason })]);
+    expect(await readRemoteLink(TEAM, WORKER, base)).toMatchObject({
+      dropped_verdicts: [{ path: verdictPath, sha256: sha256Of(verdict), reason }],
+    });
+  });
+
+  it('refuses a held verdict at the drained end when the host reports no head, and keeps no hold of it', async () => {
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    const refusal = 'The host did not report the head of the worker, so the verdict is not stored.';
+    hostLines([
+      state({ run: 1, alive: true, drained: false }),
+      ...fileLines(verdictPath, verdict),
+      state({ run: 1, alive: false, drained: true, exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(storedLines(verdictPath)).toEqual([expect.objectContaining({ sha256: sha256Of(verdict), rejected: refusal })]);
+    const record = await readRemoteLink(TEAM, WORKER, base);
+    expect(record).not.toHaveProperty('held');
+    expect(record).toMatchObject({ rejected_verdicts: [{ path: verdictPath, sha256: sha256Of(verdict), reason: refusal }] });
+  });
+
+  it('tries a branch move that failed once again when the drained end judges the held verdict, and stores it when the retry works', async () => {
+    const { second } = setupRepo();
+    const verdictPath = `workers/${WORKER}/verdict-1-${ATTEMPT}.json`;
+    const verdict = Buffer.from(JSON.stringify({ role: 'executor', task_id: '1', verdict: 'approve', summary: 'done', findings: [] }));
+    // The first fetch holds the verdict while the agent runs; the drained end judges it: its first try fails, its retry works, and the final fetch follows.
+    vi.mocked(fetchRemoteBranch)
+      .mockResolvedValueOnce({ fetched_head: null, error: { code: 'remote_merge_failed', message: 'the merge failed' } })
+      .mockResolvedValueOnce({ fetched_head: null, error: { code: 'remote_merge_failed', message: 'the merge failed' } })
+      .mockResolvedValue({ fetched_head: second });
+    hostLines([
+      state({ run: 1, alive: true, drained: false, head: second }),
+      ...fileLines(verdictPath, verdict),
+      state({ run: 1, alive: false, drained: true, head: second, exit: { code: 0, reason: 'agent_exited' } }),
+    ]);
+    const { clock } = manualClock();
+
+    expect(await syncRemoteWorker(writeSpec(), { cwd: base, clock })).toBe(0);
+    expect(fetchCalls()).toBe(4);
+    expect(storedLines(verdictPath)).toEqual([expect.objectContaining({ sha256: sha256Of(verdict) })]);
+    expect(storedLines(verdictPath)[0]).not.toHaveProperty('rejected');
+  });
+
   it('keeps the refusals and the dropped verdicts of a reattach when the link it finds is of another panel attempt', async () => {
     const rejected = [{ path: `workers/${WORKER}/verdict-1-${ATTEMPT}.json`, sha256: 'a'.repeat(64), reason: 'the merge failed' }];
     const dropped = [{ path: `workers/${WORKER}/verdict-2-${ATTEMPT}.json`, sha256: 'b'.repeat(64), reason: 'the host drained without sending its bytes' }];

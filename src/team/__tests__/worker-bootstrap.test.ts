@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, realpathSync } from 'node:fs';
-import { readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
@@ -721,6 +721,32 @@ describe('worker-bootstrap', () => {
         expect(overlay).toContain('team api mailbox-mark-delivered --input "{\\"team_name\\":\\"test-team\\",\\"worker\\":\\"worker-1\\",\\"message_id\\":\\"<id>\\"}" --json');
       });
     });
+
+    describe('overlay file', () => {
+      const INTERACTIVE = 'Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.';
+      const POLL = 'Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:';
+      let cwd: string;
+
+      beforeEach(async () => {
+        cwd = realpathSync.native(await mkdtemp(join(tmpdir(), 'omc-worker-overlay-')));
+      });
+
+      afterEach(async () => {
+        await rm(cwd, { recursive: true, force: true });
+      });
+
+      it('writes the reply wait into the AGENTS.md of an ACP gemini worker, and the poll into a native one', async () => {
+        const acpPath = await writeWorkerOverlay({ ...baseParams, cwd, agentType: 'gemini', transport: 'acp', workerName: 'worker-acp' });
+        const acp = await readFile(acpPath, 'utf-8');
+        expect(acp).toContain(INTERACTIVE);
+        expect(acp).not.toContain(POLL);
+
+        const nativePath = await writeWorkerOverlay({ ...baseParams, cwd, agentType: 'gemini', transport: 'native', workerName: 'worker-native' });
+        const native = await readFile(nativePath, 'utf-8');
+        expect(native).toContain(POLL);
+        expect(native).not.toContain(INTERACTIVE);
+      });
+    });
   });
 
   describe('check queue instruction', () => {
@@ -802,16 +828,36 @@ describe('worker-bootstrap', () => {
       expect(overlay).not.toContain(sentence);
     });
 
-    it('leaves the sentence out of a trusted reviewer even when OMC_RALPH_VERIFY_REUSE is 1', () => {
+    it.each([
+      ['cursor reviewer', 'cursor', true, false],
+      ['codex reviewer', 'codex', true, false],
+      ['read-only role', 'claude', false, true],
+    ] as const)('tells a %s not to run omc check, and gives it no worker sentence, when OMC_RALPH_VERIFY_REUSE is 1', (_label, agentType, reviewerRole, readOnlyRole) => {
       process.env.OMC_RALPH_VERIFY_REUSE = '1';
-      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'cursor', reviewerRole: true });
+      const overlay = generateWorkerOverlay({ ...baseParams, agentType, reviewerRole, readOnlyRole });
+      const check = formatOmcCliInvocation('check');
       expect(overlay).not.toContain(sentence);
+      expect(overlay).not.toContain(`${sentence} \`${check}\``);
+      const line = reviewerRole
+        ? `Do not run \`${check}\`: a reviewer writes no files`
+        : `Do not run \`${check}\`: a read-only role may not write files`;
+      expect(overlay).toContain(line);
     });
 
-    it('leaves the sentence out of a read-role worker, whose read guard refuses omc check, even when OMC_RALPH_VERIFY_REUSE is 1', () => {
-      process.env.OMC_RALPH_VERIFY_REUSE = '1';
-      const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude', readOnlyRole: true });
-      expect(overlay).not.toContain(sentence);
+    it.each([
+      ['reviewer', { reviewerRole: true }],
+      ['read-only role', { readOnlyRole: true }],
+    ] as const)('leaves out the omc check line for a %s when OMC_RALPH_VERIFY_REUSE is unset or 0', (_label, role) => {
+      for (const value of [undefined, '0']) {
+        if (value === undefined) {
+          delete process.env.OMC_RALPH_VERIFY_REUSE;
+        } else {
+          process.env.OMC_RALPH_VERIFY_REUSE = value;
+        }
+        const overlay = generateWorkerOverlay({ ...baseParams, agentType: 'claude', ...role });
+        expect(overlay).not.toContain(sentence);
+        expect(overlay).not.toContain(`Do not run \`${formatOmcCliInvocation('check')}\``);
+      }
     });
   });
 

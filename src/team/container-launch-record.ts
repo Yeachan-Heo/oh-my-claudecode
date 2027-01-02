@@ -5,8 +5,9 @@
  * replaces, which stays accepted until the next record.
  */
 import { createHash } from 'crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'fs';
 import { join } from 'path';
+import { atomicWriteFileSync } from '../lib/atomic-write.js';
 import { getGlobalOmcStatePath } from '../utils/paths.js';
 import { containerRuntimeOfBinary, resolveExecutionBackend } from './container-launch.js';
 import { teamStateRoot } from './state-paths.js';
@@ -25,8 +26,8 @@ function launchDigest(descriptor: WorkerLaunchDescriptor): string {
 }
 
 /**
- * Replaces the record of one worker with the launch, and with `alsoAccept` when given. The record is written under a
- * temporary name in the same directory and renamed over the record, so an interrupted write leaves the previous record whole.
+ * Replaces the record of one worker with the launch, and with `alsoAccept` when given. The write is atomic, so an
+ * interrupted write leaves the previous record whole.
  */
 export function recordContainerLaunch(
   cwd: string,
@@ -37,24 +38,10 @@ export function recordContainerLaunch(
 ): void {
   const dir = containerLaunchRecordDir(cwd, teamName);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const record = join(dir, sha256Hex(workerName));
   const first = launchDigest(descriptor);
   const second = alsoAccept === undefined ? undefined : launchDigest(alsoAccept);
   const digests = second === undefined || second === first ? [first] : [first, second];
-  const temp = `${record}.${process.pid}.tmp`;
-  try {
-    const fd = openSync(temp, 'w', 0o600);
-    try {
-      writeFileSync(fd, digests.join('\n'));
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(temp, record);
-  } catch (error) {
-    rmSync(temp, { force: true });
-    throw error;
-  }
+  atomicWriteFileSync(join(dir, sha256Hex(workerName)), digests.join('\n'));
 }
 
 /**

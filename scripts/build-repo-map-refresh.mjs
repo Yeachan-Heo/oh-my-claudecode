@@ -8,7 +8,8 @@
 import * as esbuild from 'esbuild';
 import { mkdir } from 'fs/promises';
 
-// Output to bridge/ (gitignored: the release build makes it, it is not committed).
+// Output to bridge/. bridge/ is gitignored, but `plugin:shipping:stage` (scripts/plugin-shipping-surface.mjs)
+// force-adds the runtime closure, which includes this bundle, into the release commit.
 const outfile = 'bridge/repo-map-refresh.cjs';
 
 await mkdir('bridge', { recursive: true });
