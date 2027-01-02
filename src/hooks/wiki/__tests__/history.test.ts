@@ -8,7 +8,13 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { ingestKnowledge } from '../ingest.js';
-import { appendSnapshotUnsafe, readHistoryRows, removeCurrentHistoryUnsafe, unarchiveHistoryUnsafe } from '../history.js';
+import {
+  appendSnapshotUnsafe,
+  readHistoryRows,
+  removeAllHistoryUnsafe,
+  removeCurrentHistoryUnsafe,
+  unarchiveHistoryUnsafe,
+} from '../history.js';
 import { deletePage, readPage, writePage } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
 
@@ -82,6 +88,20 @@ describe('wiki page revisions (OMC_WIKI_HISTORY=1)', () => {
     expect(readHistoryRows(wiki, 'page.md').map(row => row.revision)).toEqual([1]);
     expect(fs.existsSync(path.join(historyDir('page'), '2.md'))).toBe(false);
     expect(fs.existsSync(path.join(historyDir('page'), '1.md'))).toBe(true);
+  });
+
+  it('removes every version of a name, archived ones included, and leaves the history of other names', () => {
+    const wiki = wikiRoot();
+    appendSnapshotUnsafe(wiki, 'page.md', snapshot(1, { archived: true, op: 'merge', requestId: 'req-live' }));
+    appendSnapshotUnsafe(wiki, 'page.md', snapshot(2));
+    appendSnapshotUnsafe(wiki, 'other.md', snapshot(1));
+
+    removeAllHistoryUnsafe(wiki, 'page.md');
+
+    expect(fs.existsSync(historyDir('page'))).toBe(false);
+    expect(readHistoryRows(wiki, 'page.md')).toEqual([]);
+    expect(readHistoryRows(wiki, 'other.md').map(row => row.revision)).toEqual([1]);
+    expect(fs.existsSync(path.join(historyDir('other'), '1.md'))).toBe(true);
   });
 
   it('keeps the archive mark of a folded revision in the marker until an undo lifts it', () => {

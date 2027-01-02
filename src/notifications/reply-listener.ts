@@ -88,14 +88,15 @@ import {
   ChatActivation,
   debounceMsFromEnv,
   InboundBatcher,
-  isUrgentCommand,
   parseRouteRecipient,
+  rememberedRecipient,
   resolveRoute,
   toBatch,
   type Consideration,
   type InboundBatch,
   type InboundMessage,
   type Injection,
+  type InterruptingStop,
   type RouteMatch,
   type RouteRecipient,
   type TaskRecipient,
@@ -956,13 +957,15 @@ let routing: { batcher: InboundBatcher; activation: ChatActivation } | null = nu
 
 function chatRouting(): { batcher: InboundBatcher; activation: ChatActivation } {
   if (!routing) {
+    const activation = new ChatActivation();
     routing = {
       batcher: new InboundBatcher({
         debounceMs: debounceMsFromEnv(),
         now: () => Date.now(),
         slashKeepsOrder: () => chatSessionsEnabled(),
+        stopInterrupts: (message, match) => stopInterruptsOf(message, match, activation),
       }),
-      activation: new ChatActivation(),
+      activation,
     };
   }
   return routing;
@@ -1402,14 +1405,17 @@ export async function deliverRoutedMessages(
 ): Promise<void> {
   if (!routing) return;
   const { batcher, activation } = routing;
-  // Texts that /stop dropped before their debounce ended: they end here, and their sender is told they were not delivered.
-  for (const dropped of batcher.takeDropped()) {
-    await settleRouted(dropped.messages, "dropped");
-    await sendChatCommandReply(config, dropped.messages[0], STOPPED_TEXT_REFUSAL);
+  // What /stop took: its dropped texts end here, and their sender is told they were not delivered. The context of other
+  // senders that a dropped put-back injection carried is context again: its rows wait for the next mention.
+  const { dropped, context } = batcher.takeDropped();
+  for (const batch of context) await settleRouted(activation.restore(batch.match, batch.messages), "dropped");
+  for (const batch of dropped) {
+    await settleRouted(batch.messages, "dropped");
+    await sendChatCommandReply(config, batch.messages[0], STOPPED_TEXT_REFUSAL);
   }
   // A batch that goes back to the batcher, or whose rows the rate limit defers, holds the later batches of its conversation
   // in this pass: they wait until the deferral is due, in order, so a newer message does not overtake the older one.
-  // An urgent command (/stop, /approve, /deny) is not held.
+  // An urgent command (/approve, /deny, and a /stop that interrupts) is not held.
   const deferred = new Map<string, number>();
   for (const batch of batcher.flush()) {
     const { route } = batch.match;
@@ -1417,7 +1423,7 @@ export async function deliverRoutedMessages(
     const first = addressee(batch);
     const conversation = batchKey(batch.match, first.senderId);
     const waitUntil = deferred.get(conversation);
-    if (waitUntil !== undefined && !isUrgentCommand(batch.text)) {
+    if (waitUntil !== undefined && !batch.urgent) {
       // A batch with queue rows waits in the queue, due when the deferred rows of its conversation are due: the queue
       // delivers due rows in id order. Only a batch without rows goes back to the batcher.
       if (batch.messages.some((message) => message.row !== undefined)) {
@@ -1479,7 +1485,7 @@ export async function deliverRoutedMessages(
     const toConsider = refusal === null ? batch.messages : batch.messages.filter((message) => !injected.includes(message));
     const { injections, released }: Consideration = batch.decided
       ? { injections: [batch.decided], released: [] }
-      : activation.consider(batch.match, toConsider, encode);
+      : considerBatch(batch, toConsider, encode, activation);
     await settleRouted(released, "dropped");
     if (refusal !== null) {
       await sendChatCommandReply(config, first, refusal);
@@ -1488,9 +1494,15 @@ export async function deliverRoutedMessages(
       await settleRouted([...ended], "dropped");
       continue;
     }
-    // Each injection remembers the recipient before it is typed or deferred: a retry of its messages goes there.
+    // Each injection remembers the recipient on the messages of its sender, before it is typed or deferred: a retry of
+    // those messages goes there. The context of other senders keeps its own recipient.
     if (recipient !== null) {
-      for (const injection of injections) rememberRecipient(injection.messages, recipient);
+      for (const injection of injections) {
+        rememberRecipient(
+          injection.messages.filter((message) => message.senderId === first.senderId),
+          recipient,
+        );
+      }
     }
     // The injections from one on go back together, in order, each as it was decided.
     const putBack = async (from: number, error: string, deferUntil?: number): Promise<boolean> => {
@@ -1565,6 +1577,53 @@ function selectedTaskOf(message: InboundMessage): ChatTask | undefined {
   return selectedChatTask(findChatTaskRecord(readChatTasks(), taskKey(message)));
 }
 
+/**
+ * Whether a message is a /stop that really interrupts the session it is injected into: OMC_REPLY_STOP is on, the text is
+ * /stop, and its conversation injects it.
+ */
+function interruptsSession(message: InboundMessage, match: RouteMatch, activation: ChatActivation): boolean {
+  return replyStopEnabled() && isStopCommand(message.text) && activation.injects(match, message);
+}
+
+/**
+ * The /stop that interrupts its session, with the recipient it is typed to; null when it does not interrupt. A /stop whose
+ * tasks cannot be read is not taken as an interrupt here: its delivery reports the error and retries it.
+ */
+function stopInterruptsOf(message: InboundMessage, match: RouteMatch, activation: ChatActivation): InterruptingStop | null {
+  if (!interruptsSession(message, match, activation)) return null;
+  try {
+    const recipient = recipientOf(toBatch(match, [message], 0));
+    return recipient === null ? null : { recipient };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The injections of a batch the activation considers. A /stop that interrupts is typed alone, as it is: it carries no
+ * context and clears none, so the session stops. The other messages go to the activation.
+ */
+function considerBatch(
+  batch: InboundBatch,
+  messages: readonly InboundMessage[],
+  encode: (text: string) => string,
+  activation: ChatActivation,
+): Consideration {
+  const interrupts = messages.filter((message) => interruptsSession(message, batch.match, activation));
+  const considered = activation.consider(
+    batch.match,
+    messages.filter((message) => !interrupts.includes(message)),
+    encode,
+  );
+  return {
+    injections: [
+      ...interrupts.map((message): Injection => ({ text: message.text, messages: [message], own: [message] })),
+      ...considered.injections,
+    ],
+    released: considered.released,
+  };
+}
+
 /** The reply to a sender whose text /stop dropped before the text was typed. */
 const STOPPED_TEXT_REFUSAL = "Your text was not delivered to the agent: it came before /stop, so it was dropped.";
 
@@ -1575,10 +1634,7 @@ const STOPPED_TEXT_REFUSAL = "Your text was not delivered to the agent: it came 
  * task is selected.
  */
 function recipientOf(batch: InboundBatch): RouteRecipient | null {
-  const remembered =
-    batch.decided !== undefined
-      ? addressee(batch).recipient
-      : batch.messages.find((message) => message.recipient !== undefined)?.recipient;
+  const remembered = rememberedRecipient(batch.messages, batch.decided);
   if (remembered !== undefined) return remembered;
   const task = selectedTaskOf(addressee(batch));
   if (task !== undefined) return { kind: "task", name: task.name, paneId: task.paneId, server: task.server };

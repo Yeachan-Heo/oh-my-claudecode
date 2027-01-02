@@ -1,7 +1,8 @@
 /**
  * The leader's bridge to one remote worker. It keeps one ssh connection to the host's worker_sync for as long as the worker runs:
  * the leader's files and the replies to the worker's team API requests go out on it, and the host's files, requests and state come
- * back. A verdict is stored only after its commits are in the leader's repository. A lost connection is opened again after a pause
+ * back. A verdict is stored only after its commits are in the leader's repository; one whose branch cannot move yet is held and tried
+ * again. A lost connection is opened again after a pause
  * that grows; a connection that a newer one superseded is not opened again. The sync ends when the worker has ended and the host has
  * nothing left to send, or when the host or the worker no longer matches the spec.
  */
@@ -11,6 +12,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { loadSshHosts, sshTargetArgs, type SshHost } from '../lib/ssh-hosts.js';
+import { getGitTopLevel } from '../lib/worktree-paths.js';
 import { resolveOmcCliPrefix } from '../utils/omc-cli-rendering.js';
 import type { TeamApiEnvelope } from './api-interop.js';
 import { getBranchName } from './git-worktree.js';
@@ -22,11 +24,19 @@ import {
   type RemoteApiOutcome,
   type RemoteApiRequest,
 } from './remote-api-apply.js';
-import { fetchRemoteBranch, type RemoteBranchResult, type RemoteBranchSpec } from './remote-branch.js';
-import { acceptHostFile, leaderFilesFor, type LeaderFileCache, type RemoteTextRewrite } from './remote-leader-files.js';
-import { readRemoteLink, writeRemoteLink, type RemoteLinkRecord } from './remote-link.js';
-import { isWirePath, resolveInside } from './remote-files.js';
-import { isRemoteHostFile, REMOTE_FILE_MAX_BYTES, REMOTE_WORKER_ID_PATTERN, type RemoteLaunchSpec } from './remote-protocol.js';
+import { continuesHead, fetchRemoteBranch, type RemoteBranchResult, type RemoteBranchSpec } from './remote-branch.js';
+import { readRemoteSpec } from './remote-launch.js';
+import { acceptHostFile, leaderFileMissing, leaderFilesFor, type LeaderFileCache, type RemoteTextRewrite } from './remote-leader-files.js';
+import {
+  readRemoteLink,
+  writeRemoteLink,
+  type DroppedVerdictRecord,
+  type HeldVerdictRecord,
+  type RejectedVerdictRecord,
+  type RemoteLinkRecord,
+} from './remote-link.js';
+import { isWirePath, resolveInside, sha256Of } from './remote-files.js';
+import { isRemoteHostFile, REMOTE_FILE_MAX_BYTES, type RemoteLaunchSpec } from './remote-protocol.js';
 import { SSH_LIFE_ARGS, transfer, type TransferReply } from './remote-transfer.js';
 import {
   API_MAX_BYTES,
@@ -42,7 +52,7 @@ import {
   type WireState,
 } from './remote-sync-wire.js';
 import { teamStateRoot } from './state-paths.js';
-import { teamListMailbox, teamReadConfig } from './team-ops.js';
+import { teamListMailbox, teamReadConfig, teamSendMessage } from './team-ops.js';
 import type { WorkerInfo } from './types.js';
 import { generateMailboxTriggerMessage, generateTriggerMessage } from './worker-bootstrap.js';
 
@@ -74,6 +84,11 @@ export interface SyncRemoteWorkerOptions {
   onFirstSync?: () => void;
   /** Called each time a connection is lost, before the pause that precedes the next attempt. */
   onRetry?: (retry: BridgeRetry) => void;
+  /**
+   * Called with the reason each time a verdict is held: its branch could not be moved, the host reported no head, or its history was rewritten
+   * since it was held. Called again on each failed retry.
+   */
+  onHeld?: (reason: string) => void;
   /** Stops the sync when aborted: the connection and the timers are closed, and the sync rejects with an `aborted` RemoteError. */
   signal?: AbortSignal;
   clock?: BridgeClock;
@@ -81,6 +96,11 @@ export interface SyncRemoteWorkerOptions {
   launchAttemptId?: string;
   /** Called after the first state of each connection: the host has answered on it. */
   onConnected?: () => void;
+  /**
+   * The run of an agent of another launch attempt that the host reported alive when the panel started it. Undefined until the start has
+   * answered, and undefined when the start found no such agent.
+   */
+  adoptedRun?: () => { run: number; attempt: string } | undefined;
 }
 
 const PING_MS = 15_000;
@@ -92,7 +112,7 @@ const OUT_TIMEOUT_MS = 10 * 60_000;
 /** How long a connection must stay up before its lost-connection attempts start again from the first pause. */
 const STABLE_MS = 60_000;
 /** The host's error codes that refuse the sync for good. Any other host error is a fault that the next connection may not have. */
-const FATAL_HOST_CODES: ReadonlySet<string> = new Set(['bad_request', 'host_id_invalid', 'op_not_allowed', 'unsupported_op']);
+const FATAL_HOST_CODES: ReadonlySet<string> = new Set(['bad_request', 'host_id_invalid', 'op_not_allowed', 'unsupported_op', 'worker_not_found']);
 const STDERR_MAX_CHARS = 2048;
 /** The exit reason of an agent that ended on its own; any other reason is kept as the link's last error. */
 const AGENT_EXITED_REASON = 'agent_exited';
@@ -100,6 +120,10 @@ const LOG_FILE = 'remote.log';
 const LOG_MAX_BYTES = 1024 * 1024;
 const REMOTE_CLI_PREFIX = 'omc';
 const VERDICT_NAME = /^verdict(?:-[^/]*-[^/]*)?\.json$/;
+/** The team member that the leader's messages come from: the mailbox of the worker gets its messages under this name. */
+const LEADER_WORKER = 'leader-fixed';
+/** How many refused verdicts and how many dropped verdicts the link keeps, each. The oldest is forgotten first. */
+const VERDICT_RECORDS_MAX = 16;
 const SYSTEM_CLOCK: BridgeClock = {
   now: () => Date.now(),
   setTimer: (callback, ms) => {
@@ -113,6 +137,29 @@ type HostLine<E extends WireLine['event']> = Extract<WireLine, { event: E }>;
 type HeldApi = RemoteApiRequest;
 /** Host lines that name a file or a removal. They are applied only once the host state has arrived. */
 type HostFileLine = HostLine<'file' | 'out' | 'gone'>;
+/** The last state line of the host, with the leader's clock at the moment it arrived. */
+type HostState = WireState & { received_ms: number };
+/** A held verdict: the sha256 of its version and the head it was held at (empty when the host had reported none). */
+interface HeldVerdict {
+  /** Absent for a verdict restored from the link, until the host sends its bytes again. */
+  bytes?: Buffer;
+  sha256: string;
+  head: string;
+}
+/**
+ * A refused verdict: the sha256 of its version and the reason it was refused for. `head` is the head the verdict was held at, set only when the
+ * refusal depends on the repository; a refusal of the bytes has none and is kept for the same bytes.
+ */
+interface RefusedVerdict {
+  sha256: string;
+  reason: string;
+  head?: string;
+}
+/** A dropped verdict: the sha256 of its version, empty when the host refused it and the version is not known, and the reason. */
+interface DroppedVerdict {
+  sha256: string;
+  reason: string;
+}
 
 const fatalErrors = new WeakSet<Error>();
 
@@ -191,29 +238,6 @@ function parseArgs(bytes: Buffer): Record<string, unknown> {
   return value;
 }
 
-function allStrings(...values: unknown[]): boolean {
-  return values.every((value) => typeof value === 'string');
-}
-
-function isLaunchSpec(value: unknown): value is RemoteLaunchSpec {
-  if (!isRecord(value)) return false;
-  const { host, host_id, repo, team, worker, worker_id, agent, base_commit, model, effort, role } = value;
-  if (!allStrings(host, host_id, repo, team, worker, worker_id, agent, base_commit)) return false;
-  if (typeof worker_id !== 'string' || !REMOTE_WORKER_ID_PATTERN.test(worker_id)) return false;
-  return [model, effort, role].every((field) => field === null || typeof field === 'string');
-}
-
-function readLaunchSpec(path: string): RemoteLaunchSpec {
-  let value: unknown;
-  try {
-    value = JSON.parse(readFileSync(path, 'utf8'));
-  } catch (error) {
-    throw fatal('bad_spec', `the spec file cannot be read: ${messageOf(error)}`);
-  }
-  if (!isLaunchSpec(value)) throw fatal('bad_spec', 'the spec file does not hold a remote worker spec');
-  return value;
-}
-
 interface RemoteWorker {
   info: WorkerInfo;
   /** The workspace the worker works in on the host. */
@@ -250,6 +274,15 @@ function closeGracefully(child: ChildProcessWithoutNullStreams, clock: BridgeClo
   });
 }
 
+/** Puts `value` under `path` as the newest entry of `map`. Past VERDICT_RECORDS_MAX entries, the oldest entry is forgotten. */
+function keepNewest<V>(map: Map<string, V>, path: string, value: V): void {
+  map.delete(path);
+  map.set(path, value);
+  if (map.size <= VERDICT_RECORDS_MAX) return;
+  const oldest = map.keys().next();
+  if (!oldest.done) map.delete(oldest.value);
+}
+
 class RemoteBridge {
   readonly done: Promise<number>;
   private readonly spec: RemoteLaunchSpec;
@@ -261,6 +294,7 @@ class RemoteBridge {
   private readonly connectedCallback: (() => void) | undefined;
   private readonly launchAttemptOption: string | undefined;
   private readonly retryCallback: ((retry: BridgeRetry) => void) | undefined;
+  private readonly heldCallback: ((reason: string) => void) | undefined;
   private readonly signal: AbortSignal | undefined;
   private readonly clock: BridgeClock;
   private readonly teamRoot: string;
@@ -269,7 +303,7 @@ class RemoteBridge {
   private rejectDone: (error: unknown) => void = () => undefined;
   private link!: RemoteLinkRecord;
   /** The host's last state line on the current connection. */
-  private state: WireState | undefined;
+  private state: HostState | undefined;
   private deferred: HostFileLine[] = [];
   /** Connection generation: a step or a callback of an older connection checks it and does nothing. */
   private gen = 0;
@@ -277,8 +311,10 @@ class RemoteBridge {
   private readonly joiners = new Map<string, PartJoiner>();
   /** Leader files sent on this connection: wire path to sha256 of the version sent. */
   private readonly sent = new Map<string, string>();
-  /** Leader files the host has not stored yet: wire path to sha256 of the version sent. */
-  private readonly awaiting = new Map<string, string>();
+  /** Leader files the host has not stored yet: wire path to sha256 of the version sent. undefined marks a pending gone. */
+  private readonly awaiting = new Map<string, string | undefined>();
+  /** Leader files sent on any connection of this worker, except the host's own files. A missing one is removed on the host with a gone line. */
+  private readonly leaderPaths = new Set<string>();
   private readonly connectionStops: Array<() => void> = [];
   private retryStop: (() => void) | undefined;
   private progressStop: (() => void) | undefined;
@@ -289,6 +325,8 @@ class RemoteBridge {
   private attempt = 0;
   private finished = false;
   private queue: Promise<void> = Promise.resolve();
+  /** The writes of the link record, one after another, so that a write never overlaps the one before it. */
+  private linkWrites: Promise<void> = Promise.resolve();
   /** The inbox version that the last nudge announced on this connection. */
   private nudgedInbox: string | undefined;
   /** The inbox version the agent starts from: set at the first sync, then moved to the version of each nudge the host answers. A change after it is news. */
@@ -297,16 +335,33 @@ class RemoteBridge {
   private readonly nudgedMessages = new Set<string>();
   /** The team API requests of the host that are not applied yet, in seq order. */
   private readonly heldApi: HeldApi[] = [];
+  /**
+   * The verdicts that wait for a branch move or a reported head, by wire path. Each is answered once it is stored. The map lives as long as the
+   * sync, across connections, so a verdict that the host sends again is judged against the head it was held at.
+   */
+  private readonly held = new Map<string, HeldVerdict>();
+  /** The verdicts the leader refused, by wire path, oldest first. They stay in the link for the attempt that refused them. */
+  private readonly rejected = new Map<string, RefusedVerdict>();
+  /**
+   * The verdicts the leader dropped, by wire path, oldest first: a held verdict that a drained run left without bytes, or a verdict the host
+   * refused. They stay in the link for the attempt that dropped them, until the bytes of the path arrive again.
+   */
+  private readonly dropped = new Map<string, DroppedVerdict>();
+  /** The verdicts whose bytes arrived on the current connection. A dead agent's held verdict is judged from these bytes only. */
+  private readonly arrivedVerdicts = new Set<string>();
   /** A scan waits in the queue; a tick that falls meanwhile does not queue another scan. */
   private scanWaiting = false;
   /** Set when the last fetch found the worker's branch on another branch on the host. The sync ends once the agent has ended; a fetch that succeeds clears it. */
   private branchSwitched: RemoteError | undefined;
   /** The launch attempt of the panel: a run has ended for the panel when the host reports this attempt. */
   private panelAttempt = '';
-  /** The run the host reported alive under a launch attempt, such as an agent of an older attempt that the panel found running. Its end ends the panel too. */
-  private liveRun: { run: number; attempt: string } | undefined;
+  /** The run of an agent of another launch attempt that the panel adopted. Its end ends the panel too. */
+  private adopted: { run: number; attempt: string } | undefined;
+  private readonly adoptedRunOption: SyncRemoteWorkerOptions['adoptedRun'];
   /** The sha256 of the leader files by path, so a scan reads only the files that may have changed. */
   private readonly leaderCache: LeaderFileCache = new Map();
+  /** The leader's repository as the host's paths are rewritten: the top level of the worker's repository, as git reports it. */
+  private localRepo = '';
 
   constructor(spec: RemoteLaunchSpec, host: SshHost, options: SyncRemoteWorkerOptions) {
     this.spec = spec;
@@ -318,6 +373,8 @@ class RemoteBridge {
     this.connectedCallback = options.onConnected;
     this.launchAttemptOption = options.launchAttemptId;
     this.retryCallback = options.onRetry;
+    this.heldCallback = options.onHeld;
+    this.adoptedRunOption = options.adoptedRun;
     this.signal = options.signal;
     this.clock = options.clock ?? SYSTEM_CLOCK;
     this.teamRoot = teamStateRoot(options.cwd, spec.team);
@@ -332,16 +389,42 @@ class RemoteBridge {
   async start(): Promise<number> {
     const worker = await readWorker(this.spec, this.cwd);
     this.panelAttempt = this.launchAttemptOption || process.env.OMC_WORKER_LAUNCH_ATTEMPT_ID || worker.info.launch_attempt_id || '';
+    this.localRepo = getGitTopLevel(worker.repo) ?? worker.repo;
     const previous = await readRemoteLink(this.spec.team, this.spec.worker, this.cwd);
+    const sameAttempt = previous?.launch_attempt_id === this.panelAttempt;
+    // A verdict held by an earlier panel stays held, whatever its attempt: the host sends the same bytes under the same path, and they are
+    // judged against the head each was held at.
+    const inherited = previous?.held_verdicts ?? [];
+    for (const entry of inherited) this.held.set(entry.path, { sha256: entry.sha256, head: entry.head });
+    // A refusal belongs to the attempt that made it: another attempt judges the same bytes afresh. A spec that names the attempt it follows (a
+    // reattach) keeps the refusals of the link it finds, whichever attempt wrote that link: each panel of a reattach writes its own attempt.
+    const carriesRefusals = sameAttempt || this.spec.expect_attempt_id !== undefined;
+    if (carriesRefusals) {
+      for (const entry of previous?.rejected_verdicts ?? []) {
+        this.remember(entry.path, { sha256: entry.sha256, reason: entry.reason, ...(entry.head === undefined ? {} : { head: entry.head }) });
+      }
+      for (const entry of previous?.dropped_verdicts ?? []) {
+        keepNewest(this.dropped, entry.path, { sha256: entry.sha256, reason: entry.reason });
+      }
+    }
     this.link = {
       host: this.spec.host,
       state: 'reconnecting',
       since: this.nowIso(),
       launch_attempt_id: this.panelAttempt,
       fetched_head: previous?.fetched_head ?? null,
-      last_error: previous?.last_error ?? null,
+      last_error: sameAttempt ? (previous?.last_error ?? null) : null,
+      // The reason a branch is held outlives a restart of the panel of the same attempt: the branch is still not brought up to date.
+      ...(sameAttempt && previous?.held !== undefined ? { held: previous.held } : {}),
+      ...(inherited.length > 0 ? { held_verdicts: inherited } : {}),
+      ...(this.rejected.size > 0 ? { rejected_verdicts: this.refusedRecords() } : {}),
+      ...(this.dropped.size > 0 ? { dropped_verdicts: this.droppedRecords() } : {}),
+      // The run that ended in this attempt stays ended for it; another attempt starts without it.
+      ...(sameAttempt && previous?.run_exit !== undefined ? { run_exit: previous.run_exit } : {}),
+      // The removal request of this attempt waits for its reply on the link, as the other records of the attempt do.
+      ...(sameAttempt && previous?.removal_requested === true ? { removal_requested: true as const } : {}),
     };
-    await this.saveLink();
+    await this.writeLink();
     this.watchProgress(this.timeoutMs ?? 0);
     if (this.signal?.aborted === true) {
       await this.abort();
@@ -378,6 +461,9 @@ class RemoteBridge {
     this.awaiting.clear();
     this.sentSinceOpen = false;
     this.scanWaiting = false;
+    this.arrivedVerdicts.clear();
+    // The next fetch of this connection checks the branch again, so a switch that an earlier connection found does not end this one.
+    this.branchSwitched = undefined;
     this.nudgedInbox = undefined;
     this.nudgedMessages.clear();
     this.heldApi.splice(0);
@@ -456,7 +542,8 @@ class RemoteBridge {
         this.reportFrom(gen, urgent);
         return;
       }
-      this.enqueue(gen, () => this.handleText(text));
+      const receivedMs = this.clock.now();
+      this.enqueue(gen, () => this.handleText(text, receivedMs));
     }
   }
 
@@ -501,9 +588,15 @@ class RemoteBridge {
     this.stopWatches();
     child?.kill();
     this.log(`sync ends: ${messageOf(error)}`);
+    // A newer connection took the worker over and owns the link record now: a superseded sync writes nothing to it.
+    if (error instanceof RemoteError && error.code === 'superseded') {
+      this.rejectDone(error);
+      return;
+    }
     this.link = { ...this.link, state: 'ended', since: this.nowIso(), last_error: messageOf(error) };
-    void this.saveLinkQuietly();
-    this.rejectDone(error);
+    void this.saveLinkQuietly(true).then(() => {
+      this.rejectDone(error);
+    });
   }
 
   /**
@@ -530,23 +623,28 @@ class RemoteBridge {
       since: this.link.state === 'reconnecting' ? this.link.since : this.nowIso(),
       last_error: 'the sync was stopped',
     };
-    await this.saveLinkQuietly();
+    await this.saveLinkQuietly(true);
     this.rejectDone(new RemoteError('aborted', 'the sync was stopped'));
   }
 
   /** Ends the sync once the host has drained a run. The input is closed, so the host ends its side. */
   private async complete(exit: WireState['exit']): Promise<void> {
+    // The sync may have ended while the steps before this one waited, for a watchdog or a caller's abort: its record is final already.
+    if (this.finished) return;
     this.finished = true;
     const child = this.dropConnection();
     this.stopWatches();
     const reason = exit?.reason;
+    // A drop of a verdict stays the last error: the reason the run ended is in run_exit, and the dropped verdicts in dropped_verdicts.
+    const keepsDrop = this.dropped.size > 0;
     this.link = {
       ...this.link,
       state: 'ended',
       since: this.nowIso(),
-      ...(reason !== undefined && reason !== AGENT_EXITED_REASON ? { last_error: reason } : {}),
+      run_exit: reason ?? '',
+      ...(reason !== undefined && reason !== AGENT_EXITED_REASON && !keepsDrop ? { last_error: reason } : {}),
     };
-    await this.saveLinkQuietly();
+    await this.saveLinkQuietly(true);
     if (child !== undefined) await closeGracefully(child, this.clock);
     this.resolveDone(exitCodeOf(exit));
   }
@@ -584,14 +682,14 @@ class RemoteBridge {
     this.lastProgress = this.clock.now();
   }
 
-  private async handleText(text: string): Promise<void> {
-    await this.handle(parseWireLine(text));
+  private async handleText(text: string, receivedMs: number): Promise<void> {
+    await this.handle(parseWireLine(text), receivedMs);
   }
 
-  private async handle(line: WireLine): Promise<void> {
+  private async handle(line: WireLine, receivedMs: number): Promise<void> {
     switch (line.event) {
       case 'state':
-        return this.onState(line);
+        return this.onState(line, receivedMs);
       case 'api':
         return this.onApi(line);
       case 'file':
@@ -611,43 +709,117 @@ class RemoteBridge {
     }
   }
 
-  private async onState(line: HostLine<'state'>): Promise<void> {
+  private async onState(line: HostLine<'state'>, receivedMs: number): Promise<void> {
     const first = this.state === undefined;
-    this.state = line;
+    const previousError = this.state?.error;
+    const state: HostState = { ...line, received_ms: receivedMs };
+    this.state = state;
     if (first) this.connectedCallback?.();
     // A state line after a nudge of this connection shows that the host has the nudge, so its inbox version is the baseline from now on.
     if (this.nudgedInbox !== undefined) this.inboxBaseline = this.nudgedInbox;
+    if (this.adopted === undefined) {
+      this.adopted = this.adoptedRunOption?.();
+      // An adopted agent has not seen this panel's inbox, so it is announced once. With an expected attempt, it is not announced.
+      if (this.adopted !== undefined && this.spec.expect_attempt_id === undefined) this.inboxBaseline = undefined;
+    }
     let changed = false;
     if (this.link.state !== 'connected') {
-      this.link = { ...this.link, state: 'connected', since: this.nowIso() };
+      // The link shows the reason its branch is held, or the refusal that still stands. An error that the host sent on an earlier connection is not kept.
+      this.link = { ...this.link, state: 'connected', since: this.nowIso(), last_error: this.standingError() };
       changed = true;
     }
-    if (line.error !== undefined && line.error !== this.link.last_error) {
+    // The host keeps its last error for the whole connection, so only an error that differs from the previous state line is new.
+    if (line.error !== undefined && line.error !== previousError && line.error !== this.link.last_error) {
       this.link = { ...this.link, last_error: line.error };
       changed = true;
     }
-    if (line.alive && line.started === true && this.link.started !== true) {
+    if (line.error !== undefined && line.error !== previousError && this.dropHostRefusal(line.error)) {
+      this.link = { ...this.link, dropped_verdicts: this.droppedRecords() };
+      changed = true;
+    }
+    // The link records the start of the panel's own run, also once it has ended; an adopted run counts only while it lives.
+    const startedRun = runStarted(line) && line.started === true && this.isPanelRun(line);
+    if (startedRun && (line.alive || line.launch_attempt_id === this.panelAttempt) && this.link.started !== true) {
       this.link = { ...this.link, started: true };
       changed = true;
     }
     if (changed) await this.saveLinkQuietly();
+    // A dead agent takes no verdict any more, so a held one is judged now rather than at the next lease renewal. Only bytes that arrived on this
+    // connection are judged: the host sends its newer version of a verdict after the state line, so older bytes would be stored before it.
+    if (!line.alive) await this.judgeHeld(state, this.arrivedVerdicts);
     for (const item of this.deferred.splice(0)) await this.onHostFile(item);
-    if (this.endIfBranchSwitched()) return;
-    if (runStarted(line) && line.alive) this.liveRun = { run: line.run, attempt: line.launch_attempt_id };
-    // A panel ends its sync on the run of its own launch, or on a run it found alive. Another run ended before the panel saw it.
-    if (runStarted(line) && !line.alive && line.drained && (this.untilDrained || this.isPanelRun(line))) {
-      await this.finalFetch(line.head);
-      if (this.endIfBranchSwitched()) return;
-      await this.complete(line.exit);
-      return;
-    }
+    if (this.finished) return;
+    if (await this.endIfDrained(state)) return;
     this.maybeFirstSync();
   }
 
-  /** Whether a run that has ended is one of this panel: the run of its own launch attempt, or the run it found alive under the same number and attempt. */
-  private isPanelRun(line: HostLine<'state'>): boolean {
+  /**
+   * Ends the sync when the host has drained the run that the sync follows. A panel follows the run of its own launch attempt, or the run it
+   * adopted; an untilDrained sync follows any run. Before it ends, the held verdicts are settled (see settleHeld). While a verdict is still
+   * held, the sync goes on. Returns whether the run ended the sync or holds it.
+   */
+  private async endIfDrained(state: HostState): Promise<boolean> {
+    if (!runStarted(state) || state.alive || !state.drained || !(this.untilDrained || this.isPanelRun(state))) return false;
+    await this.finalFetch(state.head);
+    if (this.endIfBranchSwitched()) return true;
+    await this.settleHeld(state);
+    if (this.held.size > 0) return true;
+    await this.complete(state.exit);
+    return true;
+  }
+
+  /**
+   * Judges each held verdict whose bytes are here against the host's state. A verdict restored from the link has no bytes yet: the host's next
+   * send of them judges it. With `arrived`, only the verdicts whose path is in it are judged.
+   */
+  private async judgeHeld(state: HostState, arrived?: ReadonlySet<string>): Promise<void> {
+    const gen = this.gen;
+    for (const [path, verdict] of [...this.held]) {
+      if (gen !== this.gen || this.finished) return;
+      // A verdict whose path the host refused is not judged from its bytes: the refusal stands until the verdict of that path arrives again.
+      if (verdict.bytes === undefined || this.dropped.has(path) || (arrived !== undefined && !arrived.has(path))) continue;
+      await this.judgeVerdict(path, verdict.bytes, verdict.sha256, state, verdict);
+    }
+  }
+
+  /**
+   * Settles the held verdicts of a run that has drained. The verdicts whose bytes are here are judged against the ended agent, which refuses
+   * those that stay held. A verdict restored from the link without bytes is dropped: a drained host sends nothing more.
+   */
+  private async settleHeld(state: HostState): Promise<void> {
+    await this.judgeHeld(state);
+    // A verdict whose path the host refused is no longer held, and its refusal keeps the reason it has.
+    const refused = [...this.held.keys()].filter((path) => this.dropped.has(path));
+    for (const path of refused) this.held.delete(path);
+    const restored = [...this.held].filter(([, verdict]) => verdict.bytes === undefined);
+    if (restored.length === 0) {
+      if (refused.length > 0) {
+        this.link = { ...this.link, held_verdicts: this.heldRecords() };
+        await this.saveLinkQuietly();
+      }
+      return;
+    }
+    const reasons: string[] = [];
+    for (const [path, verdict] of restored) {
+      const reason = `${path} was dropped: the host drained without sending its bytes`;
+      this.log(reason);
+      reasons.push(reason);
+      this.held.delete(path);
+      keepNewest(this.dropped, path, { sha256: verdict.sha256, reason });
+    }
+    this.link = {
+      ...this.link,
+      held_verdicts: this.heldRecords(),
+      dropped_verdicts: this.droppedRecords(),
+      last_error: reasons.join('; '),
+    };
+    await this.saveLinkQuietly();
+  }
+
+  /** Whether a run that has ended is one of this panel: the run of its own launch attempt, or the adopted run under the same number and attempt. */
+  private isPanelRun(line: WireState): boolean {
     if (line.launch_attempt_id === this.panelAttempt) return true;
-    return this.liveRun !== undefined && this.liveRun.run === line.run && this.liveRun.attempt === line.launch_attempt_id;
+    return this.adopted !== undefined && this.adopted.run === line.run && this.adopted.attempt === line.launch_attempt_id;
   }
 
   private async onHostFile(line: HostFileLine): Promise<void> {
@@ -666,29 +838,227 @@ class RemoteBridge {
     }
   }
 
-  private async onFile(line: HostLine<'file'>, state: WireState): Promise<void> {
+  private async onFile(line: HostLine<'file'>, state: HostState): Promise<void> {
     const bytes = this.joinParts(`file:${line.path}:${line.sha256}`, line, fileLimit(line.path), line.sha256);
     if (bytes === undefined) return;
-    let rejected: string | undefined;
     if (verdictPath(this.spec.worker, line.path)) {
-      // The commits behind the verdict come first: a verdict whose branch cannot be fetched is not stored yet.
-      const result = await this.fetchHead(state.head);
-      if (result.error?.code === 'remote_result_not_fetched') throw new RemoteError(result.error.code, result.error.message);
-      rejected = result.error?.message;
+      await this.onVerdict(line.path, bytes, line.sha256, state);
+    } else {
+      this.answerFile(line.path, await this.store(line.path, bytes, state), line.sha256);
     }
-    if (rejected === undefined) rejected = await this.store(line.path, bytes, state);
-    this.write({ event: 'stored', path: line.path, sha256: line.sha256, ...(rejected === undefined ? {} : { rejected }) });
-    if (rejected === undefined) this.progress();
     this.endIfBranchSwitched();
   }
 
-  private async onOut(line: HostLine<'out'>, state: WireState): Promise<void> {
-    const rejected = await this.receiveOut(line, state);
-    this.write({ event: 'stored', path: line.path, sha256: line.sha256, ...(rejected === undefined ? {} : { rejected }) });
-    if (rejected === undefined) this.progress();
+  /**
+   * A verdict the host sent. The same version as one refused for its bytes earlier in this attempt is refused again for the same reason, whatever
+   * head the host reports now. A refusal that depends on the repository is judged again under the head it was held at, and a new version ends
+   * a refusal and is judged like any other.
+   */
+  private async onVerdict(path: string, bytes: Buffer, sha256: string, state: HostState): Promise<void> {
+    this.arrivedVerdicts.add(path);
+    // Bytes that arrive are judged afresh, so the host's refusal of the path ends here, whatever the judgment is.
+    const dropped = this.dropped.get(path);
+    if (dropped !== undefined) {
+      this.dropped.delete(path);
+      // The link shows the host's refusal as its last error; once the refusal is gone, the error that still stands replaces it.
+      const refusalShown = this.link.last_error === dropped.reason || this.link.last_error === `${path}: ${dropped.reason}`;
+      this.link = {
+        ...this.link,
+        dropped_verdicts: this.droppedRecords(),
+        ...(refusalShown ? { last_error: this.standingError() } : {}),
+      };
+      await this.saveLinkQuietly();
+    }
+    const refusal = this.rejected.get(path);
+    // A refusal of the bytes stands for the same version. A refusal that depends on the repository is judged again, as a held verdict is.
+    if (refusal?.sha256 === sha256 && refusal.head === undefined) {
+      this.answerFile(path, refusal.reason, sha256);
+      return;
+    }
+    if (refusal !== undefined) {
+      this.rejected.delete(path);
+      // A refusal that depends on the repository becomes a held verdict of the same version, so that a lost connection keeps its head.
+      if (refusal.head !== undefined && refusal.sha256 === sha256) this.held.set(path, { sha256, head: refusal.head });
+      const lastError = this.link.last_error === refusal.reason ? this.standingError() : this.link.last_error;
+      this.link = { ...this.link, rejected_verdicts: this.refusedRecords(), held_verdicts: this.heldRecords(), last_error: lastError };
+      await this.saveLinkQuietly();
+    }
+    // A held verdict of the same version is judged against the head it was held at. A new version is judged afresh.
+    const held = this.held.get(path);
+    await this.judgeVerdict(path, bytes, sha256, state, held?.sha256 === sha256 ? held : undefined);
   }
 
-  private async receiveOut(line: HostLine<'out'>, state: WireState): Promise<string | undefined> {
+  /**
+   * Stores a verdict once its commits are in the leader's repository, and answers the host. A verdict whose branch cannot be fetched is not
+   * stored yet. While the agent runs, a verdict is held, and retryHeld tries it again, when its branch cannot move, when the host has reported
+   * no head, or when it was held at a head that the current head does not continue. Once the agent has ended, or the run only drains, such a
+   * verdict is refused with its reason instead (see holdOrRefuse). A refusal of the bytes stands for the same version; every other refusal is
+   * judged again when the host sends the verdict again, under the head it was held at.
+   */
+  private async judgeVerdict(path: string, bytes: Buffer, sha256: string, state: HostState, previous?: HeldVerdict): Promise<void> {
+    const gen = this.gen;
+    // The head the verdict is about: the one it was held at, or the host's head when it first arrives.
+    const at = previous?.head || state.head;
+    if (state.head === '') {
+      await this.holdOrRefuse(
+        path,
+        { bytes, sha256, head: at },
+        'The host did not report the head of the worker, so the verdict is not stored.',
+        state,
+        false,
+      );
+      return;
+    }
+    let result = await this.fetchHead(state.head);
+    // The connection ended during the fetch: the host sends the verdict again on the next connection.
+    if (gen !== this.gen) return;
+    // A merge that fails may be a lock that another process holds: where no retry follows, it is tried once more.
+    if (result.error?.code === 'remote_merge_failed' && !this.holds(state)) {
+      result = await this.fetchHead(state.head);
+      if (gen !== this.gen) return;
+    }
+    if (result.error?.code === 'remote_result_not_fetched') throw new RemoteError(result.error.code, result.error.message);
+    if (result.error?.code === 'remote_merge_failed') {
+      await this.holdOrRefuse(path, { bytes, sha256, head: at }, result.error.message, state, true);
+      return;
+    }
+    // Any other failed fetch refuses the verdict for this head, and the same bytes are judged again under the head the branch has then.
+    if (result.error !== undefined) {
+      await this.refuse(path, { sha256, reason: result.error.message, head: at }, true);
+      return;
+    }
+    if (previous?.head && previous.head !== state.head) {
+      const worker = await readWorker(this.spec, this.cwd);
+      if (!(await continuesHead(worker.repo, previous.head, state.head))) {
+        await this.holdOrRefuse(
+          path,
+          { bytes, sha256, head: previous.head },
+          `The worker's history was rewritten after the verdict was held at ${previous.head}: head ${state.head} does not continue it, so the verdict is not stored. The agent must send its verdict again.`,
+          state,
+          false,
+        );
+        return;
+      }
+    }
+    const refusal = await this.store(path, bytes, state);
+    if (refusal !== undefined) {
+      // A refused content is refused again for the same bytes, so the worker is told once about the change it needs.
+      const reason = `${refusal.replace(/\.$/, '')}. The verdict must be sent again with changed content.`;
+      await this.refuse(path, { sha256, reason }, false);
+      await this.tellWorker(`The leader did not store your verdict ${path}: ${reason}`);
+      return;
+    }
+    // Answered now, so it is no longer held. A connection that ends before this point keeps a held verdict, for the next connection.
+    this.held.delete(path);
+    this.link = { ...this.link, held_verdicts: this.heldRecords(), dropped_verdicts: this.droppedRecords() };
+    await this.saveLinkQuietly();
+    this.answerFile(path, undefined, sha256);
+  }
+
+  /** The held verdicts as the link records them: by wire path, with the sha256 of the version and the head it was held at. */
+  private heldRecords(): HeldVerdictRecord[] {
+    return [...this.held].map(([path, verdict]) => ({ path, sha256: verdict.sha256, head: verdict.head }));
+  }
+
+  /**
+   * Holds a verdict until retryHeld stores it, while the agent runs and the run does not only drain. Otherwise no retry can follow, so the
+   * verdict is refused with its reason and answered now. `branchFailed` marks a reason from a failed fetch (see refuse).
+   */
+  private async holdOrRefuse(path: string, verdict: HeldVerdict, reason: string, state: HostState, branchFailed: boolean): Promise<void> {
+    if (this.holds(state)) {
+      await this.holdVerdict(path, verdict, reason);
+      return;
+    }
+    await this.refuse(path, { sha256: verdict.sha256, reason, head: verdict.head }, branchFailed);
+  }
+
+  /** Whether a verdict that cannot be stored yet is held: the run does not only drain, and the agent lives. */
+  private holds(state: HostState): boolean {
+    return !this.untilDrained && state.alive;
+  }
+
+  /**
+   * Refuses a verdict for good: it is no longer held, its refusal is kept, and the host is answered with the reason. The reason is the link's
+   * last error. A hold that the verdict set with the same reason is over with the refusal, so it is dropped. A hold of a failed branch fetch
+   * (`branchFailed`) stays until a fetch succeeds: the branch still does not take the worker's commits.
+   */
+  private async refuse(path: string, refusal: RefusedVerdict, branchFailed: boolean): Promise<void> {
+    this.held.delete(path);
+    this.remember(path, refusal);
+    const { held, ...link } = this.link;
+    this.link = {
+      ...link,
+      ...(held !== undefined && (branchFailed || held !== refusal.reason) ? { held } : {}),
+      last_error: refusal.reason,
+      held_verdicts: this.heldRecords(),
+      rejected_verdicts: this.refusedRecords(),
+    };
+    await this.saveLinkQuietly();
+    this.answerFile(path, refusal.reason, refusal.sha256);
+  }
+
+  /** Tells the worker, through its mailbox from the leader, why a verdict was not stored. Failing to send is logged, and does not end the sync. */
+  private async tellWorker(body: string): Promise<void> {
+    try {
+      await teamSendMessage(this.spec.team, LEADER_WORKER, this.spec.worker, body, this.cwd);
+    } catch (error) {
+      this.log(`the worker was not told why its verdict was not stored: ${messageOf(error)}`);
+    }
+  }
+
+  /** Keeps a refusal as the newest one. Past VERDICT_RECORDS_MAX, the oldest refusal is forgotten. */
+  private remember(path: string, refusal: RefusedVerdict): void {
+    keepNewest(this.rejected, path, refusal);
+  }
+
+  /**
+   * Reads a host error that names a verdict path, as `<path>: <reason>`, and drops that verdict with the reason. The host refuses a verdict
+   * with such an error, and its version is not known to the leader. Returns whether the dropped verdicts changed.
+   */
+  private dropHostRefusal(error: string): boolean {
+    const separator = error.indexOf(': ');
+    if (separator === -1) return false;
+    const path = error.slice(0, separator);
+    if (!verdictPath(this.spec.worker, path)) return false;
+    keepNewest(this.dropped, path, { sha256: '', reason: error.slice(separator + 2) });
+    return true;
+  }
+
+  private droppedRecords(): DroppedVerdictRecord[] {
+    return [...this.dropped].map(([path, verdict]) => ({ path, sha256: verdict.sha256, reason: verdict.reason }));
+  }
+
+  private refusedRecords(): RejectedVerdictRecord[] {
+    return [...this.rejected].map(([path, refusal]) => ({
+      path,
+      sha256: refusal.sha256,
+      reason: refusal.reason,
+      ...(refusal.head === undefined ? {} : { head: refusal.head }),
+    }));
+  }
+
+  /** The error the link shows while nothing new happens: the reason the branch is held, else the newest refusal that still stands. */
+  private standingError(): string | null {
+    const newest = [...this.rejected.values()].pop();
+    const newestDropped = [...this.dropped.values()].pop();
+    return this.link.held ?? newest?.reason ?? newestDropped?.reason ?? null;
+  }
+
+  /** Holds a verdict until retryHeld stores it. The reason is the link's held reason, and onHeld gets it too. */
+  private async holdVerdict(path: string, verdict: HeldVerdict, reason: string): Promise<void> {
+    this.held.set(path, verdict);
+    this.link = { ...this.link, held: reason, last_error: reason, held_verdicts: this.heldRecords() };
+    await this.saveLinkQuietly();
+    // Only a held verdict is tried again by the sync on its own, on each lease renewal: the promise is made here and nowhere else.
+    this.heldCallback?.(`${reason} While the verdict is held, the sync tries again by itself.`);
+  }
+
+  private async onOut(line: HostLine<'out'>, state: HostState): Promise<void> {
+    const rejected = await this.receiveOut(line, state);
+    this.answerFile(line.path, rejected, line.sha256);
+  }
+
+  private async receiveOut(line: HostLine<'out'>, state: HostState): Promise<string | undefined> {
     if (!isWirePath(line.path)) return 'the file name cannot be sent: it has a backslash, a colon or a NUL, or an empty, . or .. part';
     if (!isRemoteHostFile(this.spec.worker, line.path)) return 'the host may not send this path for the worker';
     if (line.size > REMOTE_FILE_MAX_BYTES) return 'the file is larger than 64 MiB';
@@ -732,31 +1102,40 @@ class RemoteBridge {
     } catch (error) {
       rejected = messageOf(error);
     }
-    this.write({ event: 'stored', path, ...(rejected === undefined ? {} : { rejected }) });
+    this.answerFile(path, rejected);
+  }
+
+  /** Answers a host file: a refusal is logged once, and the answer goes back with the version the file had, when the host sent one. */
+  private answerFile(path: string, rejected: string | undefined, sha256?: string): void {
+    if (rejected !== undefined) this.log(`${path} was not stored: ${rejected}`);
+    this.write({ event: 'stored', path, ...(sha256 === undefined ? {} : { sha256 }), ...(rejected === undefined ? {} : { rejected }) });
     if (rejected === undefined) this.progress();
   }
 
   /** Stores a file of the host in the leader state. The answer is the reason it was refused, or undefined when it was stored. */
-  private async store(path: string, bytes: Buffer, state: WireState): Promise<string | undefined> {
+  private async store(path: string, bytes: Buffer, state: HostState): Promise<string | undefined> {
     await readWorker(this.spec, this.cwd);
     const answer = acceptHostFile({
       teamRoot: this.teamRoot,
       worker: this.spec.worker,
       path,
       bytes,
-      hostState: { now: state.now, launch_attempt_id: state.launch_attempt_id },
+      hostState: { now: state.now, launch_attempt_id: state.launch_attempt_id, received_ms: state.received_ms },
       panelLaunchAttemptId: this.panelAttempt,
       nowMs: this.clock.now(),
     });
-    if (answer.rejected !== undefined) this.log(`${path} was not stored: ${answer.rejected}`);
     return answer.rejected;
   }
 
   private onLeaderStored(line: HostLine<'stored'>): void {
-    const sent = this.awaiting.get(line.path);
-    if (sent === undefined || (line.sha256 !== undefined && line.sha256 !== sent)) return;
+    if (!this.awaiting.has(line.path) || this.awaiting.get(line.path) !== line.sha256) return;
     this.awaiting.delete(line.path);
-    if (line.rejected !== undefined) this.log(`${line.path} was not stored by the host: ${line.rejected}`);
+    // A gone is answered without a version. Once the host has answered it, the file is not asked for again.
+    if (line.sha256 === undefined) this.leaderPaths.delete(line.path);
+    if (line.rejected !== undefined) {
+      const action = line.sha256 === undefined ? 'removed' : 'stored';
+      this.log(`${line.path} was not ${action} by the host: ${line.rejected}`);
+    }
     this.progress();
     this.maybeFirstSync();
   }
@@ -786,7 +1165,7 @@ class RemoteBridge {
 
   /** Applies the held requests from the front, in seq order, and stops at the first one that is deferred: later requests wait behind it. */
   private async drainApi(): Promise<void> {
-    while (this.heldApi.length > 0) {
+    while (!this.finished && this.heldApi.length > 0) {
       const request = this.heldApi[0];
       if (request === undefined) return;
       await readWorker(this.spec, this.cwd);
@@ -832,8 +1211,15 @@ class RemoteBridge {
     const result = await fetchRemoteBranch(this.branchSpec(worker), head);
     this.branchSwitched = undefined;
     if (result.error !== undefined) {
-      this.link = { ...this.link, last_error: result.error.message };
-      if (result.error.code === 'remote_branch_switched') this.branchSwitched = fatal(result.error.code, result.error.message);
+      const { code, message } = result.error;
+      // A head that could not be fetched is a broken transfer, which opens the connection again: nothing is held for it.
+      this.link = { ...this.link, last_error: message, ...(code === 'remote_result_not_fetched' ? {} : { held: message }) };
+      if (code === 'remote_branch_switched') this.branchSwitched = fatal(code, message);
+      await this.saveLinkQuietly();
+    } else if (this.link.held !== undefined) {
+      // The leader's branch holds the worker's commits now, so the reason is over. The link drops it unless it records something else since.
+      const { held, ...link } = this.link;
+      this.link = { ...link, last_error: link.last_error === held ? null : link.last_error };
       await this.saveLinkQuietly();
     }
     return result;
@@ -857,7 +1243,7 @@ class RemoteBridge {
       fetchedHead: this.link.fetched_head,
       saveFetchedHead: async (head: string) => {
         this.link = { ...this.link, fetched_head: head };
-        await this.saveLink();
+        await this.writeLink();
       },
     };
   }
@@ -880,10 +1266,31 @@ class RemoteBridge {
     if (reply.host_id !== this.spec.host_id) throw fatal('peer_changed', 'the host of this worker has changed');
   }
 
-  /** Renews the leases of the worker's tasks and checks the peer. Runs every LEASE_MS while the connection is open. */
+  /** Renews the leases of the worker's tasks, checks the peer, and tries the held verdicts and the held branch again. Runs every LEASE_MS while the connection is open. */
   private async maintain(): Promise<void> {
     await this.checkPeer();
     await this.renewLeases();
+    await this.retryHeld();
+  }
+
+  /**
+   * Tries each held verdict again, against the host's current state. A verdict whose branch moves now, and whose head the current one
+   * continues, is stored and answered; the others stay held. With no verdict waiting for its bytes, a held branch is fetched again, so that
+   * its cause goes once the leader's copy is fixed. A verdict whose path the host refused does not wait: its bytes are not judged until they
+   * arrive again. Once none is held, a run that has ended ends the sync.
+   */
+  private async retryHeld(): Promise<void> {
+    const gen = this.gen;
+    const state = this.state;
+    if (state === undefined) return;
+    await this.judgeHeld(state);
+    const waiting = [...this.held.keys()].some((path) => !this.dropped.has(path));
+    if (gen !== this.gen || this.finished || waiting) return;
+    if (this.link.held !== undefined) {
+      await this.fetchHead(state.head);
+      if (gen !== this.gen || this.finished) return;
+    }
+    await this.endIfDrained(state);
   }
 
   private async renewLeases(): Promise<void> {
@@ -907,11 +1314,25 @@ class RemoteBridge {
       this.lastProblems = problems;
       if (problems !== '') this.log(`not sent: ${problems}`);
     }
+    // A file this scan sends under its name is not gone, even where the disk reports that name missing (names that differ in case).
+    const sendNow = new Set(files.files.map((file) => file.path));
+    for (const path of this.leaderPaths) {
+      // A gone that waits for its answer on this connection is not sent again.
+      if (this.awaiting.has(path) && this.awaiting.get(path) === undefined) continue;
+      if (!leaderFileMissing(this.teamRoot, path) || sendNow.has(path)) continue;
+      this.sent.delete(path);
+      this.awaiting.set(path, undefined);
+      this.write({ event: 'gone', path });
+    }
     for (const file of files.files) {
       if (this.sent.get(file.path) === file.sha256) continue;
       this.sent.set(file.path, file.sha256);
-      this.awaiting.set(file.path, file.sha256);
-      for (const fields of encodeParts(file.read())) this.write({ event: 'file', path: file.path, sha256: file.sha256, ...fields });
+      if (!isRemoteHostFile(this.spec.worker, file.path)) this.leaderPaths.add(file.path);
+      const bytes = file.read();
+      // The version named in the line is the one of the bytes sent, which may differ from the scan's if the file changed since it was hashed.
+      const sha256 = sha256Of(bytes);
+      this.awaiting.set(file.path, sha256);
+      for (const fields of encodeParts(bytes)) this.write({ event: 'file', path: file.path, sha256, ...fields });
     }
     this.sentSinceOpen = true;
     this.maybeFirstSync();
@@ -929,17 +1350,16 @@ class RemoteBridge {
     const messages = await teamListMailbox(this.spec.team, this.spec.worker, this.cwd);
     const waiting = messages.filter((message) => message.to_worker === this.spec.worker && isUndelivered(message));
     const unannounced = waiting.filter((message) => !this.nudgedMessages.has(message.message_id ?? ''));
-    const newInbox = inbox !== this.inboxBaseline && inbox !== this.nudgedInbox;
+    const newInbox = inbox !== '' && inbox !== this.inboxBaseline && inbox !== this.nudgedInbox;
     if (unannounced.length === 0 && !newInbox) return;
     if (newInbox) this.nudgedInbox = inbox;
     for (const message of waiting) this.nudgedMessages.add(message.message_id ?? '');
     const root = '$OMC_TEAM_STATE_ROOT';
-    const texts: string[] = [];
-    if (newInbox) texts.push(generateTriggerMessage(this.spec.team, this.spec.worker, root));
+    // Each text is a line of its own, the inbox first.
+    if (newInbox) this.write({ event: 'nudge', text: generateTriggerMessage(this.spec.team, this.spec.worker, root) });
     if (unannounced.length > 0) {
-      texts.push(generateMailboxTriggerMessage(this.spec.team, this.spec.worker, unannounced.length, root));
+      this.write({ event: 'nudge', text: generateMailboxTriggerMessage(this.spec.team, this.spec.worker, unannounced.length, root) });
     }
-    this.write({ event: 'nudge', text: texts.join(' ') });
   }
 
   /** The sha256 of the worker's inbox.md as this connection sent it, or the empty string while the file is not sent. */
@@ -950,7 +1370,7 @@ class RemoteBridge {
   private rewrite(worker: RemoteWorker): RemoteTextRewrite {
     return {
       localStateRoot: this.teamRoot,
-      localRepo: worker.repo,
+      localRepo: this.localRepo,
       remoteRepo: worker.workspace,
       localCliPrefix: resolveOmcCliPrefix({ env: process.env }),
       remoteCliPrefix: REMOTE_CLI_PREFIX,
@@ -976,13 +1396,21 @@ class RemoteBridge {
     return bytes;
   }
 
-  private async saveLink(): Promise<void> {
-    await writeRemoteLink(this.spec.team, this.spec.worker, this.cwd, this.link);
+  /**
+   * Writes the link record after the writes queued before it. The record is read when its turn comes. A failed write rejects. Once the sync has
+   * ended, only its final record is written (`terminal`): a step that was still running writes nothing after it.
+   */
+  private writeLink(terminal = false): Promise<void> {
+    if (this.finished && !terminal) return Promise.resolve();
+    const write = this.linkWrites.then(() => writeRemoteLink(this.spec.team, this.spec.worker, this.cwd, this.link));
+    this.linkWrites = write.catch(() => undefined);
+    return write;
   }
 
-  private async saveLinkQuietly(): Promise<void> {
+  /** Writes the link record in order with the others. A failed write is logged, and the sync goes on. */
+  private async saveLinkQuietly(terminal = false): Promise<void> {
     try {
-      await this.saveLink();
+      await this.writeLink(terminal);
     } catch (error) {
       this.log(`remote-link.json was not written: ${messageOf(error)}`);
     }
@@ -1018,7 +1446,7 @@ class RemoteBridge {
  */
 export async function syncRemoteWorker(specPath: string, options: SyncRemoteWorkerOptions): Promise<number> {
   delete process.env.OMC_TEAM_REMOTE_HOME;
-  const spec = readLaunchSpec(specPath);
+  const spec = readRemoteSpec(specPath);
   const host = loadSshHosts(options.cwd).find((entry) => entry.name === spec.host);
   if (host === undefined) throw fatal('host_unknown', `no ssh host named ${spec.host} is in the registry`);
   return new RemoteBridge(spec, host, options).start();

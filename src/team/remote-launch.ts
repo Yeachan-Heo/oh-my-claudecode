@@ -3,6 +3,7 @@
  * the descriptor names it, isRemoteLaunch tells it from any other program, and remote.json holds the spec the panel reads.
  */
 import { existsSync, mkdirSync, readFileSync } from 'fs';
+import { rm } from 'fs/promises';
 import { dirname, join, resolve } from 'path';
 import { RemoteError } from '../../scripts/lib/remote-runs.mjs';
 import { loadSshHosts, type SshHost } from '../lib/ssh-hosts.js';
@@ -11,12 +12,12 @@ import { type CliAgentType, validateWorkerLaunchDescriptor } from './model-contr
 import { isBuiltinAgentType } from './providers.js';
 import { fetchRemoteBranch } from './remote-branch.js';
 import { writeJsonAtomic } from './remote-files.js';
-import { readRemoteLink, writeRemoteLink } from './remote-link.js';
+import { readRemoteLink, type RemoteLinkRecord, remoteLinkFileExists, writeRemoteLink } from './remote-link.js';
 import { REMOTE_ATTACH_ARGS, REMOTE_WORKER_ID_PATTERN, type RemoteLaunchSpec } from './remote-protocol.js';
 import { HOST_JSON_MAX_BYTES } from './remote-sync-wire.js';
 import { transfer, type TransferReply } from './remote-transfer.js';
 import { resolveRuntimeCliPath } from './runtime-owner-client.js';
-import { absPath, TeamPaths } from './state-paths.js';
+import { absPath, assertTeamStatePathSafe, TeamPaths } from './state-paths.js';
 import type { WorkerInfo, WorkerLaunchDescriptor } from './types.js';
 
 /** The path of the remote.json of a worker, in the team state of the leader. */
@@ -177,15 +178,21 @@ export async function parkRemoteWorker(worker: WorkerInfo, context: RemoteWorker
 
 /**
  * Brings the work of a remote worker to the leader, then removes its copy on the host. The order is fixed: the agent stops first, so its
- * last commit, message and verdict come back too; then the host's branch is fetched; only then the copy is removed. A copy the host keeps
- * is a result with its path, not an error. Throws an Error whose message starts with worker_remote_cleanup_failed when the work could
- * not be fetched; nothing is removed then.
+ * last commit, message and verdict come back too; then the host's branch is fetched; only then the copy is removed, and the leader's link
+ * record goes with it. A copy the host keeps is a result with its path, not an error; its link record stays. Throws a RemoteError whose message
+ * starts with worker_remote_cleanup_failed when the work could not be fetched, or when the host does not know the worker but the leader
+ * still has a link record; nothing is removed then. The error's code is the code of the failure (worker_unknown_to_host for the last case),
+ * and worker_remote_cleanup_failed for a failure without one.
  */
 export async function finalizeRemoteWorker(worker: WorkerInfo, context: RemoteWorkerContext): Promise<RemoteFinalizeResult> {
   try {
     return await finalizeCopy(worker, context);
   } catch (error) {
-    throw new Error(`${CLEANUP_FAILED}: ${messageOf(error)}`);
+    const code = error instanceof RemoteError ? error.code : CLEANUP_FAILED;
+    // The verdicts that were not stored are named here too, so a failed cleanup does not hide them.
+    const notes = verdictReasons(await readRemoteLink(context.teamName, worker.name, context.cwd))
+      .map((reason) => `The verdict of ${worker.name} was not stored: ${reason}`);
+    throw new RemoteError(code, [`${CLEANUP_FAILED}: ${messageOf(error)}`, ...notes].join('\n'));
   }
 }
 
@@ -194,10 +201,24 @@ async function finalizeCopy(worker: WorkerInfo, context: RemoteWorkerContext): P
   const warnings: string[] = [];
   const parked = await parkRemoteWorker(worker, context);
   if (parked.missing) {
-    const link = await readRemoteLink(context.teamName, worker.name, context.cwd);
-    if (link !== null) {
-      warnings.push(
-        `${host.name} has no copy of ${worker.name} under the current grant, so nothing was checked there. Its work may be under the previous grant.`,
+    const record = await readRemoteLink(context.teamName, worker.name, context.cwd);
+    // A removal requested before a lost reply: the host has no copy now, but the removal was never confirmed, so the leader says where
+    // the fetched commits are and where a leftover copy may be. The refused verdicts are repeated, since their warnings were lost with the reply.
+    if (record?.removal_requested === true) {
+      for (const reason of verdictReasons(record)) warnings.push(`The verdict of ${worker.name} was not stored: ${reason}`);
+      warnings.push(`Any commits fetched from ${host.name} are kept in refs/omc/remote/${workerId}.`);
+      warnings.push(`The removal of ${worker.name} was not confirmed. Check remote-workers/${workerId} on ${host.name} for a leftover copy.`);
+      await removeRemoteLink(context.teamName, worker.name, context.cwd);
+      return { outcome: 'removed', warnings };
+    }
+    // A damaged record is a link too: only a missing file means the leader has none.
+    if (await remoteLinkFileExists(context.teamName, worker.name, context.cwd)) {
+      const unreadable = record === null
+        ? ` The link record of ${worker.name} is unreadable: ${absPath(context.cwd, linkRecordPath(context.teamName, worker.name))}. Repair it or move it aside, then retry.`
+        : '';
+      throw new RemoteError(
+        'worker_unknown_to_host',
+        `${host.name} has no copy of ${worker.name} under the current grant, so its work was not checked there. It may be under the previous grant, in remote-workers/${workerId} on ${host.name}. Nothing was removed there.${unreadable}`,
       );
     }
     return { outcome: 'missing', warnings };
@@ -205,7 +226,8 @@ async function finalizeCopy(worker: WorkerInfo, context: RemoteWorkerContext): P
 
   let state = await workerHead(host, workerId);
   // A worker that never ran has no run to sync: the sync would wait for a run that never starts.
-  if (state.run > 0) {
+  const synced = state.run > 0;
+  if (synced) {
     // remote-bridge.ts reaches this module through api-interop and the runtime, so it is loaded when the sync runs.
     const { syncRemoteWorker } = await import('./remote-bridge.js');
     await syncRemoteWorker(remoteSpecPath(context.cwd, context.teamName, worker.name), {
@@ -223,6 +245,11 @@ async function finalizeCopy(worker: WorkerInfo, context: RemoteWorkerContext): P
       && state.head === readRemoteSpec(remoteSpecPath(context.cwd, context.teamName, worker.name)).base_commit;
     fetchedHead = neverStarted ? state.head : await fetchWorkerHead(worker, context, host, workerId, state.head, warnings);
   }
+  // A verdict is reported even when the worker never ran: its link can hold one from an earlier run.
+  const link = await readRemoteLink(context.teamName, worker.name, context.cwd);
+  for (const reason of verdictReasons(link)) warnings.push(`The verdict of ${worker.name} was not stored: ${reason}`);
+  // The mark is stored before the request, so a reply lost after the host removed the copy is known to the next cleanup.
+  await setRemovalRequested(worker, context, true);
   const removal = await transfer(
     host,
     {
@@ -233,12 +260,53 @@ async function finalizeCopy(worker: WorkerInfo, context: RemoteWorkerContext): P
     },
     { maxBytes: HOST_JSON_MAX_BYTES, timeoutMs: STOP_TIMEOUT_MS },
   );
+  // Any reply settles the request; only a lost one leaves the mark.
+  await setRemovalRequested(worker, context, false);
   if (removal.event !== 'stopped') throw unconfirmed(host, removal, 'the removal of the worker');
   if (typeof removal.kept === 'string') {
     if (typeof removal.reason !== 'string') throw new RemoteError('bad_reply', 'the host kept a copy without a reason');
     return { outcome: 'kept', reason: removal.reason, path: removal.kept, warnings };
   }
+  await removeRemoteLink(context.teamName, worker.name, context.cwd);
   return { outcome: 'removed', warnings };
+}
+
+/**
+ * The reasons a verdict of the worker was not stored: the reason of every refused verdict and of every dropped verdict. Each pair of wire path
+ * and reason is given once, and the path is named in front of the reason unless the reason already starts with it. The link's last error is
+ * never a verdict reason: it also holds how the agent ended and the errors of the host.
+ */
+export function verdictReasons(link: RemoteLinkRecord | null): string[] {
+  if (link === null) return [];
+  const entries = [...(link.rejected_verdicts ?? []), ...(link.dropped_verdicts ?? [])];
+  const seen = new Set<string>();
+  const reasons: string[] = [];
+  for (const { path, reason } of entries) {
+    const key = JSON.stringify([path, reason]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    reasons.push(reason.startsWith(path) ? reason : `${path}: ${reason}`);
+  }
+  return reasons;
+}
+
+/** The path of the leader's link record of a worker, relative to the leader's repository. */
+function linkRecordPath(teamName: string, workerName: string): string {
+  return `${TeamPaths.workerDir(teamName, workerName)}/remote-link.json`;
+}
+
+/** Removes the leader's link record of a worker once its copy on the host is gone. */
+async function removeRemoteLink(teamName: string, workerName: string, cwd: string): Promise<void> {
+  const path = linkRecordPath(teamName, workerName);
+  await assertTeamStatePathSafe(cwd, path);
+  await rm(absPath(cwd, path), { force: true });
+}
+
+/** Sets or clears the mark of a removal request in the leader's link record. Without a record there is nothing to mark. */
+async function setRemovalRequested(worker: WorkerInfo, context: RemoteWorkerContext, requested: boolean): Promise<void> {
+  const link = await readRemoteLink(context.teamName, worker.name, context.cwd);
+  if (link === null) return;
+  await writeRemoteLink(context.teamName, worker.name, context.cwd, { ...link, removal_requested: requested ? true : undefined });
 }
 
 /**
@@ -267,7 +335,12 @@ async function fetchWorkerHead(
       worktree,
       branch,
       fetchedHead: link.fetched_head,
-      saveFetchedHead: (saved) => writeRemoteLink(context.teamName, worker.name, context.cwd, { ...link, fetched_head: saved }),
+      saveFetchedHead: async (saved) => {
+        // Read again: the bridge may have stored verdicts or a mark since the link was read above. Only fetched_head changes here.
+        const current = await readRemoteLink(context.teamName, worker.name, context.cwd);
+        if (current === null) throw new RemoteError('remote_link_missing', 'the leader has no link record of the worker');
+        await writeRemoteLink(context.teamName, worker.name, context.cwd, { ...current, fetched_head: saved });
+      },
     },
     head,
   );

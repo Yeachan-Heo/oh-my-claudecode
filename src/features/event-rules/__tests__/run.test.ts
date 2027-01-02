@@ -253,6 +253,30 @@ function fakeClaude(reply: { code?: number; stdout?: string; stderr?: string } =
   return { run, calls };
 }
 
+/**
+ * A claude that starts and then waits. Each run ends when its entry in `releases` is called, and the entries are in the order the runs
+ * started. Its child has no process id, so the runner signals nothing.
+ */
+function gatedClaude(): { readonly run: (request: ClaudeOnce) => Promise<ClaudeOnceResult>; readonly releases: Array<() => void> } {
+  const releases: Array<() => void> = [];
+  const run = async (request: ClaudeOnce): Promise<ClaudeOnceResult> => {
+    const child = new EventEmitter() as unknown as ChildProcess;
+    request.onSpawn?.(child);
+    queueMicrotask(() => child.emit('spawn'));
+    await new Promise<void>((resolve) => {
+      releases.push(resolve);
+    });
+    return {
+      code: 0,
+      signal: null,
+      timedOut: false,
+      stdout: JSON.stringify({ type: 'result', is_error: false, result: 'done', total_cost_usd: 0.25 }),
+      stderr: '',
+    };
+  };
+  return { run, releases };
+}
+
 /** A claude that is started and refused: its child never reports a spawn, and the start fails. */
 function refusedClaude(): (request: ClaudeOnce) => Promise<ClaudeOnceResult> {
   return async (request: ClaudeOnce): Promise<ClaudeOnceResult> => {
@@ -1059,6 +1083,57 @@ describe('event rule runs', () => {
     expect(rowsOf('done')).toEqual([expect.objectContaining({ end: 'ok' })]);
   });
 
+  it('a done row that waited for the file is written by the next end, and the owner is told the file works again', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = gatedClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN), pull(13, T - 5 * MIN)] }), runClaude: claude.run });
+    // Both runs start; their done rows wait, because the file refuses them.
+    faults.failTypes = ['done'];
+    await runner.tick();
+    expect(claude.releases).toHaveLength(2);
+
+    claude.releases[0]?.();
+    await waitFor(() => logs.some((line) => line.includes('cannot be written')), 5_000);
+    now += MIN;
+    await runner.tick();
+    expect(notices.filter((text) => text.includes('paused'))).toHaveLength(1);
+
+    // The file works again. The second run ends, and its own done row is written together with the waiting one.
+    faults.failTypes = [];
+    claude.releases[1]?.();
+    await waitFor(() => rowsOf('done').length === 2, 5_000);
+    await runner.close();
+
+    expect(notices).toEqual([expect.stringContaining('paused'), expect.stringContaining('running again')]);
+  });
+
+  it('a read that comes back does not announce a running file while its writes still fail', async () => {
+    enable(readRule('review'), T - 60 * MIN);
+    const claude = fakeClaude();
+    const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: claude.run });
+    faults.writes = true;
+    await runner.tick();
+    faults.unreadable = true;
+    now += MIN;
+    await runner.tick();
+    faults.unreadable = false;
+    now += MIN;
+    await runner.tick();
+    expect(notices).toEqual([expect.stringContaining('cannot be written'), expect.stringContaining('cannot be read')]);
+
+    faults.writes = false;
+    now += MIN;
+    await runner.tick();
+    await runner.close();
+
+    expect(claude.calls).toHaveLength(1);
+    expect(notices).toEqual([
+      expect.stringContaining('cannot be written'),
+      expect.stringContaining('cannot be read'),
+      expect.stringContaining('can be written again'),
+    ]);
+  });
+
   it('a run whose started row could not be written still counts against the daily limit', async () => {
     enable(readRule('review', { maxRunsPerDay: 1 }), T - 60 * MIN);
     const claude = fakeClaude();
@@ -1434,7 +1509,7 @@ describe('event rule runs', () => {
     ]);
   });
 
-  it('a copying row that is declined ends no write fault, so the next refused write notices again', async () => {
+  it('a copying row that is declined ends no write fault, so the next refused write is not announced again', async () => {
     enable(readRule('review'), T - 60 * MIN);
     const runner = runnerWith({ gh: fakeGh({ pulls: [pull(12, T - 5 * MIN)] }), runClaude: fakeClaude().run });
     const heldRow = (run: string): object => ({
@@ -1681,6 +1756,28 @@ describe('event rule inbox', () => {
     await restarted.close();
     expect(peekMessages(SESSION, stateDir)).toHaveLength(1);
     expect(rowsOf('delivered')).toHaveLength(1);
+  });
+
+  it('a delivered row written after a refused copy ends the write fault: one notice that the runs file runs again', async () => {
+    now = Date.now();
+    enable(sessionRule('ask'), now - 60 * MIN);
+    enable(readRule('review'), now - 60 * MIN);
+    const pulls: unknown[] = [pull(12, now - 5 * MIN)];
+    const runner = runnerWith({ gh: fakeGh({ pulls }), runClaude: fakeClaude().run });
+    // The copy of review is refused, so the fault starts with no backlog for the file to take again.
+    faults.failTypes = ['copying'];
+    await runner.tick();
+    faults.failTypes = [];
+    // Disabling review keeps its queued event from being copied, so only the delivered row of a new event for ask can end the fault.
+    disableRule('review', file);
+    pulls.push(pull(13, now - 4 * MIN));
+    now += MIN;
+    await runner.tick();
+    await runner.close();
+
+    expect(notices.filter((text) => text.includes('paused'))).toHaveLength(1);
+    expect(notices.filter((text) => text.includes('running again'))).toHaveLength(1);
+    expect(peekMessages(SESSION, stateDir)).toHaveLength(2);
   });
 
   it('notices a message once, after two minutes, when its session is not listening', async () => {

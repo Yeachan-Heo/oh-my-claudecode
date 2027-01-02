@@ -1,13 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { getMemoryPath, loadProjectMemory, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
+import { getMemoryPath, loadProjectMemory, readableMemoryPath, saveProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { SCHEMA_VERSION } from '../../../hooks/project-memory/constants.js';
 import type { ProjectMemory } from '../../../hooks/project-memory/types.js';
 import { inboxPathOf, readInbox, type InboxRow } from '../../../hooks/memory-capture/inbox.js';
-import { readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
+import { getWikiDir, readPage, resolvePageFilename } from '../../../hooks/wiki/storage.js';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
 import { memoryInboxAcceptCommand, memoryInboxListCommand, memoryInboxRejectCommand } from '../memory-inbox.js';
 
@@ -106,6 +107,71 @@ describe('omc memory inbox', () => {
     expect(memory?.customNotes.map(note => note.content)).toEqual([CANDIDATE.text]);
     expect(readInbox(project)).toEqual([]);
     expect(logs.join('\n')).toContain(CANDIDATE.id);
+  });
+
+  it('accept as a note drops the oldest learned note, never a manual one, to stay within the limit', async () => {
+    const manual = Array.from({ length: 19 }, (_, n) => ({ timestamp: 1000 + n, source: 'manual' as const, category: 'deploy', content: `manual ${n}` }));
+    const learned = { timestamp: 500, source: 'learned' as const, category: 'runtime', content: 'Node.js v20.10.0' };
+    await saveProjectMemory(project, { ...createMemory(project), customNotes: [...manual, learned] });
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, captureLogger().logger)).toBe(0);
+
+    const contents = (await loadProjectMemory(project))?.customNotes.map(note => note.content);
+    expect(contents).toEqual([...manual.map(note => note.content), CANDIDATE.text]);
+    expect(readInbox(project)).toEqual([]);
+  });
+
+  it('refuses to accept a note when the list holds 20 manual notes, and keeps every note and the candidate', async () => {
+    const manual = Array.from({ length: 20 }, (_, n) => ({ timestamp: 1000 + n, source: 'manual' as const, category: 'deploy', content: `manual ${n}` }));
+    await saveProjectMemory(project, { ...createMemory(project), customNotes: manual });
+
+    const { logs, logger } = captureLogger();
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, logger)).toBe(1);
+
+    expect((await loadProjectMemory(project))?.customNotes).toEqual(manual);
+    expect(readInbox(project)).toEqual([CANDIDATE]);
+    expect(logs.join('\n')).toContain(`Error accepting ${CANDIDATE.id}`);
+    expect(logs.join('\n')).toContain(`remove 1 manual note from customNotes in ${readableMemoryPath(project)} and try again`);
+  });
+
+  /** Saves project memory with `count` manual notes and the candidate in the inbox, at the locations the environment now gives. */
+  async function seedManualNotes(count: number): Promise<void> {
+    const manual = Array.from({ length: count }, (_, n) => ({ timestamp: 1000 + n, source: 'manual' as const, category: 'deploy', content: `manual ${n}` }));
+    await saveProjectMemory(project, { ...createMemory(project), customNotes: manual });
+    mkdirSync(dirname(inboxPathOf(project)), { recursive: true });
+    writeFileSync(inboxPathOf(project), `${JSON.stringify(CANDIDATE)}\n`);
+  }
+
+  it('names the memory file under OMC_STATE_DIR when the accept is refused', async () => {
+    process.env.OMC_STATE_DIR = join(tempDir, 'state');
+    clearWorktreeCache();
+    await seedManualNotes(20);
+
+    const { logs, logger } = captureLogger();
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, logger)).toBe(1);
+    expect(logs.join('\n')).toContain(`remove 1 manual note from customNotes in ${readableMemoryPath(project)} and try again`);
+    expect(readInbox(project)).toEqual([CANDIDATE]);
+  });
+
+  it('names the memory file of the repository root when the accept runs from a subdirectory', async () => {
+    execFileSync('git', ['init', '-q', project]);
+    clearWorktreeCache();
+    const subdirectory = join(project, 'src');
+    mkdirSync(subdirectory);
+    await seedManualNotes(20);
+
+    const { logs, logger } = captureLogger();
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: subdirectory }, logger)).toBe(1);
+    expect(logs.join('\n')).toContain(`remove 1 manual note from customNotes in ${readableMemoryPath(project)} and try again`);
+    expect(readInbox(project)).toEqual([CANDIDATE]);
+  });
+
+  it('names every manual note to remove when the list already holds more than the limit', async () => {
+    await seedManualNotes(21);
+
+    const { logs, logger } = captureLogger();
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'note', workingDirectory: project }, logger)).toBe(1);
+    expect(logs.join('\n')).toContain(`remove 2 manual notes from customNotes in ${readableMemoryPath(project)} and try again`);
   });
 
   it('accept as a directive adds the directive to project memory', async () => {
@@ -217,5 +283,16 @@ describe('omc memory inbox', () => {
     }
     expect(readPage(project, resolvePageFilename(project, CANDIDATE.text))?.frontmatter.conflicted).toBeFalsy();
     expect(readInbox(project)).toEqual([]);
+  });
+
+  it('logs the unreadable tags that an accept replaces on an existing wiki page', async () => {
+    ingestKnowledge(project, { title: CANDIDATE.text, content: 'Earlier text.', tags: ['memory-inbox'], category: 'reference', sources: [CANDIDATE.session] });
+    const file = join(getWikiDir(project), resolvePageFilename(project, CANDIDATE.text));
+    writeFileSync(file, readFileSync(file, 'utf-8').replace(/^tags: .*$/m, 'tags:\n  key: value'));
+    const { logs, logger } = captureLogger();
+
+    expect(await memoryInboxAcceptCommand(CANDIDATE.id, { as: 'wiki', workingDirectory: project }, logger)).toBe(0);
+    expect(logs.join('\n')).toMatch(/Warning: \S+: unreadable tags replaced by this ingest/);
+    expect(logs.join('\n')).toContain(JSON.stringify(['tags:', '  key: value']));
   });
 });

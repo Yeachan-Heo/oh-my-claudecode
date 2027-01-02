@@ -18,6 +18,7 @@ Unlike skills that users invoke directly, tools are used internally by agents du
 - [Trace](#trace) — Agent flow trace analysis
 - [Shared Memory](#shared-memory) — Cross-agent shared memory for team coordination
 - [Wiki](#wiki) — Persistent project knowledge pages
+- [Memory Save and Entry](#memory-save-and-entry) — Saves, shows and changes wiki decisions (registered with `OMC_MEMORY=1`)
 - [Task List](#task-list) — Subagent task list (opt-in with `OMC_TASK_LIST=1`)
 - [Agent Result](#agent-result) — Saved final report of a subagent (opt-in with `OMC_AGENT_RESULT=1`)
 - [CodeGraph](#codegraph) — Code graph questions through the CodeGraph CLI (opt-in with `OMC_ENABLE_TOOLS=codegraph`)
@@ -79,7 +80,7 @@ State tools manage the state of OMC execution modes (autopilot, ralph, team, ult
 └── ultrawork-state.json      # legacy/retired fallback state; never invoke
 ```
 
-When a session ID is provided, the session-scoped path is used; otherwise the legacy path is used as a fallback.
+With a `session_id`, a tool works on the state of that session. Without one, `state_write` writes the legacy path, `state_read` reads the legacy state and the state of every session, and `state_clear` deletes them all.
 
 ### Tools
 
@@ -111,14 +112,13 @@ state_write(mode="ralph", state={
 
 #### `state_clear`
 
-Deletes the state file for a given mode.
+Deletes the state of a given mode.
 
 ```
-state_clear(mode="ralph")
 state_clear(mode="ralph", session_id="abc123")
 ```
 
-When called without a session ID, clears the legacy file.
+Without `session_id` it clears the mode in the legacy file and in every session, so a run of another session loses its state too. Pass your `session_id` to keep the runs of other live sessions. That call still removes a legacy file without an owner, and state that an ended session left active. No call stops the workers of a native team.
 
 #### `state_list_active`
 
@@ -176,7 +176,7 @@ state_write(mode="autopilot", state={
 **Deactivate a mode:**
 
 ```
-state_clear(mode="autopilot")
+state_clear(mode="autopilot", session_id="abc123")
 ```
 
 **Check active modes:**
@@ -210,13 +210,13 @@ notepad_read()
 
 #### `notepad_write_priority`
 
-Saves a note at the highest priority. Restored first during compaction.
+Replaces the whole Priority Context section, which is added to the context at each session start, also after a compaction. To keep what is there, read it with `notepad_read(section="priority")` and write the old and the new text together.
 
 ```
 notepad_write_priority(content="This project uses TypeScript strict mode")
 ```
 
-Use for architecture decisions, critical constraints, and information that must never be forgotten.
+Use for architecture decisions and critical constraints. Keep the section under 500 characters.
 
 #### `notepad_write_working`
 
@@ -230,7 +230,7 @@ Use for progress tracking, next steps, and information discovered during work.
 
 #### `notepad_write_manual`
 
-Deprecated: use Claude Code auto memory or a manual edit of the notepad file. It still runs and is removed in the next major.
+Deprecated: use `memory_save`, or Claude Code auto memory when `memory_save` is not available. It still runs and is removed in the next major.
 
 Manually saves a note at a specific location.
 
@@ -884,6 +884,16 @@ Vectors are optional. Set `OMC_EMBED_URL` (an `https` URL, or `http` on `127.0.0
 
 If `better-sqlite3` or FTS5 is not available, the index is skipped with one warning and `wiki_query` uses the keyword scan. `omc memory index` exits with 1 and points to `omc memory diagnose`, which says which part is missing. A file that is not a readable database is rebuilt on the next search.
 
+#### `wiki_lookup`
+
+Finds one wiki page by its exact slug, title or alias, without regard to case. An active page answers before an inactive one. When several pages match, the call lists their filenames and returns no page; when none matches, it says so. It reads the pages directly and does not use the search index. Registered with `OMC_MEMORY_INDEX=1`.
+
+Arguments: `name` (exact slug, title or alias, up to 200 characters), `workingDirectory` (optional).
+
+```
+wiki_lookup(name="auth-architecture")
+```
+
 ### Write guard (`OMC_MEMORY_GUARD=1`)
 
 Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_ingest`, `wiki_add`, `project_memory_write`, `project_memory_add_directive`, and the three `notepad_write_*` tools that write a section) is judged against the stored items of the same tags or category: `duplicate`, `refines`, `merge` (same wiki title), `conflict`, or `clear`. The judge is lexical: it calls no model, so paraphrases with no shared words are not found. The result ends with a `Memory guard:` line for any verdict other than `clear`.
@@ -892,7 +902,7 @@ Set `OMC_MEMORY_GUARD=1` when the MCP server starts. Every memory write (`wiki_i
 
 With the guard on, `memory_conflicts {action: list}` lists the open conflicts, and `memory_conflicts {action: resolve, id, other?, resolution}` settles one: `confirm` keeps `id` and replaces the other side, `contract` withdraws `id`, `revise` rewrites `id` with `content` (a wiki page also needs a `title`), and `allow` keeps both for these exact texts (`.omc/memory/conflict-allowlist.json` holds their sha256). `other` may be left out when `id` has one open conflict. The session start summary shows the open count. Resolving a wiki page needs `OMC_WIKI_HISTORY=1`.
 
-With the guard on, `memory_blacklist {action: add, pattern, kind: substring|regex, sweep?}` refuses every later memory write (notes, directives, wiki pages, the project memory as a whole, a `memory_conflicts` revise) and restore whose text contains the pattern; the `<remember>` tags that the output hooks store and the automatic project learning are not checked (case-insensitive for a substring; a regex is at most 256 characters and must pass safe-regex). The refusal names the entry as `BLACKLISTED:<id>`. `sweep: true` also deletes the stored pages, notes and directives that match. `list` shows the entries (`.omc/memory/blacklist.json`); `remove {id}` deletes one.
+With the guard on, `memory_blacklist {action: add, pattern, kind: substring|regex, sweep?}` refuses every later memory write (notes, directives, wiki pages, the project memory as a whole, a `memory_conflicts` revise) and restore whose text contains the pattern; the `<remember>` tags that the output hooks store and the automatic project learning are not checked (case-insensitive for a substring; a regex is at most 256 characters and must pass safe-regex). The refusal names the entry as `BLACKLISTED:<id>`. `sweep: true` also deletes the stored pages, notes and directives that match. `scope` picks the list: `project` (the default) is the project's list (`.omc/memory/blacklist.json`), and `scope: global` is the global library's own list (`global-memory/blacklist.json` beside the library wiki), which library writes are checked against. With `scope: global`, `sweep: true` deletes only the matching library pages, and the project's notes, directives and pages stay. `list` shows the entries of the chosen list; `remove {id}` deletes one from it. A refusal from the library list names that file and the way out: `memory_blacklist` remove with `scope: global`.
 
 The native memory check runs inside the PreToolUse hook `scripts/pre-tool-enforcer.mjs` on Write, Edit and MultiEdit (its logic is in `scripts/memory-write-guard.mjs`) and judges the same way the native memory files that Claude Code writes itself: only `<config dir>/projects/<project>/memory/<name>.md`, at exactly that depth (the config dir is `CLAUDE_CONFIG_DIR`, else `~/.claude`). A text that matches a blacklist entry is denied with `BLACKLISTED:<id>`; a text that conflicts with a stored wiki page asks for confirmation. `OMC_MEMORY_GUARD=1` must be set in the environment of the hook process; the `OMC_MEMORY_CONFLICT_POLICY` setting does not apply to this hook. The hook loads the built modules under `dist/`, so it needs a build; without them only the blacklist is checked, and a message goes to stderr. A blacklist or allowlist file that is not a JSON array makes the hook ask instead of allowing. The check runs for every Write, Edit and MultiEdit and returns at once while the switch is off; with the switch on it starts git once per write to find the project root.
 
@@ -909,12 +919,30 @@ Set `OMC_WIKI_HISTORY=1` when the MCP server starts. A write that replaces a pag
 With the switch on:
 
 - `wiki_read`, `wiki_query` and `wiki_list` take `knownAsOf` (the version recorded at or before that instant) and `asOf` (checks that the selected version holds at that world time, by its `valid_from` and `valid_until`; `asOf` does not choose a version). Nothing sets `valid_from` or `valid_until` on its own: `correct` carries them over from the page it replaces, and otherwise they are written by hand. `wiki_read` also takes `revision`. A read states a `verdict` (`value`, `no_recorded_assertion`, `withdrawn`, `ended` or `not_retained`) and a coverage line that names any gap (`before_retained_history` or `retention_window`). A page whose text at that time was folded out of the history (beyond the 50 retained versions) gives `not_retained`. `wiki_query` and `wiki_list` do not search or list such pages and name them in a line under the result. These reads do not use the memory index.
-- `wiki_history` lists the stored versions of a page, newest first.
-- `wiki_lifecycle` runs `correct` (a new page replaces one, which becomes superseded), `withdraw`, `supersede` (one page replaces up to 25), `merge` (the page named by `other` moves to `.omc/wiki/archive/` and its links point to `page`) and `undo` (reverts the request named by `target`: a page the request created is removed and its history kept; a page it changed gets its earlier content back as a new version with a higher `revision`, and the version it replaced stays in the history). `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`.
 - `wiki_query` and `wiki_list` leave out superseded and withdrawn pages unless `includeInactive` is true. `index.md` lists active pages only.
 - `wiki_delete` removes a page together with its history, except the versions that a merge archived under the same name: those stay, up to and including the last archive row.
 - `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]` prints the versions, or with a time the verdict, the coverage and the text of the version it selects. `--known-as-of` selects the version recorded at or before that instant; `--as-of` checks that version's `valid_from` and `valid_until`, or the current version's when `--known-as-of` is left out.
 - `lintWiki` reports `superseded-link` (a link to a superseded page, with its replacement) and `validity-expired` (an active page whose `valid_until` has passed).
+
+#### `wiki_history`
+
+Lists the stored versions of a page, newest first: revision, when it was recorded and when the next write replaced it, the operation and request id of that write, and the sha256. Registered only with `OMC_WIKI_HISTORY=1`.
+
+Arguments: `page` (filename or slug, with or without `.md`), `workingDirectory` (optional).
+
+```
+wiki_history(page="auth-architecture")
+```
+
+#### `wiki_lifecycle`
+
+Changes a page without losing its history. `correct` replaces a page with a new one (`title`, `content`) and marks the old one superseded. `withdraw` stops serving a page. `supersede` makes one page replace up to 25 others. `merge` moves the page named by `other` to `.omc/wiki/archive/` and points its links at `page`. `undo` reverts the request named by `target`: a page the request created is removed and its history kept; a page it changed gets its earlier content back as a new version with a higher `revision`, and the version it replaced stays in the history. `expectedRevision` must match the page revision, or nothing is written. A repeated `requestId` returns the stored receipt from `.omc/wiki/.receipts/`. Registered only with `OMC_WIKI_HISTORY=1`.
+
+Arguments: `action` (`correct`, `withdraw`, `supersede`, `merge` or `undo`); `requestId` (unique per request, up to 128 characters); `reason` (why the change is made, up to 500 characters, kept in the receipt and the log); `page` and `expectedRevision` (every action but `undo`); `title`, `content`, `tags` and `category` (`correct`; tags and category default to the old page's); `replaces` (`supersede`, 1 to 25 pages); `other` (`merge`); `target` (`undo`: the `requestId` of the operation to revert).
+
+```
+wiki_lifecycle(action="withdraw", page="deploy-checklist", expectedRevision=2, requestId="withdraw-deploy-checklist-1", reason="Replaced by the runbook")
+```
 
 ---
 
@@ -924,7 +952,7 @@ Set `OMC_WIKI_CLAIMS=1` when the MCP server starts. A claim is a statement about
 
 With the switch on:
 
-- `wiki_evidence` attaches a file (its sha256 is stored, and the file is copied when it is 1 MiB or less) or a reference (`url`, `session`, `command`, `page`). `get` returns the record with its state: `ok`, `drift` (the file changed after attach), `missing` or `not-hashed`. `reconcile` lists the drifted and missing files; with `dryRun: false` it stores the current hashes.
+- `wiki_evidence` attaches a file (its sha256 is stored, and the file is copied when it is 1 MiB or less) or a reference (`url`, `session`, `command`, `page`). `get` returns the record with its state: `ok`, `drift` (the file changed after attach), `missing` or `not-hashed`. `reconcile` lists the drifted and missing files; with `dryRun: false` it stores the current hash of each drifted file and overwrites its saved copy with the current content (a file that is now over 1 MiB loses its copy), so the content from the time of the attach is gone. Save that copy elsewhere first when you need it.
 - `wiki_claim` runs `add`, `annotate` (`reaffirms`, `updates` or `contradicts`), `correct`, `withdraw` and `get`. Writes need a `requestId` and return a receipt; a repeated request id returns the same receipt. `add` needs at least one evidence id and returns `reuse:<id>` when the subject already has the same statement as an active claim. `annotate` takes its own `assertionOrigin`, author, confidence and dates and inherits none of them; `reaffirms` repeats the statement (omit `text`), `contradicts` needs `text`. `correct` and `annotate` apply the fields they are given.
 - `.omc/wiki/ontology.json` may add claim kinds (`claim_kinds`) and relation types (`relation_types`). While the file exists, `add`, `correct` and `annotate` must pass `expectedOntologyFingerprint`, which `wiki_status` returns. A relation claim's `relation_type` must be a row of the `## Relations` table of `SCHEMA.md` when that table exists.
 - `wiki_claims` searches the live claims (active, and a confirmation only while the claim it annotates is live; a contradiction stays visible after that claim is withdrawn; a confirmation is never a hit of its own) in the modes `auto`, `raw-claim`, `source-evidence`, `find-person` and `route-question`.
@@ -1002,11 +1030,36 @@ One query over the context stores. Registered only when `OMC_RECALL_SEARCH=1` is
 
 #### `recall_search`
 
-Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes.
+Hits for `query` (at most `limit`, 1 to 10, default 5). A reply is at most 3 000 bytes (16 000 under `OMC_MEMORY=1`, see below). Takes:
+
+- `query`: the words to find. A keyword hit needs at least half of them.
+- `scopes`: the stores to search; default all six.
+- `limit`: the number of hits, 1 to 10, default 5.
+
+Under `OMC_MEMORY=1` only (without it these arguments are not in the schema and are ignored):
+
+- `about`: a file, issue number or component. Only wiki pages whose `about` matches it exactly are searched; the other scopes are left out.
+- `as_of`: a day as `YYYY-MM-DD`, which must be a real calendar day; otherwise the wiki scope fails and is named in `scope_errors`. The decisions are returned as they held on that day. On the day a decision changed, the new decision is returned; the replaced one is returned only for the days before. The wiki scope then reads this project's wiki, the team folder and the global library; the branch wiki of a linked worktree and other projects are not read. With no decision recorded on or before the day, the reply says so.
+- `refine`: up to 50 `ref` values of hits already shown, as the reply prints them. They are left out, and every query word is required.
+- `projects`: `false` leaves out the other consented projects (default `true`). They are not searched with `as_of` or `about`.
+
+Each hit starts with a line such as `[1] scope=wiki ref=wiki:cache-ttl label=project score=0.83`, then its text. `label` is shown for memory hits and Claude Code notes:
+
+- `project`: a wiki page of this project;
+- `branch:<name>`: a wiki page of the branch of a linked worktree;
+- `claude-notes`: a Claude Code note;
+- `team`: the team folder;
+- `global`: the global library;
+- `project:<id>`: a page of another project that gave consent.
+
+Hits are ordered by scope rank: notepad 0, shared memory and outputs 10, session history 20, and an output below half of the query words 30. Under `OMC_MEMORY=1` a memory hit and a Claude Code note have a tier instead, which is compared first: this project's wiki and its branch wiki 0, Claude Code notes and project memory 1, team 2, global library 3, other projects 4. Within a tier the order is the merged list, then the score. Other projects are searched only when they gave consent (`omc memory projects allow`); at most two of their hits are shown. Without consent the reply says only that other projects were not searched.
+
+Under `OMC_MEMORY=1` a reply is at most 16 000 bytes, and each hit keeps its whole text while the reply fits. A hit that does not fit is cut at a whole character. A hit of a wiki page, team entry, note or directive then ends with `[truncated; full text: memory_entry show id=<ref>]`; any other hit ends with `[truncated]`. The `ref` of a memory hit is the ref that `memory_entry show` opens (see the `memory_entry` section). With `OMC_PRIVATE_TAGS=1` the private blocks are left out of the hit texts.
 
 ```
 recall_search(query="blue green deploy")
 recall_search(query="blue green deploy", scopes=["wiki"])
+recall_search(query="cache ttl", as_of="2026-11-01")
 ```
 
 ---
@@ -1486,7 +1539,7 @@ Arguments: `snapshot_id` (from `sandbox_snapshot`). Adds a detached worktree wit
 
 #### `sandbox_destroy`
 
-Arguments: `branch_id` (from `sandbox_fork`). Removes the branch worktree and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location` and nothing is removed. A branch that contains another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`; destroy or release those first.
+Arguments: `branch_id` (from `sandbox_fork`). Deletes the branch worktree with its unmerged changes and releases the branch's hold on the snapshot; a repeated call is a no-op. A branch whose recorded location lies outside `.omc/sandboxes/`, is a symlink, or belongs to another repository is refused as `unsafe_branch_location` and nothing is removed. A branch that contains another live worktree of this repository is refused as `branch_has_descendants`, and a branch whose own state still holds snapshots is refused as `branch_has_snapshots`; destroy or release those first.
 
 #### `sandbox_release`
 
@@ -2215,7 +2268,9 @@ Before the team state is created, the leader:
 2. sends the leader's commits after the base as a bundle, unless the host already has `HEAD`, and prepares the worker's copy there on branch `omc-remote/<worker_id>`;
 3. writes `remote.json` (mode 0600) in the worker folder and starts the worker's panel, `omc team remote-attach --spec <remote.json>`.
 
-The panel starts the agent on the host once the sync link is up. The leader waits up to 60 seconds for the link to show the new start. Otherwise the start fails with `startup_ack_timeout`, or with `worker_startup_not_ready:remote_agent_ended` when the agent has already ended.
+The panel starts the agent on the host once the sync link is up. The link must connect within 60 seconds, then the host has 180 seconds to report the agent started. Otherwise the start fails with `startup_ack_timeout`, or with `worker_startup_not_ready:remote_agent_ended` when the agent has already ended.
+
+The host reads the agent's readiness wait from `OMC_TEAM_READY_TIMEOUT_MS` in the environment of its `remote-exec` process. The value is clamped to 30 to 120 seconds, and 30 seconds applies when it is unset or not a whole number. The start request carries only the launch attempt and the session to resume, so the leader's value does not reach that wait. The start passes no `-e` to `tmux new-session`, so the agent's session gets the variable only from the environment of the `omc-remote` tmux server (`tmux -L omc-remote`). Set the variable where that server starts, then restart that server; restarting it also stops the agents it runs on the host.
 
 The start is refused before the team state is created for these:
 
@@ -2226,15 +2281,51 @@ The start is refused before the team state is created for these:
 - `This session is off-record, so no worker is started on "build".`
 - `Remote workers cannot be combined with <feature>.` where the feature is `auto-merge`, `OMC_TEAM_PR_FLOW=1`, `OMC_TEAM_STACK_BASE=1`, `OMC_TEAM_RESUME_BRANCH`, `a container backend`, `--repos`, `a custom provider` or `a CLI account`.
 
-A remote worker's model and effort are fixed. `omc team retry` with `--model` or `--effort` on it is refused with `remote_launch_settings_fixed`. A plain retry first stops the worker's agent on the host, then starts a new one in the same copy.
+A remote worker's model and effort are fixed. Only the model written in `team.roleRouting.<role>.model` for the provider that role runs reaches the host; a Claude tier (`HIGH`, `MEDIUM`, `LOW`) reaches it as the alias `opus`, `sonnet` or `haiku`. A tier written for another provider sends no model, and neither does a worker that starts without a task. Without a written model the host uses its own default. `omc team retry` with `--model` or `--effort` on it is refused with `remote_launch_settings_fixed`. A plain retry first stops the worker's agent on the host, then starts a new one in the same copy.
 
 #### Files
 
-The leader sends the files under the worker's `files/in` folder to the host, and the host sends its `files/out` files back to the leader. A file is at most 64 MiB, and a folder holds at most 200 entries. Entries beyond that, and names that are not safe paths, are not sent. Each file that is not sent or is refused is listed in the worker's `remote.log` and `remote-link.json`, and the copy on the host keeps it.
+The leader sends the files under the worker's `files/in` folder to the host, and the host sends its `files/out` files back to the leader. A file is at most 64 MiB. A folder holds at most 200 entries, and the two directions count them as follows:
+
+- Leader to host: the first 200 entries of a folder under `files/in`, by name, are sent, and the others are not. A name that is not a safe path is not sent either. Both are listed in the worker's `remote.log` as `not sent`.
+- Host to leader, `files/out`: the host counts only the files of a folder, not its subfolders, and sends at most 200 of them. A file past that is not sent. The host reports it as the link's `last_error`, as `workers/<worker>/files/out/<path>: more than 200 files in one directory`. The link's `last_error` keeps that message until the link reconnects or the host reports another error; `remote.log` has no line for it, and the file stays on the host.
+- Leader refusing a file from the host: a new file is refused when its folder already holds 200 entries that are not folders. A new folder is refused when its parent holds 200 entries of any kind, so the leader can refuse a folder whose files the host has sent. A file that replaces an existing one is never refused for the limit.
+- On a system that ignores letter case, such as macOS or Windows, a file or folder whose name differs only in letter case from an entry the leader holds is refused with the reason `the leader holds this file under another form of its name: <name>`, where `<name>` is the entry the leader holds. A Windows 8.3 short name of such an entry is refused the same way, and the reason gives the long name. Only macOS takes another Unicode form of a held name as the same name, and stores the file over it. On another system, a name that is found in another Unicode form is refused the same way; where the two forms are two different files, both are stored.
+
+A file under `files/out` that the leader refuses is written to `remote.log` as `<path> was not stored: <reason>`, where `<path>` is the wire path, such as `workers/<worker>/files/out/Report.txt`. The leader keeps the file it had, and `remote-link.json` does not record it. The copy on the host keeps that file, and `omc team shutdown` keeps the copy with `files_not_sent` while the file is still refused at its version.
+
+A file under `files/in` that the host refuses is written to the leader's `remote.log` as `<path> was not stored by the host: <reason>`, for example `workers/<worker>/files/in/Report.txt was not stored by the host: the host holds this file under another form of its name: report.txt`. The host does not keep that file, so it exists only in the leader's `files/in` folder. A file that is not sent (see the limits above) is not on the host either.
 
 #### Connection loss
 
 A lost link does not stop the agent. While the link is down, the panel drops the keys typed into it, and it opens a new connection after a pause that grows. A file that the leader has not confirmed is sent again on the next connection. A verdict is stored only after its commits are in the leader's repository. Ctrl+C while the link is down stops the panel's sync, with exit code 130.
+
+#### A verdict the leader cannot take
+
+A verdict is stored only after its commits are on the leader's worker branch. When the leader's copy of the worker has another branch checked out, or a file in it blocks `git merge --ff-only` (`remote_merge_failed`), the verdict is held and the panel keeps the connection:
+
+- The verdict is not answered, so the host keeps it. The sync tries it again every 5 minutes while the worker runs, and after a restart once the host has sent the verdict's bytes again. There is no time limit.
+- The link stays `connected`, and the reason is in its `held` field in `workers/<worker>/remote-link.json`; `last_error` repeats it, unless the host reports an error of its own. The panel prints the reason once for each change of its text. The leader shows the held work as `remote_work_held` while the worker has open tasks: `omc team status` prints `kind=remote_work_held`, and `omc team wait` ends with `worker_remote_work_held`.
+- Other files and messages go on. Another verdict is held too while the branch cannot move. A second verdict for the same path, such as a new verdict the agent writes, replaces the held one.
+- A head that does not continue the head the verdict was held at keeps it held while the agent runs, if the leader's branch can move to it. It is stored only when a later head continues both that head and the commit the leader's branch is on, or when the agent writes a new verdict; a later head that does not contain that commit is refused with `remote_history_rewritten`. A verdict stored at a later head that continues the held one covers every commit the host added after the hold, including a commit that reverses the work the agent judged: the leader checks only that the held head and the commit the leader's branch is on are ancestors of the later head.
+- The sync does not end while a verdict is held and the agent runs. Once the agent has ended, or the run only drains, a held verdict is judged again at the next retry, at most 5 minutes later: it is stored if its branch can now move, and refused with its reason otherwise. The sync ends once the host has drained the run and no verdict is held; the verdicts still held are refused then. A verdict restored from the link without its bytes is dropped when the run has drained, since the host sends nothing more.
+
+A verdict can also end refused or dropped. Each kind is kept in `workers/<worker>/remote-link.json` for the attempt that made it, up to 16 of each, and the oldest is forgotten first:
+
+- Refused (`rejected_verdicts`): the leader does not store the verdict for its version or head. A verdict that cannot be stored is refused at once when the agent has ended or the run only drains, since no retry follows; a verdict held while the agent runs is refused the same way at the first retry after the run drains. The cases are a branch that cannot move (`remote_merge_failed`), a host that reports no head, a worker history rewritten after the hold (`remote_history_rewritten`), a branch fetch that fails for another reason (refused at once, whatever the state), and a verdict file the leader cannot store, for example because its content is not a valid verdict. A refusal of the same bytes stands for the same version in the same attempt. A refusal that depends on the repository is judged again under the head it was held at, and a new version of the verdict is judged afresh.
+- Dropped (`dropped_verdicts`): the leader does not try the verdict again. This happens to a held verdict restored from the link when the host drains the run without sending its bytes, and to a verdict that the host reports with an error that names its path. That host error is not always final: while the agent runs, the host retries a verdict whose commit failed, and the leader stores it when the retry works. For any other such host error, the host sends the verdict again only when its head or its file changes. A drop stays until a verdict of the same path is stored.
+
+A refusal or a drop shows in these places:
+
+- `remote.log`: `<path> was not stored: <reason>` for a refusal, and `<path> was dropped: the host drained without sending its bytes` for a held verdict that a drained run left without its bytes. A drop from a host error is not logged here.
+- `remote-link.json`: `last_error` shows the reason while it stands, and the verdict is in `rejected_verdicts` or `dropped_verdicts`. After a reconnect, `last_error` no longer shows a dropped reason, so `dropped_verdicts` is the lasting record of a host refusal.
+- The panel, once when its sync ends normally: `[omc] the verdict of <worker> was not stored: <reason>`.
+- `omc team shutdown`, on stderr: `[team/runtime-v2] The verdict of <worker> was not stored: <reason>`, once for each reason, for a worker that has run.
+- The worker, when the leader refuses the content of a verdict the worker sent: a message from the leader that reads `The leader did not store your verdict <path>: <reason>. The verdict must be sent again with changed content.`
+
+For a held verdict, a person fixes the cause in the leader's copy of the worker: check out the branch the reason names, and remove what blocks the fast-forward. Do not commit on that branch while fixing it: a commit the host does not have makes the next try refuse the held verdict with `remote_history_rewritten`. The next try moves the branch by itself, so no command is needed. To move it at once, run `git merge --ff-only refs/omc/remote/<worker_id>` on that branch in the copy. A rewritten history on the host is fixed there. A verdict that is already refused is judged again only when the host sends it again, which happens when its head or the verdict file changes; a fix in the leader's copy does not store it.
+
+If the connection is lost while a verdict is held, the panel keeps the verdict and the head it was held at, and judges the same verdict against that head when the host sends it again. A restart of the panel keeps that head too, whatever its launch attempt: the panel writes each held verdict's path, head and hash into `workers/<worker>/remote-link.json`, and the restarted panel takes them back. The verdict's bytes are not kept there, so the restarted panel judges the verdict against that head only when the host sends its bytes again. A panel of another launch attempt takes them back the same way, since the host sends the same bytes under the same path. It does not take back the `held` reason, which stays empty until the verdict is held again. A panel that ends with an error, such as a failed start, writes the held verdicts and their `held` reason too. While the link reconnects, `last_error` holds the connection's message, and `held` keeps the reason until a fetch of the branch succeeds. Once the link is connected, `last_error` holds the reason again unless the host reports an error of its own; `held` keeps the reason until that fetch succeeds. A run that only drains, such as `omc team shutdown` or recovery, does not hold a verdict whose merge failed: it is refused with the reason.
 
 #### Recovery
 
@@ -2243,6 +2334,8 @@ When a worker's agent or panel is lost, `omc team api recover-worker` first asks
 - No answer, or the host refuses the question: the leader records `worker_liveness_unknown` and changes nothing, including the task files. Run recovery again when the host answers.
 - The agent is still alive on the host: the leader reattaches to it. Its in-progress tasks keep their claim tokens and leases, and nothing new starts.
 - The agent is gone: the leader replaces it. A new agent starts in the same copy, and its tasks get a new claim token. When the host has not drained the worker, the leader first syncs the copy and fetches its branch, so a task that the old agent finished is not given out again.
+
+For a local worker the call waits for `timeout_ms` from 180000 through 300000 (180000 when it is absent). For a remote worker the client waits up to 480 seconds: `timeout_ms` is still checked against 180000 through 300000, but it does not change that wait.
 
 The choice is recorded once in `<recovery_id>.remote-mode.json`, so running recovery again takes the same path. A conversation is resumed through `resume_session_id` in `remote.json`. Replacing the agent keeps the copy and its commits on the host.
 
@@ -2263,9 +2356,9 @@ If the leader has not contacted the host for 24 hours, the host stops the agent,
 - `dirty`: the copy has uncommitted changes.
 - `not_fetched`: the copy has a commit that the leader has not fetched.
 - `undelivered`: the worker is not drained, so a file or message is not yet confirmed.
-- `files_not_sent`: a file under `files/out` was refused by the leader.
+- `files_not_sent`: a verdict or a file under `files/out` was refused, by the leader or by the host.
 
-A kept copy is reported with `Unsaved work was kept on build: <path>`. `--force` does not change this. If the host does not answer, shutdown fails with `worker_remote_cleanup_failed:<worker>: <message>` and keeps the team state, so running shutdown again after the host is back retries the cleanup. With `--force` the shutdown goes on and prints `Remote worker <id> on <host> may still run. On that host run: omc remote revoke <grant>`. When the leader's session ended, the team state is kept even with `--force`. A local copy with unmerged commits still gives `worktrees_preserved`, as before.
+A kept copy is reported with `Unsaved work was kept on build: <path> (<reason>: <description>)`, the reason being one of the four above, for example `(dirty: the copy has uncommitted changes)`. `--force` does not change this. If the host does not answer, shutdown fails with `worker_remote_cleanup_failed:<worker>: <message>` and keeps the team state, so running shutdown again after the host is back retries the cleanup. With `--force` the shutdown goes on and prints `Remote worker <id> on <host> may still run. On that host run: omc remote revoke <grant>`. When the leader's session ended, the team state is kept even with `--force`. A local copy with unmerged commits still gives `worktrees_preserved`, as before.
 
 What stays on the host after shutdown:
 
@@ -2273,7 +2366,7 @@ What stays on the host after shutdown:
 - A kept copy stays as it is: `remote-workers/<worker_id>/` (spec, git worktree and team state) with its branch `omc-remote/<worker_id>` and its ref `refs/omc/remote/<worker_id>` in the host's repository.
 - The grant, the trusted workspaces and the keys are not changed by shutdown.
 
-To get the work of a kept copy, fix the cause and run `omc team shutdown <team>` again: the leader fetches the copy and removes it once no unsaved work is left. To read the work on the host, `git -C <worktree of the copy> log` shows its commits, and `git -C <repository> log refs/omc/remote/<worker_id>` shows the commits the leader has fetched. If the leader reports `remote_branch_switched`, the host's worker branch does not hold the worker's commits. Run `git switch omc-remote/<worker_id>` on the host, then run the same command again.
+To get the work of a kept copy, fix the cause. While the team state exists, run `omc team shutdown <team>` again: the leader fetches the copy and removes it once no unsaved work is left. A shutdown that ends `cleaned` removes the team state, with `remote.log`, `remote-link.json` and the verdict records, even when a copy is kept. After it, the copy on the host holds the refused verdict. A refused verdict is not sent again while its head and its file stay the same, so its copy is kept. Read the verdict there, at `<OMC config root>/remote-workers/<worker_id>/.omc/state/team/<team>/workers/<worker>/verdict.json` (or `verdict-<task>-<attempt>.json`). Then either apply it by hand, or fix the cause and have the agent write the verdict again while it runs; a changed file makes the host send it again. The OMC config root is `OMC_HOME` when it is set, otherwise `${XDG_CONFIG_HOME:-~/.config}/omc` on Linux and `~/.omc` on macOS and Windows. To read the work on the host, `git -C <worktree of the copy> log` shows its commits, and `git -C <repository> log refs/omc/remote/<worker_id>` shows the commits the leader has fetched. If the leader reports `remote_branch_switched`, the host's worker branch does not hold the worker's commits. Run `git switch omc-remote/<worker_id>` on the host, then run the same command again.
 
 #### Errors
 
@@ -2281,12 +2374,15 @@ Errors and warnings on the leader. Host-side errors are listed in [Protocol](#pr
 
 - `worker_liveness_unknown`: recovery could not reach the host. Nothing changed.
 - `worker_remote_cleanup_failed`: a worker could not be fetched or stopped. The team state is kept.
-- `worker_stop_unverified`: a worker could not be parked on the host before a retry or a sleep. The task is not changed.
+- `worker_remote_stop_unverified:<cause>`: a remote worker's agent could not be parked on the host before a retry. The cause is the host's error code, `worker_missing` when the host has no copy of the worker under the current grant, or `host_error` when the error has no code. The task is not changed. A sleep that cannot park a remote worker leaves it running, as described under [Sleep and wake](#sleep-and-wake).
+- `worker_stop_unverified`: a local worker's provider could not be proven stopped before a retry. The task is not changed.
+- `host_outdated`: the host's `worker_probe` answer has another worker protocol than 2. Nothing else is sent to that host. Update OMC on the host, then start the team again.
 - `remote_launch_settings_fixed`: `omc team retry` was given `--model` or `--effort` for a remote worker.
-- `startup_ack_timeout`, `worker_startup_not_ready:remote_agent_ended`: the start did not connect within 60 seconds, or the agent ended.
+- `startup_ack_timeout`, `worker_startup_not_ready:remote_agent_ended`: the link did not connect within 60 seconds, the host did not report the agent started within 180 seconds after that, or the agent ended.
 - `remote_result_not_fetched`: the leader could not fetch the worker's head. The command stops.
 - `remote_branch_switched`: see above.
-- `remote_history_rewritten`, `remote_merge_failed`: not fatal. The commits stay in `refs/omc/remote/<worker_id>`, and the link records the message.
+- `remote_history_rewritten`: not fatal. The verdict is refused with this message, and the panel does not try it again. A verdict that was already held can stay held instead, as described in [A verdict the leader cannot take](#a-verdict-the-leader-cannot-take). The commits stay in `refs/omc/remote/<worker_id>`, and the link records the message.
+- `remote_merge_failed`: not fatal. While the worker runs, the verdict is held and tried again, as described in [A verdict the leader cannot take](#a-verdict-the-leader-cannot-take); a run that only drains, or an agent that has ended, refuses it. Shutdown warns with the same message. The commits stay in `refs/omc/remote/<worker_id>`, and the link records the message.
 - `repo_unrelated`: the host's clone has none of the leader's last 500 commits. Fetch the project on the host first.
 
 #### Limits
@@ -2318,7 +2414,7 @@ An operation that takes the lock of a worker (all except `worker_probe` and `wor
 
 Request: `workspace` (absolute), `commits` (1 to 500 full lower-case commit ids, 40 or 64 hex digits), and `check` with `agent` (a known agent type) and `model`, `effort` and `role` (each a string or null).
 
-Checks, in order: the ceiling is `bypassPermissions`; `git` and `tmux` are on the PATH; the workspace is on the trusted list; it is the root of a git repository; the agent's binary is found. Answer `worker_probe`: `protocol` (1), `omc_version`, `host_id` (a UUID that the host creates once in `remote-host-id` under the config root), `base` (the first of `commits` that the repository has, or null), and `warnings`, a list of `{level, code, message, fix}`. Warnings come only when `OMC_TEAM_PREFLIGHT=1` is in the runner's environment, and then a preflight problem answers `worker_preflight_failed`. The probe writes only `remote-host-id` and creates no worker directory.
+Checks, in order: the ceiling is `bypassPermissions`; `git` and `tmux` are on the PATH; the workspace is on the trusted list; it is the root of a git repository; the agent's binary is found. Answer `worker_probe`: `protocol` (2), `omc_version`, `host_id` (a UUID that the host creates once in `remote-host-id` under the config root), `base` (the first of `commits` that the repository has, or null), and `warnings`, a list of `{level, code, message, fix}`. Warnings come only when `OMC_TEAM_PREFLIGHT=1` is in the runner's environment, and then a preflight problem answers `worker_preflight_failed`. The probe writes only `remote-host-id` and creates no worker directory.
 
 Errors: `capability_unsupported` (a missing tool, or a build without the worker modules), `workspace_not_trusted`, `not_a_git_repository`, `agent_unavailable`, `worker_preflight_failed`, `worker_needs_bypass_ceiling`, `bad_request`.
 
@@ -2381,7 +2477,7 @@ Mode `keep` then answers `stopped`. Mode `remove` keeps the copy when one of the
 - `dirty`: the worktree has a change, as in `worker_state`.
 - `not_fetched`: the worktree HEAD or the tip of `omc-remote/<worker_id>` is not `fetched_head`. Without `fetched_head`, any tip keeps the copy.
 - `undelivered`: the worker is not drained, as in `worker_state`.
-- `files_not_sent`: a file under `files/out` that the leader recorded as `rejected` is still at that version.
+- `files_not_sent`: a verdict or a file under `files/out` that is recorded as `rejected` is still at that version.
 
 Otherwise the copy is removed: its worktree, its branch `omc-remote/<worker_id>`, its ref `refs/omc/remote/<worker_id>`, then its directory, and the answer is `stopped`.
 
@@ -2612,9 +2708,9 @@ omc_info(section="tools")
 
 ## Memory Layers (`mem` group)
 
-Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. In a project with its own OMC state directory (a git repository or a workspace) every observation and summary there belongs to the project, also one brought by `omc memory import`. A folder outside git and outside a workspace shares `$OMC_STATE_DIR/non-git` or `~/.omc` with other such folders; there `mem_search`, `mem_timeline` and `mem_get` return an observation or summary only when its session has transcript rows of the same project. `mem_search` filters the 50 best matching sources, so in a shared directory it can return fewer rows than `limit`, or none, although the project has more matches. Without `OMC_STATE_DIR`, a git repository whose root is the home directory itself (a dotfiles repository, for example) keeps its state in `~/.omc`, the folder that the folders outside git share, so the same rule applies there.
+Set `OMC_ENABLE_TOOLS=mem` to register three tools that search prior transcripts of the project in three steps: `mem_search` finds rows and returns their ids, `mem_timeline` shows the rows around one id in time order, and `mem_get` reads the chosen rows whole. Transcripts are indexed on each call, and only files that changed since the last call, or whose session was switched off-record since, are read again. The index lives in the project's OMC state directory and does not expire. A row id is ten hexadecimal characters. With `OMC_OBSERVATIONS=1` the index also holds the observations and summaries of the project's events database. `mem_search` reads them only when `layer` is `observation` or `summary`; `layer` is absent by default, and then only transcripts are searched. In a project with its own OMC state directory (a git repository or a workspace) every observation and summary there belongs to the project, also one brought by `omc memory import`. A folder outside git and outside a workspace shares `$OMC_STATE_DIR/non-git` or `~/.omc` with other such folders; there `mem_search`, `mem_timeline` and `mem_get` return an observation or summary only when its session has transcript rows of the same project. `mem_search` filters the 50 best matching sources, so in a shared directory it can return fewer rows than `limit`, or none, although the project has more matches. Without `OMC_STATE_DIR`, a git repository whose root is the home directory itself (a dotfiles repository, for example) keeps its state in `~/.omc`, the folder that the folders outside git share, so the same rule applies there.
 
-A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
+A transcript row is indexed only when its entry's `cwd` is the project directory or lies inside it. Rows from other projects, including those in the `transcripts` folder, and entries without a `cwd` are left out. The tools take no project argument. A session that runs in a directory searches the project of that directory, and the host's project otherwise. Rows of a session that was ever switched off-record with `omc: off-record` are left out: they are not indexed, a row indexed before the switch is removed at the next call, and the three tools skip such rows, observation and summary rows included. The `mem-search` skill is always installed; `OMC_ENABLE_TOOLS=mem` only registers the three tools.
 
 #### `mem_search`
 
@@ -2641,6 +2737,110 @@ mem_get(ids=["3f9c0a1b2d"])
 ```
 
 The results are framed as untrusted text, because transcripts can hold content from outside. The `mem-search` skill describes the three steps.
+
+---
+
+## Memory Save and Entry
+
+Registered only when `OMC_MEMORY=1` is set when the MCP server starts. Without it neither tool exists. Both tools work on the project's wiki in `.omc/wiki`; with `scope: "global"` they work on the global library instead. The variables they read are listed under [Memory switches](#memory-switches).
+
+Propose a save for a decision, for a change of a decision, or for a conclusion from a failure. A conclusion from a failure has four parts in `content`: the situation, the action, the result and the conclusion.
+
+#### `memory_save`
+
+Saves a decision or a conclusion as a wiki entry, or shows what a save would do. Takes:
+
+- `title`, `content`: the title and text of the entry.
+- `decided_at`: the day of the decision, as `YYYY-MM-DD`, not later than today. It becomes the entry's `valid_from`; the save date is kept as `created`.
+- `about`: files, issue numbers or components the entry is about. Matched exactly.
+- `evidence`: a short quote or link the entry rests on.
+- `preview`: when `true`, nothing is written. The reply has `status: "needs_choice"` and a `preview` object with `place` (the wiki directory the entry would go to), `title`, `content` and `similar`, up to three similar entries, and `reason` when the directory is in no project. Each similar entry has `id`, `source` (`wiki` or `native`), `scope` (`project` or `global`: the store it is in), `title`, `revision`, `sha256` and `reason` (the query words and fragments it matched).
+- `replaces`: the `id` of an entry this one replaces. A replaced wiki entry keeps its history and is marked superseded; searches return the new one. A Claude Code note is not changed or deleted. OMC keeps its path and hash, and hides it from results while its text stays the same.
+- `keep_both`: `true` saves the new entry next to a similar one; neither replaces the other.
+- `expected_revision`: the `revision` of the wiki entry named in `replaces`, as the preview showed it. A change since the preview gives `stale_preview`. Do not give it when the replaced entry is a Claude Code note.
+- `expected_sha256`: the 64-character `sha256` the preview showed. It is required when `replaces` names a Claude Code note; a change to the note since the preview gives `stale_preview`. For a wiki entry it is an extra check of the page file, when given.
+- `scope`: `project` or `global`. Without `scope` the entry goes to the project, or to the global library when `OMC_ONLY_TOOLS=memory` is set. With `OMC_MEMORY=1`, a directory in no project (the home directory, a filesystem root, or a folder outside git) sends an entry without `scope` to the global library, and the reply gives the `reason`. `scope: "project"` is refused in the home directory and a filesystem root, and in a folder outside git it saves to the folder's own memory. `scope: "global"` saves to the global library, which every project reads, at once; no preview is needed.
+
+The reply has a `status`:
+
+- `saved`: the entry is written. The reply has `id`, `path`, `place` (the wiki directory), `content`, `replaces` (`{ source, id }` of the entry it replaced, or `null`), `unchanged`, `approved`, `commands` (the `approve` and `revoke` commands of the entry, with `--global` for the library) and, for the library, `scope: "global"`, and `reason` in a directory in no project. `unchanged: true` means an identical active entry already held the text, so nothing was written. `approved` is `true` when the entry is already approved as it is, even with `unchanged: true` and without a remember request, or when the remember request of this session marks the save and the entry reads back with the title and text that were written and with a recall summary, if it has one, equal to that text. An already approved entry keeps its approval when its recall summary differs from the text, because the approval names the file as it is. Otherwise `approved` is `false`: the entry waits for the user's approval on this computer and is not offered in automatic hints until then. A save to the library is approved the same way when the directory has a project; a directory with no project approves nothing. If the approval store fails after the entry is written, the reply also has `approval_error`.
+- `needs_choice`: a similar entry exists, so nothing is written. The reply lists the similar entries. Call again with `replaces` set to one of them, or with `keep_both: true`. When the choice is unclear, ask the user first.
+- `stale_preview`: the entry being replaced, or a similar entry, changed after the preview, so nothing is written. The reply gives a new preview; decide again from it.
+
+The home directory and a filesystem root have no project memory: a save there goes to the global library alone, with or without `preview` or `scope: "global"`, and the reply names the `reason`; `scope: "project"` is refused. In a folder outside git a save without `scope` is compared with the folder's own entries as well: one similar to them gives `needs_choice`, with that entry in `preview.similar` as `scope: "project"`, and nothing is written to the folder's memory. A call whose `workingDirectory` is a foreign repository is refused. While the session is off-record (`omc: off-record` on the first line of a prompt, with `OMC_OFF_RECORD=1`, or `OMC_MEMORY=1` with `OMC_OFF_RECORD` unset), saves are refused with a message that says how to return: `omc: on-record` on the first line of a prompt. `preview` still works.
+
+A global entry is saved in one call:
+
+```
+memory_save(title="Commit messages", content="...", scope="global")
+```
+
+#### `memory_entry`
+
+Shows and changes one wiki entry. `action` is one of:
+
+- `show`: the title, `id`, state (`active`, `superseded` or `withdrawn`), `revision`, the `valid from` and `valid until` days when set, the entry that replaced it, then the text. `id` may also be a ref that `recall_search` prints in its `ref=` field: `project:<slug>` (a page of this project), `branch:<branch>:<slug>` (a page of the linked worktree that checks out `<branch>`; a name that more than one linked worktree answers to opens nothing), `library:<slug>` (the global library), `team:<slug>` (the team folder), `other:<project>:<slug>` (an active page of another project, while its consent stays on), `note:<id>` and `directive:<id>` (a note or directive of the project memory), and `claude-note:<id>` (a note of the Claude Code memory). A ref names its source, so `scope` is not read. An `id` with a `:` is read as a ref and refused with `Not a memory ref` when the ref grammar does not accept it. With `OMC_PRIVATE_TAGS=1` the private blocks are left out of the text `show` returns.
+- `list`: the project's entries with their `id`, title, state and revision.
+- `history`: the stored versions, newest first.
+- `edit`: writes a new version of the same entry with `content` and `reason`. The title and `id` stay. `expected_revision` must match the current revision; otherwise nothing is written and the call is refused.
+- `withdraw`: marks the entry withdrawn, with `reason` and `expected_revision`. Its text stays in its history.
+- `undo`: reverts the change named by `target`, the request id that `history` shows, with a `reason`. The result is a new version; the version it replaces stays in the history.
+- `link`: relates the entry `id` to the entry named by `to` (its title or file name). `relation` is `causes`, `supports`, `contradicts` or `depends_on`, or a relation name from the wiki's `SCHEMA.md` Relations table when it has one. `evidence` is a quote that must appear in the text of `id`. A relation that already exists is not written again.
+- `unlink`: removes the relation `relation` from `id` to `to`, and reports how many were removed. The other entry is not changed.
+
+`link` and `unlink` write no receipt, so `undo` cannot revert them; `unlink` is the way to remove a link.
+
+Other arguments:
+
+- `id`: the entry's file name, as `list` shows it (for example `cache-ttl.md`), or for `show` a ref from `recall_search`. Needed by `show`, `history`, `edit`, `withdraw`, `link` and `unlink`.
+- `scope`: `project` (the default, this project's entries) or `global` (the global library that every project reads, the one `memory_save` with `scope: "global"` writes to). `link` and `unlink` refuse `global`: relations live in one project wiki.
+
+There is no action that deletes an entry for good. `edit`, `withdraw`, `undo`, `link` and `unlink` are refused in an off-record session, as `memory_save` is; `show`, `list` and `history` still work.
+
+### Memory switches
+
+`OMC_MEMORY=1` turns on the variables below, unless each one is set. A set variable decides its own switch and wins over `OMC_MEMORY`: `OMC_WIKI_HISTORY=0` keeps history off even with `OMC_MEMORY=1`. A blank value counts as unset.
+
+| Variable | With `OMC_MEMORY=1` | Explicit value |
+|----------|---------------------|----------------|
+| `OMC_MEMORY` | registers `memory_save` and `memory_entry` | `1` on; other values off |
+| `OMC_MEMORY_INDEX` | `wiki_query` answers from the full-text index | `1` on; other values off |
+| `OMC_MEMORY_RECALL` | `on`: the prompt hook searches on this machine only (gate `local` by default) | `on`, `shadow` (recorded, not injected) or `off`; other values mean `off` |
+| `OMC_RECALL_SEARCH` | `recall_search` is registered | `1` on; other values off |
+| `OMC_WIKI_HISTORY` | a replaced page keeps its earlier versions | `1` on; other values off |
+| `OMC_OFF_RECORD` | `omc: off-record` works, and memory writes are refused while off-record | `1` on; other values off |
+| `OMC_MEMORY_CAPTURE` | not set by `OMC_MEMORY` | `1` on only |
+
+`OMC_MEMORY=1` does not set `OMC_WIKI_GRAPH`, `OMC_WIKI_CLAIMS`, `OMC_MEMORY_PALACE`, `OMC_MEMORY_GUARD`, `OMC_MEMORY_UTILITY`, `OMC_EMBED_URL` or `OMC_AUTO_MEMORY`. Each is set on its own.
+
+### Memory in another MCP app
+
+An AI app other than Claude Code that supports MCP can use the three memory tools of the standalone server. Put the variables in the environment of that app's OMC server entry, then restart the app:
+
+```json
+{
+  "mcpServers": {
+    "omc": {
+      "command": "node",
+      "args": ["/path/to/omc/dist/mcp/standalone-server.js"],
+      "env": {
+        "OMC_ONLY_TOOLS": "memory",
+        "OMC_MEMORY_PROJECT": "/path/to/project"
+      }
+    }
+  }
+}
+```
+
+`OMC_ONLY_TOOLS=memory` lists exactly `memory_save`, `memory_entry` and `recall_search`; every other built-in tool is hidden. An unknown group name stops the server at start. `OMC_DISABLE_TOOLS` can still hide any of the three. Without `OMC_ONLY_TOOLS` the server lists all its tools, and `OMC_MEMORY_PROJECT` is ignored.
+
+`OMC_ONLY_TOOLS=memory` turns the memory switch on when `OMC_MEMORY` is unset or blank, so the example does not need it. The server sets the switch in its own environment, where the tool handlers read it. An explicit `OMC_MEMORY=0` wins: the group then lists no tools, except `recall_search` when `OMC_RECALL_SEARCH=1` is also set.
+
+`OMC_MEMORY_PROJECT` names the folder whose memory the three tools use, instead of the folder the server starts in. It works only with `OMC_ONLY_TOOLS` set. It must be an absolute path to an existing folder. It may name a project in another git repository than the one the server starts in. When the folder is valid, the server changes its working folder to it at start. An empty value, a relative path, a missing path, a file, the home folder and the top folder of a drive are refused: each tool call then returns an error that starts with `Memory refused:`. A folder inside a git repository stands for the top folder of that repository. Restart the app after changing the value.
+
+Off-record protection needs a session id. Without `CLAUDE_CODE_SESSION_ID` in the server's environment, a session cannot be matched to its off-record marker, so memory writes are not refused.
+
+To keep the files on the machine that holds the project, run the server there and let the app start it over ssh instead of opening the files over a network drive. Some network shares refuse hard links (`scripts/lib/state-lock.mjs`). Make the app's command `ssh <host> 'cd <project path on the host> && env OMC_ONLY_TOOLS=memory node <omc path on the host>/dist/mcp/standalone-server.js'`. The variables go to the remote side through `env`, because ssh does not pass the local environment on its own. On Windows, a shell between the app and ssh (cmd.exe, or a wrapper that starts the command through one) reads `&&` and the single quotes first, so give the same command as an argument list in the app's JSON: `"command": "ssh", "args": ["<host>", "cd <project path on the host> && env OMC_ONLY_TOOLS=memory node <omc path on the host>/dist/mcp/standalone-server.js"]`.
 
 ---
 

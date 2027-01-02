@@ -1,11 +1,11 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PriceTable } from '../../../../scripts/lib/usage-ledger.mjs';
+import { pricesFor, type PriceTable } from '../../../../scripts/lib/usage-ledger.mjs';
 import type { UsageEvent } from '../codex-usage.js';
 import type { UsageCollection } from '../collect.js';
-import { fieldsOf, renderReport, reportOf, reportPricesOf, type ReportOptions } from '../report.js';
+import { fieldsOf, renderReport, reportOf, type ReportOptions } from '../report.js';
 
 // Projects by working directory: a directory under /work/app is the app project, any other is other.
 vi.mock('../collect.js', () => ({
@@ -215,20 +215,20 @@ describe('renderReport', () => {
   });
 });
 
-describe('reportPricesOf', () => {
+describe('pricesFor', () => {
   it('adds the models of the pricing file to the bundled table, which stays', () => {
-    tmp = mkdtempSync(join(tmpdir(), 'omc-usage-prices-'));
+    tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-usage-prices-')));
     const file = join(tmp, 'prices.json');
     writeFileSync(file, JSON.stringify({ 'gpt-x': { input: 2, output: 10, cacheRead: 0.5 } }));
 
-    const prices = reportPricesOf(file);
+    const prices = pricesFor(file);
 
     expect(prices['gpt-x']).toEqual({ input: 2, output: 10, cacheRead: 0.5 });
     expect(prices['claude-sonnet-4-6']).toBeDefined();
   });
 
   it('prices the models of the file in a report, and the bundled Claude price stays', () => {
-    tmp = mkdtempSync(join(tmpdir(), 'omc-usage-prices-'));
+    tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-usage-prices-')));
     const file = join(tmp, 'prices.json');
     writeFileSync(file, JSON.stringify({ 'gpt-x': { input: 2, output: 10, cacheRead: 0.5 } }));
 
@@ -237,7 +237,7 @@ describe('reportPricesOf', () => {
         eventOf({ model: 'gpt-x', agent: 'codex', input: 1000, output: 150, cacheRead: 1200 }),
         eventOf({ model: 'claude-sonnet-4-6', input: 1000 }),
       ]),
-      optionsOf({ by: ['model'], prices: reportPricesOf(file) }),
+      optionsOf({ by: ['model'], prices: pricesFor(file) }),
     );
 
     const costOfModel = (model: string) => report.rows.find((row) => row.model === model)?.costUsd;
@@ -247,10 +247,10 @@ describe('reportPricesOf', () => {
   });
 
   it('throws on a malformed pricing file', () => {
-    tmp = mkdtempSync(join(tmpdir(), 'omc-usage-prices-'));
+    tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-usage-prices-')));
     const file = join(tmp, 'prices.json');
     writeFileSync(file, '[]');
 
-    expect(() => reportPricesOf(file)).toThrow('pricing file must be a JSON object keyed by model');
+    expect(() => pricesFor(file)).toThrow('pricing file must be a JSON object keyed by model');
   });
 });

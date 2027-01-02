@@ -7,7 +7,8 @@
 
 import { readStdin } from './lib/stdin.mjs';
 import { bridgeContext, isNewBridgeContext, wantsObservationContext } from './lib/memory-bridge.mjs';
-import { closeEvents, eventsDbPath, observationRows, observationsOn, openEvents } from './lib/observation-store.mjs';
+import { closeEvents, eventsDbPath, observationRowsOnRecord, observationsOn, openEvents } from './lib/observation-store.mjs';
+import { offRecordEverSync } from './lib/off-record-gate.mjs';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 
@@ -34,7 +35,7 @@ async function main() {
     if (!db) return;
     let rows;
     try {
-      rows = observationRows(db, INDEX_CANDIDATES);
+      rows = observationRowsOnRecord(db, INDEX_CANDIDATES, offRecordEverSync);
     } finally {
       closeEvents(db);
     }

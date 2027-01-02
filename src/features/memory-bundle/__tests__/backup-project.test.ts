@@ -9,10 +9,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { memoryRestoreCommand } from '../../../cli/commands/memory-backup.js';
 import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { checkoutIdentity } from '../../../lib/memory-location.js';
-import { getOmcRoot } from '../../../lib/worktree-paths.js';
+import { getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
 import { encodeBackup, parseBackup } from '../../backup/index.js';
 import { eventsDbPath } from '../../../../scripts/lib/observation-store.mjs';
-import { listSnapshotFiles, runMemoryBackup, snapshotDir, snapshotName } from '../backup.js';
+import { listSnapshotFiles, runMemoryBackup, runMemoryBackupIfDue, snapshotDir, snapshotName } from '../backup.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 describe('omc memory restore of a snapshot taken in another project', () => {
@@ -122,16 +122,79 @@ describe('memory snapshots: retention by checkout, and a linked worktree moved b
     return listSnapshotFiles(omc).map((snapshot) => parseBackup(readFileSync(snapshot.path, 'utf8')).header.checkout);
   }
 
-  it('keeps one snapshot of a checkout whose directory is gone, and keeps the retained count of one that exists', () => {
+  it('keeps the retained count of each checkout, and a prefixed main checkout is never judged gone', () => {
     const { project, omc, header } = projectWithSnapshot();
-    mkdirSync(join(project, 'kept'));
-    for (const [day, checkout] of [['02', 'gone:.'], ['03', 'gone:.'], ['04', 'gone:.'], ['05', 'kept:.'], ['06', 'kept:.'], ['07', 'kept:.']] as const) {
+    for (const [day, checkout] of [['02', 'gone:.'], ['03', 'gone:.'], ['04', 'gone:.'], ['05', 'gone:.'], ['06', 'kept:.'], ['07', 'kept:.'], ['08', 'kept:.'], ['09', 'kept:.']] as const) {
       writeText(join(snapshotDir(omc), `${snapshotName(new Date(`2026-12-${day}T10:00:00.000Z`))}.ndjson`), encodeBackup({ ...header, checkout }, []).text);
     }
 
     runMemoryBackup({ projectRoot: project, now: new Date('2026-12-20T10:00:00.000Z'), env: retainThree() });
 
-    expect(checkoutsOf(omc)).toEqual(['.', 'kept:.', 'kept:.', 'kept:.', 'gone:.', '.']);
+    expect(checkoutsOf(omc)).toEqual(['.', 'kept:.', 'kept:.', 'kept:.', 'gone:.', 'gone:.', 'gone:.', '.']);
+  });
+
+  it('keeps the last snapshot of a removed linked worktree when a live clone with the same worktree name has newer snapshots', () => {
+    const { project, omc, header } = projectWithSnapshot();
+    const goneAt = join(snapshotDir(omc), `${snapshotName(new Date('2026-12-04T10:00:00.000Z'))}.ndjson`);
+    const liveAt = join(snapshotDir(omc), `${snapshotName(new Date('2026-12-06T10:00:00.000Z'))}.ndjson`);
+    const unnamedAt = join(snapshotDir(omc), `${snapshotName(new Date('2026-12-07T10:00:00.000Z'))}.ndjson`);
+    const foreignAt = join(snapshotDir(omc), `${snapshotName(new Date('2026-12-05T10:00:00.000Z'))}.ndjson`);
+    // The repository of the project has no worktrees/feature, so that worktree is gone. The other clone shares the project identifier but has
+    // another common git directory digest, so its snapshots are live and count apart from the removed one: two of them, on 12-05 and 12-06, share
+    // that digest and both stay. A snapshot from before the digest existed is live too, and counts under the checkout name alone.
+    writeText(goneAt, encodeBackup({ ...header, checkout: 'worktrees/feature' }, []).text);
+    writeText(foreignAt, encodeBackup({ ...header, checkout: 'worktrees/feature', gitCommonDirSha256: '0'.repeat(64) }, []).text);
+    writeText(liveAt, encodeBackup({ ...header, checkout: 'worktrees/feature', gitCommonDirSha256: '0'.repeat(64) }, []).text);
+    writeText(unnamedAt, encodeBackup({ createdAt: header.createdAt, omcVersion: header.omcVersion, projectId: header.projectId, checkout: 'worktrees/feature' }, []).text);
+
+    runMemoryBackup({ projectRoot: project, now: new Date('2026-12-20T10:00:00.000Z'), env: retainThree() });
+
+    const remaining = listSnapshotFiles(omc).map((snapshot) => snapshot.path);
+    expect(remaining).toContain(goneAt);
+    expect(remaining).toContain(foreignAt);
+    expect(remaining).toContain(liveAt);
+    expect(remaining).toContain(unnamedAt);
+  });
+
+  it('keeps the retained count of a clone sharing the folder apart from the live worktree of this clone with the same name', () => {
+    const { project, omc, header } = projectWithSnapshot();
+    git(project, 'commit', '-q', '--allow-empty', '-m', 'init');
+    const feature = join(base, 'feature');
+    git(project, 'worktree', 'add', '-q', '--detach', feature);
+    const identity = checkoutIdentity(feature) ?? '';
+    expect(identity).not.toBe('');
+    const here = header.gitCommonDirSha256 ?? '';
+    expect(here).toMatch(/^[0-9a-f]{64}$/);
+    const snapshotAt = (day: string) => join(snapshotDir(omc), `${snapshotName(new Date(`2026-12-${day}T10:00:00.000Z`))}.ndjson`);
+    // The other clone has the same project identifier and another common git directory digest.
+    for (const day of ['02', '03']) writeText(snapshotAt(day), encodeBackup({ ...header, checkout: identity, gitCommonDirSha256: '1'.repeat(64) }, []).text);
+    for (const day of ['04', '05', '06', '07']) writeText(snapshotAt(day), encodeBackup({ ...header, checkout: identity, gitCommonDirSha256: here }, []).text);
+
+    runMemoryBackup({ projectRoot: project, now: new Date('2026-12-20T10:00:00.000Z'), env: retainThree() });
+
+    const remaining = listSnapshotFiles(omc).map((snapshot) => snapshot.path);
+    expect(remaining).not.toContain(snapshotAt('04'));
+    for (const day of ['05', '06', '07', '02', '03']) expect(remaining).toContain(snapshotAt(day));
+  });
+
+  it('takes a due snapshot in each of two clones sharing a folder when their snapshots are less than an interval apart', () => {
+    vi.stubEnv('OMC_STATE_DIR', join(base, 'state'));
+    const origin = 'https://example.invalid/omc/two-clones.git';
+    const [a, b] = ['clone-a', 'clone-b'].map((name) => join(base, name, 'repo'));
+    for (const clone of [a, b]) {
+      mkdirSync(clone, { recursive: true });
+      git(clone, 'init', '-q');
+      git(clone, 'remote', 'add', 'origin', origin);
+    }
+    expect(getProjectIdentifier(b)).toBe(getProjectIdentifier(a));
+    const env = { ...retainThree(), OMC_MEMORY_BACKUP_INTERVAL_HOURS: '24' };
+
+    const snapshotOfA = runMemoryBackupIfDue({ projectRoot: a, now: new Date('2026-12-20T10:00:00.000Z'), env });
+    const snapshotOfB = runMemoryBackupIfDue({ projectRoot: b, now: new Date('2026-12-20T11:00:00.000Z'), env });
+
+    expect(snapshotOfA).not.toBeNull();
+    expect(snapshotOfB).not.toBeNull();
+    expect(listSnapshotFiles(getOmcRoot(a)).map((snapshot) => snapshot.path).sort()).toEqual([snapshotOfA?.path, snapshotOfB?.path].sort());
   });
 
   it('takes a snapshot of a linked worktree moved by mv without OMC_MEMORY=1', () => {

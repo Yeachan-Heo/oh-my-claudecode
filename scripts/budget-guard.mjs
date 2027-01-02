@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/* global process, console, Buffer */
+/* global process, console */
 
 /**
  * Stop Hook: run-budget guard (E2).
@@ -25,16 +25,16 @@
  * OMC_BUDGET_ENFORCE=hard blocks like active; its extra rules (token and USD
  * hard limits, plan shares, the tool gate) live in scripts/budget-gate.mjs.
  *
- * A Stop at a full context (a context-limit stop, or the transcript's context fill at 95% or more) is never blocked here,
- * and the run's one reminder is kept for a later Stop, as in scripts/persistent-mode.mjs.
+ * A Stop at a full context (a context-limit stop, or the transcript's context fill at 95% or more), a user abort and an
+ * authentication error are never blocked here, and the run's one reminder is kept for a later Stop, as in scripts/persistent-mode.mjs.
  */
 
-import { closeSync, existsSync, openSync, readSync, statSync } from 'fs';
 import { readStdin } from './lib/stdin.mjs';
 import { resolveOmcStateRoot } from './lib/state-root.mjs';
 import { logEnforcement } from './lib/enforcement-log.mjs';
 import { claimStopReminder, countFrom, runLimitsOf, runSpend } from './lib/run-budget.mjs';
-import { isContextLimitStop } from './lib/stop-reasons.mjs';
+import { CRITICAL_CONTEXT_STOP_PERCENT, estimateContextPercent } from './lib/context-usage.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { scanSessionUsage, sessionKey } from './lib/usage-ledger.mjs';
 import { yieldToDispatcher } from './lib/stop-primary.mjs';
 
@@ -46,40 +46,6 @@ import { yieldToDispatcher } from './lib/stop-primary.mjs';
 function sessionSpend(stateRoot, key, transcriptPath, sinceMs) {
   const spend = runSpend(stateRoot, key, transcriptPath, sinceMs, null, undefined);
   return spend === null ? null : spend.tokens;
-}
-
-// The context fill at which a Stop is released: the same threshold and reading as scripts/persistent-mode.mjs.
-const CRITICAL_CONTEXT_STOP_PERCENT = 95;
-
-/** The context fill of the last assistant row of the transcript, in percent; 0 when unknown. */
-function estimateContextPercent(transcriptPath) {
-  if (!transcriptPath || !existsSync(transcriptPath)) return 0;
-  let fd = -1;
-  try {
-    const size = statSync(transcriptPath).size;
-    if (size === 0) return 0;
-
-    // Read only the last 4KB to avoid OOM on large transcripts (10-100MB)
-    const readSize = Math.min(4096, size);
-    const buf = Buffer.alloc(readSize);
-    fd = openSync(transcriptPath, "r");
-    readSync(fd, buf, 0, readSize, size - readSize);
-    closeSync(fd);
-    fd = -1;
-
-    const content = buf.toString("utf-8");
-    const windowMatch = content.match(/"context_window"\s{0,5}:\s{0,5}(\d+)/g);
-    const inputMatch = content.match(/"input_tokens"\s{0,5}:\s{0,5}(\d+)/g);
-    if (!windowMatch || !inputMatch) return 0;
-
-    const lastWindow = parseInt(windowMatch[windowMatch.length - 1].match(/(\d+)/)[1], 10);
-    const lastInput = parseInt(inputMatch[inputMatch.length - 1].match(/(\d+)/)[1], 10);
-    if (!Number.isFinite(lastWindow) || lastWindow <= 0 || !Number.isFinite(lastInput)) return 0;
-    return Math.round((lastInput / lastWindow) * 100);
-  } catch {
-    if (fd !== -1) try { closeSync(fd); } catch { /* best-effort */ }
-    return 0;
-  }
 }
 
 function blockReason({ mode, spend, budget }) {
@@ -168,9 +134,9 @@ async function main() {
 
   if (ratio >= 1) {
     if (blocking) {
-      // A Stop at a full context is released, as in persistent-mode: it is never blocked and the run's one reminder is kept for a later Stop.
-      if ((payload && isContextLimitStop(payload)) || estimateContextPercent(payload?.transcript_path) >= CRITICAL_CONTEXT_STOP_PERCENT) {
-        logEnforcement({ stateRoot, rule: 'budget-stop', mode, outcome: 'pass', detail: 'Stop at a full context; released without the reminder', latencyMs: Date.now() - started });
+      // A Stop at a full context, a user abort and an authentication error are released, as in persistent-mode: they are never blocked and the run's one reminder is kept for a later Stop.
+      if ((payload && (isContextLimitStop(payload) || isUserAbort(payload) || isAuthenticationError(payload))) || estimateContextPercent(payload?.transcript_path) >= CRITICAL_CONTEXT_STOP_PERCENT) {
+        logEnforcement({ stateRoot, rule: 'budget-stop', mode, outcome: 'pass', detail: 'Stop at a full context, by a user abort or an authentication error; released without the reminder', latencyMs: Date.now() - started });
         process.exit(0);
       }
       // One block per run, shared with the Stop hook of persistent-mode: the first Stop at the limit is held, later ones pass.

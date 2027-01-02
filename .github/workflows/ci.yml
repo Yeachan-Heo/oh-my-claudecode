@@ -40,9 +40,13 @@ jobs:
         run: npm ci
 
       - name: Type check
+        # The type check needs more than 4 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
         run: npx tsc --noEmit
 
       - name: Lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         # eslint src peaks near 4 GB of heap: the default limit on the runner aborts it (heap out of memory, exit 134).
         env:
           NODE_OPTIONS: --max-old-space-size=8192
@@ -76,39 +80,45 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
+        id: install
         run: npm ci
 
       - name: Build TypeScript for runtime entrypoint tests
         run: npx tsc -p tsconfig.build.json
 
+      # These steps also run when the tsc step fails on a type error (it still emits), so one run shows type and test errors together.
       # The agent tests start bridge/cli.cjs, which the tsc step does not build.
       - name: Build the CLI bundle for agent tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node scripts/build-cli.mjs
 
       # The remote team tests start bridge/runtime-cli.cjs, which neither the tsc step nor the CLI bundle builds.
       - name: Build the runtime CLI bundle for remote team tests
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: node scripts/build-runtime-cli.mjs
 
       # Without tmux the suites that need a real tmux server are skipped.
       - name: Install tmux
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         timeout-minutes: 5
         run: |
           command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
           tmux -V
 
       - name: Run functional tests (shard ${{ matrix.shard }}/3)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm test -- --run --shard=${{ matrix.shard }}/3
 
       # Runs once, in shard 1, so the tmux smoke test is not run by every shard.
       - name: Run omc team wait tmux smoke test
-        if: matrix.shard == 1
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.shard == 1 }}
         env:
           OMC_TEAM_TMUX_SMOKE: '1'
         run: npx vitest run src/team/__tests__/team-tmux-smoke.test.ts -t "wakes omc team wait"
 
       # Runs once, in shard 1: the benchmark is serialized and must not share the runner pool with another shard.
       - name: Run subagent-lock performance test
-        if: matrix.shard == 1
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.shard == 1 }}
         run: npm exec vitest -- run tests/perf/subagent-lock.bench.ts --fileParallelism=false --maxWorkers=1
 
   # The release job runs the full suite unsharded on Node 24, while test-shard runs it in three shards on Node 20. Run the
@@ -188,7 +198,7 @@ jobs:
         run: npm ci
 
       - name: Run the node:sqlite fallback suites
-        run: npx vitest run src/__tests__/sqlite-engine.test.ts src/__tests__/sqlite-engine-forced.test.ts
+        run: npx vitest run src/__tests__/sqlite-engine.test.ts src/__tests__/sqlite-engine-forced.test.ts src/lib/__tests__/fts-store.test.ts
 
   browser-launcher:
     # The browser launcher needs Node.js 22 or newer (scripts/lib/browser-session.mjs). The `test-shard` jobs run on Node 20,
@@ -478,6 +488,26 @@ jobs:
           src/hooks/__tests__/precompact-restore.test.ts
           src/hooks/__tests__/precompact-session-modes.test.ts
           src/__tests__/session-start-precompact-restore.test.ts
+
+      # The memory tests on every runner: each SQLite engine the memory stores use (better-sqlite3, node:sqlite and none), the
+      # memory register against the stores and the writers, and the memory comparison load.
+      - name: Run memory tests
+        run: >-
+          npx vitest run
+          tests/memory-eval/platform.test.ts
+          tests/lint/memory-stores.test.ts
+          tests/integration/memory-stores.test.ts
+          tests/memory-compare/load.test.ts
+          src/features/memory-bundle/__tests__
+          src/features/memory/__tests__/team.test.ts
+
+      # Runs on all three systems. The letter-case branches of the file checks run only where the file system ignores case, so
+      # the host test is filtered to its letter-case test.
+      - name: Run leader remote file name tests
+        run: npx vitest run src/team/__tests__/remote-leader-files.test.ts
+
+      - name: Run host remote file name tests
+        run: npx vitest run src/team/__tests__/remote-host-sync.test.ts -t "letter case"
 
       - name: Run Unix state-lock tests
         if: runner.os != 'Windows'

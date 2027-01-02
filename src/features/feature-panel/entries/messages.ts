@@ -256,7 +256,7 @@ const group: GroupFile = {
       reader: 'NOTIFY',
       effects: [
         { kind: 'sends-data', when: 'on', text: 'The switch only allows sending: the config file (notifications.enabled, or the profile in use) decides what goes out and where, and without one the platform variables do. Session notices go to the enabled chat platforms; in tmux, idle and end notices carry terminal lines unless verbosity is minimal.' },
-        { kind: 'sends-data', when: 'off', text: 'Off stops session notices only: omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY. An enabled stopHookCallbacks chat entry still sends a message at session end, whatever this switch says.' },
+        { kind: 'sends-data', when: 'off', text: 'Off stops session notices, and the Telegram, Discord and Slack targets of an enabled stopHookCallbacks entry at session end; its file target still writes. omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY.' },
       ],
       surface: 'session',
       needs: [
@@ -1091,7 +1091,7 @@ const group: GroupFile = {
       group: 'sessions',
       title: 'Separate OMC files per repository',
       summary: 'Each git repository keeps its own OMC files, even below a folder marked with .omc-workspace.',
-      // scripts/lib/state-root.cjs findWorkspaceRoot: OMC_DISABLE_MULTIREPO === "1" returns no workspace root
+      // scripts/lib/state-root.mjs findWorkspaceRoot: OMC_DISABLE_MULTIREPO === "1" returns no workspace root
       switch: { kind: 'env', env: 'OMC_DISABLE_MULTIREPO', on: '1', off: '0' },
       whenUnset: { state: 'off' },
       effects: [],

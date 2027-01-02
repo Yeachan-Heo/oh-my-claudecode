@@ -115,7 +115,9 @@ export async function workerPrepare(request: PrepareRequest): Promise<PreparedWo
     const dir = remoteWorkerDir(workerId);
     const reused = isWorktreeReady(workerId);
     if (!reused) {
-      // A worktree without the ready marker was left by an operation that did not finish; git cannot add over it.
+      // A worktree without the ready marker was left by an operation that did not finish. A lock it left behind keeps git from pruning
+      // its entry, so the lock is released first; the prune in addWorktree then clears the entry whose directory is gone.
+      gitOrNull(repo, ['worktree', 'unlock', join(dir, 'worktree')]);
       rmSync(join(dir, 'worktree'), { recursive: true, force: true });
       addWorktree(repo, workerId, grant, spec.base_commit);
       markWorktreeReady(workerId);

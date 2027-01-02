@@ -232,15 +232,21 @@ const ancestry = (ancestor, descendant, cwd, env, opts) => {
   return r.code === 0 ? true : (r.code === 1 ? false : null);
 };
 const isAncestor = (ancestor, descendant, cwd, env, opts) => ancestry(ancestor, descendant, cwd, env, opts) === true;
-// Mirrors findWorkspaceRoot of src/lib/worktree-paths.ts (the walk stops before $HOME).
+// Mirrors findWorkspaceRoot of src/lib/worktree-paths.ts: $HOME is tested before the marker, by real path (on Windows without case or slash kind).
+const realDirectory = (path) => { try { return realpathSync.native(resolve(path)); } catch { return resolve(path); } };
+const sameRealDirectory = (left, right) => {
+  if (process.platform !== 'win32') return left === right;
+  const fold = (path) => path.replaceAll('/', '\\').toLowerCase();
+  return fold(left) === fold(right);
+};
 const findWorkspaceRoot = (startDir, env) => {
   if (env.OMC_DISABLE_MULTIREPO === '1') return null;
   let current;
   try { current = resolve(startDir); } catch { return null; }
-  const home = (() => { try { return resolve(env.HOME || homedir()); } catch { return null; } })();
+  const home = realDirectory(env.HOME || homedir());
   let cursor = current;
   while (true) {
-    if (home && cursor === home) break;
+    if (sameRealDirectory(realDirectory(cursor), home)) break;
     if (existsSync(join(cursor, '.omc-workspace'))) return cursor;
     const parent = dirname(cursor);
     if (parent === cursor) break;

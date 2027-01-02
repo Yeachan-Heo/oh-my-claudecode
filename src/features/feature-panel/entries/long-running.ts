@@ -600,7 +600,7 @@ const features: FeatureEntry[] = [
       {
         kind: 'less-context',
         when: 'on',
-        text: 'With a budget stop, the persistent-mode reason is replaced by its name in a deferred line.',
+        text: 'With a budget stop, the persistent-mode reason is replaced by its name in a deferred line; its team question stays.',
       },
     ],
     surface: 'session',

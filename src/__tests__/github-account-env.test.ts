@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { provisionStandaloneStateLockBridge } from '../installer/index.js';
 import {
   accountPassthrough,
@@ -655,5 +655,27 @@ describe.skipIf(!POSIX)('accountSpawnEnv (posix)', () => {
       GH_ENTERPRISE_TOKEN: 'omc-account-unavailable',
     });
     expect(existsSync(log)).toBe(false);
+  });
+
+  it('a git read that fails gives one stderr line that the worker gets no gh token, without the account', async () => {
+    const cwd = assignedRepo();
+    const { binDir } = fakeGhBin();
+    const gitBin = fakeBin('git', 'exit 2');
+    const written: string[] = [];
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      written.push(String(chunk));
+      return true;
+    });
+    try {
+      await withPathOnly(gitBin, () => accountSpawnEnv(cwd, ghEnv(binDir), 3000));
+    } finally {
+      spy.mockRestore();
+    }
+
+    const lines = written.join('').split('\n').filter((line) => line !== '');
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('could not be read from git config');
+    expect(lines[0]).toContain('this worker gets no gh token');
+    expect(lines[0]).not.toMatch(/\bwork\b|github\.com/);
   });
 });

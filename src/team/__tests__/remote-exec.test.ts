@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { delimiter, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { acquireSlot, REMOTE_SLOT_LIMIT, releaseSlot, setGrantOp } from '../../../scripts/lib/remote-runs.mjs';
 import { buildStartupInboxTrigger } from '../runtime-v2.js';
@@ -23,7 +23,14 @@ import { readJsonObjectOrNull, writeJsonAtomic } from '../remote-files.js';
 import { omcCommandScript, type RemoteExecOptions, runRemoteExec } from '../remote-exec.js';
 import { remoteWorkerDir, workerStateRoot } from '../remote-host-store.js';
 import { type RemoteWorkerSpec, remoteWorkerId } from '../remote-protocol.js';
+import { deliverRemoteStart } from '../remote-startup.js';
 import type { StartupScreen } from '../tmux-session.js';
+
+// The startup is the real one. The spy only keeps its result, so a test can wait for the end of the start.
+vi.mock('../remote-startup.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../remote-startup.js')>();
+  return { ...actual, deliverRemoteStart: vi.fn(actual.deliverRemoteStart) };
+});
 
 const TEAM = 'team-a';
 const WORKER = 'w1';
@@ -566,5 +573,55 @@ describe.skipIf(process.platform === 'win32')('runRemoteExec startup command', (
 
     expect(exitRecord()).toEqual({ code: null, reason: 'terminated' });
     expect(actions).toEqual([]);
+  });
+
+  it('types nothing into the real pane once the agent has ended, without a substituted screen', async () => {
+    // A fake tmux on PATH logs every call and answers like a ready Claude pane. Its first read waits for RELEASE, and the agent
+    // ends only after that read has started, so the ending is known before the command could be typed.
+    const binDir = join(root, 'bin');
+    const log = join(root, 'tmux.log');
+    const go = join(root, 'go');
+    const release = join(root, 'release');
+    mkdirSync(binDir);
+    writeFileSync(
+      join(binDir, 'tmux'),
+      [
+        '#!/bin/sh',
+        `echo "$*" >> '${log}'`,
+        'case "$*" in',
+        `  *display-message*) touch '${go}'; while [ ! -e '${release}' ]; do sleep 0.05; done; echo 0 ;;`,
+        "  *capture-pane*) printf '%s\\n' '❯ ' ;;",
+        'esac',
+        '',
+      ].join('\n'),
+    );
+    chmodSync(join(binDir, 'tmux'), 0o755);
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${binDir}${delimiter}${savedPath ?? ''}`;
+    try {
+      const agent = agentScript('waits', `while [ ! -e '${go}' ]; do sleep 0.05; done\nexit 0`);
+      vi.mocked(deliverRemoteStart).mockClear();
+      const running = runRemoteExec(home, {
+        cli: CLI,
+        deps: { resolveBinary: () => agent, installPushGuard: () => ({}) },
+      });
+      await waitFor(() => existsSync(go), 'the first read of the pane');
+      await running;
+      expect(exitRecord()).toEqual({ code: 0, reason: 'agent_exited' });
+
+      // The pane is read once more after the release. The start ends with the reason of that read, which finds the agent gone. Its
+      // result is awaited, so every tmux call the start makes has happened before the log is read.
+      writeFileSync(release, '');
+      const [delivery] = vi.mocked(deliverRemoteStart).mock.results;
+      if (delivery?.type !== 'return') throw new Error('the startup command was not delivered');
+      await expect(delivery.value).resolves.toEqual({ ok: false, reason: 'provider_exited' });
+
+      const calls = readFileSync(log, 'utf8');
+      expect(calls).toContain('capture-pane');
+      expect(calls).not.toContain('send-keys');
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+    }
   });
 });

@@ -8,10 +8,10 @@
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
 import * as path from 'path';
 import { dirname } from 'path';
-import { existsSync, readdirSync, mkdirSync, writeFileSync, renameSync, readFileSync, realpathSync, statSync } from 'fs';
+import { existsSync, lstatSync, readdirSync, mkdirSync, readFileSync, realpathSync, statSync } from 'fs';
 import { execFileSync } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { homedir, tmpdir } from 'os';
+import { tmpdir } from 'os';
 import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { renewCacheOccupancy } from './lib/cache-occupancy.mjs';
 import { isSkillVisibleToUser } from './lib/skill-entitlements.mjs';
@@ -19,6 +19,7 @@ import { skillStateDenialForName } from './lib/skill-state-gates.mjs';
 import { stripLeadingUtf8Bom } from './lib/utf8-bom.mjs';
 import { MASKED_WRITE_TOOLS, maskedLineWriteRefusal } from './lib/tool-output-redact.mjs';
 import { teamApiCommandHead } from './lib/team-api-text-command.mjs';
+import { atomicWriteFileSync } from './lib/atomic-write.mjs';
 
 hardenWindowsExeSearch();
 
@@ -92,12 +93,18 @@ function getSkillProtection(skillName) {
   return SKILL_PROTECTION[normalized] || 'light';
 }
 
+// A bare name and the OMC namespaces (oh-my-claudecode:, omc:) name an OMC skill. A name under any other plugin namespace
+// does not, so it returns null and writes no state.
+const OMC_SKILL_NAMESPACES = ['oh-my-claudecode', 'omc'];
+
 function getInvokedSkillName(toolInput) {
   if (!toolInput || typeof toolInput !== 'object') return null;
   const rawSkill = toolInput.skill || toolInput.skill_name || toolInput.skillName || toolInput.command || null;
   if (typeof rawSkill !== 'string' || !rawSkill.trim()) return null;
-  const normalized = rawSkill.trim();
-  return normalized.includes(':') ? normalized.split(':').at(-1).toLowerCase() : normalized.toLowerCase();
+  const normalized = rawSkill.trim().toLowerCase();
+  const colon = normalized.lastIndexOf(':');
+  if (colon === -1) return normalized;
+  return OMC_SKILL_NAMESPACES.includes(normalized.slice(0, colon)) ? normalized.slice(colon + 1) : null;
 }
 
 const SESSION_ID_ALLOWLIST = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/;
@@ -131,17 +138,32 @@ async function writeSkillActiveState(directory, skillName, sessionId) {
   const targetPath = path.join(targetDir, 'skill-active-state.json');
 
   try {
+    // A link at the state path or on the way to it is never written through, the same rule as clearAwaitingConfirmationFlag.
+    if (pathHasSymbolicLink(stateDir, targetPath)) return;
     if (!existsSync(targetDir)) {
       mkdirSync(targetDir, { recursive: true });
     }
-    const tmpPath = targetPath + '.tmp';
-    writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-    renameSync(tmpPath, targetPath);
+    atomicWriteFileSync(targetPath, JSON.stringify(state, null, 2));
   } catch {
     // Best-effort; don't fail the hook
   }
 }
 
+
+// True when a component below the state directory, down to the path itself, is a symbolic link. The state directory is not
+// checked: it may be a link (e.g. .omc/state in development setups).
+function pathHasSymbolicLink(stateDir, filePath) {
+  let current = stateDir;
+  for (const part of path.relative(stateDir, filePath).split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch {
+      // A missing component is not a link; the existsSync check in the caller handles a missing state file.
+    }
+  }
+  return false;
+}
 
 async function clearAwaitingConfirmationFlag(directory, stateName, sessionId) {
   const stateDir = path.join(await resolveOmcStateRoot(directory), 'state');
@@ -149,18 +171,17 @@ async function clearAwaitingConfirmationFlag(directory, stateName, sessionId) {
   const paths = [
     safeSessionId ? path.join(stateDir, 'sessions', safeSessionId, `${stateName}-state.json`) : null,
     path.join(stateDir, `${stateName}-state.json`),
-    path.join(homedir(), '.omc', 'state', `${stateName}-state.json`),
   ].filter(Boolean);
 
   for (const statePath of paths) {
     try {
-      if (!existsSync(statePath)) continue;
+      if (pathHasSymbolicLink(stateDir, statePath) || !existsSync(statePath)) continue;
       const state = JSON.parse(readFileSync(statePath, 'utf-8'));
       if (!state || typeof state !== 'object' || !state.awaiting_confirmation) continue;
+      // A record that names another session, or a session when this call has none, belongs to that session and stays as it is.
+      if (state.session_id && state.session_id !== (sessionId || '')) continue;
       delete state.awaiting_confirmation;
-      const tmpPath = statePath + '.tmp';
-      writeFileSync(tmpPath, JSON.stringify(state, null, 2), { mode: 0o600 });
-      renameSync(tmpPath, statePath);
+      atomicWriteFileSync(statePath, JSON.stringify(state, null, 2));
     } catch {
       // Best-effort; don't fail the hook
     }
@@ -174,6 +195,9 @@ async function confirmSkillModeStates(directory, skillName, sessionId) {
       break;
     case 'autopilot':
       await clearAwaitingConfirmationFlag(directory, 'autopilot', sessionId);
+      break;
+    case 'ultragoal':
+      await clearAwaitingConfirmationFlag(directory, 'ultragoal', sessionId);
       break;
     case 'ralplan':
       await clearAwaitingConfirmationFlag(directory, 'ralplan', sessionId);
@@ -2080,6 +2104,7 @@ async function main() {
     const skillName = getInvokedSkillName(toolInput);
     if (skillName) {
       await writeSkillActiveState(directory, skillName, sessionId);
+      await confirmSkillModeStates(directory, skillName, sessionId);
     }
   }
 

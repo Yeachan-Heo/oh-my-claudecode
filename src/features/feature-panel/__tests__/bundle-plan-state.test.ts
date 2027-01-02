@@ -492,7 +492,7 @@ describe('notify and notifications.enabled in the config file', () => {
     const plan = planBundle(loadPanelWith(d), cat, 'notes', 'off');
     expect(plan.rows.map((row) => [row.id, row.to])).toEqual([['notify', 'off']]);
     expect(plan.rows[0].effects.map((effect) => effect.text)).toContain(
-      'Off stops session notices only: omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY. An enabled stopHookCallbacks chat entry still sends a message at session end, whatever this switch says.',
+      'Off stops session notices, and the Telegram, Discord and Slack targets of an enabled stopHookCallbacks entry at session end; its file target still writes. omc notify send, the Telegram file and channel tools, mail triggers and the reply and relay adapters still send, since they read the config file and not OMC_NOTIFY.',
     );
     await applyChangesWith(d, plan.changes);
     expect(userEnv()).toEqual({ OMC_NOTIFY: '0' });

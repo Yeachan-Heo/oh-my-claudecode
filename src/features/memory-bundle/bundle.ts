@@ -23,7 +23,8 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import type { HistoryRow } from '../../hooks/wiki/history.js';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 
 /** The OKF version the bundle declares in every index. */
@@ -196,8 +197,9 @@ export function rootIndexData(files: Map<string, string>): Record<string, unknow
 /**
  * Writes the index of every concept folder, the root index (bundle id, corpus digest, `complete`) and the log, from the concept
  * files in `files`. The bundle id and `complete` come from the options, or else from the root index already present.
+ * `teamKeys` is written to the root index as `team_keys` only when the list is not empty; the index it replaces does not keep its keys.
  */
-export function refreshBundleIndex(files: Map<string, string>, options: { bundleId?: string; complete?: boolean } = {}): void {
+export function refreshBundleIndex(files: Map<string, string>, options: { bundleId?: string; complete?: boolean; teamKeys?: readonly string[] } = {}): void {
   const previous = rootIndexData(files);
   const bundleId = options.bundleId ?? (typeof previous?.bundle_id === 'string' ? previous.bundle_id : undefined);
   if (!bundleId) throw new Error('the bundle has no bundle id');
@@ -225,6 +227,7 @@ export function refreshBundleIndex(files: Map<string, string>, options: { bundle
     corpus_digest: digest,
     complete,
     concepts,
+    ...(options.teamKeys !== undefined && options.teamKeys.length > 0 ? { team_keys: [...options.teamKeys] } : {}),
   }, 'OMC memory bundle', folders.map((dir) => `${dir}/`)));
   files.set('log.md', `# OMC memory log\n\n- ${bundleId}: ${concepts} concepts, corpus_digest ${digest}\n`);
 }
@@ -252,23 +255,40 @@ function managedFiles(dir: string): string[] {
 
 /**
  * Writes the bundle into `dir`. A file whose content is unchanged (apart from its generated time) is not touched. Managed files
- * that are no longer in the bundle are removed.
+ * that are no longer in the bundle are removed. On a case-insensitive file system an entry that differs from a file of the bundle only
+ * in letter case is the same file: it is removed before the bundle's file is written, so the file keeps the bundle's name.
  */
 export function writeBundleDir(dir: string, files: Map<string, string>): { written: number; unchanged: number } {
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, STAGING_MARKER), '');
   let written = 0;
   let unchanged = 0;
+  const folders = new Map<string, Set<string>>();
   for (const [path, text] of files) {
     const target = join(dir, ...path.split('/'));
+    const folder = dirname(target);
+    mkdirSync(folder, { recursive: true });
+    const name = basename(target);
+    const entries = folders.get(folder) ?? new Set(readdirSync(folder));
+    folders.set(folder, entries);
+    const prefix = path.slice(0, path.length - name.length);
+    // Only a file system that reads `name` as an entry spelled otherwise has one file under both names.
+    if (!entries.has(name) && existsSync(target)) {
+      for (const entry of entries) {
+        if (entry.toLowerCase() === name.toLowerCase() && !files.has(prefix + entry)) {
+          unlinkSync(join(folder, entry));
+          entries.delete(entry);
+        }
+      }
+    }
     // A file that cannot be read is replaced, as a file that differs is.
-    const current = existsSync(target) ? readTextOrNull(target) : null;
+    const current = entries.has(name) ? readTextOrNull(target) : null;
     if (current !== null && withoutGenerated(current) === withoutGenerated(text)) {
       unchanged++;
       continue;
     }
-    mkdirSync(dirname(target), { recursive: true });
     atomicWriteFileSync(target, text);
+    entries.add(name);
     written++;
   }
   for (const path of managedFiles(dir)) {
@@ -365,4 +385,95 @@ export function elementsOf(files: Map<string, string>): BundleElement[] {
     });
   }
   return elements;
+}
+
+/**
+ * A row of a wiki page's stored history, as a bundle carries it in `meta.history` (with includeHistory), oldest first. `text` is the version's
+ * bytes as the history stores them, masked. A marker row has no text: it stands for the versions the history folded out.
+ */
+export type BundleHistoryEntry = Omit<HistoryRow, 'sha256'> & { text?: string };
+
+/** The fields of a history row that a bundle carries. No sha256: an import computes it from the bytes it writes. */
+export function historyRowOf(row: Omit<HistoryRow, 'sha256'>): Omit<HistoryRow, 'sha256'> {
+  return {
+    revision: row.revision,
+    recordedAt: row.recordedAt,
+    supersededAt: row.supersededAt,
+    ...(row.op !== undefined ? { op: row.op } : {}),
+    ...(row.requestId !== undefined ? { requestId: row.requestId } : {}),
+    ...(row.archived === true ? { archived: true as const } : {}),
+    ...(row.merged !== undefined ? { merged: row.merged } : {}),
+    ...(row.archivedRevisions !== undefined ? { archivedRevisions: row.archivedRevisions } : {}),
+  };
+}
+
+const isRevision = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+
+function invalidHistory(id: string, field: string): Error {
+  return new Error(`wiki page ${id} has a history row with an invalid ${field}`);
+}
+
+/** The revisions of a history row: each one a positive integer. */
+function revisionsOf(value: unknown, id: string): number[] {
+  if (!Array.isArray(value)) throw invalidHistory(id, 'archivedRevisions');
+  const revisions: number[] = [];
+  for (const item of value as unknown[]) {
+    if (!isRevision(item)) throw invalidHistory(id, 'archivedRevisions');
+    revisions.push(item);
+  }
+  return revisions;
+}
+
+/** The range of a marker row: positive integers, `from` not above `to`. */
+function rangeOf(value: unknown, id: string): { from: number; to: number } {
+  if (typeof value === 'object' && value !== null) {
+    const { from, to } = value as Record<string, unknown>;
+    if (isRevision(from) && isRevision(to) && from <= to) return { from, to };
+  }
+  throw invalidHistory(id, 'merged range');
+}
+
+/** One history row, checked field by field. Throws naming the wiki page and the field it cannot restore. */
+function entryOf(value: unknown, id: string): BundleHistoryEntry {
+  if (typeof value !== 'object' || value === null) throw invalidHistory(id, 'row');
+  const { revision, recordedAt, supersededAt, op, requestId, archived, merged, archivedRevisions, text } = value as Record<string, unknown>;
+  if (!isRevision(revision)) throw invalidHistory(id, 'revision');
+  if (typeof recordedAt !== 'string' || typeof supersededAt !== 'string') throw invalidHistory(id, 'time');
+  if (op !== undefined && typeof op !== 'string') throw invalidHistory(id, 'op');
+  if (requestId !== undefined && typeof requestId !== 'string') throw invalidHistory(id, 'requestId');
+  if (archived !== undefined && archived !== true) throw invalidHistory(id, 'archived');
+  // A marker row stands for versions the history folded out, so it has no text; a stored version has its text.
+  if (merged !== undefined ? text !== undefined : typeof text !== 'string') throw invalidHistory(id, 'text');
+  return {
+    revision,
+    recordedAt,
+    supersededAt,
+    ...(typeof op === 'string' ? { op } : {}),
+    ...(typeof requestId === 'string' ? { requestId } : {}),
+    ...(archived === true ? { archived: true as const } : {}),
+    ...(merged !== undefined ? { merged: rangeOf(merged, id) } : {}),
+    ...(archivedRevisions !== undefined ? { archivedRevisions: revisionsOf(archivedRevisions, id) } : {}),
+    ...(typeof text === 'string' ? { text } : {}),
+  };
+}
+
+/**
+ * The stored versions of a wiki page element, oldest first; undefined when the element carries none. Throws when `meta.history` is not a list
+ * of rows that can be restored: a revision that is not a positive integer or not above the one before, a field of the wrong kind, or a stored
+ * version without its text.
+ */
+export function historyOf(element: BundleElement): BundleHistoryEntry[] | undefined {
+  const value: unknown = element.meta.history;
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new Error(`wiki page ${element.id} has a history that is not a list`);
+  const rows: unknown[] = value;
+  const entries: BundleHistoryEntry[] = [];
+  let previous = 0;
+  for (const row of rows) {
+    const entry = entryOf(row, element.id);
+    if (entry.revision <= previous) throw new Error(`wiki page ${element.id} has its history out of order`);
+    previous = entry.revision;
+    entries.push(entry);
+  }
+  return entries;
 }

@@ -135,6 +135,27 @@ describe('observation hooks as processes', () => {
     expect(out).toContain('auth token rotation');
   });
 
+  it('memory bridge leaves the observations of an off-record session out of the index', async () => {
+    setOffRecord({ sessionId: 's-off', offRecord: true }, { OMC_OFF_RECORD: '1', HOME: home });
+    const db = openEvents(await resolveOmcStateRoot(proj))!;
+    try {
+      insertObservation(db, 's-off', 1000, { type: 'decision', title: 'off record title', narrative: '', files: '', concepts: '' });
+      insertObservation(db, 's-on', 2000, { type: 'decision', title: 'on record title', narrative: '', files: '', concepts: '' });
+    } finally {
+      closeEvents(db);
+    }
+
+    // The switch is off here: the marker of the session still keeps its rows out of the index.
+    const out = runHook('memory-bridge-pretool.mjs', {
+      tool_name: 'Read',
+      tool_input: { file_path: join(home, '.claude', 'projects', '-proj', 'memory', 'MEMORY.md') },
+      cwd: proj,
+    }, { OMC_OBSERVATIONS: '1', HOME: home });
+
+    expect(out).toContain('on record title');
+    expect(out).not.toContain('off record title');
+  });
+
   it('memory bridge adds the observation index to a read under the default ~/.claude', async () => {
     const db = openEvents(await resolveOmcStateRoot(proj))!;
     try {
@@ -174,6 +195,29 @@ describe('observation hooks as processes', () => {
     expect(out).toContain('[OBSERVATION INDEX]');
     expect(out).toContain(`${memRowId('observation', eventsDbPath(omcRoot), id)} | `);
     expect(out).toContain('auth token rotation');
+  });
+
+  it('session start leaves the observations of an off-record session out of the index', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: proj });
+    const omcRoot = await resolveOmcStateRoot(proj);
+    setOffRecord({ sessionId: 's-off', offRecord: true }, { OMC_OFF_RECORD: '1', HOME: home });
+    const db = openEvents(omcRoot)!;
+    try {
+      insertObservation(db, 's-off', 1000, { type: 'decision', title: 'off record title', narrative: '', files: '', concepts: '' });
+      insertObservation(db, 's-on', 2000, { type: 'decision', title: 'on record title', narrative: '', files: '', concepts: '' });
+    } finally {
+      closeEvents(db);
+    }
+
+    const out = runHook('session-start.mjs', { hook_event_name: 'SessionStart', source: 'startup', cwd: proj }, {
+      OMC_OBSERVATIONS: '1',
+      OMC_HOOK_BACKGROUND_CHILD: '1',
+      HOME: home,
+    });
+
+    expect(out).toContain('[OBSERVATION INDEX]');
+    expect(out).toContain('on record title');
+    expect(out).not.toContain('off record title');
   });
 
   it('after a compaction the memory bridge adds the index to a read again, and a startup does not', async () => {

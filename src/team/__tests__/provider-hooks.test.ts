@@ -18,7 +18,7 @@ import {
 // trust state from STUB_TRUST, so trust survives from one process to the next. STUB_LOG gets one line per request.
 // STUB_MODE: accept (default), silent-list (never answers hooks/list), silent-write (never answers config/batchWrite),
 // reject-trust (answers config/batchWrite but stores nothing), reject-trust-edit (reject-trust, and hooks.json gets a
-// user edit while the batch is handled).
+// user edit while the batch is handled), no-command-windows (hooks/list omits commandWindows).
 const STUB = String.raw`#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
@@ -39,7 +39,8 @@ function listed() {
         const key = event + '#' + groupIndex;
         const currentHash = createHash('sha256').update(JSON.stringify([event, hook.command])).digest('hex');
         const trustStatus = trust[key] === currentHash ? 'trusted' : 'untrusted';
-        hooks.push({ key, eventName: event, command: hook.command, commandWindows: hook.commandWindows, currentHash, trustStatus });
+        const commandWindows = mode === 'no-command-windows' ? undefined : hook.commandWindows;
+        hooks.push({ key, eventName: event, command: hook.command, commandWindows, currentHash, trustStatus });
       }
     });
   }
@@ -288,6 +289,18 @@ describe('installCodexHooks', () => {
     const handler = readDocument().hooks.Stop[0].hooks[0];
     expect(handler.commandWindows).toBe(`node "${script}" codex`);
     expect(String(handler.command)).toContain(`'${script}'`);
+  });
+
+  it.skipIf(isWindows)('installs and reports trusted when the script path has an apostrophe and Codex lists no commandWindows', async () => {
+    process.env.OMC_HOME = join(root, "O'Brien", 'omc-home');
+    process.env.STUB_MODE = 'no-command-windows';
+    writeFileSync(hooksPath(), userHooksFile());
+
+    const result = await installCodexHooks(options());
+
+    expect(result).toEqual({ ok: true, message: expect.stringContaining('trusts') });
+    expect(scriptPath()).toContain("O'Brien");
+    expect(await codexHooksStatus(options())).toEqual({ ok: true, message: 'trusted' });
   });
 
   it.skipIf(isWindows)('refuses on Windows when node is not on PATH, and writes nothing', async () => {

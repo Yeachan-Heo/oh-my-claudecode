@@ -473,6 +473,7 @@ export {
   readNotepad,
   getPriorityContext,
   getWorkingMemory,
+  sessionWorkingMemory,
   getManualSection,
   setPriorityContext,
   addWorkingMemoryEntry,

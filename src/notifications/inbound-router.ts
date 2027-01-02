@@ -259,6 +259,8 @@ export function resolveRoute(
 /** A message is not repeated within this window (a platform may redeliver an update after a restart). */
 const DEDUP_TTL_MS = 20 * 60 * 1000;
 const DEDUP_LIMIT = 5000;
+/** At most this many /stop marks are kept; the least recently set one goes first. */
+const STOP_MARK_LIMIT = 256;
 const DEFAULT_DEBOUNCE_MS = 1500;
 
 /** Debounce of one sender's texts in one conversation: OMC_REPLY_DEBOUNCE_MS, default 1500 ms. */
@@ -282,12 +284,15 @@ export interface InboundBatch {
    * messages it carries (its context, then its mention), so the batch is addressed by its mention, see `addressee`.
    */
   decided?: Injection;
+  /** A command that acts at once (see isUrgentCommand); the batcher sets it when it releases the batch. */
+  urgent?: boolean;
 }
 
 interface PendingBatch {
   match: RouteMatch;
   messages: InboundMessage[];
   dueAt: number;
+  urgent?: boolean;
 }
 
 /** Batches put back after a failed delivery; they are released in order once `dueAt` has passed. */
@@ -296,10 +301,30 @@ interface HeldBatch {
   batches: InboundBatch[];
 }
 
+/** A /stop that really interrupts its session, with the recipient it is typed to when that is known. */
+export interface InterruptingStop {
+  recipient?: RouteRecipient;
+}
+
+/**
+ * The latest /stop that interrupted a sender's session for one recipient: the texts of that sender accepted before it are
+ * dropped.
+ */
+interface StopMark {
+  key: string;
+  recipient: RouteRecipient | undefined;
+  /** The highest queue row of such a /stop */
+  row: number | undefined;
+  /** The acceptance order of the latest such /stop */
+  order: number;
+}
+
 /**
  * Drops repeated messages and debounces the texts of one sender in one conversation. A text that starts with "/"
  * is a command: it is not debounced, and with `slashKeepsOrder` the texts of its sender that still wait go out first.
- * Time comes from the injected clock, so tests drive it.
+ * A text whose recipient differs from the waiting texts of its sender does not join them. A /stop that interrupts also drops
+ * the texts of its sender that were accepted before it, also when they come back later. Time comes from the injected
+ * clock, so tests drive it.
  */
 export class InboundBatcher {
   private readonly seen = new Map<string, number>();
@@ -307,6 +332,10 @@ export class InboundBatcher {
   private readonly immediate: PendingBatch[] = [];
   private readonly held = new Map<string, HeldBatch>();
   private readonly dropped: InboundBatch[] = [];
+  private readonly context: InboundBatch[] = [];
+  private readonly stops: StopMark[] = [];
+  private readonly acceptOrder = new WeakMap<InboundMessage, number>();
+  private accepted = 0;
 
   constructor(
     private readonly options: {
@@ -314,6 +343,11 @@ export class InboundBatcher {
       now: () => number;
       /** Whether a command keeps its place after the sender's earlier texts (named chat tasks on). */
       slashKeepsOrder?: () => boolean;
+      /**
+       * The /stop that really interrupts the session of this message, or null. Only then its sender's waiting texts for the
+       * same recipient are dropped, and the /stop is urgent (see isUrgentCommand). Off when not given.
+       */
+      stopInterrupts?: (message: InboundMessage, match: RouteMatch) => InterruptingStop | null;
     },
   ) {}
 
@@ -323,11 +357,12 @@ export class InboundBatcher {
   }
 
   /**
-   * Routed messages not delivered yet: waiting for their debounce, due now, or put back after a failed delivery. A
-   * listener holding any of them is not idle, so a handoff does not drop them.
+   * Routed messages not delivered yet: waiting for their debounce, due now, or put back after a failed delivery; and the
+   * batches /stop dropped or handed out as context, until deliverRoutedMessages takes them. A listener holding any of them
+   * is not idle, so a handoff does not drop them.
    */
   get waiting(): number {
-    return this.pending.size + this.immediate.length + this.held.size;
+    return this.pending.size + this.immediate.length + this.held.size + this.dropped.length + this.context.length;
   }
 
   /** Adds a routed message. Returns false when the message id was seen within the dedup window. */
@@ -352,61 +387,187 @@ export class InboundBatcher {
    * order once `dueAt` has passed, and nothing else of them is released before. A put-back injection keeps its decided
    * text and is typed as it is: it is not considered again, so its context is not repeated, and a message that arrives
    * meanwhile stays in the context of the next mention. The message ids stay remembered, so a redelivery of a put-back
-   * message is still a repeat.
+   * message is still a repeat. A message that a /stop of its sender was accepted after is dropped, not put back.
    */
   requeue(batch: InboundBatch, dueAt: number): void {
-    const key = batchKey(batch.match, addressee(batch).senderId);
+    const { senderId } = addressee(batch);
+    const key = batchKey(batch.match, senderId);
+    const kept = this.dropFrom(batch, senderId, (message) => message.senderId === senderId && this.stoppedBy(key, message));
+    if (kept === undefined) return;
     const held = this.held.get(key);
     if (held === undefined) {
-      this.held.set(key, { dueAt, batches: [batch] });
+      this.held.set(key, { dueAt, batches: [kept] });
       return;
     }
-    held.batches.push(batch);
+    held.batches.push(kept);
     held.dueAt = Math.max(held.dueAt, dueAt);
   }
 
   /**
-   * Takes the batches that /stop dropped since the last call. Their messages end without an injection, and the sender
-   * of each is told that its text was not delivered.
+   * Takes what /stop took since the last call. `dropped` are batches whose messages end without an injection; their sender
+   * is told that its text was not delivered. `context` is the context of other senders that a dropped put-back injection
+   * carried: it is context again, see ChatActivation.restore.
    */
-  takeDropped(): InboundBatch[] {
-    return this.dropped.splice(0);
+  takeDropped(): { dropped: InboundBatch[]; context: InboundBatch[] } {
+    return { dropped: this.dropped.splice(0), context: this.context.splice(0) };
   }
 
   /** Queues a message that was accepted: a command at once, a text after its debounce. */
   enqueue(message: InboundMessage, match: RouteMatch): void {
     const now = this.options.now();
     const key = batchKey(match, message.senderId);
+    // Messages are ordered by acceptance, not by when the platform sent them: a message accepted later has a higher order,
+    // and a queue row is assigned at acceptance too.
+    const order = ++this.accepted;
+    this.acceptOrder.set(message, order);
     if (message.text.startsWith("/")) {
-      // /stop drops the texts of its sender that still wait for their debounce: they were sent before the stop and must not
-      // be typed after it.
-      if (STOP_COMMAND.test(message.text.trim())) {
-        const waitingTexts = this.pending.get(key);
-        if (waitingTexts) {
-          this.pending.delete(key);
-          this.dropped.push(toBatch(waitingTexts.match, waitingTexts.messages, 0));
-        }
+      const stop = this.options.stopInterrupts?.(message, match) ?? null;
+      if (stop !== null) this.markStop(key, stop, message.row, order);
+      // A /stop that interrupts drops the texts of its sender that still wait for its recipient and were sent before it:
+      // they must not be typed after it. A queued /stop (with a row) drops only the texts with a lower row, so a text sent
+      // after it stays, also when the /stop comes back after a failed attempt and has its recipient. A /stop without a row
+      // drops all of them, on its first attempt only.
+      if (stop !== null && (message.row !== undefined || message.recipient === undefined)) {
+        this.dropWaiting(match, message.senderId, stop, message.row);
       }
+      const urgent = isUrgentCommand(message.text, stop !== null);
       // A command runs after the texts this sender sent before it. Those texts are due now, so they reach the task
-      // that was selected when they were sent.
-      // An urgent command does not wait for the texts before it (see isUrgentCommand).
-      const waiting = this.options.slashKeepsOrder?.() && !isUrgentCommand(message.text) ? this.pending.get(key) : undefined;
+      // that was selected when they were sent. An urgent command does not wait for them (see isUrgentCommand).
+      const waiting = this.options.slashKeepsOrder?.() && !urgent ? this.pending.get(key) : undefined;
       if (waiting) {
         this.pending.delete(key);
         this.immediate.push(waiting);
       }
-      this.immediate.push({ match, messages: [message], dueAt: now });
+      this.immediate.push({ match, messages: [message], dueAt: now, urgent });
       return;
     }
 
+    // A text accepted before a /stop of its sender is not typed after it, also when it comes back from the queue.
+    if (this.stoppedBy(key, message)) {
+      this.dropped.push(toBatch(match, [message], 0));
+      return;
+    }
     const batch = this.pending.get(key);
-    if (batch) {
+    if (batch && sameRecipient(batch.messages[0].recipient, message.recipient)) {
       batch.match = match;
       batch.messages.push(message);
       batch.dueAt = now + this.options.debounceMs;
-    } else {
-      this.pending.set(key, { match, messages: [message], dueAt: now + this.options.debounceMs });
+      return;
     }
+    if (batch) {
+      // The waiting texts go out as they are, to the recipient they have: this text starts a batch of its own.
+      this.pending.delete(key);
+      this.immediate.push(batch);
+    }
+    this.pending.set(key, { match, messages: [message], dueAt: now + this.options.debounceMs });
+  }
+
+  /**
+   * Drops the texts of one sender that wait for the recipient of its /stop: the ones in their debounce, the ones behind a
+   * command (immediate), and the ones put back after a failure. With `stopRow` only the texts with a lower queue row are
+   * dropped; without it all of them are. A put-back injection also carries the context of other senders: that context is not
+   * dropped, it is handed out as `context`, and the sender's texts that stay go back as a batch of their own. Commands stay,
+   * and so does a text for another recipient.
+   */
+  private dropWaiting(match: RouteMatch, senderId: string, stop: InterruptingStop, stopRow?: number): void {
+    const key = batchKey(match, senderId);
+    const drops = (message: InboundMessage): boolean =>
+      message.senderId === senderId && (stopRow === undefined || (message.row !== undefined && message.row < stopRow));
+    const waitingTexts = this.pending.get(key);
+    if (waitingTexts && targetsStop(rememberedRecipient(waitingTexts.messages), stop)) {
+      const stays = this.dropMessages(waitingTexts.match, waitingTexts.messages, drops);
+      if (stays.length === 0) this.pending.delete(key);
+      else waitingTexts.messages = stays;
+    }
+    for (const batch of this.immediate.splice(0)) {
+      // A command stays where it is.
+      if (
+        batchKey(batch.match, batch.messages[0].senderId) !== key ||
+        batch.messages[0].text.startsWith("/") ||
+        !targetsStop(rememberedRecipient(batch.messages), stop)
+      ) {
+        this.immediate.push(batch);
+        continue;
+      }
+      const stays = this.dropMessages(batch.match, batch.messages, drops);
+      if (stays.length > 0) this.immediate.push({ ...batch, messages: stays });
+    }
+    const heldTexts = this.held.get(key);
+    if (heldTexts === undefined) return;
+    const kept: InboundBatch[] = [];
+    for (const batch of heldTexts.batches) {
+      if (addressee(batch).text.startsWith("/") || !targetsStop(rememberedRecipient(batch.messages, batch.decided), stop)) {
+        kept.push(batch);
+        continue;
+      }
+      const rest = this.dropFrom(batch, senderId, drops);
+      if (rest !== undefined) kept.push(rest);
+    }
+    if (kept.length === 0) this.held.delete(key);
+    else this.held.set(key, { dueAt: heldTexts.dueAt, batches: kept });
+  }
+
+  /** Moves the messages a /stop drops to `dropped`, and returns the ones that stay, in order. */
+  private dropMessages(
+    match: RouteMatch,
+    messages: InboundMessage[],
+    drops: (message: InboundMessage) => boolean,
+  ): InboundMessage[] {
+    const dropping = messages.filter(drops);
+    if (dropping.length > 0) this.dropped.push(toBatch(match, dropping, 0));
+    return messages.filter((message) => !drops(message));
+  }
+
+  /**
+   * Moves the messages of a batch that `drops` selects to `dropped`, and the context of other senders among them to
+   * `context`. Returns the batch that stays, or undefined when nothing of it stays. A decided injection is typed as it is,
+   * so the sender's texts that stay go back as a batch of their own.
+   */
+  private dropFrom(
+    batch: InboundBatch,
+    senderId: string,
+    drops: (message: InboundMessage) => boolean,
+  ): InboundBatch | undefined {
+    const dropping = batch.messages.filter(drops);
+    if (dropping.length === 0) return batch;
+    const others = batch.messages.filter((message) => message.senderId !== senderId);
+    const stays = batch.messages.filter((message) => message.senderId === senderId && !drops(message));
+    this.dropped.push(toBatch(batch.match, dropping, 0));
+    if (others.length > 0) this.context.push(toBatch(batch.match, others, 0));
+    return stays.length > 0 ? toBatch(batch.match, stays, batch.attempts) : undefined;
+  }
+
+  /**
+   * Remembers a /stop that interrupts, for its sender and recipient: the highest queue row of such a /stop (a /stop without
+   * a row keeps the row it had) and the acceptance order of the latest one.
+   */
+  private markStop(key: string, stop: InterruptingStop, row: number | undefined, order: number): void {
+    let highestRow = row;
+    const index = this.stops.findIndex((mark) => mark.key === key && sameRecipient(mark.recipient, stop.recipient));
+    if (index !== -1) {
+      const [previous] = this.stops.splice(index, 1);
+      if (previous.row !== undefined && (highestRow === undefined || previous.row > highestRow)) highestRow = previous.row;
+    }
+    this.stops.push({ key, recipient: stop.recipient, row: highestRow, order });
+    if (this.stops.length > STOP_MARK_LIMIT) this.stops.splice(0, this.stops.length - STOP_MARK_LIMIT);
+  }
+
+  /**
+   * Whether a /stop of the sender, accepted after the message, drops it. A message with a queue row is dropped by a /stop
+   * with a higher row; a message without one by a /stop accepted after it. Only a /stop for the message's recipient counts,
+   * see targetsStop. A command is never dropped here: it stays, as in dropWaiting.
+   */
+  private stoppedBy(key: string, message: InboundMessage): boolean {
+    if (message.text.startsWith("/")) return false;
+    const order = this.acceptOrder.get(message);
+    return this.stops.some(
+      (mark) =>
+        mark.key === key &&
+        targetsStop(message.recipient, { recipient: mark.recipient }) &&
+        (message.row !== undefined
+          ? mark.row !== undefined && message.row < mark.row
+          : order !== undefined && order < mark.order),
+    );
   }
 
   /**
@@ -425,10 +586,10 @@ export class InboundBatcher {
     }
     for (const batch of this.immediate.splice(0)) {
       // Held texts of the sender go first, except that an urgent command is not held behind them.
-      if (!isUrgentCommand(batch.messages[0].text) && blocked.has(batchKey(batch.match, batch.messages[0].senderId))) {
+      if (!batch.urgent && blocked.has(batchKey(batch.match, batch.messages[0].senderId))) {
         this.immediate.push(batch);
       } else {
-        out.push(toBatch(batch.match, batch.messages, 0));
+        out.push({ ...toBatch(batch.match, batch.messages, 0), urgent: batch.urgent === true });
       }
     }
     for (const [key, batch] of this.pending) {
@@ -453,14 +614,41 @@ export class InboundBatcher {
   }
 }
 
-/** Commands that act at once and do not wait for the sender's texts: /stop interrupts the session, /approve and /deny decide its approval. */
-const URGENT_COMMAND = /^\/(stop|approve|deny)(@\w+)?(\s|$)/i;
-/** The stop command: it also drops the sender's texts that still wait for their debounce. */
+/** Commands that act at once and do not wait for the sender's texts: /approve and /deny decide the session's approval. */
+const URGENT_COMMAND = /^\/(approve|deny)(@\w+)?(\s|$)/i;
 const STOP_COMMAND = /^\/stop(@\w+)?(\s|$)/i;
+/**
+ * Whether a text is a command that acts at once: /approve and /deny always, /stop only when it interrupts its session
+ * (`stopInterrupts`). A /stop that does not interrupt is an ordinary command: with named chat tasks (`slashKeepsOrder`) it
+ * waits for the texts before it.
+ */
+export function isUrgentCommand(text: string, stopInterrupts: boolean): boolean {
+  const trimmed = text.trim();
+  return URGENT_COMMAND.test(trimmed) || (stopInterrupts && STOP_COMMAND.test(trimmed));
+}
 
-/** Whether a text is one of the commands that act at once (see URGENT_COMMAND). */
-export function isUrgentCommand(text: string): boolean {
-  return URGENT_COMMAND.test(text.trim());
+/** Whether two recipients name the same place. Two messages with no recipient have the same one; a message with none does not match one that has it. */
+function sameRecipient(a: RouteRecipient | undefined, b: RouteRecipient | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b;
+  if (a.kind === "pane") return b.kind === "pane" && a.paneId === b.paneId;
+  return b.kind === "task" && a.name === b.name && a.paneId === b.paneId && a.server === b.server;
+}
+
+/**
+ * The recipient a batch was first attempted for: a put-back injection keeps the one of its mention, any other batch the one
+ * of its first message that has one. Undefined when nothing of it was attempted.
+ */
+export function rememberedRecipient(messages: readonly InboundMessage[], decided?: Injection): RouteRecipient | undefined {
+  if (decided !== undefined) return messages[messages.length - 1].recipient;
+  return messages.find((message) => message.recipient !== undefined)?.recipient;
+}
+
+/**
+ * Whether a waiting text goes where a /stop is typed. A text never attempted goes to the recipient its sender has selected
+ * at its delivery, the one the /stop goes to as well.
+ */
+function targetsStop(remembered: RouteRecipient | undefined, stop: InterruptingStop): boolean {
+  return remembered === undefined || stop.recipient === undefined || sameRecipient(remembered, stop.recipient);
 }
 
 function dedupKey(message: InboundMessage): string {
@@ -628,6 +816,17 @@ export class ChatActivation {
     }
     this.history.set(key, history);
     return { injections, released };
+  }
+
+  /**
+   * Puts messages back as the context of a conversation, before the context it holds: a put-back injection that a /stop
+   * dropped gives back the context of other senders. Returns the messages the history limit drops, so their rows end.
+   */
+  restore(match: RouteMatch, messages: readonly InboundMessage[]): InboundMessage[] {
+    const history = [...messages, ...(this.history.get(match.key) ?? [])];
+    const released = history.splice(0, Math.max(0, history.length - match.route.historyLimit));
+    this.history.set(match.key, history);
+    return released;
   }
 
   /**

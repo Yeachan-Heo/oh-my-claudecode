@@ -11,16 +11,24 @@ import { searchMemoryWiki, memoryIndexEnabled, globalWikiDir } from '../wiki/mem
 import { utilityEnabled } from '../../lib/memory-utility/observations.js';
 import { utilityEffects } from '../../lib/memory-utility/projection.js';
 import { getWikiDir, hasActiveLifecycle, readPageFile } from '../wiki/storage.js';
+import type { WikiOrigin } from '../wiki/types.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { changesBlock, keepChangesFit, cpSlice, hintBlock, pointerBlock, precompactBlock, recalledBlock, recalledItemsFit, type ChangeItem, type MemoryItem, type PointerItem } from './format.js';
 import { isNoRecallTurn, isPastQuestion, maskMemoryText, recallGate, recallMode, redactSecrets, sanitizeQuery, userPromptWords, type RecallMode } from './gate.js';
-import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, sha256Of, wordsOf, type Candidate } from './candidates.js';
+import {
+  consentedPagesOf, dayOf, eligibleItemsOf, identifiedDirectivesOf, identifiedNotesOf, loadApprovedCandidates, overlapScore, rankCandidateOf,
+  sha256Of, shownTextOf, topicQueryOf, wordsOf, type Candidate,
+} from './candidates.js';
+import { approvableOf } from '../../features/memory/approvable.js';
+import { listLiveClaims } from '../wiki/claims.js';
+import { loadProjectMemory } from '../project-memory/storage.js';
 import { rankMemory, type MemoryRankCandidate } from '../wiki/memory-rank.js';
 import { appendShadow, type ShadowRow } from './log.js';
 import {
   hintFor, judgeConfigFrom, JUDGE_TIMEOUT_MS, rerankConfigFrom, rerankScores, selectRelevant, summarizeHits,
   type JudgeConfig, type JudgeFailure,
 } from './judge.js';
-import { DEDUPE_TURNS, expireDedupe, readState, writeState, type RecallState } from './state.js';
+import { DEDUPE_TURNS, expireDedupe, readState, writeState, type InjectedRecord, type RecallState } from './state.js';
 import { autoRecallServiceOf, externalRecallText } from './external.js';
 import { memoryEgress } from '../../lib/external-policy.js';
 import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
@@ -86,6 +94,8 @@ interface FreeHit {
   judgeText: string;
   /** Only a page with `recall: true` may have its text sent to the judge or the reranker or put in the context. */
   recall: boolean;
+  /** Who wrote the page; a page without an origin is the owner's. */
+  origin: WikiOrigin;
   /** Day the page was created, YYYY-MM-DD, for the ranking. */
   created: string;
 }
@@ -111,9 +121,14 @@ export function externalAutoRecallOn(cwd: string, root: string, env: NodeJS.Proc
   return autoRecallServiceOf(cwd, root, env) !== null;
 }
 
-export function dedupedRecently(state: RecallState, id: string): boolean {
+/**
+ * Whether an approved item was shown within the dedupe window, by a prompt or by the session start. `sha256` is the text's current
+ * digest: when given (under OMC_MEMORY=1), a text that changed since it was shown is not in the window, so the new text comes back.
+ */
+export function dedupedRecently(state: RecallState, id: string, sha256?: string): boolean {
   const record = state.injected[id];
-  return record !== undefined && state.turn - record.turn < DEDUPE_TURNS;
+  if (record === undefined || state.turn - record.turn >= DEDUPE_TURNS) return false;
+  return sha256 === undefined || record.sha256 === sha256;
 }
 
 /** A wiki hit injected, or shown as a title, within the dedupe window. A title is not injected content, so it is kept apart. */
@@ -133,19 +148,64 @@ function judgeBudget(deadline: number | undefined): number {
   return Math.max(0, Math.min(JUDGE_TIMEOUT_MS, deadline - JUDGE_RESERVE_MS - Date.now()));
 }
 
+/** The text a reminder gives for an item that is still stored but no longer approved: its new text is not shown. */
+const UNAPPROVED_TEXT = 'not approved now, so its current text is not shown';
+
+/**
+ * The public ids of the items the memory holds now, approved or not, as eligibleItemsOf lists them. Under OMC_MEMORY=1 a recorded item
+ * missing from the approved items is then reported as unapproved, not as removed. Only the ids are taken from the list.
+ */
+async function storedIdsOf(root: string, now: number): Promise<Set<string>> {
+  const eligible = await eligibleItemsOf(root, now);
+  const ids = new Set<string>();
+  const held = new Set<string>();
+  for (const item of eligible) {
+    if (item.approvable.kind === 'page') {
+      ids.add(`${item.scope === 'global' ? 'global' : 'wiki'}:${item.approvable.entryId.replace(/\.md$/, '')}`);
+    } else {
+      held.add(item.approvable.entryId);
+    }
+  }
+  const named = (id: string, entryId: string): void => {
+    if (held.has(entryId)) ids.add(id);
+  };
+  for (const claim of listLiveClaims(root)) {
+    named(`claim:${claim.frontmatter.id}`, approvableOf({ kind: 'claim', claim }).entryId);
+  }
+  const memory = await loadProjectMemory(root);
+  for (const { id, directive } of identifiedDirectivesOf(root, memory)) {
+    named(id, approvableOf({ kind: 'directive', directive }).entryId);
+  }
+  for (const { id, note } of identifiedNotesOf(root, memory)) {
+    named(id, approvableOf({ kind: 'note', note }).entryId);
+  }
+  return ids;
+}
+
 /**
  * Reminders for injected items that were removed or whose text changed. A removed item gets one line; a changed
- * item gets its before and after. Nothing is updated here: the caller applies a reminder's record change only when
- * the reminder is shown, so an item that did not fit the block is reported on a later turn.
+ * item gets its before and after. `stored` (OMC_MEMORY=1 only) holds the ids of the items still in memory: an item
+ * in it that is no longer approved is reported without its new text, not as removed. Nothing is updated here: the caller
+ * applies a reminder's record change only when the reminder is shown, so an item that did not fit the block is reported on a later turn.
  */
-function reminders(state: RecallState, byId: Map<string, Candidate>, mask: (text: string) => string): Reminder[] {
+function reminders(
+  state: RecallState,
+  byId: Map<string, Candidate>,
+  mask: (text: string) => string,
+  stored: ReadonlySet<string> | null,
+): Reminder[] {
   const found: Reminder[] = [];
   for (const [id, record] of Object.entries(state.injected)) {
     const current = byId.get(id);
-    if (!current) {
+    if (!current && stored?.has(id)) {
+      found.push({
+        change: { id, before: mask(record.preview), after: UNAPPROVED_TEXT },
+        apply: () => { delete state.injected[id]; },
+      });
+    } else if (!current) {
       found.push({ change: { id, removed: true }, apply: () => { delete state.injected[id]; } });
     } else if (current.sha256 !== record.sha256) {
-      const preview = cpSlice(mask(current.text), PREVIEW_CHARS);
+      const preview = cpSlice(mask(shownTextOf(current)), PREVIEW_CHARS);
       found.push({
         change: { id, before: mask(record.preview), after: preview },
         apply: () => { state.injected[id] = { ...record, sha256: current.sha256, preview }; },
@@ -190,10 +250,11 @@ function previewAround(content: string, query: string, hitOffset: number): strin
 }
 
 /**
- * A wiki hit as memory-rank.ts reads it: its preview is the text the ranker sees. Its title is the masked title.
+ * A wiki hit as memory-rank.ts reads it: its preview is the text the ranker sees. Its title is the masked title. A hit of the
+ * global library (`global:` id) belongs to no project, as rankCandidateOf gives it.
  */
 function freeRankOf(hit: FreeHit, project: string): MemoryRankCandidate {
-  return { id: hit.id, project, scope: 'project', kind: 'wiki', title: hit.title, aliases: [], tags: [], body: hit.text, created: hit.created };
+  return rankCandidateOf({ id: hit.id, title: hit.title, text: hit.text, sha256: sha256Of(hit.text), kind: 'wiki', created: hit.created }, project);
 }
 
 /**
@@ -215,8 +276,8 @@ function rankedBy<T extends { id: string }>(
 
 /**
  * Wiki search hits that are served: not conflicted, not superseded or withdrawn, and not past their valid_until. The local
- * gate searches the index without vectors or writes, and shows no title of a page the team or an import wrote. `egress` is the
- * memory egress of the prompt, which the search applies to its vectors.
+ * gate searches the index without vectors or writes. `egress` is the memory egress of the prompt, which the search applies to
+ * its vectors. The caller decides from `origin` which titles may be shown.
  */
 async function freeHits(
   root: string,
@@ -249,7 +310,6 @@ async function freeHits(
     // The page is read from its own file: a hit in the global library is not a page of the project wiki.
     const page = readPageFile(match.doc.path, basename(match.doc.path));
     if (!page || page.frontmatter.conflicted || !hasActiveLifecycle(page)) continue;
-    if (local && (page.frontmatter.origin === 'team' || page.frontmatter.origin === 'imported')) continue;
     const validUntil = page.frontmatter.valid_until ? Date.parse(page.frontmatter.valid_until) : Number.NaN;
     if (!Number.isNaN(validUntil) && validUntil <= now) continue;
     const maskedContent = maskMemoryText(page.content, literals);
@@ -261,6 +321,8 @@ async function freeHits(
       text: cpSlice(previewAround(maskedContent, query, match.citation.offset), PREVIEW_CHARS),
       judgeText: cpSlice(previewAround(redactedContent, query, match.citation.offset), PREVIEW_CHARS),
       recall: page.frontmatter.recall === true,
+      // A page without an origin that an import wrote is marked by its imported tag, not taken for the owner's.
+      origin: page.frontmatter.origin ?? (page.frontmatter.tags.includes('imported') ? 'imported' : 'owner'),
       created: dayOf(Date.parse(page.frontmatter.created), now),
     });
   }
@@ -341,7 +403,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const state: RecallState = { ...stored, turn: stored.turn + 1 };
   // Memory utility (OMC_MEMORY_UTILITY=1): an attenuated item is left out of automatic recall, never deleted.
   const attenuated = attenuatedIds(input.utilityRoot, env);
-  const allCandidates = (await loadApprovedCandidates(input.root, now)).map(candidate => ({
+  const allCandidates = (await loadApprovedCandidates(input.root, now, env)).map(candidate => ({
     ...candidate,
     title: mask(candidate.title),
     text: mask(candidate.text),
@@ -350,25 +412,30 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   // compaction already show them, so the hook does not repeat them on every prompt.
   const gate = recallGate(env, externalAutoRecallOn(input.cwd, input.root, env));
   const local = gate === 'local';
+  const memoryOn = memorySwitch('memory', env);
   const candidates = allCandidates.filter(candidate => !attenuated.has(candidate.id) && !(local && candidate.kind === 'directive'));
   const byId = new Map(allCandidates.map(candidate => [candidate.id, candidate]));
 
-  const reminding = reminders(state, byId, mask);
+  // Under OMC_MEMORY=1 the stored ids are read only when a recorded item is missing from the approved items.
+  const storedIds = memoryOn && Object.keys(state.injected).some(id => !byId.has(id)) ? await storedIdsOf(input.root, now) : null;
+  const reminding = reminders(state, byId, mask, storedIds);
   const pastOK = gate !== 'escalate' || isPastQuestion(words);
   const query = sanitizeQuery(words);
+  // The search and the ranking take the topic of the prompt: the words of a question are not counted against the entries.
+  const topic = topicQueryOf(query);
   const queryWords = wordsOf(query);
   // The local gate ranks with memory-rank.ts, which drops a weak match; the other gates count the words they share.
   const scored = pastOK
     ? local
-      ? rankedBy(candidates, candidate => rankCandidateOf(candidate, input.root), query, input.root, now)
+      ? rankedBy(candidates, candidate => rankCandidateOf(candidate, input.root), topic, input.root, now)
       : candidates
         .map(candidate => ({ item: candidate, score: overlapScore(queryWords, candidate) }))
         .filter(hit => hit.score >= MIN_HIT)
         .sort((a, b) => b.score - a.score)
     : [];
   // Dedupe before the cut: an item recalled in the last turns does not take one of the three places.
-  const hits = scored.filter(hit => !dedupedRecently(state, hit.item.id)).slice(0, MAX_ITEMS);
-  const approvedItems: MemoryItem[] = hits.map(hit => ({ id: hit.item.id, text: hit.item.text }));
+  const hits = scored.filter(hit => !dedupedRecently(state, hit.item.id, memoryOn ? hit.item.sha256 : undefined)).slice(0, MAX_ITEMS);
+  const approvedItems: MemoryItem[] = hits.map(hit => ({ id: hit.item.id, text: shownTextOf(hit.item) }));
   const approvedIds = new Set(approvedItems.map(item => item.id));
 
   // The local gate sends nothing beyond this machine: no judge, reranker, vectors or external service.
@@ -387,15 +454,21 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   const externalSearch = mode === 'on' && pastOK && !local && judgeBudget(input.deadline) > 0
     ? externalRecallText(input.cwd, input.root, query, env, mask).catch(() => null)
     : null;
-  if (pastOK && !strong && !deterministic) {
+  if (pastOK && !strong && !deterministic && topic !== '') {
     // A wiki page that is already approved is injected from its approved text only, once.
-    const found = (await freeHits(input.root, query, now, secrets.literals, local, egress, input.signal))
-      .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id));
+    const found = (await freeHits(input.root, topic, now, secrets.literals, local, egress, input.signal))
+      .filter(hit => !attenuated.has(hit.id) && !byId.has(hit.id) && !dedupedFreeRecently(state, hit.id))
+      // The local gate and OMC_MEMORY=1 show no title of a page the team or an import wrote.
+      .filter(hit => !(local || memoryOn) || (hit.origin !== 'team' && hit.origin !== 'imported'));
     // The local gate keeps the hits memory-rank.ts scores, best first; the other gates keep the search order.
-    const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), query, input.root, now).map(hit => hit.item) : found;
+    const freeFound = local ? rankedBy(found, hit => freeRankOf(hit, input.root), topic, input.root, now).map(hit => hit.item) : found;
     // The judge budget is what is left after the search.
     const timeoutMs = judgeBudget(input.deadline);
-    if (freeFound.length > 0 && timeoutMs > 0) {
+    if (freeFound.length > 0 && timeoutMs > 0 && memoryOn) {
+      // Under OMC_MEMORY=1 no hit is judged or reranked: page text is injected only once approved (loadApprovedCandidates),
+      // so the hits are shown as titles.
+      if (approvedItems.length === 0) pointed = freeFound;
+    } else if (freeFound.length > 0 && timeoutMs > 0) {
       // Only pages with `recall: true` have their text judged or reranked; the other hits are shown as titles.
       const judgeable = freeFound.filter(hit => hit.recall);
       if (judge || !rerank) {
@@ -454,7 +527,7 @@ export async function runRecall(input: RecallInput): Promise<RecallResult> {
   for (const item of shown) {
     if (approvedIds.has(item.id)) {
       const candidate = byId.get(item.id);
-      if (candidate) state.injected[item.id] = { turn: state.turn, sha256: candidate.sha256, preview: cpSlice(candidate.text, PREVIEW_CHARS) };
+      if (candidate) state.injected[item.id] = { turn: state.turn, sha256: candidate.sha256, preview: cpSlice(shownTextOf(candidate), PREVIEW_CHARS) };
     } else if (item.id !== SUMMARY_ID) {
       state.freeInjected[item.id] = { turn: state.turn, sha256: sha256Of(item.text), preview: cpSlice(item.text, PREVIEW_CHARS) };
     }
@@ -499,6 +572,7 @@ export async function preCompactText(root: string, sessionId: string): Promise<s
   const secrets = loadSecretLiterals();
   if (secrets.notice) return '';
   const state = readState(root, sessionId);
+  const memoryOn = memorySwitch('memory', process.env);
   let approved: Set<string>;
   try {
     approved = new Set((await loadApprovedCandidates(root, Date.now())).map(candidate => candidate.id));
@@ -506,17 +580,17 @@ export async function preCompactText(root: string, sessionId: string): Promise<s
     return '';
   }
   const entries = Object.entries({ ...state.freeInjected, ...state.injected })
-    .filter(([id]) => servedAtCompaction(root, id, approved))
+    .filter(([id]) => servedAtCompaction(root, id, approved, memoryOn))
     .sort((a, b) => a[1].turn - b[1].turn);
   return precompactBlock(entries.map(([id, record]) => ({ id, preview: maskMemoryText(record.preview, secrets.literals) })));
 }
 
 /**
  * Whether a stored item is still served. A claim, directive or note is served while the approved items have it; a wiki or
- * library page is checked by pageStillServed.
+ * library page is checked by pageStillServed. Under OMC_MEMORY=1 only the approved items are served, pages included.
  */
-function servedAtCompaction(root: string, id: string, approved: ReadonlySet<string>): boolean {
-  if (id.startsWith('claim:') || id.startsWith('directive:') || id.startsWith('note:')) return approved.has(id);
+function servedAtCompaction(root: string, id: string, approved: ReadonlySet<string>, memoryOn: boolean): boolean {
+  if (memoryOn || id.startsWith('claim:') || id.startsWith('directive:') || id.startsWith('note:')) return approved.has(id);
   return pageStillServed(root, id);
 }
 
@@ -537,4 +611,40 @@ function pageStillServed(root: string, id: string): boolean {
 /** After a compaction the injected text may be gone from the context: the next turn may inject it again. */
 export function postCompactClear(root: string, sessionId: string): void {
   expireDedupe(root, sessionId);
+}
+
+/**
+ * An approved item the session start wrote out: its id, the sha256 of its approved text as the start read it, and the text it showed
+ * (the shown text with its automatic label, as the start wrote it).
+ */
+export interface ShownPage {
+  id: string;
+  sha256: string;
+  preview: string;
+}
+
+/** Whether an id names a wiki page, of the project or of the library (see eligiblePagesOf). */
+function isPageId(id: string): boolean {
+  return id.startsWith('wiki:') || id.startsWith('global:');
+}
+
+/**
+ * Records the approved items that the session start showed, so the prompts of the session do not show them again within the dedupe
+ * window. The caller runs it once the blocks are in the hook output. A page whose approved text changed since the start read it is
+ * not recorded: a page is checked again here. A rule (a note or a directive) is not checked again: the start chose it from the
+ * approved items just before. `afterCompact` marks the records of a start after a compaction (see InjectedRecord.moment); a clear is
+ * not marked, since no PostCompact follows it. Nothing is recorded when the secret store is unreadable, because the recall then
+ * selects nothing either.
+ */
+export function recordShownApproved(root: string, sessionId: string, shown: ShownPage[], afterCompact = false): void {
+  const secrets = loadSecretLiterals();
+  if (secrets.notice || shown.length === 0) return;
+  const pages = new Map(consentedPagesOf(root, Date.now()).pages.map(page => [page.id, page]));
+  const state = readState(root, sessionId);
+  for (const { id, sha256, preview } of shown) {
+    if (isPageId(id) && pages.get(id)?.sha256 !== sha256) continue;
+    const record: InjectedRecord = { turn: state.turn, sha256, preview: cpSlice(maskMemoryText(preview, secrets.literals), PREVIEW_CHARS) };
+    state.injected[id] = afterCompact ? { ...record, moment: 'after-compact' } : record;
+  }
+  writeState(root, sessionId, state);
 }

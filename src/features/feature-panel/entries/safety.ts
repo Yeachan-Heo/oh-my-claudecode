@@ -505,6 +505,7 @@ const group: GroupFile = {
       summary: 'Mark a session with omc: off-record, and OMC sends nothing from it and learns nothing from it.',
       switch: { kind: 'env', env: 'OMC_OFF_RECORD', on: '1', off: '0' },
       whenUnset: { state: 'off' },
+      reader: 'MEMORY_OFF_RECORD',
       effects: [
         {
           kind: 'blocks',
@@ -696,14 +697,14 @@ const group: GroupFile = {
         kind: 'manual',
         env: 'OMC_SPEND_CEILING_TOKENS',
         readByOmc: true,
-        howTo: 'Set OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD to a positive number, in your shell or in settings.json; a shell value wins. omc team reads both. A dollar ceiling also needs OMC_PRICING_FILE, or every team start is refused (spend_price_unknown).',
+        howTo: 'Set OMC_SPEND_CEILING_TOKENS or OMC_SPEND_CEILING_USD to a positive number, in your shell or in settings.json; a shell value wins. omc team reads both. A dollar ceiling uses built-in prices; OMC_PRICING_FILE adds or replaces models. A damaged file refuses every start; an unpriced model refuses while it has spend in the window (spend_price_unknown).',
       },
       whenUnset: { state: 'off' },
       effects: [
         {
           kind: 'blocks',
           when: 'on',
-          text: 'Agent and team launches that would go over the ceiling are refused, in soft mode too. Soft mode lets through a launch with no bound, with a warning.',
+          text: 'Agent and team launches that would go over the ceiling are refused, in soft mode too. Soft mode lets through a launch with no bound, with a warning. Without the plugin only team launches are checked.',
         },
         {
           kind: 'blocks',

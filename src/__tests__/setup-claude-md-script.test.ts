@@ -8,12 +8,13 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const REPO_ROOT = join(__dirname, '..', '..');
 const SETUP_SCRIPT = join(REPO_ROOT, 'scripts', 'setup-claude-md.sh');
@@ -134,7 +135,7 @@ user-invocable: false
 }
 
 function createPluginFixture(claudeMdContent: string) {
-  const root = mkdtempSync(join(tmpdir(), 'omc-setup-claude-md-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-setup-claude-md-')));
   tempRoots.push(root);
 
   const pluginRoot = join(root, 'plugin');
@@ -167,6 +168,193 @@ afterEach(() => {
     }
   }
 });
+const EXCLUDE_TEST_CLAUDE_MD = `<!-- OMC:START -->
+<!-- OMC:VERSION:9.9.9 -->
+
+# Canonical CLAUDE
+Use the real docs file.
+<!-- OMC:END -->
+`;
+const EXCLUDE_BEGIN_MARKER = '# BEGIN OMC local artifacts';
+const EXCLUDE_END_MARKER = '# END OMC local artifacts';
+const EXCLUDE_SEED = 'node_modules/\n';
+const WIKI_SHARED_RULES = ['!.omc/wiki-shared/', '!.omc/wiki-shared/**'];
+// The block as written before the wiki-shared rules existed.
+const BLOCK_BEFORE_WIKI_SHARED = [
+  EXCLUDE_BEGIN_MARKER,
+  '!/.omc/',
+  '.omc/*',
+  '!.omc/skills/',
+  '!.omc/skills/**',
+  '.omx/',
+  EXCLUDE_END_MARKER,
+].join('\n') + '\n';
+// The block as written before the .omx/ rule existed.
+const BLOCK_BEFORE_OMX = [
+  EXCLUDE_BEGIN_MARKER,
+  '!/.omc/',
+  '.omc/*',
+  '!.omc/skills/',
+  '!.omc/skills/**',
+  EXCLUDE_END_MARKER,
+].join('\n') + '\n';
+
+interface ExcludeFixture {
+  projectRoot: string;
+  homeRoot: string;
+  scriptPath: string;
+  excludePath: string;
+}
+
+function excludeTestEnv(homeRoot: string): NodeJS.ProcessEnv {
+  return { ...process.env, HOME: homeRoot, USERPROFILE: homeRoot, OMC_HOME: join(homeRoot, 'omc-home') };
+}
+
+/** A plugin checkout and a git repository with the given exclude file content, or none when it is omitted. */
+function gitProjectFixture(excludeSeed?: string): ExcludeFixture {
+  const fixture = createPluginFixture(EXCLUDE_TEST_CLAUDE_MD);
+  const init = spawnSync('git', ['init'], { cwd: fixture.projectRoot, env: excludeTestEnv(fixture.homeRoot), encoding: 'utf-8' });
+  expect(init.status).toBe(0);
+  const excludePath = join(fixture.projectRoot, '.git', 'info', 'exclude');
+  if (excludeSeed !== undefined) writeFileSync(excludePath, excludeSeed);
+  return { ...fixture, excludePath };
+}
+
+function runLocalSetup(fixture: ExcludeFixture) {
+  return spawnSync('bash', [fixture.scriptPath, 'local'], {
+    cwd: fixture.projectRoot,
+    env: excludeTestEnv(fixture.homeRoot),
+    encoding: 'utf-8',
+  });
+}
+
+/** The rule lines between the block markers, in file order. */
+function blockRules(text: string): string[] {
+  const lines = text.split('\n');
+  const begin = lines.indexOf(EXCLUDE_BEGIN_MARKER);
+  const end = lines.indexOf(EXCLUDE_END_MARKER);
+  expect(begin).toBeGreaterThanOrEqual(0);
+  expect(end).toBeGreaterThan(begin);
+  return lines.slice(begin + 1, end);
+}
+
+function checkIgnore(fixture: ExcludeFixture, path: string) {
+  return spawnSync('git', ['check-ignore', '-v', path], {
+    cwd: fixture.projectRoot,
+    env: excludeTestEnv(fixture.homeRoot),
+    encoding: 'utf-8',
+  });
+}
+
+/** Exit status only: 1 when the path is not ignored. With `-v` a negation rule counts as a match and exits 0. */
+function checkIgnoreQuiet(fixture: ExcludeFixture, path: string) {
+  return spawnSync('git', ['check-ignore', '-q', path], {
+    cwd: fixture.projectRoot,
+    env: excludeTestEnv(fixture.homeRoot),
+    encoding: 'utf-8',
+  });
+}
+
+/** Pages under .omc/wiki/ stay ignored by git, and pages under .omc/wiki-shared/ are not ignored. */
+function expectTeamWikiTrackable(fixture: ExcludeFixture): void {
+  const files = ['.omc/wiki/private.md', '.omc/wiki-shared/team.md'];
+  for (const file of files) {
+    const target = join(fixture.projectRoot, file);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, `# ${file}\n`);
+  }
+
+  const privateIgnored = checkIgnore(fixture, '.omc/wiki/private.md');
+  expect(privateIgnored.status).toBe(0);
+  expect(privateIgnored.stdout).toContain('.omc/*');
+
+  expect(checkIgnoreQuiet(fixture, '.omc/wiki-shared/team.md').status).toBe(1);
+
+  const untracked = spawnSync('git', ['ls-files', '--others', '--exclude-standard'], {
+    cwd: fixture.projectRoot,
+    env: excludeTestEnv(fixture.homeRoot),
+    encoding: 'utf-8',
+  });
+  expect(untracked.status).toBe(0);
+  expect(untracked.stdout).toContain('.omc/wiki-shared/team.md');
+  expect(untracked.stdout).not.toContain('.omc/wiki/private.md');
+}
+
+describe('local git exclude keeps the team wiki trackable', () => {
+  it('writes a new block with the wiki-shared rules after the skills rules, and the private wiki stays ignored', () => {
+    const fixture = gitProjectFixture(EXCLUDE_SEED);
+
+    const result = runLocalSetup(fixture);
+    expect(result.status).toBe(0);
+    expect(blockRules(readFileSync(fixture.excludePath, 'utf-8'))).toEqual([
+      '!/.omc/',
+      '.omc/*',
+      '!.omc/skills/',
+      '!.omc/skills/**',
+      '.omx/',
+      ...WIKI_SHARED_RULES,
+    ]);
+    expectTeamWikiTrackable(fixture);
+  });
+
+  it('completes a block written before the wiki-shared rules, with the same bytes as a new block', () => {
+    const fresh = gitProjectFixture(EXCLUDE_SEED);
+    expect(runLocalSetup(fresh).status).toBe(0);
+
+    const upgraded = gitProjectFixture(`${EXCLUDE_SEED}\n${BLOCK_BEFORE_WIKI_SHARED}`);
+    const result = runLocalSetup(upgraded);
+    expect(result.status).toBe(0);
+    expect(`${result.stdout}\n${result.stderr}`).toContain('Updated OMC git exclude');
+
+    expect(readFileSync(upgraded.excludePath, 'utf-8')).toBe(readFileSync(fresh.excludePath, 'utf-8'));
+    expectTeamWikiTrackable(upgraded);
+  });
+
+  it('completes a block written before the .omx/ rule, with the same bytes as a new block', () => {
+    const fresh = gitProjectFixture(EXCLUDE_SEED);
+    expect(runLocalSetup(fresh).status).toBe(0);
+
+    const upgraded = gitProjectFixture(`${EXCLUDE_SEED}\n${BLOCK_BEFORE_OMX}`);
+    const result = runLocalSetup(upgraded);
+    expect(result.status).toBe(0);
+
+    expect(readFileSync(upgraded.excludePath, 'utf-8')).toBe(readFileSync(fresh.excludePath, 'utf-8'));
+    expectTeamWikiTrackable(upgraded);
+  });
+
+  it('does not repeat any rule when setup runs again, for a new block and for a completed one', () => {
+    const fresh = gitProjectFixture(EXCLUDE_SEED);
+    expect(runLocalSetup(fresh).status).toBe(0);
+    const freshAfterFirst = readFileSync(fresh.excludePath, 'utf-8');
+    const freshAgain = runLocalSetup(fresh);
+    expect(freshAgain.status).toBe(0);
+    expect(`${freshAgain.stdout}\n${freshAgain.stderr}`).toContain('OMC git exclude already configured');
+    expect(readFileSync(fresh.excludePath, 'utf-8')).toBe(freshAfterFirst);
+
+    const upgraded = gitProjectFixture(`${EXCLUDE_SEED}\n${BLOCK_BEFORE_WIKI_SHARED}`);
+    expect(runLocalSetup(upgraded).status).toBe(0);
+    const upgradedAfterFirst = readFileSync(upgraded.excludePath, 'utf-8');
+    const upgradedAgain = runLocalSetup(upgraded);
+    expect(upgradedAgain.status).toBe(0);
+    expect(`${upgradedAgain.stdout}\n${upgradedAgain.stderr}`).toContain('OMC git exclude already configured');
+    expect(readFileSync(upgraded.excludePath, 'utf-8')).toBe(upgradedAfterFirst);
+    expect(upgradedAfterFirst.match(/^!\.omc\/wiki-shared\/$/gm)).toHaveLength(1);
+    expect(upgradedAfterFirst.match(/^!\.omc\/wiki-shared\/\*\*$/gm)).toHaveLength(1);
+    expect(upgradedAfterFirst.match(/^# BEGIN OMC local artifacts$/gm)).toHaveLength(1);
+  });
+
+  it('closes a block that lost its end marker with the missing rules, and keeps the lines it had', () => {
+    const fixture = gitProjectFixture(`${EXCLUDE_SEED}\n${EXCLUDE_BEGIN_MARKER}\n!/.omc/\n.omc/*\n!.omc/skills/\n!.omc/skills/**\n.omx/\n`);
+
+    const result = runLocalSetup(fixture);
+    expect(result.status).toBe(0);
+    expect(readFileSync(fixture.excludePath, 'utf-8')).toBe(
+      `${EXCLUDE_SEED}\n${EXCLUDE_BEGIN_MARKER}\n!/.omc/\n.omc/*\n!.omc/skills/\n!.omc/skills/**\n.omx/\n` +
+        `!.omc/wiki-shared/\n!.omc/wiki-shared/**\n${EXCLUDE_END_MARKER}\n`,
+    );
+  });
+});
+
 describe('setup-claude-md.sh committed plugin shipping surface (issue #3476)', () => {
   it('tracks the coordinator artifact required by plugin setup', () => {
     const result = spawnSync('git', ['ls-files', '--error-unmatch', '--', COMMITTED_COORDINATOR], {
@@ -635,7 +823,7 @@ Use the real docs file.
     expect(excludeContents.match(/# BEGIN OMC local artifacts/g)).toHaveLength(1);
     expect(excludeContents.match(/^\.omx\/$/gm)).toHaveLength(1);
     expect(`${result.stdout}
-${result.stderr}`).toContain('Updated OMC git exclude for local OMX artifacts');
+${result.stderr}`).toContain('Updated OMC git exclude for local OMC/OMX artifacts');
   });
 
   it('does not duplicate the local git exclude block on repeated local setup runs', () => {

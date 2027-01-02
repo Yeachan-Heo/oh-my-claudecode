@@ -5,10 +5,13 @@ import os from 'os';
 import path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { secretsDir, setSecret } from '../../../../scripts/lib/secret-store.mjs';
+import { approveEntry } from '../../../features/memory/approvals.js';
+import { readEntry } from '../../../features/memory/entries.js';
 import { saveProjectMemory } from '../../project-memory/storage.js';
 import { writePage } from '../../wiki/storage.js';
 import type { WikiPage } from '../../wiki/types.js';
 import { recallHandlePath, runRecallWorker, startRecallWorker } from '../async.js';
+import { sha256Of } from '../candidates.js';
 import type { ModelRunner } from '../selector.js';
 import { readState, writeState } from '../state.js';
 
@@ -94,6 +97,13 @@ function approvedPage(summary: string, filename = 'deploy.md', title = 'Deploy')
   };
 }
 
+// Approves a written page as memory_save does: with the sha256 of the whole file. Under OMC_MEMORY=1 a page waits for this.
+function approveSaved(project: string, filename: string): void {
+  const entry = readEntry(project, filename);
+  if (entry === null) throw new Error(`no entry ${filename}`);
+  approveEntry(project, filename, entry.sha256);
+}
+
 // Runs body in a fresh project with its own HOME and OMC_HOME, under the given environment, and restores the environment after.
 async function inProject<T>(env: Record<string, string>, body: (project: string) => Promise<T>): Promise<T> {
   const saved: Record<string, string | undefined> = {};
@@ -160,8 +170,8 @@ interface WorkerRun {
   env?: Record<string, string>;
   pages?: WikiPage[];
   directives?: unknown[];
-  /** Wiki ids injected in the last turn: they are within the dedupe window. */
-  injected?: string[];
+  /** Wiki ids injected in the last turn, each with the text it was shown with: they are within the dedupe window. */
+  injected?: Array<{ id: string; text: string }>;
   runModel?: ModelRunner;
 }
 
@@ -189,11 +199,16 @@ function projectMemory(project: string, userDirectives: unknown[]) {
 // Runs one worker for the prompt over the given pages, directives and injected ids, and returns the items it settled.
 async function runWorker(run: WorkerRun): Promise<SettledItem[]> {
   return inProject(run.env ?? {}, async (project) => {
-    for (const page of run.pages ?? []) writePage(project, page);
+    for (const page of run.pages ?? []) {
+      writePage(project, page);
+      if (run.env?.OMC_MEMORY === '1') approveSaved(project, page.filename);
+    }
     if (run.directives) await saveProjectMemory(project, projectMemory(project, run.directives));
     if (run.injected) {
       const state = readState(project, RUN_SESSION);
-      for (const id of run.injected) state.injected[id] = { turn: state.turn, sha256: 'unused', preview: 'unused' };
+      for (const item of run.injected) {
+        state.injected[item.id] = { turn: state.turn, sha256: sha256Of(item.text), preview: item.text };
+      }
       writeState(project, RUN_SESSION, state);
     }
     const runId = startRecallWorker({
@@ -217,9 +232,11 @@ const JAPANESE_QUESTION = 'デプロイはいつ行われますか';
 const UNRELATED_PROMPT = 'Welche Farbe hat mein Fahrrad?';
 const LOCAL = { OMC_MEMORY: '1' };
 
+const DEPLOYMENT_WINDOW = 'Das Deployment-Fenster ist donnerstags von 14 bis 16 Uhr.';
+
 function pages(): WikiPage[] {
   return [
-    approvedPage('Das Deployment-Fenster ist donnerstags von 14 bis 16 Uhr.', 'deployment-window.md', 'Deployment window'),
+    approvedPage(DEPLOYMENT_WINDOW, 'deployment-window.md', 'Deployment window'),
     approvedPage('デプロイは木曜日の14時から16時までです。', 'deploy-hours.md', 'デプロイの時間帯'),
     approvedPage('The coffee machine is in the kitchen on the second floor.', 'coffee.md', 'Coffee machine'),
   ];
@@ -260,18 +277,36 @@ describe('runRecallWorker with the local gate (OMC_MEMORY=1)', () => {
     expect(always.map(item => item.text)).toEqual(['Deployment window is Thursday only']);
   });
 
-  it('leaves out an entry that was injected within the dedupe window', async () => {
-    expect(await runWorker({ prompt: GERMAN_QUESTION, env: LOCAL, pages: pages(), injected: ['wiki:deployment-window'] })).toEqual([]);
+  it('leaves out an entry that was injected with its current text within the dedupe window', async () => {
+    const injected = [{ id: 'wiki:deployment-window', text: DEPLOYMENT_WINDOW }];
+    expect(await runWorker({ prompt: GERMAN_QUESTION, env: LOCAL, pages: pages(), injected })).toEqual([]);
+  });
+
+  it('settles an entry again when its text changed since it was injected, and leaves it out while the text is unchanged', async () => {
+    const older = [{ id: 'wiki:deployment-window', text: 'Das Deployment-Fenster ist donnerstags, 14 bis 16.' }];
+    expect(ids(await runWorker({ prompt: GERMAN_QUESTION, env: LOCAL, pages: pages(), injected: older }))).toEqual(['wiki:deployment-window']);
+    const current = [{ id: 'wiki:deployment-window', text: DEPLOYMENT_WINDOW }];
+    expect(await runWorker({ prompt: GERMAN_QUESTION, env: LOCAL, pages: pages(), injected: current })).toEqual([]);
   });
 
   it('settles no entry beyond the first three, so an injected one does not bring in the fourth', async () => {
     // The slots carry the words of the question, so each one is an entry the question names: the test checks their order.
-    const slots = Array.from({ length: 5 }, (_, i) => approvedPage(`Das Deployment-Fenster ist donnerstags, Slot ${i + 1}.`, `slot-${i + 1}.md`, `Deployment window slot ${i + 1}`));
+    const slotText = (n: number): string => `Das Deployment-Fenster ist donnerstags, Slot ${n}.`;
+    const slots = Array.from({ length: 5 }, (_, i) => approvedPage(slotText(i + 1), `slot-${i + 1}.md`, `Deployment window slot ${i + 1}`));
     const prompt = 'Wann ist das Deployment-Fenster?';
     const top = ids(await runWorker({ prompt, env: LOCAL, pages: slots }));
     expect(top).toHaveLength(3);
     const [first, ...rest] = top;
-    expect(ids(await runWorker({ prompt, env: LOCAL, pages: slots, injected: [first] }))).toEqual(rest);
+    const injected = [{ id: first, text: slotText(Number(first.replace('wiki:slot-', ''))) }];
+    expect(ids(await runWorker({ prompt, env: LOCAL, pages: slots, injected }))).toEqual(rest);
+  });
+
+  it('settles both entries that share the topic word of a question', async () => {
+    const both = [
+      approvedPage('Deploy staging notes.', 'deploy-staging.md', 'Deploy staging'),
+      approvedPage('Deploy production notes.', 'deploy-production.md', 'Deploy production'),
+    ];
+    expect(ids(await runWorker({ prompt: 'Kiedy robimy deploy?', env: LOCAL, pages: both })).sort()).toEqual(['wiki:deploy-production', 'wiki:deploy-staging']);
   });
 });
 
@@ -310,6 +345,7 @@ describe('runRecallWorker keeps a switch of the working directory out of the bac
         await fsp.writeFile(path.join(cwd, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
       }
       writePage(project, approvedPage('Deployment window is Thursday from 14 to 16.'));
+      approveSaved(project, 'deploy.md');
       const runModel = vi.fn(async (): Promise<string | null> => '{"ids":[]}');
       const runId = startRecallWorker({
         cwd, root: project, sessionId: RUN_SESSION, prompt: PROMPT, workerScript: path.join(project, 'unused-worker.mjs'), env: {},

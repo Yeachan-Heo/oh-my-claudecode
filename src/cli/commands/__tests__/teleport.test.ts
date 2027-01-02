@@ -134,6 +134,41 @@ describe('teleportCommand', () => {
     );
   });
 
+  it('names origin/<branch> in the fork fetch error when no base was given', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    (execFileSync as ReturnType<typeof vi.fn>).mockImplementation((command: string, args: string[]) => {
+      if (command === 'gh') return '{"isFork":true,"parent":{"name":"repo","owner":{"login":"upstream"}}}';
+      if (command === 'git' && args[0] === 'ls-remote') {
+        throw new Error('Command failed: git ls-remote\nfatal: unable to access the upstream remote');
+      }
+      return execFileAnswer(command, args);
+    });
+
+    const result = await teleportCommand('#1', { worktreePath: '/root' });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('--base origin/<branch>');
+    expect(result.error).not.toContain('origin/main');
+    expect(execFileSync).not.toHaveBeenCalledWith('git', expect.arrayContaining(['worktree', 'add']), expect.anything());
+  });
+
+  it('names the given base in the fork fetch error', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    (execFileSync as ReturnType<typeof vi.fn>).mockImplementation((command: string, args: string[]) => {
+      if (command === 'gh') return '{"isFork":true,"parent":{"name":"repo","owner":{"login":"upstream"}}}';
+      if (command === 'git' && args[0] === 'ls-remote') {
+        throw new Error('Command failed: git ls-remote\nfatal: unable to access the upstream remote');
+      }
+      return execFileAnswer(command, args);
+    });
+
+    const result = await teleportCommand('#1', { base: 'release', worktreePath: '/root' });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('--base origin/release');
+    expect(result.error).not.toContain('<branch>');
+  });
+
   it('reads the repository from the directory it is given, not from the process directory', async () => {
     await teleportCommand('#1', { worktreePath: '/root', cwd: '/projects/trasa' });
 

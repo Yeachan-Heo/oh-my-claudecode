@@ -1,3 +1,4 @@
+/* global Buffer */
 import { existsSync, openSync, readFileSync, readSync, statSync, closeSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -285,4 +286,41 @@ export async function resolveContextPercent(data, transcriptPath, directory) {
   if (hookPercent !== null) return hookPercent;
 
   return resolveHudCacheContextPercent(data, directory);
+}
+
+/**
+ * The context fill at which a Stop is released by the Stop hooks budget-guard and persistent-mode.
+ * The template of persistent-mode keeps its own copy of this threshold and reading, because the installer does not copy this file.
+ */
+export const CRITICAL_CONTEXT_STOP_PERCENT = 95;
+
+/** The context fill of the last assistant row of the transcript, in percent; 0 when unknown. */
+export function estimateContextPercent(transcriptPath) {
+  if (!transcriptPath || !existsSync(transcriptPath)) return 0;
+  let fd = -1;
+  try {
+    const size = statSync(transcriptPath).size;
+    if (size === 0) return 0;
+
+    // Read only the last 4KB to avoid OOM on large transcripts (10-100MB)
+    const readSize = Math.min(4096, size);
+    const buf = Buffer.alloc(readSize);
+    fd = openSync(transcriptPath, "r");
+    readSync(fd, buf, 0, readSize, size - readSize);
+    closeSync(fd);
+    fd = -1;
+
+    const content = buf.toString("utf-8");
+    const windowMatch = content.match(/"context_window"\s{0,5}:\s{0,5}(\d+)/g);
+    const inputMatch = content.match(/"input_tokens"\s{0,5}:\s{0,5}(\d+)/g);
+    if (!windowMatch || !inputMatch) return 0;
+
+    const lastWindow = parseInt(windowMatch[windowMatch.length - 1].match(/(\d+)/)[1], 10);
+    const lastInput = parseInt(inputMatch[inputMatch.length - 1].match(/(\d+)/)[1], 10);
+    if (!Number.isFinite(lastWindow) || lastWindow <= 0 || !Number.isFinite(lastInput)) return 0;
+    return Math.round((lastInput / lastWindow) * 100);
+  } catch {
+    if (fd !== -1) try { closeSync(fd); } catch { /* best-effort */ }
+    return 0;
+  }
 }

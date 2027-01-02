@@ -149,7 +149,7 @@ const ALLOWED: readonly Allowed[] = [
   {
     path: 'scripts/lib/memory-session-launch.mjs',
     kind: 'child_process',
-    reason: 'Starts the detached CLI of this machine for the memory backup and the watch import; it sends nothing itself.',
+    reason: 'Starts the detached CLI of this machine for the memory backup and the watch import, and asks local git for the common directory and the origin of the checkout; it sends nothing itself.',
   },
   {
     path: 'scripts/probe-memory-publish.mjs',
@@ -165,6 +165,11 @@ const ALLOWED: readonly Allowed[] = [
     path: 'src/cli/commands/memory-auto.ts',
     kind: 'child_process',
     reason: 'Starts the local auto-memory script for `omc memory auto`; its model calls go through the background-model egress.',
+  },
+  {
+    path: 'src/cli/commands/memory-share.ts',
+    kind: 'child_process',
+    reason: 'Local git check-ignore on the file name of the copied entry, to say which rule ignores it; no memory text is passed.',
   },
   {
     path: 'src/features/memory-bundle/claude-auto.ts',
@@ -195,6 +200,11 @@ const ALLOWED: readonly Allowed[] = [
     path: 'src/features/memory-publish/gbrain.ts',
     kind: 'child_process',
     reason: 'Starts the gbrain command for a publish entry; put() asks egress.disabled() first and holds the entry, so no command starts under the switch.',
+  },
+  {
+    path: 'src/features/memory/entry-ref.ts',
+    kind: 'child_process',
+    reason: 'Local git only: symbolic-ref, rev-parse and worktree list, to name and find a linked worktree; no memory text is passed to it.',
   },
   {
     path: 'src/features/memory/projects.ts',

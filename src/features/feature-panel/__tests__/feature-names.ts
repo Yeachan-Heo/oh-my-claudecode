@@ -32,6 +32,7 @@ export const ENTRY_FILES: readonly EntryFile[] = [
 /** Table 1: the variables, command ids and manual ids of each group file. */
 export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
   memory: [
+    'MEMORY',
     'MEMORY_BACKUP',
     'MEMORY_CAPTURE',
     'MEMORY_GUARD',
@@ -40,6 +41,8 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'MEMORY_PUBLISH',
     'MEMORY_UTILITY',
     'MEMORY_RECALL',
+    'MEMORY_PROJECT',
+    'ONLY_TOOLS',
     'AUTO_MEMORY',
     'MEDIA_MEMORY',
     'RECALL_SEARCH',
@@ -421,6 +424,7 @@ export const GROUP_NAMES: Readonly<Record<GroupId, readonly string[]>> = {
     'CODE_POINTERS',
     'REPO_MAP',
     'HASHLINE',
+    'HOME',
     'LSP_DAEMON',
     'LSP_APPLY',
     'GREP_CONTEXT',

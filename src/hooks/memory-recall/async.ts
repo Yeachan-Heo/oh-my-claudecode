@@ -18,10 +18,11 @@ import { dirname, join } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { strictProcessStartIdentityForPlatform } from '../../team/team-owner-epoch.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
-import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, wordsOf, type Candidate } from './candidates.js';
+import { dayOf, loadApprovedCandidates, overlapScore, rankCandidateOf, shownTextOf, topicQueryOf, wordsOf, type Candidate } from './candidates.js';
 import { recalledBlock, recalledItemsFit, cpSlice, type MemoryItem } from './format.js';
 import { isPastQuestion, maskMemoryText, recallGate, recallMode, sanitizeQuery, userPromptWords } from './gate.js';
 import { appendRecallFailed } from './log.js';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { attenuatedIds, dedupedRecently, externalAutoRecallOn, MAX_ITEMS, MIN_HIT } from './recall.js';
 import { resolveMemoryUtilityRoot } from '../project-memory/root.js';
 import { rankMemory } from '../wiki/memory-rank.js';
@@ -231,7 +232,8 @@ export function deliverRecallAnswer(root: string, sessionId: string): string | n
   if (!handle || handle.settledAt === null || handle.items.length === 0) return null;
   if (!claimDelivery(path, handle.runId)) return null;
   const state = readState(root, sessionId);
-  const fresh = handle.items.filter(item => !dedupedRecently(state, item.id));
+  const memoryOn = memorySwitch('memory');
+  const fresh = handle.items.filter(item => !dedupedRecently(state, item.id, memoryOn ? item.sha256 : undefined));
   const memoryItems = fresh.map((item): MemoryItem => ({ id: item.id, text: item.text }));
   const shown = fresh.slice(0, recalledItemsFit(memoryItems).length);
   if (shown.length === 0) return null;
@@ -259,12 +261,13 @@ function scoredCandidates(pool: Candidate[], query: string): Candidate[] {
  * check, no model and no network.
  */
 function localChoice(pool: Candidate[], prompt: string, state: RecallState, root: string, now: number): Candidate[] {
+  const memoryOn = memorySwitch('memory');
   const text = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(prompt) : prompt;
   const words = userPromptWords(text);
   if (words === null) return [];
   const byId = new Map(pool.map(candidate => [candidate.id, candidate]));
   const ranked = rankMemory(
-    { text: sanitizeQuery(words), project: root, today: dayOf(now, now) },
+    { text: topicQueryOf(sanitizeQuery(words)), project: root, today: dayOf(now, now) },
     pool.filter(candidate => candidate.kind !== 'directive').map(candidate => rankCandidateOf(candidate, root)),
   );
   return ranked
@@ -273,7 +276,7 @@ function localChoice(pool: Candidate[], prompt: string, state: RecallState, root
       return candidate ? [candidate] : [];
     })
     .slice(0, MAX_ITEMS)
-    .filter(candidate => !dedupedRecently(state, candidate.id));
+    .filter(candidate => !dedupedRecently(state, candidate.id, memoryOn ? candidate.sha256 : undefined));
 }
 
 /**
@@ -316,7 +319,8 @@ export async function runRecallWorker(input: {
       chosen = localChoice(pool, input.prompt, state, input.root, now);
     } else {
       const query = sanitizeQuery(input.prompt);
-      const fresh = pool.filter(candidate => !dedupedRecently(state, candidate.id));
+      const memoryOn = memorySwitch('memory');
+      const fresh = pool.filter(candidate => !dedupedRecently(state, candidate.id, memoryOn ? candidate.sha256 : undefined));
       if (selectorModel()) {
         const selection = input.runModel
           ? await selectWithModel(query, fresh, input.runModel)
@@ -332,7 +336,7 @@ export async function runRecallWorker(input: {
       }
     }
     items = chosen.map(candidate => ({
-      id: candidate.id, sha256: candidate.sha256, preview: cpSlice(candidate.text, PREVIEW_CHARS), text: candidate.text,
+      id: candidate.id, sha256: candidate.sha256, preview: cpSlice(shownTextOf(candidate), PREVIEW_CHARS), text: shownTextOf(candidate),
     }));
   }
   const current = readHandle(path);

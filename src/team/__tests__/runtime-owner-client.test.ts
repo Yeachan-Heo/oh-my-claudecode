@@ -783,6 +783,71 @@ describe('runtime owner bootstrap spawn lifecycle regressions', () => {
   });
 });
 
+describe('recover-worker client window', () => {
+  const TEAM = 'recovery-team';
+  const REMOTE_WORKER_ID = 'recovery-team-worker-1-0123456789abcdef';
+
+  function seedTeamWithWorker(cwd: string, remote: boolean): void {
+    seedV2Team(cwd, TEAM);
+    writeFileSync(absPath(cwd, TeamPaths.config(TEAM)), JSON.stringify(validV2Config(TEAM, {
+      worker_count: 1,
+      workers: [{
+        name: 'worker-1',
+        index: 1,
+        role: 'executor',
+        worker_cli: 'claude',
+        ...(remote ? { remote: { host: 'build', workspace: '/srv/app', worker_id: REMOTE_WORKER_ID } } : {}),
+      }],
+    })));
+  }
+
+  it.each([
+    { remote: false, requested: 200_000, expected: 200_000 },
+    { remote: true, requested: 200_000, expected: 480_000 },
+    { remote: true, requested: 180_000, expected: 480_000 },
+  ])('gives a remote worker 480 s and a local worker its requested window (remote: $remote, requested: $requested)', async ({ remote, requested, expected }) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-window-'));
+    try {
+      seedTeamWithWorker(cwd, remote);
+      const dispatch = vi.fn(async (input: RecoverDeadWorkerOwnerInput) => publishSuccess(input.cwd, input.requestId));
+      const client = createRecoveryOwnerClient(dispatch, { pollIntervalMs: 10 });
+
+      await expect(client.recoverDeadWorker({ teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'window-request',
+        instanceId: INSTANCE_ID, timeoutMs: requested })).resolves.toMatchObject({ outcome: 'recovered' });
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: expected }));
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the window the caller sets for a remote worker', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-window-caller-'));
+    try {
+      seedTeamWithWorker(cwd, true);
+      // Dispatch runs after an awaited instance check and the window is wall-clock time, so the
+      // outcome may be a timeout. The assertion therefore waits for the dispatch call itself.
+      let onDispatch!: () => void;
+      const dispatched = new Promise<void>(resolve => { onDispatch = () => resolve(); });
+      const dispatch = vi.fn(async (input: RecoverDeadWorkerOwnerInput) => {
+        const result = publishSuccess(input.cwd, input.requestId);
+        onDispatch();
+        return result;
+      });
+      const client = createRecoveryOwnerClient(dispatch, { minTimeoutMs: 100, maxTimeoutMs: 100, pollIntervalMs: 10 });
+
+      await Promise.all([
+        dispatched,
+        client.recoverDeadWorker({ teamName: TEAM, cwd, workerName: 'worker-1', requestId: 'caller-window-request',
+          instanceId: INSTANCE_ID, timeoutMs: 200_000 }),
+      ]);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 100 }));
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('recovery owner bootstrap candidates', () => {
   it('retries the same canonical request with a second child after the first candidate dies pre-epoch', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'runtime-owner-bootstrap-candidates-'));

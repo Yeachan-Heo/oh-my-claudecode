@@ -14,7 +14,7 @@ On a plugin-only install there is no `omc` on PATH (`skills/ralph/SKILL.md` desc
 
 1. Run `omc memory inbox list --json` and show each candidate with its id and text.
 2. Ask which candidates to keep and where: `--as note` (a project memory note, the default), `--as directive` (an instruction every session follows) or `--as wiki` (a wiki page).
-3. For each decision run `omc memory inbox accept <id> --as <kind>`, or `omc memory inbox reject <id>` to drop it.
+3. For each decision run `omc memory inbox accept <id> --as <kind>`, or `omc memory inbox reject <id>` to drop it. With `--as note` (the default), accept drops the oldest learned note to make room. When project memory already holds the limit of 20 manual notes, accept exits 1 and leaves the candidate in the inbox; its error names the project memory file and how many manual notes to remove from its `customNotes`. Report that file and count to the user.
 4. Accept only the candidates the user chose, and never edit a candidate text before accepting it.
 
 Accepted writes pass the memory write guard. When the guard reports a conflict, the write is kept and flagged for review.

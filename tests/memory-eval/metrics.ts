@@ -29,6 +29,8 @@ export interface EvalQuery {
   kind: QueryKind;
   /** Entry ids of a correct answer; empty for no-answer. */
   expected: string[];
+  /** Text that the body of each expected entry contains and no other entry does; absent when there are no expected entries. */
+  answer?: string;
   /** Date the question is asked for; changed-decision questions may carry one. */
   asOf?: string;
   split: Split;

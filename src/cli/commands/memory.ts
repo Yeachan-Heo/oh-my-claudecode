@@ -9,11 +9,13 @@ import {
   appendLogUnsafe,
   deletePageUnsafe,
   getWikiDir,
+  type GlobalWiki,
   listPages,
   readPage,
   resolvePageReference,
   updateIndexUnsafe,
   withWikiLock,
+  type WikiRoot,
 } from '../../hooks/wiki/storage.js';
 import { historyEnabled, unsafePageFilename } from '../../hooks/wiki/history.js';
 import { claimsEnabled } from '../../hooks/wiki/claims.js';
@@ -22,20 +24,28 @@ import { writeLintReport } from '../../hooks/wiki/lint-report.js';
 import { formatPageHistory, isTimeText, listPageVersions, readPastPage } from '../../hooks/wiki/past-time.js';
 import {
   collectMemoryDocs,
+  globalIndexPath,
+  globalWikiDir,
+  IndexBusyError,
+  libraryVectorState,
   memoryIndexEnabled,
   memoryIndexPath,
   memoryIndexProbe,
   memoryScopes,
   memoryVectorState,
+  openGlobalIndex,
   openMemoryIndex,
   searchMemoryWiki,
   type MemoryKind,
+  type MemoryVectorState,
 } from '../../hooks/wiki/memory-index.js';
 import { FtsUnavailableError, type FtsDatabase } from '../../lib/fts-store.js';
 import { memoryEgress } from '../../lib/external-policy.js';
 import { isLoopbackJevEndpoint } from '../../../scripts/lib/jev-endpoint.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
+import { globalWikiOf } from '../../features/memory/global.js';
+import { memoryStatus, type MemoryStatus } from '../../features/memory/status.js';
 import { stripAnsi } from '../../utils/string-width.js';
 
 /** Longest title or file name printed on one line. */
@@ -88,6 +98,20 @@ export function commandMemoryRoot(unswitched: () => string, logger: LoggerLike =
   return null;
 }
 
+/**
+ * The global library of the working directory, for `--global`. Under OMC_MEMORY=1 the home directory and a filesystem root get
+ * the library with no project; a directory whose project cannot be named prints its reason and gives null, so the command reads
+ * nothing.
+ */
+export function commandGlobalWiki(logger: LoggerLike = console): GlobalWiki | null {
+  try {
+    return globalWikiOf(process.cwd());
+  } catch (error) {
+    logger.error(`Memory location refused: ${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
 const KINDS: MemoryKind[] = ['wiki', 'note', 'directive', 'notepad'];
 
 /**
@@ -100,45 +124,140 @@ function embedderBlockedByPolicy(root: string): boolean {
   return URL.canParse(url);
 }
 
-/** `omc memory status`: the switch, the index file, the document counts and the vector state. */
+/**
+ * The lines `omc memory status` adds after its first lines: the switches, the places, the counts and the gaps with their
+ * effect. Names and paths go through terminalText, since an entry file name comes from the wiki.
+ */
+function memoryStatusLines(status: MemoryStatus): string[] {
+  const lines: string[] = ['switches:'];
+  for (const sw of status.switches) {
+    const value = typeof sw.value === 'boolean' ? (sw.value ? 'on' : 'off') : sw.value;
+    lines.push(`  ${sw.variable}: ${value}`);
+  }
+  const { places, counts } = status;
+  lines.push('places:');
+  lines.push(`  wiki: ${places.wiki === null ? 'no memory location' : terminalText(places.wiki)}`);
+  lines.push(`  index: ${places.index === null ? 'no memory location' : terminalText(places.index)} (${status.indexPresent ? 'present' : 'absent'})`);
+  lines.push(`  approvals: ${terminalText(places.approvals)}`);
+  lines.push(`  projects: ${terminalText(places.projects)}`);
+  lines.push(`  global library: ${terminalText(places.globalWiki)}`);
+  if (places.sharedLegacy !== null) lines.push(`  ~/.omc, not read as project memory: ${terminalText(places.sharedLegacy)}`);
+  lines.push('counts:');
+  lines.push(`  wiki pages: ${counts.wikiPages ?? 'unknown'}`);
+  lines.push(`  projects: ${counts.projects ?? 'unreadable'}, with consent: ${counts.consentedProjects ?? 'unknown'}`);
+  if (counts.waitingForConsent === null) {
+    lines.push('  waiting for consent: unknown');
+  } else {
+    lines.push(`  waiting for consent: ${counts.waitingForConsent.length}`);
+    for (const id of counts.waitingForConsent) lines.push(`    ${terminalText(id)}`);
+  }
+  // The library is listed apart from the project; it is counted under OMC_MEMORY=1 only, and unknown when it cannot be read.
+  if (status.switches.some(sw => sw.name === 'memory' && sw.value === true)) {
+    lines.push(`  global library pages: ${counts.globalWikiPages ?? 'unknown'}`);
+    if (counts.waitingForConsentGlobal === null) {
+      lines.push('  global library waiting for consent: unknown');
+    } else {
+      lines.push(`  global library waiting for consent: ${counts.waitingForConsentGlobal.length}`);
+      for (const id of counts.waitingForConsentGlobal) lines.push(`    ${terminalText(id)}`);
+    }
+  }
+  if (status.gaps.length === 0) {
+    lines.push('missing: none');
+  } else {
+    lines.push('missing:');
+    for (const gap of status.gaps) {
+      lines.push(`  ${gap.id}: ${terminalText(gap.detail)}`);
+      lines.push(`    effect: ${gap.effect}`);
+    }
+  }
+  return lines;
+}
+
+/** The vector state of one index as `omc memory status` prints it. */
+function vectorText(vectors: MemoryVectorState, root: string): string {
+  if (vectors.state === 'off') return embedderBlockedByPolicy(root) ? 'off (security.disableExternalLLM blocks the remote embedder)' : 'off';
+  if (vectors.state === 'unavailable') return 'unavailable (better-sqlite3 or FTS5 is missing; run omc memory diagnose)';
+  if (vectors.state === 'paused') return `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`;
+  if (vectors.state === 'empty') return `empty (configured ${vectors.configuredModel})`;
+  return vectors.model ?? 'off';
+}
+
+/** `omc memory status`: the switch, the index file, the document counts and the vector state, then the memory status. */
 export async function memoryStatusCommand(root: string, logger: LoggerLike = console): Promise<number> {
   const dbPath = memoryIndexPath(root);
-  const vectors = memoryVectorState(root, memoryEgress(process.cwd(), root));
+  const egress = memoryEgress(process.cwd(), root);
+  const vectors = memoryVectorState(root, egress);
   logger.log(`OMC_MEMORY_INDEX: ${memoryIndexEnabled() ? 'on' : 'off'}`);
   logger.log(`index: ${dbPath} (${existsSync(dbPath) ? 'present' : 'absent'})`);
   logger.log(`searched root: ${root}`);
   logger.log(`scope: ${memoryScopes().join(', ')}`);
-  logger.log(`vectors: ${vectors.state === 'off'
-    ? (embedderBlockedByPolicy(root) ? 'off (security.disableExternalLLM blocks the remote embedder)' : 'off')
-    : vectors.state === 'unavailable' ? 'unavailable (better-sqlite3 or FTS5 is missing; run omc memory diagnose)'
-      : vectors.state === 'paused' ? `paused (stored ${vectors.model}, configured ${vectors.configuredModel})`
-        : vectors.state === 'empty' ? `empty (configured ${vectors.configuredModel})`
-          : vectors.model ?? 'off'}`);
+  for (const line of memoryStatusLines(await memoryStatus(root, process.env))) logger.log(line);
+  // The library's vector line comes before the project's: the vector line stays last, as the status output ends with it.
+  if (existsSync(globalWikiDir())) logger.log(`library vectors: ${vectorText(libraryVectorState(egress), root)}`);
+  logger.log(`vectors: ${vectorText(vectors, root)}`);
   return 0;
 }
 
-/** `omc memory index [--force]`: build or refresh the index, print the counts. */
+/**
+ * Opens one index for `omc memory index` and names it on the output: its document count, or why it could not be built. `name` labels
+ * the errors, `prefix` the count line. Returns whether the index was built.
+ */
+async function buildNamedIndex(
+  name: string,
+  prefix: string,
+  dbPath: string,
+  open: () => Promise<FtsDatabase>,
+  logger: LoggerLike,
+): Promise<boolean> {
+  let store: FtsDatabase;
+  try {
+    store = await open();
+  } catch (error) {
+    if (error instanceof IndexBusyError) {
+      logger.error(`${name} is busy: ${error.message}; try again in a moment`);
+    } else if (error instanceof FtsUnavailableError) {
+      logger.error(`${name} unavailable: ${error.message}`);
+      logger.error('run `omc memory diagnose` to see which part is missing');
+    } else {
+      logger.error(`${name} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    return false;
+  }
+  try {
+    const count = store.db.prepare('SELECT COUNT(*) AS n FROM documents').get() as { n: number };
+    logger.log(`${prefix}indexed ${count.n} documents at ${dbPath}`);
+  } catch (error) {
+    logger.error(`${name} failed while counting its documents: ${error instanceof Error ? error.message : String(error)}`);
+    return false;
+  } finally {
+    store.close();
+  }
+  return true;
+}
+
+/** `omc memory index [--force]`: build or refresh the index, print the counts. With --force the library index is rebuilt too, when it exists. */
 export async function memoryIndexCommand(
   root: string,
   options: { force?: boolean },
   logger: LoggerLike = console,
 ): Promise<number> {
-  let store: FtsDatabase;
-  try {
-    store = await openMemoryIndex(root, { force: options.force === true, egress: memoryEgress(process.cwd(), root) });
-  } catch (error) {
-    if (!(error instanceof FtsUnavailableError)) throw error;
-    logger.error(`memory index unavailable: ${error.message}`);
-    logger.error('run `omc memory diagnose` to see which part is missing');
-    return 1;
-  }
-  try {
-    const count = store.db.prepare('SELECT COUNT(*) AS n FROM documents').get() as { n: number };
-    logger.log(`indexed ${count.n} documents at ${memoryIndexPath(root)}`);
-  } finally {
-    store.close();
-  }
-  return 0;
+  const egress = memoryEgress(process.cwd(), root);
+  const force = options.force === true;
+  const project = await buildNamedIndex(
+    'memory index',
+    '',
+    memoryIndexPath(root),
+    () => openMemoryIndex(root, { force, egress }),
+    logger,
+  );
+  const library = !force || !existsSync(globalWikiDir()) || await buildNamedIndex(
+    'library index',
+    'library index: ',
+    globalIndexPath(),
+    () => openGlobalIndex({ force, egress }),
+    logger,
+  );
+  return project && library ? 0 : 1;
 }
 
 /** `omc memory reset`: delete the index file and its temporary copies. The wiki pages and the notes stay. */
@@ -183,11 +302,13 @@ export async function memorySearchCommand(
     score: match.score,
     citation: match.citation,
   }));
+  const unanswered = search.unanswered ?? [];
   if (options.json) {
-    logger.log(JSON.stringify({ vector_paused: search.vectorPaused, hits }));
+    logger.log(JSON.stringify({ vector_paused: search.vectorPaused, hits, ...(unanswered.length > 0 ? { unanswered } : {}) }));
     return 0;
   }
   if (search.vectorPaused) logger.log('vector_paused: true');
+  if (unanswered.includes('global')) logger.log('not searched: global library');
   if (hits.length === 0) logger.log(`No memory matches "${query}".`);
   for (const hit of hits) {
     logger.log(`${hit.kind}  ${terminalText(hit.id)}  ${terminalText(hit.title)}  (score ${hit.score})`);
@@ -254,11 +375,11 @@ export async function memoryForgetCommand(
 }
 
 /**
- * `omc memory history <slug> [--as-of <time>] [--known-as-of <time>]`: the stored versions of a page;
- * with a time, the verdict and coverage of the version that answers it. Needs OMC_WIKI_HISTORY=1.
+ * `omc memory history <slug> [--as-of <time>] [--known-as-of <time>] [--global]`: the stored versions of a page; with a time, the
+ * verdict and coverage of the version that answers it. `root` is the project root or the global library. Needs OMC_WIKI_HISTORY=1.
  */
 export async function memoryHistoryCommand(
-  root: string,
+  root: WikiRoot,
   slug: string,
   options: { asOf?: string; knownAsOf?: string },
   logger: LoggerLike = console,

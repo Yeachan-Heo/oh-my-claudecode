@@ -10,6 +10,7 @@
 import { autoCheckpointsOn } from '../../../scripts/lib/auto-checkpoint-switch.mjs';
 import { hasAutoCheckEntries } from '../../../scripts/lib/auto-check-config.mjs';
 import { autoMemoryEnabled } from '../../../scripts/lib/auto-memory-store.mjs';
+import { memorySwitch, type MemorySwitchName } from '../../../scripts/lib/memory-switch.cjs';
 // @ts-expect-error the discipline counts are a standalone hook-safe JavaScript module
 import { disciplineOn as disciplineOnScript } from '../../../scripts/lib/discipline.mjs';
 import { homeassistantSwitchOn } from '../../notifications/channel-actions.js';
@@ -37,6 +38,8 @@ export interface ReaderOutcome {
   on: boolean;
   /** Where the answer comes from. `default` when the answer is a rule of the code, not a file. */
   source: Source;
+  /** A sentence the panel shows with the answer, when the answer needs one to be understood. */
+  note?: string;
 }
 
 /** `null` when the reader cannot tell: the panel then shows the feature's `whenUnset` state. */
@@ -48,6 +51,42 @@ function fileOutcome(on: boolean, source: Source): ReaderOutcome {
 
 /** The variables that name the Home Assistant channel, in the order homeassistantSwitchOn reads them. */
 const HOMEASSISTANT_LISTS = ['OMC_ENABLE_TOOLS', 'OMC_CHANNEL_SOURCES'] as const;
+
+/** The memory switches that OMC_MEMORY turns on. Their names are UMBRELLA_SWITCHES in memory-switch.cjs, the one list of them. */
+type UmbrellaSwitch = Exclude<MemorySwitchName, 'memory' | 'capture'>;
+
+/** The reader of each memory switch that OMC_MEMORY turns on. Its keys are the names in UMBRELLA_SWITCHES; a test checks that. */
+export const MEMORY_READER_OF: Record<UmbrellaSwitch, ReaderName> = {
+  index: 'MEMORY_INDEX',
+  recall: 'MEMORY_RECALL',
+  recallSearch: 'MEMORY_RECALL_SEARCH',
+  history: 'MEMORY_HISTORY',
+  offRecord: 'MEMORY_OFF_RECORD',
+};
+
+/** Shown when OMC_MEMORY turns a memory switch on. */
+const UMBRELLA_NOTE = 'Turned on by OMC_MEMORY=1. Set its own variable to its off value to turn it off.';
+
+/**
+ * A memory switch that OMC_MEMORY turns on. The reader gets the environment without the switch's own variable, so memorySwitch
+ * answers from OMC_MEMORY alone. The source is the layer that sets OMC_MEMORY; an environment value that no layer holds is the shell's.
+ */
+function umbrellaReader(name: UmbrellaSwitch): Reader {
+  return ({ env, lookup }) => {
+    const value: unknown = memorySwitch(name, env);
+    const on = value === true || value === 'on';
+    return on ? { ...fileOutcome(true, lookup('OMC_MEMORY')?.source ?? 'shell'), note: UMBRELLA_NOTE } : fileOutcome(false, 'default');
+  };
+}
+
+/** The readers of the memory switches: one for each entry of MEMORY_READER_OF. */
+function memoryReaders(): Partial<Record<ReaderName, Reader>> {
+  const readers: Partial<Record<ReaderName, Reader>> = {};
+  for (const [name, reader] of Object.entries(MEMORY_READER_OF) as [UmbrellaSwitch, ReaderName][]) {
+    readers[reader] = umbrellaReader(name);
+  }
+  return readers;
+}
 
 export const READERS: Partial<Record<ReaderName, Reader>> = {
   DISCIPLINE: ({ env, home }) => fileOutcome(disciplineOn(env, home), 'other-file'),
@@ -75,4 +114,5 @@ export const READERS: Partial<Record<ReaderName, Reader>> = {
     const found = lookup('OMC_HOMEASSISTANT');
     return { on: found !== undefined && found.value === '1', source: found?.source ?? 'default' };
   },
+  ...memoryReaders(),
 };

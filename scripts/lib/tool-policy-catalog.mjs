@@ -87,12 +87,13 @@ const flagsFetch = (command) => FETCHERS.has(commandOf(command.words).name) || [
 // True when a command downloads (see flagsFetch), or the shell text it runs does (bash -c, eval, a here-document fed to a shell).
 function commandFetches(command, scope) {
   if (flagsFetch(command)) return true;
-  const text = nestedText(command);
-  // Past MAX_NESTED the text is not read here; readBash marks it unreadable where it sits.
-  if (text === null || scope.depth >= MAX_NESTED) return false;
-  const pipelines = [];
-  readBash(text, pipelines, { ...scope, depth: scope.depth + 1 });
-  return pipelines.some((pipeline) => pipeline.some(flagsFetch));
+  // Past MAX_NESTED the texts are not read here; readBash marks them unreadable where they sit.
+  if (scope.depth >= MAX_NESTED) return false;
+  return nestedTexts(command).some((text) => {
+    const pipelines = [];
+    readBash(text, pipelines, { ...scope, depth: scope.depth + 1 });
+    return pipelines.some((pipeline) => pipeline.some(flagsFetch));
+  });
 }
 
 // True when a substitution in a word ($(...), `...` or <(...)) runs a download command, at any depth. Its tokens were read by the parser
@@ -224,8 +225,20 @@ function commandOf(words) {
   };
 }
 
-// The long options of a shell that take a value as the next word, with one or two dashes: that value is not the script the shell runs.
-const SHELL_OPTIONS_WITH_VALUE = new Set(['--rcfile', '--init-file', '-rcfile', '-init-file']);
+// The double-dash long options of a shell that take a value as the next word: that value is not the script the shell runs.
+const SHELL_OPTIONS_WITH_VALUE = new Set(['--rcfile', '--init-file']);
+// The single-dash long options of bash and sh: each is one word. Bash reads them only before its first short option; -rcfile and -init-file
+// take the next word as their value. After a short option, or in any other shell, the same word is a cluster of letters.
+// -debug and -debugger are the --debug and --debugger of bash --help (GNU bash 5.2.37); bash accepts both with one dash, and -debugx is refused.
+const BASH_LONG_OPTIONS = new Set(['-debug', '-debugger', '-login', '-noediting', '-noprofile', '-norc', '-posix', '-restricted', '-verbose', '-version']);
+const BASH_LONG_VALUE_OPTIONS = new Set(['-init-file', '-rcfile']);
+const BASH_LONG_OPTION_SHELLS = new Set(['bash', 'sh']);
+// The number of words a single-dash long option of bash or sh takes: 2 for -rcfile FILE, 1 for -norc, 0 when the word is not one of them here.
+function bashLongOptionWidth(word, name, shortSeen) {
+  if (shortSeen || !BASH_LONG_OPTION_SHELLS.has(name)) return 0;
+  if (BASH_LONG_VALUE_OPTIONS.has(word)) return 2;
+  return BASH_LONG_OPTIONS.has(word) ? 1 : 0;
+}
 // The words that name the standard input as the script: a lone -, /dev/stdin, /proc/self/fd/0 and /dev/fd/0.
 const STDIN_SCRIPTS = new Set(['-', '/dev/stdin', '/proc/self/fd/0', '/dev/fd/0']);
 // A word the reader cannot read (an expansion, a substitution, an undecodable word) may be an option, the standard input or no word at all.
@@ -241,37 +254,107 @@ const namesStdin = ({ value, dynamic, raw = '' }) => {
 
 // True when the arguments of a shell with no -c name a script to run: a word that is not an option. A short option cluster with o or O
 // takes the next word as its value (bash -euo pipefail), a cluster with s reads the standard input, and so does a word in namesStdin.
-function namesScript(words) {
+function namesScript(words, name) {
+  let shortSeen = false;
   for (let index = 0; index < words.length; index += 1) {
     const { value } = words[index];
     if (value === '--') return index + 1 < words.length && !namesStdin(words[index + 1]);
     if (namesStdin(words[index])) return false;
     // A word that names no standard input and is not text (a script path with a variable) is the script.
     if (typeof value !== 'string') return true;
+    const width = bashLongOptionWidth(value, name, shortSeen);
+    if (width > 0) {
+      index += width - 1;
+      continue;
+    }
     if (/^-[a-zA-Z]*s/.test(value)) return false;
+    if (/^[-+][a-zA-Z]+$/.test(value)) shortSeen = true;
     if (SHELL_OPTIONS_WITH_VALUE.has(value) || (/^[-+][a-zA-Z]+$/.test(value) && /[oO]/.test(value))) index += 1;
     else if (!value.startsWith('-') && !value.startsWith('+')) return true;
   }
   return false;
 }
 
-// The shell text a command runs: the -c text of a shell or its standard input, the words of eval, or the -S text of env. Null when the
+// The one text as a list: empty when the text is not known (a word the reader cannot read).
+const textList = (text) => (typeof text === 'string' ? [text] : []);
+
+// A reading of the argument words of a shell: PLAIN before any short option, SEEN after one. The two differ only in the single-dash long
+// options of bash and sh, which are options only before the first short option.
+const PLAIN_READING = 1;
+const SEEN_READING = 2;
+
+// The shells whose o and O take the next word as their value, wherever they stand in the cluster (see clusterEnd).
+const NEXT_WORD_OPTION_SHELLS = new Set(['sh', 'bash', 'dash']);
+
+// The index of the word after one option cluster at index. In bash, sh and dash each o or O takes the next word as its value, so -oe pipefail and
+// -oc pipefail take one word each. In the other shells an o or O with letters after it takes the rest of the word, and one that is the last
+// letter takes the next word.
+function clusterEnd(value, index, name) {
+  if (NEXT_WORD_OPTION_SHELLS.has(name)) return index + 1 + (value.match(/[oO]/g) ?? []).length;
+  const option = value.search(/[oO]/);
+  return index + (option === -1 || option < value.length - 1 ? 1 : 2);
+}
+
+// The word a -c option runs: the first word from index that is not an option, and not the -- or - that ends the options. Bash reads options after
+// -c too, so -c -e 'cmd' runs 'cmd', and -c -oe pipefail 'cmd' runs 'cmd' as well (see clusterEnd for the words an o or O takes).
+function commandWordAfter(words, from, name) {
+  let index = from;
+  while (words[index]?.dynamic !== true && typeof words[index]?.value === 'string') {
+    const { value } = words[index];
+    if (value === '--' || value === '-') return words[index + 1];
+    if (!/^[-+][a-zA-Z]+$/.test(value)) break;
+    index = clusterEnd(value, index, name);
+  }
+  return words[index];
+}
+
+// The texts of a shell's argument words (see nestedTexts). A word the reader cannot read, or an expansion, may be a short option or no option:
+// the reading before it goes on unchanged, and a reading after a short option is added. It is not taken as -c, so the word after it is not
+// read as a text: that keeps a script call such as bash "$DIR/run.sh" "text" from reading its argument as a -c text. A -c option makes the
+// first word after it that is neither an option nor -- or - the text, and ends its reading (see commandWordAfter). A single-dash long option
+// (-rcfile) takes the next word as its value, so that word is not the text. A reading that runs out of words reads the standard input. Each
+// word is visited once per reading, so the work is linear in the number of words.
+function shellTexts(words, name, stdin) {
+  const texts = [];
+  // reached[at] holds the readings that arrive at word at. A reading can skip up to two words, so the array has two extra slots.
+  const reached = new Uint8Array(words.length + 2);
+  reached[0] = PLAIN_READING;
+  for (let at = 0; at < words.length; at += 1) {
+    const readings = reached[at];
+    if (readings === 0) continue;
+    const { value, dynamic } = words[at];
+    if (typeof value !== 'string' || dynamic === true) {
+      reached[at + 1] |= SEEN_READING | (readings & PLAIN_READING);
+      continue;
+    }
+    for (const reading of [PLAIN_READING, SEEN_READING]) {
+      if ((readings & reading) === 0) continue;
+      const width = bashLongOptionWidth(value, name, reading === SEEN_READING);
+      if (width > 0) reached[at + width] |= reading;
+      else if (SHELL_OPTIONS_WITH_VALUE.has(value)) reached[at + 2] |= reading;
+      else if (SHELL_COMMAND_OPTION.test(value)) texts.push(...textList(commandWordAfter(words, at, name)?.value));
+      else if (/^[-+][A-Za-z]+$/.test(value)) reached[at + 1] |= SEEN_READING;
+      else reached[at + 1] |= reading;
+    }
+  }
+  // A reading that reaches the end of the words reads the standard input.
+  if (reached[words.length] !== 0 || reached[words.length + 1] !== 0) texts.push(...textList(stdin));
+  return texts;
+}
+
+// The shell texts a command runs: the -c texts of a shell or its standard input, the words of eval, or the -S text of env. Empty when the
 // command runs no text of its own.
-function nestedText(command) {
+function nestedTexts(command) {
   const { names, name, args, argWords } = commandOf(command.words);
   if (names[0] === 'env') {
     const option = command.words.findIndex((word) => word.value === '-S');
-    if (option !== -1) return command.words[option + 1]?.value ?? null;
+    if (option !== -1) return textList(command.words[option + 1]?.value);
   }
-  if (name === 'eval') return args.every((arg) => typeof arg === 'string') ? args.join(' ') : null;
-  if (name === null || !SHELLS.has(name)) return null;
-  const option = args.findIndex((arg) => typeof arg === 'string' && SHELL_COMMAND_OPTION.test(arg));
-  if (option !== -1) {
-    const text = args[option + 1];
-    return typeof text === 'string' ? text : null;
-  }
+  if (name === 'eval') return args.every((arg) => typeof arg === 'string') ? [args.join(' ')] : [];
+  if (name === null || !SHELLS.has(name)) return [];
   // Without -c the shell reads its standard input, unless its arguments name a script to run.
-  return namesScript(argWords) ? null : command.stdin;
+  const stdin = namesScript(argWords, name) ? null : command.stdin;
+  return [...new Set(shellTexts(argWords, name, stdin))];
 }
 
 // Reads a Bash text into pipelines: its own commands, the commands of its substitutions, and the commands of its bash -c texts.
@@ -305,11 +388,11 @@ function readText(text, pipelines, scope) {
   for (const pipeline of found) {
     pipelines.push(pipeline);
     for (const command of pipeline) {
-      const inner = nestedText(command);
-      if (inner === null) continue;
-      if (scope.depth >= MAX_NESTED || !readBash(inner, pipelines, { ...scope, depth: scope.depth + 1 })) {
-        pipelines.push([{ words: [{ value: null, dynamic: true, subFetch: false }], targets: [], inputs: [], stdin: null }]);
-        readable = false;
+      for (const inner of nestedTexts(command)) {
+        if (scope.depth >= MAX_NESTED || !readBash(inner, pipelines, { ...scope, depth: scope.depth + 1 })) {
+          pipelines.push([{ words: [{ value: null, dynamic: true, subFetch: false }], targets: [], inputs: [], stdin: null }]);
+          readable = false;
+        }
       }
     }
   }

@@ -154,7 +154,7 @@ OMC automatically checks for updates every 24 hours. To update manually, re-run 
 
 ### Uninstalling
 
-Run `bash <plugin root>/scripts/uninstall.sh` first and answer `y` at its prompt, because `/plugin uninstall` alone leaves OMC's settings.json entries, HUD statusLine and CLAUDE.md block in place (`<plugin root>` is the plugin's install directory, the one that contains `scripts/`).
+Run `bash <plugin root>/scripts/uninstall.sh` first and answer `y` at its prompt, because `/plugin uninstall` alone leaves OMC's settings.json entries, HUD statusLine and CLAUDE.md block in place (`<plugin root>` is the plugin's install directory, the one that contains `scripts/`). The script deletes `.omc-config.json`, your OMC settings, without a backup: copy that file first if you plan to reinstall. The file stays only when a `find-node.sh` launcher remains in the `hud/` or `hooks/` folder of the config directory.
 
 ```bash
 /plugin uninstall oh-my-claudecode@oh-my-claudecode

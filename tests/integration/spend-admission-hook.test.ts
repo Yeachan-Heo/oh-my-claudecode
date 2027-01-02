@@ -21,8 +21,8 @@ interface Fixture {
   poolDir: string;
 }
 
-/** A git repo whose ledger holds `tokens` tokens in the last hour, and an empty session transcript. */
-function makeFixture(tokens: number): Fixture {
+/** A git repo whose ledger holds `tokens` input tokens of `model` in the last hour, and an empty session transcript. */
+function makeFixture(tokens: number, model = 'm-x'): Fixture {
   const dir = mkdtempSync(join(homedir(), 'omc-spend-hook-'));
   fixtures.push(dir);
   execFileSync('git', ['init', '-q'], { cwd: dir, stdio: 'ignore' });
@@ -34,7 +34,7 @@ function makeFixture(tokens: number): Fixture {
       ts: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
       id: 'seed-1',
       agent: 'main',
-      model: 'm-x',
+      model,
       input: tokens,
       output: 0,
       cacheCreation: 0,
@@ -298,13 +298,33 @@ describe('PreToolUse admission of an Agent call against the spend ceiling', () =
     expect(reservations(fx.poolDir)).toMatchObject([{ state: 'pending', bound_tokens: 182000 }]);
   });
 
-  it('refuses a USD ceiling launch when no pricing file is set', async () => {
-    const fx = makeFixture(0);
+  it('refuses a USD ceiling launch when a spent model has no price', async () => {
+    // The seeded model 'm-x' is not in the bundled table, and no pricing file is set.
+    const fx = makeFixture(1000);
     const result = await runHook(fx, { OMC_SPEND_CEILING_USD: '20', OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
     const output = hookOutput(result.stdout);
     expect(output.permissionDecision).toBe('deny');
     expect(output.permissionDecisionReason).toContain('[SPEND] spend_price_unknown');
     expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
+  it('prices a USD ceiling from the bundled table when no pricing file is set', async () => {
+    // 7,000,000 input tokens at the bundled input price of claude-sonnet-4-6 (3 USD per million) are 21 USD, over 20 USD.
+    const fx = makeFixture(7000000, 'claude-sonnet-4-6');
+    const result = await runHook(fx, { OMC_SPEND_CEILING_USD: '20', OMC_SPEND_LAUNCH_BOUND_TOKENS: '50000' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBe('deny');
+    expect(output.permissionDecisionReason).toContain('[SPEND] spend_ceiling_exceeded');
+    expect(reservations(fx.poolDir)).toEqual([]);
+  });
+
+  it('admits a USD ceiling launch below the ceiling in soft mode without a launch-bound warning', async () => {
+    // 1,000,000 input tokens of claude-sonnet-4-6 are 3 USD, under 20 USD, and the launch has no token bound.
+    const fx = makeFixture(1000000, 'claude-sonnet-4-6');
+    const result = await runHook(fx, { OMC_SPEND_CEILING_USD: '20' });
+    const output = hookOutput(result.stdout);
+    expect(output.permissionDecision).toBeUndefined();
+    expect(output.additionalContext ?? '').not.toContain('spend_launch_bound_unavailable');
   });
 
   it('names the unsupported USD hard combination instead of the missing bound', async () => {

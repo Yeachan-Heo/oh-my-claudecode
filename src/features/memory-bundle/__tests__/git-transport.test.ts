@@ -9,6 +9,10 @@ import { memorySyncStatus, type MemoryGitSyncOptions, syncMemoryGit } from '../g
 import { buildMemoryBundle } from '../collect.js';
 import { writeBundleDir } from '../bundle.js';
 import { deviceIdOf, syncMemory } from '../sync.js';
+import { writePage } from '../../../hooks/wiki/storage.js';
+import type { WikiPage } from '../../../hooks/wiki/types.js';
+import { shareEntry } from '../../memory/team.js';
+import { readTeamKeys } from '../../memory/team-link.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 import type { UserDirective } from '../../../hooks/project-memory/types.js';
 import type { MachineIdReading } from '../../../utils/cache-occupancy.js';
@@ -130,10 +134,14 @@ describe('omc memory git transport', () => {
     return `${git(projectRoot, 'for-each-ref')}\n${git(projectRoot, 'ls-files', '--stage')}`;
   }
 
-  /** Puts a `gh` that prints `output` and exits with `status` first on the PATH, so no GitHub call leaves the machine. */
-  function fakeGh(body: string): void {
+  /**
+   * Puts a `gh` that prints `stdout` and exits with `status` first on the PATH, so no GitHub call leaves the machine. On Windows it is a
+   * gh.cmd, the shape of an installed command file; the product finds it by its PATHEXT name.
+   */
+  function fakeGh(stdout: string, status: number): void {
     const bin = scratch('omc-git-gh-');
-    writeFileSync(join(bin, 'gh'), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'gh'), `#!/bin/sh\necho ${stdout}\nexit ${status}\n`, { mode: 0o755 });
+    writeFileSync(join(bin, 'gh.cmd'), `@echo off\r\necho ${stdout}\r\nexit /b ${status}\r\n`);
     vi.stubEnv('PATH', `${bin}${delimiter}${process.env.PATH ?? ''}`);
   }
 
@@ -274,7 +282,7 @@ describe('omc memory git transport', () => {
     });
 
     it('refuses a public GitHub repository without allowNonPrivate', async () => {
-      fakeGh('echo false');
+      fakeGh('false', 0);
       const local = project();
 
       const report = await syncMemoryGit({
@@ -288,7 +296,7 @@ describe('omc memory git transport', () => {
     });
 
     it('refuses an address whose gh check fails, and keeps the credentials out of the report', async () => {
-      fakeGh('exit 1');
+      fakeGh('', 1);
       const local = project();
 
       const report = await syncMemoryGit({
@@ -301,6 +309,35 @@ describe('omc memory git transport', () => {
       expect(report.messages.join('\n')).toMatch(/could not be checked/);
       expect(report.messages.join('\n')).not.toContain('s3cret-token');
     });
+  });
+
+  it('sends the team keys through the remote, and a device takes them only once it is approved', async () => {
+    const bare = remote();
+    const a = project();
+    const b = project();
+    const wikiPage: WikiPage = {
+      filename: 'shared.md',
+      frontmatter: {
+        title: 'shared.md', tags: [], created: '2026-12-01T10:00:00.000Z', updated: '2026-12-01T10:00:00.000Z',
+        sources: [], links: [], category: 'reference', confidence: 'high', schemaVersion: 1,
+      },
+      content: 'shared text\n',
+    };
+    writePage(a, wikiPage);
+    shareEntry(a, 'shared.md');
+    const keys = readTeamKeys(a);
+    expect(keys).toHaveLength(1);
+    expect((await syncMemoryGit(options(a, bare, { yes: true }))).code).toBe(0);
+    expect(git(bare, 'show', `${REF}:${idOf(a)}/index.md`)).toContain(keys[0]);
+
+    const unknown = await syncMemoryGit(options(b, bare));
+    expect(unknown.code).toBe(3);
+    expect(readTeamKeys(b)).toEqual([]);
+
+    const approved = await syncMemoryGit(options(b, bare, { yes: true }));
+    expect(approved.code).toBe(0);
+    expect(approved.rejected).toEqual([]);
+    expect(readTeamKeys(b)).toEqual(keys);
   });
 
   it('keeps a test secret out of every commit of the ref', async () => {
@@ -334,7 +371,7 @@ describe('omc memory git transport', () => {
     let base: string;
 
     beforeEach(() => {
-      base = realpathSync(mkdtempSync(join(tmpdir(), 'omc-git-linked-')));
+      base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-git-linked-')));
       mkdirSync(join(base, 'home'));
       vi.stubEnv('OMC_MEMORY', '1');
       vi.stubEnv('OMC_STATE_DIR', '');

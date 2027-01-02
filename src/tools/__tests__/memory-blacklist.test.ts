@@ -1,17 +1,19 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync } from 'child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
-import { dirname, join } from 'path';
+import { dirname, join, parse } from 'path';
 import { wikiAddIndexTool, wikiAddTool, wikiIngestTool, wikiLifecycleTool } from '../wiki-tools.js';
 import { memoryBlacklistTool } from '../memory-guard-tools.js';
 import { projectMemoryWriteTool } from '../memory-tools.js';
 import { addProjectNote } from './memory-note-fixture.js';
 import { notepadWritePriorityTool } from '../notepad-tools.js';
+import { createEntry, listEntries } from '../../features/memory/entries.js';
+import { globalWikiOf } from '../../features/memory/global.js';
 import { blacklistRootOf } from '../../lib/memory-guard/blacklist.js';
-import { clearWorktreeCache, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
+import { clearWorktreeCache, getProjectOmcDir, getWorktreeProjectMemoryPath } from '../../lib/worktree-paths.js';
 
-const GUARD_ENV = ['OMC_MEMORY_GUARD', 'OMC_WIKI_HISTORY'] as const;
+const GUARD_ENV = ['OMC_MEMORY_GUARD', 'OMC_MEMORY', 'OMC_WIKI_HISTORY', 'OMC_HOME', 'HOME', 'USERPROFILE'] as const;
 const SECRET_TEXT = 'Set api_key=abc for the deploy';
 
 describe('memory_blacklist', () => {
@@ -471,5 +473,297 @@ describe('memory_blacklist', () => {
     } finally {
       rmSync(holder, { recursive: true, force: true });
     }
+  });
+
+  describe('with scope global', () => {
+    let libraryBase: string;
+    let omcHome: string;
+
+    beforeEach(() => {
+      libraryBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-blacklist-library-')));
+      omcHome = join(libraryBase, 'omc-home');
+      process.env.OMC_HOME = omcHome;
+    });
+
+    afterEach(() => {
+      rmSync(libraryBase, { recursive: true, force: true });
+    });
+
+    const addTo = (scope: 'project' | 'global', pattern: string, extra: { sweep?: boolean } = {}) =>
+      memoryBlacklistTool.handler({ action: 'add', pattern, kind: 'substring', scope, workingDirectory: root, ...extra });
+    const listOf = (scope?: 'global') => memoryBlacklistTool.handler({ action: 'list', scope, workingDirectory: root });
+    const removeFrom = (scope: 'project' | 'global', id: string) =>
+      memoryBlacklistTool.handler({ action: 'remove', id, scope, workingDirectory: root });
+    const idOf = (text: string) => /bl-[0-9a-f]{8}/.exec(text)?.[0] ?? '';
+
+    it('adds to the library list with scope global and leaves the project list empty', async () => {
+      const added = await addTo('global', 'library-only phrase');
+
+      expect(added.isError).toBeUndefined();
+      expect(added.content[0].text).toContain('in the global library');
+      const id = idOf(added.content[0].text);
+      expect(id).not.toBe('');
+      expect((await listOf('global')).content[0].text).toContain(id);
+      expect((await listOf()).content[0].text).toBe('No blacklist entries.');
+    });
+
+    it('works on the project list without scope, and with scope project, and leaves the library list alone', async () => {
+      const projectAdded = await memoryBlacklistTool.handler({ action: 'add', pattern: 'project-only phrase', kind: 'substring', workingDirectory: root });
+      const projectId = idOf(projectAdded.content[0].text);
+      expect(projectAdded.content[0].text).not.toContain('global library');
+      expect((await listOf('global')).content[0].text).toBe('No blacklist entries in the global library.');
+
+      const libraryAdded = await addTo('global', 'library-only phrase');
+      const libraryId = idOf(libraryAdded.content[0].text);
+      const projectList = (await listOf()).content[0].text;
+      expect(projectList).toContain(projectId);
+      expect(projectList).not.toContain(libraryId);
+      const libraryList = (await listOf('global')).content[0].text;
+      expect(libraryList).toContain(libraryId);
+      expect(libraryList).not.toContain(projectId);
+
+      expect((await removeFrom('project', libraryId)).isError).toBe(true);
+      expect((await removeFrom('global', projectId)).isError).toBe(true);
+      const removed = await removeFrom('global', libraryId);
+      expect(removed.content[0].text).toBe(`Removed ${libraryId} in the global library.`);
+      expect((await listOf('global')).content[0].text).toBe('No blacklist entries in the global library.');
+      expect((await listOf()).content[0].text).toContain(projectId);
+    });
+
+    it('names the library list file and the way out when the library list refuses a library write', async () => {
+      const added = await addTo('global', 'library-only phrase');
+      const id = idOf(added.content[0].text);
+
+      expect(() => createEntry(globalWikiOf(root), { title: 'Notes', body: 'The library-only phrase holds.' })).toThrow(
+        `BLACKLISTED:${id} in ${join(omcHome, 'global-memory', 'blacklist.json')}. Remove the entry with memory_blacklist (remove, scope: global).`,
+      );
+    });
+
+    it('sweeps the matching library pages with scope global and keeps the project pages', async () => {
+      await wikiAddTool.handler({ title: 'Deploy', content: SECRET_TEXT, workingDirectory: root });
+      const libraryPage = createEntry(globalWikiOf(root), { title: 'Library deploy', body: SECRET_TEXT });
+      expect(listEntries(globalWikiOf(root)).map(entry => entry.id)).toEqual([libraryPage.id]);
+
+      const result = await addTo('global', 'api_key=', { sweep: true });
+
+      expect(result.isError).toBeUndefined();
+      expect(result.content[0].text).toContain('Swept 1 stored items in the global library');
+      expect(listEntries(globalWikiOf(root)).map(entry => entry.id)).toEqual([]);
+      expect(existsSync(wikiFile('deploy.md'))).toBe(true);
+    });
+
+    describe('from the home directory', () => {
+      let home: string;
+      let project: string;
+      let linkBase: string;
+
+      beforeEach(() => {
+        home = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-blacklist-home-')));
+        process.env.HOME = home;
+        process.env.USERPROFILE = home;
+        process.env.OMC_MEMORY = '1';
+        project = join(home, 'project');
+        mkdirSync(project);
+        linkBase = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-blacklist-link-')));
+        process.chdir(home);
+      });
+
+      afterEach(() => {
+        process.chdir(root);
+        rmSync(home, { recursive: true, force: true });
+        rmSync(linkBase, { recursive: true, force: true });
+      });
+
+      const addFromHome = (pattern: string, extra: { sweep?: boolean } = {}) =>
+        memoryBlacklistTool.handler({ action: 'add', pattern, kind: 'substring', scope: 'global', workingDirectory: home, ...extra });
+      const listFromHome = () => memoryBlacklistTool.handler({ action: 'list', scope: 'global', workingDirectory: home });
+      const listFromFolder = () => memoryBlacklistTool.handler({ action: 'list', scope: 'global', workingDirectory: project });
+      const removeFromHome = (id: string) => memoryBlacklistTool.handler({ action: 'remove', id, scope: 'global', workingDirectory: home });
+
+      it('adds an entry from the home directory that blocks a library write from a project', async () => {
+        const added = await addFromHome('home-only phrase');
+        expect(added.isError).toBeUndefined();
+        const id = idOf(added.content[0].text);
+        expect(id).not.toBe('');
+        expect(existsSync(getProjectOmcDir(home))).toBe(false);
+
+        expect(() => createEntry(globalWikiOf(project), { title: 'Notes', body: 'The home-only phrase holds.' })).toThrow(`BLACKLISTED:${id}`);
+      });
+
+      it('lists and removes the library entry from the home directory and from a folder in it alike', async () => {
+        const added = await addFromHome('home-only phrase');
+        const id = idOf(added.content[0].text);
+
+        expect((await listFromHome()).content[0].text).toContain(id);
+        expect((await listFromFolder()).content[0].text).toContain(id);
+
+        const removed = await removeFromHome(id);
+        expect(removed.content[0].text).toBe(`Removed ${id} in the global library.`);
+        expect((await listFromFolder()).content[0].text).toBe('No blacklist entries in the global library.');
+        expect(() => createEntry(globalWikiOf(project), { title: 'Notes', body: 'The home-only phrase holds.' })).not.toThrow();
+      });
+
+      it('sweeps only the library pages from the home directory and keeps the project pages', async () => {
+        await wikiAddTool.handler({ title: 'Deploy', content: SECRET_TEXT, workingDirectory: project });
+        createEntry(globalWikiOf(home), { title: 'Home deploy', body: SECRET_TEXT });
+        expect(listEntries(globalWikiOf(home))).toHaveLength(1);
+
+        const result = await addFromHome('api_key=', { sweep: true });
+
+        expect(result.isError).toBeUndefined();
+        expect(result.content[0].text).toContain('Swept 1 stored items in the global library');
+        expect(listEntries(globalWikiOf(home))).toEqual([]);
+        expect(existsSync(join(project, '.omc', 'wiki', 'deploy.md'))).toBe(true);
+        expect(existsSync(getProjectOmcDir(home))).toBe(false);
+      });
+
+      it('refuses a project-scope entry from the home directory and writes nothing there', async () => {
+        const result = await memoryBlacklistTool.handler({
+          action: 'add',
+          pattern: 'home-project phrase',
+          kind: 'substring',
+          scope: 'project',
+          workingDirectory: home,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('Memory location refused');
+        expect(existsSync(getProjectOmcDir(home))).toBe(false);
+      });
+
+      it('lists the library entry from the filesystem root', async () => {
+        const added = await addFromHome('root phrase');
+        const id = idOf(added.content[0].text);
+
+        const listed = await memoryBlacklistTool.handler({ action: 'list', scope: 'global', workingDirectory: parse(home).root });
+
+        expect(listed.isError).toBeUndefined();
+        expect(listed.content[0].text).toContain(id);
+      });
+
+      it('lists the library entry from a link to the home directory', async () => {
+        const added = await addFromHome('link phrase');
+        const id = idOf(added.content[0].text);
+        const link = join(linkBase, 'home-link');
+        symlinkSync(home, link, 'junction');
+
+        const listed = await memoryBlacklistTool.handler({ action: 'list', scope: 'global', workingDirectory: link });
+
+        expect(listed.isError).toBeUndefined();
+        expect(listed.content[0].text).toContain(id);
+      });
+
+      it('refuses a repository inside the home directory for the library scope too', async () => {
+        const foreign = join(home, 'foreign');
+        mkdirSync(foreign);
+        execFileSync('git', ['init', '-q'], { cwd: foreign });
+
+        const result = await memoryBlacklistTool.handler({
+          action: 'add',
+          pattern: 'foreign phrase',
+          kind: 'substring',
+          scope: 'global',
+          workingDirectory: foreign,
+        });
+
+        expect(result.isError).toBe(true);
+        expect((await listFromHome()).content[0].text).toBe('No blacklist entries in the global library.');
+      });
+    });
+
+    describe('from a project with the home directory as workingDirectory', () => {
+      let home: string;
+      let outside: string;
+
+      beforeEach(() => {
+        home = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-blacklist-project-home-')));
+        outside = realpathSync.native(mkdtempSync(join(tmpdir(), 'memory-blacklist-outside-')));
+        process.env.HOME = home;
+        process.env.USERPROFILE = home;
+        process.env.OMC_MEMORY = '1';
+      });
+
+      afterEach(() => {
+        rmSync(home, { recursive: true, force: true });
+        rmSync(outside, { recursive: true, force: true });
+      });
+
+      it('adds a library entry from the home directory while the session runs in a project', async () => {
+        const added = await memoryBlacklistTool.handler({
+          action: 'add', pattern: 'home-from-project phrase', kind: 'substring', scope: 'global', workingDirectory: home,
+        });
+
+        expect(added.isError).toBeUndefined();
+        const id = idOf(added.content[0].text);
+        expect(id).not.toBe('');
+        expect(existsSync(getProjectOmcDir(home))).toBe(false);
+        expect((await listOf('global')).content[0].text).toContain(id);
+        expect(() => createEntry(globalWikiOf(root), { title: 'Notes', body: 'The home-from-project phrase holds.' })).toThrow(`BLACKLISTED:${id}`);
+      });
+
+      it('accepts a home directory that is its own repository for the library scope only', async () => {
+        execFileSync('git', ['init', '-q'], { cwd: home });
+        const sub = join(home, 'sub');
+        mkdirSync(sub);
+
+        const added = await memoryBlacklistTool.handler({
+          action: 'add', pattern: 'home-repo phrase', kind: 'substring', scope: 'global', workingDirectory: home,
+        });
+
+        expect(added.isError).toBeUndefined();
+        const id = idOf(added.content[0].text);
+        expect(id).not.toBe('');
+        expect(existsSync(getProjectOmcDir(home))).toBe(false);
+        expect((await listOf('global')).content[0].text).toContain(id);
+
+        const projectAdd = await memoryBlacklistTool.handler({
+          action: 'add', pattern: 'home-repo project phrase', kind: 'substring', scope: 'project', workingDirectory: home,
+        });
+        expect(projectAdd.isError).toBe(true);
+        expect(projectAdd.content[0].text).toContain('belongs to a different repository');
+
+        const subAdd = await memoryBlacklistTool.handler({
+          action: 'add', pattern: 'home-sub phrase', kind: 'substring', scope: 'global', workingDirectory: sub,
+        });
+        expect(subAdd.isError).toBe(true);
+        expect(subAdd.content[0].text).toContain('belongs to a different repository');
+      });
+
+      it('refuses a project-scope entry with the home directory as workingDirectory and writes nothing', async () => {
+        const result = await memoryBlacklistTool.handler({
+          action: 'add', pattern: 'home-project phrase', kind: 'substring', scope: 'project', workingDirectory: home,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('is outside the trusted worktree root');
+        expect(existsSync(getProjectOmcDir(home))).toBe(false);
+        expect((await listOf()).content[0].text).toBe('No blacklist entries.');
+      });
+
+      it('refuses another directory outside the trusted root in both scopes', async () => {
+        for (const scope of ['project', 'global'] as const) {
+          const result = await memoryBlacklistTool.handler({
+            action: 'add', pattern: 'outside phrase', kind: 'substring', scope, workingDirectory: outside,
+          });
+          expect(result.isError).toBe(true);
+          expect(result.content[0].text).toContain('is outside the trusted worktree root');
+        }
+        expect(existsSync(getProjectOmcDir(outside))).toBe(false);
+        expect((await listOf('global')).content[0].text).toBe('No blacklist entries in the global library.');
+        expect((await listOf()).content[0].text).toBe('No blacklist entries.');
+      });
+
+      it('refuses the home directory for the library scope without OMC_MEMORY=1', async () => {
+        delete process.env.OMC_MEMORY;
+
+        const result = await memoryBlacklistTool.handler({
+          action: 'add', pattern: 'home-project phrase', kind: 'substring', scope: 'global', workingDirectory: home,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toContain('is outside the trusted worktree root');
+        expect((await listOf('global')).content[0].text).toBe('No blacklist entries in the global library.');
+      });
+    });
   });
 });

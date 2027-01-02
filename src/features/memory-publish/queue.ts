@@ -7,12 +7,15 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, type BigIntStats } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import { atomicWriteFileSync, fileIdentityOf, sameFileIdentity } from '../../lib/atomic-write.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
 import { safeRealpath } from '../../lib/safe-realpath.js';
 import { writeOrigin } from '../../lib/write-origin.js';
+import { getClaudeConfigDir } from '../../utils/config-dir.js';
+import { userSettingsEnv } from '../../utils/user-settings-env.js';
 import { repoOf } from '../../../scripts/lib/auto-check-config.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { startPublishDrain } from './drainer.js';
 import { allowedSinks, outwardEntry } from './guard.js';
 
@@ -117,18 +120,26 @@ function sameName(folder: string, a: string, b: string): boolean {
 }
 
 /**
+ * What publishExcludedBy names for a project whose git link cannot be read. The project is held back while the list has an entry; with an
+ * empty list nothing is excluded and it is published.
+ */
+const UNRESOLVED_LINK = 'a git link that cannot be read';
+
+/**
  * The first entry of `OMC_MEMORY_PUBLISH_EXCLUDE` that matches a project, as the user wrote it, or undefined. It does not look at
  * `OMC_MEMORY_PUBLISH`. A full path matches the folder it leads to, so a symlink on either side matches. A name or a relative path is
  * compared with the end of the project path and never with the current directory, which differs between a hook and the drain. An
  * entry that cannot be compared, such as a path without read permission, counts as a match: in doubt nothing is sent. A linked worktree is
- * excluded with the main repository it belongs to.
+ * excluded with the main repository it belongs to, and a subfolder of it with the same folder of the main repository. A project whose
+ * git link cannot be read gives UNRESOLVED_LINK when the list has an entry. See sharesExcludedMemory for the memory a linked worktree shares.
  */
 export function publishExcludedBy(project: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
   const entries = excludeEntries(env);
   if (entries.length === 0) return undefined;
-  const { root, key } = repoOf(project);
-  const places = key === root ? [project] : [project, key];
-  return entries.find(entry => places.some(place => excludes(entry, place, env)));
+  const { root, key, unresolved } = repoOf(project);
+  if (unresolved) return UNRESOLVED_LINK;
+  const places = key === root ? [project] : [project, key, join(key, relative(root, safeRealpath(project)))];
+  return entries.find(entry => places.some(place => excludes(entry, place, env)) || sharesExcludedMemory(entry, key, env));
 }
 
 /** Whether one entry of the exclude list stands for this folder. */
@@ -148,6 +159,25 @@ function excludes(entry: string, place: string, env: NodeJS.ProcessEnv): boolean
   }
 }
 
+/**
+ * With OMC_MEMORY=1 a linked worktree keeps its memory in the main worktree of its repository (see memoryStateRoot). So the full path of a
+ * linked worktree of `key` excludes that memory for every checkout of the repository. A linked worktree of a bare repository or of a
+ * `--separate-git-dir` repository is no linked worktree of a main worktree, so it excludes only its own checkout. A checkout whose link
+ * cannot be read has no known main repository, so its full path counts as a match for every project, as an entry that cannot be compared does.
+ */
+function sharesExcludedMemory(entry: string, key: string, env: NodeJS.ProcessEnv): boolean {
+  if (!memorySwitch('memory', env)) return false;
+  const path = excludePath(entry, env);
+  if (!isAbsolute(path)) return false;
+  try {
+    const worktree = repoOf(path);
+    if (worktree.unresolved) return true;
+    return samePlace(worktree.key, key) && !samePlace(worktree.root, key) && excludes(entry, worktree.root, env);
+  } catch {
+    return true; // In doubt nothing is sent.
+  }
+}
+
 /** The full-path entries of `OMC_MEMORY_PUBLISH_EXCLUDE` with nothing at their path. A name or a relative entry has no path to look at. */
 export function missingExcludedPaths(env: NodeJS.ProcessEnv = process.env): string[] {
   return excludeEntries(env).filter(entry => {
@@ -158,6 +188,17 @@ export function missingExcludedPaths(env: NodeJS.ProcessEnv = process.env): stri
       return false; // It is there but cannot be read, and publishExcludedBy counts it as a match.
     }
   });
+}
+
+/**
+ * The value of OMC_MEMORY that a manual drain takes from the `env` of the user's settings.json. It gives nothing when the shell sets the variable
+ * (also to an empty value) or when settings.json has no such value. The switch is internal, so it is not loaded at start; without it a drain
+ * reads the unswitched queue, not the one the hooks fill.
+ */
+export function drainMemorySwitch(env: NodeJS.ProcessEnv = process.env, configDir: string = getClaudeConfigDir()): string | undefined {
+  if (env.OMC_MEMORY !== undefined) return undefined;
+  const value = userSettingsEnv(configDir).env.OMC_MEMORY;
+  return typeof value === 'string' ? value : undefined;
 }
 
 /** Whether publishing is on for a project: `OMC_MEMORY_PUBLISH=1` and no entry of `OMC_MEMORY_PUBLISH_EXCLUDE` matches it. */

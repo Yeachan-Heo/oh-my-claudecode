@@ -7,6 +7,40 @@ import type { GroupFile } from '../types.js';
 const memory: GroupFile = {
   features: [
     {
+      id: 'memory',
+      group: 'memory',
+      title: 'Decision memory',
+      summary: 'Save decisions with their dates and history, and let Claude find them in later sessions.',
+      switch: { kind: 'env', env: 'OMC_MEMORY', on: '1', off: '0' },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Saved decisions and their earlier versions go to .omc/wiki in the project, or to the global library if you choose it. A search index with their text, the project notes, the notepad and the notes of Claude Code goes to the OMC state directory.',
+        },
+        { kind: 'runs-program', when: 'on', text: 'At session start, a background process refreshes the search index.' },
+        {
+          kind: 'sends-data',
+          when: 'on',
+          text: 'Nothing is sent by default. With OMC_EMBED_URL set, the indexed text and searches go to that server; with an external memory server that has autoRecall, questions about the past go there.',
+        },
+        {
+          kind: 'blocks',
+          when: 'on',
+          text: 'In a session you mark with omc: off-record, saving to memory and the sends of OMC are refused.',
+        },
+        {
+          kind: 'sends-data',
+          when: 'off',
+          text: 'The search index, note reminders, the one search for notes and history, wiki history and the omc: off-record command stop too, unless their own variable keeps them on; marked sessions then send and record as usual. Saved files stay.',
+        },
+      ],
+      surface: 'both',
+      needs: [],
+      docs: 'docs/REFERENCE.md#omc_memory1-project-memory-opt-in',
+    },
+    {
       id: 'memory-backup',
       group: 'memory',
       title: 'Daily copies of project memory',
@@ -107,6 +141,7 @@ const memory: GroupFile = {
       summary: 'Index wiki pages, project notes and the notepad, so that a search puts the best matches first.',
       switch: { kind: 'env', env: 'OMC_MEMORY_INDEX', on: '1', off: '0' },
       whenUnset: { state: 'off' },
+      reader: 'MEMORY_INDEX',
       effects: [
         { kind: 'writes-files', when: 'on', text: 'Writes the index database under the OMC state directory.' },
         {
@@ -205,11 +240,12 @@ const memory: GroupFile = {
         ],
       },
       whenUnset: { state: 'off' },
+      reader: 'MEMORY_RECALL',
       effects: [
         {
           kind: 'sends-data',
           when: 'on',
-          text: 'The prompt text can go to a judge, reranker, embedding or external memory server that you set; the judge and the reranker also get note text. With OMC_MEMORY_INDEX=1 the embedding server gets the indexed notes too.',
+          text: 'The prompt text can go to a judge, reranker, embedding or external memory server that you set; the judge and the reranker also get note text. With the search index on, the embedding server gets the indexed notes too.',
         },
         {
           kind: 'writes-files',
@@ -302,6 +338,7 @@ const memory: GroupFile = {
       summary: 'Give Claude one tool that searches notes, the wiki, saved output and past sessions.',
       switch: { kind: 'env', env: 'OMC_RECALL_SEARCH', on: '1', off: '0' },
       whenUnset: { state: 'off' },
+      reader: 'MEMORY_RECALL_SEARCH',
       effects: [],
       surface: 'session',
       needs: [],
@@ -365,6 +402,7 @@ const memory: GroupFile = {
       summary: 'Keep up to 50 earlier versions of each wiki page, and read the wiki as it was on a given date.',
       switch: { kind: 'env', env: 'OMC_WIKI_HISTORY', on: '1', off: '0' },
       whenUnset: { state: 'off' },
+      reader: 'MEMORY_HISTORY',
       effects: [{ kind: 'writes-files', when: 'on', text: 'Writes a snapshot of each page version to a history folder.' }],
       surface: 'both',
       needs: [],
@@ -630,6 +668,46 @@ const memory: GroupFile = {
       ],
       surface: 'cli',
       needs: [{ kind: 'program', anyOf: ['git'] }],
+      docs: 'docs/REFERENCE.md',
+    },
+    {
+      id: 'only-tools',
+      group: 'memory',
+      title: 'Only memory tools for another app',
+      summary: 'Let another AI app use OMC to save and find decisions, without showing it the other OMC tools.',
+      switch: {
+        kind: 'manual',
+        env: 'OMC_ONLY_TOOLS',
+        howTo:
+          "Add OMC_ONLY_TOOLS=memory to the env of the OMC server in the other app's MCP settings, then restart that app. The server turns the memory switch on by itself unless OMC_MEMORY is set. This panel does not read those settings.",
+      },
+      whenUnset: { state: 'off' },
+      effects: [],
+      surface: 'both',
+      needs: [],
+      docs: 'docs/TOOLS.md',
+    },
+    {
+      id: 'memory-project',
+      group: 'memory',
+      title: 'Choose the project for another app',
+      summary: 'Make another AI app use the memory of the project you name, not of the folder it starts in.',
+      switch: {
+        kind: 'manual',
+        env: 'OMC_MEMORY_PROJECT',
+        howTo:
+          "Add OMC_MEMORY_PROJECT with the full path of the project folder and OMC_ONLY_TOOLS=memory to the env of the OMC server in the other app's MCP settings, then restart that app. This panel does not read those settings.",
+      },
+      whenUnset: { state: 'off' },
+      effects: [
+        {
+          kind: 'writes-files',
+          when: 'on',
+          text: 'Decisions that the other app saves are written to the wiki of the project you name.',
+        },
+      ],
+      surface: 'both',
+      needs: [],
       docs: 'docs/REFERENCE.md',
     },
     {
@@ -950,10 +1028,6 @@ const memory: GroupFile = {
     },
   ],
   internal: [
-    {
-      name: 'OMC_MEMORY',
-      reason: 'Umbrella switch read by scripts/lib/memory-switch.cjs: with it set to 1, the index, recall, recall search, wiki history and off-record commands are on unless their own variable is set. No panel entry shows it yet; the panel lists the single switches.',
-    },
     {
       name: 'OMC_RECALL_WORKER',
       reason: 'Set to 1 by the recall worker process itself (src/hooks/memory-recall/async.ts); users do not set it.',

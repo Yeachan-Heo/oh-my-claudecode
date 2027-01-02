@@ -1,8 +1,13 @@
 import type { ToolCategory } from '../constants/index.js';
 import {
   DISABLE_TOOLS_GROUP_MAP as SHARED_DISABLE_TOOLS_GROUP_MAP,
+  ONLY_TOOLS_GROUPS,
   parseDisabledGroups as parseSharedDisabledGroups,
+  parseOnlyTools as parseSharedOnlyTools,
+  type OnlyToolsGroup,
 } from '../../scripts/lib/tool-groups.mjs';
+
+export type { OnlyToolsGroup };
 
 /**
  * Map from user-facing OMC_DISABLE_TOOLS group names to ToolCategory values.
@@ -25,6 +30,26 @@ export const DISABLE_TOOLS_GROUP_MAP = SHARED_DISABLE_TOOLS_GROUP_MAP as Record<
  */
 export function parseDisabledGroups(envValue?: string): Set<ToolCategory> {
   return parseSharedDisabledGroups(envValue) as Set<ToolCategory>;
+}
+
+/**
+ * The group named in OMC_ONLY_TOOLS, or undefined when the value is unset or blank. An unknown name throws.
+ */
+export function parseOnlyTools(value: string | undefined): OnlyToolsGroup | undefined {
+  return parseSharedOnlyTools(value);
+}
+
+/**
+ * Keeps the tools that the OMC_ONLY_TOOLS group names, matched by tool name and in their order. No group keeps every tool.
+ * OMC_DISABLE_TOOLS still applies on top, through filterDisabledTools.
+ */
+export function filterOnlyTools<T extends { name: string }>(
+  tools: T[],
+  group: OnlyToolsGroup | undefined,
+): T[] {
+  if (group === undefined) return tools;
+  const names = new Set<string>(ONLY_TOOLS_GROUPS[group]);
+  return tools.filter(tool => names.has(tool.name));
 }
 
 export function tagCategory<T extends { name: string }>(

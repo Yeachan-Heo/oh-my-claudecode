@@ -3,11 +3,13 @@ import { join, dirname } from 'path';
 import { sanitizePromptContent } from '../agents/prompt-helpers.js';
 import { formatOmcCliInvocation } from '../utils/omc-cli-rendering.js';
 import { renderTeamApiJsonStdin, renderTeamApiText } from '../../scripts/lib/team-api-text-command.mjs';
-import { isPromptModeAgent, type CliAgentType } from './model-contract.js';
+import type { CliAgentType } from './model-contract.js';
 import { sanitizeName, shellQuote } from './tmux-session.js';
 import { validateResolvedPath } from './fs-utils.js';
 import { teamStateRoot } from './state-paths.js';
+import type { WorkerTransport } from './types.js';
 import { INBOX_SECTION_DELIMITER, mergeWorkerInboxPreservingNotices, readExistingInbox, withWorkerInboxLock } from './worker-inbox.js';
+import { usesPromptMode } from './worker-transport.js';
 
 export interface WorkerBootstrapParams {
   teamName: string;
@@ -45,6 +47,11 @@ export interface WorkerBootstrapParams {
    * worker folder. The overlay lists them before the mandatory workflow; an absent or empty list adds nothing.
    */
   workspaceRepoNames?: string[];
+  /**
+   * How the worker runs. An ACP worker takes its task over the session, so it ends its turn and waits for the answer; a native
+   * worker of a prompt-mode agent polls its mailbox. Absent means native.
+   */
+  transport?: WorkerTransport;
 }
 
 const DEFAULT_INSTRUCTION_STATE_ROOT = '.omc/state';
@@ -228,10 +235,10 @@ function renderLeaderMessageCommand(
 /**
  * The message protocol of a worker: how it reports to the leader and asks it a question. Free text goes between the OMC_TEXT
  * lines, which the shell does not expand. A Windows worker whose agent is not Claude gets the one-line command and no
- * here-document rule. A prompt-mode worker polls its mailbox for the answer; any other worker ends its turn and waits.
+ * here-document rule. A native prompt-mode worker polls its mailbox for the answer; any other worker ends its turn and waits.
  */
-export function renderWorkerMessageProtocol(params: { teamName: string; workerName: string; agentType: CliAgentType }): string {
-  const { teamName, workerName, agentType } = params;
+export function renderWorkerMessageProtocol(params: { teamName: string; workerName: string; agentType: CliAgentType; transport?: WorkerTransport }): string {
+  const { teamName, workerName, agentType, transport } = params;
   const report = renderLeaderMessageCommand(agentType, { teamName, workerName, kind: 'report', text: '<message>' });
   const question = renderLeaderMessageCommand(agentType, { teamName, workerName, kind: 'question', text: '<question>' });
   const mailboxListCommand = formatOmcCliInvocation(`team api mailbox-list --input "{\\"team_name\\":\\"${teamName}\\",\\"worker\\":\\"${workerName}\\"}" --json`);
@@ -244,11 +251,19 @@ export function renderWorkerMessageProtocol(params: { teamName: string; workerNa
   const ruleLines = usesHeredocForm(agentType)
     ? ["Put free text and code only between the OMC_TEXT lines, exactly as it is; do not escape it. Keep 'OMC_TEXT' quoted, and never write a line that is only OMC_TEXT inside the text."]
     : [];
-  const answerLines = isPromptModeAgent(agentType)
+  // A prompt-mode worker that never gets an answer fails its task with the question as the error, so the task does not stay in progress.
+  const failCommand = renderTeamApiTextCommand(agentType, {
+    operation: 'transition-task-status',
+    input: { team_name: teamName, task_id: '<id>', from: 'in_progress', to: 'failed', claim_token: '<claim_token>' },
+    field: 'error',
+    text: '<question>',
+  }, formatOmcCliInvocation(`team api transition-task-status --input "{\\"team_name\\":\\"${teamName}\\",\\"task_id\\":\\"<id>\\",\\"from\\":\\"in_progress\\",\\"to\\":\\"failed\\",\\"claim_token\\":\\"<claim_token>\\",\\"error\\":\\"<question>\\"}" --json`));
+  const answerLines = usesPromptMode(agentType, transport)
     ? [
       'Then run this command every 30 seconds until the answer arrives, and do not exit while you wait:',
       bashBlock(answerPollCommand),
-      'Poll at most 60 times (30 minutes). If no answer has arrived by then, stop polling, send the leader a report with the report command above that the question is still unanswered, and end your turn.',
+      'Poll at most 60 times (30 minutes). If no answer has arrived by then, stop polling, send the leader a report with the report command above that the question is still unanswered, then fail your task with the question as its error, using this command, and end your turn:',
+      bashBlock(failCommand),
     ]
     : ['Then end your turn without exiting and without transitioning the task. The answer arrives as a mailbox message in this session.'];
   return [
@@ -404,7 +419,7 @@ function agentTypeGuidance(agentType: CliAgentType, reviewerRole = false): strin
  * Does NOT mutate the project AGENTS.md.
  */
 export function generateWorkerOverlay(params: WorkerBootstrapParams): string {
-  const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch, packagesNotLinked, workspaceRepoNames } = params;
+  const { teamName, workerName, agentType, tasks, bootstrapInstructions, reviewerRole, prFlowBaseBranch, packagesNotLinked, workspaceRepoNames, transport } = params;
   const instructionStateRoot = params.instructionStateRoot ?? DEFAULT_INSTRUCTION_STATE_ROOT;
   const workspaceRepoNote = workspaceRepoNames !== undefined && workspaceRepoNames.length > 0
     ? `## Repositories\nThis folder holds one copy of each repository of the team: ${workspaceRepoNames.map((name) => `${sanitizePromptContent(name)}/`).join(', ')}. Make changes in the copy of the repository the task names, and run git commands inside that copy, not in the folder itself.\n\n`
@@ -626,7 +641,7 @@ ${cursorReviewer
   If your current task has been running for more than 10 minutes, renew its claim before the 15-minute lease lapses; otherwise dead-worker recovery may requeue it while you are still working:
   \`${renewClaimCommand}\`
 
-${renderWorkerMessageProtocol({ teamName, workerName, agentType })}
+${renderWorkerMessageProtocol({ teamName, workerName, agentType, transport })}
 
 ## Shutdown Protocol
 When you see a shutdown request in your inbox:

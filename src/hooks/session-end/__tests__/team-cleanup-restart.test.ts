@@ -434,6 +434,68 @@ describe('team cleanup after a restart', () => {
   });
 });
 
+describe('team cleanup with OMC_RECOVER=1 and no OMC_KEEP_TEAMS_AFTER_RESTART', () => {
+  beforeEach(() => {
+    delete process.env.OMC_KEEP_TEAMS_AFTER_RESTART;
+    process.env.OMC_RECOVER = '1';
+  });
+
+  it('keeps a team a restart left behind, so omc recover can resume it', async () => {
+    const sessionId = 'recover-restart-kept';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    process.env[BOOT_ENV] = AFTER_RESTART;
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+    expect(fs.existsSync(path.join(teamDirectory(), 'config.json'))).toBe(true);
+  });
+
+  it.each([undefined, ''])('keeps a team a restart left behind when OMC_KEEP_TEAMS_AFTER_RESTART is %j', async (value: string | undefined) => {
+    if (value === undefined) delete process.env.OMC_KEEP_TEAMS_AFTER_RESTART;
+    else process.env.OMC_KEEP_TEAMS_AFTER_RESTART = value;
+    const sessionId = `recover-value-${value === undefined ? 'unset' : 'empty'}`;
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    process.env[BOOT_ENV] = AFTER_RESTART;
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform !== 'linux')('keeps the team while the system is stopping, in the same boot', async () => {
+    const sessionId = 'recover-stopping';
+    restart.systemState = 'stopping';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).not.toHaveBeenCalled();
+    expect(readSessionEndJob(tmpDir, sessionId)?.actions['team-cleanup'].status).toBe('completed');
+  });
+
+  // Guard: an explicit 0 shuts the team down even with OMC_RECOVER=1, as it did before this rule.
+  it('shuts the team down after a restart when OMC_KEEP_TEAMS_AFTER_RESTART=0 is set', async () => {
+    const sessionId = 'recover-switch-off';
+    process.env.OMC_KEEP_TEAMS_AFTER_RESTART = '0';
+    process.env[BOOT_ENV] = BEFORE_RESTART;
+    seedTeam(sessionId);
+    endSession(sessionId);
+    process.env[BOOT_ENV] = AFTER_RESTART;
+
+    await runWorker(sessionId);
+
+    expect(teamMocks.shutdownTeamV2).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('team cleanup without OMC_KEEP_TEAMS_AFTER_RESTART, as on dev', () => {
   beforeEach(() => {
     delete process.env.OMC_KEEP_TEAMS_AFTER_RESTART;

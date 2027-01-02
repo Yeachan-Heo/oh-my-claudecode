@@ -232,7 +232,7 @@ If ALL plans rejected, log and skip to Step 9.
 
 ### Step 7 — Execute
 
-For each approved plan, spawn `oh-my-claudecode:executor`(model=opus) in parallel. The `verification: parent` marker is not used here: each executor owns its worktree and runs only its benchmark; seal checks are done by the orchestrator (Step 8, 4a).
+For each approved plan, spawn `oh-my-claudecode:executor`(model=opus) in parallel. The `verification: parent` marker is not used here: each executor owns its worktree and runs only its benchmark.
 
 **Before spawning**, record `base_sha=$(git -C {repo_path} rev-parse improve/{goal_slug})` in `iteration_state.json`, then create the executor worktree:
 ```
@@ -245,28 +245,28 @@ Pass in each executor's prompt:
 - Benchmark command from settings
 - Sealed files list from settings
 - Data contract schema for Benchmark Result
-- **Override instructions**: Implement the plan faithfully, do not touch sealed files, do NOT run validate.sh (the orchestrator checks seals), run the benchmark command, produce Benchmark Result JSON as output.
+- **Override instructions**: Implement the plan faithfully, do not touch sealed files, do NOT run validate.sh (Step 8 does). Commit your changed files by name on the experiment branch (else lost), then run the benchmark command and return Benchmark Result JSON.
 
 Expected output: Benchmark Result JSON.
 
 ### Step 8 — Tournament Selection
 
-SKILL.md does this directly (not delegated):
+Do this yourself:
 
 1. **Collect** all executor results
 2. **Filter** to `status: "success"` only. If zero candidates, skip to Step 9 (Record & Visualize).
 3. **Rank** by `benchmark_score` (respecting `benchmark_direction`)
 4. **Ranked-candidate loop** — for each candidate in rank order (best first):
-   a. **No-regression check**: candidate score must improve or hold even vs `best_score`, respecting `benchmark_direction` (`higher_is_better`: score >= best_score; `lower_is_better`: score <= best_score). Then seal check from the orchestrator's cwd, not the executor: `validate.sh --worktree <exp-wt> --base {base_sha} --settings <settings>`, `git -C <exp-wt> diff --name-status -M {base_sha}`, `git -C <exp-wt> status --porcelain --untracked-files=all`; any sealed path rejects the candidate.
+   a. **Commit check**: reject when `git -C {repo_path} rev-list --count {base_sha}..experiment/{session_id}_round_{n}_executor_{id}` prints 0. **No-regression check**: candidate score must improve or hold even vs `best_score` (`higher_is_better`: score >= best_score; `lower_is_better`: score <= best_score). Then seal check from the orchestrator's cwd, not the executor: `validate.sh --worktree <exp-wt> --base {base_sha} --settings <settings>`, `git -C <exp-wt> diff --name-status -M {base_sha}`, `git -C <exp-wt> status --porcelain --untracked-files=all`; any sealed path rejects the candidate.
    b. **Merge** via `oh-my-claudecode:git-master` in `{improve_wt}`, after `pre_merge_sha=$(git -C {improve_wt} rev-parse HEAD)` (saved in `iteration_state.json` first): `git -C {improve_wt} merge experiment/{session_id}_round_{n}_executor_{id} --no-ff -m "Iteration {n}: {hypothesis} (score: {before} → {after})"`
    c. **Re-benchmark** in `{improve_wt}` on merged state to confirm improvement
    d. If re-benchmark **confirms** improvement: **accept winner**, set `pre_merge_sha: null`, break loop
    e. If re-benchmark shows **regression**: **revert merge**: first run `bash {skill_dir}/scripts/check-improve-worktree.sh {repo_path} {session_id}_improve`. On non-zero exit stop this step and report the script's message. On exit 0 run `git -C {improve_wt} reset --hard {pre_merge_sha}`, set `pre_merge_sha: null`, continue to next candidate
    f. If merge **conflicts**: `git -C {improve_wt} merge --abort`, set `pre_merge_sha: null`, continue to next candidate
 5. If a winner was accepted AND `auto_push` is `true` in settings: **Push** improvement branch: `git -C {repo_path} push origin improve/{goal_slug}` (non-blocking).
-   If `auto_push` is `false` (default): skip push. Log: `Push skipped (auto_push: false). Run manually: git -C {repo_path} push origin improve/{goal_slug}`
+   With `auto_push: false` (default), log: `Push skipped (auto_push: false). Run manually: git -C {repo_path} push origin improve/{goal_slug}`
 6. **Archive** all non-winner branches via git-master: tag + delete
-7. If no candidate survived the loop: no merge this round. Improvement branch stays at prior state.
+7. No candidate survived: no merge.
 8. **Write Merge Report** JSON to `<self-improve-root>/state/merge_reports/round_{n}.json` (schema: data_contracts.md Section 9).
 
 ### Step 9 — Record & Visualize

@@ -1,7 +1,12 @@
 import { createHmac } from "node:crypto";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { InboundMessage } from "../../inbound-router.js";
-import { startWebhookChannel, type WebhookChannel } from "../../platforms/webhook-channel.js";
+import { startWebhookChannel, WebhookStorageError, type WebhookChannel } from "../../platforms/webhook-channel.js";
+import { BotKeys } from "../../platforms/teams-auth.js";
+import { TeamsReferenceStore, teamsRoute } from "../../platforms/teams.js";
 import { nextcloudTalkRoute, nextcloudTalkSettings, sendNextcloudTalk } from "../../platforms/nextcloud-talk.js";
 import { sendSynologyChat, synologyChatRoute } from "../../platforms/synology-chat.js";
 import { sendZaloBot, zaloBotRoute } from "../../platforms/zalo-bot.js";
@@ -241,6 +246,76 @@ describe("send timeout", () => {
     expect(timeout).toHaveBeenCalledWith(10_000);
     expired.abort();
     expect(await result).toMatchObject({ success: false, error: expect.stringContaining("timed out") });
+  });
+});
+
+describe("answer when a verified body cannot be stored", () => {
+  let dir: string;
+
+  beforeAll(() => {
+    dir = mkdtempSync(join(realpathSync.native(tmpdir()), "webhook-channels-"));
+  });
+
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("answers 500 when the route reports a storage failure", async () => {
+    const harness = await serve({
+      path: "/store-test",
+      verify: () => true,
+      parse: () => {
+        throw new WebhookStorageError("could not be saved");
+      },
+    });
+    const response = await fetch(`http://127.0.0.1:${harness.port}/store-test`, { method: "POST", body: "{}" });
+    expect(response.status).toBe(500);
+    expect(harness.received).toHaveLength(0);
+  });
+
+  it("keeps 400 for a body the route cannot parse", async () => {
+    const harness = await serve({
+      path: "/store-test",
+      verify: () => true,
+      parse: (body) => {
+        JSON.parse(body);
+        return [];
+      },
+    });
+    const response = await fetch(`http://127.0.0.1:${harness.port}/store-test`, { method: "POST", body: "{" });
+    expect(response.status).toBe(400);
+    expect(harness.received).toHaveLength(0);
+  });
+
+  it("answers 500 when the Teams conversation reference cannot be saved", async () => {
+    // A regular file sits where the store's folder must be, so the reference cannot be written.
+    const blocker = join(dir, "blocker");
+    writeFileSync(blocker, "");
+    const route = teamsRoute({
+      appId: "app-1",
+      tenantId: "tenant-1",
+      keys: new BotKeys("http://127.0.0.1:9/keys"),
+      store: new TeamsReferenceStore(join(blocker, "refs.json")),
+      allowed: () => true,
+    });
+    // The signature check is not under test here: the activity is read without it.
+    const harness = await serve({ ...route, verify: () => true });
+    const activity = {
+      type: "message",
+      id: "act-1",
+      text: "hello bot",
+      serviceUrl: "https://smba.example.com/amer/",
+      from: { id: "29:user", aadObjectId: "aad-1", name: "Ann" },
+      recipient: { id: "28:bot" },
+      conversation: { id: "a:dm-1", conversationType: "personal", tenantId: "tenant-1" },
+      channelData: { tenant: { id: "tenant-1" } },
+    };
+    const response = await fetch(`http://127.0.0.1:${harness.port}/api/messages`, {
+      method: "POST",
+      body: JSON.stringify(activity),
+    });
+    expect(response.status).toBe(500);
+    expect(harness.received).toHaveLength(0);
   });
 });
 

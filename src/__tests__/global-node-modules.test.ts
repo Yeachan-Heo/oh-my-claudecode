@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import Module from 'node:module';
 import { tmpdir } from 'node:os';
@@ -18,7 +18,7 @@ let savedNodePath: string | undefined;
 let savedPrefix: string | undefined;
 
 beforeEach(() => {
-  tmp = mkdtempSync(join(tmpdir(), 'omc-global-napi-'));
+  tmp = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-global-napi-')));
   savedNodePath = process.env.NODE_PATH;
   savedPrefix = process.env.npm_config_prefix;
   delete process.env.NODE_PATH;
@@ -169,5 +169,17 @@ describe('addGlobalNodeModulesToPath', () => {
     expect(fresh.npmGlobalRoot(5000, 5000)).toBe(expected);
     expect(fresh.addGlobalNodeModulesToPath({ resolvable: () => false, candidates: [], timeoutMs: 5000, memoryFile: memoryFile() })).toBe(expected);
     expect(process.env.NODE_PATH?.split(delimiter)).toContain(expected);
+  }, 20_000);
+
+  it('floors a fractional budget, so npm root -g still answers with the real root', async () => {
+    // A fractional timeout makes execSync throw; the root would then be cached as '' for the whole process.
+    vi.resetModules();
+    const prefix = join(tmp, 'prefix');
+    const expected = process.platform === 'win32' ? join(prefix, 'node_modules') : join(prefix, 'lib', 'node_modules');
+    stubNapi(expected);
+    process.env.npm_config_prefix = prefix;
+    const fresh = await import('../../scripts/lib/global-node-modules.mjs');
+
+    expect(fresh.npmGlobalRoot(5000.5, 5000.5)).toBe(expected);
   }, 20_000);
 });

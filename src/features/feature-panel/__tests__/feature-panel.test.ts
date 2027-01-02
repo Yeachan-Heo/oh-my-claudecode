@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6,6 +6,9 @@ import { isAdapterActivated, platformAdapter, platformSwitchName } from '../../.
 import { getUserConfigPath } from '../../../utils/paths.js';
 import { ADAPTERS } from '../adapters/index.js';
 import { FEATURE_REGISTRY, REGISTRY, buildRegistry, loadedBySettings, variableOf } from '../registry.js';
+import { UMBRELLA_SWITCHES } from '../../../../scripts/lib/memory-switch.cjs';
+import { guide as memoryGuide } from '../guides/memory-1.js';
+import { MEMORY_READER_OF } from '../readers.js';
 import { applyChangesWith, keepersOf, loadPanelWith, type PanelDeps } from '../panel.js';
 import type { FeatureEntry, FeatureView, GroupFile, SettingEntry, Source, ViewState } from '../types.js';
 
@@ -819,5 +822,129 @@ describe('keepers that a second source gives', () => {
       'off',
     );
     expect(keepers.map((keeper) => keeper.name)).toEqual(['homeassistant in OMC_ENABLE_TOOLS']);
+  });
+});
+
+describe('memory texts for another app and for recall', () => {
+  const manualHowTo = (id: string): string => {
+    const switchOf = FEATURE_REGISTRY.find((feature) => feature.id === id)?.switch;
+    if (switchOf?.kind !== 'manual') throw new Error(`${id} is not a manual switch`);
+    return switchOf.howTo;
+  };
+
+  it('does not ask for OMC_MEMORY=1, which the server sets itself when OMC_ONLY_TOOLS names the memory group', () => {
+    expect(manualHowTo('only-tools')).not.toContain('OMC_MEMORY=1');
+    expect(manualHowTo('memory-project')).not.toContain('OMC_MEMORY=1');
+  });
+
+  it('keeps the guide examples of the same two features free of OMC_MEMORY=1', () => {
+    expect(memoryGuide.features['only-tools']?.example).not.toContain('OMC_MEMORY=1');
+    expect(memoryGuide.features['memory-project']?.example).not.toContain('OMC_MEMORY=1');
+  });
+
+  it('says that notes and rules are compared only when OMC_MEMORY=1 is not set', () => {
+    expect(memoryGuide.features['memory-recall']?.does).toContain('without OMC_MEMORY=1');
+  });
+
+  it('shows a memory switch that is explicitly 0 as off, even with OMC_MEMORY=1', () => {
+    const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-memory-explicit-panel-')));
+    try {
+      const view = loadPanelWith({
+        registry: REGISTRY,
+        env: { OMC_MEMORY: '1', OMC_MEMORY_INDEX: '0' },
+        cwd: home,
+        home,
+        adapters: ADAPTERS,
+      }).features.find((candidate) => candidate.id === 'memory-index');
+      expect(view).toMatchObject({ state: 'off' });
+    } finally {
+      rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+    }
+  });
+
+  it('names in the off text of decision memory each feature that OMC_MEMORY turns on', () => {
+    const offText = (FEATURE_REGISTRY.find((feature) => feature.id === 'memory')?.effects ?? [])
+      .filter((effect) => effect.when === 'off')
+      .map((effect) => effect.text)
+      .join(' ');
+    for (const named of ['search index', 'note reminders', 'one search for notes and history', 'wiki history', 'omc: off-record command']) {
+      expect(offText).toContain(named);
+    }
+  });
+
+  it('words the embedding server note for the search index, which OMC_MEMORY=1 also turns on', () => {
+    const sends = (FEATURE_REGISTRY.find((feature) => feature.id === 'memory-recall')?.effects ?? [])
+      .filter((effect) => effect.kind === 'sends-data' && effect.when === 'on')
+      .map((effect) => effect.text)
+      .join(' ');
+    expect(sends).toContain('With the search index on, the embedding server gets the indexed notes too.');
+    expect(sends).not.toContain('OMC_MEMORY_INDEX=1');
+  });
+});
+
+describe('memory switches that OMC_MEMORY turns on', () => {
+  let home: string;
+  let saved: string | undefined;
+
+  beforeEach(() => {
+    home = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-memory-umbrella-panel-')));
+    mkdirSync(join(home, 'claude'), { recursive: true });
+    saved = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = join(home, 'claude');
+  });
+
+  afterEach(() => {
+    if (saved === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = saved;
+    rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 25 });
+  });
+
+  it('has a reader for each name that memory-switch.cjs lists as turned on by OMC_MEMORY', () => {
+    expect(Object.keys(MEMORY_READER_OF).sort()).toEqual([...UMBRELLA_SWITCHES].sort());
+  });
+
+  it.each(Object.entries(MEMORY_READER_OF))('the %s reader turns a feature on with OMC_MEMORY=1 and off without it', (_name, reader) => {
+    const feature: FeatureEntry = { ...sampleFeature('umbrella-sample', 'OMC_UMBRELLA_SAMPLE'), reader };
+    const registry = buildRegistry(sampleFiles([feature]));
+    const viewWith = (env: NodeJS.ProcessEnv): FeatureView | undefined =>
+      loadPanelWith({ registry, env, cwd: home, home, adapters: ADAPTERS }).features.find((candidate) => candidate.id === 'umbrella-sample');
+    expect(viewWith({ OMC_MEMORY: '1' })).toMatchObject({ state: 'on', source: 'shell' });
+    expect(viewWith({ OMC_MEMORY: '1' })?.note).toContain('OMC_MEMORY=1');
+    expect(viewWith({})).toMatchObject({ state: 'off' });
+  });
+
+  const memoryFeatures: Array<[string, string, string]> = [
+    ['memory-index', 'OMC_MEMORY_INDEX', '0'],
+    ['memory-recall', 'OMC_MEMORY_RECALL', 'off'],
+    ['recall-search', 'OMC_RECALL_SEARCH', '0'],
+    ['wiki-history', 'OMC_WIKI_HISTORY', '0'],
+    ['off-record', 'OMC_OFF_RECORD', '0'],
+  ];
+
+  const viewOf = (id: string, env: NodeJS.ProcessEnv): FeatureView | undefined =>
+    loadPanelWith({ registry: REGISTRY, env, cwd: home, home, adapters: ADAPTERS }).features.find((candidate) => candidate.id === id);
+
+  it.each(memoryFeatures)('%s is on with OMC_MEMORY=1 set in the shell, and its source is the shell', (id) => {
+    expect(viewOf(id, { OMC_MEMORY: '1' })).toMatchObject({ state: 'on', source: 'shell' });
+  });
+
+  it.each(memoryFeatures)('%s says that OMC_MEMORY=1 turned it on', (id) => {
+    expect(viewOf(id, { OMC_MEMORY: '1' })?.note).toContain('OMC_MEMORY=1');
+  });
+
+  it.each(memoryFeatures)('%s is off without OMC_MEMORY', (id) => {
+    expect(viewOf(id, {})).toMatchObject({ state: 'off' });
+  });
+
+  it.each(memoryFeatures)('%s is off when its own variable holds its off value, even with OMC_MEMORY=1', (id, variable, off) => {
+    expect(viewOf(id, { OMC_MEMORY: '1', [variable]: off })).toMatchObject({ state: 'off' });
+  });
+
+  it.each(memoryFeatures)('%s counts a blank own variable as unset: OMC_MEMORY=1 still turns it on', (id, variable) => {
+    expect(viewOf(id, { OMC_MEMORY: '1', [variable]: '  ' })).toMatchObject({ state: 'on', source: 'shell' });
+  });
+
+  it.each(memoryFeatures)('%s with a blank own variable and no OMC_MEMORY is off, not custom', (id, variable) => {
+    expect(viewOf(id, { [variable]: '' })).toMatchObject({ state: 'off' });
   });
 });

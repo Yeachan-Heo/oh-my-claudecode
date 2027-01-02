@@ -415,10 +415,38 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     track(tell(`Rule sessions are paused: ${runsFile} cannot be ${what} (${reason}).`));
   }
 
-  /** A success ends a fault in force, and the owner is told once that the runs file works again. */
+  /** A success ends a fault in force. The owner is told once, when the last fault in force ends, that the runs file works again. */
   function resume(what: 'read' | 'written'): void {
-    if (!faults.delete(what)) return;
+    if (!faults.delete(what) || faults.size > 0) return;
     track(tell(`Rule sessions are running again: ${runsFile} can be ${what} again.`));
+  }
+
+  /**
+   * Writes the waiting rows. A backlog the file takes again ends the write fault it waited for; a backlog it still refuses starts one.
+   * Returns false when rows still wait.
+   */
+  function flushWaiting(): boolean {
+    const report = journal.flushReport();
+    if (report === 'waiting') pause('written', 'earlier rows are still waiting');
+    if (report === 'wrote') resume('written');
+    return report !== 'waiting';
+  }
+
+  /**
+   * Writes the rows after the waiting ones. A row written on its own ends no fault: a fault ends when the file takes its backlog again,
+   * or when a copy or a spawn is written.
+   */
+  function writeRows(rows: readonly RuleRow[]): void {
+    if (journal.flushReport() === 'wrote') resume('written');
+    journal.write(rows);
+  }
+
+  /**
+   * Writes the rows that concern an event: delivered, gap, truncated and expired. Unlike writeRows, these rows end a write fault on their own:
+   * once the file takes them, with whatever backlog they follow, it runs again.
+   */
+  function writeEventRows(rows: readonly RuleRow[]): void {
+    if (journal.write(rows)) resume('written');
   }
 
   function readState(): RuleState | null {
@@ -455,7 +483,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     if (needsNotice(end, earlier)) {
       await tell(`Rule ${ref.rule} failed for ${ref.subject}: ${reason ?? end}. Details: omc event-rules runs`);
     }
-    journal.write([{ type: 'done', at: iso(clock()), run: ref.run, end, reason, ...(costUsd === undefined ? {} : { costUsd }) }]);
+    writeRows([{ type: 'done', at: iso(clock()), run: ref.run, end, reason, ...(costUsd === undefined ? {} : { costUsd }) }]);
     mine.delete(ref.run);
   }
 
@@ -517,7 +545,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     const last = lastTruncatedAt(repo, kind);
     if (last !== undefined && at - last < DAY_MS) return;
     await tell(`${repo} ${kind}: more events than one read can hold; older ones were skipped. Details: omc event-rules runs`);
-    journal.write([{ type: 'truncated', at: iso(at), repo, kind }]);
+    writeEventRows([{ type: 'truncated', at: iso(at), repo, kind }]);
     log(`[event-rules] ${repo} ${kind}: more events than one read can hold; older ones were skipped`);
   }
 
@@ -534,7 +562,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       log(`[event-rules] ${rule.name}: cannot write the message for session ${sessionId}: ${messageOf(error)}`);
       return;
     }
-    journal.write([{ type: 'delivered', at: iso(clock()), ...ref }]);
+    writeEventRows([{ type: 'delivered', at: iso(clock()), ...ref }]);
   }
 
   /**
@@ -605,7 +633,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       await tell(
         `GitHub events of ${repo} between ${iso(gap.from)} and ${iso(gap.to)} were not read. Matching events of that time start no rule session. Details: omc event-rules runs`,
       );
-      journal.write([{ type: 'gap', at: iso(readAt), repo, from: iso(gap.from), to: iso(gap.to) }]);
+      writeEventRows([{ type: 'gap', at: iso(readAt), repo, from: iso(gap.from), to: iso(gap.to) }]);
     }
     for (const kind of result.truncated) await truncatedNotice(repo, kind, readAt);
 
@@ -750,7 +778,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     if (pid !== undefined && start === null) {
       log(`[event-rules] ${item.active.rule.name}: cannot read the start of pid ${pid}; run ${short} is recorded without an identity`);
     }
-    journal.write([
+    writeRows([
       {
         type: 'started',
         at: iso(now),
@@ -859,7 +887,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
     const more = expired.length - names.length;
     const list = more > 0 ? `${names.join(', ')} and ${more} more` : names.join(', ');
     await tell(`${expired.length} event(s) expired after 24 h without a session: ${list}. Details: omc event-rules runs`);
-    journal.write(expired.map(({ ref }) => ({ type: 'expired' as const, at: iso(now), ...ref })));
+    writeEventRows(expired.map(({ ref }) => ({ type: 'expired' as const, at: iso(now), ...ref })));
   }
 
   /**
@@ -874,7 +902,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       if (eventState(state, ref) !== 'free' || state.waiting.has(eventId(ref))) continue;
       waiting.push({ type: 'waiting', at: iso(clock()), eventAt: item.event.at, ...ref });
     }
-    if (waiting.length > 0) journal.write(waiting);
+    if (waiting.length > 0) writeRows(waiting);
   }
 
   /**
@@ -905,12 +933,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
       const decision = admission(state, ref, maxRunsPerDay, clock());
       if (decision === 'full') break;
       if (decision !== 'start') continue;
-      const flushed = journal.flushReport();
-      if (flushed === 'waiting') {
-        pause('written', 'earlier rows are still waiting');
-        return;
-      }
-      if (flushed === 'wrote') resume('written');
+      if (!flushWaiting()) return;
       const run = randomUUID();
       let reserved: Admission;
       try {
@@ -936,9 +959,7 @@ export function createRuleRunner(options: RuleRunnerOptions): RuleRunner {
 
   async function runTick(): Promise<void> {
     pruneGroups();
-    const flushed = journal.flushReport();
-    if (flushed === 'waiting') pause('written', 'earlier rows are still waiting');
-    else if (flushed === 'wrote') resume('written');
+    flushWaiting();
     const state = readState();
     if (state !== null) await settleOpenRuns(state, clock());
     let rules: EventRule[];

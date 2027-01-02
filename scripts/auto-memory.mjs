@@ -2,7 +2,9 @@
 /* global process */
 // Autonomous project memory. With the switch on (see autoMemoryEnabled) a rebuild reads the earlier sessions of the project that have been
 // idle for 12 hours to 30 days, asks a fresh `claude` for an extract of each one (phase 1: raw/<session>.md) and then asks once
-// for the summary of all extracts (phase 2: memory_summary.md and MEMORY.md). The session start reads the summary.
+// for the summary of the newest extracts (phase 2: memory_summary.md and MEMORY.md). Where the endpoint pool can reach a remote address, the
+// sessions with a directory that is unknown, gone or covered by the security switch are not sent, in either phase (see runRebuild).
+// The session start reads the summary.
 // The model is called only through scripts/lib/background-model.mjs: with the claude backend (default) through
 // scripts/provider/lib/claude-child.cjs (no --bare, one turn, no session written to disk, DISABLE_OMC=1, an empty temporary
 // directory and no provider address); with OMC_BACKGROUND_BACKEND=endpoint through the primary endpoint profile, where the
@@ -25,9 +27,11 @@ import { loadSecretLiterals, maskStoredSecretsIn } from './lib/secret-literals.m
 import { readTranscript } from './lib/transcript-reader.mjs';
 import { gitTopOf, projectSkillsDir, sessionAnchorOf } from './lib/state-root.mjs';
 import { memoryEgressOf, memoryProjectRootOf } from './lib/memory-root.mjs';
+import { externalLlmDisabled } from './lib/external-llm.mjs';
 import { memorySwitch } from './lib/memory-switch.cjs';
 import { hardenWindowsExeSearch } from './lib/windows-search.mjs';
-import { backgroundBackendOf, backgroundBatchSize, backgroundRefusal, completeInBackground } from './lib/background-model.mjs';
+import { backgroundBackendOf, backgroundBatchSize, backgroundRefusal, completeInBackground, endpointPoolOf } from './lib/background-model.mjs';
+import { isLocalEndpoint } from './lib/endpoint-profiles.mjs';
 import {
   MAX_IDLE_MS,
   MAX_SESSIONS_PER_RUN,
@@ -176,31 +180,69 @@ function insideOf(path, checkout) {
   return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
-const TRANSCRIPT_HEAD_BYTES = 64 * 1024;
+// Bytes read per step while a transcript is searched for the cwd of its first line that names one.
+const TRANSCRIPT_STEP_BYTES = 64 * 1024;
 
-// The working directory a session was run in: the cwd named by the first entry of its transcript's head that names one.
-// Only the head is read. Null when no entry in the head names a cwd.
+// The cwd of one transcript line, or null when the line is not JSON, names no cwd, or is cut.
+function cwdOfLine(bytes) {
+  try {
+    const cwd = JSON.parse(bytes.toString('utf8')).cwd;
+    return typeof cwd === 'string' && cwd ? cwd : null;
+  } catch {
+    return null;
+  }
+}
+
+// The working directory a session was run in: the cwd named by the first line of its transcript that names one. The file is read in steps
+// up to MAX_TRANSCRIPT_BYTES, so a first line longer than one step does not hide it. The bytes are split at the newlines and decoded per
+// line, so a character cut by a step is decoded whole. Null when no line in that span names a cwd.
 function transcriptCwdOf(file) {
   let fd;
   try {
     fd = openSync(file, 'r');
-    const head = Buffer.alloc(TRANSCRIPT_HEAD_BYTES);
-    const bytes = readSync(fd, head, 0, head.length, 0);
-    for (const line of head.toString('utf8', 0, bytes).split('\n')) {
-      let cwd;
-      try {
-        cwd = JSON.parse(line).cwd;
-      } catch {
-        continue; // the last line of the head may be cut
+    // The bytes of the line still being read, in the order they came.
+    let line = [];
+    let position = 0;
+    while (position < MAX_TRANSCRIPT_BYTES) {
+      const step = Buffer.alloc(Math.min(TRANSCRIPT_STEP_BYTES, MAX_TRANSCRIPT_BYTES - position));
+      const bytes = readSync(fd, step, 0, step.length, position);
+      if (bytes === 0) break;
+      position += bytes;
+      const data = step.subarray(0, bytes);
+      let start = 0;
+      let end = data.indexOf(0x0a);
+      while (end !== -1) {
+        const cwd = cwdOfLine(Buffer.concat([...line, data.subarray(start, end)]));
+        if (cwd) return cwd;
+        line = [];
+        start = end + 1;
+        end = data.indexOf(0x0a, start);
       }
-      if (typeof cwd === 'string' && cwd) return cwd;
+      line.push(data.subarray(start));
     }
-    return null;
+    return cwdOfLine(Buffer.concat(line));
   } catch {
     return null;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
+}
+
+// The working directory of a transcript as the sources judge it: with the switch only the project's own sessions (see transcriptSourcesOf),
+// without it the cwd the file names. Null when it cannot be told.
+const cwdOfTranscript = (sources, dir, file) => (sources.cwdOf ? sources.cwdOf(dir, file) : transcriptCwdOf(file));
+
+// The transcript of a session in the transcript directories of `sources`: the newest one when several have it. Null when none has it.
+function transcriptOf(sources, sid) {
+  if (!SESSION_ID_PATTERN.test(sid)) return null;
+  let found = null;
+  for (const dir of sources.dirs) {
+    const file = join(dir, `${sid}.jsonl`);
+    if (!existsSync(file)) continue;
+    const mtimeMs = statSync(file).mtimeMs;
+    if (found === null || mtimeMs > found.mtimeMs) found = { dir, file, mtimeMs };
+  }
+  return found;
 }
 
 // The worktrees of the repository `root` belongs to, as `git worktree list --porcelain` names them. A bare repository is no checkout, so
@@ -222,14 +264,14 @@ function checkoutOf(directory, fallback) {
   return top ? realPathOf(top) : fallback;
 }
 
-// The transcript directories of the project of `root`, the checkouts they belong to, and `cwdOf` (null without the switch).
+// The transcript directories of the project of `root` and `cwdOf` (null without the switch).
 // Without the switch: the root's own directory, as before, and every session in it. With the switch: the root, every worktree of its repository,
 // and every directory whose name starts with the encoded name of one of them (a session started in a subdirectory, at any depth). A session in
 // such a directory is taken only when its own cwd (transcriptCwdOf) lies in a checkout that the directory name belongs to, and that cwd belongs
 // to the memory of `root` (memoryProjectRootOf): a neighbour whose name only looks alike, or a nested repository with its own memory, is left out.
 // The check is per session, not per directory: two projects whose paths encode to one name (`a-b` and `a/b`) share a directory.
 function transcriptSourcesOf(root, env) {
-  if (!memorySwitch('memory', env)) return { checkouts: [root], dirs: [projectTranscriptDir(root)], cwdOf: null };
+  if (!memorySwitch('memory', env)) return { dirs: [projectTranscriptDir(root)], cwdOf: null };
   const checkouts = [...new Set([root, ...worktreesOf(root)].map(realPathOf))];
   const encoded = checkouts.map(encodedNameOf);
   const memoryRoot = realPathOf(root);
@@ -242,7 +284,6 @@ function transcriptSourcesOf(root, env) {
   // Whether a session that ran in a given real cwd belongs to the project: one memory lookup per cwd, not per session.
   const verdicts = new Map();
   return {
-    checkouts,
     dirs: [...owners.keys()],
     cwdOf: (dir, file) => {
       const cwd = transcriptCwdOf(file);
@@ -284,6 +325,108 @@ function idleSessions(sources, now, excludeSession, env) {
     }
   }
   return [...sessions.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+// The file names of the extracts of the store, newest first. The summary reads the newest of them that its sessions permit (summarizedNamesOf).
+function newestExtractNamesOf(dir) {
+  const rawDir = join(dir, 'raw');
+  if (!existsSync(rawDir)) return [];
+  return readdirSync(rawDir)
+    .filter((name) => name.endsWith('.md'))
+    .map((name) => ({ name, mtimeMs: statSync(join(rawDir, name)).mtimeMs }))
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .map(({ name }) => name);
+}
+
+// The working directory of a session, by its transcript when it is located (`located`: an entry of the idle window, or the transcript found by
+// its id), else by the cwd its registry entry kept (see recordAnswers); null when it cannot be told. A transcript that gives no cwd of this
+// project keeps the cwd of its entry as well once that directory is gone (a removed worktree), so the extract stays readable.
+function cwdOfEntry(sources, kept, located) {
+  let cwd = located ? (located.cwd ?? cwdOfTranscript(sources, located.dir, located.file)) : kept;
+  if (located && typeof cwd !== 'string' && typeof kept === 'string' && !existsSync(kept)) cwd = kept;
+  return typeof cwd === 'string' ? cwd : null;
+}
+
+// The directories a session ran in, as the switch judges them (see permitsOf): the ones its registry entry recorded when it ran in more than one,
+// else its working directory alone. Empty when that is unknown.
+const dirsOfEntry = (job, cwd) => (Array.isArray(job?.cwds) ? job.cwds : cwd === null ? [] : [cwd]);
+
+// Writes the registry record of a session. The working directories the entry kept (cwd and cwds) are carried over, so a record that replaces it
+// (a failed attempt, a skip) does not drop them: the summary still judges every directory the session ran in (see dirsOfEntry).
+function setJob(jobs, sid, record) {
+  const kept = jobs[sid];
+  jobs[sid] = {
+    ...(typeof kept?.cwd === 'string' ? { cwd: kept.cwd } : {}),
+    ...(Array.isArray(kept?.cwds) ? { cwds: kept.cwds } : {}),
+    ...record,
+  };
+}
+
+// The sessions that may be read and summarized, by session id, with their working directory: the sessions of the idle window, and the newest
+// extracts of the store (newest first) until MAX_SUMMARY_EXTRACTS of them are permitted. A session whose directories do not all pass `permits`
+// is left out. The registry is read once.
+function permittedCwdsOf(dir, sources, sessions, permits) {
+  const inWindow = new Map(sessions.map((session) => [session.sid, session]));
+  const jobs = readJobs(dir);
+  const permitted = new Map();
+  const consider = (sid) => {
+    const cwd = cwdOfEntry(sources, jobs[sid]?.cwd, inWindow.get(sid) ?? transcriptOf(sources, sid));
+    if (!permits(dirsOfEntry(jobs[sid], cwd))) return false;
+    permitted.set(sid, cwd);
+    return true;
+  };
+  for (const session of sessions) consider(session.sid);
+  let extracts = 0;
+  for (const name of newestExtractNamesOf(dir)) {
+    if (extracts === MAX_SUMMARY_EXTRACTS) break;
+    const sid = name.slice(0, -'.md'.length);
+    if (permitted.has(sid) || consider(sid)) extracts += 1;
+  }
+  return permitted;
+}
+
+// The git top level and the session anchor of a session directory, read once per directory of a run (`checkouts`). These are the directories
+// the memory egress reads for it (see memoryEgressOf).
+function checkoutDirsOf(cwd, checkouts) {
+  if (!checkouts.has(cwd)) checkouts.set(cwd, [gitTopOf(cwd), sessionAnchorOf(cwd)].filter((dir) => typeof dir === 'string'));
+  return checkouts.get(cwd);
+}
+
+// True when the security switch covers a directory of a session: its working directory, its git top level or its session anchor.
+const switchedAt = (cwd, env, checkouts) => [cwd, ...checkoutDirsOf(cwd, checkouts)].some((dir) => externalLlmDisabled(dir, env));
+
+// The gate of the sessions under the endpoint pool's remote address (`exposed`, see exposedOf): every directory a session ran in must exist and
+// be free of the switch, and a session with no known directory does not pass. Without exposure every session passes, as before.
+const permitsOf = (exposed, env, checkouts) => (dirs) => !exposed || (dirs.length > 0 && dirs.every((cwd) => existsSync(cwd) && !switchedAt(cwd, env, checkouts)));
+
+// The directories a session ran in, from its window entry and from every record of its transcripts (a `cd` during the session, a subagent).
+const dirsOfSession = (session, entries) => [...new Set([session.cwd, ...entries.map((entry) => entry.cwd)].filter((cwd) => typeof cwd === 'string'))];
+
+// The file names of the extracts the summary reads: the newest ones (newestExtractNamesOf) whose session is permitted (see runRebuild), by name.
+function summarizedNamesOf(dir, permitted) {
+  return newestExtractNamesOf(dir).filter((name) => permitted.has(name.slice(0, -'.md'.length))).slice(0, MAX_SUMMARY_EXTRACTS).sort((a, b) => a.localeCompare(b));
+}
+
+// True when the memory of this run can leave the machine: the pool of the endpoint backend (the primary and its fallbacks, see endpointPoolOf)
+// holds an address that is not this machine. The pool is judged by the egress of the memory root alone: a session's directory can only turn
+// the switch on, which removes remote profiles from the pool, never adds one. A pool that cannot be built counts as exposed, so the sessions are
+// filtered, and backgroundRefusal still decides the run. The claude backend is not filtered: the switch does not cover its call.
+function exposedOf(env, rootEgress) {
+  if (!endpointBackendOf(env)) return false;
+  try {
+    return endpointPoolOf(env, () => {}, rootEgress).some((profile) => !isLocalEndpoint(profile.baseUrl));
+  } catch {
+    return true;
+  }
+}
+
+// Whether the endpoint backend is the one in use. An invalid backend is refused by backgroundRefusal.
+function endpointBackendOf(env) {
+  try {
+    return backgroundBackendOf(env) === 'endpoint';
+  } catch {
+    return false;
+  }
 }
 
 // The main transcript of a session with the transcripts of its subagents (<session>/subagents/agent-*.jsonl).
@@ -355,17 +498,13 @@ export function skillDraft({ name, body }) {
   return mask(`---\nname: ${name}\ndescription: ${JSON.stringify(description)}\ntriggers:\n${triggerLines}\n---\n\n${body}\n`);
 }
 
-// Phase 2: one call over all extracts. Writes the summary (cut to SUMMARY_CHARS at a line boundary), the index MEMORY.md and the
-// skill drafts into skills/ of the store. Drafts are never written into the project: they stay inert until promoted.
-async function summarize(env, dir, report, holdFile, mode, egress) {
+// Phase 2: one call over the newest extracts of the permitted sessions (see runRebuild); the others are not sent. Writes the summary (cut to
+// SUMMARY_CHARS at a line boundary), the index MEMORY.md and the skill drafts into skills/ of the store. Drafts are never written into the
+// project: they stay inert until promoted.
+async function summarize(env, dir, report, holdFile, mode, egress, permitted) {
   const rawDir = join(dir, 'raw');
-  const extracts = readdirSync(rawDir)
-    .filter((name) => name.endsWith('.md'))
-    .map((name) => ({ name, mtimeMs: statSync(join(rawDir, name)).mtimeMs }))
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, MAX_SUMMARY_EXTRACTS)
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(({ name }) => ({ name: name.slice(0, -'.md'.length), text: readFileSync(join(rawDir, name), 'utf8') }));
+  const extracts = summarizedNamesOf(dir, permitted).map((name) => ({ name: name.slice(0, -'.md'.length), text: readFileSync(join(rawDir, name), 'utf8') }));
+  if (extracts.length === 0) return;
   let answer;
   try {
     answer = await ask(env, phaseRole(SUMMARY_ROLE, mode), summaryPrompt(extracts), holdFile, egress);
@@ -375,9 +514,13 @@ async function summarize(env, dir, report, holdFile, mode, egress) {
   }
   report.costUsd += answer.costUsd;
   const { summary, skills } = parseSummaryAnswer(answer.text);
-  if (summary) atomicWriteFileSync(join(dir, 'memory_summary.md'), `${cutAtLine(mask(mode ? `Mode: ${mode.id}\n${summary}` : summary))}\n`);
-  const index = extracts.map((extract) => `- ${extract.name}: ${mask(firstLine(extract.text)).slice(0, 120)}`).join('\n');
-  atomicWriteFileSync(join(dir, 'MEMORY.md'), `${index}\n`);
+  // The index lists the extracts the summary reads, so it is written only with a summary: without one it keeps the old list, and summaryIsStale
+  // asks for the summary again at the next rebuild.
+  if (summary) {
+    atomicWriteFileSync(join(dir, 'memory_summary.md'), `${cutAtLine(mask(mode ? `Mode: ${mode.id}\n${summary}` : summary))}\n`);
+    const index = extracts.map((extract) => `- ${extract.name}: ${mask(firstLine(extract.text)).slice(0, 120)}`).join('\n');
+    atomicWriteFileSync(join(dir, 'MEMORY.md'), `${index}\n`);
+  }
   if (skills.length > 0) mkdirSync(join(dir, 'skills'), { recursive: true });
   for (const skill of skills) atomicWriteFileSync(join(dir, 'skills', `${skill.name}.md`), skillDraft(skill));
   report.summary = Boolean(summary);
@@ -460,14 +603,17 @@ async function extractAnswers(env, batch, holdFile, answers, failures, pass, mod
 // Writes the extract of every answered session of the batch and marks it done. Returns the number written.
 function recordAnswers(batch, answers, { dir, jobs, now, report }) {
   let written = 0;
-  for (const { session } of batch) {
+  for (const { session, dirs } of batch) {
     const answer = answers.get(session.sid);
     if (answer?.text) {
       mkdirSync(join(dir, 'raw'), { recursive: true });
       atomicWriteFileSync(join(dir, 'raw', `${session.sid}.md`), `${mask(answer.text)}\n`);
       report.extracted += 1;
       report.costUsd += answer.costUsd;
-      jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'done', at: now };
+      // The working directory is kept in the entry, so the summary still reads the extract once its transcript is deleted (cwdOfEntry).
+      const cwd = session.cwd ?? transcriptCwdOf(session.file);
+      // The directories are kept when the session ran in more than one, so the summary judges each of them (see dirsOfEntry).
+      setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'done', at: now, ...(cwd ? { cwd } : {}), ...(dirs.length > 1 ? { cwds: dirs } : {}) });
       written += 1;
     }
   }
@@ -484,15 +630,25 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
   const location = await storeLocationOf(project, env);
   if (location === null) return { status: 'refused', reason: MEMORY_REFUSED };
   const { omcRoot, dir, root } = location;
-  // The transcripts come from every checkout of the project (transcriptSourcesOf). The run reads the idle sessions among them, so the egress
-  // covers the checkouts and the working directories of exactly those sessions, with their git tops and anchors. One egress object serves
-  // every model call of the run.
+  // The transcripts come from the transcript directories of the project (transcriptSourcesOf). Where the memory can leave the machine (exposedOf),
+  // a session with a directory that the switch covers, or that is gone or unknown, is neither read nor summarized (permitsOf): it stays out of
+  // the request and does not refuse the run. Elsewhere every session is kept. Each session is judged by its window cwd here and by every
+  // directory it ran in once its transcript is read (rebuildStore). The egress covers the directories of the kept sessions; one egress object
+  // serves every model call of the run.
   const sources = transcriptSourcesOf(root, env);
-  const sessions = idleSessions(sources, now, excludeSession, env);
-  const cwds = [...new Set(sessions.map((session) => session.cwd).filter((cwd) => cwd !== undefined))];
+  const found = idleSessions(sources, now, excludeSession, env);
+  const exposed = exposedOf(env, memoryEgressOf(project, root, { env }));
+  const checkouts = new Map();
+  const permits = permitsOf(exposed, env, checkouts);
+  const permitted = permittedCwdsOf(dir, sources, found, permits);
+  const sessions = found.filter((session) => permitted.has(session.sid));
+  const known = [...new Set([...permitted.values()].filter((cwd) => cwd !== null))];
+  // The git top level and the anchor of a kept directory are read where the switch is read for them (exposed) or where the memory switch
+  // takes them (OMC_MEMORY); elsewhere the egress takes the directory alone and no git runs for it.
+  const withCheckouts = exposed || memorySwitch('memory', env);
   const egress = memoryEgressOf(project, root, {
     env,
-    extraDirs: [...sources.checkouts, ...cwds, ...cwds.flatMap((cwd) => [gitTopOf(cwd), sessionAnchorOf(cwd)])],
+    extraDirs: known.flatMap((cwd) => (withCheckouts ? [cwd, ...checkoutDirsOf(cwd, checkouts)] : [cwd])),
   });
   const refusal = backgroundRefusal(env, egress);
   if (refusal) return { status: 'refused', reason: refusal };
@@ -506,7 +662,7 @@ export async function runRebuild({ project, env = process.env, now = Date.now(),
       markStartedToday(dir, now);
     }
     const mode = explicitMode(await resolveMode({ cwd: project, env }));
-    return await rebuildStore({ dir, sessions, env, now, limit, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, egress });
+    return await rebuildStore({ dir, sessions, env, now, limit, owner, holdFile: join(omcRoot, 'state', 'endpoint-hold.json'), mode, egress, permitted, permits });
   } finally {
     releaseLease(dir, owner);
   }
@@ -523,8 +679,19 @@ const attemptsOf = (jobs, session) => (jobs[session.sid]?.mtimeMs === session.mt
 // Phase 1 reads at most `limit` sessions that are not in the registry yet, in batches of the backend's batch size. Phase 2 runs
 // when phase 1 wrote an extract, or when the summary is missing or older than the newest extract (a failed summary call is then
 // retried by the next rebuild). A failed claude call, or an endpoint failure that no session of the pass got past, ends the pass.
-async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, mode, egress }) {
+// `permitted` maps the sessions that may be read and summarized to their working directory (null when unknown, see runRebuild).
+async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, mode, egress, permitted, permits }) {
   const jobs = readJobs(dir);
+  // An entry written before the working directory was kept gets the one its transcript gives now, while the transcript is there (permittedCwdsOf).
+  let backfilled = false;
+  for (const [sid, cwd] of permitted) {
+    const entry = jobs[sid];
+    if (cwd !== null && entry && typeof entry === 'object' && !entry.cwd) {
+      entry.cwd = cwd;
+      backfilled = true;
+    }
+  }
+  if (backfilled) writeJobs(dir, jobs);
   const quota = Math.min(Math.max(1, limit), MAX_SESSIONS_PER_RUN);
   const report = { status: 'ok', extracted: 0, failed: 0, pending: 0, skipped: 0, summary: false, summaryFailed: false, skills: 0, costUsd: 0, unavailable: false };
   const queue = [];
@@ -532,7 +699,7 @@ async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, m
     if (report.extracted + report.failed + queue.length >= quota) break;
     if (isDone(jobs[session.sid], session)) continue;
     if (statSync(session.file).size > MAX_TRANSCRIPT_BYTES) {
-      jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'skipped', at: now };
+      setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'skipped', at: now });
       writeJobs(dir, jobs);
       report.skipped += 1;
       continue;
@@ -543,19 +710,23 @@ async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, m
     } catch {
       // A transcript that cannot be read is recorded, so the same file time is not read again on every session start.
       report.failed += 1;
-      jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'failed', at: now };
+      setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'failed', at: now });
       writeJobs(dir, jobs);
       continue;
     }
     const opening = firstUserText(entries).trimStart();
     if (opening.startsWith(EXTRACTION_LINE) || opening.startsWith(OBSERVER_LINE)) {
       // A transcript of this pipeline's own prompt, or of the observer's, is never extracted (the defence against reading its own answers).
-      jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'skipped', at: now };
+      setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'skipped', at: now });
       writeJobs(dir, jobs);
       report.skipped += 1;
       continue;
     }
-    queue.push({ session, condensed: condense(entries, loadSecretLiterals().literals), retry: jobs[session.sid]?.state === 'pending' });
+    // Every directory the session ran in is judged, not only the first one: a `cd` during the session or a subagent may have worked in a directory
+    // with the switch. Such a session is left out, and nothing is recorded for it, as for the sessions the window gate leaves out.
+    const dirs = dirsOfSession(session, entries);
+    if (!permits(dirs)) continue;
+    queue.push({ session, condensed: condense(entries, loadSecretLiterals().literals), retry: jobs[session.sid]?.state === 'pending', dirs });
   }
   // A session pending from an earlier pass waits behind the others, so it does not hold the queue for the sessions behind it; among the
   // pending ones the session asked longest ago (the `at` of its record) comes first.
@@ -596,7 +767,7 @@ async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, m
       // it is 'failed'. A new transcript time starts the count again.
       for (const { session } of rest) {
         const attempts = attemptsOf(jobs, session) + 1;
-        jobs[session.sid] = { mtimeMs: session.mtimeMs, state: attempts < MAX_FAILED_ATTEMPTS ? 'retry' : 'failed', attempts, at: now };
+        setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: attempts < MAX_FAILED_ATTEMPTS ? 'retry' : 'failed', attempts, at: now });
         report.failed += 1;
       }
     } else {
@@ -608,22 +779,22 @@ async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, m
           // until MAX_PENDING_ATTEMPTS; a claude call that answered empty is failed at once.
           const attempts = attemptsOf(jobs, session) + 1;
           const pending = endpointBackend && attempts < MAX_PENDING_ATTEMPTS;
-          jobs[session.sid] = { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now };
+          setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now });
           report[pending ? 'pending' : 'failed'] += 1;
         } else if (stalled !== null) {
           // The endpoint answered no request of this pass (see extractAnswers): not charged. Only the stalled session is recorded; the
           // sessions behind it were not asked and keep their records.
           if (session.sid === stalled) {
-            jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now };
+            setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now });
             report.pending += 1;
           }
         } else if (failure) {
           // Never sent to the model (see stops above): not charged, the next run asks it again.
-          jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now };
+          setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now });
           report.pending += 1;
         } else {
           // A failed session is not retried for the same transcript time: the model call is paid for once.
-          jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'failed', at: now };
+          setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'failed', at: now });
           report.failed += 1;
         }
       }
@@ -636,32 +807,47 @@ async function rebuildStore({ dir, sessions, env, now, limit, owner, holdFile, m
   if (pass.held.size > 0) {
     for (const { session } of pass.held.values()) {
       if (pass.configError) {
-        jobs[session.sid] = { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now };
+        setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: 'pending', attempts: attemptsOf(jobs, session), at: now });
         report.pending += 1;
         continue;
       }
       const attempts = attemptsOf(jobs, session) + 1;
       const pending = endpointBackend && attempts < MAX_PENDING_ATTEMPTS;
-      jobs[session.sid] = { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now };
+      setJob(jobs, session.sid, { mtimeMs: session.mtimeMs, state: pending ? 'pending' : 'failed', attempts, at: now });
       report[pending ? 'pending' : 'failed'] += 1;
     }
     writeJobs(dir, jobs);
   }
-  if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir))) {
+  if (report.extracted > 0 || (!report.unavailable && summaryIsStale(dir, permitted))) {
     if (!renewLease(dir, owner)) return report;
-    await summarize(env, dir, report, holdFile, mode, egress);
+    await summarize(env, dir, report, holdFile, mode, egress, permitted);
   }
   return report;
 }
 
-// True when there are extracts and the summary is missing or older than the newest of them.
-function summaryIsStale(dir) {
-  const rawDir = join(dir, 'raw');
-  if (!existsSync(rawDir)) return false;
-  const newest = Math.max(0, ...readdirSync(rawDir).filter((name) => name.endsWith('.md')).map((name) => statSync(join(rawDir, name)).mtimeMs));
-  if (newest === 0) return false;
+// True when the summary may read extracts and is missing, older than the newest of them, or its index (MEMORY.md) lists other extracts than the
+// ones it reads now: a session that left the permitted set (see runRebuild) is then cut out by the next rebuild, without a new extract.
+function summaryIsStale(dir, permitted) {
+  const names = summarizedNamesOf(dir, permitted);
+  if (names.length === 0) return false;
   const summary = join(dir, 'memory_summary.md');
-  return !existsSync(summary) || statSync(summary).mtimeMs < newest;
+  if (!existsSync(summary)) return true;
+  const newest = Math.max(...names.map((name) => statSync(join(dir, 'raw', name)).mtimeMs));
+  if (statSync(summary).mtimeMs < newest) return true;
+  const listed = indexedSidsOf(dir);
+  const reads = names.map((name) => name.slice(0, -'.md'.length));
+  return listed === null || listed.size !== reads.length || reads.some((sid) => !listed.has(sid));
+}
+
+// The session ids the index lists, one per `- <id>: ` line (see summarize). Null when there is no index.
+function indexedSidsOf(dir) {
+  let text;
+  try {
+    text = readFileSync(join(dir, 'MEMORY.md'), 'utf8');
+  } catch {
+    return null;
+  }
+  return new Set(text.split('\n').map((line) => /^- (.+?): /.exec(line)?.[1]).filter((sid) => sid !== undefined));
 }
 
 // The refusal of a location, as the commands report it. Nothing is read or written for it.
@@ -690,15 +876,35 @@ async function clear(project) {
   return 0;
 }
 
-// The sessions of the phase 1 window that have no extract yet, one id per line. Read only.
+// The sessions of the phase 1 window that have no extract yet, one id per line, with the same gate as the next rebuild (see runRebuild). Read only.
 async function gaps(project, excludeSession) {
   const location = await storeLocationOf(project, process.env);
   if (location === null) return refused();
   const { dir, root } = location;
+  const env = process.env;
   const jobs = readJobs(dir);
-  for (const session of idleSessions(transcriptSourcesOf(root, process.env), Date.now(), excludeSession)) {
+  const sources = transcriptSourcesOf(root, env);
+  const found = idleSessions(sources, Date.now(), excludeSession);
+  const exposed = exposedOf(env, memoryEgressOf(project, root, { env }));
+  const checkouts = new Map();
+  const permits = permitsOf(exposed, env, checkouts);
+  const permitted = permittedCwdsOf(dir, sources, found, permits);
+  for (const session of found) {
+    if (!permitted.has(session.sid)) continue;
     if (existsSync(join(dir, 'raw', `${session.sid}.md`))) continue;
     if (jobs[session.sid]?.state === 'skipped') continue;
+    if (exposed) {
+      // A transcript over the size limit is not read by the rebuild either (see rebuildStore), so it is not listed.
+      if (statSync(session.file).size > MAX_TRANSCRIPT_BYTES) continue;
+      let entries;
+      // A transcript that cannot be read is not read by the rebuild either (it is recorded as failed there), so it is not listed.
+      try {
+        entries = await sessionEntries(session);
+      } catch {
+        continue;
+      }
+      if (!permits(dirsOfSession(session, entries))) continue;
+    }
     process.stdout.write(`${session.sid}\n`);
   }
   return 0;

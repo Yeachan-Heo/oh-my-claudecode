@@ -17,6 +17,23 @@ export function sanitizeName(name: string): string {
   return sanitized.slice(0, 50);
 }
 
+/**
+ * The team name as the runtime stores it: lowercase, alphanumerics and hyphens only, at most 30 characters.
+ * Every team-level entry point (start, scale, recovery, wait) must use this same slug, or a name longer than 30 characters
+ * points at a different team directory.
+ */
+export function sanitizeTeamName(name: string): string {
+  const sanitized = name
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "")
+    .slice(0, 30);
+  if (!sanitized)
+    throw new Error(
+      `Invalid team name: "${name}" produces empty slug after sanitization`,
+    );
+  return sanitized;
+}
+
 export function validateTeamName(teamName: string): string {
   if (!TEAM_NAME_PATTERN.test(teamName)) {
     throw new Error(

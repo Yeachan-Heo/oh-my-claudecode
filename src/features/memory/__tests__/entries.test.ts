@@ -9,7 +9,7 @@ import { parseFrontmatter, serializePage } from '../../../hooks/wiki/storage.js'
 import { WIKI_SCHEMA_VERSION } from '../../../hooks/wiki/types.js';
 import { addBlacklistEntry } from '../../../lib/memory-guard/blacklist.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
-import { createEntry, listEntries, readEntry, replaceEntry, type EntryRecord, type ReplaceOptions } from '../entries.js';
+import { createEntry, EntryChangedError, listEntries, readEntry, replaceEntry, type EntryRecord, type ReplaceOptions } from '../entries.js';
 
 // Makes the next write to a file whose path ends with `failure.on` throw, once.
 const failure = vi.hoisted(() => ({ on: null as string | null }));
@@ -349,6 +349,86 @@ describe('memory entries', () => {
     expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
   });
 
+  it('a repeat of a replacement that succeeded returns the same entry, with the sources it was given and the note it replaced kept', () => {
+    const dir = project('repeat-sources');
+    const note = { path: join(base, 'claude', 'user_role.md'), sha256: sha256Hex('Refunds go to the card.') };
+    const noteSource = `claude-note:${note.path}#sha256:${note.sha256}`;
+    const old = createEntry(dir, {
+      title: 'Repeat rule', body: 'Refunds go to the card.', decidedOn: '2026-06-01', replacesNote: note, sources: ['session-1'],
+    });
+    const options = optionsFor(readEntry(dir, old.id)!, 'req-repeat-sources');
+    const input = { title: 'Repeat rule v2', body: 'Refunds go to the card within 30 days.', sources: ['session-2'], decidedOn: '2027-01-10' };
+
+    const next = replaceEntry(dir, old.id, input, options);
+    expect(replaceEntry(dir, old.id, input, options)).toEqual(next);
+    expect(readEntry(dir, next.id)).toMatchObject({ lifecycle: 'active', replacedNote: note });
+    expect(readEntry(dir, next.id)?.sources).toEqual(['session-2', noteSource]);
+
+    // The same title is one edit of the entry, and its repeat returns the receipt too.
+    const sameInput = { title: 'Repeat rule v2', body: 'Refunds go to the card within 60 days.', sources: ['session-3'], decidedOn: '2027-01-11' };
+    const sameOptions = optionsFor(readEntry(dir, next.id)!, 'req-repeat-same');
+    const same = replaceEntry(dir, next.id, sameInput, sameOptions);
+    expect(replaceEntry(dir, next.id, sameInput, sameOptions)).toEqual(same);
+    expect(readEntry(dir, same.id)).toMatchObject({ replacedNote: note });
+    expect(readEntry(dir, same.id)?.sources).toEqual(['session-3', noteSource]);
+  });
+
+  it('completes a replacement with sources that an interruption stopped before its receipt, keeping the note it replaced', () => {
+    const dir = project('cut-receipt');
+    const note = { path: join(base, 'claude', 'user_role.md'), sha256: sha256Hex('Refunds go to the card.') };
+    const noteSource = `claude-note:${note.path}#sha256:${note.sha256}`;
+    const old = createEntry(dir, {
+      title: 'Cut rule', body: 'Refunds go to the card.', decidedOn: '2026-06-01', replacesNote: note, sources: ['session-1'],
+    });
+    const options = optionsFor(readEntry(dir, old.id)!, 'req-cut-receipt');
+    const input = { title: 'Cut rule v2', body: 'Refunds go to the card within 30 days.', sources: ['session-2'], decidedOn: '2027-01-10' };
+    // The run wrote the replacement and superseded the old entry, then stopped before it wrote the receipt.
+    failure.on = 'req-cut-receipt.json';
+    expect(() => replaceEntry(dir, old.id, input, options)).toThrow('interrupted');
+    expect(readEntry(dir, old.id)?.lifecycle).toBe('superseded');
+
+    const next = replaceEntry(dir, old.id, input, options);
+    expect(next.id).toBe('cut-rule-v2.md');
+    expect(readEntry(dir, next.id)).toMatchObject({ lifecycle: 'active', supersedes: [old.id], replacedNote: note });
+    expect(readEntry(dir, next.id)?.sources).toEqual(['session-2', noteSource]);
+  });
+
+  it('refuses a repeat of an interrupted replacement with other aliases, and completes it with the aliases it was first given', () => {
+    const dir = project('cut-aliases');
+    const old = createEntry(dir, { title: 'Old alias', body: 'x', decidedOn: '2026-01-01' });
+    const options = optionsFor(readEntry(dir, old.id)!, 'req-cut-aliases');
+    const input = { title: 'New alias', body: 'y', aliases: ['Other name'], decidedOn: '2027-01-15' };
+    // The run wrote the replacement, then stopped before it superseded the old entry.
+    failure.on = old.id;
+    expect(() => replaceEntry(dir, old.id, input, options)).toThrow('interrupted');
+
+    expect(() => replaceEntry(dir, old.id, { ...input, aliases: ['Changed name'] }, options)).toThrow('a page already exists');
+    expect(readEntry(dir, old.id)?.lifecycle).toBe('active');
+
+    replaceEntry(dir, old.id, input, options);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: 'new-alias.md' });
+    expect(readEntry(dir, 'new-alias.md')).toMatchObject({ lifecycle: 'active', aliases: ['Other name'] });
+  });
+
+  it('a replacement under the same title drops the raw about it replaces and keeps the raw lines of another field', () => {
+    const dir = project('same-title-raw');
+    mkdirSync(wikiDirOf(dir), { recursive: true });
+    const file = join(wikiDirOf(dir), 'raw-page.md');
+    writeFileSync(file, [
+      '---', 'title: "Raw page"', 'tags: ["ops"]', 'created: 2026-01-01T00:00:00.000Z', 'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []', 'links: []', 'category: decision', 'confidence: medium', 'schemaVersion: 1',
+      'about:', '  - name: Alias', 'custom:', '  - name: Alias', '---', '', '# Raw page', '', 'Text.', '',
+    ].join('\n'));
+
+    replaceEntry(dir, 'raw-page.md', { title: 'Raw page', body: 'Second text.', decidedOn: '2027-01-10' },
+      optionsFor(readEntry(dir, 'raw-page.md')!, 'req-raw-same'));
+
+    const text = readFileSync(file, 'utf-8');
+    expect(text).toContain('Second text.');
+    expect(text).not.toContain('about:');
+    expect(text).toContain('custom:\n  - name: Alias');
+  });
+
   it('undo reverts both entries of a replacement', () => {
     const dir = project('undo');
     const old = createEntry(dir, { title: 'Use port 8080', body: 'old', decidedOn: '2026-01-01' });
@@ -422,6 +502,44 @@ describe('memory entries', () => {
     expect(existsSync(join(process.env.HOME!, '.omc'))).toBe(false);
   });
 
+  it('a replacement under the same title keeps the tags and category it leaves out, and an empty tag list clears the tags', () => {
+    const dir = project('same-title-fields');
+    const old = createEntry(dir, { title: 'Keep fields', body: 'first', tags: ['ops'], category: 'reference', decidedOn: '2026-06-01' });
+    const kept = replaceEntry(dir, old.id, { title: 'Keep fields', body: 'second', decidedOn: '2027-01-10' },
+      optionsFor(readEntry(dir, old.id)!, 'req-keep-fields'));
+    expect(readEntry(dir, kept.id)).toMatchObject({ tags: ['ops'], category: 'reference', content: expect.stringContaining('second') });
+
+    replaceEntry(dir, kept.id, { title: 'Keep fields', body: 'third', tags: [], decidedOn: '2027-01-11' },
+      optionsFor(readEntry(dir, kept.id)!, 'req-clear-tags'));
+    expect(readEntry(dir, kept.id)?.tags).toEqual([]);
+  });
+
+  it('undo of a replacement under the same title writes the previous version back, with its note source', () => {
+    const dir = project('same-title-undo');
+    const note = { path: join(base, 'claude', 'user_role.md'), sha256: sha256Hex('Refunds go to the card.') };
+    const old = createEntry(dir, { title: 'Refund policy', body: 'Refunds go to the card.', decidedOn: '2026-06-01', replacesNote: note });
+    replaceEntry(dir, old.id, { title: 'Refund policy', body: 'Refunds go to the card within 30 days.', decidedOn: '2027-01-10' },
+      optionsFor(readEntry(dir, old.id)!, 'req-refund-edit'));
+    expect(readEntry(dir, old.id)).toMatchObject({ validFrom: '2027-01-10', replacedNote: note });
+
+    runWikiLifecycle(dir, { action: 'undo', target: 'req-refund-edit', requestId: 'req-refund-undo', reason: 'wrong text' });
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'active', validFrom: '2026-06-01', replacedNote: note });
+    expect(readEntry(dir, old.id)?.content).toContain('Refunds go to the card.');
+  });
+
+  it('a page whose lifecycle this version does not know is neither read as active nor listed', () => {
+    const dir = project('unknown-lifecycle');
+    mkdirSync(wikiDirOf(dir), { recursive: true });
+    writeFileSync(join(wikiDirOf(dir), 'future.md'), [
+      '---', 'title: "Future decision"', 'tags: []', 'created: 2026-01-01T00:00:00.000Z', 'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []', 'links: []', 'category: decision', 'confidence: medium', 'schemaVersion: 1', 'lifecycle: parked',
+      '---', '', '# Future decision', '', 'Text.', '',
+    ].join('\n'));
+
+    expect(readEntry(dir, 'future.md')).toBeNull();
+    expect(listEntries(dir)).toEqual([]);
+  });
+
   it('refuses a blank title for a new entry and for a replacement, and leaves the old entry active', () => {
     const dir = project('blank-title');
     const old = createEntry(dir, { title: 'Keep title', body: 'x', decidedOn: '2026-06-01' });
@@ -445,5 +563,183 @@ describe('memory entries', () => {
     replaceEntry(dir, old.id, input, options);
     expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: 'new-night.md', validUntil: '2027-01-14' });
     expect(readEntry(dir, 'new-night.md')).toMatchObject({ lifecycle: 'active', supersedes: [old.id], validFrom: '2027-01-14' });
+  });
+
+  it('records the Claude Code note an entry replaced by its path and hash, and refuses a second entry for the same note text', () => {
+    const dir = project('note-replaced');
+    const notePath = join(base, 'claude', 'user_role.md');
+    const noteHash = sha256Hex('Refunds go to the card.');
+    const first = createEntry(dir, {
+      title: 'Refund card',
+      body: 'Refunds go to the card.',
+      decidedOn: '2027-01-10',
+      replacesNote: { path: notePath, sha256: noteHash },
+    });
+    expect(readEntry(dir, first.id)?.replacedNote).toEqual({ path: notePath, sha256: noteHash });
+
+    const again = { title: 'Refund card again', body: 'Refunds go to the card.', decidedOn: '2027-01-10' };
+    expect(() => createEntry(dir, { ...again, replacesNote: { path: notePath, sha256: noteHash } })).toThrow(EntryChangedError);
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([first.id]);
+  });
+
+  it('refuses a second entry for a note that another entry replaced, also under the same title, as EntryChangedError', () => {
+    const dir = project('note-same-title');
+    const notePath = join(base, 'claude', 'user_role.md');
+    const note = { path: notePath, sha256: sha256Hex('Refunds go to the card.') };
+    const first = createEntry(dir, { title: 'Refund card', body: 'Refunds go to the card.', decidedOn: '2027-01-10', replacesNote: note });
+
+    // The second caller judged the note before the first entry was written, so it names the same title and the same note.
+    expect(() => createEntry(dir, { title: 'Refund card', body: 'Refunds go to the card.', decidedOn: '2027-01-10', replacesNote: note }))
+      .toThrow(EntryChangedError);
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([first.id]);
+  });
+
+  it('replaces a note again once its text has changed', () => {
+    const dir = project('note-changed');
+    const notePath = join(base, 'claude', 'user_role.md');
+    createEntry(dir, {
+      title: 'Refund card',
+      body: 'Refunds go to the card.',
+      decidedOn: '2027-01-10',
+      replacesNote: { path: notePath, sha256: sha256Hex('Refunds go to the card.') },
+    });
+    const changed = createEntry(dir, {
+      title: 'Refund card again',
+      body: 'Refunds go to the card within 30 days.',
+      decidedOn: '2027-01-11',
+      replacesNote: { path: notePath, sha256: sha256Hex('Refunds go to the card within 30 days.') },
+    });
+    expect(readEntry(dir, changed.id)?.replacedNote?.sha256).toBe(sha256Hex('Refunds go to the card within 30 days.'));
+    expect(listEntries(dir)).toHaveLength(2);
+  });
+
+  it('refuses a replacement whose expected revision is stale, and leaves the old entry as it was', () => {
+    const dir = project('stale-revision');
+    const old = createEntry(dir, { title: 'Stale old', body: 'Keep the old text.', decidedOn: '2026-06-01' });
+    const current = readEntry(dir, old.id)!;
+    const stale = { expectedRevision: current.revision + 3, expectedSha256: current.sha256, requestId: 'req-stale-revision' };
+
+    expect(() => replaceEntry(dir, old.id, { title: 'Stale new', body: 'y', decidedOn: '2027-01-14' }, stale)).toThrow(EntryChangedError);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'active', revision: current.revision });
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id]);
+  });
+
+  it('refuses a replacement whose expected file hash is stale, and leaves the old entry as it was', () => {
+    const dir = project('stale-hash');
+    const old = createEntry(dir, { title: 'Hash old', body: 'Keep the old text.', decidedOn: '2026-06-01' });
+    const current = readEntry(dir, old.id)!;
+    const stale = { expectedRevision: current.revision, expectedSha256: 'a'.repeat(64), requestId: 'req-stale-hash' };
+
+    expect(() => replaceEntry(dir, old.id, { title: 'Hash new', body: 'y', decidedOn: '2027-01-14' }, stale)).toThrow(EntryChangedError);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'active', revision: current.revision });
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id]);
+  });
+
+  it('refuses a replacement judged before another replacement of the same entry, as EntryChangedError, and writes nothing', () => {
+    const dir = project('lost-race');
+    const old = createEntry(dir, { title: 'Race old', body: 'Keep the old text.', decidedOn: '2026-06-01' });
+    // Both callers read the entry before either of them writes.
+    const judged = readEntry(dir, old.id);
+    if (judged === null) throw new Error('the entry was not written');
+    const winner = replaceEntry(dir, old.id, { title: 'Race winner', body: 'y', decidedOn: '2027-01-10' }, optionsFor(judged, 'req-race-winner'));
+
+    expect(() => replaceEntry(dir, old.id, { title: 'Race loser', body: 'z', decidedOn: '2027-01-11' }, optionsFor(judged, 'req-race-loser')))
+      .toThrow(EntryChangedError);
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'superseded', supersededBy: winner.id });
+    expect(listEntries(dir).map(entry => entry.id)).toEqual([old.id, winner.id].sort());
+  });
+
+  it('stores the sources, confidence and aliases an entry is given, and reads them back', () => {
+    const dir = project('sources-confidence');
+    const ref = createEntry(dir, {
+      title: 'Cache policy', body: 'Use a TTL.', sources: ['session-1'], confidence: 'high', aliases: ['TTL policy'],
+    });
+
+    expect(readEntry(dir, ref.id)).toMatchObject({ sources: ['session-1'], confidence: 'high', aliases: ['TTL policy'] });
+  });
+
+  it('a replacement takes the sources and confidence it is given, and keeps the note its entry replaced', () => {
+    const dir = project('replace-sources');
+    const note = { path: join(base, 'claude', 'user_role.md'), sha256: sha256Hex('Refunds go to the card.') };
+    const noteSource = `claude-note:${note.path}#sha256:${note.sha256}`;
+    const old = createEntry(dir, {
+      title: 'Refund rule', body: 'Refunds go to the card.', decidedOn: '2026-06-01', replacesNote: note, sources: ['session-1'],
+    });
+
+    const moved = replaceEntry(dir, old.id, {
+      title: 'Refund rule v2', body: 'Refunds go to the card within 30 days.', sources: ['session-2'], confidence: 'low', decidedOn: '2027-01-10',
+    }, optionsFor(readEntry(dir, old.id)!, 'req-sources-moved'));
+    expect(readEntry(dir, moved.id)).toMatchObject({ confidence: 'low', replacedNote: note });
+    expect(readEntry(dir, moved.id)?.sources).toEqual(['session-2', noteSource]);
+
+    const same = replaceEntry(dir, moved.id, {
+      title: 'Refund rule v2', body: 'Refunds go to the card within 60 days.', sources: ['session-3'], confidence: 'high', decidedOn: '2027-01-11',
+    }, optionsFor(readEntry(dir, moved.id)!, 'req-sources-same'));
+    expect(same.id).toBe(moved.id);
+    expect(readEntry(dir, same.id)).toMatchObject({ confidence: 'high', replacedNote: note });
+    expect(readEntry(dir, same.id)?.sources).toEqual(['session-3', noteSource]);
+  });
+
+  it('a replacement under the same title keeps an aliases block this version cannot read', () => {
+    const dir = project('same-title-aliases');
+    mkdirSync(wikiDirOf(dir), { recursive: true });
+    const file = join(wikiDirOf(dir), 'alias-page.md');
+    writeFileSync(file, [
+      '---', 'title: "Alias page"', 'tags: ["ops"]', 'created: 2026-01-01T00:00:00.000Z', 'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []', 'links: []', 'category: decision', 'confidence: medium', 'schemaVersion: 1',
+      'aliases:', '  - name: Alias', '---', '', '# Alias page', '', 'Text.', '',
+    ].join('\n'));
+
+    replaceEntry(dir, 'alias-page.md', { title: 'Alias page', body: 'Second text.', decidedOn: '2027-01-10' },
+      optionsFor(readEntry(dir, 'alias-page.md')!, 'req-alias-same'));
+
+    const text = readFileSync(file, 'utf-8');
+    expect(text).toContain('Second text.');
+    expect(text).toContain('  - name: Alias');
+  });
+
+  it('replaces nothing on a page whose lifecycle this version does not know, under its own title or another one', () => {
+    const dir = project('unknown-replace');
+    mkdirSync(wikiDirOf(dir), { recursive: true });
+    const file = join(wikiDirOf(dir), 'future.md');
+    writeFileSync(file, [
+      '---', 'title: "Future decision"', 'tags: []', 'created: 2026-01-01T00:00:00.000Z', 'updated: 2026-01-01T00:00:00.000Z',
+      'sources: []', 'links: []', 'category: decision', 'confidence: medium', 'schemaVersion: 1', 'lifecycle: parked',
+      '---', '', '# Future decision', '', 'Text.', '',
+    ].join('\n'));
+    const before = readFileSync(file, 'utf-8');
+    const options = { expectedRevision: 1, expectedSha256: sha256Hex(before), requestId: 'req-unknown-other' };
+
+    expect(() => replaceEntry(dir, 'future.md', { title: 'Future decision v2', body: 'Changed.', decidedOn: '2027-01-14' }, options))
+      .toThrow(/not active/);
+    expect(() => replaceEntry(dir, 'future.md', { title: 'Future', body: 'Changed.', decidedOn: '2027-01-14' }, { ...options, requestId: 'req-unknown-same' }))
+      .toThrow(/not active/);
+    expect(readFileSync(file, 'utf-8')).toBe(before);
+    expect(listEntries(dir)).toEqual([]);
+  });
+
+  it('undoes two replacements under one title, newest first, and holds the first version again', () => {
+    const dir = project('two-replacements');
+    const old = createEntry(dir, { title: 'Two steps', body: 'First text.', decidedOn: '2026-01-01' });
+    replaceEntry(dir, old.id, { title: 'Two steps', body: 'Second text.', decidedOn: '2026-06-01' },
+      optionsFor(readEntry(dir, old.id)!, 'req-steps-a'));
+    replaceEntry(dir, old.id, { title: 'Two steps', body: 'Third text.', decidedOn: '2026-12-01' },
+      optionsFor(readEntry(dir, old.id)!, 'req-steps-b'));
+
+    runWikiLifecycle(dir, { action: 'undo', target: 'req-steps-b', requestId: 'req-undo-steps-b', reason: 'wrong third' });
+    runWikiLifecycle(dir, { action: 'undo', target: 'req-steps-a', requestId: 'req-undo-steps-a', reason: 'wrong second' });
+
+    expect(readEntry(dir, old.id)).toMatchObject({ lifecycle: 'active', validFrom: '2026-01-01' });
+    expect(readEntry(dir, old.id)?.content).toContain('First text.');
+  });
+
+  it('refuses a blacklisted alias or source of a new entry, and writes nothing', () => {
+    const dir = project('guard-aliases');
+    const entry = addBlacklistEntry(dir, { pattern: 'forbidden phrase', kind: 'substring', reason: 'test' });
+    process.env.OMC_MEMORY_GUARD = '1';
+
+    expect(() => createEntry(dir, { title: 'Alias guard', body: 'x', aliases: ['a forbidden phrase'] })).toThrow(`BLACKLISTED:${entry.id}`);
+    expect(() => createEntry(dir, { title: 'Source guard', body: 'x', sources: ['a forbidden phrase'] })).toThrow(`BLACKLISTED:${entry.id}`);
+    expect(listEntries(dir)).toEqual([]);
   });
 });

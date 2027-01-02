@@ -703,6 +703,15 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     const result = spawnSync('git', args, { cwd, encoding: 'utf8' });
     if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
   };
+  const jobsOf = (store) => JSON.parse(readFileSync(join(store, 'jobs.json'), 'utf8'));
+  // The registry of a store with the working directory of one session taken out, as an earlier version wrote it.
+  const withoutCwd = (store, sid) => {
+    const jobs = jobsOf(store);
+    delete jobs[sid].cwd;
+    writeFileSync(join(store, 'jobs.json'), JSON.stringify(jobs, null, 2));
+  };
+  // The summary call among the calls made from index `from` on.
+  const summaryCallFrom = (box, from) => calls(box).slice(from).find((call) => call.phase === 'summary');
 
   it('keeps the store in <folder>/.omc for a folder that is no repository, not in the home state root', () => {
     const box = sandbox();
@@ -869,6 +878,170 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
   }, 120000);
 
+  it('a first line over 64 KiB that names its cwd after that limit still counts: the session is read', () => {
+    const box = sandbox();
+    const dir = transcriptDir(box, box.project);
+    mkdirSync(dir, { recursive: true });
+    // The head is ASCII, so its length is its byte length. The two-byte character starts at byte 65535 and ends after the first 64 KiB.
+    const head = '{"type":"user","message":{"role":"user","content":"';
+    const text = `${'a'.repeat(64 * 1024 - 1 - head.length)}${'ż'.repeat(40000)}`;
+    const line = `${head}${text}"},"cwd":${JSON.stringify(realpathSync(box.project))}}`;
+    const file = join(dir, 'long-first.jsonl');
+    writeFileSync(file, `${line}\n${JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: 'Done.' } })}\n`);
+    const at = new Date(Date.now() - 20 * HOUR);
+    utimesSync(file, at, at);
+    const built = rebuild(box, box.project, [], memory);
+    expect(built.status).toBe(0);
+    expect(JSON.parse(built.stdout.trim()).extracted).toBe(1);
+    expect(existsSync(join(storeIn(join(box.project, '.omc'), box.project), 'raw', 'long-first.md'))).toBe(true);
+  }, 120000);
+
+  it('an old extract of a session in a subdirectory with the security switch is not summarized: the run goes on for a remote endpoint', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const deep = join(repo, 'a', 'b');
+    mkdirSync(deep, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    writeSession(box, deep, 'deep-old', { idleMs: 20 * HOUR });
+    expect(rebuild(box, repo, [], memory).status).toBe(0);
+    expect(calls(box)).toHaveLength(2);
+    // Outside the idle window: the session is not read again, only its extract is summarized.
+    const file = join(transcriptDir(box, deep), 'deep-old.jsonl');
+    const old = new Date(Date.now() - 40 * 24 * HOUR);
+    utimesSync(file, old, old);
+    mkdirSync(join(deep, '.claude'), { recursive: true });
+    writeFileSync(join(deep, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const endpoints = join(box.root, 'endpoints.jsonc');
+    writeFileSync(endpoints, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'https://example.test/v1', model: 'm1', keySlots: [1], remoteOk: true } } }));
+    const store = storeIn(join(repo, '.omc'), repo);
+    rmSync(join(store, 'memory_summary.md'));
+    const result = rebuild(box, repo, [], { ...memory, OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: endpoints, OMC_ENDPOINT_KEY_1: 'k1' });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toMatchObject({ extracted: 0, summaryFailed: false, unavailable: false });
+    expect(result.stderr).not.toContain('security.disableExternalLLM');
+    expect(calls(box)).toHaveLength(2);
+    expect(existsSync(join(store, 'memory_summary.md'))).toBe(false);
+  }, 120000);
+
+  it('an extract whose transcript is gone keeps the working directory its registry entry names, and a later summary still reads it', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'gone-old', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], memory).status).toBe(0);
+    const store = storeIn(join(box.project, '.omc'), box.project);
+    expect(jobsOf(store)['gone-old'].cwd).toBe(realpathSync(box.project));
+    rmSync(join(transcriptDir(box, box.project), 'gone-old.jsonl'));
+    writeSession(box, box.project, 'fresh-new', { idleMs: 20 * HOUR });
+    const before = calls(box).length;
+    const again = rebuild(box, box.project, [], memory);
+    expect(again.status).toBe(0);
+    expect(JSON.parse(again.stdout.trim()).extracted).toBe(1);
+    const summary = summaryCallFrom(box, before);
+    expect(summary.prompt).toContain('<extract name="gone-old">');
+    expect(summary.prompt).toContain('<extract name="fresh-new">');
+  }, 120000);
+
+  it('on the claude backend an extract whose transcript is gone and whose registry entry names no cwd is still summarized', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'gone-old', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], memory).status).toBe(0);
+    const store = storeIn(join(box.project, '.omc'), box.project);
+    expect(existsSync(join(store, 'raw', 'gone-old.md'))).toBe(true);
+    withoutCwd(store, 'gone-old');
+    rmSync(join(transcriptDir(box, box.project), 'gone-old.jsonl'));
+    rmSync(join(store, 'memory_summary.md'));
+    const before = calls(box).length;
+    const again = rebuild(box, box.project, [], memory);
+    expect(again.status).toBe(0);
+    expect(summaryCallFrom(box, before).prompt).toContain('<extract name="gone-old">');
+    expect(existsSync(join(store, 'memory_summary.md'))).toBe(true);
+  }, 120000);
+
+  it('on the claude backend an extract of a session that names no cwd stays in the summary when a later session is summarized', () => {
+    const box = sandbox();
+    const dir = transcriptDir(box, box.project);
+    mkdirSync(dir, { recursive: true });
+    const bare = join(dir, 'nocwd-old.jsonl');
+    writeFileSync(bare, [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'Fix the build.' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Done: the build uses tabs.' }] } }),
+    ].join('\n') + '\n');
+    const at = new Date(Date.now() - 20 * HOUR);
+    utimesSync(bare, at, at);
+    const off = { OMC_MEMORY: '' };
+    expect(rebuild(box, box.project, [], off).status).toBe(0);
+    writeSession(box, box.project, 'fresh', { idleMs: 20 * HOUR });
+    const before = calls(box).length;
+    expect(rebuild(box, box.project, [], off).status).toBe(0);
+    const summary = summaryCallFrom(box, before);
+    expect(summary.prompt).toContain('<extract name="nocwd-old">');
+    expect(summary.prompt).toContain('<extract name="fresh">');
+  }, 120000);
+
+  it('a session whose worktree is removed keeps its extract in the summary while its transcript is there', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const sibling = join(box.root, 'repo-x');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    git(repo, ['worktree', 'add', '-q', '-b', 'sibling', sibling]);
+    writeSession(box, sibling, 'sibling-old', { idleMs: 20 * HOUR });
+    const transcript = join(transcriptDir(box, sibling), 'sibling-old.jsonl');
+    expect(rebuild(box, repo, [], memory).status).toBe(0);
+    const store = storeIn(join(repo, '.omc'), repo);
+    expect(existsSync(join(store, 'raw', 'sibling-old.md'))).toBe(true);
+    git(repo, ['worktree', 'remove', sibling]);
+    expect(existsSync(sibling)).toBe(false);
+    expect(existsSync(transcript)).toBe(true);
+    rmSync(join(store, 'memory_summary.md'));
+    const before = calls(box).length;
+    expect(rebuild(box, repo, [], memory).status).toBe(0);
+    expect(summaryCallFrom(box, before).prompt).toContain('<extract name="sibling-old">');
+    expect(existsSync(join(store, 'memory_summary.md'))).toBe(true);
+  }, 120000);
+
+  it('an extract whose transcript is gone is not sent when its kept directory has the security switch: the run goes on for a remote endpoint', () => {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    const deep = join(repo, 'a', 'b');
+    mkdirSync(deep, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['-c', 'user.name=test', '-c', 'user.email=test@example.test', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    writeSession(box, deep, 'deep-gone', { idleMs: 20 * HOUR });
+    expect(rebuild(box, repo, [], memory).status).toBe(0);
+    rmSync(join(transcriptDir(box, deep), 'deep-gone.jsonl'));
+    mkdirSync(join(deep, '.claude'), { recursive: true });
+    writeFileSync(join(deep, '.claude', 'omc.jsonc'), JSON.stringify({ security: { disableExternalLLM: true } }));
+    const endpoints = join(box.root, 'endpoints.jsonc');
+    writeFileSync(endpoints, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'https://example.test/v1', model: 'm1', keySlots: [1], remoteOk: true } } }));
+    const store = storeIn(join(repo, '.omc'), repo);
+    rmSync(join(store, 'memory_summary.md'));
+    const before = calls(box).length;
+    const result = rebuild(box, repo, [], { ...memory, OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: endpoints, OMC_ENDPOINT_KEY_1: 'k1' });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toMatchObject({ extracted: 0, summaryFailed: false, unavailable: false });
+    expect(result.stderr).not.toContain('security.disableExternalLLM');
+    expect(calls(box)).toHaveLength(before);
+    expect(existsSync(join(store, 'memory_summary.md'))).toBe(false);
+  }, 120000);
+
+  it('an entry written before the working directory was kept gets it from its transcript while the transcript is there', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'old-entry', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], memory).status).toBe(0);
+    const store = storeIn(join(box.project, '.omc'), box.project);
+    withoutCwd(store, 'old-entry');
+    rmSync(join(store, 'memory_summary.md'));
+    expect(rebuild(box, box.project, [], memory).status).toBe(0);
+    expect(jobsOf(store)['old-entry'].cwd).toBe(realpathSync(box.project));
+    rmSync(join(transcriptDir(box, box.project), 'old-entry.jsonl'));
+    rmSync(join(store, 'memory_summary.md'));
+    const before = calls(box).length;
+    expect(rebuild(box, box.project, [], memory).status).toBe(0);
+    expect(summaryCallFrom(box, before).prompt).toContain('<extract name="old-entry">');
+  }, 120000);
+
   it('without OMC_MEMORY the shared transcript directory is read whole, as before: every session in it is listed, with or without a cwd', () => {
     const box = sandbox();
     const own = join(box.root, 'a-b');
@@ -888,7 +1061,7 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     expect(JSON.parse(built.stdout.trim()).extracted).toBe(3);
   }, 120000);
 
-  it('the security switch in the directory of a subdirectory session refuses a remote endpoint for the rebuild', () => {
+  it('a session in a subdirectory with the security switch is not read: the run goes on for a remote endpoint', () => {
     const box = sandbox();
     const repo = join(box.root, 'repo');
     const deep = join(repo, 'a', 'b');
@@ -901,9 +1074,11 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     writeFileSync(endpoints, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'https://example.test/v1', model: 'm1', keySlots: [1], remoteOk: true } } }));
     writeSession(box, deep, 'deep-old', { idleMs: 20 * HOUR });
     const result = rebuild(box, repo, [], { ...memory, OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: endpoints, OMC_ENDPOINT_KEY_1: 'k1' });
-    expect(result.status).toBe(2);
-    expect(result.stderr).toContain('security.disableExternalLLM');
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout.trim())).toMatchObject({ extracted: 0, summaryFailed: false, unavailable: false });
+    expect(result.stderr).not.toContain('security.disableExternalLLM');
     expect(calls(box)).toHaveLength(0);
+    expect(existsSync(join(storeIn(join(repo, '.omc'), repo), 'raw'))).toBe(false);
   }, 120000);
 
   it('names an earlier store of a folder without reading or removing it: view and clear print its path', () => {
@@ -965,5 +1140,89 @@ describe('auto memory under OMC_MEMORY=1: the store follows the memory location'
     const phases = calls(box).map((call) => call.phase);
     expect(phases.filter((phase) => phase === 'extract')).toHaveLength(1);
     expect(phases.filter((phase) => phase === 'summary')).toHaveLength(1);
+  }, 120000);
+});
+
+describe('auto memory git calls and the summary index', () => {
+  const memory = { OMC_MEMORY: '' };
+  // Counts the git calls of the pipeline process: the git helpers of the scripts run through execFileSync or spawnSync.
+  const GIT_COUNTER = `'use strict';
+const { appendFileSync } = require('node:fs');
+const childProcess = require('node:child_process');
+for (const name of ['execFileSync', 'spawnSync']) {
+  const original = childProcess[name];
+  childProcess[name] = function countedGit(command, ...rest) {
+    if (command === 'git' && process.env.GIT_COUNT_LOG) appendFileSync(process.env.GIT_COUNT_LOG, 'git\\n');
+    return original.call(this, command, ...rest);
+  };
+}
+require('node:module').syncBuiltinESMExports();
+`;
+  const git = (cwd, args) => {
+    const result = spawnSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', ...args], { cwd, encoding: 'utf8' });
+    if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
+  };
+
+  // A repository with `count` sessions in its root, each idle for 20 hours or more.
+  function repoWithSessions(count) {
+    const box = sandbox();
+    const repo = join(box.root, 'repo');
+    mkdirSync(repo, { recursive: true });
+    git(repo, ['init', '-q']);
+    git(repo, ['commit', '-q', '--allow-empty', '-m', 'init']);
+    for (let index = 0; index < count; index += 1) writeSession(box, repo, `git-${index}`, { idleMs: (20 + index) * HOUR });
+    return { box, repo };
+  }
+
+  // The pipeline run with the git counter preloaded: its result and the number of git calls it made.
+  function runCountingGit(box, args, extraEnv) {
+    const preload = join(box.root, 'git-counter.cjs');
+    writeFileSync(preload, GIT_COUNTER);
+    const log = join(box.root, 'git-calls.log');
+    rmSync(log, { force: true });
+    const result = run(box, args, { ...extraEnv, NODE_OPTIONS: `--require "${preload.replace(/\\/g, '/')}"`, GIT_COUNT_LOG: log });
+    const count = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).length : 0;
+    return { result, count };
+  }
+
+  it('without the memory switch and with no remote address, the sessions of one directory make no git call', () => {
+    const counted = [1, 4].map((count) => {
+      const { box, repo } = repoWithSessions(count);
+      const { result, count: gitCalls } = runCountingGit(box, ['--rebuild', '--project', repo], memory);
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout.trim()).extracted).toBe(count);
+      return gitCalls;
+    });
+    expect(counted[1]).toBe(counted[0]);
+  }, 120000);
+
+  it('with a remote address, the git calls of a run do not grow with the sessions of one directory', () => {
+    const counted = [1, 4].map((count) => {
+      const { box, repo } = repoWithSessions(count);
+      const endpoints = join(box.root, 'endpoints.jsonc');
+      writeFileSync(endpoints, JSON.stringify({ primary: 'main', profiles: { main: { baseUrl: 'https://example.test/v1', model: 'm1', keySlots: [1], remoteOk: true } } }));
+      const { result, count: gitCalls } = runCountingGit(box, ['--rebuild', '--project', repo], { ...memory, OMC_BACKGROUND_BACKEND: 'endpoint', OMC_ENDPOINT_PROFILES_FILE: endpoints, OMC_ENDPOINT_KEY_1: 'k1' });
+      expect(result.status).toBe(0);
+      return gitCalls;
+    });
+    // The remote run reads the git top level of its directory, so a zero count would mean the counter saw nothing.
+    expect(counted[0]).toBeGreaterThan(0);
+    expect(counted[1]).toBe(counted[0]);
+  }, 120000);
+
+  it('a summary answer with no summary text leaves the index as it was, so the next rebuild asks for the summary again', () => {
+    const box = sandbox();
+    writeSession(box, box.project, 'first-a', { idleMs: 20 * HOUR });
+    expect(rebuild(box, box.project, [], memory).status).toBe(0);
+    const store = storeOf(box, box.project);
+    expect(readFileSync(join(store, 'MEMORY.md'), 'utf8')).toContain('first-a');
+    writeSession(box, box.project, 'fresh-b', { idleMs: 20 * HOUR });
+    const blank = rebuild(box, box.project, [], { ...memory, FAKE_SUMMARY: 'SKILLS:' });
+    expect(blank.status).toBe(0);
+    expect(JSON.parse(blank.stdout.trim()).extracted).toBe(1);
+    expect(readFileSync(join(store, 'MEMORY.md'), 'utf8')).toContain('first-a');
+    expect(readFileSync(join(store, 'MEMORY.md'), 'utf8')).not.toContain('fresh-b');
+    expect(rebuild(box, box.project, [], memory).status).toBe(0);
+    expect(readFileSync(join(store, 'MEMORY.md'), 'utf8')).toContain('fresh-b');
   }, 120000);
 });

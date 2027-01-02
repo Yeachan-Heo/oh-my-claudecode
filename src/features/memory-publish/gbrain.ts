@@ -6,8 +6,10 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { basename } from 'node:path';
+import { basename, isAbsolute } from 'node:path';
 import type { MemoryEgress } from '../../../scripts/lib/memory-egress.mjs';
+import { commandInvocation, findWindowsCommand } from '../../../scripts/lib/windows-shim.mjs';
+import { killProcessTreeSync } from '../../platform/process-utils.js';
 import type { PublishResult, PublishSink } from './drain.js';
 import { projectSegment, type PublishEntry } from './queue.js';
 
@@ -159,6 +161,8 @@ type PutOutcome = PublishResult | { kind: 'strip-flags' };
 /** Turns one `gbrain put` answer into the next step of the queue. */
 function classifyPut(result: GbrainCommandResult, sentExtendedFlags: boolean): PutOutcome {
   if (result.spawnCode !== undefined) {
+    // cmd.exe refused an argument before it started: the same page would be refused again, so the sink stops.
+    if (result.spawnCode === 'EREFUSED') return { kind: 'stop', reason: result.stderr };
     if (NOT_STARTED.has(result.spawnCode)) return { kind: 'stop', reason: `gbrain command failed to start (${result.spawnCode})` };
     return { kind: 'retry', reason: `gbrain command failed to start (${result.spawnCode})` };
   }
@@ -183,14 +187,37 @@ function classifyPut(result: GbrainCommandResult, sentExtendedFlags: boolean): P
   return { kind: 'stop', reason };
 }
 
+/**
+ * The program and arguments that start `bin`. On Windows a bare name is looked up on PATH only, never in the working directory:
+ * commandInvocation reads a .cmd or .bat file from the path it is given, so the name must resolve to an absolute file first.
+ */
+export function launchOf(
+  bin: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  pathValue = process.env.PATH ?? '',
+): { file: string; args: string[]; windowsVerbatimArguments: boolean } {
+  if (platform !== 'win32') return { file: bin, args, windowsVerbatimArguments: false };
+  if (/[\\/]/.test(bin)) {
+    // Only an absolute path is started, as normalizeGbrainBin accepts it: a relative one would read a file of the working directory.
+    if (!isAbsolute(bin)) throw new Error(`${bin} is not an absolute path`);
+    return commandInvocation(bin, args, { platform });
+  }
+  const file = findWindowsCommand(bin.replace(/\.(?:com|exe|bat|cmd)$/i, ''), pathValue);
+  if (file === null) throw Object.assign(new Error(`${bin} is not on PATH`), { code: 'ENOENT' });
+  return commandInvocation(file, args, { platform });
+}
+
 /** Runs one command without a shell. The page goes on stdin; output is kept up to a fixed size. The command is killed after timeoutMs. */
 export function runGbrainCommand(bin: string, args: string[], stdin: string, timeoutMs = GBRAIN_REQUEST_TIMEOUT_MS): Promise<GbrainCommandResult> {
   return new Promise(resolve => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const start = launchOf(bin, args);
+      child = spawn(start.file, start.args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, windowsVerbatimArguments: start.windowsVerbatimArguments });
     } catch (error) {
-      resolve({ exitCode: null, stdout: '', stderr: '', timedOut: false, spawnCode: (error as NodeJS.ErrnoException).code ?? 'spawn' });
+      // Nothing was started: a bare name missing from PATH (ENOENT), or an argument cmd.exe would read (no code: EREFUSED).
+      resolve({ exitCode: null, stdout: '', stderr: (error as Error).message, timedOut: false, spawnCode: (error as NodeJS.ErrnoException).code ?? 'EREFUSED' });
       return;
     }
     const stdout: Buffer[] = [];
@@ -216,6 +243,14 @@ export function runGbrainCommand(bin: string, args: string[], stdin: string, tim
       resolve(result);
     };
     timer = setTimeout(() => {
+      // A .cmd runs under cmd.exe, which does not pass the kill on. While the wrapper still runs, Node holds its process handle, so its
+      // PID is still its own and the tree under it is ended with it. An exited wrapper is not killed by PID: the PID may belong to another process.
+      if (process.platform === 'win32' && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+        killProcessTreeSync(child.pid, 'SIGKILL');
+      }
+      // Our end of the pipes is released, so a grandchild that keeps them open does not keep this process alive.
+      child.stdout?.destroy();
+      child.stderr?.destroy();
       child.kill('SIGKILL');
       finish({ exitCode: null, ...text(), timedOut: true });
     }, timeoutMs);

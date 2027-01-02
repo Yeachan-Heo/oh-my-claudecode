@@ -35,6 +35,7 @@ import {
   resolveExpiry,
 } from '../hooks/project-memory/directive-lifecycle.js';
 import { mergeProjectMemory } from '../lib/project-memory-merge.js';
+import { memoryWriteRefusal } from '../features/memory/write-gate.js';
 import { maskForStorage } from '../../scripts/lib/tool-output-redact.mjs';
 import { guardWikiRoot } from './wiki-root.js';
 import { ToolDefinition } from './types.js';
@@ -134,6 +135,8 @@ export const projectMemoryWriteTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     const { merge = false, workingDirectory } = args;
     const memory = maskForStorage(args.memory);
 
@@ -207,7 +210,7 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
   workingDirectory: z.ZodOptional<z.ZodString>;
 }> = {
   name: 'project_memory_add_directive',
-  description: 'Add a user directive to OMC project memory. Use only for a rule that has an expiry or a priority, or when the user explicitly asks for project memory. Ordinary remember requests belong in Claude Code auto memory, and stable team rules in CLAUDE.md. When auto memory is disabled (the session gives no auto memory store), use CLAUDE.md instead.',
+  description: 'Add a user directive to OMC project memory, for a rule that has an expiry or a priority. Other facts go to memory_save, or to Claude Code auto memory when memory_save is not available. A standing team rule goes to CLAUDE.md, only when the user agrees. If auto memory is off, use CLAUDE.md when the user agrees.',
   schema: {
     directive: z.string().max(500).describe('The directive (e.g., "Always use TypeScript strict mode")'),
     context: z.string().max(500).optional().describe('Additional context for the directive'),
@@ -217,6 +220,8 @@ export const projectMemoryAddDirectiveTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     const { priority = 'normal', ttl, expiresAt, workingDirectory } = args;
     const directive = maskForStorage(args.directive);
     const context = maskForStorage(args.context ?? '');
@@ -305,6 +310,8 @@ export const projectMemoryRemoveDirectiveTool: ToolDefinition<{
     workingDirectory: z.string().optional().describe('Working directory (defaults to cwd)'),
   },
   handler: async (args) => {
+    const refusal = memoryWriteRefusal();
+    if (refusal !== null) return { isError: true, content: [{ type: 'text' as const, text: refusal }] };
     const { id, workingDirectory } = args;
 
     try {

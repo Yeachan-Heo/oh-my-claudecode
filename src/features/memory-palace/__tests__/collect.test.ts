@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { collectPalaceData } from '../collect.js';
 import { ingestKnowledge } from '../../../hooks/wiki/ingest.js';
+import { getWikiDir } from '../../../hooks/wiki/storage.js';
 import { appendInboxRows, withInboxLock, type InboxRow } from '../../../hooks/memory-capture/inbox.js';
 import { getNotepadPath } from '../../../hooks/notepad/index.js';
 import { flagWikiPage } from '../../../lib/memory-guard/guard.js';
@@ -81,6 +82,17 @@ describe('collectPalaceData', () => {
     expect(data.utility).toEqual([]);
     expect(data.people).toBeNull();
     expect(data.history.available).toBe(false);
+  });
+
+  it('leaves out a page whose lifecycle this version does not know', async () => {
+    ingestKnowledge(tempDir, { title: 'Deploy', content: 'Deploy with the script.', tags: ['ops'], category: 'reference' });
+    ingestKnowledge(tempDir, { title: 'Parked', content: 'Parked page.', tags: [], category: 'reference' });
+    const parked = join(getWikiDir(tempDir), 'parked.md');
+    writeFileSync(parked, readFileSync(parked, 'utf-8').replace(/^---\n/, '---\nlifecycle: parked\n'));
+
+    const data = await collectPalaceData(tempDir, { people: false });
+
+    expect(data.pages.map(page => page.title)).toEqual(['Deploy']);
   });
 
   it('reads the utility data of the git root from a subdirectory, where the hooks write it', async () => {

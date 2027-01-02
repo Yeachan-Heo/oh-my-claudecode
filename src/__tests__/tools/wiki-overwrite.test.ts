@@ -170,3 +170,47 @@ describe('wiki writes with a credential and the masking switch', () => {
     for (const file of stored) expect(readFileSync(file, 'utf-8'), file).not.toContain(TOKEN);
   });
 });
+
+// An ingest that replaces an unreadable list of an existing page names that list in a Warning line of its reply.
+describe('wiki_ingest reply for an unreadable list it replaces', () => {
+  let root: string;
+  let originalCwd: string;
+  let originalOmcStateDir: string | undefined;
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    originalOmcStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-wiki-reply-')));
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    process.chdir(root);
+    clearWorktreeCache();
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    clearWorktreeCache();
+    if (originalOmcStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = originalOmcStateDir;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('prints the replaced tags list as a Warning line, and no Relations line', async () => {
+    const ingest = (content: string) => wikiIngestTool.handler({
+      title: TITLE,
+      content,
+      tags: ['x'],
+      category: 'reference',
+      workingDirectory: root,
+    });
+    await ingest('First fact.');
+    const file = join(root, '.omc', 'wiki', resolvePageFilename(root, TITLE));
+    writeFileSync(file, readFileSync(file, 'utf-8').replace(/^tags: .*$/m, 'tags:\n  key: value'));
+
+    const result = await ingest('Second fact.');
+
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0].text).toContain('\n- Warning: unreadable tags replaced by this ingest');
+    expect(result.content[0].text).not.toContain('Relations ignored');
+  });
+});

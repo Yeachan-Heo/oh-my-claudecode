@@ -24,6 +24,7 @@ import {
   appendLog,
   titleToSlug,
   withWikiLock,
+  renderIndex,
   updateIndexUnsafe,
 } from '../storage.js';
 import { WIKI_SCHEMA_VERSION } from '../types.js';
@@ -526,6 +527,34 @@ body`);
       expect(parsed!.frontmatter.extra).toEqual(['supersedes:', '  - a: [']);
     });
 
+    it('reads an empty aliases, links or merged_from key as an empty list, and keeps no raw line of it', () => {
+      const parsed = parseFrontmatter(`---
+title: T
+aliases:
+links:
+merged_from:
+created: 2025-01-01T00:00:00.000Z
+updated: 2025-01-01T00:00:00.000Z
+---
+body`);
+
+      expect(parsed!.frontmatter.aliases ?? []).toEqual([]);
+      expect(parsed!.frontmatter.links).toEqual([]);
+      expect(parsed!.frontmatter.merged_from ?? []).toEqual([]);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+    });
+
+    it('reads an empty key in a CRLF page as an empty list, and writes no empty key line back', () => {
+      const raw = ['---', 'title: T', 'aliases:', 'links:', 'created: 2025-01-01T00:00:00.000Z', 'updated: 2025-01-01T00:00:00.000Z', '---', 'body'].join('\r\n');
+      const parsed = parseFrontmatter(raw);
+
+      expect(parsed!.frontmatter.links).toEqual([]);
+      expect(parsed!.frontmatter.extra).toBeUndefined();
+      const written = serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+      expect(written).not.toMatch(/^(aliases|links|merged_from):$/m);
+      expect(parseFrontmatter(written)!.frontmatter.extra).toBeUndefined();
+    });
+
     it('reads a quoted " #" item and a comment line in a block list, and writes the items', () => {
       const parsed = parseFrontmatter(`---
 title: T
@@ -653,6 +682,33 @@ updated: 2025-01-01T00:00:00.000Z
       const again = parseFrontmatter(serializePage({ filename: 'x.md', frontmatter: parsed!.frontmatter, content: parsed!.content }));
       expect(again!.frontmatter.tags).toEqual(['a']);
       expect(again!.frontmatter.relations).toEqual(parsed!.frontmatter.relations);
+    });
+
+    it('keeps an unreadable relations line through a write when a readable relations line follows it', () => {
+      const raw = [
+        '---',
+        'title: "Alice"',
+        'tags: [a]',
+        'relations: [not json',
+        'relations: [{"rel":"fixes","to":"billing.md","source":"s1","evidence":"Alice fixed billing."}]',
+        'created: 2025-01-01T00:00:00.000Z',
+        'updated: 2025-01-01T00:00:00.000Z',
+        '---',
+        '# Alice',
+      ].join('\n');
+
+      const parsed = parseFrontmatter(raw);
+      expect(parsed).not.toBeNull();
+      expect(parsed!.frontmatter.relations).toBeUndefined();
+      expect(parsed!.frontmatter.extra).toEqual([
+        'relations: [not json',
+        'relations: [{"rel":"fixes","to":"billing.md","source":"s1","evidence":"Alice fixed billing."}]',
+      ]);
+
+      const written = serializePage({ filename: 'alice.md', frontmatter: parsed!.frontmatter, content: parsed!.content });
+      expect(written.match(/^relations:/gm)).toHaveLength(2);
+      expect(written).toContain('\nrelations: [not json\n');
+      expect(parseFrontmatter(written)!.frontmatter.extra).toEqual(parsed!.frontmatter.extra);
     });
 
     it('should return null for missing --- delimiters', () => {
@@ -829,6 +885,38 @@ updated: 2025-01-01T00:00:00.000Z
       expect(index).toContain('## reference');
       expect(index).toContain('[Arch](arch.md)');
       expect(index).toContain('[Ref](ref.md)');
+    });
+  });
+
+  describe('renderIndex', () => {
+    it('marks a page whose lifecycle this version does not know, and leaves the other pages as they are', () => {
+      const known = makePage({
+        filename: 'known.md',
+        frontmatter: { ...makePage().frontmatter, title: 'Known', category: 'reference' },
+        content: 'Known summary.\n',
+      });
+      const unknown = makePage({
+        filename: 'unknown.md',
+        frontmatter: { ...makePage().frontmatter, title: 'Unknown', category: 'reference', extra: ['lifecycle: parked'] },
+        content: 'Unknown summary.\n',
+      });
+
+      const text = renderIndex([known, unknown], '2025-01-02T00:00:00.000Z');
+
+      expect(text).toContain('- [Known](known.md) — Known summary.\n');
+      expect(text).toContain('- [Unknown](unknown.md) — Unknown summary. (lifecycle this version does not know)\n');
+    });
+
+    it('renders a plain page exactly as before', () => {
+      const known = makePage({
+        filename: 'known.md',
+        frontmatter: { ...makePage().frontmatter, title: 'Known', category: 'reference' },
+        content: 'Known summary.\n',
+      });
+
+      expect(renderIndex([known], '2025-01-02T00:00:00.000Z')).toBe(
+        '# Wiki Index\n\n> 1 pages | Last updated: 2025-01-02T00:00:00.000Z\n\n## reference\n\n- [Known](known.md) — Known summary.\n',
+      );
     });
   });
 

@@ -127,7 +127,8 @@ export async function ensureRuntimeCheckpoints(
   for (const task of tasks) {
     try {
       results.push(await ensureTaskCheckpoint(teamName, workerName, task, cwd, reason));
-    } catch {
+    } catch (err) {
+      process.stderr.write(`[team/runtime-checkpoint] checkpoint failed for task ${task.id}: ${err instanceof Error ? err.message : String(err)}\n`);
       results.push({ taskId: task.id, ok: false, error: 'unexpected_error' });
     }
   }

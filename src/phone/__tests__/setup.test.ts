@@ -545,13 +545,15 @@ describe('phone setup', () => {
     expect(readPhoneConfig().trunkId).toBe('ST_testtrunk1');
   });
 
-  it('when the trunks of a failed first install cannot be removed, omc phone remove deletes the files and names the trunks, and setup runs again', async () => {
+  it('when the trunks of a failed first install cannot be removed, omc phone remove deletes the files after a yes and names the trunks, and setup runs again', async () => {
     trust();
     const failed = new FakeIo(answersWithWorkDir(FIRST_RUN_ANSWERS), { trunkCode: 1, trunkStderr: 'LiveKit refused the request', removeCode: 1 });
     expect(await runSetup(failed, fakeDriver())).toBe(1);
 
-    const removal = new FakeIo([], { removeCode: 1 });
+    const removal = new FakeIo(['yes'], { removeCode: 1 });
     expect(await removePhone({ io: removal, driver: fakeDriver() })).toBe(1);
+    expect(removal.asked).toContain('Delete the phone files anyway? (yes/no)');
+    expect(removal.printed.join('\n')).toContain('Answer no to keep the files and run omc phone remove again');
     expect(removal.printed.join('\n')).toContain('omc-phone-twilio');
     expect(removal.printed.join('\n')).not.toContain('The settings are kept');
     expect(existsSync(stateFile('runtime.json'))).toBe(false);

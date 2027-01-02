@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { execFileSync, spawnSync } from 'child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
+import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { dirname, join, resolve } from 'path';
 import { fileURLToPath } from 'url';
@@ -69,7 +69,7 @@ const RETIRED_SKILL_NAMES = [
 // Each run gets a git repository and an isolated home under one temp root. The hook then writes its state inside that
 // root, where the assertions look; without the isolation it wrote to the real ~/.omc and the test searched an empty directory.
 function makeSkillFixture() {
-  const root = mkdtempSync(join(tmpdir(), 'omc-retired-skill-'));
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-retired-skill-')));
   const project = join(root, 'project');
   const home = join(root, 'home');
   mkdirSync(project, { recursive: true });
@@ -82,13 +82,13 @@ function makeSkillFixture() {
   };
 }
 
-function invokeSkill(skill: string, cwd: string, env: Record<string, string>) {
+function invokeSkill(skill: string, cwd: string, env: Record<string, string>, sessionId = 'retired-skill-template-test') {
   const result = spawnSync('node', [hookScript], {
     input: JSON.stringify({
       hook_event_name: 'PreToolUse',
       tool_name: 'Skill',
       tool_input: { skill },
-      session_id: 'retired-skill-template-test',
+      session_id: sessionId,
       cwd,
     }),
     encoding: 'utf-8',
@@ -354,6 +354,177 @@ describe('pre-tool-use template retired skill names', () => {
     try {
       invokeSkill('plan', project, env);
       expect(skillStateFiles(root)).toHaveLength(1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('pre-tool-use template ultragoal confirmation', () => {
+  it('clears awaiting_confirmation of the invoking session and leaves other state alone', () => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      const own = 'ultragoal-confirm-own';
+      const other = 'ultragoal-confirm-other';
+      // The first call creates the session's state directory, where its skill-active record sits.
+      invokeSkill('ultragoal', project, env, own);
+      const records = skillStateFiles(root);
+      expect(records).toHaveLength(1);
+      const ownDir = dirname(records[0]);
+      const ownPath = join(ownDir, 'ultragoal-state.json');
+      const otherDir = join(dirname(ownDir), other);
+      const otherPath = join(otherDir, 'ultragoal-state.json');
+      // The shared state file sits beside the sessions directory and may hold the state of another session.
+      const sharedPath = join(dirname(dirname(ownDir)), 'ultragoal-state.json');
+      mkdirSync(otherDir, { recursive: true });
+      writeFileSync(ownPath, JSON.stringify({ active: true, session_id: own, awaiting_confirmation: true }));
+      const otherText = JSON.stringify({ active: true, session_id: other, awaiting_confirmation: true });
+      const sharedText = JSON.stringify({ active: true, session_id: other, awaiting_confirmation: true });
+      writeFileSync(otherPath, otherText);
+      writeFileSync(sharedPath, sharedText);
+
+      invokeSkill('ultragoal', project, env, own);
+
+      expect(JSON.parse(readFileSync(ownPath, 'utf-8'))).toEqual({ active: true, session_id: own });
+      expect(readFileSync(otherPath, 'utf-8')).toBe(otherText);
+      expect(readFileSync(sharedPath, 'utf-8')).toBe(sharedText);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['ralph', 'oh-my-claudecode:ralph', 'omc:ralph'])('clears awaiting_confirmation for the OMC form %s', (skill) => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      const own = 'ralph-confirm-forms';
+      // The first call creates the session's state directory, where its skill-active record sits.
+      invokeSkill('plan', project, env, own);
+      const [record] = skillStateFiles(root);
+      const ownPath = join(dirname(record), 'ralph-state.json');
+      writeFileSync(ownPath, JSON.stringify({ active: true, session_id: own, awaiting_confirmation: true }));
+
+      invokeSkill(skill, project, env, own);
+
+      expect(JSON.parse(readFileSync(ownPath, 'utf-8'))).toEqual({ active: true, session_id: own });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['inna-wtyczka:ralph', 'ralph'],
+    ['inna-wtyczka:ultragoal', 'ultragoal'],
+  ])('leaves state alone for the foreign plugin skill %s', (skill, mode) => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      const own = 'foreign-skill-confirm';
+      // The first call creates the session's state directory and its own skill-active record.
+      invokeSkill('plan', project, env, own);
+      const records = skillStateFiles(root);
+      expect(records).toHaveLength(1);
+      const [slotPath] = records;
+      const slotText = readFileSync(slotPath, 'utf-8');
+      const ownPath = join(dirname(slotPath), `${mode}-state.json`);
+      const ownText = JSON.stringify({ active: true, session_id: own, awaiting_confirmation: true });
+      writeFileSync(ownPath, ownText);
+
+      invokeSkill(skill, project, env, own);
+
+      expect(readFileSync(ownPath, 'utf-8')).toBe(ownText);
+      expect(readFileSync(slotPath, 'utf-8')).toBe(slotText);
+      expect(skillStateFiles(root)).toEqual(records);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('pre-tool-use template awaiting_confirmation write', () => {
+  it.skipIf(process.platform === 'win32')('does not write through a link left at the temporary path', () => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      const session = 'ralplan-confirm-link';
+      // The first call creates the session's state directory, where its skill-active record sits.
+      invokeSkill('ralplan', project, env, session);
+      const records = skillStateFiles(root);
+      expect(records).toHaveLength(1);
+      const statePath = join(dirname(records[0]), 'ralplan-state.json');
+      const victim = join(root, 'victim.json');
+      const victimText = JSON.stringify({ hooks: {} });
+      writeFileSync(victim, victimText);
+      writeFileSync(statePath, JSON.stringify({ active: true, session_id: session, awaiting_confirmation: true }));
+      symlinkSync(victim, `${statePath}.tmp`);
+
+      invokeSkill('ralplan', project, env, session);
+
+      expect(JSON.parse(readFileSync(statePath, 'utf-8'))).toEqual({ active: true, session_id: session });
+      expect(readFileSync(victim, 'utf-8')).toBe(victimText);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('pre-tool-use template skill-active state write', () => {
+  it('writes the skill-active record in place with no temporary file left behind', () => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      const session = 'skill-active-plain-write';
+      invokeSkill('plan', project, env, session);
+      const records = skillStateFiles(root);
+      expect(records).toHaveLength(1);
+      expect(JSON.parse(readFileSync(records[0], 'utf-8'))).toMatchObject({
+        active: true,
+        skill_name: 'plan',
+        session_id: session,
+        reinforcement_count: 0,
+        max_reinforcements: 5,
+      });
+      expect(readdirSync(dirname(records[0])).filter((name) => name.includes('.tmp'))).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('does not write through a link left at the temporary path', () => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      const session = 'skill-active-tmp-link';
+      // The first call creates the session's state directory, where its skill-active record sits.
+      invokeSkill('plan', project, env, session);
+      const records = skillStateFiles(root);
+      expect(records).toHaveLength(1);
+      const victim = join(root, 'victim.json');
+      const victimText = JSON.stringify({ hooks: {} });
+      writeFileSync(victim, victimText);
+      symlinkSync(victim, `${records[0]}.tmp`);
+
+      invokeSkill('plan', project, env, session);
+
+      expect(readFileSync(victim, 'utf-8')).toBe(victimText);
+      expect(JSON.parse(readFileSync(records[0], 'utf-8'))).toMatchObject({ active: true, skill_name: 'plan', session_id: session });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('does not write through a link left at the state path', () => {
+    const { root, project, env } = makeSkillFixture();
+    try {
+      const session = 'skill-active-state-link';
+      invokeSkill('plan', project, env, session);
+      const records = skillStateFiles(root);
+      expect(records).toHaveLength(1);
+      const victim = join(root, 'victim.json');
+      const victimText = JSON.stringify({ hooks: {} });
+      writeFileSync(victim, victimText);
+      rmSync(records[0]);
+      symlinkSync(victim, records[0]);
+
+      invokeSkill('plan', project, env, session);
+
+      expect(readFileSync(victim, 'utf-8')).toBe(victimText);
+      expect(lstatSync(records[0]).isSymbolicLink()).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

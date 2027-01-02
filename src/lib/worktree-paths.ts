@@ -20,6 +20,7 @@ import { openRegularFile, readRegularFile } from '../../scripts/lib/regular-file
 import { getClaudeConfigDir } from '../utils/config-dir.js';
 import { encodeProjectPath } from '../utils/encode-project-path.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
+import { isHomeOrFilesystemRoot } from '../../scripts/lib/memory-project.mjs';
 import { memoryStateRoot } from './memory-location.js';
 import type { WorkspaceCopy } from './workspace-copies.js';
 
@@ -2342,14 +2343,16 @@ export function resolveStateWorkingDirectory(workingDirectory?: string): string 
 
 function getGitCommonDir(cwd: string): string | null {
   try {
-    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+    // --path-format=absolute is unknown before git 2.31, so the flag is not used here.
+    // Without it git may print a path relative to cwd; resolve it against cwd.
+    const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
       cwd,
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
       timeout: 5000,
     }).trim();
-    return realpathSync(commonDir);
+    return realpathSync(resolve(cwd, commonDir));
   } catch {
     return null;
   }
@@ -2433,8 +2436,16 @@ export class ForeignWorkingDirectoryError extends Error {
  * than confirmed executable-not-found ENOENT or `rev-parse` 128 not-a-repo)
  * fail closed — including omitted/empty workingDirectory — and never fall
  * through to trusted-root/subdir/non-repo gitless behavior.
+ *
+ * With `allowHome` and OMC_MEMORY=1, the home directory and a filesystem root
+ * (after symlinks are expanded) resolve to themselves, even outside the trusted
+ * root and even when they are their own git repository. Other directories
+ * outside the trusted root, and other repositories, are still refused.
  */
-export function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory?: string): WorkingDirectoryResolution {
+export function resolveWorkingDirectoryOrLinkedWorktree(
+  workingDirectory?: string,
+  options: { allowHome?: boolean } = {},
+): WorkingDirectoryResolution {
   const callerLabel = workingDirectory && workingDirectory.length > 0 ? workingDirectory : 'session cwd';
   const trustedProbe = probeGitTopLevel(process.cwd());
   if (trustedProbe.status === 'probe_failed' || trustedProbe.status === 'git_missing') {
@@ -2467,6 +2478,13 @@ export function resolveWorkingDirectoryOrLinkedWorktree(workingDirectory?: strin
     trustedRootReal = realpathSync(trustedRoot);
   } catch {
     trustedRootReal = trustedRoot;
+  }
+
+  // The library scope writes nothing into the home directory or a filesystem root, so they are accepted before git is
+  // asked about them. The session's own directory was already probed above.
+  if (options.allowHome && memorySwitch('memory', process.env) && isHomeOrFilesystemRoot(resolved)) {
+    const real = canonicalizeExistingPath(resolved);
+    if (real !== null) return { status: 'ok', root: real };
   }
 
   const providedProbe = probeGitTopLevel(resolved);

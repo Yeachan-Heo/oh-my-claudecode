@@ -4,7 +4,7 @@
  * Implements compaction-resilient memory persistence using notepad.md format.
  * Provides a three-tier memory system:
  * 1. Priority Context - Always loaded, critical discoveries (max 500 chars)
- * 2. Working Memory - Session notes, auto-pruned after 7 days
+ * 2. Working Memory - Session notes, removed only by notepad_prune
  * 3. MANUAL - User content, never auto-pruned
  *
  * Structure:
@@ -16,7 +16,7 @@
  * <!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->
  *
  * ## Working Memory
- * <!-- Session notes. Auto-pruned after 7 days. -->
+ * <!-- Session notes. Removed only by notepad_prune. -->
  *
  * ## MANUAL
  * <!-- User content. Never auto-pruned. -->
@@ -86,6 +86,12 @@ export const DEFAULT_CONFIG: NotepadConfig = {
 export const PRIORITY_HEADER = "## Priority Context";
 export const WORKING_MEMORY_HEADER = "## Working Memory";
 export const MANUAL_HEADER = "## MANUAL";
+
+/** A session id as a Working Memory entry marker takes it. The id cannot end the comment that holds it. */
+const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+/** The hidden line under an entry heading that names the session which wrote the entry. */
+const SESSION_MARKER = /^<!-- S:([A-Za-z0-9_-]{1,128}) -->$/;
+const ENTRY_HEADING = /^### (\d{4}-\d{2}-\d{2} \d{2}:\d{2})$/;
 
 const SECTION_REGEXES: Record<string, RegExp> = {
   [PRIORITY_HEADER]: createSectionRegex(PRIORITY_HEADER),
@@ -175,7 +181,7 @@ ${PRIORITY_HEADER}
 <!-- ALWAYS loaded. Keep under 500 chars. Critical discoveries only. -->
 
 ${WORKING_MEMORY_HEADER}
-<!-- Session notes. Auto-pruned after 7 days. -->
+<!-- Session notes. Removed only by notepad_prune. -->
 
 ${MANUAL_HEADER}
 <!-- User content. Never auto-pruned. -->
@@ -264,6 +270,61 @@ export function getWorkingMemory(directory: string): string | null {
   }
 
   return extractSection(content, WORKING_MEMORY_HEADER);
+}
+
+/** One Working Memory entry as it is read back. */
+export interface WorkingEntry {
+  /** The time of the entry, `YYYY-MM-DD HH:MM` in UTC. */
+  timestamp: string;
+  /** The text of the entry, without the session marker. */
+  content: string;
+}
+
+export interface SessionWorkingMemory {
+  /** The entries the session wrote, newest first. */
+  entries: WorkingEntry[];
+  /** Entries of other sessions and entries with no session marker. They are only counted. */
+  others: number;
+}
+
+/**
+ * The Working Memory entries that `sessionId` wrote, newest first, and the number of the other entries: those of other sessions and
+ * those with no marker. Null when the notepad has no Working Memory section. Only this session's entries are returned.
+ */
+export function sessionWorkingMemory(directory: string, sessionId: string): SessionWorkingMemory | null {
+  const content = readNotepad(directory);
+  const section = content === null ? null : findSection(content, WORKING_MEMORY_HEADER);
+  if (!section) return null;
+
+  const entries = entriesOf(section.body);
+  return {
+    entries: entries
+      .filter((entry) => entry.owner === sessionId)
+      .reverse()
+      .map(({ timestamp, content: text }) => ({ timestamp, content: text })),
+    others: entries.filter((entry) => entry.owner !== sessionId).length,
+  };
+}
+
+/** Splits a Working Memory body into entries. The marker is read only from the line right under an entry heading. */
+function entriesOf(body: string): Array<{ timestamp: string; owner: string | null; content: string }> {
+  const parsed: Array<{ timestamp: string; owner: string | null; lines: string[] }> = [];
+  let afterHeading = false;
+  for (const line of body.split(/\r?\n/)) {
+    const heading = ENTRY_HEADING.exec(line);
+    if (heading) {
+      parsed.push({ timestamp: heading[1], owner: null, lines: [] });
+      afterHeading = true;
+      continue;
+    }
+    const entry = parsed.at(-1);
+    if (entry === undefined) continue;
+    const marker = afterHeading ? SESSION_MARKER.exec(line) : null;
+    if (marker) entry.owner = marker[1];
+    else entry.lines.push(line);
+    afterHeading = false;
+  }
+  return parsed.map(({ timestamp, owner, lines }) => ({ timestamp, owner, content: lines.join("\n").trim() }));
 }
 
 /**
@@ -373,13 +434,18 @@ export function addPriorityNote(
 }
 
 /**
- * Add entry to Working Memory with timestamp
+ * Add entry to Working Memory with timestamp. Under OMC_MEMORY=1 an entry written with a valid session id carries a hidden
+ * marker of that session, so the session's entries can be read back after a compaction. Any other entry has no marker.
  */
 export function addWorkingMemoryEntry(
   directory: string,
   content: string,
+  sessionId?: string,
 ): boolean {
-  return appendEntry(directory, WORKING_MEMORY_HEADER, content);
+  const owner = sessionId !== undefined && SESSION_ID_PATTERN.test(sessionId) && memorySwitch("memory", process.env)
+    ? sessionId
+    : undefined;
+  return appendEntry(directory, WORKING_MEMORY_HEADER, content, owner);
 }
 
 /**
@@ -389,7 +455,7 @@ export function addManualEntry(directory: string, content: string): boolean {
   return appendEntry(directory, MANUAL_HEADER, content);
 }
 
-function appendEntry(directory: string, header: string, content: string): boolean {
+function appendEntry(directory: string, header: string, content: string, owner?: string): boolean {
   const notepadPath = notepadPathOrNull(directory);
   if (notepadPath === null) return false;
 
@@ -409,7 +475,8 @@ function appendEntry(directory: string, header: string, content: string): boolea
 
       const { body, eol } = section;
       const timestamp = new Date().toISOString().slice(0, 16).replace("T", " ");
-      const entry = `### ${timestamp}${eol}${keepInsideNote(content)}`;
+      const marker = owner === undefined ? "" : `<!-- S:${owner} -->${eol}`;
+      const entry = `### ${timestamp}${eol}${marker}${keepInsideNote(content)}`;
       atomicWriteFileSync(notepadPath, section.replace(body ? body + eol + entry : entry));
       return true;
     }, { timeoutMs: 5000 });

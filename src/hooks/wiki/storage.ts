@@ -16,7 +16,7 @@
 import { createHash } from 'crypto';
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, mkdirSync } from 'fs';
 import { createRequire } from 'module';
-import { join, resolve, sep } from 'path';
+import { dirname, join, resolve, sep } from 'path';
 import type * as Yaml from 'yaml';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
@@ -26,6 +26,7 @@ import { enqueuePublish } from '../../features/memory-publish/queue.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
 import { escapeYamlString, splitFlowSequenceItems, stripLeadingUtf8Bom, unescapeYamlString, unquoteYamlScalar } from '../../utils/frontmatter.js';
 import {
+  type WikiImportedFrom,
   type WikiPage,
   type WikiPageFrontmatter,
   type WikiLifecycle,
@@ -87,7 +88,28 @@ export function isSameFile(first: string, second: string): boolean {
 // ============================================================================
 
 /**
- * The .omc directory that holds the wiki of root. With OMC_MEMORY=1 it is the memory location, which refuses a home
+ * The global library: a wiki in its own directory (globalWikiDir in memory-index.ts), not in the .omc of a project. `project`
+ * is the project root the writes come from, or null for a directory in no project; it is not a wiki, only the project whose
+ * blacklist applies to those writes.
+ */
+export interface GlobalWiki {
+  readonly wikiDir: string;
+  readonly project: string | null;
+}
+
+/** Where a wiki is: the .omc of a project root, or the global library. */
+export type WikiRoot = string | GlobalWiki;
+
+/**
+ * The project whose rules apply to writes into a wiki: the root itself, or the project a global write comes from. Null for a
+ * global write from a directory in no project.
+ */
+export function projectOfWiki(root: WikiRoot): string | null {
+  return typeof root === 'string' ? root : root.project;
+}
+
+/**
+ * The .omc directory of a project root that holds its wiki. With OMC_MEMORY=1 it is the memory location, which refuses a home
  * directory and a filesystem root by throwing; otherwise it is getOmcRoot.
  */
 function wikiOmcRoot(root: string): string {
@@ -97,9 +119,16 @@ function wikiOmcRoot(root: string): string {
   return location.omcRoot;
 }
 
+/** The .omc directory and the wiki directory of a wiki root. */
+function wikiLocationOf(root: WikiRoot): { omcRoot: string; wikiDir: string } {
+  if (typeof root !== 'string') return { omcRoot: dirname(root.wikiDir), wikiDir: root.wikiDir };
+  const omcRoot = wikiOmcRoot(root);
+  return { omcRoot, wikiDir: join(omcRoot, WIKI_DIR) };
+}
+
 /** Get the wiki directory path. */
-export function getWikiDir(root: string): string {
-  return join(wikiOmcRoot(root), WIKI_DIR);
+export function getWikiDir(root: WikiRoot): string {
+  return wikiLocationOf(root).wikiDir;
 }
 
 /** Make sure <omcRoot>/.gitignore ignores the wiki/ directory. Existing lines are kept; a second call adds nothing. */
@@ -116,9 +145,8 @@ export function ensureWikiGitignore(omcRoot: string): void {
 }
 
 /** Ensure wiki directory exists and is git-ignored. */
-export function ensureWikiDir(root: string): string {
-  const omcRoot = wikiOmcRoot(root);
-  const wikiDir = join(omcRoot, WIKI_DIR);
+export function ensureWikiDir(root: WikiRoot): string {
+  const { omcRoot, wikiDir } = wikiLocationOf(root);
   if (!existsSync(wikiDir)) {
     mkdirSync(wikiDir, { recursive: true });
   }
@@ -144,7 +172,7 @@ export interface WikiLockOptions {
  * Uses synchronous file lock (withFileLockSync) because wiki operations
  * are called from sync hook contexts (notepad pattern).
  */
-export function withWikiLock<T>(root: string, fn: () => T, options?: WikiLockOptions): T {
+export function withWikiLock<T>(root: WikiRoot, fn: () => T, options?: WikiLockOptions): T {
   const wikiDir = ensureWikiDir(root);
   const lockPath = lockPathFor(join(wikiDir, '.wiki-lock'));
   const remainingMs = options?.deadlineAt === undefined
@@ -185,7 +213,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       if (unreadable(key)) return unreadableList();
       return blockLists.get(key) ?? parseYamlArray(value);
     };
-    const relations = parseRelations(fm.relations);
+    const relations = relationsReadable(yamlBlock) ? parseRelations(fm.relations) : null;
     const aliases = listValue('aliases', fm.aliases);
     const mergedFrom = listValue('merged_from', fm.merged_from);
     const supersedes = listValue('supersedes', fm.supersedes);
@@ -199,6 +227,9 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     const evidenceLine = singleLineValue(yamlBlock, 'evidence');
     const evidence = fm.evidence && evidenceLine !== undefined && !/^[|>[{]/.test(evidenceLine) ? fm.evidence : undefined;
     const origin = singleLineValue(yamlBlock, 'origin') === undefined ? undefined : ORIGIN_VALUES.find(value => value === fm.origin);
+    // A repeated imported_from key keeps all its lines raw, as an unreadable relations line does.
+    const importedFromLines = yamlBlock.split('\n').filter(line => topLevelKey(line) === 'imported_from').length;
+    const importedFrom = importedFromLines <= 1 ? parseImportedFrom(singleLineValue(yamlBlock, 'imported_from')) : null;
     const revision = Number(fm.revision);
     const lifecycle = LIFECYCLE_VALUES.find(value => value === fm.lifecycle);
     const claimed = new Set(KNOWN_FRONTMATTER_KEYS);
@@ -216,6 +247,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
     if (!aboutClaimed) claimed.delete('about');
     if (origin === undefined) claimed.delete('origin');
     if (evidence === undefined) claimed.delete('evidence');
+    if (importedFrom === null) claimed.delete('imported_from');
     const extra = unknownFrontmatterLines(yamlBlock, claimed);
     const frontmatter: WikiPageFrontmatter = {
       title: String(fm.title || ''),
@@ -246,6 +278,7 @@ export function parseFrontmatter(raw: string): { frontmatter: WikiPageFrontmatte
       ...(origin ? { origin } : {}),
       ...(evidence ? { evidence } : {}),
       ...(about.length > 0 || unreadable('about') || aboutRaw ? { about } : {}),
+      ...(importedFrom ? { imported_from: importedFrom } : {}),
       ...(extra.length > 0 ? { extra } : {}),
     };
     return { frontmatter, content };
@@ -259,7 +292,7 @@ const KNOWN_FRONTMATTER_KEYS = new Set([
   'title', 'tags', 'created', 'updated', 'sources', 'links', 'category', 'confidence', 'schemaVersion',
   'aliases', 'relations', 'merged_from',
   'revision', 'lifecycle', 'superseded_by', 'supersedes', 'valid_from', 'valid_until', 'lifecycle_at', 'lifecycle_reason',
-  'conflicted', 'conflict_with', 'recall', 'recall_summary', 'origin', 'evidence', 'about',
+  'conflicted', 'conflict_with', 'recall', 'recall_summary', 'origin', 'evidence', 'about', 'imported_from',
 ]);
 
 const LIFECYCLE_VALUES: readonly WikiLifecycle[] = ['active', 'superseded', 'withdrawn'];
@@ -277,6 +310,58 @@ function parseRelations(value: string | undefined): WikiRelation[] | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Whether every relations line of the block reads as a list of relations. The parser takes the last such line, so a readable
+ * line after an unreadable one would make the unreadable line look claimed, and a write would drop it. One unreadable line
+ * therefore makes the whole key unreadable, and all its lines stay raw.
+ */
+function relationsReadable(yamlBlock: string): boolean {
+  return yamlBlock.split('\n')
+    .filter(line => topLevelKey(line) === 'relations')
+    .every(line => parseRelations(parseSimpleYaml(line).relations) !== null);
+}
+
+/**
+ * Parse the imported_from line: one JSON object. Returns null when the value is not a record this version reads, so the line is
+ * kept as raw text.
+ */
+function parseImportedFrom(value: string | undefined): WikiImportedFrom | null {
+  if (value === undefined) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isWikiImportedFrom(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The text fields an imported_from record may name; each must be text when present. */
+const IMPORTED_FROM_TEXT_KEYS = [
+  'subtype', 'created_at', 'valid_from', 'source', 'superseded_by', 'source_digest', 'page_digest',
+] as const;
+
+/** Whether a parsed imported_from value has the fields this version names, each of the right type. Other fields are kept. */
+function isWikiImportedFrom(value: unknown): value is WikiImportedFrom {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  const confidence = record.confidence;
+  const edges = record.edges;
+  return ['system', 'id', 'layer'].every(key => typeof record[key] === 'string')
+    && IMPORTED_FROM_TEXT_KEYS.every(key => record[key] === undefined || typeof record[key] === 'string')
+    && (confidence === undefined || isFiniteNumber(confidence))
+    && (edges === undefined || (Array.isArray(edges) && edges.every(isEdgeRecord)));
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** A link of the source entry: an object whose every value is text or a finite number. */
+function isEdgeRecord(value: unknown): value is Record<string, string | number> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    && Object.values(value).every(item => typeof item === 'string' || isFiniteNumber(item));
 }
 
 function isWikiRelation(value: unknown): value is WikiRelation {
@@ -317,6 +402,22 @@ function singleLineValue(yamlBlock: string, key: string): string | undefined {
     break;
   }
   return lines[index].slice(lines[index].indexOf(':') + 1).trim();
+}
+
+/**
+ * The raw lines an unknown key holds in `extra`: every key line named `key` and the lines below it up to the next line that
+ * ends a block. A write that replaces the key drops these lines, so an ingest reports them.
+ */
+export function rawLinesOf(extra: readonly string[], key: string): string[] {
+  const keyLine = new RegExp(`^${key}\\s*:`);
+  const lines: string[] = [];
+  let inKey = false;
+  for (const line of extra) {
+    if (keyLine.test(line)) inKey = true;
+    else if (BLOCK_LIST_BOUNDARY.test(line)) inKey = false;
+    if (inKey) lines.push(line);
+  }
+  return lines;
 }
 
 /**
@@ -369,7 +470,8 @@ function unreadableList(): string[] {
   return list;
 }
 
-function standsIn(list: string[] | undefined): boolean {
+/** True for the empty stand-in of a list this version cannot read: its raw lines stay in `extra` until the field is set or cleared. */
+export function standsIn(list: string[] | undefined): boolean {
   return list !== undefined && list.length === 0 && unreadableLists.has(list);
 }
 
@@ -413,7 +515,8 @@ function readBlockListItems(lines: string[], start: number, key: string): string
     return null;
   }
   const value = typeof doc === 'object' && doc !== null ? (doc as Record<string, unknown>)[key] : undefined;
-  if (value === undefined || value === null) return [];
+  // Under the failsafe schema an empty value is the empty string, not null: `aliases:` alone is an empty list.
+  if (value === undefined || value === null || value === '') return [];
   if (!Array.isArray(value) || !value.every(item => typeof item === 'string')) return null;
   return (value as string[]).filter(Boolean);
 }
@@ -494,6 +597,7 @@ export function serializePage(page: WikiPage): string {
     ...(fm.aliases?.length ? [`aliases: [${fm.aliases.map(a => `"${escapeYamlString(a)}"`).join(', ')}]`] : []),
     ...(fm.relations?.length ? [`relations: ${JSON.stringify(fm.relations)}`] : []),
     ...(fm.merged_from?.length ? [`merged_from: [${fm.merged_from.map(m => `"${escapeYamlString(m)}"`).join(', ')}]`] : []),
+    ...(fm.imported_from ? [`imported_from: ${JSON.stringify(fm.imported_from)}`] : []),
   ].filter(line => !standIns.has(line.split(':')[0]));
   // A raw line of a key written above from the frontmatter is dropped, so no key is written twice. A list the write sets or
   // clears, other than a stand-in, drops its raw lines too, so a cleared field does not come back.
@@ -536,7 +640,7 @@ function safeWikiPath(wikiDir: string, filename: string): string | null {
 // ============================================================================
 
 /** Read a single wiki page by filename. Returns null if not found or unparseable. */
-export function readPage(root: string, filename: string): WikiPage | null {
+export function readPage(root: WikiRoot, filename: string): WikiPage | null {
   return readPageInDir(getWikiDir(root), filename);
 }
 
@@ -563,7 +667,7 @@ function readPageInDir(wikiDir: string, filename: string): WikiPage | null {
 }
 
 /** True when a page file exists, even if its frontmatter does not parse (readPage returns null for that). */
-export function pageFileExists(root: string, filename: string): boolean {
+export function pageFileExists(root: WikiRoot, filename: string): boolean {
   const wikiDir = getWikiDir(root);
   if (isSchemaFile(wikiDir, filename)) return false;
   const filePath = safeWikiPath(wikiDir, filename);
@@ -571,7 +675,7 @@ export function pageFileExists(root: string, filename: string): boolean {
 }
 
 /** List all wiki page filenames (excluding index.md and log.md). */
-export function listPages(root: string): string[] {
+export function listPages(root: WikiRoot): string[] {
   const wikiDir = getWikiDir(root);
   if (!existsSync(wikiDir)) return [];
 
@@ -593,21 +697,21 @@ export function readPageFile(filePath: string, filename: string): WikiPage | nul
 }
 
 /** Read all wiki pages. */
-export function readAllPages(root: string): WikiPage[] {
+export function readAllPages(root: WikiRoot): WikiPage[] {
   return listPages(root)
     .map(f => readPage(root, f))
     .filter((p): p is WikiPage => p !== null);
 }
 
 /** Read index.md content. Returns null if not found. */
-export function readIndex(root: string): string | null {
+export function readIndex(root: WikiRoot): string | null {
   const indexPath = join(getWikiDir(root), INDEX_FILE);
   if (!existsSync(indexPath)) return null;
   return readFileSync(indexPath, 'utf-8');
 }
 
 /** Read log.md content. Returns null if not found. */
-export function readLog(root: string): string | null {
+export function readLog(root: WikiRoot): string | null {
   const logPath = join(getWikiDir(root), LOG_FILE);
   if (!existsSync(logPath)) return null;
   return readFileSync(logPath, 'utf-8');
@@ -621,13 +725,15 @@ export function readLog(root: string): string | null {
 export interface WikiWriteMeta {
   op: string;
   requestId?: string;
+  /** Event time of the write: the version it replaces is superseded at this time. Left out, the time of the write. */
+  at?: string;
 }
 
 /**
  * Write a wiki page to disk. MUST be called inside withWikiLock.
  * With OMC_WIKI_HISTORY=1 the replaced version is kept and the page gets its next revision.
  */
-export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMeta = { op: 'write' }): void {
+export function writePageUnsafe(root: WikiRoot, page: WikiPage, meta: WikiWriteMeta = { op: 'write' }): void {
   const wikiDir = getWikiDir(root);
   if (RESERVED_FILES.has(page.filename) || isSchemaFile(wikiDir, page.filename)) {
     throw new Error(`Cannot write to reserved wiki file: ${page.filename}`);
@@ -637,7 +743,8 @@ export function writePageUnsafe(root: string, page: WikiPage, meta: WikiWriteMet
   if (!filePath) throw new Error(`Invalid wiki page filename: ${page.filename}`);
   if (historyEnabled()) recordRevisionUnsafe(wikiDir, page, filePath, meta);
   atomicWriteFileSync(filePath, serializePage(page));
-  enqueuePublish(root, [{
+  // The publish queue takes the pages of a project; the global library is not published.
+  if (typeof root === 'string') enqueuePublish(root, [{
     project: root,
     key: page.filename,
     kind: 'wiki',
@@ -668,7 +775,7 @@ function recordRevisionUnsafe(wikiDir: string, page: WikiPage, filePath: string,
   appendSnapshotUnsafe(wikiDir, page.filename, {
     revision,
     recordedAt,
-    supersededAt: now,
+    supersededAt: meta.at ?? now,
     op: meta.op,
     requestId: meta.requestId,
     bytes,
@@ -677,7 +784,7 @@ function recordRevisionUnsafe(wikiDir: string, page: WikiPage, filePath: string,
 }
 
 /** Delete a wiki page and its history. MUST be called inside withWikiLock. */
-export function deletePageUnsafe(root: string, filename: string): boolean {
+export function deletePageUnsafe(root: WikiRoot, filename: string): boolean {
   // Case-insensitive: on Windows and macOS "LOG.md" opens log.md.
   if (RESERVED_FILES.has(filename.toLowerCase()) || !filename.endsWith('.md')) return false;
   const wikiDir = getWikiDir(root);
@@ -698,7 +805,7 @@ export function deletePageUnsafe(root: string, filename: string): boolean {
  * ## Category
  * - [Title](filename) — first line of content
  */
-export function updateIndexUnsafe(root: string): void {
+export function updateIndexUnsafe(root: WikiRoot): void {
   const wikiDir = ensureWikiDir(root);
   const active = readAllPages(root).filter(isActivePage);
   atomicWriteFileSync(join(wikiDir, INDEX_FILE), renderIndex(active, new Date().toISOString()));
@@ -709,9 +816,18 @@ export function isActivePage(page: WikiPage): boolean {
   return hasActiveLifecycle(page);
 }
 
-/** False for a superseded or withdrawn page, whatever the history switch says. */
+/**
+ * True for a page whose lifecycle value this version does not know: the value is kept as a raw `lifecycle:` line. A page with
+ * no lifecycle line at all is not one of them.
+ */
+export function hasUnknownLifecycle(page: WikiPage): boolean {
+  return page.frontmatter.lifecycle === undefined && rawLinesOf(page.frontmatter.extra ?? [], 'lifecycle').length > 0;
+}
+
+/** False for a superseded or withdrawn page and for a page whose lifecycle value is unknown, whatever the history switch says. */
 export function hasActiveLifecycle(page: WikiPage): boolean {
-  return page.frontmatter.lifecycle === undefined || page.frontmatter.lifecycle === 'active';
+  if (page.frontmatter.lifecycle !== undefined) return page.frontmatter.lifecycle === 'active';
+  return !hasUnknownLifecycle(page);
 }
 
 /** The index.md text for these pages, grouped by category. */
@@ -738,7 +854,8 @@ export function renderIndex(pages: WikiPage[], generatedAt: string): string {
     for (const page of byCategory.get(cat)!) {
       const summary = page.content.split('\n').find(l => l.trim().length > 0)?.trim() || '';
       const truncated = summary.length > 80 ? summary.slice(0, 77) + '...' : summary;
-      lines.push(`- [${page.frontmatter.title}](${page.filename}) — ${truncated}`);
+      const note = hasUnknownLifecycle(page) ? ' (lifecycle this version does not know)' : '';
+      lines.push(`- [${page.frontmatter.title}](${page.filename}) — ${truncated}${note}`);
     }
     lines.push('');
   }
@@ -747,7 +864,7 @@ export function renderIndex(pages: WikiPage[], generatedAt: string): string {
 }
 
 /** Append a log entry to log.md. MUST be called inside withWikiLock. */
-export function appendLogUnsafe(root: string, entry: WikiLogEntry): void {
+export function appendLogUnsafe(root: WikiRoot, entry: WikiLogEntry): void {
   const wikiDir = ensureWikiDir(root);
   const logPath = join(wikiDir, LOG_FILE);
 
@@ -772,7 +889,7 @@ export function appendLogUnsafe(root: string, entry: WikiLogEntry): void {
  * rejected by writePageUnsafe), so project-memory feeding gets a dedicated
  * write path — mirroring updateIndexUnsafe and appendLogUnsafe.
  */
-export function writeEnvironmentUnsafe(root: string, page: WikiPage): void {
+export function writeEnvironmentUnsafe(root: WikiRoot, page: WikiPage): void {
   const wikiDir = ensureWikiDir(root);
   atomicWriteFileSync(join(wikiDir, ENVIRONMENT_FILE), serializePage(page));
 }
@@ -782,7 +899,7 @@ export function writeEnvironmentUnsafe(root: string, page: WikiPage): void {
 // ============================================================================
 
 /** Write a page with automatic locking and index/log update. */
-export function writePage(root: string, page: WikiPage, meta?: WikiWriteMeta): void {
+export function writePage(root: WikiRoot, page: WikiPage, meta?: WikiWriteMeta): void {
   withWikiLock(root, () => {
     writePageUnsafe(root, page, meta);
     updateIndexUnsafe(root);
@@ -790,7 +907,7 @@ export function writePage(root: string, page: WikiPage, meta?: WikiWriteMeta): v
 }
 
 /** Delete a page with automatic locking and index update. */
-export function deletePage(root: string, filename: string): boolean {
+export function deletePage(root: WikiRoot, filename: string): boolean {
   return withWikiLock(root, () => {
     const result = deletePageUnsafe(root, filename);
     if (result) {
@@ -801,7 +918,7 @@ export function deletePage(root: string, filename: string): boolean {
 }
 
 /** Append a log entry with automatic locking. */
-export function appendLog(root: string, entry: WikiLogEntry): void {
+export function appendLog(root: WikiRoot, entry: WikiLogEntry): void {
   withWikiLock(root, () => {
     appendLogUnsafe(root, entry);
   });
@@ -901,7 +1018,7 @@ function findPageFilename(title: string, getPage: PageLookup): string {
  * alone ("jwt.md"), and titles without ASCII letters or digits under a shorter
  * hash ("page-569e44af.md"). Such a page keeps its name as long as it has this title.
  */
-export function resolvePageFilename(root: string, title: string): string {
+export function resolvePageFilename(root: WikiRoot, title: string): string {
   return resolvePageFilenameInDir(getWikiDir(root), title);
 }
 
@@ -915,12 +1032,12 @@ export function resolvePageFilenameInDir(wikiDir: string, title: string): string
  * filename when that page exists; otherwise it is a title. A historical read also takes the filename of a page that is
  * archived by a merge but has stored versions.
  */
-export function resolvePageReference(root: string, name: string, historical = false): string {
+export function resolvePageReference(root: WikiRoot, name: string, historical = false): string {
   if (name.endsWith('.md') && (readPage(root, name) || (historical && hasStoredVersions(root, name)))) return name;
   return resolvePageFilename(root, name);
 }
 
-function hasStoredVersions(root: string, filename: string): boolean {
+function hasStoredVersions(root: WikiRoot, filename: string): boolean {
   if (filename.includes('/') || filename.includes('\\') || filename.includes('..')) return false;
   return readHistoryRows(getWikiDir(root), filename).length > 0;
 }

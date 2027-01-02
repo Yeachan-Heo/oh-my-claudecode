@@ -127,7 +127,7 @@ export async function applyRemoteApi(request: RemoteApiRequest, context: RemoteA
       journal.applying = { seq: request.seq, id: request.id, op: request.op };
       writeJournal(path, journal);
     }
-    reply = await execute(request, context);
+    reply = await execute(request, context, resumes);
     journal.applying = null;
   } else {
     reply = {
@@ -163,7 +163,7 @@ export async function ensureRemoteLeases(
   return renewed;
 }
 
-async function execute(request: RemoteApiRequest, context: RemoteApiContext): Promise<TeamApiEnvelope> {
+async function execute(request: RemoteApiRequest, context: RemoteApiContext, resumed: boolean): Promise<TeamApiEnvelope> {
   const { teamName, workerName, cwd } = context;
   const op = request.op;
   if (!isTeamApiOperation(op) || !OPERATIONS.has(op)) return refusal(op);
@@ -174,7 +174,7 @@ async function execute(request: RemoteApiRequest, context: RemoteApiContext): Pr
   if (WORKER_FIELD_OPERATIONS.has(op) && text(args.worker) !== workerName) return refusal(op);
   if (op === 'claim-task' && context.untilDrained) return refusal(op);
   try {
-    return await run(op, request, args, context);
+    return await run(op, request, args, context, resumed);
   } catch (error) {
     return { ok: false, operation: op, error: { code: 'operation_failed', message: errorMessage(error) } };
   }
@@ -185,6 +185,7 @@ async function run(
   request: RemoteApiRequest,
   args: Record<string, unknown>,
   context: RemoteApiContext,
+  resumed: boolean,
 ): Promise<TeamApiEnvelope> {
   const { teamName, workerName, cwd } = context;
   switch (op) {
@@ -203,13 +204,25 @@ async function run(
       const result = await teamRenewTaskClaim(teamName, taskId, claimToken, workerName, cwd, REMOTE_TASK_LEASE_MS);
       return { ok: true, operation: op, data: result as unknown as Record<string, unknown> };
     }
-    case 'release-task-claim':
+    case 'release-task-claim': {
+      const taskId = text(args.task_id);
+      if (!taskId) return invalid(op, 'task_id is required');
+      // A release cut off by a stop of the leader may have run: the task is then pending with no claim, so the repeat succeeds.
+      if (resumed) {
+        const task = await teamReadTask(teamName, taskId, cwd);
+        if (task && task.status === 'pending' && !task.claim && (task.owner === undefined || task.owner === workerName)) {
+          return { ok: true, operation: op, data: { ok: true, task } };
+        }
+      }
+      if (!await ownsTask(context, taskId)) return refusal(op);
+      return executeTeamApiOperation(op, args, cwd);
+    }
     case 'write-task-checkpoint': {
       const taskId = text(args.task_id);
       if (!taskId) return invalid(op, 'task_id is required');
       if (!await ownsTask(context, taskId)) return refusal(op);
       // The checks above have named this worker, and the leader has no worker environment: the checkpoint is written as it.
-      const internal: TeamApiInternalOptions = op === 'write-task-checkpoint' ? { workerContext: { teamName, workerName } } : {};
+      const internal: TeamApiInternalOptions = { workerContext: { teamName, workerName } };
       return executeTeamApiOperation(op, args, cwd, internal);
     }
     case 'read-task':
@@ -346,9 +359,12 @@ function invalid(op: TeamApiOperation, message: string): TeamApiEnvelope {
   return { ok: false, operation: op, error: { code: 'invalid_input', message } };
 }
 
+/** A completion refused by the branch check: the reason and its repair come first, then the instruction to try the same request again. */
 function branchRefusal(op: TeamApiOperation, error: unknown): TeamApiEnvelope {
   const code = error instanceof RemoteError ? error.code : 'remote_result_not_fetched';
-  return { ok: false, operation: op, error: { code, message: errorMessage(error) } };
+  const reason = errorMessage(error);
+  const sentence = reason.endsWith('.') ? reason : `${reason}.`;
+  return { ok: false, operation: op, error: { code, message: `${sentence} Then run the same command again.` } };
 }
 
 function errorMessage(error: unknown): string {

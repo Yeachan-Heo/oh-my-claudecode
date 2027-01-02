@@ -101,6 +101,7 @@ describe('workflow-drift-guard Stop hook', () => {
     copyFileSync(join(ROOT, 'scripts', 'lib', 'stdin.mjs'), join(dir, 'lib', 'stdin.mjs'));
     copyFileSync(join(ROOT, 'scripts', 'lib', 'completion-claim.mjs'), join(dir, 'lib', 'completion-claim.mjs'));
     copyFileSync(join(ROOT, 'scripts', 'lib', 'stop-primary.mjs'), join(dir, 'lib', 'stop-primary.mjs'));
+    copyFileSync(join(ROOT, 'scripts', 'lib', 'stop-reasons.mjs'), join(dir, 'lib', 'stop-reasons.mjs'));
     const input = JSON.stringify({ hook_event_name: 'Stop', permission_mode: 'plan', last_assistant_message: 'Here is the answer.', cwd: dir });
     for (const value of [undefined, '1']) {
       const env: NodeJS.ProcessEnv = { ...process.env };
@@ -874,7 +875,7 @@ describe('workflow-drift-guard Stop hook', () => {
     const hooksDir = mkdtempSync(join(tmpdir(), 'omc-workflow-drift-broken-lib-'));
     mkdirSync(join(hooksDir, 'lib'), { recursive: true });
     writeFileSync(join(hooksDir, 'workflow-drift-guard.mjs'), readFileSync(SCRIPT));
-    for (const name of ['stdin.mjs', 'windows-search.mjs', 'completion-claim.mjs', 'stop-primary.mjs']) {
+    for (const name of ['stdin.mjs', 'windows-search.mjs', 'completion-claim.mjs', 'stop-primary.mjs', 'stop-reasons.mjs']) {
       writeFileSync(join(hooksDir, 'lib', name), readFileSync(join(ROOT, 'scripts', 'lib', name)));
     }
     writeFileSync(join(hooksDir, 'lib', 'plan-turn-guard.mjs'), "throw new Error('bridge identity mismatch');\n");

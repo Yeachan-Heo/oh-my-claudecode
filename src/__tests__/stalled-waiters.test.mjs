@@ -3,14 +3,20 @@
  * answer command, an answered or non-question message does not, and the leader's Stop is held once per question, with the null
  * cases released.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawnSync } from 'child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { currentProcessStartIdentity } from '../team/team-owner-epoch.js';
 import { stalledWaiters, stalledWaitersNotice, teamQuestionStopReminder } from '../../scripts/lib/stalled-waiters.mjs';
+
+// The spawned probes are observed; calls pass through to the real process.
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, spawnSync: vi.fn(actual.spawnSync) };
+});
 
 const SESSION = 'sess-1';
 const NOW = Date.parse('2026-12-19T10:00:00.000Z');
@@ -249,6 +255,43 @@ describe('team question reminder', () => {
     expect(held.commit()).toBe(true);
     expect(JSON.parse(readFileSync(gatePath(), 'utf8'))).toEqual({ message_ids: ['q1', 'q2'] });
     expect(reminder()).toBeNull();
+  });
+
+  it('does not probe the wait when every question of the worker is shown', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    expect(reminder().commit()).toBe(true);
+    waitState('alpha', process.pid);
+    const kill = vi.spyOn(process, 'kill');
+
+    try {
+      expect(reminder()).toBeNull();
+      expect(kill).not.toHaveBeenCalled();
+    } finally {
+      kill.mockRestore();
+    }
+  });
+
+  it('starts PowerShell by its full path on Windows when it reads a wait start identity', () => {
+    writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
+    waitState('alpha', process.pid, 'win32:1');
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform');
+    const systemRoot = process.env.SystemRoot;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    process.env.SystemRoot = '/fake-windows';
+    spawnSync.mockClear();
+
+    try {
+      reminder();
+      expect(spawnSync).toHaveBeenCalledWith(
+        join('/fake-windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+        expect.any(Array),
+        expect.objectContaining({ windowsHide: true }),
+      );
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+      if (systemRoot === undefined) delete process.env.SystemRoot;
+      else process.env.SystemRoot = systemRoot;
+    }
   });
 
   it('releases the Stop when stop_hook_active is set', () => {

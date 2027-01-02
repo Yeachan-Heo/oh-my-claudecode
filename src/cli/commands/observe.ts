@@ -68,7 +68,7 @@ async function runReplay(options: ObserveOptions & { replay: string }): Promise<
   const { contacts, registry } = pathsFor(options.root);
   const handle = options.dryRun
     ? async (window: ChatWindow) => printWindow(window, contacts)
-    : wikiHandler({ root: options.root, sourceId: 'replay', registry, contacts, extract: window => extractNotes(window, contacts) });
+    : wikiHandler({ root: options.root, sourceId: 'replay', registry, contacts, extract: window => extractNotes(window, contacts), log: logLine });
   const observer = new ChatObserver({
     sourceId: 'replay',
     windows: windowOptionsFromEnv(),
@@ -108,7 +108,7 @@ async function runImessage(options: ObserveOptions): Promise<void> {
     windows: windowOptionsFromEnv(),
     includeDirect,
     onlyChats: options.chat,
-    handle: wikiHandler({ root: options.root, sourceId: 'imessage', registry, contacts, extract: window => extractNotes(window, contacts) }),
+    handle: wikiHandler({ root: options.root, sourceId: 'imessage', registry, contacts, extract: window => extractNotes(window, contacts), log: logLine }),
     log: logLine,
   });
   await runSource(source, observer);
@@ -152,7 +152,7 @@ async function runSlack(options: ObserveOptions & { slackSource: string }): Prom
     windows: windowOptionsFromEnv(),
     includeDirect: false,
     onlyChats: options.chat,
-    handle: wikiHandler({ root: options.root, sourceId: 'slack', registry, contacts, extract: window => extractNotes(window, contacts) }),
+    handle: wikiHandler({ root: options.root, sourceId: 'slack', registry, contacts, extract: window => extractNotes(window, contacts), log: logLine }),
     log: logLine,
   });
   // The backfill is handed over without the live queue limit; a window counts as read only once the wiki stored it.

@@ -14,6 +14,7 @@ import { execFileSync } from 'child_process';
 import { existsSync, readFileSync } from 'fs';
 import { extname, join } from 'path';
 import { ACTION_AUXILIARIES, claimsCompletion } from './lib/completion-claim.mjs';
+import { isAuthenticationError, isContextLimitStop, isUserAbort } from './lib/stop-reasons.mjs';
 import { yieldToDispatcher } from './lib/stop-primary.mjs';
 
 hardenWindowsExeSearch();
@@ -1077,6 +1078,12 @@ async function main() {
   // Claude Code docs warn Stop hooks receive stop_hook_active while already
   // continuing from a Stop hook; fail open to avoid self-reinforcing loops.
   if (input.stop_hook_active === true || input.stopHookActive === true) {
+    console.log(JSON.stringify({ suppressOutput: true }));
+    return;
+  }
+  // A Stop at a full context, a user abort and an authentication error are never blocked: a block would hold the compaction, the
+  // user's abort or the re-auth flow.
+  if (isContextLimitStop(input) || isUserAbort(input) || isAuthenticationError(input)) {
     console.log(JSON.stringify({ suppressOutput: true }));
     return;
   }

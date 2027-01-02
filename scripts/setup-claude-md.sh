@@ -286,34 +286,75 @@ NODE
   fi
 }
 
+# Rules of the OMC block in .git/info/exclude. Git takes the last matching rule, so each re-include
+# comes after `.omc/*`. Only .omc/skills/ and .omc/wiki-shared/ are re-included; .omc/wiki/ stays ignored.
+OMC_EXCLUDE_BEGIN='# BEGIN OMC local artifacts'
+OMC_EXCLUDE_END='# END OMC local artifacts'
+OMC_EXCLUDE_RULES=(
+  '!/.omc/'
+  '.omc/*'
+  '!.omc/skills/'
+  '!.omc/skills/**'
+  '.omx/'
+  '!.omc/wiki-shared/'
+  '!.omc/wiki-shared/**'
+)
+
 ensure_local_omc_git_exclude() {
-  local exclude_path
+  local exclude_path line rule tmp_path
+  local in_block=0 inserted=0 present=$'\n'
+  local missing=()
   if ! exclude_path=$(git rev-parse --git-path info/exclude 2>/dev/null); then
     echo "Skipped OMC git exclude setup (not a git repository)"
     return 0
   fi
   mkdir -p "$(dirname "$exclude_path")"
-  if [ -f "$exclude_path" ] && grep -Fq '# BEGIN OMC local artifacts' "$exclude_path"; then
-    if grep -Fxq '.omx/' "$exclude_path"; then
-      echo "OMC git exclude already configured"
-      return 0
-    fi
+  if [ ! -f "$exclude_path" ] || ! grep -Fxq "$OMC_EXCLUDE_BEGIN" "$exclude_path"; then
     [ ! -s "$exclude_path" ] || printf '\n' >> "$exclude_path"
-    printf '.omx/\n' >> "$exclude_path"
-    echo "Updated OMC git exclude for local OMX artifacts"
+    printf '%s\n' "$OMC_EXCLUDE_BEGIN" "${OMC_EXCLUDE_RULES[@]}" "$OMC_EXCLUDE_END" >> "$exclude_path"
+    echo "Configured git exclude for local OMC/OMX artifacts (preserving .omc/skills/ and .omc/wiki-shared/)"
     return 0
   fi
-  [ ! -f "$exclude_path" ] || [ ! -s "$exclude_path" ] || printf '\n' >> "$exclude_path"
-  cat >> "$exclude_path" <<'EOF'
-# BEGIN OMC local artifacts
-!/.omc/
-.omc/*
-!.omc/skills/
-!.omc/skills/**
-.omx/
-# END OMC local artifacts
-EOF
-  echo "Configured git exclude for local OMC/OMX artifacts (preserving .omc/skills/)"
+
+  # Collect the rules already inside the block, up to its end marker.
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$in_block" -eq 0 ]; then
+      if [ "$line" = "$OMC_EXCLUDE_BEGIN" ]; then in_block=1; fi
+      continue
+    fi
+    if [ "$line" = "$OMC_EXCLUDE_END" ]; then break; fi
+    present+="$line"$'\n'
+  done < "$exclude_path"
+  for rule in "${OMC_EXCLUDE_RULES[@]}"; do
+    case "$present" in
+      *$'\n'"$rule"$'\n'*) ;;
+      *) missing+=("$rule") ;;
+    esac
+  done
+  if [ "${#missing[@]}" -eq 0 ]; then
+    echo "OMC git exclude already configured"
+    return 0
+  fi
+
+  # Write a copy with the missing rules before the end marker, then replace the file in one rename.
+  # A block without an end marker gets the rules and the marker at its end.
+  tmp_path="${exclude_path}.omc-tmp.$$"
+  in_block=0
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [ "$in_block" -eq 1 ] && [ "$inserted" -eq 0 ] && [ "$line" = "$OMC_EXCLUDE_END" ]; then
+        printf '%s\n' "${missing[@]}"
+        inserted=1
+      fi
+      if [ "$in_block" -eq 0 ] && [ "$line" = "$OMC_EXCLUDE_BEGIN" ]; then in_block=1; fi
+      printf '%s\n' "$line"
+    done < "$exclude_path"
+    if [ "$in_block" -eq 1 ] && [ "$inserted" -eq 0 ]; then
+      printf '%s\n' "${missing[@]}" "$OMC_EXCLUDE_END"
+    fi
+  } > "$tmp_path"
+  mv -f "$tmp_path" "$exclude_path"
+  echo "Updated OMC git exclude for local OMC/OMX artifacts"
 }
 
 install_reference_skill() {

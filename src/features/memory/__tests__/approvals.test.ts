@@ -2,21 +2,43 @@
  * Approvals: per project and entry, bound to the sha256 of the approved text. Each test uses its own state root through OMC_HOME.
  */
 
+import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ApprovalError,
   approvalStorePath,
+  approveEntries,
   approveEntry,
+  approveGlobalEntries,
+  approveGlobalEntry,
   isApproved,
+  isGlobalApproved,
   removeProjectAndApprovals,
   revokeApproval,
+  revokeGlobalApproval,
 } from '../approvals.js';
+import { approvableOf, isApprovableEntryId } from '../approvable.js';
 import { grantProjectConsent, listProjects, registerProject, resolveProject } from '../projects.js';
+import type { Claim } from '../../../hooks/wiki/claims.js';
+import type { UserDirective } from '../../../hooks/project-memory/types.js';
+
+// Counts the writes of the approvals file, which all go through atomicWriteJsonSync; the writes themselves are unchanged.
+const writes = vi.hoisted(() => ({ json: 0 }));
+vi.mock('../../../lib/atomic-write.js', async (original) => {
+  const actual = await original<typeof import('../../../lib/atomic-write.js')>();
+  return {
+    ...actual,
+    atomicWriteJsonSync: ((...args: Parameters<typeof actual.atomicWriteJsonSync>) => {
+      writes.json += 1;
+      return actual.atomicWriteJsonSync(...args);
+    }) as typeof actual.atomicWriteJsonSync,
+  };
+});
 
 const APPROVALS_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'approvals.ts')).href;
 // One process: approve the entry named in ENTRY_ID for the directory named in PROJECT_DIR. Several run at once to test no approval is lost.
@@ -28,6 +50,25 @@ const SLOW = 60_000;
 
 const HASH_A = 'a'.repeat(64);
 const HASH_B = 'b'.repeat(64);
+
+function claimOf(id: string, summary: string): Claim {
+  return {
+    frontmatter: {
+      format: 1,
+      id,
+      revision: 1,
+      lifecycle: 'active',
+      subject: 'deploy.md',
+      claim_kind: 'fact',
+      assertion_origin: 'source',
+      evidence: ['e1'],
+      recorded_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-01T00:00:00.000Z',
+      recall_summary: summary,
+    },
+    text: summary,
+  };
+}
 
 let base = '';
 let savedOmcHome: string | undefined;
@@ -285,4 +326,231 @@ describe('approvals', () => {
 
     for (const entry of entries) expect(isApproved(dir, entry, HASH_A)).toBe(true);
   }, SLOW);
+});
+
+describe('approvable entries', () => {
+  const T = Date.UTC(2026, 11, 1);
+  const sha = (text: string): string => createHash('sha256').update(text).digest('hex');
+  const note = (timestamp: number, content: string) => ({ timestamp, source: 'manual' as const, category: 'inbox', content });
+  const directive = (overrides: Partial<UserDirective>): UserDirective => ({
+    timestamp: T,
+    directive: 'Use pnpm',
+    context: '',
+    source: 'explicit',
+    priority: 'high',
+    ...overrides,
+  });
+
+  it('names a page by its file name and hashes it by the bytes of its file', () => {
+    expect(approvableOf({ kind: 'page', filename: 'deploy.md', fileSha256: HASH_A })).toEqual({
+      kind: 'page',
+      entryId: 'deploy.md',
+      sha256: HASH_A,
+    });
+  });
+
+  it('names a note by its time, category and text, and hashes exactly its text', () => {
+    const first = approvableOf({ kind: 'note', note: note(T, 'Use SQLite.') });
+
+    expect(first.kind).toBe('note');
+    expect(first.entryId).toMatch(/^note-[0-9a-f]{12}$/);
+    expect(first.sha256).toBe(sha('Use SQLite.'));
+    expect(approvableOf({ kind: 'note', note: note(T, 'Use SQLite.') }).entryId).toBe(first.entryId);
+  });
+
+  it('gives two notes with the same time different identifiers when their text differs', () => {
+    const sqlite = approvableOf({ kind: 'note', note: note(T, 'Use SQLite.') });
+    const postgres = approvableOf({ kind: 'note', note: note(T, 'Use Postgres.') });
+
+    expect(postgres.entryId).not.toBe(sqlite.entryId);
+  });
+
+  it('names a directive by its stored identifier, or by a derived one, and hashes its text', () => {
+    const stored = approvableOf({ kind: 'directive', directive: directive({ id: 'dir-a1b2c3d4' }) });
+    const derived = approvableOf({ kind: 'directive', directive: directive({}) });
+
+    expect(stored).toEqual({ kind: 'directive', entryId: 'dir-a1b2c3d4', sha256: sha('Use pnpm') });
+    expect(derived.entryId).toMatch(/^dir-[0-9a-f]{8}$/);
+    expect(derived.sha256).toBe(sha('Use pnpm'));
+  });
+
+  it('names a claim by its id and hashes the text shown for it', () => {
+    const claim = approvableOf({ kind: 'claim', claim: claimOf('claim-1', 'Deploy is on Thursday') });
+
+    expect(claim.entryId).toMatch(/^claim-[0-9a-f]{24}$/);
+    expect(claim.sha256).toBe(sha('Deploy is on Thursday'));
+    expect(approvableOf({ kind: 'claim', claim: claimOf('claim-2', 'Deploy is on Thursday') }).entryId).not.toBe(claim.entryId);
+    expect(approvableOf({ kind: 'claim', claim: claimOf('claim.1', 'x') }).entryId).toMatch(/^claim-[0-9a-f]{24}$/);
+  });
+
+  it('accepts the identifiers an approval stores, and refuses any other name', () => {
+    for (const id of ['deploy.md', 'note-0123456789ab', 'dir-a1b2c3d4', `claim-${'a'.repeat(24)}`]) {
+      expect(isApprovableEntryId(id), id).toBe(true);
+    }
+    for (const id of ['', '../deploy.md', 'deploy.txt', 'a b', 'x.md.txt', 'dir/x']) {
+      expect(isApprovableEntryId(id), id).toBe(false);
+    }
+  });
+});
+
+describe('approvals of several entries', () => {
+  it('approves every entry of one call, whatever its kind', () => {
+    const dir = plainDir('alpha');
+    const approved = approveEntries(dir, [
+      { entryId: 'deploy.md', sha256: HASH_A },
+      { entryId: 'note-0123456789ab', sha256: HASH_B },
+      { entryId: 'dir-a1b2c3d4', sha256: HASH_A },
+    ]);
+
+    expect(approved.map((approval) => approval.entryId)).toEqual(['deploy.md', 'note-0123456789ab', 'dir-a1b2c3d4']);
+    expect(isApproved(dir, 'deploy.md', HASH_A)).toBe(true);
+    expect(isApproved(dir, 'note-0123456789ab', HASH_B)).toBe(true);
+    expect(isApproved(dir, 'dir-a1b2c3d4', HASH_A)).toBe(true);
+  });
+
+  it('writes nothing when one entry of the call is refused', () => {
+    const dir = plainDir('alpha');
+
+    expect(() => approveEntries(dir, [
+      { entryId: 'deploy.md', sha256: HASH_A },
+      { entryId: 'deploy.txt', sha256: HASH_A },
+    ])).toThrow(ApprovalError);
+    expect(isApproved(dir, 'deploy.md', HASH_A)).toBe(false);
+    expect(() => readFileSync(approvalStorePath(), 'utf8')).toThrow();
+  });
+
+  it('keeps the last sha256 when one call names an entry twice, and stores one approval for it', () => {
+    const dir = plainDir('alpha');
+    approveEntries(dir, [{ entryId: 'deploy.md', sha256: HASH_A }, { entryId: 'deploy.md', sha256: HASH_B }]);
+
+    expect(isApproved(dir, 'deploy.md', HASH_A)).toBe(false);
+    expect(isApproved(dir, 'deploy.md', HASH_B)).toBe(true);
+    const store = JSON.parse(readFileSync(approvalStorePath(), 'utf8')) as { approvals: unknown[] };
+    expect(store.approvals).toHaveLength(1);
+  });
+
+  it('keeps the approvals of the other entries when a call approves some', () => {
+    const dir = plainDir('alpha');
+    approveEntry(dir, 'other.md', HASH_A);
+
+    approveEntries(dir, [{ entryId: 'deploy.md', sha256: HASH_A }]);
+
+    expect(isApproved(dir, 'other.md', HASH_A)).toBe(true);
+  });
+
+  it('grants nothing and does not overwrite a damaged store', () => {
+    const dir = plainDir('alpha');
+    registerProject(dir);
+    const path = approvalStorePath();
+    mkdirSync(dirname(path), { recursive: true });
+    const damaged = '{"schemaVersion":1,"approvals":[{"storageKey":';
+    writeFileSync(path, damaged);
+
+    expect(() => approveEntries(dir, [{ entryId: 'deploy.md', sha256: HASH_A }])).toThrow(ApprovalError);
+    expect(readFileSync(path, 'utf8')).toBe(damaged);
+  });
+
+  it('approves the library entries of one call without registering a project', () => {
+    approveGlobalEntries([{ entryId: 'deploy.md', sha256: HASH_A }, { entryId: 'use-pnpm.md', sha256: HASH_B }]);
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(true);
+    expect(isGlobalApproved('use-pnpm.md', HASH_B)).toBe(true);
+    expect(listProjects()).toEqual([]);
+  });
+});
+
+describe('global library approvals', () => {
+  it('approves a library entry without registering any project, in the same store file', () => {
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(true);
+    expect(listProjects()).toEqual([]);
+    const store = JSON.parse(readFileSync(approvalStorePath(), 'utf8')) as { approvals: unknown[] };
+    expect(store.approvals).toHaveLength(1);
+  });
+
+  it('keeps the project approval and the library approval of one identifier apart', () => {
+    const dir = plainDir('alpha');
+    approveEntry(dir, 'deploy.md', HASH_A);
+    approveGlobalEntry('deploy.md', HASH_B);
+
+    expect(isApproved(dir, 'deploy.md', HASH_A)).toBe(true);
+    expect(isApproved(dir, 'deploy.md', HASH_B)).toBe(false);
+    expect(isGlobalApproved('deploy.md', HASH_B)).toBe(true);
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(false);
+  });
+
+  it('does not approve a changed library text, and a new approval replaces the old sha256', () => {
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(isGlobalApproved('deploy.md', HASH_B)).toBe(false);
+    approveGlobalEntry('deploy.md', HASH_B);
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(false);
+    expect(isGlobalApproved('deploy.md', HASH_B)).toBe(true);
+  });
+
+  it('revokes only the library approval of the entry, and a second revoke finds none', () => {
+    const dir = plainDir('alpha');
+    approveEntry(dir, 'deploy.md', HASH_A);
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(revokeGlobalApproval('deploy.md')).toBe(true);
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(false);
+    expect(isApproved(dir, 'deploy.md', HASH_A)).toBe(true);
+    expect(revokeGlobalApproval('deploy.md')).toBe(false);
+  });
+
+  it('revoking a project approval leaves the library approval of the same identifier', () => {
+    const dir = plainDir('alpha');
+    approveEntry(dir, 'deploy.md', HASH_A);
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(revokeApproval(dir, 'deploy.md')).toBe(true);
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(true);
+  });
+
+  it('removing a project keeps the library approvals', () => {
+    const dir = plainDir('alpha');
+    const { id } = registerProject(dir);
+    approveGlobalEntry('deploy.md', HASH_A);
+
+    expect(removeProjectAndApprovals(id)).toBe(true);
+
+    expect(isGlobalApproved('deploy.md', HASH_A)).toBe(true);
+  });
+
+  it('refuses an entry name that is not a page file name, or a malformed sha256, and writes nothing', () => {
+    expect(() => approveGlobalEntry('../deploy.md', HASH_A)).toThrow(ApprovalError);
+    expect(() => approveGlobalEntry('deploy.txt', HASH_A)).toThrow(ApprovalError);
+    expect(() => approveGlobalEntry('deploy.md', 'abc')).toThrow(ApprovalError);
+    expect(() => readFileSync(approvalStorePath(), 'utf8')).toThrow();
+  });
+
+  it('grants no library approval from a damaged store, and does not overwrite it', () => {
+    const path = approvalStorePath();
+    mkdirSync(dirname(path), { recursive: true });
+    const damaged = '{"schemaVersion":1,"approvals":[{"storageKey":';
+    writeFileSync(path, damaged);
+
+    expect(() => isGlobalApproved('deploy.md', HASH_A)).toThrow(ApprovalError);
+    expect(() => approveGlobalEntry('deploy.md', HASH_A)).toThrow(ApprovalError);
+    expect(() => revokeGlobalApproval('deploy.md')).toThrow(ApprovalError);
+    expect(readFileSync(path, 'utf8')).toBe(damaged);
+  });
+
+  it('stores 1000 library approvals in one write of the store', () => {
+    const entries = Array.from({ length: 1000 }, (_, index) => ({
+      entryId: `page-${index}.md`,
+      sha256: index.toString(16).padStart(64, '0'),
+    }));
+    writes.json = 0;
+
+    expect(approveGlobalEntries(entries)).toHaveLength(1000);
+    expect(writes.json).toBe(1);
+    expect(isGlobalApproved('page-0.md', entries[0].sha256)).toBe(true);
+    expect(isGlobalApproved('page-999.md', entries[999].sha256)).toBe(true);
+    expect(isGlobalApproved('page-999.md', HASH_A)).toBe(false);
+  });
 });

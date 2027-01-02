@@ -52,7 +52,10 @@ const RESOLVE_TIMEOUT_MS = 5000;
 const VERSION_TIMEOUT_MS = 3000;
 const DEFAULT_PATHEXT = '.COM;.EXE;.BAT;.CMD';
 const SAFE_BINARY_NAME = /^[A-Za-z0-9._-]+$/;
-const SAFE_BATCH_PATH = /^[A-Za-z]:\\(?:[A-Za-z0-9 ._-]+\\)*[A-Za-z0-9 ._-]+\.(?:cmd|bat)$/i;
+// Unicode letters, combining marks, digits, space, and these characters: . _ ( ) ' @ + , = $ ~ -
+// Every caller places this path inside double quotes in a cmd.exe command tail, where these characters are literal.
+// Percent, exclamation, double quote, line breaks, and & | < > ^ stay rejected.
+const SAFE_BATCH_PATH = /^[A-Za-z]:\\(?:[\p{L}\p{M}\p{N} ._()'@+,=$~-]+\\)*[\p{L}\p{M}\p{N} ._()'@+,=$~-]+\.(?:cmd|bat)$/iu;
 const SAFE_BATCH_ARGUMENT = /^[A-Za-z0-9._-]+$/;
 const VALID_BATCH_EXTENSIONS = new Set(['.cmd', '.bat']);
 const ADMITTED_BATCH_START_ERRORS = new Set(['ENOENT', 'UNKNOWN', 'EINVAL']);

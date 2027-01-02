@@ -5,15 +5,16 @@
  * Text leaves the project masked: private blocks are removed and the known credential shapes are replaced. An element's id is derived
  * from its masked text, so the same element has the same id on every device and in every import.
  */
-import { createHash } from 'node:crypto';
 import { type Dirent, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { directiveId } from '../../hooks/project-memory/directive-lifecycle.js';
+import { noteId } from '../../hooks/project-memory/note-id.js';
 import { resolveSessionMemoryRoot } from '../../hooks/project-memory/root.js';
 import { loadProjectMemory } from '../../hooks/project-memory/storage.js';
 import type { CustomNote, UserDirective } from '../../hooks/project-memory/types.js';
-import { readAllPages } from '../../hooks/wiki/storage.js';
-import type { WikiPage } from '../../hooks/wiki/types.js';
+import { readHistoryRows, readSnapshotBytes } from '../../hooks/wiki/history.js';
+import { getWikiDir, type GlobalWiki, parseFrontmatter, readAllPages, serializePage } from '../../hooks/wiki/storage.js';
+import type { WikiPage, WikiPageFrontmatter } from '../../hooks/wiki/types.js';
 import { getNotepadPath } from '../../hooks/notepad/index.js';
 import { resolveMemoryLocation } from '../../lib/memory-location.js';
 import { getOmcRoot, OmcPaths } from '../../lib/worktree-paths.js';
@@ -28,7 +29,17 @@ import {
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { providerLib } from '../../../scripts/lib/provider-lib.mjs';
-import { type BundleElement, elementsOf, isConceptPath, KIND_DIR, refreshBundleIndex, renderConcept, sha256 } from './bundle.js';
+import {
+  type BundleElement,
+  type BundleHistoryEntry,
+  elementsOf,
+  historyRowOf,
+  isConceptPath,
+  KIND_DIR,
+  refreshBundleIndex,
+  renderConcept,
+  sha256,
+} from './bundle.js';
 
 // Loaded through provider-lib: a relative require from this file names the wrong folder in bridge/cli.cjs, where import.meta.url points.
 const { maskSpecific } = providerLib('redact.cjs') as {
@@ -47,6 +58,8 @@ export interface CollectOptions {
   skipped?: string[];
   /** Receives the locations of the skill files and folders and of the notepad that cannot be read, instead of failing the collection. */
   unreadable?: string[];
+  /** Carries the stored versions of each wiki page in its element (`meta.history`), masked with the rest. Default false. */
+  includeHistory?: boolean;
 }
 
 /** The ISO time of a stored time (epoch milliseconds or an ISO string); the epoch when it cannot be read. */
@@ -58,14 +71,6 @@ export function isoOf(value: unknown): string {
 /** The text as it leaves the project: private blocks removed, then the known credential shapes masked. */
 export function maskBundleText(text: string): string {
   return maskSpecific(stripPrivate(String(text ?? '')));
-}
-
-/**
- * A note's id is derived from its time, category and text, so two notes never share an id. A changed note is a new element; an import
- * with prune removes the old one.
- */
-export function noteId(entry: Pick<CustomNote, 'timestamp' | 'category' | 'content'>): string {
-  return `note-${sha256(`${entry.timestamp}\n${entry.category}\n${entry.content}`).slice(0, 12)}`;
 }
 
 /** The id of a note as the bundle sees it: derived from its masked text. */
@@ -102,14 +107,40 @@ function directiveElement(directive: UserDirective): BundleElement {
   };
 }
 
-function wikiElement(page: WikiPage): BundleElement {
+function wikiElement(page: WikiPage, history: BundleHistoryEntry[] | undefined): BundleElement {
   return {
     kind: 'wiki',
     id: page.filename.replace(/\.md$/, ''),
     updated: isoOf(page.frontmatter.updated),
     body: page.content,
-    meta: { frontmatter: page.frontmatter },
+    meta: { frontmatter: page.frontmatter, ...(history !== undefined ? { history } : {}) },
   };
+}
+
+/** A wiki page as a bundle element, without its stored versions. */
+export function pageElement(page: WikiPage): BundleElement {
+  return wikiElement(page, undefined);
+}
+
+/**
+ * The stored versions of a wiki page, oldest first. A stored version carries its bytes; a marker row carries none. A version whose bytes are
+ * gone is left out and named in `skipped`.
+ */
+function historyEntriesOf(wikiDir: string, filename: string, skipped: string[]): BundleHistoryEntry[] {
+  const entries: BundleHistoryEntry[] = [];
+  for (const row of readHistoryRows(wikiDir, filename)) {
+    if (row.merged !== undefined) {
+      entries.push(historyRowOf(row));
+      continue;
+    }
+    const bytes = readSnapshotBytes(wikiDir, filename, row.revision);
+    if (bytes === null) {
+      skipped.push(`${filename} version ${row.revision}: stored text is missing, the version is not in the bundle`);
+      continue;
+    }
+    entries.push({ ...historyRowOf(row), text: bytes.toString('utf-8') });
+  }
+  return entries;
 }
 
 function fileTime(path: string): string {
@@ -340,8 +371,38 @@ export function maskValue(value: unknown): unknown {
   return value;
 }
 
+/**
+ * A stored version as the bundle carries it, masked as the page is: the frontmatter field by field and the body as text. A secret right after a
+ * line break in a quoted field is then masked too, which a pass over the serialized text would miss. The bytes are kept when nothing changes.
+ * A text without a readable frontmatter is masked whole; an import refuses it anyway.
+ */
+function maskedVersionText(filename: string, text: string): string {
+  const parsed = parseFrontmatter(text);
+  if (parsed === null) return maskBundleText(text);
+  const frontmatter = maskValue(parsed.frontmatter) as WikiPageFrontmatter;
+  const content = maskBundleText(parsed.content);
+  if (content === parsed.content && JSON.stringify(frontmatter) === JSON.stringify(parsed.frontmatter)) return text;
+  return serializePage({ filename, frontmatter, content });
+}
+
+/** The stored versions of a wiki page, each masked by `maskedVersionText`; their other fields are masked as the rest of the element. */
+function maskHistoryOf(filename: string, history: BundleHistoryEntry[]): BundleHistoryEntry[] {
+  return history.map(({ text, ...row }) => ({
+    ...(maskValue(row) as Omit<BundleHistoryEntry, 'text'>),
+    ...(text === undefined ? {} : { text: maskedVersionText(filename, text) }),
+  }));
+}
+
 export function maskElement(element: BundleElement): BundleElement {
-  return { ...element, body: maskBundleText(element.body), meta: maskValue(element.meta) as Record<string, unknown> };
+  const meta = Object.fromEntries(
+    Object.entries(element.meta).map(([key, value]): [string, unknown] => [
+      key,
+      element.kind === 'wiki' && key === 'history' && Array.isArray(value)
+        ? maskHistoryOf(`${element.id}.md`, value as BundleHistoryEntry[])
+        : maskValue(value),
+    ]),
+  );
+  return { ...element, body: maskBundleText(element.body), meta };
 }
 
 /** Every element of the memory set of `projectRoot`. Order: notes, directives, wiki, skills, notepad, observations. */
@@ -350,10 +411,11 @@ export async function collectElements(projectRoot: string, options: CollectOptio
   const pages = await readAllPages(projectRoot);
   const skipped = options.skipped ?? [];
   const notepad = notepadElement(projectRoot, options.unreadable);
+  const wikiDir = options.includeHistory === true ? getWikiDir(projectRoot) : undefined;
   const elements: BundleElement[] = [
     ...(memory?.customNotes ?? []).map(noteElement),
     ...(memory?.userDirectives ?? []).map(directiveElement),
-    ...pages.map(wikiElement),
+    ...pages.map((page) => wikiElement(page, wikiDir === undefined ? undefined : historyEntriesOf(wikiDir, page.filename, skipped))),
     ...skillElements(projectRoot, skipped, options.unreadable),
     ...(notepad ? [notepad] : []),
     ...(options.events === false ? [] : observationElements(getOmcRoot(projectRoot))),
@@ -465,11 +527,13 @@ export async function buildMemoryBundle(options: {
   skipped?: string[];
   /** The bundle this one replaces in the same folder. Its skills under a skill folder that is now left out are carried over, not dropped. */
   previous?: Map<string, string>;
+  /** Carries the stored versions of each wiki page (see CollectOptions). Default false: the bundle has no `history` then. */
+  includeHistory?: boolean;
 }): Promise<Map<string, string>> {
   const at = (options.now ?? new Date()).toISOString();
   const files = new Map<string, string>();
   const skipped = options.skipped ?? [];
-  const collected = await collectElements(options.projectRoot, { skipped });
+  const collected = await collectElements(options.projectRoot, { skipped, includeHistory: options.includeHistory });
   const elements = [...collected, ...carriedSkillsOf(options.projectRoot, options.previous, skipped)];
   for (const element of elements) {
     const dir = KIND_DIR[element.kind];
@@ -478,5 +542,20 @@ export async function buildMemoryBundle(options: {
     files.set(`${dir}/${id}.md`, renderConcept({ ...element, id }, options.bundleId, at));
   }
   refreshBundleIndex(files, { bundleId: options.bundleId, complete: true });
+  return files;
+}
+
+/**
+ * The global library as a bundle of its own, written in a device folder beside the project bundle: its pages as masked wiki elements, without
+ * their stored versions. The bundle id is the device id.
+ */
+export function buildGlobalBundle(wiki: GlobalWiki, bundleId: string, now: Date): Map<string, string> {
+  const at = now.toISOString();
+  const files = new Map<string, string>();
+  for (const page of readAllPages(wiki)) {
+    const element = maskElement(pageElement(page));
+    files.set(`${KIND_DIR[element.kind]}/${element.id}.md`, renderConcept(element, bundleId, at));
+  }
+  refreshBundleIndex(files, { bundleId, complete: true });
   return files;
 }

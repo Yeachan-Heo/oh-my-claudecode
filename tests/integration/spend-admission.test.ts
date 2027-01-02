@@ -92,7 +92,7 @@ describe('admit', () => {
     ['hard without a bound is refused', { ...hard, observed: 0, bound: null }, 'deny', 'spend_launch_bound_unavailable'],
     ['hard reserves the bound plus the response margin', { ...hard, observed: 800000, bound: 150000, margin: 32000 }, 'allow', null],
     ['hard counts the margin toward the ceiling', { ...hard, observed: 850000, bound: 150000, margin: 32000 }, 'deny', 'spend_ceiling_exceeded'],
-    ['usd without a bound is admitted below the ceiling', { ...soft, unit: 'usd', ceiling: 5, observed: 4.5, bound: null }, 'allow', 'spend_launch_bound_unavailable'],
+    ['usd without a bound is admitted below the ceiling with no warning', { ...soft, unit: 'usd', ceiling: 5, observed: 4.5, bound: null }, 'allow', null],
     ['usd at the ceiling is refused', { ...soft, unit: 'usd', ceiling: 5, observed: 5, bound: null }, 'deny', 'spend_ceiling_exceeded'],
     ['usd in hard mode is refused by its own code, whatever the bound', { ...hard, unit: 'usd', ceiling: 5, observed: 0, bound: 1000 }, 'deny', 'spend_usd_hard_unsupported'],
     // Conservative by design: a running agent's spend is in `observed` and its full bound is still reserved.
@@ -208,9 +208,33 @@ describe('measureSpend', () => {
     const policy = spendPolicy({ OMC_SPEND_CEILING_USD: '5' });
     const priced = measureSpend({ stateRoot: root, policy, nowMs: NOW, env: { OMC_PRICING_FILE: pricing } });
     expect(priced.observed).toBeCloseTo(6, 6);
-    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, env: {} })).toEqual({ error: 'spend_price_unknown' });
+    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, env: {} })).toEqual({ error: 'spend_price_unknown', model: 'm-x' });
     const other = ledger([usageRow('m1', HOUR, 10, 'm-other')]);
     expect(measureSpend({ stateRoot: other, policy, nowMs: NOW, env: { OMC_PRICING_FILE: pricing } })).toEqual({ error: 'spend_price_unknown', model: 'm-other' });
+  });
+
+  it('prices usd from the bundled table when OMC_PRICING_FILE is not set', () => {
+    const root = ledger([usageRow('m1', HOUR, 1000000, 'claude-sonnet-4-6')]);
+    const policy = spendPolicy({ OMC_SPEND_CEILING_USD: '5' });
+    const priced = measureSpend({ stateRoot: root, policy, nowMs: NOW, env: {} });
+    expect(priced.observed).toBeCloseTo(3, 6);
+  });
+
+  it('adds the OMC_PRICING_FILE models to the bundled table for usd', () => {
+    const root = ledger([usageRow('m1', HOUR, 2000000, 'm-x'), usageRow('m2', HOUR, 1000000, 'claude-sonnet-4-6')]);
+    const pricing = join(tempDir(), 'prices.json');
+    writeFileSync(pricing, JSON.stringify({ 'm-x': { input: 3 } }));
+    const policy = spendPolicy({ OMC_SPEND_CEILING_USD: '50' });
+    const priced = measureSpend({ stateRoot: root, policy, nowMs: NOW, env: { OMC_PRICING_FILE: pricing } });
+    expect(priced.observed).toBeCloseTo(6 + 3, 6);
+  });
+
+  it('refuses a damaged OMC_PRICING_FILE, also for a model the bundled table prices', () => {
+    const root = ledger([usageRow('m1', HOUR, 1000000, 'claude-sonnet-4-6')]);
+    const pricing = join(tempDir(), 'prices.json');
+    writeFileSync(pricing, '[]');
+    const policy = spendPolicy({ OMC_SPEND_CEILING_USD: '5' });
+    expect(measureSpend({ stateRoot: root, policy, nowMs: NOW, env: { OMC_PRICING_FILE: pricing } })).toEqual({ error: 'spend_price_unknown' });
   });
 });
 

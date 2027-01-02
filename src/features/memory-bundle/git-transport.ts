@@ -15,9 +15,10 @@ import { join, resolve } from 'node:path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { withFileLock } from '../../lib/file-lock.js';
 import { getOmcRoot } from '../../lib/worktree-paths.js';
+import { commandInvocation, findWindowsCommand } from '../../../scripts/lib/windows-shim.mjs';
 import { type BundleElement, CONCEPT_DIRS, elementsOf, readBundleDir, versionOf, writeBundleDir } from './bundle.js';
 import { memoryOmcRootOf } from './collect.js';
-import { checkoutFoldersOf, deviceIdOf, syncMemory } from './sync.js';
+import { checkoutFoldersOf, deviceIdOf, GLOBAL_FOLDER, syncMemory } from './sync.js';
 
 export interface MemoryGitSyncOptions {
   projectRoot: string;
@@ -25,6 +26,8 @@ export interface MemoryGitSyncOptions {
   remote: string;
   /** Approves the first push and the import of the new or changed devices, skills and directives this run lists. */
   yes?: boolean;
+  /** Takes the entries this device deleted that an approved device folder carries again, instead of holding them. */
+  acceptReturned?: boolean;
   /** Allows an address that is a remote of the project. */
   allowProjectRemote?: boolean;
   /** Allows an address that is public, not confirmed private on GitHub, or not on GitHub. */
@@ -112,6 +115,7 @@ interface RunContext {
   repo: string;
   address: string;
   yes: boolean;
+  acceptReturned: boolean;
   now: Date;
   report: MemoryGitSyncReport;
   approved: Set<string>;
@@ -212,11 +216,22 @@ export function githubRepoOf(address: string): { owner: string; repo: string } |
 
 /** Whether a GitHub repository is private, checked with `gh api` on every run. Anything but a clear answer is unknown. */
 function githubVisibilityOf(owner: string, repo: string): 'private' | 'public' | 'unknown' {
-  const run = spawnSync('gh', ['api', `repos/${owner}/${repo}`, '--jq', '.private'], {
+  const args = ['api', `repos/${owner}/${repo}`, '--jq', '.private'];
+  // On Windows gh is found on PATH with its extension, and a gh.cmd shim starts as windows-shim.mjs says: spawn starts neither by name.
+  let start: { file: string; args: string[]; windowsVerbatimArguments: boolean };
+  try {
+    start = process.platform === 'win32'
+      ? commandInvocation(findWindowsCommand('gh') ?? 'gh', args)
+      : { file: 'gh', args, windowsVerbatimArguments: false };
+  } catch {
+    return 'unknown';
+  }
+  const run = spawnSync(start.file, start.args, {
     encoding: 'utf8',
     env: { ...process.env, GH_PROMPT_DISABLED: '1' },
     timeout: GH_TIMEOUT_MS,
     windowsHide: true,
+    windowsVerbatimArguments: start.windowsVerbatimArguments,
   });
   if (run.error || run.status !== 0) return 'unknown';
   const answer = (run.stdout ?? '').trim();
@@ -301,9 +316,11 @@ function ensureRepo(repo: string): string | undefined {
 function allowedPath(path: string): boolean {
   const parts = path.split('/');
   if (parts.length < 2 || !DEVICE_ID.test(parts[0])) return false;
-  if (parts.length === 2) return parts[1] === 'index.md' || parts[1] === 'log.md';
-  if (parts.length !== 3 || !CONCEPT_DIRS.includes(parts[1])) return false;
-  const name = parts[2];
+  // The global library of a device folder is a bundle of its own in `global/`, with the files of a device folder.
+  const inner = parts[1] === GLOBAL_FOLDER ? parts.slice(2) : parts.slice(1);
+  if (inner.length === 1) return inner[0] === 'index.md' || inner[0] === 'log.md';
+  if (inner.length !== 2 || !CONCEPT_DIRS.includes(inner[0])) return false;
+  const name = inner[1];
   return name.length > 3 && name.endsWith('.md') && !name.startsWith('.') && ![...name].some((char) => char === '\\' || char.charCodeAt(0) < 32);
 }
 
@@ -347,9 +364,13 @@ function plainTreeError(repo: string): string | undefined {
   for (const name of readdirSync(repo)) {
     if (name === '.git') continue;
     if (!DEVICE_ID.test(name) || lstatOrNull(join(repo, name))?.isDirectory() !== true) return `${name} is not a device folder`;
-    for (const concept of CONCEPT_DIRS) {
-      const dir = lstatOrNull(join(repo, name, concept));
-      if (dir !== null && !dir.isDirectory()) return `${name}/${concept} is not a folder`;
+    const globalFolder = lstatOrNull(join(repo, name, GLOBAL_FOLDER));
+    if (globalFolder !== null && !globalFolder.isDirectory()) return `${name}/${GLOBAL_FOLDER} is not a folder`;
+    for (const folder of [name, `${name}/${GLOBAL_FOLDER}`]) {
+      for (const concept of CONCEPT_DIRS) {
+        const dir = lstatOrNull(join(repo, ...folder.split('/'), concept));
+        if (dir !== null && !dir.isDirectory()) return `${folder}/${concept} is not a folder`;
+      }
     }
   }
   return undefined;
@@ -464,9 +485,13 @@ async function importApproved(ctx: RunContext, items: Incoming[], approvals: App
   const staging = mkdtempSync(join(ctx.memoryDir, 'staging-'));
   try {
     for (const item of items) writeBundleDir(join(staging, item.device), item.files);
-    const pulled = await syncMemory({ projectRoot: ctx.projectRoot, dir: staging, pull: true, push: false, now: ctx.now });
+    const pulled = await syncMemory({ projectRoot: ctx.projectRoot, dir: staging, pull: true, push: false, now: ctx.now, acceptReturned: ctx.acceptReturned });
     ctx.report.rejected.push(...pulled.rejected);
     ctx.report.messages.push(...pulled.warnings);
+    for (const item of pulled.returned) {
+      ctx.report.held.push(`returned ${item.key} from ${item.device}: deleted on this device, not imported (run with --accept-returned to take it)`);
+    }
+    for (const item of pulled.restored) ctx.approved.add(`restored ${item.key} from ${item.device}`);
     let changed = false;
     for (const item of items) {
       if (pulled.rejected.some((entry) => entry.device === item.device)) continue;
@@ -590,6 +615,7 @@ async function runLocked(options: MemoryGitSyncOptions, memoryDir: string): Prom
     repo: join(memoryDir, 'git'),
     address: resolved.address,
     yes: options.yes === true,
+    acceptReturned: options.acceptReturned === true,
     now: options.now ?? new Date(),
     report,
     approved: new Set(),

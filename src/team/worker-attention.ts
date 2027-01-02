@@ -11,6 +11,7 @@ export type WorkerAttentionKind =
   | 'provider_error'
   | 'blocked'
   | 'remote_disconnected'
+  | 'remote_work_held'
   | 'not_reporting'
   | 'silent';
 
@@ -90,10 +91,14 @@ function reasonSuffix(state: ProviderStateRecord): string {
   return state.reason ? ` (${state.reason})` : '';
 }
 
-/** A waiting record older than the silence threshold no longer holds the worker's attention: the screen checks decide again. */
-function waitingIsStale(state: ProviderStateRecord, now: number): boolean {
+/**
+ * A waiting record older than the silence threshold no longer holds the worker's attention: the screen checks decide again.
+ * A choice dialog never ages, and a threshold of 0 or less turns the aging off.
+ */
+function waitingIsStale(state: ProviderStateRecord, now: number, silenceMs: number): boolean {
+  if (state.reason === 'choice_dialog' || silenceMs <= 0) return false;
   const since = textOrNull(state.updated_at);
-  return since !== null && now - Date.parse(since) > DEFAULT_SILENCE_MS;
+  return since !== null && now - Date.parse(since) > silenceMs;
 }
 
 function attentionFor(
@@ -123,16 +128,20 @@ function attentionFor(
   }
 
   // Reported with or without an open task: the provider is stuck on a question the leader must answer.
-  if (providerState?.state === 'waiting' && !waitingIsStale(providerState, now)) {
-    // One turn keeps one key: the record is rewritten while the question stays open, and a new key would end the wait again.
-    const turn = textOrNull(providerState.turn_id) ?? textOrNull(providerState.updated_at) ?? '';
+  if (providerState?.state === 'waiting' && !waitingIsStale(providerState, now, silenceMs)) {
+    // A choice dialog keeps one key per turn: its record is rewritten while the dialog stays open.
+    // Any other question keys on its record time, so a second question in the same turn is a new wait for the leader.
+    const marker =
+      (providerState.reason === 'choice_dialog' ? textOrNull(providerState.turn_id) : null) ??
+      textOrNull(providerState.updated_at) ??
+      '';
     return {
       worker: worker.name,
       kind: 'waiting',
       reason: `${providerState.provider} is waiting for an answer${reasonSuffix(providerState)}`,
       since: textOrNull(providerState.updated_at),
       task_ids: open,
-      key: `waiting:${worker.name}:${turn}`,
+      key: `waiting:${worker.name}:${marker}`,
     };
   }
 
@@ -192,6 +201,19 @@ function attentionFor(
     };
   }
 
+  // The link is up or has ended with its work still open, but the leader's worker branch does not take the worker's commits,
+  // so the work is held until someone fixes it. A dead worker has already returned above, so its entry is not replaced here.
+  if ((link?.state === 'connected' || link?.state === 'ended') && link.held !== undefined && open.length > 0) {
+    return {
+      worker: worker.name,
+      kind: 'remote_work_held',
+      reason: link.held,
+      since: link.since,
+      task_ids: open,
+      key: `remote_work_held:${worker.name}:${link.held}`,
+    };
+  }
+
   if (worker.stallReason && unchangedSince !== null && link?.state !== 'reconnecting') {
     const taskIds = worker.stallReason === 'missing_dependency' ? open : workable;
     if (idleMs >= stallGraceMs && taskIds.length > 0) {
@@ -236,7 +258,7 @@ function attentionFor(
   return null;
 }
 
-/** At most one entry per worker, chosen in the order dead, waiting, provider_error, blocked, remote_disconnected, not_reporting, silent. */
+/** At most one entry per worker, chosen in the order dead, waiting, provider_error, blocked, remote_disconnected, remote_work_held, not_reporting, silent. */
 export function deriveWorkerAttention(
   snapshot: Pick<TeamSnapshotV2, 'workers' | 'tasks'>,
   options: { now?: number; silenceMs?: number; stallGraceMs?: number } = {},

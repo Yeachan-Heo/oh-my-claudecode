@@ -45,9 +45,11 @@ import { resolveOmcStateRoot } from '../../../../scripts/lib/state-root.mjs';
 
 // The events database copy can be made to find a database of the new place that appeared in the meantime. A file system without hard
 // links makes linkSync fail with EISDIR (FAT and exFAT on Windows); `linkFails` makes every link fail that way, after its hook ran.
+// `storeRefused` makes the automatic memory location refused for every call.
 const hooks = vi.hoisted(() => ({
   beforeVacuum: null as (() => void) | null,
   linkFails: null as ((to: string) => void) | null,
+  storeRefused: false,
 }));
 
 vi.mock('../../../../scripts/lib/observation-store.mjs', async (importOriginal) => {
@@ -58,6 +60,15 @@ vi.mock('../../../../scripts/lib/observation-store.mjs', async (importOriginal) 
       hooks.beforeVacuum?.();
       actual.vacuumEventsInto(from, to);
     },
+  };
+});
+
+vi.mock('../../../../scripts/lib/auto-memory-store.mjs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../scripts/lib/auto-memory-store.mjs')>();
+  return {
+    ...actual,
+    storeLocationOf: async (...args: Parameters<typeof actual.storeLocationOf>) =>
+      hooks.storeRefused ? null : await actual.storeLocationOf(...args),
   };
 });
 
@@ -75,6 +86,9 @@ vi.mock('node:fs', async (importOriginal) => {
 
 const REMOTE = 'https://example.com/shop-api.git';
 const HISTORY_ON = { OMC_MEMORY_HISTORY: '1' };
+// Team keys of two memories; both have the same length, so neither text is a cut-short copy of the other.
+const KEYS_A = `${JSON.stringify({ keys: ['a'.repeat(64)] })}\n`;
+const KEYS_B = `${JSON.stringify({ keys: ['b'.repeat(64)] })}\n`;
 // Switches and variables the command reads; each test starts without them.
 const CLEARED = [
   'OMC_STATE_DIR',
@@ -82,6 +96,7 @@ const CLEARED = [
   'OMC_MEMORY',
   'OMC_MEMORY_HISTORY',
   'OMC_AUTO_MEMORY',
+  'CLAUDE_PROJECT_DIR',
   'CLAUDE_CODE_PROJECT_DIR',
   'CLAUDE_CODE_PROJECT_DIR_NAME',
   'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
@@ -208,6 +223,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   hooks.beforeVacuum = null;
   hooks.linkFails = null;
+  hooks.storeRefused = false;
   rmSync(root, { recursive: true, force: true });
   for (const [name, value] of Object.entries(savedEnv)) setEnv(name, value);
   for (const name of Object.keys(savedEnv)) delete savedEnv[name];
@@ -510,6 +526,58 @@ describe('omc memory relocate', () => {
     expect(stdoutText()).toContain(oldState);
   });
 
+  it('copies the team keys file of the wiki with the wiki pages', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    write(join(oldState, 'wiki', '.team-keys.json'), KEYS_A);
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_A);
+    expect(stdoutText()).toContain('copied wiki/.team-keys.json');
+  });
+
+  it('keeps the team keys file the new place has, and names the old one', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    write(join(oldState, 'wiki', '.team-keys.json'), KEYS_A);
+    write(join(newState, 'wiki', '.team-keys.json'), KEYS_B);
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_B);
+    expect(stdoutText()).toContain(
+      `kept the current wiki/.team-keys.json; the old one is at ${join(oldState, 'wiki', '.team-keys.json')}`,
+    );
+  });
+
+  it('writes no team keys file in dry-run, and copies it on the next run', async () => {
+    setEnv('OMC_STATE_DIR', state);
+    const project = gitProject('shop-api');
+    withOrigin(project);
+    const oldPath = join(work, 'shop');
+    const hash = sha16(REMOTE);
+    const oldState = join(state, `shop-${hash}`);
+    const newState = join(state, `shop-api-${hash}`);
+    write(join(oldState, 'wiki', '.team-keys.json'), KEYS_A);
+
+    expect(await run({ project, from: oldPath, dryRun: true })).toBe(0);
+    expect(existsSync(join(newState, 'wiki', '.team-keys.json'))).toBe(false);
+    expect(stdoutText()).toContain('copied wiki/.team-keys.json');
+    stdout.length = 0;
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(newState, 'wiki', '.team-keys.json'))).toBe(KEYS_A);
+  });
+
   it('records the copies and the merge as one change that --undo takes back, and merges the old history in', async () => {
     setEnv('OMC_MEMORY_HISTORY', '1');
     const project = gitProject('shop-api');
@@ -614,6 +682,31 @@ describe('omc memory relocate', () => {
     expect(read(join(store, 'raw', 's1.md'))).toBe('extract\n');
     expect(autoMemoryEnabled({}, project)).toBe(true);
     expect(stdoutText()).toContain('Automatic memory stays on for this project.');
+  });
+
+  it('does not fail when the automatic memory location is refused and the old path has no store', async () => {
+    hooks.storeRefused = true;
+    const project = gitProject('shop-api');
+    const oldPath = join(work, 'shop');
+    write(join(ccMemoryOf(oldPath), 'x.md'), 'old\n');
+
+    expect(await run({ project, from: oldPath })).toBe(0);
+    expect(read(join(ccMemoryOf(project), 'x.md'))).toBe('old\n');
+    expect(stderrText()).not.toContain('the automatic memory');
+  });
+
+  it('fails when the automatic memory location is refused and the old path has a store, and leaves that store and the open move as they are', async () => {
+    const { project } = await movedProject();
+    const oldPath = join(work, 'shop');
+    const oldStore = join(project, '.omc', 'auto-memory', movedProjectName(oldPath));
+    write(join(oldStore, 'memory_summary.md'), 'Old summary\n');
+    hooks.storeRefused = true;
+
+    expect(await run({ project })).toBe(1);
+    expect(stderrText()).toContain('could not copy the automatic memory: its memory location is refused');
+    expect(read(join(oldStore, 'memory_summary.md'))).toBe('Old summary\n');
+    const record = JSON.parse(read(join(project, '.git', 'omc-project-path.json'))) as { sources: { path: string }[] };
+    expect(record.sources.map((source) => source.path)).toEqual([oldPath]);
   });
 
   it('copies the auto memory store without consent, and automatic memory stays off', async () => {

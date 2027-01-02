@@ -19,6 +19,7 @@ import {
   type ToolExecuteInput,
 } from '../hooks/omc-orchestrator/index.js';
 import type { AuditEntry } from '../hooks/omc-orchestrator/audit.js';
+import { addWorkingMemoryEntry } from '../hooks/notepad/index.js';
 
 // Mock fs module
 vi.mock('fs', async () => {
@@ -837,6 +838,16 @@ describe('delegation-enforcement-levels', () => {
         'done'
       );
       expect(result.modifiedOutput).toBeUndefined();
+    });
+  });
+
+  describe('processOrchestratorPostTool remember tags', () => {
+    it('passes the hook session id to the Working Memory entry of a <remember> tag', () => {
+      processOrchestratorPostTool(
+        { toolName: 'Task', toolInput: {}, sessionId: 'sess-orch', directory: '/tmp/test-project' },
+        '<remember>orchestrator note</remember>'
+      );
+      expect(addWorkingMemoryEntry).toHaveBeenCalledWith('/tmp/test-project', 'orchestrator note', 'sess-orch');
     });
   });
 

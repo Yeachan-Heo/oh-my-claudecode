@@ -1078,6 +1078,7 @@ function assertValidLaunchEffort(provider: CliAgentType, effort: string): void {
  * The model name the runtime CLI's --model carries for an ACP launch. A provider that takes an effort gets it on that name as
  * model[effort], which the ACP client sends through session/set_model. A provider without one ignores the effort, as its native
  * launch does. With no model there is no name to carry the effort, so the launch starts on the agent's own model without it.
+ * A model name that already ends in a bracket is kept as it is, so the effort is not added a second time.
  */
 function acpHostModel(
   agentType: AcpWorkerProvider,
@@ -1086,16 +1087,20 @@ function acpHostModel(
 ): string | undefined {
   if (reasoningEffort === undefined || LAUNCH_SETTINGS[agentType].effort === null) return model;
   assertValidLaunchEffort(agentType, reasoningEffort);
-  if (model === undefined) return undefined;
+  if (model === undefined || model.endsWith(']')) return model;
   return `${model}[${reasoningEffort}]`;
 }
 
-/** The reasoning effort an ACP launch carries on its host model name, as model[effort]; undefined when it carries none. */
-function acpEffortOf(args: readonly string[]): string | undefined {
+/**
+ * The reasoning effort an ACP launch carries on its host model name, as model[effort]; undefined when it carries none.
+ * Only a value that is an effort of the provider counts, so a bracket suffix such as a context size is not an effort.
+ */
+function acpEffortOf(provider: CliAgentType, args: readonly string[]): string | undefined {
   const separator = args.indexOf('--');
   const hostArgs = args.slice(0, separator < 0 ? args.length : separator);
   const at = hostArgs.indexOf('--model');
-  return at < 0 ? undefined : /\[([^[\]]+)\]$/.exec(hostArgs[at + 1] ?? '')?.[1];
+  const effort = at < 0 ? undefined : /\[([^[\]]+)\]$/.exec(hostArgs[at + 1] ?? '')?.[1];
+  return effort !== undefined && REASONING_EFFORT_BY_PROVIDER[provider]?.has(effort) ? effort : undefined;
 }
 
 /**
@@ -1311,12 +1316,12 @@ function withAcpLaunchSettings(
 ): WorkerLaunchDescriptor {
   const { provider } = descriptor;
   if (settings.reasoningEffort !== undefined) {
-    throw new LaunchSettingsError('effort_unsupported', settings.reasoningEffort, provider, `${provider} over ACP takes no reasoning effort from OMC`);
+    throw new LaunchSettingsError('effort_unsupported', settings.reasoningEffort, provider, 'reasoning effort cannot be changed on a retry over ACP');
   }
   if (settings.model === undefined) return descriptor;
   assertValidLaunchModel(provider, settings.model);
   // A change of the model alone keeps the effort the launch carries on its host model name.
-  const effort = acpEffortOf(descriptor.args);
+  const effort = acpEffortOf(provider, descriptor.args);
   const name = effort === undefined ? settings.model : `${settings.model}[${effort}]`;
   return { ...descriptor, model: settings.model, args: setAcpModelArg(descriptor.args, provider, name) };
 }
