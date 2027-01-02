@@ -554,10 +554,16 @@ describe('keyword detector: Russian activation verbs', () => {
     ['давай $ralph, почини сборку в src/auth.ts', 'RALPH'],
     ['включи ralph на этой задаче в src/auth.ts', 'RALPH'],
     ['давай ralph, почини сборку в src/auth.ts', 'RALPH'],
+    ['включи ralph на этой задаче: почини src/auth.ts', 'RALPH'],
+    ['давай ralph, почини сборку в scripts/build.mjs', 'RALPH'],
     ['запусти autopilot вместо ralph', 'AUTOPILOT'],
     ['включи режим ralph для src/auth.ts', 'RALPH'],
   ])('a Russian activation verb before the mode name starts it: %s', (prompt, mode) => {
     expect(detectedModes(prompt)).toEqual([mode]);
+  });
+
+  it('an underspecified Russian activation verb goes through the ralplan gate', () => {
+    expect(detectedModes('запусти ralph и почини логин')).toEqual(['RALPLAN']);
   });
 
   it.each([
