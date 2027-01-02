@@ -3608,7 +3608,7 @@ async function processHookImpl(
         ) {
           return { continue: true };
         }
-        const { processSubagentStart } =
+        const { handleSubagentStart } =
           await import("./subagent-tracker/index.js");
         // Reconstruct snake_case fields from normalized camelCase input.
         // normalizeHookInput maps cwd→directory and session_id→sessionId,
@@ -3629,7 +3629,7 @@ async function processHookImpl(
         };
         // recordAgentStart is already called inside processSubagentStart,
         // so we don't call it here to avoid duplicate session replay entries.
-        return processSubagentStart(startInput);
+        return handleSubagentStart(startInput);
       }
 
       case "subagent-stop": {
