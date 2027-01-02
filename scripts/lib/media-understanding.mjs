@@ -26,6 +26,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { untrustedEnvelope } from './context-text-sanitize.mjs';
 import { findMediaPaths } from './media-paths.mjs';
 import { isOffRecordEgress } from './off-record-gate.mjs';
+import { stripPrivate } from './private-tags.mjs';
 import { projectOmcRoot } from './state-root.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -249,8 +250,10 @@ export async function mediaContext(data, maxChars = Infinity) {
     const settings = media.mediaSettings(process.env);
     // The speech environment is the process one unless OMC_MEDIA_ASK_REMOTE=1 holds back a remote recognizer without OMC_MEDIA_REMOTE=1.
     const speech = { ...media.speechEnv(process.env), projectDirs: [project, process.cwd(), process.env.CLAUDE_PROJECT_DIR] };
-    // The prompt is read too: when it is the off-record command, the marker may not be there yet.
-    speech.offRecord = isOffRecordEgress({ sessionId: data.session_id, prompt: data.prompt });
+    // The prompt is read too: when it is the off-record command, the marker may not be there yet. The session and the command are
+    // read as keyword-detector.mjs reads them when it writes the marker.
+    const prompt = process.env.OMC_PRIVATE_TAGS === '1' ? stripPrivate(data.prompt) : data.prompt;
+    speech.offRecord = isOffRecordEgress({ sessionId: data.session_id ?? data.sessionId, prompt });
     // In an off-record session OMC_MEDIA_REMOTE=1 would not help, so no line names it.
     if (speech.offRecord) speech.blocked = false;
     const videoSpeech = process.env.OMC_MEDIA_VIDEO_SPEECH === '1';

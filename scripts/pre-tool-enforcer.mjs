@@ -18,6 +18,7 @@ import { getClaudeConfigDir } from './lib/config-dir.mjs';
 import { offRecordMarkedSync, offRecordSwitchOn } from './lib/off-record-gate.mjs';
 import { memorySwitch } from './lib/memory-switch.cjs';
 import { dispatchNotificationAndHandOver } from './lib/notify-background.mjs';
+import { isLoopbackJevEndpoint } from './lib/jev-endpoint.mjs';
 import { privatePathEntries, privatePathMask } from './lib/jev-private-paths.mjs';
 import { downscaledReadInput, downscaledSourceStateName, isDownscaleCandidate, rememberDownscaledSource } from './lib/png-resize.mjs';
 import { walkKernelPath, WRITE_PATH_FIELDS as PLAN_WRITE_PATH_FIELDS, WRITE_TOOLS as PLAN_WRITE_TOOLS } from './lib/kernel-path.mjs';
@@ -4864,9 +4865,23 @@ function offRecordEgressRefusal(data) {
   if (memoryWrite) return `[OFF-RECORD] this session is off-record: ${tool} writes memory, so the call is refused. Send "omc: on-record" to write again.`;
   return `[OFF-RECORD] this session is off-record: ${tool} sends nothing out, so the call is refused.`;
 }
+// Whether media_read would send the audio to a remote OMC_VOICE_STT_URL: the rules of transcribe (src/voice/stt.ts) and speechEnv
+// (src/tools/media-frames.ts).
+function sendsSpeechOut(env) {
+  const url = env.OMC_VOICE_STT_URL?.trim();
+  if (!url || env.OMC_VOICE_STT_CMD?.trim() || isLoopbackJevEndpoint(url)) return false;
+  return env.OMC_MEDIA_ASK_REMOTE !== '1' || env.OMC_MEDIA_REMOTE === '1';
+}
+// The refusal of media_read in an off-record session while it would send the audio out. The tool checks the session too, but its
+// server can hold the id of an earlier session, so the session of the hook input decides here.
+function offRecordSpeechRefusal(data) {
+  if (offRecordEgressToolName(data?.tool_name ?? data?.toolName) !== 'media_read' || !sendsSpeechOut(process.env)) return undefined;
+  if (!offRecordMarkedSync(data?.session_id ?? data?.sessionId)) return undefined;
+  return '[OFF-RECORD] this session is off-record: media_read can send the audio to OMC_VOICE_STT_URL, so the call is refused. media_frame still takes single frames.';
+}
 // The PreToolUse output that refuses an egress call, or undefined when the call may go on.
 function offRecordDenyOutput(data) {
-  const reason = offRecordEgressRefusal(data);
+  const reason = offRecordEgressRefusal(data) ?? offRecordSpeechRefusal(data);
   if (!reason) return undefined;
   return { continue: true, hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
 }

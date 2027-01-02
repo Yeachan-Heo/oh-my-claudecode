@@ -218,4 +218,16 @@ describe('pre-tool-enforcer: without OMC_MEMORY the memory tools keep their old 
     expect(decisionOf(egress)).toBe('deny');
     expect(egress.hookSpecificOutput?.permissionDecisionReason).toContain('sends nothing out');
   }, HOOK_TIMEOUT_MS);
+
+  // The session of the hook input decides: the server of media_read can hold the id of an earlier session.
+  it.each([
+    ['a remote address', {}, true],
+    ['a remote address and consent', { OMC_MEDIA_ASK_REMOTE: '1', OMC_MEDIA_REMOTE: '1' }, true],
+    ['a remote address without the consent it needs', { OMC_MEDIA_ASK_REMOTE: '1' }, false],
+    ['a loopback address', { OMC_VOICE_STT_URL: 'http://127.0.0.1:9000/v1' }, false],
+    ['a recognizer command in place of the address', { OMC_VOICE_STT_CMD: 'whisper {audio_path}' }, false],
+  ])('media_read with %s', (_name, env, refused) => {
+    const speech = { ...offRecordOnlyEnv(), OMC_VOICE_STT_URL: 'https://stt.example.com/v1', CLAUDE_CODE_SESSION_ID: 'an-earlier-session', ...env };
+    expect(decisionOf(runHook(toolCall('media_read', { path: 'a.mp4' }), speech)) === 'deny').toBe(refused);
+  }, HOOK_TIMEOUT_MS);
 });
