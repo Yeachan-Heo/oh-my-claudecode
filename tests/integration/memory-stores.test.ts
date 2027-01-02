@@ -283,7 +283,6 @@ const RUNS: readonly Run[] = [
     writer: 'cli:omc hint retire',
     store: 'replan-hints',
     run: async (project) => {
-      await silently(() => hintCommand(['add', '--kind', 'avoid', '--summary', 'Avoid churn.', '--source-ref', 'run:register'], project));
       await silently(() => hintCommand(['retire', lastHintIdOf(project)], project));
       return { content: [] };
     },

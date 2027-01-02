@@ -438,6 +438,25 @@ describe('media understanding hook: video speech', () => {
     expect(calls('whisper')).toBe(1);
   });
 
+  it('sends no audio to the remote recognizer and caches nothing when the prompt itself starts the off-record command', () => {
+    // No marker is written here: the keyword detector writes it for the same prompt, and this hook runs without it.
+    fakeRecognizer('whisper', 'local words');
+    const env = {
+      OMC_OFF_RECORD: '1',
+      OMC_JEV_LOG_DIR: join(paths.dir, 'jev-logs'),
+      OMC_MEDIA_ASK_REMOTE: '1',
+      OMC_MEDIA_REMOTE: '1',
+      OMC_VOICE_STT_URL: REMOTE,
+      ...remoteStub('never sent'),
+    };
+    const context = contextOf(runHook(`omc: off-record\nprzeczytaj ${paths.audio}`, env).stdout);
+    expect(context).toContain('local words');
+    expect(context).not.toContain('never sent');
+    expect(requests()).toBe(0);
+    expect(calls('whisper')).toBe(1);
+    expect(existsSync(join(paths.project, '.omc', 'state', 'media-cache')), 'an off-record prompt must not write the media cache').toBe(false);
+  });
+
   it('names the off-record hold, not OMC_MEDIA_REMOTE, when an off-record session has no local recognizer', () => {
     const env = {
       OMC_OFF_RECORD: '1',

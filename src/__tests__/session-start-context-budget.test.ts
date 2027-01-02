@@ -35,8 +35,10 @@ const HOOK_SCRIPTS: Array<[string, string]> = [
 const TRUNCATION_NOTICE = "[truncated to preserve SessionStart context budget]";
 const SENTINEL = "END-OF-PRIORITY-CONTEXT-SENTINEL";
 const REPO_ROOT = join(__dirname, "..", "..");
-// The session id runHook gives the payload.
+// The session id runHook gives the payload by default.
 const SESSION_ID = "budget-env";
+// A later session of the same project. Its length matches SESSION_ID, so the context sizes of two starts compare directly.
+const LATER_SESSION_ID = "budget-two";
 // Bridge bundles that stand in for dist/hooks/memory-recall-bridge.cjs: the memory module fails, or does not answer in time.
 const REJECTING_BRIDGE = 'module.exports = new Proxy({ sessionStartMemory: () => Promise.reject(new Error("stub failure")) }, { get: (target, name) => (name in target ? target[name] : () => null) });\n';
 // The same bridge, but it records the call in a marker file before it never answers: the test checks that the start called it.
@@ -56,12 +58,13 @@ function runHook(
   home: string,
   extraEnv: Record<string, string>,
   source = "startup",
+  sessionId = SESSION_ID,
 ): string {
   const stdout = execFileSync(NODE, [script], {
     input: JSON.stringify({
       hook_event_name: "SessionStart",
       source,
-      session_id: "budget-env",
+      session_id: sessionId,
       cwd: project,
     }),
     encoding: "utf-8",
@@ -745,13 +748,13 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     );
   }
 
-  // A PreCompact checkpoint of this project, restored by a compaction start.
-  function writeCheckpoint(): void {
+  // A PreCompact checkpoint of a session of this project, restored by a compaction start of that session.
+  function writeCheckpoint(name: string, sessionId: string): void {
     const checkpoints = join(project, ".omc", "state", "checkpoints");
     mkdirSync(checkpoints, { recursive: true });
     writeFileSync(
-      join(checkpoints, "checkpoint-small-budget.json"),
-      JSON.stringify({ session_id: "budget-env", created_at: new Date().toISOString(), trigger: "auto", active_modes: {} }),
+      join(checkpoints, `${name}.json`),
+      JSON.stringify({ session_id: sessionId, created_at: new Date().toISOString(), trigger: "auto", active_modes: {} }),
       "utf-8",
     );
   }
@@ -764,10 +767,15 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     // About three of the eight pages fit beside the start without them.
     const budget = baseContext.length + 4 * 180;
     const marker = join(base, "pages-small");
-    const context = runHook(scriptWithBridge(answeringBridge(pagesAnswer(PAGE_LINES), marker)), project, home, {
-      ...env,
-      OMC_SESSION_START_CONTEXT_BUDGET: String(budget),
-    });
+    // The small start is a later session: the first session has already been offered the plan.
+    const context = runHook(
+      scriptWithBridge(answeringBridge(pagesAnswer(PAGE_LINES), marker)),
+      project,
+      home,
+      { ...env, OMC_SESSION_START_CONTEXT_BUDGET: String(budget) },
+      "startup",
+      LATER_SESSION_ID,
+    );
     expect(context.length).toBeLessThanOrEqual(budget);
     const visible = visiblePages(context);
     expect(visible.length).toBeGreaterThan(0);
@@ -781,18 +789,21 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
   }, 30_000);
 
   it("keeps the checkpoint restore at a small budget, and the pages that fit beside it", () => {
-    writeCheckpoint();
+    writeCheckpoint("checkpoint-base", SESSION_ID);
     const env = { OMC_MEMORY: "1", CLAUDE_PLUGIN_ROOT: REPO_ROOT };
     const baseContext = runHook(scriptWithBridge(answeringBridge(emptyAnswer(), join(base, "checkpoint-base"))), project, home, env, "compact");
     expect(baseContext).toContain("[PRECOMPACT CHECKPOINT RESTORED]");
     const budget = baseContext.length + 4 * 180;
     const marker = join(base, "checkpoint-small");
+    // The small start is a later session with its own checkpoint: the first session has already restored its checkpoint.
+    writeCheckpoint("checkpoint-small-budget", LATER_SESSION_ID);
     const context = runHook(
       scriptWithBridge(answeringBridge(pagesAnswer(PAGE_LINES), marker)),
       project,
       home,
       { ...env, OMC_SESSION_START_CONTEXT_BUDGET: String(budget) },
       "compact",
+      LATER_SESSION_ID,
     );
     expect(context.length).toBeLessThanOrEqual(budget);
     expect(context).toContain("[PRECOMPACT CHECKPOINT RESTORED]");

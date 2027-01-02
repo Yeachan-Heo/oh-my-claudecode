@@ -1351,14 +1351,19 @@ describe('the memory of a task start in the home directory', () => {
     expect(await taskDecisionsText({ cwd: home, task: 'deploy on Thursday' })).toBeNull();
   });
 
-  it('gives nothing without OMC_MEMORY=1, and nothing in a folder in no project', async () => {
+  it('gives a folder in no project the approved library entry, and nothing without OMC_MEMORY=1', async () => {
     writeLibrary('rule.md', 'Schedule rule', 'Ship on Thursday everywhere.');
     approveGlobalEntry('rule.md', libraryDigest('rule.md'));
     const folder = path.join(home, 'loose-folder');
     mkdirSync(folder, { recursive: true });
-    expect(await taskMemoryText({ cwd: folder, task: 'Ship the build on Thursday' })).toBeNull();
-    expect((await composeTaskMemoryContext({ cwd: folder, task: 'Ship the build on Thursday' })).blocks).toEqual([]);
+    expect(await taskMemoryText({ cwd: folder, task: 'Ship the build on Thursday' })).toBe(
+      '[MEMORY DECISIONS]\n- Schedule rule (global:rule): Ship on Thursday everywhere.',
+    );
+    expect((await composeTaskMemoryContext({ cwd: folder, task: 'Ship the build on Thursday' })).blocks).toEqual([
+      { kind: 'pages', text: '- Schedule rule (global:rule): Ship on Thursday everywhere.' },
+    ]);
     setMemory(false);
     expect(await taskMemoryText({ cwd: home, task: 'Ship the build on Thursday' })).toBeNull();
+    expect(await taskMemoryText({ cwd: folder, task: 'Ship the build on Thursday' })).toBeNull();
   });
 });

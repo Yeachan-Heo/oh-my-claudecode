@@ -28,7 +28,7 @@ import { basename, dirname, join, relative, sep } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { untrustedEnvelope } from './context-text-sanitize.mjs';
 import { findMediaPaths } from './media-paths.mjs';
-import { offRecordMarkedSync } from './off-record-gate.mjs';
+import { isOffRecordEgress } from './off-record-gate.mjs';
 import { projectOmcRoot } from './state-root.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -239,6 +239,9 @@ async function videoSpeechBlock(item, { media, settings, speech, deadlineAt, omc
  */
 export async function mediaContext(data, maxChars = Infinity) {
   try {
+    // Decided before any recording is looked at: a prompt that starts `omc: off-record` is off-record from its first read, while
+    // the marker that the keyword detector writes for the same prompt may not exist yet.
+    const offRecord = isOffRecordEgress({ sessionId: data.session_id, prompt: data.prompt });
     const project = data.cwd || process.cwd();
     const items = findMediaPaths(data.prompt, project);
     if (items.length === 0) return null;
@@ -252,10 +255,10 @@ export async function mediaContext(data, maxChars = Infinity) {
       return '[Media] the plugin build is missing';
     }
     const settings = media.mediaSettings(process.env);
-    // An off-record session (its marker stands with OMC_OFF_RECORD or OMC_MEMORY on) keeps its transcripts out of the cache and
-    // sends nothing out: its speech environment holds back a remote recognizer whatever OMC_MEDIA_REMOTE says. Otherwise the
-    // process environment is used, with OMC_MEDIA_ASK_REMOTE=1 holding back a remote recognizer without OMC_MEDIA_REMOTE=1.
-    const offRecord = offRecordMarkedSync(data.session_id);
+    // An off-record session (the switch is on and its marker stands, or its prompt starts the off-record command) keeps its
+    // transcripts out of the cache and sends nothing out: its speech environment holds back a remote recognizer whatever
+    // OMC_MEDIA_REMOTE says. Otherwise the process environment is used, with OMC_MEDIA_ASK_REMOTE=1 holding back a remote
+    // recognizer without OMC_MEDIA_REMOTE=1.
     // The project directories are read for the switch that keeps a recording from a remote endpoint (disableExternalLLM).
     const speechEnv = media.speechEnv(offRecord ? { ...process.env, OMC_MEDIA_ASK_REMOTE: '1', OMC_MEDIA_REMOTE: '' } : process.env);
     const speech = { ...speechEnv, projectDirs: [project, process.cwd(), process.env.CLAUDE_PROJECT_DIR] };

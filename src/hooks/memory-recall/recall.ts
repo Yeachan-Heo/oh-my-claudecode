@@ -169,6 +169,8 @@ async function storedIdsOf(root: string | null, now: number): Promise<Set<string
       held.add(item.approvable.entryId);
     }
   }
+  // A directory in no project has no claims, directives or notes: its stored ids are the library pages alone.
+  if (root === null) return ids;
   const named = (id: string, entryId: string): void => {
     if (held.has(entryId)) ids.add(id);
   };

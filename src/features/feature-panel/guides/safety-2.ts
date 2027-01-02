@@ -181,7 +181,7 @@ export const guide: GuideFile = {
       example: 'You write: the invoice is ready <private>for Acme</private>. OMC keeps only: the invoice is ready.',
       after: 'Claude still reads the text, and Claude Code keeps it in its own record of the chat. Notes saved on request, for example with remember, keep it too. If the closing tag is missing, OMC drops everything after the opening one.',
       with: [
-        { feature: 'off-record', why: 'Stops what OMC sends from a whole session, not only a marked part. It is in the Project memory set.' },
+        { feature: 'off-record', why: 'Stops OMC sending from a whole session, not only a marked part. In the Project memory set.' },
       ],
     },
     'off-record': {

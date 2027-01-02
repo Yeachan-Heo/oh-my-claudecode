@@ -324,6 +324,27 @@ describe('ClientRoots', () => {
     }
   });
 
+  it('gives two calls made before the answer the same roots, and reads them once', async () => {
+    vi.useFakeTimers();
+    try {
+      let answer: (uris: readonly string[]) => void = () => {};
+      const reader = vi.fn(() => new Promise<readonly string[]>((resolve) => { answer = resolve; }));
+      const roots = new ClientRoots();
+      roots.connect(reader);
+
+      const first = roots.uris();
+      const second = roots.uris();
+      await vi.advanceTimersByTimeAsync(CLIENT_ROOTS_WAIT_MS / 2);
+      answer(['file:///srv/app']);
+
+      await expect(first).resolves.toEqual(['file:///srv/app']);
+      await expect(second).resolves.toEqual(['file:///srv/app']);
+      expect(reader).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps an answer that comes after the limit for the calls after it', async () => {
     vi.useFakeTimers();
     try {

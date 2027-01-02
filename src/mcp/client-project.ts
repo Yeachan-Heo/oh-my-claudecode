@@ -20,7 +20,7 @@ export type CallDirectory = { readonly ok: true; readonly directory: string } | 
 /** The first protocol revision whose clients no longer list their roots; they call memory from the directory they started in. */
 const START_DIRECTORY_PROTOCOL = '2026-07-28';
 
-/** How long a call waits for the client's roots. A later call does not wait again for the same answer. */
+/** How long the calls made before the client's roots arrive wait for them, together. A call after that does not wait again for the same read. */
 export const CLIENT_ROOTS_WAIT_MS = 2_000;
 
 /**
@@ -75,16 +75,16 @@ export function connectClientRoots(roots: ClientRoots, peer: RootsPeer, listsRoo
 }
 
 /**
- * The roots a client reports, read from its connection. The first call waits for the answer at most CLIENT_ROOTS_WAIT_MS and then goes
- * on without it; a later answer is kept for the calls after it. A roots/list_changed notification makes the next call read them again.
- * A read that fails counts as no roots until the next change.
+ * The roots a client reports, read from its connection. The calls made before the answer wait for it together, at most
+ * CLIENT_ROOTS_WAIT_MS, and then go on without it; a later answer is kept for the calls after it. A roots/list_changed notification makes
+ * the next call read them again. A read that fails counts as no roots until the next change.
  */
 export class ClientRoots {
   private reader: (() => Promise<readonly string[]>) | undefined;
   private generation = 0;
   private answer: readonly string[] | undefined;
   private reading: Promise<void> | undefined;
-  private waited = false;
+  private waiting: Promise<void> | undefined;
 
   /** Sets how this connection reads its roots. Until then the client has no roots. */
   connect(reader: () => Promise<readonly string[]>): void {
@@ -97,7 +97,7 @@ export class ClientRoots {
     this.generation += 1;
     this.answer = undefined;
     this.reading = undefined;
-    this.waited = false;
+    this.waiting = undefined;
   }
 
   /** The URIs the client lists, or none when the wait for them ran out. */
@@ -105,10 +105,8 @@ export class ClientRoots {
     if (this.reader === undefined) return [];
     if (this.answer !== undefined) return this.answer;
     const reading = this.reading ?? (this.reading = this.start(this.reader, this.generation));
-    if (!this.waited) {
-      this.waited = true;
-      await withinLimit(reading, CLIENT_ROOTS_WAIT_MS);
-    }
+    const waiting = this.waiting ?? (this.waiting = withinLimit(reading, CLIENT_ROOTS_WAIT_MS));
+    await waiting;
     return this.answer ?? [];
   }
 

@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { setOffRecord } from '../../scripts/lib/off-record-gate.mjs';
 import { importExtracts } from '../../scripts/lib/auto-memory-store.mjs';
+import { memoryOmcRoot } from '../../scripts/lib/memory-root.mjs';
 import {
   appendEvent,
   closeEvents,
@@ -224,16 +225,21 @@ describe('session summary store (observation-store.mjs, auto-memory-store.mjs)',
     const xml = '<observation><type>decision</type><title>t</title><narrative>n</narrative><files></files><concepts>c</concepts></observation>'
       + '<summary><investigated>looked</investigated><learned></learned><completed></completed><notes></notes></summary>';
     await runObserver({ omcRoot, directory: project, env, now: now + IDLE_CLOSE_MS * 2, runModel: async () => answer(xml) });
-    const after = openEvents(omcRoot)!;
+    // The events stay in the state root, while the summaries and the session records go to the memory location of the folder.
+    const storeRoot = await memoryOmcRoot(project);
+    expect(storeRoot).not.toBeNull();
+    const events = openEvents(omcRoot)!;
+    const after = openEvents(storeRoot as string)!;
     try {
       expect(count(after, "SELECT COUNT(*) AS n FROM summaries WHERE session = 'obs-off'")).toBe(0);
       expect(count(after, "SELECT COUNT(*) AS n FROM session_summaries WHERE session = 'obs-off'")).toBe(0);
       expect(count(after, "SELECT COUNT(*) AS n FROM observations WHERE session = 'obs-off'")).toBe(0);
-      expect(count(after, "SELECT COUNT(*) AS n FROM events WHERE session = 'obs-off'")).toBe(0);
+      expect(count(events, "SELECT COUNT(*) AS n FROM events WHERE session = 'obs-off'")).toBe(0);
       expect(summaryRows(after, 10).map((row) => [row.session, row.investigated])).toEqual([['obs-on', 'looked']]);
       expect(count(after, "SELECT COUNT(*) AS n FROM session_summaries WHERE session = 'obs-on' AND producer = 'observer' AND checkout = ?", project)).toBe(1);
     } finally {
       closeEvents(after);
+      closeEvents(events);
     }
   });
 
@@ -328,7 +334,8 @@ describe('session summary store (observation-store.mjs, auto-memory-store.mjs)',
       sqlOf(db).prepare("INSERT INTO summaries (session, ts, investigated, learned, completed, notes) VALUES ('late-old', 3000, 'late', '', '', '')").run();
       expect(sessionSummaryAccess(db, 'late-old', 'extract')).toEqual({ allowed: false, owner: 'observer', deleted: false });
       expect(upsertExtract(db, 'late-old', 4000, project, 'late extract')).toBe(false);
-      expect(sessionSummaryRows(db).map((row) => [row.session, row.producer])).toEqual([['late-old', 'observer'], ['old-session', 'observer']]);
+      // Newest first by ts: the record of late-old takes the newest batch ts of its session (3000), which is older than old-session's.
+      expect(sessionSummaryRows(db).map((row) => [row.session, row.producer])).toEqual([['old-session', 'observer'], ['late-old', 'observer']]);
     } finally {
       closeEvents(db);
     }

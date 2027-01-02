@@ -1165,6 +1165,17 @@ describe('prompt hook in a directory in no project', () => {
     expect(await homePrompt(SESSION) ?? '').not.toContain(APPROVED);
   });
 
+  it('reports a library entry removed after it was injected, on the next prompt, and then no more', async () => {
+    writeLibrary('rule.md', 'Schedule rule', APPROVED);
+    approveGlobalEntry('rule.md', libraryDigest('rule.md'));
+    expect(await homePrompt(SESSION)).toContain(APPROVED);
+    deletePage(globalWikiOf(root), 'rule.md');
+    const reminded = await homePrompt(SESSION) ?? '';
+    expect(reminded).toContain('No longer in memory');
+    expect(reminded).toContain('global:rule');
+    expect(await homePrompt(SESSION) ?? '').not.toContain('No longer in memory');
+  });
+
   it('gives a home prompt with the no-recall line nothing, though the library entry is approved', async () => {
     writeLibrary('rule.md', 'Schedule rule', APPROVED);
     approveGlobalEntry('rule.md', libraryDigest('rule.md'));

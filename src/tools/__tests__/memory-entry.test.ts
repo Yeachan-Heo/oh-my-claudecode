@@ -530,6 +530,7 @@ describe('memory_entry neighbors', () => {
 
   it('one step lists the relations of an entry in both directions, and a call without hops walks one step', async () => {
     const { dir, ids } = await chain('neighbors-one-step');
+    for (const id of [ids.A, ids.B, ids.C, ids.D]) approve(dir, id);
 
     expect(await neighborLines(dir, ids.B, 1)).toEqual([
       causesLine(1, ids.A, ids.B, 'A'),
@@ -541,6 +542,7 @@ describe('memory_entry neighbors', () => {
 
   it('two and three steps reach further, and a hop count past three is refused', async () => {
     const { dir, ids } = await chain('neighbors-steps');
+    for (const id of [ids.A, ids.B, ids.C, ids.D]) approve(dir, id);
 
     expect(await neighborLines(dir, ids.A, 2)).toEqual([
       causesLine(1, ids.A, ids.B, 'A'),
@@ -560,6 +562,7 @@ describe('memory_entry neighbors', () => {
     await causes(dir, ids.A, 'A', ids.B);
     await causes(dir, ids.B, 'B', ids.C);
     await causes(dir, ids.C, 'C', ids.A);
+    for (const id of [ids.A, ids.B, ids.C]) approve(dir, id);
 
     expect(await neighborLines(dir, ids.A, 3)).toEqual([
       causesLine(1, ids.A, ids.B, 'A'),
@@ -577,6 +580,7 @@ describe('memory_entry neighbors', () => {
         action: 'link', id: spoke, relation: 'supports', to: hub, evidence: `Spoke ${i} holds.`, workingDirectory: dir,
       });
       expect(linked.isError).toBeUndefined();
+      approve(dir, spoke);
     }
 
     const lines = await neighborLines(dir, hub);
@@ -586,10 +590,13 @@ describe('memory_entry neighbors', () => {
 
   it('a withdrawn entry is neither listed nor walked through', async () => {
     const { dir, ids } = await chain('neighbors-withdrawn');
+    for (const id of [ids.A, ids.B, ids.C, ids.D]) approve(dir, id);
     const withdrawn = await memoryEntryTool.handler({
       action: 'withdraw', id: ids.B, expected_revision: 1, reason: 'no longer true', workingDirectory: dir,
     });
     expect(withdrawn.isError).toBeUndefined();
+    // The withdrawal changes the file, so B is approved again with its new text: only the withdrawal can hide it now.
+    approve(dir, ids.B);
 
     expect(await neighborLines(dir, ids.A, 3)).toEqual([`No neighbors of ${ids.A} within 3 steps.`]);
     expect(await neighborLines(dir, ids.C, 3)).toEqual([causesLine(1, ids.C, ids.D, 'C')]);
