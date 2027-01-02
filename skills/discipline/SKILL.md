@@ -19,8 +19,8 @@ Discipline mode is off by default. It adds advisory gates and one Stop gate: whe
 ## What it does
 
 - Session start adds a `<discipline>` block with the seven gates: plan (skill `plan`, `deep-interview`), verify (`verify`), review (`review`), response to review, root cause (`trace`, load through `skill-router`), knowledge work (`remember`, load through `skill-router`), and comparison by criteria.
-- After a successful Edit, Write, MultiEdit or notebook edit of code (not a Markdown or text file, and not a file under `.omc`), the session counts an edit.
-- After a successful test, lint or typecheck command run directly (no pipe, `||`, `;` or `&&`), a passing `omc check`, `omc finalize run` or `omc ralph verify`, or a Stop whose auto-check test run passes all its tests, the session counts a passing check.
+- After a successful Edit, Write, MultiEdit, notebook edit or edit_file call that writes code (not a Markdown, reStructuredText, AsciiDoc or text file, and not a file under `.omc` outside a team worktree), the session counts an edit.
+- After a successful test, lint or typecheck command run directly (no pipe, `||`, `;` or `&&`), a passing `omc check`, `omc finalize run` or `omc ralph verify`, or a Stop whose auto-check test run passes all its tests with no tree left unresolved and no earlier Stop's test still failing, the session counts a passing check. An `omc check` passes only when its last line is `omc check: passed.`; a run with no changes, a docs-only change, a timeout, a failure or an unknown result does not count.
 - The Stop gate blocks a completion claim (English, Russian or Korean) while an edit has no passing check after it.
 
 ## Steps
