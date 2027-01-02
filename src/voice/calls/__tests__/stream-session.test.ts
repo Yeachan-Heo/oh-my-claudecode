@@ -642,7 +642,7 @@ describe('stream session', () => {
     expect(rig.agent.turns[3]?.input.previousHeard).toBe('Dwieście');
   });
 
-  it('a given-back reply that claude has begun replaces the earlier cut with an empty one', async () => {
+  it('a given-back reply that claude has begun keeps the earlier cut, which the callee heard part of', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(1_000_000);
     const rig = await startRig();
@@ -666,7 +666,122 @@ describe('stream session', () => {
     expect(rig.agent.turns[2]?.cancelled).toBe(true);
 
     rig.events.ended('Nie, dziękuję.');
+    expect(rig.agent.turns[3]?.input.previousHeard).toBe('Dwieście');
+  });
+
+  it('a queued reply given back after a cut of the line before it keeps the part the callee heard', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
+    const marks = twilio.count('mark');
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.agent.turns[1]?.finish();
+    await waitUntil(() => twilio.count('mark') === marks + 1);
+    // The callee's next line ends while the first reply still plays: its reply waits behind the one on the line.
+    rig.events.ended('Nie.');
+    rig.agent.turns[2]?.say('Rozumiem.');
+    vi.setSystemTime(1_001_500);
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+    expect(rig.agent.turns[2]?.cancelled).toBe(true);
+
+    rig.events.ended('Nie, dziękuję.');
+    expect(rig.agent.turns[3]?.input.previousHeard).toBe('Dwieście');
+  });
+
+  it('a reply cut before its first word is answered once as the unheard question, and the turn is told nothing was heard', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.mouth.speeches[1]?.release(1);
+    // The callee speaks at once: none of the reply has played.
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+    expect(rig.agent.turns[1]?.cancelled).toBe(true);
+
+    // The callee's line ends with no words: the question is asked again, and the turn is told nothing was heard.
+    rig.events.ended('');
+    expect(rig.agent.turns).toHaveLength(3);
+    expect(rig.agent.turns[2]?.input.heard).toBeNull();
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('');
+  });
+
+  it('interrupted twice in a row: the next turn is told what the callee heard of the last reply cut', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
+    const marks = twilio.count('mark');
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.agent.turns[1]?.finish();
+    await waitUntil(() => twilio.count('mark') === marks + 1);
+    vi.setSystemTime(1_001_500);
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+
+    rig.events.ended('Nie.');
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('Dwieście');
+    rig.agent.turns[2]?.say('Rozumiem.');
+    rig.mouth.speeches[2]?.release(1);
+    // The second reply's audio starts now, and the callee speaks before any of it has played.
+    rig.events.started();
+    expect(rig.agent.turns[2]?.cancelled).toBe(true);
+    await waitUntil(() => twilio.count('clear') === 2);
+
+    rig.events.ended('Nie, dziękuję.');
     expect(rig.agent.turns[3]?.input.previousHeard).toBe('');
+    expect(rig.agent.turns[3]?.input.heard).toBe('Nie, dziękuję.');
+  });
+
+  it('a reply cut after its last word passes the whole reply as heard', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_000_000);
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+    // The greeting's one second of audio has played: the reply's audio starts after it on the line.
+    vi.setSystemTime(1_001_000);
+    const marks = twilio.count('mark');
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.agent.turns[1]?.finish();
+    await waitUntil(() => twilio.count('mark') === marks + 1);
+    // The whole second of the reply has been heard when the callee speaks again.
+    vi.setSystemTime(1_002_000);
+    rig.events.started();
+    await waitUntil(() => twilio.count('clear') === 1);
+
+    rig.events.ended('Nie.');
+    expect(rig.agent.turns[2]?.input.previousHeard).toBe('Dwieście złotych, a ulgowy.');
+  });
+
+  it('a reply that plays in full gives the next turn no heard line', async () => {
+    const rig = await startRig();
+    const twilio = await beginCall(rig);
+
+    rig.events.ended('Ile kosztuje bilet?');
+    rig.agent.turns[1]?.say('Dwieście złotych, a ulgowy.');
+    rig.agent.turns[1]?.finish();
+    await waitUntil(() => (twilio.playAll(), texts(rig).includes('Dwieście złotych, a ulgowy.')));
+
+    rig.events.ended('Nie.');
+    expect(rig.agent.turns[2]?.input.previousHeard).toBeUndefined();
   });
 
   it('a reply claude began and that was cut by a cough: the question is answered once, with no words repeated', async () => {
