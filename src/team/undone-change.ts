@@ -571,6 +571,9 @@ const isStillOpaque = (repoRoot: string, theirs: Side, mine: Side): boolean => (
   isEmpty(repoRoot, theirs) || isEmpty(repoRoot, mine) || (isOpaque(repoRoot, theirs) && isOpaque(repoRoot, mine))
 );
 
+/** Whether the leader has a file that this commit added. Another file can be at its path since. */
+const hasAdded = (repoRoot: string, leaderSha: string, path: string, added: Side): boolean => entryAt(repoRoot, leaderSha, path)?.sha === added.sha;
+
 /**
  * Whether `tip` still has a file that this commit added and the leader does not have, where the lines cannot show it. `names` are the names that the file can have now.
  */
@@ -626,7 +629,7 @@ export function keepsOpaqueFileOf(repoRoot: string, commit: string, leaderSha: s
   return files.some(([path, { from, to }]) => {
     const names = [path, ...(renames.get(path) ?? [])];
     if (!isFile(to)) return keepsLink(repoRoot, commit, { from, to }, path, names, leaderSha, tip);
-    if (from.mode === NO_FILE) return !hasPath(repoRoot, leaderSha, path) && keepsOpaqueFile(repoRoot, commit, path, to, names, leaderSha, tip);
+    if (from.mode === NO_FILE) return !hasAdded(repoRoot, leaderSha, path, to) && keepsOpaqueFile(repoRoot, commit, path, to, names, leaderSha, tip);
     if (!isOpaque(repoRoot, to)) return false;
     return names.some((name) => {
       const mine = entryAt(repoRoot, tip, name);
@@ -683,10 +686,10 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
         });
       });
     }
-    if (from.mode === NO_FILE && isFile(to) && !hasPath(repoRoot, leaderSha, path)) {
+    if (from.mode === NO_FILE && isFile(to) && !hasAdded(repoRoot, leaderSha, path, to)) {
       renames ??= renamesSince(repoRoot, commit, tip, touched);
       const isKept = keepsOpaqueFile(repoRoot, commit, path, to, [path, ...(renames.get(path) ?? [])], leaderSha, tip);
-      if (isKept || isEmpty(repoRoot, to)) return isKept;
+      if (isKept || (isEmpty(repoRoot, to) && !hasPath(repoRoot, leaderSha, path))) return isKept;
     }
     const own = edited.get(path);
     // A worker that put a link or a submodule in place of the file has nothing of its content left, as if it had deleted the file.

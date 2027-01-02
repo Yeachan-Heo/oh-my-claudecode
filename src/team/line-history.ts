@@ -316,14 +316,15 @@ function indexLines(lines: ReadonlyArray<readonly [number, string]>): NewLines {
     const [place, line] = lines[i]!;
     addTo(index.equal, line, place);
     if (areWordless([line])) addTo(index.signs, signsOf(line), place);
+    const next = lines[i + 1];
+    // The first line of a call can be a keyword alone, such as `new`.
+    if (hasCall(line) || (next?.[0] === place + 1 && callsAcrossLines(line, next[1]))) index.calls.push(place);
     // A line without a name is similar to none.
     if (!hasName(line)) continue;
     for (const word of topicsOf(line)) addTo(index.topics, word, place);
     index.defined.set(place, definedIn(line));
     addTo(index.markers, markerOf(line), place);
     if (!isNaming(line)) addTo(index.forms, formOf(line), place);
-    const next = lines[i + 1];
-    if (hasCall(line) || (next?.[0] === place + 1 && callsAcrossLines(line, next[1]))) index.calls.push(place);
   }
   return index;
 }
