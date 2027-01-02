@@ -30,6 +30,7 @@ function reportOf(overrides: Partial<ReverieImportReport> = {}): ReverieImportRe
     failures: [],
     sums: [],
     approved: 0,
+    approvalsKept: 0,
     historyRequired: false,
     links: {
       source: 0,

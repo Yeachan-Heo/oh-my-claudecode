@@ -990,17 +990,20 @@ describe('purge of a memory entry', () => {
     expect(existsSync(conflict)).toBe(false);
   });
 
-  it('without the claims consent a purge records no marker for a claim of the entry', () => {
+  it('without the claims consent a purge records the deletion marker of a claim of the entry too, and removes its conflict copies', () => {
     const dir = project('claim-no-consent');
     const id = createEntry(dir, { title: 'Cache TTL', body: 'Cache TTL is 30 seconds.', decidedOn: '2027-01-02' }).id;
-    writeClaim(dir, claimOf('cache-a', id, 'Cache TTL is 30 seconds.'));
+    writeClaim(dir, claimOf('cache-a', id, `Cache TTL is 30 seconds. ${BETA}`));
+    const conflict = join(stateOf(dir), 'memory-sync', 'conflicts', copyName('2027-01-03T10-00-00-000Z', 'laptop', 'incoming', 'claim:claim-cache-a'));
+    writeText(conflict, `${BETA} conflict copy\n`);
 
     purgeEntry(planPurge(dir, id));
 
-    expect(existsSync(join(wikiOf(dir), 'claims', 'claim-cache-a.md'))).toBe(false);
+    expect(existsSync(join(wikiOf(dir), 'claims', 'cache-a.md'))).toBe(false);
     const markers = readFileSync(join(stateOf(dir), 'memory-sync', 'deleted.json'), 'utf8');
-    expect(markers).toContain(`"key": "wiki:${stem(id)}"`);
-    expect(markers).not.toContain('claim:claim-cache-a');
+    expect(markers).toContain('"key": "claim:claim-cache-a"');
+    expect(markers).not.toContain(BETA);
+    expect(existsSync(conflict)).toBe(false);
   });
 
   it('leaves no file of the memory or the OMC home with the text of the removed entry', () => {

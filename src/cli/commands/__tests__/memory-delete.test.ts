@@ -896,6 +896,16 @@ describe('memory delete: choosing copy rows from the list', () => {
     return path;
   }
 
+  /** The key the list shows for the row of this store whose preview is `text`. */
+  function keyShownIn(storeId: string, text: string): string {
+    const shown = logs
+      .map(line => line.trimStart())
+      .find(line => line.startsWith('[') && line.includes(`] ${storeId}: `) && line.includes(`"${text}"`));
+    const key = /^\[([0-9a-f]{12})\]/.exec(shown ?? '')?.[1];
+    if (key === undefined) throw new Error(`no row of ${storeId} with this text in the list: ${logged()}`);
+    return key;
+  }
+
   /** The key the list shows for the row whose preview is `text`. */
   function keyShownFor(text: string): string {
     const shown = logs.map(line => line.trimStart()).find(line => line.startsWith('[') && line.includes(`"${text}"`));
@@ -1027,6 +1037,51 @@ describe('memory delete: choosing copy rows from the list', () => {
     expect(readEntry(project, id)).toBeNull();
     expect(logged()).toContain(`Still there: notepad ${notes}: line 2: "${SHORT_LINE}"`);
     expect(logged()).toContain('Not promised gone');
+  });
+
+  it('lists the text left in a copy when another store refuses its row, before the run stops', async () => {
+    const LONG_LINE = 'Deploy the billing service only from the release branch.';
+    const SHORT_LINE = 'PIN: 4711-8812';
+    const id = createEntry(project, { title: 'Billing rule', body: `${LONG_LINE}\n${SHORT_LINE}` }).id;
+    const notes = seedNotepadLines([NEIGHBOUR_FIRST, LONG_LINE, SHORT_LINE, NEIGHBOUR_LAST]);
+    const index = MEMORY_STORES.find(store => store.id === 'mem-index')?.locate(project)[0];
+    if (index === undefined) throw new Error('the transcript index names no place');
+    mkdirSync(dirname(index), { recursive: true });
+    const database = openFtsDatabase(index);
+    try {
+      database.db.exec('CREATE TABLE notes (body TEXT)');
+      database.db.prepare('INSERT INTO notes (body) VALUES (?)').run(LONG_LINE);
+    } finally {
+      database.close();
+    }
+    writeFileSync(lockPathFor(index), '{}');
+    expect(await memoryDeleteCommand(id, { project }, noTerminal().consent)).toBe(2);
+    const notepadKey = keyShownIn('notepad', LONG_LINE);
+    const indexKey = keyShownIn('mem-index', LONG_LINE);
+
+    expect(await memoryDeleteCommand(id, { project, yes: true, copy: [notepadKey, indexKey] })).toBe(1);
+
+    expect(readFileSync(notes, 'utf8')).toBe(`${NEIGHBOUR_FIRST}\n${SHORT_LINE}\n${NEIGHBOUR_LAST}\n`);
+    expect(errored()).toContain('in use: a running process holds a lock beside this file');
+    expect(logged()).toContain(`Still there: notepad ${notes}: line 2: "${SHORT_LINE}"`);
+    expect(readEntry(project, id)).not.toBeNull();
+  });
+
+  it('lists at most 20 lines still there in a copy, and counts the rest', async () => {
+    const LONG_LINE = 'Deploy the billing service only from the release branch.';
+    const kept = Array.from({ length: 25 }, (_, index) => `Checkpoint ${index + 1} is kept`);
+    const id = createEntry(project, { title: 'Billing rule', body: [LONG_LINE, ...kept].join('\n') }).id;
+    const notes = seedNotepadLines([LONG_LINE, ...kept]);
+    expect(await memoryDeleteCommand(id, { project }, noTerminal().consent)).toBe(2);
+    const key = keyShownIn('notepad', LONG_LINE);
+
+    expect(await memoryDeleteCommand(id, { project, yes: true, copy: [key] })).toBe(1);
+
+    const stillThere = logs.filter(line => line.startsWith('  Still there: notepad '));
+    expect(stillThere).toHaveLength(20);
+    expect(stillThere[19]).toBe(`  Still there: notepad ${notes}: line 20: "Checkpoint 20 is kept"`);
+    expect(stillThere.some(line => line.includes('Checkpoint 21 is kept'))).toBe(false);
+    expect(logged()).toContain('  and 5 more still there in this copy, not listed');
   });
 });
 

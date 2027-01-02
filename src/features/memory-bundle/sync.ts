@@ -65,12 +65,14 @@ import {
   skillPathOf,
 } from './collect.js';
 import {
+  baseFile,
   blacklistRefusalOf,
   claimsSharedWith,
   consentFile,
   consentOf,
   copyName,
   importMemoryBundle,
+  isMarkedDeleted,
   MAIN_CHECKOUT,
   markedVersionOf,
   markersFileOf,
@@ -223,10 +225,6 @@ const CLAIM_KINDS: ReadonlySet<string> = new Set(['claim']);
  * wiki pages, notepad), and the events, which stay in the events database of the checkout that wrote them.
  */
 const NOT_FROM_CHECKOUT_FOLDER = new Set(['note', 'directive', 'wiki', 'claim', 'notepad', 'observation', 'summary']);
-
-function baseFile(projectRoot: string): string {
-  return join(syncDirOf(projectRoot), 'base.json');
-}
 
 /** Keeps the given consents for the project, and leaves the others as they are. Returns the consents now kept. */
 export function setConsent(projectRoot: string, change: Partial<SyncConsent>): SyncConsent {
@@ -459,9 +457,7 @@ function planConflicts(
     }
     if (!raw) {
       // A deleted entry that this folder carries again is held until the user accepts it. A version that differs from the deleted one is new.
-      // A marker written before markedVersionOf kept the approval in its version, so it is matched with the share version as well.
-      const marked = markers.get(key);
-      if (marked === markedVersionOf(element) || marked === shareVersionOf(element)) {
+      if (isMarkedDeleted(markers.get(key), element)) {
         if (acceptReturned) plan.restored.push(key);
         else {
           plan.returned.push(key);
