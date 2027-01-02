@@ -19,9 +19,10 @@ describe('a worker that kept a dropped executable-bit change through a squash', 
   };
 
   it.each([
-    ['holds it while it squashed its commits', true],
-    ['merges it when it took back both changes', false],
-  ])('%s', async (_name, kept) => {
+    ['holds it while it squashed its commits', true, false],
+    ['holds it after a merge that conflicted while the leader had both changes again', true, true],
+    ['merges it when it took back both changes', false, false],
+  ])('%s', async (_name, kept, conflict) => {
     const root = config.repoRoot;
     const cwd = fixture.workers[0]!.worktreePath;
     writeFileSync(join(root, 'a.txt'), TEXT);
@@ -65,6 +66,18 @@ describe('a worker that kept a dropped executable-bit change through a squash', 
     git(cwd, 'reset', '--soft', merged);
     commit(cwd, 'newer.txt', 'newer work\n');
     await poll(handle);
+    if (conflict) {
+      commit(root, 'shared.txt', 'text of the leader\n');
+      commit(cwd, 'shared.txt', 'text of the worker\n');
+      const without = fixture.getBranchSha(config.leaderBranch);
+      setModes(root, [['a.txt', true], ['b.txt', true]]);
+      git(root, 'commit', '-m', 'Make both files executable again');
+      await poll(handle);
+      git(root, 'reset', '--hard', without);
+      git(root, 'reflog', 'expire', '--expire=all', '--all');
+      commit(cwd, 'shared.txt', 'text of the leader\n');
+      await poll(handle);
+    }
     expect(modes()).toMatch(/^100644 blob \S+\ta\.txt\n100644 blob \S+\tb\.txt$/);
     expect(leaderFiles()).not.toContain('newer.txt');
     expect((await handle.drainAndStop()).unmerged).toHaveLength(1);
