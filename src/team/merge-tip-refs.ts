@@ -23,6 +23,9 @@
 // <team>/carried/<worker branch>/<sha> records that this branch had the dropped commit, so the hold survives the worker reflog expiring.
 
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 import { JOINED_HISTORY } from './undone-change.js';
 import { sanitizeName } from './team-name.js';
@@ -286,7 +289,8 @@ function lacksOf(saved: FileChange, own: FileChange | undefined): number {
  * The worker's commits that follow the saved tip, which is not in its history, from the oldest, without those of the leader. A squash or a rebase has the saved files again
  * in one of its commits, but a small commit can come first. So the history goes on at the commit that did the most of what the saved tip had
  * done to the files, and of those at the first one that lacks the fewest saved lines. What a commit adds says nothing: the worker can
- * take that out again later, after it changed the saved lines.
+ * take that out again later, after it changed the saved lines. Each file is judged on its own: one that comes back later than the others
+ * is as it was saved in the trees until then, so that what the worker did to the others in between still shows.
  */
 function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, workerSha: string, leaderSha: string): Array<[sha: string, tree: string]> {
   const commits = gitOutput(cwd, 'log', '--first-parent', '--reverse', '--no-show-signature', '--format=%H %T %P', workerSha, `^${saved}`, `^${leaderSha}`).split('\n').filter(Boolean)
@@ -297,26 +301,56 @@ function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, work
   if (parent !== undefined && gitOutput(cwd, 'rev-parse', '--verify', `${parent}^{tree}`) === savedTree) return steps;
   if (steps.length < 2) return steps;
   const sizes = new Map<string, number>();
+  const sizesByFile = new Map<string, number>();
   let current = '';
   const output = execFileSync('git', ['diff-tree', '--stdin', '-r', '--numstat', '--diff-filter=a', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-submodules=none'], {
     cwd, input: steps.map(([, tree]) => `${savedTree} ${tree}\n`).join(''), encoding: 'utf-8', stdio: 'pipe', windowsHide: true, maxBuffer: 256 * 1024 * 1024,
   });
   for (const line of output.split('\n')) {
-    const [, removed] = line.split('\t');
+    const [, removed, file] = line.split('\t');
     if (removed === undefined) current = line.split(' ')[1] ?? current;
     // Git counts no lines of a binary file.
-    else sizes.set(current, (sizes.get(current) ?? 0) + (removed === '-' ? 1 : Number(removed)));
+    else {
+      const size = removed === '-' ? 1 : Number(removed);
+      sizes.set(current, (sizes.get(current) ?? 0) + size);
+      sizesByFile.set(`${current}\t${file}`, size);
+    }
   }
   const counts = steps.map(([, tree]) => sizes.get(tree) ?? 0);
   if (parent === undefined) return steps.slice(counts.indexOf(counts.reduce((least, count) => Math.min(least, count))));
   const from = gitOutput(cwd, 'rev-parse', '--verify', `${parent}^{tree}`).trim();
   const changed = changesFrom(cwd, from, [savedTree, ...steps.map(([, tree]) => tree)]);
-  const missing = steps.map(([, tree]) => Array.from(changed.get(savedTree) ?? [])
-    .reduce((sum, [file, change]) => sum + lacksOf(change, changed.get(tree)?.get(file)), 0));
-  const best = steps.map((_, i) => i).reduce((least, i) => (
-    missing[i]! < missing[least]! || (missing[i] === missing[least] && counts[i]! < counts[least]!) ? i : least
-  ), 0);
-  return steps.slice(best);
+  // The saved entries of the files that the saved tip changed, as Git lists them: with quotes around an unusual path.
+  const entries = gitOutput(cwd, 'diff-tree', '-r', '--raw', '--no-abbrev', '--no-renames', '--ignore-submodules=none', from, savedTree).split('\n').filter(Boolean)
+    .map((line) => {
+      const [info, path] = [line.slice(0, line.indexOf('\t')), line.slice(line.indexOf('\t') + 1)];
+      const [, mode, , sha] = info.split(' ');
+      const header = path.startsWith('"') ? `diff --git "a/${path.slice(1)} "b/${path.slice(1)}` : `diff --git a/${path} b/${path}`;
+      const change = changed.get(savedTree)?.get(header);
+      const lacks = steps.map(([, tree]) => (change ? lacksOf(change, changed.get(tree)?.get(header)) : 0));
+      const sizesOf = steps.map(([, tree]) => sizesByFile.get(`${tree}\t${path}`) ?? 0);
+      const back = steps.map((_, i) => i).reduce((least, i) => (
+        lacks[i]! < lacks[least]! || (lacks[i] === lacks[least] && sizesOf[i]! < sizesOf[least]!) ? i : least
+      ), 0);
+      return { back, info: `${mode} ${sha}\t${path}\n` };
+    });
+  if (entries.length === 0) return steps.slice(counts.indexOf(Math.min(...counts)));
+  const start = Math.min(...entries.map(({ back }) => back));
+  return steps.slice(start).map(([sha, tree], i) => [sha, treeWith(cwd, tree, entries.filter(({ back }) => back > start + i).map(({ info }) => info))]);
+}
+
+/** The tree with these entries in place of its own. Each is a line for `git update-index --index-info`. */
+function treeWith(cwd: string, tree: string, entries: string[]): string {
+  if (entries.length === 0) return tree;
+  const folder = mkdtempSync(join(tmpdir(), 'omc-saved-files-'));
+  try {
+    const options = { cwd, env: { ...process.env, GIT_INDEX_FILE: join(folder, 'index') }, encoding: 'utf-8' as const, stdio: 'pipe' as const, windowsHide: true };
+    execFileSync('git', ['read-tree', tree], options);
+    execFileSync('git', ['update-index', '--add', '--replace', '--index-info'], { ...options, input: entries.join('') });
+    return execFileSync('git', ['write-tree'], options).trim();
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 }
 
 /** The joined tips that were made last, by the tips and the leader. */

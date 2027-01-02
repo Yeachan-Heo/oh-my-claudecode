@@ -1,5 +1,5 @@
 // Whether a worker still has lines of a dropped leader commit that it copied to another place, judged from its history.
-import { editedMovesOf, followedLinesIn, followLines, hasCall, isEntry, isStillLine, KEYWORDS, linesSince, settingOf, topicsOf } from './line-history.js';
+import { callsAcrossLines, editedMovesOf, followedLinesIn, followLines, hasCall, isEntry, isStillLine, KEYWORDS, linesSince, settingOf, topicsOf } from './line-history.js';
 import {
   addedByFile, addedLines, changedPaths, entryAt, git, GITLINK_MODE, hasLine, hunksOf, isTelling, pathOfHeader, renamesSince, SYMLINK_MODE,
 } from './undone-change.js';
@@ -191,6 +191,14 @@ export function copiesLinesOf(
   });
 }
 
+/** Whether the file has these two lines one below the other. */
+function hasLinesTogether(repoRoot: string, sha: string, path: string, line: string, next: string): boolean {
+  const entry = entryAt(repoRoot, sha, path);
+  if (!entry || entry.mode === GITLINK_MODE || entry.mode === SYMLINK_MODE) return false;
+  const content = git(repoRoot, 'cat-file', 'blob', entry.sha).toString('utf-8').split('\n').map((own) => own.trim());
+  return content.some((own, i) => own === line && content[i + 1] === next);
+}
+
 /**
  * Whether `tip` adds an edited form of a line of this commit, by the history of `heldTip`. The worker had that tip when it was held, and
  * then rewrote its branch: its own history no longer leads from the dropped line to the edited one, or to a copy in another place.
@@ -204,6 +212,8 @@ export function keepsEditedLinesOf(repoRoot: string, commit: string, heldTip: st
   ] as const).filter(([, lines]) => lines.size > 0));
   if (starts.size === 0) return false;
   const edited = new Set<string>();
+  // Calls over two lines whose first line alone says nothing, such as `new` above `Slow;`.
+  const split: Array<readonly [line: string, next: string]> = [];
   for (const [path, places] of followLines(repoRoot, commit, starts, heldTip).get(heldTip) ?? []) {
     const entry = entryAt(repoRoot, heldTip, path);
     // The target of a symlink is no line: keepsOpaqueFileOf() compares the whole entry.
@@ -213,8 +223,14 @@ export function keepsEditedLinesOf(repoRoot: string, commit: string, heldTip: st
       const line = content[place - 1]?.trim();
       if (line !== undefined && line !== first && canTell(line) && isStillLine(line, first)
         && !hasLine(repoRoot, `${commit}^`, line) && !hasLine(repoRoot, leaderSha, line)) edited.add(line);
+      const next = content[place]?.trim();
+      if (line !== undefined && next !== undefined && line !== first && !canTell(line) && isStillLine(line, first) && callsAcrossLines(line, next)
+        && ![`${commit}^`, leaderSha].some((sha) => hasLinesTogether(repoRoot, sha, path, line, next))) split.push([line, next]);
     }
   }
   const left = new Set(bases.flatMap((base) => addedLines(repoRoot, base, tip).flat(2)));
+  if (split.some(([line, next]) => (left.has(line) || left.has(next)) && bases.some((base) => (
+    Array.from(changedPaths(repoRoot, base, tip).keys()).some((path) => hasLinesTogether(repoRoot, tip, path, line, next))
+  )))) return true;
   return Array.from(edited).some((line) => left.has(line)) || (left.size > 0 && copiesLinesOf(repoRoot, commit, commit, leaderSha, heldTip, left));
 }
