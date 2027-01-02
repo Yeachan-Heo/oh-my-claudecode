@@ -314,6 +314,7 @@ jobs:
           src/installer/__tests__/claude-md-transaction.test.ts
           src/team/__tests__/cli-detection.windows.integration.test.ts
           src/team/__tests__/worker-launch-windows-supervisor.test.ts
+          src/team/__tests__/runtime-owner-windows-suspend.test.ts
           src/tools/lsp/__tests__/devcontainer.test.ts
           src/tools/lsp/__tests__/client-devcontainer.test.ts
           src/utils/__tests__/windows-search.test.ts

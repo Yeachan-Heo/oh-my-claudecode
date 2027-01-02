@@ -405,6 +405,59 @@ setsid sh -c 'echo $$ > hook.pid; sleep 6; echo ran > hook-ran.txt' >/dev/null 2
     expect(isProcessIdentityDead(owner)).toBe(!replies);
   }, 45_000);
 
+  it.skipIf(process.platform !== 'linux').each([
+    ['the whole time of the request to drain', 180_000, 0],
+    ['to drain only after a long recovery', 5_000, 160_000],
+  ])('ends a silent owner that had %s', async (_name, timeoutMs, recoveringMs) => {
+    const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-drain-'));
+    dirs.push(cwd);
+    seedServiceTeam(cwd);
+    const ownerScript = join(cwd, 'silent-owner.cjs');
+    writeFileSync(ownerScript, `
+      process.once('message', input => { process.send(input.attemptId); setInterval(() => {}, 1000); });
+    `);
+    vi.stubEnv('OMC_RUNTIME_CLI_PATH', ownerScript);
+    const { config } = (await readRevisionedTeamConfig(TEAM, cwd))!;
+    await startServiceOwner(config, cwd, {});
+    const owner = config.runtime_owner_epoch!;
+    owners.push(owner.pid);
+    const configPath = absPath(cwd, TeamPaths.config(TEAM));
+    const persisted = { ...JSON.parse(readFileSync(configPath, 'utf8')), lifecycle_state: 'shutting_down' } as Record<string, unknown>;
+    const now = new Date().toISOString();
+    writeFileSync(configPath, JSON.stringify(recoveringMs === 0 ? persisted : {
+      ...persisted,
+      active_recovery: {
+        request_id: 'request', recovery_id: 'recovery', worker_name: 'worker-1', owner_epoch: owner.epoch, owner_nonce: owner.nonce,
+        phase: 'active', state_revision: persisted.state_revision, created_at: now, updated_at: now,
+      },
+    }));
+
+    // The clock runs ahead in steps, up to the time at which the owner has to have been ended.
+    const realNow = Date.now.bind(Date);
+    let ahead = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ahead);
+    const steps = setInterval(() => {
+      if (ahead < 215_000) ahead += 5_000;
+      if (recoveringMs > 0 && ahead === recoveringMs) writeFileSync(configPath, JSON.stringify(persisted));
+    }, 300);
+    try {
+      const binding = createTeamInstanceBinding({ teamName: TEAM, cwd, instanceId: INSTANCE_ID });
+      const startedAt = Date.now();
+      let endedAfter = 0;
+      const retryLocally = vi.fn(async () => {
+        endedAfter = Date.now() - startedAt;
+        return { outcome: 'cleaned' as const };
+      });
+      await expect(requestOwnerShutdown(binding, owner, { force: true, timeoutMs }, retryLocally)()).resolves.toEqual({ outcome: 'cleaned' });
+      expect(isProcessIdentityDead(owner)).toBe(true);
+      // Not before its time to drain is over.
+      expect(endedAfter).toBeGreaterThan(recoveringMs + 30_000 + timeoutMs);
+    } finally {
+      clearInterval(steps);
+      clock.mockRestore();
+    }
+  }, 60_000);
+
   it('allows local cleanup for a dead owner without a strict identity when its group is empty', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'omc-owner-no-strict-'));
     dirs.push(cwd);

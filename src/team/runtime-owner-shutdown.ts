@@ -24,6 +24,16 @@ function timeoutBudget(timeoutMs: number | undefined, minimum = MIN_RECOVERY_TIM
   return Math.max(minimum, Math.min(maximum, Math.floor(timeoutMs!)));
 }
 
+/** How long an owner has to answer a forced request before it is ended. */
+const FORCE_AFTER_MS = 5_000;
+/** How long ending a silent owner can take, with the wait for the lifecycle lock. */
+const RETIREMENT_MS = 15_000;
+
+/** How long an owner that began to shut down may go on without an answer. */
+function drainAllowance(timeoutMs: number | undefined): number {
+  return 30_000 + (Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs!) : 15_000);
+}
+
 function normalizeRecoveryInstanceId(value: unknown): TeamInstanceId {
   if (!isValidTeamInstanceId(value)) throw new Error('invalid_recovery_instance_id');
   return value.toLowerCase();
@@ -392,11 +402,13 @@ export function requestOwnerShutdown(
   assertTeamStatePathSafeSync(binding.cwd, path);
   const prior = readShutdownMessage(binding.cwd, path);
   if (prior?.options && prior.deadline > Date.now()) throw new Error('shutdown_in_progress');
-  const deadline = Date.now() + timeoutBudget(options.timeoutMs);
+  const budget = timeoutBudget(options.timeoutMs);
+  // A forced request lasts until the owner has had its time to drain and was ended after that.
+  let deadline = Date.now() + (options.force ? Math.max(budget, FORCE_AFTER_MS + drainAllowance(options.timeoutMs) + RETIREMENT_MS) : budget);
   const id = randomUUID();
   atomicWriteJson(path, { id, deadline, options });
   return async (): Promise<ShutdownTeamV2Result> => {
-    let forceAt = Date.now() + 5_000;
+    let forceAt = Date.now() + FORCE_AFTER_MS;
     let allowDrain = true;
     try {
       while (Date.now() < deadline) {
@@ -415,10 +427,12 @@ export function requestOwnerShutdown(
             if (retired === true) return await retryLocally();
             if (retired === 'recovering') {
               // Keep the request alive without consuming the owner's drain allowance.
-              forceAt = Date.now() + 5_000;
+              forceAt = Date.now() + FORCE_AFTER_MS;
             } else if (!dead && retired !== 'locked') {
               allowDrain = false;
-              forceAt = Date.now() + 30_000 + Math.max(0, options.timeoutMs ?? 15_000);
+              forceAt = Date.now() + drainAllowance(options.timeoutMs);
+              // A recovery can have used up most of the time before the owner began to drain.
+              deadline = Math.max(deadline, forceAt + RETIREMENT_MS);
             }
           }
         } else if (dead) throw new Error('runtime_owner_unavailable');
