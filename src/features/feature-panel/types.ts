@@ -125,16 +125,17 @@ export interface Effect {
 export interface NeedWhen {
   env: string;
   value: string;
+  ignoreCaseAndSpace?: boolean;
   not?: boolean;
 }
 
 export type Need =
   | { kind: 'program'; anyOf: string[]; minVersion?: string }
   /**
-   * One of the names must hold: set to its `values` entry when there is one, otherwise non-empty.
+   * One of the names must hold: set to its `values` entry when there is one, otherwise non-empty and matching `pattern` if given.
    * `readBy: 'session'`: a hook, skill or script that Claude runs reads the variable from the shell, settings.json or the project settings files, so those count for a command-line feature too.
    */
-  | { kind: 'env'; anyOf: string[]; values?: Record<string, string>; readBy?: 'session'; when?: NeedWhen }
+  | { kind: 'env'; anyOf: string[]; values?: Record<string, string>; pattern?: RegExp; readBy?: 'session'; when?: NeedWhen }
   | { kind: 'feature'; anyOf: string[] }
   | ({ kind: 'listed' } & ListItem)
   /**

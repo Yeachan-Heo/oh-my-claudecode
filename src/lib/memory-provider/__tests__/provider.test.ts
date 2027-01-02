@@ -281,6 +281,76 @@ describe('administrator configuration', () => {
   });
 });
 
+describe('closed grammar of the configuration', () => {
+  // The dialect file lies in the test directory, which exists only at run time, so each case builds its overrides in a function.
+  const providerOf = (fields: Record<string, unknown>) => ({
+    type: 'mem0', baseUrl: 'https://memory.example.com', tokenEnv: TOKEN_ENV, dialectPath: join(dir, 'dialect.json'), ...fields,
+  });
+  const rejected: Array<{ name: string; overrides: () => Record<string, unknown>; dialect?: unknown }> = [
+    { name: 'an unknown key in the configuration', overrides: () => ({ extra: 1 }) },
+    { name: 'an unknown key in provider', overrides: () => ({ provider: providerOf({ extra: 1 }) }) },
+    { name: 'an unknown key in scope', overrides: () => ({ scope: { userId: SCOPE_USER, extra: 1 } }) },
+    { name: 'an unknown key in autoRecall', overrides: () => ({ autoRecall: { repositoryRoot: dir, extra: 1 } }) },
+    { name: 'an unknown key in delete', overrides: () => ({ delete: { enabled: true, extra: 1 } }) },
+    { name: 'an unknown key in the dialect', overrides: () => ({}), dialect: { ...DIALECT, extra: 1 } },
+    { name: 'an unknown key in the dialect search', overrides: () => ({}), dialect: { ...DIALECT, search: { ...DIALECT.search, extra: 1 } } },
+    { name: 'an unknown key in the dialect record', overrides: () => ({}), dialect: { ...DIALECT, record: { ...DIALECT.record, extra: 1 } } },
+    { name: 'an auto-recall timeout of 0', overrides: () => ({ autoRecall: { repositoryRoot: dir, timeoutMs: 0 } }) },
+    { name: 'an auto-recall timeout above 5000', overrides: () => ({ autoRecall: { repositoryRoot: dir, timeoutMs: 5001 } }) },
+    { name: 'a fractional auto-recall timeout', overrides: () => ({ autoRecall: { repositoryRoot: dir, timeoutMs: 1.5 } }) },
+    { name: 'a delete timeout of 0', overrides: () => ({ delete: { enabled: true, timeoutMs: 0 } }) },
+    { name: 'a delete timeout above 10000', overrides: () => ({ delete: { enabled: true, timeoutMs: 10001 } }) },
+    { name: 'a fractional delete timeout', overrides: () => ({ delete: { enabled: true, timeoutMs: 1.5 } }) },
+    { name: 'a token name without the OMC_ prefix', overrides: () => ({ provider: providerOf({ tokenEnv: 'GITHUB_TOKEN' }) }) },
+    { name: 'a search path with ..', overrides: () => ({}), dialect: { ...DIALECT, search: { ...DIALECT.search, path: '/memories/../search' } } },
+    { name: 'a search path with //', overrides: () => ({}), dialect: { ...DIALECT, search: { ...DIALECT.search, path: '/memories//search' } } },
+    { name: 'a record path prefix with ..', overrides: () => ({}), dialect: { ...DIALECT, record: { ...DIALECT.record, pathPrefix: '/memories/../' } } },
+    { name: 'a record path prefix with //', overrides: () => ({}), dialect: { ...DIALECT, record: { ...DIALECT.record, pathPrefix: '/memories//' } } },
+    { name: 'a record path prefix without a trailing slash', overrides: () => ({}), dialect: { ...DIALECT, record: { ...DIALECT.record, pathPrefix: '/memories' } } },
+    { name: 'a provider type outside the list', overrides: () => ({ provider: providerOf({ type: 'openai' }) }) },
+    { name: 'a dialect auth outside the list', overrides: () => ({}), dialect: { ...DIALECT, auth: 'bearer' } },
+    { name: 'a dialect version other than 1', overrides: () => ({}), dialect: { ...DIALECT, dialectVersion: 2 } },
+    { name: 'a dialect id with a space', overrides: () => ({}), dialect: { ...DIALECT, id: 'fake memory' } },
+    { name: 'a dialect id above 64 characters', overrides: () => ({}), dialect: { ...DIALECT, id: 'a'.repeat(65) } },
+    { name: 'a search path above 128 characters', overrides: () => ({}), dialect: { ...DIALECT, search: { ...DIALECT.search, path: `/${'a'.repeat(128)}` } } },
+    { name: 'a field name that starts with a digit', overrides: () => ({}), dialect: { ...DIALECT, search: { ...DIALECT.search, queryField: '1query' } } },
+    { name: 'a user id location outside the list', overrides: () => ({}), dialect: { ...DIALECT, search: { ...DIALECT.search, userIdLocation: 'query' } } },
+    { name: 'a collection outside the list', overrides: () => ({}), dialect: { ...DIALECT, search: { ...DIALECT.search, collection: 'data' } } },
+    { name: 'a record path suffix outside the list', overrides: () => ({}), dialect: { ...DIALECT, record: { ...DIALECT.record, pathSuffix: '.json' } } },
+    { name: 'a record user id field outside the list', overrides: () => ({}), dialect: { ...DIALECT, record: { ...DIALECT.record, userIdField: 'owner' } } },
+    { name: 'an empty user id', overrides: () => ({ scope: { userId: '' } }) },
+    { name: 'a user id above 256 characters', overrides: () => ({ scope: { userId: 'u'.repeat(257) } }) },
+    { name: 'a string in delete.enabled', overrides: () => ({ delete: { enabled: 'false' } }) },
+    { name: 'null in the optional dialectPath', overrides: () => ({ provider: providerOf({ dialectPath: null }) }) },
+    { name: 'null in the optional autoRecall', overrides: () => ({ autoRecall: null }) },
+    { name: 'null in the optional delete', overrides: () => ({ delete: null }) },
+    { name: 'null in the optional auto-recall timeout', overrides: () => ({ autoRecall: { repositoryRoot: dir, timeoutMs: null } }) },
+    { name: 'an array in place of provider', overrides: () => ({ provider: [] }) },
+    { name: 'an array in place of scope', overrides: () => ({ scope: [] }) },
+    { name: 'an array in place of autoRecall', overrides: () => ({ autoRecall: [] }) },
+    { name: 'an array in place of delete', overrides: () => ({ delete: [] }) },
+    { name: 'an array in place of the dialect', overrides: () => ({}), dialect: [] },
+    { name: 'an array in place of the dialect search', overrides: () => ({}), dialect: { ...DIALECT, search: [] } },
+  ];
+
+  it('applies the default auto-recall and delete timeouts when they are left out', () => {
+    const config = loadedConfig(rawConfig({ autoRecall: { repositoryRoot: dir }, delete: { enabled: true } }));
+    expect(config.autoRecall?.timeoutMs).toBe(1500);
+    expect(config.delete).toEqual({ enabled: true, timeoutMs: 10000 });
+  });
+
+  it.each(rejected)('rejects $name', ({ overrides, dialect }) => {
+    expect(loadProviderConfig(rawConfig(overrides(), dialect))).toBeNull();
+  });
+
+  it('rejects a configuration file that is an array', () => {
+    const file = join(dir, 'external-memory.json');
+    writeFileSync(file, '[]');
+    expect(loadProviderConfig({ OMC_MEMORY_EXTERNAL_CONFIG: file })).toBeNull();
+    expect(loadClaudeMemConfig({ OMC_MEMORY_EXTERNAL_CONFIG: file })).toBeNull();
+  });
+});
+
 describe('repository containment', () => {
   it('accepts the root and its descendants, and rejects a sibling that shares a text prefix', () => {
     const root = join(dir, 'repo');

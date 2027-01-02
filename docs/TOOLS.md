@@ -2575,7 +2575,7 @@ Parameters: `query` (required), `count` (1 to 20, default 10).
 
 ### Providers
 
-`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, every provider whose key is set is tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned. Under `disableExternalLLM` (or `OMC_SECURITY=strict`) `perplexity` is skipped while another provider is configured. When it is the only configured provider, or when `OMC_WEB_SEARCH_PROVIDER` names it, its call is refused and nothing is sent.
+`OMC_WEB_SEARCH_PROVIDER` names one provider, and only that one is tried. Without it, configured automatic providers are tried in the priority order below, and the first answer wins. When all of them fail, the error of the first one is returned. Under `disableExternalLLM` (or `OMC_SECURITY=strict`) `perplexity` is skipped while another provider is configured. When it is the only configured provider, or when `OMC_WEB_SEARCH_PROVIDER` names it, its call is refused and nothing is sent.
 
 | Provider | Priority | Environment |
 |----------|----------|-------------|
@@ -2584,16 +2584,39 @@ Parameters: `query` (required), `count` (1 to 20, default 10).
 | `exa` | 65 | `EXA_API_KEY` |
 | `tavily` | 70 | `TAVILY_API_KEY` |
 | `searxng` | 200 | `SEARXNG_BASE_URL` |
+| `contextdev` | Explicit only | `CONTEXT_DEV_API_KEY` |
 
 ### Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OMC_WEB_SEARCH_PROVIDER` | (unset) | One provider to use: `brave`, `perplexity`, `exa`, `tavily` or `searxng`. Only that provider is tried. |
+| `OMC_WEB_SEARCH_PROVIDER` | (unset) | One provider to use: `brave`, `perplexity`, `exa`, `tavily`, `searxng` or `contextdev`. Only that provider is tried. |
 | `OMC_WEB_SEARCH_CACHE_MINUTES` | `15` | How long a successful search is kept, in whole minutes. `0` turns the cache off. |
 | `OMC_WEB_SEARCH_ALLOW_PRIVATE` | (unset) | `1` lets `SEARXNG_BASE_URL` point to a loopback or private address. |
 
 A provider key is read from the environment only. A key value never appears in a reply: the error text replaces it with `[redacted]`.
+
+To use [Context.dev](https://docs.context.dev/search/web), include `web` in `OMC_ENABLE_TOOLS`, set `OMC_WEB_SEARCH_PROVIDER=contextdev` and supply `CONTEXT_DEV_API_KEY` in the environment. Restart Claude Code after changing the environment. A key alone does not select Context.dev. The tool sends your query and result limit to Context.dev and returns titles, links, descriptions and dates when available. It does not retrieve the pages.
+
+Try the provider offline from a checkout with development dependencies installed:
+
+```sh
+node --import tsx --input-type=module <<'JS'
+import assert from 'node:assert/strict';
+import { buildWebSearchTools } from './src/tools/web-search-tools.ts';
+
+const [tool] = buildWebSearchTools({
+  OMC_WEB_SEARCH_PROVIDER: 'contextdev',
+  CONTEXT_DEV_API_KEY: 'offline-fixture',
+}, async (url) => {
+  assert.equal(url, 'https://api.context.dev/v1/search');
+  return Response.json({ results: [{ title: 'Guide', url: 'https://example.org/guide' }] });
+});
+const result = await tool.handler({ query: 'Find the guide', count: 1 });
+assert.ok(!result.isError);
+console.log(result.content[0].text);
+JS
+```
 
 ---
 
@@ -2829,7 +2852,7 @@ An AI app other than Claude Code that supports MCP can use the three memory tool
 
 `OMC_ONLY_TOOLS=memory` turns the memory switch on when `OMC_MEMORY` is unset or blank, so the example does not need it. The server sets the switch in its own environment, where the tool handlers read it. An explicit `OMC_MEMORY=0` wins: the group then lists no tools, except `recall_search` when `OMC_RECALL_SEARCH=1` is also set.
 
-`OMC_MEMORY_PROJECT` names the folder whose memory the three tools use, instead of the folder the server starts in. It works only with `OMC_ONLY_TOOLS` set. It must be an absolute path to an existing folder. It may name a project in another git repository than the one the server starts in. When the folder is valid, the server changes its working folder to it at start. An empty value, a relative path, a missing path, a file, the home folder and the top folder of a drive are refused: each tool call then returns an error that starts with `Memory refused:`. A folder inside a git repository stands for the top folder of that repository. Restart the app after changing the value.
+`OMC_MEMORY_PROJECT` names the folder whose memory the three tools use, instead of the folder the server starts in. It works only with `OMC_ONLY_TOOLS` set. It must be an absolute path to an existing folder. It may name a project in another git repository than the one the server starts in. When the folder is valid, each call of the three tools runs in that folder, and the working folder of the server does not change. Without it, each call runs in the folder the server started in, and a `workingDirectory` argument of a call is replaced by that folder; when that folder no longer exists or cannot be read, each call is refused with the same `Memory refused:` error and the reason. An empty value, a relative path, a missing path, a file, the home folder and the top folder of a drive are refused: each tool call then returns an error that starts with `Memory refused:`. A folder inside a git repository stands for the top folder of that repository. `security.disableExternalLLM` in the project config of the folder the server started in still applies to these calls, even when `OMC_MEMORY_PROJECT` names another folder. Restart the app after changing the value.
 
 Off-record protection needs a session id. Without `CLAUDE_CODE_SESSION_ID` in the server's environment, a session cannot be matched to its off-record marker, so memory writes are not refused.
 

@@ -1,9 +1,11 @@
-import { afterEach, beforeEach, describe, it, expect } from 'vitest';
-import { realpathSync } from 'node:fs';
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatOmcCliInvocation } from '../../utils/omc-cli-rendering.js';
+import { taskMemoryText } from '../../hooks/memory-context/index.js';
 import { installCustomProviders } from '../custom-providers.js';
 import type { CustomProviderName } from '../providers.js';
 import {
@@ -17,8 +19,16 @@ import {
   renderWorkerExitContract,
   renderWorkerMessageProtocol,
   getWorkerEnv,
+  workerMemoryText,
   writeWorkerOverlay,
+  type WorkerBootstrapParams,
 } from '../worker-bootstrap.js';
+
+// The memory of a start is a stub here: these tests check how the overlay uses it, not what the memory module selects.
+vi.mock('../../hooks/memory-context/index.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../hooks/memory-context/index.js')>();
+  return { ...actual, taskMemoryText: vi.fn(actual.taskMemoryText) };
+});
 
 /** The bodies of the fenced bash blocks of a text, each one as a worker copies it. */
 function bashBlocks(text: string): string[] {
@@ -903,5 +913,91 @@ describe('worker-bootstrap', () => {
       expect(overlay).toContain('`OMC_WORKER_LAUNCH_ATTEMPT_ID`');
       expect(overlay).toContain('`launch_attempt_id`');
     });
+  });
+});
+
+describe('worker overlay memory', () => {
+  const ENV_KEYS = ['HOME', 'USERPROFILE', 'OMC_HOME', 'OMC_MEMORY'] as const;
+  const saved = new Map<string, string | undefined>();
+  let root: string;
+
+  function params(): WorkerBootstrapParams {
+    return {
+      teamName: 'memory-team',
+      workerName: 'worker-1',
+      agentType: 'claude',
+      tasks: [{ id: '1', subject: 'Deploy', description: 'Plan the deploy for Friday' }],
+      cwd: root,
+    };
+  }
+
+  async function overlayOf(path: string): Promise<string> {
+    return readFile(path, 'utf8');
+  }
+
+  beforeEach(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-worker-memory-')));
+    for (const key of ENV_KEYS) saved.set(key, process.env[key]);
+    process.env.HOME = join(root, 'home');
+    process.env.USERPROFILE = join(root, 'home');
+    process.env.OMC_HOME = join(root, 'omc-home');
+    process.env.OMC_MEMORY = '1';
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    vi.mocked(taskMemoryText).mockClear();
+  });
+
+  afterEach(async () => {
+    for (const key of ENV_KEYS) {
+      const value = saved.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    saved.clear();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('gives a local worker overlay the memory passed to it, and writeWorkerOverlay reads no memory itself', async () => {
+    vi.mocked(taskMemoryText).mockResolvedValueOnce('[MEMORY DECISIONS]\n- Deploy: Deploy only on Thursday');
+    const memory = await workerMemoryText(params());
+    expect(taskMemoryText).toHaveBeenCalledWith({ cwd: root, task: 'Deploy\nPlan the deploy for Friday' });
+    const withMemory = await overlayOf(await writeWorkerOverlay(params(), memory));
+    expect(withMemory).toContain('## Memory\n[MEMORY DECISIONS]\n- Deploy: Deploy only on Thursday');
+
+    vi.mocked(taskMemoryText).mockClear();
+    const withoutMemory = await overlayOf(await writeWorkerOverlay(params()));
+    expect(taskMemoryText).not.toHaveBeenCalled();
+    expect(withoutMemory).not.toContain('## Memory');
+  });
+
+  it('gives a remote worker overlay no memory, even when its tasks have memory', async () => {
+    vi.mocked(taskMemoryText).mockResolvedValueOnce('[MEMORY DECISIONS]\n- Deploy: Deploy only on Thursday');
+    const memory = await workerMemoryText(params());
+    expect(memory).not.toBeNull();
+    // The runtime passes null for a remote worker: its overlay is copied to the remote host.
+    const remote = await overlayOf(await writeWorkerOverlay(params(), null));
+    expect(remote).not.toContain('## Memory');
+    expect(remote).toBe(generateWorkerOverlay(params()));
+  });
+
+  it('leaves the start without memory when reading the memory fails, and still writes the overlay', async () => {
+    vi.mocked(taskMemoryText).mockRejectedValueOnce(new Error('memory unavailable'));
+    expect(await workerMemoryText(params())).toBeNull();
+
+    vi.mocked(taskMemoryText).mockImplementationOnce(() => {
+      throw new Error('memory failed synchronously');
+    });
+    expect(await workerMemoryText(params())).toBeNull();
+
+    vi.mocked(taskMemoryText).mockRejectedValueOnce(new Error('memory unavailable'));
+    const overlay = await overlayOf(await writeWorkerOverlay(params(), await workerMemoryText(params())));
+    expect(overlay).toBe(generateWorkerOverlay(params()));
+  });
+
+  it('reads nothing without OMC_MEMORY=1 and writes the overlay of a worker without memory', async () => {
+    delete process.env.OMC_MEMORY;
+    expect(await workerMemoryText(params())).toBeNull();
+    const overlay = await overlayOf(await writeWorkerOverlay(params(), null));
+    expect(taskMemoryText).not.toHaveBeenCalled();
+    expect(overlay).toBe(generateWorkerOverlay(params()));
   });
 });

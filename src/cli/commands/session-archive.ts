@@ -144,7 +144,7 @@ export function sessionPruneCommand(options: SessionPruneOptions, logger: Logger
     }
     const plan = prunePlan({ keepDays: options.keepDays, maxEntries: options.maxEntries });
     for (const meta of plan) {
-      logger.log(`${options.dryRun === true ? 'Would delete' : 'Deleting'} ${meta.sessionId} (archived ${meta.archivedAt}, ${meta.bytes} bytes)`);
+      logger.log(`${options.dryRun === true ? 'Would delete' : 'Deleting'} ${meta.sessionId} (archived ${meta.archivedAt}, ${meta.bytes} bytes)  project ${meta.project}`);
     }
     if (plan.length === 0) logger.log('Nothing to prune.');
     if (options.dryRun !== true) deleteArchives(plan);

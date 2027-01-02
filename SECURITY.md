@@ -104,10 +104,11 @@ Set in the user config, in the project file `.claude/omc.jsonc`, or with `OMC_SE
 - Embeddings (`OMC_EMBED_URL`): a URL that is not `127.0.0.1` or `[::1]` is not configured, so memory search uses words only, and `omc infer embed` and the semantic embedder refuse. `localhost` counts as remote here.
 - Background model: with `OMC_BACKGROUND_BACKEND=endpoint` (used by the auto-memory pipeline), a remote endpoint profile is refused and `localhost`, `127.0.0.1` and `[::1]` profiles are allowed. A remote fallback profile is skipped, not refused, when the primary is local. The default backend (`claude`, a `claude` child process) is not covered by this switch.
 - `web_search` with Perplexity: Perplexity reads the switch and is refused in both forms (the Search API with `PERPLEXITY_API_KEY`, and OpenRouter with `perplexity/sonar`).
+- Speech recognition (`OMC_VOICE_STT_URL`): an address other than `127.0.0.1` or `[::1]` gets no recording, and the local recognizers, where a feature has them, still run. `localhost` counts as remote here. A command in `OMC_VOICE_STT_CMD` is not checked and may send the recording itself. Setting the switch takes effect with the next recording. The project file is read from the directory of the session and from every folder above it.
 
 Not covered by this switch:
 
-- `web_search`: Brave, Exa, Tavily and SearXNG do not read the switch.
+- `web_search`: Brave, Exa, Tavily, SearXNG and explicitly selected Context.dev do not read the switch.
 - The default background `claude` backend described above.
 - The provider tools under `scripts/provider/` and the `offload_task` tool, which runs `scripts/provider/provider-offload.cjs`. They run with the switch on too; most of them call the endpoint that a profile in `providers.jsonc` names.
 

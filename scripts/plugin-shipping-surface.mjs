@@ -65,6 +65,7 @@ export const OPTIONAL_GENERATED_PAYLOADS = new Set([
   'dist/features/tuner/state.js',
   'dist/hooks/beads-context/core.js',
   'dist/hooks/memory-capture/capture.js',
+  'dist/hooks/memory-context/index.js',
   'dist/hooks/memory-recall-bridge.cjs',
   'dist/hooks/memory-recall/selector.js',
   'dist/hooks/memory-utility-bridge.cjs',

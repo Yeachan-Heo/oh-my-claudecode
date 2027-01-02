@@ -29,9 +29,9 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, type Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
-import { z } from 'zod';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { arrayOf, isNonEmptyString, isRecord } from '../../lib/stored-shape.js';
 import { findGitMetadataDir, getGitTopLevel, getProjectIdentifier } from '../../lib/worktree-paths.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
 import { getGlobalOmcStatePath } from '../../utils/paths.js';
@@ -85,27 +85,48 @@ export class ProjectRegistryError extends Error {
 }
 
 const DECIMAL = /^[1-9]\d*$/;
-const identitySchema = z.object({ ino: z.string().regex(DECIMAL), birthNs: z.string().regex(DECIMAL) });
-const absolutePath = z.string().refine(isAbsolute, 'path must be absolute');
 
-const entrySchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  consent: z.boolean(),
-  anchor: identitySchema.extend({ path: absolutePath }),
-  paths: z.array(identitySchema.extend({ path: absolutePath })),
-});
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function isDecimal(value: unknown): value is string {
+  return typeof value === 'string' && DECIMAL.test(value);
+}
 
-const notesAllowanceSchema = identitySchema.extend({ path: absolutePath });
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function isAbsolutePath(value: unknown): value is string {
+  return typeof value === 'string' && isAbsolute(value);
+}
 
-const registrySchema = z
-  .object({ schemaVersion: z.literal(1), projects: z.array(entrySchema), notes: z.array(notesAllowanceSchema).default([]) })
-  .refine(
-    (registry) =>
-      new Set(registry.projects.map((project) => `${project.anchor.ino}:${project.anchor.birthNs}`)).size ===
-      registry.projects.length,
-    'storages must be unique',
-  );
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+// A checkout or storage anchor: decimal ino and birthNs, and an absolute path.
+function identifiedPathOf(value: unknown): ProjectPath | null {
+  if (!isRecord(value)) return null;
+  const { ino, birthNs, path } = value;
+  if (!isDecimal(ino) || !isDecimal(birthNs) || !isAbsolutePath(path)) return null;
+  return { ino, birthNs, path };
+}
+
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function entryOf(value: unknown): ProjectEntry | null {
+  if (!isRecord(value)) return null;
+  const { id, name, consent, anchor, paths } = value;
+  if (!isNonEmptyString(id) || !isNonEmptyString(name) || typeof consent !== 'boolean') return null;
+  const storage = identifiedPathOf(anchor);
+  const checkouts = arrayOf(paths, identifiedPathOf);
+  if (storage === null || checkouts === null) return null;
+  return { id, name, consent, anchor: storage, paths: checkouts };
+}
+
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function registryOf(value: unknown): ProjectRegistry | null {
+  if (!isRecord(value) || value.schemaVersion !== 1) return null;
+  const projects = arrayOf(value.projects, entryOf);
+  // notes defaults to [] only when the key is absent.
+  const notes = value.notes === undefined ? [] : arrayOf(value.notes, identifiedPathOf);
+  if (projects === null || notes === null) return null;
+  // One entry per storage.
+  if (new Set(projects.map((project) => `${project.anchor.ino}:${project.anchor.birthNs}`)).size !== projects.length) return null;
+  return { schemaVersion: 1, projects, notes };
+}
 
 const REGISTRY_FILE = 'projects.json';
 const REGISTRY_LOCK_TIMEOUT_MS = 5000;
@@ -418,9 +439,9 @@ function readRegistry(): ProjectRegistry {
   } catch {
     throw damaged;
   }
-  const parsed = registrySchema.safeParse(json);
-  if (!parsed.success) throw damaged;
-  return parsed.data;
+  const registry = registryOf(json);
+  if (registry === null) throw damaged;
+  return registry;
 }
 
 // Runs mutate on the registry under the file lock and writes the registry back. A throw from mutate writes nothing.

@@ -46,6 +46,9 @@ import { currentTreeBinding, TREE_BINDING_BUDGET_MS, type TreeBinding } from '..
 import { appendReviewRecord } from '../../ultragoal/review-records.js';
 import { NEED_START_HINT, parseNeed, recordSubagentNeed } from '../../../scripts/lib/subagent-need.mjs';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
+import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
+import { parseDisabledGroups } from '../../../scripts/lib/tool-groups.mjs';
+import { TOOL_CATEGORIES } from '../../constants/index.js';
 
 // scripts/subagent-tracker.mjs loads the report source through this module: the inventory graph reads only the tracked dist files,
 // and dist/hooks/subagent-tracker/index.js is one of them, while report-source.js is not.
@@ -1992,13 +1995,62 @@ export function updateTokenUsage(
 // Main Entry Points
 // ============================================================================
 
+/** How long a subagent start waits for its memory, the load of the memory module included. A later answer is dropped. */
+const SUBAGENT_MEMORY_LIMIT_MS = 1000;
 /**
- * Handle SubagentStart hook
+ * The line a subagent start ends with under OMC_MEMORY=1, when recall_search is registered. The start cannot tell whether its task got
+ * decisions (in auto mode the PreToolUse hook adds none), so the line always names the search. It is plain text, outside the
+ * untrusted-data envelope of the decisions.
+ */
+const SUBAGENT_DECISIONS_HINT = 'Approved decisions are not always in your task prompt; search them with recall_search.';
+
+/**
+ * Whether the recall_search tool is registered for this environment: its switch is on, and OMC_DISABLE_TOOLS does not name its group
+ * (the same two checks the tool registry makes).
+ */
+function recallSearchRegistered(env: NodeJS.ProcessEnv): boolean {
+  return memorySwitch('recallSearch', env) && !parseDisabledGroups(env.OMC_DISABLE_TOOLS ?? '').has(TOOL_CATEGORIES.RECALL);
+}
+
+/**
+ * The memory a subagent starts with: the rules. The approved decisions that match its task go into the task prompt instead (the PreToolUse
+ * hook), so the start does not repeat them. Null without OMC_MEMORY=1, in which case the memory module is not loaded at all, and when the
+ * memory fails or runs past SUBAGENT_MEMORY_LIMIT_MS: the start then goes on without it (fail-open).
+ */
+export async function subagentMemoryText(input: SubagentStartInput): Promise<string | null> {
+  if (!memorySwitch('memory', process.env)) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<null>(resolve => {
+    timer = setTimeout(() => resolve(null), SUBAGENT_MEMORY_LIMIT_MS);
+  });
+  try {
+    const rules = import('../memory-context/index.js').then(({ subagentRulesText }) => subagentRulesText({ cwd: input.cwd }));
+    return await Promise.race([rules, limit]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Handle SubagentStart hook: the tracker's start, with the subagent's memory and, while recall_search is registered, the decisions hint
+ * added to its start context under OMC_MEMORY=1. Without OMC_MEMORY=1 the tracker's output is returned as it is.
  */
 export async function handleSubagentStart(
   input: SubagentStartInput,
 ): Promise<HookOutput> {
-  return processSubagentStart(input);
+  const output = processSubagentStart(input);
+  const specific = output.hookSpecificOutput;
+  if (specific === undefined || !memorySwitch('memory', process.env)) return output;
+  const memory = await subagentMemoryText(input);
+  const hint = recallSearchRegistered(process.env) ? SUBAGENT_DECISIONS_HINT : null;
+  const added = [memory, hint].filter((part): part is string => !!part).join('\n\n');
+  if (added === '') return output;
+  return {
+    ...output,
+    hookSpecificOutput: { ...specific, additionalContext: `${specific.additionalContext ?? ''}\n\n${added}` },
+  };
 }
 
 /**

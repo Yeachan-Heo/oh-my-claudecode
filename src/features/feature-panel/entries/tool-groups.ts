@@ -4,6 +4,7 @@
  * closed list assigns them to this file.
  */
 
+import { CONTEXT_DEV_KEY_PATTERN } from '../../../tools/web-search/secrets.js';
 import type { GroupFile } from '../types.js';
 
 const file: GroupFile = {
@@ -546,7 +547,7 @@ const file: GroupFile = {
       id: 'tools-web',
       group: 'browser',
       title: 'Web search through a provider',
-      summary: 'Let Claude search the web with your own access to Brave, Perplexity, Exa, Tavily or a SearXNG server.',
+      summary: 'Search the web through Brave, Perplexity, Exa, Tavily, SearXNG or explicitly selected Context.dev.',
       switch: { kind: 'list', env: 'OMC_ENABLE_TOOLS', item: 'web' },
       whenUnset: { state: 'off' },
       effects: [
@@ -558,6 +559,13 @@ const file: GroupFile = {
         {
           kind: 'env',
           anyOf: ['BRAVE_API_KEY', 'PERPLEXITY_API_KEY', 'OPENROUTER_API_KEY', 'EXA_API_KEY', 'TAVILY_API_KEY', 'SEARXNG_BASE_URL'],
+          when: { env: 'OMC_WEB_SEARCH_PROVIDER', value: 'contextdev', ignoreCaseAndSpace: true, not: true },
+        },
+        {
+          kind: 'env',
+          anyOf: ['CONTEXT_DEV_API_KEY'],
+          pattern: CONTEXT_DEV_KEY_PATTERN,
+          when: { env: 'OMC_WEB_SEARCH_PROVIDER', value: 'contextdev', ignoreCaseAndSpace: true },
         },
       ],
       docs: 'docs/TOOLS.md',

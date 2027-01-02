@@ -9,7 +9,9 @@
  * The report holds the settings and numbers only: no question, answer or entry text. A participant whose program or
  * Ollama is missing is reported as skipped with the reason. A participant that fails while it runs is reported as failed
  * with its reason; the others are still measured and the exit code is 1. Only programs outside OMC are rivals, and only
- * questions of the eval split are scored. The private file must lie outside every git repository.
+ * questions of the eval split are scored. The decision measure, MRR@8 against a rival on the memory-compare sets, counts
+ * each scenario once; the eval-<lang> sets are a control and stay out of it. The private file must lie outside every git
+ * repository.
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -49,6 +51,9 @@ import {
   reciprocalRanks,
   type ResultItem,
   RRF_K,
+  type ScenarioDiff,
+  scenarioMrrDiff,
+  scenarioOf,
   type Split,
   summarize,
   type Summary,
@@ -135,6 +140,8 @@ const FIXTURE_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'fixture
 const DEFAULT_PHRASINGS = join(FIXTURE_DIR, 'phrasings.json');
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const PHRASINGS_RESERVED = ['model', 'questions', 'questionsSha256'];
+/** The name prefix of the eval-<lang> sets: memory-eval files, a control that stays out of the decision measure. */
+const EVAL_SET_PREFIX = 'eval-';
 /** The eval files of tests/fixtures/memory-eval, one per language; the set has no Korean file. */
 const EVAL_FIXTURE_DIR = join(FIXTURE_DIR, '..', 'memory-eval');
 /** Invented entries of the search-time measurement, all in one project. */
@@ -339,6 +346,36 @@ export function checkPhrasingsCurrent(phrasings: Phrasings, questions: readonly 
 }
 
 /**
+ * Checks that the memory-compare sets hold the same scenarios. Each scenario, the number its questions share across the
+ * languages, has one question in every set, with the same kind and split; each question id names its set's language. Without
+ * this check a scenario could weigh more in one language than in another. The errors name the scenario number only.
+ */
+export function checkScenarios(sets: readonly CompareDataset[]): void {
+  const seen = new Map<string, { kind: CompareKind; split: Split; languages: Set<string> }>();
+  for (const { language, queries } of sets) {
+    for (const query of queries) {
+      const scenario = scenarioOf(query.id);
+      if (!query.id.startsWith(`${language}-`) || scenario === query.id) {
+        fail(`public set ${language}`, 'a question id must be <language>-q<number>');
+      }
+      const entry = seen.get(scenario);
+      if (entry === undefined) {
+        seen.set(scenario, { kind: query.kind, split: query.split, languages: new Set([language]) });
+        continue;
+      }
+      if (entry.kind !== query.kind || entry.split !== query.split) {
+        fail(`scenario ${scenario}`, 'its languages disagree on kind or split');
+      }
+      if (entry.languages.has(language)) fail(`scenario ${scenario}`, `holds two questions in ${language}`);
+      entry.languages.add(language);
+    }
+  }
+  for (const [scenario, entry] of seen) {
+    if (entry.languages.size !== sets.length) fail(`scenario ${scenario}`, 'is missing in a language');
+  }
+}
+
+/**
  * One search per text of a question: its own text first, then its phrasings. The phrasings of a set are passed only for
  * the public sets; a private set is searched with its own texts only.
  */
@@ -371,6 +408,7 @@ export function judge(dataset: CompareDataset, searches: readonly Search[], hits
       query.kind === 'changed-decision' && query.expected.length === 1 ? byId.get(only ?? '')?.supersedes : undefined;
     return {
       kind: query.kind,
+      scenario: scenarioOf(query.id),
       split: query.split,
       answer: query.answer,
       expected: query.expected,
@@ -604,14 +642,16 @@ export interface NetGain {
 
 /** The conditions of one participant against one rival, counted on the eval split. */
 export interface RivalComparison {
-  /** Paired bootstrap of the reciprocal ranks at TOP_K over the combined eval set; null without questions. */
-  mrr8: PairedDiff | null;
-  /** Net gain on the sets of each language together: its public set and its eval-<lang> set, when there is one. */
+  /** MRR@8 paired by scenario (see scenarioMrrDiff) over the answerable eval questions of the memory-compare sets; null without questions. */
+  mrr8: ScenarioDiff | null;
+  /** Net gain on the sets of each language together: its public set and its eval-<lang> control set, when there is one. */
   netByLanguage: Record<string, NetGain>;
-  /** Net gain on all public sets together. */
+  /** Net gain on the memory-compare sets together. */
   combinedNet: NetGain;
   /** Net gain on the private set; null without a private set. */
   privateNet: NetGain | null;
+  /** MRR@8 paired by question over the answerable private questions, each a scenario of its own; null without a private set. */
+  privateMrr8: PairedDiff | null;
 }
 
 export interface ParticipantReport {
@@ -621,7 +661,7 @@ export interface ParticipantReport {
   sets?: Record<string, Summary>;
   /** Eval split only; null without a private set. */
   privateSet?: Summary | null;
-  /** Eval split of all public sets together, without the asOf questions. */
+  /** Eval split of the memory-compare sets together, without the asOf questions: the decision set, with each kind's hit rate. */
   combinedEval?: Summary;
   /** The asOf questions of all public sets, eval split; reported apart from combinedEval. */
   changedAsOf?: Summary;
@@ -638,6 +678,10 @@ export interface ParticipantReport {
   search1000?: SearchTiming | null;
 }
 
+function isEvalSet(name: string): boolean {
+  return name.startsWith(EVAL_SET_PREFIX);
+}
+
 /**
  * The sets of each language: its public set and its eval-<lang> set, when the run holds one. Keyed by language, in the
  * order of publicNames.
@@ -645,7 +689,7 @@ export interface ParticipantReport {
 export function languageSetsOf(publicNames: readonly string[]): Map<string, string[]> {
   const languages = new Map<string, string[]>();
   for (const name of publicNames) {
-    const language = name.startsWith('eval-') ? name.slice('eval-'.length) : name;
+    const language = isEvalSet(name) ? name.slice(EVAL_SET_PREFIX.length) : name;
     languages.set(language, [...(languages.get(language) ?? []), name]);
   }
   return languages;
@@ -669,20 +713,28 @@ export function participantReports(
     judgementsOf(outcome, names).filter(judgement => judgement.split === 'eval' && judgement.asOf !== undefined);
   const ran = outcomes.filter(outcome => outcome.status === 'ran');
   const rivals = ran.filter(outcome => !outcome.omc);
-  const combined = new Map(ran.map(outcome => [outcome.name, summarize(evalOf(outcome, publicNames))] as const));
+  // The memory-compare sets are the decision set; the eval-<lang> sets are a control and stay out of the combined figures.
+  const compareNames = publicNames.filter(name => !isEvalSet(name));
+  const combined = new Map(ran.map(outcome => [outcome.name, summarize(evalOf(outcome, compareNames))] as const));
   const languages = languageSetsOf(publicNames);
   const netOf = (outcome: ParticipantOutcome, against: ParticipantOutcome, names: readonly string[]): NetGain => ({
     hit3: netGain(hitFlags(evalOf(outcome, names), 3), hitFlags(evalOf(against, names), 3)),
     hit8: netGain(hitFlags(evalOf(outcome, names), TOP_K), hitFlags(evalOf(against, names), TOP_K)),
   });
-  const compare = (outcome: ParticipantOutcome, rival: ParticipantOutcome): RivalComparison => ({
-    mrr8: pairedBootstrap(reciprocalRanks(evalOf(outcome, publicNames)), reciprocalRanks(evalOf(rival, publicNames))),
-    netByLanguage: Object.fromEntries(
-      [...languages].map(([language, names]) => [language, netOf(outcome, rival, names)] as const),
-    ),
-    combinedNet: netOf(outcome, rival, publicNames),
-    privateNet: outcome.sets?.has('private') === true ? netOf(outcome, rival, ['private']) : null,
-  });
+  const compare = (outcome: ParticipantOutcome, rival: ParticipantOutcome): RivalComparison => {
+    const hasPrivate = outcome.sets?.has('private') === true;
+    return {
+      mrr8: scenarioMrrDiff(evalOf(outcome, compareNames), evalOf(rival, compareNames)),
+      netByLanguage: Object.fromEntries(
+        [...languages].map(([language, names]) => [language, netOf(outcome, rival, names)] as const),
+      ),
+      combinedNet: netOf(outcome, rival, compareNames),
+      privateNet: hasPrivate ? netOf(outcome, rival, ['private']) : null,
+      privateMrr8: hasPrivate
+        ? pairedBootstrap(reciprocalRanks(evalOf(outcome, ['private'])), reciprocalRanks(evalOf(rival, ['private'])))
+        : null,
+    };
+  };
 
   const reports: Record<string, ParticipantReport> = {};
   for (const outcome of outcomes) {
@@ -730,8 +782,9 @@ async function main(): Promise<void> {
     const lang = basename(file, '.json');
     if (dirname(file) !== EVAL_FIXTURE_DIR || !options.languages.includes(lang)) continue;
     const label = `eval set ${lang}`;
-    datasets.push({ name: `eval-${lang}`, isPublic: true, dataset: readEvalFile(file, label, lang) });
+    datasets.push({ name: `${EVAL_SET_PREFIX}${lang}`, isPublic: true, dataset: readEvalFile(file, label, lang) });
   }
+  checkScenarios(datasets.filter(item => item.isPublic && !isEvalSet(item.name)).map(item => item.dataset));
   if (options.privateFile !== null) {
     assertOutsideGit(options.privateFile);
     datasets.push({ name: 'private', isPublic: false, dataset: readDatasetFile(options.privateFile, 'private set') });

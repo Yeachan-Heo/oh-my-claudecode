@@ -375,3 +375,56 @@ describe('notReviewedListGapOf', () => {
     }
   });
 });
+
+describe('not-reviewed list shape', () => {
+  const SHA = 'a'.repeat(64);
+
+  // The key under which this project's list is stored.
+  function projectKey(): string {
+    const project = resolveProject(root);
+    if (project === null) throw new Error('the project is not registered');
+    return projectStorageKey(project);
+  }
+
+  const BROKEN_LISTS: Array<[string, () => unknown]> = [
+    ['a wrong schemaVersion', () => ({ schemaVersion: 2, projects: {} })],
+    ['no projects object', () => ({ schemaVersion: 1 })],
+    ['a projects list instead of an object', () => ({ schemaVersion: 1, projects: [] })],
+    ['a list instead of the document', () => []],
+    ['a project record that is a list', () => ({ schemaVersion: 1, projects: { [projectKey()]: [] } })],
+    ['a project record with no pending list', () => ({ schemaVersion: 1, projects: { [projectKey()]: {} } })],
+    ['a pending object instead of a list', () => ({ schemaVersion: 1, projects: { [projectKey()]: { pending: {} } } })],
+    ['an empty entry identifier', () => ({ schemaVersion: 1, projects: { [projectKey()]: { pending: [{ entryId: '', sha256: SHA }] } } })],
+    ['an uppercase sha256', () => ({ schemaVersion: 1, projects: { [projectKey()]: { pending: [{ entryId: 'deploy-thursday.md', sha256: SHA.toUpperCase() }] } } })],
+    ['a pending entry with no sha256', () => ({ schemaVersion: 1, projects: { [projectKey()]: { pending: [{ entryId: 'deploy-thursday.md' }] } } })],
+    ['a broken record under a __proto__ key', () => ({ schemaVersion: 1, projects: { ['__proto__']: [] } })],
+  ];
+
+  it.each(BROKEN_LISTS)('shows nothing for a list with %s, and leaves it unchanged', async (_label, build) => {
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive('d1', THURSDAYS)] }));
+    mkdirSync(dirname(transitionStorePath()), { recursive: true });
+    const damaged = JSON.stringify(build());
+    writeFileSync(transitionStorePath(), damaged);
+
+    expect(await notReviewed()).toEqual([]);
+    expect(readFileSync(transitionStorePath())).toEqual(Buffer.from(damaged));
+  });
+
+  it('reads a list with unknown keys in the document, the project record and the entries', async () => {
+    await saveProjectMemory(root, projectMemory({ userDirectives: [directive('d1', THURSDAYS)] }));
+    expect(await notReviewed()).toEqual([THURSDAYS]);
+
+    const list = JSON.parse(readFileSync(transitionStorePath(), 'utf8')) as {
+      note?: string;
+      projects: Record<string, { note?: string; pending: Array<{ note?: string }> }>;
+    };
+    list.note = 'kept';
+    for (const record of Object.values(list.projects)) {
+      record.note = 'kept';
+      for (const entry of record.pending) entry.note = 'kept';
+    }
+    writeFileSync(transitionStorePath(), JSON.stringify(list));
+
+    expect(await notReviewed()).toEqual([THURSDAYS]);
+  });
+});

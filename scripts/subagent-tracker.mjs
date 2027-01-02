@@ -34,9 +34,10 @@ async function agentPoolEnabled() {
 }
 
 // Time cap of the agent pool step (ms). SubagentStart and PostToolUseFailure have the shortest
-// manifest timeout of the hooks that run this step, 3 s. run.cjs stops a hook 1.5 s before its
-// manifest timeout on Windows, and the rest of the hook runs after this step, so 1 s leaves about
-// 0.5 s for it there.
+// manifest timeout of the hooks that run this step, 3 s. run.cjs stops such a hook 0.5 s before
+// that timeout on every platform (inner budget 2.5 s). The rest of the hook runs after this step,
+// and a SubagentStart also reads its memory then (up to 1 s), so with the pool and the memory both
+// on, the hook can pass its budget.
 const AGENT_POOL_STEP_LIMIT_MS = 1000;
 let agentPoolStepTimedOut = false;
 
@@ -252,12 +253,12 @@ async function main() {
       const { decideVerdictGate } = await import('./lib/verdict-gate.mjs');
       verdictBlock = decideVerdictGate(data, process.env, { auditValid });
     }
-    const { processSubagentStart, handleSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
+    const { handleSubagentStart, handleSubagentStop } = await import('../dist/hooks/subagent-tracker/index.js');
 
     let result;
     if (action === 'start') {
       await adoptAgentDeclaration(data);
-      result = await processSubagentStart(data);
+      result = await handleSubagentStart(data);
     } else if (action === 'stop') {
       // A declared step that is due goes to the subagent, which keeps working: the stop is not answered here and its reservation stays.
       const step = await nextAgentStep(data);

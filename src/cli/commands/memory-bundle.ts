@@ -47,6 +47,7 @@ import { resolveSessionStateAnchor } from '../../lib/worktree-paths.js';
 import { GBRAIN_IMPORT_DEFAULT_LIMIT, importGbrainPages } from '../../features/memory-bundle/gbrain-import.js';
 import { normalizeGbrainBin, normalizeGbrainPrefix } from '../../features/memory-publish/gbrain.js';
 import { importReverieDb, type ReverieImportReport } from '../../features/memory-bundle/reverie-import.js';
+import { exportReverieCopy } from '../../features/memory-bundle/reverie-export.js';
 import { createInterface } from 'node:readline/promises';
 
 const LOCK_TIMEOUT_MS = 5_000;
@@ -180,11 +181,61 @@ export interface MemoryExportOptions {
   jsonl?: string;
   /** Keep the earlier versions of the pages in the bundle (with --out or --json-file). */
   history?: boolean;
+  /** The export target. Only `reverie` is known: a copy of the reverie database with the library's changes. */
+  to?: string;
+  /** reverie: the reverie database to copy (read only). */
+  file?: string;
+  /** reverie: only pages changed on or after this date or time; a date alone is UTC. */
+  since?: string;
 }
 
-/** `omc memory export --out <dir>`, `--json-file <file>` or `--jsonl <file>`: writes the memory set with a new bundle id, or as JSON Lines. */
+const SINCE_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const SINCE_TIME = /^\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(\.\d+)?([Zz]|[+-]\d{2}:\d{2})$/;
+
+/**
+ * `--since`: a date (UTC) or a time with an offset (RFC 3339). A time without an offset is refused, so it is not read as local time. A time in
+ * the future is refused.
+ */
+function parseSince(text: string | undefined): Date | null {
+  if (text === undefined) return null;
+  if (!SINCE_DATE.test(text) && !SINCE_TIME.test(text)) {
+    throw new Error(`--since takes a date (YYYY-MM-DD) or a time with an offset (RFC 3339): ${text}`);
+  }
+  const time = Date.parse(text);
+  if (!Number.isFinite(time)) throw new Error(`--since is not a date: ${text}`);
+  if (time > Date.now()) throw new Error(`--since is in the future: ${text}`);
+  return new Date(time);
+}
+
+/** `omc memory export --to reverie --file <db> --out <copy> [--since <date>]`: writes a copy of the reverie database with the library's changes. */
+function reverieExportCommand(options: MemoryExportOptions): number {
+  if (options.to !== 'reverie') throw new Error(`--to ${options.to ?? ''} is not a target; the only target is reverie`);
+  if (options.file === undefined) throw new Error('give the reverie database to copy with --file <db>');
+  if (options.out === undefined) throw new Error('give the copy to write with --out <copy>');
+  if (options.jsonl !== undefined || options.jsonFile !== undefined || options.history === true) {
+    throw new Error('--to reverie does not combine with --jsonl, --json-file or --history');
+  }
+  const report = exportReverieCopy({
+    projectRoot: projectRootOf(options.project),
+    dbPath: resolve(options.file),
+    outPath: resolve(options.out),
+    since: parseSince(options.since),
+  });
+  for (const item of report.skipped) console.error(`skipped: ${item}`);
+  for (const id of report.unresolved) console.error(`unresolved replacement: ${id}`);
+  console.log(`exported reverie copy ${report.outPath} (schema ${report.schemaVersion}): ${report.created} created, ${report.updated} updated, ${report.unchanged} unchanged, ${report.withdrawn} withdrawn, ${report.removed} removed`);
+  console.log(`${report.vectorsMarked} vectors cleared: recompute them with reverie reindex on the copy`);
+  console.log(`original unchanged: sha256 ${report.sourceSha256}`);
+  return 0;
+}
+
+/** `omc memory export --out <dir>`, `--json-file <file>`, `--jsonl <file>` or `--to reverie --file <db> --out <copy>`: writes the memory set with a new bundle id, as JSON Lines, or a reverie copy. */
 export async function memoryExportCommand(options: MemoryExportOptions): Promise<number> {
   try {
+    if (options.to === undefined && (options.file !== undefined || options.since !== undefined)) {
+      throw new Error('--file and --since go with --to reverie');
+    }
+    if (options.to !== undefined) return reverieExportCommand(options);
     if (options.jsonl !== undefined) {
       if (options.out !== undefined || options.jsonFile !== undefined) throw new Error('give --jsonl alone, or --out <dir> or --json-file <file>');
       if (options.history === true) throw new Error('--history applies to --out and --json-file, not to --jsonl');
@@ -826,8 +877,11 @@ export function memorySyncStatusCommand(options: MemorySyncStatusOptions): numbe
 export function registerMemoryBundleCommands(memoryCmd: Command): void {
   memoryCmd
     .command('export')
-    .description('Write the memory set as a portable bundle (a directory, or one JSON file with --json-file), or the current pages as JSON Lines with --jsonl')
-    .option('--out <dir>', 'Bundle directory to write')
+    .description('Write the memory set as a portable bundle (a directory, or one JSON file with --json-file), the current pages as JSON Lines with --jsonl, or a copy of the reverie database with --to reverie')
+    .option('--out <dir>', 'Bundle directory to write; with --to reverie, the copy of the reverie database to write')
+    .option('--to <target>', 'Export target: reverie writes a copy of the reverie database that carries the library changes')
+    .option('--file <db>', 'reverie: the reverie database to copy (read only)')
+    .option('--since <date>', 'reverie: only pages changed on or after this date (UTC) or time with an offset')
     .option('--json-file <file>', 'Write the bundle as one JSON file instead')
     .option('--jsonl <file>', 'Write the current pages as JSON Lines, one entry per line (not with --history)')
     .option('--history', 'Keep the earlier versions of the pages (with --out or --json-file)')

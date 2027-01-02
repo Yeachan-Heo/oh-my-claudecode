@@ -252,6 +252,7 @@ import {
   composeInitialInbox,
   ensureWorkerStateDir,
   packagesNeedInstallNote,
+  workerMemoryText,
   writeWorkerOverlay,
   generateTriggerMessage,
   generatePromptModeStartupPrompt,
@@ -11465,6 +11466,13 @@ export async function startTeamV2(
 
     // Set up worker state dirs and overlays (with v2 CLI API instructions)
     try {
+      const overlayTasks = config.tasks.map((t, idx) => ({
+        id: String(idx + 1),
+        subject: t.subject,
+        description: t.description,
+      }));
+      // Every worker of the start has the same tasks, so the memory is read once for all of them.
+      const taskMemory = await workerMemoryText({ cwd: leaderCwd, tasks: overlayTasks });
       for (let i = 0; i < workerNames.length; i++) {
         const wName = workerNames[i];
         const prepared = preparedLaunches.get(wName);
@@ -11476,16 +11484,13 @@ export async function startTeamV2(
           prepared.role,
         );
         const worktree = workerWorktrees.get(wName);
+        // The overlay of a remote worker is copied to its host, so that copy carries no memory.
         const overlayPath = await writeWorkerOverlay({
           teamName: sanitized,
           workerName: wName,
           agentType: prepared.agentType,
           ...(prepared.transport ? { transport: prepared.transport } : {}),
-          tasks: config.tasks.map((t, idx) => ({
-            id: String(idx + 1),
-            subject: t.subject,
-            description: t.description,
-          })),
+          tasks: overlayTasks,
           cwd: leaderCwd,
           ...(bootstrapInstructions ? { bootstrapInstructions } : {}),
           instructionStateRoot: workerInstructionStateRoot(
@@ -11501,7 +11506,7 @@ export async function startTeamV2(
           // packagesNotLinked is set only when linking was requested, so no extra gate is needed.
           ...(packagesNeedInstallNote(worktree?.packagesNotLinked) ? { packagesNotLinked: true } : {}),
           ...(workspaceRepos !== undefined ? { workspaceRepoNames: workspaceRepos.map((repo) => repo.name) } : {}),
-        });
+        }, prepared.remote === undefined ? taskMemory : null);
         // A remote worker's commits merge back fast-forward only; an installed root AGENTS.md here would block that merge.
         if (worktree && prepared.remote === undefined) {
           const overlayContent = await readFile(overlayPath, "utf-8");

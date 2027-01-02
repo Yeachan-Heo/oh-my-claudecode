@@ -50,7 +50,7 @@ import { isSharedMemoryEnabled } from '../lib/shared-memory.js';
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { TOOL_CATEGORIES, type ToolCategory } from '../constants/index.js';
 import { filterDisabledTools, filterOnlyTools, parseOnlyTools, tagCategory } from './disable-tools.js';
-import { resolveClientProject } from '../features/memory/projects.js';
+import { callDirectoryOf, inCallDirectory } from './client-project.js';
 import { hardenWindowsExeSearch } from '../utils/windows-search.js';
 import { OPT_IN_GROUPS } from '../../scripts/lib/tool-groups.mjs';
 import { getCustomTools } from '../tools/custom/state.js';
@@ -200,33 +200,33 @@ export function buildAllTools(env: OptInEnv = process.env): ToolDef[] {
 
 /**
  * The tools the standalone server lists and calls. Without OMC_ONLY_TOOLS these are all the built-in tools. With it, only the
- * tools of the named group remain, and with OMC_MEMORY_PROJECT too, the group's tools run in the project that variable names. An
- * unknown group throws, so a server started with it does not start. The environment is passed in so tests can build the list
- * for any setting without changing process.env.
+ * tools of the named group remain, and each call of them runs in its own directory (client-project.ts). An unknown group throws,
+ * so a server started with it does not start. The environment and the start directory are passed in so tests can build the list
+ * for any setting without changing process.env or the working directory.
  */
-export function standaloneTools(env: OptInEnv = process.env): ToolDef[] {
+export function standaloneTools(env: OptInEnv = process.env, startDirectory?: string): ToolDef[] {
   const group = parseOnlyTools(env.OMC_ONLY_TOOLS);
   const built = buildAllTools(group === undefined ? env : onlyToolsEnv(env));
   const tools = filterOnlyTools(built, group);
-  if (group === undefined || env.OMC_MEMORY_PROJECT === undefined) return tools;
-  return tools.map((tool) => bindToMemoryProject(tool, env));
+  if (group === undefined) return tools;
+  const start = startDirectory ?? process.cwd();
+  return tools.map((tool) => bindToCallDirectory(tool, env, start));
 }
 
 /**
- * A tool of the memory group, run in the project that OMC_MEMORY_PROJECT names. Each call resolves that project again, and a call
- * whose project is refused is answered with the reason. The workingDirectory of the call is replaced, so it cannot move the call to
- * another project.
+ * A tool of the memory group, run in the directory of its call. The directory is settled when the call starts; a call whose directory
+ * is refused is answered with the reason. The workingDirectory of the call is replaced, so it cannot move the call to another directory.
  */
-function bindToMemoryProject(tool: ToolDef, env: OptInEnv): ToolDef {
+function bindToCallDirectory(tool: ToolDef, env: OptInEnv, startDirectory: string): ToolDef {
   return {
     ...tool,
     handler: async (args, options) => {
-      const project = resolveClientProject(env, process.cwd());
-      if (!project.ok) {
-        return { content: [{ type: 'text' as const, text: `Memory refused: ${project.reason}` }], isError: true };
+      const directory = callDirectoryOf(env, startDirectory);
+      if (!directory.ok) {
+        return { content: [{ type: 'text' as const, text: `Memory refused: ${directory.reason}` }], isError: true };
       }
-      const input = { ...(typeof args === 'object' && args !== null ? args : {}), workingDirectory: project.project.root };
-      return options === undefined ? tool.handler(input) : tool.handler(input, options);
+      const input = { ...(typeof args === 'object' && args !== null ? args : {}), workingDirectory: directory.directory };
+      return inCallDirectory(directory.directory, () => (options === undefined ? tool.handler(input) : tool.handler(input, options)));
     },
   };
 }
@@ -244,19 +244,14 @@ function memorySwitchUnset(env: OptInEnv): boolean {
 
 /**
  * Prepares this process for the group named in OMC_ONLY_TOOLS. standalone-server.ts calls it at start, before it builds the list;
- * importing this module does not. The handlers read process.env, so the memory switch is set there too. With OMC_MEMORY_PROJECT
- * naming a project that resolves, the process starts in that project: the memory tools then take it for their own repository, and
- * the checks against foreign repositories stay as they are. A project that does not resolve is left alone, and the tools refuse
- * each call with the reason.
+ * importing this module does not. The handlers read process.env, so the memory switch is set there too. The Windows executable search
+ * is hardened, because a call of the group may run git by its bare name. The working directory is never changed: each call runs in
+ * its own directory (client-project.ts).
  */
 export function prepareOnlyToolsProcess(env: OptInEnv = process.env): void {
   if (parseOnlyTools(env.OMC_ONLY_TOOLS) === undefined) return;
   if (memorySwitchUnset(env)) env.OMC_MEMORY = '1';
-  if (env.OMC_MEMORY_PROJECT === undefined) return;
-  // resolveClientProject spawns git by bare name; harden the Windows lookup before it runs.
   hardenWindowsExeSearch();
-  const project = resolveClientProject(env, process.cwd());
-  if (project.ok) process.chdir(project.project.root);
 }
 
 /** All tools of the standalone server, read from process.env when the module loads. */

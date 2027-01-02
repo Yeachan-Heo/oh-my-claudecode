@@ -37,8 +37,8 @@
  * the team folder, where it is named in skipped and the rest of the purge goes on.
  * Nothing outside the memory of the project, the global library and the registered projects is removed, except the approval
  * of the entry in the global store: this project's approval for a project entry, the library's approval for a global entry.
- * A change that fails in another registered project, and a team folder that cannot be read, are named in the result and the rest
- * of the purge goes on; a change that fails in this project or in the library stops the purge.
+ * A change that fails in another registered project is named in the result and the rest of the purge goes on; a change that fails in
+ * this project or in the library stops the purge and is returned as the error of the result, with the items that did not run.
  */
 
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, type Stats, unlinkSync } from 'fs';
@@ -57,6 +57,7 @@ import {
   listPages,
   readPage,
   serializePage,
+  titleToSlug,
   updateIndexUnsafe,
   withWikiLock,
   type WikiRoot,
@@ -66,7 +67,8 @@ import { approvalStorePath, GLOBAL_STORAGE_KEY, revokeApproval, revokeGlobalAppr
 import { globalWikiOf } from './global.js';
 import { listProjects, projectStorageKey, resolveProject } from './projects.js';
 import { listPublishQueue, publishQueueDir, readPublishEntry } from '../memory-publish/queue.js';
-import { teamCopiesOfEntry } from './team.js';
+import { teamCopiesOfEntry, teamSharedFolderOf } from './team.js';
+import { readTeamKeys, teamTagIn } from './team-link.js';
 
 /** Thrown when a purge is refused: a bad id, a link on the way, or a project that cannot be placed. Nothing is removed. */
 export class PurgeError extends Error {}
@@ -75,10 +77,15 @@ export class PurgeError extends Error {}
 export type PurgeScope = 'project' | 'global';
 
 /**
- * A place whose memory could not be read, with the reason: a registered project, or the team folder of this project. Its text is
- * not checked.
+ * What a skipped place is: another registered project whose memory could not be read; another registered project where a change failed,
+ * so the entry is still in it; a copy of this entry in the team folder that cannot be matched because the team key file is missing; a
+ * team folder file that cannot be read.
  */
+export type PurgeSkipKind = 'project' | 'failed' | 'without-keys' | 'unreadable';
+
+/** A place whose memory could not be read or changed, with the reason. Its text is not checked. */
 export interface PurgeSkip {
+  kind: PurgeSkipKind;
   path: string;
   reason: string;
 }
@@ -125,10 +132,12 @@ export interface PurgePlan {
 export interface PurgeResult {
   /** Items the run changed, in the order it ran them */
   done: PurgeItem[];
-  /** Items that still hold the entry. Empty when the purge is complete. */
+  /** Items that still hold the entry. Empty when the purge is complete. After a stop, the items from the stop on, none of them changed. */
   remaining: PurgeItem[];
   /** Items of other registered projects that could not be changed, with the reason. The rest of the purge ran. */
   skipped: PurgeSkip[];
+  /** Why the run stopped in this project, when it did. The items after the stop did not run. */
+  error?: string;
 }
 
 /** What a plan names, without its items. */
@@ -174,7 +183,6 @@ const INDEX_FILE = 'index.md';
 const ARCHIVE_DIR = 'archive';
 const CLAIMS_DIR = 'claims';
 const OMC_DIR = '.omc';
-const SHARED_DIR = 'wiki-shared';
 const RESERVED_NAMES = new Set(['index.md', 'log.md', 'environment.md', 'schema.md']);
 const CLAIM_LINK_FIELDS = ['subject', 'from', 'to'] as const;
 const RECALL_MAPS = ['injected', 'freeInjected', 'pointed', 'seen'] as const;
@@ -213,7 +221,8 @@ function placeOf(project: string, scope: PurgeScope): { root: string; stateRoot:
 
 /**
  * Runs the items of a plan, in order. Each item is checked again when it runs; an item that is already gone is skipped. An item of another
- * registered project that cannot be changed is named in `skipped` and the run goes on.
+ * registered project that cannot be changed is named in `skipped` and the run goes on. An item of this project or the library that fails
+ * stops the run: the result holds the error, the items already done and the items that did not run. A run that is repeated finishes the rest.
  */
 export function purgeEntry(plan: PurgePlan): PurgeResult {
   const checked: PurgePlan = { ...plan, id: entryIdOf(plan.id) };
@@ -224,13 +233,14 @@ export function purgeEntry(plan: PurgePlan): PurgeResult {
   }
   const done: PurgeItem[] = [];
   const skipped: PurgeSkip[] = [];
-  for (const item of sorted(checked.items)) {
+  const queue = sorted(checked.items);
+  for (const [index, item] of queue.entries()) {
     const other = otherRootOf(checked, item);
     try {
       if (applyItem(checked, item)) done.push(item);
     } catch (error) {
-      if (other === null) throw error;
-      skipped.push({ path: other, reason: errorMessage(error) });
+      if (other === null) return { done, remaining: queue.slice(index), skipped, error: errorMessage(error) };
+      skipped.push({ kind: 'failed', path: other, reason: errorMessage(error) });
     }
   }
   return { done, remaining: scan(checked).items, skipped };
@@ -285,7 +295,7 @@ function otherStateRootsOf(stateRoot: string | null): { roots: string[]; skipped
       try {
         other = memoryStateRoot(checkout.path);
       } catch (error) {
-        skipped.push({ path: checkout.path, reason: errorMessage(error) });
+        skipped.push({ kind: 'project', path: checkout.path, reason: errorMessage(error) });
         continue;
       }
       const real = realpathOrNull(other);
@@ -333,7 +343,7 @@ function scan(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] }
     try {
       items.push(...stateItems(target, stateRoot, folders, keys));
     } catch (error) {
-      skipped.push({ path: stateRoot, reason: errorMessage(error) });
+      skipped.push({ kind: 'project', path: stateRoot, reason: errorMessage(error) });
     }
   }
   if (target.scope === 'global') items.push(...libraryIndexItems(folders));
@@ -420,16 +430,57 @@ function predecessorsOf(target: PurgeTarget, folders: readonly string[]): PurgeI
 }
 
 /**
+ * The stems a team copy of the entry can be recognised by when there is no key file: its id, and the slug of its title. team.ts names
+ * a copy after the title as masked at share, so a copy whose title had a masked part is not recognised this way.
+ */
+function copyStemsOf(target: PurgeTarget): string[] {
+  const title = readPage(wikiOf(target), target.id)?.frontmatter.title;
+  return title === undefined ? [stemOf(target.id)] : [stemOf(target.id), titleToSlug(title).replace(/\.md$/, '')];
+}
+
+/**
+ * True when a team file with this tag has the name of a copy of the entry: the entry's id as the whole name (the format before copies
+ * carried their title), or its id or title slug followed by the first eight characters of the tag.
+ */
+function isCopyNameOf(name: string, tag: string, id: string, stems: readonly string[]): boolean {
+  return name === id || stems.some(stem => name === `${stem}-${tag.slice(0, 8)}.md`);
+}
+
+/**
  * The team copies of a project entry: every team file of the shared folder that carries the entry's tag for a key of this memory, under
- * any name. The tag comes from the id and the keys, so the copies are found with or without the page and its archived copy. A link in
- * the shared folder, or a folder or key file that cannot be read, is named in skipped, and the rest of the purge goes on.
+ * any name. The tag comes from the id and the keys, so the copies are found with or without the page and its archived copy.
+ * A link in the shared folder, or a folder or key file that cannot be read, is named in skipped as unreadable, and the rest of the purge
+ * goes on. Without a key file a tagged file cannot be matched by its tag: it is named in skipped as a copy without a key only when its
+ * name is a copy name of the entry (isCopyNameOf), so a copy of another entry stays unnamed. A file that cannot be read is named as
+ * unreadable, since its tag is not known.
  */
 function teamCopyItems(target: PurgeTarget): { items: PurgeItem[]; skipped: PurgeSkip[] } {
+  const folder = teamSharedFolderOf(target.root);
   try {
     const items = teamCopiesOfEntry(target.root, target.id).map((copy): PurgeItem => ({ kind: 'shared', path: copy.path }));
-    return { items, skipped: [] };
+    const skipped: PurgeSkip[] = [];
+    if (existsSync(folder)) {
+      const keys = readTeamKeys(target.root);
+      const stems = keys.length === 0 ? copyStemsOf(target) : [];
+      for (const name of readdirSync(folder).sort()) {
+        if (!isPageFilename(name)) continue;
+        const path = join(folder, name);
+        let text: string;
+        try {
+          text = readFileSync(path, 'utf-8');
+        } catch (error) {
+          skipped.push({ kind: 'unreadable', path, reason: errorMessage(error) });
+          continue;
+        }
+        const tag = teamTagIn(text);
+        if (keys.length === 0 && tag !== null && isCopyNameOf(name, tag, target.id, stems)) {
+          skipped.push({ kind: 'without-keys', path, reason: 'no team key file, so this copy cannot be matched to an entry' });
+        }
+      }
+    }
+    return { items, skipped };
   } catch (error) {
-    return { items: [], skipped: [{ path: join(target.root, OMC_DIR, SHARED_DIR), reason: errorMessage(error) }] };
+    return { items: [], skipped: [{ kind: 'unreadable', path: folder, reason: errorMessage(error) }] };
   }
 }
 

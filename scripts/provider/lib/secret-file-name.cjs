@@ -18,6 +18,6 @@ const AUTO_COMMIT = new RegExp(
 
 // Key files refused as input that leaves the machine (advisor, webchat, Telegram, offload_task) and in a session audit.
 // The callers fold the name to lower case first.
-const SHARED_INPUT = /^\.env(\.|$)|\.pem$|^id_rsa(\.|$)/;
+const SHARED_INPUT = /^\.env|\.pem$|^id_rsa/;
 
 module.exports = { AUTO_COMMIT, SHARED_INPUT };

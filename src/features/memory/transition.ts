@@ -14,10 +14,10 @@
  */
 import { accessSync, constants, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { z } from 'zod';
 import { identifiedDirectivesOf, identifiedNotesOf, isAutomaticNote, type EligibleItem } from '../../hooks/memory-recall/candidates.js';
 import { atomicWriteJsonSync } from '../../lib/atomic-write.js';
 import { lockPathFor, withFileLockSync } from '../../lib/file-lock.js';
+import { arrayOf, isNonEmptyString, isRecord, isSha256 } from '../../lib/stored-shape.js';
 import { isDirectiveActive } from '../../hooks/project-memory/directive-lifecycle.js';
 import { loadProjectMemory, readableMemoryPath } from '../../hooks/project-memory/storage.js';
 import type { ProjectMemory } from '../../hooks/project-memory/types.js';
@@ -82,19 +82,37 @@ interface Snapshot {
   readonly key: string | null;
 }
 
-const SHA256_PATTERN = /^[0-9a-f]{64}$/;
 const STORE_FILE = 'not-reviewed.json';
 const STORE_LOCK_TIMEOUT_MS = 5000;
 
-const storeSchema = z.object({
-  schemaVersion: z.literal(1),
-  projects: z.record(
-    z.string(),
-    z.object({
-      pending: z.array(z.object({ entryId: z.string().min(1), sha256: z.string().regex(SHA256_PATTERN) })),
-    }),
-  ),
-});
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function pendingEntryOf(value: unknown): PendingEntry | null {
+  if (!isRecord(value)) return null;
+  const { entryId, sha256 } = value;
+  if (!isNonEmptyString(entryId) || !isSha256(sha256)) return null;
+  return { entryId, sha256 };
+}
+
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function projectPendingOf(value: unknown): ProjectPending | null {
+  if (!isRecord(value)) return null;
+  const pending = arrayOf(value.pending, pendingEntryOf);
+  return pending === null ? null : { pending };
+}
+
+// Hooks load this module from an install without node_modules, so it checks by hand instead of with zod.
+function storeOf(value: unknown): TransitionStore | null {
+  if (!isRecord(value) || value.schemaVersion !== 1 || !isRecord(value.projects)) return null;
+  const listed = value.projects;
+  const projects: Record<string, ProjectPending> = {};
+  for (const key of Object.keys(listed)) {
+    const project = projectPendingOf(listed[key]);
+    if (project === null) return null;
+    // Checked like the others but not kept: a __proto__ key would change the map's prototype instead of adding an entry.
+    if (key !== '__proto__') projects[key] = project;
+  }
+  return { schemaVersion: 1, projects };
+}
 
 export function transitionStorePath(): string {
   return getGlobalOmcStatePath('memory', STORE_FILE);
@@ -116,9 +134,9 @@ function readStore(): TransitionStore {
   } catch {
     throw damaged;
   }
-  const parsed = storeSchema.safeParse(json);
-  if (!parsed.success) throw damaged;
-  return parsed.data;
+  const store = storeOf(json);
+  if (store === null) throw damaged;
+  return store;
 }
 
 // Runs mutate on the list under the file lock and writes it back when mutate changed it. A throw from mutate writes nothing.

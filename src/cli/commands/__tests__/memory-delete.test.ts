@@ -6,7 +6,7 @@
 import { Command } from 'commander';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 import { approveEntry, approveGlobalEntry, isApproved, isGlobalApproved } from '../../../features/memory/approvals.js';
 import { createEntry, readEntry, replaceEntry } from '../../../features/memory/entries.js';
@@ -25,6 +25,8 @@ import { shareEntry } from '../../../features/memory/team.js';
 import { sha256Hex } from '../../../hooks/wiki/history.js';
 import { memoryStateRoot } from '../../../lib/memory-location.js';
 import { clearWorktreeCache } from '../../../lib/worktree-paths.js';
+import { getNotepadPath } from '../../../hooks/notepad/index.js';
+import { MEMORY_STORES } from '../../../features/memory/stores.js';
 import { type DeleteConsent, memoryDeleteCommand, registerMemoryDeleteCommand } from '../memory-delete.js';
 
 vi.mock('../../../features/memory/purge-copies.js', () => ({
@@ -318,7 +320,7 @@ describe('memory delete: partial failure', () => {
     vi.mocked(purgeEntry).mockImplementationOnce(plan => ({
       ...realPurge.purgeEntry(plan),
       remaining: [{ kind: 'recall', path: join(other, 'state', 'memory-recall.json') }],
-      skipped: [{ path: other, reason: 'EACCES: permission denied' }],
+      skipped: [{ kind: 'failed', path: other, reason: 'EACCES: permission denied' }],
     }));
     expect(await memoryDeleteCommand(id, { project, yes: true, alsoBackups: true })).toBe(1);
     expect(readEntry(project, id)).toBeNull();
@@ -326,8 +328,10 @@ describe('memory delete: partial failure', () => {
     expect(logged()).toContain('Commit that removal');
     expect(purgeCopies).toHaveBeenCalledWith(expect.objectContaining({ removable: [SNAPSHOT] }));
     expect(logged()).toContain('Removed the text from 1 backup copy(ies).');
-    expect(errored()).toContain(`Project memory not changed: ${other}: EACCES: permission denied`);
-    expect(errored()).toContain('Not every project was changed');
+    expect(errored()).toContain('Projects where the change failed:');
+    expect(errored()).toContain(`  ${other}: EACCES: permission denied`);
+    expect(errored()).toContain('The change failed in the places listed above: the entry is still in them.');
+    expect(errored()).not.toContain('Not everything was checked');
     expect(errored()).not.toContain('memory delete failed');
   });
 
@@ -342,6 +346,95 @@ describe('memory delete: partial failure', () => {
     expect(errored()).toContain('Still there:');
     expect(errored()).toContain(id);
     expect(readEntry(project, id)).not.toBeNull();
+  });
+
+  it('stops part way with the error, names the team copy it removed, and a repeated run finishes the rest', async () => {
+    const id = seed();
+    const copy = shareEntry(project, id).path;
+    const realPurge = await vi.importActual<typeof import('../../../features/memory/purge.js')>('../../../features/memory/purge.js');
+    // The team copy goes first; the run then stops before the page is removed.
+    vi.mocked(purgeEntry).mockImplementationOnce(plan => {
+      const first = realPurge.purgeEntry({ ...plan, items: plan.items.filter(item => item.kind === 'shared') });
+      return { ...first, remaining: plan.items.filter(item => item.kind !== 'shared'), error: 'wiki lock busy' };
+    });
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+    expect(existsSync(copy)).toBe(false);
+    expect(logged()).toContain('Commit that removal');
+    expect(errored()).toContain('wiki lock busy');
+    expect(errored()).toContain('Still there:');
+    expect(readEntry(project, id)).not.toBeNull();
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(0);
+    expect(readEntry(project, id)).toBeNull();
+  });
+
+  it('after a team copy is removed, a failed backup copy removal still reminds about the commit and exits 1', async () => {
+    const id = seed();
+    const copy = shareEntry(project, id).path;
+    copies({ removable: [SNAPSHOT] });
+    vi.mocked(purgeCopies).mockReturnValue({ done: [], remaining: [SNAPSHOT], error: 'copy is read-only' });
+    expect(await memoryDeleteCommand(id, { project, yes: true, alsoBackups: true })).toBe(1);
+    expect(existsSync(copy)).toBe(false);
+    expect(logged().split('Commit that removal')).toHaveLength(2);
+    expect(logged()).not.toContain('item(s) before the stop');
+    expect(errored()).toContain('copy is read-only');
+  });
+
+  it('names the team copies without a key when the team key file is gone, and exits 1 again on a repeat', async () => {
+    const id = seed();
+    const copy = shareEntry(project, id).path;
+    rmSync(join(memoryStateRoot(project), 'wiki', TEAM_KEYS_FILE));
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+    expect(readEntry(project, id)).toBeNull();
+    expect(existsSync(copy)).toBe(true);
+    expect(logged()).toContain('Copies without a key, not checked:');
+    expect(logged()).toContain(basename(copy));
+    expect(errored()).toContain('Not everything was checked');
+
+    logs = [];
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+    expect(logged()).toContain('Copies without a key, not checked:');
+    expect(existsSync(copy)).toBe(true);
+  });
+
+  it('does not name a team copy of another entry, with another title, when the team key file is gone, and exits 0', async () => {
+    const other = createEntry(project, { title: 'Bakery hours', body: 'Bakery opens at six.' }).id;
+    const copy = shareEntry(project, other).path;
+    const id = seed();
+    rmSync(join(memoryStateRoot(project), 'wiki', TEAM_KEYS_FILE));
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(0);
+    expect(readEntry(project, id)).toBeNull();
+    expect(existsSync(copy)).toBe(true);
+    expect(logged()).not.toContain('Copies without a key');
+    expect(errored()).not.toContain('Not everything was checked');
+  });
+
+  it('names a team folder file that cannot be read, removes the entry and its team copy, and leaves the unreadable file', async () => {
+    const id = seed();
+    const copy = shareEntry(project, id).path;
+    const unreadable = join(dirname(copy), 'unreadable-copy.md');
+    mkdirSync(unreadable);
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+    expect(readEntry(project, id)).toBeNull();
+    expect(existsSync(copy)).toBe(false);
+    expect(logged()).toContain('Commit that removal');
+    expect(logged()).toContain('Unreadable files, not checked:');
+    expect(logged()).toContain(basename(unreadable));
+    expect(errored()).toContain('Not everything was checked');
+    expect(existsSync(unreadable)).toBe(true);
+  });
+
+  it('names a registered project that cannot be read under Projects not checked, removes the library entry, and exits 1', async () => {
+    const id = createEntry(globalWikiOf(project), { title: 'Port rule', body: 'Library port rule.' }).id;
+    const broken = registerBrokenCheckout('broken-checkout');
+
+    expect(await memoryDeleteCommand(id, { project, yes: true, global: true })).toBe(1);
+    expect(readEntry(globalWikiOf(project), id)).toBeNull();
+    expect(logged()).toContain('Projects not checked:');
+    expect(logged()).toContain(broken);
   });
 
   it('a second run finishes what the first one left', async () => {
@@ -471,7 +564,7 @@ describe('memory delete: other cases', () => {
     writeFileSync(join(memoryStateRoot(project), 'wiki', TEAM_KEYS_FILE), '{"keys": ');
 
     expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
-    expect(logged()).toContain('Not checked, the entry may still be there:');
+    expect(logged()).toContain('Unreadable files, not checked:');
     expect(errored()).toContain('Not everything was checked');
     expect(readEntry(project, id)).toBeNull();
     expect(existsSync(copy)).toBe(true);
@@ -608,6 +701,109 @@ describe('memory delete: approvals and other registered projects', () => {
     expect(logged()).toContain(broken);
     expect(logged()).toContain('in the places that could be read');
     expect(errored()).toContain('Not everything was checked');
+  });
+
+  it('with --global, a registered project whose folder was deleted is left out, and the delete exits 0', async () => {
+    const libraryId = createEntry(globalWikiOf(project), { title: 'Bakery hours', body: 'Open at six.' }).id;
+    const gone = join(base, 'gone-global');
+    mkdirSync(gone, { recursive: true });
+    registerProject(gone);
+    rmSync(gone, { recursive: true, force: true });
+
+    expect(await memoryDeleteCommand(libraryId, { project, yes: true, global: true })).toBe(0);
+
+    expect(readEntry(globalWikiOf(project), libraryId)).toBeNull();
+    expect(logged()).not.toContain('Stores not checked');
+  });
+});
+
+describe('memory delete: copies in other stores', () => {
+  /** Writes the text into the notepad, a store the purge does not change, and returns its file. */
+  function seedNotepad(text: string): string {
+    const path = getNotepadPath(project);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${text}\n`);
+    return path;
+  }
+
+  /** Puts a file that is not a SQLite database where the observation store keeps its database. */
+  function breakObservations(): void {
+    const path = MEMORY_STORES.find(store => store.id === 'observations')?.locate(project)[0];
+    if (path === undefined) throw new Error('the observation store names no place');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, 'not a database\n');
+  }
+
+  it('names a copy in a store the purge does not reach, deletes the entry, leaves the copy, and exits 1', async () => {
+    const id = seed();
+    const notes = seedNotepad(ENTRY_TEXT);
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+
+    expect(readEntry(project, id)).toBeNull();
+    expect(readFileSync(notes, 'utf8')).toContain(ENTRY_TEXT);
+    expect(logged()).toContain('Copies in other stores, not changed by this command:');
+    expect(logged()).toContain('a summary or a reworded text is not found');
+  });
+
+  it('changes no store when the answer is no: the copy stays as it was and the entry stays', async () => {
+    const id = seed();
+    const notes = seedNotepad(ENTRY_TEXT);
+    const before = readFileSync(notes, 'utf8');
+    const { consent } = terminal(false);
+
+    expect(await memoryDeleteCommand(id, { project }, consent)).toBe(1);
+
+    expect(readFileSync(notes, 'utf8')).toBe(before);
+    expect(readEntry(project, id)).not.toBeNull();
+    expect(logged()).toContain('Copies in other stores, not changed by this command:');
+    expect(logged()).toContain('Nothing was deleted.');
+  });
+
+  it('names a store that cannot be read, and does not say the entry is gone from every place', async () => {
+    const id = seed();
+    breakObservations();
+
+    expect(await memoryDeleteCommand(id, { project, yes: true })).toBe(1);
+
+    expect(logged()).toContain('Stores not checked:');
+    expect(logged()).toContain('observations');
+    expect(logged()).toContain('Not promised gone');
+  });
+
+  it('without OMC_MEMORY=1 the delete looks at no other store, and its output has no copies and no stores not checked', async () => {
+    vi.stubEnv('OMC_MEMORY', '0');
+    const id = seed();
+    const notes = seedNotepad(ENTRY_TEXT);
+    const before = readFileSync(notes, 'utf8');
+
+    await memoryDeleteCommand(id, { project, yes: true });
+
+    expect(logged()).toContain(`Entry ${id} in project`);
+    expect(logged()).not.toContain('Copies in other stores');
+    expect(logged()).not.toContain('Stores not checked');
+    expect(logged()).not.toContain('a summary or a reworded text is not found');
+    expect(readFileSync(notes, 'utf8')).toBe(before);
+  });
+
+  it('with --global from the home directory, names a copy in a registered project and exits 1', async () => {
+    const home = join(base, 'home');
+    mkdirSync(home, { recursive: true });
+    const text = 'Home keeps the shared port rule.';
+    const id = createEntry(globalWikiOf(home), { title: 'Home rule', body: text }).id;
+    const checkout = join(base, 'registered-copy');
+    mkdirSync(checkout, { recursive: true });
+    registerProject(checkout);
+    const notes = getNotepadPath(checkout);
+    mkdirSync(dirname(notes), { recursive: true });
+    writeFileSync(notes, `${text}\n`);
+
+    expect(await memoryDeleteCommand(id, { project: home, yes: true, global: true })).toBe(1);
+
+    expect(readEntry(globalWikiOf(home), id)).toBeNull();
+    expect(readFileSync(notes, 'utf8')).toContain(text);
+    expect(logged()).toContain('Copies in other stores, not changed by this command:');
+    expect(logged()).toContain(`notepad: copy of the whole text in ${notes}`);
   });
 });
 

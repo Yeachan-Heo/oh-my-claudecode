@@ -2,6 +2,8 @@
  * The memory context of a session start under OMC_MEMORY=1: the rules (project directives and manual notes) and the approved pages.
  * The Priority Context of the notepad, the environment page and the summary are not part of it: the start shows those itself.
  * The working notes of a compaction are returned apart, as `working`.
+ * A subagent start gets the rules (subagentRulesText). The approved decisions that match a task prompt go into that prompt (taskDecisionsText),
+ * so the start does not repeat them. A worker start gets both (taskMemoryText). Every task read is read only.
  *
  * Rules are ranked the way the project summary ranks them (project-memory/formatter.ts), among the items the start may show: approved
  * items, automatic notes, and the not-reviewed list (features/memory/transition.ts). Nothing else reaches the context. Pages pass the
@@ -12,8 +14,10 @@
  * The waiting count is returned as waitingLine, outside the blocks: the hook writes it after the untrusted-data envelope.
  */
 
+import { loadContextText, loadEnvelope } from '../../../scripts/lib/context-text-loader.mjs';
 import { memorySwitch } from '../../../scripts/lib/memory-switch.cjs';
 import { offRecordMarkedSync } from '../../../scripts/lib/off-record-gate.mjs';
+import { stripPrivate } from '../../../scripts/lib/private-tags.mjs';
 import { loadSecretLiterals } from '../../../scripts/lib/secret-literals.mjs';
 import { approvableOf, type Approvable } from '../../features/memory/approvable.js';
 import { NOT_REVIEWED_LABEL, notReviewedItemsOf, notReviewedItemsReadOnlyOf } from '../../features/memory/transition.js';
@@ -24,13 +28,15 @@ import {
   identifiedDirectivesOf,
   identifiedNotesOf,
   isAutomaticNote,
+  overlapScore,
   shownTextOf,
   startReadingOf,
   type Candidate,
+  wordsOf,
 } from '../memory-recall/candidates.js';
 import { cpSlice } from '../memory-recall/format.js';
 import { maskMemoryText } from '../memory-recall/gate.js';
-import { attenuatedIds, dedupedRecently, type ShownPage } from '../memory-recall/recall.js';
+import { attenuatedIds, dedupedRecently, MAX_ITEMS, MIN_HIT, type ShownPage } from '../memory-recall/recall.js';
 import { emptyState, readState } from '../memory-recall/state.js';
 import { getPriorityContext, sessionWorkingMemory } from '../notepad/index.js';
 import { MAX_DIRECTIVE_ITEMS, MAX_LEARNING_ITEMS, scoreDirective, scoreLearning } from '../project-memory/formatter.js';
@@ -46,15 +52,30 @@ import { charsOf, entryItems, otherSessionsNote, selectBlock, type BlockItem } f
  */
 export const START_LIMITS = { rules: 700, pages: 1200, working: 600 } as const;
 
+/**
+ * The character limit of each block of a subagent or worker start: the rules, then the approved decisions that match the task. Room one
+ * block leaves unused goes to the next, so the two together never exceed 1200 characters.
+ */
+export const TASK_LIMITS = { rules: 500, pages: 700 } as const;
+/** How long a subagent or worker start waits for its memory before it goes on without it. */
+export const TASK_MEMORY_BUDGET_MS = 1000;
+/** The line that replaces the decisions when the task has no text: the rules are still shown. */
+const TASK_NO_TASK_LINE = 'Decisions are not shown without the task text; search them with recall_search.';
+
 /** The room the pages block keeps for the line that counts the items left out: a page line never takes it. */
 const OMITTED_LINE_RESERVE = 100;
 /** The most characters of one approved page line, with the room for the line that counts the items left out. */
 const PAGE_LINE_CHARS = START_LIMITS.pages - OMITTED_LINE_RESERVE;
+/** The most characters of one approved decision line of a task start, with the same reserve. */
+const TASK_PAGE_LINE_CHARS = TASK_LIMITS.pages - OMITTED_LINE_RESERVE;
 /** The most characters of the title of an approved page on its line. */
 const PAGE_TITLE_CHARS = 200;
 
 /** The kind of a block a start shows: the caller labels each one by it. */
 export type MemoryBlockKind = 'rules' | 'pages';
+
+/** The parts of a task start: the rules, and the approved decisions that match the task. */
+export type TaskMemoryPart = 'rules' | 'decisions';
 
 /** Whether a SessionStart source means the context was emptied: a compaction or a clear. */
 function isAfterClear(source?: string): boolean {
@@ -206,10 +227,10 @@ function rulesOf(
  * One approved page as a block item: its title (or its id when it has none), its id, and its approved text on one line. The title and
  * the text are cut to the room a line has, so one long page cannot keep the pages after it out of the block.
  */
-function pageItem(page: Candidate, mask: (text: string) => string): BlockItem {
+function pageItem(page: Candidate, mask: (text: string) => string, lineChars = PAGE_LINE_CHARS): BlockItem {
   const title = cpSlice(collapse(mask(page.title)), PAGE_TITLE_CHARS);
   const head = `- ${title !== '' ? title : page.id} (${page.id}): `;
-  const text = cpSlice(collapse(mask(page.text)), PAGE_LINE_CHARS - charsOf(head));
+  const text = cpSlice(collapse(mask(page.text)), lineChars - charsOf(head));
   return { line: `${head}${text}` };
 }
 
@@ -309,4 +330,143 @@ export async function composeMemoryContext(input: MemoryContextInput): Promise<M
   // Without the approvals the approved items were left out, so the count of the waiting items would name the approved ones.
   const waitingLine = reading.approvals === null ? APPROVALS_UNREADABLE_LINE : waitingLineOf(reading.waiting);
   return { blocks: packed.blocks, shown, waiting: reading.waiting, waitingLine, working };
+}
+
+/** The input of a task start: a subagent or a worker. `task` is the text of its task, when the payload carries one. */
+export interface TaskMemoryInput {
+  /** The directory the subagent or worker runs in: the project memory is resolved from it. */
+  cwd: string;
+  /** The task text. Absent or blank when the payload carries none: the decisions are then not shown. */
+  task?: string;
+  env?: NodeJS.ProcessEnv;
+  /** The epoch ms the validity and the ages are judged at. Defaults to now. */
+  now?: number;
+}
+
+export interface TaskMemoryContext {
+  /** The non-empty blocks in order: the rules, then the decisions. */
+  blocks: MemoryBlock[];
+}
+
+/**
+ * The memory of a task start: the rules, as a session start shows them, and up to MAX_ITEMS approved pages whose words share at least
+ * MIN_HIT word with the task. Read only: nothing is recorded, nothing is approved and no dedupe window is read, because a subagent has
+ * its own context. Without OMC_MEMORY=1, or when the memory location is refused, there are no blocks.
+ */
+export async function composeTaskMemoryContext(
+  input: TaskMemoryInput,
+  want: readonly TaskMemoryPart[] = ['rules', 'decisions'],
+): Promise<TaskMemoryContext> {
+  const env = input.env ?? process.env;
+  if (!memorySwitch('memory', env)) return { blocks: [] };
+  const session = resolveSessionMemoryRoot(input.cwd);
+  if (!session.ok) return { blocks: [] };
+  const root = session.root;
+  const now = input.now ?? Date.now();
+
+  const secrets = loadSecretLiterals();
+  const mask = (text: string): string => maskMemoryText(text, secrets.literals);
+  const attenuated = attenuatedIds(resolveMemoryUtilityRoot(input.cwd), env);
+  const reading = await startReadingOf(root, now);
+  // As the session start does: with an unreadable secret store no page is shown.
+  const pages: Candidate[] = secrets.notice ? [] : reading.pages.filter(page => !attenuated.has(page.id));
+  let rules: Rules = { items: [], tail: null };
+  if (want.includes('rules')) {
+    const notReviewedReads = { memory: reading.memory, approved: reading.approvals?.project ?? null };
+    const notReviewed = await notReviewedItemsReadOnlyOf(root, now, notReviewedReads);
+    rules = rulesOf(
+      reading.memory,
+      root,
+      input.cwd,
+      now,
+      isTunerOn(input.cwd),
+      reading.records,
+      new Set(notReviewed.map(item => reviewKeyOf(item.approvable))),
+    );
+  }
+
+  const task = decisionTaskOf(input);
+  // The switch is on here (checked on env above), so the stop words follow it and not process.env.
+  const words = task === '' ? null : wordsOf(task, true);
+  // The decisions are the approved pages the task shares words with, best match first. Equal matches keep the order of the pages.
+  const matches: Candidate[] = words === null || !want.includes('decisions')
+    ? []
+    : pages
+      .map(page => ({ page, score: overlapScore(words, page, true) }))
+      .filter(hit => hit.score >= MIN_HIT)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, MAX_ITEMS)
+      .map(hit => hit.page);
+  const decisionItems = matches.map(page => pageItem(page, mask, TASK_PAGE_LINE_CHARS));
+  const pending: PendingBlock[] = [];
+  if (want.includes('rules')) pending.push({ kind: 'rules', items: rules.items, tail: rules.tail, limit: TASK_LIMITS.rules });
+  if (want.includes('decisions')) {
+    pending.push({ kind: 'pages', items: decisionItems, tail: words === null ? TASK_NO_TASK_LINE : null, limit: TASK_LIMITS.pages });
+  }
+  return { blocks: packBlocks(pending).blocks };
+}
+
+/** The text the decisions of a task match: the task, trimmed, without its private blocks when OMC_PRIVATE_TAGS=1 (the recall does the same). */
+function decisionTaskOf(input: TaskMemoryInput): string {
+  const text = input.task?.trim() ?? '';
+  return ((input.env ?? process.env).OMC_PRIVATE_TAGS === '1' ? stripPrivate(text) : text).trim();
+}
+
+/**
+ * The rules of a subagent start, as a session start shows them. The approved decisions are not here: the prompt of the subagent gets them
+ * (taskDecisionsText). Read only; null without OMC_MEMORY=1 or when no rule is shown. The caller bounds the time.
+ */
+export async function subagentRulesText(input: { cwd: string }): Promise<string | null> {
+  return taskTextOf({ cwd: input.cwd }, ['rules']);
+}
+
+/**
+ * The approved decisions that match a task prompt, labelled, for that prompt. Null when the prompt has no words of its own, no approved
+ * decision shares enough of them, or OMC_MEMORY=1 is off. Read only; the caller bounds the time.
+ */
+export async function taskDecisionsText(input: { cwd: string; task: string }): Promise<string | null> {
+  if (decisionTaskOf(input) === '') return null;
+  return taskTextOf(input, ['decisions']);
+}
+
+/**
+ * The text of the task parts: the rules and the decisions under their labels. The text cleaning switch cleans both. The decisions go inside
+ * the untrusted-data envelope when it is on, except the line OMC writes when the task text is missing: that line is not data.
+ */
+async function taskTextOf(input: TaskMemoryInput, want: readonly TaskMemoryPart[]): Promise<string | null> {
+  const { blocks } = await composeTaskMemoryContext(input, want);
+  const rules = blocks.find(block => block.kind === 'rules')?.text ?? '';
+  const decisions = blocks.find(block => block.kind === 'pages')?.text ?? '';
+  if (rules === '' && decisions === '') return null;
+  const cleaner = await loadContextText();
+  const clean = (text: string): string => (cleaner === null ? text : cleaner.cleanTextBlock(text));
+  const frame = await loadEnvelope();
+  const parts: string[] = [];
+  if (rules !== '') parts.push(`[MEMORY RULES]\n${clean(rules)}`);
+  if (decisions !== '') {
+    const text = frame === null || decisions === TASK_NO_TASK_LINE
+      ? clean(decisions)
+      : frame.untrustedEnvelopeAround(clean(decisions), 'file-content');
+    parts.push(`[MEMORY DECISIONS]\n${text}`);
+  }
+  return parts.join('\n\n');
+}
+
+/**
+ * The memory text of a worker start, or null when there is none. Without OMC_MEMORY=1 nothing is read. The module has
+ * TASK_MEMORY_BUDGET_MS to answer; a later answer is dropped, and a failure leaves the start without memory (fail-open).
+ */
+export async function taskMemoryText(input: TaskMemoryInput): Promise<string | null> {
+  if (!memorySwitch('memory', input.env ?? process.env)) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<null>(resolve => {
+    timer = setTimeout(() => resolve(null), TASK_MEMORY_BUDGET_MS);
+  });
+  try {
+    return await Promise.race([taskTextOf(input, ['rules', 'decisions']), limit]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -13,64 +13,185 @@
 
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse as parsePath, resolve, sep } from 'node:path';
-import { z } from 'zod';
 import { endpointAllowed } from '../../hooks/memory-recall/judge.js';
 
 const MAX_FILE_BYTES = 64 * 1024;
 
-// Project settings can set any variable, so the credential must be an OMC_ name: never GITHUB_TOKEN or
-// ANTHROPIC_API_KEY. The same rule as the judge key (JUDGE_KEY_NAME in judge.ts).
-const tokenName = z.string().regex(/^OMC_[A-Z0-9_]+$/);
-const fieldName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/);
-// One static path: no query, no escapes, no traversal, no repeated slash.
-const staticPath = z.string().min(1).max(128)
-  .regex(/^\/[A-Za-z0-9._/-]*$/)
-  .refine(path => !path.includes('..') && !path.includes('//'), 'path must not traverse or repeat slashes');
+// Plain checks, not zod: the plugin cache has no node_modules, and hook code loads this module. Each check refuses by
+// throwing, and every caller turns the throw into null, so an invalid file applies nothing.
+function refuse(): never {
+  throw new Error('invalid configuration');
+}
+
+/** A JSON object with no key outside `keys`: an array, null or any other key refuses it. Required keys fail in their own reader. */
+function objectOf(value: unknown, keys: readonly string[]): Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) refuse();
+  if (Object.keys(value).some(key => !keys.includes(key))) refuse();
+  return value as Record<string, unknown>;
+}
+
+/** A string of min to max characters. */
+function textOf(value: unknown, min: number, max: number): string {
+  if (typeof value !== 'string' || value.length < min || value.length > max) refuse();
+  return value;
+}
+
+/** A string that matches the pattern. */
+function matching(value: unknown, pattern: RegExp): string {
+  if (typeof value !== 'string' || !pattern.test(value)) refuse();
+  return value;
+}
+
+/** One of the listed strings. */
+function oneOf<T extends string>(value: unknown, allowed: readonly T[]): T {
+  const match = allowed.find(option => option === value);
+  if (match === undefined) refuse();
+  return match;
+}
+
+/** The one literal value allowed. */
+function literalOf<T extends string | number>(value: unknown, expected: T): T {
+  if (value !== expected) refuse();
+  return expected;
+}
+
+/** A safe integer from min to max. */
+function integerIn(value: unknown, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) refuse();
+  return value;
+}
+
+function booleanOf(value: unknown): boolean {
+  if (typeof value !== 'boolean') refuse();
+  return value;
+}
+
+function fieldName(value: unknown): string {
+  return matching(value, /^[A-Za-z_][A-Za-z0-9_]{0,63}$/);
+}
+
+/** One static path: no query, no escapes, no traversal, no repeated slash. */
+function staticPath(value: unknown): string {
+  const path = matching(textOf(value, 1, 128), /^\/[A-Za-z0-9._/-]*$/);
+  if (path.includes('..') || path.includes('//')) refuse();
+  return path;
+}
+
+function pathPrefixOf(value: unknown): string {
+  const prefix = staticPath(value);
+  if (!prefix.endsWith('/')) refuse();
+  return prefix;
+}
+
+// The allowed values of the closed grammar. The types are derived from these lists, so a value cannot be accepted
+// without being part of its type.
+const AUTH = ['authorization-token', 'authorization-bearer', 'x-api-key'] as const;
+const USER_ID_LOCATION = ['json', 'json.filters'] as const;
+const COLLECTION = ['results', 'root'] as const;
+const PATH_SUFFIX = ['', '/'] as const;
+const ID_FIELD = ['id', 'memory_id'] as const;
+const CONTENT_FIELD = ['memory', 'content', 'text'] as const;
+const RECORD_USER_ID_FIELD = ['user_id', 'userId'] as const;
+const PROVIDER_TYPE = ['mem0', 'http', 'claude-mem'] as const;
 
 /** The closed grammar of the service's wire format. Nothing here is a template or a header choice. */
-const dialectSchema = z.object({
-  dialectVersion: z.literal(1),
-  id: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
-  auth: z.enum(['authorization-token', 'authorization-bearer', 'x-api-key']),
-  search: z.object({
-    path: staticPath,
-    queryField: fieldName,
-    userIdLocation: z.enum(['json', 'json.filters']),
-    userIdField: fieldName,
-    limitField: fieldName,
-    collection: z.enum(['results', 'root']),
-  }).strict(),
-  record: z.object({
-    pathPrefix: staticPath.refine(path => path.endsWith('/'), 'pathPrefix must end with /'),
-    pathSuffix: z.enum(['', '/']),
-    idField: z.enum(['id', 'memory_id']),
-    contentField: z.enum(['memory', 'content', 'text']),
-    userIdField: z.enum(['user_id', 'userId']),
-    notFound: z.literal('http-404'),
-  }).strict(),
-}).strict();
+export type Dialect = {
+  dialectVersion: 1;
+  id: string;
+  auth: (typeof AUTH)[number];
+  search: {
+    path: string;
+    queryField: string;
+    userIdLocation: (typeof USER_ID_LOCATION)[number];
+    userIdField: string;
+    limitField: string;
+    collection: (typeof COLLECTION)[number];
+  };
+  record: {
+    pathPrefix: string;
+    pathSuffix: (typeof PATH_SUFFIX)[number];
+    idField: (typeof ID_FIELD)[number];
+    contentField: (typeof CONTENT_FIELD)[number];
+    userIdField: (typeof RECORD_USER_ID_FIELD)[number];
+    notFound: 'http-404';
+  };
+};
 
-const configSchema = z.object({
-  provider: z.object({
+function dialectOf(value: unknown): Dialect {
+  const dialect = objectOf(value, ['dialectVersion', 'id', 'auth', 'search', 'record']);
+  const search = objectOf(dialect.search, ['path', 'queryField', 'userIdLocation', 'userIdField', 'limitField', 'collection']);
+  const record = objectOf(dialect.record, ['pathPrefix', 'pathSuffix', 'idField', 'contentField', 'userIdField', 'notFound']);
+  return {
+    dialectVersion: literalOf(dialect.dialectVersion, 1),
+    id: matching(dialect.id, /^[A-Za-z0-9._-]{1,64}$/),
+    auth: oneOf(dialect.auth, AUTH),
+    search: {
+      path: staticPath(search.path),
+      queryField: fieldName(search.queryField),
+      userIdLocation: oneOf(search.userIdLocation, USER_ID_LOCATION),
+      userIdField: fieldName(search.userIdField),
+      limitField: fieldName(search.limitField),
+      collection: oneOf(search.collection, COLLECTION),
+    },
+    record: {
+      pathPrefix: pathPrefixOf(record.pathPrefix),
+      pathSuffix: oneOf(record.pathSuffix, PATH_SUFFIX),
+      idField: oneOf(record.idField, ID_FIELD),
+      contentField: oneOf(record.contentField, CONTENT_FIELD),
+      userIdField: oneOf(record.userIdField, RECORD_USER_ID_FIELD),
+      notFound: literalOf(record.notFound, 'http-404'),
+    },
+  };
+}
+
+interface ConfigFile {
+  provider: {
     // Informational only: no code path branches on it. The wire format comes from the dialect file.
-    type: z.enum(['mem0', 'http', 'claude-mem']),
-    baseUrl: z.string().min(1).max(512),
-    tokenEnv: tokenName,
+    type: (typeof PROVIDER_TYPE)[number];
+    baseUrl: string;
+    tokenEnv: string;
     // The dialect file of mem0 and http. claude-mem has a fixed wire format and no dialect file.
-    dialectPath: z.string().min(1).max(4096).optional(),
-  }).strict(),
-  scope: z.object({ userId: z.string().min(1).max(256) }).strict(),
-  autoRecall: z.object({
-    repositoryRoot: z.string().min(1).max(4096),
-    timeoutMs: z.number().int().min(1).max(5000).default(1500),
-  }).strict().optional(),
-  delete: z.object({
-    enabled: z.boolean(),
-    timeoutMs: z.number().int().min(1).max(10000).default(10000),
-  }).strict().optional(),
-}).strict();
+    dialectPath?: string;
+  };
+  scope: { userId: string };
+  autoRecall?: { repositoryRoot: string; timeoutMs: number };
+  delete?: { enabled: boolean; timeoutMs: number };
+}
 
-export type Dialect = z.infer<typeof dialectSchema>;
+function configOf(value: unknown): ConfigFile {
+  const config = objectOf(value, ['provider', 'scope', 'autoRecall', 'delete']);
+  const provider = objectOf(config.provider, ['type', 'baseUrl', 'tokenEnv', 'dialectPath']);
+  const scope = objectOf(config.scope, ['userId']);
+  return {
+    provider: {
+      type: oneOf(provider.type, PROVIDER_TYPE),
+      baseUrl: textOf(provider.baseUrl, 1, 512),
+      // Project settings can set any variable, so the credential must be an OMC_ name: never GITHUB_TOKEN or
+      // ANTHROPIC_API_KEY. The same rule as the judge key (JUDGE_KEY_NAME in judge.ts).
+      tokenEnv: matching(provider.tokenEnv, /^OMC_[A-Z0-9_]+$/),
+      dialectPath: provider.dialectPath === undefined ? undefined : textOf(provider.dialectPath, 1, 4096),
+    },
+    scope: { userId: textOf(scope.userId, 1, 256) },
+    autoRecall: config.autoRecall === undefined ? undefined : autoRecallOf(config.autoRecall),
+    delete: config.delete === undefined ? undefined : deleteOf(config.delete),
+  };
+}
+
+function autoRecallOf(value: unknown): NonNullable<ConfigFile['autoRecall']> {
+  const autoRecall = objectOf(value, ['repositoryRoot', 'timeoutMs']);
+  return {
+    repositoryRoot: textOf(autoRecall.repositoryRoot, 1, 4096),
+    timeoutMs: autoRecall.timeoutMs === undefined ? 1500 : integerIn(autoRecall.timeoutMs, 1, 5000),
+  };
+}
+
+function deleteOf(value: unknown): NonNullable<ConfigFile['delete']> {
+  const remove = objectOf(value, ['enabled', 'timeoutMs']);
+  return {
+    enabled: booleanOf(remove.enabled),
+    timeoutMs: remove.timeoutMs === undefined ? 10000 : integerIn(remove.timeoutMs, 1, 10000),
+  };
+}
 
 export interface ProviderConfig {
   /** Informational only: the behaviour comes from the dialect, never from this value. */
@@ -170,8 +291,6 @@ function configFileOutsideProjects(file: string, directories: Array<string | und
   return real;
 }
 
-type ConfigFile = z.infer<typeof configSchema>;
-
 /**
  * The configuration file named by the environment, validated, or null when it is off or invalid. The file must lie outside
  * the project of the working directory, of CLAUDE_PROJECT_DIR, and of projectRoot (any directory inside the project the
@@ -181,7 +300,7 @@ function readConfigFile(env: NodeJS.ProcessEnv, projectRoot?: string): ConfigFil
   const named = (env.OMC_MEMORY_EXTERNAL_CONFIG ?? '').trim();
   if (named === '') return null;
   try {
-    return configSchema.parse(JSON.parse(readBounded(configFileOutsideProjects(named, [env.CLAUDE_PROJECT_DIR, projectRoot]))));
+    return configOf(JSON.parse(readBounded(configFileOutsideProjects(named, [env.CLAUDE_PROJECT_DIR, projectRoot]))));
   } catch {
     return null;
   }
@@ -194,7 +313,7 @@ export function loadProviderConfig(env: NodeJS.ProcessEnv = process.env, project
   try {
     const baseUrl = originOf(parsed.provider.baseUrl);
     if (baseUrl === null) return null;
-    const dialect = dialectSchema.parse(JSON.parse(readBounded(parsed.provider.dialectPath)));
+    const dialect = dialectOf(JSON.parse(readBounded(parsed.provider.dialectPath)));
     return {
       type: parsed.provider.type,
       baseUrl,

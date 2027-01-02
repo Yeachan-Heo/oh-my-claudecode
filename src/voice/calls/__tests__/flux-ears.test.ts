@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { Socket } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fluxEars } from '../flux-ears.js';
@@ -91,6 +92,8 @@ let novaMode: 'accept' | 'refuse' | 'hold';
 let held: { socket: Duplex; endpoint: string; release: () => void } | undefined;
 let words: FakeWords;
 let opened: Ears[];
+/** Every TCP socket the local server accepted in the current test, so afterEach can end the ones a test left open. */
+let sockets: Set<Socket>;
 
 function newSide(): Side {
   return { path: '', auth: '', binary: [], texts: [], closed: false, endpoint: '' };
@@ -249,7 +252,14 @@ describe('fluxEars', () => {
     held = undefined;
     words = new FakeWords();
     opened = [];
+    sockets = new Set();
     server = createServer();
+    server.on('connection', (socket: Socket) => {
+      sockets.add(socket);
+      socket.on('close', () => {
+        sockets.delete(socket);
+      });
+    });
     server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
       if ((request.url ?? '').startsWith('/v2/listen')) {
         attach(flux, request, socket, head);
@@ -282,6 +292,8 @@ describe('fluxEars', () => {
     flux.conn?.close();
     nova.conn?.close();
     held?.socket.destroy();
+    // A socket still open here would keep server.close() waiting until the hook times out.
+    for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 

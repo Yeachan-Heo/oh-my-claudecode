@@ -12,6 +12,7 @@ import {
 import { memorySwitch } from '../../scripts/lib/memory-switch.cjs';
 import { resolveSessionMemoryRoot } from '../hooks/project-memory/root.js';
 import { isHomeOrFilesystemRoot } from '../lib/memory-location.js';
+import { trustedDirectory } from '../lib/trusted-directory.js';
 
 /** A memory location that OMC_MEMORY=1 refuses. `reason` is the text a command or a tool shows; the message carries it too. */
 export class MemoryLocationRefused extends Error {
@@ -55,7 +56,7 @@ export function resolveWikiRoot(
   if (!memorySwitch('memory', process.env)) return { ok: true, root: resolution.root };
   // The directory the call names decides, not the root it resolved to: a folder under the home directory resolves to the
   // root of the session, and that root must not stand in for the folder.
-  const called = workingDirectory || process.cwd();
+  const called = workingDirectory || trustedDirectory();
   if (options.library && isHomeOrFilesystemRoot(called)) return { ok: true, root: resolution.root };
 
   const session = resolveSessionMemoryRoot(called);

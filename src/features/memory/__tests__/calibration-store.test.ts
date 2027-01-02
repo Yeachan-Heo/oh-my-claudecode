@@ -128,3 +128,53 @@ describe('readModelThreshold and writeModelThreshold', () => {
     expect(statSync(thresholdStorePath()).mode & 0o777).toBe(0o600);
   });
 });
+
+describe('store documents of the wrong shape', () => {
+  // A record the store reads as valid; each row changes one part of the document it is in.
+  function record(changes: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      model: 'test-embed',
+      dimension: 8,
+      threshold: 0.5,
+      similarMin: 1,
+      dissimilarMax: 0,
+      pairsVersion: CALIBRATION_PAIRS.version,
+      calibratedAt: '2026-12-31T00:00:00.000Z',
+      ...changes,
+    };
+  }
+
+  const BROKEN_STORES: Array<[string, () => unknown]> = [
+    ['a wrong schemaVersion', () => ({ schemaVersion: 2, models: [record()] })],
+    ['no models list', () => ({ schemaVersion: 1 })],
+    ['a models object instead of a list', () => ({ schemaVersion: 1, models: { 'test-embed': record() } })],
+    ['a list instead of the document', () => [record()]],
+    ['an empty model name', () => ({ schemaVersion: 1, models: [record({ model: '' })] })],
+    ['an empty pairs version', () => ({ schemaVersion: 1, models: [record({ pairsVersion: '' })] })],
+    ['an empty calibration time', () => ({ schemaVersion: 1, models: [record({ calibratedAt: '' })] })],
+    ['a dimension of 0', () => ({ schemaVersion: 1, models: [record({ dimension: 0 })] })],
+    ['a fractional dimension', () => ({ schemaVersion: 1, models: [record({ dimension: 1.5 })] })],
+    ['a threshold given as text', () => ({ schemaVersion: 1, models: [record({ threshold: '0.5' })] })],
+    ['no similar score', () => ({ schemaVersion: 1, models: [record({ similarMin: undefined })] })],
+    ['a dissimilar score of null', () => ({ schemaVersion: 1, models: [record({ dissimilarMax: null })] })],
+  ];
+
+  it.each(BROKEN_STORES)('gives no threshold for a store with %s, and does not overwrite it', (_label, build) => {
+    const path = thresholdStorePath();
+    mkdirSync(dirname(path), { recursive: true });
+    const damaged = JSON.stringify(build());
+    writeFileSync(path, damaged);
+
+    expect(readModelThreshold('test-embed', 8)).toBeNull();
+    expect(() => writeModelThreshold(calibrated('test-embed', 8))).toThrow(CalibrationStoreError);
+    expect(readFileSync(path)).toEqual(Buffer.from(damaged));
+  });
+
+  it('reads a store and its records with unknown keys', () => {
+    const path = thresholdStorePath();
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, JSON.stringify({ schemaVersion: 1, note: 'kept', models: [record({ note: 'kept' })] }));
+
+    expect(readModelThreshold('test-embed', 8)).toBe(0.5);
+  });
+});

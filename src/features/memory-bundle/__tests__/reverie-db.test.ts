@@ -23,7 +23,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { loadSqliteEngine } from '../../../../scripts/lib/sqlite-engine.mjs';
-import { ReverieDbError, readReverieDb, toUtcIso } from '../reverie-db.js';
+import { ReverieDbError, readReverieDb, rowDigest, rowKey, toUtcIso } from '../reverie-db.js';
 
 type Writer = import('better-sqlite3').Database;
 
@@ -472,6 +472,7 @@ for (const mode of NODE_MODES) {
       expect(snapshot.notes).toEqual([]);
       expect(snapshot.omitted).toEqual({ vectors: 4, groups: 1, counters, clock: 1, sessions: 2 });
       expect(snapshot.deletedEntries).toBe('not-recorded');
+      expect(snapshot.exportRecords).toEqual(new Map());
     });
 
     it('reads a self-replacement as a cycle of one fact', () => {
@@ -628,6 +629,48 @@ for (const mode of NODE_MODES) {
       expect(snapshot.facts.map((fact) => fact.id)).not.toContain('fact-pending');
       expect(snapshot.facts).toHaveLength(6);
       writer.exec('ROLLBACK');
+    });
+
+    it('reads a hot rollback journal beside the database, rolls it back in the copy, and leaves the files unchanged', () => {
+      const writer = openWriter(path);
+      buildSchema(writer, 5, SEED_V5);
+      writer.pragma('journal_mode = DELETE');
+      // A cache smaller than the transaction makes SQLite sync the journal and write pages to the database before the commit. The journal
+      // is hot only once its header holds the magic number, and the sync is what writes it.
+      writer.pragma('cache_size = 1');
+      writer.exec('BEGIN IMMEDIATE');
+      const insert = writer.prepare(
+        `INSERT INTO facts (id, content, content_hash, valid_from, created_at)
+         VALUES (?, ?, 'hash-hot', '2027-01-01 10:00:00', '2027-01-01 10:00:00')`,
+      );
+      for (let i = 0; i < 64; i += 1) insert.run(`fact-hot-${i}`, 'x'.repeat(4096));
+      expect(existsSync(`${path}-journal`)).toBe(true);
+      expect(readFileSync(`${path}-journal`)[0]).toBe(0xd9);
+      const before = contentsOf(base);
+
+      const snapshot = readReverieDb(path);
+
+      expect(contentsOf(base)).toEqual(before);
+      expect(snapshot.facts.filter((fact) => fact.id.startsWith('fact-hot'))).toEqual([]);
+      expect(snapshot.facts).toHaveLength(6);
+      writer.exec('ROLLBACK');
+    });
+
+    it('reads the export records of a copy: a row is true while it holds its recorded digest, and false once it changed', () => {
+      createDb(path, 5, SEED_V5);
+      const writer = openWriter(path);
+      const fact = writer.prepare('SELECT * FROM facts WHERE id = ?').get('fact-a') as Record<string, unknown>;
+      writer.exec('CREATE TABLE omc_export (layer TEXT NOT NULL, id TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY (layer, id))');
+      const record = writer.prepare('INSERT INTO omc_export (layer, id, digest) VALUES (?, ?, ?)');
+      record.run('fact', 'fact-a', rowDigest(fact));
+      record.run('fact', 'fact-b', 'a digest the row does not hold');
+      record.run('fact', 'fact-gone', 'a row that is not in the database');
+      writer.close();
+
+      expect(readReverieDb(path).exportRecords).toEqual(new Map([
+        [rowKey('fact', 'fact-a'), true],
+        [rowKey('fact', 'fact-b'), false],
+      ]));
     });
 
     it('refuses a database whose schema version is newer than 5', () => {

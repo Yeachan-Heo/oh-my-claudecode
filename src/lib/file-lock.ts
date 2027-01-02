@@ -479,6 +479,15 @@ function tryAcquireSync(
 }
 
 /**
+ * True when Windows refused to open the lock file. It does so for a moment while a released lock is being deleted, and also
+ * for good where the process may not write, so the caller tries again until its time is over and then throws this error.
+ */
+function isWindowsRefusal(err: unknown): boolean {
+  const code = err && typeof err === "object" && "code" in err ? (err as { code: string }).code : undefined;
+  return process.platform === "win32" && (code === "EPERM" || code === "EACCES");
+}
+
+/**
  * Acquire an exclusive file lock with optional retry/timeout (synchronous).
  *
  * @param lockPath Path for the lock file
@@ -495,7 +504,19 @@ export function acquireFileLockSync(
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  const handle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
+  let refusal: unknown = null;
+  const attempt = (): FileLockHandle | null => {
+    refusal = null;
+    try {
+      return tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
+    } catch (err) {
+      if (timeoutMs <= 0 || !isWindowsRefusal(err)) throw err;
+      refusal = err;
+      return null;
+    }
+  };
+
+  const handle = attempt();
   if (handle || timeoutMs <= 0) return handle;
 
   // Retry loop — try Atomics.wait (works in Workers), fall back to spin for main thread
@@ -512,10 +533,11 @@ export function acquireFileLockSync(
       const waitUntil = Date.now() + waitMs;
       while (Date.now() < waitUntil) { /* spin */ }
     }
-    const retryHandle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
+    const retryHandle = attempt();
     if (retryHandle) return retryHandle;
   }
 
+  if (refusal) throw refusal;
   return null;
 }
 
@@ -588,17 +610,30 @@ export async function acquireFileLock(
   const timeoutMs = opts?.timeoutMs ?? 0;
   const retryDelayMs = opts?.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS;
 
-  const handle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
+  let refusal: unknown = null;
+  const attempt = (): FileLockHandle | null => {
+    refusal = null;
+    try {
+      return tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
+    } catch (err) {
+      if (timeoutMs <= 0 || !isWindowsRefusal(err)) throw err;
+      refusal = err;
+      return null;
+    }
+  };
+
+  const handle = attempt();
   if (handle || timeoutMs <= 0) return handle;
 
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
     await sleep(Math.min(retryDelayMs, deadline - Date.now()));
-    const retryHandle = tryAcquireSync(lockPath, staleLockMs, incompleteGraceMs, relatedPidFiles);
+    const retryHandle = attempt();
     if (retryHandle) return retryHandle;
   }
 
+  if (refusal) throw refusal;
   return null;
 }
 

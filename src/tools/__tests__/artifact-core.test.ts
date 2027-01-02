@@ -209,7 +209,12 @@ describe('artifact_publish refusals before any request', () => {
 });
 
 describe('collectArtifactFiles refuses secret names and folders in any letter case', () => {
-  it.each(['private.PEM', 'ID_RSA', '.ENV', '.NPMRC'])('refuses the secret file %s', (name) => {
+  it.each(['index.html', 'design-tokens.json', 'environment.js'])('publishes the ordinary file %s', (name) => {
+    writeFiles(join(root, 'site'), { [name]: 'ok' });
+    expect(collectArtifactFiles(join(root, 'site')).map((file) => file.path)).toEqual([name]);
+  });
+
+  it.each(['private.PEM', 'ID_RSA', '.ENV', '.NPMRC', '.env.local', '.envrc', '.env-prod'])('refuses the secret file %s', (name) => {
     writeFiles(join(root, 'site'), { 'index.html': 'ok', [name]: 'x' });
     expect(() => collectArtifactFiles(join(root, 'site'))).toThrow('looks like a secret file');
   });

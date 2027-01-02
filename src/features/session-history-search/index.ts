@@ -15,6 +15,7 @@ import {
   validateSessionId,
   validateWorkingDirectory,
 } from '../../lib/worktree-paths.js';
+import { trustedDirectory } from '../../lib/trusted-directory.js';
 import { isProjectStateRoot, isUnsharedStateDirectory, listJsonFiles, listSessionArtifacts, sessionIdentity, type SessionTarget } from '../session-artifacts.js';
 import { uniqueSortedTargets, type SessionFile } from '../session-targets.js';
 import { getClaudeConfigDir } from '../../utils/config-dir.js';
@@ -204,13 +205,13 @@ interface WorkspaceScope {
 }
 
 function resolveWorkspaceScope(workingDirectory?: string): WorkspaceScope {
-  const probe = probeGitTopLevel(process.cwd());
+  const probe = probeGitTopLevel(trustedDirectory());
   if (probe.status !== 'ok') {
     throw new Error('Workspace-only search requires a known Git worktree');
   }
   const root = realpathSync(probe.root);
   const ownsProject = workspaceProjectMatcher(root);
-  const literalDirectory = resolve(workingDirectory ?? process.cwd());
+  const literalDirectory = workingDirectory ? resolve(trustedDirectory(), workingDirectory) : trustedDirectory();
   if (!ownsProject(literalDirectory)) {
     throw new Error('Workspace-only workingDirectory must belong to the active Git worktree');
   }
@@ -322,7 +323,7 @@ export function resolveCurrentSearchRoots(options: { workingDirectory?: string; 
   const workspace = options.workspaceOnly ? resolveWorkspaceScope(options.workingDirectory) : undefined;
   if (workspace) return [workspace.root];
   const workingDirectory = validateWorkingDirectory(options.workingDirectory);
-  const literalWorkingDirectory = options.workingDirectory ? resolve(options.workingDirectory) : workingDirectory;
+  const literalWorkingDirectory = options.workingDirectory ? resolve(trustedDirectory(), options.workingDirectory) : workingDirectory;
   return currentProjectRootsOf(resolveToWorktreeRoot(workingDirectory), literalWorkingDirectory);
 }
 
@@ -830,7 +831,7 @@ export async function searchSessionHistory(
   const currentProjectRoot = workspace?.root ?? resolveToWorktreeRoot(workingDirectory);
   const scopeMode = workspace ? 'workspace' : buildScopeMode(rawOptions.project);
   const projectFilter = scopeMode === 'project' ? rawOptions.project : undefined;
-  const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(rawOptions.workingDirectory) : workingDirectory;
+  const literalWorkingDirectory = rawOptions.workingDirectory ? resolve(trustedDirectory(), rawOptions.workingDirectory) : workingDirectory;
 
   const currentProjectRoots = workspace ? [workspace.root] : currentProjectRootsOf(currentProjectRoot, literalWorkingDirectory);
 
