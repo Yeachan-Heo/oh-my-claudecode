@@ -284,6 +284,54 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     }
   }, 30_000);
 
+  it('ends a hook found before that has cleared its marker', async () => {
+    const hook = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: tempDir('omc-darwin-cleared-'), env: {}, detached: true, stdio: 'ignore' });
+    candidates.push(hook);
+    asDarwin();
+    const startIdentity = strictProcessStartIdentityForPlatform(hook.pid!, 'darwin')!;
+    const member = { pid: hook.pid!, session: hook.pid!, startTicks: 0, startIdentity, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=darwin-cleared`, startedByGit: true };
+    expect(endVerifiedDarwinHooks([member])).toBe('killed');
+    await vi.waitFor(() => expect(isAlive(hook.pid!)).toBe(false), { timeout: 5_000 });
+  });
+
+  it('knows a hook of a failed shutdown in the next one, also after it left the team paths', async () => {
+    const root = tempDir('omc-darwin-retried-hook-');
+    const env = markedEnv('darwin-retried-hook');
+    delete env.GIT_PREFIX;
+    const { owner: child, helperPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-darwin-retried-outside-'), env);
+    owner = child;
+    await vi.waitFor(() => expect(helperPid()).toBeGreaterThan(0), { timeout: 10_000 });
+    hookPid = helperPid();
+    asDarwin();
+    const startedAt = strictProcessStartIdentityForPlatform(child.pid!, 'darwin')!;
+    const kill = process.kill.bind(process);
+    let refusals = 0;
+    const refused = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (signal !== 0) {
+        refusals += 1;
+        throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+      }
+      return kill(pid, signal);
+    });
+    try {
+      // Other processes that end during the first scan make it unknown before a signal is tried.
+      await vi.waitFor(async () => {
+        await expect(terminateServiceOwnerProcessGroup(child.pid!, startedAt, startedAt, 1_000, [root], 'darwin-retried-hook')).resolves.toBe('unknown');
+        expect(refusals).toBeGreaterThan(0);
+      }, { timeout: 15_000 });
+    } finally {
+      refused.mockRestore();
+    }
+    process.kill(-child.pid!, 'SIGKILL');
+    await vi.waitFor(() => expect(hasMoved()).toBe(true), { timeout: 10_000 });
+    await vi.waitFor(() => expect(inspectServiceOwnerGroup(child.pid!, startedAt, startedAt, [root], 'darwin-retried-hook'))
+      .toEqual({ status: 'ours-running', pids: [hookPid], leaderAlive: false }), { timeout: 10_000 });
+    await vi.waitFor(async () => {
+      await expect(terminateServiceOwnerProcessGroup(child.pid!, startedAt, startedAt, 10_000, [root], 'darwin-retried-hook')).resolves.toBe('terminated');
+    }, { timeout: 15_000 });
+    await vi.waitFor(() => expect(isAlive(hookPid)).toBe(false), { timeout: 5_000 });
+  }, 60_000);
+
   it('ends an owner while other processes end during each of the first scans after it', async () => {
     const root = tempDir('omc-darwin-busy-');
     owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: root, env: markedEnv('darwin-busy'), detached: true, stdio: 'ignore' });

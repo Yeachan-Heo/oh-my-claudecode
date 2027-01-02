@@ -18,8 +18,6 @@ export interface OwnerGroupMember {
   hookMarker?: string;
   /** Git started this process or one of its ancestors. */
   startedByGit?: boolean;
-  /** A verified hook started it, or leads its session. That shows whose it is, also without the marker. */
-  startedByHook?: boolean;
   /** Only a living Git process above it shows that, so the answer changes once that Git has ended. */
   onlyGitAboveShowsIt?: boolean;
   /** Strict start identity where startTicks is not available (Darwin). */
@@ -433,7 +431,7 @@ export function hookDescendants(members: readonly OwnerGroupMember[]): OwnerGrou
       } catch (error) {
         if (procErrorRead(error).kind === 'gone') continue;
       }
-      const member = { pid, session: stat.session, startTicks: stat.startTicks, hookMarker: from.hookMarker, startedByGit: from.startedByGit, startedByHook: true };
+      const member = { pid, session: stat.session, startTicks: stat.startTicks, hookMarker: from.hookMarker, startedByGit: from.startedByGit };
       known.set(pid, member);
       found.push(member);
     }
@@ -441,12 +439,15 @@ export function hookDescendants(members: readonly OwnerGroupMember[]): OwnerGrou
   return found;
 }
 
+/** Hooks that still run: the ones to end, and the ones that cleanup only waits for. */
+export interface RunningHooks { toEnd: OwnerGroupMember[]; held: OwnerGroupMember[] }
+
 /**
- * Ends the hooks of the owner that an earlier scan found and that still run, also where a scan no longer knows them: one that lost its Git can
- * move out of the team paths. One that has a terminal by now, or is above one, is not ended, as in a scan: cleanup waits for it only if Git started it,
- * because a tmux server of the owner looks the same. One that became an agent is not a hook.
+ * The hooks of the owner that an earlier scan found and that still run, also where a scan no longer knows them: one that lost its Git can
+ * move out of the team paths. One that has a terminal by now, or is above one, is not to be ended, as in a scan: cleanup waits for it only if Git
+ * started it, because a tmux server of the owner looks the same. One that became an agent is not a hook.
  */
-export function endVerifiedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
+export function runningHooks(members: readonly OwnerGroupMember[]): RunningHooks | 'unknown' {
   const left = members.filter(({ pid, startTicks }) => {
     if (recheckHookProcess(pid, startTicks) === 'exited') return false;
     try {
@@ -455,7 +456,7 @@ export function endVerifiedHooks(members: readonly OwnerGroupMember[]): 'killed'
       return true;
     }
   });
-  if (left.length === 0) return 'none';
+  if (left.length === 0) return { toEnd: [], held: [] };
   const terminals: number[] = [];
   try {
     for (const entry of readdirSync('/proc')) {
@@ -473,11 +474,16 @@ export function endVerifiedHooks(members: readonly OwnerGroupMember[]): 'killed'
   const ancestors = terminalAncestorPids(terminals);
   if (ancestors === 'unknown') return 'unknown';
   const inTerminal = ({ pid }: OwnerGroupMember): boolean => ancestors.has(pid) || terminals.includes(pid);
-  if (left.some((member) => member.startedByGit && inTerminal(member))) return 'unknown';
-  return killOwnerFencedHooks(left.filter((member) => !inTerminal(member)));
+  return { toEnd: left.filter((member) => !inTerminal(member)), held: left.filter((member) => member.startedByGit && inTerminal(member)) };
 }
 
-/** Kill fenced hooks that left the owner's session after re-reading their identity right before the signal. Without its marker, only what a verified hook started is ended. */
+/** Ends the running hooks of these. */
+export function endVerifiedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
+  const running = runningHooks(members);
+  return running === 'unknown' || running.held.length > 0 ? 'unknown' : killOwnerFencedHooks(running.toEnd);
+}
+
+/** Kill fenced hooks that left the owner's session after re-reading their start time right before the signal. A scan has verified them: one can clear its marker after that. */
 export function killOwnerFencedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
   let killed = false;
   for (const member of members) {
@@ -490,15 +496,6 @@ export function killOwnerFencedHooks(members: readonly OwnerGroupMember[]): 'kil
     }
     if (!stat || stat.exiting || stat.state === 'Z' || stat.state === 'X') continue;
     if (stat.startTicks !== member.startTicks) return 'unknown';
-    if (!member.startedByHook) {
-      let environment: string;
-      try {
-        environment = readFileSync(linuxProcPath(member.pid, 'environ'), 'utf8');
-      } catch {
-        return 'unknown';
-      }
-      if (!environment.split('\0').includes(member.hookMarker)) return 'unknown';
-    }
     try {
       process.kill(member.pid, 'SIGKILL');
       killed = true;

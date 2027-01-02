@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { endVerifiedHooks, hookDescendants } from '../runtime-owner-fenced-hooks.js';
 import { inspectServiceOwnerGroup, terminateServiceOwnerProcessGroup } from '../runtime-owner-process-tree.js';
@@ -246,6 +246,46 @@ while True:
     expect(readLinuxProcStat(helper)?.state ?? 'X', `moved: ${hasMoved()}`).toMatch(/^[ZX]$/);
     if (childPid() > 0) expect(readLinuxProcStat(childPid())?.state ?? 'X').toMatch(/^[ZX]$/);
   }, 30_000);
+
+  it('ends a hook found before that has cleared its marker', async () => {
+    const hook = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: tempDir('omc-hook-cleared-'), env: {}, detached: true, stdio: 'ignore' });
+    pids.push(hook.pid!);
+    const member = {
+      pid: hook.pid!, session: hook.pid!, startTicks: readLinuxProcStat(hook.pid!)!.startTicks, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${INSTANCE_ID}`, startedByGit: true,
+    };
+    expect(endVerifiedHooks([member])).toBe('killed');
+    await expect.poll(() => readLinuxProcStat(hook.pid!)?.state ?? 'X').toMatch(/^[ZX]$/);
+  });
+
+  it('knows a hook of a failed shutdown in the next one, also after it left the team paths', async () => {
+    const root = tempDir('omc-retried-hook-');
+    const env: NodeJS.ProcessEnv = { ...process.env, [RESIDENT_RUNTIME_INSTANCE_ENV_KEY]: INSTANCE_ID };
+    delete env.GIT_PREFIX;
+    const { owner: child, helperPid, hasMoved } = startOwnerWithMovingHook(root, tempDir('omc-retried-hook-outside-'), env);
+    pids.push(child.pid!);
+    await expect.poll(helperPid, { timeout: 10_000 }).toBeGreaterThan(0);
+    const helper = helperPid();
+    pids.push(helper);
+    const ticks = readLinuxProcStat(child.pid!)!.startTicks;
+    const identity = [child.pid!, `linux:${ticks}`, `linux:${readLinuxBootId()}:${ticks}`] as const;
+    const kill = process.kill.bind(process);
+    const refused = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (signal !== 0) throw Object.assign(new Error('not permitted'), { code: 'EPERM' });
+      return kill(pid, signal);
+    });
+    try {
+      await expect(terminateServiceOwnerProcessGroup(...identity, 1_000, [root], INSTANCE_ID)).resolves.not.toMatch(/^(?:terminated|already-dead)$/);
+    } finally {
+      refused.mockRestore();
+    }
+    process.kill(-child.pid!, 'SIGKILL');
+    await expect.poll(hasMoved, { timeout: 10_000 }).toBe(true);
+    await expect.poll(() => inspectServiceOwnerGroup(...identity, [root], INSTANCE_ID), { timeout: 10_000 })
+      .toEqual({ status: 'ours-running', pids: [helper], leaderAlive: false });
+    await expect(terminateServiceOwnerProcessGroup(...identity, 10_000, [root], INSTANCE_ID)).resolves.toBe('terminated');
+    expect(readLinuxProcStat(helper)?.state ?? 'X').toMatch(/^[ZX]$/);
+    expect(inspectServiceOwnerGroup(...identity, [root], INSTANCE_ID).status).toBe('stopped');
+  }, 40_000);
 
   it.each([
     ['in its session after it has ended', false, true],

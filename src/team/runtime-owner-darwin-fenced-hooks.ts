@@ -7,7 +7,7 @@ import { getNativeContainedFs, type NativeContainedFs, type NativeProcessEnviron
 import { normalizeProcessRoots, pathIsWithinRoot, RESIDENT_RUNTIME_INSTANCE_ENV_KEY } from './scale-up-descendants.js';
 import { isValidStrictProcessStartIdentity } from './team-owner-epoch.js';
 import { isAgent } from './git-agents.js';
-import { GIT_HOOK_NAMES, isGit, type OwnerGroupMember } from './runtime-owner-fenced-hooks.js';
+import { GIT_HOOK_NAMES, isGit, type OwnerGroupMember, type RunningHooks } from './runtime-owner-fenced-hooks.js';
 
 /** Passes after the first are short. A member would have to exit behind each of them to stay unseen. */
 const OWNER_DARWIN_SCAN_PASSES = 25;
@@ -494,7 +494,7 @@ export function darwinHookDescendants(members: readonly OwnerGroupMember[]): Own
       if (!from) continue;
       const [startIdentity, command] = [identityOf(pid), readDarwinCommand(pid)];
       if (startIdentity === null || command === null || isAgent(command)) continue;
-      const member = { pid, session: sessions.get(pid)!, startTicks: 0, hookMarker: from.hookMarker, startedByGit: from.startedByGit, startedByHook: true, startIdentity };
+      const member = { pid, session: sessions.get(pid)!, startTicks: 0, hookMarker: from.hookMarker, startedByGit: from.startedByGit, startIdentity };
       known.set(pid, member);
       found.push(member);
     }
@@ -502,8 +502,8 @@ export function darwinHookDescendants(members: readonly OwnerGroupMember[]): Own
   return found;
 }
 
-/** As endVerifiedHooks() on Linux: ends the hooks of the owner that an earlier scan found, also where a scan no longer knows them. */
-export function endVerifiedDarwinHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
+/** As runningHooks() on Linux: the hooks of the owner that an earlier scan found and that still run, also where a scan no longer knows them. */
+export function runningDarwinHooks(members: readonly OwnerGroupMember[]): RunningHooks | 'unknown' {
   const native = darwinProcessReader();
   if (!native) return 'unknown';
   try {
@@ -513,20 +513,25 @@ export function endVerifiedDarwinHooks(members: readonly OwnerGroupMember[]): 'k
       const command = readDarwinCommand(pid);
       return command !== null && !isAgent(command);
     });
-    if (left.length === 0) return 'none';
+    if (left.length === 0) return { toEnd: [], held: [] };
     const listing = readDarwinProcessListing();
     if (!listing) return 'unknown';
     const ancestors = terminalAncestorPids(listing.entries);
     const live = left.filter(({ pid }) => !/^[ZX]/.test(listing.entries.get(pid)?.stat ?? 'X'));
     const inTerminal = ({ pid }: OwnerGroupMember): boolean => ancestors.has(pid) || hasTerminalOrTerminalAncestor(listing.entries.get(pid)!, listing.entries);
-    if (live.some((member) => member.startedByGit && inTerminal(member))) return 'unknown';
-    return killOwnerDarwinFencedHooks(live.filter((member) => !inTerminal(member)));
+    return { toEnd: live.filter((member) => !inTerminal(member)), held: live.filter((member) => member.startedByGit && inTerminal(member)) };
   } catch {
     return 'unknown';
   }
 }
 
-/** Kill fenced hooks that left the owner's session after re-reading their start time and marker right before the signal. */
+/** Ends the running hooks of these. */
+export function endVerifiedDarwinHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
+  const running = runningDarwinHooks(members);
+  return running === 'unknown' || running.held.length > 0 ? 'unknown' : killOwnerDarwinFencedHooks(running.toEnd);
+}
+
+/** Kill fenced hooks that left the owner's session after re-reading their start time right before the signal. A scan has verified them: one can clear its marker after that. */
 export function killOwnerDarwinFencedHooks(members: readonly OwnerGroupMember[]): 'killed' | 'none' | 'unknown' {
   const native = darwinProcessReader();
   if (!native) return 'unknown';
@@ -543,15 +548,6 @@ export function killOwnerDarwinFencedHooks(members: readonly OwnerGroupMember[])
     if (started === null) continue;
     if (!validStart(started)) return 'unknown';
     if (formatDarwinStart(started) !== member.startIdentity) return 'unknown';
-    if (!member.startedByHook) {
-      let environment: NativeProcessEnvironment;
-      try {
-        environment = native.processEnvironment(member.pid);
-      } catch {
-        return 'unknown';
-      }
-      if (!Array.isArray(environment) || !environment.includes(member.hookMarker)) return 'unknown';
-    }
     try {
       process.kill(member.pid, 'SIGKILL');
       killed = true;

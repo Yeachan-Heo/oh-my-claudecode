@@ -14,6 +14,8 @@ import {
   linuxFencedHookContextFor,
   killOwnerFencedHooks,
   endVerifiedHooks,
+  runningHooks,
+  type RunningHooks,
   hookDescendants,
 } from './runtime-owner-fenced-hooks.js';
 import { currentProcessStartIdentity, isProcessIdentityDead, isValidProcessStartIdentity, isValidStrictProcessStartIdentity, observeProcessIdentity } from './team-owner-epoch.js';
@@ -23,6 +25,7 @@ import {
   inspectDarwinFencedHooks,
   killOwnerDarwinFencedHooks,
   endVerifiedDarwinHooks,
+  runningDarwinHooks,
   darwinHookDescendants,
 } from './runtime-owner-darwin-fenced-hooks.js';
 import {
@@ -508,6 +511,29 @@ function inspectServiceOwnerTree(
 }
 
 /**
+ * The hooks found by a shutdown of this process that did not finish, for each owner. A later scan can miss one of them: it can have left the team
+ * paths, or cleared its marker. Another process does not know them.
+ */
+const unfinishedHooks = new Map<string, Map<number, OwnerGroupMember>>();
+const ownerKeyOf = (pid: number, processStartedAt: string): string => `${pid}:${processStartedAt}`;
+
+/** What is left of an owner that a scan no longer finds. */
+function inspectUnfinishedHooks(key: string): ServiceOwnerGroupState {
+  const hooks = Array.from(unfinishedHooks.get(key)?.values() ?? []);
+  if (hooks.length === 0) return { status: 'stopped' };
+  let running: RunningHooks | 'unknown';
+  try {
+    running = process.platform === 'darwin'
+      ? runningDarwinHooks([...hooks, ...darwinHookDescendants(hooks)]) : runningHooks([...hooks, ...hookDescendants(hooks)]);
+  } catch {
+    return { status: 'unknown' };
+  }
+  if (running === 'unknown') return { status: 'unknown' };
+  const pids = [...running.toEnd, ...running.held].map((member) => member.pid);
+  return pids.length > 0 ? { status: 'ours-running', pids, leaderAlive: false } : { status: 'stopped' };
+}
+
+/**
  * Inspect the detached owner and its process group as one stopped / ours-running / unknown answer. Without the team's
  * paths (null, see ownerTeamTreePaths) work that left the group cannot be ruled out, so the answer is unknown.
  */
@@ -524,7 +550,7 @@ export function inspectServiceOwnerGroup(
     return { status: 'ours-running', pids: state.pids, leaderAlive: state.leaderAlive };
   }
   if (state.status === 'unknown') return state.pids ? { status: 'unknown', pids: state.pids } : { status: 'unknown' };
-  return { status: 'stopped' };
+  return inspectUnfinishedHooks(ownerKeyOf(pid, processStartedAt));
 }
 
 function inspectDarwinLeader(
@@ -619,15 +645,19 @@ export async function terminateServiceOwnerProcessGroup(
   const ownGroup = captureOwnedProcessGroup(process.pid)?.processGroupId;
   if (ownGroup === undefined) return 'unknown';
   if (ownGroup === pid) return 'identity-mismatch';
-  const initial = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
-  if (initial.status === 'stopped') return 'already-dead';
-  if (initial.status === 'unknown') return 'unknown';
+  const key = ownerKeyOf(pid, processStartedAt);
+  // The hooks that left the session, also those whose Git has ended. One of them can move to where a scan no longer knows it.
+  const ownHooks = unfinishedHooks.get(key) ?? new Map<number, OwnerGroupMember>();
+  const found = inspectServiceOwnerTree(pid, processStartedAt, serviceOwnerStartedAt, teamPaths, instanceId);
+  if (found.status === 'stopped' && ownHooks.size === 0) return 'already-dead';
+  if (found.status === 'unknown') return 'unknown';
+  // Only hooks of an earlier shutdown are left then, so nothing else is signalled.
+  const initial = found.status === 'stopped' ? { members: [], leaderAlive: false, pidReused: true } : found;
   const deadline = Date.now() + deadlineMs;
   let result: ServiceOwnerGroupTermination = 'already-dead';
-  // The hooks that left the session, also those whose Git has ended. One of them can move to where a scan no longer knows it.
-  const ownHooks = new Map<number, OwnerGroupMember>();
   const remember = (members: readonly OwnerGroupMember[]): void => {
     for (const member of members) if (member.hookMarker !== undefined) ownHooks.set(member.pid, member);
+    if (ownHooks.size > 0) unfinishedHooks.set(key, ownHooks);
   };
   remember(initial.members);
   // Without a live process in the owner's group or session, ending the other hooks removes no trace of an unresolved one.
@@ -648,7 +678,7 @@ export async function terminateServiceOwnerProcessGroup(
   }
   if (initial.pidReused) {
     // A reused PID now names an unrelated process: never signal it, its group, or its session.
-    // Only marked hooks re-verified below by start time and marker may be signalled.
+    // Only marked hooks verified by a scan and re-checked below by start time may be signalled.
   } else if (initial.leaderAlive && process.platform === 'linux') {
     if (!processStartedAt.startsWith('linux:')) return 'identity-mismatch';
     const terminated = await terminateOwnedProcessGroup({
@@ -683,7 +713,10 @@ export async function terminateServiceOwnerProcessGroup(
     if (current.status === 'stopped') {
       const left = Array.from(ownHooks.values());
       const hooks = process.platform === 'darwin' ? endVerifiedDarwinHooks(left) : endVerifiedHooks(left);
-      if (hooks === 'none') return result;
+      if (hooks === 'none') {
+        unfinishedHooks.delete(key);
+        return result;
+      }
       if (hooks === 'unknown') return 'unknown';
       result = 'terminated';
     } else remember(current.members);
