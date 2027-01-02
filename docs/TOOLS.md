@@ -1723,7 +1723,7 @@ Opt-in group `telegram`. It uses the Telegram notification settings (`OMC_TELEGR
 
 #### `telegram_send_file`
 
-Sends a project file to the Telegram chat, without compression. By default it goes as a document. The optional `kind` names another upload: `file` (the default, a document), `auto` (a photo for a PNG or JPEG, otherwise a document), `image` (a PNG or JPEG, sent as a photo), `video` (an MP4, sent as a video) or `voice` (an Ogg file, sent as a voice note). The bytes must match the kind, or the call is refused and nothing is sent. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused: the list above is the whole refusal. Files over 50 MiB are refused. The bot token never appears in the result.
+Sends a project file to the Telegram chat, without compression. By default it goes as a document. The optional `kind` names another upload: `file` (the default, a document), `auto` (a photo for a PNG or JPEG, otherwise a document), `image` (a PNG or JPEG, sent as a photo), `video` (an MP4, sent as a video) or `voice` (an Ogg file, sent as a voice note). The bytes must match the kind, or the call is refused and nothing is sent. The path must lie inside the project; files under `.git`, `.omc` and `.claude`, `.env*` files, `*.pem` and `id_rsa*` are refused. Other secret files, such as `.npmrc`, `.netrc`, `*.key`, `*.p12` or `terraform.tfstate`, are not refused. Files over 50 MiB are refused. The bot token never appears in the result.
 
 ## SQLite
 
@@ -2003,7 +2003,7 @@ Runs one named task on a cheaper model of the profile. The worker reads the proj
 - `digest`: a file with command output and a question. Names, numbers, paths and error lines are kept as written. The tool runs no shell command; the agent writes the output to a file with its own shell tool.
 - `generate`: a template in `files`, a specification in `text`, and the file to write in `target`. The file is written atomically; the answer is `wrote <target> (<n> lines)`.
 
-Paths must lie inside the project root. Components `.git`, `.claude` and `.omc`, and key files (`.env*`, `*.pem`, `id_rsa*`), are refused.
+Paths must lie inside the project root. Components `.git`, `.claude` and `.omc`, and key files (`.env*`, `*.pem`, `id_rsa*`), are refused. Files such as `credentials.json`, `.npmrc` and `*.key` are not refused.
 
 A call with a `target` is judged by the OMC write guards like a `Write` of that file (freeze, planner and plan phase write guards, generated-file guard, TDD guard, file locks; see `docs/HOOKS.md`).
 

@@ -3507,7 +3507,7 @@ stopomc
 
 | Tool                | Status                           | Description |
 | ------------------- | -------------------------------- | ----------- |
-| `telegram_send_file` | ✅ Implemented (off by default) | Sends a project file to the configured Telegram chat as a document; files outside the project, secret/VCS files and files over 50 MiB are refused. |
+| `telegram_send_file` | ✅ Implemented (off by default) | Sends a project file to the configured Telegram chat as a document; files outside the project, files under `.git`, `.omc` and `.claude`, key files (`.env*`, `*.pem`, `id_rsa*`) and files over 50 MiB are refused. A file such as `credentials.json` is sent. |
 
 > **Note**: `telegram_send_file` is registered only when the opt-in `telegram` group is enabled with `OMC_ENABLE_TOOLS=telegram` when the MCP server starts. It uses the Telegram notification settings (`OMC_TELEGRAM_BOT_TOKEN` and `OMC_TELEGRAM_CHAT_ID`, or the telegram block of the notification config). See [MCP Tools — Telegram](./TOOLS.md#telegram) for the arguments, refusals and result; `OMC_DISABLE_TOOLS=telegram` hides the tool again.
 
