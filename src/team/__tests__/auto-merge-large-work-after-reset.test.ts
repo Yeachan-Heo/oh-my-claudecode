@@ -41,9 +41,14 @@ describe('large work after a reset', () => {
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'return 86400;\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'return total;\n' },
     { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '/*********/\n' },
-  ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string; submodule?: boolean; noDiff?: boolean; short?: string }>;
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '{"mode":"slow","limit":5}\n', edited: '{"mode":"slow","added":true,"limit":5}\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: '{"mode":"slow","limit":5}\n', edited: '[{"mode":"slow","limit":5},1]' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'old work again', short: 'The worker writes a long paragraph about the removed feature, with its modes, its limits and the way to turn it on.\n', edited: 'Note. The worker writes a long paragraph about the removed feature, with its modes, its limits and the way to start it.\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: '{"mode":"slow","limit":5}\n', edited: '{"name":"other","size":5}\n' },
+    { old: 0, own: 0, leaderDid: 'removed', then: 'new work', short: 'The worker writes a long paragraph about the removed feature, with its modes, its limits and the way to turn it on.\n', edited: 'The worker writes a paragraph about another feature, with its own modes and the way to use it in a project.\n' },
+  ] as Array<{ old: number; own: number; leaderDid: 'removed' | 'never published'; then: 'new work' | 'old work again'; folder?: string; submodule?: boolean; noDiff?: boolean; short?: string; edited?: string }>;
 
-  it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then, folder $folder, submodule $submodule, -diff $noDiff, short lines $short', async ({ old, own, leaderDid, then, folder, submodule, noDiff, short }) => {
+  it.each(rows)('old $old MiB, own $own MiB, $leaderDid, $then, folder $folder, submodule $submodule, -diff $noDiff, short lines $short, edited $edited', async ({ old, own, leaderDid, then, folder, submodule, noDiff, short, edited }) => {
     vi.stubEnv('OMC_RUNTIME_V2', '1');
     vi.stubEnv('OMC_STATE_DIR', undefined);
     vi.stubEnv('OMC_TEAM_STATE_ROOT', undefined);
@@ -97,12 +102,13 @@ describe('large work after a reset', () => {
       if (noDiff || short) {
         // A new name and new contents: only a line shows that it is the old work.
         git(cwd, 'mv', 'worker.txt', 'moved.txt');
-        appendFileSync(join(cwd, 'moved.txt'), 'one more line of the worker\n');
+        if (edited) writeFileSync(join(cwd, 'moved.txt'), edited);
+        else appendFileSync(join(cwd, 'moved.txt'), 'one more line of the worker\n');
         git(cwd, 'add', 'moved.txt');
       }
     }
     // New work can have the same lines without a name, such as `}` or `return null;`.
-    writeFileSync(join(cwd, 'own.txt'), text('own', own) + (then === 'new work' ? short ?? '' : ''));
+    writeFileSync(join(cwd, 'own.txt'), text('own', own) + (then === 'new work' ? edited ?? short ?? '' : ''));
     git(cwd, 'add', 'own.txt');
     git(cwd, 'commit', '-qm', 'after the reset');
 

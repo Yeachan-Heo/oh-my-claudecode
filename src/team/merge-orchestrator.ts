@@ -63,6 +63,7 @@ import { mkdir, appendFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 
+import { linePartsToCompare } from './repeated-lines.js';
 import { atomicWriteJson, ensureDirWithMode, validateResolvedPath } from './fs-utils.js';
 import { safeRealpath } from '../lib/safe-realpath.js';
 import { isRuntimeV2Enabled } from './runtime-flags.js';
@@ -560,22 +561,6 @@ function gitToFile(cwd: string, args: string[], output: string, input?: string):
     closeSync(out);
     if (inFd !== undefined) closeSync(inFd);
   }
-}
-
-const COMMON_WORDS = new Set((
-  'begin break case catch const continue default do done elif else end endif err error esac exit export false fi finally for if in let loop new nil '
-  + 'none null pass return strict super switch then this throw true try undefined use var void while yield'
-).split(' '));
-
-/**
- * Whether an equal line elsewhere shows repeated work. Lines such as `}`, `return null;` or `} catch (error) {` are the same in unrelated work.
- * Without a name, a number of several digits beside other words still says something, and so does a long line of only signs.
- */
-function isTellingLine(line: string): boolean {
-  const words = line.match(/[\p{L}\p{N}_$]+/gu) ?? [];
-  const names = words.filter((word) => !/^\d+$/.test(word));
-  if (names.length === 0) return words.length > 0 || line.length >= 8;
-  return names.some((word) => !COMMON_WORDS.has(word.toLowerCase())) || words.some((word) => /^\d{2,}$/.test(word));
 }
 
 /** Like gitOutput(), for output that can outgrow any fixed buffer: Git writes it to a file first. */
@@ -2722,13 +2707,12 @@ export async function startMergeOrchestrator(
    * its changed lines or files elsewhere, such as after a reset that left the work staged and a rename.
    */
   function hasWorkAgain(originalSha: string, landed: string, workerSha: string): boolean {
-    const changesOf = (range: string[]): Set<string> => {
-      const changes = new Set<string>();
+    const changesOf = function* (range: string[], step: number): Generator<string> {
       const raw = gitOutputOfAnySize(config.repoRoot, 'diff', '--raw', '-z', '--no-abbrev', '--no-renames', '--no-relative', '--ignore-submodules=none', ...range).split('\0');
       for (let i = 0; i + 1 < raw.length; i += 2) {
         const blob = raw[i]!.split(' ')[3]!;
-        changes.add(`path ${raw[i + 1]}`);
-        if (!/^0+$/.test(blob)) changes.add(`blob ${blob}`);
+        yield `path ${raw[i + 1]}`;
+        if (!/^0+$/.test(blob)) yield `blob ${blob}`;
       }
       let inHunk = false;
       // `--text`: a `-diff` attribute must not hide the lines.
@@ -2736,12 +2720,12 @@ export async function startMergeOrchestrator(
       for (const line of patch.split('\n')) {
         if (line.startsWith('diff --git ')) inHunk = false;
         else if (line.startsWith('@@ ')) inHunk = true;
-        else if (inHunk && /^[+-]/.test(line) && isTellingLine(line.slice(1).trim())) changes.add(line[0] + line.slice(1).trim());
+        else if (inHunk && /^[+-]/.test(line)) for (const part of linePartsToCompare(line.slice(1).trim(), step)) yield line[0] + part;
       }
-      return changes;
     };
-    const work = changesOf([`${landed}...${originalSha}`]);
-    return Array.from(changesOf([landed, workerSha])).some((change) => work.has(change));
+    const work = new Set(changesOf([`${landed}...${originalSha}`], 4));
+    for (const change of changesOf([landed, workerSha], 1)) if (work.has(change)) return true;
+    return false;
   }
 
   /** True when a merge on the worker branch brought in commits the leader no longer contains. */
