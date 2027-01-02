@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { stateClearTool, stateWriteTool } from '../tools/state-tools.js';
+import { activatePromptPrerequisiteState, buildPromptPrerequisiteDenyReason, readPromptPrerequisiteState } from '../hooks/prompt-prerequisites/index.js';
 import { clearWorktreeCache } from '../lib/worktree-paths.js';
 import { readModeState, withStateFileMutationLock, writeModeState } from '../lib/mode-state-io.js';
 import { encodePng } from '../../scripts/lib/png-resize.mjs';
@@ -256,6 +257,20 @@ describe('prompt prerequisites on the plugin hooks', () => {
     expect(denied(fourth)).toBe(false);
     expect(advised(fourth)).toContain('Advice only');
     expect(stateOf(sb)).toBeDefined();
+  });
+
+  // The hook cannot tell whether the session has the required tool, so a refusal names the way out. A call of the tool releases the gate.
+  it('names the way out of a refusal for a required tool, and a call of that tool releases the gate', () => {
+    const sb = sandbox(ENABLED);
+    submit(sb, 'ralph fix src/notes.md, ok?\n\n## MEMORY\nCall notepad_read before editing.\n');
+    expect(stateOf(sb)).toBeDefined();
+    const out = preTool(sb, 'Edit', EDIT, OFF);
+    expect(denied(out)).toBe(true);
+    expect(out.hookSpecificOutput?.permissionDecisionReason).toContain('notepad_read');
+    expect(out.hookSpecificOutput?.permissionDecisionReason).toContain('state_clear');
+    expect(out.hookSpecificOutput?.permissionDecisionReason).toContain('cancel');
+    postTool(sb, 'mcp__omx_notepad__notepad_read', {});
+    expect(denied(preTool(sb, 'Edit', EDIT, OFF))).toBe(false);
   });
 
   it('lets the edit through after the required file is read, and removes the state once all is read', () => {
@@ -1083,5 +1098,66 @@ describe('run requirements end with their run, through the real tools', () => {
     expect(cleared.isError).toBeFalsy();
     expect(stateOf(sb, 'session-a')).toBeUndefined();
     expect(stateOf(sb, 'session-b')).toBeUndefined();
+  });
+});
+
+describe('prompt prerequisites as the module saves and words them', () => {
+  let previousCwd: string;
+  let previousHome: string | undefined;
+  let previousUserProfile: string | undefined;
+  let previousStateDir: string | undefined;
+
+  beforeEach(() => {
+    previousCwd = process.cwd();
+    previousHome = process.env.HOME;
+    previousUserProfile = process.env.USERPROFILE;
+    previousStateDir = process.env.OMC_STATE_DIR;
+    delete process.env.OMC_STATE_DIR;
+  });
+
+  afterEach(() => {
+    process.chdir(previousCwd);
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousUserProfile === undefined) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = previousUserProfile;
+    if (previousStateDir === undefined) delete process.env.OMC_STATE_DIR;
+    else process.env.OMC_STATE_DIR = previousStateDir;
+    clearWorktreeCache();
+  });
+
+  // A relative required path is saved against the session directory it was written in, even when the process runs from the project root.
+  it('saves a relative required path against the session directory, not the working directory', () => {
+    const sb = sandbox(ENABLED);
+    const sub = join(sb.project, 'src', 'deep');
+    mkdirSync(join(sub, 'src'), { recursive: true });
+    writeFileSync(join(sub, 'src', 'notes.md'), 'deep\n');
+    process.env.HOME = sb.home;
+    process.env.USERPROFILE = sb.home;
+    process.chdir(sb.project);
+    clearWorktreeCache();
+    activatePromptPrerequisiteState(sub, SESSION, ['ralph'], {
+      sections: [],
+      requiredToolCalls: [],
+      requiredFilePaths: ['src/notes.md'],
+    });
+    expect(readPromptPrerequisiteState(sub, SESSION)?.required_file_paths).toEqual([join(sub, 'src', 'notes.md')]);
+  });
+
+  it('names the way out in the deny reason of a required tool the session may lack', () => {
+    const reason = buildPromptPrerequisiteDenyReason({
+      active: true,
+      session_id: SESSION,
+      execution_keywords: ['ralph'],
+      required_tool_calls: ['supermemory.search'],
+      required_file_paths: [],
+      completed_tool_calls: [],
+      completed_file_paths: [],
+      created_at: '2027-01-02T00:00:00.000Z',
+      updated_at: '2027-01-02T00:00:00.000Z',
+    }, 'Edit');
+    expect(reason).toContain('supermemory.search');
+    expect(reason).toContain('state_clear');
+    expect(reason).toContain('cancel');
   });
 });

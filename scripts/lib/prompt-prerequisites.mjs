@@ -299,7 +299,7 @@ function decide({ dist, modeState, config, directory, sessionId, omcRoot, toolNa
     if (!loosen && refusals < REFUSAL_LIMIT) {
       modeState.writeModeState(STATE_MODE, { ...state, refusals: refusals + 1, updated_at: new Date().toISOString() }, directory, sessionId);
       verdict = {
-        deny: `${dist.buildPromptPrerequisiteDenyReason(state, toolName)} ${EXIT_HINT} Refusal ${refusals + 1} of ${REFUSAL_LIMIT}; after that this gate only advises.`,
+        deny: `${dist.buildPromptPrerequisiteDenyReason(state, toolName)} Refusal ${refusals + 1} of ${REFUSAL_LIMIT}; after that this gate only advises.`,
         advice: null,
       };
     } else {
