@@ -41,6 +41,16 @@ describe('parts of a changed line that show repeated work', () => {
     ['one option more behind another argument', 'configure(client, { force: true });', 'configure(client, { retry: 1, force: true });', true],
     ['one option more in an object of a call', 'configure({ retry: { first: 1 } });', 'configure({ retry: { last: 9, first: 1 } });', true],
     ['one option of a call with another argument', 'remove(first, { force: true });', 'remove(second, { force: true, more });', false],
+    ['options in other quotes, with one more', 'const client = configure({ mode: "slow", source: "old" });', "const client = configure({ mode: 'slow', retry: true, source: 'old' });", true],
+    ['a text in other quotes with an escaped one', "show('it\\'s old');", 'show("it\'s old");', true],
+    ['a text in backticks', 'show("old text");', 'show(`old text`);', true],
+    ['a name in quotes', 'start({ "mode": slow });', 'start({ retry: true, mode: slow });', true],
+    ['another comment behind a statement', 'limit = 30; // seconds', 'limit = 30; // one minute is too long', true],
+    ['a comment behind an option', 'start({\n  limit: 30,\n});', 'start({\n  limit: 30, /* seconds */\n  retry: true,\n});', true],
+    ['a comment behind a setting', 'limit: 30', 'limit: 30 # seconds', true],
+    ['the same comment behind another statement', 'limit = 30; // in seconds', 'pause = 50; // in seconds', false],
+    ['an address', 'see https://one.example/a', 'see https://two.example/b', false],
+    ['another text in other quotes', 'show("old text");', "show('new text');", false],
     ['signs in a text', 'log("first; stop now; last");', 'stop now;', false],
     ['common statements joined', 'try { return null; } catch { return; }', 'if (!true) { return null; } else { return; }', false],
     ['eleven words in a row', `x ${words('w', 11)} y`, `${words('v', 3)} ${words('w', 11)} z`, true],
@@ -56,6 +66,7 @@ describe('parts of a changed line that show repeated work', () => {
     expect(shared(list, `{"more":${list}}`)).toBe(true);
     expect(shared(words('a', 150_000), words('b', 150_000))).toBe(false);
     expect(shared('call({ a: 1, '.repeat(50_000), 'other({ a: 1, '.repeat(50_000))).toBe(false);
+    expect(shared('a /* '.repeat(200_000), 'b /* '.repeat(200_000))).toBe(false);
     expect(shared('call(\n'.repeat(50_000), 'other(\n'.repeat(50_000))).toBe(false);
     expect(shared('a = (1; '.repeat(100_000), 'b = [2; "'.repeat(100_000))).toBe(false);
     expect(performance.now() - start).toBeLessThan(10_000);

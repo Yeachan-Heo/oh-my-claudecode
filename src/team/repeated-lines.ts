@@ -16,8 +16,16 @@ function isTellingLine(line: string): boolean {
   return names.some((word) => !COMMON_WORDS.has(word.toLowerCase())) || words.some((word) => /^\d{2,}$/.test(word));
 }
 
-/** A line without a comma or semicolon at its end and spaces next to signs, which differ between formats of the same JSON or code. */
-const withoutFormat = (line: string): string => line.replace(/\s+/g, ' ').replace(/ ?([^\p{L}\p{N}_$ ]) ?/gu, '$1').replace(/,(?=[)\]}])/g, '').replace(/[,;]$/, '');
+/** A text in quotes, or a comment that has something before it. */
+const TEXT_OR_COMMENT = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|(?<=\S)\s*\/\*.{0,500}?\*\/|(?<=\S)\s+(?:\/\/|# ).*$/g;
+
+/**
+ * A line without what differs between formats of the same JSON or code: spaces next to signs, a comma or semicolon at its end, the kind of
+ * quotes, and quotes around a name. A comment behind something is left out too.
+ */
+const withoutFormat = (line: string): string => line.replace(TEXT_OR_COMMENT, (_all, text?: string) => text ?? '').replace(/\s+/g, ' ')
+  .replace(/ ?([^\p{L}\p{N}_$ ]) ?/gu, '$1').replace(/\\?["'`]/g, '"').replace(/"([\p{L}_$][\p{L}\p{N}_$]*)":/gu, '$1:')
+  .replace(/,(?=[)\]}])/g, '').replace(/[,;]$/, '');
 
 /** A text in quotes, or a sign that other formats can have at the edge of a line. */
 const SIGNS = /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|[()[\]{};,]/g;
