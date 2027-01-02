@@ -9,8 +9,8 @@
  * directory, which is in no project, reads no project memory and creates no .omc folder. Before the page of
  * a purged entry is removed, its deletion marker is recorded (recordDeletion), so another device does not bring it back
  * without asking. An entry that only its archived copy holds is marked from that copy. The marker keeps a key and a digest, never the text.
- * The claims of the entry are marked the same way (recordClaimDeletion) when the claims are shared here (claimsSharedHere): under the memory switch
- * with the claims consent. Without both, a purge changes nothing about claims beyond their files and receipts.
+ * The claims of the entry are marked the same way (recordClaimDeletion) when a claim deletion is tracked here (claimDeletionsTrackedHere): with the
+ * claims consent, or with claim sync state the project already holds. Otherwise a purge changes nothing about claims beyond their files and receipts.
  *
  * Locations, relative to the .omc directory of the project (memoryStateRoot), or to the global library (globalWikiDir):
  *   wiki/<id>                       the entry (the global library has the same layout)
@@ -54,7 +54,7 @@ import { basename, dirname, join, sep } from 'path';
 import { atomicWriteFileSync } from '../../lib/atomic-write.js';
 import { lockPathFor } from '../../lib/file-lock.js';
 import { type FtsDatabase, openFtsDatabase } from '../../lib/fts-store.js';
-import { claimsSharedHere, copyName } from '../memory-bundle/import.js';
+import { claimDeletionsTrackedHere, copyName } from '../memory-bundle/import.js';
 import { pageElement } from '../memory-bundle/collect.js';
 import { recordClaimDeletion, recordDeletion } from '../memory-bundle/sync.js';
 import { listClaims, readClaim } from '../../hooks/wiki/claims.js';
@@ -266,7 +266,7 @@ export function purgeEntry(plan: PurgePlan): PurgeResult {
     const live = readPage(wiki, checked.id) ?? readPageFile(join(getWikiDir(wiki), ARCHIVE_DIR, checked.id), checked.id);
     if (live !== null) recordDeletion(checked.scope === 'global' ? null : checked.root, pageElement(live), checked.scope);
   }
-  if (checked.scope === 'project' && claimsSharedHere(checked.root)) recordClaimDeletions(checked);
+  if (checked.scope === 'project' && claimDeletionsTrackedHere(checked.root)) recordClaimDeletions(checked);
   const done: PurgeItem[] = [];
   const skipped: PurgeSkip[] = [];
   const queue = sorted(checked.items);
@@ -541,9 +541,9 @@ function teamCopyItems(target: PurgeTarget): { items: PurgeItem[]; skipped: Purg
   }
 }
 
-/** The sync keys of the conflict copies of the claims: a claim is `claim:claim-<id>`. Only when the claims are shared here (claimsSharedHere). */
+/** The sync keys of the conflict copies of the claims: a claim is `claim:claim-<id>`. Only when a claim deletion is tracked here (claimDeletionsTrackedHere). */
 function claimConflictKeysOf(target: PurgeTarget, claimIds: readonly string[]): string[] {
-  return target.scope === 'project' && claimsSharedHere(target.root) ? claimIds.map(claimId => `claim:claim-${claimId}`) : [];
+  return target.scope === 'project' && claimDeletionsTrackedHere(target.root) ? claimIds.map(claimId => `claim:claim-${claimId}`) : [];
 }
 
 /** The items of one .omc folder: recall state, pending recall handles, conflict copies of the given keys and the search index. */
