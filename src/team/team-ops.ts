@@ -512,7 +512,14 @@ export async function teamWriteWorkerInbox(
   cwd: string,
 ): Promise<void> {
   const p = absPath(cwd, TeamPaths.inbox(teamName, workerName));
-  await writeAtomic(p, prompt);
+  let existing = '';
+  try {
+    existing = await readFile(p, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const nextContent = existing.trim().length > 0 ? `${existing}\n\n---\n${prompt}` : prompt;
+  await writeAtomic(p, nextContent);
 }
 
 // ---------------------------------------------------------------------------

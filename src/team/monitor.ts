@@ -937,7 +937,15 @@ export async function writeWorkerInbox(
   content: string,
   cwd: string,
 ): Promise<void> {
-  await writeAtomic(absPath(cwd, TeamPaths.inbox(teamName, workerName)), content);
+  const inboxPath = absPath(cwd, TeamPaths.inbox(teamName, workerName));
+  let existing = '';
+  try {
+    existing = await readFile(inboxPath, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+  }
+  const nextContent = existing.trim().length > 0 ? `${existing}\n\n---\n${content}` : content;
+  await writeAtomic(inboxPath, nextContent);
 }
 
 // ---------------------------------------------------------------------------
