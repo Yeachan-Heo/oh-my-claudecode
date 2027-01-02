@@ -126,19 +126,20 @@ const ELEMENT_CALL = /[\p{L}\p{N}_$)](?:(?:\?\.|!)?\[(?:[^[\]]|\[[^[\]]*\])*\])+
 /** A constructor without brackets, such as `new Slow` at the end of a line. In a text another word follows: `new slow mode`. */
 const NEW_CALL = /(?:^|=>|[(=,:!&|?{};[]|\b(?:await|case|default|delete|do|else|return|throw|typeof|void|yield))\s*\bnew\s+[\p{L}_$][\p{L}\p{N}_$.]*(?=\s+(?:as|instanceof|satisfies)\b|(?!\s*[\p{L}\p{N}_$.("'`]))/u;
 /** A call of an expression, such as `(slow ?? fast)();`, or an import as a call. */
-const OTHER_CALL = /^(?:(?:await|return|void|yield|new)\s+|[!;])*\(.*\)(?:\?\.|!)?\(|\bimport\(/u;
+const OTHER_CALL = /^(?:(?:await|return|void|yield|new)\s+|[!;])*\(.*\)(?:\?\.|!)?\s*\(|\bimport(?:\(|\s+\(\s*["'`])/u;
 
 /**
- * A name with a space before its opening bracket where a statement or a value begins, such as `await enableFast ();`, or with empty brackets
- * anywhere. In a text such as `the other mode (fast)`, other words come before it.
+ * A name, also with an element as in `handlers["fast"]`, with a space before its opening bracket where a statement or a value begins, such as
+ * `await enableFast ();`, or with empty brackets anywhere. In a text such as `the other mode (fast)`, other words come before it.
  */
 const SPACED_CALL = new RegExp(
   '(?:(?:^(?:else\\s+)?(?:if|for|while)\\s*\\(.*\\)|^\\}?|=>|[(!{;?]|&&|\\|\\||\\?[^?:]*:)\\s*(?:(?:await|else|new|return|throw|typeof|void|yield)\\s+)*'
-  + '(NAME(?:\\??\\.NAME)*)(?:<[^()]*>)?\\s+\\(|(NAME)(?:<[^()]*>)?\\s+\\(\\s*\\))'.replaceAll('NAME', '[\\p{L}_$][\\p{L}\\p{N}_$]*'), 'gu',
+  + '(NAME(?:\\??\\.NAME|(?:\\?\\.|!)?\\[(?:[^[\\]]|\\[[^[\\]]*\\])*\\])*)END\\(|(?:(NAME)|[\\p{L}\\p{N}_$)]\\[[^[\\]]*\\])END\\(\\s*\\))'
+    .replaceAll('END', '(?:\\?\\.|!)?(?:<(?:[^()]|\\((?:[^()]|\\([^()]*\\))*\\))*>)?\\s+').replaceAll('NAME', '[\\p{L}_$][\\p{L}\\p{N}_$]*'), 'gu',
 );
 
 /** A name right before a bracket, or with a space between them where the brackets are empty or a word such as `await` comes first. */
-const CALL_IN_LONG_LINE = /[\p{L}\p{N}_$\])>.!]\(|[\p{L}\p{N}_$]\s\(\)|\b(?:await|new|return|throw|void|yield)\s[\p{L}\p{N}_$.?]+\s\(/u;
+const CALL_IN_LONG_LINE = /[\p{L}\p{N}_$\])>.!]\(|[\])]\s\(|[\p{L}\p{N}_$]\s\(\)|\b(?:await|new|return|throw|void|yield)\s[\p{L}\p{N}_$.?]+\s\(/u;
 /** The same as hasCall() for a long line. Each part of it is only read once. */
 const longLineHasCall = (code: string): boolean => CALL_IN_LONG_LINE.test(code)
   || code.split('`').slice(0, -1).some((text, i) => i % 2 === 0 && /[\p{L}\p{N}_$\]]/u.test(text.slice(-1)));
