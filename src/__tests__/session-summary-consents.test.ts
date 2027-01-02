@@ -25,6 +25,7 @@ const KEYS = [
   'OMC_OBSERVATIONS',
   'OMC_AUTO_MEMORY',
   'OMC_BACKGROUND_BACKEND',
+  'OMC_CLAUDE_CHILD_BIN',
 ] as const;
 const GIT_IDENTITY = {
   GIT_AUTHOR_NAME: 'OMC Test',
@@ -114,6 +115,8 @@ beforeEach(() => {
   process.env.USERPROFILE = home;
   process.env.CLAUDE_CONFIG_DIR = join(base, 'claude');
   process.env.OMC_STATE_DIR = join(base, 'state');
+  // A missing binary: no test starts the real `claude` from PATH, and the child fails as a failed model call.
+  process.env.OMC_CLAUDE_CHILD_BIN = join(base, 'no-such-claude');
   for (const key of ['CLAUDE_PLUGIN_ROOT', 'OMC_MEMORY', 'OMC_OBSERVATIONS', 'OMC_AUTO_MEMORY', 'OMC_BACKGROUND_BACKEND'] as const) {
     delete process.env[key];
   }

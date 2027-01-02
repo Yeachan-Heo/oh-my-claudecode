@@ -922,10 +922,11 @@ describe("plugin session-start.mjs with OMC_MEMORY=1", () => {
     expect(context).not.toContain("MOVED-NOTE-MARK");
   }, 30_000);
 
-  it("shows the notes moved to a wiki page in the summary without the memory switch when the memory module does not answer", () => {
+  it("shows the notes moved to a wiki page in the summary without the memory switch and the memory module is not called", () => {
     const marker = join(base, "hanging-memory-called");
     const script = scriptWithNotes(hangingBridge(marker), notesWithMoved());
     const context = runHook(script, project, home, { CLAUDE_PLUGIN_ROOT: "" });
+    expect(existsSync(marker)).toBe(false);
     expect(context).toContain("PLAIN-NOTE-MARK");
     expect(context).toContain("EDITED-NOTE-MARK");
     expect(context).toContain("MOVED-NOTE-MARK");

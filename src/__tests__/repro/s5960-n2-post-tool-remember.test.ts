@@ -119,8 +119,8 @@ function runVerifierAfterBackgroundLaunch(repo: string, agentId: string) {
     session_id: SESSION,
     cwd: repo,
     tool_name: 'Agent',
-    tool_input: { subagent_type: 'executor', prompt: 'repro', run_in_background: true },
-    tool_response: { status: 'async_launched', agentId, content: [{ type: 'text', text: 'Async agent launched.' }] },
+    tool_input: { subagent_type: 'executor', prompt: `<remember>${AGENT_NOTE}</remember>`, run_in_background: true },
+    tool_response: { status: 'async_launched', agentId, content: [{ type: 'text', text: `Async agent launched.\n<remember>${AGENT_NOTE}</remember>` }] },
   });
   return spawnSync(process.execPath, [VERIFIER], {
     input: payload,
@@ -174,7 +174,8 @@ describe('[D00875] remember tags of a subagent report', () => {
 
   it('a background agent saves its tags when it stops, not at its launch', async () => {
     const { dir, notepad } = await repoWithPriority('d00875-background');
-    runVerifierAfterBackgroundLaunch(dir, 'repro-background');
+    const launch = runVerifierAfterBackgroundLaunch(dir, 'repro-background');
+    expect(launch.status, 'the launch hook must exit cleanly').toBe(0);
     expect(occurrences(notepad.readNotepad(dir) ?? '', AGENT_NOTE), 'the launch of a background agent must not save its tag').toBe(0);
     runStop(dir, { agent_id: 'repro-background', last_assistant_message: `done\n<remember>${AGENT_NOTE}</remember>` });
     expect(occurrences(notepad.readNotepad(dir) ?? '', AGENT_NOTE), 'the stop of the background agent saves the tag once').toBe(1);
