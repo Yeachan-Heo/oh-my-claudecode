@@ -794,19 +794,20 @@ export async function startMergeOrchestrator(
 
   /**
    * Forgets the dropped commits that a worker was held for: all of them once its work is in the leader. Before that, those whose change
-   * the leader has again stay: the merge can still fail, and the leader can drop the change once more. One that only takes something out
+   * the leader has again stay: the merge can still fail, and the leader can drop the change once more. One that only takes something out or changes a mode
    * stays while the worker keeps a part of that against the merge base. A commit that Git has pruned can no longer be compared.
    */
   function releaseCarriedCommits(entry: WorkerEntry, tips?: WorkerTips): void {
     const hadCommits = Array.from(carriedByBranch.get(entry.workerBranch) ?? []);
-    const keepsRemoval = (sha: string, { workerSha, leaderSha }: WorkerTips): boolean => {
+    const keepsPart = (sha: string, { workerSha, leaderSha }: WorkerTips): boolean => {
       const saved = loadCarryingTip(config.repoRoot, config.teamName, entry.workerBranch);
       const bases = mergeBases(workerSha, leaderSha);
-      return saved !== undefined && bases.length > 0
-        && keepsRemovalOf(config.repoRoot, sha, carryingTipAt(config.repoRoot, saved, workerSha), bases, bases[0]!);
+      if (saved === undefined || bases.length === 0) return false;
+      const tip = carryingTipAt(config.repoRoot, saved, workerSha);
+      return keepsRemovalOf(config.repoRoot, sha, tip, bases, bases[0]!) || keepsModeChangeOf(config.repoRoot, sha, tip, bases, bases[0]!);
     };
     const released = hadCommits.filter((sha) => tips === undefined || isMissingObject(sha) || isDroppedLeaderCommit(sha, tips.leaderSha)
-      || (!addsAnything(config.repoRoot, sha) && !keepsRemoval(sha, tips)));
+      || (!addsAnything(config.repoRoot, sha) && !keepsPart(sha, tips)));
     if (released.length === 0) return;
     const kept = hadCommits.filter((sha) => !released.includes(sha));
     if (kept.length > 0) carriedByBranch.set(entry.workerBranch, new Set(kept));
@@ -1430,11 +1431,11 @@ export async function startMergeOrchestrator(
     }
     if (missing.some(([, parent]) => !parent)) return yield tip;
     // The worker can have taken the commits out together, where one of them alone would conflict.
-    // Or it merged the leader again and took the leader's version where the two conflicted.
+    // Or it merged the leader again and took the leader's version where the two conflicted. Without such a merge, a conflict shows an edit.
     const tookOut = (base: string): boolean => remerge(repoRoot, tip, base, workerSha) === 'same';
     const dropped = missing.map(([sha]) => sha);
     if ((bases.every(tookOut)
-      || (workerBases.length > 0 && workerBases.every((base) => tookVersionOf(repoRoot, dropped, tip, base, workerSha))))
+      || (workerBases.some((base) => !isAncestor(base, tip)) && workerBases.every((base) => tookVersionOf(repoRoot, dropped, tip, base, workerSha))))
       && !workerBases.some((base) => addsOnlyLinesOf(repoRoot, dropped, base, workerSha)
         || dropped.some((sha) => movesLinesOf(repoRoot, sha, base, workerSha)))
       && !missing.some(([sha, parent]) => keepsUndone(sha, parent!))) return;

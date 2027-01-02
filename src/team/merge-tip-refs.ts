@@ -243,10 +243,34 @@ export function loadCarryingTip(cwd: string, teamName: string, workerBranch: str
   return gitOutput(cwd, 'for-each-ref', '--format=%(objectname)', carryingTipRef(cwd, teamName, workerBranch)).trim() || undefined;
 }
 
+/** The places of `from` that each of these trees changed, by file. An insertion lies between two lines. */
+function placesChanged(cwd: string, from: string, trees: string[]): Map<string, Map<string, Array<[start: number, end: number]>>> {
+  const output = execFileSync('git', [
+    'diff-tree', '--stdin', '-r', '-p', '--text', '--unified=0', '--inter-hunk-context=0', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none',
+  ], {
+    cwd, input: Array.from(new Set(trees), (tree) => `${from} ${tree}\n`).join(''), encoding: 'utf-8', stdio: 'pipe', windowsHide: true, maxBuffer: 256 * 1024 * 1024,
+  });
+  const changed = new Map<string, Map<string, Array<[number, number]>>>();
+  let files = new Map<string, Array<[number, number]>>();
+  let places: Array<[number, number]> = [];
+  for (const line of output.split('\n')) {
+    const pair = /^[0-9a-f]{40,64} ([0-9a-f]{40,64})$/.exec(line);
+    const hunk = /^@@ -(\d+)(?:,(\d+))? /.exec(line);
+    if (pair) changed.set(pair[1]!, files = new Map());
+    else if (line.startsWith('diff --git ')) files.set(line, places = []);
+    else if (hunk) {
+      const [start, count] = [Number(hunk[1]), Number(hunk[2] ?? 1)];
+      places.push(count === 0 ? [start + 0.5, start + 0.5] : [start - 0.5, start + count - 0.5]);
+    }
+  }
+  return changed;
+}
+
 /**
  * The worker's commits that follow the saved tip, which is not in its history, from the oldest. A squash or a rebase has the saved files again
- * in one of its commits, so the history goes on at the first one that lacks the fewest saved lines. What a commit adds says nothing: the
- * worker can take that out again later, after it changed the saved lines.
+ * in one of its commits, but a small commit can come first. So the history goes on at the commit that changed the most of the places that the
+ * saved tip had changed, and of those at the first one that lacks the fewest saved lines. What a commit adds says nothing: the worker can
+ * take that out again later, after it changed the saved lines.
  */
 function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, workerSha: string): Array<[sha: string, tree: string]> {
   const commits = gitOutput(cwd, 'log', '--first-parent', '--reverse', '--no-show-signature', '--format=%H %T %P', workerSha, `^${saved}`).split('\n').filter(Boolean)
@@ -268,7 +292,18 @@ function commitsAfterRewrite(cwd: string, saved: string, savedTree: string, work
     else sizes.set(current, (sizes.get(current) ?? 0) + (removed === '-' ? 1 : Number(removed)));
   }
   const counts = steps.map(([, tree]) => sizes.get(tree) ?? 0);
-  return steps.slice(counts.indexOf(counts.reduce((least, count) => Math.min(least, count))));
+  if (parent === undefined) return steps.slice(counts.indexOf(counts.reduce((least, count) => Math.min(least, count))));
+  const from = gitOutput(cwd, 'rev-parse', '--verify', `${parent}^{tree}`).trim();
+  const changed = placesChanged(cwd, from, [savedTree, ...steps.map(([, tree]) => tree)]);
+  const missing = steps.map(([, tree]) => Array.from(changed.get(savedTree) ?? []).reduce((sum, [file, places]) => {
+    const own = changed.get(tree)?.get(file);
+    if (places.length === 0 || own?.length === 0) return sum + (own ? 0 : 1);
+    return sum + places.filter(([start, end]) => !own?.some(([first, last]) => first <= end && start <= last)).length;
+  }, 0));
+  const best = steps.map((_, i) => i).reduce((least, i) => (
+    missing[i]! < missing[least]! || (missing[i] === missing[least] && counts[i]! < counts[least]!) ? i : least
+  ), 0);
+  return steps.slice(best);
 }
 
 /** The joined tips that were made last, by the two tips. */

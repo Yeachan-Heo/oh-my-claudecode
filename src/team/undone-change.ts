@@ -602,13 +602,13 @@ function tookBack(repoRoot: string, commit: string, tip: string, name: string, c
 }
 
 /**
- * Whether `tip` still has a submodule that this commit added or changed, also one that the worker pointed to another commit since. A worker
+ * Whether `tip` still has a submodule or symlink that this commit added or changed, also one that the worker pointed somewhere else since. A worker
  * that took it out, or took the version before or the leader's in between, and then set another one has its own one.
  */
-const keepsSubmodule = (repoRoot: string, commit: string, { from, to }: { from: Side; to: Side }, path: string, names: Iterable<string>, leaderSha: string, tip: string): boolean => (
+const keepsLink = (repoRoot: string, commit: string, { from, to }: { from: Side; to: Side }, path: string, names: Iterable<string>, leaderSha: string, tip: string): boolean => (
   Array.from(names).some((name) => {
     const [mine, leader, before] = [entryAt(repoRoot, tip, name), entryAt(repoRoot, leaderSha, name), entryAt(repoRoot, leaderSha, path)];
-    if (mine?.mode !== GITLINK_MODE || mine.sha === leader?.sha) return false;
+    if (mine?.mode !== to.mode || mine.sha === leader?.sha || mine.sha === from.sha) return false;
     if (mine.sha === to.sha) return true;
     return !tookBack(repoRoot, commit, tip, name, ['0'.repeat(to.sha.length), from.sha, leader?.sha, before?.sha].filter((sha) => sha !== undefined));
   })
@@ -617,15 +617,15 @@ const keepsSubmodule = (repoRoot: string, commit: string, { from, to }: { from: 
 /**
  * Whether `tip` still has a file of this commit where no line can show it: one that the commit added and the leader does not have, or an
  * opaque one that it changed and the worker changed again without taking the version before or the leader's in between. A worker that has one of
- * these versions now has nothing of the commit, also without a commit that gave it back, as after a rebase. A submodule counts too.
+ * these versions now has nothing of the commit, also without a commit that gave it back, as after a rebase. A submodule or symlink counts too.
  */
 export function keepsOpaqueFileOf(repoRoot: string, commit: string, leaderSha: string, tip: string): boolean {
-  const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit)).filter(([, { to }]) => to.mode === GITLINK_MODE || isFile(to));
+  const files = Array.from(changedPaths(repoRoot, `${commit}^`, commit)).filter(([, { to }]) => to.mode !== NO_FILE);
   if (files.length === 0) return false;
   const renames = renamesSince(repoRoot, commit, tip, files.map(([path]) => path));
   return files.some(([path, { from, to }]) => {
     const names = [path, ...(renames.get(path) ?? [])];
-    if (to.mode === GITLINK_MODE) return keepsSubmodule(repoRoot, commit, { from, to }, path, names, leaderSha, tip);
+    if (!isFile(to)) return keepsLink(repoRoot, commit, { from, to }, path, names, leaderSha, tip);
     if (from.mode === NO_FILE) return !hasPath(repoRoot, leaderSha, path) && keepsOpaqueFile(repoRoot, commit, path, to, names, leaderSha, tip);
     if (!isOpaque(repoRoot, to)) return false;
     return names.some((name) => {
@@ -666,7 +666,7 @@ export function editsPlaceOf(repoRoot: string, commit: string, formerTip: string
     if (to.mode === NO_FILE) return false;
     if (to.mode === GITLINK_MODE) {
       renames ??= renamesSince(repoRoot, commit, tip, touched);
-      return keepsSubmodule(repoRoot, commit, { from, to }, path, [path, ...(renames.get(path) ?? [])], leaderSha, tip);
+      return keepsLink(repoRoot, commit, { from, to }, path, [path, ...(renames.get(path) ?? [])], leaderSha, tip);
     }
     const moved = isFile(to) && !hasPath(repoRoot, leaderSha, path) ? renamedByLeader(path) : [];
     if (moved.length > 0) {
