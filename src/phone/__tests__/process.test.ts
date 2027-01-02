@@ -10,6 +10,7 @@ import { isExternalLLMDisabled } from '../../lib/security-config.js';
 import type { RunCommand } from '../python-env.js';
 import {
   callActive,
+  callDriverContext,
   clearVoiceLeftovers,
   phoneUnitPath,
   serviceStopNote,
@@ -56,15 +57,21 @@ const ENV_KEYS = [
   'FAKE_UNIT_PID',
   'FAKE_SPAWN_LOG',
   'FAKE_SUPERVISOR',
+  'OMC_TWILIO_AUTH_TOKEN',
+  'OMC_PHONE_INCOMING_PIN',
 ] as const;
 const saved: Record<string, string | undefined> = {};
 let root: string;
 /** Every real child a test starts; killed after the test so nothing outlives it. */
 const started: ChildProcess[] = [];
 
-/** Makes the next spawn of the phone run `script` in node instead of the real command; the arguments are recorded by spawn. */
-function nextSpawnRuns(script: string): void {
+/**
+ * Makes the next spawn of the phone run `script` in node instead of the real command; the arguments are recorded by spawn.
+ * `beforeStart` runs when spawn is called, before the child starts.
+ */
+function nextSpawnRuns(script: string, beforeStart: () => void = () => {}): void {
   vi.mocked(spawn).mockImplementationOnce(((_command: string, _args: readonly string[], options: SpawnOptions) => {
+    beforeStart();
     const child = real.spawn(process.execPath, ['-e', script], options);
     started.push(child);
     return child;
@@ -904,6 +911,18 @@ describe('startVoice and stopVoice with the phone unit', () => {
     expect(lines(systemctlLog)).toEqual([]);
     expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
   });
+
+  it.runIf(process.platform === 'linux')('accepts a unit that runs this CLI through a link, comparing real paths', async () => {
+    process.env.FAKE_SUPERVISOR = unitSupervisor(true);
+    const link = join(root, 'cli-link.js');
+    symlinkSync(process.argv[1], link);
+    writeFileSync(phoneUnitPath(), `# Installed by omc service\n[Service]\nExecStart=${process.execPath} ${link} phone supervise\n`);
+
+    const started = await startVoice({ readySettleMs: 0, readyPollMs: 10 });
+
+    expect(started.alreadyRunning).toBe(false);
+    expect(lines(systemctlLog)).toContain('--user start omc-phone.service');
+  });
 });
 
 /** The file of the voice child record, which a supervisor writes for the voice process it starts. */
@@ -925,6 +944,22 @@ function linkedVenv(): string {
   symlinkSync(process.execPath, venvPythonOf(dir));
   return dir;
 }
+
+describe('callDriverContext', () => {
+  it('gives the session driver a copy of the environment without the Twilio token and the incoming-call PIN', () => {
+    installPhoneConfig();
+    process.env.OMC_TWILIO_AUTH_TOKEN = 'twilio-test-token-0001';
+    process.env[INCOMING_PIN_NAME] = '482917';
+
+    const { env } = callDriverContext(readPhoneConfig());
+
+    expect(env).not.toHaveProperty('OMC_TWILIO_AUTH_TOKEN');
+    expect(env).not.toHaveProperty(INCOMING_PIN_NAME);
+    expect(env.PATH).toBe(process.env.PATH);
+    expect(process.env.OMC_TWILIO_AUTH_TOKEN).toBe('twilio-test-token-0001');
+    expect(process.env[INCOMING_PIN_NAME]).toBe('482917');
+  });
+});
 
 describe('voiceEnvironment', () => {
   const shell = (): NodeJS.ProcessEnv => ({
@@ -997,7 +1032,7 @@ describe('voiceEnvironment', () => {
 });
 
 describe('spawnVoiceProcess', () => {
-  it('under the phone unit the voice process writes to the journal, and its pid is recorded until it exits', async () => {
+  it.runIf(process.platform === 'linux')('under the phone unit the voice process writes to the journal, and its pid is recorded until it exits', async () => {
     const dir = linkedVenv();
     mkdirSync(dirname(phoneUnitPath()), { recursive: true });
     writeFileSync(phoneUnitPath(), OMC_UNIT);
@@ -1033,20 +1068,20 @@ describe.runIf(process.platform === 'linux')('voice leftovers of a dead supervis
     installFixture();
     const orphan = sleeper();
     const orphanExit = exitedOf(orphan);
-    let orphanGone = false;
-    orphan.once('exit', () => {
-      orphanGone = true;
-    });
     const start = getProcessStartIdentitySync(orphan.pid as number);
     expect(start).not.toBeNull();
     writeVoiceChild(orphan.pid as number, start);
-    nextSpawnRuns(registeringSleeper());
+    // Node sets exitCode or signalCode once it has reaped the child, so both mean the orphan is gone.
+    let goneWhenSpawned = false;
+    nextSpawnRuns(registeringSleeper(), () => {
+      goneWhenSpawned = orphan.exitCode !== null || orphan.signalCode !== null;
+    });
 
     await startVoice({ readySettleMs: 0 });
 
     await orphanExit;
     expect(orphan.signalCode).toBe('SIGTERM');
-    expect(orphanGone).toBe(true);
+    expect(goneWhenSpawned).toBe(true);
     expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1);
   });
 
@@ -1074,14 +1109,18 @@ describe.runIf(process.platform === 'linux')('voice leftovers of a dead supervis
     expect(existsSync(voiceChildFile())).toBe(false);
   });
 
-  it('stop names a live voice process whose identity cannot be read, and signals nothing', async () => {
+  it('stop names a live voice process whose identity cannot be read, with its pid and the record, and signals nothing', async () => {
     const other = sleeper();
     writeVoiceChild(other.pid as number, null);
 
-    await expect(stopVoice()).rejects.toThrow('cannot be identified');
+    const failure = await stopVoice().then(() => '', (error: Error) => error.message);
     await sleep(50);
 
+    expect(failure).toContain('cannot be identified');
+    expect(failure).toContain(`pid ${other.pid}`);
+    expect(failure).toContain('removing run/voice-child.json is enough');
     expect(other.signalCode).toBeNull();
+    expect(existsSync(voiceChildFile())).toBe(true);
   });
 
   it('a start while a supervisor runs signals none of its voice process', async () => {
@@ -1131,7 +1170,7 @@ describe.runIf(process.platform === 'linux')('voice leftovers of a dead supervis
 });
 
 describe('what the owner is told about the log and the stop', () => {
-  it('names voice.log without the phone unit, and the journal with it, and the stop says the service returns', () => {
+  it.runIf(process.platform === 'linux')('names voice.log without the phone unit, and the journal with it, and the stop says the service returns', () => {
     expect(voiceLogPlace()).toBe(join(phonePaths().runDir, 'voice.log'));
     expect(serviceStopNote()).toBeNull();
 

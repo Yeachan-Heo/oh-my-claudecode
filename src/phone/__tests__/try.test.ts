@@ -276,6 +276,8 @@ describe('runTrial', () => {
 
   it('never passes the incoming PIN of the phone to the trial', async () => {
     settings.banned = true;
+    // With incoming calls on, the PIN reaches the voice environment, so only the trial's own removal keeps it out.
+    writePhoneConfig({ incomingCall: true });
     const file = phonePaths().secretsFile;
     writeFileSync(file, `${readFileSync(file, 'utf8')}OMC_PHONE_INCOMING_PIN=pin-test-0001\n`);
     const { driver } = fakeDriver();

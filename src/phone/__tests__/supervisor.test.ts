@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getRuntimePackageVersion } from '../../lib/version.js';
 import { writePhoneConfig, type PhoneConfig } from '../config.js';
+import { phonePaths } from '../paths.js';
+import { venvPythonOf } from '../process.js';
 import { writeSecrets } from '../secrets.js';
 import type { SessionDriver } from '../session-driver.js';
 import { runVoiceSupervisor } from '../supervisor.js';
@@ -38,6 +41,14 @@ function nextSpawnRuns(script: string): void {
   }) as unknown as typeof spawn);
 }
 
+/** This package's version, installed: a venv Python and the install mark, which runVoiceSupervisor requires. */
+function installFixture(): void {
+  const dir = phonePaths(getRuntimePackageVersion()).versionDir as string;
+  mkdirSync(join(dir, 'venv', 'bin'), { recursive: true });
+  writeFileSync(venvPythonOf(dir), '');
+  writeFileSync(join(dir, '.installed'), 'digest\n');
+}
+
 async function waitFor(check: () => boolean): Promise<void> {
   const deadline = Date.now() + 2000;
   while (!check()) {
@@ -55,6 +66,7 @@ async function voiceKeysOf(model: PhoneConfig['model']): Promise<Record<string, 
   writeFileSync(callsConfigPath(), JSON.stringify({ defaultMode: 'classic', port: 8080 }));
   writePhoneConfig({ model, livekitUrl: 'wss://phone.example.test' });
   writeSecrets({ ANTHROPIC_API_KEY: 'sk-test-anthropic-0001', LIVEKIT_API_KEY: 'lk-test-key-0001' });
+  installFixture();
 
   const report = join(root, 'voice-keys.json');
   const ready = join(root, 'voice-ready');

@@ -10,7 +10,7 @@ import { callsConfigPath } from '../../voice/calls/config.js';
 import { livekitDir, type LivekitIo } from '../livekit.js';
 import type { MissedCallReceiverProcess, NumberSettings, TwilioNumbers } from '../missed-call.js';
 import { phonePaths } from '../paths.js';
-import { callActive, phoneUnitPath, systemctlUser } from '../process.js';
+import { callActive, phoneUnitPath, stopVoice, systemctlUser } from '../process.js';
 import { ensurePythonEnv, writeRuntimeFile, type CommandResult, type RunCommand } from '../python-env.js';
 import { removePhone } from '../remove.js';
 import { writeSecrets } from '../secrets.js';
@@ -288,8 +288,8 @@ beforeEach(() => {
   tokens = [];
   incomingCalls = [];
   numbers = new Map<string, NumberSettings>([
-    [TWILIO_NUMBER, { sid: OUR_SID, voiceUrl: `${RECEIVER_ADDRESS}/voice/twilio`, voiceMethod: 'POST', appManaged: false }],
-    [FOREIGN_NUMBER, { sid: FOREIGN_SID, voiceUrl: FOREIGN_URL, voiceMethod: 'POST', appManaged: false }],
+    [TWILIO_NUMBER, { sid: OUR_SID, voiceUrl: `${RECEIVER_ADDRESS}/voice/twilio`, voiceMethod: 'POST', trunkSid: '', appManaged: false }],
+    [FOREIGN_NUMBER, { sid: FOREIGN_SID, voiceUrl: FOREIGN_URL, voiceMethod: 'POST', trunkSid: '', appManaged: false }],
   ]);
   vi.mocked(callActive).mockReturnValue(false);
   serviceStopFails = false;
@@ -559,6 +559,21 @@ describe('omc phone remove and the Twilio account of the phone', () => {
     expect(readPhoneConfig().trunkId).toBe(TRUNK_ID);
   });
 
+  it('refuses when the kept copy of the number has no account to act in, and keeps the copy', async () => {
+    await installedPhone();
+    savedNumberCopy();
+    editCallsFile((top) => {
+      delete top.phone.accountId;
+    });
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('does not name the Twilio account of the phone');
+    expect(events).toEqual([]);
+    expect(existsSync(join(phonePaths().runDir, 'missed-call-number.json'))).toBe(true);
+  });
+
   it('takes the account from the runtime file when calls.json names none, and never the top level', async () => {
     await installedPhone({ incomingCall: true, trunk: true });
     editCallsFile((top) => {
@@ -597,6 +612,52 @@ describe('omc phone remove and the Twilio account of the phone', () => {
 
     expect(code).toBe(0);
     expect(incomingCalls.map((call) => call.accountSid)).toEqual([ACCOUNT_SID]);
+  });
+});
+
+describe('omc phone remove after an enable that could not finish', () => {
+  it('gives the number its saved settings back when the copy is kept and the missed call is off', async () => {
+    await installedPhone();
+    savedNumberCopy();
+
+    const { code } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(events).toEqual([`twilio ${OUR_SID}`, 'receiver stop']);
+    expect(numbers.get(TWILIO_NUMBER)).toMatchObject({ voiceUrl: SAVED_URL, voiceMethod: 'POST' });
+    expect(existsSync(join(phonePaths().runDir, 'missed-call-number.json'))).toBe(false);
+    expect(existsSync(phonePaths().root)).toBe(false);
+  });
+});
+
+describe('omc phone remove with the LiveKit address of the runtime file', () => {
+  it('takes the trunk keys of the own LiveKit from the runtime file when calls.json names no address', async () => {
+    await installedPhone({ trunk: true });
+    writeRuntimeFile({ ...readPhoneConfig(), livekitUrl: 'ws://127.0.0.1:7880' });
+    writeSecrets({ LIVEKIT_API_KEY: 'cloud-api-key-test-0001', LIVEKIT_API_SECRET: 'cloud-api-secret-test-0001' });
+    ownLivekitInstalled();
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(0);
+    expect(io.removals).toHaveLength(1);
+    expect(io.removals[0]?.LIVEKIT_API_KEY).toBe('own-api-key-test-0001');
+    expect(io.removals[0]?.LIVEKIT_API_SECRET).toBe('own-api-secret-test-0001');
+  });
+});
+
+describe('omc phone remove when the voice process does not stop', () => {
+  it('names the error of the stop and keeps the settings', async () => {
+    await installedPhone({ missedCall: true, trunk: true });
+    savedNumberCopy();
+    vi.mocked(stopVoice).mockRejectedValueOnce(new Error('systemd refused to stop the voice unit'));
+
+    const { code, io } = await removeNow();
+
+    expect(code).toBe(1);
+    expect(io.text).toContain('The voice process did not stop (systemd refused to stop the voice unit).');
+    expect(events).toEqual([]);
+    expect(readPhoneConfig()).toMatchObject({ missedCall: true, trunkId: TRUNK_ID });
   });
 });
 

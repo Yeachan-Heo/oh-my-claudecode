@@ -6,7 +6,18 @@
  * Provider keys reach a child only through its environment, never through its arguments.
  */
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -153,6 +164,14 @@ export function voiceReadyPath(): string {
   return join(phonePaths().runDir, 'voice-ready');
 }
 
+/** The environment a session driver gets: a copy of the shell's, without the Twilio token and the incoming-call PIN. */
+function driverEnvironment(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  delete env[TWILIO_TOKEN];
+  delete env[INCOMING_PIN_NAME];
+  return env;
+}
+
 /** The context every session driver gets for the session of a call. */
 export function callDriverContext(config: PhoneConfig): DriverContext {
   const paths = phonePaths();
@@ -162,7 +181,7 @@ export function callDriverContext(config: PhoneConfig): DriverContext {
     bridgeDir: paths.bridgeDir,
     bridgeCommand: paths.bridgeLauncher,
     config,
-    env: process.env,
+    env: driverEnvironment(process.env),
     purpose: 'call',
   };
 }
@@ -275,7 +294,10 @@ function signalVoiceChild(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
-const UNKNOWN_VOICE_CHILD = 'The voice process left running by a dead supervisor cannot be identified, so it was not stopped. Stop it by hand.';
+/** The error for a voice process left by a dead supervisor whose identity cannot be proven. Removing the record lets a start go on. */
+function unknownVoiceChild(pid: number): string {
+  return `The voice process of a dead supervisor (pid ${pid}) cannot be identified, so it was not stopped. Stop it by hand; if pid ${pid} is not the voice process, removing run/voice-child.json is enough.`;
+}
 
 /**
  * Ends the voice process a dead supervisor left running. SIGTERM lets the call in progress finish, as a stop of the supervisor
@@ -285,7 +307,7 @@ async function endOrphanVoice(stop?: AbortSignal): Promise<void> {
   const child = readVoiceChild();
   if (child === null) return;
   let state = voiceChildState(child);
-  if (state === 'unknown') throw new Error(UNKNOWN_VOICE_CHILD);
+  if (state === 'unknown') throw new Error(unknownVoiceChild(child.pid));
   if (state === 'gone') {
     forgetVoiceChild();
     return;
@@ -303,7 +325,7 @@ async function endOrphanVoice(stop?: AbortSignal): Promise<void> {
     await sleep(STOP_POLL_MS);
     state = voiceChildState(child);
   }
-  if (state === 'unknown') throw new Error(UNKNOWN_VOICE_CHILD);
+  if (state === 'unknown') throw new Error(unknownVoiceChild(child.pid));
   forgetVoiceChild();
 }
 
@@ -496,6 +518,18 @@ export function phoneUnitInstalled(): boolean {
   }
 }
 
+/** True when the two program paths name one file. Each side is compared by its real path; a path that does not exist is compared as written. */
+function sameProgram(unitProgram: string, current: string): boolean {
+  const real = (path: string): string => {
+    try {
+      return realpathSync.native(path);
+    } catch {
+      return path;
+    }
+  };
+  return real(unitProgram) === real(current);
+}
+
 /** The words of the ExecStart line of a unit, as systemd reads them: plain words, and quoted words with \ escapes and $ and % doubled. */
 export function execWordsOf(unit: string): string[] {
   const line = unit.split('\n').find((item) => item.startsWith('ExecStart='));
@@ -516,7 +550,7 @@ function unitProblem(): string | null {
   const stale =
     node === undefined ||
     program === undefined ||
-    program !== resolve(supervisorProgram()) ||
+    !sameProgram(program, resolve(supervisorProgram())) ||
     !existsSync(node) ||
     !existsSync(program);
   return stale

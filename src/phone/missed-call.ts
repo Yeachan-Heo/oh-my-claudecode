@@ -9,7 +9,7 @@
  * receiver. Twilio and the receiver process are injected, so the tests run without either.
  */
 import { spawn, type ChildProcess } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startIngress, type IngressRequest, type IngressResult } from '../ingress/http.js';
@@ -190,7 +190,7 @@ export async function enableMissedCall(publicBaseUrl: string, deps: MissedCallDe
     await deps.twilio.update(number.sid, { url: address + MISSED_CALL_PATH, method: 'POST' });
   } catch (error) {
     if (error instanceof TwilioRejectedError) {
-      // Twilio answered with an error, so it applied nothing: the copy is of no use and goes.
+      // Twilio refused the change with a 4xx status, so it applied nothing: the copy is of no use and goes.
       removeNumberCopy();
       return fail('twilio', `The Twilio number was not changed: ${reasonOf(error)}`);
     }
@@ -306,6 +306,11 @@ function removeNumberCopy(): void {
   rmSync(numberFilePath(), { force: true });
 }
 
+/** True while a copy of the number is kept: the missed call is on, or a run left it half done. */
+export function missedCallPending(): boolean {
+  return existsSync(numberFilePath());
+}
+
 function numberFilePath(): string {
   return join(phonePaths().runDir, 'missed-call-number.json');
 }
@@ -341,7 +346,7 @@ export function probeAddress(
   };
 }
 
-/** A Twilio request that Twilio answered with an error status. Twilio applied nothing. */
+/** A Twilio request that Twilio refused with a 4xx status. Twilio applied nothing. */
 export class TwilioRejectedError extends Error {}
 
 /** The Twilio REST calls of the number, with the account's Basic authorization. The error names no token. */
@@ -355,7 +360,12 @@ export function twilioNumbers(accountSid: string, authToken: string, fetchFn: ty
       body,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
-    if (!response.ok) throw new TwilioRejectedError(`twilio request failed with HTTP ${response.status}`);
+    if (!response.ok) {
+      const message = `twilio request failed with HTTP ${response.status}`;
+      // A 5xx answer does not say whether the change applied, so it is not a refusal.
+      if (response.status >= 400 && response.status < 500) throw new TwilioRejectedError(message);
+      throw new Error(message);
+    }
     return response.json();
   };
   return {
@@ -751,6 +761,7 @@ export interface MissedCallKeeperDeps {
   readConfig: () => PhoneConfig;
   /** The Twilio Auth Token the receiver starts with; empty when no source has it. */
   authToken: () => string;
+  /** The receiver the token starts. Whether it runs needs no token, so a check asks with an empty one. */
   receiver: (authToken: string) => MissedCallReceiverProcess;
 }
 
@@ -764,11 +775,11 @@ export async function keepMissedCallReceiver(deps: MissedCallKeeperDeps): Promis
     const config = deps.readConfig();
     if (!config.missedCall) return writeReason(null);
     if (config.publicBaseUrl === undefined) return writeReason(HINT_NO_ADDRESS);
+    // A running receiver is left alone before the token is read: the token is read only when a receiver has to start.
+    if (deps.receiver('').running()) return writeReason(null);
     const authToken = deps.authToken();
-    const receiver = deps.receiver(authToken);
-    if (receiver.running()) return writeReason(null);
     if (authToken === '') return writeReason(NO_TOKEN_REASON);
-    await receiver.start();
+    await deps.receiver(authToken).start();
     writeReason(null);
   } catch (error) {
     writeReason(`The missed-call receiver did not start: ${reasonOf(error)}`);

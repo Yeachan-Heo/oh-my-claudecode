@@ -167,7 +167,7 @@ describe('enabling the missed call', () => {
   it('puts the number back and stops the receiver when Twilio answers with an error', async () => {
     const log: string[] = [];
     const { deps, update, isUp } = fakes(log);
-    update.mockRejectedValueOnce(new TwilioRejectedError('twilio request failed with HTTP 500'));
+    update.mockRejectedValueOnce(new TwilioRejectedError('twilio request failed with HTTP 400'));
 
     expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'twilio' });
     expect(isUp()).toBe(false);
@@ -309,6 +309,29 @@ describe('enabling the missed call', () => {
     expect(await disableMissedCall(first.deps)).toMatchObject({ ok: true });
 
     expect(await enableMissedCall(PUBLIC, fakes(log, { voiceUrl: '' }).deps)).toEqual({ ok: true, hint: '' });
+  });
+
+  it('keeps the saved copy when Twilio answers 503, since the change may have applied', async () => {
+    const log: string[] = [];
+    const { deps, isUp } = fakes(log);
+    const unavailable = (async () => new Response('', { status: 503 })) as typeof fetch;
+    deps.twilio = { ...deps.twilio, update: twilioNumbers(ACCOUNT, TOKEN, unavailable).update };
+
+    expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'twilio' });
+    expect(isUp()).toBe(false);
+    expect(JSON.parse(readFileSync(copyPath(), 'utf8'))).toEqual({ sid: SID, voiceUrl: OLD_URL, voiceMethod: 'GET' });
+    expect(readPhoneConfig().missedCall).toBe(false);
+  });
+
+  it('removes the saved copy when Twilio refuses with 400, since the change applied nothing', async () => {
+    const log: string[] = [];
+    const { deps, isUp } = fakes(log);
+    const refusing = (async () => new Response('', { status: 400 })) as typeof fetch;
+    deps.twilio = { ...deps.twilio, update: twilioNumbers(ACCOUNT, TOKEN, refusing).update };
+
+    expect(await enableMissedCall(PUBLIC, deps)).toMatchObject({ ok: false, reason: 'twilio' });
+    expect(isUp()).toBe(false);
+    expect(existsSync(copyPath())).toBe(false);
   });
 
   it('keeps the saved copy after an error with no answer, refuses the next on, and puts the settings back with off', async () => {
@@ -660,6 +683,18 @@ describe('the voice supervisor keeps the receiver', () => {
     expect(missedCallReason()).toBeNull();
   });
 
+  it('reads no token while the receiver runs', async () => {
+    writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
+    const receiver = receiverStub();
+    await receiver.start();
+    const authToken = vi.fn(() => TOKEN);
+
+    await keepMissedCallReceiver({ readConfig: readPhoneConfig, authToken, receiver: () => receiver });
+
+    expect(authToken).not.toHaveBeenCalled();
+    expect(receiver.start).toHaveBeenCalledTimes(1);
+  });
+
   it('starts nothing while the receiver runs, so a later check never starts a second one', async () => {
     writePhoneConfig({ missedCall: true, publicBaseUrl: PUBLIC });
     const receiver = receiverStub();
@@ -787,6 +822,20 @@ describe('the Twilio number calls', () => {
       new Response(JSON.stringify({ incoming_phone_numbers: [] }), { status: 200, headers: { 'content-type': 'application/json' } })) as typeof fetch;
 
     await expect(twilioNumbers(ACCOUNT, TOKEN, fetchFn).find(FROM)).rejects.toThrow('the number is not in this Twilio account');
+  });
+
+  it('calls only a 4xx answer a refusal: a 503 is an error whose change may have applied', async () => {
+    const refusing = (async () => new Response('', { status: 400 })) as typeof fetch;
+    const unavailable = (async () => new Response('', { status: 503 })) as typeof fetch;
+    const target = { url: PUBLIC, method: 'POST' };
+
+    const refused = await twilioNumbers(ACCOUNT, TOKEN, refusing).update(SID, target).catch((caught: unknown) => caught);
+    const failed = await twilioNumbers(ACCOUNT, TOKEN, unavailable).update(SID, target).catch((caught: unknown) => caught);
+
+    expect(refused).toBeInstanceOf(TwilioRejectedError);
+    expect(failed).toBeInstanceOf(Error);
+    expect(failed).not.toBeInstanceOf(TwilioRejectedError);
+    expect((failed as Error).message).toBe('twilio request failed with HTTP 503');
   });
 
   it('sets the voice URL and method of the number, and names no token when a request fails', async () => {

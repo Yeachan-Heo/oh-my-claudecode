@@ -1,6 +1,6 @@
 /**
  * `omc phone remove`: stops and removes the phone service when omc wrote its unit, ends the call and the session, gives the
- * Twilio number its saved voice settings back when the missed call is on, turns the incoming calls off when they are on or a copy
+ * Twilio number its saved voice settings back when the missed call is on or a copy of the number is kept, turns the incoming calls off when they are on or a copy
  * of the number is kept,
  * deletes the Twilio and LiveKit trunks, removes your own LiveKit when it is installed, then deletes the files of the phone.
  * The steps run in that order, and a failed step stops the rest. The settings stay in place, so a second remove can
@@ -9,7 +9,7 @@
  * trunks to delete by hand.
  * The phone object of calls.json goes with the files; every other key of calls.json stays. The trunks are deleted only
  * when setup may have made one, and with the account of the phone. Of the Twilio numbers, only the phone's own number
- * (phone.from) is changed: the missed call gives it its saved voice settings back, and the incoming calls take it off the phone
+ * Twilio number (phone.from) is changed: the missed call gives it its saved voice settings back, and the incoming calls take it off the phone
  * trunk and put it on the trunk its copy names.
  */
 import { existsSync, readFileSync, rmSync } from 'node:fs';
@@ -18,7 +18,7 @@ import { lockPathFor, withFileLockSync } from '../lib/file-lock.js';
 import { callsConfigPath } from '../voice/calls/config.js';
 import { CALLS_LOCK_TIMEOUT_MS, readPhoneConfig, type PhoneConfig } from './config.js';
 import { keysForLivekit, livekitDir, removeLivekit, type LivekitIo } from './livekit.js';
-import { disableMissedCall, missedCallDeps, type MissedCallDeps } from './missed-call.js';
+import { disableMissedCall, missedCallDeps, missedCallPending, type MissedCallDeps } from './missed-call.js';
 import { phonePaths } from './paths.js';
 import {
   callActive,
@@ -71,15 +71,17 @@ export async function removePhone({
 
   // Setup writes the account of the phone to calls.json (phone.accountId) and to the runtime file before it creates the trunk.
   // A failed first install rolls calls.json back and keeps the runtime file, which then is the only record of the account.
-  const runtimeAccountId = runtimeAccountIdOf();
+  const runtimeAccountId = runtimeStringOf('accountId');
   if (config.accountId !== '' && runtimeAccountId !== undefined && runtimeAccountId !== config.accountId) {
     return fail(io, ACCOUNTS_DIFFER);
   }
   const accountId = config.accountId !== '' ? config.accountId : runtimeAccountId;
   const trunks = config.trunkId !== undefined || existsSync(phonePaths().runtimeFile);
-  // A copy of the number is kept while the incoming calls are on, and also when an enable was cut short before it finished.
+  // A copy of the number is kept while the missed call or the incoming calls are on, and also when an enable was cut short before it
+  // finished.
+  const missedOn = config.missedCall || missedCallPending();
   const incomingOn = config.incomingCall || incomingCallPending();
-  if (accountId === undefined && (trunks || config.missedCall || incomingOn)) return fail(io, ACCOUNT_UNKNOWN);
+  if (accountId === undefined && (trunks || missedOn || incomingOn)) return fail(io, ACCOUNT_UNKNOWN);
   // Every Twilio step below acts in the account of the phone, never in the top level of calls.json.
   config = { ...config, accountId: accountId ?? '' };
 
@@ -103,8 +105,8 @@ export async function removePhone({
 
   try {
     await stopVoice();
-  } catch {
-    return stopped('The voice process did not stop. The settings are kept; run omc phone remove again.');
+  } catch (error) {
+    return stopped(`The voice process did not stop (${messageOf(error)}). The settings are kept; run omc phone remove again.`);
   }
 
   try {
@@ -116,7 +118,6 @@ export async function removePhone({
   const token = tokenOnce(io);
 
   // The number gets its saved voice settings back first: the receiver it points to is stopped after that.
-  const missedOn = config.missedCall;
   if (missedOn) {
     const failure = await restoreNumber(io, config, token, missedCall);
     if (failure !== null) return stopped(failure);
@@ -183,13 +184,14 @@ const ACCOUNT_UNKNOWN =
 const ACCOUNTS_DIFFER =
   'calls.json phone.accountId and the runtime file name different Twilio accounts. Nothing is changed; the settings are kept. Check which account the phone was set up in, set phone.accountId to it, then run omc phone remove again.';
 
-/** The Twilio account the runtime file names, or undefined when the file is missing, unreadable or names none. */
-function runtimeAccountIdOf(): string | undefined {
+/** A setting the runtime file names, or undefined when the file is missing, unreadable or names none. */
+function runtimeStringOf(key: 'accountId' | 'livekitUrl'): string | undefined {
   const file = phonePaths().runtimeFile;
   if (!existsSync(file)) return undefined;
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as { accountId?: unknown };
-    return typeof parsed.accountId === 'string' && parsed.accountId !== '' ? parsed.accountId : undefined;
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<Record<'accountId' | 'livekitUrl', unknown>>;
+    const value = parsed[key];
+    return typeof value === 'string' && value !== '' ? value : undefined;
   } catch {
     return undefined;
   }
@@ -215,7 +217,9 @@ async function removeTrunks(io: SetupIo, config: PhoneConfig, token: () => Promi
   const authToken = await token();
   if (authToken === '') return { message: 'The Twilio Auth Token is needed to remove the trunks.', answerNeeded: true };
 
-  const failure = await deleteTrunks(io, venvPythonOf(dir), dir, authToken, keysForLivekit(config.livekitUrl, readSecrets()));
+  // calls.json may have lost its LiveKit address; the runtime file holds the one the phone was set up with.
+  const livekitUrl = config.livekitUrl !== '' ? config.livekitUrl : (runtimeStringOf('livekitUrl') ?? '');
+  const failure = await deleteTrunks(io, venvPythonOf(dir), dir, authToken, keysForLivekit(livekitUrl, readSecrets()));
   return failure === null ? null : { message: failure, answerNeeded: false };
 }
 
