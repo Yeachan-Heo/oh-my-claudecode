@@ -93,7 +93,11 @@ export async function memoryBackupStatusCommand(scope: MemoryBackupScope = {}): 
   }
 }
 
-/** `omc memory restore <snapshot>`: a pre-restore snapshot first, then the snapshot's memory set replaces the current one. */
+/**
+ * `omc memory restore <snapshot>`: a pre-restore snapshot first, then the snapshot's memory set replaces the current one, or only the shared memory when
+ * the snapshot is of another checkout (see restoreMemoryBackup). Under OMC_MEMORY=1 a snapshot of the main worktree restored there without --whole-set
+ * also takes the project's events database back to the snapshot, so observations added after it are removed; the pre-restore snapshot keeps them.
+ */
 export async function memoryRestoreCommand(name: string, scope: MemoryBackupScope = {}): Promise<number> {
   try {
     if (scope.library === true) {
@@ -143,7 +147,7 @@ export function registerMemoryBackupCommands(memoryCmd: Command): void {
     .action(async (options: { project?: string }) => {
       process.exitCode = await memoryBackupStatusCommand({ project: options.project });
     });
-  withProject(memoryCmd.command('restore <snapshot>').description('Restore the memory set from a snapshot (a pre-restore snapshot is taken first)'))
+  withProject(memoryCmd.command('restore <snapshot>').description('Restore the memory set from a snapshot (a pre-restore snapshot is taken first). Under OMC_MEMORY=1 in the main worktree, restoring its own snapshot also takes the project events database back to it, removing observations added after it; the pre-restore snapshot keeps them'))
     .option('--other-project', 'Restore a snapshot taken in another project (refused otherwise)')
     .option('--whole-set', 'Restore the events database and skills of the snapshot too, also from another checkout or a removed worktree; the events database goes back to the snapshot, so observations added after it are removed')
     .option('--library', 'Restore the global library from a library snapshot')

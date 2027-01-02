@@ -24,6 +24,10 @@ import { getWikiDir } from '../../hooks/wiki/storage.js';
 import { blacklistPath, libraryBlacklistPath } from '../../lib/memory-guard/blacklist.js';
 import { memoryStateRoot } from '../../lib/memory-location.js';
 import { getOmcRoot, getProjectIdentifier } from '../../lib/worktree-paths.js';
+import { replanHintsStorePath } from '../../../scripts/lib/replan-hints.mjs';
+import { wishesPath } from '../../../scripts/lib/wishlist.mjs';
+import { replanStateAnchor } from '../replan-hints/config.js';
+import { ULTRAGOAL_DECISIONS, ULTRAGOAL_PLANS_SUBDIR, ultragoalDecisionsPath, ultragoalDir } from '../../ultragoal/artifacts.js';
 import { snapshotDir } from '../memory-bundle/backup.js';
 import { memoryOmcRootOf, projectMemoryRootOf, skillsDirOf } from '../memory-bundle/collect.js';
 import { publishQueueDir } from '../memory-publish/queue.js';
@@ -90,6 +94,13 @@ function filesIn(dir: string, test: (name: string) => boolean): string[] {
 }
 
 const isDecisionTrail = (name: string): boolean => /^decision-trail-.+\.tsv$/.test(name);
+
+/** The decision rows of the ultragoal: the legacy file, then the file of each plan under plans/. */
+function ultragoalDecisionsOf(project: string): string[] {
+  const plans = join(ultragoalDir(project), ULTRAGOAL_PLANS_SUBDIR);
+  const planFiles = existsSync(plans) ? readdirSync(plans).sort().map((name) => join(plans, name, ULTRAGOAL_DECISIONS)) : [];
+  return [ultragoalDecisionsPath(project), ...planFiles];
+}
 
 /** The session files named `fileName` under `state`: sessions/<id>/<fileName>, for the folders that hold one. */
 function sessionFilesOf(state: string, fileName: string): string[] {
@@ -866,5 +877,51 @@ export const MEMORY_STORES: readonly MemoryStore[] = [
     purge: no('omc memory delete does not read it (purge.ts)'),
     backup: no('the daily backup does not take it (backup.ts)'),
     sync: no('the sync bundle does not take it'),
+  },
+  {
+    id: 'replan-hints',
+    role: 'Replan hints: the manual hints that omc hint add writes, and the ids of the derived hints that omc hint retire drops; the [REPLAN HINTS] block reads them at a ralplan start and at an ultragoal handoff (OMC_REPLAN_HINTS=1)',
+    scope: 'checkout',
+    content: true,
+    locate: (project) => [replanHintsStorePath(getOmcRoot(replanStateAnchor(project)))],
+    writers: ['cli:omc hint add', 'cli:omc hint edit', 'cli:omc hint retire'],
+    consent: none('omc hint add stores the hint as given; a hint is advisory and grants nothing, so no approval is asked'),
+    offRecord: none('not checked in scripts/lib/replan-hints.mjs or src/cli/hint.ts'),
+    expiry: rule('a hint stops being listed expires_after_days after its created_at (30 by default, at most 365); the row stays in the file'),
+    recall: no('recall_search does not read the hints; the block is read by the keyword-detector hook when OMC_REPLAN_HINTS=1 (scripts/keyword-detector.mjs) and by the ultragoal handoff (replanHintsBlock)'),
+    purge: no('omc memory delete does not read it (purge.ts); omc hint retire removes a manual hint from the file, and a retired derived hint keeps only its id in the retired list'),
+    backup: no('the daily backup does not take it (backup.ts)'),
+    sync: no('the sync bundle does not take it (collect.ts)'),
+  },
+  {
+    id: 'ultragoal-decisions',
+    role: 'Decision rows of an ultragoal plan: the human_reward rows that omc ultragoal reward apply appends, with the reward, the decision, the reason and the follow-up the user typed; the replan hints and omc ultragoal status read them',
+    scope: 'checkout',
+    content: true,
+    locate: (project) => ultragoalDecisionsOf(project),
+    writers: ['cli:omc ultragoal reward apply'],
+    consent: rule('omc ultragoal reward apply, in a terminal only: it exits 2 under an agent child session or when stdin is not a TTY (applyRefusal)'),
+    offRecord: none('not checked in src/features/decision-write/reward.ts'),
+    expiry: none('no expiry; rows are appended and no command removes one'),
+    recall: no('recall_search does not read the rows; omc ultragoal status prints them (readHumanRewards) and the replan hints are derived from them'),
+    purge: no('omc memory delete does not read it (purge.ts); no command removes a row'),
+    backup: no('the daily backup does not take it (backup.ts)'),
+    sync: no('the sync bundle does not take it (collect.ts)'),
+  },
+  {
+    id: 'wishes',
+    role: 'Wishes for a person: the notes that wish_capture records and omc dream submit keeps, with their evidence; a wish stays open until omc wish done or omc wish drop, or omc dream promote or reject, closes it; the session start and omc attention show the open ones (OMC_WISHLIST=1)',
+    scope: 'checkout',
+    content: true,
+    locate: (project) => [wishesPath(getOmcRoot(project))],
+    writers: ['tool:wish_capture', 'cli:omc wish done', 'cli:omc wish drop', 'cli:omc dream submit', 'cli:omc dream promote', 'cli:omc dream reject'],
+    switch: exactSwitch('OMC_WISHLIST'),
+    consent: none('a note for a person: it never blocks work, never notifies and grants no permission'),
+    offRecord: none('captureWish checks no off-record marker (scripts/lib/wishlist.mjs)'),
+    expiry: none('no expiry; a wish stays open until it is closed, and 20 may be open at a time (OPEN_WISH_LIMIT)'),
+    recall: no('recall_search does not read the wishes; the session start shows up to three open ones (wishSummary, scripts/session-start.mjs)'),
+    purge: no('omc memory delete does not read it (purge.ts); no command removes a record: a close appends a new record with its status'),
+    backup: no('the daily backup does not take it (backup.ts)'),
+    sync: no('the sync bundle does not take it (collect.ts)'),
   },
 ];

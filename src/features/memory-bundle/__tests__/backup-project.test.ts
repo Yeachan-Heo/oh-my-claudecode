@@ -2,7 +2,7 @@
  * Restore of a snapshot taken in another project: refused with both project identifiers, taken over with the other-project option.
  */
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -11,8 +11,8 @@ import { loadProjectMemory } from '../../../hooks/project-memory/storage.js';
 import { checkoutIdentity } from '../../../lib/memory-location.js';
 import { getOmcRoot, getProjectIdentifier } from '../../../lib/worktree-paths.js';
 import { encodeBackup, parseBackup } from '../../backup/index.js';
-import { eventsDbPath } from '../../../../scripts/lib/observation-store.mjs';
-import { listSnapshotFiles, runMemoryBackup, runMemoryBackupIfDue, snapshotDir, snapshotName } from '../backup.js';
+import { closeEvents, eventsDbPath, insertObservation, observationRows, openEventsFile } from '../../../../scripts/lib/observation-store.mjs';
+import { listSnapshotFiles, restoreMemoryBackup, runMemoryBackup, runMemoryBackupIfDue, snapshotDir, snapshotName } from '../backup.js';
 import { note, tempDir, writeProjectMemory, writeText } from './test-helpers.js';
 
 describe('omc memory restore of a snapshot taken in another project', () => {
@@ -213,3 +213,70 @@ describe('memory snapshots: retention by checkout, and a linked worktree moved b
     expect(parseBackup(readFileSync(snapshot.path, 'utf8')).header.checkout).toBe('.');
   });
 });
+
+describe('omc memory restore in the main worktree under OMC_MEMORY=1', () => {
+  let base: string;
+  const HOUR = 60 * 60 * 1000;
+
+  beforeEach(() => {
+    base = realpathSync.native(mkdtempSync(join(tmpdir(), 'omc-restore-main-')));
+    mkdirSync(join(base, 'home'));
+    vi.stubEnv('OMC_MEMORY', '1');
+    vi.stubEnv('OMC_STATE_DIR', '');
+    vi.stubEnv('HOME', join(base, 'home'));
+    vi.stubEnv('USERPROFILE', join(base, 'home'));
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('takes the events database of the project back to a snapshot of the main worktree without --whole-set, and the pre-restore snapshot keeps the later observation', async () => {
+    const main = join(base, 'main');
+    mkdirSync(main);
+    execFileSync('git', ['init', '-q', main]);
+    const omc = getOmcRoot(main);
+    const at = Date.parse('2026-12-20T10:00:00.000Z');
+    writeObservation(omc, 'before snapshot', at);
+    const snap = runMemoryBackup({ projectRoot: main, now: new Date(at) });
+    writeObservation(omc, 'after snapshot', at + HOUR);
+
+    const result = await restoreMemoryBackup({ projectRoot: main, name: snap.name, now: new Date(at + 2 * HOUR) });
+
+    expect(result).toMatchObject({ scope: 'all', skipped: 0 });
+    expect(observationTitlesIn(eventsDbPath(omc))).toEqual(['before snapshot']);
+    const preRestore = join(snapshotDir(omc), `${result.preRestore}.ndjson`);
+    expect(snapshotObservationTitles(preRestore, join(base, 'pre-restore-events.db'))).toEqual(['after snapshot', 'before snapshot']);
+  });
+});
+
+/** Adds one observation to the events database of the `.omc` folder `omcRoot`. */
+function writeObservation(omcRoot: string, title: string, ts: number): void {
+  const db = openEventsFile(eventsDbPath(omcRoot));
+  if (db === null) throw new Error('the events database is unavailable');
+  try {
+    insertObservation(db, 'session-1', ts, { type: 'change', title, narrative: `${title}.`, files: '', concepts: '' });
+  } finally {
+    closeEvents(db);
+  }
+}
+
+/** The titles of the observations in an events database file, sorted. */
+function observationTitlesIn(file: string): string[] {
+  const db = openEventsFile(file, { create: false });
+  if (db === null) throw new Error('the events database is unavailable');
+  try {
+    return observationRows(db, 100).map((row) => row.title).sort();
+  } finally {
+    closeEvents(db);
+  }
+}
+
+/** The titles of the observations in the events database a snapshot holds, read from a copy written to `scratch`. */
+function snapshotObservationTitles(snapshot: string, scratch: string): string[] {
+  const events = parseBackup(readFileSync(snapshot, 'utf8')).files.find((file) => file.path === 'observations/events.db');
+  if (events === undefined) throw new Error('the snapshot holds no events database');
+  writeFileSync(scratch, events.data);
+  return observationTitlesIn(scratch);
+}
