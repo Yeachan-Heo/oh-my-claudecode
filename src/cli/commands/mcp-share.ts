@@ -279,7 +279,7 @@ function askConfirm(question: string): Promise<boolean> {
 async function reportOpenSessions(): Promise<void> {
   const result = await findStaleSessions(process.env);
   if (result.host === 'recording-off') {
-    console.log('Open sessions: their MCP server lists cannot be compared, because OMC_MCP_LIST_RECORD=1 is off.');
+    console.log('Open sessions: their MCP server lists cannot be compared, because OMC_MCP_LIST_RECORD is not 1.');
     return;
   }
   if (result.host !== 'ok') {
@@ -360,26 +360,36 @@ function bridgeOfRecord(name: string, record: SharedRecord): Record<string, unkn
   return bridgeOf(name, source);
 }
 
-/** Whether a place still holds what share left there: the whole bridge, or the original entry when the share did not reach it. */
-function placeHoldsOurs(place: SharedPlace, name: string, record: SharedRecord): boolean {
-  const current = place === 'registry' ? getUnifiedMcpRegistryEntry(name) : ownEntry(claudeServers(), name);
+/** Whether an entry of a place is what share left there: the whole bridge, or the original entry when the share did not reach it. */
+function isOurEntry(place: SharedPlace, name: string, record: SharedRecord, current: unknown): boolean {
   const original = record.original[place];
   return sameEntry(current, bridgeOfRecord(name, record)) || (original !== undefined && sameEntry(current, original));
 }
 
+function placeHoldsOurs(place: SharedPlace, name: string, record: SharedRecord): boolean {
+  const current = place === 'registry' ? getUnifiedMcpRegistryEntry(name) : ownEntry(claudeServers(), name);
+  return isOurEntry(place, name, record, current);
+}
+
 /**
- * Restores one place to its original entry. Returns the problem when the place was not restored. The registry comes first: its
- * write syncs the Claude copy, so the Claude entry is restored after it, from the entry the Claude config holds then.
+ * Restores one place to its original entry. Returns the problem when the place was not restored; an entry that is neither the bridge
+ * nor the original is left as it is. The registry comes first: its write syncs the Claude copy, so the Claude entry is restored
+ * after it, from the entry the Claude config holds then.
  */
-async function restorePlace(place: SharedPlace, name: string, original: Record<string, unknown> | undefined): Promise<string | undefined> {
+async function restorePlace(place: SharedPlace, name: string, record: SharedRecord): Promise<string | undefined> {
+  const original = record.original[place];
   if (original === undefined) return `${name}: no original entry for ${place} in ${sharedFile()}.`;
   try {
     if (place === 'registry') {
       await writeMcpServer('user', name, original as unknown as UnifiedMcpRegistryEntry, true);
       return undefined;
     }
+    // Read now, not at the check in runMcpUnshare, so an edit made since then is seen here. The registry restore above writes its
+    // entry into the Claude config through the sync, so that entry counts as ours too.
     const current = ownEntry(claudeServers(), name);
-    if (current === undefined) return `${placeLabel(place, name)}: ${CHANGED_OUTSIDE}`;
+    if (current === undefined || !(isOurEntry(place, name, record, current) || sameEntry(current, record.original.registry))) {
+      return `${placeLabel(place, name)}: ${CHANGED_OUTSIDE}`;
+    }
     if (sameJson(current, original)) return undefined;
     return replaceClaudeMcpEntry(name, current, original) === 'written' ? undefined : `${placeLabel(place, name)}: ${CHANGED_OUTSIDE}`;
   } catch (error) {
@@ -410,7 +420,7 @@ export async function runMcpUnshare(name: string): Promise<number> {
     const remaining: SharedPlace[] = [];
     const messages: string[] = [];
     for (const place of record.places) {
-      const problem = await restorePlace(place, name, record.original[place]);
+      const problem = await restorePlace(place, name, record);
       if (problem !== undefined) {
         remaining.push(place);
         messages.push(problem);

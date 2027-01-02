@@ -72,8 +72,11 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
     return child.pid as number;
   }
 
-  /** A stand-in for a shared process: it answers the bridge handshake for `name` and the status query, as the real one does. */
-  async function startFakeShared(name: string, pid: number): Promise<{ socketPath: string; pidPath: string }> {
+  /**
+   * A stand-in for a shared process: it answers the bridge handshake for `name` and the status query, as the real one does.
+   * `onProbe` runs before each handshake is answered, so a test can change a file while unshare is between its checks.
+   */
+  async function startFakeShared(name: string, pid: number, onProbe?: () => void): Promise<{ socketPath: string; pidPath: string }> {
     mkdirSync(sharedDir(), { recursive: true, mode: 0o700 });
     const socketPath = join(sharedDir(), `${SHARED_SOCKET}.sock`);
     const server = net.createServer((socket) => {
@@ -84,6 +87,7 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
         const newline = buffer.indexOf('\n');
         if (newline === -1) return;
         const request = JSON.parse(buffer.slice(0, newline)) as { op?: string; server?: string };
+        if (request.op !== 'status') onProbe?.();
         const reply = request.op === 'status'
           ? { ok: true, pid, sessions: 0, oldest_call_at: null }
           : { ok: request.server === name };
@@ -319,6 +323,19 @@ describe.skipIf(!POSIX)('omc mcp share, unshare and shared', () => {
 
     expect(errors.join('\n')).toContain('The entry was changed outside omc; it was left as it is.');
     expect(claudeServers().linear).toEqual({ command: 'other' });
+    expect((readJson(sharedPath()).servers as Record<string, Record<string, unknown>>).linear).toBeDefined();
+  });
+
+  it('unshare keeps a Claude entry changed while it runs, and reports it', async () => {
+    writeJson(claudePath(), { mcpServers: { linear: LINEAR } });
+    expect(await share('linear')).toBe(0);
+    const edited = { command: 'edited-by-user', args: ['serve'] };
+    await startFakeShared('linear', sleeper(), () => writeJson(claudePath(), { mcpServers: { linear: edited } }));
+
+    expect(await runMcpUnshare('linear')).toBe(1);
+
+    expect(errors.join('\n')).toContain('The entry was changed outside omc; it was left as it is.');
+    expect(claudeServers().linear).toEqual(edited);
     expect((readJson(sharedPath()).servers as Record<string, Record<string, unknown>>).linear).toBeDefined();
   });
 
