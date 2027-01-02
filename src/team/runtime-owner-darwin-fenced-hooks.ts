@@ -515,8 +515,12 @@ export function darwinHookDescendants(members: readonly OwnerGroupMember[]): Own
   const known = new Map(members.filter(({ pid, startIdentity }) => !starts.has(pid) || starts.get(pid) === startIdentity).map((member) => [member.pid, member]));
   const sessions = new Map(Array.from(listing.entries.keys(), (pid) => [pid, native.processSession?.(pid) ?? 0]));
   const found: OwnerGroupMember[] = [];
+  const { entries } = listing;
+  const isInSessionOfKnown = (session: number): boolean => Array.from(known.keys()).some((pid) => entries.has(pid) && sessions.get(pid) === session);
+  let unclear: number | undefined;
   for (let size = -1; size !== known.size;) {
     size = known.size;
+    unclear = undefined;
     for (const { pid, ppid, stat } of listing.entries.values()) {
       if (pid === process.pid || pid === listing.psPid || known.has(pid) || /^[ZX]/.test(stat)) continue;
       const from = known.get(ppid) ?? known.get(sessions.get(pid)!);
@@ -524,11 +528,20 @@ export function darwinHookDescendants(members: readonly OwnerGroupMember[]): Own
       const [startIdentity, command] = [identityOf(pid), readDarwinCommand(pid)];
       if (command === null && !hasEnded(pid)) throw new Error(`The command of process ${pid} cannot be read`);
       if (startIdentity === null || command === null || isAgent(command)) continue;
+      // As on Linux: the PID of the hook can have been that of another session leader since.
+      if (!entries.has(from.pid) && !isInSessionOfKnown(sessions.get(pid)!)) {
+        const environment = native.processEnvironment(pid);
+        if (!Array.isArray(environment) || !environment.includes(from.hookMarker ?? '')) {
+          if (!hasEnded(pid)) unclear = pid;
+          continue;
+        }
+      }
       const member = { pid, session: sessions.get(pid)!, startTicks: 0, hookMarker: from.hookMarker, startedByGit: from.startedByGit, startIdentity };
       known.set(pid, member);
       found.push(member);
     }
   }
+  if (unclear !== undefined) throw new Error(`Nothing shows whether a hook started process ${unclear}`);
   return found;
 }
 

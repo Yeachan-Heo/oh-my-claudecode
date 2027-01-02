@@ -20,8 +20,6 @@ export interface OwnerGroupMember {
   leftGroup?: boolean;
   /** Git started this process or one of its ancestors. */
   startedByGit?: boolean;
-  /** Only a living Git process above it shows that, so the answer changes once that Git has ended. */
-  onlyGitAboveShowsIt?: boolean;
   /** Strict start identity where startTicks is not available (Darwin). */
   startIdentity?: string;
 }
@@ -376,7 +374,6 @@ function classifyHookProcess(
     status: 'hook',
     member: {
       pid, session: current.session, startTicks: current.startTicks, hookMarker: context.marker, startedByGit,
-      onlyGitAboveShowsIt: startedByGit && !hasPrefix,
     },
   };
 }
@@ -402,6 +399,10 @@ export function linuxFencedHookContextFor(
 /**
  * The processes that these hooks started and that still run: the ones below a hook, and the ones in a session that a hook leads, also once that
  * hook has ended. A scan does not know one that works outside the team paths. Agents serve other repositories and are left out.
+ *
+ * Another process can get the PID of an ended hook, lead a session and end too. Once nothing has that PID, a process in the session is taken only
+ * if it has the marker of the hook, or if one that the hook is known to have started is still in the session, as the PID was not free then.
+ * Throws when neither shows whose it is.
  */
 export function hookDescendants(members: readonly OwnerGroupMember[]): OwnerGroupMember[] {
   if (members.length === 0) return [];
@@ -422,8 +423,11 @@ export function hookDescendants(members: readonly OwnerGroupMember[]): OwnerGrou
     return !stat || stat.startTicks === startTicks;
   }).map((member) => [member.pid, member]));
   const found: OwnerGroupMember[] = [];
+  const isInSessionOfKnown = (session: number): boolean => Array.from(known.keys()).some((pid) => stats.get(pid)?.session === session);
+  let unclear: number | undefined;
   for (let size = -1; size !== known.size;) {
     size = known.size;
+    unclear = undefined;
     for (const [pid, stat] of stats) {
       if (pid === process.pid || known.has(pid) || !isLive(stat)) continue;
       const from = known.get(stat.ppid) ?? known.get(stat.session);
@@ -433,11 +437,19 @@ export function hookDescendants(members: readonly OwnerGroupMember[]): OwnerGrou
       } catch (error) {
         if (procErrorRead(error).kind === 'gone') continue;
       }
+      if (!stats.has(from.pid) && !isInSessionOfKnown(stat.session)) {
+        const environment = readLinuxHookEnvironment(pid);
+        if (environment.kind !== 'ok' || !environment.value.split('\0').includes(from.hookMarker ?? '')) {
+          if (recheckHookProcess(pid, stat.startTicks) !== 'exited') unclear = pid;
+          continue;
+        }
+      }
       const member = { pid, session: stat.session, startTicks: stat.startTicks, hookMarker: from.hookMarker, startedByGit: from.startedByGit };
       known.set(pid, member);
       found.push(member);
     }
   }
+  if (unclear !== undefined) throw new Error(`Nothing shows whether a hook started process ${unclear}`);
   return found;
 }
 

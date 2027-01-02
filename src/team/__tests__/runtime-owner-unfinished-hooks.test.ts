@@ -1,5 +1,6 @@
 // The record of the hooks that an unfinished shutdown knew, which the next shutdown reads in another process.
 import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -61,6 +62,36 @@ describe.skipIf(process.platform !== 'linux')('the record of the hooks of an unf
     expect(isRunning()).toBe(false);
     expect(readdirSync(folder())).toEqual([]);
     expect(inspect()).toBe('stopped');
+  }, 20_000);
+
+  it('ends no process in the session of an ended process that can have had the PID of the hook after it', async () => {
+    const leader = spawn(process.execPath, ['-e', `
+      console.log(require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }).pid);
+      setInterval(() => {}, 1000);
+    `], { cwd: tmpdir(), env: {}, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const child = Number(String((await once(leader.stdout!, 'data'))[0]).trim());
+    try {
+      const record = unfinishedHooksOf(DEAD_OWNER_PID, currentProcessStartIdentity()!, [root], INSTANCE_ID);
+      const [member] = record.read().values();
+      record.clear();
+      record.add([{ ...member!, pid: leader.pid!, session: leader.pid!, startTicks: readLinuxProcStat(leader.pid!)!.startTicks - 1 }]);
+      // While it runs, its start time shows that it is not the hook.
+      expect(inspect()).toBe('stopped');
+      leader.kill('SIGKILL');
+      await expect.poll(() => readLinuxProcStat(leader.pid!)).toBeNull();
+      expect(inspect()).toBe('unknown');
+      await expect(terminate()).resolves.toBe('unknown');
+      expect(readLinuxProcStat(child)?.state).toMatch(/^[^ZXTt]$/);
+      process.kill(child, 'SIGKILL');
+      await expect.poll(inspect).toBe('stopped');
+    } finally {
+      leader.kill('SIGKILL');
+      try {
+        process.kill(child, 'SIGKILL');
+      } catch {
+        // It has ended.
+      }
+    }
   }, 20_000);
 
   it('leaves no child that the hook starts right before it is ended', async () => {

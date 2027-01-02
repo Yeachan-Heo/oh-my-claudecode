@@ -174,7 +174,7 @@ while True:
     }
   }, 20_000);
 
-  it('keeps the owner while only its Git shows that a process above a terminal is a hook', async () => {
+  it.each(['only its Git shows', 'its environment shows'])('keeps the owner while %s that a process above a terminal is a hook', async (shownBy) => {
     const root = tempDir('omc-hook-above-terminal-');
     const files = { hook: join(root, 'hook.pid'), terminal: join(root, 'terminal.pid') };
     const script = join(root, 'hook.cjs');
@@ -194,7 +194,7 @@ while True:
     git('commit', '--allow-empty', '-m', 'base');
     mkdirSync(join(root, '.git', 'hooks'), { recursive: true });
     writeFileSync(join(root, '.git', 'hooks', 'post-checkout'),
-      `#!/bin/sh\nunset GIT_PREFIX\nexec setsid '${process.execPath}' '${script}' </dev/null >/dev/null 2>&1\n`, { mode: 0o755 });
+      `#!/bin/sh\n${shownBy === 'only its Git shows' ? 'unset GIT_PREFIX\n' : ''}exec setsid '${process.execPath}' '${script}' </dev/null >/dev/null 2>&1\n`, { mode: 0o755 });
     const child = spawn(process.execPath, ['-e', `
       require('node:child_process').spawn('git', ['checkout', '-b', 'next'], { stdio: 'ignore' });
       setInterval(() => {}, 1000);
@@ -221,7 +221,10 @@ while True:
     for (const pid of [ownerPid, hook]) expect(readLinuxProcStat(pid)?.state).toMatch(/^[^ZX]$/);
     expect(inspectServiceOwnerGroup(...identity, [root], INSTANCE_ID).status).not.toBe('stopped');
 
-    process.kill(hook, 'SIGKILL');
+    // The program between the hook and the terminal has the same environment.
+    const between = readLinuxProcStat(readPid(files.terminal))!.ppid;
+    pids.push(between);
+    for (const pid of [hook, between]) process.kill(pid, 'SIGKILL');
     await expect(terminate(10_000)).resolves.toBe('terminated');
     expect(readLinuxProcStat(ownerPid)?.state ?? 'X').toMatch(/^[ZX]$/);
   }, 30_000);
@@ -336,14 +339,37 @@ while True:
     };
     if (ended) {
       process.kill(hook, 'SIGKILL');
-      await expect.poll(() => readLinuxProcStat(hook)?.state ?? 'X').toMatch(/^[ZX]$/);
+      // While it is a zombie, its start time shows whose the session is.
+      await expect.poll(() => readLinuxProcStat(hook)).toBeNull();
     }
     const found = hookDescendants([member]);
     expect(found.map(({ pid }) => pid)).toEqual([child]);
-    // Another process that got the PID of the hook has children of its own.
+    // Another process that got the PID of the hook has children of its own. Once it has ended too, only the marker shows whose they are.
     expect(hookDescendants([{ ...member, startTicks: member.startTicks - 1 }])).toEqual(ended ? found : []);
     expect(endVerifiedHooks(found)).toBe('killed');
     await expect.poll(() => readLinuxProcStat(child)?.state ?? 'X').toMatch(/^[ZX]$/);
+  }, 20_000);
+
+  it('cannot tell whose a process without the marker is in the session of an ended hook, unless one is known there', async () => {
+    const root = tempDir('omc-hook-session-');
+    const hook = spawn(process.execPath, ['-e', `
+      const start = () => require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', env: {} }).pid;
+      console.log(JSON.stringify([start(), start()]));
+      setInterval(() => {}, 1000);
+    `], { cwd: root, env: markedEnv(false), detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    pids.push(hook.pid!);
+    const children = JSON.parse(String((await once(hook.stdout!, 'data'))[0])) as [number, number];
+    pids.push(...children);
+    const memberOf = (pid: number) => ({
+      pid, session: hook.pid!, startTicks: readLinuxProcStat(pid)!.startTicks, hookMarker: `${RESIDENT_RUNTIME_INSTANCE_ENV_KEY}=${INSTANCE_ID}`, startedByGit: true,
+    });
+    const [member, known] = [memberOf(hook.pid!), memberOf(children[0])];
+    process.kill(hook.pid!, 'SIGKILL');
+    await expect.poll(() => readLinuxProcStat(hook.pid!)).toBeNull();
+    expect(() => hookDescendants([member])).toThrow('Nothing shows whether a hook started process');
+    // The same PID with another start time is not the known child.
+    expect(() => hookDescendants([member, { ...known, startTicks: known.startTicks - 1 }])).toThrow('Nothing shows whether a hook started process');
+    expect(hookDescendants([member, known]).map(({ pid }) => pid)).toEqual([children[1]]);
   }, 20_000);
 
   it('takes no child of an ended process that only had the PID of a hook', async () => {

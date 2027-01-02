@@ -18,7 +18,7 @@ function isMember(value: unknown): value is OwnerGroupMember {
   if (typeof value !== 'object' || value === null) return false;
   const member = value as Record<keyof OwnerGroupMember, unknown>;
   return Number.isSafeInteger(member.pid) && (member.pid as number) > 1 && Number.isSafeInteger(member.session) && Number.isSafeInteger(member.startTicks)
-    && typeof member.hookMarker === 'string' && isOptional(member.startedByGit, 'boolean') && isOptional(member.onlyGitAboveShowsIt, 'boolean')
+    && typeof member.hookMarker === 'string' && isOptional(member.startedByGit, 'boolean')
     && isOptional(member.startIdentity, 'string');
 }
 

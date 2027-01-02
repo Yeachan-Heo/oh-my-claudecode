@@ -180,8 +180,8 @@ function scanLinuxOwnerGroup(
         if (!terminalAncestors.has(hook.pid)) members.push(hook);
         else if (hook.startedByGit) {
           hookOrDaemon = true;
-          // Ending the owner with its Git would make this hook look like a tmux server of the owner.
-          if (hook.onlyGitAboveShowsIt) scanState.ownUnreadable = true;
+          // Once the owner has ended, this hook can become a program that a scan does not know.
+          scanState.ownUnreadable = true;
         } else settled.add(String(hook.pid));
       }
     }

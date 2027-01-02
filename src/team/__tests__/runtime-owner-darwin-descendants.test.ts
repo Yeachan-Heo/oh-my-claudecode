@@ -14,7 +14,7 @@ function startOf(ticks: number): { seconds: number; microseconds: number } {
 }
 const identityOf = (ticks: number): string => `darwin:${startOf(ticks).seconds}:${startOf(ticks).microseconds}`;
 
-const native = vi.hoisted(() => ({ hiddenStarts: new Map<number, number>() }));
+const native = vi.hoisted(() => ({ hiddenStarts: new Map<number, number>(), environment: [] as string[] }));
 vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../graph/runtime/native-contained-fs.js')>(),
   getNativeContainedFs: () => ({
@@ -25,7 +25,7 @@ vi.mock('../../graph/runtime/native-contained-fs.js', async (importOriginal) => 
       return stat && startOf(stat.startTicks);
     },
     processSession: (pid: number) => readLinuxProcStat(pid)?.session ?? null,
-    processEnvironment: () => [],
+    processEnvironment: () => native.environment,
     processCwd: () => '/',
   }),
 }));
@@ -57,6 +57,7 @@ describe.skipIf(process.platform !== 'linux')('what a hook of a macOS owner star
   afterEach(() => {
     Object.defineProperty(process, 'platform', platform);
     native.hiddenStarts.clear();
+    native.environment = [];
     for (const pid of pids) {
       try {
         process.kill(pid, 'SIGKILL');
@@ -82,6 +83,15 @@ describe.skipIf(process.platform !== 'linux')('what a hook of a macOS owner star
   it('leaves the child of another process that got the PID', () => {
     expect(darwinHookDescendants([withStart(1)])).toEqual([]);
   });
+
+  it('takes a process in the session only by its marker once nothing has the PID of the hook', async () => {
+    const hook = withStart();
+    process.kill(pids[0]!, 'SIGKILL');
+    await expect.poll(() => readLinuxProcStat(leader), { timeout: 10_000 }).toBeNull();
+    expect(() => darwinHookDescendants([hook])).toThrow('Nothing shows whether a hook started process');
+    native.environment = [hook.hookMarker];
+    expect(darwinHookDescendants([hook]).map(({ pid }) => pid)).toEqual([child]);
+  }, 20_000);
 
   it('looks again when the start time is gone right after the list was read', () => {
     native.hiddenStarts.set(leader, 1);
