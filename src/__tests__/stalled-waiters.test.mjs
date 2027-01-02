@@ -324,6 +324,17 @@ describe('team question reminder', () => {
     expect(teamQuestionStopReminder({}, omcRoot, '../escape', SESSION)).toBeNull();
   });
 
+  it('holds the Stop for a session id of letters, digits, _ and -, and releases any other', () => {
+    for (const id of ['Sess_1-ok', 'a']) {
+      writeTeam(omcRoot, 'alpha', { leader: id, messages: [question('q1', 'worker-1')] });
+      expect(reminder({}, id, id)).not.toBeNull();
+    }
+    for (const id of ['_sess', '-sess', '.sess', 'sess.x', 'sess x', 'sess/x']) {
+      writeTeam(omcRoot, 'alpha', { leader: id, messages: [question('q1', 'worker-1')] });
+      expect(reminder({}, id, id)).toBeNull();
+    }
+  });
+
   it('releases the Stop when the leader last wrote a question to the user', () => {
     writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
 
@@ -339,11 +350,17 @@ describe('team question reminder', () => {
     expect(reminder()).toBeNull();
   });
 
-  it('releases the Stop when the only team with open questions has a live omc team wait', () => {
+  it('releases the Stop for the team with a live omc team wait, and holds it for the other team', () => {
     writeTeam(omcRoot, 'alpha', { messages: [question('q1', 'worker-1')] });
     waitState('alpha', process.pid);
-
     expect(reminder()).toBeNull();
+
+    writeTeam(omcRoot, 'beta', { workers: ['worker-2'], messages: [question('q2', 'worker-2')] });
+    const held = reminder();
+
+    expect(held).not.toBeNull();
+    expect(held.text).toContain('in team `beta`');
+    expect(held.text).not.toContain('in team `alpha`');
   });
 
   it('holds the Stop when the omc team wait process has exited, and names only the other team when one waits', () => {
